@@ -2,11 +2,16 @@
 
 ```
 browser/
-├── lib/                          # Reusable standalone libraries
-│   ├── BinStruct/               # Poke-inspired bidirectional binary codec
-│   └── Asm/                     # x86-64 assembler and JIT infrastructure
+├── lib/
+│   └── BinStruct/               # Poke-inspired bidirectional binary codec
 │
 ├── compiler/                     # HighLang → machine code
+│   ├── Asm/                     # x86-64 assembler and JIT
+│   │   ├── X64Codec.fs          # Instruction encoding
+│   │   ├── Backend.fs           # Code emission
+│   │   ├── Jit.fs               # JIT compilation
+│   │   └── Memory.fs            # Executable memory
+│   │
 │   ├── IR/                      # Intermediate representations
 │   │   ├── Types.fs             # Width types, basic IR types
 │   │   ├── HighLang.fs          # Expression-oriented high-level IR
@@ -94,17 +99,17 @@ browser/
 ## Project References
 
 ```
-BinStruct  (standalone)
+BinStruct      (standalone lib)
     ↑
-   Asm      (→ BinStruct)
+compiler/Asm   (→ BinStruct)
     ↑
-Compiler   (→ Asm)
+Compiler       (→ Asm)
     ↑
   ┌─┴───┐
   │     │
- Js    Wasm  (→ Compiler, BinStruct)
+ Js    Wasm   (→ Compiler)
   │     │
   └──┬──┘
      ↓
-  Engine     (→ Js, Wasm)
+  Engine      (→ Js, Wasm)
 ```
