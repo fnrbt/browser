@@ -43,7 +43,7 @@
 
   <!-- Project references for WASM host (.NET only) -->
   <ItemGroup Condition="'$(FABLE_COMPILER)' != 'true'">
-    <ProjectReference Include="..\wasm-engine\WasmEngine.fsproj" />
+    <ProjectReference Include="..\wasm\Wasm.fsproj" />
     <ProjectReference Include="..\js\Js.fsproj" />
   </ItemGroup>
 

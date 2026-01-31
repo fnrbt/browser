@@ -1,8 +1,8 @@
 <Solution>
   <Project Path="lib/BinStruct/BinStruct.fsproj" />
   <Project Path="lib/Asm/Asm.fsproj" />
+  <Project Path="compiler/Compiler.fsproj" />
   <Project Path="js/Js.fsproj" />
   <Project Path="wasm/Wasm.fsproj" />
-  <Project Path="wasm-engine/WasmEngine.fsproj" />
   <Project Path="engine/Engine.fsproj" />
 </Solution>
