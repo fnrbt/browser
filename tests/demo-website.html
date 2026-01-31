@@ -1,0 +1,280 @@
+<html>
+  <style>
+    body {
+      background-color: #F5F5F5;
+      padding: 20px;
+      margin: 0;
+    }
+
+    header {
+      background-color: #1976D2;
+      color: white;
+      padding: 30px;
+      margin: 0 0 20px 0;
+      border-radius: 12px;
+      border: 3px solid #0D47A1;
+    }
+
+    h1 {
+      margin: 0 0 10px 0;
+      font-size: 36px;
+      font-weight: bold;
+    }
+
+    h2 {
+      margin: 20px 0 10px 0;
+      font-size: 28px;
+      font-weight: bold;
+      color: #1976D2;
+    }
+
+    h3 {
+      margin: 15px 0 8px 0;
+      font-size: 22px;
+      font-weight: bold;
+      color: #424242;
+    }
+
+    h4 {
+      margin: 10px 0;
+      font-size: 18px;
+    }
+
+    .subtitle {
+      font-size: 18px;
+      font-style: italic;
+      color: #E3F2FD;
+    }
+
+    nav {
+      background-color: #424242;
+      padding: 15px 25px;
+      margin: 0 0 20px 0;
+      border-radius: 8px;
+      border: 2px dashed #757575;
+    }
+
+    .nav-link {
+      color: #64B5F6;
+      margin: 0 15px 0 0;
+      text-decoration: underline;
+    }
+
+    article {
+      background-color: white;
+      padding: 25px;
+      margin: 0 0 20px 0;
+      border-radius: 10px;
+      border: 2px solid #BDBDBD;
+    }
+
+    .feature-grid {
+      background-color: #E8F5E9;
+      padding: 20px;
+      margin: 20px 0;
+      border-radius: 12px;
+      border: 4px dotted #4CAF50;
+    }
+
+    .code-box {
+      background-color: #263238;
+      color: #80CBC4;
+      padding: 15px;
+      margin: 10px 0;
+      border-radius: 6px;
+      border: 2px solid #37474F;
+      font-size: 14px;
+    }
+
+    .highlight {
+      background-color: #FFEB3B;
+      padding: 2px 6px;
+      border-radius: 3px;
+      font-weight: bold;
+    }
+
+    .warning-box {
+      background-color: #FFF3E0;
+      padding: 20px;
+      margin: 15px 0;
+      border-radius: 8px;
+      border: 3px double #FF9800;
+    }
+
+    .image-gallery {
+      background-color: #F3E5F5;
+      padding: 20px;
+      margin: 20px 0;
+      border-radius: 10px;
+      border: 3px solid #9C27B0;
+    }
+
+    ul {
+      margin-left: 30px;
+      margin-top: 10px;
+    }
+
+    ol {
+      margin-left: 30px;
+      margin-top: 10px;
+    }
+
+    li {
+      margin: 8px 0;
+      font-size: 16px;
+    }
+
+    footer {
+      background-color: #37474F;
+      color: #B0BEC5;
+      padding: 25px;
+      margin: 30px 0 0 0;
+      border-radius: 8px;
+    }
+
+    .tech-badge {
+      background-color: #E1F5FE;
+      color: #01579B;
+      padding: 5px 12px;
+      margin: 5px;
+      border-radius: 15px;
+      border: 2px solid #0277BD;
+      font-size: 14px;
+      font-weight: bold;
+    }
+
+    section {
+      margin: 25px 0;
+    }
+
+    p {
+      margin: 10px 0;
+      font-size: 16px;
+    }
+
+    .uppercase {
+      text-transform: uppercase;
+      font-weight: bold;
+      color: #D32F2F;
+    }
+
+    .capitalize {
+      text-transform: capitalize;
+    }
+
+    .border-demo {
+      padding: 15px;
+      margin: 10px 0;
+      border-radius: 8px;
+    }
+  </style>
+
+  <header>
+    <h1>Browser Engine Feature Showcase</h1>
+    <p class="subtitle">A Complete Implementation of Modern Web Standards</p>
+  </header>
+
+  <nav>
+    <a class="nav-link">Features</a>
+    <a class="nav-link">Typography</a>
+    <a class="nav-link">Layout</a>
+    <a class="nav-link">Images</a>
+    <a class="nav-link">Documentation</a>
+  </nav>
+
+  <article>
+    <h2>Welcome to the Demo</h2>
+    <p>This page demonstrates a <span class="highlight">fully functional browser engine</span> built from scratch in F#. Every visual element you see is rendered using custom layout algorithms and SkiaSharp graphics.</p>
+
+    <section class="feature-grid">
+      <h3>Core Features Implemented</h3>
+      <ul>
+        <li>HTML5 Semantic Elements (header, article, section, footer, nav)</li>
+        <li>CSS Cascade with Specificity Calculation</li>
+        <li>Box Model with Borders, Padding, and Margins</li>
+        <li>Border Radius for Rounded Corners</li>
+        <li>All Border Styles (solid, dashed, dotted, double)</li>
+        <li>Typography Controls (weight, style, decoration, transform)</li>
+        <li>List Markers (bullets and numbers)</li>
+        <li>Background Images and IMG Tags</li>
+        <li>Hex Color Parsing (#RGB and #RRGGBB)</li>
+      </ul>
+    </section>
+
+    <section>
+      <h3>Typography Showcase</h3>
+      <p>This is <span class="highlight">bold text</span>, <span style="font-style: italic;">italic text</span>, and <span style="text-decoration: underline;">underlined text</span>.</p>
+      <p>Text can be <span class="uppercase">transformed to uppercase</span> or <span class="capitalize">capitalized each word</span>.</p>
+      <p style="text-decoration: line-through;">This text has been crossed out.</p>
+      <p style="text-decoration: overline;">This text has an overline.</p>
+    </section>
+
+    <div class="code-box">
+      // Example F# Code
+      let render (html: string) =
+          html |> parse |> layout |> paint |> display
+    </div>
+
+    <div class="warning-box">
+      <h4 style="margin: 0 0 10px 0; color: #E65100;">Important Note</h4>
+      <p>All border styles are rendered using SkiaSharp path effects. The <span class="highlight">double border</span> uses parallel lines, while dashed and dotted use dash patterns.</p>
+    </div>
+  </article>
+
+  <article>
+    <h2>Technical Implementation</h2>
+
+    <section>
+      <h3>Rendering Pipeline</h3>
+      <ol>
+        <li>HTML parsing with FParsec</li>
+        <li>CSS cascade and selector matching</li>
+        <li>Box model layout calculation</li>
+        <li>Paint operations generation</li>
+        <li>SkiaSharp bitmap rendering</li>
+      </ol>
+    </section>
+
+    <section>
+      <h3>Technology Stack</h3>
+      <p>
+        <span class="tech-badge">F# 10.0</span>
+        <span class="tech-badge">.NET 9</span>
+        <span class="tech-badge">SkiaSharp</span>
+        <span class="tech-badge">FParsec</span>
+      </p>
+    </section>
+
+    <div class="image-gallery">
+      <h3>Image Rendering</h3>
+      <p>Both CSS background-image and IMG tags are supported with local files and HTTP URLs:</p>
+      <p>
+        <img src="test-red.png" />
+        <img src="test-blue.png" />
+        <img src="test-green.png" />
+      </p>
+    </div>
+  </article>
+
+  <article>
+    <h2>Border Styles Demonstration</h2>
+    <div class="border-demo" style="border: 5px solid #000;">
+      <h4 style="margin: 0;">Solid Border (Black)</h4>
+    </div>
+    <div class="border-demo" style="border: 5px dashed #E91E63;">
+      <h4 style="margin: 0; color: #E91E63;">Dashed Border (Pink)</h4>
+    </div>
+    <div class="border-demo" style="border: 5px dotted #00BCD4;">
+      <h4 style="margin: 0; color: #00BCD4;">Dotted Border (Cyan)</h4>
+    </div>
+    <div class="border-demo" style="border: 6px double #9C27B0;">
+      <h4 style="margin: 0; color: #9C27B0;">Double Border (Purple)</h4>
+    </div>
+  </article>
+
+  <footer>
+    <h3 style="color: #CFD8DC; margin: 0 0 10px 0;">Browser Engine Project</h3>
+    <p>Built with F# and SkiaSharp - Demonstrating Modern Web Rendering</p>
+    <p style="font-size: 14px; color: #90A4AE;">All features verified and working correctly</p>
+  </footer>
+</html>

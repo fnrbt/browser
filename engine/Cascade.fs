@@ -1,0 +1,2822 @@
+/// CSS Cascade: selector matching, specificity, inheritance
+module Browser.Cascade
+
+open Browser.Dom
+open Browser.CssParser
+open Browser.Style
+
+/// Specificity: (inline, ids, classes, elements)
+type Specificity = int * int * int * int
+
+/// Context for structural pseudo-class matching (sibling position)
+type SiblingContext = {
+    Index: int              // 0-based position among siblings
+    TotalSiblings: int      // Total number of siblings
+    TypeIndex: int          // 0-based position among siblings of same type
+    TypeCount: int          // Total siblings of same type
+    TagName: string         // Tag name for type-based matching
+}
+
+/// Context for combinator selector matching
+type MatchContext = {
+    Ancestors: Element list           // List of ancestors, closest first
+    PrecedingSiblings: Element list   // List of preceding siblings, closest first
+    SiblingCtx: SiblingContext option // Sibling position info
+    ChildCount: int                   // Number of children (for :empty)
+    IsRoot: bool                      // Is this the root element (for :root)
+    HasFocusedDescendant: bool        // Does this element have a focused descendant (for :focus-within)
+}
+
+module Specificity =
+    let inline_ = (1, 0, 0, 0)
+    let zero = (0, 0, 0, 0)
+
+    let add (a1, b1, c1, d1) (a2, b2, c2, d2) =
+        (a1 + a2, b1 + b2, c1 + c2, d1 + d2)
+
+    /// Compare two specificities, returning the higher one
+    let max (a1, b1, c1, d1) (a2, b2, c2, d2) =
+        if (a1, b1, c1, d1) > (a2, b2, c2, d2) then (a1, b1, c1, d1)
+        else (a2, b2, c2, d2)
+
+    let compare (a1, b1, c1, d1) (a2, b2, c2, d2) =
+        if a1 <> a2 then compare a1 a2
+        elif b1 <> b2 then compare b1 b2
+        elif c1 <> c2 then compare c1 c2
+        else compare d1 d2
+
+/// Indexed rule with original rule index for source order
+type IndexedRule = {
+    Rule: CssParser.Rule
+    RuleIndex: int
+}
+
+/// Indexed stylesheet for fast selector matching
+type IndexedStylesheet = {
+    ById: Map<string, IndexedRule list>
+    ByClass: Map<string, IndexedRule list>
+    ByTag: Map<string, IndexedRule list>
+    Universal: IndexedRule list
+    MediaRules: CssParser.StyleSheetItem list  // Media rules need runtime evaluation
+}
+
+/// Extract the key selector (rightmost simple selector) from a selector
+let rec getKeySelector (selector: CssParser.Selector) : CssParser.Selector =
+    match selector with
+    | CssParser.Combined (_, _, right) -> getKeySelector right
+    | CssParser.WithPseudoClass (base', _) -> getKeySelector base'
+    | CssParser.WithPseudoElement (base', _) -> getKeySelector base'
+    | CssParser.WithAttribute (base', _, _, _) -> getKeySelector base'
+    | CssParser.Compound (_, right) -> getKeySelector right  // Use rightmost part for indexing
+    | other -> other
+
+/// Get indexing keys from a selector (id, classes, tag, or universal)
+type SelectorKey =
+    | IdKey of string
+    | ClassKey of string
+    | TagKey of string
+    | UniversalKey
+
+let getSelectorKeys (selector: CssParser.Selector) : SelectorKey list =
+    let key = getKeySelector selector
+    match key with
+    | CssParser.Id id -> [IdKey id]
+    | CssParser.Class cls -> [ClassKey cls]
+    | CssParser.Element tag -> [TagKey tag]
+    | CssParser.Universal -> [UniversalKey]
+    | _ -> [UniversalKey]  // Complex selectors go to universal bucket
+
+/// Build an indexed stylesheet from a parsed stylesheet
+let indexStylesheet (stylesheet: StyleSheet) : IndexedStylesheet =
+    let mutable byId = Map.empty<string, IndexedRule list>
+    let mutable byClass = Map.empty<string, IndexedRule list>
+    let mutable byTag = Map.empty<string, IndexedRule list>
+    let mutable universal = []
+    let mutable mediaRules = []
+    let mutable ruleIndex = 0
+
+    for cssRule in stylesheet do
+        match cssRule with
+        | CssParser.NormalRule rule ->
+            let indexedRule = { Rule = rule; RuleIndex = ruleIndex }
+            // Index by each selector's key
+            for selector in rule.Selectors do
+                let keys = getSelectorKeys selector
+                for key in keys do
+                    match key with
+                    | IdKey id ->
+                        byId <- byId |> Map.change id (function
+                            | Some rules -> Some (indexedRule :: rules)
+                            | None -> Some [indexedRule])
+                    | ClassKey cls ->
+                        byClass <- byClass |> Map.change cls (function
+                            | Some rules -> Some (indexedRule :: rules)
+                            | None -> Some [indexedRule])
+                    | TagKey tag ->
+                        byTag <- byTag |> Map.change tag (function
+                            | Some rules -> Some (indexedRule :: rules)
+                            | None -> Some [indexedRule])
+                    | UniversalKey ->
+                        universal <- indexedRule :: universal
+            ruleIndex <- ruleIndex + 1
+        | CssParser.MediaRule _ as mr ->
+            mediaRules <- mr :: mediaRules
+            ruleIndex <- ruleIndex + 1
+        | _ ->
+            ruleIndex <- ruleIndex + 1
+
+    {
+        ById = byId |> Map.map (fun _ rules -> List.rev rules)
+        ByClass = byClass |> Map.map (fun _ rules -> List.rev rules)
+        ByTag = byTag |> Map.map (fun _ rules -> List.rev rules)
+        Universal = List.rev universal
+        MediaRules = List.rev mediaRules
+    }
+
+// ============================================================================
+// Style Sharing - Cache identical styles to reduce memory
+// ============================================================================
+
+/// Compute a hash key from computed style properties for cache lookup
+let private computeStyleKey (computed: Map<string, Value>) : int =
+    // Simple hash combining property names and values
+    computed
+    |> Map.fold (fun acc key value ->
+        acc ^^^ (hash key * 31) ^^^ (hash (sprintf "%A" value) * 17)
+    ) 0
+
+/// Style cache for sharing identical Style records
+type StyleCache() =
+    let cache = System.Collections.Generic.Dictionary<int, Style.Style>()
+    let mutable hits = 0
+    let mutable misses = 0
+
+    /// Try to get a cached style, or compute and cache a new one
+    member _.GetOrAdd(computed: Map<string, Value>, compute: unit -> Style.Style) : Style.Style =
+        let key = computeStyleKey computed
+        match cache.TryGetValue(key) with
+        | true, style ->
+            hits <- hits + 1
+            style
+        | false, _ ->
+            misses <- misses + 1
+            let style = compute()
+            cache.[key] <- style
+            style
+
+    /// Get cache statistics
+    member _.Stats = (hits, misses, cache.Count)
+
+    /// Clear the cache
+    member _.Clear() =
+        cache.Clear()
+        hits <- 0
+        misses <- 0
+
+// ============================================================================
+// Dirty Tracking - Only restyle elements that changed
+// ============================================================================
+
+/// Unique key for an element based on its identity in the tree
+type ElementKey = {
+    Tag: string
+    Id: string option
+    Classes: string list
+    Path: int list  // Index path from root
+}
+
+/// Create an element key
+let makeElementKey (elem: Element) (path: int list) : ElementKey =
+    {
+        Tag = Dom.Node.tagName elem
+        Id = Dom.Node.attr "id" elem
+        Classes =
+            Dom.Node.attr "class" elem
+            |> Option.map (fun s -> s.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries) |> Array.toList)
+            |> Option.defaultValue []
+        Path = path
+    }
+
+/// Tracks style state for dirty checking
+type StyleState() =
+    let prevStyles = System.Collections.Generic.Dictionary<ElementKey, Style.Style>()
+    let dirtyElements = System.Collections.Generic.HashSet<ElementKey>()
+
+    /// Mark an element as dirty (needs restyling)
+    member _.MarkDirty(key: ElementKey) =
+        dirtyElements.Add(key) |> ignore
+
+    /// Mark all elements as dirty (full restyle)
+    member _.MarkAllDirty() =
+        for key in prevStyles.Keys do
+            dirtyElements.Add(key) |> ignore
+
+    /// Check if an element needs restyling
+    member _.NeedsRestyle(key: ElementKey) : bool =
+        dirtyElements.Contains(key) || not (prevStyles.ContainsKey(key))
+
+    /// Get previous style if element hasn't changed
+    member _.TryGetCached(key: ElementKey) : Style.Style option =
+        if dirtyElements.Contains(key) then
+            None
+        else
+            match prevStyles.TryGetValue(key) with
+            | true, style -> Some style
+            | false, _ -> None
+
+    /// Update stored style after computing
+    member _.Update(key: ElementKey, style: Style.Style) =
+        prevStyles.[key] <- style
+        dirtyElements.Remove(key) |> ignore
+
+    /// Clear dirty flags (call after full restyle)
+    member _.ClearDirty() =
+        dirtyElements.Clear()
+
+    /// Get statistics
+    member _.Stats = (prevStyles.Count, dirtyElements.Count)
+
+/// Check if simple selector matches element (without combinators)
+let matchesSimple (elem: Node) (tag: string) : bool =
+    Dom.Node.tagName elem = tag
+
+/// Check if attribute selector matches
+let private matchesAttribute (elem: Element) (attrName: string) (op: CssParser.AttributeOp) (value: string option) : bool =
+    match Dom.Node.attr attrName elem with
+    | Some attrVal ->
+        match op with
+        | CssParser.AttrExists -> true  // Attribute exists
+        | CssParser.AttrEquals ->
+            match value with
+            | Some v -> attrVal = v
+            | None -> false
+        | CssParser.AttrStartsWith ->
+            match value with
+            | Some v -> attrVal.StartsWith(v)
+            | None -> false
+        | CssParser.AttrEndsWith ->
+            match value with
+            | Some v -> attrVal.EndsWith(v)
+            | None -> false
+        | CssParser.AttrContains ->
+            match value with
+            | Some v -> attrVal.Contains(v)
+            | None -> false
+        | CssParser.AttrDashMatch ->
+            match value with
+            | Some v -> attrVal = v || attrVal.StartsWith(v + "-")
+            | None -> false
+    | None ->
+        // Attribute doesn't exist - all selector types fail
+        false
+
+/// Check if a simple selector matches element (for :not() argument)
+let matchesSimpleSelector (elem: Element) (interactiveState: MutableDom.InteractiveState option) (simpleSelector: CssParser.SimpleSelector) : bool =
+    match simpleSelector with
+    | CssParser.SElement tag -> matchesSimple elem tag
+    | CssParser.SClass cls ->
+        match Dom.Node.attr "class" elem with
+        | Some classAttr -> classAttr.Split(' ') |> Array.contains cls
+        | None -> false
+    | CssParser.SId id ->
+        match Dom.Node.attr "id" elem with
+        | Some elemId -> elemId = id
+        | None -> false
+    | CssParser.SUniversal -> true
+    | CssParser.SAttribute (attrName, op, value) ->
+        matchesAttribute elem attrName op value
+    | CssParser.SPseudoClass pseudo ->
+        match pseudo with
+        | CssParser.Hover ->
+            match interactiveState with Some state -> state.IsHovered | None -> false
+        | CssParser.Focus ->
+            match interactiveState with Some state -> state.IsFocused | None -> false
+        | CssParser.Active ->
+            match interactiveState with Some state -> state.IsActive | None -> false
+        | _ -> false  // Other pseudo-classes need more context
+
+/// Helper to match nth patterns (used by nth-child, nth-last-child, nth-of-type, nth-last-of-type)
+let matchNthPattern (pattern: CssParser.NthPattern) (pos: int) : bool =
+    match pattern with
+    | CssParser.NthNumber n -> pos = n
+    | CssParser.NthOdd -> pos % 2 = 1
+    | CssParser.NthEven -> pos % 2 = 0
+    | CssParser.NthFormula (a, b) ->
+        // an + b formula: check if pos = a*n + b for some non-negative n
+        if a = 0 then pos = b
+        elif a > 0 then (pos - b) >= 0 && (pos - b) % a = 0
+        else (pos - b) <= 0 && (pos - b) % a = 0
+
+/// Check if selector matches element (with optional interactive state, sibling context, and match context for combinators)
+let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (selector: Selector) : bool =
+    match selector with
+    | Universal -> true
+    | Element tag -> matchesSimple elem tag
+    | Class cls ->
+        match Dom.Node.attr "class" elem with
+        | Some classAttr -> classAttr.Split(' ') |> Array.contains cls
+        | None -> false
+    | Id id ->
+        match Dom.Node.attr "id" elem with
+        | Some elemId -> elemId = id
+        | None -> false
+    | Attribute (attrName, op, value) ->
+        matchesAttribute elem attrName op value
+    | Compound (left, right) ->
+        // Both parts of compound selector must match (e.g., .btn.primary means both classes)
+        matches elem interactiveState siblingCtx matchCtx left &&
+        matches elem interactiveState siblingCtx matchCtx right
+    | WithAttribute (baseSelector, attrName, op, value) ->
+        // Base selector must match and attribute must match
+        matches elem interactiveState siblingCtx matchCtx baseSelector &&
+        matchesAttribute elem attrName op value
+    | WithPseudoClass (baseSelector, pseudo) ->
+        // Base selector must match
+        let baseMatches = matches elem interactiveState siblingCtx matchCtx baseSelector
+        if not baseMatches then false
+        else
+            // Check pseudo-class against state
+            match pseudo with
+            | CssParser.Hover ->
+                match interactiveState with Some state -> state.IsHovered | None -> false
+            | CssParser.Focus ->
+                match interactiveState with Some state -> state.IsFocused | None -> false
+            | CssParser.FocusWithin ->
+                // :focus-within matches if element or any descendant has focus
+                let selfFocused = match interactiveState with Some state -> state.IsFocused | None -> false
+                let descendantFocused = match matchCtx with Some ctx -> ctx.HasFocusedDescendant | None -> false
+                selfFocused || descendantFocused
+            | CssParser.Active ->
+                match interactiveState with Some state -> state.IsActive | None -> false
+            | CssParser.Link ->
+                // :link matches anchor elements (we treat all anchors as unvisited)
+                Dom.Node.tagName elem = "a"
+            | CssParser.Visited ->
+                // :visited matches visited links (we don't track visits, so never matches)
+                false
+            | CssParser.Root ->
+                // :root matches only the root element
+                match matchCtx with Some ctx -> ctx.IsRoot | None -> false
+            | CssParser.Is selectors ->
+                // :is() matches if any of the selectors match
+                selectors |> List.exists (fun s -> matchesSimpleSelector elem interactiveState s)
+            | CssParser.Where selectors ->
+                // :where() is like :is() but doesn't contribute to specificity (handled elsewhere)
+                selectors |> List.exists (fun s -> matchesSimpleSelector elem interactiveState s)
+            | CssParser.Lang langCode ->
+                // :lang(en) matches elements with lang attribute starting with langCode
+                match Dom.Node.attr "lang" elem with
+                | Some lang ->
+                    let lang = lang.ToLowerInvariant()
+                    let code = langCode.ToLowerInvariant()
+                    lang = code || lang.StartsWith(code + "-")
+                | None -> false
+            | CssParser.Enabled ->
+                // :enabled matches form elements that are not disabled
+                let tag = Dom.Node.tagName elem
+                let isFormElement = tag = "input" || tag = "button" || tag = "select" || tag = "textarea"
+                let hasDisabled = Dom.Node.attr "disabled" elem |> Option.isSome
+                isFormElement && not hasDisabled
+            | CssParser.Disabled ->
+                // :disabled matches form elements with disabled attribute
+                let tag = Dom.Node.tagName elem
+                let isFormElement = tag = "input" || tag = "button" || tag = "select" || tag = "textarea"
+                let hasDisabled = Dom.Node.attr "disabled" elem |> Option.isSome
+                isFormElement && hasDisabled
+            | CssParser.PlaceholderShown ->
+                // :placeholder-shown matches inputs with placeholder and empty value
+                // Since we don't have actual form values, we check if placeholder exists
+                let tag = Dom.Node.tagName elem
+                let hasPlaceholder = Dom.Node.attr "placeholder" elem |> Option.isSome
+                let isEmpty = Dom.Node.attr "value" elem |> Option.map (fun v -> v.Trim() = "") |> Option.defaultValue true
+                (tag = "input" || tag = "textarea") && hasPlaceholder && isEmpty
+            | CssParser.ReadOnly ->
+                // :read-only matches inputs that are not editable
+                let tag = Dom.Node.tagName elem
+                let isFormElement = tag = "input" || tag = "textarea"
+                let hasReadOnly = Dom.Node.attr "readonly" elem |> Option.isSome
+                let hasDisabled = Dom.Node.attr "disabled" elem |> Option.isSome
+                isFormElement && (hasReadOnly || hasDisabled)
+            | CssParser.ReadWrite ->
+                // :read-write matches inputs that are editable
+                let tag = Dom.Node.tagName elem
+                let isFormElement = tag = "input" || tag = "textarea"
+                let hasReadOnly = Dom.Node.attr "readonly" elem |> Option.isSome
+                let hasDisabled = Dom.Node.attr "disabled" elem |> Option.isSome
+                isFormElement && not hasReadOnly && not hasDisabled
+            | CssParser.Required ->
+                // :required matches form elements with required attribute
+                let tag = Dom.Node.tagName elem
+                let isFormElement = tag = "input" || tag = "select" || tag = "textarea"
+                let hasRequired = Dom.Node.attr "required" elem |> Option.isSome
+                isFormElement && hasRequired
+            | CssParser.Optional ->
+                // :optional matches form elements without required attribute
+                let tag = Dom.Node.tagName elem
+                let isFormElement = tag = "input" || tag = "select" || tag = "textarea"
+                let hasRequired = Dom.Node.attr "required" elem |> Option.isSome
+                isFormElement && not hasRequired
+            | CssParser.Scope ->
+                // :scope matches the scoping root (for now, same as :root)
+                match matchCtx with Some ctx -> ctx.IsRoot | None -> true
+            | CssParser.AnyLink ->
+                // :any-link matches any anchor with href
+                let tag = Dom.Node.tagName elem
+                let hasHref = Dom.Node.attr "href" elem |> Option.isSome
+                tag = "a" && hasHref
+            | CssParser.Checked ->
+                // :checked matches checked checkboxes and radios
+                let tag = Dom.Node.tagName elem
+                let inputType = Dom.Node.attr "type" elem |> Option.defaultValue ""
+                let hasChecked = Dom.Node.attr "checked" elem |> Option.isSome
+                tag = "input" && (inputType = "checkbox" || inputType = "radio") && hasChecked
+            | CssParser.Indeterminate ->
+                // :indeterminate matches indeterminate checkboxes, radios without a selected option, or progress without value
+                let tag = Dom.Node.tagName elem
+                let hasIndeterminate = Dom.Node.attr "indeterminate" elem |> Option.isSome
+                (tag = "input" || tag = "progress") && hasIndeterminate
+            | CssParser.Target ->
+                // :target matches element with ID matching URL fragment
+                // For now, always false since we don't track URL fragments
+                false
+            | CssParser.FocusVisible ->
+                // :focus-visible matches focused elements when focus should be visible (keyboard nav)
+                // For now, treat same as :focus since we don't track input method
+                match interactiveState with
+                | Some state -> state.IsFocused
+                | None -> false
+            | CssParser.FirstChild ->
+                match siblingCtx with Some ctx -> ctx.Index = 0 | None -> false
+            | CssParser.LastChild ->
+                match siblingCtx with Some ctx -> ctx.Index = ctx.TotalSiblings - 1 | None -> false
+            | CssParser.NthChild pattern ->
+                match siblingCtx with
+                | Some ctx ->
+                    let pos = ctx.Index + 1  // nth-child uses 1-based indexing
+                    matchNthPattern pattern pos
+                | None -> false
+            | CssParser.NthLastChild pattern ->
+                match siblingCtx with
+                | Some ctx ->
+                    let pos = ctx.TotalSiblings - ctx.Index  // Position from end (1-based)
+                    matchNthPattern pattern pos
+                | None -> false
+            | CssParser.NthOfType pattern ->
+                match siblingCtx with
+                | Some ctx ->
+                    let pos = ctx.TypeIndex + 1  // 1-based position among same-type siblings
+                    matchNthPattern pattern pos
+                | None -> false
+            | CssParser.NthLastOfType pattern ->
+                match siblingCtx with
+                | Some ctx ->
+                    let pos = ctx.TypeCount - ctx.TypeIndex  // Position from end among same type
+                    matchNthPattern pattern pos
+                | None -> false
+            | CssParser.FirstOfType ->
+                match siblingCtx with Some ctx -> ctx.TypeIndex = 0 | None -> false
+            | CssParser.LastOfType ->
+                match siblingCtx with Some ctx -> ctx.TypeIndex = ctx.TypeCount - 1 | None -> false
+            | CssParser.OnlyChild ->
+                match siblingCtx with Some ctx -> ctx.TotalSiblings = 1 | None -> false
+            | CssParser.OnlyOfType ->
+                match siblingCtx with Some ctx -> ctx.TypeCount = 1 | None -> false
+            | CssParser.Not simpleSelector ->
+                // :not(selector) matches if the simple selector does NOT match
+                not (matchesSimpleSelector elem interactiveState simpleSelector)
+            | CssParser.Empty ->
+                // :empty matches elements with no children (text or element nodes)
+                match matchCtx with
+                | Some ctx -> ctx.ChildCount = 0
+                | None -> false
+    | WithPseudoElement (_, _) ->
+        // Pseudo-elements don't match real elements
+        // They're handled separately during style tree construction
+        false
+    | Combined (leftSel, combinator, rightSel) ->
+        // Right selector must match current element
+        if not (matches elem interactiveState siblingCtx matchCtx rightSel) then false
+        else
+            match matchCtx with
+            | None -> false  // No context, can't match combinators
+            | Some ctx ->
+                match combinator with
+                | CssParser.Descendant ->
+                    // Left selector must match some ancestor
+                    ctx.Ancestors |> List.exists (fun ancestor ->
+                        matches ancestor None None None leftSel)
+                | CssParser.Child ->
+                    // Left selector must match direct parent (first ancestor)
+                    match ctx.Ancestors with
+                    | parent :: _ -> matches parent None None None leftSel
+                    | [] -> false
+                | CssParser.AdjacentSibling ->
+                    // Left selector must match immediately preceding sibling
+                    match ctx.PrecedingSiblings with
+                    | prevSib :: _ -> matches prevSib None None None leftSel
+                    | [] -> false
+                | CssParser.GeneralSibling ->
+                    // Left selector must match any preceding sibling
+                    ctx.PrecedingSiblings |> List.exists (fun sib ->
+                        matches sib None None None leftSel)
+
+/// Calculate specificity of a SimpleSelector (used by :is(), :where(), :not())
+let rec simpleSpecificity (simpleSelector: CssParser.SimpleSelector) : Specificity =
+    match simpleSelector with
+    | CssParser.SElement _ -> (0, 0, 0, 1)
+    | CssParser.SClass _ -> (0, 0, 1, 0)
+    | CssParser.SId _ -> (0, 1, 0, 0)
+    | CssParser.SUniversal -> Specificity.zero
+    | CssParser.SAttribute _ -> (0, 0, 1, 0)
+    | CssParser.SPseudoClass pc -> pseudoClassSpecificity pc
+
+/// Calculate specificity contribution of a pseudo-class
+and pseudoClassSpecificity (pc: CssParser.PseudoClass) : Specificity =
+    match pc with
+    | CssParser.Where _ ->
+        // :where() has zero specificity per CSS spec
+        Specificity.zero
+    | CssParser.Is selectors ->
+        // :is() takes the specificity of its most specific argument
+        selectors |> List.map simpleSpecificity |> List.fold Specificity.max Specificity.zero
+    | CssParser.Not simpleSelector ->
+        // :not() takes the specificity of its argument
+        simpleSpecificity simpleSelector
+    | _ ->
+        // All other pseudo-classes have class-level specificity
+        (0, 0, 1, 0)
+
+/// Calculate selector specificity
+and specificity (selector: Selector) : Specificity =
+    match selector with
+    | Universal -> Specificity.zero
+    | Element _ -> (0, 0, 0, 1)
+    | Class _ -> (0, 0, 1, 0)
+    | Id _ -> (0, 1, 0, 0)
+    | Attribute _ ->
+        // Attribute selectors have same specificity as a class
+        (0, 0, 1, 0)
+    | WithAttribute (baseSelector, _, _, _) ->
+        // Attribute selector adds class-level specificity
+        Specificity.add (specificity baseSelector) (0, 0, 1, 0)
+    | WithPseudoClass (baseSelector, pc) ->
+        // Pseudo-class specificity depends on the type
+        Specificity.add (specificity baseSelector) (pseudoClassSpecificity pc)
+    | WithPseudoElement (baseSelector, _) ->
+        // Pseudo-element has same specificity as an element
+        Specificity.add (specificity baseSelector) (0, 0, 0, 1)
+    | Compound (left, right) ->
+        // Compound selector: sum specificities of both parts (e.g., .btn.primary = 2 classes)
+        Specificity.add (specificity left) (specificity right)
+    | Combined (leftSel, _, rightSel) ->
+        // Combined selector: sum specificities of both parts
+        Specificity.add (specificity leftSel) (specificity rightSel)
+
+/// Matched declaration with specificity and source order
+type MatchedDecl = {
+    Property: string
+    Value: Value
+    Specificity: Specificity
+    Order: int
+}
+
+/// Get inline style declarations from element
+let getInlineStyle (elem: Element) : MatchedDecl list =
+    match Dom.Node.attr "style" elem with
+    | Some styleAttr ->
+        // Parse inline style (property: value; property: value)
+        styleAttr.Split(';')
+        |> Array.mapi (fun i declStr ->
+            let parts = declStr.Split(':')
+            if parts.Length = 2 then
+                Some {
+                    Property = parts.[0].Trim()
+                    Value = parseValue (parts.[1].Trim())
+                    Specificity = Specificity.inline_
+                    Order = i
+                }
+            else None)
+        |> Array.choose id
+        |> Array.toList
+    | None -> []
+
+/// Simple media query evaluator
+let evaluateMediaQuery (query: string) (viewportWidth: float) (viewportHeight: float) : bool =
+    // Simplified: only handle common queries
+    let q = query.Trim().ToLower()
+
+    // Remove "screen and" prefix if present
+    let q = if q.StartsWith("screen and") then q.Substring(10).Trim() else q
+    let q = if q.StartsWith("screen") && not (q.Contains("(")) then "" else q
+
+    // Parse (min-width: 768px) or (max-width: 1200px)
+    if q.Contains("(") && q.Contains(")") then
+        let start = q.IndexOf('(')
+        let end_ = q.IndexOf(')')
+        let condition = q.Substring(start + 1, end_ - start - 1).Trim()
+
+        // Split on colon
+        let parts = condition.Split(':') |> Array.map (fun s -> s.Trim())
+        if parts.Length = 2 then
+            let property = parts.[0]
+            let valueStr = parts.[1]
+
+            // Parse value (remove "px" suffix)
+            let value =
+                if valueStr.EndsWith("px") then
+                    match System.Double.TryParse(valueStr.Substring(0, valueStr.Length - 2)) with
+                    | (true, v) -> Some v
+                    | _ -> None
+                else
+                    match System.Double.TryParse(valueStr) with
+                    | (true, v) -> Some v
+                    | _ -> None
+
+            match property, value with
+            | "min-width", Some v -> viewportWidth >= v
+            | "max-width", Some v -> viewportWidth <= v
+            | "min-height", Some v -> viewportHeight >= v
+            | "max-height", Some v -> viewportHeight <= v
+            | "orientation", _ ->
+                if valueStr = "landscape" then viewportWidth > viewportHeight
+                elif valueStr = "portrait" then viewportHeight >= viewportWidth
+                else false
+            | _ -> false
+        else
+            false
+    else
+        // Empty query or "screen" alone - always matches
+        true
+
+/// Match stylesheet rules against element (with optional interactive state and sibling context)
+let matchRules (stylesheet: StyleSheet) (elem: Element) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (viewportWidth: float) (viewportHeight: float) : MatchedDecl list =
+    stylesheet
+    |> List.collect (function
+        | CssParser.NormalRule rule -> [rule]
+        | CssParser.MediaRule mediaRule ->
+            // Evaluate media query
+            if evaluateMediaQuery mediaRule.Query viewportWidth viewportHeight then
+                mediaRule.Rules
+            else
+                []
+        | CssParser.KeyframesRule _ -> []  // TODO: implement animations
+        | CssParser.FontFaceRule _ -> []  // TODO: implement custom fonts
+        | CssParser.ImportRule _ -> []  // TODO: implement imports
+        | CssParser.SupportsRule _ -> []  // TODO: implement feature queries
+        | CssParser.PageRule _ -> []  // TODO: implement print styles
+        | CssParser.LayerRule _ -> []  // TODO: implement cascade layers
+        | CssParser.ContainerRule _ -> []  // TODO: implement container queries
+        | CssParser.PropertyRule _ -> []  // TODO: implement custom properties
+        | CssParser.ScopeRule _ -> [])  // TODO: implement scoping
+    |> List.mapi (fun ruleIdx rule ->
+        // Check if any selector matches
+        let matched = rule.Selectors |> List.tryFind (matches elem interactiveState siblingCtx matchCtx)
+        match matched with
+        | Some selector ->
+            let spec = specificity selector
+            rule.Declarations
+            |> List.mapi (fun declIdx decl ->
+                {
+                    Property = decl.Property
+                    Value = decl.Value
+                    Specificity = spec
+                    Order = ruleIdx * 1000 + declIdx  // Source order
+                })
+        | None -> [])
+    |> List.concat
+
+/// Match indexed stylesheet rules against element (optimized version)
+let matchRulesIndexed (indexed: IndexedStylesheet) (elem: Element) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (viewportWidth: float) (viewportHeight: float) : MatchedDecl list =
+    // Get element's id, classes, and tag for lookup
+    let elemId = Dom.Node.attr "id" elem
+    let elemClasses =
+        Dom.Node.attr "class" elem
+        |> Option.map (fun s -> s.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries) |> Array.toList)
+        |> Option.defaultValue []
+    let elemTag = Dom.Node.tagName elem
+
+    // Collect candidate rules from relevant buckets (avoiding duplicates)
+    let seen = System.Collections.Generic.HashSet<int>()
+    let candidates = ResizeArray<IndexedRule>()
+
+    // Add from ID bucket
+    match elemId with
+    | Some id ->
+        match Map.tryFind id indexed.ById with
+        | Some rules ->
+            for r in rules do
+                if seen.Add(r.RuleIndex) then candidates.Add(r)
+        | None -> ()
+    | None -> ()
+
+    // Add from class buckets
+    for cls in elemClasses do
+        match Map.tryFind cls indexed.ByClass with
+        | Some rules ->
+            for r in rules do
+                if seen.Add(r.RuleIndex) then candidates.Add(r)
+        | None -> ()
+
+    // Add from tag bucket
+    match Map.tryFind elemTag indexed.ByTag with
+    | Some rules ->
+        for r in rules do
+            if seen.Add(r.RuleIndex) then candidates.Add(r)
+    | None -> ()
+
+    // Add universal rules
+    for r in indexed.Universal do
+        if seen.Add(r.RuleIndex) then candidates.Add(r)
+
+    // Process media rules (need runtime evaluation)
+    let mediaDecls =
+        indexed.MediaRules
+        |> List.collect (function
+            | CssParser.MediaRule mediaRule when evaluateMediaQuery mediaRule.Query viewportWidth viewportHeight ->
+                mediaRule.Rules
+                |> List.collect (fun rule ->
+                    let matched = rule.Selectors |> List.tryFind (matches elem interactiveState siblingCtx matchCtx)
+                    match matched with
+                    | Some selector ->
+                        let spec = specificity selector
+                        rule.Declarations
+                        |> List.mapi (fun declIdx decl ->
+                            {
+                                Property = decl.Property
+                                Value = decl.Value
+                                Specificity = spec
+                                Order = 100000 + declIdx  // Media rules come after normal rules
+                            })
+                    | None -> [])
+            | _ -> [])
+
+    // Match candidate rules against element
+    let normalDecls =
+        candidates
+        |> Seq.collect (fun indexed ->
+            let rule = indexed.Rule
+            let matched = rule.Selectors |> List.tryFind (matches elem interactiveState siblingCtx matchCtx)
+            match matched with
+            | Some selector ->
+                let spec = specificity selector
+                rule.Declarations
+                |> List.mapi (fun declIdx decl ->
+                    {
+                        Property = decl.Property
+                        Value = decl.Value
+                        Specificity = spec
+                        Order = indexed.RuleIndex * 1000 + declIdx
+                    })
+            | None -> [])
+        |> Seq.toList
+
+    normalDecls @ mediaDecls
+
+/// Expand CSS shorthand properties
+let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
+    match decl.Property with
+    | "background" ->
+        // background shorthand: gradients go to background-image, colors to background-color
+        match decl.Value with
+        | Gradient _ -> [{ decl with Property = "background-image" }]
+        | _ -> [{ decl with Property = "background-color" }]
+    | "padding" | "margin" ->
+        // padding/margin: 20px / 10px 20px / 10px 20px 30px / 10px 20px 30px 40px
+        let prefix = decl.Property
+        let expandBoxShorthand (value: CssParser.Value) =
+            match value with
+            | CssParser.Keyword s ->
+                let parts = s.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
+                let parseLenOrKeyword (p: string) : CssParser.Value =
+                    let p = p.Trim()
+                    // Handle "auto" keyword
+                    if p = "auto" then CssParser.Keyword "auto"
+                    else
+                        let mutable i = 0
+                        while i < p.Length && (System.Char.IsDigit(p.[i]) || p.[i] = '.' || p.[i] = '-') do
+                            i <- i + 1
+                        let numStr = if i > 0 then p.Substring(0, i) else "0"
+                        let unit = if i < p.Length then p.Substring(i) else "px"
+                        match System.Double.TryParse(numStr) with
+                        | true, n -> CssParser.Length (n, unit)
+                        | _ -> CssParser.Length (0.0, "px")
+                if parts.Length = 1 then
+                    let v = parseLenOrKeyword parts.[0]
+                    (v, v, v, v)
+                elif parts.Length = 2 then
+                    let v = parseLenOrKeyword parts.[0]
+                    let h = parseLenOrKeyword parts.[1]
+                    (v, h, v, h)
+                elif parts.Length = 3 then
+                    let t = parseLenOrKeyword parts.[0]
+                    let h = parseLenOrKeyword parts.[1]
+                    let b = parseLenOrKeyword parts.[2]
+                    (t, h, b, h)
+                elif parts.Length = 4 then
+                    (parseLenOrKeyword parts.[0], parseLenOrKeyword parts.[1], parseLenOrKeyword parts.[2], parseLenOrKeyword parts.[3])
+                else
+                    (value, value, value, value)
+            | _ -> (value, value, value, value)
+        let (top, right, bottom, left) = expandBoxShorthand decl.Value
+        [
+            { decl with Property = prefix + "-top"; Value = top }
+            { decl with Property = prefix + "-right"; Value = right }
+            { decl with Property = prefix + "-bottom"; Value = bottom }
+            { decl with Property = prefix + "-left"; Value = left }
+        ]
+    | "inset" ->
+        // inset: 10px expands to top, right, bottom, left
+        [
+            { decl with Property = "top" }
+            { decl with Property = "right" }
+            { decl with Property = "bottom" }
+            { decl with Property = "left" }
+        ]
+    | "gap" ->
+        // gap: 10px expands to row-gap and column-gap
+        [
+            { decl with Property = "row-gap" }
+            { decl with Property = "column-gap" }
+        ]
+    | "flex" ->
+        // flex: 1 expands to flex-grow (simplified)
+        // Full syntax: flex: <grow> [<shrink>] [<basis>]
+        [
+            { decl with Property = "flex-grow" }
+            { decl with Property = "flex-shrink"; Value = CssParser.Length (1.0, "") }
+            { decl with Property = "flex-basis"; Value = CssParser.Length (0.0, "%") }
+        ]
+    | "place-items" ->
+        // place-items: center expands to align-items and justify-items
+        [
+            { decl with Property = "align-items" }
+            { decl with Property = "justify-items" }
+        ]
+    | "place-content" ->
+        // place-content: center expands to align-content and justify-content
+        [
+            { decl with Property = "align-content" }
+            { decl with Property = "justify-content" }
+        ]
+    | "border" ->
+        // border: 2px solid red expands to border-width, border-style, border-color
+        // The value might be a Keyword (from inline style) or separate values
+        let parseLengthFromString (s: string) : Value option =
+            let s = s.Trim()
+            if s = "0" then Some (Length (0.0, "px"))
+            else
+                let mutable i = 0
+                while i < s.Length && (System.Char.IsDigit(s.[i]) || s.[i] = '.' || s.[i] = '-') do
+                    i <- i + 1
+                if i > 0 && i < s.Length then
+                    match System.Double.TryParse(s.Substring(0, i)) with
+                    | (true, v) -> Some (Length (v, s.Substring(i)))
+                    | _ -> None
+                elif i > 0 && i = s.Length then
+                    match System.Double.TryParse(s) with
+                    | (true, v) -> Some (Length (v, "px"))
+                    | _ -> None
+                else None
+
+        let parseColorFromString (s: string) : Value option =
+            if s.StartsWith("#") then
+                let hex = s.TrimStart('#')
+                try
+                    match hex.Length with
+                    | 3 ->
+                        let r = System.Convert.ToByte(hex.Substring(0, 1) + hex.Substring(0, 1), 16)
+                        let g = System.Convert.ToByte(hex.Substring(1, 1) + hex.Substring(1, 1), 16)
+                        let b = System.Convert.ToByte(hex.Substring(2, 1) + hex.Substring(2, 1), 16)
+                        Some (Color (r, g, b, 255uy))
+                    | 6 ->
+                        let r = System.Convert.ToByte(hex.Substring(0, 2), 16)
+                        let g = System.Convert.ToByte(hex.Substring(2, 2), 16)
+                        let b = System.Convert.ToByte(hex.Substring(4, 2), 16)
+                        Some (Color (r, g, b, 255uy))
+                    | _ -> None
+                with _ -> None
+            else None
+
+        let parseComponents (s: string) =
+            let parts = s.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
+            let mutable width = None
+            let mutable style = None
+            let mutable color = None
+
+            for part in parts do
+                // Try parsing as length
+                match parseLengthFromString part with
+                | Some len -> width <- Some len
+                | None ->
+                    // Try parsing as color
+                    match parseColorFromString part with
+                    | Some col -> color <- Some col
+                    | None ->
+                        // Try parsing as border style keyword
+                        match part with
+                        | "solid" | "dashed" | "dotted" | "double" -> style <- Some (Keyword part)
+                        | _ -> ()
+
+            (width, style, color)
+
+        let (width, style, color) =
+            match decl.Value with
+            | Keyword s -> parseComponents s
+            | Length _ -> (Some decl.Value, None, None)
+            | Color _ -> (None, None, Some decl.Value)
+            | _ -> (None, None, None)
+
+        let results = ResizeArray<MatchedDecl>()
+        match width with
+        | Some w ->
+            results.Add({ decl with Property = "border-width"; Value = w })
+        | None -> ()
+        match style with
+        | Some s ->
+            results.Add({ decl with Property = "border-style"; Value = s })
+        | None -> ()
+        match color with
+        | Some c ->
+            results.Add({ decl with Property = "border-color"; Value = c })
+        | None -> ()
+
+        results |> List.ofSeq
+    | "border-width" ->
+        // Expand to all four sides
+        [
+            { decl with Property = "border-top-width" }
+            { decl with Property = "border-right-width" }
+            { decl with Property = "border-bottom-width" }
+            { decl with Property = "border-left-width" }
+        ]
+    | "border-style" ->
+        [
+            { decl with Property = "border-top-style" }
+            { decl with Property = "border-right-style" }
+            { decl with Property = "border-bottom-style" }
+            { decl with Property = "border-left-style" }
+        ]
+    | "border-color" ->
+        [
+            { decl with Property = "border-top-color" }
+            { decl with Property = "border-right-color" }
+            { decl with Property = "border-bottom-color" }
+            { decl with Property = "border-left-color" }
+        ]
+    | "border-radius" ->
+        // border-radius shorthand: can be 1-4 values
+        // 1 value: all corners
+        // 2 values: top-left/bottom-right, top-right/bottom-left
+        // 3 values: top-left, top-right/bottom-left, bottom-right
+        // 4 values: top-left, top-right, bottom-right, bottom-left
+        [
+            { decl with Property = "border-top-left-radius" }
+            { decl with Property = "border-top-right-radius" }
+            { decl with Property = "border-bottom-right-radius" }
+            { decl with Property = "border-bottom-left-radius" }
+        ]
+    | "outline" ->
+        // outline: width style color (order can vary)
+        // e.g., outline: 2px solid red
+        match decl.Value with
+        | Keyword valueStr ->
+            let parts = valueStr.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
+            let results = ResizeArray<MatchedDecl>()
+            for part in parts do
+                let partLower = part.ToLower()
+                // Check if it's a style keyword
+                if List.contains partLower ["none"; "solid"; "dashed"; "dotted"; "double"; "groove"; "ridge"; "inset"; "outset"] then
+                    results.Add({ decl with Property = "outline-style"; Value = Keyword partLower })
+                // Check if it's a length
+                elif System.Char.IsDigit(partLower.[0]) || partLower.[0] = '.' then
+                    let v = CssParser.parseValue part
+                    results.Add({ decl with Property = "outline-width"; Value = v })
+                else
+                    // Assume it's a color
+                    let c = CssParser.parseValue part
+                    results.Add({ decl with Property = "outline-color"; Value = c })
+            List.ofSeq results
+        | _ -> [decl]
+    | "list-style" ->
+        // list-style shorthand: type position (image not supported)
+        // e.g., "list-style: square inside" or "list-style: decimal"
+        match decl.Value with
+        | Keyword value ->
+            let parts = value.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
+            let results = ResizeArray<MatchedDecl>()
+            let typeKeywords = ["disc"; "circle"; "square"; "decimal"; "decimal-leading-zero";
+                                "lower-alpha"; "upper-alpha"; "lower-roman"; "upper-roman"; "none"]
+            let positionKeywords = ["inside"; "outside"]
+            for part in parts do
+                let partLower = part.ToLower()
+                if List.contains partLower typeKeywords then
+                    results.Add({ decl with Property = "list-style-type"; Value = Keyword partLower })
+                elif List.contains partLower positionKeywords then
+                    results.Add({ decl with Property = "list-style-position"; Value = Keyword partLower })
+            if results.Count > 0 then List.ofSeq results else [decl]
+        | _ -> [decl]
+    | "word-wrap" ->
+        // word-wrap is a legacy alias for overflow-wrap
+        [{ decl with Property = "overflow-wrap" }]
+    | "font" ->
+        // font shorthand: [style] [variant] [weight] [size]/[line-height] [family]
+        // e.g., "font: italic bold 16px/1.5 sans-serif" or "font: 14px Arial"
+        // Note: CSS tokenizer may produce "16px / 1.5FontName" (no space before font name)
+        match decl.Value with
+        | Keyword value ->
+            let results = ResizeArray<MatchedDecl>()
+            let parts = value.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries) |> Array.toList
+
+            let isNumericWeight (s: string) =
+                match System.Int32.TryParse(s) with
+                | (true, w) -> w >= 100 && w <= 900
+                | _ -> false
+
+            // Extract leading number from a string like "1.5Georgia," -> ("1.5", "Georgia,")
+            let extractNumber (s: string) =
+                let mutable i = 0
+                while i < s.Length && (System.Char.IsDigit(s.[i]) || s.[i] = '.') do
+                    i <- i + 1
+                if i > 0 then
+                    (s.Substring(0, i), s.Substring(i))
+                else
+                    ("", s)
+
+            let rec parseFontParts (remaining: string list) =
+                match remaining with
+                | [] -> ()
+                | part :: rest ->
+                    let partLower = part.ToLower()
+                    // Check for font-style
+                    if List.contains partLower ["italic"; "oblique"] then
+                        results.Add({ decl with Property = "font-style"; Value = Keyword partLower })
+                        parseFontParts rest
+                    // Check for font-weight
+                    elif List.contains partLower ["bold"; "bolder"; "lighter"] then
+                        results.Add({ decl with Property = "font-weight"; Value = Keyword partLower })
+                        parseFontParts rest
+                    elif isNumericWeight part then
+                        results.Add({ decl with Property = "font-weight"; Value = Keyword part })
+                        parseFontParts rest
+                    // Check for size (starts with digit or .)
+                    elif partLower.Length > 0 && (System.Char.IsDigit(partLower.[0]) || partLower.[0] = '.') then
+                        results.Add({ decl with Property = "font-size"; Value = CssParser.parseValue part })
+                        // Check if next part is "/" followed by line-height (CSS tokenizer adds spaces)
+                        match rest with
+                        | "/" :: lineHeightPart :: familyRest ->
+                            // lineHeightPart may be "1.5" or "1.5FontName," (no space)
+                            // Extract the numeric part for line-height
+                            let (lhNum, lhRemainder) = extractNumber lineHeightPart
+                            if lhNum.Length > 0 then
+                                results.Add({ decl with Property = "line-height"; Value = CssParser.parseValue lhNum })
+                            // Build font-family from remainder + rest
+                            let familyParts =
+                                if lhRemainder.Length > 0 then lhRemainder :: familyRest
+                                else familyRest
+                            if not familyParts.IsEmpty then
+                                let family = String.concat " " familyParts
+                                results.Add({ decl with Property = "font-family"; Value = Keyword family })
+                        | _ ->
+                            // No line-height, rest is font-family
+                            if not rest.IsEmpty then
+                                let family = String.concat " " rest
+                                results.Add({ decl with Property = "font-family"; Value = Keyword family })
+                    // Skip "normal" (can be style, variant, or weight - default anyway)
+                    elif partLower = "normal" then
+                        parseFontParts rest
+                    // Otherwise assume it's start of font-family
+                    else
+                        let family = String.concat " " (part :: rest)
+                        results.Add({ decl with Property = "font-family"; Value = Keyword family })
+
+            parseFontParts parts
+            if results.Count > 0 then List.ofSeq results else [decl]
+        | _ -> [decl]
+    | _ -> [decl]
+
+/// Apply cascade: sort by specificity, then source order
+let cascade (decls: MatchedDecl list) : Map<string, Value> =
+    decls
+    |> List.collect expandShorthand  // Expand shorthands first
+    |> List.collect expandShorthand  // Expand again for nested shorthands (border -> border-width -> border-top-width)
+    |> List.sortWith (fun a b ->
+        let specCmp = Specificity.compare a.Specificity b.Specificity
+        if specCmp <> 0 then specCmp
+        else compare a.Order b.Order)
+    |> List.fold (fun map decl ->
+        Map.add decl.Property decl.Value map) Map.empty
+
+/// Properties that inherit from parent
+let inheritedProperties = Set.ofList [
+    "color"
+    "font-family"
+    "font-size"
+    "font-weight"
+    "font-style"
+    "line-height"
+    "text-align"
+    "text-align-last"
+    "text-indent"
+    "white-space"
+    "word-break"
+    "overflow-wrap"
+    "text-decoration"
+    "text-transform"
+    "letter-spacing"
+    "word-spacing"
+    "visibility"
+    "list-style-type"
+    "list-style-position"
+    "writing-mode"
+    "direction"
+    "text-orientation"
+]
+
+/// Initial values for properties
+let initialValues = Map.ofList [
+    "display", Keyword "block"
+    "flex-direction", Keyword "row"
+    "flex-wrap", Keyword "nowrap"
+    "justify-content", Keyword "flex-start"
+    "align-items", Keyword "stretch"
+    "align-content", Keyword "stretch"
+    "gap", Length (0.0, "px")
+    "flex-grow", Length (0.0, "")
+    "flex-shrink", Length (1.0, "")
+    "flex-basis", Keyword "auto"
+    "order", Length (0.0, "")
+    "align-self", Keyword "auto"
+    "position", Keyword "static"
+    "top", Keyword "auto"
+    "right", Keyword "auto"
+    "bottom", Keyword "auto"
+    "left", Keyword "auto"
+    "z-index", Keyword "auto"
+    "float", Keyword "none"
+    "clear", Keyword "none"
+    "width", Keyword "auto"
+    "height", Keyword "auto"
+    "padding", Length (0.0, "px")
+    "padding-top", Length (0.0, "px")
+    "padding-right", Length (0.0, "px")
+    "padding-bottom", Length (0.0, "px")
+    "padding-left", Length (0.0, "px")
+    "margin", Length (0.0, "px")
+    "margin-top", Length (0.0, "px")
+    "margin-right", Length (0.0, "px")
+    "margin-bottom", Length (0.0, "px")
+    "margin-left", Length (0.0, "px")
+    "border-width", Length (0.0, "px")
+    "border-style", Keyword "none"
+    "border-color", Color (0uy, 0uy, 0uy, 255uy)
+    "border-top-width", Length (0.0, "px")
+    "border-right-width", Length (0.0, "px")
+    "border-bottom-width", Length (0.0, "px")
+    "border-left-width", Length (0.0, "px")
+    "border-top-style", Keyword "none"
+    "border-right-style", Keyword "none"
+    "border-bottom-style", Keyword "none"
+    "border-left-style", Keyword "none"
+    "border-top-color", Color (0uy, 0uy, 0uy, 255uy)
+    "border-right-color", Color (0uy, 0uy, 0uy, 255uy)
+    "border-bottom-color", Color (0uy, 0uy, 0uy, 255uy)
+    "border-left-color", Color (0uy, 0uy, 0uy, 255uy)
+    "border-radius", Length (0.0, "px")
+    "border-top-left-radius", Length (0.0, "px")
+    "border-top-right-radius", Length (0.0, "px")
+    "border-bottom-left-radius", Length (0.0, "px")
+    "border-bottom-right-radius", Length (0.0, "px")
+    "box-sizing", Keyword "content-box"
+    "min-width", Keyword "auto"
+    "max-width", Keyword "none"
+    "min-height", Keyword "auto"
+    "max-height", Keyword "none"
+    "color", Color (0uy, 0uy, 0uy, 255uy)
+    "background-color", Keyword "transparent"
+    "background-image", Keyword "none"
+    "background-size", Keyword "auto"
+    "background-position", Keyword "0% 0%"
+    "background-repeat", Keyword "repeat"
+    "font-size", Length (16.0, "px")
+    "font-family", Keyword "sans-serif"
+    "font-weight", Keyword "normal"
+    "font-style", Keyword "normal"
+    "line-height", Keyword "normal"
+    "text-align", Keyword "left"
+    "text-indent", Length (0.0, "px")
+    "text-overflow", Keyword "clip"
+    "white-space", Keyword "normal"
+    "word-break", Keyword "normal"
+    "overflow-wrap", Keyword "normal"
+    "text-decoration", Keyword "none"
+    "text-transform", Keyword "none"
+    "letter-spacing", Keyword "normal"
+    "word-spacing", Keyword "normal"
+    "box-shadow", Keyword "none"
+    "text-shadow", Keyword "none"
+    "opacity", Length (1.0, "")
+    "visibility", Keyword "visible"
+    "transform", Keyword "none"
+    "transform-origin", Keyword "50% 50%"
+    "outline-width", Length (0.0, "px")
+    "outline-style", Keyword "none"
+    "outline-color", Keyword "currentColor"
+    "outline-offset", Length (0.0, "px")
+]
+
+/// Get element-specific default display value (user-agent stylesheet)
+let getElementDefaultDisplay (tagName: string) : Value =
+    match tagName.ToLower() with
+    // Inline elements
+    | "span" | "a" | "strong" | "em" | "b" | "i" | "u" | "s" | "code" | "small"
+    | "sub" | "sup" | "label" | "abbr" | "cite" | "q" | "mark" | "time" | "data"
+    | "var" | "samp" | "kbd" | "dfn" | "bdo" | "bdi" -> Keyword "inline"
+    // Inline-block elements
+    | "img" | "button" | "input" | "select" | "textarea" -> Keyword "inline-block"
+    // List items
+    | "li" -> Keyword "list-item"
+    // Table elements
+    | "table" -> Keyword "table"
+    | "tr" -> Keyword "table-row"
+    | "td" | "th" -> Keyword "table-cell"
+    | "thead" -> Keyword "table-header-group"
+    | "tbody" -> Keyword "table-row-group"
+    | "tfoot" -> Keyword "table-footer-group"
+    | "caption" -> Keyword "table-caption"
+    | "col" -> Keyword "table-column"
+    | "colgroup" -> Keyword "table-column-group"
+    // Everything else is block
+    | _ -> Keyword "block"
+
+/// Apply inheritance and initial values
+let computeStyle (cascaded: Map<string, Value>) (parentStyle: Map<string, Value>) (tagName: string) : Map<string, Value> =
+    // Start with initial values
+    let mutable style = initialValues
+
+    // Apply element-specific defaults (user-agent stylesheet)
+    style <- Map.add "display" (getElementDefaultDisplay tagName) style
+
+    // Apply inherited properties from parent
+    for KeyValue(prop, value) in parentStyle do
+        if Set.contains prop inheritedProperties then
+            style <- Map.add prop value style
+
+    // Apply cascaded values (highest priority)
+    for KeyValue(prop, value) in cascaded do
+        style <- Map.add prop value style
+
+    style
+
+/// Convert CSS Value to Style properties with unit resolution
+let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Style =
+    let get key = Map.tryFind key computed
+
+    let parseLengthFromString (s: string) : Value option =
+        // Parse "50px", "10em", "100%", etc. into Length (value, unit)
+        let s = s.Trim()
+        if s = "0" then Some (Length (0.0, "px"))
+        else
+            // Extract numeric part and unit
+            let mutable i = 0
+            while i < s.Length && (System.Char.IsDigit(s.[i]) || s.[i] = '.' || s.[i] = '-') do
+                i <- i + 1
+            if i > 0 && i < s.Length then
+                match System.Double.TryParse(s.Substring(0, i)) with
+                | (true, v) -> Some (Length (v, s.Substring(i)))
+                | _ -> None
+            elif i > 0 && i = s.Length then
+                // Just a number, assume px
+                match System.Double.TryParse(s) with
+                | (true, v) -> Some (Length (v, "px"))
+                | _ -> None
+            else
+                None
+
+    let parseLength value =
+        // Convert Keyword strings to proper Length values first
+        let value = match value with
+                    | Keyword s -> parseLengthFromString s |> Option.defaultValue value
+                    | other -> other
+        Units.resolve ctx value
+
+    let parseHexColor (hex: string) : DrawOp.Color option =
+        let hex = hex.TrimStart('#')
+        try
+            match hex.Length with
+            | 3 ->
+                // #RGB -> #RRGGBB
+                let r = System.Convert.ToByte(hex.Substring(0, 1) + hex.Substring(0, 1), 16)
+                let g = System.Convert.ToByte(hex.Substring(1, 1) + hex.Substring(1, 1), 16)
+                let b = System.Convert.ToByte(hex.Substring(2, 1) + hex.Substring(2, 1), 16)
+                Some (DrawOp.Color.rgb r g b)
+            | 6 ->
+                // #RRGGBB
+                let r = System.Convert.ToByte(hex.Substring(0, 2), 16)
+                let g = System.Convert.ToByte(hex.Substring(2, 2), 16)
+                let b = System.Convert.ToByte(hex.Substring(4, 2), 16)
+                Some (DrawOp.Color.rgb r g b)
+            | 8 ->
+                // #RRGGBBAA
+                let r = System.Convert.ToByte(hex.Substring(0, 2), 16)
+                let g = System.Convert.ToByte(hex.Substring(2, 2), 16)
+                let b = System.Convert.ToByte(hex.Substring(4, 2), 16)
+                let a = System.Convert.ToByte(hex.Substring(6, 2), 16)
+                Some (DrawOp.Color.rgba r g b a)
+            | _ -> None
+        with _ -> None
+
+    let parseColor = function
+        | Color (r, g, b, a) ->
+            if a = 0uy then None  // Fully transparent
+            else Some (DrawOp.Color.rgba r g b a)
+        | Keyword kw ->
+            let kw = kw.ToLower()
+            if kw = "transparent" then None
+            elif kw.StartsWith("#") then parseHexColor kw
+            else
+                // Check named colors
+                match Map.tryFind kw CssParser.namedColors with
+                | Some (r, g, b, a) ->
+                    if a = 0uy then None
+                    else Some (DrawOp.Color.rgba r g b a)
+                | None -> None
+        | _ -> None
+
+    // Parse color with currentColor support (resolves to the text color)
+    let parseColorWithCurrent (textColor: DrawOp.Color) = function
+        | CurrentColor -> Some textColor
+        | other -> parseColor other
+
+    let display =
+        match get "display" with
+        | Some (Keyword "block") -> Block
+        | Some (Keyword "inline") -> Inline
+        | Some (Keyword "inline-block") -> InlineBlock
+        | Some (Keyword "flex") -> Flex
+        | Some (Keyword "grid") -> Grid
+        | Some (Keyword "table") -> Table
+        | Some (Keyword "table-row") -> TableRow
+        | Some (Keyword "table-cell") -> TableCell
+        | _ -> Block
+
+    // Parse per-side padding (prefer specific, fall back to shorthand)
+    let padding : BoxModel.Sides<float> = {
+        Top = get "padding-top" |> Option.bind parseLength |> Option.orElse (get "padding" |> Option.bind parseLength) |> Option.defaultValue 0.0
+        Right = get "padding-right" |> Option.bind parseLength |> Option.orElse (get "padding" |> Option.bind parseLength) |> Option.defaultValue 0.0
+        Bottom = get "padding-bottom" |> Option.bind parseLength |> Option.orElse (get "padding" |> Option.bind parseLength) |> Option.defaultValue 0.0
+        Left = get "padding-left" |> Option.bind parseLength |> Option.orElse (get "padding" |> Option.bind parseLength) |> Option.defaultValue 0.0
+    }
+
+    // Parse per-side margin (check for "auto" keyword)
+    // After shorthand expansion, margin-left/margin-right should have individual values
+    let isAutoMargin prop =
+        match get prop with
+        | Some (Keyword "auto") -> true
+        | _ -> false
+
+    let marginLeftAuto = isAutoMargin "margin-left"
+    let marginRightAuto = isAutoMargin "margin-right"
+
+    let margin : BoxModel.Sides<float> = {
+        Top = get "margin-top" |> Option.bind parseLength |> Option.orElse (get "margin" |> Option.bind parseLength) |> Option.defaultValue 0.0
+        Right = get "margin-right" |> Option.bind parseLength |> Option.orElse (get "margin" |> Option.bind parseLength) |> Option.defaultValue 0.0
+        Bottom = get "margin-bottom" |> Option.bind parseLength |> Option.orElse (get "margin" |> Option.bind parseLength) |> Option.defaultValue 0.0
+        Left = get "margin-left" |> Option.bind parseLength |> Option.orElse (get "margin" |> Option.bind parseLength) |> Option.defaultValue 0.0
+    }
+
+    // Parse per-side borders
+    let parseBorderStyle value =
+        match value with
+        | Some (Keyword "solid") -> BoxModel.Solid
+        | Some (Keyword "dashed") -> BoxModel.Dashed
+        | Some (Keyword "dotted") -> BoxModel.Dotted
+        | Some (Keyword "double") -> BoxModel.Double
+        | _ -> BoxModel.NoBorder
+
+    // Compute text color first (needed for currentColor support in border/outline)
+    let textColor = get "color" |> Option.bind parseColor |> Option.defaultValue DrawOp.Color.black
+
+    let border : BoxModel.Sides<BoxModel.Border> = {
+        Top = {
+            Width = get "border-top-width" |> Option.bind parseLength |> Option.defaultValue 0.0
+            Style = get "border-top-style" |> parseBorderStyle
+            Color = get "border-top-color" |> Option.bind (parseColorWithCurrent textColor) |> Option.defaultValue textColor
+        }
+        Right = {
+            Width = get "border-right-width" |> Option.bind parseLength |> Option.defaultValue 0.0
+            Style = get "border-right-style" |> parseBorderStyle
+            Color = get "border-right-color" |> Option.bind (parseColorWithCurrent textColor) |> Option.defaultValue textColor
+        }
+        Bottom = {
+            Width = get "border-bottom-width" |> Option.bind parseLength |> Option.defaultValue 0.0
+            Style = get "border-bottom-style" |> parseBorderStyle
+            Color = get "border-bottom-color" |> Option.bind (parseColorWithCurrent textColor) |> Option.defaultValue textColor
+        }
+        Left = {
+            Width = get "border-left-width" |> Option.bind parseLength |> Option.defaultValue 0.0
+            Style = get "border-left-style" |> parseBorderStyle
+            Color = get "border-left-color" |> Option.bind (parseColorWithCurrent textColor) |> Option.defaultValue textColor
+        }
+    }
+
+    // Box sizing
+    let boxSizing =
+        match get "box-sizing" with
+        | Some (Keyword "border-box") -> BoxModel.BorderBox
+        | _ -> BoxModel.ContentBox
+
+    // Constraints
+    let minWidth = get "min-width" |> Option.bind parseLength
+    let maxWidth = get "max-width" |> Option.bind parseLength
+    let minHeight = get "min-height" |> Option.bind parseLength
+    let maxHeight = get "max-height" |> Option.bind parseLength
+
+    let boxModel : BoxModel.BoxModel = {
+        Padding = padding
+        Border = border
+        Margin = margin
+        MarginLeftAuto = marginLeftAuto
+        MarginRightAuto = marginRightAuto
+        BoxSizing = boxSizing
+        MinWidth = minWidth
+        MaxWidth = maxWidth
+        MinHeight = minHeight
+        MaxHeight = maxHeight
+    }
+
+    {
+        Display = display
+        Width = get "width" |> Option.bind parseLength
+        Height = get "height" |> Option.bind parseLength
+        BoxModel = boxModel
+        Color = textColor
+        BackgroundColor = get "background-color" |> Option.bind parseColor
+        BackgroundImage =
+            match get "background-image" with
+            | Some (Keyword url) when url.StartsWith("url(") && url.EndsWith(")") ->
+                // Extract URL from url("...") or url('...') or url(...)
+                let inner = url.Substring(4, url.Length - 5).Trim()
+                if inner.Length > 0 then
+                    if (inner.StartsWith("\"") && inner.EndsWith("\"")) ||
+                       (inner.StartsWith("'") && inner.EndsWith("'")) then
+                        Some (inner.Substring(1, inner.Length - 2))
+                    else
+                        Some inner
+                else
+                    None
+            | _ -> None
+        BackgroundGradient =
+            match get "background-image", get "background" with
+            | Some (Gradient g), _ | _, Some (Gradient g) ->
+                // Convert CssParser gradient to Style gradient
+                let convertStop (s: GradientStop) : Style.GradientColorStop =
+                    let (r, g, b, a) = s.Color
+                    { Color = DrawOp.Color.rgba r g b a; Position = s.Position }
+                match g with
+                | LinearGradientValue (angle, stops, repeating) ->
+                    Some (Style.LinearGradient (Style.Angle angle, stops |> List.map convertStop, repeating))
+                | RadialGradientValue (stops, repeating) ->
+                    Some (Style.RadialGradient (Style.Ellipse, Style.FarthestCorner, stops |> List.map convertStop, repeating))
+                | ConicGradientValue (fromAngle, atX, atY, stops, repeating) ->
+                    Some (Style.ConicGradient (fromAngle, atX, atY, stops |> List.map convertStop, repeating))
+            | _ -> None
+        BackgroundSize =
+            match get "background-size" with
+            | Some (Keyword "cover") -> Some Style.Cover
+            | Some (Keyword "contain") -> Some Style.Contain
+            | Some (Keyword "auto") -> Some Style.AutoSize
+            | Some (Keyword sizeStr) ->
+                // Parse "100px 200px" or "50% auto"
+                let parts = sizeStr.Split(' ')
+                if parts.Length >= 2 then
+                    let w = parseLength (Keyword parts.[0])
+                    let h = parseLength (Keyword parts.[1])
+                    Some (Style.ExplicitSize(w, h))
+                else
+                    None
+            | _ -> None
+        BackgroundPosition =
+            match get "background-position" with
+            | Some (Keyword posStr) ->
+                // Parse "50% 50%" or "center center"
+                let posStr = posStr.Replace("center", "50%").Replace("top", "0%").Replace("bottom", "100%").Replace("left", "0%").Replace("right", "100%")
+                let parts = posStr.Split(' ')
+                if parts.Length >= 2 then
+                    let parsePercent (s: string) =
+                        let s = s.Trim()
+                        if s.EndsWith("%") then
+                            match System.Double.TryParse(s.Substring(0, s.Length - 1)) with
+                            | (true, v) -> Some v
+                            | _ -> None
+                        else None
+                    match parsePercent parts.[0], parsePercent parts.[1] with
+                    | Some x, Some y -> Some (x, y)
+                    | _ -> None
+                else None
+            | _ -> None
+        BackgroundRepeat =
+            match get "background-repeat" with
+            | Some (Keyword "repeat") -> Some Style.Repeat
+            | Some (Keyword "repeat-x") -> Some Style.RepeatX
+            | Some (Keyword "repeat-y") -> Some Style.RepeatY
+            | Some (Keyword "no-repeat") -> Some Style.NoRepeat
+            | _ -> None
+        BackgroundClip =
+            match get "background-clip" with
+            | Some (Keyword "border-box") -> Some Style.ClipBorderBox
+            | Some (Keyword "padding-box") -> Some Style.ClipPaddingBox
+            | Some (Keyword "content-box") -> Some Style.ClipContentBox
+            | _ -> None
+        BackgroundAttachment =
+            match get "background-attachment" with
+            | Some (Keyword "scroll") -> Some Style.AttachScroll
+            | Some (Keyword "fixed") -> Some Style.AttachFixed
+            | Some (Keyword "local") -> Some Style.AttachLocal
+            | _ -> None
+        BorderRadius = get "border-radius" |> Option.bind parseLength
+        BorderTopLeftRadius = get "border-top-left-radius" |> Option.bind parseLength
+        BorderTopRightRadius = get "border-top-right-radius" |> Option.bind parseLength
+        BorderBottomLeftRadius = get "border-bottom-left-radius" |> Option.bind parseLength
+        BorderBottomRightRadius = get "border-bottom-right-radius" |> Option.bind parseLength
+        FontSize = get "font-size" |> Option.bind parseLength |> Option.defaultValue 16.0
+        FontFamily =
+            match get "font-family" with
+            | Some (Keyword f) ->
+                // Parse comma-separated fallback chain: "Helvetica, Arial, sans-serif"
+                f.Split(',')
+                |> Array.map (fun s -> s.Trim().Trim('"').Trim('\''))  // Remove quotes and whitespace
+                |> Array.filter (fun s -> s.Length > 0)
+                |> Array.toList
+            | _ -> ["sans-serif"]
+        FontWeight =
+            match get "font-weight" with
+            | Some (Keyword "bold") -> Style.Bold
+            | Some (Keyword "normal") -> Style.Normal
+            | Some (Length (w, _)) when w >= 100.0 && w <= 900.0 -> Style.Weight (int w)
+            | _ -> Style.Normal
+        FontStyle =
+            match get "font-style" with
+            | Some (Keyword "italic") -> Style.Italic
+            | Some (Keyword "oblique") -> Style.Oblique
+            | _ -> Style.NormalStyle
+        LineHeight = get "line-height" |> Option.bind parseLength
+        TextAlign =
+            match get "text-align" with
+            | Some (Keyword a) -> Some a
+            | _ -> None
+        TextAlignLast =
+            match get "text-align-last" with
+            | Some (Keyword a) -> Some a
+            | _ -> None
+        TextIndent = get "text-indent" |> Option.bind parseLength
+        TextOverflow =
+            match get "text-overflow" with
+            | Some (Keyword "ellipsis") -> Some Style.TextOverflowEllipsis
+            | Some (Keyword "clip") -> Some Style.TextOverflowClip
+            | _ -> None
+        WhiteSpace =
+            match get "white-space" with
+            | Some (Keyword ws) -> Some ws
+            | _ -> None
+        WordBreak =
+            match get "word-break" with
+            | Some (Keyword wb) when wb <> "normal" -> Some wb
+            | _ -> None
+        OverflowWrap =
+            match get "overflow-wrap" with
+            | Some (Keyword ow) when ow <> "normal" -> Some ow
+            | _ -> None
+        TextDecoration =
+            // Parse text-decoration-line
+            let line =
+                match get "text-decoration", get "text-decoration-line" with
+                | _, Some (Keyword "underline") -> Style.Underline
+                | _, Some (Keyword "line-through") -> Style.LineThrough
+                | _, Some (Keyword "overline") -> Style.Overline
+                | _, Some (Keyword "none") -> Style.NoDecoration
+                | Some (Keyword "underline"), _ -> Style.Underline
+                | Some (Keyword "line-through"), _ -> Style.LineThrough
+                | Some (Keyword "overline"), _ -> Style.Overline
+                | _ -> Style.NoDecoration
+
+            // Parse text-decoration-style
+            let decoStyle =
+                match get "text-decoration-style" with
+                | Some (Keyword "dashed") -> Style.DecoDashed
+                | Some (Keyword "dotted") -> Style.DecoDotted
+                | Some (Keyword "double") -> Style.DecoDouble
+                | Some (Keyword "wavy") -> Style.DecoWavy
+                | _ -> Style.DecoSolid
+
+            // Parse text-decoration-color
+            let decoColor =
+                match get "text-decoration-color" with
+                | Some (Color (r, g, b, a)) -> Some (DrawOp.Color.rgba r g b a)
+                | Some CurrentColor -> Some textColor
+                | _ -> None
+
+            // Parse text-decoration-thickness
+            let thickness = get "text-decoration-thickness" |> Option.bind parseLength
+
+            { Line = line; Style = decoStyle; Color = decoColor; Thickness = thickness }
+        TextTransform =
+            match get "text-transform" with
+            | Some (Keyword "uppercase") -> Style.Uppercase
+            | Some (Keyword "lowercase") -> Style.Lowercase
+            | Some (Keyword "capitalize") -> Style.Capitalize
+            | _ -> Style.NoTransform
+        LetterSpacing = get "letter-spacing" |> Option.bind parseLength
+        WordSpacing = get "word-spacing" |> Option.bind parseLength
+
+        // Flexbox container properties
+        FlexDirection =
+            match get "flex-direction" with
+            | Some (Keyword "row") -> Some Style.Row
+            | Some (Keyword "column") -> Some Style.Column
+            | Some (Keyword "row-reverse") -> Some Style.RowReverse
+            | Some (Keyword "column-reverse") -> Some Style.ColumnReverse
+            | _ -> None
+        FlexWrap =
+            match get "flex-wrap" with
+            | Some (Keyword "nowrap") -> Some Style.NoWrap
+            | Some (Keyword "wrap") -> Some Style.Wrap
+            | Some (Keyword "wrap-reverse") -> Some Style.WrapReverse
+            | _ -> None
+        JustifyContent =
+            match get "justify-content" with
+            | Some (Keyword "flex-start") -> Some Style.JustifyFlexStart
+            | Some (Keyword "flex-end") -> Some Style.JustifyFlexEnd
+            | Some (Keyword "center") -> Some Style.JustifyCenter
+            | Some (Keyword "space-between") -> Some Style.SpaceBetween
+            | Some (Keyword "space-around") -> Some Style.SpaceAround
+            | Some (Keyword "space-evenly") -> Some Style.SpaceEvenly
+            | _ -> None
+        AlignItems =
+            match get "align-items" with
+            | Some (Keyword "flex-start") -> Some Style.AlignFlexStart
+            | Some (Keyword "flex-end") -> Some Style.AlignFlexEnd
+            | Some (Keyword "center") -> Some Style.AlignCenter
+            | Some (Keyword "stretch") -> Some Style.AlignStretch
+            | Some (Keyword "baseline") -> Some Style.AlignBaseline
+            | _ -> None
+        AlignContent =
+            match get "align-content" with
+            | Some (Keyword "flex-start") -> Some Style.AlignContentFlexStart
+            | Some (Keyword "flex-end") -> Some Style.AlignContentFlexEnd
+            | Some (Keyword "center") -> Some Style.AlignContentCenter
+            | Some (Keyword "space-between") -> Some Style.AlignContentSpaceBetween
+            | Some (Keyword "space-around") -> Some Style.AlignContentSpaceAround
+            | Some (Keyword "stretch") -> Some Style.AlignContentStretch
+            | _ -> None
+        // gap shorthand expands to row-gap and column-gap, so read from those
+        Gap = get "row-gap" |> Option.bind parseLength |> Option.orElse (get "gap" |> Option.bind parseLength)
+        RowGap = get "row-gap" |> Option.bind parseLength
+        ColumnGap = get "column-gap" |> Option.bind parseLength
+
+        // Flexbox item properties
+        FlexGrow =
+            match get "flex-grow" with
+            | Some (Length (v, _)) -> Some v
+            | Some (Keyword s) ->
+                match System.Double.TryParse(s) with
+                | (true, v) -> Some v
+                | _ -> None
+            | _ -> None
+        FlexShrink =
+            match get "flex-shrink" with
+            | Some (Length (v, _)) -> Some v
+            | Some (Keyword s) ->
+                match System.Double.TryParse(s) with
+                | (true, v) -> Some v
+                | _ -> None
+            | _ -> None
+        FlexBasis = get "flex-basis" |> Option.bind parseLength
+        AlignSelf =
+            match get "align-self" with
+            | Some (Keyword "auto") -> None
+            | Some (Keyword "flex-start") -> Some Style.AlignFlexStart
+            | Some (Keyword "flex-end") -> Some Style.AlignFlexEnd
+            | Some (Keyword "center") -> Some Style.AlignCenter
+            | Some (Keyword "stretch") -> Some Style.AlignStretch
+            | Some (Keyword "baseline") -> Some Style.AlignBaseline
+            | _ -> None
+        Order =
+            match get "order" with
+            | Some (Length (v, _)) -> Some (int v)
+            | Some (Keyword s) ->
+                match System.Int32.TryParse(s) with
+                | (true, v) -> Some v
+                | _ -> None
+            | _ -> None
+
+        // Grid container properties
+        GridTemplateColumns =
+            match get "grid-template-columns" with
+            | Some (Keyword s) ->
+                // Parse track list: "1fr 2fr 100px auto"
+                let parseTrack (t: string) =
+                    let t = t.Trim()
+                    if t = "auto" then Style.GridAuto
+                    elif t = "min-content" then Style.GridMinContent
+                    elif t = "max-content" then Style.GridMaxContent
+                    elif t.EndsWith("fr") then
+                        match System.Double.TryParse(t.Substring(0, t.Length - 2)) with
+                        | (true, v) -> Style.GridFr v
+                        | _ -> Style.GridAuto
+                    elif t.EndsWith("px") then
+                        match System.Double.TryParse(t.Substring(0, t.Length - 2)) with
+                        | (true, v) -> Style.GridPx v
+                        | _ -> Style.GridAuto
+                    elif t.EndsWith("%") then
+                        match System.Double.TryParse(t.Substring(0, t.Length - 1)) with
+                        | (true, v) -> Style.GridPercent v
+                        | _ -> Style.GridAuto
+                    else
+                        Style.GridAuto
+                let tracks = s.Split(' ') |> Array.map parseTrack |> Array.toList
+                if tracks.IsEmpty then None else Some tracks
+            | _ -> None
+        GridTemplateRows =
+            match get "grid-template-rows" with
+            | Some (Keyword s) ->
+                let parseTrack (t: string) =
+                    let t = t.Trim()
+                    if t = "auto" then Style.GridAuto
+                    elif t = "min-content" then Style.GridMinContent
+                    elif t = "max-content" then Style.GridMaxContent
+                    elif t.EndsWith("fr") then
+                        match System.Double.TryParse(t.Substring(0, t.Length - 2)) with
+                        | (true, v) -> Style.GridFr v
+                        | _ -> Style.GridAuto
+                    elif t.EndsWith("px") then
+                        match System.Double.TryParse(t.Substring(0, t.Length - 2)) with
+                        | (true, v) -> Style.GridPx v
+                        | _ -> Style.GridAuto
+                    elif t.EndsWith("%") then
+                        match System.Double.TryParse(t.Substring(0, t.Length - 1)) with
+                        | (true, v) -> Style.GridPercent v
+                        | _ -> Style.GridAuto
+                    else
+                        Style.GridAuto
+                let tracks = s.Split(' ') |> Array.map parseTrack |> Array.toList
+                if tracks.IsEmpty then None else Some tracks
+            | _ -> None
+        GridAutoFlow =
+            match get "grid-auto-flow" with
+            | Some (Keyword "row") -> Some Style.GridRow
+            | Some (Keyword "column") -> Some Style.GridColumn
+            | Some (Keyword "row dense") -> Some Style.GridRowDense
+            | Some (Keyword "column dense") -> Some Style.GridColumnDense
+            | _ -> None
+        GridAutoRows =
+            match get "grid-auto-rows" with
+            | Some (Keyword "auto") -> Some Style.GridAuto
+            | Some (Keyword s) when s.EndsWith("px") ->
+                match System.Double.TryParse(s.Substring(0, s.Length - 2)) with
+                | (true, v) -> Some (Style.GridPx v)
+                | _ -> None
+            | _ -> None
+        GridAutoColumns =
+            match get "grid-auto-columns" with
+            | Some (Keyword "auto") -> Some Style.GridAuto
+            | Some (Keyword s) when s.EndsWith("px") ->
+                match System.Double.TryParse(s.Substring(0, s.Length - 2)) with
+                | (true, v) -> Some (Style.GridPx v)
+                | _ -> None
+            | _ -> None
+
+        // Grid item properties
+        GridColumn =
+            match get "grid-column" with
+            | Some (Keyword s) ->
+                // Parse "1 / 3" or "span 2" or "1"
+                if s.Contains("/") then
+                    let parts = s.Split('/') |> Array.map (fun p -> p.Trim())
+                    if parts.Length = 2 then
+                        let parseGridLine (s: string) =
+                            if s.StartsWith("span") then
+                                let span = s.Substring(4).Trim()
+                                match System.Int32.TryParse(span) with
+                                | (true, n) -> (None, None, Some n)
+                                | _ -> (None, None, None)
+                            else
+                                match System.Int32.TryParse(s) with
+                                | (true, n) -> (Some n, None, None)
+                                | _ -> (None, None, None)
+                        let (start1, _, span1) = parseGridLine parts.[0]
+                        let (end1, _, span2) = parseGridLine parts.[1]
+                        Some { Style.GridPlacement.Start = start1; End = end1; Span = span1 }
+                    else
+                        None
+                elif s.StartsWith("span") then
+                    let span = s.Substring(4).Trim()
+                    match System.Int32.TryParse(span) with
+                    | (true, n) -> Some { Style.GridPlacement.Start = None; End = None; Span = Some n }
+                    | _ -> None
+                else
+                    match System.Int32.TryParse(s) with
+                    | (true, n) -> Some { Style.GridPlacement.Start = Some n; End = None; Span = None }
+                    | _ -> None
+            | _ -> None
+        GridRow =
+            match get "grid-row" with
+            | Some (Keyword s) ->
+                if s.Contains("/") then
+                    let parts = s.Split('/') |> Array.map (fun p -> p.Trim())
+                    if parts.Length = 2 then
+                        let parseGridLine (s: string) =
+                            if s.StartsWith("span") then
+                                let span = s.Substring(4).Trim()
+                                match System.Int32.TryParse(span) with
+                                | (true, n) -> (None, None, Some n)
+                                | _ -> (None, None, None)
+                            else
+                                match System.Int32.TryParse(s) with
+                                | (true, n) -> (Some n, None, None)
+                                | _ -> (None, None, None)
+                        let (start1, _, span1) = parseGridLine parts.[0]
+                        let (end1, _, span2) = parseGridLine parts.[1]
+                        Some { Style.GridPlacement.Start = start1; End = end1; Span = span1 }
+                    else
+                        None
+                elif s.StartsWith("span") then
+                    let span = s.Substring(4).Trim()
+                    match System.Int32.TryParse(span) with
+                    | (true, n) -> Some { Style.GridPlacement.Start = None; End = None; Span = Some n }
+                    | _ -> None
+                else
+                    match System.Int32.TryParse(s) with
+                    | (true, n) -> Some { Style.GridPlacement.Start = Some n; End = None; Span = None }
+                    | _ -> None
+            | _ -> None
+
+        // Multi-column layout
+        ColumnCount =
+            match get "column-count" with
+            | Some (Keyword "auto") -> None
+            | Some (Keyword s) ->
+                match System.Int32.TryParse(s) with
+                | (true, n) -> Some n
+                | _ -> None
+            | Some (Length (n, _)) -> Some (int n)
+            | _ -> None
+        ColumnWidth =
+            get "column-width" |> Option.bind parseLength
+
+        // CSS Positioning
+        Position =
+            match get "position" with
+            | Some (Keyword "static") -> Style.Static
+            | Some (Keyword "relative") -> Style.Relative
+            | Some (Keyword "absolute") -> Style.Absolute
+            | Some (Keyword "fixed") -> Style.Fixed
+            | Some (Keyword "sticky") -> Style.Sticky
+            | _ -> Style.Static
+        Top = get "top" |> Option.bind parseLength
+        Right = get "right" |> Option.bind parseLength
+        Bottom = get "bottom" |> Option.bind parseLength
+        Left = get "left" |> Option.bind parseLength
+        ZIndex =
+            match get "z-index" with
+            | Some (Length (z, _)) -> Some (int z)
+            | Some (Keyword s) ->
+                match System.Int32.TryParse(s) with
+                | (true, z) -> Some z
+                | _ -> None
+            | _ -> None
+
+        // Overflow
+        OverflowX =
+            match get "overflow-x" with
+            | Some (Keyword "visible") -> Some Style.Visible
+            | Some (Keyword "hidden") -> Some Style.Hidden
+            | Some (Keyword "scroll") -> Some Style.Scroll
+            | Some (Keyword "auto") -> Some Style.Auto
+            | _ ->
+                // Fallback to "overflow" for both axes
+                match get "overflow" with
+                | Some (Keyword "visible") -> Some Style.Visible
+                | Some (Keyword "hidden") -> Some Style.Hidden
+                | Some (Keyword "scroll") -> Some Style.Scroll
+                | Some (Keyword "auto") -> Some Style.Auto
+                | _ -> None
+        OverflowY =
+            match get "overflow-y" with
+            | Some (Keyword "visible") -> Some Style.Visible
+            | Some (Keyword "hidden") -> Some Style.Hidden
+            | Some (Keyword "scroll") -> Some Style.Scroll
+            | Some (Keyword "auto") -> Some Style.Auto
+            | _ ->
+                // Fallback to "overflow" for both axes
+                match get "overflow" with
+                | Some (Keyword "visible") -> Some Style.Visible
+                | Some (Keyword "hidden") -> Some Style.Hidden
+                | Some (Keyword "scroll") -> Some Style.Scroll
+                | Some (Keyword "auto") -> Some Style.Auto
+                | _ -> None
+
+        // Float Layout
+        Float =
+            match get "float" with
+            | Some (Keyword "none") -> Style.FloatNone
+            | Some (Keyword "left") -> Style.FloatLeft
+            | Some (Keyword "right") -> Style.FloatRight
+            | _ -> Style.FloatNone
+        Clear =
+            match get "clear" with
+            | Some (Keyword "none") -> Style.ClearNone
+            | Some (Keyword "left") -> Style.ClearLeft
+            | Some (Keyword "right") -> Style.ClearRight
+            | Some (Keyword "both") -> Style.ClearBoth
+            | _ -> Style.ClearNone
+
+        // Visual Effects
+        BoxShadow =
+            match get "box-shadow" with
+            | Some (Keyword "none") -> None
+            | Some (Keyword shadowStr) ->
+                // Simple parser: "2px 4px 8px 2px rgba(0,0,0,0.2)" or "2px 4px 8px #333"
+                // For now, parse single shadow (TODO: support multiple shadows with comma)
+                let parseBoxShadow (s: string) : Style.BoxShadow option =
+                    let parts = s.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
+                    if parts.Length >= 3 then
+                        try
+                            let mutable idx = 0
+                            let mutable inset = false
+
+                            // Check for inset
+                            if parts.[idx] = "inset" then
+                                inset <- true
+                                idx <- idx + 1
+
+                            // Parse offsets and blur/spread
+                            let offsetX = parseLengthFromString parts.[idx] |> Option.bind parseLength |> Option.defaultValue 0.0
+                            let offsetY = parseLengthFromString parts.[idx + 1] |> Option.bind parseLength |> Option.defaultValue 0.0
+                            idx <- idx + 2
+
+                            let blur = if idx < parts.Length && not (parts.[idx].StartsWith("#") || parts.[idx].StartsWith("rgb")) then
+                                        let b = parseLengthFromString parts.[idx] |> Option.bind parseLength |> Option.defaultValue 0.0
+                                        idx <- idx + 1
+                                        b
+                                       else 0.0
+
+                            let spread = if idx < parts.Length && not (parts.[idx].StartsWith("#") || parts.[idx].StartsWith("rgb")) then
+                                          let sp = parseLengthFromString parts.[idx] |> Option.bind parseLength |> Option.defaultValue 0.0
+                                          idx <- idx + 1
+                                          sp
+                                         else 0.0
+
+                            // Parse color - remaining parts
+                            let colorStr = parts.[idx..] |> String.concat " "
+                            let color =
+                                if colorStr.StartsWith("rgba(") then
+                                    // Parse rgba(r, g, b, a)
+                                    let inner = colorStr.Substring(5, colorStr.Length - 6)
+                                    let rgba = inner.Split(',') |> Array.map (fun s -> s.Trim())
+                                    if rgba.Length = 4 then
+                                        let r = System.Byte.Parse(rgba.[0])
+                                        let g = System.Byte.Parse(rgba.[1])
+                                        let b = System.Byte.Parse(rgba.[2])
+                                        let a = byte (System.Double.Parse(rgba.[3]) * 255.0)
+                                        DrawOp.Color.rgba r g b a
+                                    else DrawOp.Color.black
+                                elif colorStr.StartsWith("rgb(") then
+                                    let inner = colorStr.Substring(4, colorStr.Length - 5)
+                                    let rgb = inner.Split(',') |> Array.map (fun s -> s.Trim())
+                                    if rgb.Length = 3 then
+                                        let r = System.Byte.Parse(rgb.[0])
+                                        let g = System.Byte.Parse(rgb.[1])
+                                        let b = System.Byte.Parse(rgb.[2])
+                                        DrawOp.Color.rgb r g b
+                                    else DrawOp.Color.black
+                                elif colorStr.StartsWith("#") then
+                                    parseHexColor colorStr |> Option.defaultValue DrawOp.Color.black
+                                else DrawOp.Color.black
+
+                            Some {
+                                OffsetX = offsetX
+                                OffsetY = offsetY
+                                BlurRadius = blur
+                                SpreadRadius = spread
+                                Color = color
+                                Inset = inset
+                            }
+                        with _ -> None
+                    else None
+
+                // Split by comma, respecting parentheses (for rgba/rgb functions)
+                let splitShadows (s: string) =
+                    let mutable depth = 0
+                    let mutable current = System.Text.StringBuilder()
+                    let result = ResizeArray<string>()
+                    for c in s do
+                        if c = '(' then depth <- depth + 1
+                        elif c = ')' then depth <- depth - 1
+                        if c = ',' && depth = 0 then
+                            result.Add(current.ToString().Trim())
+                            current.Clear() |> ignore
+                        else
+                            current.Append(c) |> ignore
+                    if current.Length > 0 then result.Add(current.ToString().Trim())
+                    result |> List.ofSeq
+
+                let shadows = splitShadows shadowStr |> List.choose parseBoxShadow
+                if shadows.IsEmpty then None else Some shadows
+            | _ -> None
+
+        TextShadow =
+            match get "text-shadow" with
+            | Some (Keyword "none") -> None
+            | Some (Keyword shadowStr) ->
+                let parseTextShadow (s: string) : Style.TextShadow option =
+                    let parts = s.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
+                    if parts.Length >= 3 then
+                        try
+                            let offsetX = parseLengthFromString parts.[0] |> Option.bind parseLength |> Option.defaultValue 0.0
+                            let offsetY = parseLengthFromString parts.[1] |> Option.bind parseLength |> Option.defaultValue 0.0
+
+                            let mutable idx = 2
+                            let blur = if not (parts.[idx].StartsWith("#") || parts.[idx].StartsWith("rgb")) then
+                                        let b = parseLengthFromString parts.[idx] |> Option.bind parseLength |> Option.defaultValue 0.0
+                                        idx <- idx + 1
+                                        b
+                                       else 0.0
+
+                            let colorStr = parts.[idx..] |> String.concat " "
+                            let color =
+                                if colorStr.StartsWith("rgba(") then
+                                    let inner = colorStr.Substring(5, colorStr.Length - 6)
+                                    let rgba = inner.Split(',') |> Array.map (fun s -> s.Trim())
+                                    if rgba.Length = 4 then
+                                        let r = System.Byte.Parse(rgba.[0])
+                                        let g = System.Byte.Parse(rgba.[1])
+                                        let b = System.Byte.Parse(rgba.[2])
+                                        let a = byte (System.Double.Parse(rgba.[3]) * 255.0)
+                                        DrawOp.Color.rgba r g b a
+                                    else DrawOp.Color.black
+                                elif colorStr.StartsWith("rgb(") then
+                                    let inner = colorStr.Substring(4, colorStr.Length - 5)
+                                    let rgb = inner.Split(',') |> Array.map (fun s -> s.Trim())
+                                    if rgb.Length = 3 then
+                                        let r = System.Byte.Parse(rgb.[0])
+                                        let g = System.Byte.Parse(rgb.[1])
+                                        let b = System.Byte.Parse(rgb.[2])
+                                        DrawOp.Color.rgb r g b
+                                    else DrawOp.Color.black
+                                elif colorStr.StartsWith("#") then
+                                    parseHexColor colorStr |> Option.defaultValue DrawOp.Color.black
+                                else DrawOp.Color.black
+
+                            Some {
+                                OffsetX = offsetX
+                                OffsetY = offsetY
+                                BlurRadius = blur
+                                Color = color
+                            }
+                        with _ -> None
+                    else None
+
+                // Split by comma, respecting parentheses (for rgba/rgb functions)
+                let splitShadows (s: string) =
+                    let mutable depth = 0
+                    let mutable current = System.Text.StringBuilder()
+                    let result = ResizeArray<string>()
+                    for c in s do
+                        if c = '(' then depth <- depth + 1
+                        elif c = ')' then depth <- depth - 1
+                        if c = ',' && depth = 0 then
+                            result.Add(current.ToString().Trim())
+                            current.Clear() |> ignore
+                        else
+                            current.Append(c) |> ignore
+                    if current.Length > 0 then result.Add(current.ToString().Trim())
+                    result |> List.ofSeq
+
+                let shadows = splitShadows shadowStr |> List.choose parseTextShadow
+                if shadows.IsEmpty then None else Some shadows
+            | _ -> None
+
+        Opacity =
+            match get "opacity" with
+            | Some (Length (v, _)) -> Some (max 0.0 (min 1.0 v))
+            | Some (Keyword s) ->
+                match System.Double.TryParse(s) with
+                | (true, v) -> Some (max 0.0 (min 1.0 v))
+                | _ -> None
+            | _ -> None
+
+        Visibility =
+            match get "visibility" with
+            | Some (Keyword "visible") -> Some Style.VisibilityVisible
+            | Some (Keyword "hidden") -> Some Style.VisibilityHidden
+            | Some (Keyword "collapse") -> Some Style.VisibilityCollapse
+            | _ -> None
+
+        Transform =
+            match get "transform" with
+            | Some (Keyword "none") -> None
+            | Some (Keyword transformStr) ->
+                // Simple transform parsing - handles: translate(), rotate(), scale(), skew()
+                let parseTransformFunc (s: string) : Style.TransformFunction option =
+                    let s = s.Trim()
+                    if s.StartsWith("translate(") && s.EndsWith(")") then
+                        let args = s.Substring(10, s.Length - 11).Split(',')
+                        if args.Length >= 2 then
+                            let parseLen (s: string) =
+                                match parseLengthFromString s with
+                                | Some v -> Units.resolve ctx v
+                                | None -> None
+                            match parseLen (args.[0].Trim()), parseLen (args.[1].Trim()) with
+                            | Some x, Some y -> Some (Style.Translate(x, y))
+                            | _ -> None
+                        else None
+                    elif s.StartsWith("rotate(") && s.EndsWith(")") then
+                        let arg = s.Substring(7, s.Length - 8).Trim()
+                        if arg.EndsWith("deg") then
+                            match System.Double.TryParse(arg.Substring(0, arg.Length - 3)) with
+                            | (true, deg) -> Some (Style.Rotate deg)
+                            | _ -> None
+                        else None
+                    elif s.StartsWith("scale(") && s.EndsWith(")") then
+                        let args = s.Substring(6, s.Length - 7).Split(',')
+                        if args.Length >= 2 then
+                            match System.Double.TryParse(args.[0].Trim()), System.Double.TryParse(args.[1].Trim()) with
+                            | (true, x), (true, y) -> Some (Style.Scale(x, y))
+                            | _ -> None
+                        elif args.Length = 1 then
+                            match System.Double.TryParse(args.[0].Trim()) with
+                            | (true, s) -> Some (Style.Scale(s, s))
+                            | _ -> None
+                        else None
+                    elif s.StartsWith("skew(") && s.EndsWith(")") then
+                        let args = s.Substring(5, s.Length - 6).Split(',')
+                        if args.Length >= 2 then
+                            let parseAngle (a: string) =
+                                let a = a.Trim()
+                                if a.EndsWith("deg") then
+                                    System.Double.TryParse(a.Substring(0, a.Length - 3))
+                                else (false, 0.0)
+                            match parseAngle args.[0], parseAngle args.[1] with
+                            | (true, x), (true, y) -> Some (Style.Skew(x, y))
+                            | _ -> None
+                        else None
+                    else
+                        None
+
+                // Split by spaces (simple - doesn't handle nested parens)
+                let funcs = System.Text.RegularExpressions.Regex.Matches(transformStr, @"[a-z]+\([^)]+\)")
+                              |> Seq.cast<System.Text.RegularExpressions.Match>
+                              |> Seq.map (fun m -> m.Value)
+                              |> Seq.choose parseTransformFunc
+                              |> List.ofSeq
+
+                if List.isEmpty funcs then None else Some funcs
+            | _ -> None
+
+        TransformOrigin =
+            match get "transform-origin" with
+            | Some (Keyword originStr) ->
+                // Parse "50% 50%" or "center center" etc.
+                // For now, default to 50% 50%
+                Some (50.0, 50.0)
+            | _ -> None
+
+        Filter =
+            match get "filter" with
+            | Some (Keyword "none") -> None
+            | Some (Keyword filterStr) ->
+                // Parse filter functions: grayscale(), sepia(), blur(), brightness(), etc.
+                let parseFilterFunc (s: string) : Style.FilterFunction option =
+                    let s = s.Trim()
+                    let parsePercent (v: string) =
+                        let v = v.Trim()
+                        if v.EndsWith("%") then
+                            match System.Double.TryParse(v.Substring(0, v.Length - 1)) with
+                            | (true, n) -> Some (n / 100.0)
+                            | _ -> None
+                        else
+                            System.Double.TryParse(v) |> function (true, n) -> Some n | _ -> None
+                    let parsePx (v: string) =
+                        let v = v.Trim()
+                        if v.EndsWith("px") then
+                            match System.Double.TryParse(v.Substring(0, v.Length - 2)) with
+                            | (true, n) -> Some n
+                            | _ -> None
+                        else
+                            System.Double.TryParse(v) |> function (true, n) -> Some n | _ -> None
+                    if s.StartsWith("grayscale(") && s.EndsWith(")") then
+                        parsePercent (s.Substring(10, s.Length - 11)) |> Option.map Style.Grayscale
+                    elif s.StartsWith("sepia(") && s.EndsWith(")") then
+                        parsePercent (s.Substring(6, s.Length - 7)) |> Option.map Style.Sepia
+                    elif s.StartsWith("brightness(") && s.EndsWith(")") then
+                        parsePercent (s.Substring(11, s.Length - 12)) |> Option.map Style.Brightness
+                    elif s.StartsWith("contrast(") && s.EndsWith(")") then
+                        parsePercent (s.Substring(9, s.Length - 10)) |> Option.map Style.Contrast
+                    elif s.StartsWith("saturate(") && s.EndsWith(")") then
+                        parsePercent (s.Substring(9, s.Length - 10)) |> Option.map Style.Saturate
+                    elif s.StartsWith("invert(") && s.EndsWith(")") then
+                        parsePercent (s.Substring(7, s.Length - 8)) |> Option.map Style.Invert
+                    elif s.StartsWith("opacity(") && s.EndsWith(")") then
+                        parsePercent (s.Substring(8, s.Length - 9)) |> Option.map Style.Opacity
+                    elif s.StartsWith("blur(") && s.EndsWith(")") then
+                        parsePx (s.Substring(5, s.Length - 6)) |> Option.map Style.Blur
+                    elif s.StartsWith("hue-rotate(") && s.EndsWith(")") then
+                        let arg = s.Substring(11, s.Length - 12).Trim()
+                        if arg.EndsWith("deg") then
+                            match System.Double.TryParse(arg.Substring(0, arg.Length - 3)) with
+                            | (true, deg) -> Some (Style.HueRotate deg)
+                            | _ -> None
+                        else None
+                    else
+                        None
+                let funcs = System.Text.RegularExpressions.Regex.Matches(filterStr, @"[a-z-]+\([^)]+\)")
+                            |> Seq.cast<System.Text.RegularExpressions.Match>
+                            |> Seq.map (fun m -> m.Value)
+                            |> Seq.choose parseFilterFunc
+                            |> List.ofSeq
+                if List.isEmpty funcs then None else Some funcs
+            | _ -> None
+
+        // CSS Transitions
+        Transition =
+            match get "transition" with
+            | Some (Keyword "none") -> None
+            | Some (Keyword transStr) ->
+                // Parse "property duration timing delay"
+                // Examples: "all 0.3s ease", "opacity 200ms linear", "width 1s ease-in-out 100ms"
+                let parts = transStr.Split([| ' '; ',' |], System.StringSplitOptions.RemoveEmptyEntries)
+
+                if parts.Length = 0 then None
+                else
+                    // Simple parser: assume "property duration [timing] [delay]"
+                    let property = if parts.Length > 0 then parts.[0] else "all"
+                    let duration =
+                        if parts.Length > 1 then
+                            let durStr = parts.[1].Replace("ms", "").Replace("s", "")
+                            match System.Double.TryParse(durStr) with
+                            | (true, d) ->
+                                if parts.[1].EndsWith("ms") then d
+                                else d * 1000.0  // Convert seconds to ms
+                            | _ -> 300.0  // Default 300ms
+                        else 300.0
+
+                    let timing =
+                        if parts.Length > 2 then
+                            match parts.[2] with
+                            | "linear" -> Style.Linear
+                            | "ease" -> Style.Ease
+                            | "ease-in" -> Style.EaseIn
+                            | "ease-out" -> Style.EaseOut
+                            | "ease-in-out" -> Style.EaseInOut
+                            | _ -> Style.Ease
+                        else Style.Ease
+
+                    let delay =
+                        if parts.Length > 3 then
+                            let delayStr = parts.[3].Replace("ms", "").Replace("s", "")
+                            match System.Double.TryParse(delayStr) with
+                            | (true, d) ->
+                                if parts.[3].EndsWith("ms") then d
+                                else d * 1000.0
+                            | _ -> 0.0
+                        else 0.0
+
+                    Some [{
+                        Property = property
+                        Duration = duration
+                        Timing = timing
+                        Delay = delay
+                    }]
+            | _ -> None
+
+        // Table Properties
+        BorderCollapse =
+            match get "border-collapse" with
+            | Some (Keyword "separate") -> Some Style.Separate
+            | Some (Keyword "collapse") -> Some Style.Collapse
+            | _ -> None
+
+        BorderSpacing =
+            match get "border-spacing" with
+            | Some (Keyword spacingStr) ->
+                // Parse "5px" or "5px 10px"
+                let parts = spacingStr.Split(' ')
+                let parseSpacing (s: string) =
+                    let cleaned = s.Replace("px", "").Trim()
+                    match System.Double.TryParse(cleaned: string) with
+                    | (true, v) -> v
+                    | _ -> 0.0
+
+                if parts.Length >= 2 then
+                    Some {
+                        Style.Horizontal = parseSpacing parts.[0]
+                        Style.Vertical = parseSpacing parts.[1]
+                    }
+                elif parts.Length = 1 then
+                    let spacing = parseSpacing parts.[0]
+                    Some {
+                        Style.Horizontal = spacing
+                        Style.Vertical = spacing
+                    }
+                else
+                    None
+            | _ -> None
+
+        TableLayout =
+            match get "table-layout" with
+            | Some (Keyword "auto") -> Some Style.TableAuto
+            | Some (Keyword "fixed") -> Some Style.TableFixed
+            | _ -> None
+
+        VerticalAlign =
+            match get "vertical-align" with
+            | Some (Keyword "top") -> Some Style.Top
+            | Some (Keyword "middle") -> Some Style.Middle
+            | Some (Keyword "bottom") -> Some Style.Bottom
+            | Some (Keyword "baseline") -> Some Style.Baseline
+            | _ -> None
+
+        EmptyCells =
+            match get "empty-cells" with
+            | Some (Keyword "show") -> Some Style.Show
+            | Some (Keyword "hide") -> Some Style.Hide
+            | _ -> None
+
+        CaptionSide =
+            match get "caption-side" with
+            | Some (Keyword "top") -> Some Style.CaptionTop
+            | Some (Keyword "bottom") -> Some Style.CaptionBottom
+            | _ -> None
+
+        // Pseudo-element content
+        Content =
+            let rec parseContentPart (s: string) : Style.ContentValue option =
+                let s = s.Trim()
+                match s with
+                | "none" -> Some Style.ContentNone
+                | "normal" -> Some Style.ContentNormal
+                | "open-quote" -> Some Style.ContentOpenQuote
+                | "close-quote" -> Some Style.ContentCloseQuote
+                | _ when s.StartsWith("\"") && s.EndsWith("\"") ->
+                    Some (Style.ContentString (s.Substring(1, s.Length - 2)))
+                | _ when s.StartsWith("'") && s.EndsWith("'") ->
+                    Some (Style.ContentString (s.Substring(1, s.Length - 2)))
+                | _ when s.StartsWith("attr(") && s.EndsWith(")") ->
+                    let attrName = s.Substring(5, s.Length - 6).Trim()
+                    Some (Style.ContentAttr attrName)
+                | _ when s.StartsWith("counter(") && s.EndsWith(")") ->
+                    let counterName = s.Substring(8, s.Length - 9).Trim()
+                    Some (Style.ContentCounter counterName)
+                | _ when s.StartsWith("url(") && s.EndsWith(")") ->
+                    let inner = s.Substring(4, s.Length - 5).Trim()
+                    let url = if inner.StartsWith("\"") && inner.EndsWith("\"") then
+                                  inner.Substring(1, inner.Length - 2)
+                              elif inner.StartsWith("'") && inner.EndsWith("'") then
+                                  inner.Substring(1, inner.Length - 2)
+                              else inner
+                    Some (Style.ContentUrl url)
+                | "" -> None
+                | _ ->
+                    // CSS parser strips quotes from strings, so treat any remaining
+                    // non-empty value as a string (for content property, this is valid)
+                    Some (Style.ContentString s)
+
+            match get "content" with
+            | Some (Keyword s) ->
+                // Try to parse as single value first
+                match parseContentPart s with
+                | Some v -> Some v
+                | None ->
+                    // Try to parse as multiple space-separated values
+                    // This is a simplified parser that handles common cases
+                    let parts = ResizeArray<Style.ContentValue>()
+                    let mutable remaining = s.Trim()
+                    while remaining.Length > 0 do
+                        // Find the next content token
+                        if remaining.StartsWith("\"") then
+                            let endIdx = remaining.IndexOf('"', 1)
+                            if endIdx > 0 then
+                                let str = remaining.Substring(1, endIdx - 1)
+                                parts.Add(Style.ContentString str)
+                                remaining <- remaining.Substring(endIdx + 1).TrimStart()
+                            else
+                                remaining <- ""
+                        elif remaining.StartsWith("'") then
+                            let endIdx = remaining.IndexOf(''', 1)
+                            if endIdx > 0 then
+                                let str = remaining.Substring(1, endIdx - 1)
+                                parts.Add(Style.ContentString str)
+                                remaining <- remaining.Substring(endIdx + 1).TrimStart()
+                            else
+                                remaining <- ""
+                        elif remaining.StartsWith("attr(") || remaining.StartsWith("counter(") || remaining.StartsWith("url(") then
+                            let endIdx = remaining.IndexOf(')')
+                            if endIdx > 0 then
+                                let func = remaining.Substring(0, endIdx + 1)
+                                match parseContentPart func with
+                                | Some v -> parts.Add(v)
+                                | None -> ()
+                                remaining <- remaining.Substring(endIdx + 1).TrimStart()
+                            else
+                                remaining <- ""
+                        else
+                            // Find next space or end
+                            let spaceIdx = remaining.IndexOf(' ')
+                            let word = if spaceIdx > 0 then remaining.Substring(0, spaceIdx) else remaining
+                            match parseContentPart word with
+                            | Some v -> parts.Add(v)
+                            | None -> ()
+                            remaining <- if spaceIdx > 0 then remaining.Substring(spaceIdx + 1).TrimStart() else ""
+
+                    if parts.Count = 0 then None
+                    elif parts.Count = 1 then Some (parts.[0])
+                    else Some (Style.ContentMultiple (List.ofSeq parts))
+            | _ -> None
+
+        // Outline (doesn't affect layout, rendered outside border)
+        OutlineWidth = get "outline-width" |> Option.bind parseLength
+        OutlineStyle =
+            match get "outline-style" with
+            | Some (Keyword s) when s <> "none" -> Some s
+            | _ -> None
+        OutlineColor =
+            match get "outline-color" with
+            | Some (Color (r, g, b, a)) -> Some { R = r; G = g; B = b; A = a }
+            | Some CurrentColor -> Some textColor  // Use the computed text color
+            | Some (Keyword "currentColor") -> Some textColor  // Legacy keyword handling
+            | _ -> None
+        OutlineOffset = get "outline-offset" |> Option.bind parseLength
+
+        // CSS Animations (simplified - just parse animation-name for now)
+        Animation =
+            match get "animation-name" with
+            | Some (Keyword "none") -> None
+            | Some (Keyword name) ->
+                // TODO: Parse full animation shorthand and other properties
+                let duration =
+                    match get "animation-duration" with
+                    | Some (Keyword s) when s.EndsWith("s") ->
+                        match System.Double.TryParse(s.Substring(0, s.Length - 1)) with
+                        | (true, v) -> v * 1000.0  // Convert seconds to milliseconds
+                        | _ -> 0.0
+                    | Some (Keyword s) when s.EndsWith("ms") ->
+                        match System.Double.TryParse(s.Substring(0, s.Length - 2)) with
+                        | (true, v) -> v
+                        | _ -> 0.0
+                    | _ -> 0.0
+
+                let timing = Style.Ease  // Default timing
+                let delay = 0.0  // Default delay
+                let iterationCount = Some 1.0  // Default: run once
+                let direction = Style.AnimationNormal
+                let fillMode = Style.AnimationNone
+                let playState = Style.AnimationRunning
+
+                Some [{
+                    Name = name
+                    Duration = duration
+                    Timing = timing
+                    Delay = delay
+                    IterationCount = iterationCount
+                    Direction = direction
+                    FillMode = fillMode
+                    PlayState = playState
+                }]
+            | _ -> None
+
+        // List styles
+        ListStyleType =
+            match get "list-style-type" with
+            | Some (Keyword "disc") -> Some Style.Disc
+            | Some (Keyword "circle") -> Some Style.Circle
+            | Some (Keyword "square") -> Some Style.Square
+            | Some (Keyword "none") -> Some Style.NoMarker
+            | Some (Keyword "decimal") -> Some Style.Decimal
+            | Some (Keyword "decimal-leading-zero") -> Some Style.DecimalLeadingZero
+            | Some (Keyword "lower-alpha") -> Some Style.LowerAlpha
+            | Some (Keyword "upper-alpha") -> Some Style.UpperAlpha
+            | Some (Keyword "lower-roman") -> Some Style.LowerRoman
+            | Some (Keyword "upper-roman") -> Some Style.UpperRoman
+            | _ -> None
+
+        ListStylePosition =
+            match get "list-style-position" with
+            | Some (Keyword "inside") -> Some Style.Inside
+            | Some (Keyword "outside") -> Some Style.Outside
+            | _ -> None
+
+        // Image/replaced element properties
+        ObjectFit =
+            match get "object-fit" with
+            | Some (Keyword "fill") -> Some Style.ObjFill
+            | Some (Keyword "contain") -> Some Style.ObjContain
+            | Some (Keyword "cover") -> Some Style.ObjCover
+            | Some (Keyword "none") -> Some Style.ObjNone
+            | Some (Keyword "scale-down") -> Some Style.ObjScaleDown
+            | _ -> None
+
+        ObjectPosition =
+            match get "object-position" with
+            | Some (Keyword "center") -> Some (50.0, 50.0)
+            | Some (Keyword "top") -> Some (50.0, 0.0)
+            | Some (Keyword "bottom") -> Some (50.0, 100.0)
+            | Some (Keyword "left") -> Some (0.0, 50.0)
+            | Some (Keyword "right") -> Some (100.0, 50.0)
+            | Some (Length (x, "%")) -> Some (x, 50.0)
+            | _ -> None
+
+        AspectRatio =
+            match get "aspect-ratio" with
+            | Some (Keyword "auto") -> None
+            | Some (Length (ratio, "")) -> Some (ratio, 1.0)  // Single number like "1.5"
+            | Some (Keyword s) when s.Contains("/") ->
+                let parts = s.Split('/')
+                if parts.Length = 2 then
+                    match System.Double.TryParse(parts.[0].Trim()), System.Double.TryParse(parts.[1].Trim()) with
+                    | (true, w), (true, h) when h > 0.0 -> Some (w, h)
+                    | _ -> None
+                else None
+            | _ -> None
+
+        Cursor = get "cursor" |> Option.bind (function Keyword k -> Some k | _ -> None)
+
+        Resize =
+            match get "resize" with
+            | Some (Keyword r) when r = "none" || r = "both" || r = "horizontal" || r = "vertical" -> Some r
+            | _ -> None
+
+        TabSize =
+            match get "tab-size" with
+            | Some (Length (n, _)) -> Some (int n)
+            | Some (Keyword s) ->
+                match System.Int32.TryParse(s) with
+                | (true, n) -> Some n
+                | _ -> None
+            | _ -> None
+
+        UserSelect =
+            match get "user-select" with
+            | Some (Keyword s) when s = "auto" || s = "text" || s = "none" || s = "all" -> Some s
+            | _ -> None
+
+        PointerEvents =
+            match get "pointer-events" with
+            | Some (Keyword s) when s = "auto" || s = "none" -> Some s
+            | _ -> None
+
+        CaretColor =
+            match get "caret-color" with
+            | Some (Keyword "auto") -> None
+            | Some v -> parseColor v
+            | _ -> None
+
+        AccentColor =
+            match get "accent-color" with
+            | Some (Keyword "auto") -> None
+            | Some v -> parseColor v
+            | _ -> None
+
+        TouchAction =
+            match get "touch-action" with
+            | Some (Keyword s) when s = "auto" || s = "none" || s = "pan-x" || s = "pan-y" || s = "manipulation" -> Some s
+            | _ -> None
+
+        ScrollBehavior =
+            match get "scroll-behavior" with
+            | Some (Keyword s) when s = "auto" || s = "smooth" -> Some s
+            | _ -> None
+
+        OverscrollBehavior =
+            match get "overscroll-behavior" with
+            | Some (Keyword s) when s = "auto" || s = "contain" || s = "none" -> Some s
+            | _ -> None
+
+        Hyphens =
+            match get "hyphens" with
+            | Some (Keyword s) when s = "none" || s = "manual" || s = "auto" -> Some s
+            | _ -> None
+
+        Orphans =
+            match get "orphans" with
+            | Some (Length (n, _)) -> Some (int n)
+            | Some (Keyword s) ->
+                match System.Int32.TryParse(s) with
+                | (true, n) -> Some n
+                | _ -> None
+            | _ -> None
+
+        Widows =
+            match get "widows" with
+            | Some (Length (n, _)) -> Some (int n)
+            | Some (Keyword s) ->
+                match System.Int32.TryParse(s) with
+                | (true, n) -> Some n
+                | _ -> None
+            | _ -> None
+
+        Quotes =
+            match get "quotes" with
+            | Some (Keyword "none") -> Some "none"
+            | Some (Keyword s) -> Some s
+            | _ -> None
+
+        ContentVisibility =
+            match get "content-visibility" with
+            | Some (Keyword s) when s = "visible" || s = "auto" || s = "hidden" -> Some s
+            | _ -> None
+
+        Direction =
+            match get "direction" with
+            | Some (Keyword s) when s = "ltr" || s = "rtl" -> Some s
+            | _ -> None
+
+        WritingMode =
+            match get "writing-mode" with
+            | Some (Keyword s) when s = "horizontal-tb" || s = "vertical-rl" || s = "vertical-lr" -> Some s
+            | _ -> None
+
+        TextOrientation =
+            match get "text-orientation" with
+            | Some (Keyword s) when s = "mixed" || s = "upright" || s = "sideways" -> Some s
+            | _ -> None
+
+        UnicodeBidi =
+            match get "unicode-bidi" with
+            | Some (Keyword s) when s = "normal" || s = "embed" || s = "isolate" || s = "bidi-override" || s = "isolate-override" || s = "plaintext" -> Some s
+            | _ -> None
+
+        Isolation =
+            match get "isolation" with
+            | Some (Keyword s) when s = "auto" || s = "isolate" -> Some s
+            | _ -> None
+
+        WillChange =
+            match get "will-change" with
+            | Some (Keyword s) -> Some s
+            | _ -> None
+
+        BackfaceVisibility =
+            match get "backface-visibility" with
+            | Some (Keyword s) when s = "visible" || s = "hidden" -> Some s
+            | _ -> None
+
+        ColorScheme =
+            match get "color-scheme" with
+            | Some (Keyword s) when s = "light" || s = "dark" || s = "normal" -> Some s
+            | _ -> None
+
+        Appearance =
+            match get "appearance" with
+            | Some (Keyword s) when s = "none" || s = "auto" -> Some s
+            | _ -> None
+    }
+
+/// Compute final style for element (returns computed values map)
+let computeElementStyle (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Element) (parentComputed: Map<string, Value>) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) : Map<string, Value> =
+    // 1. Match rules from stylesheet (using viewport dimensions for media queries)
+    let sheetDecls = matchRules stylesheet elem interactiveState siblingCtx matchCtx ctx.ViewportWidth ctx.ViewportHeight
+
+    // 2. Get inline styles
+    let inlineDecls = getInlineStyle elem
+
+    // 3. Combine and cascade
+    let allDecls = sheetDecls @ inlineDecls
+    let cascaded = cascade allDecls
+
+    // 4. Apply inheritance and initial values
+    let tagName = Dom.Node.tagName elem
+    computeStyle cascaded parentComputed tagName
+
+/// Compute style with unit resolution
+let computeElementStyleResolved (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Element) (parentComputed: Map<string, Value>) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) : Style.Style * Map<string, Value> =
+    let computed = computeElementStyle ctx stylesheet elem parentComputed interactiveState siblingCtx matchCtx
+    let style = valueToStyle ctx computed
+    (style, computed)
+
+/// Compute style with caching for style sharing (reduces memory by deduplicating identical styles)
+let computeElementStyleCached (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Element) (parentComputed: Map<string, Value>) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (cache: StyleCache) : Style.Style * Map<string, Value> =
+    let computed = computeElementStyle ctx stylesheet elem parentComputed interactiveState siblingCtx matchCtx
+    let style = cache.GetOrAdd(computed, fun () -> valueToStyle ctx computed)
+    (style, computed)
+
+/// Compute style with dirty tracking (only recomputes if element changed)
+let computeElementStyleTracked (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Element) (parentComputed: Map<string, Value>) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (state: StyleState) (path: int list) : Style.Style * Map<string, Value> =
+    let key = makeElementKey elem path
+    match state.TryGetCached(key) with
+    | Some style ->
+        // Return cached style (computed map not available, return empty - caller should cache if needed)
+        (style, Map.empty)
+    | None ->
+        let computed = computeElementStyle ctx stylesheet elem parentComputed interactiveState siblingCtx matchCtx
+        let style = valueToStyle ctx computed
+        state.Update(key, style)
+        (style, computed)
+
+/// Compute style with both caching and dirty tracking
+let computeElementStyleOptimized (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Element) (parentComputed: Map<string, Value>) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (cache: StyleCache) (state: StyleState) (path: int list) : Style.Style * Map<string, Value> =
+    let key = makeElementKey elem path
+    match state.TryGetCached(key) with
+    | Some style ->
+        (style, Map.empty)
+    | None ->
+        let computed = computeElementStyle ctx stylesheet elem parentComputed interactiveState siblingCtx matchCtx
+        let style = cache.GetOrAdd(computed, fun () -> valueToStyle ctx computed)
+        state.Update(key, style)
+        (style, computed)
+
+/// Check if base selector matches element (ignoring pseudo-element part)
+let rec baseMatches (elem: Element) (selector: Selector) : bool =
+    match selector with
+    | Universal -> true
+    | Element _ -> matches elem None None None selector
+    | Class _ -> matches elem None None None selector
+    | Id _ -> matches elem None None None selector
+    | Attribute _ -> matches elem None None None selector
+    | WithAttribute (baseSelector, attrName, op, value) ->
+        baseMatches elem baseSelector && matchesAttribute elem attrName op value
+    | WithPseudoClass (baseSelector, _) -> baseMatches elem baseSelector
+    | WithPseudoElement (baseSelector, _) -> baseMatches elem baseSelector
+    | Compound (left, right) -> baseMatches elem left && baseMatches elem right
+    | Combined (_, _, rightSel) -> baseMatches elem rightSel
+
+/// Extract pseudo-element style for ::before or ::after
+let computePseudoElementStyle (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Element) (parentComputed: Map<string, Value>) (pseudoElem: CssParser.PseudoElement) : Style.Style option =
+    // Match rules where selector has the target pseudo-element
+    let pseudoDecls =
+        stylesheet
+        |> List.collect (function
+            | CssParser.NormalRule rule -> [rule]
+            | CssParser.MediaRule mediaRule ->
+                if evaluateMediaQuery mediaRule.Query ctx.ViewportWidth ctx.ViewportHeight then
+                    mediaRule.Rules
+                else
+                    []
+            | CssParser.KeyframesRule _ -> []
+            | CssParser.FontFaceRule _ -> []
+            | CssParser.ImportRule _ -> []
+            | CssParser.SupportsRule _ -> []
+            | CssParser.PageRule _ -> []
+            | CssParser.LayerRule _ -> []
+            | CssParser.ContainerRule _ -> []
+            | CssParser.PropertyRule _ -> []
+            | CssParser.ScopeRule _ -> [])
+        |> List.mapi (fun ruleIdx rule ->
+            rule.Selectors
+            |> List.tryPick (fun selector ->
+                match selector with
+                | WithPseudoElement (baseSelector, pe) when pe = pseudoElem && baseMatches elem baseSelector ->
+                    let spec = specificity selector
+                    Some (rule.Declarations |> List.mapi (fun declIdx decl ->
+                        {
+                            Property = decl.Property
+                            Value = decl.Value
+                            Specificity = spec
+                            Order = ruleIdx * 1000 + declIdx
+                        }))
+                | _ -> None)
+            |> Option.defaultValue [])
+        |> List.concat
+
+    if List.isEmpty pseudoDecls then
+        None
+    else
+        let cascaded = cascade pseudoDecls
+        // Pseudo-elements are inline by default (like span)
+        let computed = computeStyle cascaded parentComputed "span"
+        let style = valueToStyle ctx computed
+        // Only generate pseudo-element if content property is set
+        match style.Content with
+        | Some Style.ContentNone | None -> None
+        | Some _ -> Some style
+
+// ============================================================================
+// Indexed Style Computation (uses pre-built index for faster matching)
+// ============================================================================
+
+/// Compute style using indexed stylesheet (faster for large stylesheets)
+let computeElementStyleIndexed (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) (parentComputed: Map<string, Value>) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) : Map<string, Value> =
+    // 1. Match rules using index
+    let sheetDecls = matchRulesIndexed indexed elem interactiveState siblingCtx matchCtx ctx.ViewportWidth ctx.ViewportHeight
+
+    // 2. Get inline styles
+    let inlineDecls = getInlineStyle elem
+
+    // 3. Combine and cascade
+    let allDecls = sheetDecls @ inlineDecls
+    let cascaded = cascade allDecls
+
+    // 4. Apply inheritance and initial values
+    let tagName = Dom.Node.tagName elem
+    computeStyle cascaded parentComputed tagName
+
+/// Compute style with indexed matching and unit resolution
+let computeElementStyleIndexedResolved (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) (parentComputed: Map<string, Value>) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) : Style.Style * Map<string, Value> =
+    let computed = computeElementStyleIndexed ctx indexed elem parentComputed interactiveState siblingCtx matchCtx
+    let style = valueToStyle ctx computed
+    (style, computed)
+
+/// Compute style with indexed matching and style caching
+let computeElementStyleIndexedCached (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) (parentComputed: Map<string, Value>) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (cache: StyleCache) : Style.Style * Map<string, Value> =
+    let computed = computeElementStyleIndexed ctx indexed elem parentComputed interactiveState siblingCtx matchCtx
+    let style = cache.GetOrAdd(computed, fun () -> valueToStyle ctx computed)
+    (style, computed)

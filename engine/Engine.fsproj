@@ -1,0 +1,79 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFrameworks>net10.0;net10.0-windows</TargetFrameworks>
+    <UseWindowsForms Condition="'$(TargetFramework)' == 'net10.0-windows'">true</UseWindowsForms>
+  </PropertyGroup>
+
+  <!-- Common files for both .NET and Fable -->
+  <ItemGroup>
+    <Compile Include="DrawOp.fs" />
+    <Compile Include="SvgPath.fs" />
+    <Compile Include="Svg.fs" />
+    <Compile Include="Dom.fs" />
+    <Compile Include="MutableDom.fs" />
+    <Compile Include="ParserCombinators.fs" />
+    <Compile Include="HtmlParser.fs" />
+    <Compile Include="CssParser.fs" />
+    <Compile Include="Query.fs" />
+    <Compile Include="BoxModel.fs" />
+    <Compile Include="Style.fs" />
+    <Compile Include="Transition.fs" />
+    <Compile Include="Units.fs" />
+    <Compile Include="Cascade.fs" />
+    <Compile Include="TextLayout.fs" />
+    <Compile Include="IncrementalLayout.fs" />
+    <Compile Include="Interactive.fs" />
+    <Compile Include="DamageTracker.fs" />
+    <Compile Include="Scheduler.fs" />
+    <Compile Include="SharedMemory.fs" />
+    <Compile Include="NativeBridge.fs" />
+    <Compile Include="HostDelegates.fs" />
+  </ItemGroup>
+
+
+  <!-- .NET-only files (SkiaSharp backend) -->
+  <ItemGroup Condition="'$(FABLE_COMPILER)' != 'true'">
+    <Compile Include="ImageLoader.fs" />
+    <Compile Include="IframeLoader.fs" />
+    <Compile Include="Paint.fs" />
+    <Compile Include="SkiaBackend.fs" />
+    <Compile Include="WasmHost.fs" />
+  </ItemGroup>
+
+  <!-- Project references for WASM host (.NET only) -->
+  <ItemGroup Condition="'$(FABLE_COMPILER)' != 'true'">
+    <ProjectReference Include="..\wasm-engine\WasmEngine.fsproj" />
+    <ProjectReference Include="..\js\Js.fsproj" />
+  </ItemGroup>
+
+  <!-- Windows-only: Interactive window with WinForms -->
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0-windows'">
+    <Compile Include="InteractiveWindow.fs" />
+    <Compile Include="ProgramWindow.fs" />
+  </ItemGroup>
+
+  <!-- Non-Windows: PNG output only -->
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0' And '$(FABLE_COMPILER)' != 'true'">
+    <Compile Include="Program.fs" />
+  </ItemGroup>
+
+  <!-- Fable-only files (Canvas backend + BrowserApp) -->
+  <ItemGroup Condition="'$(FABLE_COMPILER)' == 'true'">
+    <Compile Include="CanvasBackend.fs" />
+    <Compile Include="BrowserApp.fs" />
+  </ItemGroup>
+
+  <!-- .NET packages -->
+  <ItemGroup Condition="'$(FABLE_COMPILER)' != 'true'">
+    <PackageReference Include="SkiaSharp" Version="2.88.8" />
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux" Version="2.88.8" />
+    <PackageReference Include="XParsec" Version="0.3.1" />
+  </ItemGroup>
+
+  <!-- Fable packages (always included for IDE support) -->
+  <ItemGroup>
+    <PackageReference Include="Fable.Core" Version="4.3.0" />
+    <PackageReference Include="Fable.Browser.Dom" Version="2.16.0" />
+  </ItemGroup>
+</Project>

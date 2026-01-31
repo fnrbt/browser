@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Toy Browser Engine</title>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            margin: 20px;
+            background: #fafafa;
+        }
+        h1 {
+            color: #333;
+        }
+        #browser-canvas {
+            border: 1px solid #ccc;
+            margin: 20px 0;
+            display: block;
+            background: white;
+        }
+        .info {
+            color: #666;
+            font-size: 14px;
+            max-width: 800px;
+        }
+    </style>
+</head>
+<body>
+    <h1>Toy Browser Engine</h1>
+    <p class="info">
+        This is a toy browser engine written in F# and compiled to JavaScript with Fable.
+        It implements a simplified HTML/CSS rendering pipeline with incremental layout and damage tracking.
+    </p>
+
+    <canvas id="browser-canvas" width="800" height="600"></canvas>
+
+    <div class="info">
+        <h3>Architecture:</h3>
+        <ul>
+            <li><strong>DOM:</strong> Mutable DOM with dirty tracking (dirty + subtreeDirty flags)</li>
+            <li><strong>Layout:</strong> Incremental layout with caching by NodeId</li>
+            <li><strong>Paint:</strong> DrawOp abstraction (backend-agnostic)</li>
+            <li><strong>Backend:</strong> HTML Canvas rendering (SkiaSharp for native)</li>
+        </ul>
+    </div>
+
+    <script type="module" src="./build/BrowserApp.js"></script>
+</body>
+</html>

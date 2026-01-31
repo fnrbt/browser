@@ -1,0 +1,90 @@
+/// Portable 2D drawing operations (works with Canvas/SkiaSharp)
+module Browser.DrawOp
+
+type Color = { R: byte; G: byte; B: byte; A: byte }
+
+module Color =
+    let rgb r g b = { R = r; G = g; B = b; A = 255uy }
+    let rgba r g b a = { R = r; G = g; B = b; A = a }
+    let black = rgb 0uy 0uy 0uy
+    let white = rgb 255uy 255uy 255uy
+    let gray v = rgb v v v
+
+type LineStyle =
+    | Solid
+    | Dashed
+    | Dotted
+    | Double
+    | Wavy
+
+type FillRule =
+    | NonZero   // default winding rule
+    | EvenOdd   // alternating fill
+
+/// Filter effects for CSS filter property
+type Filter =
+    | FilterGrayscale of float   // 0.0 to 1.0
+    | FilterSepia of float       // 0.0 to 1.0
+    | FilterBrightness of float  // 0.0 = black, 1.0 = normal, 2.0 = double
+    | FilterContrast of float    // 0.0 = gray, 1.0 = normal, 2.0 = double
+    | FilterSaturate of float    // 0.0 = desaturated, 1.0 = normal
+    | FilterInvert of float      // 0.0 = normal, 1.0 = fully inverted
+    | FilterOpacity of float     // 0.0 to 1.0
+    | FilterBlur of float        // blur radius in pixels
+    | FilterHueRotate of float   // degrees
+
+// Backend-specific image type (conditional compilation for pluggable backends)
+#if FABLE_COMPILER
+type ImageBitmap = Browser.Types.HTMLImageElement
+#else
+type ImageBitmap = SkiaSharp.SKBitmap
+#endif
+
+type DrawOp =
+    | Save
+    | Restore
+    | Translate of x: float * y: float
+    | Rotate of degrees: float
+    | Scale of x: float * y: float
+    | Skew of x: float * y: float
+    | ConcatMatrix of a: float * b: float * c: float * d: float * e: float * f: float  // CSS matrix(a,b,c,d,e,f)
+    | SetFillColor of Color
+    | SetStrokeColor of Color
+    | SetLineWidth of float
+    | SetStrokeCap of cap: string       // "butt", "round", "square"
+    | SetStrokeJoin of join: string     // "miter", "round", "bevel"
+    | SetStrokeDashArray of pattern: float list * offset: float
+    | SetOpacity of float
+    | SaveClip of x: float * y: float * w: float * h: float
+    | SaveClipPath of pathData: string  // Clip with SVG path
+    | RestoreClip
+    | FillRect of x: float * y: float * w: float * h: float
+    | StrokeRect of x: float * y: float * w: float * h: float
+    | FillRoundRect of x: float * y: float * w: float * h: float * radius: float
+    | FillRoundRectPerCorner of x: float * y: float * w: float * h: float * topLeft: float * topRight: float * bottomRight: float * bottomLeft: float
+    | StrokeRoundRect of x: float * y: float * w: float * h: float * radius: float
+    | DrawLine of x1: float * y1: float * x2: float * y2: float * style: LineStyle
+    | FillCircle of x: float * y: float * radius: float
+    | StrokeCircle of x: float * y: float * radius: float
+    | FillEllipse of cx: float * cy: float * rx: float * ry: float
+    | StrokeEllipse of cx: float * cy: float * rx: float * ry: float
+    | FillPolygon of points: (float * float) list
+    | StrokePolygon of points: (float * float) list
+    | StrokePolyline of points: (float * float) list
+    | FillPath of pathData: string * fillRule: FillRule  // SVG path d attribute
+    | FillPathWithLinearGradient of pathData: string * fillRule: FillRule * x1: float * y1: float * x2: float * y2: float * stops: (float * Color) list
+    | FillPathWithRadialGradient of pathData: string * fillRule: FillRule * cx: float * cy: float * r: float * fx: float * fy: float * stops: (float * Color) list
+    | StrokePath of pathData: string
+    | FillText of text: string * x: float * y: float
+    | SetFont of families: string list * size: float * weight: int * italic: bool
+    | DrawImage of x: float * y: float * w: float * h: float * bitmap: ImageBitmap
+    | DrawBoxShadow of x: float * y: float * w: float * h: float * offsetX: float * offsetY: float * blur: float * spread: float * color: Color * inset: bool * radius: float option
+    | DrawTextShadow of text: string * x: float * y: float * offsetX: float * offsetY: float * blur: float * color: Color
+    | FillLinearGradient of x: float * y: float * w: float * h: float * angle: float * stops: (float * Color) list * radius: float option * repeating: bool
+    | FillRadialGradient of x: float * y: float * w: float * h: float * stops: (float * Color) list * radius: float option * repeating: bool
+    | FillConicGradient of x: float * y: float * w: float * h: float * fromAngle: float * atX: float * atY: float * stops: (float * Color) list * radius: float option * repeating: bool
+    | SaveLayerWithFilters of x: float * y: float * w: float * h: float * filters: Filter list
+    // SVG-specific operations
+    | SaveLayerWithBlur of blurRadius: float  // feGaussianBlur
+    | FillPathWithPattern of pathData: string * fillRule: FillRule * patternOps: DrawOp list * patternWidth: float * patternHeight: float
+    | RestoreLayer

@@ -1,0 +1,122 @@
+/// Damage tracking: diff layout frames, compute dirty rectangles, clip painting
+module Browser.DamageTracker
+
+open Browser.MutableDom
+open Browser.IncrementalLayout
+open Browser.DrawOp
+open Browser.BoxModel
+
+/// Axis-aligned rectangle
+type Rect = { x: float; y: float; width: float; height: float }
+
+let unionRect (a: Rect) (b: Rect) : Rect =
+    let x = min a.x b.x
+    let y = min a.y b.y
+    let right = max (a.x + a.width) (b.x + b.width)
+    let bottom = max (a.y + a.height) (b.y + b.height)
+    { x = x; y = y; width = right - x; height = bottom - y }
+
+let intersects (a: Rect) (b: Rect) : bool =
+    a.x < b.x + b.width &&
+    a.x + a.width > b.x &&
+    a.y < b.y + b.height &&
+    a.y + a.height > b.y
+
+/// Collect all boxes with absolute screen positions and recomputed flag
+let rec collectAbsolute (box: MLayoutBox) (absX: float) (absY: float) : (NodeId * (Rect * bool)) list =
+    let x = absX + box.x
+    let y = absY + box.y
+    let thisRect = { x = x; y = y; width = box.width; height = box.height }
+    let childRects = box.children |> List.collect (fun c -> collectAbsolute c x y)
+    (box.nodeId, (thisRect, box.recomputed)) :: childRects
+
+/// Diff two layout trees, return dirty rectangles.
+/// oldRoot = None means first frame (everything dirty).
+let diffLayouts (oldRoot: MLayoutBox option) (newRoot: MLayoutBox) : Rect list =
+    let newBoxes = collectAbsolute newRoot 0.0 0.0 |> Map.ofList
+
+    match oldRoot with
+    | None ->
+        // First frame: entire page is dirty
+        [{ x = newRoot.x; y = newRoot.y; width = newRoot.width; height = newRoot.height }]
+    | Some oldRoot ->
+        let oldBoxes = collectAbsolute oldRoot 0.0 0.0 |> Map.ofList
+        let allIds = Set.union (oldBoxes |> Map.toSeq |> Seq.map fst |> Set.ofSeq)
+                               (newBoxes |> Map.toSeq |> Seq.map fst |> Set.ofSeq)
+
+        allIds |> Set.toList |> List.choose (fun id ->
+            match Map.tryFind id oldBoxes, Map.tryFind id newBoxes with
+            | Some (oldRect, _), Some (newRect, recomputed) when oldRect = newRect && not recomputed ->
+                None  // Unchanged geometry and not recomputed
+            | Some (oldRect, _), Some (newRect, _) ->
+                Some (unionRect oldRect newRect)  // Geometry changed or style recomputed
+            | None, Some (newRect, _) ->
+                Some newRect  // Added node
+            | Some (oldRect, _), None ->
+                Some oldRect  // Removed node
+            | None, None -> None
+        )
+
+/// Paint a layout tree, clipped to dirty rectangles.
+/// Skips subtrees entirely outside all dirty rects.
+let rec paintClipped (box: MLayoutBox) (dirtyRects: Rect list) (absX: float) (absY: float) : DrawOp list =
+    let x = absX + box.x
+    let y = absY + box.y
+    let thisRect = { x = x; y = y; width = box.width; height = box.height }
+
+    // Skip if entirely outside all dirty rects
+    if not (dirtyRects |> List.exists (intersects thisRect)) then
+        []
+    else
+        let ops = ResizeArray<DrawOp>()
+
+        // Background
+        match box.style.BackgroundColor with
+        | Some bg ->
+            ops.Add(SetFillColor bg)
+            ops.Add(FillRect(x, y, box.width, box.height))
+        | None -> ()
+
+        // Borders
+        let borders = box.style.BoxModel.Border
+        if borders.Top.Style <> NoBorder && borders.Top.Width > 0.0 then
+            ops.Add(SetStrokeColor borders.Top.Color)
+            ops.Add(SetLineWidth borders.Top.Width)
+            ops.Add(DrawLine(x, y, x + box.width, y, DrawOp.Solid))
+        if borders.Right.Style <> NoBorder && borders.Right.Width > 0.0 then
+            ops.Add(SetStrokeColor borders.Right.Color)
+            ops.Add(SetLineWidth borders.Right.Width)
+            ops.Add(DrawLine(x + box.width, y, x + box.width, y + box.height, DrawOp.Solid))
+        if borders.Bottom.Style <> NoBorder && borders.Bottom.Width > 0.0 then
+            ops.Add(SetStrokeColor borders.Bottom.Color)
+            ops.Add(SetLineWidth borders.Bottom.Width)
+            ops.Add(DrawLine(x, y + box.height, x + box.width, y + box.height, DrawOp.Solid))
+        if borders.Left.Style <> NoBorder && borders.Left.Width > 0.0 then
+            ops.Add(SetStrokeColor borders.Left.Color)
+            ops.Add(SetLineWidth borders.Left.Width)
+            ops.Add(DrawLine(x, y, x, y + box.height, DrawOp.Solid))
+
+        // Text content
+        match box.text with
+        | Some text ->
+            ops.Add(SetFillColor box.style.Color)
+            // Use default weight and style for damage tracker (simplified)
+            ops.Add(SetFont(box.style.FontFamily, box.style.FontSize, 400, false))  // FontFamily is now a list
+            ops.Add(FillText(text, x, y + box.style.FontSize))
+        | None -> ()
+
+        // Children (recursively, still clipped)
+        for child in box.children do
+            ops.AddRange(paintClipped child dirtyRects x y)
+
+        ops |> List.ofSeq
+
+/// Draw dirty rect outlines for visualization
+let paintDirtyRects (dirtyRects: Rect list) : DrawOp list =
+    dirtyRects |> List.collect (fun rect ->
+        [
+            SetStrokeColor (Color.rgba 255uy 0uy 0uy 200uy)
+            SetLineWidth 3.0
+            StrokeRect(rect.x, rect.y, rect.width, rect.height)
+        ]
+    )

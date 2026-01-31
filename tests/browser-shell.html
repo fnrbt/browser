@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #f0f0f0;
+      height: 600px;
+    }
+
+    .browser-chrome {
+      display: flex;
+      flex-direction: column;
+      height: 100%;
+      background: #dee1e6;
+    }
+
+    /* Tab Bar */
+    .tab-bar {
+      display: flex;
+      align-items: flex-end;
+      background: #dee1e6;
+      padding: 8px 8px 0;
+      gap: 2px;
+      height: 44px;
+    }
+
+    .tab {
+      display: flex;
+      align-items: center;
+      background: #c8ccd1;
+      padding: 8px 12px;
+      border-radius: 8px 8px 0 0;
+      gap: 8px;
+      height: 36px;
+      cursor: pointer;
+      min-width: 100px;
+      max-width: 200px;
+    }
+
+    .tab.active {
+      background: white;
+    }
+
+    .tab:hover:not(.active) {
+      background: #d4d7dc;
+    }
+
+    .tab-icon {
+      width: 16px;
+      height: 16px;
+      flex-shrink: 0;
+    }
+
+    .tab-title {
+      flex: 1;
+      font-size: 12px;
+      color: #333;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .tab-close {
+      width: 16px;
+      height: 16px;
+      flex-shrink: 0;
+      border-radius: 4px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .tab-close:hover {
+      background: rgba(0, 0, 0, 0.1);
+    }
+
+    .new-tab-btn {
+      width: 28px;
+      height: 28px;
+      border: none;
+      background: transparent;
+      border-radius: 50%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      margin-left: 4px;
+      margin-bottom: 4px;
+    }
+
+    .new-tab-btn:hover {
+      background: rgba(0, 0, 0, 0.1);
+    }
+
+    /* Toolbar */
+    .toolbar {
+      display: flex;
+      align-items: center;
+      background: white;
+      padding: 8px 12px;
+      gap: 8px;
+      border-bottom: 1px solid #dee1e6;
+    }
+
+    .nav-button {
+      width: 32px;
+      height: 32px;
+      border: none;
+      background: transparent;
+      border-radius: 50%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .nav-button:hover {
+      background: #e8e8e8;
+    }
+
+    .nav-button:active {
+      background: #d8d8d8;
+    }
+
+    .nav-button:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+
+    .nav-button:disabled:hover {
+      background: transparent;
+    }
+
+    .address-bar-container {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      background: #f0f0f0;
+      border-radius: 20px;
+      padding: 0 12px;
+      height: 36px;
+      gap: 8px;
+    }
+
+    .address-bar-container:focus-within {
+      background: white;
+      box-shadow: 0 0 0 2px #4285f4;
+    }
+
+    .lock-icon {
+      flex-shrink: 0;
+    }
+
+    .address-bar {
+      flex: 1;
+      border: none;
+      background: transparent;
+      font-size: 14px;
+      outline: none;
+      height: 100%;
+    }
+
+    .toolbar-button {
+      width: 32px;
+      height: 32px;
+      border: none;
+      background: transparent;
+      border-radius: 50%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .toolbar-button:hover {
+      background: #e8e8e8;
+    }
+
+    /* Viewport */
+    .viewport {
+      flex: 1;
+      background: white;
+      overflow: hidden;
+    }
+
+    .viewport iframe {
+      width: 100%;
+      height: 100%;
+      border: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="browser-chrome">
+    <!-- Tab Bar -->
+    <div class="tab-bar">
+      <div class="tab active">
+        <!-- Favicon placeholder -->
+        <svg class="tab-icon" viewBox="0 0 16 16">
+          <circle cx="8" cy="8" r="6" fill="#4285f4"/>
+        </svg>
+        <span class="tab-title">Example Domain</span>
+        <!-- Close button -->
+        <div class="tab-close">
+          <svg width="12" height="12" viewBox="0 0 12 12">
+            <path d="M3 3L9 9M9 3L3 9" stroke="#666" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+        </div>
+      </div>
+      <div class="tab">
+        <svg class="tab-icon" viewBox="0 0 16 16">
+          <rect x="3" y="3" width="10" height="10" fill="#ccc" rx="2"/>
+        </svg>
+        <span class="tab-title">New Tab</span>
+        <div class="tab-close">
+          <svg width="12" height="12" viewBox="0 0 12 12">
+            <path d="M3 3L9 9M9 3L3 9" stroke="#666" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+        </div>
+      </div>
+      <button class="new-tab-btn">
+        <svg width="16" height="16" viewBox="0 0 16 16">
+          <path d="M8 3V13M3 8H13" stroke="#666" stroke-width="1.5" stroke-linecap="round"/>
+        </svg>
+      </button>
+    </div>
+
+    <!-- Toolbar -->
+    <div class="toolbar">
+      <!-- Back -->
+      <button class="nav-button" disabled>
+        <svg width="20" height="20" viewBox="0 0 20 20">
+          <path d="M12 4L6 10L12 16" stroke="#333" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </button>
+      <!-- Forward -->
+      <button class="nav-button" disabled>
+        <svg width="20" height="20" viewBox="0 0 20 20">
+          <path d="M8 4L14 10L8 16" stroke="#333" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </button>
+      <!-- Refresh -->
+      <button class="nav-button">
+        <svg width="20" height="20" viewBox="0 0 20 20">
+          <path d="M4 10C4 6.68629 6.68629 4 10 4C12.5 4 14.5 5.5 15.5 7.5M16 10C16 13.3137 13.3137 16 10 16C7.5 16 5.5 14.5 4.5 12.5" stroke="#333" stroke-width="2" fill="none" stroke-linecap="round"/>
+          <path d="M15 4V8H11" stroke="#333" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </button>
+      <!-- Home -->
+      <button class="nav-button">
+        <svg width="20" height="20" viewBox="0 0 20 20">
+          <path d="M3 10L10 3L17 10" stroke="#333" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M5 10V16H8V12H12V16H15V10" stroke="#333" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </button>
+
+      <!-- Address Bar -->
+      <div class="address-bar-container">
+        <svg class="lock-icon" width="16" height="16" viewBox="0 0 16 16">
+          <rect x="3" y="7" width="10" height="7" rx="1" fill="#666"/>
+          <path d="M5 7V5C5 3.34315 6.34315 2 8 2C9.65685 2 11 3.34315 11 5V7" stroke="#666" stroke-width="1.5" fill="none"/>
+        </svg>
+        <input class="address-bar" type="text" value="https://example.com" />
+      </div>
+
+      <!-- Bookmark -->
+      <button class="toolbar-button">
+        <svg width="20" height="20" viewBox="0 0 20 20">
+          <path d="M10 3L12.2 7.5L17 8.2L13.5 11.6L14.4 16.4L10 14L5.6 16.4L6.5 11.6L3 8.2L7.8 7.5L10 3Z" stroke="#333" stroke-width="1.5" fill="none" stroke-linejoin="round"/>
+        </svg>
+      </button>
+      <!-- Menu -->
+      <button class="toolbar-button">
+        <svg width="20" height="20" viewBox="0 0 20 20">
+          <circle cx="10" cy="4" r="1.5" fill="#333"/>
+          <circle cx="10" cy="10" r="1.5" fill="#333"/>
+          <circle cx="10" cy="16" r="1.5" fill="#333"/>
+        </svg>
+      </button>
+    </div>
+
+    <!-- Viewport with iframe -->
+    <div class="viewport">
+      <iframe src="content.html"></iframe>
+    </div>
+  </div>
+</body>
+</html>

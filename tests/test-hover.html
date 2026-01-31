@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html>
+<head>
+    <style>
+        body {
+            padding: 20px;
+            font-family: Arial, sans-serif;
+        }
+
+        h1 {
+            color: #2c3e50;
+            text-shadow: 2px 2px 4px rgba(0,0,0,0.3);
+        }
+
+        .button {
+            display: block;
+            width: 200px;
+            height: 50px;
+            background: #3498db;
+            color: white;
+            margin: 10px;
+            padding: 15px;
+            border-radius: 5px;
+            box-shadow: 0 2px 4px rgba(0,0,0,0.2);
+        }
+
+        .button:hover {
+            background: #2980b9;
+            box-shadow: 0 4px 8px rgba(0,0,0,0.3);
+        }
+
+        .card {
+            width: 300px;
+            height: 100px;
+            background: #ecf0f1;
+            margin: 10px;
+            padding: 20px;
+            border-radius: 8px;
+            box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+        }
+
+        .card:hover {
+            background: #bdc3c7;
+            box-shadow: 0 8px 16px rgba(0,0,0,0.2);
+        }
+
+        .link {
+            color: #3498db;
+        }
+
+        .link:hover {
+            color: #e74c3c;
+        }
+
+        .interactive-box {
+            width: 150px;
+            height: 150px;
+            background: #2ecc71;
+            margin: 10px;
+            opacity: 0.8;
+        }
+
+        .interactive-box:hover {
+            background: #27ae60;
+            opacity: 1.0;
+        }
+
+        .with-border {
+            width: 200px;
+            height: 60px;
+            background: #9b59b6;
+            margin: 10px;
+            padding: 10px;
+        }
+
+        .with-border:hover {
+            background: #8e44ad;
+        }
+    </style>
+</head>
+<body>
+    <h1>Interactive :hover Demo</h1>
+
+    <div class="button">Hover over me!</div>
+    <div class="button">Click me (hover first)</div>
+
+    <div class="card">
+        <span>Card with hover effect</span>
+        <p style="font-size: 14px; color: #7f8c8d">Watch the shadow grow</p>
+    </div>
+
+    <div class="card">
+        <span>Another hoverable card</span>
+    </div>
+
+    <div style="margin: 20px">
+        <span class="link">Hover this link text</span>
+    </div>
+
+    <div class="interactive-box"></div>
+
+    <div class="with-border">Purple box</div>
+</body>
+</html>

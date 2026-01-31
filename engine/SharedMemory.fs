@@ -1,0 +1,204 @@
+/// Shared memory ring buffer for JS ↔ Browser IPC
+/// Uses Memory<byte> for safe memory access
+module Browser.SharedMemory
+
+open System
+open System.Threading
+open System.Runtime.InteropServices
+
+/// Ring buffer header layout (64 bytes, cache-line aligned)
+/// Offset 0:  Head (int64) - Write position (producer)
+/// Offset 8:  Tail (int64) - Read position (consumer)
+/// Offset 16: Capacity (int64) - Buffer size
+/// NOTE: Ring buffer is fire-and-forget only. Sync calls use delegates.
+[<Literal>]
+let HEADER_SIZE = 64
+
+[<Literal>]
+let DEFAULT_RING_SIZE = 64 * 1024  // 64KB
+
+/// Message header layout (8 bytes) - simplified, no response tracking
+/// Offset 0: MsgType (uint16)
+/// Offset 2: Reserved (uint16)
+/// Offset 4: PayloadLen (uint32)
+[<Literal>]
+let MSG_HEADER_SIZE = 8
+
+/// Shared memory region containing two ring buffers
+type SharedRegion = {
+    /// The underlying memory buffer
+    Buffer: byte[]
+    /// Memory span over the buffer
+    Memory: Memory<byte>
+    /// JS → Browser ring header offset
+    JsToBrowserHeaderOffset: int
+    /// JS → Browser ring data offset
+    JsToBrowserDataOffset: int
+    /// Browser → JS ring header offset
+    BrowserToJsHeaderOffset: int
+    /// Browser → JS ring data offset
+    BrowserToJsDataOffset: int
+    /// Ring capacity (same for both rings)
+    RingCapacity: int
+}
+
+/// Create a shared memory region with two ring buffers
+let create (ringSize: int) : SharedRegion =
+    // Layout:
+    // [0..64)       - JS→Browser header
+    // [64..64+ringSize) - JS→Browser data
+    // [64+ringSize..128+ringSize) - Browser→JS header
+    // [128+ringSize..128+2*ringSize) - Browser→JS data
+    let totalSize = HEADER_SIZE * 2 + ringSize * 2
+    let buffer = Array.zeroCreate<byte> totalSize
+
+    let region = {
+        Buffer = buffer
+        Memory = Memory(buffer)
+        JsToBrowserHeaderOffset = 0
+        JsToBrowserDataOffset = HEADER_SIZE
+        BrowserToJsHeaderOffset = HEADER_SIZE + ringSize
+        BrowserToJsDataOffset = HEADER_SIZE * 2 + ringSize
+        RingCapacity = ringSize
+    }
+
+    // Initialize headers
+    let span = region.Memory.Span
+
+    // JS→Browser header
+    let mutable zero = 0L
+    let mutable capacity = int64 ringSize
+    MemoryMarshal.Write(span.Slice(0), &zero)         // Head
+    MemoryMarshal.Write(span.Slice(8), &zero)         // Tail
+    MemoryMarshal.Write(span.Slice(16), &capacity)    // Capacity
+
+    // Browser→JS header
+    let b2jHeader = HEADER_SIZE + ringSize
+    MemoryMarshal.Write(span.Slice(b2jHeader), &zero)         // Head
+    MemoryMarshal.Write(span.Slice(b2jHeader + 8), &zero)     // Tail
+    MemoryMarshal.Write(span.Slice(b2jHeader + 16), &capacity) // Capacity
+
+    region
+
+/// Read int64 from memory with memory barrier
+let inline readInt64 (span: Span<byte>) (offset: int) : int64 =
+    Thread.MemoryBarrier()
+    MemoryMarshal.Read<int64>(span.Slice(offset))
+
+/// Write int64 to memory with memory barrier
+let inline writeInt64 (span: Span<byte>) (offset: int) (value: int64) =
+    let mutable v = value
+    MemoryMarshal.Write(span.Slice(offset), &v)
+    Thread.MemoryBarrier()
+
+/// Get number of bytes available to read from ring
+let ringReadable (span: Span<byte>) (headerOffset: int) : int =
+    let head = readInt64 span headerOffset
+    let tail = readInt64 span (headerOffset + 8)
+    let capacity = MemoryMarshal.Read<int64>(span.Slice(headerOffset + 16))
+    int ((head - tail) &&& (capacity - 1L))
+
+/// Get number of bytes available to write to ring
+let ringAvailable (span: Span<byte>) (headerOffset: int) : int =
+    let head = readInt64 span headerOffset
+    let tail = readInt64 span (headerOffset + 8)
+    let capacity = MemoryMarshal.Read<int64>(span.Slice(headerOffset + 16))
+    int ((capacity - 1L) - ((head - tail) &&& (capacity - 1L)))
+
+/// Read bytes from ring buffer
+let ringRead (region: SharedRegion) (headerOffset: int) (dataOffset: int) (len: int) : byte[] option =
+    let span = region.Memory.Span
+
+    if len > ringReadable span headerOffset then
+        None
+    else
+        let tail = readInt64 span (headerOffset + 8)
+        let capacity = int64 region.RingCapacity
+        let mask = capacity - 1L
+        let readPos = int (tail &&& mask)
+
+        let data = Array.zeroCreate<byte> len
+        let firstPart = min len (region.RingCapacity - readPos)
+
+        // Copy first part (may wrap)
+        span.Slice(dataOffset + readPos, firstPart).CopyTo(Span(data, 0, firstPart))
+
+        // Copy second part if wrapped
+        if firstPart < len then
+            span.Slice(dataOffset, len - firstPart).CopyTo(Span(data, firstPart, len - firstPart))
+
+        // Update tail
+        writeInt64 span (headerOffset + 8) (tail + int64 len)
+
+        Some data
+
+/// Write bytes to ring buffer
+let ringWrite (region: SharedRegion) (headerOffset: int) (dataOffset: int) (data: byte[]) : bool =
+    let span = region.Memory.Span
+    let len = data.Length
+
+    if len > ringAvailable span headerOffset then
+        false
+    else
+        let head = readInt64 span headerOffset
+        let capacity = int64 region.RingCapacity
+        let mask = capacity - 1L
+        let writePos = int (head &&& mask)
+
+        let firstPart = min len (region.RingCapacity - writePos)
+
+        // Copy first part (may wrap)
+        ReadOnlySpan(data, 0, firstPart).CopyTo(span.Slice(dataOffset + writePos, firstPart))
+
+        // Copy second part if wrapped
+        if firstPart < len then
+            ReadOnlySpan(data, firstPart, len - firstPart).CopyTo(span.Slice(dataOffset, len - firstPart))
+
+        // Update head
+        writeInt64 span headerOffset (head + int64 len)
+
+        true
+
+/// Read from JS→Browser ring
+let readFromJs (region: SharedRegion) (len: int) : byte[] option =
+    ringRead region region.JsToBrowserHeaderOffset region.JsToBrowserDataOffset len
+
+/// Write to Browser→JS ring
+let writeToJs (region: SharedRegion) (data: byte[]) : bool =
+    ringWrite region region.BrowserToJsHeaderOffset region.BrowserToJsDataOffset data
+
+/// Check if there's data available from JS
+let hasDataFromJs (region: SharedRegion) : bool =
+    ringReadable region.Memory.Span region.JsToBrowserHeaderOffset > 0
+
+/// Peek at message header without consuming (returns msgType, payloadLen)
+let peekMessageHeader (region: SharedRegion) : (uint16 * uint32) option =
+    let span = region.Memory.Span
+    let headerOffset = region.JsToBrowserHeaderOffset
+
+    if ringReadable span headerOffset < MSG_HEADER_SIZE then
+        None
+    else
+        let tail = readInt64 span (headerOffset + 8)
+        let capacity = int64 region.RingCapacity
+        let mask = capacity - 1L
+        let readPos = int (tail &&& mask)
+        let dataOffset = region.JsToBrowserDataOffset
+
+        // Read header bytes (handle wrap)
+        let headerBytes = Array.zeroCreate<byte> MSG_HEADER_SIZE
+        let firstPart = min MSG_HEADER_SIZE (region.RingCapacity - readPos)
+        span.Slice(dataOffset + readPos, firstPart).CopyTo(Span(headerBytes, 0, firstPart))
+        if firstPart < MSG_HEADER_SIZE then
+            span.Slice(dataOffset, MSG_HEADER_SIZE - firstPart).CopyTo(Span(headerBytes, firstPart, MSG_HEADER_SIZE - firstPart))
+
+        let headerSpan = ReadOnlySpan(headerBytes)
+        let msgType = MemoryMarshal.Read<uint16>(headerSpan)
+        let payloadLen = MemoryMarshal.Read<uint32>(headerSpan.Slice(4))
+
+        Some (msgType, payloadLen)
+
+/// Get the raw pointer to the shared memory (for passing to JS)
+let getPointer (region: SharedRegion) : nativeint =
+    let handle = GCHandle.Alloc(region.Buffer, GCHandleType.Pinned)
+    handle.AddrOfPinnedObject()
