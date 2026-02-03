@@ -72,7 +72,7 @@ type WasmHost() =
             let cpsProg = Js.IR.CpsConvert.convertModule anfProg
             let linearProg = Js.IR.Linearity.linearizeProgram cpsProg
             let lowProg = Js.IR.LowerToLowIR.lowerProgram linearProg
-            let code = Js.IR.LowCodeGen.compileProgramToBytes backend lowProg
+            let code = Js.IR.LowCodeGen.compileProgramToBytes backend Js.IR.Types.BuiltinRegistry.empty lowProg
             let mainAddr = jit.WriteCode(code)
 
             // Build function table
