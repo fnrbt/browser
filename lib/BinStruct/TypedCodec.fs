@@ -219,9 +219,20 @@ let encode<'T> (value: 'T) : byte[] =
     let fmt = buildFormat<'T> ()
     let encodeRules = getEncodeRules<'T> ()
     let allFields = recordToMap value
-    // Only include fields that are NOT computed on encode (virtual fields and given wire fields)
+    // Only include fields that are NOT computed on encode AND NOT literals
+    // Lit-annotated fields should be seeded from their Lit attribute, not from the record value
     let computedTargets = encodeRules |> List.map (fun r -> r.Target) |> Set.ofList
-    let initial = allFields |> Map.filter (fun k _ -> not (Set.contains k computedTargets))
+    let litFields =
+        fmt.Fields
+        |> List.choose (fun f ->
+            match f.Source with
+            | Literal _ -> Some f.Name
+            | _ -> None)
+        |> Set.ofList
+    let initial =
+        allFields
+        |> Map.filter (fun k _ ->
+            not (Set.contains k computedTargets) && not (Set.contains k litFields))
     let resolved = applyComputes encodeRules initial
     write fmt resolved
 
