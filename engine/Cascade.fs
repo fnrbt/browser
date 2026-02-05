@@ -133,6 +133,25 @@ let indexStylesheet (stylesheet: StyleSheet) : IndexedStylesheet =
         MediaRules = List.rev mediaRules
     }
 
+/// Extract @keyframes rules into a lookup map: name -> sorted (percentage, declarations) list
+let extractKeyframes (stylesheet: CssParser.StyleSheet) : Map<string, (float * CssParser.Declaration list) list> =
+    stylesheet
+    |> List.choose (function
+        | CssParser.KeyframesRule kr -> Some kr
+        | _ -> None)
+    |> List.fold (fun acc kr ->
+        let frames =
+            kr.Keyframes
+            |> List.collect (fun kf ->
+                let pcts = kf.Selectors |> List.map (function
+                    | CssParser.From -> 0.0
+                    | CssParser.To -> 100.0
+                    | CssParser.Percentage p -> p)
+                pcts |> List.map (fun pct -> (pct, kf.Declarations)))
+            |> List.sortBy fst
+        Map.add kr.Name frames acc
+    ) Map.empty
+
 // ============================================================================
 // Style Sharing - Cache identical styles to reduce memory
 // ============================================================================
@@ -2467,30 +2486,67 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | _ -> None
         OutlineOffset = get "outline-offset" |> Option.bind parseLength
 
-        // CSS Animations (simplified - just parse animation-name for now)
+        // CSS Animations
         Animation =
             match get "animation-name" with
             | Some (Keyword "none") -> None
             | Some (Keyword name) ->
-                // TODO: Parse full animation shorthand and other properties
-                let duration =
-                    match get "animation-duration" with
-                    | Some (Keyword s) when s.EndsWith("s") ->
-                        match System.Double.TryParse(s.Substring(0, s.Length - 1)) with
-                        | (true, v) -> v * 1000.0  // Convert seconds to milliseconds
-                        | _ -> 0.0
+                let parseDuration (v: Value option) =
+                    match v with
                     | Some (Keyword s) when s.EndsWith("ms") ->
                         match System.Double.TryParse(s.Substring(0, s.Length - 2)) with
                         | (true, v) -> v
                         | _ -> 0.0
+                    | Some (Keyword s) when s.EndsWith("s") ->
+                        match System.Double.TryParse(s.Substring(0, s.Length - 1)) with
+                        | (true, v) -> v * 1000.0
+                        | _ -> 0.0
                     | _ -> 0.0
 
-                let timing = Style.Ease  // Default timing
-                let delay = 0.0  // Default delay
-                let iterationCount = Some 1.0  // Default: run once
-                let direction = Style.AnimationNormal
-                let fillMode = Style.AnimationNone
-                let playState = Style.AnimationRunning
+                let duration = parseDuration (get "animation-duration")
+
+                let timing =
+                    match get "animation-timing-function" with
+                    | Some (Keyword "linear") -> Style.Linear
+                    | Some (Keyword "ease") -> Style.Ease
+                    | Some (Keyword "ease-in") -> Style.EaseIn
+                    | Some (Keyword "ease-out") -> Style.EaseOut
+                    | Some (Keyword "ease-in-out") -> Style.EaseInOut
+                    | _ -> Style.Ease
+
+                let delay = parseDuration (get "animation-delay")
+
+                let iterationCount =
+                    match get "animation-iteration-count" with
+                    | Some (Keyword "infinite") -> None
+                    | Some (Length (n, _)) -> Some n
+                    | Some (Keyword s) ->
+                        match System.Double.TryParse(s) with
+                        | (true, n) -> Some n
+                        | _ -> Some 1.0
+                    | _ -> Some 1.0
+
+                let direction =
+                    match get "animation-direction" with
+                    | Some (Keyword "normal") -> Style.AnimationNormal
+                    | Some (Keyword "reverse") -> Style.AnimationReverse
+                    | Some (Keyword "alternate") -> Style.AnimationAlternate
+                    | Some (Keyword "alternate-reverse") -> Style.AnimationAlternateReverse
+                    | _ -> Style.AnimationNormal
+
+                let fillMode =
+                    match get "animation-fill-mode" with
+                    | Some (Keyword "none") -> Style.AnimationNone
+                    | Some (Keyword "forwards") -> Style.AnimationForwards
+                    | Some (Keyword "backwards") -> Style.AnimationBackwards
+                    | Some (Keyword "both") -> Style.AnimationBoth
+                    | _ -> Style.AnimationNone
+
+                let playState =
+                    match get "animation-play-state" with
+                    | Some (Keyword "running") -> Style.AnimationRunning
+                    | Some (Keyword "paused") -> Style.AnimationPaused
+                    | _ -> Style.AnimationRunning
 
                 Some [{
                     Name = name

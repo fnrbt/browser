@@ -1742,11 +1742,45 @@ and private parseMediaRule state =
 
     MediaRule { Query = query.Trim(); Rules = rules }
 
+and private parseKeyframesRule state =
+    let name = match ParserCombinators.advance state with
+               | Some (TIdent s) -> s
+               | Some (TString s) -> s
+               | _ -> ""
+    expect state TLBrace
+    let keyframes = manyUntil state TRBrace (fun s ->
+        let mutable selectors = []
+        while not (check s TLBrace) && not (check s TEof) do
+            match ParserCombinators.peek s with
+            | Some (TIdent "from") ->
+                ParserCombinators.advance s |> ignore
+                selectors <- From :: selectors
+            | Some (TIdent "to") ->
+                ParserCombinators.advance s |> ignore
+                selectors <- To :: selectors
+            | Some (TNumber n) ->
+                ParserCombinators.advance s |> ignore
+                matchTok s TPercent |> ignore
+                selectors <- Percentage n :: selectors
+            | Some TComma ->
+                ParserCombinators.advance s |> ignore
+            | _ ->
+                ParserCombinators.advance s |> ignore
+        expect s TLBrace
+        let decls = parseDeclarations s
+        expect s TRBrace
+        { Selectors = List.rev selectors; Declarations = decls })
+    expect state TRBrace
+    KeyframesRule { Name = name; Keyframes = keyframes }
+
 and private parseStyleSheetItem state =
     match ParserCombinators.peek state with
     | Some (TAtKeyword "media") ->
         ParserCombinators.advance state |> ignore
         Some (parseMediaRule state)
+    | Some (TAtKeyword "keyframes") | Some (TAtKeyword "-webkit-keyframes") ->
+        ParserCombinators.advance state |> ignore
+        Some (parseKeyframesRule state)
     | Some (TAtKeyword _) ->
         // Skip other @-rules
         ParserCombinators.advance state |> ignore

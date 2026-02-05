@@ -38,6 +38,21 @@ type ActiveTransition = {
     StartTime: float  // ms from Stopwatch
 }
 
+/// Active CSS animation for a node
+type ActiveAnimation = {
+    NodeId: MutableDom.NodeId
+    AnimationName: string
+    Keyframes: (float * Style.Style) list  // (percentage, resolved style) — sorted
+    BaseStyle: Style.Style
+    Duration: float
+    Delay: float
+    Timing: Style.TransitionTiming
+    IterationCount: float option   // None = infinite
+    Direction: Style.AnimationDirection
+    FillMode: Style.AnimationFillMode
+    StartTime: float
+}
+
 /// Browser state
 type BrowserState = {
     mutable DomRoot: DomNode
@@ -76,6 +91,11 @@ type BrowserState = {
     mutable DocumentTitle: string
     // CSS Transitions
     ActiveTransitions: ResizeArray<ActiveTransition>
+    // CSS Animations
+    ActiveAnimations: ResizeArray<ActiveAnimation>
+    mutable KeyframeMap: Map<string, (float * CssParser.Declaration list) list>
+    // Dirty-rect tracking
+    mutable PrevLayoutRoot: MLayoutBox option
 }
 
 /// Generate debug draw ops showing layout box boundaries
@@ -136,7 +156,70 @@ let createState (html: string) (css: string) (width: int) (height: int) =
         LastClickPos = (0, 0)
         DocumentTitle = ""
         ActiveTransitions = ResizeArray<ActiveTransition>()
+        ActiveAnimations = ResizeArray<ActiveAnimation>()
+        KeyframeMap = Cascade.extractKeyframes stylesheet
+        PrevLayoutRoot = None
     }
+
+/// Find bounding keyframes for a given percentage
+let findBoundingKeyframes (pct: float) (kfs: (float * Style.Style) list) =
+    let mutable before = List.head kfs
+    let mutable after = List.last kfs
+    for kf in kfs do
+        if fst kf <= pct then before <- kf
+    for kf in List.rev kfs do
+        if fst kf >= pct then after <- kf
+    (before, after)
+
+/// Calculate the animated style at the current time
+let animateStyle (anim: ActiveAnimation) (now: float) : Style.Style option =
+    let elapsed = now - anim.StartTime - anim.Delay
+    if elapsed < 0.0 then
+        match anim.FillMode with
+        | Style.AnimationBackwards | Style.AnimationBoth ->
+            Some (snd anim.Keyframes.[0])
+        | _ -> None
+    elif anim.Duration <= 0.0 then None
+    else
+        let totalIter = elapsed / anim.Duration
+        let maxIter = anim.IterationCount |> Option.defaultValue infinity
+        if totalIter >= maxIter then
+            match anim.FillMode with
+            | Style.AnimationForwards | Style.AnimationBoth ->
+                Some (snd (List.last anim.Keyframes))
+            | _ -> None
+        else
+            let frac = totalIter - floor totalIter
+            let pct =
+                match anim.Direction with
+                | Style.AnimationNormal -> frac * 100.0
+                | Style.AnimationReverse -> (1.0 - frac) * 100.0
+                | Style.AnimationAlternate ->
+                    if int (floor totalIter) % 2 = 0 then frac * 100.0
+                    else (1.0 - frac) * 100.0
+                | Style.AnimationAlternateReverse ->
+                    if int (floor totalIter) % 2 = 0 then (1.0 - frac) * 100.0
+                    else frac * 100.0
+            let (bPct, bStyle), (aPct, aStyle) = findBoundingKeyframes pct anim.Keyframes
+            let local = if aPct = bPct then 1.0
+                        else (pct - bPct) / (aPct - bPct)
+            let eased = Transition.applyEasing anim.Timing local
+            Some (Transition.interpolateStyle bStyle aStyle "all" eased Style.Linear)
+
+/// Detect style changes between previous and current layout, starting transitions
+let detectTransitions (state: BrowserState) (prevStyles: Map<MutableDom.NodeId, Style.Style>) =
+    let now = state.Stopwatch.Elapsed.TotalMilliseconds
+    for KeyValue(nodeId, oldStyle) in prevStyles do
+        match Map.tryFind nodeId state.LayoutBoxMap with
+        | Some newBox when newBox.style <> oldStyle ->
+            match newBox.style.Transition with
+            | Some transitions when not transitions.IsEmpty ->
+                state.ActiveTransitions.RemoveAll(fun t -> t.NodeId = nodeId) |> ignore
+                state.ActiveTransitions.Add({
+                    NodeId = nodeId; StartStyle = oldStyle
+                    EndStyle = newBox.style; StartTime = now })
+            | _ -> ()
+        | _ -> ()
 
 /// Build a map from nodeId to MLayoutBox by walking the layout tree
 let rec private buildLayoutBoxMap (box: MLayoutBox) (acc: Map<MutableDom.NodeId, MLayoutBox>) : Map<MutableDom.NodeId, MLayoutBox> =
@@ -157,21 +240,53 @@ let updateLayout (state: BrowserState) =
     let ctx = Units.Context.defaults
     // Merge base stylesheet with dynamic stylesheets
     let mergedStylesheet = state.Stylesheet @ (state.DynamicStylesheets |> List.concat)
+    state.KeyframeMap <- Cascade.extractKeyframes mergedStylesheet
     let (layoutBox, newCache) = layoutRoot state.DomRoot (float state.Width) (float state.Height) mergedStylesheet ctx state.LayoutCache state.Stats
     state.LayoutRoot <- layoutBox
     state.LayoutCache <- newCache
     state.LayoutBoxMap <- buildLayoutBoxMap layoutBox Map.empty
+    // Track previous layout for dirty-rect optimization
+    state.PrevLayoutRoot <- Some state.LayoutRoot
     Paint.setScrollState state.ScrollState
     Paint.setFormValues state.FormValues
-    // Build transition style overrides
+
+    // Scan for new CSS animations
     let now = state.Stopwatch.Elapsed.TotalMilliseconds
-    let overrides =
-        state.ActiveTransitions
-        |> Seq.map (fun t ->
-            let elapsed = now - t.StartTime
-            let interpolated = Transition.interpolateAtTime t.StartStyle t.EndStyle elapsed
-            (t.NodeId, interpolated))
-        |> Map.ofSeq
+    for KeyValue(nodeId, box) in state.LayoutBoxMap do
+        match box.style.Animation with
+        | Some anims ->
+            for anim in anims do
+                if anim.Name <> "" && anim.PlayState = Style.AnimationRunning &&
+                   not (state.ActiveAnimations |> Seq.exists (fun a ->
+                       a.NodeId = nodeId && a.AnimationName = anim.Name)) then
+                    match Map.tryFind anim.Name state.KeyframeMap with
+                    | Some frames when not frames.IsEmpty ->
+                        let resolved = frames |> List.map (fun (pct, decls) ->
+                            let kfComputed = decls |> List.fold (fun acc d ->
+                                Map.add d.Property d.Value acc) Map.empty
+                            (pct, Cascade.valueToStyle ctx kfComputed))
+                        state.ActiveAnimations.Add({
+                            NodeId = nodeId; AnimationName = anim.Name
+                            Keyframes = resolved; BaseStyle = box.style
+                            Duration = anim.Duration; Delay = anim.Delay
+                            Timing = anim.Timing
+                            IterationCount = anim.IterationCount
+                            Direction = anim.Direction
+                            FillMode = anim.FillMode
+                            StartTime = now })
+                    | _ -> ()
+        | None -> ()
+
+    // Build style overrides: animation overrides first, then transition overrides win
+    let mutable overrides = Map.empty
+    for anim in state.ActiveAnimations do
+        match animateStyle anim now with
+        | Some s -> overrides <- Map.add anim.NodeId s overrides
+        | None -> ()
+    for t in state.ActiveTransitions do
+        let elapsed = now - t.StartTime
+        let interpolated = Transition.interpolateAtTime t.StartStyle t.EndStyle elapsed
+        overrides <- Map.add t.NodeId interpolated overrides
     Paint.setStyleOverrides overrides
     state.DrawOps <- Paint.paint layoutBox
 
@@ -389,19 +504,7 @@ let processEvent (state: BrowserState) (event: BrowserEvent) =
         let hoverChanged = Interactive.updateHoverState (float x) (float y) state.LayoutRoot state.DomRoot
         if hoverChanged then
             updateLayout state  // recomputes styles
-            let now = state.Stopwatch.Elapsed.TotalMilliseconds
-            // Detect style changes and start transitions
-            for KeyValue(nodeId, oldStyle) in prevStyles do
-                match Map.tryFind nodeId state.LayoutBoxMap with
-                | Some newBox when newBox.style <> oldStyle ->
-                    match newBox.style.Transition with
-                    | Some transitions when not transitions.IsEmpty ->
-                        state.ActiveTransitions.RemoveAll(fun t -> t.NodeId = nodeId) |> ignore
-                        state.ActiveTransitions.Add({
-                            NodeId = nodeId; StartStyle = oldStyle
-                            EndStyle = newBox.style; StartTime = now })
-                    | _ -> ()
-                | _ -> ()
+            detectTransitions state prevStyles
             state.NeedsRender <- true
 
     | MouseDown (x, y, button, mods) ->
@@ -964,10 +1067,17 @@ type BrowserForm(html: string, css: string) as this =
                                 |> ignore
                             | None -> ()
                         | _ ->
+                            // Snapshot styles of transition-enabled nodes before mutation
+                            let prevStyles =
+                                state.LayoutBoxMap
+                                |> Map.filter (fun _ box -> box.style.Transition.IsSome)
+                                |> Map.map (fun _ box -> box.style)
                             // Delegate to standard NativeBridge processing
                             NativeBridge.processMessage handles msgType payload
                             // DOM mutations mark nodes dirty — trigger re-layout/paint
                             if state.DomRoot.dirty || state.DomRoot.subtreeDirty then
+                                updateLayout state
+                                detectTransitions state prevStyles
                                 state.NeedsRender <- true
                     | None -> ()
                 | None -> ()
@@ -1009,15 +1119,40 @@ type BrowserForm(html: string, css: string) as this =
         // Process timers
         this.ProcessTimers()
 
-        // Tick CSS transitions
+        // Tick CSS transitions — fire transitionend for completed ones
         let now = state.Stopwatch.Elapsed.TotalMilliseconds
-        state.ActiveTransitions.RemoveAll(fun t ->
+        let completedTransitions = state.ActiveTransitions |> Seq.filter (fun t ->
             let maxDur =
                 t.EndStyle.Transition |> Option.defaultValue []
                 |> List.map (fun tr -> tr.Duration + tr.Delay)
                 |> (fun ds -> if ds.IsEmpty then 0.0 else List.max ds)
-            now - t.StartTime >= maxDur) |> ignore
+            now - t.StartTime >= maxDur) |> Seq.toList
+        for t in completedTransitions do
+            let eid = allocEventId state
+            dispatchDomEvent state t.NodeId "transitionend" eid (fun tH ctH ->
+                NativeBridge.sendCustomEvent state.SharedRegion.Value eid tH ctH "transitionend" "")
+            |> ignore
+        state.ActiveTransitions.RemoveAll(fun t ->
+            completedTransitions |> List.exists (fun c -> c.NodeId = t.NodeId && c.StartTime = t.StartTime)) |> ignore
         if state.ActiveTransitions.Count > 0 then
+            state.NeedsRender <- true
+
+        // Tick CSS animations — fire animationend for completed finite ones
+        let isAnimComplete (a: ActiveAnimation) =
+            match a.IterationCount with
+            | Some count ->
+                let totalDur = a.Duration * count + a.Delay
+                now - a.StartTime >= totalDur
+            | None -> false
+        let completedAnimations = state.ActiveAnimations |> Seq.filter isAnimComplete |> Seq.toList
+        for a in completedAnimations do
+            let eid = allocEventId state
+            dispatchDomEvent state a.NodeId "animationend" eid (fun tH ctH ->
+                NativeBridge.sendCustomEvent state.SharedRegion.Value eid tH ctH "animationend" "")
+            |> ignore
+        state.ActiveAnimations.RemoveAll(fun a ->
+            completedAnimations |> List.exists (fun c -> c.NodeId = a.NodeId && c.AnimationName = a.AnimationName && c.StartTime = a.StartTime)) |> ignore
+        if state.ActiveAnimations.Count > 0 then
             state.NeedsRender <- true
 
         // Tick caret blink
