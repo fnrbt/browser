@@ -1261,15 +1261,35 @@ let computeStyle (cascaded: Map<string, Value>) (parentStyle: Map<string, Value>
         if Set.contains prop inheritedProperties then
             style <- Map.add prop value style
 
+    // Inherit custom properties (--*) from parent
+    for KeyValue(prop, value) in parentStyle do
+        if prop.StartsWith("--") then
+            style <- Map.add prop value style
+
     // Apply cascaded values (highest priority)
     for KeyValue(prop, value) in cascaded do
         style <- Map.add prop value style
 
     style
 
+/// Resolve var() references in a CSS Value
+let rec resolveVar (computed: Map<string, Value>) (v: Value) : Value =
+    match v with
+    | Var(name, fallback) ->
+        match Map.tryFind name computed with
+        | Some resolved -> resolveVar computed resolved
+        | None ->
+            match fallback with
+            | Some fb -> resolveVar computed fb
+            | None -> Keyword "unset"
+    | other -> other
+
 /// Convert CSS Value to Style properties with unit resolution
 let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Style =
-    let get key = Map.tryFind key computed
+    let get key =
+        match Map.tryFind key computed with
+        | Some v -> Some (resolveVar computed v)
+        | None -> None
 
     let parseLengthFromString (s: string) : Value option =
         // Parse "50px", "10em", "100%", etc. into Length (value, unit)

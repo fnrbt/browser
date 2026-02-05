@@ -5,6 +5,20 @@ open Browser.DrawOp
 open Browser.IncrementalLayout
 open SkiaSharp
 
+// --- Module-level mutable state (single-threaded event loop, matches Selection.fs pattern) ---
+
+/// Scroll state per node (set by InteractiveWindow before painting)
+let mutable scrollState: Map<Browser.MutableDom.NodeId, float * float> = Map.empty
+let setScrollState s = scrollState <- s
+
+/// Form values per node (set by InteractiveWindow before painting)
+let mutable formValues: Map<Browser.MutableDom.NodeId, string> = Map.empty
+let setFormValues v = formValues <- v
+
+/// Style overrides for active CSS transitions (set by InteractiveWindow before painting)
+let mutable styleOverrides: Map<Browser.MutableDom.NodeId, Browser.Style.Style> = Map.empty
+let setStyleOverrides s = styleOverrides <- s
+
 /// Parse SVG color value (basic support for named colors, hex, rgb)
 let parseSvgColor (s: string) : Color =
     let s = s.Trim().ToLowerInvariant()
@@ -469,28 +483,36 @@ let applyFilter (ops: ResizeArray<DrawOp>) (attrs: Map<string, string>) (defs: S
 let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (parentTag: string option) (childIndex: int) (svgCtx: SvgContext) : DrawOp list =
     let ops = ResizeArray<DrawOp>()
 
+    // Apply transition style overrides for visual properties
+    let style =
+        if box.nodeId > 0 then
+            match Map.tryFind box.nodeId styleOverrides with
+            | Some s -> s
+            | None -> box.style
+        else box.style
+
     // Calculate base position
     let baseX = absX + box.x
     let baseY = absY + box.y
 
     // Apply CSS positioning offsets
     let (x, y) =
-        match box.style.Position with
+        match style.Position with
         | Style.Relative ->
             // Relative: offset from normal position
-            let offsetX = box.style.Left |> Option.defaultValue 0.0
-            let offsetY = box.style.Top |> Option.defaultValue 0.0
+            let offsetX = style.Left |> Option.defaultValue 0.0
+            let offsetY = style.Top |> Option.defaultValue 0.0
             (baseX + offsetX, baseY + offsetY)
         | Style.Absolute ->
             // Absolute: positioned relative to nearest positioned ancestor
             // For now, position relative to viewport (0,0)
-            let offsetX = box.style.Left |> Option.defaultValue 0.0
-            let offsetY = box.style.Top |> Option.defaultValue 0.0
+            let offsetX = style.Left |> Option.defaultValue 0.0
+            let offsetY = style.Top |> Option.defaultValue 0.0
             (offsetX, offsetY)
         | Style.Fixed ->
             // Fixed: positioned relative to viewport
-            let offsetX = box.style.Left |> Option.defaultValue 0.0
-            let offsetY = box.style.Top |> Option.defaultValue 0.0
+            let offsetX = style.Left |> Option.defaultValue 0.0
+            let offsetY = style.Top |> Option.defaultValue 0.0
             (offsetX, offsetY)
         | Style.Static | Style.Sticky ->
             // Static/Sticky: use normal position (sticky not fully implemented yet)
@@ -498,7 +520,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
 
     // Check visibility - if hidden, skip painting this element's visuals (but still paint children)
     let isVisible =
-        match box.style.Visibility with
+        match style.Visibility with
         | Some Style.VisibilityHidden | Some Style.VisibilityCollapse -> false
         | _ -> true
 
@@ -525,7 +547,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
     // All visual painting is conditional on visibility
     if isVisible then
         // Apply filters (if any, wrap entire element in a layer)
-        match box.style.Filter with
+        match style.Filter with
         | Some filters when not filters.IsEmpty ->
             let drawFilters = filters |> List.map convertFilter
             ops.Add(SaveLayerWithFilters(x, y, box.width, box.height, drawFilters))
@@ -533,7 +555,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
         | _ -> ()
 
         // Apply opacity (if < 1.0, wrap entire element)
-        match box.style.Opacity with
+        match style.Opacity with
         | Some op when op < 1.0 ->
             ops.Add(Save)
             ops.Add(SetOpacity op)
@@ -541,13 +563,13 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
         | _ -> ()
 
         // Apply transforms
-        let hasTransforms = box.style.Transform |> Option.map (not << List.isEmpty) |> Option.defaultValue false
+        let hasTransforms = style.Transform |> Option.map (not << List.isEmpty) |> Option.defaultValue false
         if hasTransforms then
             ops.Add(Save)
             appliedTransforms <- true
 
             // Get transform origin (default to center of box)
-            let (originXPct, originYPct) = box.style.TransformOrigin |> Option.defaultValue (50.0, 50.0)
+            let (originXPct, originYPct) = style.TransformOrigin |> Option.defaultValue (50.0, 50.0)
             let originX = x + (box.width * originXPct / 100.0)
             let originY = y + (box.height * originYPct / 100.0)
 
@@ -555,7 +577,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             ops.Add(Translate(originX, originY))
 
             // Apply each transform in order
-            match box.style.Transform with
+            match style.Transform with
             | Some transforms ->
                 for transform in transforms do
                     match transform with
@@ -571,10 +593,10 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             ops.Add(Translate(-originX, -originY))
 
         // Box shadows (drawn before background)
-        match box.style.BoxShadow with
+        match style.BoxShadow with
         | Some shadows ->
             for shadow in shadows do
-                let radius = box.style.BorderRadius |> Option.defaultValue 0.0
+                let radius = style.BorderRadius |> Option.defaultValue 0.0
                 ops.Add(DrawBoxShadow(x, y, box.width, box.height,
                                       shadow.OffsetX, shadow.OffsetY,
                                       shadow.BlurRadius, shadow.SpreadRadius,
@@ -583,9 +605,9 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
 
         // Background
         // Priority: gradient > image > color
-        match box.style.BackgroundGradient with
+        match style.BackgroundGradient with
         | Some gradient ->
-            let radius = box.style.BorderRadius
+            let radius = style.BorderRadius
             match gradient with
             | Style.LinearGradient (dir, stops, repeating) ->
                 let angle = match dir with
@@ -614,15 +636,15 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 ops.Add(FillConicGradient(x, y, box.width, box.height, fromAngle, atX, atY, colorStops, radius, repeating))
         | None ->
             // Try background-image, fall back to background-color
-            match box.style.BackgroundImage with
+            match style.BackgroundImage with
             | Some url ->
                 match Browser.ImageLoader.loadImage url with
                 | Ok bitmap ->
                     let imgW = float bitmap.Width
                     let imgH = float bitmap.Height
-                    let (finalW, finalH) = calculateBackgroundSize box.style.BackgroundSize box.width box.height imgW imgH
-                    let (posX, posY) = calculateBackgroundPosition box.style.BackgroundPosition x y box.width box.height finalW finalH
-                    match box.style.BackgroundRepeat with
+                    let (finalW, finalH) = calculateBackgroundSize style.BackgroundSize box.width box.height imgW imgH
+                    let (posX, posY) = calculateBackgroundPosition style.BackgroundPosition x y box.width box.height finalW finalH
+                    match style.BackgroundRepeat with
                     | Some Style.RepeatX ->
                         let mutable tileX = posX
                         while tileX < x + box.width do
@@ -645,22 +667,22 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                         ops.Add(DrawImage(posX, posY, finalW, finalH, bitmap))
                 | Error err ->
                     printfn "Background image load failed: %s" err
-                    match box.style.BackgroundColor with
+                    match style.BackgroundColor with
                     | Some bg ->
-                        let (bx, by, bw, bh) = getBackgroundBounds x y box.width box.height box.style
+                        let (bx, by, bw, bh) = getBackgroundBounds x y box.width box.height style
                         ops.Add(SetFillColor bg)
-                        ops.Add(fillRectWithRadius bx by bw bh box.style)
+                        ops.Add(fillRectWithRadius bx by bw bh style)
                     | None -> ()
             | None ->
-                match box.style.BackgroundColor with
+                match style.BackgroundColor with
                 | Some bg ->
-                    let (bx, by, bw, bh) = getBackgroundBounds x y box.width box.height box.style
+                    let (bx, by, bw, bh) = getBackgroundBounds x y box.width box.height style
                     ops.Add(SetFillColor bg)
-                    ops.Add(fillRectWithRadius bx by bw bh box.style)
+                    ops.Add(fillRectWithRadius bx by bw bh style)
                 | None -> ()
 
         // Borders
-        let borders = box.style.BoxModel.Border
+        let borders = style.BoxModel.Border
 
         let borderStyleToLineStyle = function
             | BoxModel.Solid -> DrawOp.Solid
@@ -687,9 +709,9 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             ops.Add(DrawLine(x, y, x, y + box.height, borderStyleToLineStyle borders.Left.Style))
 
         // Outline (drawn outside the border, doesn't affect layout)
-        match box.style.OutlineStyle, box.style.OutlineWidth, box.style.OutlineColor with
+        match style.OutlineStyle, style.OutlineWidth, style.OutlineColor with
         | Some outlineStyle, Some outlineWidth, Some outlineColor when outlineWidth > 0.0 ->
-            let outlineOffset = box.style.OutlineOffset |> Option.defaultValue 0.0
+            let outlineOffset = style.OutlineOffset |> Option.defaultValue 0.0
             let outlineLineStyle =
                 match outlineStyle with
                 | "dashed" -> DrawOp.Dashed
@@ -714,42 +736,116 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
         match box.tag, box.text with
         | "text", Some text ->
             // Apply text transformation
-            let transformedText = TextLayout.applyTextTransform text box.style.TextTransform
+            let transformedText = TextLayout.applyTextTransform text style.TextTransform
 
             // Get text layout parameters
-            let charWidth = box.style.FontSize * 0.6
-            let letterSpacing = box.style.LetterSpacing |> Option.defaultValue 0.0
-            let whiteSpace = TextLayout.parseWhiteSpace box.style.WhiteSpace
-            let textAlign = TextLayout.parseTextAlign box.style.TextAlign
-            let wordBreak = TextLayout.parseWordBreak box.style.WordBreak
-            let overflowWrap = TextLayout.parseOverflowWrap box.style.OverflowWrap
+            let glyphPositions = Browser.FontCache.glyphsForStyle style transformedText
+            let letterSpacing = style.LetterSpacing |> Option.defaultValue 0.0
+            // Helper: get x offset in pixels for a character index within the full text
+            let charXOffset (charIdx: int) : float =
+                if charIdx <= 0 || glyphPositions.Length = 0 then 0.0
+                elif charIdx >= transformedText.Length then
+                    // Past end: total width
+                    let last = glyphPositions.[glyphPositions.Length - 1]
+                    last.XOffset + last.Advance + float charIdx * letterSpacing
+                else
+                    // Find glyph whose cluster matches charIdx
+                    let mutable found = false
+                    let mutable result = 0.0
+                    for g in glyphPositions do
+                        if not found && g.Cluster >= charIdx then
+                            result <- g.XOffset + float charIdx * letterSpacing
+                            found <- true
+                    if not found then
+                        let last = glyphPositions.[glyphPositions.Length - 1]
+                        last.XOffset + last.Advance + float charIdx * letterSpacing
+                    else result
+            let whiteSpace = TextLayout.parseWhiteSpace style.WhiteSpace
+            let textAlign = TextLayout.parseTextAlign style.TextAlign
+            let wordBreak = TextLayout.parseWordBreak style.WordBreak
+            let overflowWrap = TextLayout.parseOverflowWrap style.OverflowWrap
 
             // Break text into segments and layout into lines
             let segments = TextLayout.breakWords transformedText whiteSpace
-            let measuredSegments = segments |> List.map (TextLayout.measureSegment box.style)
-            let lineHeight = box.style.LineHeight |> Option.defaultValue 1.2
-            let defaultHeight = box.style.FontSize * lineHeight
+            let measuredSegments = segments |> List.map (TextLayout.measureSegment style)
+            let lineHeight = style.LineHeight |> Option.defaultValue 1.2
+            let defaultHeight = style.FontSize * lineHeight
 
             // Use word-break aware layout
-            let lines = TextLayout.layoutSegmentsWithBreak measuredSegments box.width textAlign whiteSpace box.style.WordSpacing defaultHeight wordBreak overflowWrap (Some box.style)
+            let lines = TextLayout.layoutSegmentsWithBreak measuredSegments box.width textAlign whiteSpace style.WordSpacing defaultHeight wordBreak overflowWrap (Some style)
+
+            // Check selection for this text node
+            let selectionRange =
+                match Browser.Selection.getSelection() with
+                | Some sel ->
+                    match Browser.Selection.getDomRoot() with
+                    | Some root ->
+                        let norm = Browser.Selection.normalize root sel
+                        Browser.Selection.getSelectionForNode norm box.nodeId transformedText.Length root
+                    | None -> None
+                | None -> None
 
             // Set font once for all lines
-            ops.Add(SetFillColor box.style.Color)
-            ops.Add(SetFont(box.style.FontFamily, box.style.FontSize,
-                            fontWeightToInt box.style.FontWeight,
-                            fontStyleToItalic box.style.FontStyle))
+            ops.Add(SetFillColor style.Color)
+            ops.Add(SetFont(style.FontFamily, style.FontSize,
+                            fontWeightToInt style.FontWeight,
+                            fontStyleToItalic style.FontStyle))
 
             // Apply text-indent for first line only
-            let textIndent = box.style.TextIndent |> Option.defaultValue 0.0
+            let textIndent = style.TextIndent |> Option.defaultValue 0.0
 
             // Render each line
             let mutable lineY = y
+            let textMetrics = Browser.FontCache.metricsForStyle style
+            let mutable charsSoFar = 0
             for (lineIdx, line) in lines |> List.indexed do
-                let halfLeading = (line.Height - box.style.FontSize) / 2.0
-                let baselineY = lineY + halfLeading + box.style.FontSize
+                let halfLeading = (line.Height - style.FontSize) / 2.0
+                let baselineY = lineY + halfLeading + textMetrics.Ascender
 
                 // Handle text-indent for first line
                 let indent = if lineIdx = 0 then textIndent else 0.0
+
+                // Count chars on this line (for multi-line selection tracking)
+                let lineText = line.Words |> List.map (fun (w, _) -> w.Text) |> String.concat " "
+                let lineCharCount = lineText.Length
+
+                // Draw selection highlight for this line if applicable
+                match selectionRange with
+                | Some (selStart, selEnd) ->
+                    let lineStart = charsSoFar
+                    let lineEnd = charsSoFar + lineCharCount
+                    let hlStart = max selStart lineStart
+                    let hlEnd = min selEnd lineEnd
+                    if hlStart < hlEnd then
+                        let lineBaseX =
+                            match style.TextAlign with
+                            | Some "center" -> x + (box.width - line.Width) / 2.0
+                            | Some "right" -> x + box.width - line.Width
+                            | _ -> x + indent
+                        let hlX = lineBaseX + (charXOffset hlStart - charXOffset lineStart)
+                        let hlW = charXOffset hlEnd - charXOffset hlStart
+                        ops.Add(SetFillColor (DrawOp.Color.rgba 51uy 144uy 255uy 102uy))
+                        ops.Add(FillRect(hlX, lineY, hlW, line.Height))
+                        // Restore text fill color
+                        ops.Add(SetFillColor style.Color)
+                | None -> ()
+
+                // Caret rendering for this line
+                match Browser.Selection.getCaretForNode box.nodeId transformedText.Length with
+                | Some caretOffset when Browser.Selection.caretVisible ->
+                    let lineStart = charsSoFar
+                    let lineEnd = charsSoFar + lineCharCount
+                    if caretOffset >= lineStart && caretOffset <= lineEnd then
+                        let lineBaseX =
+                            match style.TextAlign with
+                            | Some "center" -> x + (box.width - line.Width) / 2.0
+                            | Some "right" -> x + box.width - line.Width
+                            | _ -> x + indent
+                        let caretX = lineBaseX + (charXOffset caretOffset - charXOffset lineStart)
+                        ops.Add(SetFillColor Color.black)
+                        ops.Add(FillRect(caretX, lineY, 1.5, line.Height))
+                        ops.Add(SetFillColor style.Color)
+                | _ -> ()
 
                 // For justified text, render each word separately at its calculated position
                 // For other alignments, combine words into a single string
@@ -758,7 +854,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     for (word, wordX) in line.Words do
                         let actualX = x + indent + wordX
                         // Text shadows
-                        match box.style.TextShadow with
+                        match style.TextShadow with
                         | Some shadows ->
                             for shadow in shadows do
                                 ops.Add(DrawTextShadow(word.Text, actualX, baselineY,
@@ -770,23 +866,28 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     // Text decorations for full line
                     let lineStartX = x + indent
                     let lineEndX = x + indent + (line.Words |> List.last |> fun (w, pos) -> pos + w.Width)
-                    renderTextDecoration ops box.style.TextDecoration box.style.Color box.style.FontSize baselineY lineStartX lineEndX
+                    renderTextDecoration ops style.TextDecoration style.Color style.FontSize baselineY lineStartX lineEndX
                 else
-                    // Non-justified: combine words into a single string
-                    let lineText = line.Words |> List.map (fun (w, _) -> w.Text) |> String.concat " "
                     let lineWidth = line.Width
 
                     // Handle text-overflow: ellipsis for last visible line
                     let (displayText, displayWidth) =
-                        match box.style.TextOverflow with
+                        match style.TextOverflow with
                         | Some Style.TextOverflowEllipsis when lineWidth > box.width ->
                             let ellipsis = "..."
-                            let ellipsisWidth = 3.0 * charWidth
+                            let ellipsisWidth = Browser.FontCache.measureTextForStyle style ellipsis
                             let availWidth = box.width - ellipsisWidth
                             if availWidth > 0.0 then
-                                let charsToFit = int (availWidth / (charWidth + letterSpacing))
+                                // Binary search for how many chars fit
+                                let mutable charsToFit = 0
+                                for i = 1 to lineText.Length do
+                                    let w = Browser.FontCache.measureTextForStyle style (lineText.Substring(0, i))
+                                    if w + float (i - 1) * letterSpacing <= availWidth then
+                                        charsToFit <- i
                                 if charsToFit > 0 && charsToFit < lineText.Length then
-                                    (lineText.Substring(0, charsToFit) + ellipsis, availWidth + ellipsisWidth)
+                                    let truncated = lineText.Substring(0, charsToFit) + ellipsis
+                                    let truncWidth = Browser.FontCache.measureTextForStyle style truncated + float (truncated.Length - 1) * letterSpacing
+                                    (truncated, truncWidth)
                                 else
                                     (ellipsis, ellipsisWidth)
                             else
@@ -795,13 +896,13 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
 
                     // Calculate X position based on text-align
                     let textX =
-                        match box.style.TextAlign with
+                        match style.TextAlign with
                         | Some "center" -> x + (box.width - displayWidth) / 2.0
                         | Some "right" -> x + box.width - displayWidth
                         | _ -> x + indent
 
                     // Text shadows
-                    match box.style.TextShadow with
+                    match style.TextShadow with
                     | Some shadows ->
                         for shadow in shadows do
                             ops.Add(DrawTextShadow(displayText, textX, baselineY,
@@ -812,8 +913,10 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     ops.Add(FillText(displayText, textX, baselineY))
 
                     // Text decorations per line
-                    renderTextDecoration ops box.style.TextDecoration box.style.Color box.style.FontSize baselineY textX (textX + displayWidth)
+                    renderTextDecoration ops style.TextDecoration style.Color style.FontSize baselineY textX (textX + displayWidth)
 
+                // Track character position across lines (add 1 for space/newline between lines)
+                charsSoFar <- charsSoFar + lineCharCount + (if lineIdx < lines.Length - 1 then 1 else 0)
                 lineY <- lineY + line.Height
 
         | "img", _ ->
@@ -829,7 +932,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
 
                     // Calculate rendered dimensions based on object-fit
                     let (renderW, renderH, renderX, renderY) =
-                        match box.style.ObjectFit with
+                        match style.ObjectFit with
                         | Some Style.ObjContain ->
                             // Scale to fit within box, maintaining aspect ratio
                             let scale = min (boxW / imgW) (boxH / imgH)
@@ -878,9 +981,9 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             // Use border color if set, otherwise use a default gray
             let defaultGray = Color.gray 160uy
             let borderColor =
-                let topColor = box.style.BoxModel.Border.Top.Color
+                let topColor = style.BoxModel.Border.Top.Color
                 if topColor.A > 0uy then topColor else defaultGray
-            let borderWidth = max 1.0 box.style.BoxModel.Border.Top.Width
+            let borderWidth = max 1.0 style.BoxModel.Border.Top.Width
             // Draw line in the middle of the hr's height
             let lineY = y + (max 1.0 box.height) / 2.0
             ops.Add(SetStrokeColor borderColor)
@@ -1201,16 +1304,78 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
 
         | _ -> ()
 
+        // Draw <input> form controls
+        if box.tag = "input" && box.nodeId > 0 then
+            let inputType =
+                match box.attrs.TryFind "type" with
+                | Some t -> t.ToLowerInvariant()
+                | None -> "text"
+            if inputType = "text" || inputType = "password" || inputType = "" then
+                // Draw input border
+                ops.Add(SetStrokeColor(Color.rgb 169uy 169uy 169uy))
+                ops.Add(StrokeRect(x, y, box.width, box.height))
+                // White background
+                ops.Add(SetFillColor(Color.rgb 255uy 255uy 255uy))
+                ops.Add(FillRect(x + 1.0, y + 1.0, box.width - 2.0, box.height - 2.0))
+                // Get value (from formValues or from attribute)
+                let value =
+                    match Map.tryFind box.nodeId formValues with
+                    | Some v -> v
+                    | None ->
+                        match box.attrs.TryFind "value" with
+                        | Some v -> v
+                        | None -> ""
+                let placeholder =
+                    match box.attrs.TryFind "placeholder" with
+                    | Some p -> p
+                    | None -> ""
+                let displayText =
+                    if value.Length > 0 then
+                        if inputType = "password" then
+                            System.String('\u2022', value.Length)  // Bullet chars
+                        else value
+                    else placeholder
+                let textColor =
+                    if value.Length > 0 then style.Color
+                    else Color.rgb 169uy 169uy 169uy  // Gray for placeholder
+                let textX = x + 4.0
+                let textY = y + style.FontSize + (box.height - style.FontSize) / 2.0 - 2.0
+                let fontWeight = fontWeightToInt style.FontWeight
+                let fontItalic = fontStyleToItalic style.FontStyle
+                let fontFamilies = if style.FontFamily.IsEmpty then ["Arial"] else style.FontFamily
+                ops.Add(SetFillColor textColor)
+                ops.Add(SetFont(fontFamilies, style.FontSize, fontWeight, fontItalic))
+                // Clip text to input bounds
+                ops.Add(SaveClip(x + 2.0, y, box.width - 4.0, box.height))
+                ops.Add(FillText(displayText, textX, textY))
+                ops.Add(RestoreClip)
+                // Draw caret if focused
+                if Browser.Selection.hasEditFocus() && Browser.Selection.caretVisible then
+                    match Browser.Selection.focusedEditableId with
+                    | Some fid when fid = box.nodeId ->
+                        match Browser.Selection.getCaretPosition() with
+                        | Some pos ->
+                            let caretIdx = min (max 0 pos.CharOffset) value.Length
+                            let caretX = textX + Browser.FontCache.measureTextForStyle style (displayText.Substring(0, min caretIdx displayText.Length))
+                            ops.Add(SetStrokeColor style.Color)
+                            ops.Add(DrawLine(caretX, y + 3.0, caretX, y + box.height - 3.0, DrawOp.LineStyle.Solid))
+                        | None ->
+                            // Show caret at end if no position
+                            let caretX = textX + Browser.FontCache.measureTextForStyle style displayText
+                            ops.Add(SetStrokeColor style.Color)
+                            ops.Add(DrawLine(caretX, y + 3.0, caretX, y + box.height - 3.0, DrawOp.LineStyle.Solid))
+                    | _ -> ()
+
         // Draw list markers for <li> elements
         if box.tag = "li" then
             // Determine marker position (inside vs outside)
-            let isInside = box.style.ListStylePosition = Some Style.Inside
+            let isInside = style.ListStylePosition = Some Style.Inside
             let markerX = if isInside then x else x - 20.0
-            let markerY = y + box.style.FontSize  // Baseline aligned with text
+            let markerY = y + style.FontSize  // Baseline aligned with text
 
             // Determine marker type (explicit or inherit from parent list type)
             let markerType =
-                match box.style.ListStyleType with
+                match style.ListStyleType with
                 | Some t -> Some t
                 | None ->
                     // Default based on parent element
@@ -1222,50 +1387,50 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             match markerType with
             | Some Style.NoMarker -> ()  // No marker
             | Some Style.Disc ->
-                let bulletY = y + box.style.FontSize / 2.0
+                let bulletY = y + style.FontSize / 2.0
                 let bulletX = if isInside then x + 5.0 else x - 10.0
-                ops.Add(SetFillColor box.style.Color)
+                ops.Add(SetFillColor style.Color)
                 ops.Add(FillCircle(bulletX, bulletY, 3.0))
             | Some Style.Circle ->
-                let bulletY = y + box.style.FontSize / 2.0
+                let bulletY = y + style.FontSize / 2.0
                 let bulletX = if isInside then x + 5.0 else x - 10.0
-                ops.Add(SetStrokeColor box.style.Color)
+                ops.Add(SetStrokeColor style.Color)
                 ops.Add(SetLineWidth 1.0)
                 ops.Add(StrokeCircle(bulletX, bulletY, 3.0))
             | Some Style.Square ->
-                let bulletY = y + box.style.FontSize / 2.0 - 3.0
+                let bulletY = y + style.FontSize / 2.0 - 3.0
                 let bulletX = if isInside then x + 2.0 else x - 13.0
-                ops.Add(SetFillColor box.style.Color)
+                ops.Add(SetFillColor style.Color)
                 ops.Add(FillRect(bulletX, bulletY, 6.0, 6.0))
             | Some Style.Decimal ->
                 let numberText = sprintf "%d." (childIndex + 1)
-                ops.Add(SetFillColor box.style.Color)
-                ops.Add(SetFont(box.style.FontFamily, box.style.FontSize,
-                                fontWeightToInt box.style.FontWeight,
-                                fontStyleToItalic box.style.FontStyle))
+                ops.Add(SetFillColor style.Color)
+                ops.Add(SetFont(style.FontFamily, style.FontSize,
+                                fontWeightToInt style.FontWeight,
+                                fontStyleToItalic style.FontStyle))
                 ops.Add(FillText(numberText, markerX, markerY))
             | Some Style.DecimalLeadingZero ->
                 let numberText = sprintf "%02d." (childIndex + 1)
-                ops.Add(SetFillColor box.style.Color)
-                ops.Add(SetFont(box.style.FontFamily, box.style.FontSize,
-                                fontWeightToInt box.style.FontWeight,
-                                fontStyleToItalic box.style.FontStyle))
+                ops.Add(SetFillColor style.Color)
+                ops.Add(SetFont(style.FontFamily, style.FontSize,
+                                fontWeightToInt style.FontWeight,
+                                fontStyleToItalic style.FontStyle))
                 ops.Add(FillText(numberText, markerX, markerY))
             | Some Style.LowerAlpha ->
                 let letter = char (int 'a' + (childIndex % 26))
                 let numberText = sprintf "%c." letter
-                ops.Add(SetFillColor box.style.Color)
-                ops.Add(SetFont(box.style.FontFamily, box.style.FontSize,
-                                fontWeightToInt box.style.FontWeight,
-                                fontStyleToItalic box.style.FontStyle))
+                ops.Add(SetFillColor style.Color)
+                ops.Add(SetFont(style.FontFamily, style.FontSize,
+                                fontWeightToInt style.FontWeight,
+                                fontStyleToItalic style.FontStyle))
                 ops.Add(FillText(numberText, markerX, markerY))
             | Some Style.UpperAlpha ->
                 let letter = char (int 'A' + (childIndex % 26))
                 let numberText = sprintf "%c." letter
-                ops.Add(SetFillColor box.style.Color)
-                ops.Add(SetFont(box.style.FontFamily, box.style.FontSize,
-                                fontWeightToInt box.style.FontWeight,
-                                fontStyleToItalic box.style.FontStyle))
+                ops.Add(SetFillColor style.Color)
+                ops.Add(SetFont(style.FontFamily, style.FontSize,
+                                fontWeightToInt style.FontWeight,
+                                fontStyleToItalic style.FontStyle))
                 ops.Add(FillText(numberText, markerX, markerY))
             | Some Style.LowerRoman ->
                 let romanNumeral n =
@@ -1279,10 +1444,10 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                             convert (remaining - value) (result + numeral)
                     convert n ""
                 let numberText = sprintf "%s." (romanNumeral (childIndex + 1))
-                ops.Add(SetFillColor box.style.Color)
-                ops.Add(SetFont(box.style.FontFamily, box.style.FontSize,
-                                fontWeightToInt box.style.FontWeight,
-                                fontStyleToItalic box.style.FontStyle))
+                ops.Add(SetFillColor style.Color)
+                ops.Add(SetFont(style.FontFamily, style.FontSize,
+                                fontWeightToInt style.FontWeight,
+                                fontStyleToItalic style.FontStyle))
                 ops.Add(FillText(numberText, markerX, markerY))
             | Some Style.UpperRoman ->
                 let romanNumeral n =
@@ -1296,16 +1461,16 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                             convert (remaining - value) (result + numeral)
                     convert n ""
                 let numberText = sprintf "%s." (romanNumeral (childIndex + 1))
-                ops.Add(SetFillColor box.style.Color)
-                ops.Add(SetFont(box.style.FontFamily, box.style.FontSize,
-                                fontWeightToInt box.style.FontWeight,
-                                fontStyleToItalic box.style.FontStyle))
+                ops.Add(SetFillColor style.Color)
+                ops.Add(SetFont(style.FontFamily, style.FontSize,
+                                fontWeightToInt style.FontWeight,
+                                fontStyleToItalic style.FontStyle))
                 ops.Add(FillText(numberText, markerX, markerY))
             | None -> ()  // No parent list element
 
     // Apply clipping if overflow is hidden/scroll/auto
     let shouldClip =
-        match box.style.OverflowX, box.style.OverflowY with
+        match style.OverflowX, style.OverflowY with
         | Some Style.Hidden, _ | _, Some Style.Hidden
         | Some Style.Scroll, _ | _, Some Style.Scroll
         | Some Style.Auto, _ | _, Some Style.Auto -> true
@@ -1313,6 +1478,17 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
 
     if shouldClip then
         ops.Add(SaveClip(x, y, box.width, box.height))
+
+    // Apply scroll offset for this box
+    let hasScrollOffset =
+        if box.nodeId > 0 then
+            match Map.tryFind box.nodeId scrollState with
+            | Some (sx, sy) when sx <> 0.0 || sy <> 0.0 ->
+                ops.Add(Save)
+                ops.Add(Translate(-sx, -sy))
+                true
+            | _ -> false
+        else false
 
     // Paint children (pass accumulated position and SVG context)
     // Merge current element's style into context for SVG elements
@@ -1343,6 +1519,10 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
         ops.AddRange(paintBoxWithContext x y child (Some box.tag) idx childSvgCtx)
         idx <- idx + 1
 
+    // Restore scroll offset
+    if hasScrollOffset then
+        ops.Add(Restore)
+
     // Restore clipping
     if shouldClip then
         ops.Add(RestoreClip)
@@ -1357,7 +1537,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
 
     // Draw scrollbars for overflow: scroll
     let shouldDrawScrollbars =
-        match box.style.OverflowX, box.style.OverflowY with
+        match style.OverflowX, style.OverflowY with
         | Some Style.Scroll, _ | _, Some Style.Scroll -> true
         | _ -> false
 
@@ -1374,8 +1554,14 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
         let scrollbarWidth = 12.0  // Width of scrollbar track
         let scrollbarMinThumb = 20.0  // Minimum thumb size
 
+        // Look up actual scroll position for this node
+        let (scrollX, scrollY) =
+            if box.nodeId > 0 then
+                match Map.tryFind box.nodeId scrollState with Some s -> s | None -> (0.0, 0.0)
+            else (0.0, 0.0)
+
         // Vertical scrollbar
-        if box.style.OverflowY = Some Style.Scroll && contentHeight > box.height then
+        if style.OverflowY = Some Style.Scroll && contentHeight > box.height then
             let trackX = x + box.width - scrollbarWidth
             let trackY = y
             let trackHeight = box.height
@@ -1387,14 +1573,15 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             // Scrollbar thumb (darker gray)
             let visibleRatio = box.height / contentHeight
             let thumbHeight = max scrollbarMinThumb (trackHeight * visibleRatio)
-            let scrollPosition = 0.0  // TODO: track actual scroll position
-            let thumbY = trackY + (trackHeight - thumbHeight) * scrollPosition
+            let maxScroll = contentHeight - box.height
+            let scrollRatio = if maxScroll > 0.0 then scrollY / maxScroll else 0.0
+            let thumbY = trackY + (trackHeight - thumbHeight) * (min 1.0 (max 0.0 scrollRatio))
 
             ops.Add(SetFillColor(Color.rgb 180uy 180uy 180uy))
             ops.Add(FillRect(trackX + 2.0, thumbY + 2.0, scrollbarWidth - 4.0, thumbHeight - 4.0))
 
         // Horizontal scrollbar
-        if box.style.OverflowX = Some Style.Scroll && contentWidth > box.width then
+        if style.OverflowX = Some Style.Scroll && contentWidth > box.width then
             let trackX = x
             let trackY = y + box.height - scrollbarWidth
             let trackWidth = box.width
@@ -1406,8 +1593,9 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             // Scrollbar thumb
             let visibleRatio = box.width / contentWidth
             let thumbWidth = max scrollbarMinThumb (trackWidth * visibleRatio)
-            let scrollPosition = 0.0  // TODO: track actual scroll position
-            let thumbX = trackX + (trackWidth - thumbWidth) * scrollPosition
+            let maxScroll = contentWidth - box.width
+            let scrollRatio = if maxScroll > 0.0 then scrollX / maxScroll else 0.0
+            let thumbX = trackX + (trackWidth - thumbWidth) * (min 1.0 (max 0.0 scrollRatio))
 
             ops.Add(SetFillColor(Color.rgb 180uy 180uy 180uy))
             ops.Add(FillRect(thumbX + 2.0, trackY + 2.0, thumbWidth - 4.0, scrollbarWidth - 4.0))
@@ -1552,23 +1740,44 @@ let paintWithZIndex (box: MLayoutBox) : DrawOp list =
             // Apply text transformation
             let transformedText = TextLayout.applyTextTransform text b.style.TextTransform
 
-            // Measure text width (simplified: 0.6em per char)
-            let charWidth = b.style.FontSize * 0.6
+            // Measure text width using shaping
+            let glyphs = Browser.FontCache.glyphsForStyle b.style transformedText
             let letterSpacing = b.style.LetterSpacing |> Option.defaultValue 0.0
-            let textWidth = float transformedText.Length * charWidth + float (max 0 (transformedText.Length - 1)) * letterSpacing
+            let textWidth = Browser.FontCache.measureTextForStyle b.style transformedText + float (max 0 (transformedText.Length - 1)) * letterSpacing
+            // Helper: get x position for a character index
+            let charX (charIdx: int) : float =
+                if charIdx <= 0 || glyphs.Length = 0 then 0.0
+                elif charIdx >= transformedText.Length then
+                    let last = glyphs.[glyphs.Length - 1]
+                    last.XOffset + last.Advance + float charIdx * letterSpacing
+                else
+                    let mutable found = false
+                    let mutable result = 0.0
+                    for g in glyphs do
+                        if not found && g.Cluster >= charIdx then
+                            result <- g.XOffset + float charIdx * letterSpacing
+                            found <- true
+                    if not found then
+                        let last = glyphs.[glyphs.Length - 1]
+                        last.XOffset + last.Advance + float charIdx * letterSpacing
+                    else result
 
             // Handle text-overflow: ellipsis
             let (displayText, displayWidth) =
                 match b.style.TextOverflow with
                 | Some Style.TextOverflowEllipsis when textWidth > b.width ->
                     let ellipsis = "..."
-                    let ellipsisWidth = 3.0 * charWidth
+                    let ellipsisWidth = Browser.FontCache.measureTextForStyle b.style ellipsis
                     let availWidth = b.width - ellipsisWidth
                     if availWidth > 0.0 then
-                        let charsToFit = int (availWidth / (charWidth + letterSpacing))
+                        let mutable charsToFit = 0
+                        for i = 1 to transformedText.Length do
+                            let w = Browser.FontCache.measureTextForStyle b.style (transformedText.Substring(0, i))
+                            if w + float (i - 1) * letterSpacing <= availWidth then
+                                charsToFit <- i
                         if charsToFit > 0 && charsToFit < transformedText.Length then
                             let truncated = transformedText.Substring(0, charsToFit) + ellipsis
-                            let truncWidth = float truncated.Length * charWidth + float (max 0 (truncated.Length - 1)) * letterSpacing
+                            let truncWidth = Browser.FontCache.measureTextForStyle b.style truncated + float (truncated.Length - 1) * letterSpacing
                             (truncated, truncWidth)
                         else
                             (ellipsis, ellipsisWidth)
@@ -1580,7 +1789,8 @@ let paintWithZIndex (box: MLayoutBox) : DrawOp list =
             let lineHeight = b.style.LineHeight |> Option.defaultValue 1.2
             let lineBoxHeight = b.style.FontSize * lineHeight
             let halfLeading = (lineBoxHeight - b.style.FontSize) / 2.0
-            let textY = y + halfLeading + b.style.FontSize
+            let metrics = Browser.FontCache.metricsForStyle b.style
+            let textY = y + halfLeading + metrics.Ascender
 
             // Apply text-indent for first line
             let textIndent = b.style.TextIndent |> Option.defaultValue 0.0
@@ -1591,6 +1801,30 @@ let paintWithZIndex (box: MLayoutBox) : DrawOp list =
                 | Some "center" -> x + (b.width - displayWidth) / 2.0
                 | Some "right" -> x + b.width - displayWidth
                 | _ -> x + textIndent  // left or unspecified - apply text-indent
+
+            // Selection highlight
+            match Browser.Selection.getSelection() with
+            | Some sel ->
+                match Browser.Selection.getDomRoot() with
+                | Some root ->
+                    let norm = Browser.Selection.normalize root sel
+                    match Browser.Selection.getSelectionForNode norm b.nodeId transformedText.Length root with
+                    | Some (startChar, endChar) ->
+                        let hlX = textX + charX startChar
+                        let hlW = charX endChar - charX startChar
+                        ops.Add(SetFillColor (DrawOp.Color.rgba 51uy 144uy 255uy 102uy))
+                        ops.Add(FillRect(hlX, y, hlW, lineBoxHeight))
+                    | None -> ()
+                | None -> ()
+            | None -> ()
+
+            // Caret rendering
+            match Browser.Selection.getCaretForNode b.nodeId transformedText.Length with
+            | Some caretOffset when Browser.Selection.caretVisible ->
+                let caretX = textX + charX caretOffset
+                ops.Add(SetFillColor Color.black)
+                ops.Add(FillRect(caretX, y, 1.5, lineBoxHeight))
+            | _ -> ()
 
             match b.style.TextShadow with
             | Some shadows ->

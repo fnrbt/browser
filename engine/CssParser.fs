@@ -30,6 +30,7 @@ type Value =
     | CurrentColor                          // Special keyword: use element's computed color
     | Gradient of GradientValue
     | Calc of CalcExpr
+    | Var of name: string * fallback: Value option
 
 type NthPattern =
     | NthNumber of int      // nth-child(3) - specific position
@@ -1185,7 +1186,7 @@ let parseClamp (s: string) : CalcExpr option =
     let args = inner.Split(',') |> Array.toList |> List.choose (fun arg -> parseMathExpr (arg.Trim()))
     if args.Length = 3 then Some (CalcClamp (args.[0], args.[1], args.[2])) else None
 
-let parseValue (s: string) : Value =
+let rec parseValue (s: string) : Value =
     let s = s.Trim()
     let sLower = s.ToLower()
     if s.Length = 0 then Keyword ""
@@ -1229,6 +1230,14 @@ let parseValue (s: string) : Value =
         match parseConicGradient s false with
         | Some g -> Gradient g
         | None -> Keyword s
+    elif sLower.StartsWith("var(") && s.EndsWith(")") then
+        let inner = s.Substring(4, s.Length - 5).Trim()
+        match inner.IndexOf(',') with
+        | -1 -> Var(inner.Trim(), None)
+        | commaIdx ->
+            let name = inner.Substring(0, commaIdx).Trim()
+            let fallback = inner.Substring(commaIdx + 1).Trim()
+            Var(name, Some (parseValue fallback))
     elif sLower.StartsWith("rgb(") || sLower.StartsWith("rgba(") ||
          sLower.StartsWith("hsl(") || sLower.StartsWith("hsla(") then
         match parseColorValue sLower with
