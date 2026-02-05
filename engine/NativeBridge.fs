@@ -86,6 +86,33 @@ module EventType =
     [<Literal>]
     let FetchError = 0x61us     // requestId: i32, error: string
 
+/// Mouse event sub-type discriminators
+module MouseSubType =
+    [<Literal>]
+    let MouseDown = 1us
+    [<Literal>]
+    let MouseUp = 2us
+    [<Literal>]
+    let MouseMove = 3us
+    [<Literal>]
+    let Click = 4us
+
+/// Keyboard event sub-type discriminators
+module KeySubType =
+    [<Literal>]
+    let KeyDown = 1us
+    [<Literal>]
+    let KeyUp = 2us
+    [<Literal>]
+    let KeyPress = 3us
+
+/// Focus event sub-type discriminators
+module FocusSubType =
+    [<Literal>]
+    let Focus = 1us
+    [<Literal>]
+    let Blur = 2us
+
 /// Node handle mapping
 type HandleTable() =
     let mutable nextHandle = 1
@@ -330,6 +357,37 @@ let sendKeyboardEvent
     Array.Copy(keyBytes, 0, payload, 8, keyBytes.Length)
 
     writeToJs region (buildEvent EventType.KeyboardEvent payload)
+
+/// Send a focus event to JS
+let sendFocusEvent
+    (region: SharedRegion)
+    (eventType: uint16)
+    (targetHandle: int)
+    : bool =
+
+    // Payload: [type:u16][target:i32]
+    let payload = Array.zeroCreate<byte> 6
+    let span = Span(payload)
+    writeUInt16ToSpan span eventType
+    writeInt32ToSpan (span.Slice(2)) targetHandle
+
+    writeToJs region (buildEvent EventType.FocusEvent payload)
+
+/// Send an input event to JS
+let sendInputEvent
+    (region: SharedRegion)
+    (targetHandle: int)
+    (data: string)
+    : bool =
+
+    // Payload: [target:i32][data:string]
+    let dataBytes = writeString data
+    let payload = Array.zeroCreate<byte> (4 + dataBytes.Length)
+    let span = Span(payload)
+    writeInt32ToSpan span targetHandle
+    Array.Copy(dataBytes, 0, payload, 4, dataBytes.Length)
+
+    writeToJs region (buildEvent EventType.InputEvent payload)
 
 /// Send WASM ready event to JS
 let sendWasmReady

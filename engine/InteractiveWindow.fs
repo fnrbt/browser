@@ -15,8 +15,9 @@ type BrowserEvent =
     | MouseDown of x: int * y: int * button: MouseButtons
     | MouseUp of x: int * y: int * button: MouseButtons
     | MouseWheel of x: int * y: int * delta: int
-    | KeyDown of key: Keys
+    | KeyDown of key: Keys * modifiers: Keys
     | KeyUp of key: Keys
+    | KeyPress of char: char
     | Resize of width: int * height: int
     | TimerTick
     | Render
@@ -36,6 +37,8 @@ type BrowserState = {
     mutable ShowDebugBoxes: bool
     Factory: NodeFactory
     Stats: LayoutStats
+    mutable SharedRegion: SharedMemory.SharedRegion option
+    mutable Handles: NativeBridge.HandleTable option
 }
 
 /// Generate debug draw ops showing layout box boundaries
@@ -80,15 +83,47 @@ let createState (html: string) (css: string) (width: int) (height: int) =
         ShowDebugBoxes = false
         Factory = factory
         Stats = stats
+        SharedRegion = None
+        Handles = None
     }
 
 /// Re-layout and paint
 let updateLayout (state: BrowserState) =
+    Browser.Selection.setDomRoot state.DomRoot
     let ctx = Units.Context.defaults
     let (layoutBox, newCache) = layoutRoot state.DomRoot (float state.Width) (float state.Height) state.Stylesheet ctx state.LayoutCache state.Stats
     state.LayoutRoot <- layoutBox
     state.LayoutCache <- newCache
     state.DrawOps <- Paint.paint layoutBox
+
+/// Dispatch a DOM event to JS listeners. Walks target→root for bubbling.
+/// Returns true if any listener was notified.
+let dispatchDomEvent
+    (state: BrowserState)
+    (targetNodeId: MutableDom.NodeId)
+    (eventName: string)
+    (sendFn: int -> bool)
+    : bool =
+    match state.SharedRegion, state.Handles with
+    | Some _region, Some handles ->
+        let mutable dispatched = false
+        let rec bubble (nodeId: MutableDom.NodeId) =
+            match Interactive.getNodeById nodeId with
+            | Some node ->
+                let listeners = MutableDom.getEventListeners node eventName
+                if not listeners.IsEmpty then
+                    match handles.TryGetHandle(node) with
+                    | Some handle ->
+                        sendFn handle |> ignore
+                        dispatched <- true
+                    | None -> ()
+                match node.parent with
+                | Some parent -> bubble parent.id
+                | None -> ()
+            | None -> ()
+        bubble targetNodeId
+        dispatched
+    | _ -> false
 
 /// Process a browser event
 let processEvent (state: BrowserState) (event: BrowserEvent) =
@@ -96,16 +131,81 @@ let processEvent (state: BrowserState) (event: BrowserEvent) =
     | MouseMove (x, y) ->
         state.MouseX <- x
         state.MouseY <- y
+
+        // Dispatch mousemove to JS listeners
+        match Interactive.hitTest (float x) (float y) state.LayoutRoot 0.0 0.0 with
+        | Some nodeId ->
+            dispatchDomEvent state nodeId "mousemove" (fun handle ->
+                NativeBridge.sendMouseEvent state.SharedRegion.Value
+                    NativeBridge.MouseSubType.MouseMove handle (float32 x) (float32 y) 0us)
+            |> ignore
+        | None -> ()
+
+        // Update selection if dragging
+        if Browser.Selection.isActivelySelecting() then
+            match Interactive.hitTestText (float x) (float y) state.LayoutRoot 0.0 0.0 with
+            | Some (nodeId, charOffset) ->
+                Browser.Selection.updateSelection { Browser.Selection.NodeId = nodeId; Browser.Selection.CharOffset = charOffset }
+                state.NeedsRender <- true
+            | None -> ()
+
         // Update hover state - only re-render if hover target changed
         let hoverChanged = Interactive.updateHoverState (float x) (float y) state.LayoutRoot state.DomRoot
         if hoverChanged then
             state.NeedsRender <- true
 
     | MouseDown (x, y, button) ->
+        // Dispatch mousedown to JS listeners
+        match Interactive.hitTest (float x) (float y) state.LayoutRoot 0.0 0.0 with
+        | Some nodeId ->
+            dispatchDomEvent state nodeId "mousedown" (fun handle ->
+                NativeBridge.sendMouseEvent state.SharedRegion.Value
+                    NativeBridge.MouseSubType.MouseDown handle (float32 x) (float32 y) (uint16 button))
+            |> ignore
+        | None -> ()
+
+        // Track focus changes for blur/focus dispatch
+        let oldFocus = Browser.Selection.focusedEditableId
+
+        // Start text selection
+        match Interactive.hitTestText (float x) (float y) state.LayoutRoot 0.0 0.0 with
+        | Some (nodeId, charOffset) ->
+            Browser.Selection.startSelection { Browser.Selection.NodeId = nodeId; Browser.Selection.CharOffset = charOffset }
+            Browser.Selection.setEditFocus nodeId
+        | None ->
+            Browser.Selection.clearSelection ()
+            Browser.Selection.clearEditFocus ()
+
+        // Dispatch blur/focus if focus changed
+        let newFocus = Browser.Selection.focusedEditableId
+        if oldFocus <> newFocus then
+            match oldFocus with
+            | Some oldId ->
+                dispatchDomEvent state oldId "blur" (fun handle ->
+                    NativeBridge.sendFocusEvent state.SharedRegion.Value NativeBridge.FocusSubType.Blur handle)
+                |> ignore
+            | None -> ()
+            match newFocus with
+            | Some newId ->
+                dispatchDomEvent state newId "focus" (fun handle ->
+                    NativeBridge.sendFocusEvent state.SharedRegion.Value NativeBridge.FocusSubType.Focus handle)
+                |> ignore
+            | None -> ()
+
         Interactive.handleMouseDown (float x) (float y) state.LayoutRoot
         state.NeedsRender <- true
 
     | MouseUp (x, y, button) ->
+        // Dispatch mouseup to JS listeners
+        match Interactive.hitTest (float x) (float y) state.LayoutRoot 0.0 0.0 with
+        | Some nodeId ->
+            dispatchDomEvent state nodeId "mouseup" (fun handle ->
+                NativeBridge.sendMouseEvent state.SharedRegion.Value
+                    NativeBridge.MouseSubType.MouseUp handle (float32 x) (float32 y) (uint16 button))
+            |> ignore
+        | None -> ()
+
+        Browser.Selection.endSelection ()
         Interactive.handleMouseUp (float x) (float y) state.LayoutRoot
         state.NeedsRender <- true
 
@@ -120,11 +220,101 @@ let processEvent (state: BrowserState) (event: BrowserEvent) =
             updateLayout state
             state.NeedsRender <- false
 
-    | KeyDown key ->
-        // Press D to toggle debug boxes
-        if key = Keys.D then
+    | KeyDown (key, modifiers) ->
+        // Dispatch keydown to JS listeners
+        let keyTargetId =
+            match Browser.Selection.focusedEditableId with
+            | Some id -> id
+            | None -> state.DomRoot.id
+        dispatchDomEvent state keyTargetId "keydown" (fun handle ->
+            NativeBridge.sendKeyboardEvent state.SharedRegion.Value
+                NativeBridge.KeySubType.KeyDown handle (uint16 key) (key.ToString()))
+        |> ignore
+
+        // Ctrl+C to copy selected text
+        if key = Keys.C && modifiers.HasFlag(Keys.Control) then
+            match Browser.Selection.getSelection() with
+            | Some sel ->
+                let norm = Browser.Selection.normalize state.DomRoot sel
+                let text = Browser.Selection.extractText state.DomRoot norm
+                if text.Length > 0 then
+                    Clipboard.SetText(text)
+            | None -> ()
+        elif key = Keys.X && modifiers.HasFlag(Keys.Control) then
+            // Cut
+            match Browser.Selection.cutSelection() with
+            | Some text ->
+                Clipboard.SetText(text)
+                updateLayout state
+                state.NeedsRender <- true
+            | None -> ()
+        elif key = Keys.V && modifiers.HasFlag(Keys.Control) then
+            // Paste
+            if Clipboard.ContainsText() then
+                let text = Clipboard.GetText()
+                if Browser.Selection.pasteText text then
+                    updateLayout state
+                    state.NeedsRender <- true
+        elif key = Keys.Back then
+            if Browser.Selection.deleteBackward() then
+                updateLayout state
+                state.NeedsRender <- true
+        elif key = Keys.Delete then
+            if Browser.Selection.deleteForward() then
+                updateLayout state
+                state.NeedsRender <- true
+        elif key = Keys.Left then
+            Browser.Selection.moveCaretLeft()
+            state.NeedsRender <- true
+        elif key = Keys.Right then
+            Browser.Selection.moveCaretRight()
+            state.NeedsRender <- true
+        elif key = Keys.Home then
+            Browser.Selection.moveCaretHome()
+            state.NeedsRender <- true
+        elif key = Keys.End then
+            Browser.Selection.moveCaretEnd()
+            state.NeedsRender <- true
+        // Press D to toggle debug boxes (only when not editing)
+        elif key = Keys.D && not (Browser.Selection.hasEditFocus()) then
             state.ShowDebugBoxes <- not state.ShowDebugBoxes
             state.NeedsRender <- true
+
+    | KeyUp key ->
+        // Dispatch keyup to JS listeners
+        let keyUpTargetId =
+            match Browser.Selection.focusedEditableId with
+            | Some id -> id
+            | None -> state.DomRoot.id
+        dispatchDomEvent state keyUpTargetId "keyup" (fun handle ->
+            NativeBridge.sendKeyboardEvent state.SharedRegion.Value
+                NativeBridge.KeySubType.KeyUp handle (uint16 key) (key.ToString()))
+        |> ignore
+
+    | KeyPress ch ->
+        // Dispatch keypress to JS listeners
+        let keypressTargetId =
+            match Browser.Selection.focusedEditableId with
+            | Some id -> id
+            | None -> state.DomRoot.id
+        dispatchDomEvent state keypressTargetId "keypress" (fun handle ->
+            NativeBridge.sendKeyboardEvent state.SharedRegion.Value
+                NativeBridge.KeySubType.KeyPress handle (uint16 ch) (string ch))
+        |> ignore
+
+        // Existing insert logic
+        let edited =
+            if Browser.Selection.hasEditFocus() then
+                Browser.Selection.insertText (string ch)
+            else
+                false
+        if edited then
+            updateLayout state
+            state.NeedsRender <- true
+            // Dispatch input event after successful text mutation
+            dispatchDomEvent state keypressTargetId "input" (fun handle ->
+                NativeBridge.sendInputEvent state.SharedRegion.Value handle (string ch))
+            |> ignore
 
     | _ -> ()
 
@@ -188,9 +378,11 @@ type BrowserForm(html: string, css: string) as this =
         this.Resize.Add(fun _ ->
             eventQueue.Enqueue(Resize(this.ClientSize.Width, this.ClientSize.Height)))
         this.KeyDown.Add(fun e ->
-            eventQueue.Enqueue(KeyDown(e.KeyCode)))
+            eventQueue.Enqueue(KeyDown(e.KeyCode, e.Modifiers)))
         this.KeyUp.Add(fun e ->
             eventQueue.Enqueue(KeyUp(e.KeyCode)))
+        this.KeyPress.Add(fun e ->
+            eventQueue.Enqueue(KeyPress(e.KeyChar)))
 
         // Timer tick = process events and render
         timer.Tick.Add(fun _ -> this.ProcessFrame())
@@ -205,6 +397,16 @@ type BrowserForm(html: string, css: string) as this =
         let mutable event = Unchecked.defaultof<BrowserEvent>
         while eventQueue.TryDequeue(&event) do
             processEvent state event
+
+        // Tick caret blink
+        if Browser.Selection.tickCaretBlink() && Browser.Selection.hasEditFocus() then
+            state.NeedsRender <- true
+
+        // Update cursor based on whether mouse is over text
+        if Interactive.isOverText (float state.MouseX) (float state.MouseY) state.LayoutRoot then
+            pictureBox.Cursor <- Cursors.IBeam
+        else
+            pictureBox.Cursor <- Cursors.Default
 
         // Update title with mouse position
         this.Text <- sprintf "Browser Engine - (%d, %d)" state.MouseX state.MouseY
