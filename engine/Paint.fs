@@ -479,6 +479,116 @@ let applyFilter (ops: ResizeArray<DrawOp>) (attrs: Map<string, string>) (defs: S
         | None -> false
     | None -> false
 
+/// Check if shaped glyphs have any missing glyphs (glyph ID 0 = .notdef)
+/// If there are missing glyphs, we should fall back to native rendering for font fallback
+let private hasValidGlyphs (glyphIds: uint16[]) : bool =
+    glyphIds.Length > 0 && not (Array.exists (fun g -> g = 0us) glyphIds)
+
+/// Emit shaped text: uses DrawGlyphs on .NET path, FillText on Fable path
+/// Falls back to FillText if shaping produces missing glyphs (for CJK fonts etc.)
+let private emitShapedText (ops: ResizeArray<DrawOp>) (text: string) (x: float) (y: float) (families: string list) (fontSize: float) (weight: int) (italic: bool) =
+#if !FABLE_COMPILER
+    match Browser.FontCache.shapeForRendering families fontSize weight italic text x y with
+    | Some run when hasValidGlyphs run.GlyphIds ->
+        ops.Add(DrawGlyphs(run.GlyphIds, run.Positions, families, fontSize, weight, italic, text))
+    | _ ->
+        // Shaping returned missing glyphs or failed - fall back to native rendering
+        ops.Add(SetFont(families, fontSize, weight, italic))
+        ops.Add(FillText(text, x, y))
+#else
+    ops.Add(SetFont(families, fontSize, weight, italic))
+    ops.Add(FillText(text, x, y))
+#endif
+
+/// Emit shaped text shadow: uses DrawTextShadowGlyphs on .NET path, DrawTextShadow on Fable path
+let private emitShapedTextShadow (ops: ResizeArray<DrawOp>) (text: string) (x: float) (y: float) (families: string list) (fontSize: float) (weight: int) (italic: bool) (offsetX: float) (offsetY: float) (blur: float) (color: Color) =
+#if !FABLE_COMPILER
+    match Browser.FontCache.shapeForRendering families fontSize weight italic text x y with
+    | Some run when hasValidGlyphs run.GlyphIds ->
+        ops.Add(DrawTextShadowGlyphs(run.GlyphIds, run.Positions, families, fontSize, weight, italic, offsetX, offsetY, blur, color))
+    | _ ->
+        ops.Add(DrawTextShadow(text, x, y, offsetX, offsetY, blur, color))
+#else
+    ops.Add(DrawTextShadow(text, x, y, offsetX, offsetY, blur, color))
+#endif
+
+/// Paint ruby annotation (furigana) element
+/// Returns true if this was a ruby element and was painted, false otherwise
+let private paintRuby (ops: ResizeArray<DrawOp>) (x: float) (y: float) (box: MLayoutBox) : bool =
+    if box.tag <> "ruby" then false
+    else
+        // Separate children into base text and annotations
+        let baseChildren = ResizeArray<MLayoutBox>()
+        let rtChildren = ResizeArray<MLayoutBox>()
+
+        for child in box.children do
+            match child.tag with
+            | "rt" -> rtChildren.Add(child)
+            | "rp" -> ()  // Skip ruby parentheses (fallback only)
+            | _ -> baseChildren.Add(child)
+
+        // Get the style for sizing
+        let style = box.style
+        let baseSize = style.FontSize
+        let annotationSize = baseSize * 0.5  // Annotation is 50% of base size
+
+        // Calculate annotation height
+        let annotationHeight = annotationSize * 1.2
+
+        // Measure base text width
+        let baseWidth =
+            baseChildren
+            |> Seq.sumBy (fun c ->
+                match c.text with
+                | Some t -> Browser.FontCache.measureTextForStyle style t
+                | None -> c.width)
+
+        // Measure annotation text
+        let annotationText =
+            rtChildren
+            |> Seq.collect (fun rt ->
+                rt.children |> Seq.choose (fun c -> c.text))
+            |> Seq.fold (fun acc t -> acc + t) ""
+
+        // If no annotation, just paint base normally
+        if annotationText.Length = 0 then
+            false  // Let normal painting handle it
+        else
+            // Create annotation style (smaller font)
+            let annotationStyle = { style with FontSize = annotationSize }
+            let annotationWidth = Browser.FontCache.measureTextForStyle annotationStyle annotationText
+
+            // Calculate positions - center both annotation and base
+            let totalWidth = max baseWidth annotationWidth
+            let annotationX = x + (totalWidth - annotationWidth) / 2.0
+            let baseX = x + (totalWidth - baseWidth) / 2.0
+
+            // Y positions: annotation above base
+            let annotationY = y
+            let baseY = y + annotationHeight
+
+            // Calculate baselines
+            let annotationMetrics = Browser.FontCache.metricsForStyle annotationStyle
+            let baseMetrics = Browser.FontCache.metricsForStyle style
+            let annotationBaseline = annotationY + annotationMetrics.Ascender
+            let baseBaseline = baseY + baseMetrics.Ascender
+
+            // Paint annotation (smaller, above)
+            ops.Add(SetFillColor style.Color)
+            emitShapedText ops annotationText annotationX annotationBaseline style.FontFamily annotationSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle)
+
+            // Paint base text
+            let mutable curX = baseX
+            for child in baseChildren do
+                match child.text with
+                | Some t ->
+                    emitShapedText ops t curX baseBaseline style.FontFamily baseSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle)
+                    curX <- curX + Browser.FontCache.measureTextForStyle style t
+                | None ->
+                    curX <- curX + child.width
+
+            true  // Ruby was painted
+
 /// Paint a layout box at absolute canvas coordinates with optional parent context
 let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (parentTag: string option) (childIndex: int) (svgCtx: SvgContext) : DrawOp list =
     let ops = ResizeArray<DrawOp>()
@@ -851,17 +961,17 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 // For other alignments, combine words into a single string
                 if textAlign = TextLayout.Justify && line.Words.Length > 1 then
                     // Render each word at its layout-computed position
+                    let fw = fontWeightToInt style.FontWeight
+                    let fi = fontStyleToItalic style.FontStyle
                     for (word, wordX) in line.Words do
                         let actualX = x + indent + wordX
                         // Text shadows
                         match style.TextShadow with
                         | Some shadows ->
                             for shadow in shadows do
-                                ops.Add(DrawTextShadow(word.Text, actualX, baselineY,
-                                                       shadow.OffsetX, shadow.OffsetY,
-                                                       shadow.BlurRadius, shadow.Color))
+                                emitShapedTextShadow ops word.Text actualX baselineY style.FontFamily style.FontSize fw fi shadow.OffsetX shadow.OffsetY shadow.BlurRadius shadow.Color
                         | None -> ()
-                        ops.Add(FillText(word.Text, actualX, baselineY))
+                        emitShapedText ops word.Text actualX baselineY style.FontFamily style.FontSize fw fi
 
                     // Text decorations for full line
                     let lineStartX = x + indent
@@ -901,16 +1011,16 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                         | Some "right" -> x + box.width - displayWidth
                         | _ -> x + indent
 
+                    let fw = fontWeightToInt style.FontWeight
+                    let fi = fontStyleToItalic style.FontStyle
                     // Text shadows
                     match style.TextShadow with
                     | Some shadows ->
                         for shadow in shadows do
-                            ops.Add(DrawTextShadow(displayText, textX, baselineY,
-                                                   shadow.OffsetX, shadow.OffsetY,
-                                                   shadow.BlurRadius, shadow.Color))
+                            emitShapedTextShadow ops displayText textX baselineY style.FontFamily style.FontSize fw fi shadow.OffsetX shadow.OffsetY shadow.BlurRadius shadow.Color
                     | None -> ()
 
-                    ops.Add(FillText(displayText, textX, baselineY))
+                    emitShapedText ops displayText textX baselineY style.FontFamily style.FontSize fw fi
 
                     // Text decorations per line
                     renderTextDecoration ops style.TextDecoration style.Color style.FontSize baselineY textX (textX + displayWidth)
@@ -1256,8 +1366,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 |> Option.defaultValue ""
             if textContent.Length > 0 && fill <> "none" then
                 ops.Add(SetFillColor (parseSvgColor fill))
-                ops.Add(SetFont(fontFamily, fontSize, 400, false))
-                ops.Add(FillText(textContent, x + tx, y + ty))
+                emitShapedText ops textContent (x + tx) (y + ty) fontFamily fontSize 400 false
 
         // SVG root - set up viewBox transform if present
         | "svg", _ ->
@@ -1344,10 +1453,9 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 let fontItalic = fontStyleToItalic style.FontStyle
                 let fontFamilies = if style.FontFamily.IsEmpty then ["Arial"] else style.FontFamily
                 ops.Add(SetFillColor textColor)
-                ops.Add(SetFont(fontFamilies, style.FontSize, fontWeight, fontItalic))
                 // Clip text to input bounds
                 ops.Add(SaveClip(x + 2.0, y, box.width - 4.0, box.height))
-                ops.Add(FillText(displayText, textX, textY))
+                emitShapedText ops displayText textX textY fontFamilies style.FontSize fontWeight fontItalic
                 ops.Add(RestoreClip)
                 // Draw caret if focused
                 if Browser.Selection.hasEditFocus() && Browser.Selection.caretVisible then
@@ -1405,33 +1513,21 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             | Some Style.Decimal ->
                 let numberText = sprintf "%d." (childIndex + 1)
                 ops.Add(SetFillColor style.Color)
-                ops.Add(SetFont(style.FontFamily, style.FontSize,
-                                fontWeightToInt style.FontWeight,
-                                fontStyleToItalic style.FontStyle))
-                ops.Add(FillText(numberText, markerX, markerY))
+                emitShapedText ops numberText markerX markerY style.FontFamily style.FontSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle)
             | Some Style.DecimalLeadingZero ->
                 let numberText = sprintf "%02d." (childIndex + 1)
                 ops.Add(SetFillColor style.Color)
-                ops.Add(SetFont(style.FontFamily, style.FontSize,
-                                fontWeightToInt style.FontWeight,
-                                fontStyleToItalic style.FontStyle))
-                ops.Add(FillText(numberText, markerX, markerY))
+                emitShapedText ops numberText markerX markerY style.FontFamily style.FontSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle)
             | Some Style.LowerAlpha ->
                 let letter = char (int 'a' + (childIndex % 26))
                 let numberText = sprintf "%c." letter
                 ops.Add(SetFillColor style.Color)
-                ops.Add(SetFont(style.FontFamily, style.FontSize,
-                                fontWeightToInt style.FontWeight,
-                                fontStyleToItalic style.FontStyle))
-                ops.Add(FillText(numberText, markerX, markerY))
+                emitShapedText ops numberText markerX markerY style.FontFamily style.FontSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle)
             | Some Style.UpperAlpha ->
                 let letter = char (int 'A' + (childIndex % 26))
                 let numberText = sprintf "%c." letter
                 ops.Add(SetFillColor style.Color)
-                ops.Add(SetFont(style.FontFamily, style.FontSize,
-                                fontWeightToInt style.FontWeight,
-                                fontStyleToItalic style.FontStyle))
-                ops.Add(FillText(numberText, markerX, markerY))
+                emitShapedText ops numberText markerX markerY style.FontFamily style.FontSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle)
             | Some Style.LowerRoman ->
                 let romanNumeral n =
                     let numerals = [(1000, "m"); (900, "cm"); (500, "d"); (400, "cd");
@@ -1445,10 +1541,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     convert n ""
                 let numberText = sprintf "%s." (romanNumeral (childIndex + 1))
                 ops.Add(SetFillColor style.Color)
-                ops.Add(SetFont(style.FontFamily, style.FontSize,
-                                fontWeightToInt style.FontWeight,
-                                fontStyleToItalic style.FontStyle))
-                ops.Add(FillText(numberText, markerX, markerY))
+                emitShapedText ops numberText markerX markerY style.FontFamily style.FontSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle)
             | Some Style.UpperRoman ->
                 let romanNumeral n =
                     let numerals = [(1000, "M"); (900, "CM"); (500, "D"); (400, "CD");
@@ -1462,10 +1555,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     convert n ""
                 let numberText = sprintf "%s." (romanNumeral (childIndex + 1))
                 ops.Add(SetFillColor style.Color)
-                ops.Add(SetFont(style.FontFamily, style.FontSize,
-                                fontWeightToInt style.FontWeight,
-                                fontStyleToItalic style.FontStyle))
-                ops.Add(FillText(numberText, markerX, markerY))
+                emitShapedText ops numberText markerX markerY style.FontFamily style.FontSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle)
             | None -> ()  // No parent list element
 
     // Apply clipping if overflow is hidden/scroll/auto
@@ -1514,10 +1604,16 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
         elif box.tag = "g" then
             mergeSvgStyle svgCtx box.attrs
         else svgCtx
-    let mutable idx = 0
-    for child in box.children do
-        ops.AddRange(paintBoxWithContext x y child (Some box.tag) idx childSvgCtx)
-        idx <- idx + 1
+
+    // Handle ruby elements specially
+    let rubyHandled = paintRuby ops x y box
+
+    // Paint children (unless ruby already handled them)
+    if not rubyHandled then
+        let mutable idx = 0
+        for child in box.children do
+            ops.AddRange(paintBoxWithContext x y child (Some box.tag) idx childSvgCtx)
+            idx <- idx + 1
 
     // Restore scroll offset
     if hasScrollOffset then
@@ -1826,19 +1922,16 @@ let paintWithZIndex (box: MLayoutBox) : DrawOp list =
                 ops.Add(FillRect(caretX, y, 1.5, lineBoxHeight))
             | _ -> ()
 
+            let bfw = fontWeightToInt b.style.FontWeight
+            let bfi = fontStyleToItalic b.style.FontStyle
             match b.style.TextShadow with
             | Some shadows ->
                 for shadow in shadows do
-                    ops.Add(DrawTextShadow(displayText, textX, textY,
-                                           shadow.OffsetX, shadow.OffsetY,
-                                           shadow.BlurRadius, shadow.Color))
+                    emitShapedTextShadow ops displayText textX textY b.style.FontFamily b.style.FontSize bfw bfi shadow.OffsetX shadow.OffsetY shadow.BlurRadius shadow.Color
             | None -> ()
 
             ops.Add(SetFillColor b.style.Color)
-            ops.Add(SetFont(b.style.FontFamily, b.style.FontSize,
-                            fontWeightToInt b.style.FontWeight,
-                            fontStyleToItalic b.style.FontStyle))
-            ops.Add(FillText(displayText, textX, textY))
+            emitShapedText ops displayText textX textY b.style.FontFamily b.style.FontSize bfw bfi
 
             renderTextDecoration ops b.style.TextDecoration b.style.Color b.style.FontSize textY textX (textX + displayWidth)
 

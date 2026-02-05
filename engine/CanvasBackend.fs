@@ -195,6 +195,13 @@ let rec execute (ctx: Context) (op: DrawOp) =
     | FillText (text, x, y) ->
         ctx.Ctx.fillText(text, x, y)
 
+    | DrawGlyphs (_glyphIds, _positions, families, size, weight, italic, fallbackText) ->
+        // Canvas API doesn't support glyph-level rendering; fall back to fillText
+        execute ctx (SetFont (families, size, weight, italic))
+        if _positions.Length > 0 then
+            let (x, y) = _positions.[0]
+            ctx.Ctx.fillText(fallbackText, x, y)
+
     | SetFont (families, size, weight, italic) ->
         // Build font string: [italic] [weight] sizepx family1, family2, ...
         let styleStr = if italic then "italic " else ""
@@ -252,6 +259,19 @@ let rec execute (ctx: Context) (op: DrawOp) =
 
             // Restore fill style
             ctx.Ctx.fillStyle <- !^prevFill
+
+    | DrawTextShadowGlyphs (_glyphIds, _positions, families, size, weight, italic, offsetX, offsetY, blur, color) ->
+        // Canvas fallback: render as text shadow using first position
+        execute ctx (SetFont (families, size, weight, italic))
+        ctx.Ctx.shadowOffsetX <- offsetX
+        ctx.Ctx.shadowOffsetY <- offsetY
+        ctx.Ctx.shadowBlur <- blur
+        ctx.Ctx.shadowColor <- colorToCss color
+        // We don't have fallback text here, just skip
+        ctx.Ctx.shadowOffsetX <- 0.0
+        ctx.Ctx.shadowOffsetY <- 0.0
+        ctx.Ctx.shadowBlur <- 0.0
+        ctx.Ctx.shadowColor <- "transparent"
 
     | DrawTextShadow (text, x, y, offsetX, offsetY, blur, color) ->
         // Set shadow properties

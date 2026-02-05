@@ -333,6 +333,22 @@ let rec execute (ctx: Context) (op: DrawOp) =
         ctx.Paint.Style <- SKPaintStyle.Fill
         ctx.Canvas.DrawText(text, float32 x, float32 y, ctx.Font, ctx.Paint)
 
+    | DrawGlyphs (glyphIds, positions, families, size, weight, italic, _fallbackText) ->
+        ctx.Paint.Style <- SKPaintStyle.Fill
+        // Set up the correct font for this draw call
+        execute ctx (SetFont (families, size, weight, italic))
+        let builder = new SKTextBlobBuilder()
+        let run = builder.AllocatePositionedRun(ctx.Font, glyphIds.Length)
+        let glyphSpan = run.GetGlyphSpan()
+        let posSpan = run.GetPositionSpan()
+        for i in 0 .. glyphIds.Length - 1 do
+            glyphSpan.[i] <- glyphIds.[i]
+            let (px, py) = positions.[i]
+            posSpan.[i] <- SKPoint(float32 px, float32 py)
+        use blob = builder.Build()
+        if blob <> null then
+            ctx.Canvas.DrawText(blob, 0.0f, 0.0f, ctx.Paint)
+
     | SetFont (families, size, weight, italic) ->
         // Create cache key from first family in chain + weight + italic
         // (Using first family as key since fallback is deterministic)
@@ -416,6 +432,32 @@ let rec execute (ctx: Context) (op: DrawOp) =
         shadowPaint.ImageFilter <- shadowFilter
 
         ctx.Canvas.DrawText(text, float32 x, float32 y, ctx.Font, shadowPaint)
+
+    | DrawTextShadowGlyphs (glyphIds, positions, families, size, weight, italic, offsetX, offsetY, blur, color) ->
+        // Set up font for glyph rendering
+        execute ctx (SetFont (families, size, weight, italic))
+        use shadowPaint = new SKPaint()
+        shadowPaint.IsAntialias <- true
+        shadowPaint.Style <- SKPaintStyle.Fill
+        shadowPaint.Color <- new SKColor(color.R, color.G, color.B, color.A)
+
+        use shadowFilter = SKImageFilter.CreateDropShadow(
+            float32 offsetX, float32 offsetY,
+            float32 (blur / 2.0), float32 (blur / 2.0),
+            new SKColor(color.R, color.G, color.B, color.A))
+        shadowPaint.ImageFilter <- shadowFilter
+
+        let builder = new SKTextBlobBuilder()
+        let run = builder.AllocatePositionedRun(ctx.Font, glyphIds.Length)
+        let glyphSpan = run.GetGlyphSpan()
+        let posSpan = run.GetPositionSpan()
+        for i in 0 .. glyphIds.Length - 1 do
+            glyphSpan.[i] <- glyphIds.[i]
+            let (px, py) = positions.[i]
+            posSpan.[i] <- SKPoint(float32 px, float32 py)
+        use blob = builder.Build()
+        if blob <> null then
+            ctx.Canvas.DrawText(blob, 0.0f, 0.0f, shadowPaint)
 
     | FillLinearGradient (x, y, w, h, angle, stops, radius, repeating) ->
         // Create linear gradient shader

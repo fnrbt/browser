@@ -1,0 +1,90 @@
+<html>
+<head>
+  <style>
+    body { margin: 10px; font-family: "Noto Sans CJK SC", "Noto Sans CJK JP", "Noto Sans CJK KR", sans-serif; }
+    h2 { font-size: 16px; color: #333; margin: 12px 0 4px 0; background-color: #e0e0e0; padding: 3px 6px; }
+    .section { margin: 0 0 6px 0; padding: 6px; }
+    p { margin: 3px 0; font-size: 16px; color: #111; }
+    .size20 { font-size: 20px; }
+    .size24 { font-size: 24px; }
+    .narrow { width: 200px; border: 1px solid #ccc; padding: 4px; }
+    .medium { width: 300px; border: 1px solid #ccc; padding: 4px; }
+  </style>
+</head>
+<body>
+
+  <h2>1. Chinese Text Line Breaking</h2>
+  <div class="section">
+    <p>这是一段中文测试文本。浏览器引擎应该能够正确地在任意汉字之间换行。</p>
+    <div class="narrow">
+      <p>这是一段中文测试文本。浏览器引擎应该能够正确地在任意汉字之间换行。</p>
+    </div>
+  </div>
+
+  <h2>2. Japanese Text (Hiragana, Katakana, Kanji)</h2>
+  <div class="section">
+    <p>これは日本語のテストです。ひらがな、カタカナ、漢字が含まれています。</p>
+    <div class="narrow">
+      <p>これは日本語のテストです。ひらがな、カタカナ、漢字が含まれています。</p>
+    </div>
+  </div>
+
+  <h2>3. Korean Text (Hangul)</h2>
+  <div class="section">
+    <p>이것은 한국어 테스트입니다. 브라우저 엔진이 올바르게 줄 바꿈을 해야 합니다.</p>
+    <div class="narrow">
+      <p>이것은 한국어 테스트입니다. 브라우저 엔진이 올바르게 줄 바꿈을 해야 합니다.</p>
+    </div>
+  </div>
+
+  <h2>4. Mixed CJK and Latin</h2>
+  <div class="section">
+    <p>This is English混合中文text测试。Should wrap correctly.</p>
+    <p>日本語とEnglishの混合テキストです。</p>
+    <div class="medium">
+      <p>This is English混合中文text测试。浏览器should wrap correctly在任意位置。</p>
+    </div>
+  </div>
+
+  <h2>5. CJK Punctuation</h2>
+  <div class="section">
+    <p>中文标点：，。！？；：""''【】</p>
+    <p>日本語句読点：、。「」『』</p>
+    <p class="size20">标点符号测试：这是一个句子，包含逗号、顿号。</p>
+  </div>
+
+  <h2>6. Long Chinese Paragraph</h2>
+  <div class="section">
+    <p>浏览器引擎是一个复杂的软件系统，负责将网页的源代码转换为用户可以看到的视觉效果。它需要解析HTML和CSS，构建文档对象模型，计算布局，最后将内容绘制到屏幕上。文本渲染是其中一个重要的环节，需要正确处理各种语言的文本，包括中文、日文、韩文等东亚语言。</p>
+  </div>
+
+  <h2>7. Narrow Column Stress Test</h2>
+  <div class="section">
+    <div style="width: 100px; border: 1px solid #999; padding: 4px;">
+      <p style="font-size: 14px;">中文窄列测试文本换行</p>
+    </div>
+    <div style="width: 100px; border: 1px solid #999; padding: 4px; margin-top: 4px;">
+      <p style="font-size: 14px;">日本語の狭い列テスト</p>
+    </div>
+  </div>
+
+  <h2>8. Numbers and CJK</h2>
+  <div class="section">
+    <p>价格：￥1,234.56元</p>
+    <p>日期：2024年1月15日</p>
+    <p>電話：03-1234-5678</p>
+  </div>
+
+  <h2>9. Large CJK Text</h2>
+  <div class="section">
+    <p class="size24">大きな日本語テキスト</p>
+    <p class="size24">大号中文文本测试</p>
+    <p class="size24">큰 한국어 텍스트</p>
+  </div>
+
+  <h2>10. CJK with Line Height</h2>
+  <div class="section">
+    <p style="line-height: 2.0;">这段中文文本使用了较大的行高设置，应该可以看到行与行之间有更多的空间。每个汉字都应该能够作为换行点。</p>
+  </div>
+</body>
+</html>

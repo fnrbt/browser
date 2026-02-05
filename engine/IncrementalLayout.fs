@@ -62,7 +62,7 @@ type LayoutCache = Map<NodeId, CacheEntry>
 
 /// Inline formatting context types
 type InlineBox =
-    | TextRun of text: string * style: Style.Style * width: float * height: float * baseline: float
+    | TextRun of text: string * style: Style.Style * width: float * height: float * baseline: float * sourceNodeId: NodeId
     | InlineElement of box: MLayoutBox * baseline: float
     | LineBreak
 
@@ -104,6 +104,7 @@ let availableWidthWithFloats (floats: FloatExclusion list) (containerWidth: floa
 let private toShallowElement (node: DomNode) : Dom.Node =
     match node.kind with
     | TextNode text -> Dom.Text text
+    | CommentNode text -> Dom.Comment text
     | ElementNode (tag, attrs, _, _) ->
         Dom.Element (tag, Dom.HTML, Map.toList attrs, [])
 
@@ -215,8 +216,8 @@ let createPseudoElementBox (pseudoStyle: Style.Style) (text: string) (availWidth
 
 /// Calculate baseline for a text box (distance from top to baseline)
 let textBaseline (style: Style.Style) : float =
-    // Approximate: baseline is about 80% down from top (typical for Latin fonts)
-    style.FontSize * 0.8
+    let metrics = Browser.FontCache.metricsForStyle style
+    metrics.Ascender
 
 /// Line box with position info (for float wrapping)
 type LineBoxWithPosition = {
@@ -319,7 +320,7 @@ let buildLineBoxesWithFloats
         // Add child to current line
         let inlineBox =
             if child.tag = "text" then
-                TextRun (child.text |> Option.defaultValue "", child.style, childWidth, childHeight, childBaseline)
+                TextRun (child.text |> Option.defaultValue "", child.style, childWidth, childHeight, childBaseline, child.nodeId)
             else
                 InlineElement (child, childBaseline)
 
@@ -358,11 +359,11 @@ let layoutInlineFormattingContextWithFloats
         // Position each box in the line with vertical alignment
         for (inlineBox, xOffset) in line.Boxes do
             match inlineBox with
-            | TextRun (text, style, width, height, baseline) ->
+            | TextRun (text, style, width, height, baseline, sourceNodeId) ->
                 // Align to line baseline
                 let yOffset = line.Baseline - baseline
                 let box = {
-                    nodeId = -1  // Text runs don't have node IDs in this simplified model
+                    nodeId = sourceNodeId
                     tag = "text"
                     text = Some text
                     attrs = Map.empty
@@ -529,6 +530,16 @@ let rec layoutIncremental
                 Cascade.computeElementStyleResolved ctxWithContaining stylesheet elem parentComputed (Some node.interactiveState) siblingCtx matchCtx
 
         match node.kind with
+        | CommentNode _ ->
+            // Comment nodes are invisible — produce zero-size box
+            let box = {
+                nodeId = node.id; tag = "comment"; text = None; attrs = Map.empty
+                style = style; x = 0.0; y = 0.0; width = 0.0; height = 0.0
+                children = []; recomputed = true
+            }
+            node.dirty <- false
+            (box, cache)
+
         | TextNode textContent ->
             // Debug: printfn "  #%d: layout text \"%s\"" node.id (if textContent.Length > 20 then textContent.[..17] + "..." else textContent)
 
@@ -596,6 +607,7 @@ let rec layoutIncremental
                 match n.kind with
                 | MutableDom.ElementNode (t, _, _, _) -> t
                 | MutableDom.TextNode _ -> "#text"
+                | MutableDom.CommentNode _ -> "#comment"
             let childTags = node.children |> List.map getTagName
             let tagCounts =
                 childTags
@@ -1554,9 +1566,18 @@ let rec layoutIncremental
                     try Some (float s) with _ -> None)
 
             // Calculate final width based on box-sizing
-            // SVG and iframe elements get intrinsic size from width/height attributes
+            // SVG, iframe, and input elements get intrinsic size from width/height attributes
             let rawWidth =
-                if tag = "svg" then
+                if tag = "input" then
+                    match style.Width with
+                    | Some w ->
+                        match style.BoxModel.BoxSizing with
+                        | ContentBox -> w + padding.Left + padding.Right + borderH
+                        | BorderBox -> w
+                    | None ->
+                        // Default intrinsic width for <input>: ~173px
+                        173.0 + padding.Left + padding.Right + borderH
+                elif tag = "svg" then
                     parseAttrFloat "width" |> Option.defaultValue (contentWidth + padding.Left + padding.Right + borderH)
                 elif tag = "iframe" then
                     // HTML5 spec default for iframe: 300x150
@@ -1593,9 +1614,19 @@ let rec layoutIncremental
                 rawWidth |> max minW |> min maxW
 
             // Calculate final height based on box-sizing and aspect-ratio
-            // SVG and iframe elements get intrinsic size from width/height attributes
+            // SVG, iframe, and input elements get intrinsic size from width/height attributes
             let rawHeight =
-                if tag = "svg" then
+                if tag = "input" then
+                    match style.Height with
+                    | Some h ->
+                        match style.BoxModel.BoxSizing with
+                        | ContentBox -> h + padding.Top + padding.Bottom + borderV
+                        | BorderBox -> h
+                    | None ->
+                        // Default intrinsic height for <input>: fontSize * 1.5 + 4
+                        let inputHeight = style.FontSize * 1.5 + 4.0
+                        inputHeight + padding.Top + padding.Bottom + borderV
+                elif tag = "svg" then
                     parseAttrFloat "height" |> Option.defaultValue contentHeight
                 elif tag = "iframe" then
                     // HTML5 spec default for iframe: 300x150
@@ -1608,6 +1639,12 @@ let rec layoutIncremental
                     | None ->
                         let attrHeight = parseAttrFloat "height" |> Option.defaultValue 150.0
                         attrHeight + padding.Top + padding.Bottom + borderV
+                elif tag = "ruby" then
+                    // Ruby needs extra height for annotation (furigana)
+                    // Annotation is ~50% of base font size, plus some line height
+                    let annotationHeight = style.FontSize * 0.5 * 1.2
+                    let baseHeight = contentHeight
+                    annotationHeight + baseHeight + padding.Top + padding.Bottom + borderV
                 else
                     match style.Height with
                     | Some h ->

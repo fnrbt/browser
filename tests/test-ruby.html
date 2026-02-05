@@ -1,0 +1,77 @@
+<html>
+<head>
+  <style>
+    body { margin: 10px; font-family: "Noto Sans CJK SC", "Noto Sans CJK JP", sans-serif; }
+    h2 { font-size: 16px; color: #333; margin: 12px 0 4px 0; background-color: #e0e0e0; padding: 3px 6px; }
+    .section { margin: 0 0 8px 0; padding: 8px; }
+    p { margin: 4px 0; font-size: 18px; color: #111; line-height: 2.0; }
+    .large { font-size: 28px; }
+    .xlarge { font-size: 36px; }
+  </style>
+</head>
+<body>
+
+  <h2>1. Basic Ruby (Furigana)</h2>
+  <div class="section">
+    <p><ruby>漢字<rt>かんじ</rt></ruby>の読み方</p>
+    <p><ruby>日本語<rt>にほんご</rt></ruby>を勉強する</p>
+    <p><ruby>東京<rt>とうきょう</rt></ruby>に住んでいます</p>
+  </div>
+
+  <h2>2. Single Character Ruby</h2>
+  <div class="section">
+    <p><ruby>私<rt>わたし</rt></ruby>は<ruby>学生<rt>がくせい</rt></ruby>です</p>
+    <p><ruby>今日<rt>きょう</rt></ruby>は<ruby>天気<rt>てんき</rt></ruby>がいい</p>
+  </div>
+
+  <h2>3. Large Ruby Text</h2>
+  <div class="section">
+    <p class="large"><ruby>漢字<rt>かんじ</rt></ruby></p>
+    <p class="large"><ruby>日本<rt>にほん</rt></ruby></p>
+    <p class="xlarge"><ruby>東京<rt>とうきょう</rt></ruby></p>
+  </div>
+
+  <h2>4. Ruby in Sentence Context</h2>
+  <div class="section">
+    <p>これは<ruby>日本語<rt>にほんご</rt></ruby>の<ruby>文章<rt>ぶんしょう</rt></ruby>です。<ruby>漢字<rt>かんじ</rt></ruby>に<ruby>振り仮名<rt>ふりがな</rt></ruby>がついています。</p>
+  </div>
+
+  <h2>5. Chinese Pinyin</h2>
+  <div class="section">
+    <p><ruby>中国<rt>zhōngguó</rt></ruby></p>
+    <p><ruby>你好<rt>nǐ hǎo</rt></ruby></p>
+    <p><ruby>谢谢<rt>xièxiè</rt></ruby></p>
+  </div>
+
+  <h2>6. Mixed Content</h2>
+  <div class="section">
+    <p>Welcome to <ruby>日本<rt>Japan</rt></ruby>!</p>
+    <p><ruby>東京<rt>Tokyo</rt></ruby> is the capital.</p>
+  </div>
+
+  <h2>7. Ruby with Fallback (rp)</h2>
+  <div class="section">
+    <p><ruby>漢字<rp>(</rp><rt>かんじ</rt><rp>)</rp></ruby></p>
+    <p>The rp elements should be hidden</p>
+  </div>
+
+  <h2>8. Multiple Ruby in Row</h2>
+  <div class="section">
+    <p><ruby>山<rt>やま</rt></ruby><ruby>田<rt>だ</rt></ruby><ruby>太<rt>た</rt></ruby><ruby>郎<rt>ろう</rt></ruby></p>
+    <p class="large"><ruby>田<rt>た</rt></ruby><ruby>中<rt>なか</rt></ruby><ruby>花<rt>はな</rt></ruby><ruby>子<rt>こ</rt></ruby></p>
+  </div>
+
+  <h2>9. Complex Readings</h2>
+  <div class="section">
+    <p><ruby>今日<rt>きょう</rt></ruby> vs <ruby>今日<rt>こんにち</rt></ruby></p>
+    <p><ruby>大人<rt>おとな</rt></ruby> (irregular reading)</p>
+    <p><ruby>明日<rt>あした</rt></ruby> (ateji)</p>
+  </div>
+
+  <h2>10. Long Annotation</h2>
+  <div class="section">
+    <p><ruby>寿司<rt>すし</rt></ruby> (short)</p>
+    <p class="large"><ruby>東京都<rt>とうきょうと</rt></ruby> (longer)</p>
+  </div>
+</body>
+</html>

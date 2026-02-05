@@ -41,6 +41,49 @@ let applyTextTransform (text: string) (transform: Style.TextTransform) : string 
             else w)
         |> String.concat " "
 
+/// Check if a character is CJK (Chinese, Japanese, Korean) and can be a line break point
+let private isCJK (c: char) : bool =
+    let code = int c
+    // CJK Unified Ideographs
+    (code >= 0x4E00 && code <= 0x9FFF) ||
+    // CJK Extension A
+    (code >= 0x3400 && code <= 0x4DBF) ||
+    // CJK Compatibility Ideographs
+    (code >= 0xF900 && code <= 0xFAFF) ||
+    // Hiragana
+    (code >= 0x3040 && code <= 0x309F) ||
+    // Katakana
+    (code >= 0x30A0 && code <= 0x30FF) ||
+    // Hangul Syllables
+    (code >= 0xAC00 && code <= 0xD7AF) ||
+    // Hangul Jamo
+    (code >= 0x1100 && code <= 0x11FF) ||
+    // CJK Symbols and Punctuation
+    (code >= 0x3000 && code <= 0x303F) ||
+    // Fullwidth Forms
+    (code >= 0xFF00 && code <= 0xFFEF)
+
+/// Break text into segments, treating each CJK character as its own segment
+let private breakWithCJK (text: string) : string list =
+    if text.Length = 0 then []
+    else
+        let result = ResizeArray<string>()
+        let current = System.Text.StringBuilder()
+        for c in text do
+            if isCJK c then
+                // Flush any accumulated non-CJK text
+                if current.Length > 0 then
+                    result.Add(current.ToString())
+                    current.Clear() |> ignore
+                // Add CJK character as its own segment
+                result.Add(string c)
+            else
+                current.Append(c) |> ignore
+        // Flush remaining
+        if current.Length > 0 then
+            result.Add(current.ToString())
+        result |> List.ofSeq
+
 /// Break text into words/segments for layout
 /// Returns list of (text, isNewline) where isNewline indicates a forced line break
 type TextSegment = { Text: string; IsNewline: bool }
@@ -60,35 +103,43 @@ let breakWords (text: string) (whiteSpace: WhiteSpace) : TextSegment list =
 
     | PreWrap ->
         // Preserve whitespace including newlines, but allow wrapping
+        // Break CJK into individual characters for line breaking
         text.Split([|'\n'|])
         |> Array.toList
         |> List.collect (fun line ->
             // Split line into words but preserve spaces
             let words = line.Split([|' '|]) |> Array.toList
-            let wordSegs = words |> List.map (fun w -> { Text = w; IsNewline = false })
+            let wordSegs =
+                words
+                |> List.collect (fun w ->
+                    breakWithCJK w |> List.map (fun seg -> { Text = seg; IsNewline = false }))
             wordSegs @ [{ Text = ""; IsNewline = true }])
         |> (fun segs -> if segs.Length > 0 then segs |> List.take (segs.Length - 1) else segs)
 
     | PreLine ->
         // Collapse spaces but preserve newlines, allow wrapping
+        // Break CJK into individual characters for line breaking
         text.Split([|'\n'|])
         |> Array.toList
         |> List.collect (fun line ->
             let words =
                 line.Split([|' '; '\t'; '\r'|], System.StringSplitOptions.RemoveEmptyEntries)
                 |> Array.toList
-                |> List.map (fun w -> { Text = w; IsNewline = false })
+                |> List.collect (fun w ->
+                    breakWithCJK w |> List.map (fun seg -> { Text = seg; IsNewline = false }))
             words @ [{ Text = ""; IsNewline = true }])
         |> (fun segs -> if segs.Length > 0 then segs |> List.take (segs.Length - 1) else segs)
 
     | Normal ->
         // Collapse whitespace, wrap lines
+        // Also break CJK characters into individual segments for proper line breaking
         text.Split([|' '; '\t'; '\n'; '\r'|], System.StringSplitOptions.RemoveEmptyEntries)
         |> Array.toList
-        |> List.map (fun w -> { Text = w; IsNewline = false })
+        |> List.collect (fun w ->
+            breakWithCJK w |> List.map (fun seg -> { Text = seg; IsNewline = false }))
 
     | Nowrap ->
-        // Collapse whitespace, no wrapping
+        // Collapse whitespace, no wrapping (but still need CJK segments for measurement)
         text.Split([|' '; '\t'; '\n'; '\r'|], System.StringSplitOptions.RemoveEmptyEntries)
         |> Array.toList
         |> List.map (fun w -> { Text = w; IsNewline = false })
@@ -101,19 +152,23 @@ type MeasuredSegment = {
     IsNewline: bool
 }
 
-/// Measure word/segment dimensions (simplified: 0.6em per char)
+/// Measure base text width (without letter-spacing)
+let private measureBaseWidth (style: Style) (text: string) : float =
+    Browser.FontCache.measureTextForStyle style text
+
+/// Measure word/segment dimensions
 let measureWord (style: Style) (word: string) : Word =
-    let charWidth = style.FontSize * 0.6
+    let baseWidth = measureBaseWidth style word
     let letterSpacing = style.LetterSpacing |> Option.defaultValue 0.0
-    let width = float word.Length * charWidth + float (max 0 (word.Length - 1)) * letterSpacing
+    let width = baseWidth + float (max 0 (word.Length - 1)) * letterSpacing
     let height = style.FontSize * (match style.LineHeight with Some lh -> lh | None -> 1.2)
     { Text = word; Width = width; Height = height }
 
 /// Measure a text segment
 let measureSegment (style: Style) (segment: TextSegment) : MeasuredSegment =
-    let charWidth = style.FontSize * 0.6
+    let baseWidth = measureBaseWidth style segment.Text
     let letterSpacing = style.LetterSpacing |> Option.defaultValue 0.0
-    let width = float segment.Text.Length * charWidth + float (max 0 (segment.Text.Length - 1)) * letterSpacing
+    let width = baseWidth + float (max 0 (segment.Text.Length - 1)) * letterSpacing
     let height = style.FontSize * (match style.LineHeight with Some lh -> lh | None -> 1.2)
     { Text = segment.Text; Width = width; Height = height; IsNewline = segment.IsNewline }
 
@@ -139,7 +194,7 @@ let private breakWordAtChars (style: Style) (text: string) (maxWidth: float) (ch
             if currentWidth + charW > maxWidth && i > currentStart then
                 // Break here
                 let substr = text.Substring(currentStart, i - currentStart)
-                let w = float substr.Length * charWidth + float (max 0 (substr.Length - 1)) * letterSpacing
+                let w = measureBaseWidth style substr + float (max 0 (substr.Length - 1)) * letterSpacing
                 segments.Add({ Text = substr; Width = w; Height = height; IsNewline = false })
                 currentStart <- i
                 currentWidth <- charWidth
@@ -149,7 +204,7 @@ let private breakWordAtChars (style: Style) (text: string) (maxWidth: float) (ch
         // Add remaining text
         if currentStart < text.Length then
             let substr = text.Substring(currentStart)
-            let w = float substr.Length * charWidth + float (max 0 (substr.Length - 1)) * letterSpacing
+            let w = measureBaseWidth style substr + float (max 0 (substr.Length - 1)) * letterSpacing
             segments.Add({ Text = substr; Width = w; Height = height; IsNewline = false })
 
         segments |> List.ofSeq
@@ -159,8 +214,13 @@ let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (
     let baseSpaceWidth = segments |> List.tryHead |> Option.map (fun s -> if s.Width > 0.0 then s.Width * 0.3 else 5.0) |> Option.defaultValue 5.0
     let spaceWidth = baseSpaceWidth + (wordSpacing |> Option.defaultValue 0.0)
 
-    // Get char metrics for word breaking
-    let charWidth = style |> Option.map (fun s -> s.FontSize * 0.6) |> Option.defaultValue 9.6
+    // Get char metrics for word breaking (average char width used for break estimation)
+    let charWidth =
+        match style with
+        | Some s ->
+            let sampleWidth = Browser.FontCache.measureTextForStyle s "x"
+            if sampleWidth > 0.0 then sampleWidth else s.FontSize * 0.6
+        | None -> 9.6
     let letterSpacing = style |> Option.bind (fun s -> s.LetterSpacing) |> Option.defaultValue 0.0
     let fontSize = style |> Option.map (fun s -> s.FontSize) |> Option.defaultValue 16.0
 
@@ -213,15 +273,24 @@ let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (
                     (0.0, extraSpace / gaps)
 
         // Position words with justify spacing
+        // Don't add space between adjacent CJK characters
+        let isSingleCJK (text: string) = text.Length = 1 && isCJK text.[0]
+        let wordsArr = filteredWords |> Array.ofList
         let mutable x = xOffset
         let wordsWithPos =
-            filteredWords
-            |> List.mapi (fun i w ->
+            wordsArr
+            |> Array.mapi (fun i w ->
                 let pos = x
-                // Add extra space for justify (but not after the last word)
-                let extraSpace = if i < wordCount - 1 then justifyExtraSpace else 0.0
-                x <- x + w.Width + spaceWidth + extraSpace
+                let currentIsCJK = isSingleCJK w.Text
+                let nextIsCJK = if i < wordsArr.Length - 1 then isSingleCJK wordsArr.[i + 1].Text else false
+                // Don't add space after this word if both current and next are CJK
+                let skipSpace = currentIsCJK && nextIsCJK
+                let spaceBetween = if i < wordCount - 1 && not skipSpace then spaceWidth else 0.0
+                // Add extra space for justify (but not after the last word, and not between CJK)
+                let extraSpace = if i < wordCount - 1 && not skipSpace then justifyExtraSpace else 0.0
+                x <- x + w.Width + spaceBetween + extraSpace
                 ({ Text = w.Text; Width = w.Width; Height = w.Height }, pos))
+            |> Array.toList
 
         { Words = wordsWithPos; Width = width; Height = (if height > 0.0 then height else defaultHeight); Y = y }
 
@@ -289,13 +358,17 @@ let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (
                             buildLines rest [seg] seg.Width yOffset lines
                     else
                         buildLines rest [seg] seg.Width yOffset lines
-                elif currentWidth + spaceWidth + seg.Width <= maxWidth then
-                    // Word fits on current line
-                    buildLines rest (seg :: currentLine) (currentWidth + spaceWidth + seg.Width) yOffset lines
                 else
-                    // Word doesn't fit
-                    if shouldBreakWords && seg.Width > maxWidth then
-                        // Long word - flush current line first, then break the word
+                    // Check if we should skip space (both last and current are single CJK)
+                    let isSingleCJK (text: string) = text.Length = 1 && isCJK text.[0]
+                    let lastWasCJK = currentLine |> List.tryHead |> Option.map (fun s -> isSingleCJK s.Text) |> Option.defaultValue false
+                    let currentIsCJK = isSingleCJK seg.Text
+                    let effectiveSpace = if lastWasCJK && currentIsCJK then 0.0 else spaceWidth
+                    if currentWidth + effectiveSpace + seg.Width <= maxWidth then
+                        // Word fits on current line
+                        buildLines rest (seg :: currentLine) (currentWidth + effectiveSpace + seg.Width) yOffset lines
+                    elif shouldBreakWords && seg.Width > maxWidth then
+                        // Word doesn't fit and is too long - flush current line first, then break the word
                         let height = currentLine |> List.map (fun s -> s.Height) |> (fun hs -> if hs.IsEmpty then defaultHeight else List.max hs)
                         let line = finalizeLine currentLine currentWidth height yOffset align false  // Not last line
                         match style with
@@ -305,7 +378,7 @@ let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (
                         | None ->
                             buildLines (seg :: rest) [] 0.0 (yOffset + height) (line :: lines)
                     else
-                        // Normal word - flush current line and start new one with this word
+                        // Normal word doesn't fit - flush current line and start new one with this word
                         let height = currentLine |> List.map (fun s -> s.Height) |> (fun hs -> if hs.IsEmpty then defaultHeight else List.max hs)
                         let line = finalizeLine currentLine currentWidth height yOffset align false  // Not last line
                         buildLines (seg :: rest) [] 0.0 (yOffset + height) (line :: lines)

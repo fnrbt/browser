@@ -1579,13 +1579,16 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         BorderBottomRightRadius = get "border-bottom-right-radius" |> Option.bind parseLength
         FontSize = get "font-size" |> Option.bind parseLength |> Option.defaultValue 16.0
         FontFamily =
-            match get "font-family" with
+            let rawValue = get "font-family"
+            match rawValue with
             | Some (Keyword f) ->
                 // Parse comma-separated fallback chain: "Helvetica, Arial, sans-serif"
-                f.Split(',')
-                |> Array.map (fun s -> s.Trim().Trim('"').Trim('\''))  // Remove quotes and whitespace
-                |> Array.filter (fun s -> s.Length > 0)
-                |> Array.toList
+                let families =
+                    f.Split(',')
+                    |> Array.map (fun s -> s.Trim().Trim('"').Trim('\''))  // Remove quotes and whitespace
+                    |> Array.filter (fun s -> s.Length > 0)
+                    |> Array.toList
+                families
             | _ -> ["sans-serif"]
         FontWeight =
             match get "font-weight" with
