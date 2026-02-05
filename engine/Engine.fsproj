@@ -22,9 +22,11 @@
     <Compile Include="Transition.fs" />
     <Compile Include="Units.fs" />
     <Compile Include="Cascade.fs" />
+    <Compile Include="FontCache.fs" />
     <Compile Include="TextLayout.fs" />
     <Compile Include="IncrementalLayout.fs" />
     <Compile Include="Interactive.fs" />
+    <Compile Include="Selection.fs" />
     <Compile Include="DamageTracker.fs" />
     <Compile Include="Scheduler.fs" />
     <Compile Include="SharedMemory.fs" />
@@ -46,6 +48,7 @@
   <ItemGroup Condition="'$(FABLE_COMPILER)' != 'true'">
     <ProjectReference Include="..\wasm\Wasm.fsproj" />
     <ProjectReference Include="..\js\Js.fsproj" />
+    <ProjectReference Include="..\..\redbatnet-2\components\RedBat.Shaping\RedBat.Shaping.fsproj" />
   </ItemGroup>
 
   <!-- Windows-only: Interactive window with WinForms -->

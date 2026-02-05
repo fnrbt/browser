@@ -198,6 +198,28 @@ let peekMessageHeader (region: SharedRegion) : (uint16 * uint32) option =
 
         Some (msgType, payloadLen)
 
+// ============================================================================
+// Zero-copy write helpers (Browser → JS ring)
+// ============================================================================
+
+/// Check if there's enough space in the Browser→JS ring for a write of len bytes
+let canWriteToJs (region: SharedRegion) (len: int) : bool =
+    ringAvailable region.Memory.Span region.BrowserToJsHeaderOffset >= len
+
+/// Get write position and contiguous space in the Browser→JS ring.
+/// Returns struct(writeOffset, contiguousBytes) where writeOffset is relative to the data region.
+let getWritePosition (region: SharedRegion) : struct(int * int) =
+    let head = readInt64 region.Memory.Span region.BrowserToJsHeaderOffset
+    let mask = int64 region.RingCapacity - 1L
+    let writePos = int (head &&& mask)
+    struct(writePos, region.RingCapacity - writePos)
+
+/// Advance the Browser→JS write head by len bytes (call after writing)
+let advanceWriteHead (region: SharedRegion) (len: int) =
+    let span = region.Memory.Span
+    let head = readInt64 span region.BrowserToJsHeaderOffset
+    writeInt64 span region.BrowserToJsHeaderOffset (head + int64 len)
+
 /// Get the raw pointer to the shared memory (for passing to JS)
 let getPointer (region: SharedRegion) : nativeint =
     let handle = GCHandle.Alloc(region.Buffer, GCHandleType.Pinned)

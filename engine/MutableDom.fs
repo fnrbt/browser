@@ -14,6 +14,7 @@ type EventListener = {
 type NodeKind =
     | TextNode of string
     | ElementNode of tag: string * attrs: Map<string, string> * styles: Map<string, string> * listeners: EventListener list
+    | CommentNode of string
 
 /// Interactive state for pseudo-class matching
 type InteractiveState = {
@@ -92,6 +93,15 @@ let createElement (f: NodeFactory) (tag: string) (attrs: (string * string) list)
       subtreeDirty = true
       interactiveState = { IsHovered = false; IsFocused = false; IsActive = false } }
 
+let createComment (f: NodeFactory) (text: string) : DomNode =
+    { id = allocId f
+      kind = CommentNode text
+      children = []
+      parent = None
+      dirty = true
+      subtreeDirty = true
+      interactiveState = { IsHovered = false; IsFocused = false; IsActive = false } }
+
 // --- Mutations ---
 
 let setText (node: DomNode) (text: string) =
@@ -135,6 +145,17 @@ let removeEventListener (node: DomNode) (eventType: string) (callbackId: int) =
     | _ -> ()
 
 let appendChild (parent: DomNode) (child: DomNode) =
+    // DocumentFragment: move its children instead of appending the fragment itself
+    match child.kind with
+    | ElementNode ("#fragment", _, _, _) ->
+        let fragmentChildren = child.children
+        child.children <- []
+        for fc in fragmentChildren do
+            fc.parent <- Some parent
+            parent.children <- parent.children @ [fc]
+            markDirty fc
+        markDirty parent
+    | _ ->
     // Remove from old parent if reparenting
     match child.parent with
     | Some oldParent ->
@@ -155,6 +176,55 @@ let removeChild (parent: DomNode) (child: DomNode) =
     // Events.removeAllListenersRecursive child
 
     markDirty parent
+
+let insertBefore (parent: DomNode) (newChild: DomNode) (refChild: DomNode) =
+    // DocumentFragment: insert all its children before refChild
+    match newChild.kind with
+    | ElementNode ("#fragment", _, _, _) ->
+        let fragmentChildren = newChild.children
+        newChild.children <- []
+        let rec insertMany acc remaining toInsert =
+            match remaining with
+            | [] -> List.rev acc @ toInsert
+            | c :: rest when c.id = refChild.id -> List.rev acc @ toInsert @ (c :: rest)
+            | c :: rest -> insertMany (c :: acc) rest toInsert
+        for fc in fragmentChildren do fc.parent <- Some parent; markDirty fc
+        parent.children <- insertMany [] parent.children fragmentChildren
+        markDirty parent
+    | _ ->
+    match newChild.parent with
+    | Some oldParent ->
+        oldParent.children <- oldParent.children |> List.filter (fun c -> c.id <> newChild.id)
+        markDirty oldParent
+    | None -> ()
+    newChild.parent <- Some parent
+    let rec insert acc remaining =
+        match remaining with
+        | [] -> List.rev (newChild :: acc)
+        | c :: rest when c.id = refChild.id -> List.rev acc @ [newChild; c] @ rest
+        | c :: rest -> insert (c :: acc) rest
+    parent.children <- insert [] parent.children
+    markDirty parent
+    markDirty newChild
+
+let replaceChild (parent: DomNode) (newChild: DomNode) (oldChild: DomNode) =
+    match newChild.parent with
+    | Some oldParent ->
+        oldParent.children <- oldParent.children |> List.filter (fun c -> c.id <> newChild.id)
+        markDirty oldParent
+    | None -> ()
+    newChild.parent <- Some parent
+    oldChild.parent <- None
+    parent.children <- parent.children |> List.map (fun c ->
+        if c.id = oldChild.id then newChild else c)
+    markDirty parent
+    markDirty newChild
+
+let clearChildren (node: DomNode) =
+    for child in node.children do
+        child.parent <- None
+    node.children <- []
+    markDirty node
 
 // --- Query and Event Integration (forward declarations for use from other modules) ---
 
@@ -228,13 +298,139 @@ let rec clearAllActive (node: DomNode) =
 let rec fromDomNode (factory: NodeFactory) (elem: Dom.Node) : DomNode =
     match elem with
     | Dom.Text text -> createText factory text
-    | Dom.Comment _ -> createText factory ""  // Comments become empty text nodes
+    | Dom.Comment text -> createComment factory text
     | Dom.Element (tag, _, attrs, children) ->
         let node = createElement factory tag attrs
         for child in children do
             let childNode = fromDomNode factory child
             appendChild node childNode
         node
+
+// --- Tree traversal helpers ---
+
+/// Get text content of a node (recursive for elements)
+let rec getTextContent (node: DomNode) : string =
+    match node.kind with
+    | TextNode text -> text
+    | CommentNode text -> text
+    | ElementNode _ ->
+        node.children |> List.map (fun c ->
+            match c.kind with
+            | CommentNode _ -> ""  // DOM spec: Element.textContent skips comments
+            | _ -> getTextContent c) |> String.concat ""
+
+/// Get next sibling of a node
+let getNextSibling (node: DomNode) : DomNode option =
+    match node.parent with
+    | None -> None
+    | Some parent ->
+        let rec findNext = function
+            | [] -> None
+            | [_] -> None
+            | a :: b :: _ when a.id = node.id -> Some b
+            | _ :: rest -> findNext rest
+        findNext parent.children
+
+/// Get previous sibling of a node
+let getPreviousSibling (node: DomNode) : DomNode option =
+    match node.parent with
+    | None -> None
+    | Some parent ->
+        let rec findPrev prev = function
+            | [] -> None
+            | c :: _ when c.id = node.id -> prev
+            | c :: rest -> findPrev (Some c) rest
+        findPrev None parent.children
+
+/// Check if ancestor contains descendant
+let rec contains (ancestor: DomNode) (descendant: DomNode) : bool =
+    ancestor.children |> List.exists (fun c ->
+        c.id = descendant.id || contains c descendant)
+
+// --- cloneNode ---
+
+/// Clone a node (deep=true clones entire subtree)
+let rec cloneNode (factory: NodeFactory) (node: DomNode) (deep: bool) : DomNode =
+    match node.kind with
+    | TextNode text -> createText factory text
+    | CommentNode text -> createComment factory text
+    | ElementNode (tag, attrs, styles, _listeners) ->
+        let clone = createElement factory tag (Map.toList attrs)
+        // Copy styles but don't clone listeners (matches DOM spec)
+        clone.kind <- ElementNode (tag, attrs, styles, [])
+        if deep then
+            for child in node.children do
+                let childClone = cloneNode factory child true
+                appendChild clone childClone
+        clone
+
+// --- className helpers ---
+
+/// Get class list for a node
+let getClassList (node: DomNode) : string list =
+    match getAttribute node "class" with
+    | Some cls -> cls.Split(' ') |> Array.filter (fun s -> s.Length > 0) |> Array.toList
+    | None -> []
+
+/// Add a class to a node
+let addClass (node: DomNode) (className: string) =
+    let classes = getClassList node
+    if not (List.contains className classes) then
+        setAttribute node "class" (String.concat " " (classes @ [className]))
+
+/// Remove a class from a node
+let removeClass (node: DomNode) (className: string) =
+    let classes = getClassList node |> List.filter (fun c -> c <> className)
+    setAttribute node "class" (String.concat " " classes)
+
+/// Toggle a class on a node, returns new state (true=added)
+let toggleClass (node: DomNode) (className: string) : bool =
+    let classes = getClassList node
+    if List.contains className classes then
+        removeClass node className; false
+    else
+        addClass node className; true
+
+/// Check if node has a class
+let hasClass (node: DomNode) (className: string) : bool =
+    getClassList node |> List.contains className
+
+// --- HTML serialization ---
+
+/// Escape HTML text content
+let private htmlEscapeText (text: string) : string =
+    text.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;")
+
+/// Escape HTML attribute value
+let private htmlEscapeAttr (text: string) : string =
+    text.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;").Replace("\"", "&quot;")
+
+/// Void elements that don't have closing tags
+let private voidElements =
+    set ["area";"base";"br";"col";"embed";"hr";"img";"input";"link";"meta";"param";"source";"track";"wbr"]
+
+/// Serialize a node's children to HTML string
+let rec serializeInnerHTML (node: DomNode) : string =
+    node.children |> List.map serializeNode |> String.concat ""
+
+/// Serialize a single node to HTML string
+and serializeNode (node: DomNode) : string =
+    match node.kind with
+    | TextNode text -> htmlEscapeText text
+    | CommentNode text -> sprintf "<!--%s-->" text
+    | ElementNode (tag, attrs, _, _) ->
+        let attrStr =
+            attrs |> Map.toList |> List.map (fun (k, v) ->
+                sprintf " %s=\"%s\"" k (htmlEscapeAttr v))
+            |> String.concat ""
+        if Set.contains tag voidElements then
+            sprintf "<%s%s>" tag attrStr
+        else
+            sprintf "<%s%s>%s</%s>" tag attrStr (serializeInnerHTML node) tag
+
+/// Serialize a node including itself to HTML string
+let serializeOuterHTML (node: DomNode) : string =
+    serializeNode node
 
 // --- Debug ---
 
@@ -248,6 +444,8 @@ let rec printTree (indent: int) (node: DomNode) =
     match node.kind with
     | TextNode text ->
         printfn "%s#%d Text \"%s\"%s" prefix node.id text flags
+    | CommentNode text ->
+        printfn "%s#%d Comment \"%s\"%s" prefix node.id text flags
     | ElementNode (tag, attrs, styles, listeners) ->
         let attrStr =
             if attrs.IsEmpty then ""

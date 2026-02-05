@@ -5,7 +5,6 @@ open Browser.MutableDom
 open Browser.IncrementalLayout
 open Browser.DrawOp
 open Browser.BoxModel
-
 /// Axis-aligned rectangle
 type Rect = { x: float; y: float; width: float; height: float }
 
@@ -99,6 +98,34 @@ let rec paintClipped (box: MLayoutBox) (dirtyRects: Rect list) (absX: float) (ab
         // Text content
         match box.text with
         | Some text ->
+            // Selection highlight
+            match Browser.Selection.getSelection() with
+            | Some sel ->
+                match Browser.Selection.getDomRoot() with
+                | Some root ->
+                    let norm = Browser.Selection.normalize root sel
+                    match Browser.Selection.getSelectionForNode norm box.nodeId text.Length root with
+                    | Some (startChar, endChar) ->
+                        let charWidth = box.style.FontSize * 0.6
+                        let letterSpacing = box.style.LetterSpacing |> Option.defaultValue 0.0
+                        let highlightX = x + float startChar * (charWidth + letterSpacing)
+                        let highlightW = float (endChar - startChar) * (charWidth + letterSpacing)
+                        ops.Add(SetFillColor (Color.rgba 51uy 144uy 255uy 102uy))
+                        ops.Add(FillRect(highlightX, y, highlightW, box.style.FontSize * 1.2))
+                    | None -> ()
+                | None -> ()
+            | None -> ()
+
+            // Caret rendering
+            match Browser.Selection.getCaretForNode box.nodeId text.Length with
+            | Some caretOffset when Browser.Selection.caretVisible ->
+                let charWidth = box.style.FontSize * 0.6
+                let letterSpacing = box.style.LetterSpacing |> Option.defaultValue 0.0
+                let caretX = x + float caretOffset * (charWidth + letterSpacing)
+                ops.Add(SetFillColor Color.black)
+                ops.Add(FillRect(caretX, y, 1.5, box.style.FontSize * 1.2))
+            | _ -> ()
+
             ops.Add(SetFillColor box.style.Color)
             // Use default weight and style for damage tracker (simplified)
             ops.Add(SetFont(box.style.FontFamily, box.style.FontSize, 400, false))  // FontFamily is now a list

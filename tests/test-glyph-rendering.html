@@ -1,0 +1,90 @@
+<html>
+  <style>
+    body { margin: 10px; }
+    h2 { font-size: 18px; color: #333; margin: 15px 0 5px 0; background-color: #e0e0e0; padding: 4px 8px; }
+    .section { margin: 0 0 8px 0; padding: 8px; }
+    p { margin: 4px 0; color: #111; }
+    .size14 { font-size: 14px; }
+    .size20 { font-size: 20px; }
+    .size32 { font-size: 32px; }
+    .size48 { font-size: 48px; }
+    .size64 { font-size: 64px; }
+    .mono { font-family: "DejaVu Sans Mono", monospace; }
+    .serif { font-family: "DejaVu Serif", serif; }
+    .sans { font-family: "DejaVu Sans", sans-serif; }
+    .bold { font-weight: bold; }
+    .italic { font-style: italic; }
+  </style>
+
+  <h2>Large Text Glyph Quality</h2>
+  <div class="section">
+    <p class="size48 sans">Hamburgefonts</p>
+    <p class="size48 serif">Hamburgefonts</p>
+    <p class="size48 mono">Hamburgefonts</p>
+    <p class="size48 sans bold">Hamburgefonts</p>
+    <p class="size48 serif bold">Hamburgefonts</p>
+  </div>
+
+  <h2>Kerning Quality at Large Sizes</h2>
+  <div class="section">
+    <p class="size64 sans">AVATAR</p>
+    <p class="size64 serif">AVATAR</p>
+    <p class="size64 sans">Typeface</p>
+    <p class="size64 serif">Typeface</p>
+    <p class="size64 sans">WAVEform</p>
+  </div>
+
+  <h2>Ligature Quality at Various Sizes</h2>
+  <div class="section">
+    <p class="size14 sans">fi fl ff ffi ffl office efficient</p>
+    <p class="size20 sans">fi fl ff ffi ffl office efficient</p>
+    <p class="size32 sans">fi fl ff ffi ffl office efficient</p>
+    <p class="size48 sans">fi fl ff ffi ffl</p>
+    <p class="size14 serif">fi fl ff ffi ffl office efficient</p>
+    <p class="size20 serif">fi fl ff ffi ffl office efficient</p>
+    <p class="size32 serif">fi fl ff ffi ffl office efficient</p>
+    <p class="size48 serif">fi fl ff ffi ffl</p>
+  </div>
+
+  <h2>Glyph Positioning Accuracy</h2>
+  <div class="section">
+    <p class="size32 sans">||| lll III 111</p>
+    <p class="size32 mono">||| lll III 111</p>
+    <p class="size32 sans">WWWWW iiiii lllll</p>
+    <p class="size32 mono">WWWWW iiiii lllll</p>
+  </div>
+
+  <h2>Multi-line Paragraph at Scale</h2>
+  <div class="section">
+    <p class="size20 sans">The five boxing wizards jump quickly. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump! The quick brown fox jumps over the lazy dog. Jackdaws love my big sphinx of quartz.</p>
+    <p class="size20 serif">The five boxing wizards jump quickly. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump! The quick brown fox jumps over the lazy dog. Jackdaws love my big sphinx of quartz.</p>
+  </div>
+
+  <h2>Number and Symbol Alignment</h2>
+  <div class="section">
+    <p class="size32 sans">$1,234,567.89</p>
+    <p class="size32 serif">$1,234,567.89</p>
+    <p class="size32 mono">$1,234,567.89</p>
+    <p class="size20 sans">Price: $99.99 | Qty: 42 | Total: $4,199.58</p>
+  </div>
+
+  <h2>Text Shadow with Glyphs</h2>
+  <div class="section">
+    <p class="size32 sans" style="text-shadow: 2px 2px 3px #999;">Shadow text rendering</p>
+    <p class="size32 serif" style="text-shadow: 2px 2px 3px #999;">Shadow text rendering</p>
+    <p class="size48 sans" style="text-shadow: 3px 3px 5px #666;">Big shadow</p>
+  </div>
+
+  <h2>Narrow Column Wrapping</h2>
+  <div style="width: 200px; border: 1px solid #ccc; padding: 8px; margin: 4px 0;">
+    <p class="size14 sans">This narrow column tests word wrapping at small widths with the new glyph-based rendering pipeline.</p>
+  </div>
+  <div style="width: 300px; border: 1px solid #ccc; padding: 8px; margin: 4px 0;">
+    <p class="size14 serif">This medium column tests word wrapping at moderate widths with the new glyph-based rendering pipeline.</p>
+  </div>
+
+  <h2>Dense Text Block</h2>
+  <div class="section">
+    <p class="size14 sans" style="line-height: 1.4;">Lorem ipsum dolor sit amet, consectetur adipiscing elit. Vivamus lacinia odio vitae vestibulum. Donec in efficitur leo. Nullam sed mi sagittis, volutpat nisi non, rutrum felis. Cras maximus ante at est lobortis, quis condimentum lorem volutpat. Pellentesque habitant morbi tristique senectus et netus et malesuada fames ac turpis egestas. Ut non augue vel mauris placerat ultrices. In hac habitasse platea dictumst. Morbi euismod ipsum at urna fringilla, vel fringilla metus dapibus.</p>
+  </div>
+</html>

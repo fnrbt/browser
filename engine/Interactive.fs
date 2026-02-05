@@ -48,6 +48,49 @@ let rec hitTest (x: float) (y: float) (box: MLayoutBox) (absX: float) (absY: flo
     else
         None
 
+/// Hit test to find which text node and character offset is under a point
+/// Returns Some (nodeId, charOffset) for the deepest text node at the given position
+let rec hitTestText (x: float) (y: float) (box: MLayoutBox) (absX: float) (absY: float) : (MutableDom.NodeId * int) option =
+    let boxX = absX + box.x
+    let boxY = absY + box.y
+
+    // Check if point is within this box
+    if x >= boxX && x < boxX + box.width && y >= boxY && y < boxY + box.height then
+        // Check children first (front-to-back, last child painted last = on top)
+        let hitChild =
+            box.children
+            |> List.rev
+            |> List.tryPick (fun child -> hitTestText x y child boxX boxY)
+
+        match hitChild with
+        | Some _ as result -> result
+        | None ->
+            // This box itself - check if it's a text node
+            if box.tag = "text" && box.nodeId > 0 then
+                match box.text with
+                | Some text ->
+                    let relativeX = x - boxX
+                    let glyphs : Browser.FontCache.GlyphPosition[] = Browser.FontCache.glyphsForStyle box.style text
+                    let letterSpacing = box.style.LetterSpacing |> Option.defaultValue 0.0
+                    // Find which character the click falls on using glyph positions
+                    let mutable charOffset = text.Length
+                    for i = 0 to glyphs.Length - 1 do
+                        let glyphX = glyphs.[i].XOffset + float glyphs.[i].Cluster * letterSpacing
+                        let midpoint = glyphX + (glyphs.[i].Advance + letterSpacing) / 2.0
+                        if relativeX < midpoint && glyphs.[i].Cluster < charOffset then
+                            charOffset <- glyphs.[i].Cluster
+                    let clamped = max 0 (min charOffset text.Length)
+                    Some (box.nodeId, clamped)
+                | None -> None
+            else
+                None
+    else
+        None
+
+/// Check if a point is over text (for cursor changes)
+let isOverText (x: float) (y: float) (box: MLayoutBox) : bool =
+    hitTestText x y box 0.0 0.0 |> Option.isSome
+
 /// Update hover state based on mouse position
 /// Clears hover on all nodes, then sets hover on the hit node AND all its ancestors
 /// (In CSS, hovering over a child also triggers :hover on all ancestor elements)

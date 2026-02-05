@@ -1,0 +1,114 @@
+<html>
+  <style>
+    body { margin: 10px; }
+    h2 { font-size: 16px; color: #333; margin: 12px 0 4px 0; background-color: #e0e0e0; padding: 3px 6px; }
+    .section { margin: 0 0 6px 0; padding: 6px; }
+    p { margin: 3px 0; font-size: 16px; color: #111; }
+    .size20 { font-size: 20px; }
+    .size28 { font-size: 28px; }
+    .size40 { font-size: 40px; }
+    .size56 { font-size: 56px; }
+    .sans { font-family: "DejaVu Sans", sans-serif; }
+    .serif { font-family: "DejaVu Serif", serif; }
+    .mono { font-family: "DejaVu Sans Mono", monospace; }
+  </style>
+
+  <h2>1. Precomposed Accented Characters (Single Codepoints)</h2>
+  <div class="section">
+    <p class="sans">French: café, résumé, naïve, façade</p>
+    <p class="sans">Spanish: señor, niño, año, mañana</p>
+    <p class="sans">German: größe, über, müde, schön</p>
+    <p class="sans">Portuguese: ação, coração, não</p>
+    <p class="sans">Nordic: æther, Ångström, Øresund</p>
+  </div>
+
+  <h2>2. Precomposed at Larger Sizes</h2>
+  <div class="section">
+    <p class="size28 sans">café résumé naïve</p>
+    <p class="size28 serif">café résumé naïve</p>
+    <p class="size40 sans">señor niño año</p>
+    <p class="size40 serif">señor niño año</p>
+    <p class="size56 sans">über schön</p>
+  </div>
+
+  <h2>3. Combining Diacritical Marks (Mark-to-Base Test)</h2>
+  <div class="section">
+    <p class="sans">e + combining acute: é (should match: é)</p>
+    <p class="sans">n + combining tilde: ñ (should match: ñ)</p>
+    <p class="sans">u + combining diaeresis: ü (should match: ü)</p>
+    <p class="sans">o + combining circumflex: ô (should match: ô)</p>
+    <p class="sans">a + combining grave: à (should match: à)</p>
+    <p class="sans">c + combining cedilla: ç (should match: ç)</p>
+  </div>
+
+  <h2>4. Combining Marks at Large Sizes</h2>
+  <div class="section">
+    <p class="size40 sans">Combining: é ñ ü ô à</p>
+    <p class="size40 sans">Precomposed: é ñ ü ô à</p>
+    <p class="size40 serif">Combining: é ñ ü ô à</p>
+    <p class="size40 serif">Precomposed: é ñ ü ô à</p>
+  </div>
+
+  <h2>5. Multiple Combining Marks (Mark-to-Mark Test)</h2>
+  <div class="section">
+    <p class="sans">o + macron + acute: ṓ</p>
+    <p class="sans">a + ring above + acute: ǻ</p>
+    <p class="sans">e + macron + grave: ḕ</p>
+    <p class="size28 sans">ṓ ǻ ḕ (stacked marks)</p>
+    <p class="size40 sans">ṓ ǻ ḕ (stacked marks large)</p>
+  </div>
+
+  <h2>6. Vietnamese (Heavy Diacritic Usage)</h2>
+  <div class="section">
+    <p class="sans">Việt Nam, Hà Nội, Sài Gòn</p>
+    <p class="sans">ă â đ ê ô ơ ư</p>
+    <p class="sans">ả ã ạ ấ ầ ẩ ẫ ậ</p>
+    <p class="size28 sans">Việt Nam Hà Nội</p>
+  </div>
+
+  <h2>7. Polish and Czech</h2>
+  <div class="section">
+    <p class="sans">Polish: ą ć ę ł ń ó ś ź ż</p>
+    <p class="sans">Czech: á č ď é ě í ň ó ř š ť ú ů ý ž</p>
+    <p class="size28 sans">Łódź Gdańsk Wrocław</p>
+    <p class="size28 sans">Praha Brno Plzeň</p>
+  </div>
+
+  <h2>8. Greek with Polytonic Accents</h2>
+  <div class="section">
+    <p class="sans">ά έ ή ί ό ύ ώ</p>
+    <p class="sans">ἀ ἁ ἂ ἃ ἄ ἅ ἆ ἇ</p>
+    <p class="size28 sans">Ἀθῆναι Σπάρτη</p>
+  </div>
+
+  <h2>9. Accent Position Comparison</h2>
+  <div class="section">
+    <p class="size56 sans">e é è ê ë ē</p>
+    <p class="size56 serif">e é è ê ë ē</p>
+    <p class="size56 sans">a á à â ä ã ā</p>
+    <p class="size56 serif">a á à â ä ã ā</p>
+  </div>
+
+  <h2>10. Mixed Latin and Accents in Text</h2>
+  <div class="section">
+    <p class="sans">The naïve café owner served crème brûlée to the señor.</p>
+    <p class="serif">The naïve café owner served crème brûlée to the señor.</p>
+    <p class="size20 sans">Ångström units measure 10⁻¹⁰ meters. The façade was très élégant.</p>
+  </div>
+
+  <h2>11. Capital Letters with Accents</h2>
+  <div class="section">
+    <p class="sans">ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏ</p>
+    <p class="sans">ÐÑÒÓÔÕÖØÙÚÛÜÝÞ</p>
+    <p class="size28 sans">ÉLÉPHANT RÉSUMÉ NAÏVE</p>
+    <p class="size40 sans">CAFÉ SEÑOR</p>
+  </div>
+
+  <h2>12. Currency and Special Symbols</h2>
+  <div class="section">
+    <p class="sans">€100 £50 ¥1000 ₹500</p>
+    <p class="sans">© 2024 ® ™ § ¶ † ‡</p>
+    <p class="sans">° ± × ÷ ≠ ≤ ≥ ∞</p>
+    <p class="size28 sans">€100.00 £50.00 ¥1,000</p>
+  </div>
+</html>

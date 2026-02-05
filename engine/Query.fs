@@ -461,3 +461,37 @@ let querySelectorAll (root: DomNode) (selectorString: string) : DomNode list =
             current @ descendants
 
         collect root
+
+let getElementsByTagName (root: DomNode) (tagName: string) : DomNode list =
+    let tag = tagName.ToLowerInvariant()
+    let rec collect (node: DomNode) =
+        let hit = match node.kind with
+                  | ElementNode (t, _, _, _) when t = tag || tag = "*" -> [node]
+                  | _ -> []
+        hit @ (node.children |> List.collect collect)
+    collect root
+
+let getElementsByClassName (root: DomNode) (className: string) : DomNode list =
+    let rec collect (node: DomNode) =
+        let hit = match node.kind with
+                  | ElementNode (_, attrs, _, _) ->
+                      match Map.tryFind "class" attrs with
+                      | Some cls when cls.Split(' ') |> Array.contains className -> [node]
+                      | _ -> []
+                  | _ -> []
+        hit @ (node.children |> List.collect collect)
+    collect root
+
+let closest (node: DomNode) (selectorString: string) : DomNode option =
+    match parse selectorString with
+    | None -> None
+    | Some selector ->
+        let rec walkUp (n: DomNode) =
+            if matchesSelector n selector then Some n
+            else match n.parent with Some p -> walkUp p | None -> None
+        walkUp node
+
+let matches (node: DomNode) (selectorString: string) : bool =
+    match parse selectorString with
+    | None -> false
+    | Some selector -> matchesSelector node selector

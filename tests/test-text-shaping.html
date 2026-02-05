@@ -1,0 +1,127 @@
+<html>
+  <style>
+    body { margin: 10px; }
+    h2 { font-size: 18px; color: #333; margin: 15px 0 5px 0; background-color: #e8e8e8; padding: 4px 8px; }
+    .section { margin: 0 0 10px 0; padding: 8px; background-color: #fafafa; }
+    p { margin: 4px 0; font-size: 16px; color: #222; }
+    .small { font-size: 12px; }
+    .large { font-size: 28px; }
+    .xlarge { font-size: 40px; }
+    .bold { font-weight: bold; }
+    .italic { font-style: italic; }
+    .mono { font-family: "DejaVu Sans Mono", monospace; }
+    .serif { font-family: "DejaVu Serif", serif; }
+    .sans { font-family: "DejaVu Sans", sans-serif; }
+    .gray { color: #888; }
+    .blue { color: #0055cc; }
+    .red { color: #cc2200; }
+  </style>
+
+  <h2>1. Basic Latin Text Rendering</h2>
+  <div class="section">
+    <p class="sans">The quick brown fox jumps over the lazy dog.</p>
+    <p class="serif">The quick brown fox jumps over the lazy dog.</p>
+    <p class="mono">The quick brown fox jumps over the lazy dog.</p>
+  </div>
+
+  <h2>2. Font Sizes</h2>
+  <div class="section">
+    <p class="small">12px: The quick brown fox jumps over the lazy dog.</p>
+    <p>16px: The quick brown fox jumps over the lazy dog.</p>
+    <p class="large">28px: The quick brown fox</p>
+    <p class="xlarge">40px: Hello World</p>
+  </div>
+
+  <h2>3. Font Weights and Styles</h2>
+  <div class="section">
+    <p>Normal weight regular style text</p>
+    <p class="bold">Bold weight text for emphasis</p>
+    <p class="italic">Italic style for quotations or emphasis</p>
+    <p class="bold italic">Bold italic combined style</p>
+  </div>
+
+  <h2>4. Ligature Test (fi fl ff ffi ffl)</h2>
+  <div class="section">
+    <p class="sans">fi fl ff ffi ffl office efficient affluent</p>
+    <p class="serif">fi fl ff ffi ffl office efficient affluent</p>
+    <p class="large sans">fi fl ff ffi ffl</p>
+    <p class="large serif">fi fl ff ffi ffl</p>
+  </div>
+
+  <h2>5. Kerning Pairs</h2>
+  <div class="section">
+    <p class="large sans">AV AW AT To Ta Ty VA WA YA</p>
+    <p class="large serif">AV AW AT To Ta Ty VA WA YA</p>
+    <p class="xlarge sans">AVAWA</p>
+    <p class="xlarge serif">AVAWA</p>
+  </div>
+
+  <h2>6. Mixed Case and Numbers</h2>
+  <div class="section">
+    <p>ABCDEFGHIJKLMNOPQRSTUVWXYZ</p>
+    <p>abcdefghijklmnopqrstuvwxyz</p>
+    <p>0123456789 $1,234.56 (100%) [50/50]</p>
+    <p class="mono">0123456789 $1,234.56 (100%) [50/50]</p>
+  </div>
+
+  <h2>7. Punctuation and Special Characters</h2>
+  <div class="section">
+    <p>Hello, World! How are you? I'm fine; thanks.</p>
+    <p>"Quoted text" and 'single quotes' work too.</p>
+    <p>Symbols: @ # $ % ^ * + = ~ | \ / &lt; &gt;</p>
+    <p>Brackets: ( ) [ ] { } &lt; &gt;</p>
+  </div>
+
+  <h2>8. Long Text with Word Wrap</h2>
+  <div class="section">
+    <p>Lorem ipsum dolor sit amet, consectetur adipiscing elit. Sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam, quis nostrud exercitation ullamco laboris nisi ut aliquip ex ea commodo consequat. Duis aute irure dolor in reprehenderit in voluptate velit esse cillum dolore eu fugiat nulla pariatur.</p>
+  </div>
+
+  <h2>9. Text Alignment</h2>
+  <div class="section">
+    <p style="text-align: left;">Left aligned text with several words to see the alignment.</p>
+    <p style="text-align: center;">Center aligned text with several words to see the alignment.</p>
+    <p style="text-align: right;">Right aligned text with several words to see the alignment.</p>
+  </div>
+
+  <h2>10. Text Decorations</h2>
+  <div class="section">
+    <p style="text-decoration: underline;">Underlined text for links or emphasis</p>
+    <p style="text-decoration: line-through;">Strikethrough text for deletions</p>
+    <p style="text-decoration: overline;">Overlined text is less common</p>
+  </div>
+
+  <h2>11. Text Transform</h2>
+  <div class="section">
+    <p style="text-transform: uppercase;">This text should be all uppercase.</p>
+    <p style="text-transform: lowercase;">THIS TEXT SHOULD BE ALL LOWERCASE.</p>
+    <p style="text-transform: capitalize;">this text should have each word capitalized.</p>
+  </div>
+
+  <h2>12. Line Height Variations</h2>
+  <div class="section">
+    <p style="line-height: 1.0;">Line height 1.0: Tight spacing between lines in a paragraph that wraps to multiple lines of text for testing purposes to ensure correct behavior.</p>
+    <p style="line-height: 1.5;">Line height 1.5: Normal spacing between lines in a paragraph that wraps to multiple lines of text for testing purposes to ensure correct behavior.</p>
+    <p style="line-height: 2.0;">Line height 2.0: Loose spacing between lines in a paragraph that wraps to multiple lines of text for testing purposes to ensure correct behavior.</p>
+  </div>
+
+  <h2>13. Letter Spacing</h2>
+  <div class="section">
+    <p style="letter-spacing: 0px;">Normal letter spacing: Hello World</p>
+    <p style="letter-spacing: 2px;">2px letter spacing: Hello World</p>
+    <p style="letter-spacing: 5px;">5px letter spacing: Hello World</p>
+  </div>
+
+  <h2>14. Multi-font Fallback</h2>
+  <div class="section">
+    <p class="sans">Sans-serif: DejaVu Sans renders Latin text</p>
+    <p class="serif">Serif: DejaVu Serif renders Latin text</p>
+    <p class="mono">Monospace: DejaVu Sans Mono renders Latin text</p>
+  </div>
+
+  <h2>15. Mixed Inline Styles</h2>
+  <div class="section">
+    <p>Normal text with <span class="bold">bold</span> and <span class="italic">italic</span> and <span class="bold italic">bold italic</span> inline.</p>
+    <p>Colors: <span class="red">red text</span>, <span class="blue">blue text</span>, and <span class="gray">gray text</span> inline.</p>
+  </div>
+</html>
