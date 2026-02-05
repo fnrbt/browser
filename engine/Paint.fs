@@ -490,7 +490,8 @@ let private emitShapedText (ops: ResizeArray<DrawOp>) (text: string) (x: float) 
 #if !FABLE_COMPILER
     match Browser.FontCache.shapeForRendering families fontSize weight italic text x y with
     | Some run when hasValidGlyphs run.GlyphIds ->
-        ops.Add(DrawGlyphs(run.GlyphIds, run.Positions, families, fontSize, weight, italic, text))
+        // Use the font that was actually used for shaping to ensure glyph IDs match
+        ops.Add(DrawGlyphs(run.GlyphIds, run.Positions, [run.UsedFontFamily], fontSize, weight, italic, text))
     | _ ->
         // Shaping returned missing glyphs or failed - fall back to native rendering
         ops.Add(SetFont(families, fontSize, weight, italic))
@@ -505,7 +506,8 @@ let private emitShapedTextShadow (ops: ResizeArray<DrawOp>) (text: string) (x: f
 #if !FABLE_COMPILER
     match Browser.FontCache.shapeForRendering families fontSize weight italic text x y with
     | Some run when hasValidGlyphs run.GlyphIds ->
-        ops.Add(DrawTextShadowGlyphs(run.GlyphIds, run.Positions, families, fontSize, weight, italic, offsetX, offsetY, blur, color))
+        // Use the font that was actually used for shaping to ensure glyph IDs match
+        ops.Add(DrawTextShadowGlyphs(run.GlyphIds, run.Positions, [run.UsedFontFamily], fontSize, weight, italic, offsetX, offsetY, blur, color))
     | _ ->
         ops.Add(DrawTextShadow(text, x, y, offsetX, offsetY, blur, color))
 #else

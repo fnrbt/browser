@@ -157,13 +157,24 @@ type ShapedGlyphRun = {
     GlyphIds: uint16[]
     Positions: (float * float)[]  // absolute (x, y) for each glyph
     TotalAdvance: float
+    UsedFontFamily: string  // The font family actually used for shaping (for rendering consistency)
 }
 
 /// Shape text for rendering: returns glyph IDs + absolute pixel positions
+/// Also tracks which font was actually used (may differ from requested due to fallback)
 let shapeForRendering (families: string list) (size: float) (weight: int) (italic: bool) (text: string) (x: float) (y: float) : ShapedGlyphRun option =
-    match loadFontFromChain families weight italic with
+    // Try to find and load a font from the family chain
+    let rec tryLoadFont (fams: string list) : (CachedFont * string) option =
+        match fams with
+        | [] -> None
+        | family :: rest ->
+            match loadFont family weight italic with
+            | Some font -> Some (font, family)
+            | None -> tryLoadFont rest
+
+    match tryLoadFont families with
     | None -> None
-    | Some font ->
+    | Some (font, usedFamily) ->
         let run = shape font.Parsed ShaperConfig.defaults text
         let scale = size / float font.Metrics.UnitsPerEm
         let glyphIds = run.Glyphs |> Array.map (fun g -> uint16 g.GlyphId)
@@ -178,6 +189,7 @@ let shapeForRendering (families: string list) (size: float) (weight: int) (itali
             GlyphIds = glyphIds
             Positions = positions
             TotalAdvance = curX - x
+            UsedFontFamily = usedFamily
         }
 
 /// Clear the font cache
