@@ -2,9 +2,6 @@
 
 ```
 browser/
-├── lib/
-│   └── BinStruct/               # Poke-inspired bidirectional binary codec
-│
 ├── compiler/                     # HighLang → machine code
 │   ├── Asm/                     # x86-64 assembler and JIT
 │   │   ├── X64Codec.fs          # Instruction encoding
@@ -47,7 +44,6 @@ browser/
 │   └── Js.fsproj
 │
 ├── wasm/                         # WebAssembly → HighLang
-│   ├── WasmCodec.*.fs           # WASM binary codec
 │   ├── WasmAst.fs               # WASM AST
 │   ├── WasmParser.fs            # Binary → AST
 │   ├── WasmToIR.fs              # WASM → HighLang
@@ -99,9 +95,7 @@ browser/
 ## Project References
 
 ```
-BinStruct      (standalone lib)
-    ↑
-compiler/Asm   (→ BinStruct)
+compiler/Asm   (standalone)
     ↑
 Compiler       (→ Asm)
     ↑
