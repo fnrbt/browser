@@ -95,9 +95,20 @@ let private parseAttrs state =
         skipWhitespace state
     List.rev attrs
 
+let private skipComment state =
+    // Skip past "<!--" ... "-->"
+    // We've already consumed '<', now at '!'
+    while not (atEnd state) && peek state <> '>' do
+        advance state |> ignore
+    if not (atEnd state) then advance state |> ignore
+
 let private parseTag state =
     expect '<' state
-    if peek state = '/' then
+    if peek state = '!' then
+        // HTML comment (<!-- ... -->) or doctype (<!DOCTYPE ...>)
+        skipComment state
+        TText ""  // Emit empty text (will be filtered)
+    elif peek state = '/' then
         advance state |> ignore
         let name = readWhile isIdentChar state
         skipWhitespace state
@@ -123,7 +134,11 @@ let private parseText state =
 let rec private nextToken state =
     skipWhitespace state
     if atEnd state then TEof
-    elif peek state = '<' then parseTag state
+    elif peek state = '<' then
+        let tok = parseTag state
+        match tok with
+        | TText "" -> nextToken state  // Skip empty tokens (e.g. from comments)
+        | _ -> tok
     else parseText state
 
 let tokenize input =

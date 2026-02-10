@@ -1,0 +1,499 @@
+/// Execute DrawOps by translating to Renderer.Cmd lists
+/// This replaces SkiaBackend for rendering via the custom renderer
+module Browser.RendererBackend
+
+open Browser.DrawOp
+
+// Module abbreviation to avoid name conflicts with DrawOp's Color, FillRule, Filter, etc.
+module R = Renderer.Types
+
+// ============================================================================
+// State tracking
+// ============================================================================
+
+type private RenderState = {
+    mutable FillColor: R.Color
+    mutable StrokeColor: R.Color
+    mutable LineWidth: float
+    mutable StrokeCap: R.LineCap
+    mutable StrokeJoin: R.LineJoin
+    mutable DashArray: float<R.px> list
+    mutable DashOffset: float<R.px>
+    mutable Opacity: float
+    mutable FontFamilies: string list
+    mutable FontSize: float
+    mutable FontWeight: int
+    mutable FontItalic: bool
+}
+
+let private createState () = {
+    FillColor = R.Color.black
+    StrokeColor = R.Color.black
+    LineWidth = 1.0
+    StrokeCap = R.Butt
+    StrokeJoin = R.Miter
+    DashArray = []
+    DashOffset = 0.0<R.px>
+    Opacity = 1.0
+    FontFamilies = ["sans-serif"]
+    FontSize = 16.0
+    FontWeight = 400
+    FontItalic = false
+}
+
+let private copyState (s: RenderState) = {
+    FillColor = s.FillColor
+    StrokeColor = s.StrokeColor
+    LineWidth = s.LineWidth
+    StrokeCap = s.StrokeCap
+    StrokeJoin = s.StrokeJoin
+    DashArray = s.DashArray
+    DashOffset = s.DashOffset
+    Opacity = s.Opacity
+    FontFamilies = s.FontFamilies
+    FontSize = s.FontSize
+    FontWeight = s.FontWeight
+    FontItalic = s.FontItalic
+}
+
+// ============================================================================
+// Color conversion
+// ============================================================================
+
+let private toColor (c: DrawOp.Color) : R.Color =
+    R.Color.rgba c.R c.G c.B c.A
+
+let private applyOpacity (opacity: float) (c: R.Color) : R.Color =
+    if opacity >= 1.0 then c
+    else R.Color.rgba c.R c.G c.B (byte (float c.A * opacity))
+
+let private toGradientStops (stops: (float * DrawOp.Color) list) : R.GradientStop list =
+    stops |> List.map (fun (offset, c) -> { R.Offset = offset; R.StopColor = toColor c })
+
+// ============================================================================
+// SVG path cache
+// ============================================================================
+
+let private pathCache = System.Collections.Generic.Dictionary<string, R.PathSeg list>()
+let private pathCacheMaxEntries = 1024
+
+let private parseSvgPath (data: string) : R.PathSeg list =
+    match pathCache.TryGetValue(data) with
+    | true, segs -> segs
+    | _ ->
+        if pathCache.Count >= pathCacheMaxEntries then
+            pathCache.Clear()
+        let segs = Renderer.SvgPath.parse data
+        pathCache.[data] <- segs
+        segs
+
+// ============================================================================
+// Fill rule conversion
+// ============================================================================
+
+let private toFillRule (r: DrawOp.FillRule) : R.FillRule =
+    match r with
+    | DrawOp.NonZero -> R.NonZero
+    | DrawOp.EvenOdd -> R.EvenOdd
+
+// ============================================================================
+// Stroke style helpers
+// ============================================================================
+
+let private makeStrokeStyle (state: RenderState) : R.StrokeStyle =
+    { Width = state.LineWidth * 1.0<R.px>
+      Cap = state.StrokeCap
+      Join = state.StrokeJoin
+      Paint = R.Solid (applyOpacity state.Opacity state.StrokeColor)
+      DashArray = state.DashArray
+      DashOffset = state.DashOffset
+      MiterLimit = 4.0 }
+
+// ============================================================================
+// Polygon / polyline to path
+// ============================================================================
+
+let private pointsToPath (points: (float * float) list) (close: bool) : R.PathSeg list =
+    match points with
+    | [] -> []
+    | (x, y) :: rest ->
+        [ yield R.MoveTo(R.vec2 x y)
+          for (px, py) in rest do yield R.LineTo(R.vec2 px py)
+          if close then yield R.Close ]
+
+// ============================================================================
+// Rect to path
+// ============================================================================
+
+let private rectPath x y w h : R.PathSeg list =
+    [ R.MoveTo(R.vec2 x y); R.LineTo(R.vec2 (x+w) y); R.LineTo(R.vec2 (x+w) (y+h)); R.LineTo(R.vec2 x (y+h)); R.Close ]
+
+// ============================================================================
+// Gradient angle to p0/p1 conversion
+// ============================================================================
+
+let private linearGradientEndpoints (x: float) (y: float) (w: float) (h: float) (angle: float) =
+    let radians = (angle - 90.0) * System.Math.PI / 180.0
+    let cx = x + w / 2.0
+    let cy = y + h / 2.0
+    let diagonal = sqrt (w * w + h * h) / 2.0
+    let p0 = R.vec2 (cx - diagonal * cos radians) (cy - diagonal * sin radians)
+    let p1 = R.vec2 (cx + diagonal * cos radians) (cy + diagonal * sin radians)
+    (p0, p1)
+
+// ============================================================================
+// Font resolution
+// ============================================================================
+
+let mutable private loadedFont: Renderer.Text.FontData option = None
+
+let private getFont () =
+    match loadedFont with
+    | Some f -> f
+    | None ->
+        let candidates = [
+            "NotoSans-Regular.ttf"
+            "../renderer/NotoSans-Regular.ttf"
+            "../../renderer/NotoSans-Regular.ttf"
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf"
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+            "/usr/share/fonts/TTF/DejaVuSans.ttf" ]
+        let path =
+            candidates
+            |> List.tryFind System.IO.File.Exists
+            |> Option.defaultWith (fun () -> failwith "No font found for RendererBackend")
+        let f = Renderer.Text.loadFontFile path
+        loadedFont <- Some f
+        f
+
+// ============================================================================
+// Filter conversion
+// ============================================================================
+
+let private toFilter (f: DrawOp.Filter) : R.Filter =
+    match f with
+    | DrawOp.FilterGrayscale v -> R.Grayscale (float v)
+    | DrawOp.FilterSepia v -> R.Sepia (float v)
+    | DrawOp.FilterBrightness v -> R.Brightness (float v)
+    | DrawOp.FilterContrast v -> R.Contrast (float v)
+    | DrawOp.FilterSaturate v -> R.Saturate (float v)
+    | DrawOp.FilterInvert v -> R.Invert (float v)
+    | DrawOp.FilterOpacity v -> R.OpacityFilter (float v)
+    | DrawOp.FilterBlur v -> R.Blur (int v)
+    | DrawOp.FilterHueRotate v -> R.HueRotate (float v)
+
+// ============================================================================
+// Main translation
+// ============================================================================
+
+/// Translate a list of DrawOps into a Renderer.Cmd list
+let rec translate (ops: DrawOp list) : Renderer.Cmd list =
+    let state = createState()
+    let stateStack = System.Collections.Generic.Stack<RenderState>()
+    let cmds = ResizeArray<Renderer.Cmd>()
+
+    // For nested clip/layer tracking
+    let clipStack = System.Collections.Generic.Stack<ResizeArray<Renderer.Cmd>>()
+    let layerStack = System.Collections.Generic.Stack<ResizeArray<Renderer.Cmd> * DrawOp.Filter list>()
+
+    let output () =
+        if clipStack.Count > 0 then clipStack.Peek()
+        else cmds
+
+    let emit cmd = (output()).Add(cmd)
+
+    for op in ops do
+        match op with
+        | Save ->
+            stateStack.Push(copyState state)
+
+        | Restore ->
+            if stateStack.Count > 0 then
+                let s = stateStack.Pop()
+                state.FillColor <- s.FillColor
+                state.StrokeColor <- s.StrokeColor
+                state.LineWidth <- s.LineWidth
+                state.StrokeCap <- s.StrokeCap
+                state.StrokeJoin <- s.StrokeJoin
+                state.DashArray <- s.DashArray
+                state.DashOffset <- s.DashOffset
+                state.Opacity <- s.Opacity
+                state.FontFamilies <- s.FontFamilies
+                state.FontSize <- s.FontSize
+                state.FontWeight <- s.FontWeight
+                state.FontItalic <- s.FontItalic
+
+        | Translate(_, _) -> ()
+        | Rotate _ -> ()
+        | Scale(_, _) -> ()
+        | Skew(_, _) -> ()
+        | ConcatMatrix(_, _, _, _, _, _) -> ()
+
+        | SetFillColor c ->
+            state.FillColor <- toColor c
+
+        | SetStrokeColor c ->
+            state.StrokeColor <- toColor c
+
+        | SetLineWidth w ->
+            state.LineWidth <- w
+
+        | SetStrokeCap cap ->
+            state.StrokeCap <-
+                match cap with
+                | "round" -> R.Round
+                | "square" -> R.Square
+                | _ -> R.Butt
+
+        | SetStrokeJoin join ->
+            state.StrokeJoin <-
+                match join with
+                | "round" -> R.RoundJoin
+                | "bevel" -> R.Bevel
+                | _ -> R.Miter
+
+        | SetStrokeDashArray(pattern, offset) ->
+            state.DashArray <- pattern |> List.map (fun v -> v * 1.0<R.px>)
+            state.DashOffset <- offset * 1.0<R.px>
+
+        | SetOpacity opacity ->
+            state.Opacity <- opacity
+
+        | SaveClip(_x, _y, _w, _h) ->
+            let inner = ResizeArray<Renderer.Cmd>()
+            clipStack.Push(inner)
+            stateStack.Push(copyState state)
+
+        | SaveClipPath _pathData ->
+            let inner = ResizeArray<Renderer.Cmd>()
+            clipStack.Push(inner)
+            stateStack.Push(copyState state)
+
+        | RestoreClip ->
+            if clipStack.Count > 0 then
+                let inner = clipStack.Pop()
+                let clipCmds = Seq.toList inner
+                emit (Renderer.Cmd.Clip(rectPath 0.0 0.0 99999.0 99999.0, R.NonZero, clipCmds))
+                if stateStack.Count > 0 then
+                    let s = stateStack.Pop()
+                    state.FillColor <- s.FillColor
+                    state.StrokeColor <- s.StrokeColor
+                    state.LineWidth <- s.LineWidth
+                    state.Opacity <- s.Opacity
+
+        | DrawOp.FillRect(x, y, w, h) ->
+            let color = applyOpacity state.Opacity state.FillColor
+            emit (Renderer.Cmd.FillRect(R.rect x y w h, color))
+
+        | DrawOp.StrokeRect(x, y, w, h) ->
+            emit (Renderer.Cmd.StrokeRect(R.rect x y w h, applyOpacity state.Opacity state.StrokeColor, state.LineWidth * 1.0<R.px>))
+
+        | FillRoundRect(x, y, w, h, radius) ->
+            let color = applyOpacity state.Opacity state.FillColor
+            emit (Renderer.Cmd.FillRoundedRect(R.rect x y w h, radius * 1.0<R.px>, color))
+
+        | FillRoundRectPerCorner(x, y, w, h, tl, tr, br, bl) ->
+            let color = applyOpacity state.Opacity state.FillColor
+            emit (Renderer.Cmd.FillRoundedRect4(R.rect x y w h, tl * 1.0<R.px>, tr * 1.0<R.px>, br * 1.0<R.px>, bl * 1.0<R.px>, color))
+
+        | StrokeRoundRect(x, y, w, h, radius) ->
+            emit (Renderer.Cmd.StrokeRoundedRect(R.rect x y w h, radius * 1.0<R.px>, makeStrokeStyle state))
+
+        | DrawLine(x1, y1, x2, y2, lineStyle) ->
+            let color = applyOpacity state.Opacity state.StrokeColor
+            match lineStyle with
+            | DrawOp.Solid ->
+                emit (Renderer.Cmd.Line(R.vec2 x1 y1, R.vec2 x2 y2, color, state.LineWidth * 1.0<R.px>))
+            | DrawOp.Dashed ->
+                let style = { makeStrokeStyle state with DashArray = [10.0<R.px>; 5.0<R.px>] }
+                emit (Renderer.Cmd.StrokePath([R.MoveTo(R.vec2 x1 y1); R.LineTo(R.vec2 x2 y2)], style))
+            | DrawOp.Dotted ->
+                let style = { makeStrokeStyle state with DashArray = [2.0<R.px>; 3.0<R.px>] }
+                emit (Renderer.Cmd.StrokePath([R.MoveTo(R.vec2 x1 y1); R.LineTo(R.vec2 x2 y2)], style))
+            | DrawOp.Double ->
+                let gap = state.LineWidth
+                emit (Renderer.Cmd.Line(R.vec2 x1 y1, R.vec2 x2 y2, color, state.LineWidth * 1.0<R.px>))
+                if abs (y2 - y1) < 0.1 then
+                    emit (Renderer.Cmd.Line(R.vec2 x1 (y1 + gap), R.vec2 x2 (y2 + gap), color, state.LineWidth * 1.0<R.px>))
+                else
+                    emit (Renderer.Cmd.Line(R.vec2 (x1 + gap) y1, R.vec2 (x2 + gap) y2, color, state.LineWidth * 1.0<R.px>))
+            | DrawOp.Wavy ->
+                let style = makeStrokeStyle state
+                let segs = [
+                    yield R.MoveTo(R.vec2 x1 y1)
+                    let mutable xPos = x1
+                    let amplitude = 2.0
+                    let wavelength = 6.0
+                    let mutable up = true
+                    while xPos < x2 do
+                        let nextX = min (xPos + wavelength / 2.0) x2
+                        let yOff = if up then -amplitude else amplitude
+                        yield R.QuadTo(R.vec2 (xPos + wavelength / 4.0) (y1 + yOff), R.vec2 nextX y1)
+                        xPos <- nextX
+                        up <- not up ]
+                emit (Renderer.Cmd.StrokePath(segs, style))
+
+        | DrawOp.FillCircle(x, y, radius) ->
+            let color = applyOpacity state.Opacity state.FillColor
+            emit (Renderer.Cmd.FillCircle(R.vec2 x y, radius * 1.0<R.px>, color))
+
+        | StrokeCircle(x, y, radius) ->
+            let segs = Renderer.Raster.ellipsePath x y radius radius
+            emit (Renderer.Cmd.StrokePath(segs, makeStrokeStyle state))
+
+        | FillEllipse(cx, cy, rx, ry) ->
+            let color = applyOpacity state.Opacity state.FillColor
+            let segs = Renderer.Raster.ellipsePath cx cy rx ry
+            emit (Renderer.Cmd.FillPath(segs, R.Solid color, R.EvenOdd))
+
+        | StrokeEllipse(cx, cy, rx, ry) ->
+            let segs = Renderer.Raster.ellipsePath cx cy rx ry
+            emit (Renderer.Cmd.StrokePath(segs, makeStrokeStyle state))
+
+        | FillPolygon points ->
+            let color = applyOpacity state.Opacity state.FillColor
+            let segs = pointsToPath points true
+            emit (Renderer.Cmd.FillPath(segs, R.Solid color, R.NonZero))
+
+        | StrokePolygon points ->
+            let segs = pointsToPath points true
+            emit (Renderer.Cmd.StrokePath(segs, makeStrokeStyle state))
+
+        | StrokePolyline points ->
+            let segs = pointsToPath points false
+            emit (Renderer.Cmd.StrokePath(segs, makeStrokeStyle state))
+
+        | DrawOp.FillPath(pathData, fillRule) ->
+            let color = applyOpacity state.Opacity state.FillColor
+            let segs = parseSvgPath pathData
+            emit (Renderer.Cmd.FillPath(segs, R.Solid color, toFillRule fillRule))
+
+        | FillPathWithLinearGradient(pathData, fillRule, x1, y1, x2, y2, stops) ->
+            let segs = parseSvgPath pathData
+            let paint = R.LinearGradient(R.vec2 x1 y1, R.vec2 x2 y2, toGradientStops stops, R.Pad)
+            emit (Renderer.Cmd.FillPath(segs, paint, toFillRule fillRule))
+
+        | FillPathWithRadialGradient(pathData, fillRule, cx, cy, r, fx, fy, stops) ->
+            let segs = parseSvgPath pathData
+            let paint = R.FocalRadialGradient(R.vec2 cx cy, r * 1.0<R.px>, R.vec2 fx fy, toGradientStops stops, R.Pad)
+            emit (Renderer.Cmd.FillPath(segs, paint, toFillRule fillRule))
+
+        | DrawOp.StrokePath pathData ->
+            let segs = parseSvgPath pathData
+            emit (Renderer.Cmd.StrokePath(segs, makeStrokeStyle state))
+
+        | FillText(text, x, y) ->
+            let font = getFont()
+            let color = applyOpacity state.Opacity state.FillColor
+            let runs = Renderer.Text.layout font state.FontSize text
+            emit (Renderer.Cmd.DrawGlyphs(R.vec2 x y, runs, R.Solid color))
+
+        | DrawOp.DrawGlyphs(glyphIds, positions, _families, fontSize, _weight, _italic, _fallback) ->
+            let font = getFont()
+            let color = applyOpacity state.Opacity state.FillColor
+            let glyphs =
+                [| for i in 0 .. glyphIds.Length - 1 do
+                    let (gx, gy) = positions.[i]
+                    yield { Renderer.Text.GlyphId = int glyphIds.[i]
+                            Renderer.Text.X = gx
+                            Renderer.Text.Y = gy
+                            Renderer.Text.XAdv = 0.0 } |]
+            let run : Renderer.Text.GlyphRun = {
+                Font = font
+                FontSize = fontSize
+                Glyphs = glyphs
+                Direction = Shaper.Shaper.LeftToRight
+            }
+            emit (Renderer.Cmd.DrawGlyphs(R.vec2 0.0 0.0, [run], R.Solid color))
+
+        | SetFont(families, size, weight, italic) ->
+            state.FontFamilies <- families
+            state.FontSize <- size
+            state.FontWeight <- weight
+            state.FontItalic <- italic
+
+        | DrawOp.DrawImage(x, y, w, h, _bitmap) ->
+            // For the renderer backend, we can't directly use SKBitmap.
+            // Emit a colored rect as placeholder
+            emit (Renderer.Cmd.FillRect(R.rect x y w h, R.Color.rgb 200uy 200uy 200uy))
+
+        | DrawBoxShadow(x, y, w, h, offsetX, offsetY, blur, spread, color, inset, radius) ->
+            let c = toColor color
+            let cr = radius |> Option.map (fun r -> r * 1.0<R.px>)
+            emit (Renderer.Cmd.BoxShadow(R.rect x y w h, offsetX, offsetY, int blur, spread * 1.0<R.px>, c, inset, cr))
+
+        | DrawTextShadow(text, x, y, offsetX, offsetY, blur, color) ->
+            let font = getFont()
+            let c = toColor color
+            let runs = Renderer.Text.layout font state.FontSize text
+            emit (Renderer.Cmd.Filtered(
+                [R.DropShadow(offsetX, offsetY, int blur, c)],
+                [Renderer.Cmd.DrawGlyphs(R.vec2 x y, runs, R.Solid c)]))
+
+        | DrawTextShadowGlyphs(glyphIds, positions, _families, fontSize, _weight, _italic, offsetX, offsetY, blur, color) ->
+            let font = getFont()
+            let c = toColor color
+            let glyphs =
+                [| for i in 0 .. glyphIds.Length - 1 do
+                    let (gx, gy) = positions.[i]
+                    yield { Renderer.Text.GlyphId = int glyphIds.[i]
+                            Renderer.Text.X = gx; Renderer.Text.Y = gy; Renderer.Text.XAdv = 0.0 } |]
+            let run : Renderer.Text.GlyphRun = {
+                Font = font
+                FontSize = fontSize
+                Glyphs = glyphs
+                Direction = Shaper.Shaper.LeftToRight
+            }
+            emit (Renderer.Cmd.Filtered(
+                [R.DropShadow(offsetX, offsetY, int blur, c)],
+                [Renderer.Cmd.DrawGlyphs(R.vec2 0.0 0.0, [run], R.Solid c)]))
+
+        | FillLinearGradient(x, y, w, h, angle, stops, _radius, repeating) ->
+            let (p0, p1) = linearGradientEndpoints x y w h angle
+            let spread = if repeating then R.Repeat else R.Pad
+            let paint = R.LinearGradient(p0, p1, toGradientStops stops, spread)
+            emit (Renderer.Cmd.FillPath(rectPath x y w h, paint, R.NonZero))
+
+        | FillRadialGradient(x, y, w, h, stops, _radius, repeating) ->
+            let cx = x + w / 2.0
+            let cy = y + h / 2.0
+            let r = max w h / 2.0
+            let spread = if repeating then R.Repeat else R.Pad
+            let paint = R.RadialGradient(R.vec2 cx cy, r * 1.0<R.px>, toGradientStops stops, spread)
+            emit (Renderer.Cmd.FillPath(rectPath x y w h, paint, R.NonZero))
+
+        | FillConicGradient(x, y, w, h, fromAngle, atXPct, atYPct, stops, _radius, _repeating) ->
+            let cx = x + w * (atXPct / 100.0)
+            let cy = y + h * (atYPct / 100.0)
+            let startAngle = (fromAngle - 90.0) * System.Math.PI / 180.0
+            let paint = R.ConicGradient(R.vec2 cx cy, startAngle, toGradientStops stops, R.Pad)
+            emit (Renderer.Cmd.FillPath(rectPath x y w h, paint, R.NonZero))
+
+        | SaveLayerWithFilters(_x, _y, _w, _h, filters) ->
+            let inner = ResizeArray<Renderer.Cmd>()
+            layerStack.Push(inner, filters)
+            clipStack.Push(inner)
+
+        | SaveLayerWithBlur blurRadius ->
+            let inner = ResizeArray<Renderer.Cmd>()
+            layerStack.Push(inner, [DrawOp.FilterBlur blurRadius])
+            clipStack.Push(inner)
+
+        | FillPathWithPattern(pathData, fillRule, patternOps, patternWidth, patternHeight) ->
+            let segs = parseSvgPath pathData
+            let patternCmds = translate patternOps
+            let backend = Renderer.Raster.create()
+            backend.Init (int patternWidth) (int patternHeight)
+            backend.Submit patternCmds
+            let patternFb = backend.Finish()
+            let paint = R.TilingPaint(patternFb, R.Matrix3x2.identity, R.Repeat, R.Repeat)
+            emit (Renderer.Cmd.FillPath(segs, paint, toFillRule fillRule))
+
+        | RestoreLayer ->
+            if layerStack.Count > 0 then
+                let (inner, filters) = layerStack.Pop()
+                if clipStack.Count > 0 then clipStack.Pop() |> ignore
+                let rendererFilters = filters |> List.map toFilter
+                emit (Renderer.Cmd.Filtered(rendererFilters, Seq.toList inner))
+
+    Seq.toList cmds

@@ -683,16 +683,14 @@ let rec layoutIncremental
                     let childList =
                         allChildBoxes
                         |> List.sortBy (fun c -> c.style.Order |> Option.defaultValue 0)
-                    // Use actual container size if explicit, otherwise large value for shrink-to-fit
+                    // Use actual container size for distributing flex items
+                    // Block-level flex containers use their resolved width (ownWidth), not shrink-to-fit
                     let containerMainSize =
-                        if isRow then
-                            match style.Width with
-                            | Some _ -> ownWidth  // Container has explicit width
-                            | None -> childAvailWidth  // Shrink-to-fit mode
+                        if isRow then ownWidth
                         else
                             match style.Height with
-                            | Some _ -> style.Height.Value  // Container has explicit height
-                            | None -> 100000.0  // Shrink-to-fit mode for column
+                            | Some _ -> style.Height.Value
+                            | None -> 100000.0  // Column without explicit height: shrink-to-fit
 
                     // Wrap children into lines based on flex-wrap
                     let wrapChildren (items: MLayoutBox list) : MLayoutBox list list =
@@ -725,11 +723,15 @@ let rec layoutIncremental
                     // Layout each line and compute line sizes
                     let layoutLine (lineItems: MLayoutBox list) : (MLayoutBox * float) list * float =
                         // Calculate total basis using flex-basis if set, otherwise natural size
+                        // Include margins in the outer size calculation
                         let totalBasis = lineItems |> List.sumBy (fun c ->
+                            let margin = c.style.BoxModel.Margin
+                            let marginMain = if isRow then margin.Left + margin.Right else margin.Top + margin.Bottom
                             let naturalSize = if isRow then c.width else c.height
-                            match c.style.FlexBasis with
-                            | Some basis when basis > 0.0 -> basis
-                            | _ -> naturalSize)
+                            let basis = match c.style.FlexBasis with
+                                         | Some b when b > 0.0 -> b
+                                         | _ -> naturalSize
+                            basis + marginMain)
                         let totalGaps = gap * float (max 0 (lineItems.Length - 1))
                         let totalWithGaps = totalBasis + totalGaps
                         let freeSpace = containerMainSize - totalWithGaps
@@ -782,6 +784,30 @@ let rec layoutIncremental
                         (itemsWithSize, lineCrossSize)
 
                     let laidOutLines = lines |> List.map layoutLine
+
+                    // Re-layout flex children with their final assigned width.
+                    // Children were initially measured with large available width (100000px) for
+                    // intrinsic sizing, which causes text-align and other width-dependent features
+                    // to produce wrong results. Re-layout all children with their final width.
+                    let laidOutLines =
+                        if isRow && childAvailWidth > 50000.0 then
+                            let boxToChildIdx = System.Collections.Generic.Dictionary<int, int>()
+                            for idx = 0 to min (childBoxes.Count - 1) (node.children.Length - 1) do
+                                boxToChildIdx.[childBoxes.[idx].nodeId] <- idx
+                            laidOutLines |> List.map (fun (items, crossSize) ->
+                                let newItems = items |> List.map (fun (box, mainSize) ->
+                                    match boxToChildIdx.TryGetValue(box.nodeId) with
+                                    | true, idx when idx < node.children.Length ->
+                                        let domChild = node.children.[idx]
+                                        let childAncestors = elem :: ancestors
+                                        let (newBox, nc) = layoutIncremental domChild mainSize computedMap stylesheet ctx cache stats None indexed styleCache childAncestors
+                                        cache <- nc
+                                        (newBox, mainSize)
+                                    | _ -> (box, mainSize))
+                                let newCrossSize = newItems |> List.map (fun (c, _) -> c.height) |> List.fold max 0.0
+                                (newItems, max crossSize newCrossSize))
+                        else laidOutLines
+
                     let lineCrossSizes = laidOutLines |> List.map snd
                     let totalCrossSize = (lineCrossSizes |> List.sum) + gap * float (max 0 (lines.Length - 1))
 
@@ -821,8 +847,12 @@ let rec layoutIncremental
 
                     for (lineIdx, (lineItemsWithSize, _)) in laidOutLines |> List.indexed do
                         let lineCrossSize = stretchedLineCrossSizes.[lineIdx]
-                        // Apply justify-content for this line
-                        let lineMainSize = (lineItemsWithSize |> List.sumBy snd) + gap * float (max 0 (lineItemsWithSize.Length - 1))
+                        // Apply justify-content for this line (include margins in total)
+                        let lineMainSize =
+                            (lineItemsWithSize |> List.sumBy (fun (c, sz) ->
+                                let m = c.style.BoxModel.Margin
+                                sz + (if isRow then m.Left + m.Right else m.Top + m.Bottom)))
+                            + gap * float (max 0 (lineItemsWithSize.Length - 1))
                         // In shrink-to-fit mode, container shrinks to content so no free space for justify
                         let lineFreeSpace = if shrinkToFitMode then 0.0 else containerMainSize - lineMainSize
 
@@ -847,6 +877,8 @@ let rec layoutIncremental
                         let mutable mainPos = mainStartOffset
 
                         for (childBox, mainSize) in lineItemsWithSize do
+                            let childMargin = childBox.style.BoxModel.Margin
+
                             // Apply align-items for cross axis positioning
                             let childCrossSize = if isRow then childBox.height else childBox.width
                             let crossOffset =
@@ -858,7 +890,6 @@ let rec layoutIncremental
                                 | AlignStretch -> 0.0
 
                             // Apply relative/sticky positioning offset
-                            // (Sticky acts like Relative in static layout; scroll behavior is runtime)
                             let (xOffset, yOffset) =
                                 match childBox.style.Position with
                                 | Relative | Sticky ->
@@ -867,22 +898,28 @@ let rec layoutIncremental
                                     (left, top)
                                 | _ -> (0.0, 0.0)
 
+                            // Add leading margin before item
+                            let mainMarginStart = if isRow then childMargin.Left else childMargin.Top
+                            let mainMarginEnd = if isRow then childMargin.Right else childMargin.Bottom
+                            let crossMarginStart = if isRow then childMargin.Top else childMargin.Left
+                            mainPos <- mainPos + mainMarginStart
+
                             let finalBox =
                                 if isRow then
                                     let stretchedHeight =
                                         match childBox.style.AlignSelf |> Option.defaultValue alignItems with
                                         | AlignStretch when childBox.style.Height.IsNone -> lineCrossSize
                                         | _ -> childBox.height
-                                    { childBox with x = mainPos + xOffset; y = crossPos + crossOffset + yOffset; width = mainSize; height = stretchedHeight }
+                                    { childBox with x = mainPos + xOffset; y = crossPos + crossOffset + crossMarginStart + yOffset; width = mainSize; height = stretchedHeight }
                                 else
                                     let stretchedWidth =
                                         match childBox.style.AlignSelf |> Option.defaultValue alignItems with
                                         | AlignStretch when childBox.style.Width.IsNone -> lineCrossSize
                                         | _ -> childBox.width
-                                    { childBox with x = crossPos + crossOffset + xOffset; y = mainPos + yOffset; width = stretchedWidth; height = mainSize }
+                                    { childBox with x = crossPos + crossOffset + crossMarginStart + xOffset; y = mainPos + yOffset; width = stretchedWidth; height = mainSize }
 
                             positionedItems.Add(finalBox)
-                            mainPos <- mainPos + mainSize + mainItemSpacing
+                            mainPos <- mainPos + mainSize + mainMarginEnd + mainItemSpacing
 
                         crossPos <- crossPos + lineCrossSize + crossLineSpacing
 

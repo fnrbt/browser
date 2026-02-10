@@ -41,6 +41,7 @@
     <Compile Include="IframeLoader.fs" />
     <Compile Include="Paint.fs" />
     <Compile Include="SkiaBackend.fs" />
+    <Compile Include="RendererBackend.fs" />
     <Compile Include="WasmHost.fs" />
   </ItemGroup>
 
@@ -48,7 +49,8 @@
   <ItemGroup Condition="'$(FABLE_COMPILER)' != 'true'">
     <ProjectReference Include="..\wasm\Wasm.fsproj" />
     <ProjectReference Include="..\js\Js.fsproj" />
-    <ProjectReference Include="..\..\redbatnet-2\components\RedBat.Shaping\RedBat.Shaping.fsproj" />
+    <!-- RedBat.Shaping removed: using Renderer.Text for font operations -->
+    <ProjectReference Include="..\..\renderer\Renderer.fsproj" />
   </ItemGroup>
 
   <!-- Windows-only: Interactive window with WinForms -->
