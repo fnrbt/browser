@@ -67,9 +67,8 @@ type WasmHost() =
             // Translate to IR
             let irProgram = WasmEngine.ToIR.translateModule wasmModule
 
-            // Compile to native via proper pipeline: HL → ANF → CPS → Linearity → LowIR
-            let anfProg = Js.IR.ANF.anfModule irProgram
-            let cpsProg = Js.IR.CpsConvert.convertModule anfProg
+            // Compile to native via proper pipeline: HL → CPS → Linearity → LowIR
+            let cpsProg = Js.IR.Pipeline.compile irProgram
             let linearProg = Js.IR.Linearity.linearizeProgram cpsProg
             let lowProg = Js.IR.LowerToLowIR.lowerProgram linearProg
             let code = Js.IR.LowCodeGen.compileProgramToBytes backend Js.IR.Types.BuiltinRegistry.empty lowProg
