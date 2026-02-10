@@ -17,7 +17,7 @@ let private cache = IframeCache()
 let maxNestingDepth = 3
 
 /// Extract CSS text from <style> elements in a DOM tree
-let rec private extractStyleText (node: Dom.Node) : string list =
+let rec extractStyleText (node: Dom.Node) : string list =
     match node with
     | Dom.Text _ -> []
     | Dom.Comment _ -> []

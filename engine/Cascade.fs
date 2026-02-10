@@ -1267,13 +1267,120 @@ let getElementDefaultDisplay (tagName: string) : Value =
     // Everything else is block
     | _ -> Keyword "block"
 
+/// Apply user-agent default styles for an element (lowest priority, overridden by author/inline)
+let applyUADefaults (tagName: string) (style: Map<string, Value>) : Map<string, Value> =
+    let mutable s = style
+    // Display
+    s <- Map.add "display" (getElementDefaultDisplay tagName) s
+    // Tag-specific defaults
+    match tagName.ToLower() with
+    // Headings
+    | "h1" ->
+        s <- Map.add "font-size" (Length (2.0, "em")) s
+        s <- Map.add "font-weight" (Keyword "bold") s
+        s <- Map.add "margin-top" (Length (0.67, "em")) s
+        s <- Map.add "margin-bottom" (Length (0.67, "em")) s
+    | "h2" ->
+        s <- Map.add "font-size" (Length (1.5, "em")) s
+        s <- Map.add "font-weight" (Keyword "bold") s
+        s <- Map.add "margin-top" (Length (0.83, "em")) s
+        s <- Map.add "margin-bottom" (Length (0.83, "em")) s
+    | "h3" ->
+        s <- Map.add "font-size" (Length (1.17, "em")) s
+        s <- Map.add "font-weight" (Keyword "bold") s
+        s <- Map.add "margin-top" (Length (1.0, "em")) s
+        s <- Map.add "margin-bottom" (Length (1.0, "em")) s
+    | "h4" ->
+        s <- Map.add "font-weight" (Keyword "bold") s
+        s <- Map.add "margin-top" (Length (1.33, "em")) s
+        s <- Map.add "margin-bottom" (Length (1.33, "em")) s
+    | "h5" ->
+        s <- Map.add "font-size" (Length (0.83, "em")) s
+        s <- Map.add "font-weight" (Keyword "bold") s
+        s <- Map.add "margin-top" (Length (1.67, "em")) s
+        s <- Map.add "margin-bottom" (Length (1.67, "em")) s
+    | "h6" ->
+        s <- Map.add "font-size" (Length (0.67, "em")) s
+        s <- Map.add "font-weight" (Keyword "bold") s
+        s <- Map.add "margin-top" (Length (2.33, "em")) s
+        s <- Map.add "margin-bottom" (Length (2.33, "em")) s
+    // Paragraphs and block text
+    | "p" | "figure" | "figcaption" ->
+        s <- Map.add "margin-top" (Length (1.0, "em")) s
+        s <- Map.add "margin-bottom" (Length (1.0, "em")) s
+    | "blockquote" ->
+        s <- Map.add "margin-top" (Length (1.0, "em")) s
+        s <- Map.add "margin-bottom" (Length (1.0, "em")) s
+        s <- Map.add "margin-left" (Length (40.0, "px")) s
+        s <- Map.add "margin-right" (Length (40.0, "px")) s
+    // Links
+    | "a" ->
+        s <- Map.add "color" (Color (0uy, 0uy, 238uy, 255uy)) s
+        s <- Map.add "text-decoration" (Keyword "underline") s
+    // Bold/italic
+    | "b" | "strong" ->
+        s <- Map.add "font-weight" (Keyword "bold") s
+    | "i" | "em" | "cite" | "var" | "dfn" ->
+        s <- Map.add "font-style" (Keyword "italic") s
+    // Small
+    | "small" ->
+        s <- Map.add "font-size" (Length (0.83, "em")) s
+    // Sub/Sup
+    | "sub" ->
+        s <- Map.add "font-size" (Length (0.83, "em")) s
+        s <- Map.add "vertical-align" (Keyword "sub") s
+    | "sup" ->
+        s <- Map.add "font-size" (Length (0.83, "em")) s
+        s <- Map.add "vertical-align" (Keyword "super") s
+    // Monospace
+    | "code" | "kbd" | "samp" ->
+        s <- Map.add "font-family" (Keyword "monospace") s
+    | "pre" ->
+        s <- Map.add "font-family" (Keyword "monospace") s
+        s <- Map.add "white-space" (Keyword "pre") s
+        s <- Map.add "margin-top" (Length (1.0, "em")) s
+        s <- Map.add "margin-bottom" (Length (1.0, "em")) s
+    // Lists
+    | "ul" | "ol" ->
+        s <- Map.add "margin-top" (Length (1.0, "em")) s
+        s <- Map.add "margin-bottom" (Length (1.0, "em")) s
+        s <- Map.add "padding-left" (Length (40.0, "px")) s
+    // Underline / strikethrough
+    | "u" | "ins" ->
+        s <- Map.add "text-decoration" (Keyword "underline") s
+    | "s" | "del" | "strike" ->
+        s <- Map.add "text-decoration" (Keyword "line-through") s
+    // Mark
+    | "mark" ->
+        s <- Map.add "background-color" (Color (255uy, 255uy, 0uy, 255uy)) s
+    // HR
+    | "hr" ->
+        s <- Map.add "margin-top" (Length (0.5, "em")) s
+        s <- Map.add "margin-bottom" (Length (0.5, "em")) s
+        s <- Map.add "border-top-style" (Keyword "solid") s
+        s <- Map.add "border-top-width" (Length (1.0, "px")) s
+        s <- Map.add "border-top-color" (Color (128uy, 128uy, 128uy, 255uy)) s
+    // Table
+    | "th" ->
+        s <- Map.add "font-weight" (Keyword "bold") s
+        s <- Map.add "text-align" (Keyword "center") s
+    // Body
+    | "body" ->
+        s <- Map.add "margin" (Length (8.0, "px")) s
+        s <- Map.add "margin-top" (Length (8.0, "px")) s
+        s <- Map.add "margin-right" (Length (8.0, "px")) s
+        s <- Map.add "margin-bottom" (Length (8.0, "px")) s
+        s <- Map.add "margin-left" (Length (8.0, "px")) s
+    | _ -> ()
+    s
+
 /// Apply inheritance and initial values
 let computeStyle (cascaded: Map<string, Value>) (parentStyle: Map<string, Value>) (tagName: string) : Map<string, Value> =
     // Start with initial values
     let mutable style = initialValues
 
     // Apply element-specific defaults (user-agent stylesheet)
-    style <- Map.add "display" (getElementDefaultDisplay tagName) style
+    style <- applyUADefaults tagName style
 
     // Apply inherited properties from parent
     for KeyValue(prop, value) in parentStyle do
