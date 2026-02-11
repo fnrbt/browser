@@ -44,7 +44,8 @@ dd { display: block; margin-left: 40px; }
 
 /* Inline elements */
 a, span, strong, b, em, i, u, s, strike, del, small, sub, sup, code, kbd, samp,
-abbr, cite, dfn, mark, q, time, var, label { display: inline; }
+abbr, cite, dfn, mark, q, time, var, label, font, big, tt, bdo, bdi, data,
+wbr, ruby, rt, rp, output, meter, progress, map, area, ins { display: inline; }
 strong, b { font-weight: bold; }
 em, i { font-style: italic; }
 u { text-decoration: underline; }
