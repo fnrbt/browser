@@ -126,9 +126,18 @@ let isInlineLevel (box: MLayoutBox) : bool =
     | Inline | InlineBlock -> true
     | _ -> box.tag = "text"  // Text nodes are always inline
 
-/// Check if all children are inline-level
+/// Check if a text node contains only whitespace
+let isWhitespaceOnly (box: MLayoutBox) : bool =
+    box.tag = "text" &&
+    (match box.text with
+     | Some t -> t.Trim().Length = 0
+     | None -> true)
+
+/// Check if all children are inline-level (ignoring whitespace-only text nodes
+/// that appear between block elements - they don't affect formatting context)
 let hasOnlyInlineChildren (children: MLayoutBox list) : bool =
-    children |> List.forall isInlineLevel
+    let significant = children |> List.filter (fun c -> not (isWhitespaceOnly c))
+    significant.IsEmpty || significant |> List.forall isInlineLevel
 
 /// Check if a style establishes a new Block Formatting Context (BFC)
 /// Elements that create BFC prevent margin collapse with children
@@ -290,6 +299,11 @@ let buildLineBoxesWithFloats
             lineMaxHeight <- 0.0
             lineBaseline <- 0.0
 
+    // Track pending inter-element whitespace
+    // In normal whitespace mode, spaces at text node boundaries represent
+    // whitespace between inline elements that should collapse to a single space
+    let mutable pendingSpace = 0.0
+
     for child in children do
         let childWidth = child.width
         let childHeight = child.height
@@ -300,7 +314,40 @@ let buildLineBoxesWithFloats
         // Inline elements have horizontal margins
         let marginLeft = if child.tag <> "text" then child.style.BoxModel.Margin.Left else 0.0
         let marginRight = if child.tag <> "text" then child.style.BoxModel.Margin.Right else 0.0
-        let totalChildWidth = childWidth + marginLeft + marginRight
+
+        // Check if this text node has leading whitespace (adds to pending space)
+        let leadingSpace =
+            if child.tag = "text" then
+                let originalText = child.text |> Option.defaultValue ""
+                let whiteSpace = child.style.WhiteSpace |> Option.defaultValue ""
+                let isNormal = whiteSpace = "" || whiteSpace = "normal"
+                if isNormal && originalText.Length > 0 && System.Char.IsWhiteSpace(originalText.[0]) then
+                    Browser.FontCache.measureTextForStyle child.style " "
+                else 0.0
+            else 0.0
+
+        // Resolve inter-element space: take the max of pending trailing space and leading space
+        let interElementSpace =
+            if currentX > 0.0 then max pendingSpace leadingSpace
+            else 0.0
+
+        // For whitespace-only text nodes that collapsed to zero width, just record the space
+        if child.tag = "text" && childWidth = 0.0 && leadingSpace > 0.0 then
+            pendingSpace <- max pendingSpace leadingSpace
+        else
+
+        // Check trailing whitespace on this text node
+        let trailingSpace =
+            if child.tag = "text" then
+                let originalText = child.text |> Option.defaultValue ""
+                let whiteSpace = child.style.WhiteSpace |> Option.defaultValue ""
+                let isNormal = whiteSpace = "" || whiteSpace = "normal"
+                if isNormal && originalText.Length > 0 && System.Char.IsWhiteSpace(originalText.[originalText.Length - 1]) then
+                    Browser.FontCache.measureTextForStyle child.style " "
+                else 0.0
+            else 0.0
+
+        let totalChildWidth = childWidth + marginLeft + marginRight + interElementSpace
 
         // Get current line's available width (may change due to floats)
         let lineAvailWidth = getLineWidth ()
@@ -308,6 +355,7 @@ let buildLineBoxesWithFloats
         // Check if child fits on current line
         if currentX > 0.0 && currentX + totalChildWidth > lineAvailWidth then
             finishLine ()
+            pendingSpace <- 0.0
 
         // If child is too wide even for an empty line beside floats,
         // try to drop below the shortest float
@@ -321,6 +369,10 @@ let buildLineBoxesWithFloats
                 let shortestFloat = active |> List.minBy (fun f -> f.Bottom)
                 currentY <- shortestFloat.Bottom
                 attempts <- attempts + 1
+
+        // Add inter-element space before positioning (only if not at line start)
+        if currentX > 0.0 then
+            currentX <- currentX + interElementSpace
 
         // Apply left margin before positioning
         currentX <- currentX + marginLeft
@@ -336,6 +388,9 @@ let buildLineBoxesWithFloats
         currentX <- currentX + childWidth + marginRight
         lineMaxHeight <- max lineMaxHeight childHeight
         lineBaseline <- max lineBaseline childBaseline
+
+        // Set pending space for the next element
+        pendingSpace <- trailingSpace
 
     finishLine ()
     List.rev lines
@@ -719,8 +774,10 @@ let rec layoutIncremental
                     let flexWrap = style.FlexWrap |> Option.defaultValue NoWrap
 
                     // Sort children by order property (default 0)
+                    // Filter out whitespace-only text nodes - they don't become flex items
                     let childList =
                         allChildBoxes
+                        |> List.filter (fun c -> not (isWhitespaceOnly c))
                         |> List.sortBy (fun c -> c.style.Order |> Option.defaultValue 0)
                     // Use actual container size for distributing flex items
                     // Block-level flex containers use their resolved width (ownWidth), not shrink-to-fit
@@ -1464,8 +1521,9 @@ let rec layoutIncremental
                         let floatChildren = childList |> List.filter (fun c -> c.style.Float <> FloatNone)
                         let nonFloatChildren = childList |> List.filter (fun c -> c.style.Float = FloatNone)
 
-                        // Check if we have only inline content (after removing floats)
-                        let hasInlineContent = nonFloatChildren |> List.forall isInlineLevel && not nonFloatChildren.IsEmpty
+                        // Check if we have only inline content (after removing floats and whitespace-only text)
+                        let significantNonFloat = nonFloatChildren |> List.filter (fun c -> not (isWhitespaceOnly c))
+                        let hasInlineContent = significantNonFloat |> List.forall isInlineLevel && not significantNonFloat.IsEmpty
 
                         if hasOnlyInlineChildren childList && not childList.IsEmpty then
                             // Pure inline formatting context (no floats)
@@ -1540,6 +1598,9 @@ let rec layoutIncremental
                         let positionedItems = ResizeArray<MLayoutBox>()
 
                         for childBox in allChildBoxes do
+                            // Skip whitespace-only text nodes in block formatting context
+                            if isWhitespaceOnly childBox then () else
+
                             let childMargin = childBox.style.BoxModel.Margin
 
                             // Handle clear property

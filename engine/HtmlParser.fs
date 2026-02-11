@@ -55,6 +55,84 @@ let private readUntil ch state =
         advance state |> ignore
     state.Input.Substring(start, state.Pos - start)
 
+/// Decode HTML character entities in a string
+let private decodeEntities (text: string) : string =
+    if text.IndexOf('&') < 0 then text  // Fast path: no entities
+    else
+        let sb = System.Text.StringBuilder(text.Length)
+        let mutable i = 0
+        while i < text.Length do
+            if text.[i] = '&' then
+                let semiIdx = text.IndexOf(';', i + 1)
+                if semiIdx > i + 1 && semiIdx - i < 12 then
+                    let entity = text.Substring(i + 1, semiIdx - i - 1)
+                    let decoded =
+                        if entity.Length > 1 && entity.[0] = '#' then
+                            // Numeric entity
+                            try
+                                let codePoint =
+                                    if entity.[1] = 'x' || entity.[1] = 'X' then
+                                        System.Convert.ToInt32(entity.Substring(2), 16)
+                                    else
+                                        System.Int32.Parse(entity.Substring(1))
+                                Some (System.Char.ConvertFromUtf32(codePoint))
+                            with _ -> None
+                        else
+                            // Named entity
+                            match entity.ToLowerInvariant() with
+                            | "amp" -> Some "&"
+                            | "lt" -> Some "<"
+                            | "gt" -> Some ">"
+                            | "quot" -> Some "\""
+                            | "apos" -> Some "'"
+                            | "nbsp" -> Some "\u00A0"
+                            | "ndash" -> Some "\u2013"
+                            | "mdash" -> Some "\u2014"
+                            | "lsquo" -> Some "\u2018"
+                            | "rsquo" -> Some "\u2019"
+                            | "ldquo" -> Some "\u201C"
+                            | "rdquo" -> Some "\u201D"
+                            | "bull" -> Some "\u2022"
+                            | "hellip" -> Some "\u2026"
+                            | "copy" -> Some "\u00A9"
+                            | "reg" -> Some "\u00AE"
+                            | "trade" -> Some "\u2122"
+                            | "laquo" -> Some "\u00AB"
+                            | "raquo" -> Some "\u00BB"
+                            | "times" -> Some "\u00D7"
+                            | "divide" -> Some "\u00F7"
+                            | "deg" -> Some "\u00B0"
+                            | "plusmn" -> Some "\u00B1"
+                            | "micro" -> Some "\u00B5"
+                            | "para" -> Some "\u00B6"
+                            | "middot" -> Some "\u00B7"
+                            | "frac12" -> Some "\u00BD"
+                            | "frac14" -> Some "\u00BC"
+                            | "frac34" -> Some "\u00BE"
+                            | "euro" -> Some "\u20AC"
+                            | "pound" -> Some "\u00A3"
+                            | "yen" -> Some "\u00A5"
+                            | "cent" -> Some "\u00A2"
+                            | "rarr" -> Some "\u2192"
+                            | "larr" -> Some "\u2190"
+                            | "uarr" -> Some "\u2191"
+                            | "darr" -> Some "\u2193"
+                            | _ -> None
+                    match decoded with
+                    | Some s ->
+                        sb.Append(s) |> ignore
+                        i <- semiIdx + 1
+                    | None ->
+                        sb.Append('&') |> ignore
+                        i <- i + 1
+                else
+                    sb.Append('&') |> ignore
+                    i <- i + 1
+            else
+                sb.Append(text.[i]) |> ignore
+                i <- i + 1
+        sb.ToString()
+
 let private expect ch state =
     if peek state <> ch then
         failwithf "Expected '%c' but got '%c' at position %d" ch (peek state) state.Pos
@@ -67,14 +145,14 @@ let private parseAttrValue state =
         advance state |> ignore
         let value = readUntil '"' state
         advance state |> ignore
-        value
+        decodeEntities value
     | '\'' ->
         advance state |> ignore
         let value = readUntil '\'' state
         advance state |> ignore
-        value
+        decodeEntities value
     | _ ->
-        readWhile (fun c -> not (isWhitespace c) && c <> '>') state
+        decodeEntities (readWhile (fun c -> not (isWhitespace c) && c <> '>') state)
 
 let private parseAttr state =
     skipWhitespace state
@@ -129,10 +207,21 @@ let private parseTag state =
 
 let private parseText state =
     let text = readUntil '<' state
-    TText (text.Trim())
+    // Collapse whitespace sequences to single spaces but preserve boundary spaces
+    // so inter-element whitespace is available for inline layout
+    let mutable prev = '\x00'
+    let sb = System.Text.StringBuilder(text.Length)
+    for c in text do
+        if isWhitespace c then
+            if prev <> ' ' then
+                sb.Append(' ') |> ignore
+                prev <- ' '
+        else
+            sb.Append(c) |> ignore
+            prev <- c
+    TText (decodeEntities (sb.ToString()))
 
 let rec private nextToken state =
-    skipWhitespace state
     if atEnd state then TEof
     elif peek state = '<' then
         let tok = parseTag state
@@ -224,7 +313,8 @@ let rec private parseElementNs (ns: Namespace) state =
             // Regular element with children - pass namespace to children
             let children = parseChildrenNs elemNs state (Some name)
             Element (name, elemNs, attrs, children)
-    | _ -> failwith "Unexpected token"
+    | Some tok -> failwith (sprintf "Unexpected token: %A" tok)
+    | None -> failwith "Unexpected end of input"
 
 /// Parse children with namespace context
 and private parseChildrenNs (ns: Namespace) state stopTag =
@@ -258,6 +348,10 @@ let parse html =
             match peek state with
             | Some TEof -> List.rev acc
             | Some (TText text) when text.Trim().Length = 0 ->
+                advance state |> ignore
+                parseAll acc
+            | Some (TCloseTag _) ->
+                // Stray close tag at top level - skip it
                 advance state |> ignore
                 parseAll acc
             | _ -> parseAll (parseElementNs HTML state :: acc)

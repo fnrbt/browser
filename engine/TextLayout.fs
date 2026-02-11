@@ -211,7 +211,13 @@ let private breakWordAtChars (style: Style) (text: string) (maxWidth: float) (ch
 
 /// Layout segments with word-break and overflow-wrap support
 let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (align: TextAlign) (whiteSpace: WhiteSpace) (wordSpacing: float option) (defaultHeight: float) (wordBreak: WordBreak) (overflowWrap: OverflowWrap) (style: Style option) : TextLine list =
-    let baseSpaceWidth = segments |> List.tryHead |> Option.map (fun s -> if s.Width > 0.0 then s.Width * 0.3 else 5.0) |> Option.defaultValue 5.0
+    let baseSpaceWidth =
+        match style with
+        | Some s ->
+            let measured = Browser.FontCache.measureTextForStyle s " "
+            if measured > 0.0 then measured else s.FontSize * 0.25
+        | None ->
+            segments |> List.tryHead |> Option.map (fun s -> if s.Width > 0.0 then s.Width * 0.3 else 5.0) |> Option.defaultValue 5.0
     let spaceWidth = baseSpaceWidth + (wordSpacing |> Option.defaultValue 0.0)
 
     // Get char metrics for word breaking (average char width used for break estimation)

@@ -36,6 +36,11 @@ li { display: list-item; }
 ul { list-style-type: disc; }
 ol { list-style-type: decimal; }
 
+/* Definition lists */
+dl { display: block; margin-top: 16px; margin-bottom: 16px; }
+dt { display: block; font-weight: bold; }
+dd { display: block; margin-left: 40px; }
+
 /* Inline elements */
 a, span, strong, b, em, i, u, s, strike, del, small, sub, sup, code, kbd, samp,
 abbr, cite, dfn, mark, q, time, var, label { display: inline; }
