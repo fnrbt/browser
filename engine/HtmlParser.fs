@@ -207,19 +207,9 @@ let private parseTag state =
 
 let private parseText state =
     let text = readUntil '<' state
-    // Collapse whitespace sequences to single spaces but preserve boundary spaces
-    // so inter-element whitespace is available for inline layout
-    let mutable prev = '\x00'
-    let sb = System.Text.StringBuilder(text.Length)
-    for c in text do
-        if isWhitespace c then
-            if prev <> ' ' then
-                sb.Append(' ') |> ignore
-                prev <- ' '
-        else
-            sb.Append(c) |> ignore
-            prev <- c
-    TText (decodeEntities (sb.ToString()))
+    // Don't collapse whitespace here - let the CSS white-space property
+    // in the layout engine handle it. This preserves newlines for <pre> elements.
+    TText (decodeEntities text)
 
 let rec private nextToken state =
     if atEnd state then TEof
