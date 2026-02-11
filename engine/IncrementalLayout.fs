@@ -1701,9 +1701,47 @@ let rec layoutIncremental
                                         padding.Left + childMargin.Left + xOffset
 
                                 let positioned = { childBox with x = xPos; y = y + yOffset }
-                                positionedItems.Add(positioned)
 
-                                y <- y + childBox.height
+                                // Check if this block child overlaps with active floats
+                                // If so, re-layout its inline content to wrap around the floats
+                                let activeFloats =
+                                    floatExclusions |> Seq.filter (fun f ->
+                                        f.Bottom > positioned.y && f.Top < positioned.y + childBox.height)
+                                    |> List.ofSeq
+
+                                let finalChild =
+                                    if not activeFloats.IsEmpty && hasOnlyInlineChildren (childBox.children |> List.filter (fun c -> not (isWhitespaceOnly c))) && not childBox.children.IsEmpty then
+                                        // Translate float exclusions to child's coordinate space
+                                        let translatedFloats =
+                                            activeFloats |> List.map (fun f ->
+                                                { f with Top = f.Top - positioned.y; Bottom = f.Bottom - positioned.y })
+
+                                        let childPadding = childBox.style.BoxModel.Padding
+                                        let childContentWidth = childBox.width - childPadding.Left - childPadding.Right
+                                        let textAlign = parseTextAlign childBox.style.TextAlign
+
+                                        // Re-measure text nodes with float-narrowed width so wrapping works
+                                        let (minWidth, _) = availableWidthWithFloats translatedFloats childContentWidth
+                                        let remeasuredChildren =
+                                            childBox.children |> List.map (fun c ->
+                                                if c.tag = "text" then
+                                                    let text = c.text |> Option.defaultValue ""
+                                                    let (w, h) = measureText c.style text (max 0.0 minWidth)
+                                                    { c with width = w; height = h }
+                                                else c)
+
+                                        let (_, newHeight, newItems) =
+                                            layoutInlineFormattingContextWithFloats
+                                                remeasuredChildren childContentWidth childPadding textAlign
+                                                translatedFloats
+
+                                        { positioned with height = newHeight; children = newItems }
+                                    else
+                                        positioned
+
+                                positionedItems.Add(finalChild)
+
+                                y <- y + finalChild.height
                                 prevMarginBottom <- childMargin.Bottom
                                 y <- y + childMargin.Bottom  // Will be collapsed with next sibling
                                 maxWidth <- max maxWidth (childBox.width + childMargin.Left + childMargin.Right)
