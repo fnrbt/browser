@@ -1412,6 +1412,15 @@ let rec layoutIncremental
                     // After column widths are determined, we re-layout cell content
                     // to fit the actual column width (text alignment, wrapping, etc.)
                     let relayoutCellContent (cell: MLayoutBox) (newWidth: float) : MLayoutBox =
+                        // columnWidths may represent content widths (from cell.style.Width) or
+                        // box widths (from cellIntrinsicWidth). Skip relayout if the new width
+                        // matches either the old box width or old content width, since re-running
+                        // layout at the same content width would destroy anonymous block box positioning.
+                        let cellPadW = cell.style.BoxModel.Padding.Left + cell.style.BoxModel.Padding.Right
+                        let oldContentW = cell.width - cellPadW
+                        if abs (cell.width - newWidth) < 0.5 || abs (oldContentW - newWidth) < 0.5 then
+                            { cell with width = newWidth }
+                        else
                         let cellPad = cell.style.BoxModel.Padding
                         let contentWidth = newWidth - cellPad.Left - cellPad.Right
                         if hasOnlyInlineChildren cell.children && not cell.children.IsEmpty then
@@ -1664,22 +1673,45 @@ let rec layoutIncremental
                     (totalWidth, maxHeight, positionedItems)
 
                 | TableCell ->
-                    // Table cells just contain their content
-                    // Use block layout internally
+                    // Table cells establish a block formatting context.
+                    // Flatten inline wrappers, then check if content is still purely inline.
                     let childList = allChildBoxes
-                    if hasOnlyInlineChildren childList && not childList.IsEmpty then
-                        let flatChildren = flattenInlineContent childList
+                    let flatChildren =
+                        if hasOnlyInlineChildren childList && not childList.IsEmpty then
+                            flattenInlineContent childList
+                        else childList
+                    if hasOnlyInlineChildren flatChildren && not flatChildren.IsEmpty then
                         let textAlign = parseTextAlign style.TextAlign
                         layoutInlineFormattingContext flatChildren childAvailWidth padding textAlign
                     else
+                        // Mixed content after flattening (e.g. <font> wrapping <table> and text).
+                        // Use anonymous block boxes to properly handle block + inline runs.
                         let mutable y = padding.Top
                         let mutable maxWidth = 0.0
                         let positionedItems = ResizeArray<MLayoutBox>()
-                        for childBox in allChildBoxes do
-                            let positioned = { childBox with x = padding.Left; y = y }
-                            positionedItems.Add(positioned)
-                            y <- y + childBox.height
-                            maxWidth <- max maxWidth childBox.width
+                        // Group consecutive inline children into anonymous IFCs
+                        let currentInlineRun = ResizeArray<MLayoutBox>()
+                        let flushInlineRun () =
+                            if currentInlineRun.Count > 0 then
+                                let flatRun = flattenInlineContent (currentInlineRun |> List.ofSeq)
+                                let textAlign = parseTextAlign style.TextAlign
+                                let (_, rh, rChildren) = layoutInlineFormattingContext flatRun childAvailWidth { BoxModel.Sides.Top = 0.0; Bottom = 0.0; Left = padding.Left; Right = padding.Right } textAlign
+                                for rc in rChildren do
+                                    positionedItems.Add({ rc with y = rc.y + y })
+                                y <- y + rh
+                                currentInlineRun.Clear()
+                        for child in flatChildren do
+                            if isWhitespaceOnly child then
+                                if currentInlineRun.Count > 0 then currentInlineRun.Add(child)
+                            elif isInlineLevel child then
+                                currentInlineRun.Add(child)
+                            else
+                                flushInlineRun ()
+                                let positioned = { child with x = padding.Left; y = y }
+                                positionedItems.Add(positioned)
+                                y <- y + child.height
+                                maxWidth <- max maxWidth child.width
+                        flushInlineRun ()
                         let cWidth = maxWidth + padding.Left + padding.Right
                         let cHeight = y + padding.Bottom
                         (cWidth, cHeight, positionedItems |> List.ofSeq)
@@ -1870,6 +1902,7 @@ let rec layoutIncremental
                             flushInlineRun ()
                             groups |> List.ofSeq
 
+                        let mutable groupIdx = 0
                         for group in groupedChildren do
                           match group with
                           | Choice1Of2 inlineChildren ->
@@ -1877,6 +1910,7 @@ let rec layoutIncremental
                             let flatChildren = flattenInlineContent inlineChildren
                             let textAlign = parseTextAlign style.TextAlign
                             let zeroPad = { BoxModel.Sides.Top = 0.0; Right = 0.0; Bottom = 0.0; Left = 0.0 }
+                            let prevY = y
                             let (_, anonHeight, anonItems) =
                                 layoutInlineFormattingContext flatChildren childAvailWidth zeroPad textAlign
                             // Position inline items at current Y
@@ -1885,7 +1919,9 @@ let rec layoutIncremental
                                 positionedItems.Add(positioned)
                             y <- y + anonHeight
                             isFirstChild <- false
+                            groupIdx <- groupIdx + 1
                           | Choice2Of2 childBox ->
+                            groupIdx <- groupIdx + 1
 
                             // Skip whitespace-only text nodes in block formatting context
                             if isWhitespaceOnly childBox then () else
