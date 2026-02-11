@@ -211,6 +211,22 @@ let private parseText state =
     // in the layout engine handle it. This preserves newlines for <pre> elements.
     TText (decodeEntities text)
 
+/// Raw text elements whose content should not be parsed as HTML
+let private rawTextElements = Set.ofList ["script"; "style"]
+
+/// Read raw text content until a matching close tag, returning the text
+let private readRawUntilClose (state: LexerState) (tagName: string) : string =
+    let closeTag = "</" + tagName.ToLower()
+    let start = state.Pos
+    let mutable found = false
+    while not (atEnd state) && not found do
+        if state.Pos + closeTag.Length <= state.Input.Length &&
+           state.Input.Substring(state.Pos, closeTag.Length).ToLower() = closeTag then
+            found <- true
+        else
+            state.Pos <- state.Pos + 1
+    state.Input.Substring(start, state.Pos - start)
+
 let rec private nextToken state =
     if atEnd state then TEof
     elif peek state = '<' then
@@ -224,8 +240,30 @@ let tokenize input =
     let state = { Input = input; Pos = 0 }
     let rec loop acc =
         let tok = nextToken state
-        if tok = TEof then List.rev (tok :: acc)
-        else loop (tok :: acc)
+        match tok with
+        | TEof -> List.rev (tok :: acc)
+        | TOpenTag (name, _, false) when Set.contains (name.ToLowerInvariant()) rawTextElements ->
+            // Raw text element: read content as raw text (don't parse as HTML)
+            let rawContent = readRawUntilClose state (name.ToLowerInvariant())
+            // Skip past the close tag that readRawUntilClose stopped at
+            if not (atEnd state) then
+                let closeTag = "</" + name.ToLowerInvariant()
+                if state.Pos + closeTag.Length <= state.Input.Length &&
+                   state.Input.Substring(state.Pos, closeTag.Length).ToLower() = closeTag then
+                    state.Pos <- state.Pos + closeTag.Length
+                    while not (atEnd state) && peek state <> '>' do
+                        state.Pos <- state.Pos + 1
+                    if not (atEnd state) then
+                        state.Pos <- state.Pos + 1 // skip '>'
+            let acc = tok :: acc  // Add the open tag
+            // For <style>, preserve content as text node; for <script>, discard
+            let acc =
+                if name.ToLowerInvariant() <> "script" && rawContent.Trim().Length > 0 then
+                    TText rawContent :: acc
+                else
+                    acc
+            loop (TCloseTag name :: acc)
+        | _ -> loop (tok :: acc)
     loop []
 
 // ============================================================================

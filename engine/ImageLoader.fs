@@ -16,7 +16,7 @@ let mutable syncMode = false
 /// Download a URL to a temporary file, returning the temp path
 let private downloadToTemp (url: string) : string =
     use client = new System.Net.Http.HttpClient()
-    client.Timeout <- System.TimeSpan.FromSeconds(10.0)
+    client.Timeout <- System.TimeSpan.FromSeconds(3.0)
     let bytes = client.GetByteArrayAsync(url).Result
     let ext =
         if url.EndsWith(".png", System.StringComparison.OrdinalIgnoreCase) then ".png"
