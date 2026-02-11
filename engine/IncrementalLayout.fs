@@ -1227,20 +1227,22 @@ let rec layoutIncremental
 
                     // Build grid structure from rows
                     // Flatten through <thead>/<tbody>/<tfoot> row groups to find <tr> elements
-                    let rows =
-                        let allRows = ResizeArray<MLayoutBox list>()
+                    // Keep row elements for height style access
+                    let rowsWithElements =
+                        let allRows = ResizeArray<MLayoutBox option * MLayoutBox list>()
                         for child in childList do
                             if isTableRow child then
-                                allRows.Add(child.children |> List.filter isTableCell)
+                                allRows.Add(Some child, child.children |> List.filter isTableCell)
                             elif isTableRowGroup child then
                                 for grandchild in child.children do
                                     if isTableRow grandchild then
-                                        allRows.Add(grandchild.children |> List.filter isTableCell)
+                                        allRows.Add(Some grandchild, grandchild.children |> List.filter isTableCell)
                         if allRows.Count = 0 then
-                            [childList |> List.filter isTableCell]
+                            [(None, childList |> List.filter isTableCell)]
                         else
                             allRows |> List.ofSeq
 
+                    let rows = rowsWithElements |> List.map snd
                     let numRows = rows.Length
 
                     // Helper to parse int attributes
@@ -1435,7 +1437,11 @@ let rec layoutIncremental
                             | _ -> ()
 
                     // Calculate row heights (considering rowspan) using re-laid cells
-                    let rowHeights = Array.create numRows 20.0
+                    // Initialize with row element's CSS height if specified (for spacer rows)
+                    let rowHeights = Array.init numRows (fun i ->
+                        match fst rowsWithElements.[i] with
+                        | Some rowElem -> rowElem.style.Height |> Option.defaultValue 0.0
+                        | None -> 0.0)
                     // First pass: set heights from cells with rowspan=1
                     for rowIdx in 0 .. numRows - 1 do
                         for colIdx in 0 .. numCols - 1 do
