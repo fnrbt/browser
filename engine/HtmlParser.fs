@@ -55,6 +55,48 @@ let private readUntil ch state =
         advance state |> ignore
     state.Input.Substring(start, state.Pos - start)
 
+/// Look up a named HTML entity, returning the decoded string
+let private lookupEntity (entity: string) : string option =
+    match entity.ToLowerInvariant() with
+    | "amp" -> Some "&"
+    | "lt" -> Some "<"
+    | "gt" -> Some ">"
+    | "quot" -> Some "\""
+    | "apos" -> Some "'"
+    | "nbsp" -> Some "\u00A0"
+    | "ndash" -> Some "\u2013"
+    | "mdash" -> Some "\u2014"
+    | "lsquo" -> Some "\u2018"
+    | "rsquo" -> Some "\u2019"
+    | "ldquo" -> Some "\u201C"
+    | "rdquo" -> Some "\u201D"
+    | "bull" -> Some "\u2022"
+    | "hellip" -> Some "\u2026"
+    | "copy" -> Some "\u00A9"
+    | "reg" -> Some "\u00AE"
+    | "trade" -> Some "\u2122"
+    | "laquo" -> Some "\u00AB"
+    | "raquo" -> Some "\u00BB"
+    | "times" -> Some "\u00D7"
+    | "divide" -> Some "\u00F7"
+    | "deg" -> Some "\u00B0"
+    | "plusmn" -> Some "\u00B1"
+    | "micro" -> Some "\u00B5"
+    | "para" -> Some "\u00B6"
+    | "middot" -> Some "\u00B7"
+    | "frac12" -> Some "\u00BD"
+    | "frac14" -> Some "\u00BC"
+    | "frac34" -> Some "\u00BE"
+    | "euro" -> Some "\u20AC"
+    | "pound" -> Some "\u00A3"
+    | "yen" -> Some "\u00A5"
+    | "cent" -> Some "\u00A2"
+    | "rarr" -> Some "\u2192"
+    | "larr" -> Some "\u2190"
+    | "uarr" -> Some "\u2191"
+    | "darr" -> Some "\u2193"
+    | _ -> None
+
 /// Decode HTML character entities in a string
 let private decodeEntities (text: string) : string =
     if text.IndexOf('&') < 0 then text  // Fast path: no entities
@@ -77,47 +119,7 @@ let private decodeEntities (text: string) : string =
                                         System.Int32.Parse(entity.Substring(1))
                                 Some (System.Char.ConvertFromUtf32(codePoint))
                             with _ -> None
-                        else
-                            // Named entity
-                            match entity.ToLowerInvariant() with
-                            | "amp" -> Some "&"
-                            | "lt" -> Some "<"
-                            | "gt" -> Some ">"
-                            | "quot" -> Some "\""
-                            | "apos" -> Some "'"
-                            | "nbsp" -> Some "\u00A0"
-                            | "ndash" -> Some "\u2013"
-                            | "mdash" -> Some "\u2014"
-                            | "lsquo" -> Some "\u2018"
-                            | "rsquo" -> Some "\u2019"
-                            | "ldquo" -> Some "\u201C"
-                            | "rdquo" -> Some "\u201D"
-                            | "bull" -> Some "\u2022"
-                            | "hellip" -> Some "\u2026"
-                            | "copy" -> Some "\u00A9"
-                            | "reg" -> Some "\u00AE"
-                            | "trade" -> Some "\u2122"
-                            | "laquo" -> Some "\u00AB"
-                            | "raquo" -> Some "\u00BB"
-                            | "times" -> Some "\u00D7"
-                            | "divide" -> Some "\u00F7"
-                            | "deg" -> Some "\u00B0"
-                            | "plusmn" -> Some "\u00B1"
-                            | "micro" -> Some "\u00B5"
-                            | "para" -> Some "\u00B6"
-                            | "middot" -> Some "\u00B7"
-                            | "frac12" -> Some "\u00BD"
-                            | "frac14" -> Some "\u00BC"
-                            | "frac34" -> Some "\u00BE"
-                            | "euro" -> Some "\u20AC"
-                            | "pound" -> Some "\u00A3"
-                            | "yen" -> Some "\u00A5"
-                            | "cent" -> Some "\u00A2"
-                            | "rarr" -> Some "\u2192"
-                            | "larr" -> Some "\u2190"
-                            | "uarr" -> Some "\u2191"
-                            | "darr" -> Some "\u2193"
-                            | _ -> None
+                        else lookupEntity entity
                     match decoded with
                     | Some s ->
                         sb.Append(s) |> ignore
@@ -126,8 +128,23 @@ let private decodeEntities (text: string) : string =
                         sb.Append('&') |> ignore
                         i <- i + 1
                 else
-                    sb.Append('&') |> ignore
-                    i <- i + 1
+                    // No semicolon found nearby — try matching a known entity name
+                    // Read alphanumeric chars after &
+                    let mutable j = i + 1
+                    while j < text.Length && j - i < 10 && System.Char.IsLetter(text.[j]) do
+                        j <- j + 1
+                    if j > i + 1 then
+                        let name = text.Substring(i + 1, j - i - 1)
+                        match lookupEntity name with
+                        | Some s ->
+                            sb.Append(s) |> ignore
+                            i <- j
+                        | None ->
+                            sb.Append('&') |> ignore
+                            i <- i + 1
+                    else
+                        sb.Append('&') |> ignore
+                        i <- i + 1
             else
                 sb.Append(text.[i]) |> ignore
                 i <- i + 1
