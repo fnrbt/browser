@@ -1,0 +1,86 @@
+/// Headless IWindow implementation for testing
+module App.Sim.SimWindow
+
+open Renderer
+open Platform
+
+/// A headless window that renders to a framebuffer without a display server
+type SimWindow(width: int, height: int) =
+    let rasterBackend = Raster.create()
+    let mutable currentWidth = width
+    let mutable currentHeight = height
+    let mutable running = false
+    let mutable lastFramebuffer: Framebuffer option = None
+    let mutable needsRedraw = true
+
+    // Event injection queue
+    let eventQueue = System.Collections.Generic.Queue<int * InputEvent>()  // (ms, event)
+    let mutable capturedFrames = System.Collections.Generic.Dictionary<int, Framebuffer>()
+    let mutable captureTimes = Set.empty<int>
+
+    /// Inject events with timestamps (ms from start)
+    member _.InjectEvents(events: (int * InputEvent) list) =
+        for ev in events do
+            eventQueue.Enqueue(ev)
+
+    /// Set capture times (ms from start)
+    member _.SetCaptureTimes(times: int list) =
+        captureTimes <- Set.ofList times
+
+    /// Get captured frames
+    member _.CapturedFrames = capturedFrames
+
+    /// Get the last rendered framebuffer
+    member _.LastFramebuffer = lastFramebuffer
+
+    /// Render a single frame
+    member _.RenderSingle(renderFn: int -> int -> Cmd list) : Framebuffer =
+        let cmds = renderFn currentWidth currentHeight
+        rasterBackend.Init currentWidth currentHeight
+        rasterBackend.Submit cmds
+        let fb = rasterBackend.Finish()
+        lastFramebuffer <- Some fb
+        fb
+
+    interface IWindow with
+        member this.Run(onInput, onRender) =
+            running <- true
+            let sw = System.Diagnostics.Stopwatch.StartNew()
+
+            // Process events in time order
+            let mutable time = 0
+
+            while running do
+                // Process events up to current time
+                while eventQueue.Count > 0 && fst (eventQueue.Peek()) <= time do
+                    let (_, ev) = eventQueue.Dequeue()
+                    onInput ev
+                    match ev with
+                    | Close -> running <- false
+                    | Resize(w, h) ->
+                        currentWidth <- w
+                        currentHeight <- h
+                    | _ -> ()
+
+                // Render if needed
+                if needsRedraw || captureTimes.Contains(time) then
+                    let cmds = onRender currentWidth currentHeight
+                    rasterBackend.Init currentWidth currentHeight
+                    rasterBackend.Submit cmds
+                    let fb = rasterBackend.Finish()
+                    lastFramebuffer <- Some fb
+                    needsRedraw <- false
+
+                    // Capture if this is a capture time
+                    if captureTimes.Contains(time) then
+                        capturedFrames.[time] <- fb
+
+                // Advance time (16ms per frame ~60fps)
+                time <- time + 16
+
+                // Stop after all events and captures are done
+                if eventQueue.Count = 0 && (captureTimes.IsEmpty || captureTimes.MaximumElement < time) then
+                    running <- false
+
+        member _.RequestRedraw() = needsRedraw <- true
+        member _.Close() = running <- false

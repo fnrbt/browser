@@ -412,10 +412,10 @@ let rec translate (ops: DrawOp list) : Renderer.Cmd list =
             state.FontWeight <- weight
             state.FontItalic <- italic
 
-        | DrawOp.DrawImage(x, y, w, h, _bitmap) ->
-            // For the renderer backend, we can't directly use SKBitmap.
-            // Emit a colored rect as placeholder
-            emit (Renderer.Cmd.FillRect(R.rect x y w h, R.Color.rgb 200uy 200uy 200uy))
+        | DrawOp.DrawImage(x, y, w, h, fb) ->
+            let srcRect = R.rect 0.0 0.0 (float fb.W) (float fb.H)
+            let dstRect = R.rect x y w h
+            emit (Renderer.Cmd.DrawImage(fb, srcRect, dstRect, true))
 
         | DrawBoxShadow(x, y, w, h, offsetX, offsetY, blur, spread, color, inset, radius) ->
             let c = toColor color

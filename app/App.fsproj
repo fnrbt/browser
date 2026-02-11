@@ -1,0 +1,29 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- UI framework (ported from composit) -->
+    <Compile Include="src/Ui/Reactive.fs" />
+    <Compile Include="src/Ui/Widget.fs" />
+    <Compile Include="src/Ui/Menu.fs" />
+    <Compile Include="src/Ui/Layout.fs" />
+    <Compile Include="src/Ui/Render.fs" />
+    <!-- Browser chrome -->
+    <Compile Include="src/Chrome.fs" />
+    <!-- Simulation framework -->
+    <Compile Include="src/Sim/SimWindow.fs" />
+    <Compile Include="src/Sim/ImageCompare.fs" />
+    <Compile Include="src/Sim/SimRunner.fs" />
+    <Compile Include="src/Sim/SimTests.fs" />
+    <!-- Main entry point -->
+    <Compile Include="src/BrowserApp.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../renderer/Renderer.fsproj" />
+    <ProjectReference Include="../platform/Platform.fsproj" />
+    <ProjectReference Include="../engine/Engine.fsproj" />
+  </ItemGroup>
+</Project>

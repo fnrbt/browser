@@ -1,37 +1,55 @@
-/// HTTP image loader with caching
+/// Async-aware image loader with caching.
+/// First call returns Error "loading" (placeholder); when decode completes,
+/// onImageReady triggers a redraw and the next paint gets the real framebuffer.
 module Browser.ImageLoader
 
-open SkiaSharp
 open System.Collections.Concurrent
+open Renderer
 
-type ImageCache = ConcurrentDictionary<string, Result<SKBitmap, string>>
+type ImageCache = ConcurrentDictionary<string, Result<Framebuffer, string>>
 
 let private cache = ImageCache()
 
-/// Load image from URL or file path (cached)
-let loadImage (url: string) : Result<SKBitmap, string> =
-    let loader (urlKey: string) : Result<SKBitmap, string> =
-        try
-            printfn "Loading image: %s" urlKey
+/// Download a URL to a temporary file, returning the temp path
+let private downloadToTemp (url: string) : string =
+    use client = new System.Net.Http.HttpClient()
+    client.Timeout <- System.TimeSpan.FromSeconds(10.0)
+    let bytes = client.GetByteArrayAsync(url).Result
+    let ext =
+        if url.EndsWith(".png", System.StringComparison.OrdinalIgnoreCase) then ".png"
+        elif url.EndsWith(".jpg", System.StringComparison.OrdinalIgnoreCase) || url.EndsWith(".jpeg", System.StringComparison.OrdinalIgnoreCase) then ".jpg"
+        elif url.EndsWith(".gif", System.StringComparison.OrdinalIgnoreCase) then ".gif"
+        elif url.EndsWith(".webp", System.StringComparison.OrdinalIgnoreCase) then ".webp"
+        elif url.EndsWith(".svg", System.StringComparison.OrdinalIgnoreCase) then ".svg"
+        else ".img"
+    let tempPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), System.Guid.NewGuid().ToString("N") + ext)
+    System.IO.File.WriteAllBytes(tempPath, bytes)
+    tempPath
 
-            // Check if it's a URL or a file path
-            let bytes : byte[] =
-                if urlKey.StartsWith("http://") || urlKey.StartsWith("https://") then
-                    // HTTP/HTTPS URL
-                    use client = new System.Net.Http.HttpClient()
-                    client.Timeout <- System.TimeSpan.FromSeconds(10.0)
-                    client.GetByteArrayAsync(urlKey).Result
-                else
-                    // Local file path
-                    System.IO.File.ReadAllBytes(urlKey)
-
-            let bitmap : SKBitmap = SKBitmap.Decode(bytes)
-            if isNull bitmap then
-                Error $"Failed to decode image: {urlKey}"
-            else
-                printfn "Image loaded: %dx%d - %s" bitmap.Width bitmap.Height urlKey
-                Ok bitmap
-        with ex ->
-            Error $"Failed to load image {urlKey}: {ex.Message}"
-
-    cache.GetOrAdd(url, System.Func<string, Result<SKBitmap, string>>(loader))
+/// Load image from URL or file path (async-aware with cache).
+let loadImage (url: string) : Result<Framebuffer, string> =
+    // Check decoder cache first (completed async decodes land here)
+    match Platform.ImageDecode.tryGetResult url with
+    | Some result ->
+        cache.[url] <- result
+        result
+    | None ->
+        // Check local cache (for "loading" placeholders and prior results)
+        match cache.TryGetValue(url) with
+        | true, result -> result
+        | false, _ ->
+            // First request — start async decode
+            printfn "Loading image: %s" url
+            let filePath =
+                if url.StartsWith("http://") || url.StartsWith("https://") then
+                    try downloadToTemp url
+                    with ex ->
+                        let err = sprintf "download failed: %s" ex.Message
+                        cache.[url] <- Error err
+                        Error err |> ignore
+                        ""
+                else url
+            if filePath <> "" then
+                Platform.ImageDecode.requestDecode url filePath 0 0 0uy 50uy 50uy
+            cache.[url] <- Error "loading"
+            Error "loading"

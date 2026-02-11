@@ -3,7 +3,6 @@ module Browser.Paint
 
 open Browser.DrawOp
 open Browser.IncrementalLayout
-open SkiaSharp
 
 // --- Module-level mutable state (single-threaded event loop, matches Selection.fs pattern) ---
 
@@ -752,8 +751,8 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             | Some url ->
                 match Browser.ImageLoader.loadImage url with
                 | Ok bitmap ->
-                    let imgW = float bitmap.Width
-                    let imgH = float bitmap.Height
+                    let imgW = float bitmap.W
+                    let imgH = float bitmap.H
                     let (finalW, finalH) = calculateBackgroundSize style.BackgroundSize box.width box.height imgW imgH
                     let (posX, posY) = calculateBackgroundPosition style.BackgroundPosition x y box.width box.height finalW finalH
                     match style.BackgroundRepeat with
@@ -1037,8 +1036,8 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             | Some url ->
                 match Browser.ImageLoader.loadImage url with
                 | Ok bitmap ->
-                    let imgW = float bitmap.Width
-                    let imgH = float bitmap.Height
+                    let imgW = float bitmap.W
+                    let imgH = float bitmap.H
                     let boxW = box.width
                     let boxH = box.height
 

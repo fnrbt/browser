@@ -37,7 +37,7 @@ type Filter =
 #if FABLE_COMPILER
 type ImageBitmap = Browser.Types.HTMLImageElement
 #else
-type ImageBitmap = SkiaSharp.SKBitmap
+type ImageBitmap = Renderer.Types.Framebuffer
 #endif
 
 type DrawOp =

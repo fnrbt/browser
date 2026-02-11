@@ -1638,6 +1638,16 @@ let rec layoutIncremental
                     | None ->
                         let attrWidth = parseAttrFloat "width" |> Option.defaultValue 300.0
                         attrWidth + padding.Left + padding.Right + borderH
+                elif tag = "img" then
+                    // HTML5 spec: replaced element with intrinsic size from attributes
+                    match style.Width with
+                    | Some w ->
+                        match style.BoxModel.BoxSizing with
+                        | ContentBox -> w + padding.Left + padding.Right + borderH
+                        | BorderBox -> w
+                    | None ->
+                        let attrWidth = parseAttrFloat "width" |> Option.defaultValue 300.0
+                        attrWidth + padding.Left + padding.Right + borderH
                 else
                     match style.Width with
                     | Some w ->
@@ -1679,6 +1689,16 @@ let rec layoutIncremental
                 elif tag = "iframe" then
                     // HTML5 spec default for iframe: 300x150
                     // Check CSS height first, then attribute, then default
+                    match style.Height with
+                    | Some h ->
+                        match style.BoxModel.BoxSizing with
+                        | ContentBox -> h + padding.Top + padding.Bottom + borderV
+                        | BorderBox -> h
+                    | None ->
+                        let attrHeight = parseAttrFloat "height" |> Option.defaultValue 150.0
+                        attrHeight + padding.Top + padding.Bottom + borderV
+                elif tag = "img" then
+                    // HTML5 spec: replaced element with intrinsic size from attributes
                     match style.Height with
                     | Some h ->
                         match style.BoxModel.BoxSizing with

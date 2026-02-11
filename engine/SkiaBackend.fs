@@ -381,11 +381,16 @@ let rec execute (ctx: Context) (op: DrawOp) =
             ctx.FontCache.[cacheKey] <- font
             ctx.Font <- font
 
-    | DrawImage (x, y, w, h, bitmap) ->
+    | DrawImage (x, y, w, h, fb) ->
         ctx.Paint.Style <- SKPaintStyle.Fill
-        let src = SKRect.Create(0.0f, 0.0f, float32 bitmap.Width, float32 bitmap.Height)
+        let info = SKImageInfo(fb.W, fb.H, SKColorType.Bgra8888, SKAlphaType.Premul)
+        use skBitmap = new SKBitmap(info)
+        use pin = fb.Px.Pin()
+        let ptr = Microsoft.FSharp.NativeInterop.NativePtr.toNativeInt (Microsoft.FSharp.NativeInterop.NativePtr.ofVoidPtr<byte> (pin.Pointer))
+        skBitmap.InstallPixels(info, ptr, fb.W * 4) |> ignore
+        let src = SKRect.Create(0.0f, 0.0f, float32 fb.W, float32 fb.H)
         let dest = SKRect.Create(float32 x, float32 y, float32 w, float32 h)
-        ctx.Canvas.DrawBitmap(bitmap, src, dest, ctx.Paint)
+        ctx.Canvas.DrawBitmap(skBitmap, src, dest, ctx.Paint)
 
     | DrawBoxShadow (x, y, w, h, offsetX, offsetY, blur, spread, color, inset, radius) ->
         // Create shadow using SKImageFilter

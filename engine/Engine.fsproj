@@ -51,6 +51,7 @@
     <ProjectReference Include="..\js\Js.fsproj" />
     <!-- RedBat.Shaping removed: using Renderer.Text for font operations -->
     <ProjectReference Include="..\..\renderer\Renderer.fsproj" />
+    <ProjectReference Include="..\platform\Platform.fsproj" />
   </ItemGroup>
 
   <!-- Windows-only: Interactive window with WinForms -->
