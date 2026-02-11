@@ -209,7 +209,7 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                     else
                         IO.File.ReadAllText(resolvedHref)
                 with ex ->
-                    eprintfn "Failed to fetch stylesheet %s: %s" resolvedHref ex.Message
+                    eprintfn "[css] Failed to fetch stylesheet %s: %s" resolvedHref ex.Message
                     "")
             |> String.concat "\n"
 

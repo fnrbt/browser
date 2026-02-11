@@ -83,5 +83,5 @@ head, title, meta, link, style, script, noscript { display: none; }
 
 /* Misc */
 img { display: inline-block; }
-br { display: block; }
+br { display: inline; }
 """

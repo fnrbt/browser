@@ -739,15 +739,25 @@ let rec layoutIncremental
             // Absolute/fixed elements without explicit width use shrink-to-fit sizing
             let margin = style.BoxModel.Margin
             let ownWidth =
-                match style.Width with
-                | Some w ->
-                    match style.BoxModel.BoxSizing with
-                    | ContentBox -> w
-                    | BorderBox -> w - padding.Left - padding.Right - borderH
-                | None ->
-                    match style.Position with
-                    | Absolute | Fixed -> 100000.0  // Shrink-to-fit
-                    | _ -> availWidth - margin.Left - margin.Right - padding.Left - padding.Right - borderH
+                let raw =
+                    match style.Width with
+                    | Some w ->
+                        match style.BoxModel.BoxSizing with
+                        | ContentBox -> w
+                        | BorderBox -> w - padding.Left - padding.Right - borderH
+                    | None ->
+                        match style.Position with
+                        | Absolute | Fixed -> 100000.0  // Shrink-to-fit
+                        | _ -> availWidth - margin.Left - margin.Right - padding.Left - padding.Right - borderH
+                // Clamp by max-width so children are constrained properly
+                match style.BoxModel.MaxWidth with
+                | Some maxW ->
+                    let maxContent =
+                        match style.BoxModel.BoxSizing with
+                        | ContentBox -> maxW
+                        | BorderBox -> maxW - padding.Left - padding.Right - borderH
+                    min raw maxContent
+                | None -> raw
 
             // For flex row containers, children need intrinsic sizing (not constrained to parent width)
             // This allows flex items to size to their content, then flex algorithm distributes space
@@ -1411,19 +1421,49 @@ let rec layoutIncremental
                             let (_, ch, newChildren) = layoutInlineFormattingContext flatChildren contentWidth cellPad textAlign
                             { cell with width = newWidth; children = newChildren; height = ch }
                         else
-                            // Block children: adjust positions and widths
-                            let mutable y = cellPad.Top
-                            let newChildren =
-                                cell.children |> List.map (fun child ->
-                                    let childW =
-                                        match child.style.Display with
-                                        | Block when child.style.Width.IsNone -> contentWidth
-                                        | Table when child.style.Width.IsNone -> min child.width contentWidth
-                                        | _ -> child.width
-                                    let positioned = { child with x = cellPad.Left; y = y; width = childW }
-                                    y <- y + child.height
-                                    positioned)
-                            { cell with width = newWidth; children = newChildren; height = y + cellPad.Bottom }
+                            // Check for mixed float + inline content (e.g. <img align="left"> + text)
+                            let floatChildren = cell.children |> List.filter (fun c -> c.style.Float <> FloatNone)
+                            let nonFloatChildren = cell.children |> List.filter (fun c -> c.style.Float = FloatNone)
+                            let significantNonFloat = nonFloatChildren |> List.filter (fun c -> not (isWhitespaceOnly c))
+                            let hasInlineContent = significantNonFloat |> List.forall isInlineLevel && not significantNonFloat.IsEmpty
+                            if hasInlineContent && not floatChildren.IsEmpty then
+                                // Float + inline: position floats and wrap text around them
+                                let textAlign = parseTextAlign cell.style.TextAlign
+                                let floatExclusions = ResizeArray<FloatExclusion>()
+                                let positionedItems = ResizeArray<MLayoutBox>()
+                                let mutable floatY = cellPad.Top
+                                for fc in floatChildren do
+                                    let fx =
+                                        match fc.style.Float with
+                                        | FloatRight -> contentWidth - fc.width + cellPad.Left
+                                        | _ -> cellPad.Left
+                                    let positioned = { fc with x = fx; y = floatY }
+                                    positionedItems.Add(positioned)
+                                    floatExclusions.Add({
+                                        Side = if fc.style.Float = FloatRight then FloatRight else FloatLeft
+                                        Top = floatY; Bottom = floatY + fc.height
+                                        Width = fc.width
+                                    })
+                                let flatChildren = flattenInlineContent nonFloatChildren
+                                let (_, ch, inlineItems) =
+                                    layoutInlineFormattingContextWithFloats flatChildren contentWidth cellPad textAlign (floatExclusions |> List.ofSeq)
+                                positionedItems.AddRange(inlineItems |> List.map (fun item -> item))
+                                let maxH = max ch (floatChildren |> List.map (fun f -> f.height + cellPad.Top) |> List.fold max 0.0)
+                                { cell with width = newWidth; children = positionedItems |> List.ofSeq; height = maxH + cellPad.Bottom }
+                            else
+                                // Block children: adjust positions and widths
+                                let mutable y = cellPad.Top
+                                let newChildren =
+                                    cell.children |> List.map (fun child ->
+                                        let childW =
+                                            match child.style.Display with
+                                            | Block when child.style.Width.IsNone -> contentWidth
+                                            | Table when child.style.Width.IsNone -> min child.width contentWidth
+                                            | _ -> child.width
+                                        let positioned = { child with x = cellPad.Left; y = y; width = childW }
+                                        y <- y + child.height
+                                        positioned)
+                                { cell with width = newWidth; children = newChildren; height = y + cellPad.Bottom }
 
                     // Calculate column widths
                     let columnWidths =
@@ -1465,10 +1505,17 @@ let rec layoutIncremental
                     // Distribute remaining space
                     let totalColWidth = columnWidths |> Array.sum
                     let spacingWidth = borderSpacing * float (max 0 (numCols + 1))
+                    // Block-level tables expand to fill their containing block (CSS 2.1 §17.5.2)
+                    // Only shrink-to-fit when floated, absolutely positioned, or inline-table
+                    let shrinkToFit =
+                        match style.Position with
+                        | Absolute | Fixed -> true
+                        | _ -> style.Float <> FloatNone || style.Display = InlineBlock
                     let tableWidth =
                         match style.Width with
                         | Some w -> w
-                        | None -> totalColWidth + spacingWidth + padding.Left + padding.Right
+                        | None when shrinkToFit -> totalColWidth + spacingWidth + padding.Left + padding.Right
+                        | None -> max (totalColWidth + spacingWidth + padding.Left + padding.Right) childAvailWidth
                     let availableForCols = tableWidth - spacingWidth - padding.Left - padding.Right
                     let columnWidths =
                         if totalColWidth > 0.0 && totalColWidth < availableForCols then
@@ -1921,13 +1968,14 @@ let rec layoutIncremental
 
                                 // Handle margin: auto for horizontal centering
                                 // Use ownWidth (element's content width) for centering calculations
+                                let hasExplicitWidth = childBox.style.Width.IsSome || childBox.style.BoxModel.MaxWidth.IsSome
                                 let xPos =
                                     if childBox.style.BoxModel.MarginLeftAuto && childBox.style.BoxModel.MarginRightAuto &&
-                                       childBox.style.Width.IsSome && childBox.width < ownWidth then
+                                       hasExplicitWidth && childBox.width < ownWidth then
                                         // Center the element
                                         padding.Left + (ownWidth - childBox.width) / 2.0 + xOffset
                                     elif childBox.style.BoxModel.MarginLeftAuto && not childBox.style.BoxModel.MarginRightAuto &&
-                                         childBox.style.Width.IsSome && childBox.width < ownWidth then
+                                         hasExplicitWidth && childBox.width < ownWidth then
                                         // margin-left: auto pushes element to the right
                                         padding.Left + (ownWidth - childBox.width - childMargin.Right) + xOffset
                                     else

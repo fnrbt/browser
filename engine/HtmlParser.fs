@@ -191,11 +191,29 @@ let private parseAttrs state =
     List.rev attrs
 
 let private skipComment state =
-    // Skip past "<!--" ... "-->"
+    // Skip past "<!--" ... "-->" or "<!DOCTYPE ...>" etc.
     // We've already consumed '<', now at '!'
-    while not (atEnd state) && peek state <> '>' do
-        advance state |> ignore
-    if not (atEnd state) then advance state |> ignore
+    advance state |> ignore  // skip '!'
+    if not (atEnd state) && peek state = '-' then
+        advance state |> ignore  // skip first '-'
+        if not (atEnd state) && peek state = '-' then
+            advance state |> ignore  // skip second '-', now inside comment body
+            // Scan for "-->" end marker
+            let mutable dashes = 0
+            let mutable found = false
+            while not (atEnd state) && not found do
+                let c = advance state
+                if c = '-' then dashes <- dashes + 1
+                elif c = '>' && dashes >= 2 then found <- true
+                else dashes <- 0
+        else
+            // "<! -" but not "<!--", skip to next '>'
+            while not (atEnd state) && peek state <> '>' do advance state |> ignore
+            if not (atEnd state) then advance state |> ignore
+    else
+        // "<!" followed by non-dash (e.g. <!DOCTYPE>), skip to next '>'
+        while not (atEnd state) && peek state <> '>' do advance state |> ignore
+        if not (atEnd state) then advance state |> ignore
 
 let private parseTag state =
     expect '<' state
