@@ -10,6 +10,9 @@ type ImageCache = ConcurrentDictionary<string, Result<Framebuffer, string>>
 
 let private cache = ImageCache()
 
+/// When true, loadImage blocks until the image is decoded (for headless rendering)
+let mutable syncMode = false
+
 /// Download a URL to a temporary file, returning the temp path
 let private downloadToTemp (url: string) : string =
     use client = new System.Net.Http.HttpClient()
@@ -50,6 +53,15 @@ let loadImage (url: string) : Result<Framebuffer, string> =
                         ""
                 else url
             if filePath <> "" then
-                Platform.ImageDecode.requestDecode url filePath 0 0 0uy 50uy 50uy
-            cache.[url] <- Error "loading"
-            Error "loading"
+                if syncMode then
+                    // Synchronous: decode and wait for result
+                    let result = Platform.ImageDecode.decodeToFramebuffer filePath
+                    cache.[url] <- result
+                    result
+                else
+                    // Async: start decode, return placeholder
+                    Platform.ImageDecode.requestDecode url filePath 0 0 0uy 50uy 50uy
+                    cache.[url] <- Error "loading"
+                    Error "loading"
+            else
+                Error "no file"

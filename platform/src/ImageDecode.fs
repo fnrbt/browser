@@ -393,6 +393,10 @@ let tryGetResult (url: string) : Result<Framebuffer, string> option =
     | true, Error e -> Some (Error e)
     | false, _ -> None
 
+/// Returns true if there are pending (in-flight) image decodes.
+let hasPending () : bool =
+    not pending.IsEmpty
+
 /// Convenience: decode and return framebuffer (blocks if not cached).
 /// Used by test/sim paths that don't have the async loop.
 let decodeToFramebuffer (imagePath: string) : Result<Framebuffer, string> =

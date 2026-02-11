@@ -596,13 +596,18 @@ let main argv =
         let width = 1024
         let height = 768
 
+        // Init image decoder for browse mode (sync so images load before render)
+        try Platform.ImageDecode.init ignore
+        with ex -> eprintfn "[img-decoder] init failed: %s" ex.Message
+        Browser.ImageLoader.syncMode <- true
+
         let state = createBrowserState width height
         state.Callbacks <- makeChromeCallbacks state
 
         eprintfn "[browse] Navigating to %s" url
         navigate state url
 
-        // Initial render
+        // Initial render (triggers async image loading)
         updateContent state width height
         let window = App.Sim.SimWindow.SimWindow(width, height)
         let renderFrame label =
@@ -617,6 +622,7 @@ let main argv =
             printfn "Wrote %s (%dx%d, content height=%.0f)" path width height state.ContentHeight
             fb
 
+        // Render (sync mode ensures images are loaded during paint)
         let _fb0 = renderFrame "initial"
 
         // Process optional scroll commands
@@ -684,9 +690,10 @@ let main argv =
 
     // Render HTML files to PNG: --render file1.html file2.html ...
     elif argv.Length > 1 && argv.[0] = "--render" then
-        // Init image decoder for render mode
+        // Init image decoder for render mode (sync so images load before render)
         try Platform.ImageDecode.init ignore
         with ex -> eprintfn "[img-decoder] init failed: %s" ex.Message
+        Browser.ImageLoader.syncMode <- true
 
         for i = 1 to argv.Length - 1 do
             let path = argv.[i]

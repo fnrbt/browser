@@ -17,7 +17,8 @@ body {
 
 /* Block elements */
 div, p, main, section, article, aside, nav, header, footer, figure, figcaption,
-blockquote, pre, hr, address, details, summary { display: block; }
+blockquote, pre, hr, address, details, summary, center { display: block; }
+center { text-align: center; }
 
 /* Headings */
 h1 { display: block; font-size: 32px; font-weight: bold; margin-top: 21px; margin-bottom: 21px; }

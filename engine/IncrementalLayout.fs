@@ -1294,6 +1294,35 @@ let rec layoutIncremental
                                         grid.[r, c] <- Some info
                                 col <- col + colspan
 
+                    // Compute intrinsic content width of a cell, looking through
+                    // block-level wrappers that stretch to fill available width.
+                    // Block elements without explicit width stretch to fill their
+                    // container, so we recurse to find actual content width.
+                    // Inline elements containing block children also get inflated.
+                    let rec cellIntrinsicWidth (box: MLayoutBox) : float =
+                        let isBlock =
+                            match box.style.Display with
+                            | Block | Flex | TableCell -> true
+                            | _ -> false
+                        match box.children with
+                        | [] ->
+                            // Empty block with no explicit width has 0 intrinsic width
+                            if isBlock && box.style.Width.IsNone then 0.0
+                            else box.width
+                        | children ->
+                            let pad = box.style.BoxModel.Padding
+                            let childMax =
+                                children
+                                |> List.map cellIntrinsicWidth
+                                |> List.fold max 0.0
+                            if isBlock then
+                                childMax + pad.Left + pad.Right
+                            else
+                                // For inline elements, use the smaller of own width
+                                // and computed children width (own width may be inflated
+                                // by block children stretching inside inline context)
+                                min box.width (childMax + pad.Left + pad.Right)
+
                     // Calculate column widths
                     let columnWidths =
                         if numCols = 0 then [||]
@@ -1312,7 +1341,7 @@ let rec layoutIncremental
                                     for rowIdx in 0 .. numRows - 1 do
                                         match grid.[rowIdx, col] with
                                         | Some (cell, colspan, _, _, originCol) when originCol = col && colspan = 1 ->
-                                            maxW <- max maxW cell.width
+                                            maxW <- max maxW (cellIntrinsicWidth cell)
                                         | _ -> ()
                                     maxW)
 
