@@ -1222,11 +1222,24 @@ let rec layoutIncremental
                         box.style.Display = TableRow || box.tag = "tr"
                     let isTableCell (box: MLayoutBox) =
                         box.style.Display = TableCell || box.tag = "td" || box.tag = "th"
+                    let isTableRowGroup (box: MLayoutBox) =
+                        box.tag = "thead" || box.tag = "tbody" || box.tag = "tfoot"
 
                     // Build grid structure from rows
+                    // Flatten through <thead>/<tbody>/<tfoot> row groups to find <tr> elements
                     let rows =
-                        let explicit = childList |> List.filter isTableRow |> List.map (fun row -> row.children |> List.filter isTableCell)
-                        if explicit.IsEmpty then [childList |> List.filter isTableCell] else explicit
+                        let allRows = ResizeArray<MLayoutBox list>()
+                        for child in childList do
+                            if isTableRow child then
+                                allRows.Add(child.children |> List.filter isTableCell)
+                            elif isTableRowGroup child then
+                                for grandchild in child.children do
+                                    if isTableRow grandchild then
+                                        allRows.Add(grandchild.children |> List.filter isTableCell)
+                        if allRows.Count = 0 then
+                            [childList |> List.filter isTableCell]
+                        else
+                            allRows |> List.ofSeq
 
                     let numRows = rows.Length
 
