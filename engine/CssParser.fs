@@ -576,23 +576,37 @@ let rec private nextToken (state: LexerState) =
         | '%' -> advance state |> ignore; TPercent
         | '/' -> advance state |> ignore; TSlash
         | '-' ->
-            // Check if this is a negative number or a minus operator
+            // Check if this is a negative number, CSS custom property (--name), or minus operator
+            let start = state.Pos
             advance state |> ignore
-            let isNegNum =
-                not (atEnd state) &&
-                (isDigit (peek state) ||
-                 (peek state = '.' && state.Pos + 1 < state.Input.Length && isDigit state.Input.[state.Pos + 1]))
-            if isNegNum then
-                // Negative number - read the digits (including leading dot like -.9)
-                let start = state.Pos - 1  // Include the minus sign
-                while not (atEnd state) && (isDigit (peek state) || peek state = '.') do
-                    advance state |> ignore
-                let numStr = state.Input.Substring(start, state.Pos - start)
-                match System.Double.TryParse(numStr) with
-                | true, n -> TNumber n
-                | false, _ -> TMinus  // Fallback to minus operator
+            if not (atEnd state) && peek state = '-' then
+                // Possible CSS custom property: --name
+                advance state |> ignore
+                if not (atEnd state) && (isIdentStart (peek state) || isDigit (peek state)) then
+                    // Read the rest of the identifier
+                    while not (atEnd state) && (System.Char.IsLetterOrDigit(peek state) || peek state = '-' || peek state = '_') do
+                        advance state |> ignore
+                    TIdent (state.Input.Substring(start, state.Pos - start))
+                else
+                    // Just "--" without identifier, back up and return TMinus for the first -
+                    state.Pos <- start + 1
+                    TMinus
             else
-                TMinus
+                let isNegNum =
+                    not (atEnd state) &&
+                    (isDigit (peek state) ||
+                     (peek state = '.' && state.Pos + 1 < state.Input.Length && isDigit state.Input.[state.Pos + 1]))
+                if isNegNum then
+                    // Negative number - read the digits (including leading dot like -.9)
+                    let numStart = state.Pos - 1  // Include the minus sign
+                    while not (atEnd state) && (isDigit (peek state) || peek state = '.') do
+                        advance state |> ignore
+                    let numStr = state.Input.Substring(numStart, state.Pos - numStart)
+                    match System.Double.TryParse(numStr) with
+                    | true, n -> TNumber n
+                    | false, _ -> TMinus  // Fallback to minus operator
+                else
+                    TMinus
         | ':' ->
             advance state |> ignore
             if peek state = ':' then

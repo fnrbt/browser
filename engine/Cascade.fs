@@ -1521,6 +1521,58 @@ let computeStyle (cascaded: Map<string, Value>) (parentStyle: Map<string, Value>
 
     style
 
+/// Convert a CSS Value to its string representation for var() substitution
+let private valueToString (v: Value) : string =
+    match v with
+    | Keyword s -> s
+    | Length (n, u) -> sprintf "%g%s" n u
+    | Color (r, g, b, a) -> if a < 255uy then sprintf "rgba(%d, %d, %d, %g)" r g b (float a / 255.0) else sprintf "rgb(%d, %d, %d)" r g b
+    | Var _ -> "unset"
+    | _ -> ""
+
+/// Resolve a single var() reference in a string, returning (resolved_value, end_index)
+let private resolveVarInString (computed: Map<string, Value>) (s: string) (startIdx: int) : (string * int) option =
+    // startIdx points to the 'v' in "var("
+    if startIdx + 4 > s.Length then None
+    else
+        // Find matching closing paren (handle nesting)
+        let mutable depth = 1
+        let mutable i = startIdx + 4
+        while i < s.Length && depth > 0 do
+            if s.[i] = '(' then depth <- depth + 1
+            elif s.[i] = ')' then depth <- depth - 1
+            if depth > 0 then i <- i + 1
+        if depth <> 0 then None
+        else
+            let inner = s.Substring(startIdx + 4, i - startIdx - 4).Trim()
+            let (name, fallback) =
+                match inner.IndexOf(',') with
+                | -1 -> (inner.Trim(), None)
+                | commaIdx -> (inner.Substring(0, commaIdx).Trim(), Some (inner.Substring(commaIdx + 1).Trim()))
+            let resolved =
+                match Map.tryFind name computed with
+                | Some v -> valueToString v
+                | None -> fallback |> Option.defaultValue "unset"
+            Some (resolved, i + 1)
+
+/// Substitute all var() references in a string
+let private substituteVars (computed: Map<string, Value>) (s: string) : string =
+    let mutable result = s
+    let mutable changed = true
+    let mutable iterations = 0
+    while changed && iterations < 10 do
+        changed <- false
+        iterations <- iterations + 1
+        match result.IndexOf("var(") with
+        | -1 -> ()
+        | idx ->
+            match resolveVarInString computed result idx with
+            | Some (resolved, endIdx) ->
+                result <- result.Substring(0, idx) + resolved + result.Substring(endIdx)
+                changed <- true
+            | None -> ()
+    result
+
 /// Resolve var() references in a CSS Value
 let rec resolveVar (computed: Map<string, Value>) (v: Value) : Value =
     match v with
@@ -1531,6 +1583,10 @@ let rec resolveVar (computed: Map<string, Value>) (v: Value) : Value =
             match fallback with
             | Some fb -> resolveVar computed fb
             | None -> Keyword "unset"
+    | Keyword s when s.Contains("var(") ->
+        // String contains var() - substitute and re-parse
+        let substituted = substituteVars computed s
+        CssParser.parseValue substituted
     | other -> other
 
 /// Convert CSS Value to Style properties with unit resolution
