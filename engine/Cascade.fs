@@ -1769,7 +1769,17 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         MaxHeight = maxHeight
     }
 
-    let fontSize = get "font-size" |> Option.bind parseLength |> Option.defaultValue 16.0
+    let fontSize =
+        match get "font-size" with
+        | Some v ->
+            // font-size percentages are relative to parent font size, not containing width
+            let v = match v with
+                    | Keyword s -> parseLengthFromString s |> Option.defaultValue v
+                    | other -> other
+            match v with
+            | Length (pct, "%") -> pct / 100.0 * ctx.FontSize
+            | _ -> Units.resolve ctx v |> Option.defaultValue 16.0
+        | None -> 16.0
 
     {
         Display = display
