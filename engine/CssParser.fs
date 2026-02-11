@@ -1687,10 +1687,16 @@ and private parseDeclaration state =
         let valueStr = parseValueTokens (List.rev valueTokens)
         matchTok state TSemi |> ignore
         { Property = prop.ToLower(); Value = parseValue valueStr }
-    | _ -> failwith "Expected property name"
+    | _ ->
+        // Skip unknown token in declaration block (error recovery)
+        while not (check state TSemi) && not (check state TRBrace) && not (check state TEof) do
+            ParserCombinators.advance state |> ignore
+        matchTok state TSemi |> ignore
+        { Property = ""; Value = Keyword "" }
 
 and private parseDeclarations state =
     manyUntil state TRBrace parseDeclaration
+    |> List.filter (fun d -> d.Property <> "")
 
 and private parseRule state : Rule =
     let selectors = parseSelectorList state
@@ -1733,6 +1739,8 @@ and private parseMediaRule state =
             | TColon -> Some ":"
             | THash h -> Some ("#" + h)
             | TString s -> Some s
+            | TLParen -> Some "("
+            | TRParen -> Some ")"
             | _ -> None)
         |> String.concat " "
 
@@ -1795,13 +1803,20 @@ let parse (css: string) : StyleSheet =
     try
         let tokens = tokenize css
         let state = create tokens
-        let items = manyUntil state TEof (fun s ->
-            match parseStyleSheetItem s with
-            | Some item -> item
-            | None -> NormalRule { Rule.Selectors = []; Rule.Declarations = [] })  // Placeholder for skipped items
-        items |> List.filter (function
+        let items = ResizeArray<StyleSheetItem>()
+        while not (check state TEof) do
+            try
+                match parseStyleSheetItem state with
+                | Some item -> items.Add(item)
+                | None -> ()
+            with _ ->
+                // Error recovery: skip to end of current rule block
+                skipUntil state TRBrace
+        items |> Seq.filter (function
             | NormalRule r when List.isEmpty r.Selectors -> false
+            | NormalRule r when r.Declarations |> List.forall (fun d -> d.Property = "") -> false
             | _ -> true)
+        |> List.ofSeq
     with ex ->
-        printfn "CSS parse error: %s" ex.Message
+        eprintfn "CSS parse error: %s" ex.Message
         []

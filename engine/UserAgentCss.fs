@@ -65,7 +65,7 @@ hr { display: block; margin-top: 8px; margin-bottom: 8px; border-top: 1px solid 
 blockquote { margin-top: 16px; margin-bottom: 16px; margin-left: 40px; margin-right: 40px; }
 
 /* Table elements */
-table { display: table; border-collapse: separate; border-spacing: 2px; }
+table { display: table; border-collapse: separate; text-align: left; }
 tr { display: table-row; }
 td, th { display: table-cell; padding: 1px; }
 th { font-weight: bold; text-align: center; }

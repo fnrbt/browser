@@ -621,26 +621,20 @@ let getInlineStyle (elem: Element) : MatchedDecl list =
 
 /// Simple media query evaluator
 let evaluateMediaQuery (query: string) (viewportWidth: float) (viewportHeight: float) : bool =
-    // Simplified: only handle common queries
     let q = query.Trim().ToLower()
 
-    // Remove "screen and" prefix if present
-    let q = if q.StartsWith("screen and") then q.Substring(10).Trim() else q
-    let q = if q.StartsWith("screen") && not (q.Contains("(")) then "" else q
+    // Remove "only screen" / "screen" prefix
+    let q = if q.StartsWith("only screen") then q.Substring(11).Trim() else q
+    let q = if q.StartsWith("screen") then q.Substring(6).Trim() else q
+    let q = if q.StartsWith("and ") then q.Substring(4).Trim() else q
 
-    // Parse (min-width: 768px) or (max-width: 1200px)
-    if q.Contains("(") && q.Contains(")") then
-        let start = q.IndexOf('(')
-        let end_ = q.IndexOf(')')
-        let condition = q.Substring(start + 1, end_ - start - 1).Trim()
-
-        // Split on colon
-        let parts = condition.Split(':') |> Array.map (fun s -> s.Trim())
+    // Evaluate a single condition like "(min-width: 300px)"
+    let evalCondition (cond: string) =
+        let c = cond.Trim().TrimStart('(').TrimEnd(')').Trim()
+        let parts = c.Split(':') |> Array.map (fun s -> s.Trim())
         if parts.Length = 2 then
             let property = parts.[0]
             let valueStr = parts.[1]
-
-            // Parse value (remove "px" suffix)
             let value =
                 if valueStr.EndsWith("px") then
                     match System.Double.TryParse(valueStr.Substring(0, valueStr.Length - 2)) with
@@ -650,7 +644,6 @@ let evaluateMediaQuery (query: string) (viewportWidth: float) (viewportHeight: f
                     match System.Double.TryParse(valueStr) with
                     | (true, v) -> Some v
                     | _ -> None
-
             match property, value with
             | "min-width", Some v -> viewportWidth >= v
             | "max-width", Some v -> viewportWidth <= v
@@ -660,12 +653,32 @@ let evaluateMediaQuery (query: string) (viewportWidth: float) (viewportHeight: f
                 if valueStr = "landscape" then viewportWidth > viewportHeight
                 elif valueStr = "portrait" then viewportHeight >= viewportWidth
                 else false
-            | _ -> false
+            | _ -> true  // Unknown condition - assume matches
         else
-            false
+            true  // Can't parse - assume matches
+
+    if q.Contains("(") then
+        // Extract all conditions: split by ") and ("
+        let mutable conditions = ResizeArray<string>()
+        let mutable start = 0
+        let mutable i = 0
+        while i < q.Length do
+            if q.[i] = '(' then
+                start <- i
+                let mutable depth = 1
+                i <- i + 1
+                while i < q.Length && depth > 0 do
+                    if q.[i] = '(' then depth <- depth + 1
+                    elif q.[i] = ')' then depth <- depth - 1
+                    i <- i + 1
+                conditions.Add(q.Substring(start, i - start))
+            else
+                i <- i + 1
+        // All conditions must match (AND logic)
+        conditions |> Seq.forall evalCondition
     else
         // Empty query or "screen" alone - always matches
-        true
+        q = "" || q = "all"
 
 /// Match stylesheet rules against element (with optional interactive state and sibling context)
 let matchRules (stylesheet: StyleSheet) (elem: Element) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (viewportWidth: float) (viewportHeight: float) : MatchedDecl list =
@@ -1700,6 +1713,8 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         MaxHeight = maxHeight
     }
 
+    let fontSize = get "font-size" |> Option.bind parseLength |> Option.defaultValue 16.0
+
     {
         Display = display
         Width = get "width" |> Option.bind parseLength
@@ -1794,7 +1809,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         BorderTopRightRadius = get "border-top-right-radius" |> Option.bind parseLength
         BorderBottomLeftRadius = get "border-bottom-left-radius" |> Option.bind parseLength
         BorderBottomRightRadius = get "border-bottom-right-radius" |> Option.bind parseLength
-        FontSize = get "font-size" |> Option.bind parseLength |> Option.defaultValue 16.0
+        FontSize = fontSize
         FontFamily =
             let rawValue = get "font-family"
             match rawValue with
@@ -1818,7 +1833,20 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | Some (Keyword "italic") -> Style.Italic
             | Some (Keyword "oblique") -> Style.Oblique
             | _ -> Style.NormalStyle
-        LineHeight = get "line-height" |> Option.bind parseLength
+        LineHeight =
+            // line-height: unitless values are multipliers, values with units are pixels
+            match get "line-height" with
+            | Some (Keyword "normal") | None -> None
+            | Some (Length (v, "")) -> Some v  // Unitless: it IS the multiplier
+            | Some (Length (v, "%")) -> Some (v / 100.0)  // Percentage of font-size
+            | Some value ->
+                // Has units (px, em, pt, etc) - resolve to pixels, convert to multiplier
+                let resolved = match value with
+                               | Keyword s -> parseLengthFromString s |> Option.defaultValue value
+                               | other -> other
+                match Units.resolve ctx resolved with
+                | Some px when fontSize > 0.0 -> Some (px / fontSize)
+                | _ -> None
         TextAlign =
             match get "text-align" with
             | Some (Keyword a) -> Some a
@@ -2557,6 +2585,8 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
 
         BorderSpacing =
             match get "border-spacing" with
+            | Some (Length (v, _)) ->
+                Some { Style.Horizontal = v; Style.Vertical = v }
             | Some (Keyword spacingStr) ->
                 // Parse "5px" or "5px 10px"
                 let parts = spacingStr.Split(' ')

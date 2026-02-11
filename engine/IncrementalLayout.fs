@@ -1306,8 +1306,9 @@ let rec layoutIncremental
                             | _ -> false
                         match box.children with
                         | [] ->
-                            // Empty block with no explicit width has 0 intrinsic width
-                            if isBlock && box.style.Width.IsNone then 0.0
+                            // Text nodes and leaf elements with content: use actual width
+                            // Empty block wrappers (div, center) without explicit width: 0
+                            if isBlock && box.style.Width.IsNone && box.text.IsNone then 0.0
                             else box.width
                         | children ->
                             let pad = box.style.BoxModel.Padding
@@ -1323,6 +1324,33 @@ let rec layoutIncremental
                                 // by block children stretching inside inline context)
                                 min box.width (childMax + pad.Left + pad.Right)
 
+                    // Re-layout cell content for a new cell width.
+                    // Cells are initially laid out with the table's full available width.
+                    // After column widths are determined, we re-layout cell content
+                    // to fit the actual column width (text alignment, wrapping, etc.)
+                    let relayoutCellContent (cell: MLayoutBox) (newWidth: float) : MLayoutBox =
+                        let cellPad = cell.style.BoxModel.Padding
+                        let contentWidth = newWidth - cellPad.Left - cellPad.Right
+                        if hasOnlyInlineChildren cell.children && not cell.children.IsEmpty then
+                            // Re-run inline formatting context with correct width
+                            let textAlign = parseTextAlign cell.style.TextAlign
+                            let (_, ch, newChildren) = layoutInlineFormattingContext cell.children contentWidth cellPad textAlign
+                            { cell with width = newWidth; children = newChildren; height = ch }
+                        else
+                            // Block children: adjust positions and widths
+                            let mutable y = cellPad.Top
+                            let newChildren =
+                                cell.children |> List.map (fun child ->
+                                    let childW =
+                                        match child.style.Display with
+                                        | Block when child.style.Width.IsNone -> contentWidth
+                                        | Table when child.style.Width.IsNone -> min child.width contentWidth
+                                        | _ -> child.width
+                                    let positioned = { child with x = cellPad.Left; y = y; width = childW }
+                                    y <- y + child.height
+                                    positioned)
+                            { cell with width = newWidth; children = newChildren; height = y + cellPad.Bottom }
+
                     // Calculate column widths
                     let columnWidths =
                         if numCols = 0 then [||]
@@ -1337,13 +1365,28 @@ let rec layoutIncremental
                                     | _ -> childAvailWidth / float numCols)
                             | TableAuto ->
                                 Array.init numCols (fun col ->
-                                    let mutable maxW = 50.0
+                                    let mutable maxW = 0.0
                                     for rowIdx in 0 .. numRows - 1 do
                                         match grid.[rowIdx, col] with
                                         | Some (cell, colspan, _, _, originCol) when originCol = col && colspan = 1 ->
-                                            maxW <- max maxW (cellIntrinsicWidth cell)
+                                            // Use cell's explicit CSS width if set, otherwise intrinsic content width
+                                            let w =
+                                                match cell.style.Width with
+                                                | Some cssW -> cssW
+                                                | None -> cellIntrinsicWidth cell
+                                            maxW <- max maxW w
                                         | _ -> ()
                                     maxW)
+
+                    // Track which columns have explicit CSS widths
+                    let colHasExplicitWidth = Array.init numCols (fun col ->
+                        let mutable hasExplicit = false
+                        for rowIdx in 0 .. numRows - 1 do
+                            match grid.[rowIdx, col] with
+                            | Some (cell, colspan, _, _, originCol) when originCol = col && colspan = 1 ->
+                                if cell.style.Width.IsSome then hasExplicit <- true
+                            | _ -> ()
+                        hasExplicit)
 
                     // Distribute remaining space
                     let totalColWidth = columnWidths |> Array.sum
@@ -1355,23 +1398,55 @@ let rec layoutIncremental
                     let availableForCols = tableWidth - spacingWidth - padding.Left - padding.Right
                     let columnWidths =
                         if totalColWidth > 0.0 && totalColWidth < availableForCols then
-                            let scale = availableForCols / totalColWidth
-                            columnWidths |> Array.map (fun w -> w * scale)
+                            // Only distribute extra space to auto-width columns
+                            let fixedTotal = Array.init numCols (fun i -> if colHasExplicitWidth.[i] then columnWidths.[i] else 0.0) |> Array.sum
+                            let autoTotal = totalColWidth - fixedTotal
+                            let remaining = availableForCols - fixedTotal
+                            if autoTotal > 0.0 && remaining > 0.0 then
+                                let scale = remaining / autoTotal
+                                Array.init numCols (fun i ->
+                                    if colHasExplicitWidth.[i] then columnWidths.[i]
+                                    else columnWidths.[i] * scale)
+                            elif autoTotal = 0.0 then
+                                // All columns have explicit widths; scale proportionally
+                                let scale = availableForCols / totalColWidth
+                                columnWidths |> Array.map (fun w -> w * scale)
+                            else columnWidths
                         else columnWidths
 
-                    // Calculate row heights (considering rowspan)
+                    // Re-layout cells with actual column widths
+                    // Cells were initially laid out with the table's full available width.
+                    // Now re-layout them with their actual column width for correct
+                    // text alignment, wrapping, and child positioning.
+                    let relaidGrid : (MLayoutBox * int * int * int * int) option [,] = Array2D.create numRows numCols None
+                    for rowIdx in 0 .. numRows - 1 do
+                        for colIdx in 0 .. numCols - 1 do
+                            match grid.[rowIdx, colIdx] with
+                            | Some (cell, colspan, rowspan, originRow, originCol) when originRow = rowIdx && originCol = colIdx ->
+                                let cellWidth =
+                                    [colIdx .. min (colIdx + colspan - 1) (numCols - 1)]
+                                    |> List.sumBy (fun c -> columnWidths.[c])
+                                    |> (+) (borderSpacing * float (colspan - 1))
+                                let relaid = relayoutCellContent cell cellWidth
+                                let info = (relaid, colspan, rowspan, originRow, originCol)
+                                for r in originRow .. min (originRow + rowspan - 1) (numRows - 1) do
+                                    for c in originCol .. min (originCol + colspan - 1) (numCols - 1) do
+                                        relaidGrid.[r, c] <- Some info
+                            | _ -> ()
+
+                    // Calculate row heights (considering rowspan) using re-laid cells
                     let rowHeights = Array.create numRows 20.0
                     // First pass: set heights from cells with rowspan=1
                     for rowIdx in 0 .. numRows - 1 do
                         for colIdx in 0 .. numCols - 1 do
-                            match grid.[rowIdx, colIdx] with
+                            match relaidGrid.[rowIdx, colIdx] with
                             | Some (cell, _, rowspan, originRow, originCol) when originRow = rowIdx && originCol = colIdx && rowspan = 1 ->
                                 rowHeights.[rowIdx] <- max rowHeights.[rowIdx] cell.height
                             | _ -> ()
                     // Second pass: distribute rowspan cell heights
                     for rowIdx in 0 .. numRows - 1 do
                         for colIdx in 0 .. numCols - 1 do
-                            match grid.[rowIdx, colIdx] with
+                            match relaidGrid.[rowIdx, colIdx] with
                             | Some (cell, _, rowspan, originRow, originCol) when originRow = rowIdx && originCol = colIdx && rowspan > 1 ->
                                 let spannedRows = min rowspan (numRows - rowIdx)
                                 let currentTotal =
@@ -1396,7 +1471,7 @@ let rec layoutIncremental
                     // Place each cell (only at its origin position)
                     for rowIdx in 0 .. numRows - 1 do
                         for colIdx in 0 .. numCols - 1 do
-                            match grid.[rowIdx, colIdx] with
+                            match relaidGrid.[rowIdx, colIdx] with
                             | Some (cell, colspan, rowspan, originRow, originCol) when originRow = rowIdx && originCol = colIdx ->
                                 // Calculate x position
                                 let x =
@@ -1424,7 +1499,6 @@ let rec layoutIncremental
                                     | _ -> 0.0
 
                                 // For border-collapse: collapse, adjust cell borders
-                                // Internal edges should not have borders (only keep outer edges)
                                 let adjustedCell =
                                     if borderCollapse = Collapse then
                                         let border = cell.style.BoxModel.Border
@@ -1432,7 +1506,6 @@ let rec layoutIncremental
                                         let isFirstCol = colIdx = 0
                                         let isLastRow = rowIdx + rowspan >= numRows
                                         let isLastCol = colIdx + colspan >= numCols
-                                        // Only keep borders on outer edges
                                         let newBorder = {
                                             Top = if isFirstRow then border.Top else { border.Top with Width = 0.0 }
                                             Right = if isLastCol then border.Right else { border.Right with Width = border.Right.Width / 2.0 }
@@ -1569,7 +1642,10 @@ let rec layoutIncremental
 
                         if hasOnlyInlineChildren childList && not childList.IsEmpty then
                             // Pure inline formatting context (no floats)
-                            let textAlign = parseTextAlign style.TextAlign
+                            // text-align only applies at block container level, not within inline elements
+                            let textAlign =
+                                if style.Display = Inline then TextLayout.Left
+                                else parseTextAlign style.TextAlign
                             layoutInlineFormattingContext childList childAvailWidth padding textAlign
                         elif hasInlineContent && not floatChildren.IsEmpty then
                             // Mixed: floats + inline content - inline content wraps around floats
