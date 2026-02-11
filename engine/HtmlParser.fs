@@ -181,6 +181,28 @@ let private isVoidElement (tag: string) (ns: Namespace) : bool =
     | SVG -> false  // SVG elements can have children unless explicitly self-closed
     | MathML -> false
 
+/// Elements whose opening tag implicitly closes the given parent
+let private implicitlyCloses (parentTag: string) (childTag: string) : bool =
+    match parentTag, childTag with
+    | "head", ("body" | "div" | "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+              | "ul" | "ol" | "li" | "table" | "form" | "main" | "nav" | "section"
+              | "article" | "aside" | "header" | "footer" | "figure") -> true
+    | "p", ("p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+           | "ul" | "ol" | "table" | "form" | "blockquote" | "pre"
+           | "header" | "footer" | "section" | "article" | "aside" | "nav"
+           | "main" | "figure" | "figcaption" | "details" | "summary") -> true
+    | "li", "li" -> true
+    | "dt", ("dt" | "dd") -> true
+    | "dd", ("dd" | "dt") -> true
+    | "th", ("th" | "td") -> true
+    | "td", ("td" | "th") -> true
+    | "tr", "tr" -> true
+    | "thead", ("tbody" | "tfoot") -> true
+    | "tbody", ("tbody" | "tfoot") -> true
+    | "option", "option" -> true
+    | "optgroup", "optgroup" -> true
+    | _ -> false
+
 /// Parse element with namespace context
 let rec private parseElementNs (ns: Namespace) state =
     match peek state with
@@ -217,6 +239,10 @@ and private parseChildrenNs (ns: Namespace) state stopTag =
         | Some (TCloseTag _) ->
             // Mismatched close tag - stop parsing this level
             advance state |> ignore
+            cont <- false
+        | Some (TOpenTag (childName, _, _)) when
+            stopTag.IsSome && implicitlyCloses stopTag.Value (childName.ToLowerInvariant()) ->
+            // This child tag implicitly closes the parent - stop without consuming
             cont <- false
         | Some (TText _) | Some (TOpenTag _) ->
             children <- parseElementNs ns state :: children

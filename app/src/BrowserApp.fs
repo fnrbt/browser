@@ -153,7 +153,7 @@ let private pageTitle (html: string) (url: string) : string =
 // Content pipeline (parse, layout, paint)
 // =============================================================================
 
-let private defaultCss = "body { font-family: sans-serif; font-size: 16px; color: black; background: white; }"
+let private defaultCss = Browser.UserAgentCss.css
 
 /// Walk MutableDom tree rewriting relative URLs to absolute
 let resolveUrls (baseUrl: string) (node: Browser.MutableDom.DomNode) =
@@ -240,8 +240,8 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
             let ctx = Browser.Units.Context.defaults
             let stats = Browser.IncrementalLayout.createStats()
             let (layoutBox, newCache) =
-                Browser.IncrementalLayout.layoutIncremental
-                    domRoot (float width) Map.empty state.Stylesheet ctx state.LayoutCache stats None None None []
+                Browser.IncrementalLayout.layoutRoot
+                    domRoot (float width) (float height) state.Stylesheet ctx state.LayoutCache stats
 
             state.LayoutRoot <- Some layoutBox
             state.LayoutCache <- newCache
@@ -267,8 +267,8 @@ let private renderHtmlContent (html: string) (width: int) (height: int) : Cmd li
         let ctx = Browser.Units.Context.defaults
         let stats = Browser.IncrementalLayout.createStats()
         let (layoutBox, _) =
-            Browser.IncrementalLayout.layoutIncremental
-                mutableRoot (float width) Map.empty stylesheet ctx Map.empty stats None None None []
+            Browser.IncrementalLayout.layoutRoot
+                mutableRoot (float width) (float height) stylesheet ctx Map.empty stats
         let ops = Browser.Paint.paint layoutBox
         Browser.RendererBackend.translate ops
     with ex ->
@@ -327,6 +327,9 @@ let private findLinkHref (nodeId: Browser.MutableDom.NodeId) : string option =
 let private fetchPage (url: string) : string =
     if Browser.UrlResolver.isHttpUrl url then
         httpClient.Value.GetStringAsync(url).Result
+    elif url.StartsWith("file://") then
+        let path = Uri(url).LocalPath
+        IO.File.ReadAllText(path)
     else
         IO.File.ReadAllText(url)
 
@@ -573,6 +576,90 @@ let main argv =
     if argv.Length > 0 && argv.[0] = "--test" then
         let allPassed = App.Sim.SimTests.runAll()
         if allPassed then 0 else 1
+
+    // Run web page rendering tests
+    elif argv.Length > 0 && argv.[0] = "--webtest" then
+        App.Sim.WebTest.runAll()
+        0
+
+    // Headless browse: --browse URL [--out dir] [--scroll N] [--click X,Y]
+    // Fetches URL using the browser's full pipeline (HTTP, external CSS, URL rewriting),
+    // renders to PNG, optionally scrolls and captures additional frames
+    elif argv.Length > 1 && argv.[0] = "--browse" then
+        let url = argv.[1]
+        let outDir =
+            argv |> Array.tryFindIndex (fun a -> a = "--out")
+            |> Option.bind (fun i -> if i + 1 < argv.Length then Some argv.[i + 1] else None)
+            |> Option.defaultValue "/tmp/browser-webtest"
+        try IO.Directory.CreateDirectory(outDir) |> ignore with _ -> ()
+
+        let width = 1024
+        let height = 768
+
+        let state = createBrowserState width height
+        state.Callbacks <- makeChromeCallbacks state
+
+        eprintfn "[browse] Navigating to %s" url
+        navigate state url
+
+        // Initial render
+        updateContent state width height
+        let window = App.Sim.SimWindow.SimWindow(width, height)
+        let renderFrame label =
+            let fb = window.RenderSingle(fun w h ->
+                let scrolled =
+                    if state.ScrollY > 0.0 then
+                        [ Group(Matrix3x2.translate 0.0 (-state.ScrollY), 1.0, state.ContentCmds) ]
+                    else state.ContentCmds
+                [ Clear Color.white ] @ scrolled)
+            let path = IO.Path.Combine(outDir, sprintf "browse-%s.png" label)
+            App.Sim.ImageCompare.writePng path fb
+            printfn "Wrote %s (%dx%d, content height=%.0f)" path width height state.ContentHeight
+            fb
+
+        let _fb0 = renderFrame "initial"
+
+        // Process optional scroll commands
+        let mutable scrollSteps = 0
+        match argv |> Array.tryFindIndex (fun a -> a = "--scroll") with
+        | Some i when i + 1 < argv.Length ->
+            scrollSteps <- int argv.[i + 1]
+        | _ -> ()
+
+        for step = 1 to scrollSteps do
+            state.ScrollY <- state.ScrollY + 200.0
+            let maxScroll = max 0.0 (state.ContentHeight - float height)
+            state.ScrollY <- min state.ScrollY maxScroll
+            renderFrame (sprintf "scroll%d" step) |> ignore
+
+        // Process optional click commands
+        let clicks =
+            argv |> Array.toList
+            |> List.choose (fun a ->
+                if a.Contains(",") then
+                    let parts = a.Split(',')
+                    match System.Double.TryParse(parts.[0]), System.Double.TryParse(parts.[1]) with
+                    | (true, x), (true, y) -> Some (x, y)
+                    | _ -> None
+                else None)
+
+        for (cx, cy) in clicks do
+            eprintfn "[browse] Click at (%.0f, %.0f)" cx cy
+            match state.LayoutRoot with
+            | Some layoutRoot ->
+                match Browser.Interactive.hitTest cx (cy + state.ScrollY) layoutRoot 0.0 0.0 with
+                | Some nodeId ->
+                    match findLinkHref nodeId with
+                    | Some href ->
+                        eprintfn "[browse] Following link: %s" href
+                        navigate state href
+                        updateContent state width height
+                        renderFrame (sprintf "click-%.0f-%.0f" cx cy) |> ignore
+                    | None -> eprintfn "[browse] No link at click position"
+                | None -> eprintfn "[browse] No element at click position"
+            | None -> ()
+
+        0
 
     // Smoke-test the Zig decoder: --decode-test image.png
     elif argv.Length > 1 && argv.[0] = "--decode-test" then

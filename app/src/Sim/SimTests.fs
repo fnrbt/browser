@@ -81,8 +81,8 @@ let private testDivSize () =
         let html = """<html><body><div style="width:50px;height:50px;background:yellow"></div></body></html>"""
         let fb = renderOnce html 200 200
         let yellow = Color.rgba 255uy 255uy 0uy 255uy
-        // Default bg is dark ~(30,30,40)
-        let defaultBg = Color.rgba 30uy 30uy 40uy 255uy
+        // Default bg is white
+        let defaultBg = Color.rgba 255uy 255uy 255uy 255uy
         // Check yellow in top-left 50x50
         let yellowCount = countColor fb 0 0 50 50 yellow 30
         // Check default bg at (60, 60) - outside the div

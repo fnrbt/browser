@@ -606,28 +606,10 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
     let baseX = absX + box.x
     let baseY = absY + box.y
 
-    // Apply CSS positioning offsets
-    let (x, y) =
-        match style.Position with
-        | Style.Relative ->
-            // Relative: offset from normal position
-            let offsetX = style.Left |> Option.defaultValue 0.0
-            let offsetY = style.Top |> Option.defaultValue 0.0
-            (baseX + offsetX, baseY + offsetY)
-        | Style.Absolute ->
-            // Absolute: positioned relative to nearest positioned ancestor
-            // For now, position relative to viewport (0,0)
-            let offsetX = style.Left |> Option.defaultValue 0.0
-            let offsetY = style.Top |> Option.defaultValue 0.0
-            (offsetX, offsetY)
-        | Style.Fixed ->
-            // Fixed: positioned relative to viewport
-            let offsetX = style.Left |> Option.defaultValue 0.0
-            let offsetY = style.Top |> Option.defaultValue 0.0
-            (offsetX, offsetY)
-        | Style.Static | Style.Sticky ->
-            // Static/Sticky: use normal position (sticky not fully implemented yet)
-            (baseX, baseY)
+    // Positioning offsets are already applied during layout:
+    // - Relative/Sticky: offsets applied in first pass (block + flex layout)
+    // - Absolute/Fixed: positions set in second pass (positionAbsoluteElements)
+    let (x, y) = (baseX, baseY)
 
     // Check visibility - if hidden, skip painting this element's visuals (but still paint children)
     let isVisible =
@@ -1725,23 +1707,8 @@ let rec flattenBoxes (absX: float) (absY: float) (box: MLayoutBox) : (int * floa
     let baseX = absX + box.x
     let baseY = absY + box.y
 
-    // Apply CSS positioning offsets
-    let (x, y) =
-        match box.style.Position with
-        | Style.Relative ->
-            let offsetX = box.style.Left |> Option.defaultValue 0.0
-            let offsetY = box.style.Top |> Option.defaultValue 0.0
-            (baseX + offsetX, baseY + offsetY)
-        | Style.Absolute ->
-            let offsetX = box.style.Left |> Option.defaultValue 0.0
-            let offsetY = box.style.Top |> Option.defaultValue 0.0
-            (offsetX, offsetY)
-        | Style.Fixed ->
-            let offsetX = box.style.Left |> Option.defaultValue 0.0
-            let offsetY = box.style.Top |> Option.defaultValue 0.0
-            (offsetX, offsetY)
-        | Style.Static | Style.Sticky ->
-            (baseX, baseY)
+    // Positioning already applied during layout pass
+    let (x, y) = (baseX, baseY)
 
     let z = box.style.ZIndex |> Option.defaultValue 0
 

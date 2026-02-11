@@ -297,17 +297,22 @@ let buildLineBoxesWithFloats
             if child.tag = "text" then textBaseline child.style
             else childHeight * 0.8  // Default baseline for inline-block
 
+        // Inline elements have horizontal margins
+        let marginLeft = if child.tag <> "text" then child.style.BoxModel.Margin.Left else 0.0
+        let marginRight = if child.tag <> "text" then child.style.BoxModel.Margin.Right else 0.0
+        let totalChildWidth = childWidth + marginLeft + marginRight
+
         // Get current line's available width (may change due to floats)
         let lineAvailWidth = getLineWidth ()
 
         // Check if child fits on current line
-        if currentX > 0.0 && currentX + childWidth > lineAvailWidth then
+        if currentX > 0.0 && currentX + totalChildWidth > lineAvailWidth then
             finishLine ()
 
         // If child is too wide even for an empty line beside floats,
         // try to drop below the shortest float
         let mutable attempts = 0
-        while currentX = 0.0 && childWidth > getLineWidth () && attempts < 10 do
+        while currentX = 0.0 && totalChildWidth > getLineWidth () && attempts < 10 do
             let active = activeFloatsAt floats currentY 1.0
             if active.IsEmpty then
                 attempts <- 10  // No floats, can't drop further
@@ -317,6 +322,9 @@ let buildLineBoxesWithFloats
                 currentY <- shortestFloat.Bottom
                 attempts <- attempts + 1
 
+        // Apply left margin before positioning
+        currentX <- currentX + marginLeft
+
         // Add child to current line
         let inlineBox =
             if child.tag = "text" then
@@ -325,7 +333,7 @@ let buildLineBoxesWithFloats
                 InlineElement (child, childBaseline)
 
         currentLine <- (inlineBox, currentX) :: currentLine
-        currentX <- currentX + childWidth
+        currentX <- currentX + childWidth + marginRight
         lineMaxHeight <- max lineMaxHeight childHeight
         lineBaseline <- max lineBaseline childBaseline
 
@@ -403,8 +411,8 @@ let layoutInlineFormattingContext
     (textAlign: TextLayout.TextAlign) : float * float * MLayoutBox list =
     layoutInlineFormattingContextWithFloats children availWidth padding textAlign []
 
-/// Position an absolutely/fixed positioned element within its containing block
-let positionAbsolute (child: MLayoutBox) (containingBlock: ContainingBlock) (viewportWidth: float) (viewportHeight: float) : MLayoutBox =
+/// Compute desired absolute position (and optional size override) for an absolutely/fixed positioned element
+let computeAbsolutePosition (child: MLayoutBox) (containingBlock: ContainingBlock) (viewportWidth: float) (viewportHeight: float) : float * float * float option * float option =
     let style = child.style
     let isFixed = style.Position = Fixed
 
@@ -415,35 +423,44 @@ let positionAbsolute (child: MLayoutBox) (containingBlock: ContainingBlock) (vie
         else
             (containingBlock.X, containingBlock.Y, containingBlock.Width, containingBlock.Height)
 
-    // Calculate position based on top/right/bottom/left
-    // If both left and right specified, left wins (per CSS spec)
-    // If both top and bottom specified, top wins
-    let x =
+    // Calculate absolute position based on top/right/bottom/left
+    // When both left+right or top+bottom are specified, compute width/height from them
+    let (x, newWidth) =
         match style.Left, style.Right with
-        | Some left, _ -> cbX + left
-        | None, Some right -> cbX + cbWidth - child.width - right
-        | None, None -> cbX  // Default to top-left
+        | Some left, Some right ->
+            // Both specified: x = cbX + left, width = cbWidth - left - right
+            (cbX + left, Some (cbWidth - left - right))
+        | Some left, None -> (cbX + left, None)
+        | None, Some right -> (cbX + cbWidth - child.width - right, None)
+        | None, None -> (cbX, None)
 
-    let y =
+    let (y, newHeight) =
         match style.Top, style.Bottom with
-        | Some top, _ -> cbY + top
-        | None, Some bottom -> cbY + cbHeight - child.height - bottom
-        | None, None -> cbY  // Default to top-left
+        | Some top, Some bottom ->
+            (cbY + top, Some (cbHeight - top - bottom))
+        | Some top, None -> (cbY + top, None)
+        | None, Some bottom -> (cbY + cbHeight - child.height - bottom, None)
+        | None, None -> (cbY, None)
 
-    { child with x = x; y = y }
+    (x, y, newWidth, newHeight)
 
-/// Recursively position absolute/fixed elements in a layout tree
-let rec positionAbsoluteElements (box: MLayoutBox) (containingBlock: ContainingBlock) (viewportWidth: float) (viewportHeight: float) : MLayoutBox =
+/// Recursively position absolute/fixed elements in a layout tree.
+/// Tracks absolute coordinates through recursion since the layout tree uses local coordinates.
+let rec positionAbsoluteElements (box: MLayoutBox) (containingBlock: ContainingBlock) (parentAbsX: float) (parentAbsY: float) (viewportWidth: float) (viewportHeight: float) : MLayoutBox =
+    // Compute this box's absolute position
+    let absX = parentAbsX + box.x
+    let absY = parentAbsY + box.y
+
     // Check if this box creates a new containing block (is positioned)
     let isPositioned =
         match box.style.Position with
         | Relative | Absolute | Fixed | Sticky -> true
         | Static -> false
 
-    // New containing block for descendants
+    // New containing block for descendants (in absolute coordinates)
     let newContainingBlock =
         if isPositioned then
-            { X = box.x; Y = box.y; Width = box.width; Height = box.height }
+            { X = absX; Y = absY; Width = box.width; Height = box.height }
         else
             containingBlock
 
@@ -453,13 +470,21 @@ let rec positionAbsoluteElements (box: MLayoutBox) (containingBlock: ContainingB
         |> List.map (fun child ->
             match child.style.Position with
             | Absolute | Fixed ->
-                // Position this element relative to containing block
-                let positioned = positionAbsolute child newContainingBlock viewportWidth viewportHeight
-                // Recursively process its children
-                positionAbsoluteElements positioned { X = positioned.x; Y = positioned.y; Width = positioned.width; Height = positioned.height } viewportWidth viewportHeight
+                // Compute desired absolute position (and size if both sides specified)
+                let (desiredAbsX, desiredAbsY, newWidth, newHeight) = computeAbsolutePosition child newContainingBlock viewportWidth viewportHeight
+                // Convert to local coordinates (relative to this box)
+                let localX = desiredAbsX - absX
+                let localY = desiredAbsY - absY
+                let w = newWidth |> Option.defaultValue child.width
+                let h = newHeight |> Option.defaultValue child.height
+                let positioned = { child with x = localX; y = localY; width = w; height = h }
+                // The positioned element's absolute position is now (desiredAbsX, desiredAbsY)
+                // Its children see it as their parent at (desiredAbsX, desiredAbsY)
+                // But since positioned.x/y are local, absX for children = absX + localX = desiredAbsX
+                positionAbsoluteElements positioned newContainingBlock absX absY viewportWidth viewportHeight
             | _ ->
                 // Regular element - just recurse
-                positionAbsoluteElements child newContainingBlock viewportWidth viewportHeight)
+                positionAbsoluteElements child newContainingBlock absX absY viewportWidth viewportHeight)
 
     { box with children = processedChildren }
 
@@ -586,14 +611,17 @@ let rec layoutIncremental
 
             // If element has explicit width, use that to compute available width for children
             // Otherwise use parent's available width
+            // Absolute/fixed elements without explicit width use shrink-to-fit sizing
             let ownWidth =
                 match style.Width with
                 | Some w ->
-                    // Convert explicit width to content box width (what's available for children)
                     match style.BoxModel.BoxSizing with
-                    | ContentBox -> w  // width is content width
-                    | BorderBox -> w - padding.Left - padding.Right - borderH  // subtract padding/border
-                | None -> availWidth - padding.Left - padding.Right - borderH
+                    | ContentBox -> w
+                    | BorderBox -> w - padding.Left - padding.Right - borderH
+                | None ->
+                    match style.Position with
+                    | Absolute | Fixed -> 100000.0  // Shrink-to-fit
+                    | _ -> availWidth - padding.Left - padding.Right - borderH
 
             // For flex row containers, children need intrinsic sizing (not constrained to parent width)
             // This allows flex items to size to their content, then flex algorithm distributes space
@@ -703,19 +731,31 @@ let rec layoutIncremental
                             | Some _ -> style.Height.Value
                             | None -> 100000.0  // Column without explicit height: shrink-to-fit
 
+                    // Calculate hypothetical main size for wrapping decisions
+                    // Per CSS spec: use flex-basis (clamped by min/max-width), not content size
+                    let hypotheticalMainSize (item: MLayoutBox) =
+                        let naturalSize = if isRow then item.width else item.height
+                        let basis =
+                            match item.style.FlexBasis with
+                            | Some b -> b  // Explicit flex-basis (including 0 from flex:1)
+                            | None -> naturalSize  // Auto: use content size
+                        let minW = if isRow then item.style.BoxModel.MinWidth |> Option.defaultValue 0.0
+                                   else 0.0
+                        max minW basis
+
                     // Wrap children into lines based on flex-wrap
                     let wrapChildren (items: MLayoutBox list) : MLayoutBox list list =
                         match flexWrap with
                         | NoWrap -> [items]  // Single line
                         | Wrap | WrapReverse ->
-                            // Split into lines based on available space
+                            // Split into lines based on hypothetical main size
                             let rec splitIntoLines (remaining: MLayoutBox list) (currentLine: MLayoutBox list) (currentLineSize: float) =
                                 match remaining with
                                 | [] ->
                                     if currentLine.IsEmpty then []
                                     else [List.rev currentLine]
                                 | item :: rest ->
-                                    let itemSize = if isRow then item.width else item.height
+                                    let itemSize = hypotheticalMainSize item
                                     let gapSize = if currentLine.IsEmpty then 0.0 else gap
                                     let newLineSize = currentLineSize + itemSize + gapSize
 
@@ -740,8 +780,8 @@ let rec layoutIncremental
                             let marginMain = if isRow then margin.Left + margin.Right else margin.Top + margin.Bottom
                             let naturalSize = if isRow then c.width else c.height
                             let basis = match c.style.FlexBasis with
-                                         | Some b when b > 0.0 -> b
-                                         | _ -> naturalSize
+                                         | Some b -> b  // Use explicit flex-basis (including 0)
+                                         | None -> naturalSize
                             basis + marginMain)
                         let totalGaps = gap * float (max 0 (lineItems.Length - 1))
                         let totalWithGaps = totalBasis + totalGaps
@@ -756,8 +796,8 @@ let rec layoutIncremental
                                 let naturalSize = if isRow then c.width else c.height
                                 let mainSize =
                                     match c.style.FlexBasis with
-                                    | Some basis when basis > 0.0 -> basis
-                                    | _ -> naturalSize
+                                    | Some basis -> basis  // Use explicit flex-basis (including 0)
+                                    | None -> naturalSize
                                 (c, flexGrow, flexShrink, mainSize)
                             )
                         let totalGrow = itemsWithFactors |> List.sumBy (fun (_, g, _, _) -> g)
@@ -1509,6 +1549,11 @@ let rec layoutIncremental
                             | ClearBoth -> y <- max y (max leftFloatMaxY rightFloatMaxY)
                             | ClearNone -> ()
 
+                            // Absolute/fixed elements are out-of-flow: position them but don't advance y
+                            if childBox.style.Position = Absolute || childBox.style.Position = Fixed then
+                                positionedItems.Add(childBox)
+                            else
+
                             // Handle floats
                             match childBox.style.Float with
                             | FloatLeft ->
@@ -1759,7 +1804,7 @@ let layoutRoot
 
     // Second pass: position absolute/fixed elements
     let rootContainingBlock = ContainingBlock.viewport viewportWidth viewportHeight
-    let finalBox = positionAbsoluteElements layoutBox rootContainingBlock viewportWidth viewportHeight
+    let finalBox = positionAbsoluteElements layoutBox rootContainingBlock 0.0 0.0 viewportWidth viewportHeight
 
     (finalBox, newCache)
 
@@ -1783,6 +1828,6 @@ let layoutRootOptimized
 
     // Second pass: position absolute/fixed elements
     let rootContainingBlock = ContainingBlock.viewport viewportWidth viewportHeight
-    let finalBox = positionAbsoluteElements layoutBox rootContainingBlock viewportWidth viewportHeight
+    let finalBox = positionAbsoluteElements layoutBox rootContainingBlock 0.0 0.0 viewportWidth viewportHeight
 
     (finalBox, newLayoutCache, indexed, styleCache)

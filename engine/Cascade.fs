@@ -858,12 +858,37 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
             { decl with Property = "column-gap" }
         ]
     | "flex" ->
-        // flex: 1 expands to flex-grow (simplified)
-        // Full syntax: flex: <grow> [<shrink>] [<basis>]
+        // flex shorthand: flex: <grow> [<shrink>] [<basis>]
+        // flex: none → 0 0 auto
+        // flex: auto → 1 1 auto
+        // flex: <number> → <number> 1 0%
+        // flex: <number> <number> → <number> <number> 0%
+        // flex: <number> <number> <length> → <number> <number> <length>
+        let parseFlexValue (v: CssParser.Value) =
+            match v with
+            | CssParser.Keyword "none" ->
+                (CssParser.Length (0.0, ""), CssParser.Length (0.0, ""), CssParser.Keyword "auto")
+            | CssParser.Keyword "auto" ->
+                (CssParser.Length (1.0, ""), CssParser.Length (1.0, ""), CssParser.Keyword "auto")
+            | CssParser.Keyword s when s.Contains(" ") ->
+                let parts = s.Split(' ', System.StringSplitOptions.RemoveEmptyEntries)
+                let grow = CssParser.parseValue parts.[0]
+                if parts.Length >= 3 then
+                    let shrink = CssParser.parseValue parts.[1]
+                    let basis = CssParser.parseValue parts.[2]
+                    (grow, shrink, basis)
+                elif parts.Length = 2 then
+                    let shrink = CssParser.parseValue parts.[1]
+                    (grow, shrink, CssParser.Length (0.0, "%"))
+                else
+                    (grow, CssParser.Length (1.0, ""), CssParser.Length (0.0, "%"))
+            | _ ->
+                (v, CssParser.Length (1.0, ""), CssParser.Length (0.0, "%"))
+        let (grow, shrink, basis) = parseFlexValue decl.Value
         [
-            { decl with Property = "flex-grow" }
-            { decl with Property = "flex-shrink"; Value = CssParser.Length (1.0, "") }
-            { decl with Property = "flex-basis"; Value = CssParser.Length (0.0, "%") }
+            { decl with Property = "flex-grow"; Value = grow }
+            { decl with Property = "flex-shrink"; Value = shrink }
+            { decl with Property = "flex-basis"; Value = basis }
         ]
     | "place-items" ->
         // place-items: center expands to align-items and justify-items

@@ -41,25 +41,25 @@ let run (config: SimConfig) : SimResult =
             let dom = Browser.HtmlParser.parse config.Html
             let factory = Browser.MutableDom.createFactory()
             let mutableRoot = Browser.MutableDom.fromDomNode factory dom
-            let defaultCss = "body { font-family: sans-serif; font-size: 16px; color: #e0e0e0; background: #1e1e28; }"
+            let defaultCss = Browser.UserAgentCss.css
             let styleCss = Browser.IframeLoader.extractStyleText dom |> String.concat "\n"
             let stylesheet = Browser.CssParser.parse (defaultCss + "\n" + styleCss)
             let ctx = Browser.Units.Context.defaults
             let stats = Browser.IncrementalLayout.createStats()
             let (layoutBox, _) =
-                Browser.IncrementalLayout.layoutIncremental
-                    mutableRoot (float config.Width) Map.empty stylesheet ctx Map.empty stats None None None []
+                Browser.IncrementalLayout.layoutRoot
+                    mutableRoot (float config.Width) (float config.Height) stylesheet ctx Map.empty stats
             let ops = Browser.Paint.paint layoutBox
             Browser.RendererBackend.translate ops
         with ex ->
             eprintfn "Sim render error: %s" ex.Message
-            [ Clear (Color.rgb 30uy 30uy 40uy) ]
+            [ Clear Color.white ]
 
     // Run window with content rendering
     (window :> IWindow).Run(
         (fun _ev -> ()),
         (fun w h ->
-            [ Clear (Color.rgb 30uy 30uy 40uy) ] @ contentCmds))
+            [ Clear Color.white ] @ contentCmds))
 
     let captured =
         window.CapturedFrames

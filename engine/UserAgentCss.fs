@@ -1,0 +1,80 @@
+/// Default user-agent stylesheet applied before page styles
+module Browser.UserAgentCss
+
+let css = """
+/* === User-Agent Stylesheet === */
+
+/* Root/document */
+html { display: block; }
+body {
+    display: block;
+    margin: 8px;
+    font-family: sans-serif;
+    font-size: 16px;
+    color: black;
+    background: white;
+}
+
+/* Block elements */
+div, p, main, section, article, aside, nav, header, footer, figure, figcaption,
+blockquote, pre, hr, address, details, summary { display: block; }
+
+/* Headings */
+h1 { display: block; font-size: 32px; font-weight: bold; margin-top: 21px; margin-bottom: 21px; }
+h2 { display: block; font-size: 24px; font-weight: bold; margin-top: 20px; margin-bottom: 20px; }
+h3 { display: block; font-size: 19px; font-weight: bold; margin-top: 18px; margin-bottom: 18px; }
+h4 { display: block; font-size: 16px; font-weight: bold; margin-top: 21px; margin-bottom: 21px; }
+h5 { display: block; font-size: 13px; font-weight: bold; margin-top: 22px; margin-bottom: 22px; }
+h6 { display: block; font-size: 11px; font-weight: bold; margin-top: 24px; margin-bottom: 24px; }
+
+/* Paragraphs */
+p { margin-top: 16px; margin-bottom: 16px; }
+
+/* Lists */
+ul, ol { display: block; margin-top: 16px; margin-bottom: 16px; padding-left: 40px; }
+li { display: list-item; }
+ul { list-style-type: disc; }
+ol { list-style-type: decimal; }
+
+/* Inline elements */
+a, span, strong, b, em, i, u, s, strike, del, small, sub, sup, code, kbd, samp,
+abbr, cite, dfn, mark, q, time, var, label { display: inline; }
+strong, b { font-weight: bold; }
+em, i { font-style: italic; }
+u { text-decoration: underline; }
+s, strike, del { text-decoration: line-through; }
+small { font-size: 13px; }
+sub { font-size: 13px; }
+sup { font-size: 13px; }
+code, kbd, samp { font-family: monospace; font-size: 14px; }
+pre { display: block; font-family: monospace; font-size: 14px; white-space: pre; margin-top: 16px; margin-bottom: 16px; }
+
+/* Links */
+a { color: #0000ee; text-decoration: underline; }
+
+/* Horizontal rule */
+hr { display: block; margin-top: 8px; margin-bottom: 8px; border-top: 1px solid #ccc; }
+
+/* Blockquote */
+blockquote { margin-top: 16px; margin-bottom: 16px; margin-left: 40px; margin-right: 40px; }
+
+/* Table elements */
+table { display: table; border-collapse: separate; border-spacing: 2px; }
+tr { display: table-row; }
+td, th { display: table-cell; padding: 1px; }
+th { font-weight: bold; text-align: center; }
+thead { display: table-header-group; }
+tbody { display: table-row-group; }
+tfoot { display: table-footer-group; }
+
+/* Form elements */
+input, textarea, select, button { font-family: inherit; font-size: inherit; }
+button { display: inline-block; }
+
+/* Hidden elements */
+head, title, meta, link, style, script, noscript { display: none; }
+
+/* Misc */
+img { display: inline-block; }
+br { display: block; }
+"""

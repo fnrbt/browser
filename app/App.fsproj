@@ -18,6 +18,7 @@
     <Compile Include="src/Sim/ImageCompare.fs" />
     <Compile Include="src/Sim/SimRunner.fs" />
     <Compile Include="src/Sim/SimTests.fs" />
+    <Compile Include="src/Sim/WebTest.fs" />
     <!-- Main entry point -->
     <Compile Include="src/BrowserApp.fs" />
   </ItemGroup>
