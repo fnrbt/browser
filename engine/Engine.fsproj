@@ -37,6 +37,7 @@
 
   <!-- .NET-only files (SkiaSharp backend) -->
   <ItemGroup Condition="'$(FABLE_COMPILER)' != 'true'">
+    <Compile Include="UrlResolver.fs" />
     <Compile Include="ImageLoader.fs" />
     <Compile Include="IframeLoader.fs" />
     <Compile Include="Paint.fs" />

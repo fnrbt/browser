@@ -253,6 +253,7 @@ let private findDecoder () =
     else
         let baseDir = AppContext.BaseDirectory
         let candidates = [
+            "./decoder/img-decoder"
             IO.Path.Combine(baseDir, "img-decoder")
             IO.Path.GetFullPath(IO.Path.Combine(baseDir, "..", "..", "..", "..", "decoder", "img-decoder"))
             "decoder/img-decoder"

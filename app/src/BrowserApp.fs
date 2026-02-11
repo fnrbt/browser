@@ -26,6 +26,40 @@ let private createWindow (title: string) (width: int) (height: int) : IWindow =
         X11Window.X11Window.Create(title, width, height)
 
 // =============================================================================
+// Navigation history
+// =============================================================================
+
+type NavigationHistory = {
+    BackStack: string list
+    ForwardStack: string list
+    Current: string
+}
+
+module NavigationHistory =
+    let empty = { BackStack = []; ForwardStack = []; Current = "" }
+
+    let push (url: string) (h: NavigationHistory) : NavigationHistory =
+        if h.Current = "" then
+            { h with Current = url; ForwardStack = [] }
+        else
+            { BackStack = h.Current :: h.BackStack; ForwardStack = []; Current = url }
+
+    let goBack (h: NavigationHistory) : NavigationHistory option =
+        match h.BackStack with
+        | prev :: rest ->
+            Some { BackStack = rest; ForwardStack = h.Current :: h.ForwardStack; Current = prev }
+        | [] -> None
+
+    let goForward (h: NavigationHistory) : NavigationHistory option =
+        match h.ForwardStack with
+        | next :: rest ->
+            Some { BackStack = h.Current :: h.BackStack; ForwardStack = rest; Current = next }
+        | [] -> None
+
+    let canGoBack (h: NavigationHistory) : bool = not h.BackStack.IsEmpty
+    let canGoForward (h: NavigationHistory) : bool = not h.ForwardStack.IsEmpty
+
+// =============================================================================
 // Browser state
 // =============================================================================
 
@@ -45,6 +79,8 @@ type BrowserState = {
     mutable ScrollY: float
     mutable ContentDirty: bool
     mutable CurrentHtml: string
+    mutable History: NavigationHistory
+    mutable Callbacks: ChromeCallbacks
 }
 
 let private createBrowserState width height = {
@@ -62,7 +98,56 @@ let private createBrowserState width height = {
     ScrollY = 0.0
     ContentDirty = true
     CurrentHtml = ""
+    History = NavigationHistory.empty
+    Callbacks = defaultCallbacks
 }
+
+// =============================================================================
+// Helpers
+// =============================================================================
+
+let private httpClient = lazy (
+    let c = new Net.Http.HttpClient()
+    c.Timeout <- TimeSpan.FromSeconds(15.0)
+    c.DefaultRequestHeaders.UserAgent.ParseAdd("BrowserBrowser/1.0")
+    c)
+
+/// Extract <title> text from HTML string, fallback to URL
+let private pageTitle (html: string) (url: string) : string =
+    let lower = html.AsSpan()
+    let mutable i = 0
+    let mutable found = false
+    let mutable startIdx = -1
+    let mutable endIdx = -1
+    // Simple scan for <title>...</title>
+    while i < lower.Length - 7 && not found do
+        if lower.[i] = '<' &&
+           (lower.[i+1] = 't' || lower.[i+1] = 'T') &&
+           (lower.[i+2] = 'i' || lower.[i+2] = 'I') &&
+           (lower.[i+3] = 't' || lower.[i+3] = 'T') &&
+           (lower.[i+4] = 'l' || lower.[i+4] = 'L') &&
+           (lower.[i+5] = 'e' || lower.[i+5] = 'E') &&
+           lower.[i+6] = '>' then
+            startIdx <- i + 7
+            // Find closing </title>
+            let mutable j = startIdx
+            while j < lower.Length - 8 && not found do
+                if lower.[j] = '<' && lower.[j+1] = '/' &&
+                   (lower.[j+2] = 't' || lower.[j+2] = 'T') &&
+                   (lower.[j+3] = 'i' || lower.[j+3] = 'I') &&
+                   (lower.[j+4] = 't' || lower.[j+4] = 'T') &&
+                   (lower.[j+5] = 'l' || lower.[j+5] = 'L') &&
+                   (lower.[j+6] = 'e' || lower.[j+6] = 'E') &&
+                   lower.[j+7] = '>' then
+                    endIdx <- j
+                    found <- true
+                j <- j + 1
+        i <- i + 1
+    if found && startIdx >= 0 && endIdx > startIdx then
+        html.Substring(startIdx, endIdx - startIdx).Trim()
+    else
+        // Fallback to URL
+        if url.Length > 0 then url else "Untitled"
 
 // =============================================================================
 // Content pipeline (parse, layout, paint)
@@ -70,15 +155,67 @@ let private createBrowserState width height = {
 
 let private defaultCss = "body { font-family: sans-serif; font-size: 16px; color: black; background: white; }"
 
+/// Walk MutableDom tree rewriting relative URLs to absolute
+let resolveUrls (baseUrl: string) (node: Browser.MutableDom.DomNode) =
+    let rec walk (n: Browser.MutableDom.DomNode) =
+        match n.kind with
+        | Browser.MutableDom.ElementNode(tag, attrs, styles, listeners) ->
+            let mutable changed = false
+            let mutable newAttrs = attrs
+            if tag = "img" then
+                match Map.tryFind "src" attrs with
+                | Some src when not (Browser.UrlResolver.isAbsoluteUrl src) ->
+                    newAttrs <- Map.add "src" (Browser.UrlResolver.resolve baseUrl src) newAttrs
+                    changed <- true
+                | _ -> ()
+            if tag = "a" then
+                match Map.tryFind "href" attrs with
+                | Some href when not (Browser.UrlResolver.isAbsoluteUrl href) && not (href.StartsWith("#")) ->
+                    newAttrs <- Map.add "href" (Browser.UrlResolver.resolve baseUrl href) newAttrs
+                    changed <- true
+                | _ -> ()
+            if changed then
+                n.kind <- Browser.MutableDom.ElementNode(tag, newAttrs, styles, listeners)
+            for child in n.children do
+                walk child
+        | _ -> ()
+    walk node
+
 /// Parse HTML and set up live DOM + stylesheet
-let private loadContent (state: BrowserState) (html: string) =
+let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
     try
         let dom = Browser.HtmlParser.parse html
         let factory = Browser.MutableDom.createFactory()
         let mutableRoot = Browser.MutableDom.fromDomNode factory dom
 
-        let styleCss = Browser.IframeLoader.extractStyleText dom |> String.concat "\n"
-        let stylesheet = Browser.CssParser.parse (defaultCss + "\n" + styleCss)
+        // Resolve relative URLs in the DOM
+        if baseUrl <> "" then
+            resolveUrls baseUrl mutableRoot
+
+        // Inline CSS from <style> elements
+        let inlineCss = Browser.IframeLoader.extractStyleText dom |> String.concat "\n"
+
+        // External CSS from <link rel="stylesheet">
+        let linkedHrefs = Browser.IframeLoader.extractLinkedStylesheets dom
+        let externalCss =
+            linkedHrefs
+            |> List.map (fun href ->
+                let resolvedHref =
+                    if Browser.UrlResolver.isAbsoluteUrl href then href
+                    else Browser.UrlResolver.resolve baseUrl href
+                try
+                    if Browser.UrlResolver.isHttpUrl resolvedHref then
+                        httpClient.Value.GetStringAsync(resolvedHref).Result
+                    else
+                        IO.File.ReadAllText(resolvedHref)
+                with ex ->
+                    eprintfn "Failed to fetch stylesheet %s: %s" resolvedHref ex.Message
+                    "")
+            |> String.concat "\n"
+
+        // Cascade: default < external < inline
+        let combinedCss = defaultCss + "\n" + externalCss + "\n" + inlineCss
+        let stylesheet = Browser.CssParser.parse combinedCss
 
         // Register nodes for hit testing
         Browser.Interactive.clearRegistry()
@@ -169,7 +306,7 @@ let private drawScrollbar (state: BrowserState) (width: int) (contentY: int) (vi
           FillRoundedRect(thumbRect, 4.0<px>, thumbColor) ]
 
 // =============================================================================
-// Link navigation
+// Page fetching and navigation
 // =============================================================================
 
 /// Walk up from a DOM node to find an <a> ancestor with href
@@ -186,25 +323,83 @@ let private findLinkHref (nodeId: Browser.MutableDom.NodeId) : string option =
     | Some node -> walk node
     | None -> None
 
+/// Fetch HTML content from a URL (HTTP) or file path (local)
+let private fetchPage (url: string) : string =
+    if Browser.UrlResolver.isHttpUrl url then
+        httpClient.Value.GetStringAsync(url).Result
+    else
+        IO.File.ReadAllText(url)
+
+/// Update chrome state to reflect current navigation
+let private updateChromeState (state: BrowserState) (url: string) (html: string) =
+    let title = pageTitle html url
+    state.Chrome.Url.Value <- url
+    state.Chrome.CanGoBack.Value <- NavigationHistory.canGoBack state.History
+    state.Chrome.CanGoForward.Value <- NavigationHistory.canGoForward state.History
+    state.Chrome.Tabs.Value <- [ { Id = 0; Title = title; Url = url } ]
+
+/// Navigate to a URL: fetch, push history, load content
 let private navigate (state: BrowserState) (url: string) =
-    // Resolve relative paths
-    let resolvedPath =
-        if url.StartsWith("http://") || url.StartsWith("https://") || url.StartsWith("/") then url
-        else
-            // Relative to current page's directory
-            let currentDir =
-                let cur = state.Chrome.Url.Value
-                match cur.LastIndexOf('/') with
-                | -1 -> ""
-                | i -> cur.Substring(0, i + 1)
-            currentDir + url
+    // Resolve relative URL against current page
+    let resolvedUrl =
+        if Browser.UrlResolver.isAbsoluteUrl url then url
+        elif state.History.Current <> "" then
+            Browser.UrlResolver.resolve state.History.Current url
+        else url
     try
-        let html = System.IO.File.ReadAllText(resolvedPath)
-        state.Chrome.Url.Value <- resolvedPath
-        state.Chrome.Tabs.Value <- [ { Id = 0; Title = resolvedPath; Url = resolvedPath } ]
-        loadContent state html
-    with _ ->
-        eprintfn "Navigation failed: %s" resolvedPath
+        let html = fetchPage resolvedUrl
+        state.History <- NavigationHistory.push resolvedUrl state.History
+        updateChromeState state resolvedUrl html
+        loadContent state resolvedUrl html
+    with ex ->
+        eprintfn "Navigation failed: %s - %s" resolvedUrl ex.Message
+
+/// Go back in history
+let private goBack (state: BrowserState) () =
+    match NavigationHistory.goBack state.History with
+    | Some newHistory ->
+        state.History <- newHistory
+        try
+            let html = fetchPage newHistory.Current
+            updateChromeState state newHistory.Current html
+            loadContent state newHistory.Current html
+        with ex ->
+            eprintfn "Back navigation failed: %s" ex.Message
+    | None -> ()
+
+/// Go forward in history
+let private goForward (state: BrowserState) () =
+    match NavigationHistory.goForward state.History with
+    | Some newHistory ->
+        state.History <- newHistory
+        try
+            let html = fetchPage newHistory.Current
+            updateChromeState state newHistory.Current html
+            loadContent state newHistory.Current html
+        with ex ->
+            eprintfn "Forward navigation failed: %s" ex.Message
+    | None -> ()
+
+/// Reload current page
+let private reload (state: BrowserState) () =
+    if state.History.Current <> "" then
+        try
+            let html = fetchPage state.History.Current
+            updateChromeState state state.History.Current html
+            loadContent state state.History.Current html
+        with ex ->
+            eprintfn "Reload failed: %s" ex.Message
+
+/// Create ChromeCallbacks wired to navigation functions
+let private makeChromeCallbacks (state: BrowserState) : ChromeCallbacks = {
+    OnNavigate = navigate state
+    OnBack = goBack state
+    OnForward = goForward state
+    OnReload = reload state
+    OnNewTab = fun () -> ()
+    OnCloseTab = fun _ -> ()
+    OnSelectTab = fun _ -> ()
+}
 
 // =============================================================================
 // Main render loop
@@ -219,7 +414,7 @@ let private render (state: BrowserState) (width: int) (height: int) : Cmd list =
     let chromeH = int Chrome.chromeHeight
 
     // Chrome: build widget, layout, paint, store layout node
-    let chromeWidget = Chrome.chromeWidget state.Chrome defaultCallbacks
+    let chromeWidget = Chrome.chromeWidget state.Chrome state.Callbacks
     let chromeBounds : App.Ui.Widget.WRect = { X = 0.0f; Y = 0.0f; Width = float32 width; Height = float32 chromeH }
     let chromeLayoutNode = App.Ui.Layout.layout chromeWidget chromeBounds
     state.ChromeLayout <- Some chromeLayoutNode
@@ -431,22 +626,29 @@ let main argv =
 
     let state = createBrowserState width height
 
-    // Load initial content
-    let initialHtml =
-        if argv.Length > 0 then
-            try System.IO.File.ReadAllText(argv.[0])
-            with _ -> argv.[0]  // Treat as inline HTML if not a file
-        else
-            "<html><body><h1>Hello, Browser!</h1><p>Welcome to the web browser.</p></body></html>"
+    // Determine initial URL and content
+    let initialUrl =
+        if argv.Length > 0 then argv.[0] else ""
 
-    state.Chrome.Url.Value <- if argv.Length > 0 then argv.[0] else ""
-    state.Chrome.Tabs.Value <- [ { Id = 0; Title = "Hello"; Url = state.Chrome.Url.Value } ]
-
-    // Load content into live pipeline
-    loadContent state initialHtml
+    if initialUrl <> "" then
+        try
+            let html = fetchPage initialUrl
+            state.History <- NavigationHistory.push initialUrl state.History
+            updateChromeState state initialUrl html
+            loadContent state initialUrl html
+        with ex ->
+            eprintfn "Failed to load initial URL: %s - %s" initialUrl ex.Message
+            let fallback = "<html><body><h1>Failed to load</h1><p>" + ex.Message + "</p></body></html>"
+            loadContent state "" fallback
+    else
+        let defaultHtml = "<html><body><h1>Hello, Browser!</h1><p>Welcome to the web browser.</p></body></html>"
+        loadContent state "" defaultHtml
 
     // Create window
     let window = createWindow "Browser" width height
+
+    // Wire up chrome callbacks now that we have the state
+    state.Callbacks <- makeChromeCallbacks state
 
     // Start persistent image decoder worker
     try Platform.ImageDecode.init (fun () ->

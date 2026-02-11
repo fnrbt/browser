@@ -34,6 +34,21 @@ let rec extractStyleText (node: Dom.Node) : string list =
         else
             children |> List.collect extractStyleText
 
+/// Extract href values from <link rel="stylesheet"> elements in a DOM tree
+let rec extractLinkedStylesheets (node: Dom.Node) : string list =
+    match node with
+    | Dom.Text _ -> []
+    | Dom.Comment _ -> []
+    | Dom.Element (tag, _, attrs, children) ->
+        if tag = "link" then
+            let rel = attrs |> List.tryFind (fun (k, _) -> k = "rel") |> Option.map snd
+            let href = attrs |> List.tryFind (fun (k, _) -> k = "href") |> Option.map snd
+            match rel, href with
+            | Some r, Some h when r.ToLowerInvariant().Contains("stylesheet") -> [h]
+            | _ -> []
+        else
+            children |> List.collect extractLinkedStylesheets
+
 /// Load HTML document from URL or file path
 let loadDocument (url: string) : Result<IframeDocument, string> =
     let loader (urlKey: string) : Result<IframeDocument, string> =

@@ -5,7 +5,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
-    <!-- UI framework (ported from composit) -->
+    <!-- UI framework (ported from widgets) -->
     <Compile Include="src/Ui/Reactive.fs" />
     <Compile Include="src/Ui/Widget.fs" />
     <Compile Include="src/Ui/Menu.fs" />

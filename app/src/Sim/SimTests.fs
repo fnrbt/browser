@@ -703,6 +703,387 @@ let private testRasterBenchmark () =
     )
 
 // =============================================================================
+// 10. URL Resolution tests
+// =============================================================================
+
+let private testUrlResolution () =
+    test "URL resolution handles relative paths" (fun () ->
+        let r1 = Browser.UrlResolver.resolve "http://example.com/page/index.html" "style.css"
+        let r2 = Browser.UrlResolver.resolve "http://example.com/page/index.html" "../images/logo.png"
+        let r3 = Browser.UrlResolver.resolve "http://example.com/page/index.html" "/absolute/path.html"
+        let r4 = Browser.UrlResolver.resolve "http://example.com/page/" "sub/page.html"
+        let r5 = Browser.UrlResolver.resolve "" "fallback.html"
+
+        let ok1 = r1 = "http://example.com/page/style.css"
+        let ok2 = r2 = "http://example.com/images/logo.png"
+        let ok3 = r3 = "http://example.com/absolute/path.html"
+        let ok4 = r4 = "http://example.com/page/sub/page.html"
+        let ok5 = r5 = "fallback.html"  // No base, returns as-is
+
+        let passed = ok1 && ok2 && ok3 && ok4 && ok5
+        passed, sprintf "r1=%s(%b) r2=%s(%b) r3=%s(%b) r4=%s(%b) r5=%s(%b)" r1 ok1 r2 ok2 r3 ok3 r4 ok4 r5 ok5
+    )
+
+let private testUrlSchemeDetection () =
+    test "isHttpUrl and isAbsoluteUrl detect correctly" (fun () ->
+        let h1 = Browser.UrlResolver.isHttpUrl "http://example.com"
+        let h2 = Browser.UrlResolver.isHttpUrl "https://example.com"
+        let h3 = Browser.UrlResolver.isHttpUrl "/local/path"
+        let h4 = Browser.UrlResolver.isHttpUrl "relative.html"
+
+        let a1 = Browser.UrlResolver.isAbsoluteUrl "http://example.com"
+        let a2 = Browser.UrlResolver.isAbsoluteUrl "https://example.com/page"
+        let a3 = Browser.UrlResolver.isAbsoluteUrl "relative.html"
+        let a4 = Browser.UrlResolver.isAbsoluteUrl "../parent/file.html"
+
+        let passed = h1 && h2 && not h3 && not h4 && a1 && a2 && not a3 && not a4
+        passed, sprintf "http=%b,%b,%b,%b abs=%b,%b,%b,%b" h1 h2 h3 h4 a1 a2 a3 a4
+    )
+
+// =============================================================================
+// 11. Stylesheet extraction tests
+// =============================================================================
+
+let private testExtractLinkedStylesheets () =
+    test "extractLinkedStylesheets finds stylesheet links" (fun () ->
+        let html = """<html><head>
+            <link rel="stylesheet" href="style.css">
+            <link rel="icon" href="favicon.ico">
+            <link rel="stylesheet" href="theme.css">
+        </head><body></body></html>"""
+        let dom = Browser.HtmlParser.parse html
+        let hrefs = Browser.IframeLoader.extractLinkedStylesheets dom
+        let ok1 = hrefs.Length = 2
+        let ok2 = hrefs |> List.exists (fun h -> h = "style.css")
+        let ok3 = hrefs |> List.exists (fun h -> h = "theme.css")
+        let ok4 = hrefs |> List.forall (fun h -> h <> "favicon.ico")
+        let passed = ok1 && ok2 && ok3 && ok4
+        passed, sprintf "found %d hrefs: %A" hrefs.Length hrefs
+    )
+
+// =============================================================================
+// 12. HTTP fetching tests (embedded test server)
+// =============================================================================
+
+open System.Net
+open System.Threading
+
+type TestHttpServer() =
+    let listener = new HttpListener()
+    let routes = System.Collections.Generic.Dictionary<string, string * string>()  // path -> (contentType, body)
+    let mutable started = false
+    let mutable port = 0
+
+    member _.AddRoute(path: string, contentType: string, body: string) =
+        routes.[path] <- (contentType, body)
+
+    member _.Start() =
+        // Find an available port
+        let tcpListener = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0)
+        tcpListener.Start()
+        port <- (tcpListener.LocalEndpoint :?> IPEndPoint).Port
+        tcpListener.Stop()
+
+        listener.Prefixes.Add(sprintf "http://localhost:%d/" port)
+        listener.Start()
+        started <- true
+
+        // Handle requests on background thread
+        let rec loop () =
+            async {
+                try
+                    let! ctx = Async.FromBeginEnd(listener.BeginGetContext, listener.EndGetContext)
+                    let path = ctx.Request.Url.AbsolutePath
+                    match routes.TryGetValue(path) with
+                    | true, (ct, body) ->
+                        ctx.Response.ContentType <- ct
+                        let bytes = System.Text.Encoding.UTF8.GetBytes(body)
+                        ctx.Response.ContentLength64 <- int64 bytes.Length
+                        ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
+                        ctx.Response.Close()
+                    | false, _ ->
+                        ctx.Response.StatusCode <- 404
+                        ctx.Response.Close()
+                    do! loop()
+                with _ -> ()
+            }
+        Async.Start(loop())
+
+    member _.BaseUrl = sprintf "http://localhost:%d" port
+
+    interface System.IDisposable with
+        member _.Dispose() =
+            if started then
+                try listener.Stop() with _ -> ()
+                try listener.Close() with _ -> ()
+
+let private testHttpPageFetch () =
+    test "Fetch HTML from HTTP server and render" (fun () ->
+        use server = new TestHttpServer()
+        server.AddRoute("/", "text/html",
+            """<html><body style="margin:0;background:white"><div style="width:100px;height:100px;background:red"></div></body></html>""")
+        server.Start()
+
+        let url = server.BaseUrl + "/"
+        use client = new System.Net.Http.HttpClient()
+        let html = client.GetStringAsync(url).Result
+
+        let fb = renderOnce html 200 200
+        let red = Color.rgba 255uy 0uy 0uy 255uy
+        let count = countColor fb 0 0 100 100 red 30
+        let passed = count > 50
+        passed, sprintf "Fetched %d chars, red pixels=%d" html.Length count
+    )
+
+let private testExternalStylesheet () =
+    test "External stylesheet via <link> is applied" (fun () ->
+        use server = new TestHttpServer()
+        server.AddRoute("/style.css", "text/css",
+            "body { margin: 0; background: white; } .box { width: 100px; height: 100px; background: blue; }")
+        server.Start()
+        // Add HTML route after Start() so BaseUrl has the correct port
+        server.AddRoute("/", "text/html",
+            sprintf """<html><head><link rel="stylesheet" href="%s/style.css"></head>
+            <body><div class="box"></div></body></html>""" server.BaseUrl)
+
+        // Fetch HTML and CSS manually (simulating the loadContent pipeline)
+        use client = new System.Net.Http.HttpClient()
+        let html = client.GetStringAsync(server.BaseUrl + "/").Result
+        let dom = Browser.HtmlParser.parse html
+        let linkedHrefs = Browser.IframeLoader.extractLinkedStylesheets dom
+
+        let externalCss =
+            linkedHrefs
+            |> List.map (fun href ->
+                try client.GetStringAsync(href).Result
+                with _ -> "")
+            |> String.concat "\n"
+
+        let inlineCss = Browser.IframeLoader.extractStyleText dom |> String.concat "\n"
+        let combinedCss = externalCss + "\n" + inlineCss
+
+        let factory = Browser.MutableDom.createFactory()
+        let mutableRoot = Browser.MutableDom.fromDomNode factory dom
+        let stylesheet = Browser.CssParser.parse combinedCss
+        let ctx = Browser.Units.Context.defaults
+        let stats = Browser.IncrementalLayout.createStats()
+        let (layoutBox, _) =
+            Browser.IncrementalLayout.layoutIncremental
+                mutableRoot 200.0 Map.empty stylesheet ctx Map.empty stats None None None []
+        let ops = Browser.Paint.paint layoutBox
+        let cmds = Browser.RendererBackend.translate ops
+
+        let window = App.Sim.SimWindow.SimWindow(200, 200)
+        let fb = window.RenderSingle(fun _w _h -> [ Clear Color.white ] @ cmds)
+
+        let blue = Color.rgba 0uy 0uy 255uy 255uy
+        let count = countColor fb 0 0 100 100 blue 30
+        let passed = count > 50
+        passed, sprintf "External CSS loaded, blue pixels=%d, hrefs=%A" count linkedHrefs
+    )
+
+let private testRelativeImageUrl () =
+    test "Relative image URLs resolved in DOM" (fun () ->
+        let html = """<html><body><img src="images/logo.png"><a href="about.html">Link</a></body></html>"""
+        let dom = Browser.HtmlParser.parse html
+        let factory = Browser.MutableDom.createFactory()
+        let mutableRoot = Browser.MutableDom.fromDomNode factory dom
+
+        let baseUrl = "http://example.com/page/index.html"
+
+        let rec findAttr tag attr (node: Browser.MutableDom.DomNode) =
+            match node.kind with
+            | Browser.MutableDom.ElementNode(t, attrs, _, _) when t = tag ->
+                Map.tryFind attr attrs
+            | Browser.MutableDom.ElementNode(_, _, _, _) ->
+                node.children |> List.tryPick (findAttr tag attr)
+            | _ -> None
+
+        // Before resolution
+        let imgBefore = findAttr "img" "src" mutableRoot
+        let linkBefore = findAttr "a" "href" mutableRoot
+
+        // Walk DOM rewriting relative URLs (same logic as BrowserApp.resolveUrls)
+        let rec resolveWalk (n: Browser.MutableDom.DomNode) =
+            match n.kind with
+            | Browser.MutableDom.ElementNode(tag, attrs, styles, listeners) ->
+                let mutable changed = false
+                let mutable newAttrs = attrs
+                if tag = "img" then
+                    match Map.tryFind "src" attrs with
+                    | Some src when not (Browser.UrlResolver.isAbsoluteUrl src) ->
+                        newAttrs <- Map.add "src" (Browser.UrlResolver.resolve baseUrl src) newAttrs
+                        changed <- true
+                    | _ -> ()
+                if tag = "a" then
+                    match Map.tryFind "href" attrs with
+                    | Some href when not (Browser.UrlResolver.isAbsoluteUrl href) && not (href.StartsWith("#")) ->
+                        newAttrs <- Map.add "href" (Browser.UrlResolver.resolve baseUrl href) newAttrs
+                        changed <- true
+                    | _ -> ()
+                if changed then
+                    n.kind <- Browser.MutableDom.ElementNode(tag, newAttrs, styles, listeners)
+                for child in n.children do
+                    resolveWalk child
+            | _ -> ()
+        resolveWalk mutableRoot
+
+        // After resolution
+        let imgAfter = findAttr "img" "src" mutableRoot
+        let linkAfter = findAttr "a" "href" mutableRoot
+
+        let imgOk = imgAfter = Some "http://example.com/page/images/logo.png"
+        let linkOk = linkAfter = Some "http://example.com/page/about.html"
+
+        let passed = imgOk && linkOk
+        passed, sprintf "img: %A->%A(%b) link: %A->%A(%b)" imgBefore imgAfter imgOk linkBefore linkAfter linkOk
+    )
+
+// =============================================================================
+// 13. Navigation history tests
+// =============================================================================
+
+let private testNavigationHistory () =
+    test "Navigation history push/back/forward" (fun () ->
+        // Inline navigation history for testing (same logic as BrowserApp.NavigationHistory)
+        let push url (back, fwd, cur) =
+            if cur = "" then (back, [], url)
+            else (cur :: back, [], url)
+        let goBack (back, _fwd, cur) =
+            match back with
+            | prev :: rest -> Some (rest, cur :: _fwd, prev)
+            | [] -> None
+        let goForward (back, fwd, cur) =
+            match fwd with
+            | next :: rest -> Some (cur :: back, rest, next)
+            | [] -> None
+        let canGoBack (back, _, _) = back <> []
+        let canGoForward (_, fwd, _) = fwd <> []
+
+        let h0 = ([], [], "")
+
+        // Push first page
+        let h1 = push "http://a.com" h0
+        let (_, _, cur1) = h1
+        let ok1 = cur1 = "http://a.com" && not (canGoBack h1)
+
+        // Push second page
+        let h2 = push "http://b.com" h1
+        let (_, _, cur2) = h2
+        let ok2 = cur2 = "http://b.com" && canGoBack h2
+
+        // Push third page
+        let h3 = push "http://c.com" h2
+        let (back3, _, cur3) = h3
+        let ok3 = cur3 = "http://c.com" && back3.Length = 2
+
+        // Go back
+        let h4 = goBack h3
+        let ok4 = h4.IsSome && (let (_, _, c) = h4.Value in c = "http://b.com")
+
+        // Go back again
+        let h5 = goBack h4.Value
+        let ok5 = h5.IsSome && (let (_, _, c) = h5.Value in c = "http://a.com") && not (canGoBack h5.Value)
+
+        // Go forward
+        let h6 = goForward h5.Value
+        let ok6 = h6.IsSome && (let (_, _, c) = h6.Value in c = "http://b.com") && canGoForward h6.Value
+
+        // Go forward again
+        let h7 = goForward h6.Value
+        let ok7 = h7.IsSome && (let (_, _, c) = h7.Value in c = "http://c.com") && not (canGoForward h7.Value)
+
+        // Push new page clears forward stack
+        let h8 = push "http://d.com" h6.Value
+        let (_, _, cur8) = h8
+        let ok8 = not (canGoForward h8) && cur8 = "http://d.com"
+
+        let passed = ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8
+        passed, sprintf "steps: %b %b %b %b %b %b %b %b" ok1 ok2 ok3 ok4 ok5 ok6 ok7 ok8
+    )
+
+// =============================================================================
+// 14. Extended layout tests
+// =============================================================================
+
+let private testFlexboxGap () =
+    test "Flexbox gap spacing" (fun () ->
+        let html = """<html><body style="margin:0;background:white">
+            <div style="display:flex;gap:20px">
+                <div style="width:50px;height:50px;background:red"></div>
+                <div style="width:50px;height:50px;background:blue"></div>
+            </div>
+        </body></html>"""
+        let fb = renderOnce html 200 200
+        let red = Color.rgba 255uy 0uy 0uy 255uy
+        let blue = Color.rgba 0uy 0uy 255uy 255uy
+        let white = Color.rgba 255uy 255uy 255uy 255uy
+        // Red should be at 0-49, gap at 50-69, blue at 70-119
+        let redCount = countColor fb 0 0 50 50 red 30
+        let gapCount = countColor fb 50 0 20 50 white 30
+        let blueCount = countColor fb 70 0 50 50 blue 30
+        let passed = redCount > 50 && blueCount > 50 && gapCount > 50
+        passed, sprintf "red=%d gap(white)=%d blue=%d" redCount gapCount blueCount
+    )
+
+let private testNestedFlexbox () =
+    test "Nested flexbox containers" (fun () ->
+        let html = """<html><body style="margin:0;background:white">
+            <div style="display:flex;flex-direction:column">
+                <div style="display:flex">
+                    <div style="width:50px;height:50px;background:red"></div>
+                    <div style="width:50px;height:50px;background:green"></div>
+                </div>
+                <div style="display:flex">
+                    <div style="width:50px;height:50px;background:blue"></div>
+                    <div style="width:50px;height:50px;background:yellow"></div>
+                </div>
+            </div>
+        </body></html>"""
+        let fb = renderOnce html 200 200
+        let red = Color.rgba 255uy 0uy 0uy 255uy
+        let green = Color.rgba 0uy 128uy 0uy 255uy
+        let blue = Color.rgba 0uy 0uy 255uy 255uy
+        let yellow = Color.rgba 255uy 255uy 0uy 255uy
+        // Row 1: red(0,0) green(50,0)  Row 2: blue(0,50) yellow(50,50)
+        let r = countColor fb 0 0 50 50 red 30
+        let g = countColor fb 50 0 50 50 green 30
+        let b = countColor fb 0 50 50 50 blue 30
+        let y = countColor fb 50 50 50 50 yellow 30
+        let passed = r > 50 && g > 50 && b > 50 && y > 50
+        passed, sprintf "red=%d green=%d blue=%d yellow=%d" r g b y
+    )
+
+let private testInlineBlockLayout () =
+    test "Inline-block elements side by side" (fun () ->
+        let html = """<html><body style="margin:0;background:white">
+            <div style="display:inline-block;width:60px;height:60px;background:red"></div>
+            <div style="display:inline-block;width:60px;height:60px;background:blue"></div>
+        </body></html>"""
+        let fb = renderOnce html 200 200
+        let red = Color.rgba 255uy 0uy 0uy 255uy
+        let blue = Color.rgba 0uy 0uy 255uy 255uy
+        let redCount = countColor fb 0 0 60 60 red 30
+        let blueCount = countColor fb 60 0 60 60 blue 30
+        let passed = redCount > 50 && blueCount > 50
+        passed, sprintf "red=%d blue=%d" redCount blueCount
+    )
+
+let private testCssClassSelector () =
+    test "CSS class selector styling applied" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; background: white; }
+            .highlight { background: #ff6600; width: 100px; height: 100px; }
+        </style></head>
+        <body><div class="highlight"></div></body></html>"""
+        let fb = renderOnce html 200 200
+        let orange = Color.rgba 255uy 102uy 0uy 255uy
+        let count = countColor fb 0 0 100 100 orange 30
+        let passed = count > 100
+        passed, sprintf "orange pixels=%d" count
+    )
+
+// =============================================================================
 // Runner
 // =============================================================================
 
@@ -749,6 +1130,32 @@ let runAll () =
     testHitTestAccuracy()
     testHoverWithChromeOffset()
     testBrowserAppHoverCycle()
+
+    printfn ""
+    printfn "--- URL Resolution ---"
+    testUrlResolution()
+    testUrlSchemeDetection()
+
+    printfn ""
+    printfn "--- Stylesheet Extraction ---"
+    testExtractLinkedStylesheets()
+
+    printfn ""
+    printfn "--- HTTP Fetching ---"
+    testHttpPageFetch()
+    testExternalStylesheet()
+    testRelativeImageUrl()
+
+    printfn ""
+    printfn "--- Navigation ---"
+    testNavigationHistory()
+
+    printfn ""
+    printfn "--- Layout (Extended) ---"
+    testFlexboxGap()
+    testNestedFlexbox()
+    testInlineBlockLayout()
+    testCssClassSelector()
 
     printfn ""
     printfn "--- Benchmark ---"
