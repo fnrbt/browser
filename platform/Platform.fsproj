@@ -5,9 +5,9 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
-    <!-- Linked from composit -->
-    <Compile Include="../../composit/src/WlCore.fs" Link="WlCore.fs" />
-    <Compile Include="../../composit/src/EventLoop.fs" Link="EventLoop.fs" />
+    <!-- Linked from event_loop -->
+    <Compile Include="../../event_loop/WlCore.fs" Link="WlCore.fs" />
+    <Compile Include="../../event_loop/EventLoop.fs" Link="EventLoop.fs" />
     <!-- Generated client protocol -->
     <Compile Include="src/Protocol.Client.Generated.fs" />
     <!-- Platform abstraction -->
