@@ -315,7 +315,8 @@ let buildLineBoxesWithFloats
         let marginLeft = if child.tag <> "text" then child.style.BoxModel.Margin.Left else 0.0
         let marginRight = if child.tag <> "text" then child.style.BoxModel.Margin.Right else 0.0
 
-        // Check if this text node has leading whitespace (adds to pending space)
+        // Check if this child has leading whitespace (adds to pending space)
+        // For inline elements, look into the first text descendant
         let leadingSpace =
             if child.tag = "text" then
                 let originalText = child.text |> Option.defaultValue ""
@@ -324,6 +325,19 @@ let buildLineBoxesWithFloats
                 if isNormal && originalText.Length > 0 && System.Char.IsWhiteSpace(originalText.[0]) then
                     Browser.FontCache.measureTextForStyle child.style " "
                 else 0.0
+            elif child.style.Display = Inline then
+                let rec findFirstText (box: MLayoutBox) =
+                    if box.tag = "text" then Some box
+                    else box.children |> List.tryPick findFirstText
+                match findFirstText child with
+                | Some textNode ->
+                    let originalText = textNode.text |> Option.defaultValue ""
+                    let whiteSpace = textNode.style.WhiteSpace |> Option.defaultValue ""
+                    let isNormal = whiteSpace = "" || whiteSpace = "normal"
+                    if isNormal && originalText.Length > 0 && System.Char.IsWhiteSpace(originalText.[0]) then
+                        Browser.FontCache.measureTextForStyle textNode.style " "
+                    else 0.0
+                | None -> 0.0
             else 0.0
 
         // Resolve inter-element space: take the max of pending trailing space and leading space
@@ -336,7 +350,8 @@ let buildLineBoxesWithFloats
             pendingSpace <- max pendingSpace leadingSpace
         else
 
-        // Check trailing whitespace on this text node
+        // Check trailing whitespace on this child
+        // For inline elements, look into the last text descendant
         let trailingSpace =
             if child.tag = "text" then
                 let originalText = child.text |> Option.defaultValue ""
@@ -345,6 +360,19 @@ let buildLineBoxesWithFloats
                 if isNormal && originalText.Length > 0 && System.Char.IsWhiteSpace(originalText.[originalText.Length - 1]) then
                     Browser.FontCache.measureTextForStyle child.style " "
                 else 0.0
+            elif child.style.Display = Inline then
+                let rec findLastText (box: MLayoutBox) =
+                    if box.tag = "text" then Some box
+                    else box.children |> List.rev |> List.tryPick findLastText
+                match findLastText child with
+                | Some textNode ->
+                    let originalText = textNode.text |> Option.defaultValue ""
+                    let whiteSpace = textNode.style.WhiteSpace |> Option.defaultValue ""
+                    let isNormal = whiteSpace = "" || whiteSpace = "normal"
+                    if isNormal && originalText.Length > 0 && System.Char.IsWhiteSpace(originalText.[originalText.Length - 1]) then
+                        Browser.FontCache.measureTextForStyle textNode.style " "
+                    else 0.0
+                | None -> 0.0
             else 0.0
 
         let totalChildWidth = childWidth + marginLeft + marginRight + interElementSpace

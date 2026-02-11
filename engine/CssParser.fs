@@ -522,6 +522,9 @@ let rec private nextToken (state: LexerState) =
     else
         let c = peek state
         match c with
+        | '.' when state.Pos + 1 < state.Input.Length && isDigit state.Input.[state.Pos + 1] ->
+            // .9em style numbers - don't consume the dot, readNumber handles it
+            TNumber (readNumber state)
         | '.' -> advance state |> ignore; TDot
         | '*' ->
             advance state |> ignore
@@ -575,8 +578,12 @@ let rec private nextToken (state: LexerState) =
         | '-' ->
             // Check if this is a negative number or a minus operator
             advance state |> ignore
-            if not (atEnd state) && isDigit (peek state) then
-                // Negative number - read the digits
+            let isNegNum =
+                not (atEnd state) &&
+                (isDigit (peek state) ||
+                 (peek state = '.' && state.Pos + 1 < state.Input.Length && isDigit state.Input.[state.Pos + 1]))
+            if isNegNum then
+                // Negative number - read the digits (including leading dot like -.9)
                 let start = state.Pos - 1  // Include the minus sign
                 while not (atEnd state) && (isDigit (peek state) || peek state = '.') do
                     advance state |> ignore

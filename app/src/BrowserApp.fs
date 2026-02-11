@@ -590,7 +590,7 @@ let main argv =
         let outDir =
             argv |> Array.tryFindIndex (fun a -> a = "--out")
             |> Option.bind (fun i -> if i + 1 < argv.Length then Some argv.[i + 1] else None)
-            |> Option.defaultValue "/tmp/browser-webtest"
+            |> Option.defaultValue "renders"
         try IO.Directory.CreateDirectory(outDir) |> ignore with _ -> ()
 
         let width = 1024
