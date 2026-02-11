@@ -1399,8 +1399,88 @@ let applyUADefaults (tagName: string) (style: Map<string, Value>) : Map<string, 
     | _ -> ()
     s
 
+/// Map presentational HTML attributes to CSS property values.
+/// These have lower specificity than author CSS but override UA defaults.
+let applyPresentationalAttributes (elem: Element) (style: Map<string, Value>) : Map<string, Value> =
+    let mutable s = style
+    let attr name = Dom.Node.attr name elem
+    let tagName = Dom.Node.tagName elem
+    // bgcolor -> background-color
+    match attr "bgcolor" with
+    | Some c ->
+        match CssParser.parseColorValue c with
+        | Some (r, g, b, a) -> s <- Map.add "background-color" (Color (r, g, b, a)) s
+        | None -> ()
+    | None -> ()
+    // width attribute (for table, td, th, img, etc.)
+    match attr "width" with
+    | Some w ->
+        if w.EndsWith("%") then
+            match System.Double.TryParse(w.TrimEnd('%')) with
+            | true, v -> s <- Map.add "width" (Length (v, "%")) s
+            | _ -> ()
+        else
+            match System.Double.TryParse(w.TrimEnd('p','x')) with
+            | true, v -> s <- Map.add "width" (Length (v, "px")) s
+            | _ -> ()
+    | None -> ()
+    // height attribute
+    match attr "height" with
+    | Some h ->
+        match System.Double.TryParse(h.TrimEnd('p','x')) with
+        | true, v -> s <- Map.add "height" (Length (v, "px")) s
+        | _ -> ()
+    | None -> ()
+    // align attribute -> text-align (for block elements) or margin auto (for tables)
+    match attr "align" with
+    | Some "center" ->
+        if tagName = "table" then
+            s <- Map.add "margin-left" (Keyword "auto") s
+            s <- Map.add "margin-right" (Keyword "auto") s
+        else
+            s <- Map.add "text-align" (Keyword "center") s
+    | Some "right" -> s <- Map.add "text-align" (Keyword "right") s
+    | Some "left" -> s <- Map.add "text-align" (Keyword "left") s
+    | _ -> ()
+    // valign -> vertical-align
+    match attr "valign" with
+    | Some "top" -> s <- Map.add "vertical-align" (Keyword "top") s
+    | Some "middle" -> s <- Map.add "vertical-align" (Keyword "middle") s
+    | Some "bottom" -> s <- Map.add "vertical-align" (Keyword "bottom") s
+    | _ -> ()
+    // cellspacing -> border-spacing (on table)
+    match attr "cellspacing" with
+    | Some sp ->
+        match System.Double.TryParse(sp) with
+        | true, v -> s <- Map.add "border-spacing" (Length (v, "px")) s
+        | _ -> ()
+    | None -> ()
+    // cellpadding -> padding on cells (stored as custom property for table to use)
+    match attr "cellpadding" with
+    | Some cp ->
+        match System.Double.TryParse(cp) with
+        | true, v -> s <- Map.add "--cellpadding" (Length (v, "px")) s
+        | _ -> ()
+    | None -> ()
+    // border attribute on table
+    match attr "border" with
+    | Some b ->
+        match System.Double.TryParse(b) with
+        | true, v when v > 0.0 ->
+            s <- Map.add "border-top-width" (Length (v, "px")) s
+            s <- Map.add "border-right-width" (Length (v, "px")) s
+            s <- Map.add "border-bottom-width" (Length (v, "px")) s
+            s <- Map.add "border-left-width" (Length (v, "px")) s
+            s <- Map.add "border-top-style" (Keyword "solid") s
+            s <- Map.add "border-right-style" (Keyword "solid") s
+            s <- Map.add "border-bottom-style" (Keyword "solid") s
+            s <- Map.add "border-left-style" (Keyword "solid") s
+        | _ -> ()
+    | None -> ()
+    s
+
 /// Apply inheritance and initial values
-let computeStyle (cascaded: Map<string, Value>) (parentStyle: Map<string, Value>) (tagName: string) : Map<string, Value> =
+let computeStyle (cascaded: Map<string, Value>) (parentStyle: Map<string, Value>) (tagName: string) (elem: Element option) : Map<string, Value> =
     // Start with initial values
     let mutable style = initialValues
 
@@ -1416,6 +1496,11 @@ let computeStyle (cascaded: Map<string, Value>) (parentStyle: Map<string, Value>
     for KeyValue(prop, value) in parentStyle do
         if prop.StartsWith("--") then
             style <- Map.add prop value style
+
+    // Apply presentational HTML attributes (lower priority than CSS)
+    match elem with
+    | Some e -> style <- applyPresentationalAttributes e style
+    | None -> ()
 
     // Apply cascaded values (highest priority)
     for KeyValue(prop, value) in cascaded do
@@ -2896,7 +2981,7 @@ let computeElementStyle (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Ele
 
     // 4. Apply inheritance and initial values
     let tagName = Dom.Node.tagName elem
-    computeStyle cascaded parentComputed tagName
+    computeStyle cascaded parentComputed tagName (Some elem)
 
 /// Compute style with unit resolution
 let computeElementStyleResolved (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Element) (parentComputed: Map<string, Value>) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) : Style.Style * Map<string, Value> =
@@ -2993,7 +3078,7 @@ let computePseudoElementStyle (ctx: Units.Context) (stylesheet: StyleSheet) (ele
     else
         let cascaded = cascade pseudoDecls
         // Pseudo-elements are inline by default (like span)
-        let computed = computeStyle cascaded parentComputed "span"
+        let computed = computeStyle cascaded parentComputed "span" None
         let style = valueToStyle ctx computed
         // Only generate pseudo-element if content property is set
         match style.Content with
@@ -3018,7 +3103,7 @@ let computeElementStyleIndexed (ctx: Units.Context) (indexed: IndexedStylesheet)
 
     // 4. Apply inheritance and initial values
     let tagName = Dom.Node.tagName elem
-    computeStyle cascaded parentComputed tagName
+    computeStyle cascaded parentComputed tagName (Some elem)
 
 /// Compute style with indexed matching and unit resolution
 let computeElementStyleIndexedResolved (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) (parentComputed: Map<string, Value>) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) : Style.Style * Map<string, Value> =
