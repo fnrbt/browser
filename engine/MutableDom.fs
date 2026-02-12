@@ -369,7 +369,7 @@ let rec cloneNode (factory: NodeFactory) (node: DomNode) (deep: bool) : DomNode 
 /// Get class list for a node
 let getClassList (node: DomNode) : string list =
     match getAttribute node "class" with
-    | Some cls -> cls.Split(' ') |> Array.filter (fun s -> s.Length > 0) |> Array.toList
+    | Some cls -> cls.Split([|' '; '\n'; '\r'; '\t'|], System.StringSplitOptions.RemoveEmptyEntries) |> Array.toList
     | None -> []
 
 /// Add a class to a node

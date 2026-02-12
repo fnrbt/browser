@@ -835,44 +835,58 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             | BoxModel.Double -> DrawOp.Double
             | BoxModel.NoBorder -> DrawOp.Solid
 
-        // Draw borders as filled rectangles so corners join cleanly.
-        // For non-solid styles, fall back to stroked lines.
+        // Draw borders. When border-radius is set and all 4 borders match,
+        // use StrokeRoundRect for proper rounded corners.
         let bT = borders.Top.Width
         let bR = borders.Right.Width
         let bB = borders.Bottom.Width
         let bL = borders.Left.Width
-        if borders.Top.Style <> BoxModel.NoBorder && bT > 0.0 then
-            if borders.Top.Style = BoxModel.Solid then
-                ops.Add(SetFillColor borders.Top.Color)
-                ops.Add(FillRect(x, y, box.width, bT))
-            else
-                ops.Add(SetStrokeColor borders.Top.Color)
-                ops.Add(SetLineWidth bT)
-                ops.Add(DrawLine(x, y + bT / 2.0, x + box.width, y + bT / 2.0, borderStyleToLineStyle borders.Top.Style))
-        if borders.Right.Style <> BoxModel.NoBorder && bR > 0.0 then
-            if borders.Right.Style = BoxModel.Solid then
-                ops.Add(SetFillColor borders.Right.Color)
-                ops.Add(FillRect(x + box.width - bR, y, bR, box.height))
-            else
-                ops.Add(SetStrokeColor borders.Right.Color)
-                ops.Add(SetLineWidth bR)
-                ops.Add(DrawLine(x + box.width - bR / 2.0, y, x + box.width - bR / 2.0, y + box.height, borderStyleToLineStyle borders.Right.Style))
-        if borders.Bottom.Style <> BoxModel.NoBorder && bB > 0.0 then
-            if borders.Bottom.Style = BoxModel.Solid then
-                ops.Add(SetFillColor borders.Bottom.Color)
-                ops.Add(FillRect(x, y + box.height - bB, box.width, bB))
-            else
-                ops.Add(SetStrokeColor borders.Bottom.Color)
-                ops.Add(SetLineWidth bB)
-                ops.Add(DrawLine(x, y + box.height - bB / 2.0, x + box.width, y + box.height - bB / 2.0, borderStyleToLineStyle borders.Bottom.Style))
-        if borders.Left.Style <> BoxModel.NoBorder && bL > 0.0 then
-            if borders.Left.Style = BoxModel.Solid then
-                ops.Add(SetFillColor borders.Left.Color)
-                ops.Add(FillRect(x, y, bL, box.height))
-            else
-                ops.Add(SetStrokeColor borders.Left.Color)
-                ops.Add(SetLineWidth bL)
-                ops.Add(DrawLine(x + bL / 2.0, y, x + bL / 2.0, y + box.height, borderStyleToLineStyle borders.Left.Style))
+        let hasRadius = getCornerRadii style |> Option.isSome
+        let allSolid = borders.Top.Style = BoxModel.Solid && borders.Right.Style = BoxModel.Solid && borders.Bottom.Style = BoxModel.Solid && borders.Left.Style = BoxModel.Solid
+        let uniformWidth = bT = bR && bR = bB && bB = bL && bT > 0.0
+        let uniformColor = borders.Top.Color = borders.Right.Color && borders.Right.Color = borders.Bottom.Color && borders.Bottom.Color = borders.Left.Color
+
+        if hasRadius && allSolid && uniformWidth && uniformColor then
+            // Uniform solid border with radius: draw as a single stroked round rect
+            let r = match getCornerRadii style with Some (tl, _, _, _) -> tl | None -> 0.0
+            ops.Add(SetStrokeColor borders.Top.Color)
+            ops.Add(SetLineWidth bT)
+            let half = bT / 2.0
+            ops.Add(StrokeRoundRect(x + half, y + half, box.width - bT, box.height - bT, max 0.0 (r - half)))
+        else
+            // Per-side border drawing (no radius support for mixed borders)
+            if borders.Top.Style <> BoxModel.NoBorder && bT > 0.0 then
+                if borders.Top.Style = BoxModel.Solid then
+                    ops.Add(SetFillColor borders.Top.Color)
+                    ops.Add(FillRect(x, y, box.width, bT))
+                else
+                    ops.Add(SetStrokeColor borders.Top.Color)
+                    ops.Add(SetLineWidth bT)
+                    ops.Add(DrawLine(x, y + bT / 2.0, x + box.width, y + bT / 2.0, borderStyleToLineStyle borders.Top.Style))
+            if borders.Right.Style <> BoxModel.NoBorder && bR > 0.0 then
+                if borders.Right.Style = BoxModel.Solid then
+                    ops.Add(SetFillColor borders.Right.Color)
+                    ops.Add(FillRect(x + box.width - bR, y, bR, box.height))
+                else
+                    ops.Add(SetStrokeColor borders.Right.Color)
+                    ops.Add(SetLineWidth bR)
+                    ops.Add(DrawLine(x + box.width - bR / 2.0, y, x + box.width - bR / 2.0, y + box.height, borderStyleToLineStyle borders.Right.Style))
+            if borders.Bottom.Style <> BoxModel.NoBorder && bB > 0.0 then
+                if borders.Bottom.Style = BoxModel.Solid then
+                    ops.Add(SetFillColor borders.Bottom.Color)
+                    ops.Add(FillRect(x, y + box.height - bB, box.width, bB))
+                else
+                    ops.Add(SetStrokeColor borders.Bottom.Color)
+                    ops.Add(SetLineWidth bB)
+                    ops.Add(DrawLine(x, y + box.height - bB / 2.0, x + box.width, y + box.height - bB / 2.0, borderStyleToLineStyle borders.Bottom.Style))
+            if borders.Left.Style <> BoxModel.NoBorder && bL > 0.0 then
+                if borders.Left.Style = BoxModel.Solid then
+                    ops.Add(SetFillColor borders.Left.Color)
+                    ops.Add(FillRect(x, y, bL, box.height))
+                else
+                    ops.Add(SetStrokeColor borders.Left.Color)
+                    ops.Add(SetLineWidth bL)
+                    ops.Add(DrawLine(x + bL / 2.0, y, x + bL / 2.0, y + box.height, borderStyleToLineStyle borders.Left.Style))
 
         // Outline (drawn outside the border, doesn't affect layout)
         match style.OutlineStyle, style.OutlineWidth, style.OutlineColor with

@@ -625,8 +625,8 @@ let main argv =
             |> Option.defaultValue "renders"
         try IO.Directory.CreateDirectory(outDir) |> ignore with _ -> ()
 
-        let width = 1024
-        let height = 768
+        let width = 1920
+        let height = 1080
 
         // Init image decoder for browse mode (sync so images load before render)
         try Platform.ImageDecode.init ignore
@@ -743,13 +743,13 @@ let main argv =
                         let fullPath = System.IO.Path.GetFullPath(arg)
                         System.Uri(fullPath).AbsoluteUri, System.IO.File.ReadAllText(fullPath)
                 // First pass: triggers async image decodes
-                App.Sim.SimRunner.renderOnceWithBase html 1024 768 baseUrl |> ignore
+                App.Sim.SimRunner.renderOnceWithBase html 1920 1080 baseUrl |> ignore
                 // Wait for decodes to complete
                 Threading.Thread.Sleep(2000)
                 // Second pass: images are now in cache
-                let fb = App.Sim.SimRunner.renderOnceWithBase html 1024 768 baseUrl
+                let fb = App.Sim.SimRunner.renderOnceWithBase html 1920 1080 baseUrl
                 App.Sim.ImageCompare.writePng outPath fb
-                printfn "Wrote %s (%dx%d)" outPath 1024 768
+                printfn "Wrote %s (%dx%d)" outPath 1920 1080
             with ex ->
                 eprintfn "Error rendering %s: %s" arg ex.Message
         0

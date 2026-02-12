@@ -305,7 +305,7 @@ let private matchesAttrSelector (node: DomNode) (attrSel: AttrSelector) : bool =
         | AttrOperator.Contains ->
             match attrSel.Value with
             | Some expected ->
-                value.Split(' ')
+                value.Split([|' '; '\n'; '\r'; '\t'|], System.StringSplitOptions.RemoveEmptyEntries)
                 |> Array.contains expected
             | None -> false
         | AttrOperator.StartsWith ->
@@ -361,7 +361,7 @@ let private matchesSimpleSelector (node: DomNode) (selector: SimpleSelector) : b
     | Class className ->
         match getAttr node "class" with
         | Some classList ->
-            classList.Split(' ')
+            classList.Split([|' '; '\n'; '\r'; '\t'|], System.StringSplitOptions.RemoveEmptyEntries)
             |> Array.contains className
         | None -> false
 
@@ -476,7 +476,7 @@ let getElementsByClassName (root: DomNode) (className: string) : DomNode list =
         let hit = match node.kind with
                   | ElementNode (_, attrs, _, _) ->
                       match Map.tryFind "class" attrs with
-                      | Some cls when cls.Split(' ') |> Array.contains className -> [node]
+                      | Some cls when cls.Split([|' '; '\n'; '\r'; '\t'|], System.StringSplitOptions.RemoveEmptyEntries) |> Array.contains className -> [node]
                       | _ -> []
                   | _ -> []
         hit @ (node.children |> List.collect collect)

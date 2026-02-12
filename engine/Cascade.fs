@@ -295,7 +295,7 @@ let matchesSimpleSelector (elem: Element) (interactiveState: MutableDom.Interact
     | CssParser.SElement tag -> matchesSimple elem tag
     | CssParser.SClass cls ->
         match Dom.Node.attr "class" elem with
-        | Some classAttr -> classAttr.Split(' ') |> Array.contains cls
+        | Some classAttr -> classAttr.Split([|' '; '\n'; '\r'; '\t'|], System.StringSplitOptions.RemoveEmptyEntries) |> Array.contains cls
         | None -> false
     | CssParser.SId id ->
         match Dom.Node.attr "id" elem with
@@ -333,7 +333,7 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
     | Element tag -> matchesSimple elem tag
     | Class cls ->
         match Dom.Node.attr "class" elem with
-        | Some classAttr -> classAttr.Split(' ') |> Array.contains cls
+        | Some classAttr -> classAttr.Split([|' '; '\n'; '\r'; '\t'|], System.StringSplitOptions.RemoveEmptyEntries) |> Array.contains cls
         | None -> false
     | Id id ->
         match Dom.Node.attr "id" elem with
@@ -978,6 +978,10 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
             let mutable color = None
 
             for part in parts do
+                if part.StartsWith("var(") then
+                    // CSS variable reference - preserve as Keyword for later var() resolution
+                    color <- Some (Keyword part)
+                else
                 // Try parsing as length
                 match parseLengthFromString part with
                 | Some len -> width <- Some len

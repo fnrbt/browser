@@ -197,9 +197,9 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
                 let marginR = child.style.BoxModel.Margin.Right + child.style.BoxModel.Padding.Right + child.style.BoxModel.Border.Right.Width
                 let inner = flattenInlineContent child.children
                 let spacer w = { child with tag = "text"; text = Some ""; width = w; height = 0.0; children = [] }
-                (if marginL > 0.0 then [spacer marginL] else [])
+                (if marginL <> 0.0 then [spacer marginL] else [])
                 @ inner
-                @ (if marginR > 0.0 then [spacer marginR] else [])
+                @ (if marginR <> 0.0 then [spacer marginR] else [])
         else
             [child])
 
@@ -551,7 +551,15 @@ let layoutInlineFormattingContextWithFloats
                     | Some va when va = Browser.Style.Bottom -> line.Height - child.height
                     | Some va when va = Browser.Style.Middle -> (line.Height - child.height) / 2.0
                     | _ -> line.Baseline - baseline  // Baseline alignment (default)
-                let positioned = { child with x = padding.Left + leftOffset + xOffset; y = lineY + yOffset }
+                // Apply position: relative offsets
+                let (relX, relY) =
+                    match child.style.Position with
+                    | Relative | Sticky ->
+                        let l = child.style.Left |> Option.defaultValue 0.0
+                        let t = child.style.Top |> Option.defaultValue 0.0
+                        (l, t)
+                    | _ -> (0.0, 0.0)
+                let positioned = { child with x = padding.Left + leftOffset + xOffset + relX; y = lineY + yOffset + relY }
                 positionedItems.Add(positioned)
             | LineBreak -> ()
 
