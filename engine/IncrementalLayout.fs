@@ -148,7 +148,24 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
             let text = child.text |> Option.defaultValue ""
             let whiteSpace = TextLayout.parseWhiteSpace child.style.WhiteSpace
             match whiteSpace with
-            | TextLayout.Normal | TextLayout.Nowrap ->
+            | TextLayout.Nowrap ->
+                // Collapse whitespace but keep as a single box (no wrapping)
+                let words = text.Split([|' '; '\t'; '\n'; '\r'|], System.StringSplitOptions.RemoveEmptyEntries)
+                if words.Length = 0 then
+                    if text.Length > 0 then [spaceSignal child]
+                    elif child.width > 0.0 then [child]
+                    else []
+                else
+                    let hasLeadingSpace = text.Length > 0 && System.Char.IsWhiteSpace(text.[0])
+                    let hasTrailingSpace = text.Length > 0 && System.Char.IsWhiteSpace(text.[text.Length - 1])
+                    let collapsed = System.String.Join(" ", words)
+                    let (mw, mh) = measureText child.style collapsed 100000.0
+                    let result = ResizeArray<MLayoutBox>()
+                    if hasLeadingSpace then result.Add(spaceSignal child)
+                    result.Add({ child with text = Some collapsed; width = mw; height = mh })
+                    if hasTrailingSpace then result.Add(spaceSignal child)
+                    result |> List.ofSeq
+            | TextLayout.Normal ->
                 let words = text.Split([|' '; '\t'; '\n'; '\r'|], System.StringSplitOptions.RemoveEmptyEntries)
                 if words.Length = 0 then
                     // Whitespace-only text node — emit as zero-width space signal
