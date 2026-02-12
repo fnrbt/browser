@@ -153,6 +153,7 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
                 if words.Length = 0 then
                     // Whitespace-only text node — emit as zero-width space signal
                     if text.Length > 0 then [spaceSignal child]
+                    elif child.width > 0.0 then [child]  // Preserve margin spacer nodes
                     else []
                 else
                     let hasLeadingSpace = text.Length > 0 && System.Char.IsWhiteSpace(text.[0])
@@ -167,8 +168,14 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
                     result |> List.ofSeq
             | _ -> [child]  // Pre/pre-wrap: keep as-is for whitespace preservation
         elif child.style.Display = Style.Inline && not child.children.IsEmpty && child.tag <> "br" then
-            // Flatten inline container: extract children recursively
-            flattenInlineContent child.children
+            // Flatten inline container: extract children recursively, preserving margins
+            let marginL = child.style.BoxModel.Margin.Left + child.style.BoxModel.Padding.Left + child.style.BoxModel.Border.Left.Width
+            let marginR = child.style.BoxModel.Margin.Right + child.style.BoxModel.Padding.Right + child.style.BoxModel.Border.Right.Width
+            let inner = flattenInlineContent child.children
+            let spacer w = { child with tag = "text"; text = Some ""; width = w; height = 0.0; children = [] }
+            (if marginL > 0.0 then [spacer marginL] else [])
+            @ inner
+            @ (if marginR > 0.0 then [spacer marginR] else [])
         else
             [child])
 
