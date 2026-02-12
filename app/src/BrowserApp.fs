@@ -112,6 +112,38 @@ let private httpClient = lazy (
     c.DefaultRequestHeaders.UserAgent.ParseAdd("BrowserBrowser/1.0")
     c)
 
+/// Resolve @import url("...") directives by fetching and inlining the imported CSS.
+/// Returns CSS with @import lines replaced by fetched content. Max 3 levels of nesting.
+/// Skips imports with media queries requiring dark mode or high contrast.
+let rec private resolveImports (cssText: string) (baseUrl: string) (depth: int) : string =
+    if depth > 3 then cssText
+    else
+        let importRe = System.Text.RegularExpressions.Regex("""@import\s+url\(["']?([^"')]+)["']?\)([^;]*);""")
+        let mutable result = cssText
+        let mutable m = importRe.Match(result)
+        while m.Success do
+            let url = m.Groups.[1].Value.Trim()
+            let mediaQuery = m.Groups.[2].Value.Trim().ToLower()
+            // Skip imports with dark-mode or high-contrast media queries
+            let shouldSkip =
+                mediaQuery.Contains("prefers-color-scheme: dark") ||
+                mediaQuery.Contains("prefers-contrast: more")
+            let imported =
+                if shouldSkip then ""
+                else
+                    let resolvedUrl =
+                        if Browser.UrlResolver.isAbsoluteUrl url then url
+                        else Browser.UrlResolver.resolve baseUrl url
+                    try
+                        if Browser.UrlResolver.isHttpUrl resolvedUrl then
+                            let css = httpClient.Value.GetStringAsync(resolvedUrl).Result
+                            resolveImports css resolvedUrl (depth + 1)
+                        else ""
+                    with _ -> ""
+            result <- result.Substring(0, m.Index) + imported + result.Substring(m.Index + m.Length)
+            m <- importRe.Match(result, m.Index + imported.Length)
+        result
+
 /// Extract <title> text from HTML string, fallback to URL
 let private pageTitle (html: string) (url: string) : string =
     let lower = html.AsSpan()
@@ -204,10 +236,12 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                     if Browser.UrlResolver.isAbsoluteUrl href then href
                     else Browser.UrlResolver.resolve baseUrl href
                 try
-                    if Browser.UrlResolver.isHttpUrl resolvedHref then
-                        httpClient.Value.GetStringAsync(resolvedHref).Result
-                    else
-                        IO.File.ReadAllText(resolvedHref)
+                    let css =
+                        if Browser.UrlResolver.isHttpUrl resolvedHref then
+                            httpClient.Value.GetStringAsync(resolvedHref).Result
+                        else
+                            IO.File.ReadAllText(resolvedHref)
+                    resolveImports css resolvedHref 0
                 with ex ->
                     eprintfn "[css] Failed to fetch stylesheet %s: %s" resolvedHref ex.Message
                     "")

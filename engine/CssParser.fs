@@ -1810,10 +1810,16 @@ and private parseStyleSheetItem state =
     | Some (TAtKeyword "keyframes") | Some (TAtKeyword "-webkit-keyframes") ->
         ParserCombinators.advance state |> ignore
         Some (parseKeyframesRule state)
-    | Some (TAtKeyword _) ->
+    | Some (TAtKeyword name) ->
         // Skip other @-rules
         ParserCombinators.advance state |> ignore
-        skipUntil state TRBrace
+        // @charset, @import, @namespace are semicolon-terminated (no block)
+        // Other at-rules (@supports, @font-face, etc.) are brace-terminated
+        match name with
+        | "charset" | "import" | "namespace" | "layer" ->
+            skipUntil state TSemi
+        | _ ->
+            skipUntil state TRBrace
         None
     | Some TRBrace | Some TEof ->
         None
