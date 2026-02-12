@@ -140,11 +140,6 @@ type KeyframesRule = {
     Keyframes: Keyframe list
 }
 
-type MediaRule = {
-    Query: string
-    Rules: Rule list
-}
-
 type FontFaceRule = {
     Declarations: Declaration list
 }
@@ -154,24 +149,9 @@ type ImportRule = {
     MediaQuery: string option
 }
 
-type SupportsRule = {
-    Condition: string
-    Rules: Rule list
-}
-
 type PageRule = {
     Selector: string option
     Declarations: Declaration list
-}
-
-type LayerRule = {
-    Name: string option
-    Rules: Rule list
-}
-
-type ContainerRule = {
-    Query: string
-    Rules: Rule list
 }
 
 type PropertyRule = {
@@ -179,13 +159,31 @@ type PropertyRule = {
     Declarations: Declaration list
 }
 
-type ScopeRule = {
+// MediaRule and StyleSheetItem are mutually recursive:
+// MediaRule contains StyleSheetItem list (for nested @media etc.)
+// StyleSheetItem has a MediaRule case.
+type MediaRule = {
+    Query: string
+    Items: StyleSheetItem list
+}
+and SupportsRule = {
+    Condition: string
+    Items: StyleSheetItem list
+}
+and LayerRule = {
+    Name: string option
+    Items: StyleSheetItem list
+}
+and ContainerRule = {
+    Query: string
+    Items: StyleSheetItem list
+}
+and ScopeRule = {
     Root: string option
     Limit: string option
-    Rules: Rule list
+    Items: StyleSheetItem list
 }
-
-type StyleSheetItem =
+and StyleSheetItem =
     | NormalRule of Rule
     | KeyframesRule of KeyframesRule
     | MediaRule of MediaRule
@@ -1766,10 +1764,40 @@ and private parseMediaRule state =
         |> String.concat " "
 
     expect state TLBrace
-    let rules = manyUntil state TRBrace parseRule
+    // Parse items inside @media block using the same top-level parser,
+    // so nested @media and other @-rules are handled recursively.
+    let items = ResizeArray<StyleSheetItem>()
+    while not (check state TRBrace) && not (check state TEof) && not (ParserCombinators.atEnd state) do
+        let posBefore = state.Pos
+        try
+            match parseStyleSheetItem state with
+            | Some item -> items.Add(item)
+            | None -> ()
+        with _ ->
+            // Error recovery: skip one rule
+            let mutable depth = 0
+            let mutable found = false
+            while not found do
+                match ParserCombinators.peek state with
+                | None | Some TEof -> found <- true
+                | Some TLBrace ->
+                    ParserCombinators.advance state |> ignore
+                    depth <- depth + 1
+                | Some TRBrace ->
+                    if depth > 0 then
+                        ParserCombinators.advance state |> ignore
+                        depth <- depth - 1
+                        if depth = 0 then found <- true
+                    else
+                        found <- true // Don't consume - might be our closing }
+                | _ ->
+                    ParserCombinators.advance state |> ignore
+        // Ensure progress
+        if state.Pos = posBefore then
+            ParserCombinators.advance state |> ignore
     expect state TRBrace
 
-    MediaRule { Query = query.Trim(); Rules = rules }
+    MediaRule { Query = query.Trim(); Items = List.ofSeq items }
 
 and private parseKeyframesRule state =
     let name = match ParserCombinators.advance state with
@@ -1821,7 +1849,7 @@ and private parseStyleSheetItem state =
         | _ ->
             skipUntil state TRBrace
         None
-    | Some TRBrace | Some TEof ->
+    | Some TRBrace | Some TEof | None ->
         None
     | _ ->
         Some (NormalRule (parseRule state))
@@ -1831,14 +1859,34 @@ let parse (css: string) : StyleSheet =
         let tokens = tokenize css
         let state = create tokens
         let items = ResizeArray<StyleSheetItem>()
-        while not (check state TEof) do
+        while not (check state TEof) && not (ParserCombinators.atEnd state) do
             try
                 match parseStyleSheetItem state with
                 | Some item -> items.Add(item)
                 | None -> ()
             with _ ->
-                // Error recovery: skip to end of current rule block
-                skipUntil state TRBrace
+                // Error recovery: skip the current rule.
+                // If the error happened before '{' was consumed, we need to
+                // skip the selector tokens, the '{', and the block body.
+                // If the error happened after '{', we just need the closing '}'.
+                // Track depth so nested {} inside the block are handled correctly.
+                let mutable depth = 0
+                let mutable found = false
+                while not found do
+                    match ParserCombinators.peek state with
+                    | None | Some TEof -> found <- true
+                    | Some TLBrace ->
+                        ParserCombinators.advance state |> ignore
+                        depth <- depth + 1
+                    | Some TRBrace ->
+                        ParserCombinators.advance state |> ignore
+                        if depth > 0 then
+                            depth <- depth - 1
+                            if depth = 0 then found <- true
+                        else
+                            found <- true
+                    | _ ->
+                        ParserCombinators.advance state |> ignore
         items |> Seq.filter (function
             | NormalRule r when List.isEmpty r.Selectors -> false
             | NormalRule r when r.Declarations |> List.forall (fun d -> d.Property = "") -> false

@@ -680,26 +680,19 @@ let evaluateMediaQuery (query: string) (viewportWidth: float) (viewportHeight: f
         // Empty query or "screen" alone - always matches
         q = "" || q = "all"
 
-/// Match stylesheet rules against element (with optional interactive state and sibling context)
-let matchRules (stylesheet: StyleSheet) (elem: Element) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (viewportWidth: float) (viewportHeight: float) : MatchedDecl list =
-    stylesheet
-    |> List.collect (function
+/// Recursively flatten StyleSheetItems into Rules, evaluating @media queries
+let rec flattenRules (viewportWidth: float) (viewportHeight: float) (items: StyleSheetItem list) : Rule list =
+    items |> List.collect (function
         | CssParser.NormalRule rule -> [rule]
         | CssParser.MediaRule mediaRule ->
-            // Evaluate media query
             if evaluateMediaQuery mediaRule.Query viewportWidth viewportHeight then
-                mediaRule.Rules
-            else
-                []
-        | CssParser.KeyframesRule _ -> []  // TODO: implement animations
-        | CssParser.FontFaceRule _ -> []  // TODO: implement custom fonts
-        | CssParser.ImportRule _ -> []  // TODO: implement imports
-        | CssParser.SupportsRule _ -> []  // TODO: implement feature queries
-        | CssParser.PageRule _ -> []  // TODO: implement print styles
-        | CssParser.LayerRule _ -> []  // TODO: implement cascade layers
-        | CssParser.ContainerRule _ -> []  // TODO: implement container queries
-        | CssParser.PropertyRule _ -> []  // TODO: implement custom properties
-        | CssParser.ScopeRule _ -> [])  // TODO: implement scoping
+                flattenRules viewportWidth viewportHeight mediaRule.Items
+            else []
+        | _ -> [])
+
+/// Match stylesheet rules against element (with optional interactive state and sibling context)
+let matchRules (stylesheet: StyleSheet) (elem: Element) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (viewportWidth: float) (viewportHeight: float) : MatchedDecl list =
+    flattenRules viewportWidth viewportHeight stylesheet
     |> List.mapi (fun ruleIdx rule ->
         // Check if any selector matches
         let matched = rule.Selectors |> List.tryFind (matches elem interactiveState siblingCtx matchCtx)
@@ -763,24 +756,22 @@ let matchRulesIndexed (indexed: IndexedStylesheet) (elem: Element) (interactiveS
     // Process media rules (need runtime evaluation)
     let mediaDecls =
         indexed.MediaRules
-        |> List.collect (function
-            | CssParser.MediaRule mediaRule when evaluateMediaQuery mediaRule.Query viewportWidth viewportHeight ->
-                mediaRule.Rules
-                |> List.collect (fun rule ->
-                    let matched = rule.Selectors |> List.tryFind (matches elem interactiveState siblingCtx matchCtx)
-                    match matched with
-                    | Some selector ->
-                        let spec = specificity selector
-                        rule.Declarations
-                        |> List.mapi (fun declIdx decl ->
-                            {
-                                Property = decl.Property
-                                Value = decl.Value
-                                Specificity = spec
-                                Order = 100000 + declIdx  // Media rules come after normal rules
-                            })
-                    | None -> [])
-            | _ -> [])
+        |> List.collect (fun item ->
+            flattenRules viewportWidth viewportHeight [item])
+        |> List.collect (fun rule ->
+            let matched = rule.Selectors |> List.tryFind (matches elem interactiveState siblingCtx matchCtx)
+            match matched with
+            | Some selector ->
+                let spec = specificity selector
+                rule.Declarations
+                |> List.mapi (fun declIdx decl ->
+                    {
+                        Property = decl.Property
+                        Value = decl.Value
+                        Specificity = spec
+                        Order = 100000 + declIdx  // Media rules come after normal rules
+                    })
+            | None -> [])
 
     // Match candidate rules against element
     let normalDecls =
@@ -3135,23 +3126,7 @@ let rec baseMatches (elem: Element) (selector: Selector) : bool =
 let computePseudoElementStyle (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Element) (parentComputed: Map<string, Value>) (pseudoElem: CssParser.PseudoElement) : Style.Style option =
     // Match rules where selector has the target pseudo-element
     let pseudoDecls =
-        stylesheet
-        |> List.collect (function
-            | CssParser.NormalRule rule -> [rule]
-            | CssParser.MediaRule mediaRule ->
-                if evaluateMediaQuery mediaRule.Query ctx.ViewportWidth ctx.ViewportHeight then
-                    mediaRule.Rules
-                else
-                    []
-            | CssParser.KeyframesRule _ -> []
-            | CssParser.FontFaceRule _ -> []
-            | CssParser.ImportRule _ -> []
-            | CssParser.SupportsRule _ -> []
-            | CssParser.PageRule _ -> []
-            | CssParser.LayerRule _ -> []
-            | CssParser.ContainerRule _ -> []
-            | CssParser.PropertyRule _ -> []
-            | CssParser.ScopeRule _ -> [])
+        flattenRules ctx.ViewportWidth ctx.ViewportHeight stylesheet
         |> List.mapi (fun ruleIdx rule ->
             rule.Selectors
             |> List.tryPick (fun selector ->

@@ -10,7 +10,7 @@ type ParserState<'Token> = {
 let create tokens =
     { Tokens = Array.ofList tokens; Pos = 0 }
 
-let private atEnd state =
+let atEnd state =
     state.Pos >= state.Tokens.Length
 
 let peek state =
@@ -45,15 +45,23 @@ let expect state tok =
 let manyUntil state stop parseItem =
     let mutable items = []
     while not (check state stop) && not (atEnd state) do
+        let posBefore = state.Pos
         items <- parseItem state :: items
+        // If parser made no progress, advance one token to avoid infinite loops
+        if state.Pos = posBefore then
+            advance state |> ignore
     List.rev items
 
 /// Parse separated list until stop token
 let sepByUntil state stop sep parseItem =
     let mutable items = []
     while not (check state stop) && not (atEnd state) do
+        let posBefore = state.Pos
         items <- parseItem state :: items
         if not (check state stop) then expect state sep
+        // If parser made no progress, advance one token to avoid infinite loops
+        if state.Pos = posBefore then
+            advance state |> ignore
     List.rev items
 
 /// Parse between delimiters

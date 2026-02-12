@@ -276,7 +276,6 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
             let (layoutBox, newCache) =
                 Browser.IncrementalLayout.layoutRoot
                     domRoot (float width) (float height) state.Stylesheet ctx state.LayoutCache stats
-
             state.LayoutRoot <- Some layoutBox
             state.LayoutCache <- newCache
             state.ContentHeight <- layoutBox.height
