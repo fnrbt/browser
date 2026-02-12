@@ -194,6 +194,7 @@ let rec translate (ops: DrawOp list) : Renderer.Cmd list =
 
     // For nested clip/layer tracking
     let clipStack = System.Collections.Generic.Stack<ResizeArray<Renderer.Cmd>>()
+    let clipShapeStack = System.Collections.Generic.Stack<R.PathSeg list>()
     let layerStack = System.Collections.Generic.Stack<ResizeArray<Renderer.Cmd> * DrawOp.Filter list>()
 
     // Transform tracking: stack of (transform, commandBuffer) for Save/Restore pairs with transforms
@@ -283,21 +284,24 @@ let rec translate (ops: DrawOp list) : Renderer.Cmd list =
         | SetOpacity opacity ->
             state.Opacity <- opacity
 
-        | SaveClip(_x, _y, _w, _h) ->
+        | SaveClip(x, y, w, h) ->
             let inner = ResizeArray<Renderer.Cmd>()
             clipStack.Push(inner)
+            clipShapeStack.Push(rectPath x y w h)
             stateStack.Push(copyState state)
 
-        | SaveClipPath _pathData ->
+        | SaveClipPath pathData ->
             let inner = ResizeArray<Renderer.Cmd>()
             clipStack.Push(inner)
+            clipShapeStack.Push(parseSvgPath pathData)
             stateStack.Push(copyState state)
 
         | RestoreClip ->
             if clipStack.Count > 0 then
                 let inner = clipStack.Pop()
+                let clipPath = if clipShapeStack.Count > 0 then clipShapeStack.Pop() else rectPath 0.0 0.0 99999.0 99999.0
                 let clipCmds = Seq.toList inner
-                emit (Renderer.Cmd.Clip(rectPath 0.0 0.0 99999.0 99999.0, R.NonZero, clipCmds))
+                emit (Renderer.Cmd.Clip(clipPath, R.NonZero, clipCmds))
                 if stateStack.Count > 0 then
                     let s = stateStack.Pop()
                     state.FillColor <- s.FillColor
@@ -497,11 +501,13 @@ let rec translate (ops: DrawOp list) : Renderer.Cmd list =
             let inner = ResizeArray<Renderer.Cmd>()
             layerStack.Push(inner, filters)
             clipStack.Push(inner)
+            clipShapeStack.Push(rectPath 0.0 0.0 99999.0 99999.0)
 
         | SaveLayerWithBlur blurRadius ->
             let inner = ResizeArray<Renderer.Cmd>()
             layerStack.Push(inner, [DrawOp.FilterBlur blurRadius])
             clipStack.Push(inner)
+            clipShapeStack.Push(rectPath 0.0 0.0 99999.0 99999.0)
 
         | FillPathWithPattern(pathData, fillRule, patternOps, patternWidth, patternHeight) ->
             let segs = parseSvgPath pathData
@@ -517,6 +523,7 @@ let rec translate (ops: DrawOp list) : Renderer.Cmd list =
             if layerStack.Count > 0 then
                 let (inner, filters) = layerStack.Pop()
                 if clipStack.Count > 0 then clipStack.Pop() |> ignore
+                if clipShapeStack.Count > 0 then clipShapeStack.Pop() |> ignore
                 let rendererFilters = filters |> List.map toFilter
                 emit (Renderer.Cmd.Filtered(rendererFilters, Seq.toList inner))
 
