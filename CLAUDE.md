@@ -1,0 +1,29 @@
+# Architecture Rules
+
+## COMPILE/RUNTIME SEPARATION — NAMES ARE OPAQUE
+
+**ALL names are opaque to the compiler.** The compiler MUST NOT inspect, match, or branch on:
+
+- Property names (e.g. "call", "apply", "bind", "toString")
+- Variable names (e.g. "Object", "Array", "Math", "Promise")
+- Method names
+- Global names
+- ANY string identifier to decide what code to emit
+
+Names are meaningless to the compiler. The compiler emits generic IR for property access, function calls, and variable lookup. It does not know and must not care what any name resolves to at runtime.
+
+### Wrong (DO NOT DO THIS)
+- `| ECall(EProperty(obj, "call"), args) ->` — matching a property name
+- `| ECall(EProperty(EVar "Object", "keys"), args) ->` — matching a global + property name
+- `| EVar "Math" ->` — matching a variable name
+- Any pattern that inspects a string to decide compilation behavior
+
+### Right
+- Implement behavior in runtime (builtins, prelude JS code calling `__` builtins)
+- Let the existing generic method dispatch in the compiler handle it
+- The compiler emits the same IR regardless of what the name is
+
+### When adding new JS features
+1. Define the behavior in runtime (builtins, prelude JS code calling `__` builtins)
+2. The existing generic compiler codegen handles it automatically
+3. NEVER add special-case pattern matches in the compiler for specific names
