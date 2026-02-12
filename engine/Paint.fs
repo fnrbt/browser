@@ -765,7 +765,9 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             | Some url when Browser.ImageLoader.isSvgUrl url ->
                 // SVG background image: render through our SVG pipeline
                 match Browser.ImageLoader.loadSvgContent url with
-                | Ok svgText -> ops.AddRange(renderSvgImage svgText x y box.width box.height)
+                | Ok svgText ->
+                    let svgOps = renderSvgImage svgText x y box.width box.height
+                    ops.AddRange(svgOps)
                 | Error _ -> ()
             | Some url ->
                 match Browser.ImageLoader.loadImage url with
@@ -1640,9 +1642,11 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
 
     // Paint children (unless ruby already handled them)
     if not rubyHandled then
+        // SVG elements that applied their own transform use local coordinates for children
+        let (childAbsX, childAbsY) = if appliedSvgTransform then (0.0, 0.0) else (x, y)
         let mutable idx = 0
         for child in box.children do
-            ops.AddRange(paintBoxWithContext x y child (Some box.tag) idx childSvgCtx)
+            ops.AddRange(paintBoxWithContext childAbsX childAbsY child (Some box.tag) idx childSvgCtx)
             idx <- idx + 1
 
     // Restore scroll offset
@@ -1759,7 +1763,9 @@ do renderSvgImageImpl <- Some (fun svgText x y w h ->
                 else box.children |> List.tryPick findSvg
             match findSvg rootBox with
             | Some svgBox ->
-                let svgBox = { svgBox with x = 0.0; y = 0.0; width = w; height = h }
+                // Override both box dimensions and SVG width/height attributes to match target size
+                let attrs = svgBox.attrs |> Map.add "width" (string w) |> Map.add "height" (string h)
+                let svgBox = { svgBox with x = 0.0; y = 0.0; width = w; height = h; attrs = attrs }
                 [Save; Translate(x, y)] @
                 paintBoxWithContext 0.0 0.0 svgBox None 0 emptySvgCtx @
                 [Restore]

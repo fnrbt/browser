@@ -942,23 +942,9 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
                 else None
 
         let parseColorFromString (s: string) : Value option =
-            if s.StartsWith("#") then
-                let hex = s.TrimStart('#')
-                try
-                    match hex.Length with
-                    | 3 ->
-                        let r = System.Convert.ToByte(hex.Substring(0, 1) + hex.Substring(0, 1), 16)
-                        let g = System.Convert.ToByte(hex.Substring(1, 1) + hex.Substring(1, 1), 16)
-                        let b = System.Convert.ToByte(hex.Substring(2, 1) + hex.Substring(2, 1), 16)
-                        Some (Color (r, g, b, 255uy))
-                    | 6 ->
-                        let r = System.Convert.ToByte(hex.Substring(0, 2), 16)
-                        let g = System.Convert.ToByte(hex.Substring(2, 2), 16)
-                        let b = System.Convert.ToByte(hex.Substring(4, 2), 16)
-                        Some (Color (r, g, b, 255uy))
-                    | _ -> None
-                with _ -> None
-            else None
+            match CssParser.parseColorValue (s.ToLower()) with
+            | Some (r, g, b, a) -> Some (Color (r, g, b, a))
+            | None -> None
 
         let parseComponents (s: string) =
             let parts = s.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
@@ -977,7 +963,7 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
                     | None ->
                         // Try parsing as border style keyword
                         match part with
-                        | "solid" | "dashed" | "dotted" | "double" -> style <- Some (Keyword part)
+                        | "solid" | "dashed" | "dotted" | "double" | "none" | "hidden" | "groove" | "ridge" | "inset" | "outset" -> style <- Some (Keyword part)
                         | _ -> ()
 
             (width, style, color)
@@ -1848,7 +1834,17 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                     let h = parseLength (Keyword parts.[1])
                     Some (Style.ExplicitSize(w, h))
                 else
-                    None
+                    // Single value like "10px" as keyword string
+                    let w = parseLength (Keyword sizeStr)
+                    match w with
+                    | Some _ -> Some (Style.ExplicitSize(w, None))
+                    | None -> None
+            | Some (Length _ as len) ->
+                // Single length value e.g. background-size: 10px
+                let w = parseLength len
+                match w with
+                | Some _ -> Some (Style.ExplicitSize(w, None))
+                | None -> None
             | _ -> None
         BackgroundPosition =
             match get "background-position" with

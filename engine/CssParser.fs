@@ -629,7 +629,30 @@ let rec private nextToken (state: LexerState) =
         | c when isDigit c ->
             TNumber (readNumber state)
         | c when isIdentStart c ->
-            TIdent (readIdent state)
+            let ident = readIdent state
+            // Handle url() specially: read content as raw URL token
+            if ident.ToLower() = "url" && not (atEnd state) && peek state = '(' then
+                advance state |> ignore  // skip '('
+                // Skip whitespace
+                while not (atEnd state) && System.Char.IsWhiteSpace(peek state) do
+                    advance state |> ignore
+                if not (atEnd state) && (peek state = '"' || peek state = '\'') then
+                    // Quoted URL: read the string, skip to ')'
+                    let urlStr = readString state (peek state)
+                    while not (atEnd state) && peek state <> ')' do
+                        advance state |> ignore
+                    if not (atEnd state) then advance state |> ignore  // skip ')'
+                    TIdent (sprintf "url(\"%s\")" urlStr)
+                else
+                    // Unquoted URL: read until ')'
+                    let urlStart = state.Pos
+                    while not (atEnd state) && peek state <> ')' do
+                        advance state |> ignore
+                    let urlContent = state.Input.Substring(urlStart, state.Pos - urlStart).Trim()
+                    if not (atEnd state) then advance state |> ignore  // skip ')'
+                    TIdent (sprintf "url(\"%s\")" urlContent)
+            else
+                TIdent ident
         | _ ->
             advance state |> ignore
             nextToken state
