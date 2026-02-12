@@ -1671,6 +1671,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         | Some (Keyword "inline") -> Inline
         | Some (Keyword "inline-block") -> InlineBlock
         | Some (Keyword "flex") -> Flex
+        | Some (Keyword "inline-flex") -> InlineFlex
         | Some (Keyword "grid") -> Grid
         | Some (Keyword "table") -> Table
         | Some (Keyword "table-row") -> TableRow

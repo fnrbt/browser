@@ -123,7 +123,7 @@ let rec clearRecomputed (box: MLayoutBox) : MLayoutBox =
 /// Check if a layout box should participate in inline formatting
 let isInlineLevel (box: MLayoutBox) : bool =
     match box.style.Display with
-    | Inline | InlineBlock -> true
+    | Inline | InlineBlock | InlineFlex -> true
     | _ -> box.tag = "text"  // Text nodes are always inline
 
 /// Check if a text node contains only whitespace
@@ -198,7 +198,7 @@ let createsBFC (style: Style.Style) : bool =
     // Table cells create BFC
     style.Display = TableCell ||
     // Flex and Grid containers create BFC
-    style.Display = Flex || style.Display = Grid ||
+    style.Display = Flex || style.Display = InlineFlex || style.Display = Grid ||
     // Overflow other than visible creates BFC
     (style.OverflowX |> Option.exists (fun o -> o <> Visible)) ||
     (style.OverflowY |> Option.exists (fun o -> o <> Visible))
@@ -769,7 +769,7 @@ let rec layoutIncremental
             // For flex row containers, children need intrinsic sizing (not constrained to parent width)
             // This allows flex items to size to their content, then flex algorithm distributes space
             let isFlexRow =
-                style.Display = Flex &&
+                (style.Display = Flex || style.Display = InlineFlex) &&
                 (match style.FlexDirection with Some Column | Some ColumnReverse -> false | _ -> true)
 
             let childAvailWidth =
@@ -798,6 +798,9 @@ let rec layoutIncremental
                     | Some n -> Map.add t (n + 1) acc
                     | None -> Map.add t 1 acc) Map.empty
 
+            // <details> without open attribute: only show <summary> children
+            let isClosedDetails = tag = "details" && not (attrs |> Map.containsKey "open")
+
             let mutable typeIndexMap = Map.empty<string, int>
 
             for (idx, child) in node.children |> List.indexed do
@@ -813,6 +816,11 @@ let rec layoutIncremental
                     Cascade.TypeCount = typeCount
                     Cascade.TagName = childTag
                 }
+                // <details> without open: skip children other than <summary>
+                if isClosedDetails && childTag <> "summary" && childTag <> "#text" then
+                    ()  // Skip this child
+                else
+
                 // Pass current element as ancestor for children
                 let childAncestors = elem :: ancestors
                 let (childBox, newCache) =
