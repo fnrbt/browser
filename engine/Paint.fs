@@ -622,6 +622,16 @@ let private paintRuby (ops: ResizeArray<DrawOp>) (x: float) (y: float) (box: MLa
 
             true  // Ruby was painted
 
+/// Draw a placeholder outline for missing/failed images and iframes
+let drawPlaceholder (ops: ResizeArray<DrawOp>) x y w h =
+    ops.Add(SetStrokeColor (Color.gray 150uy))
+    ops.Add(SetLineWidth 1.0)
+    ops.Add(StrokeRect(x, y, w, h))
+
+/// Parse an SVG attribute as a float, with a default value
+let getSvgFloat (attrs: Map<string, string>) name def =
+    getSvgAttr attrs name |> Option.bind (fun s -> try Some (float s) with _ -> None) |> Option.defaultValue def
+
 /// Paint a layout box at absolute canvas coordinates with optional parent context
 let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (parentTag: string option) (childIndex: int) (svgCtx: SvgContext) : DrawOp list =
     let ops = ResizeArray<DrawOp>()
@@ -1061,9 +1071,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     ops.AddRange(renderSvgImage svgText x y box.width box.height)
                 | Error err ->
                     printfn "SVG load failed: %s" err
-                    ops.Add(SetStrokeColor (Color.gray 150uy))
-                    ops.Add(SetLineWidth 1.0)
-                    ops.Add(StrokeRect(x, y, box.width, box.height))
+                    drawPlaceholder ops x y box.width box.height
             | Some url ->
                 match Browser.ImageLoader.loadImage url with
                 | Ok bitmap ->
@@ -1108,15 +1116,9 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     ops.Add(DrawImage(renderX, renderY, renderW, renderH, bitmap))
                 | Error err ->
                     printfn "Image load failed: %s" err
-                    // Fall back to gray placeholder
-                    ops.Add(SetStrokeColor (Color.gray 150uy))
-                    ops.Add(SetLineWidth 1.0)
-                    ops.Add(StrokeRect(x, y, box.width, box.height))
+                    drawPlaceholder ops x y box.width box.height
             | None ->
-                // No src attribute, draw placeholder
-                ops.Add(SetStrokeColor (Color.gray 150uy))
-                ops.Add(SetLineWidth 1.0)
-                ops.Add(StrokeRect(x, y, box.width, box.height))
+                drawPlaceholder ops x y box.width box.height
 
         | "hr", _ ->
             // Horizontal rule - draw a line
@@ -1169,24 +1171,18 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
 
                 | Error err ->
                     printfn "Iframe load failed: %s" err
-                    // Draw error placeholder
                     ops.Add(SetFillColor (Color.rgb 240uy 240uy 240uy))
                     ops.Add(FillRect(x, y, box.width, box.height))
-                    ops.Add(SetStrokeColor (Color.gray 150uy))
-                    ops.Add(SetLineWidth 1.0)
-                    ops.Add(StrokeRect(x, y, box.width, box.height))
+                    drawPlaceholder ops x y box.width box.height
             | None ->
                 // No src attribute - render fallback content (children) or placeholder
                 if box.children.IsEmpty then
-                    // Draw empty placeholder
-                    ops.Add(SetStrokeColor (Color.gray 150uy))
-                    ops.Add(SetLineWidth 1.0)
-                    ops.Add(StrokeRect(x, y, box.width, box.height))
+                    drawPlaceholder ops x y box.width box.height
                 // Children will be rendered by the normal child rendering loop below
 
         // SVG elements
         | "rect", _ ->
-            let getF name def = getSvgAttr box.attrs name |> Option.bind (fun s -> try Some (float s) with _ -> None) |> Option.defaultValue def
+            let getF name def = getSvgFloat box.attrs name def
             let rx = getF "x" 0.0
             let ry = getF "y" 0.0
             let rw = getF "width" box.width
@@ -1206,7 +1202,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             | _ -> ()
 
         | "circle", _ ->
-            let getF name def = getSvgAttr box.attrs name |> Option.bind (fun s -> try Some (float s) with _ -> None) |> Option.defaultValue def
+            let getF name def = getSvgFloat box.attrs name def
             let cx = getF "cx" (box.width / 2.0)
             let cy = getF "cy" (box.height / 2.0)
             let r = getF "r" (min box.width box.height / 2.0)
@@ -1225,7 +1221,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             | _ -> ()
 
         | "ellipse", _ ->
-            let getF name def = getSvgAttr box.attrs name |> Option.bind (fun s -> try Some (float s) with _ -> None) |> Option.defaultValue def
+            let getF name def = getSvgFloat box.attrs name def
             let cx = getF "cx" (box.width / 2.0)
             let cy = getF "cy" (box.height / 2.0)
             let rx = getF "rx" (box.width / 2.0)
@@ -1245,7 +1241,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             | _ -> ()
 
         | "line", _ ->
-            let getF name def = getSvgAttr box.attrs name |> Option.bind (fun s -> try Some (float s) with _ -> None) |> Option.defaultValue def
+            let getF name def = getSvgFloat box.attrs name def
             let x1 = getF "x1" 0.0
             let y1 = getF "y1" 0.0
             let x2 = getF "x2" box.width
@@ -1258,7 +1254,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             ops.Add(DrawLine(x + x1, y + y1, x + x2, y + y2, DrawOp.Solid))
 
         | "polyline", _ ->
-            let getF name def = getSvgAttr box.attrs name |> Option.bind (fun s -> try Some (float s) with _ -> None) |> Option.defaultValue def
+            let getF name def = getSvgFloat box.attrs name def
             match box.attrs.TryFind "points" with
             | Some pointsStr ->
                 let points = parseSvgPoints pointsStr |> List.map (fun (px, py) -> (x + px, y + py))
@@ -1271,7 +1267,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             | None -> ()
 
         | "polygon", _ ->
-            let getF name def = getSvgAttr box.attrs name |> Option.bind (fun s -> try Some (float s) with _ -> None) |> Option.defaultValue def
+            let getF name def = getSvgFloat box.attrs name def
             match box.attrs.TryFind "points" with
             | Some pointsStr ->
                 let points = parseSvgPoints pointsStr |> List.map (fun (px, py) -> (x + px, y + py))
@@ -1773,249 +1769,3 @@ do renderSvgImageImpl <- Some (fun svgText x y w h ->
         | None -> []
     with _ -> [])
 
-/// Flatten box tree for z-index sorting
-let rec flattenBoxes (absX: float) (absY: float) (box: MLayoutBox) : (int * float * float * MLayoutBox) list =
-    // Calculate base position
-    let baseX = absX + box.x
-    let baseY = absY + box.y
-
-    // Positioning already applied during layout pass
-    let (x, y) = (baseX, baseY)
-
-    let z = box.style.ZIndex |> Option.defaultValue 0
-
-    // Current box with its positioned coordinates and z-index
-    let currentBox = [(z, x, y, box)]
-
-    // Recursively flatten children
-    let childBoxes =
-        box.children
-        |> List.collect (flattenBoxes x y)
-
-    currentBox @ childBoxes
-
-/// Paint with z-index stacking (sorts all boxes by z-index before painting)
-let paintWithZIndex (box: MLayoutBox) : DrawOp list =
-    // Flatten tree and sort by z-index
-    let flatBoxes = flattenBoxes 0.0 0.0 box
-    let sortedBoxes = flatBoxes |> List.sortBy (fun (z, _, _, _) -> z)
-
-    // Paint each box at its absolute position
-    sortedBoxes
-    |> List.collect (fun (_, x, y, b) ->
-        // Paint just this box (without children, as they're in the flat list)
-        let ops = ResizeArray<DrawOp>()
-
-        // Apply opacity
-        match b.style.Opacity with
-        | Some op when op < 1.0 ->
-            ops.Add(Save)
-            ops.Add(SetOpacity op)
-        | _ -> ()
-
-        // Box shadows
-        match b.style.BoxShadow with
-        | Some shadows ->
-            for shadow in shadows do
-                let radius = b.style.BorderRadius |> Option.defaultValue 0.0
-                ops.Add(DrawBoxShadow(x, y, b.width, b.height,
-                                      shadow.OffsetX, shadow.OffsetY,
-                                      shadow.BlurRadius, shadow.SpreadRadius,
-                                      shadow.Color, shadow.Inset, Some radius))
-        | None -> ()
-
-        // Background
-        match b.style.BackgroundImage with
-        | Some url when Browser.ImageLoader.isSvgUrl url ->
-            match Browser.ImageLoader.loadSvgContent url with
-            | Ok svgText -> ops.AddRange(renderSvgImage svgText x y b.width b.height)
-            | Error _ ->
-                match b.style.BackgroundColor with
-                | Some bg -> ops.Add(SetFillColor bg); ops.Add(FillRect(x, y, b.width, b.height))
-                | None -> ()
-        | Some url ->
-            match Browser.ImageLoader.loadImage url with
-            | Ok bitmap -> ops.Add(DrawImage(x, y, b.width, b.height, bitmap))
-            | Error _ ->
-                match b.style.BackgroundColor with
-                | Some bg ->
-                    let (bx, by, bw, bh) = getBackgroundBounds x y b.width b.height b.style
-                    ops.Add(SetFillColor bg)
-                    ops.Add(fillRectWithRadius bx by bw bh b.style)
-                | None -> ()
-        | None ->
-            match b.style.BackgroundColor with
-            | Some bg ->
-                let (bx, by, bw, bh) = getBackgroundBounds x y b.width b.height b.style
-                ops.Add(SetFillColor bg)
-                ops.Add(fillRectWithRadius bx by bw bh b.style)
-            | None -> ()
-
-        // Borders
-        let borders = b.style.BoxModel.Border
-        let borderStyleToLineStyle = function
-            | BoxModel.Solid -> DrawOp.Solid
-            | BoxModel.Dashed -> DrawOp.Dashed
-            | BoxModel.Dotted -> DrawOp.Dotted
-            | BoxModel.Double -> DrawOp.Double
-            | BoxModel.NoBorder -> DrawOp.Solid
-
-        if borders.Top.Style <> BoxModel.NoBorder && borders.Top.Width > 0.0 then
-            ops.Add(SetStrokeColor borders.Top.Color)
-            ops.Add(SetLineWidth borders.Top.Width)
-            ops.Add(DrawLine(x, y, x + b.width, y, borderStyleToLineStyle borders.Top.Style))
-        if borders.Right.Style <> BoxModel.NoBorder && borders.Right.Width > 0.0 then
-            ops.Add(SetStrokeColor borders.Right.Color)
-            ops.Add(SetLineWidth borders.Right.Width)
-            ops.Add(DrawLine(x + b.width, y, x + b.width, y + b.height, borderStyleToLineStyle borders.Right.Style))
-        if borders.Bottom.Style <> BoxModel.NoBorder && borders.Bottom.Width > 0.0 then
-            ops.Add(SetStrokeColor borders.Bottom.Color)
-            ops.Add(SetLineWidth borders.Bottom.Width)
-            ops.Add(DrawLine(x, y + b.height, x + b.width, y + b.height, borderStyleToLineStyle borders.Bottom.Style))
-        if borders.Left.Style <> BoxModel.NoBorder && borders.Left.Width > 0.0 then
-            ops.Add(SetStrokeColor borders.Left.Color)
-            ops.Add(SetLineWidth borders.Left.Width)
-            ops.Add(DrawLine(x, y, x, y + b.height, borderStyleToLineStyle borders.Left.Style))
-
-        // Content
-        match b.tag, b.text with
-        | "text", Some text ->
-            // Apply text transformation
-            let transformedText = TextLayout.applyTextTransform text b.style.TextTransform
-
-            // Measure text width using shaping
-            let glyphs = Browser.FontCache.glyphsForStyle b.style transformedText
-            let letterSpacing = b.style.LetterSpacing |> Option.defaultValue 0.0
-            let textWidth = Browser.FontCache.measureTextForStyle b.style transformedText + float (max 0 (transformedText.Length - 1)) * letterSpacing
-            // Helper: get x position for a character index
-            let charX (charIdx: int) : float =
-                if charIdx <= 0 || glyphs.Length = 0 then 0.0
-                elif charIdx >= transformedText.Length then
-                    let last = glyphs.[glyphs.Length - 1]
-                    last.XOffset + last.Advance + float charIdx * letterSpacing
-                else
-                    let mutable found = false
-                    let mutable result = 0.0
-                    for g in glyphs do
-                        if not found && g.Cluster >= charIdx then
-                            result <- g.XOffset + float charIdx * letterSpacing
-                            found <- true
-                    if not found then
-                        let last = glyphs.[glyphs.Length - 1]
-                        last.XOffset + last.Advance + float charIdx * letterSpacing
-                    else result
-
-            // Handle text-overflow: ellipsis
-            let (displayText, displayWidth) =
-                match b.style.TextOverflow with
-                | Some Style.TextOverflowEllipsis when textWidth > b.width ->
-                    let ellipsis = "..."
-                    let ellipsisWidth = Browser.FontCache.measureTextForStyle b.style ellipsis
-                    let availWidth = b.width - ellipsisWidth
-                    if availWidth > 0.0 then
-                        let mutable charsToFit = 0
-                        for i = 1 to transformedText.Length do
-                            let w = Browser.FontCache.measureTextForStyle b.style (transformedText.Substring(0, i))
-                            if w + float (i - 1) * letterSpacing <= availWidth then
-                                charsToFit <- i
-                        if charsToFit > 0 && charsToFit < transformedText.Length then
-                            let truncated = transformedText.Substring(0, charsToFit) + ellipsis
-                            let truncWidth = Browser.FontCache.measureTextForStyle b.style truncated + float (truncated.Length - 1) * letterSpacing
-                            (truncated, truncWidth)
-                        else
-                            (ellipsis, ellipsisWidth)
-                    else
-                        (ellipsis, ellipsisWidth)
-                | _ -> (transformedText, textWidth)
-
-            // Calculate text baseline with line-height
-            let lineHeight = b.style.LineHeight |> Option.defaultValue 1.2
-            let lineBoxHeight = b.style.FontSize * lineHeight
-            let halfLeading = (lineBoxHeight - b.style.FontSize) / 2.0
-            let metrics = Browser.FontCache.metricsForStyle b.style
-            let textY = y + halfLeading + metrics.Ascender
-
-            // Apply text-indent for first line
-            let textIndent = b.style.TextIndent |> Option.defaultValue 0.0
-
-            // Calculate X position based on text-align
-            let textX =
-                match b.style.TextAlign with
-                | Some "center" -> x + (b.width - displayWidth) / 2.0
-                | Some "right" -> x + b.width - displayWidth
-                | _ -> x + textIndent  // left or unspecified - apply text-indent
-
-            // Selection highlight
-            match Browser.Selection.getSelection() with
-            | Some sel ->
-                match Browser.Selection.getDomRoot() with
-                | Some root ->
-                    let norm = Browser.Selection.normalize root sel
-                    match Browser.Selection.getSelectionForNode norm b.nodeId transformedText.Length root with
-                    | Some (startChar, endChar) ->
-                        let hlX = textX + charX startChar
-                        let hlW = charX endChar - charX startChar
-                        ops.Add(SetFillColor (DrawOp.Color.rgba 51uy 144uy 255uy 102uy))
-                        ops.Add(FillRect(hlX, y, hlW, lineBoxHeight))
-                    | None -> ()
-                | None -> ()
-            | None -> ()
-
-            // Caret rendering
-            match Browser.Selection.getCaretForNode b.nodeId transformedText.Length with
-            | Some caretOffset when Browser.Selection.caretVisible ->
-                let caretX = textX + charX caretOffset
-                ops.Add(SetFillColor Color.black)
-                ops.Add(FillRect(caretX, y, 1.5, lineBoxHeight))
-            | _ -> ()
-
-            let bfw = fontWeightToInt b.style.FontWeight
-            let bfi = fontStyleToItalic b.style.FontStyle
-            match b.style.TextShadow with
-            | Some shadows ->
-                for shadow in shadows do
-                    emitShapedTextShadow ops displayText textX textY b.style.FontFamily b.style.FontSize bfw bfi shadow.OffsetX shadow.OffsetY shadow.BlurRadius shadow.Color
-            | None -> ()
-
-            ops.Add(SetFillColor b.style.Color)
-            emitShapedText ops displayText textX textY b.style.FontFamily b.style.FontSize bfw bfi
-
-            renderTextDecoration ops b.style.TextDecoration b.style.Color b.style.FontSize textY textX (textX + displayWidth)
-
-        | "img", _ ->
-            match b.attrs.TryFind "src" with
-            | Some url when Browser.ImageLoader.isSvgUrl url ->
-                ops.AddRange(renderSvgImage (match Browser.ImageLoader.loadSvgContent url with Ok s -> s | _ -> "") x y b.width b.height)
-            | Some url ->
-                match Browser.ImageLoader.loadImage url with
-                | Ok bitmap -> ops.Add(DrawImage(x, y, b.width, b.height, bitmap))
-                | Error _ ->
-                    ops.Add(SetStrokeColor (Color.gray 150uy))
-                    ops.Add(SetLineWidth 1.0)
-                    ops.Add(StrokeRect(x, y, b.width, b.height))
-            | None ->
-                ops.Add(SetStrokeColor (Color.gray 150uy))
-                ops.Add(SetLineWidth 1.0)
-                ops.Add(StrokeRect(x, y, b.width, b.height))
-
-        | "hr", _ ->
-            // Horizontal rule - draw a line
-            let defaultGray = Color.gray 160uy
-            let borderColor =
-                let topColor = b.style.BoxModel.Border.Top.Color
-                if topColor.A > 0uy then topColor else defaultGray
-            let borderWidth = max 1.0 b.style.BoxModel.Border.Top.Width
-            let lineY = y + (max 1.0 b.height) / 2.0
-            ops.Add(SetStrokeColor borderColor)
-            ops.Add(SetLineWidth borderWidth)
-            ops.Add(DrawLine(x, lineY, x + b.width, lineY, DrawOp.Solid))
-
-        | _ -> ()
-
-        // Restore opacity
-        match b.style.Opacity with
-        | Some op when op < 1.0 -> ops.Add(Restore)
-        | _ -> ()
-
-        ops |> List.ofSeq
-    )
