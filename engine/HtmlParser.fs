@@ -106,7 +106,10 @@ let private decodeEntities (text: string) : string =
         while i < text.Length do
             if text.[i] = '&' then
                 let semiIdx = text.IndexOf(';', i + 1)
-                if semiIdx > i + 1 && semiIdx - i < 12 then
+                // Check no intervening '&' between this '&' and the semicolon
+                let ampIdx = text.IndexOf('&', i + 1)
+                let validSemi = semiIdx > i + 1 && semiIdx - i < 12 && (ampIdx < 0 || ampIdx > semiIdx)
+                if validSemi then
                     let entity = text.Substring(i + 1, semiIdx - i - 1)
                     let decoded =
                         if entity.Length > 1 && entity.[0] = '#' then

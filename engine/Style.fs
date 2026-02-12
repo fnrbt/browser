@@ -4,7 +4,7 @@ module Browser.Style
 open Browser.DrawOp
 open Browser.BoxModel
 
-type Display = Block | Inline | InlineBlock | Flex | Grid | Table | TableRow | TableCell
+type Display = Block | Inline | InlineBlock | Flex | Grid | Table | TableRow | TableCell | DisplayNone
 type FlexDirection = Row | Column | RowReverse | ColumnReverse
 
 // Flexbox container properties

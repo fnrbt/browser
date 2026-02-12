@@ -79,7 +79,8 @@ input, textarea, select, button { font-family: inherit; font-size: inherit; }
 button { display: inline-block; }
 
 /* Hidden elements */
-head, title, meta, link, style, script, noscript { display: none; }
+head, title, meta, link, style, script { display: none; }
+noscript { display: inline; }
 
 /* Misc */
 img { display: inline-block; }

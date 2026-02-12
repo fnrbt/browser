@@ -725,8 +725,8 @@ let rec layoutIncremental
         | ElementNode (tag, attrs, _, _) ->
             // Debug: printfn "  #%d: layout <%s>" node.id tag
 
-            // Skip invisible elements — their content should never be rendered
-            if tag = "style" || tag = "script" || tag = "head" || tag = "title" || tag = "meta" || tag = "link" then
+            // Skip invisible elements — display:none or known non-rendered tags
+            if style.Display = DisplayNone || tag = "style" || tag = "script" || tag = "head" || tag = "title" || tag = "meta" || tag = "link" then
                 let box = {
                     nodeId = node.id; tag = tag; text = None; attrs = Map.empty
                     style = style; x = 0.0; y = 0.0; width = 0.0; height = 0.0

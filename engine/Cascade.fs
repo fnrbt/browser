@@ -1666,6 +1666,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
 
     let display =
         match get "display" with
+        | Some (Keyword "none") -> DisplayNone
         | Some (Keyword "block") -> Block
         | Some (Keyword "inline") -> Inline
         | Some (Keyword "inline-block") -> InlineBlock
