@@ -388,8 +388,8 @@ let rec translate (ops: DrawOp list) : Renderer.Cmd list =
             let runs = Renderer.Text.layout font state.FontSize text
             emit (Renderer.Cmd.DrawGlyphs(R.vec2 x y, runs, R.Solid color))
 
-        | DrawOp.DrawGlyphs(glyphIds, positions, _families, fontSize, _weight, _italic, _fallback) ->
-            let font = getFont()
+        | DrawOp.DrawGlyphs(glyphIds, positions, families, fontSize, _weight, _italic, _fallback) ->
+            let font = Browser.FontCache.getFontForRendering families |> Option.defaultWith getFont
             let color = applyOpacity state.Opacity state.FillColor
             let glyphs =
                 [| for i in 0 .. glyphIds.Length - 1 do

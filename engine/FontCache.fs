@@ -20,9 +20,10 @@ type GlyphPosition = {
 
 // .NET path: use Renderer.Text for font shaping and measurement
 
-let mutable private loadedFont: Renderer.Text.FontData option = None
+let private fontCache = System.Collections.Generic.Dictionary<string, Renderer.Text.FontData>()
+let mutable private defaultFont: Renderer.Text.FontData option = None
 
-let private fontSearchPaths = [
+let private defaultFontSearchPaths = [
     "NotoSans-Regular.ttf"
     "../renderer/NotoSans-Regular.ttf"
     "../../renderer/NotoSans-Regular.ttf"
@@ -31,16 +32,61 @@ let private fontSearchPaths = [
     "/usr/share/fonts/TTF/DejaVuSans.ttf"
 ]
 
-let private getFont () : Renderer.Text.FontData option =
-    match loadedFont with
+/// Resolve a font family name to a font file path using fc-match
+let private fcMatch (family: string) : string option =
+    try
+        let psi = System.Diagnostics.ProcessStartInfo("fc-match", sprintf "--format=%%{file} \"%s\"" family)
+        psi.RedirectStandardOutput <- true
+        psi.UseShellExecute <- false
+        psi.CreateNoWindow <- true
+        let p = System.Diagnostics.Process.Start(psi)
+        let output = p.StandardOutput.ReadToEnd().Trim()
+        p.WaitForExit(1000) |> ignore
+        if output.Length > 0 && System.IO.File.Exists(output) then Some output
+        else None
+    with _ -> None
+
+/// Load the default fallback font
+let private getDefaultFont () : Renderer.Text.FontData option =
+    match defaultFont with
     | Some f -> Some f
     | None ->
-        match fontSearchPaths |> List.tryFind System.IO.File.Exists with
+        match defaultFontSearchPaths |> List.tryFind System.IO.File.Exists with
         | Some path ->
             let f = Renderer.Text.loadFontFile path
-            loadedFont <- Some f
+            defaultFont <- Some f
             Some f
         | None -> None
+
+/// Resolve a font-family list to a loaded font, with caching
+let private resolveFont (families: string list) : Renderer.Text.FontData option =
+    // Try each family in the fallback chain
+    let rec tryFamilies fams =
+        match fams with
+        | [] -> getDefaultFont()
+        | family :: rest ->
+            let key = (family: string).ToLowerInvariant()
+            match fontCache.TryGetValue(key) with
+            | true, font -> Some font
+            | false, _ ->
+                match fcMatch family with
+                | Some path ->
+                    try
+                        let font = Renderer.Text.loadFontFile path
+                        fontCache.[key] <- font
+                        Some font
+                    with _ -> tryFamilies rest
+                | None -> tryFamilies rest
+    tryFamilies families
+
+/// Get a font for rendering, using the family list from CSS
+let private getFont () : Renderer.Text.FontData option = getDefaultFont()
+let getFontForRendering (families: string list) : Renderer.Text.FontData option =
+    if families.IsEmpty then getDefaultFont()
+    else resolveFont families
+let private getFontForFamilies (families: string list) : Renderer.Text.FontData option =
+    if families.IsEmpty then getDefaultFont()
+    else resolveFont families
 
 /// Helper: resolve Style to weight int
 let styleWeight (weight: Browser.Style.FontWeight) : int =
@@ -57,13 +103,13 @@ let styleItalic (fontStyle: Browser.Style.FontStyle) : bool =
 
 /// Measure text width from a Style record
 let measureTextForStyle (style: Browser.Style.Style) (text: string) : float =
-    match getFont() with
+    match getFontForFamilies style.FontFamily with
     | Some font -> Renderer.Text.measureWidth font style.FontSize text
     | None -> float text.Length * style.FontSize * 0.6
 
 /// Get scaled metrics from a Style record
 let metricsForStyle (style: Browser.Style.Style) : ScaledMetrics =
-    match getFont() with
+    match getFontForFamilies style.FontFamily with
     | Some font ->
         let asc = Renderer.Text.ascender font style.FontSize
         let desc = Renderer.Text.descender font style.FontSize
@@ -73,7 +119,7 @@ let metricsForStyle (style: Browser.Style.Style) : ScaledMetrics =
 
 /// Measure glyph positions from a Style record
 let glyphsForStyle (style: Browser.Style.Style) (text: string) : GlyphPosition[] =
-    match getFont() with
+    match getFontForFamilies style.FontFamily with
     | Some font ->
         let runs = Renderer.Text.layout font style.FontSize text
         // Flatten glyph runs into per-character positions
@@ -105,7 +151,7 @@ type ShapedGlyphRun = {
 
 /// Shape text for rendering: returns glyph IDs + absolute pixel positions
 let shapeForRendering (families: string list) (size: float) (_weight: int) (_italic: bool) (text: string) (x: float) (y: float) : ShapedGlyphRun option =
-    match getFont() with
+    match getFontForFamilies families with
     | Some font ->
         let runs = Renderer.Text.layout font size text
         let glyphIds = ResizeArray<uint16>()
@@ -126,7 +172,8 @@ let shapeForRendering (families: string list) (size: float) (_weight: int) (_ita
 
 /// Clear the font cache
 let clearCache () =
-    loadedFont <- None
+    defaultFont <- None
+    fontCache.Clear()
 
 #else
 
