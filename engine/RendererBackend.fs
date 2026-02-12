@@ -196,8 +196,13 @@ let rec translate (ops: DrawOp list) : Renderer.Cmd list =
     let clipStack = System.Collections.Generic.Stack<ResizeArray<Renderer.Cmd>>()
     let layerStack = System.Collections.Generic.Stack<ResizeArray<Renderer.Cmd> * DrawOp.Filter list>()
 
+    // Transform tracking: stack of (transform, commandBuffer) for Save/Restore pairs with transforms
+    let transformStack = System.Collections.Generic.Stack<R.Matrix3x2 * ResizeArray<Renderer.Cmd>>()
+    let mutable currentTransform = R.Matrix3x2.identity
+
     let output () =
-        if clipStack.Count > 0 then clipStack.Peek()
+        if transformStack.Count > 0 then snd (transformStack.Peek())
+        elif clipStack.Count > 0 then clipStack.Peek()
         else cmds
 
     let emit cmd = (output()).Add(cmd)
@@ -206,6 +211,8 @@ let rec translate (ops: DrawOp list) : Renderer.Cmd list =
         match op with
         | Save ->
             stateStack.Push(copyState state)
+            // Push transform context: save current transform and start a new command buffer
+            transformStack.Push(currentTransform, ResizeArray<Renderer.Cmd>())
 
         | Restore ->
             if stateStack.Count > 0 then
@@ -222,12 +229,29 @@ let rec translate (ops: DrawOp list) : Renderer.Cmd list =
                 state.FontSize <- s.FontSize
                 state.FontWeight <- s.FontWeight
                 state.FontItalic <- s.FontItalic
+            // Pop transform context and wrap in Group if non-identity
+            if transformStack.Count > 0 then
+                let (savedTransform, buffer) = transformStack.Pop()
+                let childCmds = buffer |> Seq.toList
+                if currentTransform <> savedTransform && childCmds.Length > 0 then
+                    // Compute relative transform (savedTransform^-1 * currentTransform)
+                    let relTransform =
+                        if savedTransform = R.Matrix3x2.identity then currentTransform
+                        else R.Matrix3x2.multiply (R.Matrix3x2.inverse savedTransform) currentTransform
+                    emit (Renderer.Cmd.Group(relTransform, 1.0, childCmds))
+                else
+                    for cmd in childCmds do emit cmd
+                currentTransform <- savedTransform
 
-        | Translate(_, _) -> ()
-        | Rotate _ -> ()
-        | Scale(_, _) -> ()
+        | Translate(tx, ty) ->
+            currentTransform <- R.Matrix3x2.multiply currentTransform (R.Matrix3x2.translate tx ty)
+        | Rotate angle ->
+            currentTransform <- R.Matrix3x2.multiply currentTransform (R.Matrix3x2.rotate (angle * System.Math.PI / 180.0))
+        | Scale(sx, sy) ->
+            currentTransform <- R.Matrix3x2.multiply currentTransform (R.Matrix3x2.scale sx sy)
         | Skew(_, _) -> ()
-        | ConcatMatrix(_, _, _, _, _, _) -> ()
+        | ConcatMatrix(a, b, c, d, e, f) ->
+            currentTransform <- R.Matrix3x2.multiply currentTransform { M11 = a; M12 = b; M21 = c; M22 = d; DX = e; DY = f }
 
         | SetFillColor c ->
             state.FillColor <- toColor c
@@ -388,8 +412,8 @@ let rec translate (ops: DrawOp list) : Renderer.Cmd list =
             let runs = Renderer.Text.layout font state.FontSize text
             emit (Renderer.Cmd.DrawGlyphs(R.vec2 x y, runs, R.Solid color))
 
-        | DrawOp.DrawGlyphs(glyphIds, positions, families, fontSize, _weight, _italic, _fallback) ->
-            let font = Browser.FontCache.getFontForRendering families |> Option.defaultWith getFont
+        | DrawOp.DrawGlyphs(glyphIds, positions, families, fontSize, weight, italic, _fallback) ->
+            let font = Browser.FontCache.getFontForRendering families weight italic |> Option.defaultWith getFont
             let color = applyOpacity state.Opacity state.FillColor
             let glyphs =
                 [| for i in 0 .. glyphIds.Length - 1 do

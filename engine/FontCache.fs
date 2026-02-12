@@ -20,8 +20,10 @@ type GlyphPosition = {
 
 // .NET path: use Renderer.Text for font shaping and measurement
 
+// Cache: (family, weight, italic) -> FontData
 let private fontCache = System.Collections.Generic.Dictionary<string, Renderer.Text.FontData>()
 let mutable private defaultFont: Renderer.Text.FontData option = None
+let mutable private defaultBoldFont: Renderer.Text.FontData option = None
 
 let private defaultFontSearchPaths = [
     "NotoSans-Regular.ttf"
@@ -32,10 +34,10 @@ let private defaultFontSearchPaths = [
     "/usr/share/fonts/TTF/DejaVuSans.ttf"
 ]
 
-/// Resolve a font family name to a font file path using fc-match
-let private fcMatch (family: string) : string option =
+/// Resolve a font spec to a font file path using fc-match
+let private fcMatch (spec: string) : string option =
     try
-        let psi = System.Diagnostics.ProcessStartInfo("fc-match", sprintf "--format=%%{file} \"%s\"" family)
+        let psi = System.Diagnostics.ProcessStartInfo("fc-match", sprintf "--format=%%{file} \"%s\"" spec)
         psi.RedirectStandardOutput <- true
         psi.UseShellExecute <- false
         psi.CreateNoWindow <- true
@@ -45,6 +47,12 @@ let private fcMatch (family: string) : string option =
         if output.Length > 0 && System.IO.File.Exists(output) then Some output
         else None
     with _ -> None
+
+/// Build an fc-match spec string from family, weight, italic
+let private buildFcSpec (family: string) (weight: int) (italic: bool) : string =
+    let w = if weight >= 700 then ":bold" else ""
+    let i = if italic then ":italic" else ""
+    family + w + i
 
 /// Load the default fallback font
 let private getDefaultFont () : Renderer.Text.FontData option =
@@ -58,18 +66,32 @@ let private getDefaultFont () : Renderer.Text.FontData option =
             Some f
         | None -> None
 
-/// Resolve a font-family list to a loaded font, with caching
-let private resolveFont (families: string list) : Renderer.Text.FontData option =
-    // Try each family in the fallback chain
+/// Resolve a font-family list + weight/italic to a loaded font, with caching
+let private resolveFont (families: string list) (weight: int) (italic: bool) : Renderer.Text.FontData option =
     let rec tryFamilies fams =
         match fams with
-        | [] -> getDefaultFont()
-        | family :: rest ->
-            let key = (family: string).ToLowerInvariant()
+        | [] ->
+            // Fallback: try to get a bold/italic variant of the default font
+            let defaultSpec = buildFcSpec "sans-serif" weight italic
+            let key = defaultSpec.ToLowerInvariant()
             match fontCache.TryGetValue(key) with
             | true, font -> Some font
             | false, _ ->
-                match fcMatch family with
+                match fcMatch defaultSpec with
+                | Some path ->
+                    try
+                        let font = Renderer.Text.loadFontFile path
+                        fontCache.[key] <- font
+                        Some font
+                    with _ -> getDefaultFont()
+                | None -> getDefaultFont()
+        | family :: rest ->
+            let spec = buildFcSpec family weight italic
+            let key = spec.ToLowerInvariant()
+            match fontCache.TryGetValue(key) with
+            | true, font -> Some font
+            | false, _ ->
+                match fcMatch spec with
                 | Some path ->
                     try
                         let font = Renderer.Text.loadFontFile path
@@ -81,12 +103,10 @@ let private resolveFont (families: string list) : Renderer.Text.FontData option 
 
 /// Get a font for rendering, using the family list from CSS
 let private getFont () : Renderer.Text.FontData option = getDefaultFont()
-let getFontForRendering (families: string list) : Renderer.Text.FontData option =
-    if families.IsEmpty then getDefaultFont()
-    else resolveFont families
-let private getFontForFamilies (families: string list) : Renderer.Text.FontData option =
-    if families.IsEmpty then getDefaultFont()
-    else resolveFont families
+let getFontForRendering (families: string list) (weight: int) (italic: bool) : Renderer.Text.FontData option =
+    resolveFont families weight italic
+let private getFontForFamilies (families: string list) (weight: int) (italic: bool) : Renderer.Text.FontData option =
+    resolveFont families weight italic
 
 /// Helper: resolve Style to weight int
 let styleWeight (weight: Browser.Style.FontWeight) : int =
@@ -103,13 +123,17 @@ let styleItalic (fontStyle: Browser.Style.FontStyle) : bool =
 
 /// Measure text width from a Style record
 let measureTextForStyle (style: Browser.Style.Style) (text: string) : float =
-    match getFontForFamilies style.FontFamily with
+    let w = styleWeight style.FontWeight
+    let i = styleItalic style.FontStyle
+    match getFontForFamilies style.FontFamily w i with
     | Some font -> Renderer.Text.measureWidth font style.FontSize text
     | None -> float text.Length * style.FontSize * 0.6
 
 /// Get scaled metrics from a Style record
 let metricsForStyle (style: Browser.Style.Style) : ScaledMetrics =
-    match getFontForFamilies style.FontFamily with
+    let w = styleWeight style.FontWeight
+    let i = styleItalic style.FontStyle
+    match getFontForFamilies style.FontFamily w i with
     | Some font ->
         let asc = Renderer.Text.ascender font style.FontSize
         let desc = Renderer.Text.descender font style.FontSize
@@ -119,7 +143,9 @@ let metricsForStyle (style: Browser.Style.Style) : ScaledMetrics =
 
 /// Measure glyph positions from a Style record
 let glyphsForStyle (style: Browser.Style.Style) (text: string) : GlyphPosition[] =
-    match getFontForFamilies style.FontFamily with
+    let w = styleWeight style.FontWeight
+    let i = styleItalic style.FontStyle
+    match getFontForFamilies style.FontFamily w i with
     | Some font ->
         let runs = Renderer.Text.layout font style.FontSize text
         // Flatten glyph runs into per-character positions
@@ -150,8 +176,8 @@ type ShapedGlyphRun = {
 }
 
 /// Shape text for rendering: returns glyph IDs + absolute pixel positions
-let shapeForRendering (families: string list) (size: float) (_weight: int) (_italic: bool) (text: string) (x: float) (y: float) : ShapedGlyphRun option =
-    match getFontForFamilies families with
+let shapeForRendering (families: string list) (size: float) (weight: int) (italic: bool) (text: string) (x: float) (y: float) : ShapedGlyphRun option =
+    match getFontForFamilies families weight italic with
     | Some font ->
         let runs = Renderer.Text.layout font size text
         let glyphIds = ResizeArray<uint16>()

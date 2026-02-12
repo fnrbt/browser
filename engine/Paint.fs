@@ -18,6 +18,38 @@ let setFormValues v = formValues <- v
 let mutable styleOverrides: Map<Browser.MutableDom.NodeId, Browser.Style.Style> = Map.empty
 let setStyleOverrides s = styleOverrides <- s
 
+/// Forward reference for SVG image rendering (set after paintBoxWithContext is defined)
+let mutable private renderSvgImageImpl : (string -> float -> float -> float -> float -> DrawOp list) option = None
+
+/// Render SVG content at a given position/size (delegates to impl set later)
+let renderSvgImage (svgText: string) (x: float) (y: float) (w: float) (h: float) : DrawOp list =
+    match renderSvgImageImpl with
+    | Some f -> f svgText x y w h
+    | None -> []
+
+/// Convert parsed HTML DOM to a minimal MLayoutBox tree (for inline SVG rendering)
+let rec private domToLayoutBox (node: Browser.Dom.Node) : MLayoutBox option =
+    match node with
+    | Browser.Dom.Element(tag, _ns, attrs, children) ->
+        Some {
+            nodeId = 0
+            tag = tag
+            text = None
+            attrs = Map.ofList attrs
+            style = Browser.Style.Style.defaults
+            x = 0.0; y = 0.0; width = 0.0; height = 0.0
+            children = children |> List.choose domToLayoutBox
+            recomputed = true
+        }
+    | Browser.Dom.Text t ->
+        Some {
+            nodeId = 0; tag = "text"; text = Some t; attrs = Map.empty
+            style = Browser.Style.Style.defaults
+            x = 0.0; y = 0.0; width = 0.0; height = 0.0
+            children = []; recomputed = true
+        }
+    | _ -> None
+
 /// Parse SVG color value (basic support for named colors, hex, rgb)
 let parseSvgColor (s: string) : Color =
     let s = s.Trim().ToLowerInvariant()
@@ -730,6 +762,11 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
         | None ->
             // Try background-image, fall back to background-color
             match style.BackgroundImage with
+            | Some url when Browser.ImageLoader.isSvgUrl url ->
+                // SVG background image: render through our SVG pipeline
+                match Browser.ImageLoader.loadSvgContent url with
+                | Ok svgText -> ops.AddRange(renderSvgImage svgText x y box.width box.height)
+                | Error _ -> ()
             | Some url ->
                 match Browser.ImageLoader.loadImage url with
                 | Ok bitmap ->
@@ -1015,6 +1052,16 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
         | "img", _ ->
             // Try to load and display actual image
             match box.attrs.TryFind "src" with
+            | Some url when Browser.ImageLoader.isSvgUrl url ->
+                // SVG: render through our own SVG pipeline
+                match Browser.ImageLoader.loadSvgContent url with
+                | Ok svgText ->
+                    ops.AddRange(renderSvgImage svgText x y box.width box.height)
+                | Error err ->
+                    printfn "SVG load failed: %s" err
+                    ops.Add(SetStrokeColor (Color.gray 150uy))
+                    ops.Add(SetLineWidth 1.0)
+                    ops.Add(StrokeRect(x, y, box.width, box.height))
             | Some url ->
                 match Browser.ImageLoader.loadImage url with
                 | Ok bitmap ->
@@ -1701,6 +1748,25 @@ let rec paintBox (absX: float) (absY: float) (box: MLayoutBox) : DrawOp list =
 let paint (box: MLayoutBox) : DrawOp list =
     paintBox 0.0 0.0 box
 
+// Set up the SVG image rendering implementation now that paintBoxWithContext is defined
+do renderSvgImageImpl <- Some (fun svgText x y w h ->
+    try
+        let dom = Browser.HtmlParser.parse svgText
+        match domToLayoutBox dom with
+        | Some rootBox ->
+            let rec findSvg (box: MLayoutBox) : MLayoutBox option =
+                if box.tag = "svg" then Some box
+                else box.children |> List.tryPick findSvg
+            match findSvg rootBox with
+            | Some svgBox ->
+                let svgBox = { svgBox with x = 0.0; y = 0.0; width = w; height = h }
+                [Save; Translate(x, y)] @
+                paintBoxWithContext 0.0 0.0 svgBox None 0 emptySvgCtx @
+                [Restore]
+            | None -> []
+        | None -> []
+    with _ -> [])
+
 /// Flatten box tree for z-index sorting
 let rec flattenBoxes (absX: float) (absY: float) (box: MLayoutBox) : (int * float * float * MLayoutBox) list =
     // Calculate base position
@@ -1754,6 +1820,13 @@ let paintWithZIndex (box: MLayoutBox) : DrawOp list =
 
         // Background
         match b.style.BackgroundImage with
+        | Some url when Browser.ImageLoader.isSvgUrl url ->
+            match Browser.ImageLoader.loadSvgContent url with
+            | Ok svgText -> ops.AddRange(renderSvgImage svgText x y b.width b.height)
+            | Error _ ->
+                match b.style.BackgroundColor with
+                | Some bg -> ops.Add(SetFillColor bg); ops.Add(FillRect(x, y, b.width, b.height))
+                | None -> ()
         | Some url ->
             match Browser.ImageLoader.loadImage url with
             | Ok bitmap -> ops.Add(DrawImage(x, y, b.width, b.height, bitmap))
@@ -1905,6 +1978,8 @@ let paintWithZIndex (box: MLayoutBox) : DrawOp list =
 
         | "img", _ ->
             match b.attrs.TryFind "src" with
+            | Some url when Browser.ImageLoader.isSvgUrl url ->
+                ops.AddRange(renderSvgImage (match Browser.ImageLoader.loadSvgContent url with Ok s -> s | _ -> "") x y b.width b.height)
             | Some url ->
                 match Browser.ImageLoader.loadImage url with
                 | Ok bitmap -> ops.Add(DrawImage(x, y, b.width, b.height, bitmap))

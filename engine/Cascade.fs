@@ -799,9 +799,24 @@ let matchRulesIndexed (indexed: IndexedStylesheet) (elem: Element) (interactiveS
 let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
     match decl.Property with
     | "background" ->
-        // background shorthand: gradients go to background-image, colors to background-color
+        // background shorthand: detect url(), gradient, or color
         match decl.Value with
         | Gradient _ -> [{ decl with Property = "background-image" }]
+        | Keyword s when s.Contains("url(") ->
+            // Extract just the first url() value for background-image
+            let urlStart = s.IndexOf("url(")
+            // Find matching close paren, handling nested quotes
+            let mutable depth = 0
+            let mutable i = urlStart + 4
+            let mutable urlEnd = s.Length
+            while i < s.Length do
+                if s.[i] = '(' then depth <- depth + 1
+                elif s.[i] = ')' then
+                    if depth = 0 then urlEnd <- i + 1; i <- s.Length // break
+                    else depth <- depth - 1
+                i <- i + 1
+            let urlPart = s.Substring(urlStart, urlEnd - urlStart)
+            [{ decl with Property = "background-image"; Value = Keyword urlPart }]
         | _ -> [{ decl with Property = "background-color" }]
     | "padding" | "margin" ->
         // padding/margin: 20px / 10px 20px / 10px 20px 30px / 10px 20px 30px 40px
@@ -1781,9 +1796,21 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         BackgroundColor = get "background-color" |> Option.bind parseColor
         BackgroundImage =
             match get "background-image" with
-            | Some (Keyword url) when url.StartsWith("url(") && url.EndsWith(")") ->
-                // Extract URL from url("...") or url('...') or url(...)
-                let inner = url.Substring(4, url.Length - 5).Trim()
+            | Some (Keyword s) when s.Contains("url(") ->
+                // Extract URL from first url() in the value (may be multi-layer like "url(...), linear-gradient(...)")
+                let urlStart = s.IndexOf("url(") + 4
+                // Find matching close paren
+                let mutable depth = 0
+                let mutable i = urlStart
+                let mutable urlEnd = s.Length
+                let mutable found = false
+                while i < s.Length && not found do
+                    if s.[i] = '(' then depth <- depth + 1
+                    elif s.[i] = ')' then
+                        if depth = 0 then urlEnd <- i; found <- true
+                        else depth <- depth - 1
+                    i <- i + 1
+                let inner = s.Substring(urlStart, urlEnd - urlStart).Trim()
                 if inner.Length > 0 then
                     if (inner.StartsWith("\"") && inner.EndsWith("\"")) ||
                        (inner.StartsWith("'") && inner.EndsWith("'")) then

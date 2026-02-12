@@ -213,6 +213,19 @@ let resolveUrls (baseUrl: string) (node: Browser.MutableDom.DomNode) =
         | _ -> ()
     walk node
 
+/// Resolve relative url() references in CSS text against a base URL
+let private resolveCssUrls (cssBaseUrl: string) (cssText: string) : string =
+    if cssBaseUrl = "" then cssText
+    else
+        let re = System.Text.RegularExpressions.Regex("""url\(\s*["']?([^"')]+)["']?\s*\)""")
+        re.Replace(cssText, fun m ->
+            let url = m.Groups.[1].Value.Trim()
+            if Browser.UrlResolver.isAbsoluteUrl url || url.StartsWith("data:") then
+                m.Value
+            else
+                let resolved = Browser.UrlResolver.resolve cssBaseUrl url
+                sprintf "url(\"%s\")" resolved)
+
 /// Parse HTML and set up live DOM + stylesheet
 let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
     try
@@ -224,8 +237,10 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
         if baseUrl <> "" then
             resolveUrls baseUrl mutableRoot
 
-        // Inline CSS from <style> elements
-        let inlineCss = Browser.IframeLoader.extractStyleText dom |> String.concat "\n"
+        // Inline CSS from <style> elements (resolve url() against page URL)
+        let inlineCss =
+            Browser.IframeLoader.extractStyleText dom |> String.concat "\n"
+            |> resolveCssUrls baseUrl
 
         // External CSS from <link rel="stylesheet">
         let linkedHrefs = Browser.IframeLoader.extractLinkedStylesheets dom
@@ -241,7 +256,9 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                             httpClient.Value.GetStringAsync(resolvedHref).Result
                         else
                             IO.File.ReadAllText(resolvedHref)
-                    resolveImports css resolvedHref 0
+                    let css = resolveImports css resolvedHref 0
+                    // Resolve relative url() in CSS against the stylesheet's URL
+                    resolveCssUrls resolvedHref css
                 with ex ->
                     eprintfn "[css] Failed to fetch stylesheet %s: %s" resolvedHref ex.Message
                     "")

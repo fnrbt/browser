@@ -53,6 +53,33 @@ let private downloadToTemp (url: string) : string =
     System.IO.File.WriteAllBytes(tempPath, bytes)
     tempPath
 
+/// Check if a URL points to an SVG file
+let isSvgUrl (url: string) : bool =
+    let path = try System.Uri(url).AbsolutePath with _ -> url
+    path.EndsWith(".svg", System.StringComparison.OrdinalIgnoreCase)
+
+/// Cache for SVG text content
+let private svgContentCache = ConcurrentDictionary<string, Result<string, string>>()
+
+/// Load SVG content as text (for rendering through our own SVG pipeline)
+let loadSvgContent (url: string) : Result<string, string> =
+    match svgContentCache.TryGetValue(url) with
+    | true, result -> result
+    | false, _ ->
+        let result =
+            if url.StartsWith("http://") || url.StartsWith("https://") then
+                try
+                    use client = new System.Net.Http.HttpClient()
+                    client.Timeout <- System.TimeSpan.FromSeconds(8.0)
+                    client.DefaultRequestHeaders.Add("User-Agent", "Mozilla/5.0 (compatible; BrowserBrowser/1.0)")
+                    Ok (client.GetStringAsync(url).Result)
+                with ex -> Error (sprintf "download failed: %s" ex.Message)
+            else
+                try Ok (System.IO.File.ReadAllText(url))
+                with ex -> Error (sprintf "read failed: %s" ex.Message)
+        svgContentCache.[url] <- result
+        result
+
 /// Load image from URL or file path (async-aware with cache).
 let loadImage (url: string) : Result<Framebuffer, string> =
     // Check decoder cache first (completed async decodes land here)
