@@ -1,0 +1,545 @@
+/// Centralized HTTP fetching with persistent disk cache (RFC 9111 freshness semantics).
+/// All HTTP requests in the engine go through this module.
+module Browser.HttpFetch
+
+open System
+open System.IO
+open System.Net.Http
+open System.Security.Cryptography
+open System.Text
+
+// =============================================================================
+// Cache entry metadata
+// =============================================================================
+
+type CacheEntry = {
+    Url: string
+    ContentType: string option
+    ETag: string option
+    LastModified: string option
+    MaxAge: int option
+    NoStore: bool
+    NoCache: bool
+    Immutable: bool
+    Expires: string option
+    DateCached: DateTime
+    ResponseDate: string option
+    Size: int64
+    LastAccessed: DateTime
+}
+
+// =============================================================================
+// Simple JSON serialization for .meta files (no dependencies)
+// =============================================================================
+
+let private escapeJson (s: string) =
+    s.Replace("\\", "\\\\").Replace("\"", "\\\"").Replace("\n", "\\n").Replace("\r", "\\r")
+
+let private serializeEntry (e: CacheEntry) : string =
+    let sb = StringBuilder()
+    sb.Append("{") |> ignore
+    sb.AppendFormat("\"Url\":\"{0}\"", escapeJson e.Url) |> ignore
+    match e.ContentType with
+    | Some ct -> sb.AppendFormat(",\"ContentType\":\"{0}\"", escapeJson ct) |> ignore
+    | None -> ()
+    match e.ETag with
+    | Some et -> sb.AppendFormat(",\"ETag\":\"{0}\"", escapeJson et) |> ignore
+    | None -> ()
+    match e.LastModified with
+    | Some lm -> sb.AppendFormat(",\"LastModified\":\"{0}\"", escapeJson lm) |> ignore
+    | None -> ()
+    match e.MaxAge with
+    | Some ma -> sb.AppendFormat(",\"MaxAge\":{0}", ma) |> ignore
+    | None -> ()
+    if e.NoStore then sb.Append(",\"NoStore\":true") |> ignore
+    if e.NoCache then sb.Append(",\"NoCache\":true") |> ignore
+    if e.Immutable then sb.Append(",\"Immutable\":true") |> ignore
+    match e.Expires with
+    | Some ex -> sb.AppendFormat(",\"Expires\":\"{0}\"", escapeJson ex) |> ignore
+    | None -> ()
+    sb.AppendFormat(",\"DateCached\":\"{0}\"", e.DateCached.ToString("o")) |> ignore
+    match e.ResponseDate with
+    | Some rd -> sb.AppendFormat(",\"ResponseDate\":\"{0}\"", escapeJson rd) |> ignore
+    | None -> ()
+    sb.AppendFormat(",\"Size\":{0}", e.Size) |> ignore
+    sb.AppendFormat(",\"LastAccessed\":\"{0}\"", e.LastAccessed.ToString("o")) |> ignore
+    sb.Append("}") |> ignore
+    sb.ToString()
+
+/// Extract a JSON string value by key from a simple flat JSON object
+let private jsonString (json: string) (key: string) : string option =
+    let pattern = sprintf "\"%s\":\"" key
+    match json.IndexOf(pattern) with
+    | -1 -> None
+    | i ->
+        let start = i + pattern.Length
+        let mutable endIdx = start
+        let mutable escaped = false
+        while endIdx < json.Length && (escaped || json.[endIdx] <> '"') do
+            if escaped then escaped <- false
+            elif json.[endIdx] = '\\' then escaped <- true
+            endIdx <- endIdx + 1
+        if endIdx <= json.Length then
+            Some (json.Substring(start, endIdx - start)
+                      .Replace("\\n", "\n").Replace("\\r", "\r")
+                      .Replace("\\\"", "\"").Replace("\\\\", "\\"))
+        else None
+
+/// Extract a JSON integer value by key
+let private jsonInt (json: string) (key: string) : int option =
+    let pattern = sprintf "\"%s\":" key
+    match json.IndexOf(pattern) with
+    | -1 -> None
+    | i ->
+        let start = i + pattern.Length
+        let mutable endIdx = start
+        while endIdx < json.Length && (Char.IsDigit(json.[endIdx]) || json.[endIdx] = '-') do
+            endIdx <- endIdx + 1
+        match Int32.TryParse(json.Substring(start, endIdx - start)) with
+        | true, v -> Some v
+        | _ -> None
+
+/// Extract a JSON int64 value by key
+let private jsonInt64 (json: string) (key: string) : int64 option =
+    let pattern = sprintf "\"%s\":" key
+    match json.IndexOf(pattern) with
+    | -1 -> None
+    | i ->
+        let start = i + pattern.Length
+        let mutable endIdx = start
+        while endIdx < json.Length && (Char.IsDigit(json.[endIdx]) || json.[endIdx] = '-') do
+            endIdx <- endIdx + 1
+        match Int64.TryParse(json.Substring(start, endIdx - start)) with
+        | true, v -> Some v
+        | _ -> None
+
+/// Extract a JSON bool value by key
+let private jsonBool (json: string) (key: string) : bool =
+    let pattern = sprintf "\"%s\":true" key
+    json.Contains(pattern)
+
+let private deserializeEntry (json: string) : CacheEntry option =
+    match jsonString json "Url" with
+    | None -> None
+    | Some url ->
+        let dateCached =
+            match jsonString json "DateCached" with
+            | Some s -> match DateTime.TryParse(s) with true, d -> d | _ -> DateTime.UtcNow
+            | None -> DateTime.UtcNow
+        let lastAccessed =
+            match jsonString json "LastAccessed" with
+            | Some s -> match DateTime.TryParse(s) with true, d -> d | _ -> dateCached
+            | None -> dateCached
+        Some {
+            Url = url
+            ContentType = jsonString json "ContentType"
+            ETag = jsonString json "ETag"
+            LastModified = jsonString json "LastModified"
+            MaxAge = jsonInt json "MaxAge"
+            NoStore = jsonBool json "NoStore"
+            NoCache = jsonBool json "NoCache"
+            Immutable = jsonBool json "Immutable"
+            Expires = jsonString json "Expires"
+            DateCached = dateCached
+            ResponseDate = jsonString json "ResponseDate"
+            Size = jsonInt64 json "Size" |> Option.defaultValue 0L
+            LastAccessed = lastAccessed
+        }
+
+// =============================================================================
+// Cache directory and key hashing
+// =============================================================================
+
+let private cacheDir =
+    let home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)
+    Path.Combine(home, ".cache", "browser-browser")
+
+let private ensureCacheDir () =
+    if not (Directory.Exists(cacheDir)) then
+        Directory.CreateDirectory(cacheDir) |> ignore
+
+let private hashUrl (url: string) : string =
+    use sha = SHA256.Create()
+    let bytes = sha.ComputeHash(Encoding.UTF8.GetBytes(url))
+    let sb = StringBuilder(bytes.Length * 2)
+    for b in bytes do
+        sb.AppendFormat("{0:x2}", b) |> ignore
+    sb.ToString()
+
+let private dataPath (hash: string) = Path.Combine(cacheDir, hash + ".data")
+let private metaPath (hash: string) = Path.Combine(cacheDir, hash + ".meta")
+
+// =============================================================================
+// Cache read/write
+// =============================================================================
+
+let private readMeta (hash: string) : CacheEntry option =
+    let path = metaPath hash
+    if File.Exists(path) then
+        try
+            let json = File.ReadAllText(path)
+            deserializeEntry json
+        with _ -> None
+    else None
+
+let private writeMeta (hash: string) (entry: CacheEntry) =
+    ensureCacheDir()
+    File.WriteAllText(metaPath hash, serializeEntry entry)
+
+let private touchAccess (hash: string) (entry: CacheEntry) =
+    let updated = { entry with LastAccessed = DateTime.UtcNow }
+    writeMeta hash updated
+
+// =============================================================================
+// Cache-Control parsing
+// =============================================================================
+
+type private CacheDirectives = {
+    MaxAge: int option
+    NoStore: bool
+    NoCache: bool
+    MustRevalidate: bool
+    Immutable: bool
+}
+
+let private parseCacheControl (header: string) : CacheDirectives =
+    if String.IsNullOrWhiteSpace(header) then
+        { MaxAge = None; NoStore = false; NoCache = false; MustRevalidate = false; Immutable = false }
+    else
+        let parts = header.Split(',') |> Array.map (fun s -> s.Trim().ToLowerInvariant())
+        let maxAge =
+            parts |> Array.tryPick (fun p ->
+                if p.StartsWith("max-age=") then
+                    match Int32.TryParse(p.Substring(8).Trim()) with
+                    | true, v -> Some v
+                    | _ -> None
+                else None)
+        { MaxAge = maxAge
+          NoStore = parts |> Array.exists (fun p -> p = "no-store")
+          NoCache = parts |> Array.exists (fun p -> p = "no-cache")
+          MustRevalidate = parts |> Array.exists (fun p -> p = "must-revalidate")
+          Immutable = parts |> Array.exists (fun p -> p = "immutable") }
+
+// =============================================================================
+// Freshness check (RFC 9111)
+// =============================================================================
+
+let private isFresh (entry: CacheEntry) : bool =
+    // no-store: never use cache
+    if entry.NoStore then false
+    // immutable + within max-age: always fresh
+    elif entry.Immutable then
+        match entry.MaxAge with
+        | Some ma ->
+            let age = (DateTime.UtcNow - entry.DateCached).TotalSeconds
+            age <= float ma
+        | None -> true  // immutable with no max-age: treat as fresh
+    else
+        // no-cache: must always revalidate
+        if entry.NoCache then false
+        else
+            // Calculate freshness lifetime
+            let freshnessLifetime =
+                match entry.MaxAge with
+                | Some ma -> Some (float ma)
+                | None ->
+                    // Try Expires header
+                    match entry.Expires, entry.ResponseDate with
+                    | Some expires, Some responseDate ->
+                        match DateTime.TryParse(expires), DateTime.TryParse(responseDate) with
+                        | (true, exp), (true, resp) -> Some (exp - resp).TotalSeconds
+                        | (true, exp), _ -> Some (exp - entry.DateCached).TotalSeconds
+                        | _ -> None
+                    | Some expires, None ->
+                        match DateTime.TryParse(expires) with
+                        | true, exp -> Some (exp - entry.DateCached).TotalSeconds
+                        | _ -> None
+                    | _ ->
+                        // Heuristic: 10% of (now - Last-Modified), capped at 24h
+                        match entry.LastModified with
+                        | Some lm ->
+                            match DateTime.TryParse(lm) with
+                            | true, lastMod ->
+                                let age = (DateTime.UtcNow - lastMod).TotalSeconds
+                                Some (min (age * 0.1) 86400.0)
+                            | _ -> None
+                        | None -> None
+
+            match freshnessLifetime with
+            | Some lifetime ->
+                let age = (DateTime.UtcNow - entry.DateCached).TotalSeconds
+                age <= lifetime
+            | None -> false  // No freshness info: treat as stale
+
+// =============================================================================
+// LRU eviction
+// =============================================================================
+
+let private maxCacheBytes = 100L * 1024L * 1024L  // 100 MB
+let private targetCacheBytes = 80L * 1024L * 1024L  // 80 MB
+
+let private evictIfNeeded () =
+    try
+        if not (Directory.Exists(cacheDir)) then ()
+        else
+            let dataFiles = Directory.GetFiles(cacheDir, "*.data")
+            let mutable totalSize = 0L
+            let entries = ResizeArray<string * int64 * DateTime>()
+            for df in dataFiles do
+                let fi = FileInfo(df)
+                totalSize <- totalSize + fi.Length
+                let hash = Path.GetFileNameWithoutExtension(df)
+                let accessed =
+                    match readMeta hash with
+                    | Some e -> e.LastAccessed
+                    | None -> fi.LastWriteTimeUtc
+                entries.Add((hash, fi.Length, accessed))
+
+            if totalSize > maxCacheBytes then
+                // Sort by LastAccessed ascending (oldest first)
+                entries.Sort(fun (_, _, a) (_, _, b) -> compare a b)
+                let mutable current = totalSize
+                let mutable i = 0
+                while current > targetCacheBytes && i < entries.Count do
+                    let (hash, size, _) = entries.[i]
+                    try File.Delete(dataPath hash) with _ -> ()
+                    try File.Delete(metaPath hash) with _ -> ()
+                    current <- current - size
+                    i <- i + 1
+    with _ -> ()
+
+// =============================================================================
+// Shared HttpClient
+// =============================================================================
+
+let private httpClient = lazy (
+    let c = new HttpClient()
+    c.Timeout <- TimeSpan.FromSeconds(15.0)
+    c.DefaultRequestHeaders.Add("User-Agent", "Mozilla/5.0 (compatible; BrowserBrowser/1.0)")
+    c)
+
+// =============================================================================
+// Content-type tracking for recently fetched URLs
+// =============================================================================
+
+let private contentTypeCache =
+    System.Collections.Concurrent.ConcurrentDictionary<string, string option>()
+
+/// Get content-type of a previously fetched URL.
+let contentType (url: string) : string option =
+    match contentTypeCache.TryGetValue(url) with
+    | true, ct -> ct
+    | _ ->
+        let hash = hashUrl url
+        match readMeta hash with
+        | Some entry -> entry.ContentType
+        | None -> None
+
+// =============================================================================
+// Local path helpers
+// =============================================================================
+
+/// Convert a file:// URL to local path, or strip query string from bare paths
+let private toLocalPath (url: string) : string =
+    if url.StartsWith("file://") then
+        try Uri(url).LocalPath
+        with _ -> url
+    else
+        match url.IndexOf('?') with
+        | -1 -> url
+        | i -> url.Substring(0, i)
+
+let private isHttpUrl (url: string) =
+    url.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
+    || url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+
+// =============================================================================
+// Core fetch logic (with caching for HTTP)
+// =============================================================================
+
+/// Fetch an HTTP URL, using cache with RFC 9111 freshness and conditional requests.
+/// Returns (bodyBytes, contentType option).
+let private httpFetch (url: string) : byte[] * string option =
+    eprintfn "[fetch] %s" url
+    let hash = hashUrl url
+    ensureCacheDir()
+
+    // Check cache
+    match readMeta hash with
+    | Some entry when File.Exists(dataPath hash) ->
+        if isFresh entry then
+            // Cache hit: fresh
+            touchAccess hash entry
+            contentTypeCache.[url] <- entry.ContentType
+            (File.ReadAllBytes(dataPath hash), entry.ContentType)
+        else
+            // Stale: try conditional request if we have validators
+            let request = new HttpRequestMessage(HttpMethod.Get, url)
+            match entry.ETag with
+            | Some etag -> request.Headers.TryAddWithoutValidation("If-None-Match", etag) |> ignore
+            | None -> ()
+            match entry.LastModified with
+            | Some lm -> request.Headers.TryAddWithoutValidation("If-Modified-Since", lm) |> ignore
+            | None -> ()
+
+            try
+                let response = httpClient.Value.SendAsync(request).Result
+                if response.StatusCode = Net.HttpStatusCode.NotModified then
+                    // 304: update freshness, return cached body
+                    let cc =
+                        if response.Headers.CacheControl <> null then
+                            parseCacheControl (response.Headers.CacheControl.ToString())
+                        else { MaxAge = None; NoStore = false; NoCache = false; MustRevalidate = false; Immutable = false }
+                    let responseDate =
+                        if response.Headers.Date.HasValue then Some (response.Headers.Date.Value.ToString("R"))
+                        else entry.ResponseDate
+                    let updated = {
+                        entry with
+                            MaxAge = cc.MaxAge |> Option.orElse entry.MaxAge
+                            NoStore = cc.NoStore
+                            NoCache = cc.NoCache
+                            Immutable = cc.Immutable
+                            DateCached = DateTime.UtcNow
+                            ResponseDate = responseDate
+                            LastAccessed = DateTime.UtcNow
+                    }
+                    writeMeta hash updated
+                    contentTypeCache.[url] <- updated.ContentType
+                    (File.ReadAllBytes(dataPath hash), updated.ContentType)
+                else
+                    // New response: store it
+                    response.EnsureSuccessStatusCode() |> ignore
+                    let bytes = response.Content.ReadAsByteArrayAsync().Result
+                    let ct =
+                        if response.Content.Headers.ContentType <> null then
+                            Some (response.Content.Headers.ContentType.MediaType)
+                        else None
+                    let cc =
+                        if response.Headers.CacheControl <> null then
+                            parseCacheControl (response.Headers.CacheControl.ToString())
+                        else { MaxAge = None; NoStore = false; NoCache = false; MustRevalidate = false; Immutable = false }
+                    let etag =
+                        if response.Headers.ETag <> null then Some (response.Headers.ETag.ToString())
+                        else None
+                    let lastModified =
+                        if response.Content.Headers.LastModified.HasValue then
+                            Some (response.Content.Headers.LastModified.Value.ToString("R"))
+                        else None
+                    let expires =
+                        if response.Content.Headers.Expires.HasValue then
+                            Some (response.Content.Headers.Expires.Value.ToString("R"))
+                        else None
+                    let responseDate =
+                        if response.Headers.Date.HasValue then Some (response.Headers.Date.Value.ToString("R"))
+                        else None
+                    let newEntry = {
+                        Url = url
+                        ContentType = ct
+                        ETag = etag
+                        LastModified = lastModified
+                        MaxAge = cc.MaxAge
+                        NoStore = cc.NoStore
+                        NoCache = cc.NoCache
+                        Immutable = cc.Immutable
+                        Expires = expires
+                        DateCached = DateTime.UtcNow
+                        ResponseDate = responseDate
+                        Size = int64 bytes.Length
+                        LastAccessed = DateTime.UtcNow
+                    }
+                    File.WriteAllBytes(dataPath hash, bytes)
+                    writeMeta hash newEntry
+                    evictIfNeeded()
+                    contentTypeCache.[url] <- ct
+                    (bytes, ct)
+            with ex ->
+                // Network error on revalidation: serve stale cache
+                eprintfn "[cache] Revalidation failed for %s: %s — serving stale" url ex.Message
+                touchAccess hash entry
+                contentTypeCache.[url] <- entry.ContentType
+                (File.ReadAllBytes(dataPath hash), entry.ContentType)
+
+    | _ ->
+        // No cache: full fetch
+        let response = httpClient.Value.GetAsync(url).Result
+        response.EnsureSuccessStatusCode() |> ignore
+        let bytes = response.Content.ReadAsByteArrayAsync().Result
+        let ct =
+            if response.Content.Headers.ContentType <> null then
+                Some (response.Content.Headers.ContentType.MediaType)
+            else None
+        let cc =
+            if response.Headers.CacheControl <> null then
+                parseCacheControl (response.Headers.CacheControl.ToString())
+            else { MaxAge = None; NoStore = false; NoCache = false; MustRevalidate = false; Immutable = false }
+        let etag =
+            if response.Headers.ETag <> null then Some (response.Headers.ETag.ToString())
+            else None
+        let lastModified =
+            if response.Content.Headers.LastModified.HasValue then
+                Some (response.Content.Headers.LastModified.Value.ToString("R"))
+            else None
+        let expires =
+            if response.Content.Headers.Expires.HasValue then
+                Some (response.Content.Headers.Expires.Value.ToString("R"))
+            else None
+        let responseDate =
+            if response.Headers.Date.HasValue then Some (response.Headers.Date.Value.ToString("R"))
+            else None
+        let newEntry = {
+            Url = url
+            ContentType = ct
+            ETag = etag
+            LastModified = lastModified
+            MaxAge = cc.MaxAge
+            NoStore = cc.NoStore
+            NoCache = cc.NoCache
+            Immutable = cc.Immutable
+            Expires = expires
+            DateCached = DateTime.UtcNow
+            ResponseDate = responseDate
+            Size = int64 bytes.Length
+            LastAccessed = DateTime.UtcNow
+        }
+        if not cc.NoStore then
+            File.WriteAllBytes(dataPath hash, bytes)
+            writeMeta hash newEntry
+            evictIfNeeded()
+        contentTypeCache.[url] <- ct
+        (bytes, ct)
+
+// =============================================================================
+// Public API
+// =============================================================================
+
+/// Fetch URL as string. Handles http(s), file://, bare file paths.
+/// HTTP responses are cached with RFC 9111 freshness semantics.
+let fetchString (url: string) : string =
+    if isHttpUrl url then
+        let (bytes, _ct) = httpFetch url
+        Encoding.UTF8.GetString(bytes)
+    elif url.StartsWith("file://") then
+        File.ReadAllText(toLocalPath url)
+    else
+        File.ReadAllText(toLocalPath url)
+
+/// Fetch URL to a local file path (for image decoder).
+/// For HTTP: returns path to cached .data file. For local: returns path as-is.
+let fetchToFile (url: string) : string =
+    if isHttpUrl url then
+        let hash = hashUrl url
+        let dp = dataPath hash
+        // If cached and fresh, return path directly
+        match readMeta hash with
+        | Some entry when File.Exists(dp) && isFresh entry ->
+            touchAccess hash entry
+            contentTypeCache.[url] <- entry.ContentType
+            dp
+        | _ ->
+            // Fetch (will write to cache)
+            let (_bytes, _ct) = httpFetch url
+            dp
+    elif url.StartsWith("file://") then
+        toLocalPath url
+    else
+        toLocalPath url

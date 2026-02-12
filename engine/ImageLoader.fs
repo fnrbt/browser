@@ -36,22 +36,9 @@ let private guessExtension (url: string) (contentType: string option) : string =
         elif path.EndsWith(".bmp", System.StringComparison.OrdinalIgnoreCase) then ".bmp"
         else ".png"  // Default to .png so decoder tries to auto-detect
 
-/// Download a URL to a temporary file, returning the temp path
-let private downloadToTemp (url: string) : string =
-    use client = new System.Net.Http.HttpClient()
-    client.Timeout <- System.TimeSpan.FromSeconds(8.0)
-    client.DefaultRequestHeaders.Add("User-Agent", "Mozilla/5.0 (compatible; BrowserBrowser/1.0)")
-    let response = client.GetAsync(url).Result
-    response.EnsureSuccessStatusCode() |> ignore
-    let contentType =
-        if response.Content.Headers.ContentType <> null then
-            Some (response.Content.Headers.ContentType.MediaType)
-        else None
-    let bytes = response.Content.ReadAsByteArrayAsync().Result
-    let ext = guessExtension url contentType
-    let tempPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), System.Guid.NewGuid().ToString("N") + ext)
-    System.IO.File.WriteAllBytes(tempPath, bytes)
-    tempPath
+/// Download a URL to a local file via the HTTP cache, returning the file path
+let private downloadToLocal (url: string) : string =
+    HttpFetch.fetchToFile url
 
 /// Check if a URL points to an SVG file
 let isSvgUrl (url: string) : bool =
@@ -61,6 +48,13 @@ let isSvgUrl (url: string) : bool =
 /// Cache for SVG text content
 let private svgContentCache = ConcurrentDictionary<string, Result<string, string>>()
 
+/// Extract local file path from a file:// URL, or return the string as-is
+let private toLocalPath (url: string) : string =
+    if url.StartsWith("file://") then
+        try System.Uri(url).LocalPath
+        with _ -> url
+    else url
+
 /// Load SVG content as text (for rendering through our own SVG pipeline)
 let loadSvgContent (url: string) : Result<string, string> =
     match svgContentCache.TryGetValue(url) with
@@ -68,14 +62,10 @@ let loadSvgContent (url: string) : Result<string, string> =
     | false, _ ->
         let result =
             if url.StartsWith("http://") || url.StartsWith("https://") then
-                try
-                    use client = new System.Net.Http.HttpClient()
-                    client.Timeout <- System.TimeSpan.FromSeconds(8.0)
-                    client.DefaultRequestHeaders.Add("User-Agent", "Mozilla/5.0 (compatible; BrowserBrowser/1.0)")
-                    Ok (client.GetStringAsync(url).Result)
+                try Ok (HttpFetch.fetchString url)
                 with ex -> Error (sprintf "download failed: %s" ex.Message)
             else
-                try Ok (System.IO.File.ReadAllText(url))
+                try Ok (System.IO.File.ReadAllText(toLocalPath url))
                 with ex -> Error (sprintf "read failed: %s" ex.Message)
         svgContentCache.[url] <- result
         result
@@ -96,12 +86,12 @@ let loadImage (url: string) : Result<Framebuffer, string> =
             printfn "Loading image: %s" url
             let filePath =
                 if url.StartsWith("http://") || url.StartsWith("https://") then
-                    try downloadToTemp url
+                    try downloadToLocal url
                     with ex ->
                         let err = sprintf "download failed: %s" ex.Message
                         cache.[url] <- Error err
                         ""
-                else url
+                else toLocalPath url
             if filePath <> "" then
                 if syncMode then
                     // Synchronous: decode and wait for result

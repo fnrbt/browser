@@ -647,6 +647,8 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
     // Calculate base position
     let baseX = absX + box.x
     let baseY = absY + box.y
+    ignore ()
+
 
     // Positioning offsets are already applied during layout:
     // - Relative/Sticky: offsets applied in first pass (block + flex layout)
@@ -833,22 +835,44 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             | BoxModel.Double -> DrawOp.Double
             | BoxModel.NoBorder -> DrawOp.Solid
 
-        if borders.Top.Style <> BoxModel.NoBorder && borders.Top.Width > 0.0 then
-            ops.Add(SetStrokeColor borders.Top.Color)
-            ops.Add(SetLineWidth borders.Top.Width)
-            ops.Add(DrawLine(x, y, x + box.width, y, borderStyleToLineStyle borders.Top.Style))
-        if borders.Right.Style <> BoxModel.NoBorder && borders.Right.Width > 0.0 then
-            ops.Add(SetStrokeColor borders.Right.Color)
-            ops.Add(SetLineWidth borders.Right.Width)
-            ops.Add(DrawLine(x + box.width, y, x + box.width, y + box.height, borderStyleToLineStyle borders.Right.Style))
-        if borders.Bottom.Style <> BoxModel.NoBorder && borders.Bottom.Width > 0.0 then
-            ops.Add(SetStrokeColor borders.Bottom.Color)
-            ops.Add(SetLineWidth borders.Bottom.Width)
-            ops.Add(DrawLine(x, y + box.height, x + box.width, y + box.height, borderStyleToLineStyle borders.Bottom.Style))
-        if borders.Left.Style <> BoxModel.NoBorder && borders.Left.Width > 0.0 then
-            ops.Add(SetStrokeColor borders.Left.Color)
-            ops.Add(SetLineWidth borders.Left.Width)
-            ops.Add(DrawLine(x, y, x, y + box.height, borderStyleToLineStyle borders.Left.Style))
+        // Draw borders as filled rectangles so corners join cleanly.
+        // For non-solid styles, fall back to stroked lines.
+        let bT = borders.Top.Width
+        let bR = borders.Right.Width
+        let bB = borders.Bottom.Width
+        let bL = borders.Left.Width
+        if borders.Top.Style <> BoxModel.NoBorder && bT > 0.0 then
+            if borders.Top.Style = BoxModel.Solid then
+                ops.Add(SetFillColor borders.Top.Color)
+                ops.Add(FillRect(x, y, box.width, bT))
+            else
+                ops.Add(SetStrokeColor borders.Top.Color)
+                ops.Add(SetLineWidth bT)
+                ops.Add(DrawLine(x, y + bT / 2.0, x + box.width, y + bT / 2.0, borderStyleToLineStyle borders.Top.Style))
+        if borders.Right.Style <> BoxModel.NoBorder && bR > 0.0 then
+            if borders.Right.Style = BoxModel.Solid then
+                ops.Add(SetFillColor borders.Right.Color)
+                ops.Add(FillRect(x + box.width - bR, y, bR, box.height))
+            else
+                ops.Add(SetStrokeColor borders.Right.Color)
+                ops.Add(SetLineWidth bR)
+                ops.Add(DrawLine(x + box.width - bR / 2.0, y, x + box.width - bR / 2.0, y + box.height, borderStyleToLineStyle borders.Right.Style))
+        if borders.Bottom.Style <> BoxModel.NoBorder && bB > 0.0 then
+            if borders.Bottom.Style = BoxModel.Solid then
+                ops.Add(SetFillColor borders.Bottom.Color)
+                ops.Add(FillRect(x, y + box.height - bB, box.width, bB))
+            else
+                ops.Add(SetStrokeColor borders.Bottom.Color)
+                ops.Add(SetLineWidth bB)
+                ops.Add(DrawLine(x, y + box.height - bB / 2.0, x + box.width, y + box.height - bB / 2.0, borderStyleToLineStyle borders.Bottom.Style))
+        if borders.Left.Style <> BoxModel.NoBorder && bL > 0.0 then
+            if borders.Left.Style = BoxModel.Solid then
+                ops.Add(SetFillColor borders.Left.Color)
+                ops.Add(FillRect(x, y, bL, box.height))
+            else
+                ops.Add(SetStrokeColor borders.Left.Color)
+                ops.Add(SetLineWidth bL)
+                ops.Add(DrawLine(x + bL / 2.0, y, x + bL / 2.0, y + box.height, borderStyleToLineStyle borders.Left.Style))
 
         // Outline (drawn outside the border, doesn't affect layout)
         match style.OutlineStyle, style.OutlineWidth, style.OutlineColor with
@@ -1062,61 +1086,66 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 lineY <- lineY + line.Height
 
         | "img", _ ->
+            // Content area: inside borders and padding
+            let imgBorder = style.BoxModel.Border
+            let imgPad = style.BoxModel.Padding
+            let contentX = x + imgBorder.Left.Width + imgPad.Left
+            let contentY = y + imgBorder.Top.Width + imgPad.Top
+            let contentW = box.width - imgBorder.Left.Width - imgBorder.Right.Width - imgPad.Left - imgPad.Right
+            let contentH = box.height - imgBorder.Top.Width - imgBorder.Bottom.Width - imgPad.Top - imgPad.Bottom
+
             // Try to load and display actual image
             match box.attrs.TryFind "src" with
             | Some url when Browser.ImageLoader.isSvgUrl url ->
                 // SVG: render through our own SVG pipeline
                 match Browser.ImageLoader.loadSvgContent url with
                 | Ok svgText ->
-                    ops.AddRange(renderSvgImage svgText x y box.width box.height)
+                    ops.AddRange(renderSvgImage svgText contentX contentY contentW contentH)
                 | Error err ->
                     printfn "SVG load failed: %s" err
-                    drawPlaceholder ops x y box.width box.height
+                    drawPlaceholder ops contentX contentY contentW contentH
             | Some url ->
                 match Browser.ImageLoader.loadImage url with
                 | Ok bitmap ->
                     let imgW = float bitmap.W
                     let imgH = float bitmap.H
-                    let boxW = box.width
-                    let boxH = box.height
 
                     // Calculate rendered dimensions based on object-fit
+                    // All calculations use content area (inside borders/padding)
                     let (renderW, renderH, renderX, renderY) =
                         match style.ObjectFit with
                         | Some Style.ObjContain ->
-                            // Scale to fit within box, maintaining aspect ratio
-                            let scale = min (boxW / imgW) (boxH / imgH)
+                            // Scale to fit within content area, maintaining aspect ratio
+                            let scale = min (contentW / imgW) (contentH / imgH)
                             let w = imgW * scale
                             let h = imgH * scale
-                            (w, h, x + (boxW - w) / 2.0, y + (boxH - h) / 2.0)
+                            (w, h, contentX + (contentW - w) / 2.0, contentY + (contentH - h) / 2.0)
                         | Some Style.ObjCover ->
-                            // Scale to cover box, maintaining aspect ratio (may crop)
-                            let scale = max (boxW / imgW) (boxH / imgH)
+                            // Scale to cover content area, maintaining aspect ratio (may crop)
+                            let scale = max (contentW / imgW) (contentH / imgH)
                             let w = imgW * scale
                             let h = imgH * scale
-                            (w, h, x + (boxW - w) / 2.0, y + (boxH - h) / 2.0)
+                            (w, h, contentX + (contentW - w) / 2.0, contentY + (contentH - h) / 2.0)
                         | Some Style.ObjNone ->
-                            // Display at natural size, centered
-                            (imgW, imgH, x + (boxW - imgW) / 2.0, y + (boxH - imgH) / 2.0)
+                            // Display at natural size, centered in content area
+                            (imgW, imgH, contentX + (contentW - imgW) / 2.0, contentY + (contentH - imgH) / 2.0)
                         | Some Style.ObjScaleDown ->
                             // Like contain, but never scales up
-                            if imgW <= boxW && imgH <= boxH then
-                                // Image fits, display at natural size centered
-                                (imgW, imgH, x + (boxW - imgW) / 2.0, y + (boxH - imgH) / 2.0)
+                            if imgW <= contentW && imgH <= contentH then
+                                (imgW, imgH, contentX + (contentW - imgW) / 2.0, contentY + (contentH - imgH) / 2.0)
                             else
-                                // Scale down like contain
-                                let scale = min (boxW / imgW) (boxH / imgH)
+                                let scale = min (contentW / imgW) (contentH / imgH)
                                 let w = imgW * scale
                                 let h = imgH * scale
-                                (w, h, x + (boxW - w) / 2.0, y + (boxH - h) / 2.0)
+                                (w, h, contentX + (contentW - w) / 2.0, contentY + (contentH - h) / 2.0)
                         | Some Style.ObjFill | None ->
-                            // Stretch to fill box (default)
-                            (boxW, boxH, x, y)
+                            // Stretch to fill content area (default)
+                            (contentW, contentH, contentX, contentY)
 
                     ops.Add(DrawImage(renderX, renderY, renderW, renderH, bitmap))
                 | Error err ->
                     printfn "Image load failed: %s" err
-                    drawPlaceholder ops x y box.width box.height
+                    drawPlaceholder ops contentX contentY contentW contentH
             | None ->
                 drawPlaceholder ops x y box.width box.height
 

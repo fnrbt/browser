@@ -17,7 +17,7 @@ let private getLayoutRoot (root: MutableDom.DomNode) =
     let stats = IncrementalLayout.createStats()
     let (layoutRoot, _) =
         IncrementalLayout.layoutIncremental
-            root 600.0 Map.empty currentStylesheet ctx Map.empty stats None None None []
+            root 600.0 Map.empty currentStylesheet ctx Map.empty stats None None None [] []
     layoutRoot
 
 /// Render the current DOM to canvas

@@ -8,12 +8,6 @@ open App.Sim.SimRunner
 open App.Sim.ImageCompare
 open Platform
 
-let private httpClient = lazy (
-    let c = new Net.Http.HttpClient()
-    c.Timeout <- TimeSpan.FromSeconds(15.0)
-    c.DefaultRequestHeaders.UserAgent.ParseAdd("Mozilla/5.0 BrowserBrowser/1.0")
-    c)
-
 let private defaultCss = Browser.UserAgentCss.css
 
 /// Walk MutableDom tree rewriting relative URLs to absolute
@@ -44,11 +38,7 @@ let private resolveUrls (baseUrl: string) (node: Browser.MutableDom.DomNode) =
 
 /// Full pipeline: fetch page + external CSS, parse, layout, paint, rasterize
 let private renderUrl (url: string) (width: int) (height: int) : Framebuffer * string =
-    let html =
-        if Browser.UrlResolver.isHttpUrl url then
-            httpClient.Value.GetStringAsync(url).Result
-        else
-            IO.File.ReadAllText(url)
+    let html = Browser.HttpFetch.fetchString url
 
     let dom = Browser.HtmlParser.parse html
     let factory = Browser.MutableDom.createFactory()
@@ -67,10 +57,7 @@ let private renderUrl (url: string) (width: int) (height: int) : Framebuffer * s
             let resolved =
                 if Browser.UrlResolver.isAbsoluteUrl href then href
                 else Browser.UrlResolver.resolve url href
-            try
-                if Browser.UrlResolver.isHttpUrl resolved then
-                    httpClient.Value.GetStringAsync(resolved).Result
-                else ""
+            try Browser.HttpFetch.fetchString resolved
             with ex ->
                 eprintfn "  [css] Failed: %s (%s)" resolved ex.Message
                 "")

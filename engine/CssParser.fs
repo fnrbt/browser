@@ -78,6 +78,7 @@ type PseudoClass =
     | Not of SimpleSelector            // :not(selector)
     | Is of SimpleSelector list        // :is(sel1, sel2) - matches any of the selectors
     | Where of SimpleSelector list     // :where(sel1, sel2) - like :is() but zero specificity
+    | Has of SimpleSelector list       // :has(sel1, sel2) - matches if any selector matches a descendant
     | Lang of string                   // :lang(en) - matches elements with specific language
     | Enabled                          // :enabled - matches enabled form elements
     | Disabled                         // :disabled - matches disabled form elements
@@ -118,6 +119,7 @@ type Selector =
 type Declaration = {
     Property: string
     Value: Value
+    Important: bool
 }
 
 type Rule = {
@@ -431,6 +433,7 @@ type Token =
     | TSlash           // /  - division in calc
     | TPercent         // %  - percentage unit
     | TWhitespace      // Space between selectors (potential descendant combinator)
+    | TExclamation     // ! - used in !important
     | TEof
 
 type LexerState = {
@@ -626,6 +629,7 @@ let rec private nextToken (state: LexerState) =
         | '@' ->
             advance state |> ignore
             TAtKeyword (readIdent state)
+        | '!' -> advance state |> ignore; TExclamation
         | c when isDigit c ->
             TNumber (readNumber state)
         | c when isIdentStart c ->
@@ -910,9 +914,25 @@ let parseGradientDirection (s: string) : float =
         | _ -> 180.0  // default to bottom
     | _ -> 180.0  // default to bottom
 
+/// Split a string on commas at paren depth 0 (so commas inside rgb() etc. are preserved)
+let private splitTopLevelCommas (s: string) =
+    let parts = ResizeArray<string>()
+    let mutable depth = 0
+    let mutable start = 0
+    for i in 0 .. s.Length - 1 do
+        match s.[i] with
+        | '(' -> depth <- depth + 1
+        | ')' -> depth <- max 0 (depth - 1)
+        | ',' when depth = 0 ->
+            parts.Add(s.Substring(start, i - start).Trim())
+            start <- i + 1
+        | _ -> ()
+    parts.Add(s.Substring(start).Trim())
+    parts |> Seq.toArray
+
 /// Parse gradient color stops from content string
 let parseGradientStops (content: string) : GradientStop list =
-    let parts = content.Split(',') |> Array.map (fun s -> s.Trim())
+    let parts = splitTopLevelCommas content
     let mutable stops = []
     let mutable idx = 0
     for part in parts do
@@ -939,7 +959,7 @@ let parseLinearGradient (s: string) (repeating: bool) : GradientValue option =
     // or: linear-gradient(color1, color2, ...) with default direction
     let prefix = if repeating then "repeating-linear-gradient(" else "linear-gradient("
     let inner = s.Substring(prefix.Length, s.Length - prefix.Length - 1).Trim()
-    let parts = inner.Split(',') |> Array.map (fun s -> s.Trim()) |> Array.toList
+    let parts = splitTopLevelCommas inner |> Array.toList
     match parts with
     | [] -> None
     | first :: rest ->
@@ -1585,13 +1605,20 @@ and private parseSimpleSelector state =
                     match ParserCombinators.peek state with
                     | Some TLParen ->
                         ParserCombinators.advance state |> ignore
-                        // Collect tokens until closing paren
+                        // Collect tokens until matching closing paren (tracking depth)
                         let mutable argTokens = []
-                        while not (check state TRParen) && not (check state TEof) do
+                        let mutable parenDepth = 1
+                        while parenDepth > 0 && not (check state TEof) do
                             match ParserCombinators.advance state with
+                            | Some TLParen ->
+                                parenDepth <- parenDepth + 1
+                                argTokens <- TLParen :: argTokens
+                            | Some TRParen ->
+                                parenDepth <- parenDepth - 1
+                                if parenDepth > 0 then
+                                    argTokens <- TRParen :: argTokens
                             | Some tok -> argTokens <- tok :: argTokens
                             | None -> ()
-                        matchTok state TRParen |> ignore
                         // Convert tokens to string for parsing
                         let argStr =
                             argTokens
@@ -1609,7 +1636,7 @@ and private parseSimpleSelector state =
                             |> String.concat ""
                         selector <- WithPseudoClass (selector, Not (parseSimpleSelectorArg argStr))
                     | _ -> failwith "Expected '(' after :not"
-                elif name = "is" || name = "where" then
+                elif name = "is" || name = "where" || name = "has" then
                     match ParserCombinators.peek state with
                     | Some TLParen ->
                         ParserCombinators.advance state |> ignore
@@ -1657,7 +1684,11 @@ and private parseSimpleSelector state =
                             |> List.map parseTokensToString
                             |> List.filter (fun s -> s.Length > 0)
                             |> List.map parseSimpleSelectorArg
-                        let pseudoClass = if name = "is" then Is selectors else Where selectors
+                        let pseudoClass =
+                            match name with
+                            | "is" -> Is selectors
+                            | "has" -> Has selectors
+                            | _ -> Where selectors
                         selector <- WithPseudoClass (selector, pseudoClass)
                     | _ -> failwith (sprintf "Expected '(' after :%s" name)
                 elif name = "lang" then
@@ -1731,15 +1762,21 @@ and private parseDeclaration state =
             match ParserCombinators.advance state with
             | Some tok -> valueTokens <- tok :: valueTokens
             | None -> ()
-        let valueStr = parseValueTokens (List.rev valueTokens)
+        // Detect !important: last two tokens would be TExclamation, TIdent "important"
+        let valueTokensRev = valueTokens  // already reversed (most recent first)
+        let important, cleanTokens =
+            match valueTokensRev with
+            | TIdent "important" :: TExclamation :: rest -> true, rest
+            | _ -> false, valueTokensRev
+        let valueStr = parseValueTokens (List.rev cleanTokens)
         matchTok state TSemi |> ignore
-        { Property = prop.ToLower(); Value = parseValue valueStr }
+        { Property = prop.ToLower(); Value = parseValue valueStr; Important = important }
     | _ ->
         // Skip unknown token in declaration block (error recovery)
         while not (check state TSemi) && not (check state TRBrace) && not (check state TEof) do
             ParserCombinators.advance state |> ignore
         matchTok state TSemi |> ignore
-        { Property = ""; Value = Keyword "" }
+        { Property = ""; Value = Keyword ""; Important = false }
 
 and private parseDeclarations state =
     manyUntil state TRBrace parseDeclaration
@@ -1877,7 +1914,11 @@ and private parseStyleSheetItem state =
         | _ ->
             skipUntil state TRBrace
         None
-    | Some TRBrace | Some TEof | None ->
+    | Some TRBrace ->
+        // Stray closing brace at top level — consume it to avoid infinite loop
+        ParserCombinators.advance state |> ignore
+        None
+    | Some TEof | None ->
         None
     | _ ->
         Some (NormalRule (parseRule state))
@@ -1888,6 +1929,7 @@ let parse (css: string) : StyleSheet =
         let state = create tokens
         let items = ResizeArray<StyleSheetItem>()
         while not (check state TEof) && not (ParserCombinators.atEnd state) do
+            let posBefore = state.Pos
             try
                 match parseStyleSheetItem state with
                 | Some item -> items.Add(item)
@@ -1915,6 +1957,9 @@ let parse (css: string) : StyleSheet =
                             found <- true
                     | _ ->
                         ParserCombinators.advance state |> ignore
+            // Ensure progress to avoid infinite loops on unexpected tokens
+            if state.Pos = posBefore then
+                ParserCombinators.advance state |> ignore
         items |> Seq.filter (function
             | NormalRule r when List.isEmpty r.Selectors -> false
             | NormalRule r when r.Declarations |> List.forall (fun d -> d.Property = "") -> false

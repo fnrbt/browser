@@ -72,7 +72,7 @@ let private executeFrame (scheduler: Scheduler) =
         let (newLayout, newCache) =
             layoutIncremental
                 ctx.Root 800.0 Map.empty ctx.Stylesheet ctx.UnitContext
-                ctx.LayoutCache stats None None None []
+                ctx.LayoutCache stats None None None [] []
 
         // Update cache
         ctx.LayoutCache <- newCache

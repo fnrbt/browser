@@ -185,14 +185,21 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
                     result |> List.ofSeq
             | _ -> [child]  // Pre/pre-wrap: keep as-is for whitespace preservation
         elif child.style.Display = Style.Inline && not child.children.IsEmpty && child.tag <> "br" then
-            // Flatten inline container: extract children recursively, preserving margins
-            let marginL = child.style.BoxModel.Margin.Left + child.style.BoxModel.Padding.Left + child.style.BoxModel.Border.Left.Width
-            let marginR = child.style.BoxModel.Margin.Right + child.style.BoxModel.Padding.Right + child.style.BoxModel.Border.Right.Width
-            let inner = flattenInlineContent child.children
-            let spacer w = { child with tag = "text"; text = Some ""; width = w; height = 0.0; children = [] }
-            (if marginL > 0.0 then [spacer marginL] else [])
-            @ inner
-            @ (if marginR > 0.0 then [spacer marginR] else [])
+            // If the inline element has box decoration (background, border-radius, non-zero border),
+            // keep it as a unit so Paint can render its background/border correctly
+            let hasBorder = child.style.BoxModel.Border.Top.Width > 0.0 || child.style.BoxModel.Border.Left.Width > 0.0
+            let hasBoxDecoration = child.style.BackgroundColor.IsSome || child.style.BorderRadius.IsSome || hasBorder || child.style.BackgroundImage.IsSome
+            if hasBoxDecoration then
+                [child]  // Keep as inline box to preserve background/border styling
+            else
+                // Flatten inline container: extract children recursively, preserving margins
+                let marginL = child.style.BoxModel.Margin.Left + child.style.BoxModel.Padding.Left + child.style.BoxModel.Border.Left.Width
+                let marginR = child.style.BoxModel.Margin.Right + child.style.BoxModel.Padding.Right + child.style.BoxModel.Border.Right.Width
+                let inner = flattenInlineContent child.children
+                let spacer w = { child with tag = "text"; text = Some ""; width = w; height = 0.0; children = [] }
+                (if marginL > 0.0 then [spacer marginL] else [])
+                @ inner
+                @ (if marginR > 0.0 then [spacer marginR] else [])
         else
             [child])
 
@@ -224,13 +231,16 @@ let createsBFC (style: Style.Style) : bool =
 let canCollapseTopMargin (padding: BoxModel.Sides<float>) (border: BoxModel.Sides<BoxModel.Border>) (style: Style.Style) : bool =
     padding.Top = 0.0 &&
     border.Top.Width = 0.0 &&
-    not (createsBFC style)
+    not (createsBFC style) &&
+    // Inline elements forced into block layout (block-inside-inline) don't collapse margins
+    style.Display <> Inline
 
 /// Check if parent margin can collapse with last child margin
 let canCollapseBottomMargin (padding: BoxModel.Sides<float>) (border: BoxModel.Sides<BoxModel.Border>) (style: Style.Style) : bool =
     padding.Bottom = 0.0 &&
     border.Bottom.Width = 0.0 &&
-    not (createsBFC style)
+    not (createsBFC style) &&
+    style.Display <> Inline
 
 /// Check if writing mode is vertical
 let isVerticalWritingMode (style: Style.Style) : bool =
@@ -661,7 +671,8 @@ let rec layoutIncremental
     (siblingCtx: Cascade.SiblingContext option)
     (indexed: Cascade.IndexedStylesheet option)
     (styleCache: Cascade.StyleCache option)
-    (ancestors: Dom.Element list) : MLayoutBox * LayoutCache =
+    (ancestors: Dom.Element list)
+    (precedingSiblings: Dom.Element list) : MLayoutBox * LayoutCache =
 
     // --- Cache check ---
     match Map.tryFind node.id cache with
@@ -686,7 +697,7 @@ let rec layoutIncremental
         let hasFocusedDesc = node.children |> List.exists hasAnyFocusedDescendant
         let matchCtx = Some {
             Cascade.Ancestors = ancestors
-            Cascade.PrecedingSiblings = []
+            Cascade.PrecedingSiblings = precedingSiblings
             Cascade.SiblingCtx = siblingCtx
             Cascade.ChildCount = childCount
             Cascade.IsRoot = isRoot
@@ -757,6 +768,7 @@ let rec layoutIncremental
             let border = style.BoxModel.Border
             let borderH = border.Left.Width + border.Right.Width
             let borderV = border.Top.Width + border.Bottom.Width
+            ignore ()
 
             // If element has explicit width, use that to compute available width for children
             // Otherwise use parent's available width minus own margins, padding, and border
@@ -819,6 +831,7 @@ let rec layoutIncremental
             let isClosedDetails = tag = "details" && not (attrs |> Map.containsKey "open")
 
             let mutable typeIndexMap = Map.empty<string, int>
+            let mutable prevSiblings : Dom.Element list = []
 
             for (idx, child) in node.children |> List.indexed do
                 let childTag = childTags.[idx]
@@ -841,9 +854,12 @@ let rec layoutIncremental
                 // Pass current element as ancestor for children
                 let childAncestors = elem :: ancestors
                 let (childBox, newCache) =
-                    layoutIncremental child childAvailWidth computedMap stylesheet ctx cache stats childSiblingCtx indexed styleCache childAncestors
+                    layoutIncremental child childAvailWidth computedMap stylesheet ctx cache stats childSiblingCtx indexed styleCache childAncestors prevSiblings
                 cache <- newCache
                 childBoxes.Add(childBox)
+                // Track preceding siblings for sibling combinators (~ and +)
+                let childElem = toShallowElement child
+                prevSiblings <- childElem :: prevSiblings
 
             // Generate ::before and ::after pseudo-elements if they have content
             let beforeBox =
@@ -1021,7 +1037,7 @@ let rec layoutIncremental
                                     | true, idx when idx < node.children.Length ->
                                         let domChild = node.children.[idx]
                                         let childAncestors = elem :: ancestors
-                                        let (newBox, nc) = layoutIncremental domChild mainSize computedMap stylesheet ctx cache stats None indexed styleCache childAncestors
+                                        let (newBox, nc) = layoutIncremental domChild mainSize computedMap stylesheet ctx cache stats None indexed styleCache childAncestors []
                                         cache <- nc
                                         (newBox, mainSize)
                                     | _ -> (box, mainSize))
@@ -1409,6 +1425,13 @@ let rec layoutIncremental
                                         grid.[r, c] <- Some info
                                 col <- col + colspan
 
+                    // Replaced elements (img, svg, input, etc.) have intrinsic sizes
+                    // from HTML attributes even without CSS width — don't treat them
+                    // as empty block wrappers that should return 0.
+                    let isReplacedElement (tag: string) =
+                        tag = "img" || tag = "svg" || tag = "input" || tag = "iframe"
+                        || tag = "canvas" || tag = "video"
+
                     // Compute intrinsic content width of a cell, looking through
                     // block-level wrappers that stretch to fill available width.
                     // Block elements without explicit width stretch to fill their
@@ -1423,7 +1446,8 @@ let rec layoutIncremental
                         | [] ->
                             // Text nodes and leaf elements with content: use actual width
                             // Empty block wrappers (div, center) without explicit width: 0
-                            if isBlock && box.style.Width.IsNone && box.text.IsNone then 0.0
+                            // Replaced elements always use their intrinsic width
+                            if isBlock && box.style.Width.IsNone && box.text.IsNone && not (isReplacedElement box.tag) then 0.0
                             else box.width
                         | children ->
                             let pad = box.style.BoxModel.Padding
@@ -1438,6 +1462,53 @@ let rec layoutIncremental
                                 // and computed children width (own width may be inflated
                                 // by block children stretching inside inline context)
                                 min box.width (childMax + pad.Left + pad.Right)
+
+                    // Min-content width: narrowest a column can be (widest word)
+                    let rec cellMinContentWidth (box: MLayoutBox) : float =
+                        let isBlock =
+                            match box.style.Display with
+                            | Block | Flex | TableCell -> true
+                            | _ -> false
+                        match box.children with
+                        | [] ->
+                            match box.text with
+                            | Some t ->
+                                let words = t.Split([|' '; '\t'|], System.StringSplitOptions.RemoveEmptyEntries)
+                                if words.Length = 0 then 0.0
+                                else words |> Array.map (fun w -> fst (measureText box.style w 999999.0)) |> Array.max
+                            | None ->
+                                if isBlock && box.style.Width.IsNone && not (isReplacedElement box.tag) then 0.0
+                                else box.width
+                        | children ->
+                            let pad = box.style.BoxModel.Padding
+                            let childMax = children |> List.map cellMinContentWidth |> List.fold max 0.0
+                            if isBlock then childMax + pad.Left + pad.Right
+                            else min box.width (childMax + pad.Left + pad.Right)
+
+                    // Max-content width: widest a column wants (no wrapping)
+                    let rec cellMaxContentWidth (box: MLayoutBox) : float =
+                        let isBlock =
+                            match box.style.Display with
+                            | Block | Flex | TableCell -> true
+                            | _ -> false
+                        match box.children with
+                        | [] ->
+                            if isBlock && box.style.Width.IsNone && box.text.IsNone && not (isReplacedElement box.tag) then 0.0
+                            else box.width
+                        | children ->
+                            let pad = box.style.BoxModel.Padding
+                            if isBlock then
+                                if hasOnlyInlineChildren children && not children.IsEmpty then
+                                    // Inline children: max-content is sum (all on one line)
+                                    let childSum = children |> List.sumBy cellMaxContentWidth
+                                    childSum + pad.Left + pad.Right
+                                else
+                                    // Block children: max-content is max (stacking vertically)
+                                    let childMax = children |> List.map cellMaxContentWidth |> List.fold max 0.0
+                                    childMax + pad.Left + pad.Right
+                            else
+                                let childSum = children |> List.sumBy cellMaxContentWidth
+                                childSum + pad.Left + pad.Right
 
                     // Re-layout cell content for a new cell width.
                     // Cells are initially laid out with the table's full available width.
@@ -1492,7 +1563,33 @@ let rec layoutIncremental
                                 let maxH = max ch (floatChildren |> List.map (fun f -> f.height + cellPad.Top) |> List.fold max 0.0)
                                 { cell with width = newWidth; children = positionedItems |> List.ofSeq; height = maxH + cellPad.Bottom }
                             else
-                                // Block children: adjust positions and widths
+                                // Block children: adjust positions, widths, and re-layout content
+                                let rec relayoutBlock (block: MLayoutBox) (newW: float) : MLayoutBox =
+                                    if abs (block.width - newW) < 0.5 then { block with width = newW }
+                                    else
+                                    let pad = block.style.BoxModel.Padding
+                                    let cw = newW - pad.Left - pad.Right
+                                    if hasOnlyInlineChildren block.children && not block.children.IsEmpty then
+                                        let flatChildren = flattenInlineContent block.children
+                                        let textAlign = parseTextAlign block.style.TextAlign
+                                        let (_, ch, newCh) = layoutInlineFormattingContext flatChildren cw pad textAlign
+                                        { block with width = newW; children = newCh; height = ch }
+                                    else
+                                        let mutable by = pad.Top
+                                        let newCh =
+                                            block.children |> List.map (fun ch ->
+                                                let chW =
+                                                    match ch.style.Display with
+                                                    | Block when ch.style.Width.IsNone -> cw
+                                                    | Table when ch.style.Width.IsNone -> min ch.width cw
+                                                    | _ -> ch.width
+                                                let relaid = relayoutBlock ch chW
+                                                let chMargin = ch.style.BoxModel.Margin
+                                                by <- by + chMargin.Top
+                                                let pos = { relaid with x = pad.Left; y = by }
+                                                by <- by + relaid.height + chMargin.Bottom
+                                                pos)
+                                        { block with width = newW; children = newCh; height = by + pad.Bottom }
                                 let mutable y = cellPad.Top
                                 let newChildren =
                                     cell.children |> List.map (fun child ->
@@ -1501,8 +1598,11 @@ let rec layoutIncremental
                                             | Block when child.style.Width.IsNone -> contentWidth
                                             | Table when child.style.Width.IsNone -> min child.width contentWidth
                                             | _ -> child.width
-                                        let positioned = { child with x = cellPad.Left; y = y; width = childW }
-                                        y <- y + child.height
+                                        let relaid = relayoutBlock child childW
+                                        let childMargin = child.style.BoxModel.Margin
+                                        y <- y + childMargin.Top
+                                        let positioned = { relaid with x = cellPad.Left; y = y }
+                                        y <- y + relaid.height + childMargin.Bottom
                                         positioned)
                                 { cell with width = newWidth; children = newChildren; height = y + cellPad.Bottom }
 
@@ -1523,12 +1623,31 @@ let rec layoutIncremental
                                     let mutable maxW = 0.0
                                     for rowIdx in 0 .. numRows - 1 do
                                         match grid.[rowIdx, col] with
-                                        | Some (cell, colspan, _, _, originCol) when originCol = col && colspan = 1 ->
-                                            // Use cell's explicit CSS width if set, otherwise intrinsic content width
-                                            let w =
-                                                match cell.style.Width with
-                                                | Some cssW -> cssW
-                                                | None -> cellIntrinsicWidth cell
+                                        | Some (cell, 1, _, _, originCol) when originCol = col ->
+                                            // Per CSS Tables: width on a cell is a minimum — column
+                                            // must expand if content is wider
+                                            let w = match cell.style.Width with
+                                                    | Some cssW -> max cssW (cellMaxContentWidth cell)
+                                                    | None -> cellMaxContentWidth cell
+                                            maxW <- max maxW w
+                                        | _ -> ()
+                                    maxW)
+
+                    // Min-content widths per column (for CSS Tables Level 3 interpolation)
+                    let colMinWidths =
+                        if numCols = 0 then [||]
+                        else
+                            match tableLayout with
+                            | TableFixed -> columnWidths // Fixed layout doesn't interpolate
+                            | TableAuto ->
+                                Array.init numCols (fun col ->
+                                    let mutable maxW = 0.0
+                                    for rowIdx in 0 .. numRows - 1 do
+                                        match grid.[rowIdx, col] with
+                                        | Some (cell, 1, _, _, originCol) when originCol = col ->
+                                            let w = match cell.style.Width with
+                                                    | Some cssW -> max cssW (cellMinContentWidth cell)
+                                                    | None -> cellMinContentWidth cell
                                             maxW <- max maxW w
                                         | _ -> ()
                                     maxW)
@@ -1543,9 +1662,10 @@ let rec layoutIncremental
                             | _ -> ()
                         hasExplicit)
 
-                    // Distribute remaining space
-                    let totalColWidth = columnWidths |> Array.sum
+                    // Distribute remaining space using CSS Tables Level 3 interpolation
                     let spacingWidth = borderSpacing * float (max 0 (numCols + 1))
+                    let sumMin = colMinWidths |> Array.sum
+                    let sumMax = columnWidths |> Array.sum
                     // Block-level tables expand to fill their containing block (CSS 2.1 §17.5.2)
                     // Only shrink-to-fit when floated, absolutely positioned, or inline-table
                     let shrinkToFit =
@@ -1555,26 +1675,35 @@ let rec layoutIncremental
                     let tableWidth =
                         match style.Width with
                         | Some w -> w
-                        | None when shrinkToFit -> totalColWidth + spacingWidth + padding.Left + padding.Right
-                        | None -> max (totalColWidth + spacingWidth + padding.Left + padding.Right) childAvailWidth
+                        | None when shrinkToFit -> sumMax + spacingWidth + padding.Left + padding.Right
+                        | None -> max (sumMax + spacingWidth + padding.Left + padding.Right) childAvailWidth
                     let availableForCols = tableWidth - spacingWidth - padding.Left - padding.Right
                     let columnWidths =
-                        if totalColWidth > 0.0 && totalColWidth < availableForCols then
-                            // Only distribute extra space to auto-width columns
-                            let fixedTotal = Array.init numCols (fun i -> if colHasExplicitWidth.[i] then columnWidths.[i] else 0.0) |> Array.sum
-                            let autoTotal = totalColWidth - fixedTotal
-                            let remaining = availableForCols - fixedTotal
-                            if autoTotal > 0.0 && remaining > 0.0 then
-                                let scale = remaining / autoTotal
+                        if availableForCols <= sumMin then
+                            colMinWidths
+                        elif availableForCols >= sumMax then
+                            // Beyond max-content: start at max, distribute excess proportionally
+                            let excess = availableForCols - sumMax
+                            let autoMaxTotal = Array.init numCols (fun i ->
+                                if colHasExplicitWidth.[i] then 0.0 else columnWidths.[i]) |> Array.sum
+                            if autoMaxTotal > 0.0 then
                                 Array.init numCols (fun i ->
                                     if colHasExplicitWidth.[i] then columnWidths.[i]
-                                    else columnWidths.[i] * scale)
-                            elif autoTotal = 0.0 then
-                                // All columns have explicit widths; scale proportionally
-                                let scale = availableForCols / totalColWidth
-                                columnWidths |> Array.map (fun w -> w * scale)
+                                    else columnWidths.[i] + (columnWidths.[i] / autoMaxTotal) * excess)
+                            else
+                                // All explicit: distribute proportionally to explicit widths
+                                if sumMax > 0.0 then
+                                    let scale = availableForCols / sumMax
+                                    columnWidths |> Array.map (fun w -> w * scale)
+                                else columnWidths
+                        else
+                            // Between min and max: interpolate
+                            let range = sumMax - sumMin
+                            if range > 0.0 then
+                                let factor = (availableForCols - sumMin) / range
+                                Array.init numCols (fun i ->
+                                    colMinWidths.[i] + (columnWidths.[i] - colMinWidths.[i]) * factor)
                             else columnWidths
-                        else columnWidths
 
                     // Re-layout cells with actual column widths
                     // Cells were initially laid out with the table's full available width.
@@ -1737,11 +1866,17 @@ let rec layoutIncremental
                                 if currentInlineRun.Count > 0 then currentInlineRun.Add(child)
                             elif isInlineLevel child then
                                 currentInlineRun.Add(child)
+                            elif child.style.Position = Absolute || child.style.Position = Fixed then
+                                // Absolute/fixed elements are out of flow: don't advance y
+                                flushInlineRun ()
+                                positionedItems.Add(child)
                             else
                                 flushInlineRun ()
+                                let childMargin = child.style.BoxModel.Margin
+                                y <- y + childMargin.Top
                                 let positioned = { child with x = padding.Left; y = y }
                                 positionedItems.Add(positioned)
-                                y <- y + child.height
+                                y <- y + child.height + childMargin.Bottom
                                 maxWidth <- max maxWidth child.width
                         flushInlineRun ()
                         let cWidth = maxWidth + padding.Left + padding.Right
@@ -1840,7 +1975,46 @@ let rec layoutIncremental
                             let textAlign =
                                 if style.Display = Inline then TextLayout.Left
                                 else parseTextAlign style.TextAlign
-                            layoutInlineFormattingContext flatChildren childAvailWidth padding textAlign
+                            // After flattening, block elements may be exposed (block-in-inline).
+                            // Re-check and use anonymous block boxes if needed.
+                            if hasOnlyInlineChildren flatChildren then
+                                layoutInlineFormattingContext flatChildren childAvailWidth padding textAlign
+                            else
+                                // Mixed content after flattening: anonymous block boxes
+                                let mutable y = padding.Top
+                                let mutable maxWidth = 0.0
+                                let positionedItems = ResizeArray<MLayoutBox>()
+                                let currentInlineRun = ResizeArray<MLayoutBox>()
+                                let flushInlineRun () =
+                                    if currentInlineRun.Count > 0 then
+                                        let flatRun = currentInlineRun |> List.ofSeq
+                                        let inlinePad = { BoxModel.Sides.Top = 0.0; Bottom = 0.0; Left = padding.Left; Right = padding.Right }
+                                        let (_, rh, rChildren) = layoutInlineFormattingContext flatRun childAvailWidth inlinePad textAlign
+                                        for rc in rChildren do
+                                            positionedItems.Add({ rc with y = rc.y + y })
+                                        y <- y + rh
+                                        currentInlineRun.Clear()
+                                for child in flatChildren do
+                                    if isWhitespaceOnly child then
+                                        if currentInlineRun.Count > 0 then currentInlineRun.Add(child)
+                                    elif isInlineLevel child then
+                                        currentInlineRun.Add(child)
+                                    elif child.style.Position = Absolute || child.style.Position = Fixed then
+                                        // Absolute/fixed elements are out of flow: don't advance y
+                                        flushInlineRun ()
+                                        positionedItems.Add(child)
+                                    else
+                                        flushInlineRun ()
+                                        let childMargin = child.style.BoxModel.Margin
+                                        y <- y + childMargin.Top
+                                        let positioned = { child with x = padding.Left; y = y }
+                                        positionedItems.Add(positioned)
+                                        y <- y + child.height + childMargin.Bottom
+                                        maxWidth <- max maxWidth child.width
+                                flushInlineRun ()
+                                let cWidth = childAvailWidth + padding.Left + padding.Right
+                                let cHeight = y + padding.Bottom
+                                (cWidth, cHeight, positionedItems |> List.ofSeq)
                         elif hasInlineContent && not floatChildren.IsEmpty then
                             // Mixed: floats + inline content - inline content wraps around floats
                             let textAlign = parseTextAlign style.TextAlign
@@ -1923,7 +2097,9 @@ let rec layoutIncremental
                                     groups.Add(Choice1Of2 (currentInlineRun |> List.ofSeq))
                                     currentInlineRun.Clear()
                             for child in allChildBoxes do
-                                if isWhitespaceOnly child then
+                                if child.style.Display = DisplayNone then
+                                    ()  // Skip display:none elements entirely
+                                elif isWhitespaceOnly child then
                                     // Keep whitespace in inline runs (might be inter-element space)
                                     if currentInlineRun.Count > 0 then currentInlineRun.Add(child)
                                 elif isInlineLevel child then
@@ -2263,7 +2439,7 @@ let layoutRoot
     (stats: LayoutStats) : MLayoutBox * LayoutCache =
 
     // First pass: normal flow layout (no optimization)
-    let (layoutBox, newCache) = layoutIncremental root viewportWidth Map.empty stylesheet ctx cache stats None None None []
+    let (layoutBox, newCache) = layoutIncremental root viewportWidth Map.empty stylesheet ctx cache stats None None None [] []
 
     // Second pass: position absolute/fixed elements
     let rootContainingBlock = ContainingBlock.viewport viewportWidth viewportHeight
@@ -2287,7 +2463,7 @@ let layoutRootOptimized
     let styleCache = Cascade.StyleCache()
 
     // First pass: normal flow layout with indexed matching and style caching
-    let (layoutBox, newLayoutCache) = layoutIncremental root viewportWidth Map.empty stylesheet ctx layoutCache stats None (Some indexed) (Some styleCache) []
+    let (layoutBox, newLayoutCache) = layoutIncremental root viewportWidth Map.empty stylesheet ctx layoutCache stats None (Some indexed) (Some styleCache) [] []
 
     // Second pass: position absolute/fixed elements
     let rootContainingBlock = ContainingBlock.viewport viewportWidth viewportHeight

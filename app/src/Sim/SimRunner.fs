@@ -16,12 +16,115 @@ type SimConfig = {
     Height: int
     Events: (int * InputEvent) list    // (ms, event)
     CaptureTimes: int list             // ms at which to capture
+    BaseUrl: string                    // base URL for resolving relative resources
 }
 
 type SimResult = {
     Frames: (int * Framebuffer) list
     FinalFrame: Framebuffer option
 }
+
+// =============================================================================
+// URL resolution helpers (for --render mode with local files)
+// =============================================================================
+
+/// Walk MutableDom tree rewriting relative URLs to absolute
+let private resolveUrls (baseUrl: string) (node: Browser.MutableDom.DomNode) =
+    let rec walk (n: Browser.MutableDom.DomNode) =
+        match n.kind with
+        | Browser.MutableDom.ElementNode(tag, attrs, styles, listeners) ->
+            let mutable changed = false
+            let mutable newAttrs = attrs
+            if tag = "img" then
+                match Map.tryFind "src" attrs with
+                | Some src when not (Browser.UrlResolver.isAbsoluteUrl src) ->
+                    newAttrs <- Map.add "src" (Browser.UrlResolver.resolve baseUrl src) newAttrs
+                    changed <- true
+                | _ -> ()
+            if tag = "a" then
+                match Map.tryFind "href" attrs with
+                | Some href when not (Browser.UrlResolver.isAbsoluteUrl href) && not (href.StartsWith("#")) ->
+                    newAttrs <- Map.add "href" (Browser.UrlResolver.resolve baseUrl href) newAttrs
+                    changed <- true
+                | _ -> ()
+            if changed then
+                n.kind <- Browser.MutableDom.ElementNode(tag, newAttrs, styles, listeners)
+            for child in n.children do
+                walk child
+        | _ -> ()
+    walk node
+
+/// Resolve relative url() references in CSS text against a base URL
+let private resolveCssUrls (cssBaseUrl: string) (cssText: string) : string =
+    if cssBaseUrl = "" then cssText
+    else
+        let re = System.Text.RegularExpressions.Regex("""url\(\s*["']?([^"')]+)["']?\s*\)""")
+        re.Replace(cssText, fun m ->
+            let url = m.Groups.[1].Value.Trim()
+            if Browser.UrlResolver.isAbsoluteUrl url || url.StartsWith("data:") then
+                m.Value
+            else
+                let resolved = Browser.UrlResolver.resolve cssBaseUrl url
+                sprintf "url(\"%s\")" resolved)
+
+/// Convert a file:// URL to a local file path, stripping query strings
+let private toLocalPath (url: string) : string =
+    if url.StartsWith("file://") then
+        try
+            let uri = System.Uri(url)
+            uri.LocalPath
+        with _ -> url
+    else
+        // Strip query string from bare paths
+        match url.IndexOf('?') with
+        | -1 -> url
+        | i -> url.Substring(0, i)
+
+/// Resolve @import url("...") directives by fetching and inlining the imported CSS.
+/// Skips imports with media queries (other than default/light).  Max 3 levels.
+let rec private resolveImports (cssText: string) (baseUrl: string) (depth: int) : string =
+    if depth > 3 then cssText
+    else
+        let importRe = System.Text.RegularExpressions.Regex("""@import\s+url\(\s*["']?([^"')]+)["']?\s*\)\s*([^;]*);""")
+        let mutable result = cssText
+        let mutable m = importRe.Match(result)
+        while m.Success do
+            let url = m.Groups.[1].Value.Trim()
+            let mediaQuery = m.Groups.[2].Value.Trim().ToLower()
+            // Skip dark mode and high-contrast imports
+            let skip =
+                mediaQuery.Contains("prefers-color-scheme: dark")
+                || mediaQuery.Contains("prefers-contrast: more")
+            let imported =
+                if skip then ""
+                else
+                    let resolvedUrl =
+                        if Browser.UrlResolver.isAbsoluteUrl url then url
+                        else Browser.UrlResolver.resolve baseUrl url
+                    try
+                        let css = Browser.HttpFetch.fetchString resolvedUrl
+                        resolveImports css resolvedUrl (depth + 1)
+                    with _ -> ""
+            result <- result.Substring(0, m.Index) + imported + result.Substring(m.Index + m.Length)
+            m <- importRe.Match(result, m.Index + imported.Length)
+        result
+
+/// Load external stylesheets referenced by <link rel="stylesheet"> and resolve their URLs
+let private loadExternalCss (baseUrl: string) (dom: Browser.Dom.Node) : string =
+    let linkedHrefs = Browser.IframeLoader.extractLinkedStylesheets dom
+    linkedHrefs
+    |> List.map (fun href ->
+        let resolvedHref =
+            if Browser.UrlResolver.isAbsoluteUrl href then href
+            else Browser.UrlResolver.resolve baseUrl href
+        try
+            let css = Browser.HttpFetch.fetchString resolvedHref
+            let css = resolveImports css resolvedHref 0
+            resolveCssUrls resolvedHref css
+        with ex ->
+            eprintfn "[css] Failed to fetch stylesheet %s: %s" resolvedHref ex.Message
+            "")
+    |> String.concat "\n"
 
 // =============================================================================
 // Runner
@@ -35,21 +138,45 @@ let run (config: SimConfig) : SimResult =
     window.SetCaptureTimes(config.CaptureTimes)
     window.InjectEvents(config.Events @ [max 1000 (config.CaptureTimes |> List.fold max 0) + 100, InputEvent.Close])
 
+    let baseUrl = config.BaseUrl
+
     // Render the HTML content
     let contentCmds =
         try
             let dom = Browser.HtmlParser.parse config.Html
             let factory = Browser.MutableDom.createFactory()
             let mutableRoot = Browser.MutableDom.fromDomNode factory dom
+
+            // Resolve relative URLs in DOM when a base URL is provided
+            if baseUrl <> "" then
+                resolveUrls baseUrl mutableRoot
+
+            let sw = System.Diagnostics.Stopwatch.StartNew()
+            eprintfn "[timing] starting render pipeline..."
             let defaultCss = Browser.UserAgentCss.css
-            let styleCss = Browser.IframeLoader.extractStyleText dom |> String.concat "\n"
-            let stylesheet = Browser.CssParser.parse (defaultCss + "\n" + styleCss)
+
+            // Load external stylesheets with URL resolution
+            eprintfn "[timing] loading external CSS..."
+            let externalCss =
+                if baseUrl <> "" then loadExternalCss baseUrl dom
+                else ""
+            eprintfn "[timing] CSS load: %dms (len=%d)" sw.ElapsedMilliseconds externalCss.Length; sw.Restart()
+
+            // Inline CSS from <style> elements, with url() resolution
+            let styleCss =
+                Browser.IframeLoader.extractStyleText dom |> String.concat "\n"
+                |> resolveCssUrls baseUrl
+
+            let stylesheet = Browser.CssParser.parse (defaultCss + "\n" + externalCss + "\n" + styleCss)
+            eprintfn "[timing] CSS parse: %dms (%d rules)" sw.ElapsedMilliseconds stylesheet.Length; sw.Restart()
             let ctx = Browser.Units.Context.defaults
             let stats = Browser.IncrementalLayout.createStats()
             let (layoutBox, _) =
                 Browser.IncrementalLayout.layoutRoot
                     mutableRoot (float config.Width) (float config.Height) stylesheet ctx Map.empty stats
+            eprintfn "[timing] layout: %dms" sw.ElapsedMilliseconds; sw.Restart()
             let ops = Browser.Paint.paint layoutBox
+            eprintfn "[timing] paint: %dms" sw.ElapsedMilliseconds; sw.Restart()
             Browser.RendererBackend.translate ops
         with ex ->
             eprintfn "Sim render error: %s" ex.Message
@@ -76,7 +203,17 @@ let run (config: SimConfig) : SimResult =
 
 /// Render HTML and capture a single frame at time 0
 let renderOnce (html: string) (width: int) (height: int) : Framebuffer =
-    let result = run { Html = html; Width = width; Height = height; Events = []; CaptureTimes = [0] }
+    let result = run { Html = html; Width = width; Height = height; Events = []; CaptureTimes = [0]; BaseUrl = "" }
+    match result.Frames with
+    | (_, fb) :: _ -> fb
+    | [] ->
+        match result.FinalFrame with
+        | Some fb -> fb
+        | None -> Framebuffer.create width height Color.black
+
+/// Render HTML with a base URL for relative resource resolution
+let renderOnceWithBase (html: string) (width: int) (height: int) (baseUrl: string) : Framebuffer =
+    let result = run { Html = html; Width = width; Height = height; Events = []; CaptureTimes = [0]; BaseUrl = baseUrl }
     match result.Frames with
     | (_, fb) :: _ -> fb
     | [] ->

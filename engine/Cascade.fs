@@ -382,6 +382,10 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
             | CssParser.Where selectors ->
                 // :where() is like :is() but doesn't contribute to specificity (handled elsewhere)
                 selectors |> List.exists (fun s -> matchesSimpleSelector elem interactiveState s)
+            | CssParser.Has _selectors ->
+                // :has() requires checking descendants/siblings — approximated as always false for now
+                // Full implementation needs tree traversal which is expensive during cascade
+                false
             | CssParser.Lang langCode ->
                 // :lang(en) matches elements with lang attribute starting with langCode
                 match Dom.Node.attr "lang" elem with
@@ -558,6 +562,9 @@ and pseudoClassSpecificity (pc: CssParser.PseudoClass) : Specificity =
     | CssParser.Is selectors ->
         // :is() takes the specificity of its most specific argument
         selectors |> List.map simpleSpecificity |> List.fold Specificity.max Specificity.zero
+    | CssParser.Has selectors ->
+        // :has() takes the specificity of its most specific argument
+        selectors |> List.map simpleSpecificity |> List.fold Specificity.max Specificity.zero
     | CssParser.Not simpleSelector ->
         // :not() takes the specificity of its argument
         simpleSpecificity simpleSelector
@@ -597,6 +604,7 @@ type MatchedDecl = {
     Value: Value
     Specificity: Specificity
     Order: int
+    Important: bool
 }
 
 /// Get inline style declarations from element
@@ -606,14 +614,28 @@ let getInlineStyle (elem: Element) : MatchedDecl list =
         // Parse inline style (property: value; property: value)
         styleAttr.Split(';')
         |> Array.mapi (fun i declStr ->
-            let parts = declStr.Split(':')
-            if parts.Length = 2 then
-                Some {
-                    Property = parts.[0].Trim()
-                    Value = parseValue (parts.[1].Trim())
-                    Specificity = Specificity.inline_
-                    Order = i
-                }
+            // Split on first colon only (values may contain colons in URLs like file://)
+            let colonIdx = declStr.IndexOf(':')
+            if colonIdx > 0 then
+                let prop = declStr.Substring(0, colonIdx).Trim()
+                let rawValue = declStr.Substring(colonIdx + 1).Trim()
+                // Detect !important in inline styles
+                let important, value =
+                    let trimmed = rawValue.TrimEnd()
+                    if trimmed.EndsWith("!important") then
+                        true, trimmed.Substring(0, trimmed.Length - 10).Trim()
+                    else
+                        false, rawValue
+                if prop.Length > 0 && value.Length > 0 then
+                    let parsed = parseValue value
+                    Some {
+                        Property = prop
+                        Value = parsed
+                        Specificity = Specificity.inline_
+                        Order = i
+                        Important = important
+                    }
+                else None
             else None)
         |> Array.choose id
         |> Array.toList
@@ -706,6 +728,7 @@ let matchRules (stylesheet: StyleSheet) (elem: Element) (interactiveState: Mutab
                     Value = decl.Value
                     Specificity = spec
                     Order = ruleIdx * 1000 + declIdx  // Source order
+                    Important = decl.Important
                 })
         | None -> [])
     |> List.concat
@@ -770,6 +793,7 @@ let matchRulesIndexed (indexed: IndexedStylesheet) (elem: Element) (interactiveS
                         Value = decl.Value
                         Specificity = spec
                         Order = 100000 + declIdx  // Media rules come after normal rules
+                        Important = decl.Important
                     })
             | None -> [])
 
@@ -789,6 +813,7 @@ let matchRulesIndexed (indexed: IndexedStylesheet) (elem: Element) (interactiveS
                         Value = decl.Value
                         Specificity = spec
                         Order = indexed.RuleIndex * 1000 + declIdx
+                        Important = decl.Important
                     })
             | None -> [])
         |> Seq.toList
@@ -1143,15 +1168,19 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
         | _ -> [decl]
     | _ -> [decl]
 
-/// Apply cascade: sort by specificity, then source order
+/// Apply cascade: !important wins, then specificity, then source order
 let cascade (decls: MatchedDecl list) : Map<string, Value> =
     decls
     |> List.collect expandShorthand  // Expand shorthands first
     |> List.collect expandShorthand  // Expand again for nested shorthands (border -> border-width -> border-top-width)
     |> List.sortWith (fun a b ->
-        let specCmp = Specificity.compare a.Specificity b.Specificity
-        if specCmp <> 0 then specCmp
-        else compare a.Order b.Order)
+        // !important declarations always beat non-important
+        let impCmp = compare (if a.Important then 1 else 0) (if b.Important then 1 else 0)
+        if impCmp <> 0 then impCmp
+        else
+            let specCmp = Specificity.compare a.Specificity b.Specificity
+            if specCmp <> 0 then specCmp
+            else compare a.Order b.Order)
     |> List.fold (fun map decl ->
         Map.add decl.Property decl.Value map) Map.empty
 
@@ -1179,6 +1208,7 @@ let inheritedProperties = Set.ofList [
     "writing-mode"
     "direction"
     "text-orientation"
+    "--cellpadding"
 ]
 
 /// Initial values for properties
@@ -1390,10 +1420,16 @@ let applyUADefaults (tagName: string) (style: Map<string, Value>) : Map<string, 
         s <- Map.add "border-top-style" (Keyword "solid") s
         s <- Map.add "border-top-width" (Length (1.0, "px")) s
         s <- Map.add "border-top-color" (Color (128uy, 128uy, 128uy, 255uy)) s
-    // Table
-    | "th" ->
-        s <- Map.add "font-weight" (Keyword "bold") s
-        s <- Map.add "text-align" (Keyword "center") s
+    // Table cells — per HTML spec, default vertical-align is middle
+    | "td" | "th" ->
+        s <- Map.add "padding-top" (Length (1.0, "px")) s
+        s <- Map.add "padding-right" (Length (1.0, "px")) s
+        s <- Map.add "padding-bottom" (Length (1.0, "px")) s
+        s <- Map.add "padding-left" (Length (1.0, "px")) s
+        s <- Map.add "vertical-align" (Keyword "middle") s
+        if tagName = "th" then
+            s <- Map.add "font-weight" (Keyword "bold") s
+            s <- Map.add "text-align" (Keyword "center") s
     // Body
     | "body" ->
         s <- Map.add "margin" (Length (8.0, "px")) s
@@ -1467,6 +1503,15 @@ let applyPresentationalAttributes (elem: Element) (style: Map<string, Value>) : 
         | true, v -> s <- Map.add "--cellpadding" (Length (v, "px")) s
         | _ -> ()
     | None -> ()
+    // Apply inherited --cellpadding on td/th as padding (presentational hint level)
+    if tagName = "td" || tagName = "th" then
+        match Map.tryFind "--cellpadding" s with
+        | Some (Length (v, _)) ->
+            s <- Map.add "padding-top" (Length (v, "px")) s
+            s <- Map.add "padding-right" (Length (v, "px")) s
+            s <- Map.add "padding-bottom" (Length (v, "px")) s
+            s <- Map.add "padding-left" (Length (v, "px")) s
+        | _ -> ()
     // border attribute on table
     match attr "border" with
     | Some b ->
@@ -3164,6 +3209,7 @@ let computePseudoElementStyle (ctx: Units.Context) (stylesheet: StyleSheet) (ele
                             Value = decl.Value
                             Specificity = spec
                             Order = ruleIdx * 1000 + declIdx
+                            Important = decl.Important
                         }))
                 | _ -> None)
             |> Option.defaultValue [])

@@ -106,12 +106,6 @@ let private createBrowserState width height = {
 // Helpers
 // =============================================================================
 
-let private httpClient = lazy (
-    let c = new Net.Http.HttpClient()
-    c.Timeout <- TimeSpan.FromSeconds(15.0)
-    c.DefaultRequestHeaders.UserAgent.ParseAdd("BrowserBrowser/1.0")
-    c)
-
 /// Resolve @import url("...") directives by fetching and inlining the imported CSS.
 /// Returns CSS with @import lines replaced by fetched content. Max 3 levels of nesting.
 /// Skips imports with media queries requiring dark mode or high contrast.
@@ -135,10 +129,8 @@ let rec private resolveImports (cssText: string) (baseUrl: string) (depth: int) 
                         if Browser.UrlResolver.isAbsoluteUrl url then url
                         else Browser.UrlResolver.resolve baseUrl url
                     try
-                        if Browser.UrlResolver.isHttpUrl resolvedUrl then
-                            let css = httpClient.Value.GetStringAsync(resolvedUrl).Result
-                            resolveImports css resolvedUrl (depth + 1)
-                        else ""
+                        let css = Browser.HttpFetch.fetchString resolvedUrl
+                        resolveImports css resolvedUrl (depth + 1)
                     with _ -> ""
             result <- result.Substring(0, m.Index) + imported + result.Substring(m.Index + m.Length)
             m <- importRe.Match(result, m.Index + imported.Length)
@@ -251,11 +243,7 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                     if Browser.UrlResolver.isAbsoluteUrl href then href
                     else Browser.UrlResolver.resolve baseUrl href
                 try
-                    let css =
-                        if Browser.UrlResolver.isHttpUrl resolvedHref then
-                            httpClient.Value.GetStringAsync(resolvedHref).Result
-                        else
-                            IO.File.ReadAllText(resolvedHref)
+                    let css = Browser.HttpFetch.fetchString resolvedHref
                     let css = resolveImports css resolvedHref 0
                     // Resolve relative url() in CSS against the stylesheet's URL
                     resolveCssUrls resolvedHref css
@@ -375,13 +363,7 @@ let private findLinkHref (nodeId: Browser.MutableDom.NodeId) : string option =
 
 /// Fetch HTML content from a URL (HTTP) or file path (local)
 let private fetchPage (url: string) : string =
-    if Browser.UrlResolver.isHttpUrl url then
-        httpClient.Value.GetStringAsync(url).Result
-    elif url.StartsWith("file://") then
-        let path = Uri(url).LocalPath
-        IO.File.ReadAllText(path)
-    else
-        IO.File.ReadAllText(url)
+    Browser.HttpFetch.fetchString url
 
 /// Update chrome state to reflect current navigation
 let private updateChromeState (state: BrowserState) (url: string) (html: string) =
@@ -746,21 +728,30 @@ let main argv =
         Browser.ImageLoader.syncMode <- true
 
         for i = 1 to argv.Length - 1 do
-            let path = argv.[i]
-            let name = System.IO.Path.GetFileNameWithoutExtension(path)
+            let arg = argv.[i]
+            let isHttp = Browser.UrlResolver.isHttpUrl arg
+            let name =
+                if isHttp then
+                    try System.Uri(arg).Host with _ -> "page"
+                else System.IO.Path.GetFileNameWithoutExtension(arg)
             let outPath = sprintf "/tmp/browser-%s.png" name
             try
-                let html = System.IO.File.ReadAllText(path)
+                let baseUrl, html =
+                    if isHttp then
+                        arg, Browser.HttpFetch.fetchString arg
+                    else
+                        let fullPath = System.IO.Path.GetFullPath(arg)
+                        System.Uri(fullPath).AbsoluteUri, System.IO.File.ReadAllText(fullPath)
                 // First pass: triggers async image decodes
-                App.Sim.SimRunner.renderOnce html 1024 768 |> ignore
+                App.Sim.SimRunner.renderOnceWithBase html 1024 768 baseUrl |> ignore
                 // Wait for decodes to complete
                 Threading.Thread.Sleep(2000)
                 // Second pass: images are now in cache
-                let fb = App.Sim.SimRunner.renderOnce html 1024 768
+                let fb = App.Sim.SimRunner.renderOnceWithBase html 1024 768 baseUrl
                 App.Sim.ImageCompare.writePng outPath fb
                 printfn "Wrote %s (%dx%d)" outPath 1024 768
             with ex ->
-                eprintfn "Error rendering %s: %s" path ex.Message
+                eprintfn "Error rendering %s: %s" arg ex.Message
         0
 
     else

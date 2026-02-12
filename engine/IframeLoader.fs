@@ -55,15 +55,7 @@ let loadDocument (url: string) : Result<IframeDocument, string> =
         try
             printfn "Loading iframe document: %s" urlKey
 
-            let content =
-                if urlKey.StartsWith("http://") || urlKey.StartsWith("https://") then
-                    // HTTP/HTTPS URL
-                    use client = new System.Net.Http.HttpClient()
-                    client.Timeout <- System.TimeSpan.FromSeconds(10.0)
-                    client.GetStringAsync(urlKey).Result
-                else
-                    // Local file path
-                    System.IO.File.ReadAllText(urlKey)
+            let content = HttpFetch.fetchString urlKey
 
             // Parse HTML to DOM
             let dom = HtmlParser.parse content

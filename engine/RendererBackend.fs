@@ -238,21 +238,21 @@ let rec translate (ops: DrawOp list) : Renderer.Cmd list =
                     // Compute relative transform (savedTransform^-1 * currentTransform)
                     let relTransform =
                         if savedTransform = R.Matrix3x2.identity then currentTransform
-                        else R.Matrix3x2.multiply (R.Matrix3x2.inverse savedTransform) currentTransform
+                        else R.Matrix3x2.multiply currentTransform (R.Matrix3x2.inverse savedTransform)
                     emit (Renderer.Cmd.Group(relTransform, 1.0, childCmds))
                 else
                     for cmd in childCmds do emit cmd
                 currentTransform <- savedTransform
 
         | Translate(tx, ty) ->
-            currentTransform <- R.Matrix3x2.multiply currentTransform (R.Matrix3x2.translate tx ty)
+            currentTransform <- R.Matrix3x2.multiply (R.Matrix3x2.translate tx ty) currentTransform
         | Rotate angle ->
-            currentTransform <- R.Matrix3x2.multiply currentTransform (R.Matrix3x2.rotate (angle * System.Math.PI / 180.0))
+            currentTransform <- R.Matrix3x2.multiply (R.Matrix3x2.rotate (angle * System.Math.PI / 180.0)) currentTransform
         | Scale(sx, sy) ->
-            currentTransform <- R.Matrix3x2.multiply currentTransform (R.Matrix3x2.scale sx sy)
+            currentTransform <- R.Matrix3x2.multiply (R.Matrix3x2.scale sx sy) currentTransform
         | Skew(_, _) -> ()
         | ConcatMatrix(a, b, c, d, e, f) ->
-            currentTransform <- R.Matrix3x2.multiply currentTransform { M11 = a; M12 = b; M21 = c; M22 = d; DX = e; DY = f }
+            currentTransform <- R.Matrix3x2.multiply { M11 = a; M12 = b; M21 = c; M22 = d; DX = e; DY = f } currentTransform
 
         | SetFillColor c ->
             state.FillColor <- toColor c

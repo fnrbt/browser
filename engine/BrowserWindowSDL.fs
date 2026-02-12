@@ -49,7 +49,7 @@ let loadContent () =
         let mutableRoot = MutableDom.fromDomElement factory dom
         let ctx = Units.Context.defaults
         let stats = IncrementalLayout.createStats()
-        let (layoutBox, _) = IncrementalLayout.layoutIncremental mutableRoot (float width) Map.empty stylesheet ctx Map.empty stats None None None []
+        let (layoutBox, _) = IncrementalLayout.layoutIncremental mutableRoot (float width) Map.empty stylesheet ctx Map.empty stats None None None [] []
 
         // Paint
         let ops = Paint.paint layoutBox

@@ -68,7 +68,7 @@ blockquote { margin-top: 16px; margin-bottom: 16px; margin-left: 40px; margin-ri
 /* Table elements */
 table { display: table; border-collapse: separate; text-align: left; }
 tr { display: table-row; }
-td, th { display: table-cell; padding: 1px; }
+td, th { display: table-cell; }
 th { font-weight: bold; text-align: center; }
 thead { display: table-header-group; }
 tbody { display: table-row-group; }
