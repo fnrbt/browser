@@ -603,6 +603,11 @@ let rec private nextToken (state: LexerState) =
                     match System.Double.TryParse(numStr) with
                     | true, n -> TNumber n
                     | false, _ -> TMinus  // Fallback to minus operator
+                elif not (atEnd state) && isIdentStart (peek state) then
+                    // Vendor-prefixed identifier: -webkit-foo, -moz-bar
+                    while not (atEnd state) && isIdentChar (peek state) do
+                        advance state |> ignore
+                    TIdent (state.Input.Substring(start, state.Pos - start))
                 else
                     TMinus
         | ':' ->
