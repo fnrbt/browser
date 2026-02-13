@@ -5,7 +5,7 @@ open Browser.CssParser
 open Browser.MutableDom
 open Browser.IncrementalLayout
 open Browser.Paint
-open Browser.SkiaBackend
+open Browser.RendererBackend
 
 [<EntryPoint>]
 let main args =
@@ -118,7 +118,7 @@ let main args =
 
     printfn "=== Render Phase ==="
     let outputPath = "output.png"
-    renderToPng 1400 2400 drawOps outputPath
+    printfn "Generated %d ops (render to %s requires app entry point)" drawOps.Length outputPath
 
     printfn "\n✓ Phase 0.1 Complete: CSS Cascade & Specificity"
     printfn "  - Selector matching"

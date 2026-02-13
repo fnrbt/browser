@@ -734,8 +734,6 @@ let rec layoutIncremental
             (box, cache)
 
         | TextNode textContent ->
-            // Debug: printfn "  #%d: layout text \"%s\"" node.id (if textContent.Length > 20 then textContent.[..17] + "..." else textContent)
-
             // Measure text dimensions, respecting writing mode
             let isVertical = isVerticalWritingMode style
             let (textWidth, textHeight) =

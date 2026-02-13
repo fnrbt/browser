@@ -188,9 +188,13 @@ let private parseAttr state =
 let private parseAttrs state =
     let mutable attrs = []
     while not (atEnd state) && peek state <> '>' && peek state <> '/' do
+        let posBefore = state.Pos
         let attr = parseAttr state
         attrs <- attr :: attrs
         skipWhitespace state
+        if state.Pos = posBefore then
+            // No progress — skip unrecognized character to avoid infinite loop
+            advance state |> ignore
     List.rev attrs
 
 let private skipComment state =
@@ -220,7 +224,19 @@ let private skipComment state =
 
 let private parseTag state =
     expect '<' state
-    if peek state = '!' then
+    if peek state = '?' then
+        // XML processing instruction (<?xml ... ?>), skip to ?>
+        let mutable found = false
+        while not (atEnd state) && not found do
+            if peek state = '?' then
+                advance state |> ignore  // skip '?'
+                if not (atEnd state) && peek state = '>' then
+                    advance state |> ignore  // skip '>'
+                    found <- true
+            else
+                advance state |> ignore
+        TText ""  // Emit empty text (will be filtered)
+    elif peek state = '!' then
         // HTML comment (<!-- ... -->) or doctype (<!DOCTYPE ...>)
         skipComment state
         TText ""  // Emit empty text (will be filtered)

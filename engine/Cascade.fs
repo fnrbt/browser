@@ -5,6 +5,7 @@ open Browser.Dom
 open Browser.CssParser
 open Browser.Style
 
+
 /// Specificity: (inline, ids, classes, elements)
 type Specificity = int * int * int * int
 
@@ -525,13 +526,21 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
             | Some ctx ->
                 match combinator with
                 | CssParser.Descendant ->
-                    // Left selector must match some ancestor
-                    ctx.Ancestors |> List.exists (fun ancestor ->
-                        matches ancestor None None None leftSel)
+                    // Left selector must match some ancestor, passing ancestor context for multi-level
+                    let rec walkAncestors (remaining: Element list) =
+                        match remaining with
+                        | [] -> false
+                        | anc :: rest ->
+                            let ancCtx = Some { ctx with Ancestors = rest; PrecedingSiblings = [] }
+                            if matches anc None None ancCtx leftSel then true
+                            else walkAncestors rest
+                    walkAncestors ctx.Ancestors
                 | CssParser.Child ->
                     // Left selector must match direct parent (first ancestor)
                     match ctx.Ancestors with
-                    | parent :: _ -> matches parent None None None leftSel
+                    | parent :: grandparents ->
+                        let parentCtx = Some { ctx with Ancestors = grandparents; PrecedingSiblings = [] }
+                        matches parent None None parentCtx leftSel
                     | [] -> false
                 | CssParser.AdjacentSibling ->
                     // Left selector must match immediately preceding sibling
@@ -716,7 +725,6 @@ let rec flattenRules (viewportWidth: float) (viewportHeight: float) (items: Styl
 let matchRules (stylesheet: StyleSheet) (elem: Element) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (viewportWidth: float) (viewportHeight: float) : MatchedDecl list =
     flattenRules viewportWidth viewportHeight stylesheet
     |> List.mapi (fun ruleIdx rule ->
-        // Check if any selector matches
         let matched = rule.Selectors |> List.tryFind (matches elem interactiveState siblingCtx matchCtx)
         match matched with
         | Some selector ->
@@ -1658,12 +1666,27 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             else
                 None
 
+    // Compute element's own font-size first (em in font-size is relative to PARENT)
+    let fontSize =
+        match get "font-size" with
+        | Some v ->
+            let v = match v with
+                    | Keyword s -> parseLengthFromString s |> Option.defaultValue v
+                    | other -> other
+            match v with
+            | Length (pct, "%") -> pct / 100.0 * ctx.FontSize
+            | _ -> Units.resolve ctx v |> Option.defaultValue ctx.FontSize
+        | None -> ctx.FontSize
+
+    // For all other properties, em is relative to element's OWN font-size
+    let selfCtx = { ctx with FontSize = fontSize }
+
     let parseLength value =
         // Convert Keyword strings to proper Length values first
         let value = match value with
                     | Keyword s -> parseLengthFromString s |> Option.defaultValue value
                     | other -> other
-        Units.resolve ctx value
+        Units.resolve selfCtx value
 
     let parseHexColor (hex: string) : DrawOp.Color option =
         let hex = hex.TrimStart('#')
@@ -1811,18 +1834,6 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         MinHeight = minHeight
         MaxHeight = maxHeight
     }
-
-    let fontSize =
-        match get "font-size" with
-        | Some v ->
-            // font-size percentages are relative to parent font size, not containing width
-            let v = match v with
-                    | Keyword s -> parseLengthFromString s |> Option.defaultValue v
-                    | other -> other
-            match v with
-            | Length (pct, "%") -> pct / 100.0 * ctx.FontSize
-            | _ -> Units.resolve ctx v |> Option.defaultValue 16.0
-        | None -> 16.0
 
     {
         Display = display

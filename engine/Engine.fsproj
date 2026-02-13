@@ -43,7 +43,6 @@
     <Compile Include="ImageLoader.fs" />
     <Compile Include="IframeLoader.fs" />
     <Compile Include="Paint.fs" />
-    <Compile Include="SkiaBackend.fs" />
     <Compile Include="RendererBackend.fs" />
     <Compile Include="WasmHost.fs" />
   </ItemGroup>
@@ -76,8 +75,6 @@
 
   <!-- .NET packages -->
   <ItemGroup Condition="'$(FABLE_COMPILER)' != 'true'">
-    <PackageReference Include="SkiaSharp" Version="2.88.8" />
-    <PackageReference Include="SkiaSharp.NativeAssets.Linux" Version="2.88.8" />
     <PackageReference Include="XParsec" Version="0.3.1" />
   </ItemGroup>
 

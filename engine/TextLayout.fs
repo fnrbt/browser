@@ -358,7 +358,11 @@ let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (
                         match style with
                         | Some s ->
                             let brokenParts = breakWordAtChars s seg.Text maxWidth charWidth letterSpacing
-                            buildLines (brokenParts @ rest) currentLine currentWidth yOffset lines
+                            // Guard: if breaking didn't help (same number of parts), just place the word as-is
+                            if brokenParts.Length <= 1 then
+                                buildLines rest [seg] seg.Width yOffset lines
+                            else
+                                buildLines (brokenParts @ rest) currentLine currentWidth yOffset lines
                         | None ->
                             // No style info, just add the segment
                             buildLines rest [seg] seg.Width yOffset lines
@@ -380,7 +384,11 @@ let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (
                         match style with
                         | Some s ->
                             let brokenParts = breakWordAtChars s seg.Text maxWidth charWidth letterSpacing
-                            buildLines (brokenParts @ rest) [] 0.0 (yOffset + height) (line :: lines)
+                            // Guard: if breaking didn't help (same number of parts), just place word on new line
+                            if brokenParts.Length <= 1 then
+                                buildLines rest [seg] seg.Width (yOffset + height) (line :: lines)
+                            else
+                                buildLines (brokenParts @ rest) [] 0.0 (yOffset + height) (line :: lines)
                         | None ->
                             buildLines (seg :: rest) [] 0.0 (yOffset + height) (line :: lines)
                     else

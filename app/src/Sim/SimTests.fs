@@ -1081,6 +1081,30 @@ let private testCssClassSelector () =
         passed, sprintf "orange pixels=%d" count
     )
 
+let private testDescendantVsCompoundSelector () =
+    test "Descendant combinator 'li .c a' vs compound 'li.c a'" (fun () ->
+        // li .link a → descendant chain: <a> inside <.link> inside <li>
+        // li.link a  → compound+descendant: <a> inside <li class="link">
+        // The selector "li .link a" should match <li><span class="link"><a>
+        let html = """<html><head><style>
+            body { margin: 0; background: white; }
+            a { color: red; text-decoration: underline; }
+            li .link a { text-decoration: none; color: green; }
+        </style></head>
+        <body>
+            <ul style="list-style:none; margin:0; padding:0;">
+                <li><span class="link"><a href="#">test</a></span></li>
+            </ul>
+        </body></html>"""
+        let fb = renderOnce html 200 100
+        let green = Color.rgba 0uy 128uy 0uy 255uy
+        let red = Color.rgba 255uy 0uy 0uy 255uy
+        let greenCount = countColor fb 0 0 200 100 green 30
+        let redCount = countColor fb 0 0 200 100 red 30
+        let passed = greenCount > 0 && redCount = 0
+        passed, sprintf "green=%d red=%d" greenCount redCount
+    )
+
 // =============================================================================
 // Runner
 // =============================================================================
@@ -1154,6 +1178,7 @@ let runAll () =
     testNestedFlexbox()
     testInlineBlockLayout()
     testCssClassSelector()
+    testDescendantVsCompoundSelector()
 
     printfn ""
     printfn "--- Benchmark ---"

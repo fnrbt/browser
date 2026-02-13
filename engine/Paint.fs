@@ -847,12 +847,56 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
         let uniformColor = borders.Top.Color = borders.Right.Color && borders.Right.Color = borders.Bottom.Color && borders.Bottom.Color = borders.Left.Color
 
         if hasRadius && allSolid && uniformWidth && uniformColor then
-            // Uniform solid border with radius: draw as a single stroked round rect
+            // Uniform solid border with radius: fill border area, then fill background inside
+            // This avoids anti-aliasing mismatches between FillRoundRect and StrokeRoundRect at corners
             let r = match getCornerRadii style with Some (tl, _, _, _) -> tl | None -> 0.0
-            ops.Add(SetStrokeColor borders.Top.Color)
-            ops.Add(SetLineWidth bT)
+            // Fill the entire border-box with border color
+            ops.Add(SetFillColor borders.Top.Color)
+            ops.Add(FillRoundRect(x, y, box.width, box.height, r))
+            // Fill the padding-box on top with background color (inner radius)
+            match style.BackgroundColor with
+            | Some bg ->
+                let innerR = max 0.0 (r - bT)
+                ops.Add(SetFillColor bg)
+                ops.Add(FillRoundRect(x + bT, y + bT, box.width - bT * 2.0, box.height - bT * 2.0, innerR))
+            | None -> ()
+        elif hasRadius && allSolid && uniformWidth then
+            // Non-uniform color border with radius: draw per-side using clip regions
+            let r = match getCornerRadii style with Some (tl, _, _, _) -> tl | None -> 0.0
             let half = bT / 2.0
-            ops.Add(StrokeRoundRect(x + half, y + half, box.width - bT, box.height - bT, max 0.0 (r - half)))
+            let strokeR = max 0.0 (r - half)
+            let sx = x + half
+            let sy = y + half
+            let sw = box.width - bT
+            let sh = box.height - bT
+            // Top side: clip to upper half
+            if borders.Top.Style <> BoxModel.NoBorder && bT > 0.0 then
+                ops.Add(SaveClip(x, y, box.width, box.height / 2.0))
+                ops.Add(SetStrokeColor borders.Top.Color)
+                ops.Add(SetLineWidth bT)
+                ops.Add(StrokeRoundRect(sx, sy, sw, sh, strokeR))
+                ops.Add(RestoreClip)
+            // Bottom side: clip to lower half
+            if borders.Bottom.Style <> BoxModel.NoBorder && bB > 0.0 then
+                ops.Add(SaveClip(x, y + box.height / 2.0, box.width, box.height / 2.0))
+                ops.Add(SetStrokeColor borders.Bottom.Color)
+                ops.Add(SetLineWidth bT)
+                ops.Add(StrokeRoundRect(sx, sy, sw, sh, strokeR))
+                ops.Add(RestoreClip)
+            // Right side: clip to right half
+            if borders.Right.Style <> BoxModel.NoBorder && bR > 0.0 then
+                ops.Add(SaveClip(x + box.width / 2.0, y, box.width / 2.0, box.height))
+                ops.Add(SetStrokeColor borders.Right.Color)
+                ops.Add(SetLineWidth bT)
+                ops.Add(StrokeRoundRect(sx, sy, sw, sh, strokeR))
+                ops.Add(RestoreClip)
+            // Left side: clip to left half
+            if borders.Left.Style <> BoxModel.NoBorder && bL > 0.0 then
+                ops.Add(SaveClip(x, y, box.width / 2.0, box.height))
+                ops.Add(SetStrokeColor borders.Left.Color)
+                ops.Add(SetLineWidth bT)
+                ops.Add(StrokeRoundRect(sx, sy, sw, sh, strokeR))
+                ops.Add(RestoreClip)
         else
             // Per-side border drawing (no radius support for mixed borders)
             if borders.Top.Style <> BoxModel.NoBorder && bT > 0.0 then
@@ -914,7 +958,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
 
         // Content
         match box.tag, box.text with
-        | "text", Some text ->
+        | ("text" | "pseudo"), Some text ->
             // Apply text transformation
             let transformedText = TextLayout.applyTextTransform text style.TextTransform
 

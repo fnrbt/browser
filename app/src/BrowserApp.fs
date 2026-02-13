@@ -636,7 +636,6 @@ let main argv =
         let state = createBrowserState width height
         state.Callbacks <- makeChromeCallbacks state
 
-        eprintfn "[browse] Navigating to %s" url
         navigate state url
 
         // Initial render (triggers async image loading)
