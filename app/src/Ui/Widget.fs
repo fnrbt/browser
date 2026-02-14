@@ -80,6 +80,7 @@ type Widget =
     | Box of Color * float32 * Widget                          // color, cornerRadius, child
     | Text of string * float32 * Color * bool                  // text, size, color, bold
     | Image of Framebuffer                                     // Renderer framebuffer
+    | Canvas of Cmd list * float32 * float32                    // pre-rendered cmds, width, height
     | Empty
 
     // Interactive
@@ -125,6 +126,7 @@ let textStyled size color s = Text(s, size, color, false)
 let textBold s = Text(s, 14.0f, Colors.text, true)
 let textBoldStyled size color s = Text(s, size, color, true)
 let image buffer = Image(buffer)
+let canvas cmds w h = Canvas(cmds, w, h)
 let empty = Empty
 
 // Interactive

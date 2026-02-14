@@ -11,6 +11,8 @@
     <Compile Include="src/Ui/Menu.fs" />
     <Compile Include="src/Ui/Layout.fs" />
     <Compile Include="src/Ui/Render.fs" />
+    <!-- Key mapping -->
+    <Compile Include="src/KeyMap.fs" />
     <!-- Browser chrome -->
     <Compile Include="src/Chrome.fs" />
     <!-- Simulation framework -->
@@ -19,6 +21,8 @@
     <Compile Include="src/Sim/SimRunner.fs" />
     <Compile Include="src/Sim/SimTests.fs" />
     <Compile Include="src/Sim/WebTest.fs" />
+    <!-- Control protocol -->
+    <Compile Include="src/ControlServer.fs" />
     <!-- Main entry point -->
     <Compile Include="src/BrowserApp.fs" />
   </ItemGroup>

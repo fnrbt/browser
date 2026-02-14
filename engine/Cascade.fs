@@ -313,7 +313,20 @@ let matchesSimpleSelector (elem: Element) (interactiveState: MutableDom.Interact
             match interactiveState with Some state -> state.IsFocused | None -> false
         | CssParser.Active ->
             match interactiveState with Some state -> state.IsActive | None -> false
-        | _ -> false  // Other pseudo-classes need more context
+        | CssParser.Checked ->
+            let tag = Dom.Node.tagName elem
+            let inputType = Dom.Node.attr "type" elem |> Option.defaultValue ""
+            let hasChecked = Dom.Node.attr "checked" elem |> Option.isSome
+            tag = "input" && (inputType = "checkbox" || inputType = "radio") && hasChecked
+        | CssParser.Disabled ->
+            Dom.Node.attr "disabled" elem |> Option.isSome
+        | CssParser.Enabled ->
+            let tag = Dom.Node.tagName elem
+            let isFormElement = tag = "input" || tag = "select" || tag = "textarea" || tag = "button"
+            isFormElement && (Dom.Node.attr "disabled" elem |> Option.isNone)
+        | CssParser.AnyLink ->
+            Dom.Node.tagName elem = "a" && (Dom.Node.attr "href" elem |> Option.isSome)
+        | _ -> false
 
 /// Helper to match nth patterns (used by nth-child, nth-last-child, nth-of-type, nth-last-of-type)
 let matchNthPattern (pattern: CssParser.NthPattern) (pos: int) : bool =
@@ -684,9 +697,13 @@ let evaluateMediaQuery (query: string) (viewportWidth: float) (viewportHeight: f
                 if valueStr = "landscape" then viewportWidth > viewportHeight
                 elif valueStr = "portrait" then viewportHeight >= viewportWidth
                 else false
-            | _ -> true  // Unknown condition - assume matches
+            | "prefers-color-scheme", _ -> valueStr = "light"  // Default to light mode
+            | "prefers-contrast", _ -> false  // Default: no contrast preference
+            | "prefers-reduced-motion", _ -> false  // Default: no motion preference
+            | "prefers-reduced-transparency", _ -> false
+            | _ -> false  // Unknown condition - don't match
         else
-            true  // Can't parse - assume matches
+            true  // Can't parse (bare feature like "(color)") - assume matches
 
     if q.Contains("(") then
         // Extract all conditions: split by ") and ("
@@ -1785,7 +1802,8 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         | _ -> BoxModel.NoBorder
 
     // Compute text color first (needed for currentColor support in border/outline)
-    let textColor = get "color" |> Option.bind parseColor |> Option.defaultValue DrawOp.Color.black
+    let resolvedColor = get "color"
+    let textColor = resolvedColor |> Option.bind parseColor |> Option.defaultValue DrawOp.Color.black
 
     let border : BoxModel.Sides<BoxModel.Border> = {
         Top = {
@@ -3193,6 +3211,7 @@ let computeElementStyleOptimized (ctx: Units.Context) (stylesheet: StyleSheet) (
         (style, computed)
 
 /// Check if base selector matches element (ignoring pseudo-element part)
+/// Used for pseudo-element matching where we have no interactive state or match context.
 let rec baseMatches (elem: Element) (selector: Selector) : bool =
     match selector with
     | Universal -> true
@@ -3202,10 +3221,23 @@ let rec baseMatches (elem: Element) (selector: Selector) : bool =
     | Attribute _ -> matches elem None None None selector
     | WithAttribute (baseSelector, attrName, op, value) ->
         baseMatches elem baseSelector && matchesAttribute elem attrName op value
-    | WithPseudoClass (baseSelector, _) -> baseMatches elem baseSelector
+    | WithPseudoClass (baseSelector, pseudo) ->
+        match pseudo with
+        | CssParser.Hover | CssParser.Focus | CssParser.Active | CssParser.FocusWithin | CssParser.FocusVisible ->
+            // Interactive pseudo-classes: no interactive state available, so don't match
+            false
+        | CssParser.Not inner ->
+            // :not() needs to check the inner selector
+            baseMatches elem baseSelector && not (matchesSimpleSelector elem None inner)
+        | _ ->
+            // Structural pseudo-classes: match the base and let the pseudo-class be lenient
+            baseMatches elem baseSelector
     | WithPseudoElement (baseSelector, _) -> baseMatches elem baseSelector
     | Compound (left, right) -> baseMatches elem left && baseMatches elem right
-    | Combined (_, _, rightSel) -> baseMatches elem rightSel
+    | Combined (_, _, _) ->
+        // Combinators require ancestor/sibling context which we don't have
+        // for pseudo-element matching; conservatively don't match
+        false
 
 /// Extract pseudo-element style for ::before or ::after
 let computePseudoElementStyle (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Element) (parentComputed: Map<string, Value>) (pseudoElem: CssParser.PseudoElement) : Style.Style option =

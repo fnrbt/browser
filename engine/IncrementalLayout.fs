@@ -206,7 +206,8 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
 /// Check if all children are inline-level (ignoring whitespace-only text nodes
 /// that appear between block elements - they don't affect formatting context)
 let hasOnlyInlineChildren (children: MLayoutBox list) : bool =
-    let significant = children |> List.filter (fun c -> not (isWhitespaceOnly c))
+    let significant = children |> List.filter (fun c ->
+        not (isWhitespaceOnly c) && c.style.Display <> DisplayNone)
     significant.IsEmpty || significant |> List.forall isInlineLevel
 
 /// Check if a style establishes a new Block Formatting Context (BFC)
@@ -717,7 +718,8 @@ let rec layoutIncremental
             match indexed, styleCache with
             | Some idx, Some sc ->
                 // Fast path: use indexed stylesheet and style cache
-                Cascade.computeElementStyleIndexedCached ctxWithContaining idx elem parentComputed (Some node.interactiveState) siblingCtx matchCtx sc
+                let r = Cascade.computeElementStyleIndexedCached ctxWithContaining idx elem parentComputed (Some node.interactiveState) siblingCtx matchCtx sc
+                r
             | _ ->
                 // Standard path: full cascade
                 Cascade.computeElementStyleResolved ctxWithContaining stylesheet elem parentComputed (Some node.interactiveState) siblingCtx matchCtx
@@ -757,8 +759,6 @@ let rec layoutIncremental
             (box, Map.add node.id entry cache)
 
         | ElementNode (tag, attrs, _, _) ->
-            // Debug: printfn "  #%d: layout <%s>" node.id tag
-
             // Skip invisible elements — display:none or known non-rendered tags
             if style.Display = DisplayNone || tag = "style" || tag = "script" || tag = "head" || tag = "title" || tag = "meta" || tag = "link" then
                 let box = {
@@ -2125,13 +2125,14 @@ let rec layoutIncremental
                             let textAlign = parseTextAlign style.TextAlign
                             let zeroPad = { BoxModel.Sides.Top = 0.0; Right = 0.0; Bottom = 0.0; Left = 0.0 }
                             let prevY = y
-                            let (_, anonHeight, anonItems) =
+                            let (anonWidth, anonHeight, anonItems) =
                                 layoutInlineFormattingContext flatChildren childAvailWidth zeroPad textAlign
                             // Position inline items at current Y
                             for item in anonItems do
                                 let positioned = { item with x = item.x + padding.Left; y = item.y + y }
                                 positionedItems.Add(positioned)
                             y <- y + anonHeight
+                            maxWidth <- max maxWidth anonWidth
                             isFirstChild <- false
                             groupIdx <- groupIdx + 1
                           | Choice2Of2 childBox ->

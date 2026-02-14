@@ -67,7 +67,8 @@ type BrowserState = {
     Chrome: ChromeState
     mutable Width: int
     mutable Height: int
-    mutable ChromeLayout: App.Ui.Layout.LayoutNode option
+    mutable UILayout: App.Ui.Layout.LayoutNode option
+    ContentScroll: App.Ui.Widget.ScrollState
     mutable LastMouse: float * float
     // Live content pipeline state
     mutable DomRoot: Browser.MutableDom.DomNode option
@@ -76,18 +77,22 @@ type BrowserState = {
     mutable LayoutCache: Browser.IncrementalLayout.LayoutCache
     mutable ContentCmds: Cmd list
     mutable ContentHeight: float
-    mutable ScrollY: float
     mutable ContentDirty: bool
     mutable CurrentHtml: string
+    mutable CurrentCss: string
     mutable History: NavigationHistory
     mutable Callbacks: ChromeCallbacks
+    // Keyboard modifier state
+    mutable ShiftDown: bool
+    mutable CtrlDown: bool
 }
 
 let private createBrowserState width height = {
     Chrome = createChromeState()
     Width = width
     Height = height
-    ChromeLayout = None
+    UILayout = None
+    ContentScroll = App.Ui.Widget.createScrollState()
     LastMouse = (0.0, 0.0)
     DomRoot = None
     Stylesheet = Browser.CssParser.parse ""
@@ -95,11 +100,13 @@ let private createBrowserState width height = {
     LayoutCache = Map.empty
     ContentCmds = []
     ContentHeight = 0.0
-    ScrollY = 0.0
     ContentDirty = true
     CurrentHtml = ""
+    CurrentCss = ""
     History = NavigationHistory.empty
     Callbacks = defaultCallbacks
+    ShiftDown = false
+    CtrlDown = false
 }
 
 // =============================================================================
@@ -254,6 +261,7 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
 
         // Cascade: default < external < inline
         let combinedCss = defaultCss + "\n" + externalCss + "\n" + inlineCss
+        state.CurrentCss <- externalCss + "\n" + inlineCss
         let stylesheet = Browser.CssParser.parse combinedCss
 
         // Register nodes for hit testing
@@ -264,7 +272,7 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
         state.Stylesheet <- stylesheet
         state.LayoutCache <- Map.empty
         state.LayoutRoot <- None
-        state.ScrollY <- 0.0
+        state.ContentScroll.Offset.Value <- 0.0f
         state.ContentDirty <- true
         state.CurrentHtml <- html
     with ex ->
@@ -314,34 +322,6 @@ let private renderHtmlContent (html: string) (width: int) (height: int) : Cmd li
         let font = App.Ui.Layout.getDefaultFont()
         [ Clear (Color.rgb 30uy 30uy 40uy)
           DrawGlyphs(vec2 20.0 40.0, Text.layout font 16.0 (sprintf "Render error: %s" ex.Message), Solid Color.red) ]
-
-// =============================================================================
-// Scroll helpers
-// =============================================================================
-
-let private clampScroll (state: BrowserState) (viewportH: float) =
-    let maxScroll = max 0.0 (state.ContentHeight - viewportH)
-    state.ScrollY <- max 0.0 (min maxScroll state.ScrollY)
-
-let private drawScrollbar (state: BrowserState) (width: int) (contentY: int) (viewportH: float) : Cmd list =
-    if state.ContentHeight <= viewportH then []
-    else
-        let trackW = 8.0
-        let trackX = float width - trackW
-        let trackY = float contentY
-        let trackH = viewportH
-        let trackRect = rect trackX trackY trackW trackH
-        let trackColor = Color.rgba 0uy 0uy 0uy 20uy
-
-        let thumbH = max 20.0 (trackH * viewportH / state.ContentHeight)
-        let scrollRange = trackH - thumbH
-        let maxScroll = max 1.0 (state.ContentHeight - viewportH)
-        let thumbY = trackY + scrollRange * state.ScrollY / maxScroll
-        let thumbRect = rect trackX thumbY trackW thumbH
-        let thumbColor = Color.rgba 0uy 0uy 0uy 80uy
-
-        [ FillRoundedRect(trackRect, 4.0<px>, trackColor)
-          FillRoundedRect(thumbRect, 4.0<px>, thumbColor) ]
 
 // =============================================================================
 // Page fetching and navigation
@@ -448,40 +428,21 @@ let private render (state: BrowserState) (width: int) (height: int) : Cmd list =
     sw.Restart()
     let chromeH = int Chrome.chromeHeight
 
-    // Chrome: build widget, layout, paint, store layout node
-    let chromeWidget = Chrome.chromeWidget state.Chrome state.Callbacks
-    let chromeBounds : App.Ui.Widget.WRect = { X = 0.0f; Y = 0.0f; Width = float32 width; Height = float32 chromeH }
-    let chromeLayoutNode = App.Ui.Layout.layout chromeWidget chromeBounds
-    state.ChromeLayout <- Some chromeLayoutNode
-    let chromeCmds = App.Ui.Render.paint chromeLayoutNode
-    let chromeMs = sw.Elapsed.TotalMilliseconds
-
-    // Content area
-    let contentY = chromeH
-    let viewportH = float (height - chromeH)
-
     // Re-render content if dirty
     let wasDirty = state.ContentDirty
     if state.ContentDirty then
         updateContent state width (height - chromeH)
-    clampScroll state viewportH
-    let contentMs = sw.Elapsed.TotalMilliseconds
 
-    // Content commands (clipped to viewport, scrolled)
-    let contentCmds =
-        if viewportH > 0.0 then
-            let clipPath = [ MoveTo(vec2 0.0 (float contentY))
-                             LineTo(vec2 (float width) (float contentY))
-                             LineTo(vec2 (float width) (float height))
-                             LineTo(vec2 0.0 (float height))
-                             PathSeg.Close ]
-            [ Clip(clipPath, NonZero,
-                [ Group(Matrix3x2.translate 0.0 (float contentY - state.ScrollY), 1.0, state.ContentCmds) ]) ]
-        else []
-
-    let scrollbar = drawScrollbar state width contentY viewportH
-
-    let result = [ Clear Color.white ] @ chromeCmds @ contentCmds @ scrollbar
+    // Build widget tree: chrome + scrollable content canvas
+    let contentCanvas = App.Ui.Widget.Canvas(state.ContentCmds, float32 width, float32 state.ContentHeight)
+    let ui = App.Ui.Widget.Column(App.Ui.Widget.MStart, App.Ui.Widget.CStretch, 0.0f, [
+        Chrome.chromeWidget state.Chrome state.Callbacks
+        App.Ui.Widget.Expanded(1, App.Ui.Widget.Scrollable(state.ContentScroll, contentCanvas))
+    ])
+    let bounds : App.Ui.Widget.WRect = { X = 0.0f; Y = 0.0f; Width = float32 width; Height = float32 height }
+    let uiLayout = App.Ui.Layout.layout ui bounds
+    state.UILayout <- Some uiLayout
+    let result = [ Clear Color.white ] @ App.Ui.Render.paint uiLayout
     let totalMs = sw.Elapsed.TotalMilliseconds
 
     // Log timing every ~1 second
@@ -489,8 +450,8 @@ let private render (state: BrowserState) (width: int) (height: int) : Cmd list =
     let now = System.Diagnostics.Stopwatch.GetTimestamp()
     let sinceLast = float (now - lastFrameLog) / float System.Diagnostics.Stopwatch.Frequency * 1000.0
     if sinceLast > 1000.0 || lastFrameLog = 0L then
-        eprintfn "[render] frame=%d chrome=%.1fms content=%.1fms(dirty=%b) total=%.1fms cmds=%d fps=%d"
-            frameCount chromeMs (contentMs - chromeMs) wasDirty totalMs result.Length
+        eprintfn "[render] frame=%d dirty=%b total=%.1fms cmds=%d fps=%d"
+            frameCount wasDirty totalMs result.Length
             (if sinceLast > 0.0 then int (float frameCount / sinceLast * 1000.0) else 0)
         frameCount <- 0
         lastFrameLog <- now
@@ -514,12 +475,16 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
 
     | MouseButton(0, true, x, y) ->
         state.LastMouse <- (x, y)
+        // Clicking content area dismisses URL bar editing
+        if inContent x y && state.Chrome.IsEditing.Value then
+            state.Chrome.IsEditing.Value <- false
         if inContent x y then
             // Content click - hit test for links
+            let scrollY = float (state.ContentScroll.Offset.Peek())
             match state.LayoutRoot with
             | Some layoutRoot ->
                 let contentX = x
-                let contentY = y - chromeH + state.ScrollY
+                let contentY = y - chromeH + scrollY
                 match Browser.Interactive.hitTest contentX contentY layoutRoot 0.0 0.0 with
                 | Some nodeId ->
                     match findLinkHref nodeId with
@@ -528,8 +493,8 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
                 | None -> ()
             | None -> ()
         else
-            // Chrome click
-            match state.ChromeLayout with
+            // Chrome click — use unified UI layout
+            match state.UILayout with
             | Some layoutNode ->
                 let (onClick, _, _) = App.Ui.Layout.hitTest layoutNode (float32 x) (float32 y)
                 match onClick with
@@ -541,10 +506,11 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
     | MouseMove(x, y) ->
         state.LastMouse <- (x, y)
         if inContent x y then
+            let scrollY = float (state.ContentScroll.Offset.Peek())
             match state.LayoutRoot, state.DomRoot with
             | Some layoutRoot, Some domRoot ->
                 let contentX = x
-                let contentY = y - chromeH + state.ScrollY
+                let contentY = y - chromeH + scrollY
                 let changed = Browser.Interactive.updateHoverState contentX contentY layoutRoot domRoot
                 if changed then
                     state.LayoutCache <- Map.empty
@@ -558,8 +524,8 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
                 if changed then
                     state.ContentDirty <- true
             | _ -> ()
-            // Chrome hover
-            match state.ChromeLayout with
+            // Chrome hover — use unified UI layout
+            match state.UILayout with
             | Some layoutNode ->
                 let (_, onHover, _) = App.Ui.Layout.hitTest layoutNode (float32 x) (float32 y)
                 match onHover with
@@ -580,21 +546,69 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
         | _ -> ()
 
     | MouseScroll(_dx, dy) ->
-        let viewportH = float state.Height - chromeH
-        let oldScroll = state.ScrollY
-        state.ScrollY <- state.ScrollY + dy * 40.0
-        clampScroll state viewportH
-        if state.ScrollY <> oldScroll then
-            window.RequestRedraw()
+        // Route scroll through widget hit test
+        let (mx, my) = state.LastMouse
+        match state.UILayout with
+        | Some layoutNode ->
+            let (_, _, onScroll) = App.Ui.Layout.hitTest layoutNode (float32 mx) (float32 my)
+            match onScroll with
+            | Some handler -> handler (0.0, dy)
+            | None -> ()
+        | None -> ()
+        window.RequestRedraw()
 
     | Close ->
         window.Close()
 
     | KeyDown(keycode, _keysym) ->
-        if keycode = 9 then
-            window.Close()
-        else
+        // Track modifier state
+        match keycode with
+        | 50 | 62 -> state.ShiftDown <- true   // Shift
+        | 37 | 105 -> state.CtrlDown <- true   // Ctrl
+        | _ -> ()
+
+        if state.Chrome.IsEditing.Value then
+            // URL bar is being edited - route keys there
+            match App.KeyMap.translate keycode state.ShiftDown with
+            | Some "Enter" ->
+                let url = state.Chrome.EditText.Value.Trim()
+                state.Chrome.IsEditing.Value <- false
+                if url <> "" then
+                    // Auto-prefix with https:// if no scheme
+                    let finalUrl =
+                        if url.StartsWith("http://") || url.StartsWith("https://") then url
+                        elif url.Contains(".") && not (url.Contains(" ")) then "https://" + url
+                        else url
+                    navigate state finalUrl
+            | Some "Escape" ->
+                state.Chrome.IsEditing.Value <- false
+            | Some "Backspace" ->
+                let t = state.Chrome.EditText.Value
+                if t.Length > 0 then
+                    state.Chrome.EditText.Value <- t.[..t.Length - 2]
+            | Some key when key.Length = 1 ->
+                // Printable character - append to edit text
+                state.Chrome.EditText.Value <- state.Chrome.EditText.Value + key
+            | _ -> ()
             window.RequestRedraw()
+        else
+            // Not editing URL bar
+            match keycode with
+            | 9 -> window.Close()  // Escape
+            | 68 -> // F2: save screenshot
+                let cmds = render state state.Width state.Height
+                let sim = App.Sim.SimWindow.SimWindow(state.Width, state.Height)
+                let fb = sim.RenderSingle(fun _ _ -> cmds)
+                let path = "/tmp/browser-live-screenshot.png"
+                App.Sim.ImageCompare.writePng path fb
+                printfn "Screenshot saved: %s (%dx%d)" path state.Width state.Height
+            | _ -> window.RequestRedraw()
+
+    | KeyUp(keycode, _keysym) ->
+        match keycode with
+        | 50 | 62 -> state.ShiftDown <- false
+        | 37 | 105 -> state.CtrlDown <- false
+        | _ -> ()
 
     | _ -> ()
 
@@ -642,16 +656,38 @@ let main argv =
         updateContent state width height
         let window = App.Sim.SimWindow.SimWindow(width, height)
         let renderFrame label =
+            let scrollY = float (state.ContentScroll.Offset.Peek())
             let fb = window.RenderSingle(fun w h ->
                 let scrolled =
-                    if state.ScrollY > 0.0 then
-                        [ Group(Matrix3x2.translate 0.0 (-state.ScrollY), 1.0, state.ContentCmds) ]
+                    if scrollY > 0.0 then
+                        [ Group(Matrix3x2.translate 0.0 (-scrollY), 1.0, state.ContentCmds) ]
                     else state.ContentCmds
                 [ Clear Color.white ] @ scrolled)
             let path = IO.Path.Combine(outDir, sprintf "browse-%s.png" label)
             App.Sim.ImageCompare.writePng path fb
             printfn "Wrote %s (%dx%d, content height=%.0f)" path width height state.ContentHeight
             fb
+
+        // Control server for headless automation
+        let controlServer = new App.ControlServer.ControlServer()
+        controlServer.ScreenshotProvider <- Some (fun _viewportOnly ->
+            // Headless mode has no chrome, so both modes are the same
+            updateContent state width height
+            let scrollY = float (state.ContentScroll.Offset.Peek())
+            let fb = window.RenderSingle(fun _ _ ->
+                let scrolled =
+                    if scrollY > 0.0 then
+                        [ Group(Matrix3x2.translate 0.0 (-scrollY), 1.0, state.ContentCmds) ]
+                    else state.ContentCmds
+                [ Clear Color.white ] @ scrolled)
+            App.Sim.ImageCompare.writePngToBytes fb)
+        controlServer.NavigateHandler <- Some (fun url ->
+            navigate state url
+            updateContent state width height)
+        controlServer.GetUrlHandler <- Some (fun () -> state.History.Current)
+        controlServer.GetHtmlHandler <- Some (fun () -> state.CurrentHtml)
+        controlServer.GetCssHandler <- Some (fun () -> state.CurrentCss)
+        controlServer.Start()
 
         // Render (sync mode ensures images are loaded during paint)
         let _fb0 = renderFrame "initial"
@@ -664,9 +700,10 @@ let main argv =
         | _ -> ()
 
         for step = 1 to scrollSteps do
-            state.ScrollY <- state.ScrollY + 200.0
-            let maxScroll = max 0.0 (state.ContentHeight - float height)
-            state.ScrollY <- min state.ScrollY maxScroll
+            let curOffset = state.ContentScroll.Offset.Peek()
+            let newOffset = curOffset + 200.0f
+            let maxScroll = max 0.0f (float32 state.ContentHeight - float32 height)
+            state.ContentScroll.Offset.Value <- min newOffset maxScroll
             renderFrame (sprintf "scroll%d" step) |> ignore
 
         // Process optional click commands
@@ -682,9 +719,10 @@ let main argv =
 
         for (cx, cy) in clicks do
             eprintfn "[browse] Click at (%.0f, %.0f)" cx cy
+            let scrollY = float (state.ContentScroll.Offset.Peek())
             match state.LayoutRoot with
             | Some layoutRoot ->
-                match Browser.Interactive.hitTest cx (cy + state.ScrollY) layoutRoot 0.0 0.0 with
+                match Browser.Interactive.hitTest cx (cy + scrollY) layoutRoot 0.0 0.0 with
                 | Some nodeId ->
                     match findLinkHref nodeId with
                     | Some href ->
@@ -696,6 +734,7 @@ let main argv =
                 | None -> eprintfn "[browse] No element at click position"
             | None -> ()
 
+        (controlServer :> System.IDisposable).Dispose()
         0
 
     // Smoke-test the Zig decoder: --decode-test image.png
@@ -790,6 +829,32 @@ let main argv =
             window.RequestRedraw())
     with ex -> eprintfn "[img-decoder] init failed: %s (image decode disabled)" ex.Message
 
+    // Control server for programmatic automation
+    let controlServer = new App.ControlServer.ControlServer()
+    controlServer.ScreenshotProvider <- Some (fun viewportOnly ->
+        if viewportOnly then
+            // Content only, no chrome
+            let contentH = state.Height - int Chrome.chromeHeight
+            if state.ContentDirty then updateContent state state.Width contentH
+            let scrollY = float (state.ContentScroll.Offset.Peek())
+            let sim = App.Sim.SimWindow.SimWindow(state.Width, contentH)
+            let fb = sim.RenderSingle(fun _ _ ->
+                [ Clear Color.white
+                  Group(Matrix3x2.translate 0.0 (-scrollY), 1.0, state.ContentCmds) ])
+            App.Sim.ImageCompare.writePngToBytes fb
+        else
+            // Full window with chrome
+            let cmds = render state state.Width state.Height
+            let sim = App.Sim.SimWindow.SimWindow(state.Width, state.Height)
+            let fb = sim.RenderSingle(fun _ _ -> cmds)
+            App.Sim.ImageCompare.writePngToBytes fb)
+    controlServer.NavigateHandler <- Some (navigate state)
+    controlServer.GetUrlHandler <- Some (fun () -> state.History.Current)
+    controlServer.GetHtmlHandler <- Some (fun () -> state.CurrentHtml)
+    controlServer.GetCssHandler <- Some (fun () -> state.CurrentCss)
+    controlServer.OnCommandReceived <- Some (fun () -> window.RequestRedraw())
+    controlServer.Start()
+
     // Run
     printfn "Starting browser (%dx%d)" width height
     window.Run(
@@ -797,6 +862,8 @@ let main argv =
         (fun w h ->
             state.Width <- w
             state.Height <- h
+            controlServer.ProcessCommands()
             render state w h))
 
+    (controlServer :> System.IDisposable).Dispose()
     0

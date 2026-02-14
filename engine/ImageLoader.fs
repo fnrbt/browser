@@ -42,8 +42,10 @@ let private downloadToLocal (url: string) : string =
 
 /// Check if a URL points to an SVG file
 let isSvgUrl (url: string) : bool =
-    let path = try System.Uri(url).AbsolutePath with _ -> url
-    path.EndsWith(".svg", System.StringComparison.OrdinalIgnoreCase)
+    if url.StartsWith("data:image/svg+xml", System.StringComparison.OrdinalIgnoreCase) then true
+    else
+        let path = try System.Uri(url).AbsolutePath with _ -> url
+        path.EndsWith(".svg", System.StringComparison.OrdinalIgnoreCase)
 
 /// Cache for SVG text content
 let private svgContentCache = ConcurrentDictionary<string, Result<string, string>>()
@@ -61,7 +63,16 @@ let loadSvgContent (url: string) : Result<string, string> =
     | true, result -> result
     | false, _ ->
         let result =
-            if url.StartsWith("http://") || url.StartsWith("https://") then
+            if url.StartsWith("data:image/svg+xml", System.StringComparison.OrdinalIgnoreCase) then
+                // data:image/svg+xml,<svg>...</svg> or data:image/svg+xml;base64,...
+                let afterScheme = url.Substring(url.IndexOf(',') + 1)
+                if url.Contains(";base64,") then
+                    try Ok (System.Text.Encoding.UTF8.GetString(System.Convert.FromBase64String(afterScheme)))
+                    with ex -> Error (sprintf "base64 decode failed: %s" ex.Message)
+                else
+                    try Ok (System.Uri.UnescapeDataString(afterScheme))
+                    with ex -> Error (sprintf "data URI decode failed: %s" ex.Message)
+            elif url.StartsWith("http://") || url.StartsWith("https://") then
                 try Ok (HttpFetch.fetchString url)
                 with ex -> Error (sprintf "download failed: %s" ex.Message)
             else

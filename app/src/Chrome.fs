@@ -39,6 +39,9 @@ type ChromeState = {
     CanGoBack: Signal<bool>
     CanGoForward: Signal<bool>
     IsLoading: Signal<bool>
+    // URL bar editing state
+    IsEditing: Signal<bool>
+    EditText: Signal<string>
 }
 
 let createChromeState () = {
@@ -48,6 +51,8 @@ let createChromeState () = {
     CanGoBack = signal false
     CanGoForward = signal false
     IsLoading = signal false
+    IsEditing = signal false
+    EditText = signal ""
 }
 
 // =============================================================================
@@ -143,16 +148,28 @@ let private tabBar (state: ChromeState) (callbacks: ChromeCallbacks) =
 // URL Bar
 // =============================================================================
 
-let private urlBar (state: ChromeState) =
+let private urlBar (state: ChromeState) (callbacks: ChromeCallbacks) =
     dynamic (fun () ->
-        rounded 4.0f ChromeColors.urlBar (
-            padXY 12.0f 6.0f (
-                textStyled 13.0f ChromeColors.urlText (
-                    let url = state.Url.Value
-                    if url = "" then "Enter URL..." else url
+        let isEditing = state.IsEditing.Value
+        let borderColor = if isEditing then Color.rgb 100uy 140uy 255uy else ChromeColors.urlBarBorder
+        let bgColor = if isEditing then Color.rgb 20uy 20uy 28uy else ChromeColors.urlBar
+        clickable (fun () ->
+            if not state.IsEditing.Value then
+                // Enter edit mode: copy current URL into edit buffer
+                state.EditText.Value <- state.Url.Value
+                state.IsEditing.Value <- true)
+            (rounded 4.0f bgColor (
+                padXY 12.0f 6.0f (
+                    textStyled 13.0f ChromeColors.urlText (
+                        if isEditing then
+                            let t = state.EditText.Value
+                            if t = "" then "\u258E" else t + "\u258E"
+                        else
+                            let url = state.Url.Value
+                            if url = "" then "Enter URL..." else url
+                    )
                 )
-            )
-        ))
+            )))
 
 // =============================================================================
 // Toolbar
@@ -170,7 +187,7 @@ let private toolbar (state: ChromeState) (callbacks: ChromeCallbacks) =
                     // Reload
                     navButton "\u21BB" true callbacks.OnReload
                     // URL bar (takes remaining space)
-                    expanded (urlBar state)
+                    expanded (urlBar state callbacks)
                 ]
             )
         ))

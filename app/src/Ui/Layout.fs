@@ -95,6 +95,9 @@ let rec measure (widget: Widget) (c: Constraints) : Size =
     | Image(buffer) ->
         { Width = min (float32 buffer.W) c.MaxW; Height = min (float32 buffer.H) c.MaxH }
 
+    | Canvas(_, w, h) ->
+        { Width = min w c.MaxW; Height = h }
+
     | Box(_, _, child) -> measure child c
 
     | Padding(insets, child) ->
@@ -167,6 +170,9 @@ let rec layout (widget: Widget) (bounds: WRect) : LayoutNode =
         { Widget = widget; Bounds = bounds; Children = []; OnClick = None; OnHover = None; OnScroll = None; ScrollOffset = None }
 
     | Image _ ->
+        { Widget = widget; Bounds = bounds; Children = []; OnClick = None; OnHover = None; OnScroll = None; ScrollOffset = None }
+
+    | Canvas _ ->
         { Widget = widget; Bounds = bounds; Children = []; OnClick = None; OnHover = None; OnScroll = None; ScrollOffset = None }
 
     | Box(_, _, child) ->

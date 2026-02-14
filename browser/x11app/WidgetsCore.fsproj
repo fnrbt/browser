@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../../widgets/Reactive.fs" />
+    <Compile Include="../../../widgets/Theme.fs" />
+    <Compile Include="../../../widgets/Widget.fs" />
+    <Compile Include="../../../widgets/Layout.fs" />
+    <Compile Include="../../../widgets/Widgets.fs" />
+    <Compile Include="../../../widgets/Render.fs" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../../renderer/Renderer.fsproj" />
+  </ItemGroup>
+</Project>

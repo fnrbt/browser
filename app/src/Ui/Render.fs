@@ -26,6 +26,10 @@ let rec paint (node: LayoutNode) : Cmd list =
         let dstRect = toRect node.Bounds
         [ DrawImage(buffer, srcRect, dstRect, true) ]
 
+    | Canvas(cmds, _, _) ->
+        if cmds.IsEmpty then []
+        else [ Group(Matrix3x2.translate (float node.Bounds.X) (float node.Bounds.Y), 1.0, cmds) ]
+
     | Box(color, radius, _) ->
         let r = toRect node.Bounds
         let boxCmd =
@@ -54,14 +58,14 @@ let rec paint (node: LayoutNode) : Cmd list =
                 let trackY = float b.Y
                 let trackH = float b.Height
                 let trackRect = rect trackX trackY trackW trackH
-                let trackColor = Color.rgba 255uy 255uy 255uy 30uy
+                let trackColor = Color.rgba 0uy 0uy 0uy 20uy
 
                 let thumbH = max 20.0 (trackH * float viewportH / float contentH)
                 let scrollRange = trackH - thumbH
                 let maxOffset = max 1.0f (contentH - viewportH)
                 let thumbY = trackY + scrollRange * float (state.Offset.Peek()) / float maxOffset
                 let thumbRect = rect trackX thumbY trackW thumbH
-                let thumbColor = Color.rgba 255uy 255uy 255uy 80uy
+                let thumbColor = Color.rgba 0uy 0uy 0uy 80uy
 
                 [ FillRoundedRect(trackRect, 4.0<px>, trackColor)
                   FillRoundedRect(thumbRect, 4.0<px>, thumbColor) ]

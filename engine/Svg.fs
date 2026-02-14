@@ -397,7 +397,10 @@ let viewBoxTransform (viewBox: ViewBox) (width: float) (height: float) (preserve
             elif align.Contains("YMax") then height - scaledH
             else (height - scaledH) / 2.0  // YMid
 
-        [Translate (tx - viewBox.MinX * scale, ty - viewBox.MinY * scale); Scale (scale, scale)]
+        // Emission order: most-recently-emitted is applied first to points.
+        // Desired point transform: T(-minX,-minY) → S(scale) → T(tx,ty)
+        // So emit in reverse: T(tx,ty) first, S(scale) second, T(-minX,-minY) last.
+        [Translate (tx, ty); Scale (scale, scale); Translate (-viewBox.MinX, -viewBox.MinY)]
 
 // =============================================================================
 // SVG Marker

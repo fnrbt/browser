@@ -772,7 +772,14 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     (pos, stop.Color))
                 ops.Add(FillConicGradient(x, y, box.width, box.height, fromAngle, atX, atY, colorStops, radius, repeating))
         | None ->
-            // Try background-image, fall back to background-color
+            // Background-color layer (always render first, underneath image)
+            match style.BackgroundColor with
+            | Some bg ->
+                let (bx, by, bw, bh) = getBackgroundBounds x y box.width box.height style
+                ops.Add(SetFillColor bg)
+                ops.Add(fillRectWithRadius bx by bw bh style)
+            | None -> ()
+            // Background-image layer (on top of color)
             match style.BackgroundImage with
             | Some url when Browser.ImageLoader.isSvgUrl url ->
                 // SVG background image: render through our SVG pipeline
@@ -809,21 +816,8 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                             tileY <- tileY + finalH
                     | Some Style.NoRepeat | None ->
                         ops.Add(DrawImage(posX, posY, finalW, finalH, bitmap))
-                | Error err ->
-                    printfn "Background image load failed: %s" err
-                    match style.BackgroundColor with
-                    | Some bg ->
-                        let (bx, by, bw, bh) = getBackgroundBounds x y box.width box.height style
-                        ops.Add(SetFillColor bg)
-                        ops.Add(fillRectWithRadius bx by bw bh style)
-                    | None -> ()
-            | None ->
-                match style.BackgroundColor with
-                | Some bg ->
-                    let (bx, by, bw, bh) = getBackgroundBounds x y box.width box.height style
-                    ops.Add(SetFillColor bg)
-                    ops.Add(fillRectWithRadius bx by bw bh style)
-                | None -> ()
+                | Error _ -> ()
+            | None -> ()
 
         // Borders
         let borders = style.BoxModel.Border
@@ -1159,8 +1153,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 match Browser.ImageLoader.loadSvgContent url with
                 | Ok svgText ->
                     ops.AddRange(renderSvgImage svgText contentX contentY contentW contentH)
-                | Error err ->
-                    printfn "SVG load failed: %s" err
+                | Error _ ->
                     drawPlaceholder ops contentX contentY contentW contentH
             | Some url ->
                 match Browser.ImageLoader.loadImage url with
@@ -1483,7 +1476,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 ops.Add(SetFillColor (parseSvgColor fill))
                 emitShapedText ops textContent (x + tx) (y + ty) fontFamily fontSize 400 false
 
-        // SVG root - set up viewBox transform if present
+        // SVG root - set up viewBox transform and viewport clip
         | "svg", _ ->
             ops.Add(Save)
             ops.Add(Translate(x, y))
@@ -1849,9 +1842,8 @@ do renderSvgImageImpl <- Some (fun svgText x y w h ->
                 // Override both box dimensions and SVG width/height attributes to match target size
                 let attrs = svgBox.attrs |> Map.add "width" (string w) |> Map.add "height" (string h)
                 let svgBox = { svgBox with x = 0.0; y = 0.0; width = w; height = h; attrs = attrs }
-                [Save; Translate(x, y)] @
-                paintBoxWithContext 0.0 0.0 svgBox None 0 emptySvgCtx @
-                [Restore]
+                let ops = paintBoxWithContext 0.0 0.0 svgBox None 0 emptySvgCtx
+                [Save; Translate(x, y)] @ ops @ [Restore]
             | None -> []
         | None -> []
     with _ -> [])
