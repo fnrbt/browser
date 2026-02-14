@@ -27,3 +27,5 @@ Names are meaningless to the compiler. The compiler emits generic IR for propert
 1. Define the behavior in runtime (builtins, prelude JS code calling `__` builtins)
 2. The existing generic compiler codegen handles it automatically
 3. NEVER add special-case pattern matches in the compiler for specific names
+
+DO NOT KILL THE VM - always run everything IN THE BACKGROUND with TIME AND MEMORY LIMITS. YOU KEEP KILLING THE VM
