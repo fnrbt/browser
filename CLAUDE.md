@@ -33,3 +33,43 @@ DO NOT KILL THE VM - always run everything IN THE BACKGROUND with TIME AND MEMOR
 ## NO ABI
 
 We do NOT follow any ABI (SysV, Windows, etc.). We have our own calling convention inside JIT code. The ONLY boundary that matters is jumping into JIT from managed (.NET) code and returning back. At that boundary we must preserve whatever registers .NET expects to survive a function call — but that's just "don't clobber the caller's registers", not "follow an ABI". Inside JIT code, we use our own conventions. Never reference or reason about "the ABI" — just think about what the managed caller needs preserved.
+
+## Build & Test
+
+- Build: `dotnet build app/App.fsproj`
+- Run tests: `dotnet run --project app/App.fsproj -- --test` (expect 32/32 pass)
+- Run browser headed: `dotnet run --project app/App.fsproj -- <url>`
+- Headless browse: `dotnet run --project app/App.fsproj -- --browse <url>`
+
+## Visual Bug Workflow
+
+When fixing a visual issue, you MUST verify visually before claiming it's fixed:
+
+1. Run the browser **headed** (not `--browse`) with a relevant URL in the background:
+   `dotnet run --project app/App.fsproj -- https://lobste.rs &`
+2. Take a screenshot via `tools/browser-ctl.fsx` (auto-detects running instance):
+   `dotnet fsi tools/browser-ctl.fsx screenshot /tmp/browser-screenshot.png`
+3. Read the screenshot PNG and confirm the fix visually
+4. Leave the browser running
+5. Only then report the fix to the user
+
+Do NOT claim a visual fix based solely on code analysis or passing tests.
+
+## Control Protocol
+
+The browser exposes a binary control protocol over named pipes (`/tmp/browser-ctl-{pid}` and `/tmp/browser-ctl-{pid}-resp`). The client library lives in `tools/browser-ctl.fsx` — an F# script that shares the protocol encoding with the server (`app/src/ControlServer.fs`).
+
+Available commands:
+- `dotnet fsi tools/browser-ctl.fsx screenshot /tmp/shot.png [--viewport] [--pid PID]`
+- `dotnet fsi tools/browser-ctl.fsx navigate <url> [--pid PID]`
+- `dotnet fsi tools/browser-ctl.fsx url [--pid PID]`
+- `dotnet fsi tools/browser-ctl.fsx html /tmp/page.html [--pid PID]`
+- `dotnet fsi tools/browser-ctl.fsx css /tmp/page.css [--pid PID]`
+- `dotnet fsi tools/browser-ctl.fsx exit [--pid PID]`
+- `dotnet fsi tools/browser-ctl.fsx zoom <level> [--pid PID]`
+- `dotnet fsi tools/browser-ctl.fsx get-zoom [--pid PID]`
+- `dotnet fsi tools/browser-ctl.fsx scroll <offset> [--pid PID]`
+- `dotnet fsi tools/browser-ctl.fsx get-scroll [--pid PID]`
+- `dotnet fsi tools/browser-ctl.fsx viewport [--pid PID]`
+
+PID is auto-detected if only one browser instance is running.

@@ -146,6 +146,42 @@ let getCss (inPath: string) (respPath: string) (outPath: string) =
     File.WriteAllBytes(outPath, payload)
     printfn "CSS saved: %s (%d bytes)" outPath payload.Length
 
+let exitBrowser (inPath: string) (respPath: string) =
+    let (_cmdId, status, payload) = sendAndReceive inPath respPath 6 Array.empty
+    if status <> 0 then
+        failwithf "Exit failed: %s" (Text.Encoding.UTF8.GetString(payload))
+    printfn "Browser exited."
+
+let setZoom (inPath: string) (respPath: string) (level: string) =
+    let (_cmdId, status, payload) = sendAndReceive inPath respPath 7 (Text.Encoding.UTF8.GetBytes(level))
+    if status <> 0 then
+        failwithf "SetZoom failed: %s" (Text.Encoding.UTF8.GetString(payload))
+    printfn "Zoom set to %s" level
+
+let getZoom (inPath: string) (respPath: string) =
+    let (_cmdId, status, payload) = sendAndReceive inPath respPath 8 Array.empty
+    if status <> 0 then
+        failwithf "GetZoom failed: %s" (Text.Encoding.UTF8.GetString(payload))
+    printfn "%s" (Text.Encoding.UTF8.GetString(payload))
+
+let setScroll (inPath: string) (respPath: string) (offset: string) =
+    let (_cmdId, status, payload) = sendAndReceive inPath respPath 9 (Text.Encoding.UTF8.GetBytes(offset))
+    if status <> 0 then
+        failwithf "SetScroll failed: %s" (Text.Encoding.UTF8.GetString(payload))
+    printfn "Scroll set to %s" offset
+
+let getScroll (inPath: string) (respPath: string) =
+    let (_cmdId, status, payload) = sendAndReceive inPath respPath 10 Array.empty
+    if status <> 0 then
+        failwithf "GetScroll failed: %s" (Text.Encoding.UTF8.GetString(payload))
+    printfn "%s" (Text.Encoding.UTF8.GetString(payload))
+
+let getViewport (inPath: string) (respPath: string) =
+    let (_cmdId, status, payload) = sendAndReceive inPath respPath 11 Array.empty
+    if status <> 0 then
+        failwithf "GetViewport failed: %s" (Text.Encoding.UTF8.GetString(payload))
+    printfn "%s" (Text.Encoding.UTF8.GetString(payload))
+
 // =============================================================================
 // CLI
 // =============================================================================
@@ -181,6 +217,18 @@ match filteredArgs with
     getHtml inPath respPath outPath
 | "css" :: outPath :: _ ->
     getCss inPath respPath outPath
+| "exit" :: _ ->
+    exitBrowser inPath respPath
+| "zoom" :: level :: _ ->
+    setZoom inPath respPath level
+| "get-zoom" :: _ ->
+    getZoom inPath respPath
+| "scroll" :: offset :: _ ->
+    setScroll inPath respPath offset
+| "get-scroll" :: _ ->
+    getScroll inPath respPath
+| "viewport" :: _ ->
+    getViewport inPath respPath
 | _ ->
     eprintfn "Usage:"
     eprintfn "  dotnet fsi tools/browser-ctl.fsx screenshot /tmp/shot.png [--viewport] [--pid PID]"
@@ -188,4 +236,10 @@ match filteredArgs with
     eprintfn "  dotnet fsi tools/browser-ctl.fsx url [--pid PID]"
     eprintfn "  dotnet fsi tools/browser-ctl.fsx html /tmp/page.html [--pid PID]"
     eprintfn "  dotnet fsi tools/browser-ctl.fsx css /tmp/page.css [--pid PID]"
+    eprintfn "  dotnet fsi tools/browser-ctl.fsx exit [--pid PID]"
+    eprintfn "  dotnet fsi tools/browser-ctl.fsx zoom <level> [--pid PID]"
+    eprintfn "  dotnet fsi tools/browser-ctl.fsx get-zoom [--pid PID]"
+    eprintfn "  dotnet fsi tools/browser-ctl.fsx scroll <offset> [--pid PID]"
+    eprintfn "  dotnet fsi tools/browser-ctl.fsx get-scroll [--pid PID]"
+    eprintfn "  dotnet fsi tools/browser-ctl.fsx viewport [--pid PID]"
     exit 1

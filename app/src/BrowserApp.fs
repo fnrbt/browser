@@ -85,6 +85,10 @@ type BrowserState = {
     // Keyboard modifier state
     mutable ShiftDown: bool
     mutable CtrlDown: bool
+    // Zoom
+    mutable ZoomLevel: float
+    // Status bar
+    HoveredLink: App.Ui.Reactive.Signal<string>
 }
 
 let private createBrowserState width height = {
@@ -107,6 +111,8 @@ let private createBrowserState width height = {
     Callbacks = defaultCallbacks
     ShiftDown = false
     CtrlDown = false
+    ZoomLevel = 1.0
+    HoveredLink = App.Ui.Reactive.signal ""
 }
 
 // =============================================================================
@@ -283,24 +289,25 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
     match state.DomRoot with
     | None -> ()
     | Some domRoot ->
+        // Clear dirty flag BEFORE rendering so events arriving during paint re-set it
+        state.ContentDirty <- false
         try
             let ctx = Browser.Units.Context.defaults
             let stats = Browser.IncrementalLayout.createStats()
+            let layoutWidth = float width / state.ZoomLevel
             let (layoutBox, newCache) =
                 Browser.IncrementalLayout.layoutRoot
-                    domRoot (float width) (float height) state.Stylesheet ctx state.LayoutCache stats
+                    domRoot layoutWidth (float height) state.Stylesheet ctx state.LayoutCache stats
             state.LayoutRoot <- Some layoutBox
             state.LayoutCache <- newCache
             state.ContentHeight <- layoutBox.height
 
             let ops = Browser.Paint.paint layoutBox
             state.ContentCmds <- Browser.RendererBackend.translate ops
-            state.ContentDirty <- false
         with ex ->
             eprintfn "HTML render error: %s" ex.Message
             let font = App.Ui.Layout.getDefaultFont()
             state.ContentCmds <- [ DrawGlyphs(vec2 20.0 40.0, Text.layout font 16.0 (sprintf "Render error: %s" ex.Message), Solid Color.red) ]
-            state.ContentDirty <- false
 
 /// Render simple HTML content to DrawOps, then translate to Cmds (for --render)
 let private renderHtmlContent (html: string) (width: int) (height: int) : Cmd list =
@@ -433,11 +440,25 @@ let private render (state: BrowserState) (width: int) (height: int) : Cmd list =
     if state.ContentDirty then
         updateContent state width (height - chromeH)
 
-    // Build widget tree: chrome + scrollable content canvas
-    let contentCanvas = App.Ui.Widget.Canvas(state.ContentCmds, float32 width, float32 state.ContentHeight)
+    // Build widget tree: chrome + scrollable content canvas + status bar
+    let zoom = state.ZoomLevel
+    let zoomedCmds =
+        if zoom <> 1.0 then
+            [ Group(Matrix3x2.scale zoom zoom, 1.0, state.ContentCmds) ]
+        else state.ContentCmds
+    let contentCanvas = App.Ui.Widget.Canvas(zoomedCmds, float32 width, float32 (state.ContentHeight * zoom))
+    let statusBar =
+        App.Ui.Widget.Dynamic(fun () ->
+            let url = state.HoveredLink.Value
+            if url = "" then App.Ui.Widget.Empty
+            else
+                App.Ui.Widget.Box(Color.rgb 240uy 240uy 240uy, 0.0f,
+                    App.Ui.Widget.Padding(App.Ui.Widget.EdgeInsets.xy 8.0f 3.0f,
+                        App.Ui.Widget.Text(url, 12.0f, Color.rgb 80uy 80uy 80uy, false))))
     let ui = App.Ui.Widget.Column(App.Ui.Widget.MStart, App.Ui.Widget.CStretch, 0.0f, [
         Chrome.chromeWidget state.Chrome state.Callbacks
         App.Ui.Widget.Expanded(1, App.Ui.Widget.Scrollable(state.ContentScroll, contentCanvas))
+        statusBar
     ])
     let bounds : App.Ui.Widget.WRect = { X = 0.0f; Y = 0.0f; Width = float32 width; Height = float32 height }
     let uiLayout = App.Ui.Layout.layout ui bounds
@@ -515,7 +536,14 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
                 if changed then
                     state.LayoutCache <- Map.empty
                     state.ContentDirty <- true
-            | _ -> ()
+                // Update hovered link URL
+                match Browser.Interactive.hitTest contentX contentY layoutRoot 0.0 0.0 with
+                | Some nodeId ->
+                    match findLinkHref nodeId with
+                    | Some href -> state.HoveredLink.Value <- href
+                    | None -> state.HoveredLink.Value <- ""
+                | None -> state.HoveredLink.Value <- ""
+            | _ -> state.HoveredLink.Value <- ""
         else
             // Mouse left content area — clear content hover
             match state.LayoutRoot, state.DomRoot with
@@ -532,11 +560,13 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
                 | Some action -> action true
                 | None -> ()
             | None -> ()
+            state.HoveredLink.Value <- ""
         // Always redraw on mouse move — render function re-validates hover
         window.RequestRedraw()
 
     | MouseLeave ->
         // Mouse left window — clear all content hover
+        state.HoveredLink.Value <- ""
         match state.LayoutRoot, state.DomRoot with
         | Some layoutRoot, Some domRoot ->
             let changed = Browser.Interactive.updateHoverState -1.0 -1.0 layoutRoot domRoot
@@ -591,6 +621,24 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
                 state.Chrome.EditText.Value <- state.Chrome.EditText.Value + key
             | _ -> ()
             window.RequestRedraw()
+        else if state.CtrlDown then
+            match keycode with
+            | 21 -> // Ctrl+=: zoom in
+                state.ZoomLevel <- min 5.0 (state.ZoomLevel * 1.25)
+                state.LayoutCache <- Map.empty
+                state.ContentDirty <- true
+                window.RequestRedraw()
+            | 20 -> // Ctrl+-: zoom out
+                state.ZoomLevel <- max 0.2 (state.ZoomLevel / 1.25)
+                state.LayoutCache <- Map.empty
+                state.ContentDirty <- true
+                window.RequestRedraw()
+            | 19 -> // Ctrl+0: reset zoom
+                state.ZoomLevel <- 1.0
+                state.LayoutCache <- Map.empty
+                state.ContentDirty <- true
+                window.RequestRedraw()
+            | _ -> window.RequestRedraw()
         else
             // Not editing URL bar
             match keycode with
@@ -657,12 +705,10 @@ let main argv =
         let window = App.Sim.SimWindow.SimWindow(width, height)
         let renderFrame label =
             let scrollY = float (state.ContentScroll.Offset.Peek())
+            let zoom = state.ZoomLevel
             let fb = window.RenderSingle(fun w h ->
-                let scrolled =
-                    if scrollY > 0.0 then
-                        [ Group(Matrix3x2.translate 0.0 (-scrollY), 1.0, state.ContentCmds) ]
-                    else state.ContentCmds
-                [ Clear Color.white ] @ scrolled)
+                let m = Matrix3x2.multiply (Matrix3x2.scale zoom zoom) (Matrix3x2.translate 0.0 (-scrollY))
+                [ Clear Color.white; Group(m, 1.0, state.ContentCmds) ])
             let path = IO.Path.Combine(outDir, sprintf "browse-%s.png" label)
             App.Sim.ImageCompare.writePng path fb
             printfn "Wrote %s (%dx%d, content height=%.0f)" path width height state.ContentHeight
@@ -674,12 +720,10 @@ let main argv =
             // Headless mode has no chrome, so both modes are the same
             updateContent state width height
             let scrollY = float (state.ContentScroll.Offset.Peek())
+            let zoom = state.ZoomLevel
             let fb = window.RenderSingle(fun _ _ ->
-                let scrolled =
-                    if scrollY > 0.0 then
-                        [ Group(Matrix3x2.translate 0.0 (-scrollY), 1.0, state.ContentCmds) ]
-                    else state.ContentCmds
-                [ Clear Color.white ] @ scrolled)
+                let m = Matrix3x2.multiply (Matrix3x2.scale zoom zoom) (Matrix3x2.translate 0.0 (-scrollY))
+                [ Clear Color.white; Group(m, 1.0, state.ContentCmds) ])
             App.Sim.ImageCompare.writePngToBytes fb)
         controlServer.NavigateHandler <- Some (fun url ->
             navigate state url
@@ -687,6 +731,15 @@ let main argv =
         controlServer.GetUrlHandler <- Some (fun () -> state.History.Current)
         controlServer.GetHtmlHandler <- Some (fun () -> state.CurrentHtml)
         controlServer.GetCssHandler <- Some (fun () -> state.CurrentCss)
+        controlServer.SetZoomHandler <- Some (fun level ->
+            state.ZoomLevel <- max 0.2 (min 5.0 level)
+            state.LayoutCache <- Map.empty
+            state.ContentDirty <- true)
+        controlServer.GetZoomHandler <- Some (fun () -> state.ZoomLevel)
+        controlServer.SetScrollHandler <- Some (fun offset ->
+            state.ContentScroll.Offset.Value <- float32 offset)
+        controlServer.GetScrollHandler <- Some (fun () -> float (state.ContentScroll.Offset.Peek()))
+        controlServer.GetViewportHandler <- Some (fun () -> (width, height))
         controlServer.Start()
 
         // Render (sync mode ensures images are loaded during paint)
@@ -702,7 +755,7 @@ let main argv =
         for step = 1 to scrollSteps do
             let curOffset = state.ContentScroll.Offset.Peek()
             let newOffset = curOffset + 200.0f
-            let maxScroll = max 0.0f (float32 state.ContentHeight - float32 height)
+            let maxScroll = max 0.0f (float32 (state.ContentHeight * state.ZoomLevel) - float32 height)
             state.ContentScroll.Offset.Value <- min newOffset maxScroll
             renderFrame (sprintf "scroll%d" step) |> ignore
 
@@ -837,10 +890,11 @@ let main argv =
             let contentH = state.Height - int Chrome.chromeHeight
             if state.ContentDirty then updateContent state state.Width contentH
             let scrollY = float (state.ContentScroll.Offset.Peek())
+            let zoom = state.ZoomLevel
             let sim = App.Sim.SimWindow.SimWindow(state.Width, contentH)
             let fb = sim.RenderSingle(fun _ _ ->
-                [ Clear Color.white
-                  Group(Matrix3x2.translate 0.0 (-scrollY), 1.0, state.ContentCmds) ])
+                let m = Matrix3x2.multiply (Matrix3x2.scale zoom zoom) (Matrix3x2.translate 0.0 (-scrollY))
+                [ Clear Color.white; Group(m, 1.0, state.ContentCmds) ])
             App.Sim.ImageCompare.writePngToBytes fb
         else
             // Full window with chrome
@@ -852,6 +906,17 @@ let main argv =
     controlServer.GetUrlHandler <- Some (fun () -> state.History.Current)
     controlServer.GetHtmlHandler <- Some (fun () -> state.CurrentHtml)
     controlServer.GetCssHandler <- Some (fun () -> state.CurrentCss)
+    controlServer.SetZoomHandler <- Some (fun level ->
+        state.ZoomLevel <- max 0.2 (min 5.0 level)
+        state.LayoutCache <- Map.empty
+        state.ContentDirty <- true)
+    controlServer.GetZoomHandler <- Some (fun () -> state.ZoomLevel)
+    controlServer.SetScrollHandler <- Some (fun offset ->
+        state.ContentScroll.Offset.Value <- float32 offset)
+    controlServer.GetScrollHandler <- Some (fun () -> float (state.ContentScroll.Offset.Peek()))
+    controlServer.GetViewportHandler <- Some (fun () ->
+        let contentH = state.Height - int Chrome.chromeHeight
+        (state.Width, contentH))
     controlServer.OnCommandReceived <- Some (fun () -> window.RequestRedraw())
     controlServer.Start()
 

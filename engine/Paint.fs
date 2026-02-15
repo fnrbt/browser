@@ -391,17 +391,61 @@ let rec collectDefs (box: MLayoutBox) : Svg.SvgDefs =
         | None -> Svg.SvgDefs.empty
     | "defs" ->
         // Collect all defs from children
-        box.children |> List.fold (fun acc child ->
-            let childDefs = collectDefs child
-            { acc with
-                Gradients = Map.fold (fun m k v -> Map.add k v m) acc.Gradients childDefs.Gradients
-                ClipPaths = Map.fold (fun m k v -> Map.add k v m) acc.ClipPaths childDefs.ClipPaths
-                Stylesheets = acc.Stylesheets @ childDefs.Stylesheets
-                Markers = Map.fold (fun m k v -> Map.add k v m) acc.Markers childDefs.Markers
-                Patterns = Map.fold (fun m k v -> Map.add k v m) acc.Patterns childDefs.Patterns
-                Masks = Map.fold (fun m k v -> Map.add k v m) acc.Masks childDefs.Masks
-                Filters = Map.fold (fun m k v -> Map.add k v m) acc.Filters childDefs.Filters }
-        ) Svg.SvgDefs.empty
+        let defs : Svg.SvgDefs =
+            box.children |> List.fold (fun (acc: Svg.SvgDefs) child ->
+                let childDefs = collectDefs child
+                { acc with
+                    Gradients = Map.fold (fun m k v -> Map.add k v m) acc.Gradients childDefs.Gradients
+                    ClipPaths = Map.fold (fun m k v -> Map.add k v m) acc.ClipPaths childDefs.ClipPaths
+                    Stylesheets = acc.Stylesheets @ childDefs.Stylesheets
+                    Markers = Map.fold (fun m k v -> Map.add k v m) acc.Markers childDefs.Markers
+                    Patterns = Map.fold (fun m k v -> Map.add k v m) acc.Patterns childDefs.Patterns
+                    Masks = Map.fold (fun m k v -> Map.add k v m) acc.Masks childDefs.Masks
+                    Filters = Map.fold (fun m k v -> Map.add k v m) acc.Filters childDefs.Filters }
+            ) Svg.SvgDefs.empty
+        // Resolve xlink:href on gradients: copy stops from referenced gradient
+        let resolvedGradients =
+            defs.Gradients |> Map.map (fun _id grad ->
+                match grad with
+                | Svg.LinearGradient (x1, y1, x2, y2, stops, units) when stops.IsEmpty ->
+                    // Find the corresponding child element to check for href
+                    let href =
+                        box.children |> List.tryPick (fun c ->
+                            match c.attrs.TryFind "id" with
+                            | Some id when id = _id ->
+                                c.attrs.TryFind "xlink:href"
+                                |> Option.orElse (c.attrs.TryFind "href")
+                                |> Option.map (fun h -> h.TrimStart('#'))
+                            | _ -> None)
+                    match href with
+                    | Some refId ->
+                        match defs.Gradients.TryFind refId with
+                        | Some (Svg.LinearGradient (_, _, _, _, refStops, _)) when not refStops.IsEmpty ->
+                            Svg.LinearGradient (x1, y1, x2, y2, refStops, units)
+                        | Some (Svg.RadialGradient (_, _, _, _, _, refStops, _)) when not refStops.IsEmpty ->
+                            Svg.LinearGradient (x1, y1, x2, y2, refStops, units)
+                        | _ -> grad
+                    | None -> grad
+                | Svg.RadialGradient (cx, cy, r, fx, fy, stops, units) when stops.IsEmpty ->
+                    let href =
+                        box.children |> List.tryPick (fun c ->
+                            match c.attrs.TryFind "id" with
+                            | Some id when id = _id ->
+                                c.attrs.TryFind "xlink:href"
+                                |> Option.orElse (c.attrs.TryFind "href")
+                                |> Option.map (fun h -> h.TrimStart('#'))
+                            | _ -> None)
+                    match href with
+                    | Some refId ->
+                        match defs.Gradients.TryFind refId with
+                        | Some (Svg.LinearGradient (_, _, _, _, refStops, _)) when not refStops.IsEmpty ->
+                            Svg.RadialGradient (cx, cy, r, fx, fy, refStops, units)
+                        | Some (Svg.RadialGradient (_, _, _, _, _, refStops, _)) when not refStops.IsEmpty ->
+                            Svg.RadialGradient (cx, cy, r, fx, fy, refStops, units)
+                        | _ -> grad
+                    | None -> grad
+                | _ -> grad)
+        { defs with Gradients = resolvedGradients }
     | _ ->
         // Recurse to find nested defs
         box.children |> List.fold (fun acc child ->
@@ -515,14 +559,21 @@ let applyFilter (ops: ResizeArray<DrawOp>) (attrs: Map<string, string>) (defs: S
 let private hasValidGlyphs (glyphIds: uint16[]) : bool =
     glyphIds.Length > 0 && not (Array.exists (fun g -> g = 0us) glyphIds)
 
+/// Apply letter-spacing to glyph positions: shift each glyph by i * letterSpacing
+let private applyLetterSpacing (positions: (float * float)[]) (letterSpacing: float) : (float * float)[] =
+    if letterSpacing = 0.0 || positions.Length = 0 then positions
+    else
+        positions |> Array.mapi (fun i (gx, gy) -> (gx + float i * letterSpacing, gy))
+
 /// Emit shaped text: uses DrawGlyphs on .NET path, FillText on Fable path
 /// Falls back to FillText if shaping produces missing glyphs (for CJK fonts etc.)
-let private emitShapedText (ops: ResizeArray<DrawOp>) (text: string) (x: float) (y: float) (families: string list) (fontSize: float) (weight: int) (italic: bool) =
+let private emitShapedText (ops: ResizeArray<DrawOp>) (text: string) (x: float) (y: float) (families: string list) (fontSize: float) (weight: int) (italic: bool) (letterSpacing: float) =
 #if !FABLE_COMPILER
     match Browser.FontCache.shapeForRendering families fontSize weight italic text x y with
     | Some run when hasValidGlyphs run.GlyphIds ->
         // Use the font that was actually used for shaping to ensure glyph IDs match
-        ops.Add(DrawGlyphs(run.GlyphIds, run.Positions, [run.UsedFontFamily], fontSize, weight, italic, text))
+        let positions = applyLetterSpacing run.Positions letterSpacing
+        ops.Add(DrawGlyphs(run.GlyphIds, positions, [run.UsedFontFamily], fontSize, weight, italic, text))
     | _ ->
         // Shaping returned missing glyphs or failed - fall back to native rendering
         ops.Add(SetFont(families, fontSize, weight, italic))
@@ -533,12 +584,13 @@ let private emitShapedText (ops: ResizeArray<DrawOp>) (text: string) (x: float) 
 #endif
 
 /// Emit shaped text shadow: uses DrawTextShadowGlyphs on .NET path, DrawTextShadow on Fable path
-let private emitShapedTextShadow (ops: ResizeArray<DrawOp>) (text: string) (x: float) (y: float) (families: string list) (fontSize: float) (weight: int) (italic: bool) (offsetX: float) (offsetY: float) (blur: float) (color: Color) =
+let private emitShapedTextShadow (ops: ResizeArray<DrawOp>) (text: string) (x: float) (y: float) (families: string list) (fontSize: float) (weight: int) (italic: bool) (offsetX: float) (offsetY: float) (blur: float) (color: Color) (letterSpacing: float) =
 #if !FABLE_COMPILER
     match Browser.FontCache.shapeForRendering families fontSize weight italic text x y with
     | Some run when hasValidGlyphs run.GlyphIds ->
         // Use the font that was actually used for shaping to ensure glyph IDs match
-        ops.Add(DrawTextShadowGlyphs(run.GlyphIds, run.Positions, [run.UsedFontFamily], fontSize, weight, italic, offsetX, offsetY, blur, color))
+        let positions = applyLetterSpacing run.Positions letterSpacing
+        ops.Add(DrawTextShadowGlyphs(run.GlyphIds, positions, [run.UsedFontFamily], fontSize, weight, italic, offsetX, offsetY, blur, color))
     | _ ->
         ops.Add(DrawTextShadow(text, x, y, offsetX, offsetY, blur, color))
 #else
@@ -608,14 +660,14 @@ let private paintRuby (ops: ResizeArray<DrawOp>) (x: float) (y: float) (box: MLa
 
             // Paint annotation (smaller, above)
             ops.Add(SetFillColor style.Color)
-            emitShapedText ops annotationText annotationX annotationBaseline style.FontFamily annotationSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle)
+            emitShapedText ops annotationText annotationX annotationBaseline style.FontFamily annotationSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle) 0.0
 
             // Paint base text
             let mutable curX = baseX
             for child in baseChildren do
                 match child.text with
                 | Some t ->
-                    emitShapedText ops t curX baseBaseline style.FontFamily baseSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle)
+                    emitShapedText ops t curX baseBaseline style.FontFamily baseSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle) 0.0
                     curX <- curX + Browser.FontCache.measureTextForStyle style t
                 | None ->
                     curX <- curX + child.width
@@ -634,6 +686,12 @@ let getSvgFloat (attrs: Map<string, string>) name def =
 
 /// Paint a layout box at absolute canvas coordinates with optional parent context
 let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (parentTag: string option) (childIndex: int) (svgCtx: SvgContext) : DrawOp list =
+    // Skip display:none elements entirely — layout gives them zero-size boxes
+    // but without attrs, so paint code may misinterpret them (e.g. input type default)
+    if box.style.Display = Style.DisplayNone then [] else
+    // Skip SVG metadata elements and their entire subtree (e.g. <metadata>, <dc:format>, <rdf:RDF>)
+    if box.tag = "metadata" || box.tag.Contains(":") then [] else
+
     let ops = ResizeArray<DrawOp>()
 
     // Apply transition style overrides for visual properties
@@ -655,6 +713,17 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
     // - Absolute/Fixed: positions set in second pass (positionAbsoluteElements)
     let (x, y) = (baseX, baseY)
 
+    // For inline elements, compute half-leading offset for background/border painting.
+    // CSS: backgrounds/borders on inline non-replaced elements cover the content area
+    // (approximately font-size), not the full line-height area.
+    let (bgY, bgH) =
+        if style.Display = Style.Inline && box.tag <> "text" && not box.children.IsEmpty then
+            let lhMultiplier = style.LineHeight |> Option.defaultValue 1.2
+            let halfLeading = max 0.0 (style.FontSize * (lhMultiplier - 1.0) / 2.0)
+            (y + halfLeading, box.height - 2.0 * halfLeading)
+        else
+            (y, box.height)
+
     // Check visibility - if hidden, skip painting this element's visuals (but still paint children)
     let isVisible =
         match style.Visibility with
@@ -666,6 +735,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
     let mutable appliedTransforms = false
     let mutable appliedFilters = false
     let mutable appliedSvgTransform = false  // For SVG <g> and <svg> elements
+    let mutable appliedSvgViewportClip = false  // For SVG viewport clip
     let mutable appliedSvgFilter = false  // For SVG filter attribute on groups
 
     // Helper to convert Style.FilterFunction to DrawOp.Filter
@@ -734,7 +804,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
         | Some shadows ->
             for shadow in shadows do
                 let radius = style.BorderRadius |> Option.defaultValue 0.0
-                ops.Add(DrawBoxShadow(x, y, box.width, box.height,
+                ops.Add(DrawBoxShadow(x, bgY, box.width, bgH,
                                       shadow.OffsetX, shadow.OffsetY,
                                       shadow.BlurRadius, shadow.SpreadRadius,
                                       shadow.Color, shadow.Inset, Some radius))
@@ -760,22 +830,22 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 let colorStops = stops |> List.mapi (fun i stop ->
                     let pos = stop.Position |> Option.defaultValue (float i / float (max 1 (stops.Length - 1)))
                     (pos, stop.Color))
-                ops.Add(FillLinearGradient(x, y, box.width, box.height, angle, colorStops, radius, repeating))
+                ops.Add(FillLinearGradient(x, bgY, box.width, bgH, angle, colorStops, radius, repeating))
             | Style.RadialGradient (_, _, stops, repeating) ->
                 let colorStops = stops |> List.mapi (fun i stop ->
                     let pos = stop.Position |> Option.defaultValue (float i / float (max 1 (stops.Length - 1)))
                     (pos, stop.Color))
-                ops.Add(FillRadialGradient(x, y, box.width, box.height, colorStops, radius, repeating))
+                ops.Add(FillRadialGradient(x, bgY, box.width, bgH, colorStops, radius, repeating))
             | Style.ConicGradient (fromAngle, atX, atY, stops, repeating) ->
                 let colorStops = stops |> List.mapi (fun i stop ->
                     let pos = stop.Position |> Option.defaultValue (float i / float (max 1 (stops.Length - 1)))
                     (pos, stop.Color))
-                ops.Add(FillConicGradient(x, y, box.width, box.height, fromAngle, atX, atY, colorStops, radius, repeating))
+                ops.Add(FillConicGradient(x, bgY, box.width, bgH, fromAngle, atX, atY, colorStops, radius, repeating))
         | None ->
             // Background-color layer (always render first, underneath image)
             match style.BackgroundColor with
             | Some bg ->
-                let (bx, by, bw, bh) = getBackgroundBounds x y box.width box.height style
+                let (bx, by, bw, bh) = getBackgroundBounds x bgY box.width bgH style
                 ops.Add(SetFillColor bg)
                 ops.Add(fillRectWithRadius bx by bw bh style)
             | None -> ()
@@ -785,7 +855,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 // SVG background image: render through our SVG pipeline
                 match Browser.ImageLoader.loadSvgContent url with
                 | Ok svgText ->
-                    let svgOps = renderSvgImage svgText x y box.width box.height
+                    let svgOps = renderSvgImage svgText x bgY box.width bgH
                     ops.AddRange(svgOps)
                 | Error _ -> ()
             | Some url ->
@@ -793,8 +863,8 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 | Ok bitmap ->
                     let imgW = float bitmap.W
                     let imgH = float bitmap.H
-                    let (finalW, finalH) = calculateBackgroundSize style.BackgroundSize box.width box.height imgW imgH
-                    let (posX, posY) = calculateBackgroundPosition style.BackgroundPosition x y box.width box.height finalW finalH
+                    let (finalW, finalH) = calculateBackgroundSize style.BackgroundSize box.width bgH imgW imgH
+                    let (posX, posY) = calculateBackgroundPosition style.BackgroundPosition x bgY box.width bgH finalW finalH
                     match style.BackgroundRepeat with
                     | Some Style.RepeatX ->
                         let mutable tileX = posX
@@ -803,12 +873,12 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                             tileX <- tileX + finalW
                     | Some Style.RepeatY ->
                         let mutable tileY = posY
-                        while tileY < y + box.height do
+                        while tileY < bgY + bgH do
                             ops.Add(DrawImage(posX, tileY, finalW, finalH, bitmap))
                             tileY <- tileY + finalH
                     | Some Style.Repeat ->
                         let mutable tileY = posY
-                        while tileY < y + box.height do
+                        while tileY < bgY + bgH do
                             let mutable tileX = posX
                             while tileX < x + box.width do
                                 ops.Add(DrawImage(tileX, tileY, finalW, finalH, bitmap))
@@ -846,13 +916,13 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             let r = match getCornerRadii style with Some (tl, _, _, _) -> tl | None -> 0.0
             // Fill the entire border-box with border color
             ops.Add(SetFillColor borders.Top.Color)
-            ops.Add(FillRoundRect(x, y, box.width, box.height, r))
+            ops.Add(FillRoundRect(x, bgY, box.width, bgH, r))
             // Fill the padding-box on top with background color (inner radius)
             match style.BackgroundColor with
             | Some bg ->
                 let innerR = max 0.0 (r - bT)
                 ops.Add(SetFillColor bg)
-                ops.Add(FillRoundRect(x + bT, y + bT, box.width - bT * 2.0, box.height - bT * 2.0, innerR))
+                ops.Add(FillRoundRect(x + bT, bgY + bT, box.width - bT * 2.0, bgH - bT * 2.0, innerR))
             | None -> ()
         elif hasRadius && allSolid && uniformWidth then
             // Non-uniform color border with radius: draw per-side using clip regions
@@ -860,33 +930,33 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             let half = bT / 2.0
             let strokeR = max 0.0 (r - half)
             let sx = x + half
-            let sy = y + half
+            let sy = bgY + half
             let sw = box.width - bT
-            let sh = box.height - bT
+            let sh = bgH - bT
             // Top side: clip to upper half
             if borders.Top.Style <> BoxModel.NoBorder && bT > 0.0 then
-                ops.Add(SaveClip(x, y, box.width, box.height / 2.0))
+                ops.Add(SaveClip(x, bgY, box.width, bgH / 2.0))
                 ops.Add(SetStrokeColor borders.Top.Color)
                 ops.Add(SetLineWidth bT)
                 ops.Add(StrokeRoundRect(sx, sy, sw, sh, strokeR))
                 ops.Add(RestoreClip)
             // Bottom side: clip to lower half
             if borders.Bottom.Style <> BoxModel.NoBorder && bB > 0.0 then
-                ops.Add(SaveClip(x, y + box.height / 2.0, box.width, box.height / 2.0))
+                ops.Add(SaveClip(x, bgY + bgH / 2.0, box.width, bgH / 2.0))
                 ops.Add(SetStrokeColor borders.Bottom.Color)
                 ops.Add(SetLineWidth bT)
                 ops.Add(StrokeRoundRect(sx, sy, sw, sh, strokeR))
                 ops.Add(RestoreClip)
             // Right side: clip to right half
             if borders.Right.Style <> BoxModel.NoBorder && bR > 0.0 then
-                ops.Add(SaveClip(x + box.width / 2.0, y, box.width / 2.0, box.height))
+                ops.Add(SaveClip(x + box.width / 2.0, bgY, box.width / 2.0, bgH))
                 ops.Add(SetStrokeColor borders.Right.Color)
                 ops.Add(SetLineWidth bT)
                 ops.Add(StrokeRoundRect(sx, sy, sw, sh, strokeR))
                 ops.Add(RestoreClip)
             // Left side: clip to left half
             if borders.Left.Style <> BoxModel.NoBorder && bL > 0.0 then
-                ops.Add(SaveClip(x, y, box.width / 2.0, box.height))
+                ops.Add(SaveClip(x, bgY, box.width / 2.0, bgH))
                 ops.Add(SetStrokeColor borders.Left.Color)
                 ops.Add(SetLineWidth bT)
                 ops.Add(StrokeRoundRect(sx, sy, sw, sh, strokeR))
@@ -896,35 +966,35 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             if borders.Top.Style <> BoxModel.NoBorder && bT > 0.0 then
                 if borders.Top.Style = BoxModel.Solid then
                     ops.Add(SetFillColor borders.Top.Color)
-                    ops.Add(FillRect(x, y, box.width, bT))
+                    ops.Add(FillRect(x, bgY, box.width, bT))
                 else
                     ops.Add(SetStrokeColor borders.Top.Color)
                     ops.Add(SetLineWidth bT)
-                    ops.Add(DrawLine(x, y + bT / 2.0, x + box.width, y + bT / 2.0, borderStyleToLineStyle borders.Top.Style))
+                    ops.Add(DrawLine(x, bgY + bT / 2.0, x + box.width, bgY + bT / 2.0, borderStyleToLineStyle borders.Top.Style))
             if borders.Right.Style <> BoxModel.NoBorder && bR > 0.0 then
                 if borders.Right.Style = BoxModel.Solid then
                     ops.Add(SetFillColor borders.Right.Color)
-                    ops.Add(FillRect(x + box.width - bR, y, bR, box.height))
+                    ops.Add(FillRect(x + box.width - bR, bgY, bR, bgH))
                 else
                     ops.Add(SetStrokeColor borders.Right.Color)
                     ops.Add(SetLineWidth bR)
-                    ops.Add(DrawLine(x + box.width - bR / 2.0, y, x + box.width - bR / 2.0, y + box.height, borderStyleToLineStyle borders.Right.Style))
+                    ops.Add(DrawLine(x + box.width - bR / 2.0, bgY, x + box.width - bR / 2.0, bgY + bgH, borderStyleToLineStyle borders.Right.Style))
             if borders.Bottom.Style <> BoxModel.NoBorder && bB > 0.0 then
                 if borders.Bottom.Style = BoxModel.Solid then
                     ops.Add(SetFillColor borders.Bottom.Color)
-                    ops.Add(FillRect(x, y + box.height - bB, box.width, bB))
+                    ops.Add(FillRect(x, bgY + bgH - bB, box.width, bB))
                 else
                     ops.Add(SetStrokeColor borders.Bottom.Color)
                     ops.Add(SetLineWidth bB)
-                    ops.Add(DrawLine(x, y + box.height - bB / 2.0, x + box.width, y + box.height - bB / 2.0, borderStyleToLineStyle borders.Bottom.Style))
+                    ops.Add(DrawLine(x, bgY + bgH - bB / 2.0, x + box.width, bgY + bgH - bB / 2.0, borderStyleToLineStyle borders.Bottom.Style))
             if borders.Left.Style <> BoxModel.NoBorder && bL > 0.0 then
                 if borders.Left.Style = BoxModel.Solid then
                     ops.Add(SetFillColor borders.Left.Color)
-                    ops.Add(FillRect(x, y, bL, box.height))
+                    ops.Add(FillRect(x, bgY, bL, bgH))
                 else
                     ops.Add(SetStrokeColor borders.Left.Color)
                     ops.Add(SetLineWidth bL)
-                    ops.Add(DrawLine(x + bL / 2.0, y, x + bL / 2.0, y + box.height, borderStyleToLineStyle borders.Left.Style))
+                    ops.Add(DrawLine(x + bL / 2.0, bgY, x + bL / 2.0, bgY + bgH, borderStyleToLineStyle borders.Left.Style))
 
         // Outline (drawn outside the border, doesn't affect layout)
         match style.OutlineStyle, style.OutlineWidth, style.OutlineColor with
@@ -938,9 +1008,9 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 | _ -> DrawOp.Solid  // solid, groove, ridge, inset, outset all render as solid
             // Calculate outline position (outside border + offset)
             let ox = x - outlineWidth / 2.0 - outlineOffset
-            let oy = y - outlineWidth / 2.0 - outlineOffset
+            let oy = bgY - outlineWidth / 2.0 - outlineOffset
             let ow = box.width + outlineWidth + outlineOffset * 2.0
-            let oh = box.height + outlineWidth + outlineOffset * 2.0
+            let oh = bgH + outlineWidth + outlineOffset * 2.0
             ops.Add(SetStrokeColor outlineColor)
             ops.Add(SetLineWidth outlineWidth)
             // Draw four lines for the outline
@@ -1077,9 +1147,9 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                         match style.TextShadow with
                         | Some shadows ->
                             for shadow in shadows do
-                                emitShapedTextShadow ops word.Text actualX baselineY style.FontFamily style.FontSize fw fi shadow.OffsetX shadow.OffsetY shadow.BlurRadius shadow.Color
+                                emitShapedTextShadow ops word.Text actualX baselineY style.FontFamily style.FontSize fw fi shadow.OffsetX shadow.OffsetY shadow.BlurRadius shadow.Color letterSpacing
                         | None -> ()
-                        emitShapedText ops word.Text actualX baselineY style.FontFamily style.FontSize fw fi
+                        emitShapedText ops word.Text actualX baselineY style.FontFamily style.FontSize fw fi letterSpacing
 
                     // Text decorations for full line
                     let lineStartX = x + indent
@@ -1125,10 +1195,10 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     match style.TextShadow with
                     | Some shadows ->
                         for shadow in shadows do
-                            emitShapedTextShadow ops displayText textX baselineY style.FontFamily style.FontSize fw fi shadow.OffsetX shadow.OffsetY shadow.BlurRadius shadow.Color
+                            emitShapedTextShadow ops displayText textX baselineY style.FontFamily style.FontSize fw fi shadow.OffsetX shadow.OffsetY shadow.BlurRadius shadow.Color letterSpacing
                     | None -> ()
 
-                    emitShapedText ops displayText textX baselineY style.FontFamily style.FontSize fw fi
+                    emitShapedText ops displayText textX baselineY style.FontFamily style.FontSize fw fi letterSpacing
 
                     // Text decorations per line
                     renderTextDecoration ops style.TextDecoration style.Color style.FontSize baselineY textX (textX + displayWidth)
@@ -1263,26 +1333,54 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
         // SVG elements
         | "rect", _ ->
             let getF name def = getSvgFloat box.attrs name def
-            let rx = getF "x" 0.0
-            let ry = getF "y" 0.0
+            let hasTransform = box.attrs.ContainsKey "transform"
+            if hasTransform then
+                ops.Add(Save)
+                ops.Add(Translate(x, y))
+                match box.attrs.TryFind "transform" with
+                | Some t -> for op in Svg.Transform.parse t |> List.collect Svg.Transform.toDrawOps do ops.Add(op)
+                | None -> ()
+            let lx = if hasTransform then 0.0 else x
+            let ly = if hasTransform then 0.0 else y
+            let rectX = getF "x" 0.0
+            let rectY = getF "y" 0.0
             let rw = getF "width" box.width
             let rh = getF "height" box.height
+            let cornerRx = getF "rx" 0.0
+            let cornerRy = getF "ry" 0.0
+            let cornerR = max cornerRx cornerRy
             let fill = getSvgAttr box.attrs "fill" |> Option.defaultValue "black"
             let stroke = getSvgAttr box.attrs "stroke"
             let strokeWidth = getF "stroke-width" 1.0
             if fill <> "none" then
                 ops.Add(SetFillColor (parseSvgColor fill))
-                ops.Add(FillRect(x + rx, y + ry, rw, rh))
+                if cornerR > 0.0 then
+                    ops.Add(FillRoundRect(lx + rectX, ly + rectY, rw, rh, cornerR))
+                else
+                    ops.Add(FillRect(lx + rectX, ly + rectY, rw, rh))
             match stroke with
             | Some s when s <> "none" ->
                 ops.Add(SetStrokeColor (parseSvgColor s))
                 ops.Add(SetLineWidth strokeWidth)
                 emitStrokeProps ops box.attrs svgCtx
-                ops.Add(StrokeRect(x + rx, y + ry, rw, rh))
+                if cornerR > 0.0 then
+                    ops.Add(StrokeRoundRect(lx + rectX, ly + rectY, rw, rh, cornerR))
+                else
+                    ops.Add(StrokeRect(lx + rectX, ly + rectY, rw, rh))
             | _ -> ()
+            if hasTransform then ops.Add(Restore)
 
         | "circle", _ ->
             let getF name def = getSvgFloat box.attrs name def
+            let hasTransform = box.attrs.ContainsKey "transform"
+            if hasTransform then
+                ops.Add(Save)
+                ops.Add(Translate(x, y))
+                match box.attrs.TryFind "transform" with
+                | Some t -> for op in Svg.Transform.parse t |> List.collect Svg.Transform.toDrawOps do ops.Add(op)
+                | None -> ()
+            let lx = if hasTransform then 0.0 else x
+            let ly = if hasTransform then 0.0 else y
             let cx = getF "cx" (box.width / 2.0)
             let cy = getF "cy" (box.height / 2.0)
             let r = getF "r" (min box.width box.height / 2.0)
@@ -1291,17 +1389,27 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             let strokeWidth = getF "stroke-width" 1.0
             if fill <> "none" then
                 ops.Add(SetFillColor (parseSvgColor fill))
-                ops.Add(FillCircle(x + cx, y + cy, r))
+                ops.Add(FillCircle(lx + cx, ly + cy, r))
             match stroke with
             | Some s when s <> "none" ->
                 ops.Add(SetStrokeColor (parseSvgColor s))
                 ops.Add(SetLineWidth strokeWidth)
                 emitStrokeProps ops box.attrs svgCtx
-                ops.Add(StrokeCircle(x + cx, y + cy, r))
+                ops.Add(StrokeCircle(lx + cx, ly + cy, r))
             | _ -> ()
+            if hasTransform then ops.Add(Restore)
 
         | "ellipse", _ ->
             let getF name def = getSvgFloat box.attrs name def
+            let hasTransform = box.attrs.ContainsKey "transform"
+            if hasTransform then
+                ops.Add(Save)
+                ops.Add(Translate(x, y))
+                match box.attrs.TryFind "transform" with
+                | Some t -> for op in Svg.Transform.parse t |> List.collect Svg.Transform.toDrawOps do ops.Add(op)
+                | None -> ()
+            let lx = if hasTransform then 0.0 else x
+            let ly = if hasTransform then 0.0 else y
             let cx = getF "cx" (box.width / 2.0)
             let cy = getF "cy" (box.height / 2.0)
             let rx = getF "rx" (box.width / 2.0)
@@ -1311,17 +1419,27 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             let strokeWidth = getF "stroke-width" 1.0
             if fill <> "none" then
                 ops.Add(SetFillColor (parseSvgColor fill))
-                ops.Add(FillEllipse(x + cx, y + cy, rx, ry))
+                ops.Add(FillEllipse(lx + cx, ly + cy, rx, ry))
             match stroke with
             | Some s when s <> "none" ->
                 ops.Add(SetStrokeColor (parseSvgColor s))
                 ops.Add(SetLineWidth strokeWidth)
                 emitStrokeProps ops box.attrs svgCtx
-                ops.Add(StrokeEllipse(x + cx, y + cy, rx, ry))
+                ops.Add(StrokeEllipse(lx + cx, ly + cy, rx, ry))
             | _ -> ()
+            if hasTransform then ops.Add(Restore)
 
         | "line", _ ->
             let getF name def = getSvgFloat box.attrs name def
+            let hasTransform = box.attrs.ContainsKey "transform"
+            if hasTransform then
+                ops.Add(Save)
+                ops.Add(Translate(x, y))
+                match box.attrs.TryFind "transform" with
+                | Some t -> for op in Svg.Transform.parse t |> List.collect Svg.Transform.toDrawOps do ops.Add(op)
+                | None -> ()
+            let lx = if hasTransform then 0.0 else x
+            let ly = if hasTransform then 0.0 else y
             let x1 = getF "x1" 0.0
             let y1 = getF "y1" 0.0
             let x2 = getF "x2" box.width
@@ -1331,13 +1449,23 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             ops.Add(SetStrokeColor (parseSvgColor stroke))
             ops.Add(SetLineWidth strokeWidth)
             emitStrokeProps ops box.attrs svgCtx
-            ops.Add(DrawLine(x + x1, y + y1, x + x2, y + y2, DrawOp.Solid))
+            ops.Add(DrawLine(lx + x1, ly + y1, lx + x2, ly + y2, DrawOp.Solid))
+            if hasTransform then ops.Add(Restore)
 
         | "polyline", _ ->
             let getF name def = getSvgFloat box.attrs name def
+            let hasTransform = box.attrs.ContainsKey "transform"
+            if hasTransform then
+                ops.Add(Save)
+                ops.Add(Translate(x, y))
+                match box.attrs.TryFind "transform" with
+                | Some t -> for op in Svg.Transform.parse t |> List.collect Svg.Transform.toDrawOps do ops.Add(op)
+                | None -> ()
+            let lx = if hasTransform then 0.0 else x
+            let ly = if hasTransform then 0.0 else y
             match box.attrs.TryFind "points" with
             | Some pointsStr ->
-                let points = parseSvgPoints pointsStr |> List.map (fun (px, py) -> (x + px, y + py))
+                let points = parseSvgPoints pointsStr |> List.map (fun (px, py) -> (lx + px, ly + py))
                 let stroke = getSvgAttr box.attrs "stroke" |> Option.defaultValue "black"
                 let strokeWidth = getF "stroke-width" 1.0
                 ops.Add(SetStrokeColor (parseSvgColor stroke))
@@ -1345,12 +1473,22 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 emitStrokeProps ops box.attrs svgCtx
                 ops.Add(StrokePolyline points)
             | None -> ()
+            if hasTransform then ops.Add(Restore)
 
         | "polygon", _ ->
             let getF name def = getSvgFloat box.attrs name def
+            let hasTransform = box.attrs.ContainsKey "transform"
+            if hasTransform then
+                ops.Add(Save)
+                ops.Add(Translate(x, y))
+                match box.attrs.TryFind "transform" with
+                | Some t -> for op in Svg.Transform.parse t |> List.collect Svg.Transform.toDrawOps do ops.Add(op)
+                | None -> ()
+            let lx = if hasTransform then 0.0 else x
+            let ly = if hasTransform then 0.0 else y
             match box.attrs.TryFind "points" with
             | Some pointsStr ->
-                let points = parseSvgPoints pointsStr |> List.map (fun (px, py) -> (x + px, y + py))
+                let points = parseSvgPoints pointsStr |> List.map (fun (px, py) -> (lx + px, ly + py))
                 let fill = getSvgAttr box.attrs "fill" |> Option.defaultValue "black"
                 let stroke = getSvgAttr box.attrs "stroke"
                 let strokeWidth = getF "stroke-width" 1.0
@@ -1365,6 +1503,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     ops.Add(StrokePolygon points)
                 | _ -> ()
             | None -> ()
+            if hasTransform then ops.Add(Restore)
 
         | "path", _ ->
             match box.attrs.TryFind "d" with
@@ -1374,6 +1513,9 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 let stroke = getSvgAttr box.attrs "stroke" |> Option.orElse svgCtx.Stroke
                 let strokeWidth = getSvgAttr box.attrs "stroke-width" |> Option.bind (fun s -> try Some (float s) with _ -> None) |> Option.orElse svgCtx.StrokeWidth |> Option.defaultValue 1.0
                 let fillOpacity = getSvgAttr box.attrs "fill-opacity" |> Option.bind (fun s -> try Some (float s) with _ -> None) |> Option.orElse svgCtx.FillOpacity |> Option.defaultValue 1.0
+                // General opacity multiplies fill-opacity and stroke-opacity
+                let elemOpacity = getSvgAttr box.attrs "opacity" |> Option.bind (fun s -> try Some (float s) with _ -> None) |> Option.defaultValue 1.0
+                let fillOpacity = fillOpacity * elemOpacity
                 let fillRule = getSvgAttr box.attrs "fill-rule" |> Option.bind parseFillRule |> Option.orElse svgCtx.FillRule |> Option.defaultValue DrawOp.NonZero
                 ops.Add(Save)
                 ops.Add(Translate(x, y))
@@ -1474,24 +1616,27 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 |> Option.defaultValue ""
             if textContent.Length > 0 && fill <> "none" then
                 ops.Add(SetFillColor (parseSvgColor fill))
-                emitShapedText ops textContent (x + tx) (y + ty) fontFamily fontSize 400 false
+                emitShapedText ops textContent (x + tx) (y + ty) fontFamily fontSize 400 false 0.0
 
         // SVG root - set up viewBox transform and viewport clip
         | "svg", _ ->
             ops.Add(Save)
             ops.Add(Translate(x, y))
+            // Clip to the SVG viewport dimensions
+            let vpW = box.attrs.TryFind "width" |> Option.bind (fun s -> try Some (float (s.TrimEnd('p','x'))) with _ -> None) |> Option.defaultValue box.width
+            let vpH = box.attrs.TryFind "height" |> Option.bind (fun s -> try Some (float (s.TrimEnd('p','x'))) with _ -> None) |> Option.defaultValue box.height
+            ops.Add(SaveClip(0.0, 0.0, vpW, vpH))
             match box.attrs.TryFind "viewBox" with
             | Some vb ->
                 match Svg.parseViewBox vb with
                 | Some viewBox ->
-                    let w = box.attrs.TryFind "width" |> Option.bind (fun s -> try Some (float (s.TrimEnd('p','x'))) with _ -> None) |> Option.defaultValue box.width
-                    let h = box.attrs.TryFind "height" |> Option.bind (fun s -> try Some (float (s.TrimEnd('p','x'))) with _ -> None) |> Option.defaultValue box.height
                     let par = box.attrs.TryFind "preserveAspectRatio"
-                    for t in Svg.viewBoxTransform viewBox w h par do
+                    for t in Svg.viewBoxTransform viewBox vpW vpH par do
                         for op in Svg.Transform.toDrawOps t do ops.Add(op)
                 | None -> ()
             | None -> ()
             appliedSvgTransform <- true
+            appliedSvgViewportClip <- true
 
         // SVG <use> element - references another element by id
         | "use", _ ->
@@ -1516,8 +1661,8 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 | None -> ()  // Reference not found
             | None -> ()
 
-        // SVG <symbol> and <defs> - don't render directly (used by <use>)
-        | "symbol", _ | "defs", _ -> ()
+        // SVG <symbol>, <defs>, and metadata elements - don't render directly
+        | "symbol", _ | "defs", _ | "metadata", _ -> ()
 
         | _ -> ()
 
@@ -1563,7 +1708,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 ops.Add(SetFillColor textColor)
                 // Clip text to input bounds
                 ops.Add(SaveClip(x + 2.0, y, box.width - 4.0, box.height))
-                emitShapedText ops displayText textX textY fontFamilies style.FontSize fontWeight fontItalic
+                emitShapedText ops displayText textX textY fontFamilies style.FontSize fontWeight fontItalic 0.0
                 ops.Add(RestoreClip)
                 // Draw caret if focused
                 if Browser.Selection.hasEditFocus() && Browser.Selection.caretVisible then
@@ -1621,21 +1766,21 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             | Some Style.Decimal ->
                 let numberText = sprintf "%d." (childIndex + 1)
                 ops.Add(SetFillColor style.Color)
-                emitShapedText ops numberText markerX markerY style.FontFamily style.FontSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle)
+                emitShapedText ops numberText markerX markerY style.FontFamily style.FontSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle) 0.0
             | Some Style.DecimalLeadingZero ->
                 let numberText = sprintf "%02d." (childIndex + 1)
                 ops.Add(SetFillColor style.Color)
-                emitShapedText ops numberText markerX markerY style.FontFamily style.FontSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle)
+                emitShapedText ops numberText markerX markerY style.FontFamily style.FontSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle) 0.0
             | Some Style.LowerAlpha ->
                 let letter = char (int 'a' + (childIndex % 26))
                 let numberText = sprintf "%c." letter
                 ops.Add(SetFillColor style.Color)
-                emitShapedText ops numberText markerX markerY style.FontFamily style.FontSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle)
+                emitShapedText ops numberText markerX markerY style.FontFamily style.FontSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle) 0.0
             | Some Style.UpperAlpha ->
                 let letter = char (int 'A' + (childIndex % 26))
                 let numberText = sprintf "%c." letter
                 ops.Add(SetFillColor style.Color)
-                emitShapedText ops numberText markerX markerY style.FontFamily style.FontSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle)
+                emitShapedText ops numberText markerX markerY style.FontFamily style.FontSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle) 0.0
             | Some Style.LowerRoman ->
                 let romanNumeral n =
                     let numerals = [(1000, "m"); (900, "cm"); (500, "d"); (400, "cd");
@@ -1649,7 +1794,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     convert n ""
                 let numberText = sprintf "%s." (romanNumeral (childIndex + 1))
                 ops.Add(SetFillColor style.Color)
-                emitShapedText ops numberText markerX markerY style.FontFamily style.FontSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle)
+                emitShapedText ops numberText markerX markerY style.FontFamily style.FontSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle) 0.0
             | Some Style.UpperRoman ->
                 let romanNumeral n =
                     let numerals = [(1000, "M"); (900, "CM"); (500, "D"); (400, "CD");
@@ -1663,7 +1808,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     convert n ""
                 let numberText = sprintf "%s." (romanNumeral (childIndex + 1))
                 ops.Add(SetFillColor style.Color)
-                emitShapedText ops numberText markerX markerY style.FontFamily style.FontSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle)
+                emitShapedText ops numberText markerX markerY style.FontFamily style.FontSize (fontWeightToInt style.FontWeight) (fontStyleToItalic style.FontStyle) 0.0
             | None -> ()  // No parent list element
 
     // Apply clipping if overflow is hidden/scroll/auto
@@ -1731,6 +1876,10 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
 
     // Restore clipping
     if shouldClip then
+        ops.Add(RestoreClip)
+
+    // Restore SVG viewport clip (before restoring transform)
+    if appliedSvgViewportClip then
         ops.Add(RestoreClip)
 
     // Restore SVG transform (after children painted)
@@ -1839,8 +1988,18 @@ do renderSvgImageImpl <- Some (fun svgText x y w h ->
                 else box.children |> List.tryPick findSvg
             match findSvg rootBox with
             | Some svgBox ->
+                // If the SVG has no viewBox, synthesize one from its original width/height
+                // so that the viewBox transform will scale SVG content to the target size
+                let attrs =
+                    if not (svgBox.attrs.ContainsKey "viewBox") then
+                        let origW = svgBox.attrs.TryFind "width" |> Option.bind (fun s -> try Some (float (s.TrimEnd('p','x'))) with _ -> None)
+                        let origH = svgBox.attrs.TryFind "height" |> Option.bind (fun s -> try Some (float (s.TrimEnd('p','x'))) with _ -> None)
+                        match origW, origH with
+                        | Some ow, Some oh -> svgBox.attrs |> Map.add "viewBox" (sprintf "0 0 %g %g" ow oh)
+                        | _ -> svgBox.attrs
+                    else svgBox.attrs
                 // Override both box dimensions and SVG width/height attributes to match target size
-                let attrs = svgBox.attrs |> Map.add "width" (string w) |> Map.add "height" (string h)
+                let attrs = attrs |> Map.add "width" (string w) |> Map.add "height" (string h)
                 let svgBox = { svgBox with x = 0.0; y = 0.0; width = w; height = h; attrs = attrs }
                 let ops = paintBoxWithContext 0.0 0.0 svgBox None 0 emptySvgCtx
                 [Save; Translate(x, y)] @ ops @ [Restore]

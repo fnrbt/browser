@@ -25,6 +25,12 @@ type CommandId =
     | GetUrl = 3
     | GetHtml = 4
     | GetCss = 5
+    | Exit = 6
+    | SetZoom = 7
+    | GetZoom = 8
+    | SetScroll = 9
+    | GetScroll = 10
+    | GetViewport = 11
 
 type private PendingCommand = {
     CmdId: int
@@ -81,6 +87,24 @@ type ControlServer() =
 
     /// Callback to get the current CSS (combined stylesheet text).
     member val GetCssHandler: (unit -> string) option = None with get, set
+
+    /// Callback to exit the browser.
+    member val ExitHandler: (unit -> unit) option = None with get, set
+
+    /// Callback to set zoom level.
+    member val SetZoomHandler: (float -> unit) option = None with get, set
+
+    /// Callback to get zoom level.
+    member val GetZoomHandler: (unit -> float) option = None with get, set
+
+    /// Callback to set scroll offset.
+    member val SetScrollHandler: (float -> unit) option = None with get, set
+
+    /// Callback to get scroll offset.
+    member val GetScrollHandler: (unit -> float) option = None with get, set
+
+    /// Callback to get viewport dimensions (width, height).
+    member val GetViewportHandler: (unit -> int * int) option = None with get, set
 
     /// Called when a command is enqueued — wire this to window.RequestRedraw()
     /// so the render loop wakes up and calls ProcessCommands.
@@ -204,6 +228,54 @@ type ControlServer() =
                         this.WriteResponse cmd.CmdId 0 (Text.Encoding.UTF8.GetBytes(css))
                     | None ->
                         this.WriteResponse cmd.CmdId 1 (Text.Encoding.UTF8.GetBytes("No CSS handler"))
+
+                | CommandId.Exit ->
+                    this.WriteResponse cmd.CmdId 0 Array.empty
+                    match this.ExitHandler with
+                    | Some handler -> handler()
+                    | None -> Environment.Exit(0)
+
+                | CommandId.SetZoom ->
+                    match this.SetZoomHandler with
+                    | Some handler ->
+                        let level = Text.Encoding.UTF8.GetString(cmd.Payload) |> float
+                        handler level
+                        this.WriteResponse cmd.CmdId 0 Array.empty
+                    | None ->
+                        this.WriteResponse cmd.CmdId 1 (Text.Encoding.UTF8.GetBytes("No zoom handler"))
+
+                | CommandId.GetZoom ->
+                    match this.GetZoomHandler with
+                    | Some handler ->
+                        let zoom = handler()
+                        this.WriteResponse cmd.CmdId 0 (Text.Encoding.UTF8.GetBytes(string zoom))
+                    | None ->
+                        this.WriteResponse cmd.CmdId 1 (Text.Encoding.UTF8.GetBytes("No zoom handler"))
+
+                | CommandId.SetScroll ->
+                    match this.SetScrollHandler with
+                    | Some handler ->
+                        let offset = Text.Encoding.UTF8.GetString(cmd.Payload) |> float
+                        handler offset
+                        this.WriteResponse cmd.CmdId 0 Array.empty
+                    | None ->
+                        this.WriteResponse cmd.CmdId 1 (Text.Encoding.UTF8.GetBytes("No scroll handler"))
+
+                | CommandId.GetScroll ->
+                    match this.GetScrollHandler with
+                    | Some handler ->
+                        let offset = handler()
+                        this.WriteResponse cmd.CmdId 0 (Text.Encoding.UTF8.GetBytes(string offset))
+                    | None ->
+                        this.WriteResponse cmd.CmdId 1 (Text.Encoding.UTF8.GetBytes("No scroll handler"))
+
+                | CommandId.GetViewport ->
+                    match this.GetViewportHandler with
+                    | Some handler ->
+                        let (w, h) = handler()
+                        this.WriteResponse cmd.CmdId 0 (Text.Encoding.UTF8.GetBytes(sprintf "%dx%d" w h))
+                    | None ->
+                        this.WriteResponse cmd.CmdId 1 (Text.Encoding.UTF8.GetBytes("No viewport handler"))
 
                 | _ ->
                     this.WriteResponse cmd.CmdId 1
