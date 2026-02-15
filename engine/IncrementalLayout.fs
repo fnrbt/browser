@@ -187,13 +187,33 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
                         result.Add({ child with text = Some words.[i]; width = mw; height = mh })
                     if hasTrailingSpace then result.Add(spaceSignal child)
                     result |> List.ofSeq
-            | _ -> [child]  // Pre/pre-wrap: keep as-is for whitespace preservation
+            | TextLayout.Pre | TextLayout.PreWrap | TextLayout.PreLine ->
+                // Split text at newlines so the inline formatter can insert line breaks.
+                // Each "\n" becomes a synthetic <br> node; text between newlines becomes
+                // a measured word box (preserving spaces for pre/pre-wrap).
+                let parts = text.Split('\n')
+                if parts.Length <= 1 then
+                    // No newlines — keep as a single word box
+                    [child]
+                else
+                    let result = ResizeArray<MLayoutBox>()
+                    for i in 0 .. parts.Length - 1 do
+                        let part = parts.[i]
+                        if part.Length > 0 then
+                            let (mw, mh) = measureText child.style part 100000.0
+                            result.Add({ child with text = Some part; width = mw; height = mh })
+                        if i < parts.Length - 1 then
+                            // Insert a synthetic <br> to force a line break
+                            result.Add({ child with tag = "br"; text = None; width = 0.0; height = 0.0; children = [] })
+                    result |> List.ofSeq
         elif child.style.Display = Style.Inline && not child.children.IsEmpty && child.tag <> "br" then
             // If the inline element has box decoration (background, border-radius, non-zero border),
-            // keep it as a unit so Paint can render its background/border correctly
+            // keep it as a unit so Paint can render its background/border correctly.
+            // Exception: in white-space:pre mode, always flatten so newlines produce line breaks.
             let hasBorder = child.style.BoxModel.Border.Top.Width > 0.0 || child.style.BoxModel.Border.Left.Width > 0.0
             let hasBoxDecoration = child.style.BackgroundColor.IsSome || child.style.BorderRadius.IsSome || hasBorder || child.style.BackgroundImage.IsSome
-            if hasBoxDecoration then
+            let isPreFormatted = match child.style.WhiteSpace with Some "pre" | Some "pre-wrap" | Some "pre-line" -> true | _ -> false
+            if hasBoxDecoration && not isPreFormatted then
                 [child]  // Keep as inline box to preserve background/border styling
             else
                 // Flatten inline container: extract children recursively, preserving margins
@@ -469,6 +489,14 @@ let buildLineBoxesWithFloats
             else 0.0
 
         let totalChildWidth = childWidth + marginLeft + marginRight + interElementSpace
+
+        // Handle <br> — force a line break
+        if child.tag = "br" then
+            let defaultH = child.style.FontSize * (child.style.LineHeight |> Option.defaultValue 1.2)
+            if currentLine.IsEmpty then lineMaxHeight <- max lineMaxHeight defaultH
+            finishLine ()
+            pendingSpace <- 0.0
+        else
 
         // Get current line's available width (may change due to floats)
         let lineAvailWidth = getLineWidth ()
