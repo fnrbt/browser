@@ -367,32 +367,35 @@ type X11Window(title: string, initialWidth: int, initialHeight: int) =
     member private this.RenderFrame() =
         match onRender with
         | Some render ->
-            let sw = System.Diagnostics.Stopwatch.StartNew()
-            let cmds = render width height
-            let buildMs = sw.Elapsed.TotalMilliseconds
+            try
+                let sw = System.Diagnostics.Stopwatch.StartNew()
+                let cmds = render width height
+                let buildMs = sw.Elapsed.TotalMilliseconds
 
-            if shmAvailable then
-                this.EnsureShmBuffers()
-                let buf = shmBuffers.[shmBufIdx]
-                shmBufIdx <- (shmBufIdx + 1) % 2
-                let fb = Framebuffer.fromNative buf.Ptr width height
-                sw.Restart()
-                rasterBackend.InitInto fb
-                rasterBackend.Submit cmds
-                rasterBackend.Finish() |> ignore
-                let rasterMs = sw.Elapsed.TotalMilliseconds
-                let len = X11Req.shmPutImage client.SendBuf client.SendPos shmMajorOpcode windowId gcId
-                            (uint16 width) (uint16 height)
-                            0us 0us (uint16 width) (uint16 height)
-                            0s 0s client.Setup.RootDepth 2uy
-                            0uy buf.ShmSeg 0u
-                client.Send(len)
-                eprintfn "[render] %dx%d build=%.1fms raster=%.1fms cmds=%d" width height buildMs rasterMs cmds.Length
-            else
-                rasterBackend.Init width height
-                rasterBackend.Submit cmds
-                let _fb = rasterBackend.Finish()
-                eprintfn "[X11] Warning: no SHM, rendering not available"
+                if shmAvailable then
+                    this.EnsureShmBuffers()
+                    let buf = shmBuffers.[shmBufIdx]
+                    shmBufIdx <- (shmBufIdx + 1) % 2
+                    let fb = Framebuffer.fromNative buf.Ptr width height
+                    sw.Restart()
+                    rasterBackend.InitInto fb
+                    rasterBackend.Submit cmds
+                    rasterBackend.Finish() |> ignore
+                    let rasterMs = sw.Elapsed.TotalMilliseconds
+                    let len = X11Req.shmPutImage client.SendBuf client.SendPos shmMajorOpcode windowId gcId
+                                (uint16 width) (uint16 height)
+                                0us 0us (uint16 width) (uint16 height)
+                                0s 0s client.Setup.RootDepth 2uy
+                                0uy buf.ShmSeg 0u
+                    client.Send(len)
+                    eprintfn "[render] %dx%d build=%.1fms raster=%.1fms cmds=%d" width height buildMs rasterMs cmds.Length
+                else
+                    rasterBackend.Init width height
+                    rasterBackend.Submit cmds
+                    let _fb = rasterBackend.Finish()
+                    eprintfn "[X11] Warning: no SHM, rendering not available"
+            with ex ->
+                eprintfn "[render] EXCEPTION: %s" (ex.ToString())
 
             needsRedraw <- false
         | None -> ()

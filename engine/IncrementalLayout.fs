@@ -10,6 +10,10 @@ open Browser.Cascade
 open Browser.Units
 open Browser.BoxModel
 
+/// Optional callback to look up intrinsic image dimensions (width, height) by URL.
+/// Set by ImageLoader after it's initialized.
+let mutable imageSizeLookup : (string -> (int * int) option) option = None
+
 /// Measure text and return (width, height)
 let measureText (style: Style.Style) (text: string) (availWidth: float) : float * float =
     let whiteSpace = parseWhiteSpace style.WhiteSpace
@@ -379,10 +383,22 @@ let buildLineBoxesWithFloats
     let mutable pendingSpace = 0.0
 
     for child in children do
+        // Skip display:none children entirely — they shouldn't break whitespace collapsing
+        if child.style.Display = DisplayNone then () else
+
         let childWidth = child.width
         let childHeight = child.height
         let childBaseline =
             if child.tag = "text" then textBaseline child.style
+            elif child.style.Display = Inline then
+                // For inline elements (e.g., <a> wrapping text), use the first text
+                // descendant's baseline so links align with surrounding text
+                let rec findFirstText (box: MLayoutBox) =
+                    if box.tag = "text" then Some box
+                    else box.children |> List.tryPick findFirstText
+                match findFirstText child with
+                | Some textNode -> textBaseline textNode.style
+                | None -> childHeight * 0.8
             else childHeight * 0.8  // Default baseline for inline-block
 
         // Inline elements have horizontal margins
@@ -482,6 +498,7 @@ let buildLineBoxesWithFloats
         // Apply left margin before positioning
         currentX <- currentX + marginLeft
 
+        // Add child to current line
         // Add child to current line
         let inlineBox =
             if child.tag = "text" then
@@ -774,6 +791,13 @@ let rec layoutIncremental
             let border = style.BoxModel.Border
             let borderH = border.Left.Width + border.Right.Width
             let borderV = border.Top.Width + border.Bottom.Width
+            // Inset = padding + border: the total offset from box edge to content area
+            let inset : BoxModel.Sides<float> = {
+                Top = padding.Top + border.Top.Width
+                Right = padding.Right + border.Right.Width
+                Bottom = padding.Bottom + border.Bottom.Width
+                Left = padding.Left + border.Left.Width
+            }
             ignore ()
 
             // If element has explicit width, use that to compute available width for children
@@ -810,6 +834,9 @@ let rec layoutIncremental
             let childAvailWidth =
                 if isFlexRow then
                     // Use large value to get intrinsic width, but not infinity
+                    100000.0
+                elif style.Float <> FloatNone then
+                    // Floated elements use shrink-to-fit: measure children at intrinsic width
                     100000.0
                 else
                     ownWidth
@@ -1075,7 +1102,7 @@ let rec layoutIncremental
 
                     // Position items in each line
                     let positionedItems = ResizeArray<MLayoutBox>()
-                    let mutable crossPos = (if isRow then padding.Top else padding.Left) + crossStartOffset
+                    let mutable crossPos = (if isRow then inset.Top else inset.Left) + crossStartOffset
 
                     // Check if we're in shrink-to-fit mode (container will shrink to content)
                     let shrinkToFitMode = containerMainSize > 50000.0
@@ -1099,7 +1126,7 @@ let rec layoutIncremental
                         // In shrink-to-fit mode, container shrinks to content so no free space for justify
                         let lineFreeSpace = if shrinkToFitMode then 0.0 else containerMainSize - lineMainSize
 
-                        let basePadding = if isRow then padding.Left else padding.Top
+                        let basePadding = if isRow then inset.Left else inset.Top
                         let (mainStartOffset, mainItemSpacing) =
                             match justifyContent with
                             | JustifyFlexStart -> (basePadding, gap)
@@ -1173,17 +1200,17 @@ let rec layoutIncremental
                             // Calculate actual size from positioned items
                             let items = positionedItems |> List.ofSeq
                             if isRow then
-                                // maxRight already includes padding.Left in item positions
+                                // maxRight already includes inset.Left in item positions
                                 let maxRight = items |> List.map (fun b -> b.x + b.width) |> List.max
-                                (maxRight + padding.Right, totalCrossSize + padding.Top + padding.Bottom)
+                                (maxRight + inset.Right, totalCrossSize + inset.Top + inset.Bottom)
                             else
                                 let maxBottom = items |> List.map (fun b -> b.y + b.height) |> List.max
-                                (totalCrossSize + padding.Left + padding.Right, maxBottom + padding.Bottom)
+                                (totalCrossSize + inset.Left + inset.Right, maxBottom + inset.Bottom)
                         else
-                            let w = if isRow then containerMainSize + padding.Left + padding.Right
-                                    else totalCrossSize + padding.Left + padding.Right
-                            let h = if isRow then totalCrossSize + padding.Top + padding.Bottom
-                                    else containerMainSize + padding.Top + padding.Bottom
+                            let w = if isRow then containerMainSize + inset.Left + inset.Right
+                                    else totalCrossSize + inset.Left + inset.Right
+                            let h = if isRow then totalCrossSize + inset.Top + inset.Bottom
+                                    else containerMainSize + inset.Top + inset.Bottom
                             (w, h)
 
                     (cWidth, cHeight, positionedItems |> List.ofSeq)
@@ -1277,7 +1304,7 @@ let rec layoutIncremental
                         let rowIdx = max 0 (gridRow - 1)
 
                         // Calculate x position (sum of column widths + gaps before this column)
-                        let xPos = padding.Left +
+                        let xPos = inset.Left +
                                    (columnWidths |> Array.take (min colIdx columnWidths.Length) |> Array.sum) +
                                    gap * float colIdx
 
@@ -1295,7 +1322,7 @@ let rec layoutIncremental
                         rowHeights.[rowIdx] <- max rowHeights.[rowIdx] childBox.height
 
                         // Calculate y position (sum of row heights + gaps before this row)
-                        let yPos = padding.Top +
+                        let yPos = inset.Top +
                                    (rowHeights |> Seq.take rowIdx |> Seq.sum) +
                                    gap * float rowIdx
 
@@ -1315,7 +1342,7 @@ let rec layoutIncremental
                             | Some gr -> (gr.Start |> Option.defaultValue (idx / numCols + 1), gr.Span |> Option.defaultValue 1)
                             | None -> (idx / numCols + 1, 1)
                         let rowIdx = max 0 (gridRow - 1)
-                        let yPos = padding.Top +
+                        let yPos = inset.Top +
                                    (rowHeights |> Seq.take rowIdx |> Seq.sum) +
                                    gap * float rowIdx
 
@@ -1332,8 +1359,8 @@ let rec layoutIncremental
 
                         finalItems.Add({ item with y = yPos + verticalOffset })
 
-                    let totalWidth = (columnWidths |> Array.sum) + colGapsTotal + padding.Left + padding.Right
-                    let totalHeight = (rowHeights |> Seq.sum) + gap * float (max 0 (rowHeights.Count - 1)) + padding.Top + padding.Bottom
+                    let totalWidth = (columnWidths |> Array.sum) + colGapsTotal + inset.Left + inset.Right
+                    let totalHeight = (rowHeights |> Seq.sum) + gap * float (max 0 (rowHeights.Count - 1)) + inset.Top + inset.Bottom
 
                     (totalWidth, totalHeight, finalItems |> List.ofSeq)
 
@@ -1681,9 +1708,9 @@ let rec layoutIncremental
                     let tableWidth =
                         match style.Width with
                         | Some w -> w
-                        | None when shrinkToFit -> sumMax + spacingWidth + padding.Left + padding.Right
-                        | None -> max (sumMax + spacingWidth + padding.Left + padding.Right) childAvailWidth
-                    let availableForCols = tableWidth - spacingWidth - padding.Left - padding.Right
+                        | None when shrinkToFit -> sumMax + spacingWidth + inset.Left + inset.Right
+                        | None -> max (sumMax + spacingWidth + inset.Left + inset.Right) childAvailWidth
+                    let availableForCols = tableWidth - spacingWidth - inset.Left - inset.Right
                     let columnWidths =
                         if availableForCols <= sumMin then
                             colMinWidths
@@ -1764,7 +1791,7 @@ let rec layoutIncremental
                     // Position cells
                     let positionedItems = ResizeArray<MLayoutBox>()
                     let rowYPositions = Array.create numRows 0.0
-                    let mutable y = padding.Top + borderSpacingVert
+                    let mutable y = inset.Top + borderSpacingVert
                     for rowIdx in 0 .. numRows - 1 do
                         rowYPositions.[rowIdx] <- y
                         y <- y + rowHeights.[rowIdx] + borderSpacingVert
@@ -1776,7 +1803,7 @@ let rec layoutIncremental
                             | Some (cell, colspan, rowspan, originRow, originCol) when originRow = rowIdx && originCol = colIdx ->
                                 // Calculate x position
                                 let x =
-                                    padding.Left + borderSpacing +
+                                    inset.Left + borderSpacing +
                                     ([0 .. colIdx - 1] |> List.sumBy (fun c -> columnWidths.[c] + borderSpacing))
 
                                 // Calculate cell width (colspan)
@@ -1822,7 +1849,7 @@ let rec layoutIncremental
                                 positionedItems.Add(positioned)
                             | _ -> ()
 
-                    let totalHeight = y + padding.Bottom
+                    let totalHeight = y + inset.Bottom
                     (tableWidth, totalHeight, positionedItems |> List.ofSeq)
 
                 | TableRow ->
@@ -1849,11 +1876,11 @@ let rec layoutIncremental
                         else childList
                     if hasOnlyInlineChildren flatChildren && not flatChildren.IsEmpty then
                         let textAlign = parseTextAlign style.TextAlign
-                        layoutInlineFormattingContext flatChildren childAvailWidth padding textAlign
+                        layoutInlineFormattingContext flatChildren childAvailWidth inset textAlign
                     else
                         // Mixed content after flattening (e.g. <font> wrapping <table> and text).
                         // Use anonymous block boxes to properly handle block + inline runs.
-                        let mutable y = padding.Top
+                        let mutable y = inset.Top
                         let mutable maxWidth = 0.0
                         let positionedItems = ResizeArray<MLayoutBox>()
                         // Group consecutive inline children into anonymous IFCs
@@ -1862,7 +1889,7 @@ let rec layoutIncremental
                             if currentInlineRun.Count > 0 then
                                 let flatRun = flattenInlineContent (currentInlineRun |> List.ofSeq)
                                 let textAlign = parseTextAlign style.TextAlign
-                                let (_, rh, rChildren) = layoutInlineFormattingContext flatRun childAvailWidth { BoxModel.Sides.Top = 0.0; Bottom = 0.0; Left = padding.Left; Right = padding.Right } textAlign
+                                let (_, rh, rChildren) = layoutInlineFormattingContext flatRun childAvailWidth { BoxModel.Sides.Top = 0.0; Bottom = 0.0; Left = inset.Left; Right = inset.Right } textAlign
                                 for rc in rChildren do
                                     positionedItems.Add({ rc with y = rc.y + y })
                                 y <- y + rh
@@ -1880,13 +1907,13 @@ let rec layoutIncremental
                                 flushInlineRun ()
                                 let childMargin = child.style.BoxModel.Margin
                                 y <- y + childMargin.Top
-                                let positioned = { child with x = padding.Left; y = y }
+                                let positioned = { child with x = inset.Left; y = y }
                                 positionedItems.Add(positioned)
                                 y <- y + child.height + childMargin.Bottom
                                 maxWidth <- max maxWidth child.width
                         flushInlineRun ()
-                        let cWidth = maxWidth + padding.Left + padding.Right
-                        let cHeight = y + padding.Bottom
+                        let cWidth = maxWidth + inset.Left + inset.Right
+                        let cHeight = y + inset.Bottom
                         (cWidth, cHeight, positionedItems |> List.ofSeq)
 
                 | _ ->
@@ -1944,8 +1971,8 @@ let rec layoutIncremental
                         let columnHeights = Array.create numCols 0.0
 
                         for colIdx in 0 .. numCols - 1 do
-                            let colX = padding.Left + float colIdx * (colWidth + colGap)
-                            let mutable y = padding.Top
+                            let colX = inset.Left + float colIdx * (colWidth + colGap)
+                            let mutable y = inset.Top
 
                             for child in columns.[colIdx] do
                                 let childMargin = child.style.BoxModel.Margin
@@ -1958,8 +1985,8 @@ let rec layoutIncremental
 
                         // Content size is max column height
                         let maxColHeight = columnHeights |> Array.max
-                        let contentWidth = float numCols * colWidth + colGap * float (numCols - 1) + padding.Left + padding.Right
-                        let contentHeight = maxColHeight + padding.Bottom
+                        let contentWidth = float numCols * colWidth + colGap * float (numCols - 1) + inset.Left + inset.Right
+                        let contentHeight = maxColHeight + inset.Bottom
                         (contentWidth, contentHeight, positionedItems |> List.ofSeq)
 
                     else
@@ -1984,17 +2011,17 @@ let rec layoutIncremental
                             // After flattening, block elements may be exposed (block-in-inline).
                             // Re-check and use anonymous block boxes if needed.
                             if hasOnlyInlineChildren flatChildren then
-                                layoutInlineFormattingContext flatChildren childAvailWidth padding textAlign
+                                layoutInlineFormattingContext flatChildren childAvailWidth inset textAlign
                             else
                                 // Mixed content after flattening: anonymous block boxes
-                                let mutable y = padding.Top
+                                let mutable y = inset.Top
                                 let mutable maxWidth = 0.0
                                 let positionedItems = ResizeArray<MLayoutBox>()
                                 let currentInlineRun = ResizeArray<MLayoutBox>()
                                 let flushInlineRun () =
                                     if currentInlineRun.Count > 0 then
                                         let flatRun = currentInlineRun |> List.ofSeq
-                                        let inlinePad = { BoxModel.Sides.Top = 0.0; Bottom = 0.0; Left = padding.Left; Right = padding.Right }
+                                        let inlinePad = { BoxModel.Sides.Top = 0.0; Bottom = 0.0; Left = inset.Left; Right = inset.Right }
                                         let (_, rh, rChildren) = layoutInlineFormattingContext flatRun childAvailWidth inlinePad textAlign
                                         for rc in rChildren do
                                             positionedItems.Add({ rc with y = rc.y + y })
@@ -2013,20 +2040,20 @@ let rec layoutIncremental
                                         flushInlineRun ()
                                         let childMargin = child.style.BoxModel.Margin
                                         y <- y + childMargin.Top
-                                        let positioned = { child with x = padding.Left; y = y }
+                                        let positioned = { child with x = inset.Left; y = y }
                                         positionedItems.Add(positioned)
                                         y <- y + child.height + childMargin.Bottom
                                         maxWidth <- max maxWidth child.width
                                 flushInlineRun ()
-                                let cWidth = childAvailWidth + padding.Left + padding.Right
-                                let cHeight = y + padding.Bottom
+                                let cWidth = childAvailWidth + inset.Left + inset.Right
+                                let cHeight = y + inset.Bottom
                                 (cWidth, cHeight, positionedItems |> List.ofSeq)
                         elif hasInlineContent && not floatChildren.IsEmpty then
                             // Mixed: floats + inline content - inline content wraps around floats
                             let textAlign = parseTextAlign style.TextAlign
                             let positionedItems = ResizeArray<MLayoutBox>()
                             let floatExclusions = ResizeArray<FloatExclusion>()
-                            let mutable y = padding.Top
+                            let mutable y = inset.Top
 
                             // First pass: position floats and collect exclusion zones
                             for floatChild in floatChildren do
@@ -2034,9 +2061,9 @@ let rec layoutIncremental
                                 let floatY = y + floatMargin.Top
                                 let (floatX, floatSide) =
                                     match floatChild.style.Float with
-                                    | FloatLeft -> (padding.Left, FloatLeft)
-                                    | FloatRight -> (childAvailWidth - floatChild.width + padding.Left, FloatRight)
-                                    | FloatNone -> (padding.Left, FloatLeft)  // shouldn't happen
+                                    | FloatLeft -> (inset.Left, FloatLeft)
+                                    | FloatRight -> (childAvailWidth - floatChild.width + inset.Left, FloatRight)
+                                    | FloatNone -> (inset.Left, FloatLeft)  // shouldn't happen
 
                                 let positioned = { floatChild with x = floatX; y = floatY }
                                 positionedItems.Add(positioned)
@@ -2070,7 +2097,7 @@ let rec layoutIncremental
                             // Second pass: layout inline content with float exclusions
                             let (_, contentHeight, inlineItems) =
                                 layoutInlineFormattingContextWithFloats
-                                    relaidOutChildren childAvailWidth padding textAlign
+                                    relaidOutChildren childAvailWidth inset textAlign
                                     floatExclusionList
 
                             for item in inlineItems do
@@ -2079,11 +2106,11 @@ let rec layoutIncremental
                             // Container height must encompass floats
                             let floatMaxY = floatExclusions |> Seq.map (fun f -> f.Bottom) |> Seq.fold max 0.0
                             let finalHeight = max contentHeight floatMaxY
-                            let cWidth = childAvailWidth + padding.Left + padding.Right
+                            let cWidth = childAvailWidth + inset.Left + inset.Right
                             (cWidth, finalHeight, positionedItems |> List.ofSeq)
                         else
                         // Block layout (vertical stacking) with float support and margin collapse
-                        let mutable y = padding.Top
+                        let mutable y = inset.Top
                         let mutable maxWidth = 0.0
                         let mutable leftFloatMaxY = 0.0
                         let mutable rightFloatMaxY = 0.0
@@ -2129,7 +2156,7 @@ let rec layoutIncremental
                                 layoutInlineFormattingContext flatChildren childAvailWidth zeroPad textAlign
                             // Position inline items at current Y
                             for item in anonItems do
-                                let positioned = { item with x = item.x + padding.Left; y = item.y + y }
+                                let positioned = { item with x = item.x + inset.Left; y = item.y + y }
                                 positionedItems.Add(positioned)
                             y <- y + anonHeight
                             maxWidth <- max maxWidth anonWidth
@@ -2158,9 +2185,14 @@ let rec layoutIncremental
                             // Handle floats
                             match childBox.style.Float with
                             | FloatLeft ->
-                                // Position at left edge, current Y (floats don't collapse margins)
+                                // Position after existing left floats at current Y
                                 let floatY = y + childMargin.Top
-                                let positioned = { childBox with x = padding.Left; y = floatY }
+                                let existingLeftWidth =
+                                    floatExclusions |> Seq.filter (fun f ->
+                                        f.Side = FloatLeft && f.Bottom > floatY)
+                                    |> Seq.sumBy (fun f -> f.Width)
+                                let floatX = inset.Left + existingLeftWidth + childMargin.Left
+                                let positioned = { childBox with x = floatX; y = floatY }
                                 positionedItems.Add(positioned)
                                 leftFloatMaxY <- max leftFloatMaxY (floatY + childBox.height)
                                 // Track exclusion zone
@@ -2172,9 +2204,13 @@ let rec layoutIncremental
                                 })
                                 // Don't update prevMarginBottom - floats don't participate in margin collapse
                             | FloatRight ->
-                                // Position at right edge, current Y (floats don't collapse margins)
+                                // Position before existing right floats at current Y
                                 let floatY = y + childMargin.Top
-                                let xPos = availWidth - childBox.width + padding.Left
+                                let existingRightWidth =
+                                    floatExclusions |> Seq.filter (fun f ->
+                                        f.Side = FloatRight && f.Bottom > floatY)
+                                    |> Seq.sumBy (fun f -> f.Width)
+                                let xPos = childAvailWidth - childBox.width - existingRightWidth - childMargin.Right + inset.Left
                                 let positioned = { childBox with x = xPos; y = floatY }
                                 positionedItems.Add(positioned)
                                 rightFloatMaxY <- max rightFloatMaxY (floatY + childBox.height)
@@ -2224,13 +2260,13 @@ let rec layoutIncremental
                                     if childBox.style.BoxModel.MarginLeftAuto && childBox.style.BoxModel.MarginRightAuto &&
                                        hasExplicitWidth && childBox.width < ownWidth then
                                         // Center the element
-                                        padding.Left + (ownWidth - childBox.width) / 2.0 + xOffset
+                                        inset.Left + (ownWidth - childBox.width) / 2.0 + xOffset
                                     elif childBox.style.BoxModel.MarginLeftAuto && not childBox.style.BoxModel.MarginRightAuto &&
                                          hasExplicitWidth && childBox.width < ownWidth then
                                         // margin-left: auto pushes element to the right
-                                        padding.Left + (ownWidth - childBox.width - childMargin.Right) + xOffset
+                                        inset.Left + (ownWidth - childBox.width - childMargin.Right) + xOffset
                                     else
-                                        padding.Left + childMargin.Left + xOffset
+                                        inset.Left + childMargin.Left + xOffset
 
                                 let positioned = { childBox with x = xPos; y = y + yOffset }
 
@@ -2249,7 +2285,14 @@ let rec layoutIncremental
                                                 { f with Top = f.Top - positioned.y; Bottom = f.Bottom - positioned.y })
 
                                         let childPadding = childBox.style.BoxModel.Padding
-                                        let childContentWidth = childBox.width - childPadding.Left - childPadding.Right
+                                        let childBorder = childBox.style.BoxModel.Border
+                                        let childInset : BoxModel.Sides<float> = {
+                                            Top = childPadding.Top + childBorder.Top.Width
+                                            Right = childPadding.Right + childBorder.Right.Width
+                                            Bottom = childPadding.Bottom + childBorder.Bottom.Width
+                                            Left = childPadding.Left + childBorder.Left.Width
+                                        }
+                                        let childContentWidth = childBox.width - childInset.Left - childInset.Right
                                         let textAlign = parseTextAlign childBox.style.TextAlign
 
                                         // Flatten and re-measure text nodes with float-narrowed width so wrapping works
@@ -2265,7 +2308,7 @@ let rec layoutIncremental
 
                                         let (_, newHeight, newItems) =
                                             layoutInlineFormattingContextWithFloats
-                                                remeasuredChildren childContentWidth childPadding textAlign
+                                                remeasuredChildren childContentWidth childInset textAlign
                                                 translatedFloats
 
                                         { positioned with height = newHeight; children = newItems }
@@ -2291,8 +2334,8 @@ let rec layoutIncremental
 
                         // Container height must encompass floats
                         let finalHeight = max adjustedY (max leftFloatMaxY rightFloatMaxY)
-                        let cWidth = maxWidth + padding.Left + padding.Right
-                        let cHeight = finalHeight + padding.Bottom
+                        let cWidth = maxWidth + inset.Left + inset.Right
+                        let cHeight = finalHeight + inset.Bottom
 
                         (cWidth, cHeight, positionedItems |> List.ofSeq)
 
@@ -2316,7 +2359,7 @@ let rec layoutIncremental
                         // Default intrinsic width for <input>: ~173px
                         173.0 + padding.Left + padding.Right + borderH
                 elif tag = "svg" then
-                    parseAttrFloat "width" |> Option.defaultValue (contentWidth + padding.Left + padding.Right + borderH)
+                    parseAttrFloat "width" |> Option.defaultValue contentWidth
                 elif tag = "iframe" then
                     // HTML5 spec default for iframe: 300x150
                     // Check CSS width first, then attribute, then default
@@ -2336,8 +2379,15 @@ let rec layoutIncremental
                         | ContentBox -> w + padding.Left + padding.Right + borderH
                         | BorderBox -> w
                     | None ->
-                        let attrWidth = parseAttrFloat "width" |> Option.defaultValue 300.0
-                        attrWidth + padding.Left + padding.Right + borderH
+                        // Check for percentage width (e.g., width="100%")
+                        match attrs.TryFind "width" with
+                        | Some s when s.TrimEnd().EndsWith("%") ->
+                            match System.Double.TryParse(s.TrimEnd().TrimEnd('%')) with
+                            | true, pct -> (pct / 100.0) * availWidth
+                            | _ -> 300.0 + padding.Left + padding.Right + borderH
+                        | _ ->
+                            let attrWidth = parseAttrFloat "width" |> Option.defaultValue 300.0
+                            attrWidth + padding.Left + padding.Right + borderH
                 else
                     match style.Width with
                     | Some w ->
@@ -2349,12 +2399,14 @@ let rec layoutIncremental
                         // Exceptions that use shrink-to-fit:
                         // 1. availWidth is very large (e.g., from flex parent wanting intrinsic size)
                         // 2. Element is absolutely or fixed positioned (taken out of flow)
+                        // 3. Element is floated (floats always shrink-to-fit)
                         let shrinkToFitMode = availWidth > 50000.0
                         let isOutOfFlow = style.Position = Absolute || style.Position = Fixed
+                        let isFloated = style.Float <> FloatNone
                         match style.Display with
-                        | Block when not shrinkToFitMode && not isOutOfFlow ->
+                        | Block when not shrinkToFitMode && not isOutOfFlow && not isFloated ->
                             availWidth - margin.Left - margin.Right
-                        | _ -> min (contentWidth + padding.Left + padding.Right + borderH) availWidth
+                        | _ -> min contentWidth availWidth
 
             // Apply min/max width constraints
             let width =
@@ -2396,7 +2448,24 @@ let rec layoutIncremental
                         | ContentBox -> h + padding.Top + padding.Bottom + borderV
                         | BorderBox -> h
                     | None ->
-                        let attrHeight = parseAttrFloat "height" |> Option.defaultValue 150.0
+                        let attrHeight =
+                            match parseAttrFloat "height" with
+                            | Some h -> h
+                            | None ->
+                                // Try to derive height from intrinsic aspect ratio
+                                let fromBitmap =
+                                    match attrs.TryFind "src", imageSizeLookup with
+                                    | Some url, Some lookup ->
+                                        match lookup url with
+                                        | Some (imgW, imgH) when imgW > 0 && imgH > 0 ->
+                                            let contentW = width - padding.Left - padding.Right - borderH
+                                            Some (contentW * float imgH / float imgW)
+                                        | _ -> None
+                                    | _ -> None
+                                match fromBitmap with
+                                | Some h -> h
+                                | None ->
+                                    parseAttrFloat "width" |> Option.defaultValue 150.0
                         attrHeight + padding.Top + padding.Bottom + borderV
                 elif tag = "ruby" then
                     // Ruby needs extra height for annotation (furigana)
@@ -2407,9 +2476,16 @@ let rec layoutIncremental
                 else
                     match style.Height with
                     | Some h ->
-                        match style.BoxModel.BoxSizing with
-                        | ContentBox -> h + padding.Top + padding.Bottom + borderV
-                        | BorderBox -> h
+                        let specH =
+                            match style.BoxModel.BoxSizing with
+                            | ContentBox -> h + padding.Top + padding.Bottom + borderV
+                            | BorderBox -> h
+                        // With overflow:visible (default), content overflows the box.
+                        // Use max(specifiedHeight, contentHeight) so overflow propagates
+                        // to ancestors (important for scrolling on html/body with height:100%).
+                        let overflowY = style.OverflowY |> Option.defaultValue Visible
+                        if overflowY = Visible then max specH contentHeight
+                        else specH
                     | None ->
                         // If aspect-ratio is set and we have a width, calculate height from it
                         match style.AspectRatio with

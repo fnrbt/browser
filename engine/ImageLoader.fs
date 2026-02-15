@@ -81,6 +81,18 @@ let loadSvgContent (url: string) : Result<string, string> =
         svgContentCache.[url] <- result
         result
 
+/// Get the intrinsic dimensions of a cached image, if available.
+let getImageSize (url: string) : (int * int) option =
+    match cache.TryGetValue(url) with
+    | true, Ok fb -> Some (fb.W, fb.H)
+    | _ ->
+        match Platform.ImageDecode.tryGetResult url with
+        | Some (Ok fb) -> Some (fb.W, fb.H)
+        | _ -> None
+
+// Wire up image size lookup for layout's aspect ratio calculation
+do Browser.IncrementalLayout.imageSizeLookup <- Some getImageSize
+
 /// Load image from URL or file path (async-aware with cache).
 let loadImage (url: string) : Result<Framebuffer, string> =
     // Check decoder cache first (completed async decodes land here)
@@ -104,6 +116,8 @@ let loadImage (url: string) : Result<Framebuffer, string> =
                         ""
                 else toLocalPath url
             if filePath <> "" then
+                // Max target size that fits in a decoder slot (16MB / 4 bytes = 2048x2048)
+                let maxDim = 2048
                 if syncMode then
                     // Synchronous: decode and wait for result
                     let result = Platform.ImageDecode.decodeToFramebuffer filePath
@@ -111,8 +125,11 @@ let loadImage (url: string) : Result<Framebuffer, string> =
                     result
                 else
                     // Async: start decode, return placeholder
-                    Platform.ImageDecode.requestDecode url filePath 0 0 0uy 50uy 50uy
-                    cache.[url] <- Error "loading"
+                    // Use scale_down (fit=4) so images larger than maxDim are downscaled to fit
+                    let submitted = Platform.ImageDecode.requestDecode url filePath maxDim maxDim 4uy 50uy 50uy
+                    if submitted then
+                        cache.[url] <- Error "loading"
+                    // else: don't cache — next paint will retry
                     Error "loading"
             else
                 // Download failed — error already stored in cache

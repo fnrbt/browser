@@ -111,6 +111,34 @@ module Transform =
             | None -> if not (eof p) then advance p
         List.ofSeq result
 
+    /// Convert a single transform to a 2x3 affine matrix (a,b,c,d,e,f)
+    let private toMatrix (t: Transform) : (float * float * float * float * float * float) =
+        match t with
+        | Translate (tx, ty) -> (1.0, 0.0, 0.0, 1.0, tx, ty)
+        | Scale (sx, sy) -> (sx, 0.0, 0.0, sy, 0.0, 0.0)
+        | Rotate (angle, cx, cy) ->
+            let r = angle * System.Math.PI / 180.0
+            let cs = cos r
+            let sn = sin r
+            (cs, sn, -sn, cs, cx - cs * cx + sn * cy, cy - sn * cx - cs * cy)
+        | SkewX a -> (1.0, 0.0, tan (a * System.Math.PI / 180.0), 1.0, 0.0, 0.0)
+        | SkewY a -> (1.0, tan (a * System.Math.PI / 180.0), 0.0, 1.0, 0.0, 0.0)
+        | Matrix (a, b, c, d, e, f) -> (a, b, c, d, e, f)
+
+    /// Multiply two affine matrices
+    let private mulMatrix (a1, b1, c1, d1, e1, f1) (a2, b2, c2, d2, e2, f2) =
+        (a1*a2 + c1*b2, b1*a2 + d1*b2,
+         a1*c2 + c1*d2, b1*c2 + d1*d2,
+         a1*e2 + c1*f2 + e1, b1*e2 + d1*f2 + f1)
+
+    /// Compose a list of transforms into a single affine matrix
+    let composeMatrix (transforms: Transform list) : (float * float * float * float * float * float) =
+        transforms |> List.fold (fun acc t -> mulMatrix acc (toMatrix t)) (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+
+    /// Apply an affine matrix to a point
+    let applyMatrix (a, b, c, d, e, f) (x, y) =
+        (a * x + c * y + e, b * x + d * y + f)
+
     /// Convert transform to DrawOp commands
     let toDrawOps (t: Transform) : Browser.DrawOp.DrawOp list =
         match t with
@@ -300,6 +328,33 @@ module Gradient =
         | Some "userSpaceOnUse" -> UserSpaceOnUse
         | _ -> ObjectBoundingBox
 
+    /// Get a stop attribute, checking both direct attribute and style attribute
+    let private getStopAttr (attrs: Map<string, string>) (name: string) : string option =
+        match attrs.TryFind name with
+        | Some v -> Some v
+        | None ->
+            match attrs.TryFind "style" with
+            | Some style ->
+                style.Split(';')
+                |> Array.tryPick (fun part ->
+                    let part = part.Trim()
+                    match part.IndexOf(':') with
+                    | -1 -> None
+                    | i ->
+                        let key = part.Substring(0, i).Trim()
+                        if key = name then Some (part.Substring(i + 1).Trim())
+                        else None)
+            | None -> None
+
+    /// Parse stop elements into gradient stops
+    let private parseStops (childStops: (Map<string, string>) list) : GradientStop list =
+        childStops |> List.map (fun stopAttrs ->
+            let offset = stopAttrs.TryFind "offset" |> Option.map parseOffset |> Option.defaultValue 0.0
+            let stopColor = getStopAttr stopAttrs "stop-color" |> Option.map parseStopColor |> Option.defaultValue Color.black
+            let opacity = getStopAttr stopAttrs "stop-opacity" |> Option.bind (fun s -> try Some (float s) with _ -> None) |> Option.defaultValue 1.0
+            { Offset = offset; Color = stopColor; Opacity = opacity }
+        )
+
     /// Parse a linearGradient element
     let parseLinear (attrs: Map<string, string>) (childStops: (Map<string, string>) list) : SvgGradient =
         let getF key def = attrs.TryFind key |> Option.bind (fun s -> try Some (float s) with _ -> None) |> Option.defaultValue def
@@ -312,14 +367,17 @@ module Gradient =
         let y1 = getP "y1" 0.0
         let x2 = getP "x2" 1.0
         let y2 = getP "y2" 0.0
+        // Apply gradientTransform to endpoints
+        let (x1, y1, x2, y2) =
+            match attrs.TryFind "gradientTransform" with
+            | Some gt ->
+                let m = Transform.composeMatrix (Transform.parse gt)
+                let (tx1, ty1) = Transform.applyMatrix m (x1, y1)
+                let (tx2, ty2) = Transform.applyMatrix m (x2, y2)
+                (tx1, ty1, tx2, ty2)
+            | None -> (x1, y1, x2, y2)
         let units = parseUnits (attrs.TryFind "gradientUnits")
-        let stops =
-            childStops |> List.map (fun stopAttrs ->
-                let offset = stopAttrs.TryFind "offset" |> Option.map parseOffset |> Option.defaultValue 0.0
-                let stopColor = stopAttrs.TryFind "stop-color" |> Option.map parseStopColor |> Option.defaultValue Color.black
-                let opacity = stopAttrs.TryFind "stop-opacity" |> Option.bind (fun s -> try Some (float s) with _ -> None) |> Option.defaultValue 1.0
-                { Offset = offset; Color = stopColor; Opacity = opacity }
-            )
+        let stops = parseStops childStops
         LinearGradient (x1, y1, x2, y2, stops, units)
 
     /// Parse a radialGradient element
@@ -334,14 +392,20 @@ module Gradient =
         let r = getP "r" 0.5
         let fx = getP "fx" cx
         let fy = getP "fy" cy
+        // Apply gradientTransform to center/focus points and radius
+        let (cx, cy, r, fx, fy) =
+            match attrs.TryFind "gradientTransform" with
+            | Some gt ->
+                let m = Transform.composeMatrix (Transform.parse gt)
+                let (tcx, tcy) = Transform.applyMatrix m (cx, cy)
+                let (tfx, tfy) = Transform.applyMatrix m (fx, fy)
+                // Scale radius by the average scale factor
+                let (a, b, c, d, _, _) = m
+                let scale = sqrt ((a*a + b*b + c*c + d*d) / 2.0)
+                (tcx, tcy, r * scale, tfx, tfy)
+            | None -> (cx, cy, r, fx, fy)
         let units = parseUnits (attrs.TryFind "gradientUnits")
-        let stops =
-            childStops |> List.map (fun stopAttrs ->
-                let offset = stopAttrs.TryFind "offset" |> Option.map parseOffset |> Option.defaultValue 0.0
-                let stopColor = stopAttrs.TryFind "stop-color" |> Option.map parseStopColor |> Option.defaultValue Color.black
-                let opacity = stopAttrs.TryFind "stop-opacity" |> Option.bind (fun s -> try Some (float s) with _ -> None) |> Option.defaultValue 1.0
-                { Offset = offset; Color = stopColor; Opacity = opacity }
-            )
+        let stops = parseStops childStops
         RadialGradient (cx, cy, r, fx, fy, stops, units)
 
     /// Extract url(#id) reference

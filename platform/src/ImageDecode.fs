@@ -218,24 +218,37 @@ let private allocSlot () : int =
             slotAge.[i] <- ageCounter
             i
         | None ->
-            // Evict oldest slot
-            let mutable oldest = 0
+            // Find oldest non-pending slot to evict
+            let mutable oldest = -1
             let mutable oldestAge = Int64.MaxValue
             for i in 0 .. NUM_SLOTS - 1 do
-                // Don't evict slots with pending decodes
                 if not (pending.ContainsKey(i)) && slotAge.[i] < oldestAge then
                     oldestAge <- slotAge.[i]
                     oldest <- i
-            // Remove the evicted entry from cache
-            let mutable evictUrl = ""
-            for kvp in cache do
-                match kvp.Value with
-                | Ok img when img.Slot = oldest -> evictUrl <- kvp.Key
-                | _ -> ()
-            if evictUrl <> "" then cache.TryRemove(evictUrl) |> ignore
-            ageCounter <- ageCounter + 1L
-            slotAge.[oldest] <- ageCounter
-            oldest)
+            if oldest < 0 then
+                -1  // All slots have pending decodes, cannot allocate
+            else
+                // Copy evicted slot's pixel data to managed memory so cache stays valid
+                for kvp in cache do
+                    match kvp.Value with
+                    | Ok img when img.Slot = oldest ->
+                        let fb = img.Fb
+                        let pixelCount = fb.W * fb.H
+                        let arr = Array.zeroCreate<uint32> pixelCount
+                        let pin = GCHandle.Alloc(arr, GCHandleType.Pinned)
+                        try
+                            let src = poolPtr + nativeint oldest * nativeint SLOT_SIZE
+                            Buffer.MemoryCopy(
+                                NativePtr.toVoidPtr (NativePtr.ofNativeInt<byte> src),
+                                NativePtr.toVoidPtr (NativePtr.ofNativeInt<byte> (pin.AddrOfPinnedObject())),
+                                int64 (pixelCount * 4), int64 (pixelCount * 4))
+                        finally
+                            pin.Free()
+                        cache.[kvp.Key] <- Ok { Fb = { W = fb.W; H = fb.H; Px = Memory(arr) }; Slot = -1 }
+                    | _ -> ()
+                ageCounter <- ageCounter + 1L
+                slotAge.[oldest] <- ageCounter
+                oldest)
 
 let private freeSlot (slot: int) =
     lock slotLock (fun () ->
@@ -284,20 +297,24 @@ let private readerLoop () =
                         Text.Encoding.UTF8.GetString(errBuf, 0, len)
                     else ""
 
-                // Look up which URL this slot belongs to
-                match pending.TryRemove(slot) with
-                | true, url ->
-                    if resp.Status = 0uy then
-                        let offset = nativeint slot * nativeint SLOT_SIZE
-                        let fb = Framebuffer.fromNative (poolPtr + offset) (int resp.Width) (int resp.Height)
-                        cache.[url] <- Ok { Fb = fb; Slot = slot }
-                    else
-                        freeSlot slot
-                        let msg = if errMsg <> "" then errMsg else "decode failed"
-                        cache.[url] <- Error msg
-                | false, _ ->
-                    // Orphaned response (slot was evicted?), free it
-                    freeSlot slot
+                // Look up which URL this slot belongs to.
+                // Must hold slotLock so allocSlot sees consistent pending+cache state.
+                lock slotLock (fun () ->
+                    match pending.TryRemove(slot) with
+                    | true, url ->
+                        if resp.Status = 0uy then
+                            let offset = nativeint slot * nativeint SLOT_SIZE
+                            let fb = Framebuffer.fromNative (poolPtr + offset) (int resp.Width) (int resp.Height)
+                            cache.[url] <- Ok { Fb = fb; Slot = slot }
+                        else
+                            slotInUse.[slot] <- false
+                            slotAge.[slot] <- 0L
+                            let msg = if errMsg <> "" then errMsg else "decode failed"
+                            cache.[url] <- Error msg
+                    | false, _ ->
+                        // Orphaned response (slot was evicted?), free it
+                        slotInUse.[slot] <- false
+                        slotAge.[slot] <- 0L)
 
                 // Trigger redraw
                 onReady ()
@@ -354,12 +371,17 @@ let init (onImageReady: unit -> unit) =
 
 /// Start an async decode.  Returns immediately.
 /// `fit`: 0=fill 1=contain 2=cover 3=none 4=scale_down
-let requestDecode (url: string) (filePath: string) (targetW: int) (targetH: int) (fit: byte) (cropX: byte) (cropY: byte) =
+/// Returns true if the decode was submitted, false if no slot was available.
+let requestDecode (url: string) (filePath: string) (targetW: int) (targetH: int) (fit: byte) (cropX: byte) (cropY: byte) : bool =
     if sockFd < 0 then
         cache.[url] <- Error "decoder not initialized"
+        false
     else
 
     let slot = allocSlot ()
+    if slot < 0 then
+        false  // No slot available, caller should retry later
+    else
     pending.[slot] <- url
 
     lock writeLock (fun () ->
@@ -385,6 +407,7 @@ let requestDecode (url: string) (filePath: string) (targetW: int) (targetH: int)
         // Write request header + path atomically (under lock)
         Native.writeAll sockFd reqPtr 16
         Native.writeAll sockFd (pathPin.AddrOfPinnedObject()) pathLen)
+    true
 
 /// Check cache for a previously decoded image.
 let tryGetResult (url: string) : Result<Framebuffer, string> option =
@@ -392,6 +415,7 @@ let tryGetResult (url: string) : Result<Framebuffer, string> option =
     | true, Ok img -> Some (Ok img.Fb)
     | true, Error e -> Some (Error e)
     | false, _ -> None
+
 
 /// Returns true if there are pending (in-flight) image decodes.
 let hasPending () : bool =
@@ -405,7 +429,9 @@ let decodeToFramebuffer (imagePath: string) : Result<Framebuffer, string> =
     | None ->
         // Fallback: if worker is running, submit and poll
         if sockFd >= 0 then
-            requestDecode imagePath imagePath 0 0 0uy 50uy 50uy
+            if not (requestDecode imagePath imagePath 2048 2048 4uy 50uy 50uy) then
+                Error "no decoder slot available"
+            else
             // Spin-wait for result (for sync callers)
             let mutable result = None
             let deadline = DateTime.UtcNow.AddSeconds(30.0)

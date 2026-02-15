@@ -971,9 +971,9 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
             { decl with Property = "align-content" }
             { decl with Property = "justify-content" }
         ]
-    | "border" ->
+    | "border" | "border-top" | "border-bottom" | "border-left" | "border-right" ->
         // border: 2px solid red expands to border-width, border-style, border-color
-        // The value might be a Keyword (from inline style) or separate values
+        // border-top: 5px solid #333 expands to border-top-width, border-top-style, border-top-color
         let parseLengthFromString (s: string) : Value option =
             let s = s.Trim()
             if s = "0" then Some (Length (0.0, "px"))
@@ -1029,18 +1029,24 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
             | Color _ -> (None, None, Some decl.Value)
             | _ -> (None, None, None)
 
+        // For "border" expand to border-width/style/color (which further expand to per-side)
+        // For "border-top" etc expand directly to border-top-width/style/color
+        let (widthProp, styleProp, colorProp) =
+            if decl.Property = "border" then
+                ("border-width", "border-style", "border-color")
+            else
+                let side = decl.Property.Substring(7) // "top", "bottom", "left", "right"
+                (sprintf "border-%s-width" side, sprintf "border-%s-style" side, sprintf "border-%s-color" side)
+
         let results = ResizeArray<MatchedDecl>()
         match width with
-        | Some w ->
-            results.Add({ decl with Property = "border-width"; Value = w })
+        | Some w -> results.Add({ decl with Property = widthProp; Value = w })
         | None -> ()
         match style with
-        | Some s ->
-            results.Add({ decl with Property = "border-style"; Value = s })
+        | Some s -> results.Add({ decl with Property = styleProp; Value = s })
         | None -> ()
         match color with
-        | Some c ->
-            results.Add({ decl with Property = "border-color"; Value = c })
+        | Some c -> results.Add({ decl with Property = colorProp; Value = c })
         | None -> ()
 
         results |> List.ofSeq
