@@ -1,0 +1,862 @@
+/// Correctness tests and benchmarks for the storage engine.
+module Storage.StorageTests
+
+open System
+open System.Diagnostics
+open Storage.StorageKey
+open Storage.BPlusTree
+open Storage.ObjectStore
+open Storage.WebStorage
+
+// =============================================================================
+// Test infrastructure
+// =============================================================================
+
+type TestResult = { Name: string; Passed: bool; Message: string }
+
+let mutable private results: TestResult list = []
+let mutable private totalTests = 0
+let mutable private passedTests = 0
+
+let private test (name: string) (f: unit -> bool * string) =
+    totalTests <- totalTests + 1
+    printf "  %-55s " name
+    try
+        let (passed, msg) = f()
+        results <- results @ [{ Name = name; Passed = passed; Message = msg }]
+        if passed then
+            passedTests <- passedTests + 1
+            printfn "PASS"
+        else printfn "FAIL: %s" msg
+    with ex ->
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
+let private bench (name: string) (iterations: int) (f: unit -> unit) =
+    // Warmup
+    for _ in 1 .. min 100 iterations do f()
+    GC.Collect()
+    GC.WaitForPendingFinalizers()
+    GC.Collect()
+    let sw = Stopwatch.StartNew()
+    for _ in 1 .. iterations do f()
+    sw.Stop()
+    let opsPerSec = float iterations / sw.Elapsed.TotalSeconds
+    let usPerOp = sw.Elapsed.TotalMicroseconds / float iterations
+    printfn "  %-55s %8.0f ops/s  (%6.1f us/op)  [%d iters in %.1fms]"
+        name opsPerSec usPerOp iterations sw.Elapsed.TotalMilliseconds
+
+// =============================================================================
+// StorageKey tests
+// =============================================================================
+
+let private testKeyOrdering () =
+    test "Key ordering: Number < Date < String < Binary < Array" (fun () ->
+        let n = NumberKey 42.0
+        let d = DateKey 1000.0
+        let s = StringKey "hello"
+        let b = BinaryKey [| 1uy; 2uy |]
+        let a = ArrayKey [NumberKey 1.0]
+        let pairs = [(n,d); (d,s); (s,b); (b,a)]
+        let allLess = pairs |> List.forall (fun (x, y) -> StorageKey.compare x y < 0)
+        allLess, if allLess then "" else "Cross-type ordering failed"
+    )
+
+let private testNumberOrdering () =
+    test "Key ordering: numbers sort correctly" (fun () ->
+        let keys = [NumberKey -100.0; NumberKey -1.0; NumberKey 0.0; NumberKey 0.5; NumberKey 1.0; NumberKey 100.0]
+        let sorted = keys |> List.sortWith StorageKey.compare
+        let correct = sorted = keys
+        correct, if correct then "" else sprintf "Got %A" sorted
+    )
+
+let private testStringOrdering () =
+    test "Key ordering: strings sort correctly (ordinal)" (fun () ->
+        let keys = [StringKey "A"; StringKey "B"; StringKey "a"; StringKey "b"; StringKey "hello"; StringKey "world"]
+        let sorted = keys |> List.sortWith StorageKey.compare
+        let expected = keys |> List.sortWith (fun (StringKey a) (StringKey b) -> String.Compare(a, b, StringComparison.Ordinal))
+        let correct = sorted = expected
+        correct, if correct then "" else sprintf "Got %A" sorted
+    )
+
+let private testArrayKeyOrdering () =
+    test "Key ordering: array keys sort lexicographically" (fun () ->
+        let k1 = ArrayKey [NumberKey 1.0; NumberKey 2.0]
+        let k2 = ArrayKey [NumberKey 1.0; NumberKey 3.0]
+        let k3 = ArrayKey [NumberKey 2.0; NumberKey 1.0]
+        let k4 = ArrayKey [NumberKey 1.0]
+        let c1 = StorageKey.compare k1 k2 < 0
+        let c2 = StorageKey.compare k2 k3 < 0
+        let c3 = StorageKey.compare k4 k1 < 0  // shorter array sorts first
+        let ok = c1 && c2 && c3
+        ok, if ok then "" else sprintf "c1=%b c2=%b c3=%b" c1 c2 c3
+    )
+
+let private testKeySerialization () =
+    test "Key serialization round-trip" (fun () ->
+        let keys = [
+            NumberKey 0.0
+            NumberKey -1.0
+            NumberKey 3.14159
+            NumberKey infinity
+            NumberKey -infinity
+            DateKey 1707955200000.0
+            StringKey ""
+            StringKey "hello world"
+            StringKey "unicode: \u00e9\u00e8\u00ea"
+            BinaryKey [||]
+            BinaryKey [| 0uy; 255uy; 128uy |]
+            ArrayKey []
+            ArrayKey [NumberKey 1.0; StringKey "two"; NumberKey 3.0]
+            ArrayKey [ArrayKey [NumberKey 1.0]; StringKey "nested"]
+        ]
+        let mutable allOk = true
+        let mutable failMsg = ""
+        for key in keys do
+            let bytes = StorageKey.serialize key
+            let (decoded, _) = StorageKey.deserialize bytes 0
+            if StorageKey.compare key decoded <> 0 then
+                allOk <- false
+                failMsg <- sprintf "Failed for %A → %A" key decoded
+        allOk, failMsg
+    )
+
+let private testKeyRange () =
+    test "KeyRange.contains works correctly" (fun () ->
+        let k5 = NumberKey 5.0
+        let k10 = NumberKey 10.0
+        let k7 = NumberKey 7.0
+        let k3 = NumberKey 3.0
+        let k15 = NumberKey 15.0
+
+        let r = Bound(k5, k10, false, false)
+        let c1 = StorageKey.contains r k7   // inside
+        let c2 = StorageKey.contains r k5   // lower bound inclusive
+        let c3 = StorageKey.contains r k10  // upper bound inclusive
+        let c4 = not (StorageKey.contains r k3)   // below
+        let c5 = not (StorageKey.contains r k15)  // above
+
+        let rOpen = Bound(k5, k10, true, true)
+        let c6 = not (StorageKey.contains rOpen k5)   // lower open
+        let c7 = not (StorageKey.contains rOpen k10)  // upper open
+        let c8 = StorageKey.contains rOpen k7          // inside
+
+        let ok = c1 && c2 && c3 && c4 && c5 && c6 && c7 && c8
+        ok, if ok then "" else sprintf "c1=%b c2=%b c3=%b c4=%b c5=%b c6=%b c7=%b c8=%b" c1 c2 c3 c4 c5 c6 c7 c8
+    )
+
+// =============================================================================
+// BPlusTree tests
+// =============================================================================
+
+let private testEmptyTree () =
+    test "BPlusTree: empty tree has count 0" (fun () ->
+        let tree = BPlusTree.empty Operators.compare
+        tree.Count = 0 && tree.Root = None,
+        sprintf "Count=%d Root=%A" tree.Count tree.Root
+    )
+
+let private testInsertAndFind () =
+    test "BPlusTree: insert and find single element" (fun () ->
+        let tree = BPlusTree.empty Operators.compare
+        let tree = BPlusTree.insert 42 "hello" tree
+        let found = BPlusTree.tryFind 42 tree
+        let notFound = BPlusTree.tryFind 99 tree
+        found = Some "hello" && notFound = None && tree.Count = 1,
+        sprintf "found=%A notFound=%A count=%d" found notFound tree.Count
+    )
+
+let private testInsertMany () =
+    test "BPlusTree: insert 1000 elements, all findable" (fun () ->
+        let mutable tree = BPlusTree.empty Operators.compare
+        for i in 1 .. 1000 do
+            tree <- BPlusTree.insert i (i * 10) tree
+        let mutable allFound = true
+        for i in 1 .. 1000 do
+            match BPlusTree.tryFind i tree with
+            | Some v when v = i * 10 -> ()
+            | other -> allFound <- false
+        let notFound = BPlusTree.tryFind 0 tree = None
+        allFound && notFound && tree.Count = 1000,
+        sprintf "allFound=%b notFound=%b count=%d" allFound notFound tree.Count
+    )
+
+let private testInsertDuplicate () =
+    test "BPlusTree: insert duplicate key updates value" (fun () ->
+        let mutable tree = BPlusTree.empty Operators.compare
+        tree <- BPlusTree.insert 1 "a" tree
+        tree <- BPlusTree.insert 1 "b" tree
+        let v = BPlusTree.tryFind 1 tree
+        v = Some "b" && tree.Count = 1,
+        sprintf "value=%A count=%d" v tree.Count
+    )
+
+let private testDelete () =
+    test "BPlusTree: delete removes element" (fun () ->
+        let mutable tree = BPlusTree.empty Operators.compare
+        for i in 1 .. 100 do
+            tree <- BPlusTree.insert i i tree
+        tree <- BPlusTree.delete 50 tree
+        let deleted = BPlusTree.tryFind 50 tree = None
+        let stillThere = BPlusTree.tryFind 49 tree = Some 49
+        let count = tree.Count = 99
+        deleted && stillThere && count,
+        sprintf "deleted=%b stillThere=%b count=%d" deleted stillThere tree.Count
+    )
+
+let private testDeleteAll () =
+    test "BPlusTree: delete all elements yields empty tree" (fun () ->
+        let mutable tree = BPlusTree.empty Operators.compare
+        for i in 1 .. 200 do
+            tree <- BPlusTree.insert i i tree
+        for i in 1 .. 200 do
+            tree <- BPlusTree.delete i tree
+        tree.Count = 0,
+        sprintf "count=%d root=%A" tree.Count tree.Root
+    )
+
+let private testDeleteNonexistent () =
+    test "BPlusTree: delete nonexistent key is no-op" (fun () ->
+        let mutable tree = BPlusTree.empty Operators.compare
+        tree <- BPlusTree.insert 1 1 tree
+        let tree2 = BPlusTree.delete 999 tree
+        tree2.Count = 1 && BPlusTree.tryFind 1 tree2 = Some 1,
+        sprintf "count=%d" tree2.Count
+    )
+
+let private testInsertOrdering () =
+    test "BPlusTree: toSeq returns elements in order" (fun () ->
+        let rng = Random(42)
+        let mutable tree = BPlusTree.empty Operators.compare
+        let values = Array.init 500 (fun _ -> rng.Next(10000))
+        for v in values do
+            tree <- BPlusTree.insert v v tree
+        let ordered = BPlusTree.toSeq tree |> Seq.map fst |> Seq.toList
+        let isSorted = ordered |> List.pairwise |> List.forall (fun (a, b) -> a <= b)
+        isSorted, sprintf "sorted=%b len=%d" isSorted ordered.Length
+    )
+
+let private testRangeQuery () =
+    test "BPlusTree: range query returns correct subset" (fun () ->
+        let mutable tree = BPlusTree.empty Operators.compare
+        for i in 1 .. 100 do
+            tree <- BPlusTree.insert i i tree
+        let results = BPlusTree.range (Some 20) (Some 30) tree |> Seq.toList
+        let keys = results |> List.map fst
+        let expected = [20..30]
+        keys = expected,
+        sprintf "got %A (len=%d)" keys keys.Length
+    )
+
+let private testRangeReverse () =
+    test "BPlusTree: rangeReverse returns descending order" (fun () ->
+        let mutable tree = BPlusTree.empty Operators.compare
+        for i in 1 .. 50 do
+            tree <- BPlusTree.insert i i tree
+        let results = BPlusTree.rangeReverse (Some 10) (Some 20) tree |> Seq.toList
+        let keys = results |> List.map fst
+        let expected = [20 .. -1 .. 10]
+        keys = expected,
+        sprintf "got %A" keys
+    )
+
+let private testMVCCSnapshot () =
+    test "BPlusTree: MVCC - old root unaffected by new inserts" (fun () ->
+        let mutable tree = BPlusTree.empty Operators.compare
+        for i in 1 .. 100 do
+            tree <- BPlusTree.insert i i tree
+        let snapshot = tree  // Capture snapshot
+        // Mutate the "live" tree
+        let mutable live = tree
+        for i in 101 .. 200 do
+            live <- BPlusTree.insert i i live
+        live <- BPlusTree.delete 50 live
+        // Snapshot should be unchanged
+        let snapCount = snapshot.Count = 100
+        let snapHas50 = BPlusTree.tryFind 50 snapshot = Some 50
+        let snapNoNew = BPlusTree.tryFind 150 snapshot = None
+        // Live should have changes
+        let liveCount = live.Count = 199
+        let liveNo50 = BPlusTree.tryFind 50 live = None
+        let liveHas150 = BPlusTree.tryFind 150 live = Some 150
+        let ok = snapCount && snapHas50 && snapNoNew && liveCount && liveNo50 && liveHas150
+        ok, sprintf "snap(count=%d,has50=%b,no150=%b) live(count=%d,no50=%b,has150=%b)"
+            snapshot.Count snapHas50 snapNoNew live.Count liveNo50 liveHas150
+    )
+
+let private testLargeTree () =
+    test "BPlusTree: insert/find 10K elements with random keys" (fun () ->
+        let rng = Random(123)
+        let keys = Array.init 10000 (fun _ -> rng.Next(1000000))
+        let uniqueKeys = keys |> Array.distinct
+        let mutable tree = BPlusTree.empty Operators.compare
+        for k in keys do
+            tree <- BPlusTree.insert k k tree
+        let mutable allFound = true
+        for k in uniqueKeys do
+            if BPlusTree.tryFind k tree <> Some k then
+                allFound <- false
+        allFound && tree.Count = uniqueKeys.Length,
+        sprintf "allFound=%b count=%d expected=%d" allFound tree.Count uniqueKeys.Length
+    )
+
+// =============================================================================
+// StorageKey + BPlusTree integration test
+// =============================================================================
+
+let private testDbKeyTree () =
+    test "BPlusTree<DbKey>: mixed key types sort correctly" (fun () ->
+        let mutable tree = BPlusTree.empty StorageKey.compare
+        let keys = [
+            NumberKey 3.0; NumberKey 1.0; NumberKey 2.0
+            StringKey "banana"; StringKey "apple"; StringKey "cherry"
+            DateKey 1000.0; DateKey 2000.0
+        ]
+        for k in keys do
+            tree <- BPlusTree.insert k (StorageKey.serialize k) tree
+        let ordered = BPlusTree.toSeq tree |> Seq.map fst |> Seq.toList
+        // Should be: Number(1), Number(2), Number(3), Date(1000), Date(2000), String(apple), String(banana), String(cherry)
+        let expected = keys |> List.sortWith StorageKey.compare
+        ordered = expected,
+        sprintf "got %A" ordered
+    )
+
+// =============================================================================
+// ObjectStore tests
+// =============================================================================
+
+let private testObjectStoreInsertGet () =
+    test "ObjectStore: insert and get record" (fun () ->
+        let def = { Name = "test"; KeyPath = Some "id"; AutoIncrement = false }
+        let store = ObjectStore.createStore def
+        let value = System.Text.Encoding.UTF8.GetBytes("""{"id":1,"name":"Alice"}""")
+        match ObjectStore.insertRecord store (NumberKey 1.0) value with
+        | Ok store2 ->
+            let found = ObjectStore.getRecord store2 (NumberKey 1.0)
+            found.IsSome && found.Value = value,
+            sprintf "found=%b" found.IsSome
+        | Error e -> false, e
+    )
+
+let private testObjectStoreAutoIncrement () =
+    test "ObjectStore: auto-increment generates keys" (fun () ->
+        let def = { Name = "test"; KeyPath = None; AutoIncrement = true }
+        let store = ObjectStore.createStore def
+        let v1 = System.Text.Encoding.UTF8.GetBytes("""{"name":"Alice"}""")
+        let v2 = System.Text.Encoding.UTF8.GetBytes("""{"name":"Bob"}""")
+        match ObjectStore.insertRecord store (NumberKey 1.0) v1 with
+        | Ok store2 ->
+            match ObjectStore.insertRecord store2 (NumberKey 2.0) v2 with
+            | Ok store3 ->
+                let r1 = ObjectStore.getRecord store3 (NumberKey 1.0)
+                let r2 = ObjectStore.getRecord store3 (NumberKey 2.0)
+                r1.IsSome && r2.IsSome && store3.NextAutoKey = 3.0,
+                sprintf "r1=%b r2=%b nextKey=%g" r1.IsSome r2.IsSome store3.NextAutoKey
+            | Error e -> false, e
+        | Error e -> false, e
+    )
+
+let private testObjectStoreDelete () =
+    test "ObjectStore: delete removes record" (fun () ->
+        let def = { Name = "test"; KeyPath = None; AutoIncrement = false }
+        let store = ObjectStore.createStore def
+        let v = System.Text.Encoding.UTF8.GetBytes("""{"x":1}""")
+        match ObjectStore.insertRecord store (NumberKey 1.0) v with
+        | Ok store2 ->
+            let store3 = ObjectStore.deleteRecord store2 (NumberKey 1.0)
+            let found = ObjectStore.getRecord store3 (NumberKey 1.0)
+            found.IsNone && store3.Tree.Count = 0,
+            sprintf "found=%b count=%d" found.IsSome store3.Tree.Count
+        | Error e -> false, e
+    )
+
+let private testObjectStoreSecondaryIndex () =
+    test "ObjectStore: secondary index lookup" (fun () ->
+        let def = { Name = "users"; KeyPath = Some "id"; AutoIncrement = false }
+        let store = ObjectStore.createStore def
+        let idxDef = { Name = "by_name"; KeyPath = "name"; Unique = false; MultiEntry = false }
+        let store = ObjectStore.createIndex store idxDef
+        let v1 = System.Text.Encoding.UTF8.GetBytes("""{"id":1,"name":"Alice"}""")
+        let v2 = System.Text.Encoding.UTF8.GetBytes("""{"id":2,"name":"Bob"}""")
+        let v3 = System.Text.Encoding.UTF8.GetBytes("""{"id":3,"name":"Alice"}""")
+        let store =
+            match ObjectStore.insertRecord store (NumberKey 1.0) v1 with
+            | Ok s -> s | Error e -> failwith e
+        let store =
+            match ObjectStore.insertRecord store (NumberKey 2.0) v2 with
+            | Ok s -> s | Error e -> failwith e
+        let store =
+            match ObjectStore.insertRecord store (NumberKey 3.0) v3 with
+            | Ok s -> s | Error e -> failwith e
+        // Scan index for "Alice" — should find 2 records
+        let aliceRange = Only (StringKey "Alice")
+        let results = ObjectStore.scanIndex store "by_name" aliceRange Forward |> Seq.toList
+        results.Length = 2,
+        sprintf "results=%d" results.Length
+    )
+
+let private testKeyPathExtraction () =
+    test "ObjectStore: key path extraction from JSON" (fun () ->
+        let json = System.Text.Encoding.UTF8.GetBytes("""{"id":42,"user":{"name":"Alice","age":30},"tags":["a","b"]}""")
+        let id = ObjectStore.extractKeyPath "id" json
+        let name = ObjectStore.extractKeyPath "user.name" json
+        let age = ObjectStore.extractKeyPath "user.age" json
+        let idOk = id = Some (NumberKey 42.0)
+        let nameOk = name = Some (StringKey "Alice")
+        let ageOk = age = Some (NumberKey 30.0)
+        idOk && nameOk && ageOk,
+        sprintf "id=%A name=%A age=%A" id name age
+    )
+
+// =============================================================================
+// WebStorage tests
+// =============================================================================
+
+let private testLocalStorage () =
+    test "WebStorage: localStorage get/set/remove/clear" (fun () ->
+        let store = WebStorage.createLocalStorage "https://example.com"
+        let store = localSet store "key1" "value1"
+        let store = localSet store "key2" "value2"
+        let v1 = localGet store "key1"
+        let v2 = localGet store "key2"
+        let store = localRemove store "key1"
+        let v1gone = localGet store "key1"
+        let keys = localKeys store
+        let store = localClear store
+        let len = localLength store
+        v1 = Some "value1" && v2 = Some "value2" && v1gone.IsNone && keys = ["key2"] && len = 0,
+        sprintf "v1=%A v2=%A v1gone=%A keys=%A len=%d" v1 v2 v1gone keys len
+    )
+
+let private testCookieSetAndGet () =
+    test "WebStorage: cookie set and get by URL" (fun () ->
+        let jar = emptyCookieJar
+        let cookie = {
+            Name = "session"; Value = "abc123"
+            Domain = "example.com"; Path = "/"
+            Expires = None; MaxAge = None
+            Secure = false; HttpOnly = false; SameSite = Lax
+        }
+        let jar = setCookie jar cookie
+        let found = getCookies jar "http://example.com/page" false false
+        let notFound = getCookies jar "http://other.com/" false false
+        found.Length = 1 && found.[0].Value = "abc123" && notFound.Length = 0,
+        sprintf "found=%d notFound=%d" found.Length notFound.Length
+    )
+
+let private testCookieDomainMatching () =
+    test "WebStorage: cookie domain suffix matching" (fun () ->
+        let jar = emptyCookieJar
+        let cookie = {
+            Name = "c1"; Value = "v1"
+            Domain = ".example.com"; Path = "/"
+            Expires = None; MaxAge = None
+            Secure = false; HttpOnly = false; SameSite = Lax
+        }
+        let jar = setCookie jar cookie
+        let sub = getCookies jar "http://sub.example.com/page" false false
+        let exact = getCookies jar "http://example.com/" false false
+        let other = getCookies jar "http://notexample.com/" false false
+        sub.Length = 1 && exact.Length = 1 && other.Length = 0,
+        sprintf "sub=%d exact=%d other=%d" sub.Length exact.Length other.Length
+    )
+
+let private testCookieSecureFlag () =
+    test "WebStorage: secure cookies only sent over HTTPS" (fun () ->
+        let jar = emptyCookieJar
+        let cookie = {
+            Name = "sec"; Value = "v"
+            Domain = "example.com"; Path = "/"
+            Expires = None; MaxAge = None
+            Secure = true; HttpOnly = false; SameSite = Lax
+        }
+        let jar = setCookie jar cookie
+        let https = getCookies jar "https://example.com/" true false
+        let http = getCookies jar "http://example.com/" false false
+        https.Length = 1 && http.Length = 0,
+        sprintf "https=%d http=%d" https.Length http.Length
+    )
+
+let private testParseSetCookie () =
+    test "WebStorage: parse Set-Cookie header" (fun () ->
+        let header = "session=abc; Path=/; Domain=example.com; HttpOnly; Secure; SameSite=Strict; Max-Age=3600"
+        match parseSetCookie header "example.com" "/" with
+        | Some c ->
+            c.Name = "session" && c.Value = "abc" && c.HttpOnly && c.Secure
+            && c.SameSite = Strict && c.MaxAge = Some 3600 && c.Path = "/",
+            sprintf "name=%s httpOnly=%b secure=%b sameSite=%A maxAge=%A path=%s"
+                c.Name c.HttpOnly c.Secure c.SameSite c.MaxAge c.Path
+        | None -> false, "Failed to parse"
+    )
+
+let private testCookieExpiry () =
+    test "WebStorage: expired cookies are removed" (fun () ->
+        let jar = emptyCookieJar
+        let expired = {
+            Name = "old"; Value = "v"
+            Domain = "example.com"; Path = "/"
+            Expires = Some (DateTime.UtcNow.AddHours(-1.0))
+            MaxAge = None
+            Secure = false; HttpOnly = false; SameSite = Lax
+        }
+        let fresh = {
+            Name = "new"; Value = "v"
+            Domain = "example.com"; Path = "/"
+            Expires = Some (DateTime.UtcNow.AddHours(1.0))
+            MaxAge = None
+            Secure = false; HttpOnly = false; SameSite = Lax
+        }
+        let jar = setCookie (setCookie jar expired) fresh
+        let jar = expireStale jar DateTime.UtcNow
+        let cookies = getCookies jar "http://example.com/" false false
+        cookies.Length = 1 && cookies.[0].Name = "new",
+        sprintf "remaining=%d" cookies.Length
+    )
+
+let private testPreferences () =
+    test "WebStorage: preferences get/set/delete" (fun () ->
+        let p = emptyPreferences
+        let p = setPref p "browser.homepage" "\"https://example.com\""
+        let p = setPref p "browser.zoom" "1.5"
+        let v1 = getPref p "browser.homepage"
+        let v2 = getPref p "browser.zoom"
+        let p = deletePref p "browser.zoom"
+        let v3 = getPref p "browser.zoom"
+        v1 = Some "\"https://example.com\"" && v2 = Some "1.5" && v3.IsNone,
+        sprintf "v1=%A v2=%A v3=%A" v1 v2 v3
+    )
+
+// =============================================================================
+// Persistence tests
+// =============================================================================
+
+let private testPagePersistence () =
+    test "StoragePage: write and read back tree" (fun () ->
+        let tmpDir = IO.Path.Combine(IO.Path.GetTempPath(), sprintf "storage-test-%d" (DateTime.Now.Ticks))
+        IO.Directory.CreateDirectory(tmpDir) |> ignore
+        let dbPath = IO.Path.Combine(tmpDir, "test.db")
+        try
+            // Build a tree
+            let mutable tree = BPlusTree.empty StorageKey.compare
+            for i in 1 .. 100 do
+                let key = NumberKey (float i)
+                let value = System.Text.Encoding.UTF8.GetBytes(sprintf """{"id":%d}""" i)
+                tree <- BPlusTree.insert key value tree
+
+            // Persist
+            let file = StoragePage.openFile dbPath
+            let rootPid = StoragePage.persistTree file None tree
+            StoragePage.closeFile file
+
+            // Reload
+            let file2 = StoragePage.openFile dbPath
+            let loaded = StoragePage.loadTree file2 rootPid
+            StoragePage.closeFile file2
+
+            // Verify
+            let mutable allOk = true
+            for i in 1 .. 100 do
+                let key = NumberKey (float i)
+                match BPlusTree.tryFind key loaded with
+                | Some v ->
+                    let expected = sprintf """{"id":%d}""" i
+                    if System.Text.Encoding.UTF8.GetString(v) <> expected then
+                        allOk <- false
+                | None -> allOk <- false
+
+            allOk && loaded.Count = 100,
+            sprintf "allOk=%b count=%d" allOk loaded.Count
+        finally
+            try IO.Directory.Delete(tmpDir, true) with _ -> ()
+    )
+
+let private testMetaSerialization () =
+    test "StoragePage: metadata serialize/deserialize round-trip" (fun () ->
+        let meta : StoragePage.DbMeta = {
+            Version = 3
+            StoreNames = ["users"; "products"; "orders"]
+            RootPageIds = Map.ofList [("users", 0); ("products", 5); ("orders", 10)]
+            AutoIncrementKeys = Map.ofList [("users", 42.0); ("products", 100.0)]
+        }
+        let json = StoragePage.serializeMeta meta
+        let loaded = StoragePage.deserializeMeta json
+        let versionOk = loaded.Version = 3
+        let storesOk = loaded.StoreNames = ["users"; "products"; "orders"]
+        let rootsOk = loaded.RootPageIds = meta.RootPageIds
+        let autoOk = loaded.AutoIncrementKeys = meta.AutoIncrementKeys
+        versionOk && storesOk && rootsOk && autoOk,
+        sprintf "version=%d stores=%A roots=%A auto=%A" loaded.Version loaded.StoreNames loaded.RootPageIds loaded.AutoIncrementKeys
+    )
+
+// =============================================================================
+// IndexedDb transaction tests
+// =============================================================================
+
+let private testIndexedDbTransaction () =
+    test "IndexedDb: put/get in a readwrite transaction" (fun () ->
+        let tmpDir = IO.Path.Combine(IO.Path.GetTempPath(), sprintf "idb-test-%d" (DateTime.Now.Ticks))
+        IO.Directory.CreateDirectory(tmpDir) |> ignore
+        try
+            let db = IndexedDb.createDatabase tmpDir "test-origin" "mydb" 1
+
+            // Version change: create store
+            let tx = IndexedDb.startTransaction db [] IndexedDb.VersionChange
+            match IndexedDb.createObjectStore tx "users" (Some "id") false with
+            | Error e -> failwith e
+            | Ok () -> ()
+            match IndexedDb.commit tx with
+            | Error e -> failwith e
+            | Ok () -> ()
+
+            // IndexedDb.ReadWrite: put records
+            let tx2 = IndexedDb.startTransaction db ["users"] IndexedDb.ReadWrite
+            let v1 = System.Text.Encoding.UTF8.GetBytes("""{"id":1,"name":"Alice"}""")
+            let v2 = System.Text.Encoding.UTF8.GetBytes("""{"id":2,"name":"Bob"}""")
+            match IndexedDb.put tx2 "users" (Some (NumberKey 1.0)) v1 with
+            | Error e -> failwith e
+            | Ok _ -> ()
+            match IndexedDb.put tx2 "users" (Some (NumberKey 2.0)) v2 with
+            | Error e -> failwith e
+            | Ok _ -> ()
+            match IndexedDb.commit tx2 with
+            | Error e -> failwith e
+            | Ok () -> ()
+
+            // IndexedDb.ReadOnly: get records
+            let tx3 = IndexedDb.startTransaction db ["users"] IndexedDb.ReadOnly
+            let r1 = IndexedDb.get tx3 "users" (NumberKey 1.0)
+            let r2 = IndexedDb.get tx3 "users" (NumberKey 2.0)
+            let r3 = IndexedDb.get tx3 "users" (NumberKey 99.0)
+            let ok1 = match r1 with Ok (Some _) -> true | _ -> false
+            let ok2 = match r2 with Ok (Some _) -> true | _ -> false
+            let ok3 = match r3 with Ok None -> true | _ -> false
+            ok1 && ok2 && ok3,
+            sprintf "r1=%A r2=%A r3=%A" r1 r2 r3
+        finally
+            try IO.Directory.Delete(tmpDir, true) with _ -> ()
+    )
+
+let private testIndexedDbCursor () =
+    test "IndexedDb: cursor iteration" (fun () ->
+        let tmpDir = IO.Path.Combine(IO.Path.GetTempPath(), sprintf "idb-cursor-%d" (DateTime.Now.Ticks))
+        IO.Directory.CreateDirectory(tmpDir) |> ignore
+        try
+            let db = IndexedDb.createDatabase tmpDir "test-origin" "mydb" 1
+
+            let tx = IndexedDb.startTransaction db [] IndexedDb.VersionChange
+            IndexedDb.createObjectStore tx "items" None true |> ignore
+            IndexedDb.commit tx |> ignore
+
+            let tx2 = IndexedDb.startTransaction db ["items"] IndexedDb.ReadWrite
+            for i in 1 .. 20 do
+                let v = System.Text.Encoding.UTF8.GetBytes(sprintf """{"val":%d}""" i)
+                IndexedDb.put tx2 "items" (Some (NumberKey (float i))) v |> ignore
+            IndexedDb.commit tx2 |> ignore
+
+            // Open cursor for range 5..15
+            let tx3 = IndexedDb.startTransaction db ["items"] IndexedDb.ReadOnly
+            let range = Bound(NumberKey 5.0, NumberKey 15.0, false, false)
+            match IndexedDb.openCursor tx3 "items" range Forward with
+            | Error e -> false, e
+            | Ok cursor ->
+                let mutable count = 0
+                let mutable current = cursor.Current
+                while current.IsSome do
+                    count <- count + 1
+                    match IndexedDb.cursorContinue cursor with
+                    | Ok next -> current <- next
+                    | Error _ -> current <- None
+                count = 11, sprintf "count=%d (expected 11)" count
+        finally
+            try IO.Directory.Delete(tmpDir, true) with _ -> ()
+    )
+
+let private testIndexedDbAbort () =
+    test "IndexedDb: aborted transaction discards writes" (fun () ->
+        let tmpDir = IO.Path.Combine(IO.Path.GetTempPath(), sprintf "idb-abort-%d" (DateTime.Now.Ticks))
+        IO.Directory.CreateDirectory(tmpDir) |> ignore
+        try
+            let db = IndexedDb.createDatabase tmpDir "test-origin" "mydb" 1
+            let tx = IndexedDb.startTransaction db [] IndexedDb.VersionChange
+            IndexedDb.createObjectStore tx "store" None false |> ignore
+            IndexedDb.commit tx |> ignore
+
+            // Put a record then abort
+            let tx2 = IndexedDb.startTransaction db ["store"] IndexedDb.ReadWrite
+            let v = System.Text.Encoding.UTF8.GetBytes("""{"x":1}""")
+            IndexedDb.put tx2 "store" (Some (NumberKey 1.0)) v |> ignore
+            IndexedDb.abort tx2
+
+            // Record should not be visible
+            let tx3 = IndexedDb.startTransaction db ["store"] IndexedDb.ReadOnly
+            let r = IndexedDb.get tx3 "store" (NumberKey 1.0)
+            match r with
+            | Ok None -> true, ""
+            | Ok (Some _) -> false, "Record should not exist after abort"
+            | Error e -> false, e
+        finally
+            try IO.Directory.Delete(tmpDir, true) with _ -> ()
+    )
+
+// =============================================================================
+// Benchmarks
+// =============================================================================
+
+let private runBenchmarks () =
+    printfn ""
+    printfn "Benchmarks"
+    printfn "=========="
+
+    // BPlusTree insert throughput
+    let mutable tree = BPlusTree.empty Operators.compare
+    bench "BPlusTree: sequential insert (int→int)" 100000 (fun () ->
+        tree <- BPlusTree.insert tree.Count tree.Count tree)
+
+    // BPlusTree lookup (in a tree of 100K entries)
+    let rng = Random(42)
+    bench "BPlusTree: random lookup in 100K tree" 100000 (fun () ->
+        BPlusTree.tryFind (rng.Next(100000)) tree |> ignore)
+
+    // BPlusTree range scan
+    bench "BPlusTree: range scan 1000 elements" 1000 (fun () ->
+        BPlusTree.range (Some 10000) (Some 11000) tree |> Seq.length |> ignore)
+
+    // BPlusTree delete
+    let mutable delTree = tree
+    let mutable delIdx = 0
+    bench "BPlusTree: sequential delete" 50000 (fun () ->
+        delTree <- BPlusTree.delete delIdx delTree
+        delIdx <- delIdx + 1)
+
+    // DbKey comparison
+    let k1 = StringKey "hello-world-test-key-one"
+    let k2 = StringKey "hello-world-test-key-two"
+    bench "StorageKey: string key comparison" 1000000 (fun () ->
+        StorageKey.compare k1 k2 |> ignore)
+
+    // DbKey serialization
+    let complexKey = ArrayKey [NumberKey 42.0; StringKey "test"; DateKey 1707955200000.0]
+    bench "StorageKey: serialize complex key" 200000 (fun () ->
+        StorageKey.serialize complexKey |> ignore)
+
+    let serialized = StorageKey.serialize complexKey
+    bench "StorageKey: deserialize complex key" 200000 (fun () ->
+        StorageKey.deserialize serialized 0 |> ignore)
+
+    // BPlusTree<DbKey> insert
+    let mutable dbTree = BPlusTree.empty StorageKey.compare
+    bench "BPlusTree<DbKey>: insert (NumberKey)" 50000 (fun () ->
+        let key = NumberKey (float dbTree.Count)
+        let value = [| byte (dbTree.Count % 256) |]
+        dbTree <- BPlusTree.insert key value dbTree)
+
+    // localStorage set/get
+    let mutable ls = WebStorage.createLocalStorage "bench"
+    bench "localStorage: set" 50000 (fun () ->
+        let k = sprintf "key-%d" ls.Tree.Count
+        ls <- localSet ls k "some-value-here")
+
+    bench "localStorage: get (random)" 100000 (fun () ->
+        let k = sprintf "key-%d" (rng.Next(50000))
+        localGet ls k |> ignore)
+
+    // Cookie lookup
+    let mutable jar = emptyCookieJar
+    for i in 0 .. 99 do
+        let c = {
+            Name = sprintf "cookie%d" i; Value = sprintf "val%d" i
+            Domain = sprintf "site%d.example.com" (i % 20); Path = "/"
+            Expires = None; MaxAge = None
+            Secure = false; HttpOnly = false; SameSite = Lax
+        }
+        jar <- setCookie jar c
+    bench "CookieJar: getCookies (100 cookies, domain match)" 50000 (fun () ->
+        getCookies jar "http://site5.example.com/page" false false |> ignore)
+
+// =============================================================================
+// Runner
+// =============================================================================
+
+let runAll () : bool =
+    results <- []
+    totalTests <- 0
+    passedTests <- 0
+
+    printfn ""
+    printfn "Storage Engine Tests"
+    printfn "===================="
+
+    printfn ""
+    printfn "StorageKey"
+    printfn "----------"
+    testKeyOrdering()
+    testNumberOrdering()
+    testStringOrdering()
+    testArrayKeyOrdering()
+    testKeySerialization()
+    testKeyRange()
+
+    printfn ""
+    printfn "BPlusTree"
+    printfn "---------"
+    testEmptyTree()
+    testInsertAndFind()
+    testInsertMany()
+    testInsertDuplicate()
+    testDelete()
+    testDeleteAll()
+    testDeleteNonexistent()
+    testInsertOrdering()
+    testRangeQuery()
+    testRangeReverse()
+    testMVCCSnapshot()
+    testLargeTree()
+    testDbKeyTree()
+
+    printfn ""
+    printfn "ObjectStore"
+    printfn "-----------"
+    testObjectStoreInsertGet()
+    testObjectStoreAutoIncrement()
+    testObjectStoreDelete()
+    testObjectStoreSecondaryIndex()
+    testKeyPathExtraction()
+
+    printfn ""
+    printfn "WebStorage"
+    printfn "----------"
+    testLocalStorage()
+    testCookieSetAndGet()
+    testCookieDomainMatching()
+    testCookieSecureFlag()
+    testParseSetCookie()
+    testCookieExpiry()
+    testPreferences()
+
+    printfn ""
+    printfn "Persistence"
+    printfn "-----------"
+    testPagePersistence()
+    testMetaSerialization()
+
+    printfn ""
+    printfn "IndexedDb"
+    printfn "---------"
+    testIndexedDbTransaction()
+    testIndexedDbCursor()
+    testIndexedDbAbort()
+
+    runBenchmarks()
+
+    printfn ""
+    printfn "===================="
+    printfn "Results: %d/%d passed" passedTests totalTests
+    if passedTests = totalTests then
+        printfn "ALL TESTS PASSED"
+    else
+        let failed = results |> List.filter (fun r -> not r.Passed)
+        printfn "FAILURES:"
+        for f in failed do
+            printfn "  - %s: %s" f.Name f.Message
+    printfn ""
+    passedTests = totalTests

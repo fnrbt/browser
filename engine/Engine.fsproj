@@ -24,6 +24,7 @@
     <Compile Include="Units.fs" />
     <Compile Include="Cascade.fs" />
     <Compile Include="FontCache.fs" />
+    <Compile Include="MathLayout.fs" />
     <Compile Include="TextLayout.fs" />
     <Compile Include="IncrementalLayout.fs" />
     <Compile Include="Interactive.fs" />
@@ -40,6 +41,11 @@
   <ItemGroup Condition="'$(FABLE_COMPILER)' != 'true'">
     <Compile Include="UrlResolver.fs" />
     <Compile Include="HttpFetch.fs" />
+    <Compile Include="AdblockFilter.fs" />
+    <Compile Include="AdblockParser.fs" />
+    <Compile Include="AdblockNetwork.fs" />
+    <Compile Include="AdblockCosmetic.fs" />
+    <Compile Include="AdblockEngine.fs" />
     <Compile Include="ImageLoader.fs" />
     <Compile Include="IframeLoader.fs" />
     <Compile Include="Paint.fs" />
@@ -54,6 +60,7 @@
     <!-- RedBat.Shaping removed: using Renderer.Text for font operations -->
     <ProjectReference Include="..\..\renderer\Renderer.fsproj" />
     <ProjectReference Include="..\platform\Platform.fsproj" />
+    <ProjectReference Include="..\storage\Storage.fsproj" />
   </ItemGroup>
 
   <!-- Windows-only: Interactive window with WinForms -->

@@ -89,6 +89,10 @@ type BrowserState = {
     mutable ZoomLevel: float
     // Status bar
     HoveredLink: App.Ui.Reactive.Signal<string>
+    // Adblock engine
+    mutable Adblock: Browser.AdblockEngine.AdblockState option
+    // Storage engine
+    mutable Storage: Storage.StorageEngine.StorageEngine option
 }
 
 let private createBrowserState width height = {
@@ -113,6 +117,8 @@ let private createBrowserState width height = {
     CtrlDown = false
     ZoomLevel = 1.0
     HoveredLink = App.Ui.Reactive.signal ""
+    Adblock = None
+    Storage = None
 }
 
 // =============================================================================

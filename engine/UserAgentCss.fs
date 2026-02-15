@@ -85,4 +85,11 @@ noscript { display: inline; }
 /* Misc */
 img { display: inline-block; }
 br { display: inline; }
+
+/* MathML */
+math { display: inline-block; font-family: "STIX Two Math", "Latin Modern Math", serif; font-size: inherit; }
+mi, mn, mo, mtext, ms, mspace, mrow, mfrac, msub, msup, msubsup, msqrt, mroot,
+mover, munder, munderover, mfenced, mtable, mtr, mtd, menclose, mmultiscripts,
+mprescripts, none, merror, mpadded, mphantom, mstyle, semantics, annotation,
+annotation-xml, mlabeledtr { display: inline; }
 """

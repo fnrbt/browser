@@ -1858,11 +1858,18 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             mergeSvgStyle svgCtx box.attrs
         else svgCtx
 
+    // Handle <math> MathML content (paint all math children internally)
+    let mathHandled =
+        if box.tag = "math" && box.nodeId > 0 then
+            ops.AddRange(Browser.MathLayout.paintMath box.nodeId box.style box.attrs x y)
+            true
+        else false
+
     // Handle ruby elements specially
     let rubyHandled = paintRuby ops x y box
 
-    // Paint children (unless ruby already handled them)
-    if not rubyHandled then
+    // Paint children (unless ruby or math already handled them)
+    if not rubyHandled && not mathHandled then
         // SVG elements that applied their own transform use local coordinates for children
         let (childAbsX, childAbsY) = if appliedSvgTransform then (0.0, 0.0) else (x, y)
         let mutable idx = 0

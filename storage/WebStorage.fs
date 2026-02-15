@@ -1,0 +1,222 @@
+/// localStorage, sessionStorage, cookies, and browser preferences.
+/// Built on the same B+ tree engine as IndexedDB.
+module Storage.WebStorage
+
+open Storage.BPlusTree
+
+// =========================================================================
+// localStorage / sessionStorage
+// =========================================================================
+
+/// localStorage: persistent per-origin key-value store (string → string)
+type LocalStorage = {
+    Tree: BPlusTree<string, string>
+    Origin: string
+}
+
+let private stringCompare (a: string) (b: string) = System.String.Compare(a, b, System.StringComparison.Ordinal)
+
+/// Create an empty localStorage for an origin.
+let createLocalStorage (origin: string) : LocalStorage = {
+    Tree = BPlusTree.empty stringCompare
+    Origin = origin
+}
+
+let localGet (store: LocalStorage) (key: string) : string option =
+    BPlusTree.tryFind key store.Tree
+
+let localSet (store: LocalStorage) (key: string) (value: string) : LocalStorage =
+    { store with Tree = BPlusTree.insert key value store.Tree }
+
+let localRemove (store: LocalStorage) (key: string) : LocalStorage =
+    { store with Tree = BPlusTree.delete key store.Tree }
+
+let localClear (store: LocalStorage) : LocalStorage =
+    { store with Tree = BPlusTree.empty stringCompare }
+
+let localKeys (store: LocalStorage) : string list =
+    BPlusTree.toSeq store.Tree
+    |> Seq.map fst
+    |> Seq.toList
+
+let localLength (store: LocalStorage) : int =
+    store.Tree.Count
+
+// =========================================================================
+// Cookies
+// =========================================================================
+
+type SameSitePolicy = Strict | Lax | NoneSS
+
+/// Cookie with all standard attributes.
+type Cookie = {
+    Name: string
+    Value: string
+    Domain: string
+    Path: string
+    Expires: System.DateTime option
+    MaxAge: int option
+    Secure: bool
+    HttpOnly: bool
+    SameSite: SameSitePolicy
+}
+
+/// Cookie jar: indexed by composite key "domain|path|name"
+type CookieJar = {
+    Tree: BPlusTree<string, Cookie>
+}
+
+let emptyCookieJar : CookieJar = {
+    Tree = BPlusTree.empty stringCompare
+}
+
+let private cookieKey (domain: string) (path: string) (name: string) : string =
+    sprintf "%s|%s|%s" (domain.ToLowerInvariant()) path name
+
+/// Set or update a cookie.
+let setCookie (jar: CookieJar) (cookie: Cookie) : CookieJar =
+    let key = cookieKey cookie.Domain cookie.Path cookie.Name
+    { jar with Tree = BPlusTree.insert key cookie jar.Tree }
+
+/// Get all cookies matching a URL.
+/// Filters by domain suffix match, path prefix match, secure flag, httpOnly flag.
+let getCookies (jar: CookieJar) (url: string) (secure: bool) (httpOnly: bool) : Cookie list =
+    let uri = try Some (System.Uri(url)) with _ -> None
+    match uri with
+    | None -> []
+    | Some uri ->
+        let host = uri.Host.ToLowerInvariant()
+        let path = uri.AbsolutePath
+        BPlusTree.toSeq jar.Tree
+        |> Seq.map snd
+        |> Seq.filter (fun c ->
+            // Domain matching: cookie domain must be suffix of host
+            let domainMatch =
+                let cd = c.Domain.ToLowerInvariant().TrimStart('.')
+                host = cd || host.EndsWith("." + cd)
+            // Path matching: cookie path must be prefix of request path
+            let pathMatch = path.StartsWith(c.Path)
+            // Secure: if cookie is secure, request must be secure
+            let secureOk = not c.Secure || secure
+            // HttpOnly: if filtering for httpOnly=false, skip httpOnly cookies
+            let httpOnlyOk = httpOnly || not c.HttpOnly
+            domainMatch && pathMatch && secureOk && httpOnlyOk)
+        |> Seq.toList
+
+/// Delete a specific cookie.
+let deleteCookie (jar: CookieJar) (domain: string) (path: string) (name: string) : CookieJar =
+    let key = cookieKey domain path name
+    { jar with Tree = BPlusTree.delete key jar.Tree }
+
+/// Remove expired cookies.
+let expireStale (jar: CookieJar) (now: System.DateTime) : CookieJar =
+    let toRemove =
+        BPlusTree.toSeq jar.Tree
+        |> Seq.filter (fun (_, c) ->
+            match c.Expires with
+            | Some exp -> exp < now
+            | None ->
+                match c.MaxAge with
+                | Some 0 -> true
+                | _ -> false)
+        |> Seq.map fst
+        |> Seq.toList
+    let newTree = toRemove |> List.fold (fun tree key -> BPlusTree.delete key tree) jar.Tree
+    { jar with Tree = newTree }
+
+/// Format cookies for the Cookie: HTTP header.
+let formatCookieHeader (cookies: Cookie list) : string =
+    cookies
+    |> List.map (fun c -> sprintf "%s=%s" c.Name c.Value)
+    |> String.concat "; "
+
+/// Parse a Set-Cookie header into a Cookie.
+let parseSetCookie (header: string) (requestDomain: string) (requestPath: string) : Cookie option =
+    let parts = header.Split(';') |> Array.map (fun s -> s.Trim())
+    if parts.Length = 0 then None
+    else
+        let nameValue = parts.[0]
+        let eqIdx = nameValue.IndexOf('=')
+        if eqIdx < 0 then None
+        else
+            let name = nameValue.Substring(0, eqIdx).Trim()
+            let value = nameValue.Substring(eqIdx + 1).Trim()
+            let mutable domain = requestDomain
+            let mutable path = requestPath
+            let mutable expires : System.DateTime option = None
+            let mutable maxAge : int option = None
+            let mutable secure = false
+            let mutable httpOnly = false
+            let mutable sameSite = Lax
+
+            for i in 1 .. parts.Length - 1 do
+                let attr = parts.[i]
+                let eqPos = attr.IndexOf('=')
+                let (attrName, attrValue) =
+                    if eqPos >= 0 then
+                        (attr.Substring(0, eqPos).Trim().ToLowerInvariant(), attr.Substring(eqPos + 1).Trim())
+                    else
+                        (attr.Trim().ToLowerInvariant(), "")
+                match attrName with
+                | "domain" -> domain <- attrValue.TrimStart('.')
+                | "path" -> path <- attrValue
+                | "expires" ->
+                    match System.DateTime.TryParse(attrValue) with
+                    | true, dt -> expires <- Some dt
+                    | _ -> ()
+                | "max-age" ->
+                    match System.Int32.TryParse(attrValue) with
+                    | true, ma -> maxAge <- Some ma
+                    | _ -> ()
+                | "secure" -> secure <- true
+                | "httponly" -> httpOnly <- true
+                | "samesite" ->
+                    match attrValue.ToLowerInvariant() with
+                    | "strict" -> sameSite <- Strict
+                    | "none" -> sameSite <- NoneSS
+                    | _ -> sameSite <- Lax
+                | _ -> ()
+
+            // Calculate expiry from max-age if no expires
+            let actualExpires =
+                match maxAge with
+                | Some ma ->
+                    Some (System.DateTime.UtcNow.AddSeconds(float ma))
+                | None -> expires
+
+            Some {
+                Name = name
+                Value = value
+                Domain = domain
+                Path = path
+                Expires = actualExpires
+                MaxAge = maxAge
+                Secure = secure
+                HttpOnly = httpOnly
+                SameSite = sameSite
+            }
+
+// =========================================================================
+// Browser preferences
+// =========================================================================
+
+/// Browser preferences (bookmarks, history, settings).
+type Preferences = {
+    Tree: BPlusTree<string, string>   // "section.key" → JSON value
+}
+
+let emptyPreferences : Preferences = {
+    Tree = BPlusTree.empty stringCompare
+}
+
+let getPref (prefs: Preferences) (key: string) : string option =
+    BPlusTree.tryFind key prefs.Tree
+
+let setPref (prefs: Preferences) (key: string) (value: string) : Preferences =
+    { prefs with Tree = BPlusTree.insert key value prefs.Tree }
+
+let deletePref (prefs: Preferences) (key: string) : Preferences =
+    { prefs with Tree = BPlusTree.delete key prefs.Tree }
+
+let allPrefs (prefs: Preferences) : (string * string) list =
+    BPlusTree.toSeq prefs.Tree |> Seq.toList

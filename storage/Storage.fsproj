@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="StorageKey.fs" />
+    <Compile Include="BPlusTree.fs" />
+    <Compile Include="StoragePage.fs" />
+    <Compile Include="ObjectStore.fs" />
+    <Compile Include="IndexedDb.fs" />
+    <Compile Include="WebStorage.fs" />
+    <Compile Include="StorageEngine.fs" />
+    <Compile Include="StorageTests.fs" />
+  </ItemGroup>
+</Project>
