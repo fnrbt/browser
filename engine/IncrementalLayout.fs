@@ -2387,7 +2387,14 @@ let rec layoutIncremental
                         // Default intrinsic width for <input>: ~173px
                         173.0 + padding.Left + padding.Right + borderH
                 elif tag = "svg" then
-                    parseAttrFloat "width" |> Option.defaultValue contentWidth
+                    // CSS width first, then HTML attribute, then viewBox, then content
+                    match style.Width with
+                    | Some w ->
+                        match style.BoxModel.BoxSizing with
+                        | ContentBox -> w + padding.Left + padding.Right + borderH
+                        | BorderBox -> w
+                    | None ->
+                        parseAttrFloat "width" |> Option.defaultValue contentWidth
                 elif tag = "iframe" then
                     // HTML5 spec default for iframe: 300x150
                     // Check CSS width first, then attribute, then default
@@ -2456,7 +2463,14 @@ let rec layoutIncremental
                         let inputHeight = style.FontSize * 1.5 + 4.0
                         inputHeight + padding.Top + padding.Bottom + borderV
                 elif tag = "svg" then
-                    parseAttrFloat "height" |> Option.defaultValue contentHeight
+                    // CSS height first, then HTML attribute, then content
+                    match style.Height with
+                    | Some h ->
+                        match style.BoxModel.BoxSizing with
+                        | ContentBox -> h + padding.Top + padding.Bottom + borderV
+                        | BorderBox -> h
+                    | None ->
+                        parseAttrFloat "height" |> Option.defaultValue contentHeight
                 elif tag = "iframe" then
                     // HTML5 spec default for iframe: 300x150
                     // Check CSS height first, then attribute, then default
