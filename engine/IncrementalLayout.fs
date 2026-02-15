@@ -204,7 +204,8 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
                             result.Add({ child with text = Some part; width = mw; height = mh })
                         if i < parts.Length - 1 then
                             // Insert a synthetic <br> to force a line break
-                            result.Add({ child with tag = "br"; text = None; width = 0.0; height = 0.0; children = [] })
+                            // Ensure display=Inline so hasOnlyInlineChildren sees these as inline
+                            result.Add({ child with tag = "br"; text = None; width = 0.0; height = 0.0; children = []; style = { child.style with Display = Inline } })
                     result |> List.ofSeq
         elif child.style.Display = Style.Inline && not child.children.IsEmpty && child.tag <> "br" then
             // If the inline element has box decoration (background, border-radius, non-zero border),

@@ -487,6 +487,30 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
     let chromeH = float Chrome.chromeHeight
     let inContent (_x: float) (y: float) = y > chromeH
 
+    // Scroll the content by a pixel delta, clamping to valid range
+    let scrollBy (delta: float) =
+        let contentH = state.ContentScroll.ContentHeight.Peek()
+        let viewportH = state.ContentScroll.ViewportHeight.Peek()
+        let maxOffset = max 0.0f (contentH - viewportH)
+        let newOffset = state.ContentScroll.Offset.Peek() + float32 delta
+        state.ContentScroll.Offset.Value <- max 0.0f (min maxOffset newOffset)
+
+    // Scrollbar geometry: returns (trackX, trackY, trackW, trackH, thumbY, thumbH) option
+    let scrollbarGeometry () =
+        let contentH = state.ContentScroll.ContentHeight.Peek()
+        let viewportH = state.ContentScroll.ViewportHeight.Peek()
+        if contentH > viewportH then
+            let trackW = 8.0
+            let trackX = float state.Width - trackW
+            let trackY = chromeH
+            let trackH = float state.Height - chromeH
+            let thumbH = max 20.0 (trackH * float viewportH / float contentH)
+            let scrollRange = trackH - thumbH
+            let maxOffset = max 1.0f (contentH - viewportH)
+            let thumbY = trackY + scrollRange * float (state.ContentScroll.Offset.Peek()) / float maxOffset
+            Some (trackX, trackY, trackW, trackH, thumbY, thumbH)
+        else None
+
     match ev with
     | Resize(w, h) ->
         state.Width <- w
@@ -499,7 +523,27 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
         // Clicking content area dismisses URL bar editing
         if inContent x y && state.Chrome.IsEditing.Value then
             state.Chrome.IsEditing.Value <- false
-        if inContent x y then
+        // Check scrollbar click first
+        let mutable handledByScrollbar = false
+        match scrollbarGeometry () with
+        | Some (trackX, trackY, _trackW, trackH, thumbY, thumbH) when x >= trackX && y >= trackY && y <= trackY + trackH ->
+            handledByScrollbar <- true
+            if y >= thumbY && y <= thumbY + thumbH then
+                // Click on thumb — start drag
+                state.ContentScroll.DragStartY <- Some (float32 y)
+                state.ContentScroll.DragStartOffset <- state.ContentScroll.Offset.Peek()
+            else
+                // Click on track — jump scroll position
+                let contentH = state.ContentScroll.ContentHeight.Peek()
+                let viewportH = state.ContentScroll.ViewportHeight.Peek()
+                let maxOffset = max 1.0f (contentH - viewportH)
+                // Map click position to scroll offset, centering thumb on click
+                let scrollRange = trackH - thumbH
+                let clickRatio = (y - trackY - thumbH / 2.0) / scrollRange
+                let newOffset = float32 (max 0.0 (min 1.0 clickRatio)) * maxOffset
+                state.ContentScroll.Offset.Value <- max 0.0f (min maxOffset newOffset)
+        | _ -> ()
+        if not handledByScrollbar && inContent x y then
             // Content click - hit test for links
             let scrollY = float (state.ContentScroll.Offset.Peek())
             match state.LayoutRoot with
@@ -524,8 +568,28 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
             | None -> ()
         window.RequestRedraw()
 
+    | MouseButton(0, false, _x, _y) ->
+        // End scrollbar drag
+        state.ContentScroll.DragStartY <- None
+
     | MouseMove(x, y) ->
         state.LastMouse <- (x, y)
+        // Handle scrollbar drag
+        match state.ContentScroll.DragStartY with
+        | Some startY ->
+            let contentH = state.ContentScroll.ContentHeight.Peek()
+            let viewportH = state.ContentScroll.ViewportHeight.Peek()
+            let maxOffset = max 1.0f (contentH - viewportH)
+            let trackH = float state.Height - chromeH
+            let thumbH = max 20.0 (trackH * float viewportH / float contentH)
+            let scrollRange = trackH - thumbH
+            if scrollRange > 0.0 then
+                let dy = float32 y - startY
+                let offsetDelta = dy * maxOffset / float32 scrollRange
+                let newOffset = state.ContentScroll.DragStartOffset + offsetDelta
+                state.ContentScroll.Offset.Value <- max 0.0f (min maxOffset newOffset)
+            window.RequestRedraw()
+        | None ->
         if inContent x y then
             let scrollY = float (state.ContentScroll.Offset.Peek())
             match state.LayoutRoot, state.DomRoot with
@@ -641,6 +705,7 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
             | _ -> window.RequestRedraw()
         else
             // Not editing URL bar
+            let viewportH = float state.Height - chromeH
             match keycode with
             | 9 -> window.Close()  // Escape
             | 68 -> // F2: save screenshot
@@ -650,7 +715,22 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
                 let path = "/tmp/browser-live-screenshot.png"
                 App.Sim.ImageCompare.writePng path fb
                 printfn "Screenshot saved: %s (%dx%d)" path state.Width state.Height
-            | _ -> window.RequestRedraw()
+            // Scroll keys
+            | 111 -> scrollBy -40.0    // Up arrow
+            | 116 -> scrollBy 40.0     // Down arrow
+            | 112 -> scrollBy (-viewportH * 0.9)  // Page Up
+            | 117 -> scrollBy (viewportH * 0.9)   // Page Down
+            | 65 ->  // Space: page down (Shift+Space: page up)
+                if state.ShiftDown then scrollBy (-viewportH * 0.9)
+                else scrollBy (viewportH * 0.9)
+            | 110 -> // Home: scroll to top
+                state.ContentScroll.Offset.Value <- 0.0f
+            | 115 -> // End: scroll to bottom
+                let contentH = state.ContentScroll.ContentHeight.Peek()
+                let vpH = state.ContentScroll.ViewportHeight.Peek()
+                state.ContentScroll.Offset.Value <- max 0.0f (contentH - vpH)
+            | _ -> ()
+            window.RequestRedraw()
 
     | KeyUp(keycode, _keysym) ->
         match keycode with
