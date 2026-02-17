@@ -70,7 +70,7 @@ type WasmHost() =
             // Compile to native via proper pipeline: HL → CPS → Linearity → LowIR
             let cpsProg = Js.IR.Pipeline.compile irProgram
             let linearProg = Js.IR.Linearity.linearizeProgram cpsProg
-            let lowProg = Js.IR.LowerToLowIR.lowerProgram linearProg false
+            let lowProg = Js.IR.LowerToLowIR.lowerProgram linearProg false false
             let code = Js.IR.LowCodeGen.compileProgramToBytes backend Js.IR.Types.BuiltinRegistry.empty lowProg false
             let mainAddr = jit.WriteCode(code)
 
