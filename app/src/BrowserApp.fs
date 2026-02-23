@@ -931,6 +931,14 @@ let main argv =
                 eprintfn "Error rendering %s: %s" arg ex.Message
         0
 
+    // Run JS file: --run <file.js>
+    elif argv.Length > 1 && argv.[0] = "--run" then
+        Js.Program.main argv
+
+    // Run JS level tests: --level N
+    elif argv.Length > 1 && argv.[0] = "--level" then
+        Js.Program.main argv
+
     else
 
     let width = 1024
