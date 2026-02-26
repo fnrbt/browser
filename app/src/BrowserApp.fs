@@ -382,6 +382,21 @@ let private navigate (state: BrowserState) (url: string) =
     with ex ->
         eprintfn "Navigation failed: %s - %s" resolvedUrl ex.Message
 
+/// Click content at viewport coordinates (x, y). Returns true if a link was followed.
+let private clickContentAt (state: BrowserState) (x: float) (y: float) : bool =
+    let scrollY = float (state.ContentScroll.Offset.Peek())
+    match state.LayoutRoot with
+    | Some layoutRoot ->
+        match Browser.Interactive.hitTest x (y + scrollY) layoutRoot 0.0 0.0 with
+        | Some nodeId ->
+            match findLinkHref nodeId with
+            | Some href ->
+                navigate state href
+                true
+            | None -> false
+        | None -> false
+    | None -> false
+
 /// Go back in history
 let private goBack (state: BrowserState) () =
     match NavigationHistory.goBack state.History with
@@ -826,6 +841,13 @@ let main argv =
             state.ContentScroll.Offset.Value <- float32 offset)
         controlServer.GetScrollHandler <- Some (fun () -> float (state.ContentScroll.Offset.Peek()))
         controlServer.GetViewportHandler <- Some (fun () -> (width, height))
+        controlServer.ClickHandler <- Some (fun (x, y) ->
+            updateContent state width height
+            let clicked = clickContentAt state x y
+            if clicked then updateContent state width height
+            clicked)
+        let mutable controlRunning = true
+        controlServer.ExitHandler <- Some (fun () -> controlRunning <- false)
         controlServer.Start()
 
         // Render (sync mode ensures images are loaded during paint)
@@ -858,20 +880,18 @@ let main argv =
 
         for (cx, cy) in clicks do
             eprintfn "[browse] Click at (%.0f, %.0f)" cx cy
-            let scrollY = float (state.ContentScroll.Offset.Peek())
-            match state.LayoutRoot with
-            | Some layoutRoot ->
-                match Browser.Interactive.hitTest cx (cy + scrollY) layoutRoot 0.0 0.0 with
-                | Some nodeId ->
-                    match findLinkHref nodeId with
-                    | Some href ->
-                        eprintfn "[browse] Following link: %s" href
-                        navigate state href
-                        updateContent state width height
-                        renderFrame (sprintf "click-%.0f-%.0f" cx cy) |> ignore
-                    | None -> eprintfn "[browse] No link at click position"
-                | None -> eprintfn "[browse] No element at click position"
-            | None -> ()
+            if clickContentAt state cx cy then
+                updateContent state width height
+                renderFrame (sprintf "click-%.0f-%.0f" cx cy) |> ignore
+            else
+                eprintfn "[browse] No link at click position"
+
+        let controlMode = argv |> Array.exists (fun a -> a = "--control")
+        if controlMode then
+            eprintfn "[browse-control] active at %s / %s" controlServer.InPath (controlServer.InPath + "-resp")
+            while controlRunning do
+                controlServer.ProcessCommands()
+                Threading.Thread.Sleep(10)
 
         (controlServer :> System.IDisposable).Dispose()
         0
@@ -1011,6 +1031,14 @@ let main argv =
     controlServer.GetViewportHandler <- Some (fun () ->
         let contentH = state.Height - int Chrome.chromeHeight
         (state.Width, contentH))
+    controlServer.ClickHandler <- Some (fun (x, y) ->
+        let contentH = state.Height - int Chrome.chromeHeight
+        if state.ContentDirty then updateContent state state.Width contentH
+        let clicked = clickContentAt state x y
+        if clicked then
+            if state.ContentDirty then updateContent state state.Width contentH
+            window.RequestRedraw()
+        clicked)
     controlServer.OnCommandReceived <- Some (fun () -> window.RequestRedraw())
     controlServer.Start()
 

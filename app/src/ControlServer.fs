@@ -31,6 +31,7 @@ type CommandId =
     | SetScroll = 9
     | GetScroll = 10
     | GetViewport = 11
+    | Click = 12
 
 type private PendingCommand = {
     CmdId: int
@@ -105,6 +106,10 @@ type ControlServer() =
 
     /// Callback to get viewport dimensions (width, height).
     member val GetViewportHandler: (unit -> int * int) option = None with get, set
+
+    /// Callback to click content at viewport coordinates (x, y).
+    /// Returns true if a target was hit/handled.
+    member val ClickHandler: (float * float -> bool) option = None with get, set
 
     /// Called when a command is enqueued — wire this to window.RequestRedraw()
     /// so the render loop wakes up and calls ProcessCommands.
@@ -276,6 +281,23 @@ type ControlServer() =
                         this.WriteResponse cmd.CmdId 0 (Text.Encoding.UTF8.GetBytes(sprintf "%dx%d" w h))
                     | None ->
                         this.WriteResponse cmd.CmdId 1 (Text.Encoding.UTF8.GetBytes("No viewport handler"))
+
+                | CommandId.Click ->
+                    match this.ClickHandler with
+                    | Some handler ->
+                        let text = Text.Encoding.UTF8.GetString(cmd.Payload)
+                        let parts = text.Split(',', StringSplitOptions.RemoveEmptyEntries)
+                        if parts.Length <> 2 then
+                            this.WriteResponse cmd.CmdId 1 (Text.Encoding.UTF8.GetBytes("Invalid click payload (expected x,y)"))
+                        else
+                            match Double.TryParse(parts.[0].Trim()), Double.TryParse(parts.[1].Trim()) with
+                            | (true, x), (true, y) ->
+                                let handled = handler (x, y)
+                                this.WriteResponse cmd.CmdId 0 (Text.Encoding.UTF8.GetBytes(if handled then "1" else "0"))
+                            | _ ->
+                                this.WriteResponse cmd.CmdId 1 (Text.Encoding.UTF8.GetBytes("Invalid click coordinates"))
+                    | None ->
+                        this.WriteResponse cmd.CmdId 1 (Text.Encoding.UTF8.GetBytes("No click handler"))
 
                 | _ ->
                     this.WriteResponse cmd.CmdId 1
