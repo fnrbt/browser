@@ -771,6 +771,31 @@ var __bridgeElementProto = {{
   setStyle: function(name, value) {{
     return $bridge_setStyle(this.__h, name, value);
   }},
+  toggleAttribute: function(name, force) {{
+    if (force === true) {{
+      this.setAttribute(name, "");
+      return true;
+    }}
+    if (force === false) {{
+      this.removeAttribute(name);
+      return false;
+    }}
+    if (this.hasAttribute(name)) {{
+      this.removeAttribute(name);
+      return false;
+    }}
+    this.setAttribute(name, "");
+    return true;
+  }},
+  getData: function(name) {{
+    return this.getAttribute("data-" + name);
+  }},
+  setData: function(name, value) {{
+    this.setAttribute("data-" + name, value);
+  }},
+  removeData: function(name) {{
+    this.removeAttribute("data-" + name);
+  }},
   getTagName: function() {{
     var v = $bridge_getTagName(this.__h);
     return v === null ? "" : v;
@@ -852,6 +877,18 @@ Object.defineProperty(__bridgeElementProto, "id", {{
 Object.defineProperty(__bridgeElementProto, "className", {{
   get: function() {{ return $bridge_getClassName(this.__h); }},
   set: function(value) {{ $bridge_setClassName(this.__h, value); }}
+}});
+Object.defineProperty(__bridgeElementProto, "classList", {{
+  get: function() {{
+    var self = this;
+    return {{
+      add: function(name) {{ return self.addClass(name); }},
+      remove: function(name) {{ return self.removeClass(name); }},
+      toggle: function(name) {{ return self.toggleClass(name); }},
+      contains: function(name) {{ return self.hasClass(name); }},
+      toString: function() {{ return self.getClassName(); }}
+    }};
+  }}
 }});
 
 var __bridgeHTMLElementProto = {{}};

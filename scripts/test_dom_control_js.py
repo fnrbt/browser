@@ -835,6 +835,40 @@ bad.remove();
             "<!doctype html><html><body><h1>INSERT ADJACENT EXECUTED</h1></body></html>",
             encoding="utf-8",
         )
+        (td / "case_js_attr_classlist_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<script>
+var body = document.body;
+var a = document.createElement('a');
+a.setAttribute('href', 'case_js_attr_classlist_wrong_target.html');
+a.setAttribute('style', 'display:block;width:260px;height:120px;background:#8d8;font-size:28px;line-height:120px;padding-left:16px;');
+a.appendChild(document.createTextNode('GO'));
+body.append(a);
+if (!a.toggleAttribute('data-live')) throw new Error('toggleAttribute add failed');
+if (a.toggleAttribute('data-live') !== false) throw new Error('toggleAttribute remove failed');
+if (!a.toggleAttribute('data-live', true)) throw new Error('toggleAttribute force true failed');
+if (a.toggleAttribute('data-live', false) !== false) throw new Error('toggleAttribute force false failed');
+a.classList.add('x');
+if (!a.classList.contains('x')) throw new Error('classList.contains failed');
+a.classList.toggle('y');
+if (!a.classList.contains('y')) throw new Error('classList.toggle add failed');
+a.classList.remove('y');
+if (a.classList.contains('y')) throw new Error('classList.remove failed');
+a.setData('dest', 'case_js_attr_classlist_dynamic_target.html');
+if (a.getData('dest') !== 'case_js_attr_classlist_dynamic_target.html') throw new Error('data helpers failed');
+a.setAttribute('href', a.getData('dest'));
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_attr_classlist_wrong_target.html").write_text(
+            "<!doctype html><html><body><h1>ATTR CLASSLIST WRONG TARGET</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_attr_classlist_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>ATTR CLASSLIST EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
 
         cmd = [
             "dotnet",
@@ -1082,6 +1116,15 @@ bad.remove();
             )
             print(f"[case 27] insertAdjacentElement/Text/HTML methods: {'PASS' if ok27 else 'FAIL'} ({msg27})")
 
+            ok28, msg28 = run_case_isolated(
+                app_dll,
+                td / "case_js_attr_classlist_start.html",
+                "40,40",
+                "case_js_attr_classlist_dynamic_target.html",
+                pre_click_delay=0.2,
+            )
+            print(f"[case 28] toggleAttribute + classList + data-* helpers: {'PASS' if ok28 else 'FAIL'} ({msg28})")
+
             # Capture screenshot for debugging (best effort).
             try:
                 _, status, body = client.cmd(1, b"\x01")
@@ -1179,6 +1222,9 @@ bad.remove();
                 return 1
             if not ok27:
                 print("result: insertAdjacent bridge batch is not active")
+                return 1
+            if not ok28:
+                print("result: attr/classList/data helper bridge batch is not active")
                 return 1
             print("result: DOM+JS integration works in --browse control path")
             return 0
