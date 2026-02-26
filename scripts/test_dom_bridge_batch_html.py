@@ -144,6 +144,30 @@ def sample_rgb(rgb: bytes, width: int, x: int, y: int) -> tuple[int, int, int]:
     off = (y * width + x) * 3
     return rgb[off], rgb[off + 1], rgb[off + 2]
 
+def count_color_region(rgb: bytes, width: int, height: int, pred) -> tuple[int, tuple[int, int, int, int] | None]:
+    count = 0
+    min_x, min_y = width, height
+    max_x, max_y = -1, -1
+    stride = width * 3
+    for y in range(height):
+        row = y * stride
+        for x in range(width):
+            i = row + x * 3
+            r, g, b = rgb[i], rgb[i + 1], rgb[i + 2]
+            if pred(r, g, b):
+                count += 1
+                if x < min_x:
+                    min_x = x
+                if y < min_y:
+                    min_y = y
+                if x > max_x:
+                    max_x = x
+                if y > max_y:
+                    max_y = y
+    if count == 0:
+        return 0, None
+    return count, (min_x, min_y, max_x, max_y)
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Batch bridge features in one HTML and validate rendering + click")
@@ -176,6 +200,15 @@ if (panel) {
   panel.setAttribute('style', 'width:140px;height:80px;background:#0000ff;margin-left:150px;margin-top:10px;');
   panel.textContent = 'panel';
   document.body.appendChild(panel);
+}
+
+// Native-class style dispatch case: extracted methods called with explicit `this`.
+var panel2 = document.createElement('div');
+if (panel2 && panel) {
+  var setAttr = panel2.setAttribute;
+  setAttr.call(panel2, 'style', 'width:80px;height:50px;background:#0000ff;margin-left:320px;margin-top:10px;');
+  var append = document.body.appendChild;
+  append.call(document.body, panel2);
 }
 
 var link = document.createElement('a');
@@ -240,13 +273,23 @@ if (link) {
 
             width, height, rgb = decode_png_rgb(png)
             seed_r, seed_g, seed_b = sample_rgb(rgb, width, 40, 40)      # green seed box
-            panel_r, panel_g, panel_b = sample_rgb(rgb, width, 210, 100)  # blue panel (below first block)
-            print(f"sample seed rgb=({seed_r},{seed_g},{seed_b}) panel rgb=({panel_r},{panel_g},{panel_b})")
+            panel_r, panel_g, panel_b = sample_rgb(rgb, width, 210, 100)     # first blue panel
+            blue_count, blue_bbox = count_color_region(
+                rgb, width, height, lambda r, g, b: b > 200 and r < 40 and g < 40
+            )
+            print(
+                f"sample seed rgb=({seed_r},{seed_g},{seed_b}) "
+                f"panel rgb=({panel_r},{panel_g},{panel_b}) "
+                f"blue_count={blue_count} blue_bbox={blue_bbox}"
+            )
             if not (seed_g > 200 and seed_r < 40 and seed_b < 40):
                 print("FAIL: seed box was not mutated to green")
                 return 1
             if not (panel_b > 200 and panel_r < 40 and panel_g < 40):
                 print("FAIL: created panel is not visible as blue")
+                return 1
+            if blue_count < 15000:
+                print("FAIL: expected two blue regions (prototype-dispatched panel2 missing)")
                 return 1
 
             # Click around expected link region (layout can vary as features evolve).

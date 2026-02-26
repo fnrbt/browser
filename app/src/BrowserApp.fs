@@ -348,41 +348,47 @@ let private applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (script
         Js.Compile.Compile.setDomSetAttributeHandler (Some setAttributeByHandle)
         Js.Compile.Compile.setDomSetTextContentHandler (Some setTextContentByHandle)
         try
-            let bridgePrelude = """
-function bridgeWrapNode(handle) {
-  if (!handle || handle <= 0) return null;
-  var node = {
-    __h: handle,
-    appendChild: function(child) {
-      if (!child || !child.__h) return child;
-      $bridge_appendChild(handle, child.__h);
-      return child;
-    },
-    setAttribute: function(name, value) {
-      return $bridge_setAttribute(handle, name, value);
-    },
-    setTextContent: function(value) {
-      return $bridge_setTextContent(handle, value);
-    }
-  };
-  Object.defineProperty(node, "textContent", {
-    get: function() { return ""; },
-    set: function(value) { $bridge_setTextContent(handle, value); }
-  });
-  return node;
-}
+            let nodeMethodDescs =
+                [ ("appendChild", "$bridge_appendChild(this.__h, child.__h); return child;", [ "child" ])
+                  ("setAttribute", "return $bridge_setAttribute(this.__h, name, value);", [ "name"; "value" ])
+                  ("setTextContent", "return $bridge_setTextContent(this.__h, value);", [ "value" ]) ]
 
-var document = {
-  getElementById: function(id) {
+            let renderMethod (name: string, body: string, args: string list) =
+                sprintf "%s: function(%s) { %s }" name (String.concat ", " args) body
+
+            let nodeProtoMethods = nodeMethodDescs |> List.map renderMethod |> String.concat ",\n  "
+            let bridgePrelude = $"""
+var __bridgeNodeProto = {{
+  {nodeProtoMethods}
+}};
+
+Object.defineProperty(__bridgeNodeProto, "textContent", {{
+  get: function() {{ return ""; }},
+  set: function(value) {{ $bridge_setTextContent(this.__h, value); }}
+}});
+
+function bridgeWrapNode(handle) {{
+  if (!handle || handle <= 0) return null;
+  var node = {{ __h: handle }};
+  node.__proto__ = __bridgeNodeProto;
+  return node;
+}}
+
+var __bridgeDocumentProto = {{
+  getElementById: function(id) {{
     return bridgeWrapNode($bridge_getElementById(id));
-  },
-  createElement: function(tag) {
+  }},
+  createElement: function(tag) {{
     return bridgeWrapNode($bridge_createElement(tag));
-  }
-};
-Object.defineProperty(document, "body", {
-  get: function() { return bridgeWrapNode($bridge_getBody()); }
-});
+  }}
+}};
+
+Object.defineProperty(__bridgeDocumentProto, "body", {{
+  get: function() {{ return bridgeWrapNode($bridge_getBody()); }}
+}});
+
+var document = {{}};
+document.__proto__ = __bridgeDocumentProto;
 """
             for script in scripts do
                 try
