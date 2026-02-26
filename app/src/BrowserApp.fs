@@ -329,6 +329,20 @@ let private applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (script
             System.BitConverter.GetBytes(childHandle).CopyTo(payload, 4)
             sendMutationMessage Browser.NativeBridge.MsgType.RemoveChild payload
 
+        let insertBeforeByHandle (parentHandle: int) (newChildHandle: int) (refChildHandle: int) : bool =
+            let payload = Array.zeroCreate<byte> 12
+            System.BitConverter.GetBytes(parentHandle).CopyTo(payload, 0)
+            System.BitConverter.GetBytes(newChildHandle).CopyTo(payload, 4)
+            System.BitConverter.GetBytes(refChildHandle).CopyTo(payload, 8)
+            sendMutationMessage Browser.NativeBridge.MsgType.InsertBefore payload
+
+        let replaceChildByHandle (parentHandle: int) (newChildHandle: int) (oldChildHandle: int) : bool =
+            let payload = Array.zeroCreate<byte> 12
+            System.BitConverter.GetBytes(parentHandle).CopyTo(payload, 0)
+            System.BitConverter.GetBytes(newChildHandle).CopyTo(payload, 4)
+            System.BitConverter.GetBytes(oldChildHandle).CopyTo(payload, 8)
+            sendMutationMessage Browser.NativeBridge.MsgType.ReplaceChild payload
+
         let setAttributeByHandle (handle: int) (attrName: string) (attrValue: string) : bool =
             let namePayload = writeString attrName
             let valuePayload = writeString attrValue
@@ -344,6 +358,31 @@ let private applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (script
             System.BitConverter.GetBytes(handle).CopyTo(payload, 0)
             Array.Copy(namePayload, 0, payload, 4, namePayload.Length)
             sendMutationMessage Browser.NativeBridge.MsgType.RemoveAttribute payload
+
+        let addClassByHandle (handle: int) (className: string) : bool =
+            let classPayload = writeString className
+            let payload = Array.zeroCreate<byte> (4 + classPayload.Length)
+            System.BitConverter.GetBytes(handle).CopyTo(payload, 0)
+            Array.Copy(classPayload, 0, payload, 4, classPayload.Length)
+            sendMutationMessage Browser.NativeBridge.MsgType.AddClass payload
+
+        let removeClassByHandle (handle: int) (className: string) : bool =
+            let classPayload = writeString className
+            let payload = Array.zeroCreate<byte> (4 + classPayload.Length)
+            System.BitConverter.GetBytes(handle).CopyTo(payload, 0)
+            Array.Copy(classPayload, 0, payload, 4, classPayload.Length)
+            sendMutationMessage Browser.NativeBridge.MsgType.RemoveClass payload
+
+        let toggleClassByHandle (handle: int) (className: string) : bool =
+            let classPayload = writeString className
+            let payload = Array.zeroCreate<byte> (4 + classPayload.Length)
+            System.BitConverter.GetBytes(handle).CopyTo(payload, 0)
+            Array.Copy(classPayload, 0, payload, 4, classPayload.Length)
+            if sendMutationMessage Browser.NativeBridge.MsgType.ToggleClass payload then
+                match handles.TryGetNode(handle) with
+                | Some node -> Browser.MutableDom.hasClass node className
+                | None -> false
+            else false
 
         let setStyleByHandle (handle: int) (styleName: string) (styleValue: string) : bool =
             let namePayload = writeString styleName
@@ -385,8 +424,13 @@ let private applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (script
         Js.Compile.Compile.setDomCreateTextNodeHandler (Some createTextNodeHandle)
         Js.Compile.Compile.setDomAppendChildHandler (Some appendChildByHandle)
         Js.Compile.Compile.setDomRemoveChildHandler (Some removeChildByHandle)
+        Js.Compile.Compile.setDomInsertBeforeHandler (Some insertBeforeByHandle)
+        Js.Compile.Compile.setDomReplaceChildHandler (Some replaceChildByHandle)
         Js.Compile.Compile.setDomSetAttributeHandler (Some setAttributeByHandle)
         Js.Compile.Compile.setDomRemoveAttributeHandler (Some removeAttributeByHandle)
+        Js.Compile.Compile.setDomAddClassHandler (Some addClassByHandle)
+        Js.Compile.Compile.setDomRemoveClassHandler (Some removeClassByHandle)
+        Js.Compile.Compile.setDomToggleClassHandler (Some toggleClassByHandle)
         Js.Compile.Compile.setDomSetStyleHandler (Some setStyleByHandle)
         Js.Compile.Compile.setDomSetTextContentHandler (Some setTextContentByHandle)
         Js.Compile.Compile.setDomSetInnerHtmlHandler (Some setInnerHtmlByHandle)
@@ -405,6 +449,16 @@ var __bridgeNodeProto = {{
     if (!child || !child.__h) return child;
     $bridge_removeChild(this.__h, child.__h);
     return child;
+  }},
+  insertBefore: function(newChild, refChild) {{
+    if (!newChild || !newChild.__h || !refChild || !refChild.__h) return newChild;
+    $bridge_insertBefore(this.__h, newChild.__h, refChild.__h);
+    return newChild;
+  }},
+  replaceChild: function(newChild, oldChild) {{
+    if (!newChild || !newChild.__h || !oldChild || !oldChild.__h) return oldChild;
+    $bridge_replaceChild(this.__h, newChild.__h, oldChild.__h);
+    return oldChild;
   }},
   setTextContent: function(value) {{
     return $bridge_setTextContent(this.__h, value);
@@ -429,6 +483,15 @@ var __bridgeElementProto = {{
   }},
   removeAttribute: function(name) {{
     return $bridge_removeAttribute(this.__h, name);
+  }},
+  addClass: function(name) {{
+    return $bridge_addClass(this.__h, name);
+  }},
+  removeClass: function(name) {{
+    return $bridge_removeClass(this.__h, name);
+  }},
+  toggleClass: function(name) {{
+    return $bridge_toggleClass(this.__h, name);
   }},
   setStyle: function(name, value) {{
     return $bridge_setStyle(this.__h, name, value);
@@ -552,8 +615,13 @@ document.__proto__ = __bridgeDocumentProto;
             Js.Compile.Compile.setDomCreateTextNodeHandler None
             Js.Compile.Compile.setDomAppendChildHandler None
             Js.Compile.Compile.setDomRemoveChildHandler None
+            Js.Compile.Compile.setDomInsertBeforeHandler None
+            Js.Compile.Compile.setDomReplaceChildHandler None
             Js.Compile.Compile.setDomSetAttributeHandler None
             Js.Compile.Compile.setDomRemoveAttributeHandler None
+            Js.Compile.Compile.setDomAddClassHandler None
+            Js.Compile.Compile.setDomRemoveClassHandler None
+            Js.Compile.Compile.setDomToggleClassHandler None
             Js.Compile.Compile.setDomSetStyleHandler None
             Js.Compile.Compile.setDomSetTextContentHandler None
             Js.Compile.Compile.setDomSetInnerHtmlHandler None

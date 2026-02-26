@@ -407,6 +407,102 @@ Node.prototype.removeChild.call(parent, first);
             "<!doctype html><html><body><h1>REMOVE CHILD EXECUTED</h1></body></html>",
             encoding="utf-8",
         )
+        (td / "case_js_insertbefore_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<script>
+var parent = document.body;
+var bad = document.createElement('a');
+bad.setAttribute('href', 'case_js_insertbefore_wrong_target.html');
+bad.setAttribute('style', 'display:block;width:260px;height:120px;background:#d88;font-size:28px;line-height:120px;padding-left:16px;');
+bad.textContent = 'BAD';
+var good = document.createElement('a');
+good.setAttribute('href', 'case_js_insertbefore_dynamic_target.html');
+good.setAttribute('style', 'display:block;width:260px;height:120px;background:#8d8;font-size:28px;line-height:120px;padding-left:16px;');
+good.textContent = 'GO';
+parent.appendChild(bad);
+parent.insertBefore(good, bad);
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_insertbefore_wrong_target.html").write_text(
+            "<!doctype html><html><body><h1>INSERT BEFORE WRONG TARGET</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_insertbefore_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>INSERT BEFORE EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_replacechild_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<script>
+var parent = document.body;
+var bad = document.createElement('a');
+bad.setAttribute('href', 'case_js_replacechild_wrong_target.html');
+bad.setAttribute('style', 'display:block;width:260px;height:120px;background:#d88;font-size:28px;line-height:120px;padding-left:16px;');
+bad.textContent = 'BAD';
+parent.appendChild(bad);
+var good = document.createElement('a');
+good.setAttribute('href', 'case_js_replacechild_dynamic_target.html');
+good.setAttribute('style', 'display:block;width:260px;height:120px;background:#8d8;font-size:28px;line-height:120px;padding-left:16px;');
+good.textContent = 'GO';
+parent.replaceChild(good, bad);
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_replacechild_wrong_target.html").write_text(
+            "<!doctype html><html><body><h1>REPLACE CHILD WRONG TARGET</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_replacechild_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>REPLACE CHILD EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_classmut_start.html").write_text(
+            """<!doctype html><html><head>
+<style>
+.hidden { display:none; }
+.showlink { display:block; width:260px; height:120px; background:#8d8; font-size:28px; line-height:120px; padding-left:16px; }
+</style>
+</head><body style="margin:0">
+<a id="go" class="hidden" href="case_js_classmut_dynamic_target.html">GO</a>
+<script>
+var go = document.getElementById('go');
+if (!go) throw new Error('missing go');
+Element.prototype.addClass.call(go, 'showlink');
+Element.prototype.removeClass.call(go, 'hidden');
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_classmut_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>CLASS MUTATION EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_toggleclass_start.html").write_text(
+            """<!doctype html><html><head>
+<style>
+.off { display:none; }
+.on { display:block; width:260px; height:120px; background:#8d8; font-size:28px; line-height:120px; padding-left:16px; }
+</style>
+</head><body style="margin:0">
+<a id="go" class="off" href="case_js_toggleclass_dynamic_target.html">GO</a>
+<script>
+var go = document.getElementById('go');
+if (!go) throw new Error('missing go');
+var toggledOff = Element.prototype.toggleClass.call(go, 'off');
+if (toggledOff) throw new Error('expected off to be removed');
+var toggledOn = Element.prototype.toggleClass.call(go, 'on');
+if (!toggledOn) throw new Error('expected on to be added');
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_toggleclass_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>TOGGLE CLASS EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
 
         cmd = [
             "dotnet",
@@ -456,8 +552,8 @@ Node.prototype.removeChild.call(parent, first);
             )
             print(f"[case 5] specific class globals + prototypes: {'PASS' if ok5 else 'FAIL'} ({msg5})")
 
-            ok6, msg6 = run_case(
-                client,
+            ok6, msg6 = run_case_isolated(
+                app_dll,
                 td / "case_js_proto_dispatch_start.html",
                 "40,40",
                 "case_js_proto_dispatch_dynamic_target.html",
@@ -465,8 +561,8 @@ Node.prototype.removeChild.call(parent, first);
             )
             print(f"[case 6] Node/Element prototype dispatch: {'PASS' if ok6 else 'FAIL'} ({msg6})")
 
-            ok7, msg7 = run_case(
-                client,
+            ok7, msg7 = run_case_isolated(
+                app_dll,
                 td / "case_js_instanceof_start.html",
                 "40,40",
                 "case_js_instanceof_dynamic_target.html",
@@ -474,8 +570,8 @@ Node.prototype.removeChild.call(parent, first);
             )
             print(f"[case 7] instanceof class chain: {'PASS' if ok7 else 'FAIL'} ({msg7})")
 
-            ok8, msg8 = run_case(
-                client,
+            ok8, msg8 = run_case_isolated(
+                app_dll,
                 td / "case_js_query_inner_start.html",
                 "40,40",
                 "case_js_query_inner_dynamic_target.html",
@@ -483,8 +579,8 @@ Node.prototype.removeChild.call(parent, first);
             )
             print(f"[case 8] querySelector + innerHTML: {'PASS' if ok8 else 'FAIL'} ({msg8})")
 
-            ok9, msg9 = run_case(
-                client,
+            ok9, msg9 = run_case_isolated(
+                app_dll,
                 td / "case_js_query_call_start.html",
                 "40,40",
                 "case_js_query_call_dynamic_target.html",
@@ -528,17 +624,59 @@ Node.prototype.removeChild.call(parent, first);
             )
             print(f"[case 13] removeChild in flow layout: {'PASS' if ok13 else 'FAIL'} ({msg13})")
 
-            # Capture screenshot for debugging.
-            _, status, body = client.cmd(1, b"\x01")
-            if status == 0 and body.startswith(b"\x89PNG\r\n\x1a\n"):
-                out_png = Path("renders/control-dom-js-smoke.png")
-                out_png.parent.mkdir(parents=True, exist_ok=True)
-                out_png.write_bytes(body)
-                print(f"[artifacts] wrote {out_png}")
-            else:
+            ok14, msg14 = run_case_isolated(
+                app_dll,
+                td / "case_js_insertbefore_start.html",
+                "40,40",
+                "case_js_insertbefore_dynamic_target.html",
+                pre_click_delay=0.2,
+            )
+            print(f"[case 14] insertBefore ordering: {'PASS' if ok14 else 'FAIL'} ({msg14})")
+
+            ok15, msg15 = run_case_isolated(
+                app_dll,
+                td / "case_js_replacechild_start.html",
+                "40,40",
+                "case_js_replacechild_dynamic_target.html",
+                pre_click_delay=0.2,
+            )
+            print(f"[case 15] replaceChild swap: {'PASS' if ok15 else 'FAIL'} ({msg15})")
+
+            ok16, msg16 = run_case_isolated(
+                app_dll,
+                td / "case_js_classmut_start.html",
+                "40,40",
+                "case_js_classmut_dynamic_target.html",
+                pre_click_delay=0.2,
+            )
+            print(f"[case 16] addClass/removeClass visibility: {'PASS' if ok16 else 'FAIL'} ({msg16})")
+
+            ok17, msg17 = run_case_isolated(
+                app_dll,
+                td / "case_js_toggleclass_start.html",
+                "40,40",
+                "case_js_toggleclass_dynamic_target.html",
+                pre_click_delay=0.2,
+            )
+            print(f"[case 17] toggleClass boolean + visibility: {'PASS' if ok17 else 'FAIL'} ({msg17})")
+
+            # Capture screenshot for debugging (best effort).
+            try:
+                _, status, body = client.cmd(1, b"\x01")
+                if status == 0 and body.startswith(b"\x89PNG\r\n\x1a\n"):
+                    out_png = Path("renders/control-dom-js-smoke.png")
+                    out_png.parent.mkdir(parents=True, exist_ok=True)
+                    out_png.write_bytes(body)
+                    print(f"[artifacts] wrote {out_png}")
+                else:
+                    print("[artifacts] screenshot unavailable")
+            except Exception:
                 print("[artifacts] screenshot unavailable")
 
-            client.cmd(6)
+            try:
+                client.cmd(6)
+            except Exception:
+                pass
 
             if not ok1:
                 return 1
@@ -577,6 +715,18 @@ Node.prototype.removeChild.call(parent, first);
                 return 1
             if not ok13:
                 print("result: removeChild bridge path is not active")
+                return 1
+            if not ok14:
+                print("result: insertBefore bridge path is not active")
+                return 1
+            if not ok15:
+                print("result: replaceChild bridge path is not active")
+                return 1
+            if not ok16:
+                print("result: addClass/removeClass bridge path is not active")
+                return 1
+            if not ok17:
+                print("result: toggleClass bridge path is not active")
                 return 1
             print("result: DOM+JS integration works in --browse control path")
             return 0
