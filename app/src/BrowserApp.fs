@@ -373,6 +373,14 @@ let private applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (script
                 | None -> 0
             | None -> 0
 
+        let parentNodeHandle (handle: int) : int =
+            match handles.TryGetNode(handle) with
+            | Some node ->
+                match node.parent with
+                | Some parent -> handles.GetOrAllocate(parent)
+                | None -> 0
+            | None -> 0
+
         let firstChildHandle (handle: int) : int =
             match handles.TryGetNode(handle) with
             | Some node ->
@@ -509,6 +517,7 @@ let private applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (script
         Js.Compile.Compile.setDomContainsHandler (Some containsByHandle)
         Js.Compile.Compile.setDomGetNextSiblingHandler (Some nextSiblingHandle)
         Js.Compile.Compile.setDomGetPreviousSiblingHandler (Some previousSiblingHandle)
+        Js.Compile.Compile.setDomGetParentNodeHandler (Some parentNodeHandle)
         Js.Compile.Compile.setDomGetFirstChildHandler (Some firstChildHandle)
         Js.Compile.Compile.setDomGetLastChildHandler (Some lastChildHandle)
         Js.Compile.Compile.setDomSetAttributeHandler (Some setAttributeByHandle)
@@ -561,11 +570,21 @@ var __bridgeNodeProto = {{
   getPreviousSibling: function() {{
     return bridgeWrapNode($bridge_previousSibling(this.__h), __bridgeNodeProto);
   }},
+  getParentNode: function() {{
+    return bridgeWrapNode($bridge_parentNode(this.__h), __bridgeNodeProto);
+  }},
   getFirstChild: function() {{
     return bridgeWrapNode($bridge_firstChild(this.__h), __bridgeNodeProto);
   }},
   getLastChild: function() {{
     return bridgeWrapNode($bridge_lastChild(this.__h), __bridgeNodeProto);
+  }},
+  hasChildNodes: function() {{
+    return this.getFirstChild() !== null;
+  }},
+  remove: function() {{
+    var p = bridgeWrapNode($bridge_parentNode(this.__h), __bridgeNodeProto);
+    if (p) p.removeChild(this);
   }},
   getTextContent: function() {{
     return $bridge_getTextContent(this.__h);
@@ -591,6 +610,12 @@ Object.defineProperty(__bridgeNodeProto, "nextSibling", {{
 }});
 Object.defineProperty(__bridgeNodeProto, "previousSibling", {{
   get: function() {{ return bridgeWrapNode($bridge_previousSibling(this.__h), __bridgeNodeProto); }}
+}});
+Object.defineProperty(__bridgeNodeProto, "parentNode", {{
+  get: function() {{ return bridgeWrapNode($bridge_parentNode(this.__h), __bridgeNodeProto); }}
+}});
+Object.defineProperty(__bridgeNodeProto, "parentElement", {{
+  get: function() {{ return bridgeWrapNode($bridge_parentNode(this.__h), __bridgeElementProto); }}
 }});
 Object.defineProperty(__bridgeNodeProto, "firstChild", {{
   get: function() {{ return bridgeWrapNode($bridge_firstChild(this.__h), __bridgeNodeProto); }}
@@ -789,6 +814,7 @@ document.__proto__ = __bridgeDocumentProto;
             Js.Compile.Compile.setDomContainsHandler None
             Js.Compile.Compile.setDomGetNextSiblingHandler None
             Js.Compile.Compile.setDomGetPreviousSiblingHandler None
+            Js.Compile.Compile.setDomGetParentNodeHandler None
             Js.Compile.Compile.setDomGetFirstChildHandler None
             Js.Compile.Compile.setDomGetLastChildHandler None
             Js.Compile.Compile.setDomSetAttributeHandler None
