@@ -348,43 +348,90 @@ let private applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (script
         Js.Compile.Compile.setDomSetAttributeHandler (Some setAttributeByHandle)
         Js.Compile.Compile.setDomSetTextContentHandler (Some setTextContentByHandle)
         try
-            let nodeMethodDescs =
-                [ ("appendChild", "$bridge_appendChild(this.__h, child.__h); return child;", [ "child" ])
-                  ("setAttribute", "return $bridge_setAttribute(this.__h, name, value);", [ "name"; "value" ])
-                  ("setTextContent", "return $bridge_setTextContent(this.__h, value);", [ "value" ]) ]
-
-            let renderMethod (name: string, body: string, args: string list) =
-                sprintf "%s: function(%s) { %s }" name (String.concat ", " args) body
-
-            let nodeProtoMethods = nodeMethodDescs |> List.map renderMethod |> String.concat ",\n  "
             let bridgePrelude = $"""
-var __bridgeNodeProto = {{
-  {nodeProtoMethods}
-}};
+var __bridgeEventTargetProto = {{}};
 
+var __bridgeNodeProto = {{
+  appendChild: function(child) {{
+    if (!child || !child.__h) return child;
+    $bridge_appendChild(this.__h, child.__h);
+    return child;
+  }},
+  setTextContent: function(value) {{
+    return $bridge_setTextContent(this.__h, value);
+  }}
+}};
+__bridgeNodeProto.__proto__ = __bridgeEventTargetProto;
 Object.defineProperty(__bridgeNodeProto, "textContent", {{
   get: function() {{ return ""; }},
   set: function(value) {{ $bridge_setTextContent(this.__h, value); }}
 }});
 
-function bridgeWrapNode(handle) {{
+var __bridgeElementProto = {{
+  setAttribute: function(name, value) {{
+    return $bridge_setAttribute(this.__h, name, value);
+  }}
+}};
+__bridgeElementProto.__proto__ = __bridgeNodeProto;
+
+var __bridgeHTMLElementProto = {{}};
+__bridgeHTMLElementProto.__proto__ = __bridgeElementProto;
+var __bridgeHTMLDivElementProto = {{}};
+__bridgeHTMLDivElementProto.__proto__ = __bridgeHTMLElementProto;
+var __bridgeHTMLSpanElementProto = {{}};
+__bridgeHTMLSpanElementProto.__proto__ = __bridgeHTMLElementProto;
+var __bridgeHTMLAnchorElementProto = {{}};
+__bridgeHTMLAnchorElementProto.__proto__ = __bridgeHTMLElementProto;
+var __bridgeHTMLBodyElementProto = {{}};
+__bridgeHTMLBodyElementProto.__proto__ = __bridgeHTMLElementProto;
+var __bridgeHTMLInputElementProto = {{}};
+__bridgeHTMLInputElementProto.__proto__ = __bridgeHTMLElementProto;
+var __bridgeHTMLCanvasElementProto = {{}};
+__bridgeHTMLCanvasElementProto.__proto__ = __bridgeHTMLElementProto;
+var __bridgeHTMLImageElementProto = {{}};
+__bridgeHTMLImageElementProto.__proto__ = __bridgeHTMLElementProto;
+var __bridgeHTMLButtonElementProto = {{}};
+__bridgeHTMLButtonElementProto.__proto__ = __bridgeHTMLElementProto;
+var __bridgeHTMLFormElementProto = {{}};
+__bridgeHTMLFormElementProto.__proto__ = __bridgeHTMLElementProto;
+var __bridgeDocumentFragmentProto = {{}};
+__bridgeDocumentFragmentProto.__proto__ = __bridgeNodeProto;
+var __bridgeTextProto = {{}};
+__bridgeTextProto.__proto__ = __bridgeNodeProto;
+
+function bridgeProtoForTag(tag) {{
+  var t = (tag || "").toLowerCase();
+  if (t === "div") return __bridgeHTMLDivElementProto;
+  if (t === "span") return __bridgeHTMLSpanElementProto;
+  if (t === "a") return __bridgeHTMLAnchorElementProto;
+  if (t === "body") return __bridgeHTMLBodyElementProto;
+  if (t === "input") return __bridgeHTMLInputElementProto;
+  if (t === "canvas") return __bridgeHTMLCanvasElementProto;
+  if (t === "img") return __bridgeHTMLImageElementProto;
+  if (t === "button") return __bridgeHTMLButtonElementProto;
+  if (t === "form") return __bridgeHTMLFormElementProto;
+  return __bridgeHTMLElementProto;
+}}
+
+function bridgeWrapNode(handle, protoObj) {{
   if (!handle || handle <= 0) return null;
   var node = {{ __h: handle }};
-  node.__proto__ = __bridgeNodeProto;
+  node.__proto__ = protoObj || __bridgeElementProto;
   return node;
 }}
 
 var __bridgeDocumentProto = {{
   getElementById: function(id) {{
-    return bridgeWrapNode($bridge_getElementById(id));
+    return bridgeWrapNode($bridge_getElementById(id), __bridgeElementProto);
   }},
   createElement: function(tag) {{
-    return bridgeWrapNode($bridge_createElement(tag));
+    return bridgeWrapNode($bridge_createElement(tag), bridgeProtoForTag(tag));
   }}
 }};
+__bridgeDocumentProto.__proto__ = __bridgeNodeProto;
 
 Object.defineProperty(__bridgeDocumentProto, "body", {{
-  get: function() {{ return bridgeWrapNode($bridge_getBody()); }}
+  get: function() {{ return bridgeWrapNode($bridge_getBody(), __bridgeHTMLBodyElementProto); }}
 }});
 
 var document = {{}};

@@ -194,6 +194,11 @@ if (seed) {
   seed.setAttribute('style', 'width:100px;height:70px;background:#00ff00;margin-left:10px;margin-top:10px;');
   seed.textContent = 'seed-updated';
 }
+var getById = document.getElementById;
+var seedByCall = getById.call(document, 'seed');
+if (seedByCall) {
+  seedByCall.setAttribute('style', 'width:100px;height:70px;background:#00ff00;margin-left:10px;margin-top:10px;');
+}
 
 var panel = document.createElement('div');
 if (panel) {
