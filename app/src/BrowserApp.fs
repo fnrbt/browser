@@ -276,7 +276,7 @@ let private applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (script
             Array.Copy(bytes, 0, payload, 2, bytes.Length)
             payload
 
-        let sendMutationMessage (msgType: uint16) (payload: byte[]) =
+        let sendMutationMessageRaw (msgType: uint16) (payload: byte[]) =
             let msg = Array.zeroCreate<byte> (Browser.SharedMemory.MSG_HEADER_SIZE + payload.Length)
             let mutable mutableMsgType = msgType
             let mutable zero = 0us
@@ -291,6 +291,27 @@ let private applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (script
             if wrote then
                 Browser.NativeBridge.processMessages region handles |> ignore
             wrote
+
+        let sendBlobMutationMessage (innerMsgType: uint16) (inlinePayload: byte[]) (blobPayload: byte[]) =
+            match Browser.SharedMemory.writeBlobFromJs region blobPayload with
+            | Some blobOffset ->
+                let payload = Array.zeroCreate<byte> (16 + inlinePayload.Length)
+                let mutable msgTypeField = innerMsgType
+                let mutable zero = 0us
+                let mutable inlineLen = uint32 inlinePayload.Length
+                let mutable blobOffsetField = uint32 blobOffset
+                let mutable blobLen = uint32 blobPayload.Length
+                System.Runtime.InteropServices.MemoryMarshal.Write(Span(payload, 0, 2), &msgTypeField)
+                System.Runtime.InteropServices.MemoryMarshal.Write(Span(payload, 2, 2), &zero)
+                System.Runtime.InteropServices.MemoryMarshal.Write(Span(payload, 4, 4), &inlineLen)
+                System.Runtime.InteropServices.MemoryMarshal.Write(Span(payload, 8, 4), &blobOffsetField)
+                System.Runtime.InteropServices.MemoryMarshal.Write(Span(payload, 12, 4), &blobLen)
+                Array.Copy(inlinePayload, 0, payload, 16, inlinePayload.Length)
+                sendMutationMessageRaw Browser.NativeBridge.MsgType.BlobRef payload
+            | None -> false
+
+        let sendMutationMessage (msgType: uint16) (payload: byte[]) =
+            sendMutationMessageRaw msgType payload
 
         let tryFindBodyNode (root: Browser.MutableDom.DomNode) =
             let rec walk (n: Browser.MutableDom.DomNode) =
@@ -506,22 +527,49 @@ let private applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (script
 
         let setTextContentByHandle (handle: int) (text: string) : bool =
             let textPayload = writeString text
-            let payload = Array.zeroCreate<byte> (4 + textPayload.Length)
-            System.BitConverter.GetBytes(handle).CopyTo(payload, 0)
-            Array.Copy(textPayload, 0, payload, 4, textPayload.Length)
-            sendMutationMessage Browser.NativeBridge.MsgType.SetTextContent payload
+            if textPayload.Length > 4096 then
+                let inlinePayload = Array.zeroCreate<byte> 4
+                System.BitConverter.GetBytes(handle).CopyTo(inlinePayload, 0)
+                sendBlobMutationMessage Browser.NativeBridge.MsgType.SetTextContent inlinePayload textPayload
+            else
+                let payload = Array.zeroCreate<byte> (4 + textPayload.Length)
+                System.BitConverter.GetBytes(handle).CopyTo(payload, 0)
+                Array.Copy(textPayload, 0, payload, 4, textPayload.Length)
+                sendMutationMessage Browser.NativeBridge.MsgType.SetTextContent payload
 
         let setInnerHtmlByHandle (handle: int) (html: string) : bool =
             let htmlPayload = writeString html
-            let payload = Array.zeroCreate<byte> (4 + htmlPayload.Length)
-            System.BitConverter.GetBytes(handle).CopyTo(payload, 0)
-            Array.Copy(htmlPayload, 0, payload, 4, htmlPayload.Length)
-            sendMutationMessage Browser.NativeBridge.MsgType.SetInnerHTML payload
+            if htmlPayload.Length > 4096 then
+                let inlinePayload = Array.zeroCreate<byte> 4
+                System.BitConverter.GetBytes(handle).CopyTo(inlinePayload, 0)
+                sendBlobMutationMessage Browser.NativeBridge.MsgType.SetInnerHTML inlinePayload htmlPayload
+            else
+                let payload = Array.zeroCreate<byte> (4 + htmlPayload.Length)
+                System.BitConverter.GetBytes(handle).CopyTo(payload, 0)
+                Array.Copy(htmlPayload, 0, payload, 4, htmlPayload.Length)
+                sendMutationMessage Browser.NativeBridge.MsgType.SetInnerHTML payload
 
         let querySelectorHandle (selector: string) : int =
             match Browser.Query.querySelector mutableRoot selector with
             | Some node -> handles.GetOrAllocate(node)
             | None -> 0
+
+        let querySelectorAllNthHandle (rootHandle: int) (selector: string) (index: int) : int =
+            let rootNodeOpt =
+                if rootHandle <= 0 then Some mutableRoot
+                else handles.TryGetNode(rootHandle)
+            match rootNodeOpt with
+            | Some rootNode ->
+                let results = Browser.Query.querySelectorAll rootNode selector
+                if index >= 0 && index < results.Length then
+                    handles.GetOrAllocate(results.[index])
+                else 0
+            | None -> 0
+
+        let matchesHandle (handle: int) (selector: string) : bool =
+            match handles.TryGetNode(handle) with
+            | Some node -> Browser.Query.matches node selector
+            | None -> false
 
         let setAttrByIdViaBridge (idValue: string) (attrName: string) (attrValue: string) : bool =
             let handle = getHandleById idValue
@@ -563,9 +611,326 @@ let private applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (script
         Js.Compile.Compile.setDomSetTextContentHandler (Some setTextContentByHandle)
         Js.Compile.Compile.setDomSetInnerHtmlHandler (Some setInnerHtmlByHandle)
         Js.Compile.Compile.setDomQuerySelectorHandler (Some querySelectorHandle)
+        Js.Compile.Compile.setDomMatchesHandler (Some matchesHandle)
+        Js.Compile.Compile.setDomQuerySelectorAllNthHandler (Some querySelectorAllNthHandle)
         try
             let bridgePrelude = $"""
 var __bridgeEventTargetProto = {{}};
+var __bridgeEventProto = {{
+  preventDefault: function() {{
+    if (this.cancelable && !this.__inPassive) this.defaultPrevented = true;
+  }},
+  stopPropagation: function() {{
+    this.__stopped = true;
+  }},
+  stopImmediatePropagation: function() {{
+    this.__stopped = true;
+    this.__stopImmediate = true;
+  }},
+  composedPath: function() {{
+    if (!this.target) return [];
+    var out = [];
+    var n = this.target;
+    while (n) {{
+      bridgeArrayPush(out, n);
+      n = n.parentNode;
+    }}
+    return out;
+  }}
+}};
+Object.defineProperty(__bridgeEventProto, "cancelBubble", {{
+  get: function() {{ return !!this.__stopped; }},
+  set: function(v) {{ if (v) this.stopPropagation(); }}
+}});
+Object.defineProperty(__bridgeEventProto, "returnValue", {{
+  get: function() {{ return !this.defaultPrevented; }},
+  set: function(v) {{ if (!v) this.preventDefault(); }}
+}});
+function Event(type, options) {{
+  this.type = type || "";
+  this.bubbles = !!(options && options.bubbles);
+  this.cancelable = !!(options && options.cancelable);
+  this.defaultPrevented = false;
+  this.target = null;
+  this.currentTarget = null;
+  this.eventPhase = 0;
+  this.__stopped = false;
+  this.__stopImmediate = false;
+  this.__inPassive = false;
+  this.__path = null;
+  // Some runtime paths do not reliably attach constructor prototypes;
+  // install methods directly on each event instance for robustness.
+  this.preventDefault = __bridgeEventProto.preventDefault;
+  this.stopPropagation = __bridgeEventProto.stopPropagation;
+  this.stopImmediatePropagation = __bridgeEventProto.stopImmediatePropagation;
+  this.composedPath = __bridgeEventProto.composedPath;
+  try {{
+    Object.defineProperty(this, "cancelBubble", {{
+      get: function() {{ return !!this.__stopped; }},
+      set: function(v) {{ if (v) this.stopPropagation(); }}
+    }});
+    Object.defineProperty(this, "returnValue", {{
+      get: function() {{ return !this.defaultPrevented; }},
+      set: function(v) {{ if (!v) this.preventDefault(); }}
+    }});
+  }} catch (_eventPropErr) {{}}
+}}
+Event.prototype = __bridgeEventProto;
+Event.NONE = 0;
+Event.CAPTURING_PHASE = 1;
+Event.AT_TARGET = 2;
+Event.BUBBLING_PHASE = 3;
+function CustomEvent(type, options) {{
+  Event.call(this, type, options);
+  this.detail = (options && options.detail !== undefined) ? options.detail : null;
+}}
+CustomEvent.prototype = {{}};
+CustomEvent.prototype.__proto__ = __bridgeEventProto;
+function evNormalizeListenerOptions(opts) {{
+  var capture = false;
+  var once = false;
+  var passive = false;
+  if (opts === true || opts === false) {{
+    capture = !!opts;
+  }} else if (opts) {{
+    capture = !!opts.capture;
+    once = !!opts.once;
+    passive = !!opts.passive;
+  }}
+  return {{ capture: capture, once: once, passive: passive }};
+}}
+function bridgeArrayPush(arr, value) {{
+  arr[arr.length] = value;
+}}
+var __bridgeEventTargetId = 1;
+var __bridgeEventCallbackId = 1;
+function evCallbackId(listener) {{
+  if (!listener.__bridgeEventCallbackId) {{
+    listener.__bridgeEventCallbackId = __bridgeEventCallbackId;
+    __bridgeEventCallbackId = __bridgeEventCallbackId + 1;
+  }}
+  return listener.__bridgeEventCallbackId;
+}}
+function evCallbackLookup(target, callbackId) {{
+  var callbacks = target.__listenerCallbacks;
+  if (!callbacks) return null;
+  return callbacks["" + callbackId] || null;
+}}
+function evListenerList(target, create) {{
+  var list = target.__listenerMeta;
+  if (!list && create) {{
+    list = [];
+    target.__listenerMeta = list;
+  }}
+  return list || null;
+}}
+function evListenerCallbacks(target, create) {{
+  var callbacks = target.__listenerCallbacks;
+  if (!callbacks && create) {{
+    callbacks = {{}};
+    target.__listenerCallbacks = callbacks;
+  }}
+  return callbacks || null;
+}}
+function evListenerEqualsAt(list, index, type, callbackId, capture) {{
+  return !!list &&
+         list[index] === type &&
+         list[index + 1] === callbackId &&
+         !!list[index + 2] === !!capture;
+}}
+function evInvokeListener(currentTarget, listener, ev) {{
+  if (!listener) return;
+  if (typeof listener === "function") {{
+    currentTarget.__bridgeInvokeListener = listener;
+    currentTarget.__bridgeInvokeListener(ev);
+    currentTarget.__bridgeInvokeListener = null;
+    return;
+  }}
+  if (listener.handleEvent) listener.handleEvent(ev);
+}}
+function evListenerPresent(list, type, callbackId, capture) {{
+  if (!list) return false;
+  var i = 0;
+  while (i + 4 < list.length) {{
+    if (evListenerEqualsAt(list, i, type, callbackId, capture)) return true;
+    i = i + 5;
+  }}
+  return false;
+}}
+function evRemoveListenerRecord(target, type, callbackId, capture) {{
+  var list = evListenerList(target, false);
+  if (!list) return;
+  var i = 0;
+  while (i + 4 < list.length) {{
+    if (evListenerEqualsAt(list, i, type, callbackId, capture)) {{
+      list[i] = null;
+      list[i + 1] = 0;
+      list[i + 2] = false;
+      list[i + 3] = false;
+      list[i + 4] = false;
+      return;
+    }}
+    i = i + 5;
+  }}
+}}
+function evDispatchListenersForTarget(currentTarget, ev, capturePhase) {{
+  var list = evListenerList(currentTarget, false);
+  if (!list) {{
+    if (!capturePhase) {{
+      if (typeof currentTarget["on" + ev.type] === "function" && !ev.__stopImmediate) currentTarget["on" + ev.type](ev);
+    }}
+    return;
+  }}
+  var snapshot = [];
+  var i = 0;
+  while (i + 4 < list.length) {{
+    if (list[i] === ev.type && !!list[i + 2] === !!capturePhase) {{
+      bridgeArrayPush(snapshot, list[i]);
+      bridgeArrayPush(snapshot, list[i + 1]);
+      bridgeArrayPush(snapshot, list[i + 2]);
+      bridgeArrayPush(snapshot, list[i + 3]);
+      bridgeArrayPush(snapshot, list[i + 4]);
+    }}
+    i = i + 5;
+  }}
+  i = 0;
+  while (i + 4 < snapshot.length) {{
+    if (ev.__stopImmediate) return;
+    var snapType = snapshot[i];
+    var snapCallbackId = snapshot[i + 1];
+    var snapCapture = !!snapshot[i + 2];
+    var snapOnce = !!snapshot[i + 3];
+    var snapPassive = !!snapshot[i + 4];
+    if (evListenerPresent(list, snapType, snapCallbackId, snapCapture)) {{
+      var snapListener = evCallbackLookup(currentTarget, snapCallbackId);
+      if (!snapListener) {{
+        i = i + 5;
+        continue;
+      }}
+      ev.__inPassive = snapPassive;
+      if (snapOnce) evRemoveListenerRecord(currentTarget, snapType, snapCallbackId, snapCapture);
+      evInvokeListener(currentTarget, snapListener, ev);
+      ev.__inPassive = false;
+    }}
+    i = i + 5;
+  }}
+  if (!capturePhase) {{
+    if (typeof currentTarget["on" + ev.type] === "function" && !ev.__stopImmediate) currentTarget["on" + ev.type](ev);
+  }}
+}}
+function evDispatchCapture(node, target, ev) {{
+  if (!node) return;
+  var parent = node.parentNode;
+  if (parent) evDispatchCapture(parent, target, ev);
+  if (node !== target && !ev.__stopped) {{
+    ev.eventPhase = Event.CAPTURING_PHASE;
+    ev.currentTarget = node;
+    ev.__stopImmediate = false;
+    evDispatchListenersForTarget(node, ev, true);
+  }}
+}}
+function bridgeAddEventListener(target, type, listener, options) {{
+  if (!type || !listener) return;
+  var opts = evNormalizeListenerOptions(options);
+  var list = evListenerList(target, true);
+  var callbacks = evListenerCallbacks(target, true);
+  var callbackId = evCallbackId(listener);
+  callbacks["" + callbackId] = listener;
+  var i = 0;
+  var normalizedType = "" + type;
+  while (i + 4 < list.length) {{
+    if (evListenerEqualsAt(list, i, normalizedType, callbackId, opts.capture)) return;
+    i = i + 5;
+  }}
+  bridgeArrayPush(list, normalizedType);
+  bridgeArrayPush(list, callbackId);
+  bridgeArrayPush(list, !!opts.capture);
+  bridgeArrayPush(list, !!opts.once);
+  bridgeArrayPush(list, !!opts.passive);
+}}
+function bridgeRemoveEventListener(target, type, listener, options) {{
+  if (!type || !listener) return;
+  var opts = evNormalizeListenerOptions(options);
+  var list = evListenerList(target, false);
+  if (!list) return;
+  var callbackId = listener.__bridgeEventCallbackId || 0;
+  if (!callbackId) return;
+  var i = 0;
+  var normalizedType = "" + type;
+  while (i + 4 < list.length) {{
+    if (evListenerEqualsAt(list, i, normalizedType, callbackId, opts.capture)) {{
+      list[i] = null;
+      list[i + 1] = 0;
+      list[i + 2] = false;
+      list[i + 3] = false;
+      list[i + 4] = false;
+      return;
+    }}
+    i = i + 5;
+  }}
+}}
+__bridgeEventTargetProto.addEventListener = function(type, listener) {{
+  return bridgeAddEventListener(this, type, listener, arguments.length > 2 ? arguments[2] : null);
+}};
+__bridgeEventTargetProto.removeEventListener = function(type, listener) {{
+  return bridgeRemoveEventListener(this, type, listener, arguments.length > 2 ? arguments[2] : null);
+}};
+function bridgeDispatchEvent(target, ev) {{
+  if (!ev || !ev.type) return true;
+  ev.target = target;
+  ev.currentTarget = null;
+  ev.defaultPrevented = false;
+  ev.__stopped = false;
+  ev.__stopImmediate = false;
+  ev.__inPassive = false;
+  ev.__path = null;
+  evDispatchCapture(target, target, ev);
+
+  if (!ev.__stopped) {{
+    ev.eventPhase = Event.AT_TARGET;
+    ev.currentTarget = target;
+    ev.__stopImmediate = false;
+    evDispatchListenersForTarget(target, ev, true);
+    if (!ev.__stopImmediate) {{
+      ev.__stopImmediate = false;
+      evDispatchListenersForTarget(target, ev, false);
+    }}
+  }}
+
+  if (ev.bubbles && !ev.__stopped) {{
+    var bubbleTarget = target.parentNode;
+    while (bubbleTarget) {{
+      if (ev.__stopped) break;
+      ev.eventPhase = Event.BUBBLING_PHASE;
+      ev.currentTarget = bubbleTarget;
+      ev.__stopImmediate = false;
+      evDispatchListenersForTarget(bubbleTarget, ev, false);
+      bubbleTarget = bubbleTarget.parentNode;
+    }}
+  }}
+
+  ev.eventPhase = Event.NONE;
+  ev.currentTarget = null;
+  return !ev.defaultPrevented;
+}}
+function bridgeBindDispatchEvent(target) {{
+  return function(ev) {{
+    return bridgeDispatchEvent(target, ev);
+  }};
+}}
+function bridgeBindAddEventListener(target) {{
+  return function(type, listener, options) {{
+    return bridgeAddEventListener(target, type, listener, options);
+  }};
+}}
+function bridgeBindRemoveEventListener(target) {{
+  return function(type, listener, options) {{
+    return bridgeRemoveEventListener(target, type, listener, options);
+  }};
+}}
+__bridgeEventTargetProto.dispatchEvent = function(ev) {{
+  return bridgeDispatchEvent(this, ev);
+}};
 
 var __bridgeNodeProto = {{
   appendChild: function(child) {{
@@ -614,7 +979,7 @@ var __bridgeNodeProto = {{
     var arr = [];
     var n = bridgeWrapNode($bridge_firstChild(this.__h), __bridgeNodeProto);
     while (n) {{
-      arr.push(n);
+      bridgeArrayPush(arr, n);
       n = bridgeWrapNode($bridge_nextSibling(n.__h), __bridgeNodeProto);
     }}
     return arr;
@@ -710,6 +1075,12 @@ var __bridgeNodeProto = {{
   }}
 }};
 __bridgeNodeProto.__proto__ = __bridgeEventTargetProto;
+Object.defineProperty(__bridgeNodeProto, "__proto__", {{
+  get: function() {{ return this.__bridgeProto || null; }},
+  set: function(v) {{
+    this.__bridgeProto = v;
+  }}
+}});
 Object.defineProperty(__bridgeNodeProto, "textContent", {{
   get: function() {{ return $bridge_getTextContent(this.__h); }},
   set: function(value) {{ $bridge_setTextContent(this.__h, value); }}
@@ -735,6 +1106,12 @@ Object.defineProperty(__bridgeNodeProto, "firstChild", {{
 }});
 Object.defineProperty(__bridgeNodeProto, "lastChild", {{
   get: function() {{ return bridgeWrapNode($bridge_lastChild(this.__h), __bridgeNodeProto); }}
+}});
+Object.defineProperty(__bridgeNodeProto, "childNodes", {{
+  get: function() {{ return this.getChildNodes(); }}
+}});
+Object.defineProperty(__bridgeNodeProto, "nodeType", {{
+  get: function() {{ return this.getNodeType(); }}
 }});
 
 var __bridgeElementProto = {{
@@ -804,7 +1181,7 @@ var __bridgeElementProto = {{
     var arr = [];
     var n = bridgeWrapNode($bridge_firstChild(this.__h), __bridgeNodeProto);
     while (n) {{
-      if ($bridge_isElement(n.__h)) arr.push(bridgeWrapNode(n.__h, __bridgeElementProto));
+      if ($bridge_isElement(n.__h)) bridgeArrayPush(arr, bridgeWrapNode(n.__h, __bridgeElementProto));
       n = bridgeWrapNode($bridge_nextSibling(n.__h), __bridgeNodeProto);
     }}
     return arr;
@@ -840,6 +1217,30 @@ var __bridgeElementProto = {{
       n = bridgeWrapNode($bridge_previousSibling(n.__h), __bridgeNodeProto);
     }}
     return null;
+  }},
+  matches: function(selector) {{
+    return $bridge_matches(this.__h, selector);
+  }},
+  closest: function(selector) {{
+    var n = this;
+    while (n) {{
+      if ($bridge_isElement(n.__h) && $bridge_matches(n.__h, selector)) return n;
+      n = n.parentElement;
+    }}
+    return null;
+  }},
+  querySelectorAll: function(selector) {{
+    return bridgeCollectMatches(this, selector, false);
+  }},
+  querySelector: function(selector) {{
+    var arr = bridgeCollectMatches(this, selector, false);
+    return arr.length > 0 ? arr[0] : null;
+  }},
+  getElementsByClassName: function(className) {{
+    return bridgeCollectMatches(this, "." + className, false);
+  }},
+  getElementsByTagName: function(tagName) {{
+    return bridgeCollectMatches(this, tagName, false);
   }},
   insertAdjacentElement: function(position, element) {{
     var pos = (position || "").toLowerCase();
@@ -887,6 +1288,37 @@ Object.defineProperty(__bridgeElementProto, "classList", {{
       toggle: function(name) {{ return self.toggleClass(name); }},
       contains: function(name) {{ return self.hasClass(name); }},
       toString: function() {{ return self.getClassName(); }}
+    }};
+  }}
+}});
+Object.defineProperty(__bridgeElementProto, "tagName", {{
+  get: function() {{ return this.getTagName(); }}
+}});
+Object.defineProperty(__bridgeElementProto, "nodeName", {{
+  get: function() {{ return this.getTagName(); }}
+}});
+Object.defineProperty(__bridgeElementProto, "children", {{
+  get: function() {{ return this.getChildren(); }}
+}});
+Object.defineProperty(__bridgeElementProto, "firstElementChild", {{
+  get: function() {{ return this.getFirstElementChild(); }}
+}});
+Object.defineProperty(__bridgeElementProto, "lastElementChild", {{
+  get: function() {{ return this.getLastElementChild(); }}
+}});
+Object.defineProperty(__bridgeElementProto, "nextElementSibling", {{
+  get: function() {{ return this.getNextElementSibling(); }}
+}});
+Object.defineProperty(__bridgeElementProto, "previousElementSibling", {{
+  get: function() {{ return this.getPreviousElementSibling(); }}
+}});
+Object.defineProperty(__bridgeElementProto, "dataset", {{
+  get: function() {{
+    var self = this;
+    return {{
+      get: function(name) {{ return self.getData(name); }},
+      set: function(name, value) {{ self.setData(name, value); }},
+      remove: function(name) {{ self.removeData(name); }}
     }};
   }}
 }});
@@ -939,6 +1371,45 @@ function bridgeNodeFromArg(arg) {{
   return bridgeWrapNode($bridge_createTextNode("" + arg), __bridgeTextProto);
 }}
 
+function bridgeCollectMatches(rootNode, selector, includeRoot) {{
+  var arr = [];
+  if (!rootNode || !rootNode.__h) return arr;
+  var stack = [rootNode];
+  var rootHandle = rootNode.__h;
+  while (stack.length) {{
+    var node = stack.pop();
+    if (!node || !node.__h) continue;
+    var isRoot = (node.__h === rootHandle);
+    if ((includeRoot || !isRoot) && $bridge_isElement(node.__h) && $bridge_matches(node.__h, selector)) {{
+      bridgeArrayPush(arr, bridgeWrapNode(node.__h, __bridgeElementProto));
+    }}
+    var child = bridgeWrapNode($bridge_firstChild(node.__h), __bridgeNodeProto);
+    var revChildren = [];
+    while (child) {{
+      bridgeArrayPush(revChildren, child);
+      child = bridgeWrapNode($bridge_nextSibling(child.__h), __bridgeNodeProto);
+    }}
+    var i = revChildren.length - 1;
+    while (i >= 0) {{
+      bridgeArrayPush(stack, revChildren[i]);
+      i = i - 1;
+    }}
+  }}
+  return arr;
+}}
+
+function bridgeFirstMatch(rootNode, selector, includeRoot) {{
+  var arr = bridgeCollectMatches(rootNode, selector, includeRoot);
+  return arr.length > 0 ? arr[0] : null;
+}}
+
+function bridgeDocumentRoot(docObj) {{
+  if (docObj && docObj.body && docObj.body.__h) return docObj.body;
+  var html = bridgeWrapNode($bridge_querySelector("html"), __bridgeElementProto);
+  if (html && html.__h) return html;
+  return null;
+}}
+
 // Maintain stable wrapper identity per host node handle so expando properties
 // survive across repeated bridgeWrapNode(...) calls.
 var __bridgeNodeCache = {{}};
@@ -949,9 +1420,27 @@ function bridgeWrapNode(handle, protoObj) {{
   var node = __bridgeNodeCache[key];
   if (!node) {{
     node = {{ __h: handle }};
+    node.__bridgeProto = protoObj || __bridgeElementProto;
+    node.addEventListener = bridgeBindAddEventListener(node);
+    node.removeEventListener = bridgeBindRemoveEventListener(node);
+    node.dispatchEvent = bridgeBindDispatchEvent(node);
     node.__proto__ = protoObj || __bridgeElementProto;
+    try {{
+      Object.defineProperty(node, "__proto__", {{
+        value: node.__bridgeProto,
+        writable: true,
+        configurable: true
+      }});
+    }} catch (_e) {{}}
     __bridgeNodeCache[key] = node;
+  }} else if (protoObj && node.__bridgeProto !== protoObj) {{
+    node.__bridgeProto = protoObj;
+    node.__proto__ = protoObj;
+    try {{ node.__proto__ = protoObj; }} catch (_e2) {{}}
   }}
+  if (!node.addEventListener) node.addEventListener = bridgeBindAddEventListener(node);
+  if (!node.removeEventListener) node.removeEventListener = bridgeBindRemoveEventListener(node);
+  if (!node.dispatchEvent) node.dispatchEvent = bridgeBindDispatchEvent(node);
   return node;
 }}
 
@@ -962,8 +1451,26 @@ var __bridgeDocumentProto = {{
   querySelector: function(selector) {{
     return bridgeWrapNode($bridge_querySelector(selector), __bridgeElementProto);
   }},
+  querySelectorAll: function(selector) {{
+    var root = bridgeDocumentRoot(this);
+    if (!root) return [];
+    return bridgeCollectMatches(root, selector, true);
+  }},
+  getElementsByClassName: function(className) {{
+    var root = bridgeDocumentRoot(this);
+    if (!root) return [];
+    return bridgeCollectMatches(root, "." + className, true);
+  }},
+  getElementsByTagName: function(tagName) {{
+    var root = bridgeDocumentRoot(this);
+    if (!root) return [];
+    return bridgeCollectMatches(root, tagName, true);
+  }},
   createElement: function(tag) {{
     return bridgeWrapNode($bridge_createElement(tag), bridgeProtoForTag(tag));
+  }},
+  createElementNS: function(namespaceUri, qualifiedName) {{
+    return this.createElement(qualifiedName);
   }},
   createTextNode: function(text) {{
     return bridgeWrapNode($bridge_createTextNode(text), __bridgeTextProto);
@@ -980,8 +1487,18 @@ __bridgeDocumentProto.__proto__ = __bridgeNodeProto;
 Object.defineProperty(__bridgeDocumentProto, "body", {{
   get: function() {{ return bridgeWrapNode($bridge_getBody(), __bridgeHTMLBodyElementProto); }}
 }});
+Object.defineProperty(__bridgeDocumentProto, "documentElement", {{
+  get: function() {{ return bridgeWrapNode($bridge_querySelector("html"), __bridgeElementProto); }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "head", {{
+  get: function() {{ return bridgeWrapNode($bridge_querySelector("head"), __bridgeElementProto); }}
+}});
 
-var EventTarget = function EventTarget() {{}};
+var EventTarget = function EventTarget() {{
+  this.addEventListener = bridgeBindAddEventListener(this);
+  this.removeEventListener = bridgeBindRemoveEventListener(this);
+  this.dispatchEvent = bridgeBindDispatchEvent(this);
+}};
 EventTarget.prototype = __bridgeEventTargetProto;
 var Node = function Node() {{}};
 Node.prototype = __bridgeNodeProto;
@@ -1017,7 +1534,18 @@ var Comment = function Comment() {{}};
 Comment.prototype = __bridgeCommentProto;
 
 var document = {{}};
+document.__bridgeProto = __bridgeDocumentProto;
+document.addEventListener = bridgeBindAddEventListener(document);
+document.removeEventListener = bridgeBindRemoveEventListener(document);
+document.dispatchEvent = bridgeBindDispatchEvent(document);
 document.__proto__ = __bridgeDocumentProto;
+try {{
+  Object.defineProperty(document, "__proto__", {{
+    value: __bridgeDocumentProto,
+    writable: true,
+    configurable: true
+  }});
+}} catch (_e3) {{}}
 """
             for script in scripts do
                 try
@@ -1061,6 +1589,8 @@ document.__proto__ = __bridgeDocumentProto;
             Js.Compile.Compile.setDomSetTextContentHandler None
             Js.Compile.Compile.setDomSetInnerHtmlHandler None
             Js.Compile.Compile.setDomQuerySelectorHandler None
+            Js.Compile.Compile.setDomMatchesHandler None
+            Js.Compile.Compile.setDomQuerySelectorAllNthHandler None
 
 /// Parse HTML and set up live DOM + stylesheet
 let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
@@ -1630,11 +2160,12 @@ let main argv =
         let state = createBrowserState width height
         state.Callbacks <- makeChromeCallbacks state
 
-        navigate state url
-
-        // Initial render (triggers async image loading)
-        updateContent state width height
+        let controlMode = argv |> Array.exists (fun a -> a = "--control")
         let window = App.Sim.SimWindow.SimWindow(width, height)
+        let mutable pendingNavigate : string option = None
+        let performNavigate (nextUrl: string) =
+            navigate state nextUrl
+            updateContent state width height
         let renderFrame label =
             let scrollY = float (state.ContentScroll.Offset.Peek())
             let zoom = state.ZoomLevel
@@ -1657,9 +2188,9 @@ let main argv =
                 let m = Matrix3x2.multiply (Matrix3x2.scale zoom zoom) (Matrix3x2.translate 0.0 (-scrollY))
                 [ Clear Color.white; Group(m, 1.0, state.ContentCmds) ])
             App.Sim.ImageCompare.writePngToBytes fb)
-        controlServer.NavigateHandler <- Some (fun url ->
-            navigate state url
-            updateContent state width height)
+        // Ack navigate quickly; perform expensive page load in the control loop.
+        controlServer.NavigateHandler <- Some (fun nextUrl ->
+            pendingNavigate <- Some nextUrl)
         controlServer.GetUrlHandler <- Some (fun () -> state.History.Current)
         controlServer.GetHtmlHandler <- Some (fun () -> state.CurrentHtml)
         controlServer.GetCssHandler <- Some (fun () -> state.CurrentCss)
@@ -1679,50 +2210,62 @@ let main argv =
             clicked)
         let mutable controlRunning = true
         controlServer.ExitHandler <- Some (fun () -> controlRunning <- false)
+        // Start control FIFOs before expensive compile/layout work.
         controlServer.Start()
 
-        // Render (sync mode ensures images are loaded during paint)
-        let _fb0 = renderFrame "initial"
-
-        // Process optional scroll commands
-        let mutable scrollSteps = 0
-        match argv |> Array.tryFindIndex (fun a -> a = "--scroll") with
-        | Some i when i + 1 < argv.Length ->
-            scrollSteps <- int argv.[i + 1]
-        | _ -> ()
-
-        for step = 1 to scrollSteps do
-            let curOffset = state.ContentScroll.Offset.Peek()
-            let newOffset = curOffset + 200.0f
-            let maxScroll = max 0.0f (float32 (state.ContentHeight * state.ZoomLevel) - float32 height)
-            state.ContentScroll.Offset.Value <- min newOffset maxScroll
-            renderFrame (sprintf "scroll%d" step) |> ignore
-
-        // Process optional click commands
-        let clicks =
-            argv |> Array.toList
-            |> List.choose (fun a ->
-                if a.Contains(",") then
-                    let parts = a.Split(',')
-                    match System.Double.TryParse(parts.[0]), System.Double.TryParse(parts.[1]) with
-                    | (true, x), (true, y) -> Some (x, y)
-                    | _ -> None
-                else None)
-
-        for (cx, cy) in clicks do
-            eprintfn "[browse] Click at (%.0f, %.0f)" cx cy
-            if clickContentAt state cx cy then
-                updateContent state width height
-                renderFrame (sprintf "click-%.0f-%.0f" cx cy) |> ignore
-            else
-                eprintfn "[browse] No link at click position"
-
-        let controlMode = argv |> Array.exists (fun a -> a = "--control")
         if controlMode then
             eprintfn "[browse-control] active at %s / %s" controlServer.InPath (controlServer.InPath + "-resp")
+            pendingNavigate <- Some url
             while controlRunning do
+                match pendingNavigate with
+                | Some nextUrl ->
+                    pendingNavigate <- None
+                    performNavigate nextUrl
+                | None -> ()
                 controlServer.ProcessCommands()
+                match pendingNavigate with
+                | Some nextUrl ->
+                    pendingNavigate <- None
+                    performNavigate nextUrl
+                | None -> ()
                 Threading.Thread.Sleep(10)
+        else
+            performNavigate url
+            // Render (sync mode ensures images are loaded during paint)
+            let _fb0 = renderFrame "initial"
+
+            // Process optional scroll commands
+            let mutable scrollSteps = 0
+            match argv |> Array.tryFindIndex (fun a -> a = "--scroll") with
+            | Some i when i + 1 < argv.Length ->
+                scrollSteps <- int argv.[i + 1]
+            | _ -> ()
+
+            for step = 1 to scrollSteps do
+                let curOffset = state.ContentScroll.Offset.Peek()
+                let newOffset = curOffset + 200.0f
+                let maxScroll = max 0.0f (float32 (state.ContentHeight * state.ZoomLevel) - float32 height)
+                state.ContentScroll.Offset.Value <- min newOffset maxScroll
+                renderFrame (sprintf "scroll%d" step) |> ignore
+
+            // Process optional click commands
+            let clicks =
+                argv |> Array.toList
+                |> List.choose (fun a ->
+                    if a.Contains(",") then
+                        let parts = a.Split(',')
+                        match System.Double.TryParse(parts.[0]), System.Double.TryParse(parts.[1]) with
+                        | (true, x), (true, y) -> Some (x, y)
+                        | _ -> None
+                    else None)
+
+            for (cx, cy) in clicks do
+                eprintfn "[browse] Click at (%.0f, %.0f)" cx cy
+                if clickContentAt state cx cy then
+                    updateContent state width height
+                    renderFrame (sprintf "click-%.0f-%.0f" cx cy) |> ignore
+                else
+                    eprintfn "[browse] No link at click position"
 
         (controlServer :> System.IDisposable).Dispose()
         0

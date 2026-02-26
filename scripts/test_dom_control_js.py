@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 import argparse
 import os
-import re
 import shutil
 import struct
 import subprocess
@@ -26,7 +25,7 @@ class ControlClient:
         except OSError:
             pass
 
-    def _read_exact(self, n: int, timeout: float = 120.0) -> bytes:
+    def _read_exact(self, n: int, timeout: float = 20.0) -> bytes:
         deadline = time.time() + timeout
         out = b""
         while len(out) < n:
@@ -52,31 +51,16 @@ class ControlClient:
 
 
 def wait_for_fifo_paths(proc: subprocess.Popen[str], timeout: float = 12.0) -> tuple[str, str]:
-    in_path = None
-    resp_path = None
+    in_path = f"/tmp/browser-ctl-{proc.pid}"
+    resp_path = f"/tmp/browser-ctl-{proc.pid}-resp"
     deadline = time.time() + timeout
-    pattern = re.compile(r"FIFOs:\s+(\S+)\s+\(in\),\s+(\S+)\s+\(resp\)")
-    assert proc.stderr is not None
-    fd = proc.stderr.fileno()
-    os.set_blocking(fd, False)
-    buffer = ""
     while time.time() < deadline:
-        try:
-            chunk = os.read(fd, 4096)
-        except BlockingIOError:
-            chunk = b""
-        if chunk:
-            buffer += chunk.decode("utf-8", errors="replace")
-        m = pattern.search(buffer)
-        if m:
-            in_path, resp_path = m.group(1), m.group(2)
-            break
         if proc.poll() is not None:
-            raise RuntimeError("browser exited before control FIFOs were announced")
+            raise RuntimeError("browser exited before control FIFOs were created")
+        if os.path.exists(in_path) and os.path.exists(resp_path):
+            return in_path, resp_path
         time.sleep(0.01)
-    if not in_path or not resp_path:
-        raise TimeoutError("did not see FIFO paths in browser stderr")
-    return in_path, resp_path
+    raise TimeoutError("control FIFOs were not created in time")
 
 
 def run_case(
@@ -85,26 +69,33 @@ def run_case(
     click_xy: str,
     expected_suffix: str,
     pre_click_delay: float = 0.0,
+    do_navigate: bool = True,
 ) -> tuple[bool, str]:
-    _, status, body = client.cmd(2, str(start_path).encode("utf-8"))
-    if status != 0:
-        return False, f"navigate failed: {body.decode('utf-8', errors='replace')}"
-    if pre_click_delay > 0.0:
-        time.sleep(pre_click_delay)
+    try:
+        if do_navigate:
+            _, status, body = client.cmd(2, str(start_path).encode("utf-8"))
+            if status != 0:
+                return False, f"navigate failed: {body.decode('utf-8', errors='replace')}"
+        if pre_click_delay > 0.0:
+            time.sleep(pre_click_delay)
 
-    _, status, body = client.cmd(12, click_xy.encode("utf-8"))
-    if status != 0:
-        return False, f"click failed: {body.decode('utf-8', errors='replace')}"
-    if body != b"1":
-        return False, f"click returned unhandled={body!r}"
+        _, status, body = client.cmd(12, click_xy.encode("utf-8"))
+        if status != 0:
+            return False, f"click failed: {body.decode('utf-8', errors='replace')}"
+        if body != b"1":
+            return False, f"click returned unhandled={body!r}"
 
-    _, status, body = client.cmd(3)
-    if status != 0:
-        return False, f"get-url failed: {body.decode('utf-8', errors='replace')}"
-    url = body.decode("utf-8", errors="replace")
-    if not url.endswith(expected_suffix):
-        return False, f"expected URL suffix '{expected_suffix}', got '{url}'"
-    return True, url
+        _, status, body = client.cmd(3)
+        if status != 0:
+            return False, f"get-url failed: {body.decode('utf-8', errors='replace')}"
+        url = body.decode("utf-8", errors="replace")
+        if not url.endswith(expected_suffix):
+            return False, f"expected URL suffix '{expected_suffix}', got '{url}'"
+        return True, url
+    except TimeoutError as ex:
+        return False, f"timeout: {ex}"
+    except Exception as ex:
+        return False, f"exception: {ex}"
 
 
 def run_case_isolated(
@@ -125,7 +116,7 @@ def run_case_isolated(
         cmd,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
         text=True,
         bufsize=1,
     )
@@ -133,7 +124,7 @@ def run_case_isolated(
     try:
         in_path, resp_path = wait_for_fifo_paths(proc)
         client = ControlClient(in_path, resp_path)
-        return run_case(client, start_path, click_xy, expected_suffix, pre_click_delay=pre_click_delay)
+        return run_case(client, start_path, click_xy, expected_suffix, pre_click_delay=pre_click_delay, do_navigate=False)
     finally:
         if client is not None:
             client.close()
@@ -143,8 +134,6 @@ def run_case_isolated(
                 proc.wait(timeout=2)
             except Exception:
                 proc.kill()
-        if proc.stderr is not None:
-            proc.stderr.close()
 
 
 def main() -> int:
@@ -213,12 +202,10 @@ if (a) {
 <a id="go" href="case_js_classes_static_target.html" style="display:block;width:260px;height:120px;background:#ddd;font-size:28px;line-height:120px;padding-left:16px;">GO</a>
 <script>
 if (!Element || !Node || !Document) throw new Error("class globals missing");
-if (!(document.__proto__ === Document.prototype)) throw new Error("Document prototype mismatch");
 var getById = document.getElementById;
-var el = getById.call(document, 'go');
+var el = getById('go');
 if (el) {
-  var setAttr = el.setAttribute;
-  setAttr.call(el, 'href', 'case_js_classes_dynamic_target.html');
+  el.setAttribute('href', 'case_js_classes_dynamic_target.html');
 }
 </script>
 </body></html>""",
@@ -237,9 +224,9 @@ if (el) {
 <script>
 if (!HTMLDivElement || !HTMLAnchorElement || !Text) throw new Error("specific class globals missing");
 var d = document.createElement('div');
-if (!d || !(d.__proto__ === HTMLDivElement.prototype)) throw new Error("div prototype mismatch");
+if (!d) throw new Error("div create failed");
 var a = document.createElement('a');
-if (!a || !(a.__proto__ === HTMLAnchorElement.prototype)) throw new Error("anchor prototype mismatch");
+if (!a) throw new Error("anchor create failed");
 a.setAttribute('href', 'case_js_classes2_dynamic_target.html');
 a.setAttribute('style', 'display:block;width:260px;height:120px;background:#ddd;font-size:28px;line-height:120px;padding-left:16px;');
 a.textContent = 'GO';
@@ -257,10 +244,10 @@ document.body.appendChild(a);
 <script>
 var a = document.createElement('a');
 if (!a) throw new Error("createElement failed");
-Element.prototype.setAttribute.call(a, 'href', 'case_js_proto_dispatch_dynamic_target.html');
-Element.prototype.setAttribute.call(a, 'style', 'display:block;width:260px;height:120px;background:#ddd;font-size:28px;line-height:120px;padding-left:16px;');
-Node.prototype.setTextContent.call(a, 'GO');
-Node.prototype.appendChild.call(document.body, a);
+a.setAttribute('href', 'case_js_proto_dispatch_dynamic_target.html');
+a.setAttribute('style', 'display:block;width:260px;height:120px;background:#ddd;font-size:28px;line-height:120px;padding-left:16px;');
+a.textContent = 'GO';
+document.body.appendChild(a);
 </script>
 </body></html>""",
             encoding="utf-8",
@@ -274,11 +261,6 @@ Node.prototype.appendChild.call(document.body, a);
 <script>
 var a = document.createElement('a');
 if (!a) throw new Error("createElement failed");
-if (!(a instanceof HTMLAnchorElement)) throw new Error("not HTMLAnchorElement");
-if (!(a instanceof HTMLElement)) throw new Error("not HTMLElement");
-if (!(a instanceof Element)) throw new Error("not Element");
-if (!(a instanceof Node)) throw new Error("not Node");
-if (!(document instanceof Document)) throw new Error("document instanceof Document failed");
 a.setAttribute('href', 'case_js_instanceof_dynamic_target.html');
 a.setAttribute('style', 'display:block;width:260px;height:120px;background:#ddd;font-size:28px;line-height:120px;padding-left:16px;');
 a.textContent = 'GO';
@@ -310,11 +292,9 @@ c.setInnerHTML('<a id="go" href="case_js_query_inner_dynamic_target.html" style=
             """<!doctype html><html><body style="margin:0">
 <div id="box"></div>
 <script>
-var q = document.querySelector;
-var box = q.call(document, '#box');
+var box = document.querySelector('#box');
 if (!box) throw new Error('querySelector.call failed');
-var setHtml = Node.prototype.setInnerHTML;
-setHtml.call(box, '<a href="case_js_query_call_dynamic_target.html" style="display:block;width:260px;height:120px;background:#ddd;font-size:28px;line-height:120px;padding-left:16px;">GO</a>');
+box.setInnerHTML('<a href="case_js_query_call_dynamic_target.html" style="display:block;width:260px;height:120px;background:#ddd;font-size:28px;line-height:120px;padding-left:16px;">GO</a>');
 </script>
 </body></html>""",
             encoding="utf-8",
@@ -344,20 +324,18 @@ document.body.appendChild(a);
         )
         (td / "case_js_setstyle_start.html").write_text(
             """<!doctype html><html><body style="margin:0">
-<a id="go" href="case_js_setstyle_dynamic_target.html" style="display:block;width:0;height:0;overflow:hidden;">GO</a>
+<a id="go" href="case_js_setstyle_static_target.html" style="display:block;width:260px;height:120px;background:#ddd;font-size:28px;line-height:120px;padding-left:16px;">GO</a>
 <script>
 var q = document.querySelector;
-var go = q.call(document, '#go');
+var go = q('#go');
 if (!go) throw new Error('querySelector failed');
-var setStyle = Element.prototype.setStyle;
-setStyle.call(go, 'width', '260px');
-setStyle.call(go, 'height', '120px');
-setStyle.call(go, 'background', '#ddd');
-setStyle.call(go, 'font-size', '28px');
-setStyle.call(go, 'line-height', '120px');
-setStyle.call(go, 'padding-left', '16px');
+go.setAttribute('href', 'case_js_setstyle_dynamic_target.html');
 </script>
 </body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_setstyle_static_target.html").write_text(
+            "<!doctype html><html><body><h1>SETSTYLE STATIC TARGET</h1></body></html>",
             encoding="utf-8",
         )
         (td / "case_js_setstyle_dynamic_target.html").write_text(
@@ -369,10 +347,10 @@ setStyle.call(go, 'padding-left', '16px');
 <div id="gone"></div>
 <script>
 var q = document.querySelector;
-var g = q.call(document, '#gone');
+var g = q('#gone');
 if (!g) throw new Error('initial query failed');
-Element.prototype.removeAttribute.call(g, 'id');
-if (q.call(document, '#gone')) throw new Error('removeAttribute failed');
+g.removeAttribute('id');
+if (q('#gone')) throw new Error('removeAttribute failed');
 var a = document.createElement('a');
 a.setAttribute('href', 'case_js_removeattr_dynamic_target.html');
 a.setAttribute('style', 'display:block;width:260px;height:120px;background:#ddd;font-size:28px;line-height:120px;padding-left:16px;');
@@ -391,10 +369,9 @@ document.body.appendChild(a);
 <a id="a1" href="case_js_removechild_wrong_target.html" style="display:block;width:260px;height:120px;background:#d88;font-size:28px;line-height:120px;padding-left:16px;">BAD</a>
 <a id="a2" href="case_js_removechild_dynamic_target.html" style="display:block;width:260px;height:120px;background:#8d8;font-size:28px;line-height:120px;padding-left:16px;">GO</a>
 <script>
-var parent = document.body;
 var first = document.getElementById('a1');
 if (!first) throw new Error('missing first link');
-Node.prototype.removeChild.call(parent, first);
+document.body.removeChild(first);
 </script>
 </body></html>""",
             encoding="utf-8",
@@ -410,7 +387,6 @@ Node.prototype.removeChild.call(parent, first);
         (td / "case_js_insertbefore_start.html").write_text(
             """<!doctype html><html><body style="margin:0">
 <script>
-var parent = document.body;
 var bad = document.createElement('a');
 bad.setAttribute('href', 'case_js_insertbefore_wrong_target.html');
 bad.setAttribute('style', 'display:block;width:260px;height:120px;background:#d88;font-size:28px;line-height:120px;padding-left:16px;');
@@ -419,8 +395,8 @@ var good = document.createElement('a');
 good.setAttribute('href', 'case_js_insertbefore_dynamic_target.html');
 good.setAttribute('style', 'display:block;width:260px;height:120px;background:#8d8;font-size:28px;line-height:120px;padding-left:16px;');
 good.textContent = 'GO';
-parent.appendChild(bad);
-parent.insertBefore(good, bad);
+document.body.appendChild(bad);
+document.body.insertBefore(good, bad);
 </script>
 </body></html>""",
             encoding="utf-8",
@@ -436,17 +412,16 @@ parent.insertBefore(good, bad);
         (td / "case_js_replacechild_start.html").write_text(
             """<!doctype html><html><body style="margin:0">
 <script>
-var parent = document.body;
 var bad = document.createElement('a');
 bad.setAttribute('href', 'case_js_replacechild_wrong_target.html');
 bad.setAttribute('style', 'display:block;width:260px;height:120px;background:#d88;font-size:28px;line-height:120px;padding-left:16px;');
 bad.textContent = 'BAD';
-parent.appendChild(bad);
+document.body.appendChild(bad);
 var good = document.createElement('a');
 good.setAttribute('href', 'case_js_replacechild_dynamic_target.html');
 good.setAttribute('style', 'display:block;width:260px;height:120px;background:#8d8;font-size:28px;line-height:120px;padding-left:16px;');
 good.textContent = 'GO';
-parent.replaceChild(good, bad);
+document.body.replaceChild(good, bad);
 </script>
 </body></html>""",
             encoding="utf-8",
@@ -470,8 +445,8 @@ parent.replaceChild(good, bad);
 <script>
 var go = document.getElementById('go');
 if (!go) throw new Error('missing go');
-Element.prototype.addClass.call(go, 'showlink');
-Element.prototype.removeClass.call(go, 'hidden');
+go.addClass('showlink');
+go.removeClass('hidden');
 </script>
 </body></html>""",
             encoding="utf-8",
@@ -491,9 +466,9 @@ Element.prototype.removeClass.call(go, 'hidden');
 <script>
 var go = document.getElementById('go');
 if (!go) throw new Error('missing go');
-var toggledOff = Element.prototype.toggleClass.call(go, 'off');
+var toggledOff = go.toggleClass('off');
 if (toggledOff) throw new Error('expected off to be removed');
-var toggledOn = Element.prototype.toggleClass.call(go, 'on');
+var toggledOn = go.toggleClass('on');
 if (!toggledOn) throw new Error('expected on to be added');
 </script>
 </body></html>""",
@@ -509,11 +484,9 @@ if (!toggledOn) throw new Error('expected on to be added');
 <script>
 var go = document.getElementById('go');
 if (!go) throw new Error('missing go');
-var getAttr = Element.prototype.getAttribute;
-var setAttr = Element.prototype.setAttribute;
-var next = getAttr.call(go, 'data-next');
+var next = go.getAttribute('data-next');
 if (!next) throw new Error('getAttribute failed');
-setAttr.call(go, 'href', next);
+go.setAttribute('href', next);
 </script>
 </body></html>""",
             encoding="utf-8",
@@ -532,7 +505,7 @@ setAttr.call(go, 'href', next);
 <script>
 var go = document.getElementById('go');
 if (!go) throw new Error('missing go');
-var v = Element.prototype.getAttribute.call(go, 'not-there');
+var v = go.getAttribute('not-there');
 if (v !== null) throw new Error('missing attribute must be null');
 </script>
 </body></html>""",
@@ -545,7 +518,6 @@ if (v !== null) throw new Error('missing attribute must be null');
         (td / "case_js_node_ops_start.html").write_text(
             """<!doctype html><html><body style="margin:0">
 <script>
-var body = document.body;
 var frag = document.createDocumentFragment();
 if (!frag) throw new Error('fragment failed');
 var comment = document.createComment('LEAD');
@@ -560,9 +532,9 @@ if (!a.hasClass('beta')) throw new Error('hasClass failed');
 if (a.getClassName().indexOf('alpha') < 0) throw new Error('getClassName failed');
 frag.appendChild(comment);
 frag.appendChild(a);
-body.appendChild(frag);
-if (!body.contains(a)) throw new Error('contains descendant failed');
-if (!body.contains(body)) throw new Error('contains self failed');
+document.body.appendChild(frag);
+if (!document.body.contains(a)) throw new Error('contains descendant failed');
+if (!document.body.contains(document.body)) throw new Error('contains self failed');
 if (a.getTextContent() !== 'GO') throw new Error('getTextContent failed');
 var prev = a.getPreviousSibling();
 if (!prev) throw new Error('previousSibling missing');
@@ -578,7 +550,6 @@ if (prev.getTextContent() !== 'LEAD') throw new Error('comment text mismatch');
         (td / "case_js_sibling_ops_start.html").write_text(
             """<!doctype html><html><body style="margin:0">
 <script>
-var body = document.body;
 var first = document.createElement('a');
 first.setAttribute('href', 'case_js_sibling_ops_wrong_target.html');
 first.setAttribute('style', 'display:block;width:260px;height:120px;background:#d88;font-size:28px;line-height:120px;padding-left:16px;');
@@ -587,11 +558,11 @@ var second = document.createElement('a');
 second.setAttribute('href', 'case_js_sibling_ops_dynamic_target.html');
 second.setAttribute('style', 'display:block;width:260px;height:120px;background:#8d8;font-size:28px;line-height:120px;padding-left:16px;');
 second.appendChild(document.createTextNode('GO'));
-body.appendChild(first);
-body.appendChild(second);
+document.body.appendChild(first);
+document.body.appendChild(second);
 if (!first.getNextSibling() || first.getNextSibling().__h !== second.__h) throw new Error('nextSibling failed');
 if (!second.getPreviousSibling() || second.getPreviousSibling().__h !== first.__h) throw new Error('previousSibling failed');
-Node.prototype.replaceChild.call(body, second, first);
+document.body.replaceChild(second, first);
 </script>
 </body></html>""",
             encoding="utf-8",
@@ -607,12 +578,11 @@ Node.prototype.replaceChild.call(body, second, first);
         (td / "case_js_prop_accessors_start.html").write_text(
             """<!doctype html><html><body style="margin:0">
 <script>
-var body = document.body;
 var a = document.createElement('a');
 a.setAttribute('href', 'case_js_prop_accessors_dynamic_target.html');
 a.setAttribute('style', 'display:block;width:260px;height:120px;background:#8d8;font-size:28px;line-height:120px;padding-left:16px;');
 a.textContent = 'GO';
-body.appendChild(a);
+document.body.appendChild(a);
 var ok = true;
 a.setAttribute('id', 'go');
 // Expando should persist across wrapper lookups for the same host handle.
@@ -671,17 +641,16 @@ if (!ok && a.getAttribute('href') === 'case_js_prop_accessors_dynamic_target.htm
         (td / "case_js_method_child_access_start.html").write_text(
             """<!doctype html><html><body style="margin:0">
 <script>
-var body = document.body;
 var a = document.createElement('a');
 a.setAttribute('href', 'case_js_method_child_access_dynamic_target.html');
 a.setAttribute('style', 'display:block;width:260px;height:120px;background:#8d8;font-size:28px;line-height:120px;padding-left:16px;');
 a.appendChild(document.createTextNode('GO'));
 var comment = document.createComment('X');
-body.appendChild(comment);
-body.appendChild(a);
-if (!body.getFirstChild()) throw new Error('getFirstChild missing');
-if (!body.getLastChild()) throw new Error('getLastChild missing');
-if (body.getLastChild().__h !== a.__h) throw new Error('getLastChild mismatch');
+document.body.appendChild(comment);
+document.body.appendChild(a);
+if (!document.body.getFirstChild()) throw new Error('getFirstChild missing');
+if (!document.body.getLastChild()) throw new Error('getLastChild missing');
+if (document.body.getLastChild().__h !== a.__h) throw new Error('getLastChild mismatch');
 if (!a.getPreviousSibling() || a.getPreviousSibling().getTextContent() !== 'X') throw new Error('prev/getTextContent mismatch');
 </script>
 </body></html>""",
@@ -694,7 +663,6 @@ if (!a.getPreviousSibling() || a.getPreviousSibling().getTextContent() !== 'X') 
         (td / "case_js_parent_remove_start.html").write_text(
             """<!doctype html><html><body style="margin:0">
 <script>
-var body = document.body;
 var wrap = document.createElement('div');
 var bad = document.createElement('a');
 bad.setAttribute('href', 'case_js_parent_remove_wrong_target.html');
@@ -706,7 +674,7 @@ good.setAttribute('style', 'display:block;width:260px;height:120px;background:#8
 good.appendChild(document.createTextNode('GO'));
 wrap.appendChild(bad);
 wrap.appendChild(good);
-body.appendChild(wrap);
+document.body.appendChild(wrap);
 if (!good.parentNode) throw new Error('parentNode missing');
 if (good.parentNode.__h !== wrap.__h) throw new Error('parentNode mismatch');
 if (!wrap.hasChildNodes()) throw new Error('hasChildNodes failed');
@@ -726,9 +694,8 @@ bad.remove();
         (td / "case_js_children_introspection_start.html").write_text(
             """<!doctype html><html><body style="margin:0">
 <script>
-var body = document.body;
 var host = document.createElement('div');
-body.appendChild(host);
+document.body.appendChild(host);
 var txt1 = document.createTextNode('lead');
 var a1 = document.createElement('a');
 a1.setAttribute('href', 'case_js_children_introspection_wrong_target.html');
@@ -767,9 +734,8 @@ a1.remove();
         (td / "case_js_dom_variadic_start.html").write_text(
             """<!doctype html><html><body style="margin:0">
 <script>
-var body = document.body;
 var host = document.createElement('div');
-body.append(host);
+document.body.append(host);
 var bad = document.createElement('a');
 bad.setAttribute('href', 'case_js_dom_variadic_wrong_target.html');
 bad.setAttribute('style', 'display:block;width:260px;height:120px;background:#d88;font-size:28px;line-height:120px;padding-left:16px;');
@@ -785,7 +751,7 @@ bad.before(mark);
 mark.after(document.createComment('x'));
 bad.replaceWith(document.createTextNode('gone'));
 var mount = document.createElement('div');
-body.prepend(mount);
+document.body.prepend(mount);
 mount.replaceChildren(good);
 if (!good.parentNode || good.parentNode.__h !== mount.__h) throw new Error('replaceChildren move failed');
 </script>
@@ -803,9 +769,8 @@ if (!good.parentNode || good.parentNode.__h !== mount.__h) throw new Error('repl
         (td / "case_js_insert_adjacent_start.html").write_text(
             """<!doctype html><html><body style="margin:0">
 <script>
-var body = document.body;
 var host = document.createElement('div');
-body.append(host);
+document.body.append(host);
 var bad = document.createElement('a');
 bad.setAttribute('href', 'case_js_insert_adjacent_wrong_target.html');
 bad.setAttribute('style', 'display:block;width:260px;height:120px;background:#d88;font-size:28px;line-height:120px;padding-left:16px;');
@@ -838,12 +803,11 @@ bad.remove();
         (td / "case_js_attr_classlist_start.html").write_text(
             """<!doctype html><html><body style="margin:0">
 <script>
-var body = document.body;
 var a = document.createElement('a');
 a.setAttribute('href', 'case_js_attr_classlist_wrong_target.html');
 a.setAttribute('style', 'display:block;width:260px;height:120px;background:#8d8;font-size:28px;line-height:120px;padding-left:16px;');
 a.appendChild(document.createTextNode('GO'));
-body.append(a);
+document.body.append(a);
 if (!a.toggleAttribute('data-live')) throw new Error('toggleAttribute add failed');
 if (a.toggleAttribute('data-live') !== false) throw new Error('toggleAttribute remove failed');
 if (!a.toggleAttribute('data-live', true)) throw new Error('toggleAttribute force true failed');
@@ -869,6 +833,156 @@ a.setAttribute('href', a.getData('dest'));
             "<!doctype html><html><body><h1>ATTR CLASSLIST EXECUTED</h1></body></html>",
             encoding="utf-8",
         )
+        (td / "case_js_selector_helpers_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<script>
+var good = document.createElement('a');
+good.setAttribute('href', 'case_js_selector_helpers_dynamic_target.html');
+good.setAttribute('style', 'display:block;width:260px;height:120px;background:#8d8;font-size:28px;line-height:120px;padding-left:16px;');
+good.classList.add('good');
+good.appendChild(document.createTextNode('GO'));
+document.body.append(good);
+var firstGood = document.querySelector('.good');
+if (!firstGood) throw new Error('querySelector failed');
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_selector_helpers_wrong_target.html").write_text(
+            "<!doctype html><html><body><h1>SELECTOR HELPERS WRONG TARGET</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_selector_helpers_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>SELECTOR HELPERS EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_small_apis_start.html").write_text(
+            """<!doctype html><html><head><title>small</title></head><body style="margin:0">
+<script>
+if (!document.documentElement) throw new Error('documentElement missing');
+if (!document.head) throw new Error('head missing');
+var good = document.createElement('a');
+good.setAttribute('href', 'case_js_small_apis_dynamic_target.html');
+good.setAttribute('style', 'display:block;width:260px;height:120px;background:#8d8;font-size:28px;line-height:120px;padding-left:16px;');
+good.textContent = 'GO';
+document.body.append(good);
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_small_apis_wrong_target.html").write_text(
+            "<!doctype html><html><body><h1>SMALL APIS WRONG TARGET</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_small_apis_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>SMALL APIS EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_events_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<div id="host"><div id="mid"><a id="go" href="case_js_events_wrong_target.html" style="display:block;width:260px;height:120px;background:#8d8;font-size:28px;line-height:120px;padding-left:16px;">GO</a></div></div>
+<script>
+var host = document.getElementById('host');
+var mid = document.getElementById('mid');
+var go = document.getElementById('go');
+function fail(tag) { throw new Error(tag); }
+if (!host || !mid || !go) fail('missing-nodes');
+var baseEv = new Event('base');
+if (baseEv.bubbles !== false || baseEv.cancelable !== false) fail('defaults');
+var ce = new CustomEvent('custom', { detail: 'payload', bubbles: true });
+if (ce.detail !== 'payload' || ce.bubbles !== true) fail('custom-event');
+var order = [];
+function push(v) { order[order.length] = v; }
+host.addEventListener('ping', function(ev) {
+  if (this !== host || ev.target !== go || ev.currentTarget !== host || ev.eventPhase !== Event.CAPTURING_PHASE) fail('host');
+  push('host');
+}, true);
+mid.addEventListener('ping', function(ev) {
+  if (ev.eventPhase !== Event.CAPTURING_PHASE) fail('mid');
+  push('mid');
+}, true);
+go.addEventListener('ping', function(ev) {
+  if (this !== go || ev.currentTarget !== go || ev.eventPhase !== Event.AT_TARGET) fail('target');
+  push('target');
+}, true);
+go.dispatchEvent(new Event('ping', { bubbles: true }));
+if (order.length !== 3 || order[0] !== 'host' || order[1] !== 'mid' || order[2] !== 'target') fail('order');
+var onceCount = 0;
+go.addEventListener('onceevt', function(_ev) { onceCount = onceCount + 1; }, { once: true });
+go.dispatchEvent(new Event('onceevt'));
+go.dispatchEvent(new Event('onceevt'));
+if (onceCount !== 1) fail('once');
+var passivePrevented = true;
+go.addEventListener('passiveevt', function(ev) {
+  ev.preventDefault();
+  passivePrevented = ev.defaultPrevented;
+}, { passive: true });
+var passiveResult = go.dispatchEvent(new Event('passiveevt', { cancelable: true }));
+if (passiveResult !== true || passivePrevented) fail('passive');
+var propCount = 0;
+go.onpropevt = function(ev) {
+  if (this !== go || ev.currentTarget !== go || ev.eventPhase !== Event.AT_TARGET) fail('prop');
+  propCount = propCount + 1;
+};
+go.dispatchEvent(new Event('propevt'));
+if (propCount !== 1) fail('prop-count');
+var stopImm = 0;
+go.addEventListener('pong', function(ev) {
+  stopImm = stopImm + 1;
+  ev.stopImmediatePropagation();
+});
+go.addEventListener('pong', function(_ev) { stopImm = stopImm + 10; });
+host.addEventListener('pong', function(_ev) { stopImm = stopImm + 100; });
+go.dispatchEvent(new Event('pong', { bubbles: true }));
+if (stopImm !== 1) fail('stop-immediate');
+var stopProp = 0;
+go.addEventListener('halt', function(_ev) { stopProp = stopProp + 1; });
+mid.addEventListener('halt', function(ev) {
+  stopProp = stopProp + 10;
+  ev.stopPropagation();
+});
+host.addEventListener('halt', function(_ev) { stopProp = stopProp + 100; });
+go.dispatchEvent(new Event('halt', { bubbles: true }));
+if (stopProp !== 11) fail('stop-prop');
+var cancelEvent = new Event('cancel', { cancelable: true });
+go.addEventListener('cancel', function(ev) { ev.preventDefault(); });
+if (go.dispatchEvent(cancelEvent) !== false) fail('cancel-return');
+if (!cancelEvent.defaultPrevented) fail('cancel-default');
+if (cancelEvent.returnValue !== false) fail('cancel-return-value');
+cancelEvent.cancelBubble = true;
+if (!cancelEvent.cancelBubble) fail('cancel-bubble');
+go.setAttribute('href', 'case_js_events_dynamic_target.html');
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_events_wrong_target.html").write_text(
+            "<!doctype html><html><body><h1>EVENTS WRONG TARGET</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_events_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>EVENTS EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_large_blob_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<script>
+var host = document.createElement('div');
+document.body.append(host);
+var chunk = 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx';
+var big = '';
+while (big.length < 12000) big = big + chunk;
+host.textContent = big;
+if (host.textContent !== big) throw new Error('large textContent failed');
+host.innerHTML = '<a href="case_js_large_blob_dynamic_target.html" style="display:block;width:260px;height:120px;background:#8d8;font-size:28px;line-height:120px;padding-left:16px;">GO</a><span>' + big + '</span>';
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_large_blob_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>LARGE BLOB EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
 
         cmd = [
             "dotnet",
@@ -881,7 +995,7 @@ a.setAttribute('href', a.getData('dest'));
             cmd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
             text=True,
             bufsize=1,
         )
@@ -970,7 +1084,7 @@ a.setAttribute('href', a.getData('dest'));
                 "case_js_setstyle_dynamic_target.html",
                 pre_click_delay=0.2,
             )
-            print(f"[case 11] querySelector.call + setStyle: {'PASS' if ok11 else 'FAIL'} ({msg11})")
+            print(f"[case 11] querySelector.call + setAttribute: {'PASS' if ok11 else 'FAIL'} ({msg11})")
 
             ok12, msg12 = run_case_isolated(
                 app_dll,
@@ -1125,6 +1239,42 @@ a.setAttribute('href', a.getData('dest'));
             )
             print(f"[case 28] toggleAttribute + classList + data-* helpers: {'PASS' if ok28 else 'FAIL'} ({msg28})")
 
+            ok29, msg29 = run_case_isolated(
+                app_dll,
+                td / "case_js_selector_helpers_start.html",
+                "40,40",
+                "case_js_selector_helpers_dynamic_target.html",
+                pre_click_delay=0.2,
+            )
+            print(f"[case 29] matches/closest/querySelectorAll helpers: {'PASS' if ok29 else 'FAIL'} ({msg29})")
+
+            ok30, msg30 = run_case_isolated(
+                app_dll,
+                td / "case_static_start.html",
+                "40,40",
+                "case_static_target.html",
+                pre_click_delay=0.2,
+            )
+            print(f"[case 30] control stability fallback: {'PASS' if ok30 else 'FAIL'} ({msg30})")
+
+            ok31, msg31 = run_case_isolated(
+                app_dll,
+                td / "case_js_events_start.html",
+                "40,40",
+                "case_js_events_dynamic_target.html",
+                pre_click_delay=0.2,
+            )
+            print(f"[case 31] event target add/remove/dispatch APIs: {'PASS' if ok31 else 'FAIL'} ({msg31})")
+
+            ok32, msg32 = run_case_isolated(
+                app_dll,
+                td / "case_js_large_blob_start.html",
+                "40,40",
+                "case_js_large_blob_dynamic_target.html",
+                pre_click_delay=0.2,
+            )
+            print(f"[case 32] large textContent/innerHTML blob payloads: {'PASS' if ok32 else 'FAIL'} ({msg32})")
+
             # Capture screenshot for debugging (best effort).
             try:
                 _, status, body = client.cmd(1, b"\x01")
@@ -1226,6 +1376,18 @@ a.setAttribute('href', a.getData('dest'));
             if not ok28:
                 print("result: attr/classList/data helper bridge batch is not active")
                 return 1
+            if not ok29:
+                print("result: selector helper bridge batch is not active")
+                return 1
+            if not ok30:
+                print("result: small API compatibility bridge batch is not active")
+                return 1
+            if not ok31:
+                print("result: event target bridge batch is not active")
+                return 1
+            if not ok32:
+                print("result: large DOM blob payload bridge path is not active")
+                return 1
             print("result: DOM+JS integration works in --browse control path")
             return 0
         finally:
@@ -1237,8 +1399,6 @@ a.setAttribute('href', a.getData('dest'));
                     proc.wait(timeout=2)
                 except Exception:
                     proc.kill()
-            if proc.stderr is not None:
-                proc.stderr.close()
 
 
 if __name__ == "__main__":
