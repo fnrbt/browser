@@ -373,6 +373,22 @@ let private applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (script
                 | None -> 0
             | None -> 0
 
+        let firstChildHandle (handle: int) : int =
+            match handles.TryGetNode(handle) with
+            | Some node ->
+                match node.children with
+                | first :: _ -> handles.GetOrAllocate(first)
+                | [] -> 0
+            | None -> 0
+
+        let lastChildHandle (handle: int) : int =
+            match handles.TryGetNode(handle) with
+            | Some node ->
+                match List.tryLast node.children with
+                | Some last -> handles.GetOrAllocate(last)
+                | None -> 0
+            | None -> 0
+
         let setAttributeByHandle (handle: int) (attrName: string) (attrValue: string) : bool =
             let namePayload = writeString attrName
             let valuePayload = writeString attrValue
@@ -386,6 +402,11 @@ let private applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (script
             match handles.TryGetNode(handle) with
             | Some node -> Browser.MutableDom.getAttribute node attrName
             | None -> None
+
+        let hasAttributeByHandle (handle: int) (attrName: string) : bool =
+            match handles.TryGetNode(handle) with
+            | Some node -> Browser.MutableDom.getAttribute node attrName |> Option.isSome
+            | None -> false
 
         let removeAttributeByHandle (handle: int) (attrName: string) : bool =
             let namePayload = writeString attrName
@@ -488,8 +509,11 @@ let private applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (script
         Js.Compile.Compile.setDomContainsHandler (Some containsByHandle)
         Js.Compile.Compile.setDomGetNextSiblingHandler (Some nextSiblingHandle)
         Js.Compile.Compile.setDomGetPreviousSiblingHandler (Some previousSiblingHandle)
+        Js.Compile.Compile.setDomGetFirstChildHandler (Some firstChildHandle)
+        Js.Compile.Compile.setDomGetLastChildHandler (Some lastChildHandle)
         Js.Compile.Compile.setDomSetAttributeHandler (Some setAttributeByHandle)
         Js.Compile.Compile.setDomGetAttributeHandler (Some getAttributeByHandle)
+        Js.Compile.Compile.setDomHasAttributeHandler (Some hasAttributeByHandle)
         Js.Compile.Compile.setDomRemoveAttributeHandler (Some removeAttributeByHandle)
         Js.Compile.Compile.setDomAddClassHandler (Some addClassByHandle)
         Js.Compile.Compile.setDomHasClassHandler (Some hasClassByHandle)
@@ -537,6 +561,12 @@ var __bridgeNodeProto = {{
   getPreviousSibling: function() {{
     return bridgeWrapNode($bridge_previousSibling(this.__h), __bridgeNodeProto);
   }},
+  getFirstChild: function() {{
+    return bridgeWrapNode($bridge_firstChild(this.__h), __bridgeNodeProto);
+  }},
+  getLastChild: function() {{
+    return bridgeWrapNode($bridge_lastChild(this.__h), __bridgeNodeProto);
+  }},
   getTextContent: function() {{
     return $bridge_getTextContent(this.__h);
   }},
@@ -549,12 +579,24 @@ var __bridgeNodeProto = {{
 }};
 __bridgeNodeProto.__proto__ = __bridgeEventTargetProto;
 Object.defineProperty(__bridgeNodeProto, "textContent", {{
-  get: function() {{ return ""; }},
+  get: function() {{ return $bridge_getTextContent(this.__h); }},
   set: function(value) {{ $bridge_setTextContent(this.__h, value); }}
 }});
 Object.defineProperty(__bridgeNodeProto, "innerHTML", {{
   get: function() {{ return ""; }},
   set: function(value) {{ $bridge_setInnerHTML(this.__h, value); }}
+}});
+Object.defineProperty(__bridgeNodeProto, "nextSibling", {{
+  get: function() {{ return bridgeWrapNode($bridge_nextSibling(this.__h), __bridgeNodeProto); }}
+}});
+Object.defineProperty(__bridgeNodeProto, "previousSibling", {{
+  get: function() {{ return bridgeWrapNode($bridge_previousSibling(this.__h), __bridgeNodeProto); }}
+}});
+Object.defineProperty(__bridgeNodeProto, "firstChild", {{
+  get: function() {{ return bridgeWrapNode($bridge_firstChild(this.__h), __bridgeNodeProto); }}
+}});
+Object.defineProperty(__bridgeNodeProto, "lastChild", {{
+  get: function() {{ return bridgeWrapNode($bridge_lastChild(this.__h), __bridgeNodeProto); }}
 }});
 
 var __bridgeElementProto = {{
@@ -563,6 +605,9 @@ var __bridgeElementProto = {{
   }},
   getAttribute: function(name) {{
     return $bridge_getAttribute(this.__h, name);
+  }},
+  hasAttribute: function(name) {{
+    return $bridge_hasAttribute(this.__h, name);
   }},
   setClassName: function(value) {{
     return $bridge_setClassName(this.__h, value);
@@ -590,6 +635,17 @@ var __bridgeElementProto = {{
   }}
 }};
 __bridgeElementProto.__proto__ = __bridgeNodeProto;
+Object.defineProperty(__bridgeElementProto, "id", {{
+  get: function() {{
+    var v = $bridge_getAttribute(this.__h, "id");
+    return v === null ? "" : v;
+  }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "id", value); }}
+}});
+Object.defineProperty(__bridgeElementProto, "className", {{
+  get: function() {{ return $bridge_getClassName(this.__h); }},
+  set: function(value) {{ $bridge_setClassName(this.__h, value); }}
+}});
 
 var __bridgeHTMLElementProto = {{}};
 __bridgeHTMLElementProto.__proto__ = __bridgeElementProto;
@@ -632,10 +688,19 @@ function bridgeProtoForTag(tag) {{
   return __bridgeHTMLElementProto;
 }}
 
+// Maintain stable wrapper identity per host node handle so expando properties
+// survive across repeated bridgeWrapNode(...) calls.
+var __bridgeNodeCache = {{}};
+
 function bridgeWrapNode(handle, protoObj) {{
   if (!handle || handle <= 0) return null;
-  var node = {{ __h: handle }};
-  node.__proto__ = protoObj || __bridgeElementProto;
+  var key = "" + handle;
+  var node = __bridgeNodeCache[key];
+  if (!node) {{
+    node = {{ __h: handle }};
+    node.__proto__ = protoObj || __bridgeElementProto;
+    __bridgeNodeCache[key] = node;
+  }}
   return node;
 }}
 
@@ -724,8 +789,11 @@ document.__proto__ = __bridgeDocumentProto;
             Js.Compile.Compile.setDomContainsHandler None
             Js.Compile.Compile.setDomGetNextSiblingHandler None
             Js.Compile.Compile.setDomGetPreviousSiblingHandler None
+            Js.Compile.Compile.setDomGetFirstChildHandler None
+            Js.Compile.Compile.setDomGetLastChildHandler None
             Js.Compile.Compile.setDomSetAttributeHandler None
             Js.Compile.Compile.setDomGetAttributeHandler None
+            Js.Compile.Compile.setDomHasAttributeHandler None
             Js.Compile.Compile.setDomRemoveAttributeHandler None
             Js.Compile.Compile.setDomAddClassHandler None
             Js.Compile.Compile.setDomHasClassHandler None

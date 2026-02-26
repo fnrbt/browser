@@ -604,6 +604,93 @@ Node.prototype.replaceChild.call(body, second, first);
             "<!doctype html><html><body><h1>SIBLING OPS EXECUTED</h1></body></html>",
             encoding="utf-8",
         )
+        (td / "case_js_prop_accessors_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<script>
+var body = document.body;
+var a = document.createElement('a');
+a.setAttribute('href', 'case_js_prop_accessors_dynamic_target.html');
+a.setAttribute('style', 'display:block;width:260px;height:120px;background:#8d8;font-size:28px;line-height:120px;padding-left:16px;');
+a.textContent = 'GO';
+body.appendChild(a);
+var ok = true;
+a.setAttribute('id', 'go');
+// Expando should persist across wrapper lookups for the same host handle.
+a.expandoValue = 77;
+if (a.expandoValue !== 77) {{
+  ok = false;
+  a.setAttribute('href', 'case_js_prop_accessors_wrong_target_selfset.html');
+}}
+var b = document.getElementById('go');
+if (!b) {{
+  ok = false;
+  a.setAttribute('href', 'case_js_prop_accessors_wrong_target_bnull.html');
+}} else if (b.__h !== a.__h) {{
+  ok = false;
+  a.setAttribute('href', 'case_js_prop_accessors_wrong_target_handle.html');
+}} else if (b.expandoValue !== 77) {{
+  ok = false;
+  a.setAttribute('href', 'case_js_prop_accessors_wrong_target_expando.html');
+}} else if (b.getAttribute('href') !== 'case_js_prop_accessors_dynamic_target.html') {{
+  ok = false;
+  a.setAttribute('href', 'case_js_prop_accessors_wrong_target_hrefread.html');
+}}
+if (!ok && a.getAttribute('href') === 'case_js_prop_accessors_dynamic_target.html') a.setAttribute('href', 'case_js_prop_accessors_wrong_target.html');
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_prop_accessors_wrong_target.html").write_text(
+            "<!doctype html><html><body><h1>PROP ACCESSORS WRONG TARGET</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_prop_accessors_wrong_target_bnull.html").write_text(
+            "<!doctype html><html><body><h1>PROP ACCESSORS WRONG TARGET BNULL</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_prop_accessors_wrong_target_selfset.html").write_text(
+            "<!doctype html><html><body><h1>PROP ACCESSORS WRONG TARGET SELFSET</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_prop_accessors_wrong_target_expando.html").write_text(
+            "<!doctype html><html><body><h1>PROP ACCESSORS WRONG TARGET EXPANDO</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_prop_accessors_wrong_target_handle.html").write_text(
+            "<!doctype html><html><body><h1>PROP ACCESSORS WRONG TARGET HANDLE</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_prop_accessors_wrong_target_hrefread.html").write_text(
+            "<!doctype html><html><body><h1>PROP ACCESSORS WRONG TARGET HREFREAD</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_prop_accessors_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>PROP ACCESSORS EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_method_child_access_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<script>
+var body = document.body;
+var a = document.createElement('a');
+a.setAttribute('href', 'case_js_method_child_access_dynamic_target.html');
+a.setAttribute('style', 'display:block;width:260px;height:120px;background:#8d8;font-size:28px;line-height:120px;padding-left:16px;');
+a.appendChild(document.createTextNode('GO'));
+var comment = document.createComment('X');
+body.appendChild(comment);
+body.appendChild(a);
+if (!body.getFirstChild()) throw new Error('getFirstChild missing');
+if (!body.getLastChild()) throw new Error('getLastChild missing');
+if (body.getLastChild().__h !== a.__h) throw new Error('getLastChild mismatch');
+if (!a.getPreviousSibling() || a.getPreviousSibling().getTextContent() !== 'X') throw new Error('prev/getTextContent mismatch');
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_method_child_access_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>METHOD CHILD ACCESS EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
 
         cmd = [
             "dotnet",
@@ -644,8 +731,8 @@ Node.prototype.replaceChild.call(body, second, first);
             )
             print(f"[case 4] class globals + extracted dispatch: {'PASS' if ok4 else 'FAIL'} ({msg4})")
 
-            ok5, msg5 = run_case(
-                client,
+            ok5, msg5 = run_case_isolated(
+                app_dll,
                 td / "case_js_classes2_start.html",
                 "40,40",
                 "case_js_classes2_dynamic_target.html",
@@ -797,6 +884,24 @@ Node.prototype.replaceChild.call(body, second, first);
             )
             print(f"[case 21] next/previousSibling + replaceChild: {'PASS' if ok21 else 'FAIL'} ({msg21})")
 
+            ok22, msg22 = run_case_isolated(
+                app_dll,
+                td / "case_js_prop_accessors_start.html",
+                "40,40",
+                "case_js_prop_accessors_dynamic_target.html",
+                pre_click_delay=0.2,
+            )
+            print(f"[case 22] node/element property accessors: {'PASS' if ok22 else 'FAIL'} ({msg22})")
+
+            ok23, msg23 = run_case_isolated(
+                app_dll,
+                td / "case_js_method_child_access_start.html",
+                "40,40",
+                "case_js_method_child_access_dynamic_target.html",
+                pre_click_delay=0.2,
+            )
+            print(f"[case 23] child/sibling method accessors: {'PASS' if ok23 else 'FAIL'} ({msg23})")
+
             # Capture screenshot for debugging (best effort).
             try:
                 _, status, body = client.cmd(1, b"\x01")
@@ -876,6 +981,12 @@ Node.prototype.replaceChild.call(body, second, first);
                 return 1
             if not ok21:
                 print("result: sibling navigation bridge batch is not active")
+                return 1
+            if not ok22:
+                print("result: node/element property accessor bridge batch is not active")
+                return 1
+            if not ok23:
+                print("result: child/sibling method accessor bridge batch is not active")
                 return 1
             print("result: DOM+JS integration works in --browse control path")
             return 0
