@@ -626,6 +626,79 @@ var __bridgeNodeProto = {{
     var p = bridgeWrapNode($bridge_parentNode(this.__h), __bridgeNodeProto);
     if (p) p.removeChild(this);
   }},
+  append: function() {{
+    var i = 0;
+    while (i < arguments.length) {{
+      var n = bridgeNodeFromArg(arguments[i]);
+      if (n && n.__h) this.appendChild(n);
+      i = i + 1;
+    }}
+  }},
+  prepend: function() {{
+    var first = this.getFirstChild();
+    var i = arguments.length - 1;
+    while (i >= 0) {{
+      var n = bridgeNodeFromArg(arguments[i]);
+      if (n && n.__h) {{
+        if (first) this.insertBefore(n, first);
+        else this.appendChild(n);
+      }}
+      i = i - 1;
+    }}
+  }},
+  before: function() {{
+    var p = this.getParentNode();
+    if (!p) return;
+    var i = 0;
+    while (i < arguments.length) {{
+      var n = bridgeNodeFromArg(arguments[i]);
+      if (n && n.__h) p.insertBefore(n, this);
+      i = i + 1;
+    }}
+  }},
+  after: function() {{
+    var p = this.getParentNode();
+    if (!p) return;
+    var ref = this.getNextSibling();
+    var i = 0;
+    while (i < arguments.length) {{
+      var n = bridgeNodeFromArg(arguments[i]);
+      if (n && n.__h) {{
+        if (ref) p.insertBefore(n, ref);
+        else p.appendChild(n);
+      }}
+      i = i + 1;
+    }}
+  }},
+  replaceWith: function() {{
+    var p = this.getParentNode();
+    if (!p) return;
+    var ref = this.getNextSibling();
+    p.removeChild(this);
+    var i = 0;
+    while (i < arguments.length) {{
+      var n = bridgeNodeFromArg(arguments[i]);
+      if (n && n.__h) {{
+        if (ref) p.insertBefore(n, ref);
+        else p.appendChild(n);
+      }}
+      i = i + 1;
+    }}
+  }},
+  replaceChildren: function() {{
+    var c = this.getFirstChild();
+    while (c) {{
+      var next = c.getNextSibling();
+      this.removeChild(c);
+      c = next;
+    }}
+    var i = 0;
+    while (i < arguments.length) {{
+      var n = bridgeNodeFromArg(arguments[i]);
+      if (n && n.__h) this.appendChild(n);
+      i = i + 1;
+    }}
+  }},
   getTextContent: function() {{
     return $bridge_getTextContent(this.__h);
   }},
@@ -796,6 +869,13 @@ function bridgeProtoForTag(tag) {{
   if (t === "button") return __bridgeHTMLButtonElementProto;
   if (t === "form") return __bridgeHTMLFormElementProto;
   return __bridgeHTMLElementProto;
+}}
+
+function bridgeNodeFromArg(arg) {{
+  if (arg === null || arg === undefined) return null;
+  if (arg.__h) return arg;
+  if (typeof arg === "string") return bridgeWrapNode($bridge_createTextNode(arg), __bridgeTextProto);
+  return bridgeWrapNode($bridge_createTextNode("" + arg), __bridgeTextProto);
 }}
 
 // Maintain stable wrapper identity per host node handle so expando properties

@@ -764,6 +764,42 @@ a1.remove();
             "<!doctype html><html><body><h1>CHILDREN INTROSPECTION EXECUTED</h1></body></html>",
             encoding="utf-8",
         )
+        (td / "case_js_dom_variadic_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<script>
+var body = document.body;
+var host = document.createElement('div');
+body.append(host);
+var bad = document.createElement('a');
+bad.setAttribute('href', 'case_js_dom_variadic_wrong_target.html');
+bad.setAttribute('style', 'display:block;width:260px;height:120px;background:#d88;font-size:28px;line-height:120px;padding-left:16px;');
+bad.appendChild(document.createTextNode('BAD'));
+var good = document.createElement('a');
+good.setAttribute('href', 'case_js_dom_variadic_dynamic_target.html');
+good.setAttribute('style', 'display:block;width:260px;height:120px;background:#8d8;font-size:28px;line-height:120px;padding-left:16px;');
+good.appendChild(document.createTextNode('GO'));
+host.append(bad, good);
+var mark = document.createElement('span');
+mark.appendChild(document.createTextNode('M'));
+bad.before(mark);
+mark.after(document.createComment('x'));
+bad.replaceWith(document.createTextNode('gone'));
+var mount = document.createElement('div');
+body.prepend(mount);
+mount.replaceChildren(good);
+if (!good.parentNode || good.parentNode.__h !== mount.__h) throw new Error('replaceChildren move failed');
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_dom_variadic_wrong_target.html").write_text(
+            "<!doctype html><html><body><h1>DOM VARIADIC WRONG TARGET</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_dom_variadic_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>DOM VARIADIC EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
 
         cmd = [
             "dotnet",
@@ -993,6 +1029,15 @@ a1.remove();
             )
             print(f"[case 25] childNodes/children/element-sibling introspection: {'PASS' if ok25 else 'FAIL'} ({msg25})")
 
+            ok26, msg26 = run_case_isolated(
+                app_dll,
+                td / "case_js_dom_variadic_start.html",
+                "40,40",
+                "case_js_dom_variadic_dynamic_target.html",
+                pre_click_delay=0.2,
+            )
+            print(f"[case 26] append/prepend/before/after/replace methods: {'PASS' if ok26 else 'FAIL'} ({msg26})")
+
             # Capture screenshot for debugging (best effort).
             try:
                 _, status, body = client.cmd(1, b"\x01")
@@ -1084,6 +1129,9 @@ a1.remove();
                 return 1
             if not ok25:
                 print("result: children/introspection bridge batch is not active")
+                return 1
+            if not ok26:
+                print("result: variadic DOM method bridge batch is not active")
                 return 1
             print("result: DOM+JS integration works in --browse control path")
             return 0
