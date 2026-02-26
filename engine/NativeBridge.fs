@@ -496,7 +496,25 @@ let processMessage
         let nodeHandle = MemoryMarshal.Read<int>(ReadOnlySpan(payload, 0, 4))
         let text, _ = readString payload 4
         match handles.TryGetNode(nodeHandle) with
-        | Some node -> MutableDom.setText node text
+        | Some node ->
+            match node.kind with
+            | MutableDom.ElementNode _ ->
+                // DOM semantics: Element.textContent replaces children, not the element itself.
+                let rec invalidateTree (n: MutableDom.DomNode) =
+                    match handles.TryGetHandle(n) with
+                    | Some h -> handles.Invalidate(h)
+                    | None -> ()
+                    for c in n.children do
+                        invalidateTree c
+                for c in node.children do
+                    invalidateTree c
+                MutableDom.clearChildren node
+                if text <> "" then
+                    let t = MutableDom.createText handles.Factory text
+                    MutableDom.appendChild node t
+                    handles.Allocate(t) |> ignore
+            | _ ->
+                MutableDom.setText node text
         | None -> ()
 
     | MsgType.SetStyle ->
