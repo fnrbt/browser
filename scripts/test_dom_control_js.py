@@ -364,6 +364,49 @@ setStyle.call(go, 'padding-left', '16px');
             "<!doctype html><html><body><h1>SET STYLE EXECUTED</h1></body></html>",
             encoding="utf-8",
         )
+        (td / "case_js_removeattr_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<div id="gone"></div>
+<script>
+var q = document.querySelector;
+var g = q.call(document, '#gone');
+if (!g) throw new Error('initial query failed');
+Element.prototype.removeAttribute.call(g, 'id');
+if (q.call(document, '#gone')) throw new Error('removeAttribute failed');
+var a = document.createElement('a');
+a.setAttribute('href', 'case_js_removeattr_dynamic_target.html');
+a.setAttribute('style', 'display:block;width:260px;height:120px;background:#ddd;font-size:28px;line-height:120px;padding-left:16px;');
+a.textContent = 'GO';
+document.body.appendChild(a);
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_removeattr_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>REMOVE ATTR EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_removechild_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<a id="a1" href="case_js_removechild_wrong_target.html" style="display:block;width:260px;height:120px;background:#d88;font-size:28px;line-height:120px;padding-left:16px;">BAD</a>
+<a id="a2" href="case_js_removechild_dynamic_target.html" style="display:block;width:260px;height:120px;background:#8d8;font-size:28px;line-height:120px;padding-left:16px;">GO</a>
+<script>
+var parent = document.body;
+var first = document.getElementById('a1');
+if (!first) throw new Error('missing first link');
+Node.prototype.removeChild.call(parent, first);
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_removechild_wrong_target.html").write_text(
+            "<!doctype html><html><body><h1>REMOVE CHILD WRONG TARGET</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_removechild_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>REMOVE CHILD EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
 
         cmd = [
             "dotnet",
@@ -467,6 +510,24 @@ setStyle.call(go, 'padding-left', '16px');
             )
             print(f"[case 11] querySelector.call + setStyle: {'PASS' if ok11 else 'FAIL'} ({msg11})")
 
+            ok12, msg12 = run_case_isolated(
+                app_dll,
+                td / "case_js_removeattr_start.html",
+                "40,40",
+                "case_js_removeattr_dynamic_target.html",
+                pre_click_delay=0.2,
+            )
+            print(f"[case 12] removeAttribute + querySelector recheck: {'PASS' if ok12 else 'FAIL'} ({msg12})")
+
+            ok13, msg13 = run_case_isolated(
+                app_dll,
+                td / "case_js_removechild_start.html",
+                "40,40",
+                "case_js_removechild_dynamic_target.html",
+                pre_click_delay=0.2,
+            )
+            print(f"[case 13] removeChild in flow layout: {'PASS' if ok13 else 'FAIL'} ({msg13})")
+
             # Capture screenshot for debugging.
             _, status, body = client.cmd(1, b"\x01")
             if status == 0 and body.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -510,6 +571,12 @@ setStyle.call(go, 'padding-left', '16px');
                 return 1
             if not ok11:
                 print("result: style mutation bridge path is not active")
+                return 1
+            if not ok12:
+                print("result: removeAttribute bridge path is not active")
+                return 1
+            if not ok13:
+                print("result: removeChild bridge path is not active")
                 return 1
             print("result: DOM+JS integration works in --browse control path")
             return 0

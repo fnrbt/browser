@@ -323,6 +323,12 @@ let private applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (script
             System.BitConverter.GetBytes(childHandle).CopyTo(payload, 4)
             sendMutationMessage Browser.NativeBridge.MsgType.AppendChild payload
 
+        let removeChildByHandle (parentHandle: int) (childHandle: int) : bool =
+            let payload = Array.zeroCreate<byte> 8
+            System.BitConverter.GetBytes(parentHandle).CopyTo(payload, 0)
+            System.BitConverter.GetBytes(childHandle).CopyTo(payload, 4)
+            sendMutationMessage Browser.NativeBridge.MsgType.RemoveChild payload
+
         let setAttributeByHandle (handle: int) (attrName: string) (attrValue: string) : bool =
             let namePayload = writeString attrName
             let valuePayload = writeString attrValue
@@ -331,6 +337,13 @@ let private applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (script
             Array.Copy(namePayload, 0, payload, 4, namePayload.Length)
             Array.Copy(valuePayload, 0, payload, 4 + namePayload.Length, valuePayload.Length)
             sendMutationMessage Browser.NativeBridge.MsgType.SetAttribute payload
+
+        let removeAttributeByHandle (handle: int) (attrName: string) : bool =
+            let namePayload = writeString attrName
+            let payload = Array.zeroCreate<byte> (4 + namePayload.Length)
+            System.BitConverter.GetBytes(handle).CopyTo(payload, 0)
+            Array.Copy(namePayload, 0, payload, 4, namePayload.Length)
+            sendMutationMessage Browser.NativeBridge.MsgType.RemoveAttribute payload
 
         let setStyleByHandle (handle: int) (styleName: string) (styleValue: string) : bool =
             let namePayload = writeString styleName
@@ -371,7 +384,9 @@ let private applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (script
         Js.Compile.Compile.setDomCreateElementHandler (Some createElementHandle)
         Js.Compile.Compile.setDomCreateTextNodeHandler (Some createTextNodeHandle)
         Js.Compile.Compile.setDomAppendChildHandler (Some appendChildByHandle)
+        Js.Compile.Compile.setDomRemoveChildHandler (Some removeChildByHandle)
         Js.Compile.Compile.setDomSetAttributeHandler (Some setAttributeByHandle)
+        Js.Compile.Compile.setDomRemoveAttributeHandler (Some removeAttributeByHandle)
         Js.Compile.Compile.setDomSetStyleHandler (Some setStyleByHandle)
         Js.Compile.Compile.setDomSetTextContentHandler (Some setTextContentByHandle)
         Js.Compile.Compile.setDomSetInnerHtmlHandler (Some setInnerHtmlByHandle)
@@ -384,6 +399,11 @@ var __bridgeNodeProto = {{
   appendChild: function(child) {{
     if (!child || !child.__h) return child;
     $bridge_appendChild(this.__h, child.__h);
+    return child;
+  }},
+  removeChild: function(child) {{
+    if (!child || !child.__h) return child;
+    $bridge_removeChild(this.__h, child.__h);
     return child;
   }},
   setTextContent: function(value) {{
@@ -406,6 +426,9 @@ Object.defineProperty(__bridgeNodeProto, "innerHTML", {{
 var __bridgeElementProto = {{
   setAttribute: function(name, value) {{
     return $bridge_setAttribute(this.__h, name, value);
+  }},
+  removeAttribute: function(name) {{
+    return $bridge_removeAttribute(this.__h, name);
   }},
   setStyle: function(name, value) {{
     return $bridge_setStyle(this.__h, name, value);
@@ -528,7 +551,9 @@ document.__proto__ = __bridgeDocumentProto;
             Js.Compile.Compile.setDomCreateElementHandler None
             Js.Compile.Compile.setDomCreateTextNodeHandler None
             Js.Compile.Compile.setDomAppendChildHandler None
+            Js.Compile.Compile.setDomRemoveChildHandler None
             Js.Compile.Compile.setDomSetAttributeHandler None
+            Js.Compile.Compile.setDomRemoveAttributeHandler None
             Js.Compile.Compile.setDomSetStyleHandler None
             Js.Compile.Compile.setDomSetTextContentHandler None
             Js.Compile.Compile.setDomSetInnerHtmlHandler None
