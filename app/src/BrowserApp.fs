@@ -815,6 +815,30 @@ var __bridgeElementProto = {{
       n = bridgeWrapNode($bridge_previousSibling(n.__h), __bridgeNodeProto);
     }}
     return null;
+  }},
+  insertAdjacentElement: function(position, element) {{
+    var pos = (position || "").toLowerCase();
+    var el = bridgeNodeFromArg(element);
+    if (!el || !el.__h) return null;
+    if (pos === "beforebegin") this.before(el);
+    else if (pos === "afterbegin") this.prepend(el);
+    else if (pos === "beforeend") this.append(el);
+    else if (pos === "afterend") this.after(el);
+    else return null;
+    return el;
+  }},
+  insertAdjacentText: function(position, text) {{
+    var pos = (position || "").toLowerCase();
+    var t = bridgeNodeFromArg(text);
+    if (!t || !t.__h) return;
+    if (pos === "beforebegin") this.before(t);
+    else if (pos === "afterbegin") this.prepend(t);
+    else if (pos === "beforeend") this.append(t);
+    else if (pos === "afterend") this.after(t);
+  }},
+  insertAdjacentHTML: function(position, html) {{
+    // Minimal bridge path: treat HTML payload as text content for now.
+    this.insertAdjacentText(position, html);
   }}
 }};
 __bridgeElementProto.__proto__ = __bridgeNodeProto;

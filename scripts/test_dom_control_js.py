@@ -800,6 +800,41 @@ if (!good.parentNode || good.parentNode.__h !== mount.__h) throw new Error('repl
             "<!doctype html><html><body><h1>DOM VARIADIC EXECUTED</h1></body></html>",
             encoding="utf-8",
         )
+        (td / "case_js_insert_adjacent_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<script>
+var body = document.body;
+var host = document.createElement('div');
+body.append(host);
+var bad = document.createElement('a');
+bad.setAttribute('href', 'case_js_insert_adjacent_wrong_target.html');
+bad.setAttribute('style', 'display:block;width:260px;height:120px;background:#d88;font-size:28px;line-height:120px;padding-left:16px;');
+bad.appendChild(document.createTextNode('BAD'));
+var good = document.createElement('a');
+good.setAttribute('href', 'case_js_insert_adjacent_dynamic_target.html');
+good.setAttribute('style', 'display:block;width:260px;height:120px;background:#8d8;font-size:28px;line-height:120px;padding-left:16px;');
+good.appendChild(document.createTextNode('GO'));
+host.append(bad, good);
+var marker = document.createElement('span');
+marker.appendChild(document.createTextNode('m'));
+if (!good.insertAdjacentElement('beforebegin', marker)) throw new Error('insertAdjacentElement failed');
+good.insertAdjacentText('afterend', 'tail');
+good.insertAdjacentHTML('beforebegin', 'lead');
+if (!good.previousSibling || good.previousSibling.getNodeType() !== 3) throw new Error('insertAdjacentHTML text failed');
+if (!good.nextSibling || good.nextSibling.getNodeType() !== 3) throw new Error('insertAdjacentText failed');
+bad.remove();
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_insert_adjacent_wrong_target.html").write_text(
+            "<!doctype html><html><body><h1>INSERT ADJACENT WRONG TARGET</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_insert_adjacent_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>INSERT ADJACENT EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
 
         cmd = [
             "dotnet",
@@ -1038,6 +1073,15 @@ if (!good.parentNode || good.parentNode.__h !== mount.__h) throw new Error('repl
             )
             print(f"[case 26] append/prepend/before/after/replace methods: {'PASS' if ok26 else 'FAIL'} ({msg26})")
 
+            ok27, msg27 = run_case_isolated(
+                app_dll,
+                td / "case_js_insert_adjacent_start.html",
+                "40,40",
+                "case_js_insert_adjacent_dynamic_target.html",
+                pre_click_delay=0.2,
+            )
+            print(f"[case 27] insertAdjacentElement/Text/HTML methods: {'PASS' if ok27 else 'FAIL'} ({msg27})")
+
             # Capture screenshot for debugging (best effort).
             try:
                 _, status, body = client.cmd(1, b"\x01")
@@ -1132,6 +1176,9 @@ if (!good.parentNode || good.parentNode.__h !== mount.__h) throw new Error('repl
                 return 1
             if not ok26:
                 print("result: variadic DOM method bridge batch is not active")
+                return 1
+            if not ok27:
+                print("result: insertAdjacent bridge batch is not active")
                 return 1
             print("result: DOM+JS integration works in --browse control path")
             return 0
