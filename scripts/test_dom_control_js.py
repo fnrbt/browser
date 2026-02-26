@@ -131,6 +131,24 @@ def main() -> int:
             "<!doctype html><html><body><h1>JS EXECUTED</h1></body></html>",
             encoding="utf-8",
         )
+        (td / "case_js_create_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<script>
+var a = document.createElement('a');
+if (a) {
+  a.setAttribute('href', 'case_js_created_target.html');
+  a.setAttribute('style', 'display:block;width:260px;height:120px;background:#ddd;font-size:28px;line-height:120px;padding-left:16px;');
+  a.textContent = 'GO';
+  document.body.appendChild(a);
+}
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_created_target.html").write_text(
+            "<!doctype html><html><body><h1>JS CREATED LINK WORKED</h1></body></html>",
+            encoding="utf-8",
+        )
 
         cmd = [
             "dotnet",
@@ -159,6 +177,9 @@ def main() -> int:
             ok2, msg2 = run_case(client, td / "case_js_start.html", "40,40", "case_js_dynamic_target.html")
             print(f"[case 2] inline JS DOM mutation: {'PASS' if ok2 else 'FAIL'} ({msg2})")
 
+            ok3, msg3 = run_case(client, td / "case_js_create_start.html", "40,40", "case_js_created_target.html")
+            print(f"[case 3] JS-created link click: {'PASS' if ok3 else 'FAIL'} ({msg3})")
+
             # Capture screenshot for debugging.
             _, status, body = client.cmd(1, b"\x01")
             if status == 0 and body.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -175,6 +196,9 @@ def main() -> int:
                 return 1
             if not ok2:
                 print("result: DOM+JS integration is not active in --browse control path")
+                return 1
+            if not ok3:
+                print("result: JS-created DOM nodes are not interactive in --browse control path")
                 return 1
             print("result: DOM+JS integration works in --browse control path")
             return 0

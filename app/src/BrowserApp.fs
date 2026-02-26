@@ -254,59 +254,157 @@ let private extractInlineScripts (html: string) : string list =
         else Some code)
     |> Seq.toList
 
-/// Apply a minimal inline JS subset to MutableDom.
-/// Supported patterns:
-///   - document.getElementById("id").setAttribute("k","v")
-///   - var/let/const x = document.getElementById("id"); if (x) x.setAttribute("k","v")
+/// Execute inline page scripts through JS JIT, bridging DOM writes via
+/// SharedMemory (async mutations) + host-side id lookup (sync query).
 let private applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: string list) =
-    let bindings = System.Collections.Generic.Dictionary<string, Browser.MutableDom.DomNode>()
+    if scripts.IsEmpty then ()
+    else
+        let region = Browser.SharedMemory.create Browser.SharedMemory.DEFAULT_RING_SIZE
+        let handles = Browser.NativeBridge.HandleTable()
+        handles.AllocateTree mutableRoot
+        let rec maxNodeId (node: Browser.MutableDom.DomNode) =
+            node.children |> List.fold (fun acc child -> max acc (maxNodeId child)) node.id
+        let maxExistingId = maxNodeId mutableRoot
+        if handles.Factory.nextId <= maxExistingId then
+            handles.Factory.nextId <- maxExistingId + 1
 
-    let assignRe = System.Text.RegularExpressions.Regex(
-        @"^\s*(?:var|let|const)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*document\s*\.\s*getElementById\s*\(\s*(['""])([^'""]+)\2\s*\)\s*$")
-    let directSetAttrRe = System.Text.RegularExpressions.Regex(
-        @"document\s*\.\s*getElementById\s*\(\s*(['""])([^'""]+)\1\s*\)\s*\.\s*setAttribute\s*\(\s*(['""])([^'""]+)\3\s*,\s*(['""])([^'""]*)\5\s*\)",
-        System.Text.RegularExpressions.RegexOptions.IgnoreCase)
-    let boundSetAttrRe = System.Text.RegularExpressions.Regex(
-        @"^\s*(?:if\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\)\s*)?([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*setAttribute\s*\(\s*(['""])([^'""]+)\3\s*,\s*(['""])([^'""]*)\5\s*\)\s*$",
-        System.Text.RegularExpressions.RegexOptions.IgnoreCase)
+        let writeString (value: string) =
+            let bytes = System.Text.Encoding.UTF8.GetBytes(value)
+            let payload = Array.zeroCreate<byte> (2 + bytes.Length)
+            let mutable len = uint16 bytes.Length
+            System.Runtime.InteropServices.MemoryMarshal.Write(Span(payload, 0, 2), &len)
+            Array.Copy(bytes, 0, payload, 2, bytes.Length)
+            payload
 
-    let trySetAttrById (idValue: string) (attrName: string) (attrValue: string) =
-        match Browser.MutableDom.getElementById mutableRoot idValue with
-        | Some node -> Browser.MutableDom.setAttribute node attrName attrValue
-        | None -> ()
+        let sendMutationMessage (msgType: uint16) (payload: byte[]) =
+            let msg = Array.zeroCreate<byte> (Browser.SharedMemory.MSG_HEADER_SIZE + payload.Length)
+            let mutable mutableMsgType = msgType
+            let mutable zero = 0us
+            let mutable plen = uint32 payload.Length
+            System.Runtime.InteropServices.MemoryMarshal.Write(Span(msg, 0, 2), &mutableMsgType)
+            System.Runtime.InteropServices.MemoryMarshal.Write(Span(msg, 2, 2), &zero)
+            System.Runtime.InteropServices.MemoryMarshal.Write(Span(msg, 4, 4), &plen)
+            Array.Copy(payload, 0, msg, Browser.SharedMemory.MSG_HEADER_SIZE, payload.Length)
+            let wrote =
+                Browser.SharedMemory.ringWrite
+                    region region.JsToBrowserHeaderOffset region.JsToBrowserDataOffset msg
+            if wrote then
+                Browser.NativeBridge.processMessages region handles |> ignore
+            wrote
 
-    for script in scripts do
-        let statements = script.Replace("\r", "\n").Split([| ';'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
-        for rawStmt in statements do
-            let stmt = rawStmt.Trim()
-            if stmt <> "" then
-                for m in directSetAttrRe.Matches(stmt) |> Seq.cast<System.Text.RegularExpressions.Match> do
-                    let idValue = m.Groups.[2].Value
-                    let attrName = m.Groups.[4].Value
-                    let attrValue = m.Groups.[6].Value
-                    trySetAttrById idValue attrName attrValue
+        let tryFindBodyNode (root: Browser.MutableDom.DomNode) =
+            let rec walk (n: Browser.MutableDom.DomNode) =
+                match n.kind with
+                | Browser.MutableDom.ElementNode (tag, _, _, _) when tag.Equals("body", StringComparison.OrdinalIgnoreCase) -> Some n
+                | _ -> n.children |> List.tryPick walk
+            walk root
 
-                let assignM = assignRe.Match(stmt)
-                if assignM.Success then
-                    let varName = assignM.Groups.[1].Value
-                    let idValue = assignM.Groups.[3].Value
-                    match Browser.MutableDom.getElementById mutableRoot idValue with
-                    | Some node -> bindings.[varName] <- node
-                    | None -> ()
-                else
-                    let boundM = boundSetAttrRe.Match(stmt)
-                    if boundM.Success then
-                        let varName = boundM.Groups.[2].Value
-                        let attrName = boundM.Groups.[4].Value
-                        let attrValue = boundM.Groups.[6].Value
-                        match bindings.TryGetValue(varName) with
-                        | true, node -> Browser.MutableDom.setAttribute node attrName attrValue
-                        | _ -> ()
+        let getHandleById (idValue: string) : int =
+            match Browser.MutableDom.getElementById mutableRoot idValue with
+            | Some node -> handles.GetOrAllocate(node)
+            | None -> 0
+
+        let getBodyHandle () : int =
+            match tryFindBodyNode mutableRoot with
+            | Some node -> handles.GetOrAllocate(node)
+            | None -> handles.GetOrAllocate(mutableRoot)
+
+        let createElementHandle (tagName: string) : int =
+            let node = Browser.MutableDom.createElement handles.Factory tagName []
+            handles.Allocate(node)
+
+        let appendChildByHandle (parentHandle: int) (childHandle: int) : bool =
+            let payload = Array.zeroCreate<byte> 8
+            System.BitConverter.GetBytes(parentHandle).CopyTo(payload, 0)
+            System.BitConverter.GetBytes(childHandle).CopyTo(payload, 4)
+            sendMutationMessage Browser.NativeBridge.MsgType.AppendChild payload
+
+        let setAttributeByHandle (handle: int) (attrName: string) (attrValue: string) : bool =
+            let namePayload = writeString attrName
+            let valuePayload = writeString attrValue
+            let payload = Array.zeroCreate<byte> (4 + namePayload.Length + valuePayload.Length)
+            System.BitConverter.GetBytes(handle).CopyTo(payload, 0)
+            Array.Copy(namePayload, 0, payload, 4, namePayload.Length)
+            Array.Copy(valuePayload, 0, payload, 4 + namePayload.Length, valuePayload.Length)
+            sendMutationMessage Browser.NativeBridge.MsgType.SetAttribute payload
+
+        let setTextContentByHandle (handle: int) (text: string) : bool =
+            let textPayload = writeString text
+            let payload = Array.zeroCreate<byte> (4 + textPayload.Length)
+            System.BitConverter.GetBytes(handle).CopyTo(payload, 0)
+            Array.Copy(textPayload, 0, payload, 4, textPayload.Length)
+            sendMutationMessage Browser.NativeBridge.MsgType.SetTextContent payload
+
+        let setAttrByIdViaBridge (idValue: string) (attrName: string) (attrValue: string) : bool =
+            let handle = getHandleById idValue
+            if handle <= 0 then false
+            else setAttributeByHandle handle attrName attrValue
+
+        Js.Compile.Compile.setDomSetAttrByIdHandler (Some setAttrByIdViaBridge)
+        Js.Compile.Compile.setDomGetElementByIdHandler (Some getHandleById)
+        Js.Compile.Compile.setDomGetBodyHandler (Some getBodyHandle)
+        Js.Compile.Compile.setDomCreateElementHandler (Some createElementHandle)
+        Js.Compile.Compile.setDomAppendChildHandler (Some appendChildByHandle)
+        Js.Compile.Compile.setDomSetAttributeHandler (Some setAttributeByHandle)
+        Js.Compile.Compile.setDomSetTextContentHandler (Some setTextContentByHandle)
+        try
+            let bridgePrelude = """
+function bridgeWrapNode(handle) {
+  if (!handle || handle <= 0) return null;
+  var node = {
+    __h: handle,
+    appendChild: function(child) {
+      if (!child || !child.__h) return child;
+      $bridge_appendChild(handle, child.__h);
+      return child;
+    },
+    setAttribute: function(name, value) {
+      return $bridge_setAttribute(handle, name, value);
+    },
+    setTextContent: function(value) {
+      return $bridge_setTextContent(handle, value);
+    }
+  };
+  Object.defineProperty(node, "textContent", {
+    get: function() { return ""; },
+    set: function(value) { $bridge_setTextContent(handle, value); }
+  });
+  return node;
+}
+
+var document = {
+  getElementById: function(id) {
+    return bridgeWrapNode($bridge_getElementById(id));
+  },
+  createElement: function(tag) {
+    return bridgeWrapNode($bridge_createElement(tag));
+  }
+};
+Object.defineProperty(document, "body", {
+  get: function() { return bridgeWrapNode($bridge_getBody()); }
+});
+"""
+            for script in scripts do
+                try
+                    Js.Program.runWithBuiltinAccess (bridgePrelude + "\n" + script) |> ignore
+                    Browser.NativeBridge.processMessages region handles |> ignore
+                with ex ->
+                    eprintfn "[js-bridge] inline script error: %s" ex.Message
+        finally
+            Js.Compile.Compile.setDomSetAttrByIdHandler None
+            Js.Compile.Compile.setDomGetElementByIdHandler None
+            Js.Compile.Compile.setDomGetBodyHandler None
+            Js.Compile.Compile.setDomCreateElementHandler None
+            Js.Compile.Compile.setDomAppendChildHandler None
+            Js.Compile.Compile.setDomSetAttributeHandler None
+            Js.Compile.Compile.setDomSetTextContentHandler None
 
 /// Parse HTML and set up live DOM + stylesheet
 let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
     try
         let inlineScripts = extractInlineScripts html
+        if System.Environment.GetEnvironmentVariable("JS_BRIDGE_DEBUG") = "1" then
+            eprintfn "[js-bridge] inline scripts found: %d" inlineScripts.Length
         let dom = Browser.HtmlParser.parse html
         let factory = Browser.MutableDom.createFactory()
         let mutableRoot = Browser.MutableDom.fromDomNode factory dom
