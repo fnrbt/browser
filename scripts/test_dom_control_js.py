@@ -68,10 +68,18 @@ def wait_for_fifo_paths(proc: subprocess.Popen[str], timeout: float = 12.0) -> t
     return in_path, resp_path
 
 
-def run_case(client: ControlClient, start_path: Path, click_xy: str, expected_suffix: str) -> tuple[bool, str]:
+def run_case(
+    client: ControlClient,
+    start_path: Path,
+    click_xy: str,
+    expected_suffix: str,
+    pre_click_delay: float = 0.0,
+) -> tuple[bool, str]:
     _, status, body = client.cmd(2, str(start_path).encode("utf-8"))
     if status != 0:
         return False, f"navigate failed: {body.decode('utf-8', errors='replace')}"
+    if pre_click_delay > 0.0:
+        time.sleep(pre_click_delay)
 
     _, status, body = client.cmd(12, click_xy.encode("utf-8"))
     if status != 0:
@@ -149,6 +157,67 @@ if (a) {
             "<!doctype html><html><body><h1>JS CREATED LINK WORKED</h1></body></html>",
             encoding="utf-8",
         )
+        (td / "case_js_classes_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<a id="go" href="case_js_classes_static_target.html" style="display:block;width:260px;height:120px;background:#ddd;font-size:28px;line-height:120px;padding-left:16px;">GO</a>
+<script>
+if (!Element || !Node || !Document) throw new Error("class globals missing");
+if (!(document.__proto__ === Document.prototype)) throw new Error("Document prototype mismatch");
+var getById = document.getElementById;
+var el = getById.call(document, 'go');
+if (el) {
+  var setAttr = el.setAttribute;
+  setAttr.call(el, 'href', 'case_js_classes_dynamic_target.html');
+}
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_classes_static_target.html").write_text(
+            "<!doctype html><html><body><h1>CLASS PATH NOT EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_classes_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>CLASS PATH EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_classes2_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<script>
+if (!HTMLDivElement || !HTMLAnchorElement || !Text) throw new Error("specific class globals missing");
+var d = document.createElement('div');
+if (!d || !(d.__proto__ === HTMLDivElement.prototype)) throw new Error("div prototype mismatch");
+var a = document.createElement('a');
+if (!a || !(a.__proto__ === HTMLAnchorElement.prototype)) throw new Error("anchor prototype mismatch");
+a.setAttribute('href', 'case_js_classes2_dynamic_target.html');
+a.setAttribute('style', 'display:block;width:260px;height:120px;background:#ddd;font-size:28px;line-height:120px;padding-left:16px;');
+a.textContent = 'GO';
+document.body.appendChild(a);
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_classes2_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>CLASS PATH 2 EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_proto_dispatch_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<script>
+var a = document.createElement('a');
+if (!a) throw new Error("createElement failed");
+Element.prototype.setAttribute.call(a, 'href', 'case_js_proto_dispatch_dynamic_target.html');
+Element.prototype.setAttribute.call(a, 'style', 'display:block;width:260px;height:120px;background:#ddd;font-size:28px;line-height:120px;padding-left:16px;');
+Node.prototype.setTextContent.call(a, 'GO');
+Node.prototype.appendChild.call(document.body, a);
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_proto_dispatch_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>PROTO DISPATCH EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
 
         cmd = [
             "dotnet",
@@ -180,6 +249,33 @@ if (a) {
             ok3, msg3 = run_case(client, td / "case_js_create_start.html", "40,40", "case_js_created_target.html")
             print(f"[case 3] JS-created link click: {'PASS' if ok3 else 'FAIL'} ({msg3})")
 
+            ok4, msg4 = run_case(
+                client,
+                td / "case_js_classes_start.html",
+                "40,40",
+                "case_js_classes_dynamic_target.html",
+                pre_click_delay=0.2,
+            )
+            print(f"[case 4] class globals + extracted dispatch: {'PASS' if ok4 else 'FAIL'} ({msg4})")
+
+            ok5, msg5 = run_case(
+                client,
+                td / "case_js_classes2_start.html",
+                "40,40",
+                "case_js_classes2_dynamic_target.html",
+                pre_click_delay=0.5,
+            )
+            print(f"[case 5] specific class globals + prototypes: {'PASS' if ok5 else 'FAIL'} ({msg5})")
+
+            ok6, msg6 = run_case(
+                client,
+                td / "case_js_proto_dispatch_start.html",
+                "40,40",
+                "case_js_proto_dispatch_dynamic_target.html",
+                pre_click_delay=0.2,
+            )
+            print(f"[case 6] Node/Element prototype dispatch: {'PASS' if ok6 else 'FAIL'} ({msg6})")
+
             # Capture screenshot for debugging.
             _, status, body = client.cmd(1, b"\x01")
             if status == 0 and body.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -199,6 +295,15 @@ if (a) {
                 return 1
             if not ok3:
                 print("result: JS-created DOM nodes are not interactive in --browse control path")
+                return 1
+            if not ok4:
+                print("result: bridge class globals or prototype dispatch path is not active")
+                return 1
+            if not ok5:
+                print("result: specific HTML class globals/prototypes are not active")
+                return 1
+            if not ok6:
+                print("result: direct Node/Element prototype dispatch path is not active")
                 return 1
             print("result: DOM+JS integration works in --browse control path")
             return 0

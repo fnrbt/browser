@@ -434,6 +434,29 @@ Object.defineProperty(__bridgeDocumentProto, "body", {{
   get: function() {{ return bridgeWrapNode($bridge_getBody(), __bridgeHTMLBodyElementProto); }}
 }});
 
+var EventTarget = function EventTarget() {{}};
+EventTarget.prototype = __bridgeEventTargetProto;
+var Node = function Node() {{}};
+Node.prototype = __bridgeNodeProto;
+var Element = function Element() {{}};
+Element.prototype = __bridgeElementProto;
+var HTMLElement = function HTMLElement() {{}};
+HTMLElement.prototype = __bridgeHTMLElementProto;
+var Document = function Document() {{}};
+Document.prototype = __bridgeDocumentProto;
+// Lightweight constructor shims for common DOM classes.
+var HTMLDivElement = {{ prototype: __bridgeHTMLDivElementProto }};
+var HTMLSpanElement = {{ prototype: __bridgeHTMLSpanElementProto }};
+var HTMLAnchorElement = {{ prototype: __bridgeHTMLAnchorElementProto }};
+var HTMLBodyElement = {{ prototype: __bridgeHTMLBodyElementProto }};
+var HTMLInputElement = {{ prototype: __bridgeHTMLInputElementProto }};
+var HTMLCanvasElement = {{ prototype: __bridgeHTMLCanvasElementProto }};
+var HTMLImageElement = {{ prototype: __bridgeHTMLImageElementProto }};
+var HTMLButtonElement = {{ prototype: __bridgeHTMLButtonElementProto }};
+var HTMLFormElement = {{ prototype: __bridgeHTMLFormElementProto }};
+var DocumentFragment = {{ prototype: __bridgeDocumentFragmentProto }};
+var Text = {{ prototype: __bridgeTextProto }};
+
 var document = {{}};
 document.__proto__ = __bridgeDocumentProto;
 """

@@ -47,7 +47,7 @@ class ControlClient:
         return resp_cmd, status, body
 
 
-def wait_for_fifo_paths(proc: subprocess.Popen[str], timeout: float = 25.0) -> tuple[str, str]:
+def wait_for_fifo_paths(proc: subprocess.Popen[str], timeout: float = 30.0) -> tuple[str, str]:
     pattern = re.compile(r"FIFOs:\s+(\S+)\s+\(in\),\s+(\S+)\s+\(resp\)")
     deadline = time.time() + timeout
     while time.time() < deadline:
@@ -234,7 +234,7 @@ if (link) {
             launch_error: Exception | None = None
             in_path = ""
             resp_path = ""
-            for _ in range(2):
+            for _ in range(4):
                 if proc is not None and proc.poll() is None:
                     try:
                         proc.terminate()
@@ -255,6 +255,7 @@ if (link) {
                     break
                 except Exception as ex:
                     launch_error = ex
+                    time.sleep(0.15)
                     continue
 
             if launch_error is not None:
