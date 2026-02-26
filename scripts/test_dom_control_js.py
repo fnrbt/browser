@@ -503,6 +503,107 @@ if (!toggledOn) throw new Error('expected on to be added');
             "<!doctype html><html><body><h1>TOGGLE CLASS EXECUTED</h1></body></html>",
             encoding="utf-8",
         )
+        (td / "case_js_getattr_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<a id="go" data-next="case_js_getattr_dynamic_target.html" href="case_js_getattr_wrong_target.html" style="display:block;width:260px;height:120px;background:#ddd;font-size:28px;line-height:120px;padding-left:16px;">GO</a>
+<script>
+var go = document.getElementById('go');
+if (!go) throw new Error('missing go');
+var getAttr = Element.prototype.getAttribute;
+var setAttr = Element.prototype.setAttribute;
+var next = getAttr.call(go, 'data-next');
+if (!next) throw new Error('getAttribute failed');
+setAttr.call(go, 'href', next);
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_getattr_wrong_target.html").write_text(
+            "<!doctype html><html><body><h1>GET ATTR WRONG TARGET</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_getattr_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>GET ATTR EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_getattr_missing_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<a id="go" href="case_js_getattr_missing_dynamic_target.html" style="display:block;width:260px;height:120px;background:#ddd;font-size:28px;line-height:120px;padding-left:16px;">GO</a>
+<script>
+var go = document.getElementById('go');
+if (!go) throw new Error('missing go');
+var v = Element.prototype.getAttribute.call(go, 'not-there');
+if (v !== null) throw new Error('missing attribute must be null');
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_getattr_missing_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>GET ATTR MISSING EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_node_ops_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<script>
+var body = document.body;
+var frag = document.createDocumentFragment();
+if (!frag) throw new Error('fragment failed');
+var comment = document.createComment('LEAD');
+if (!comment) throw new Error('comment failed');
+var a = document.createElement('a');
+if (!a) throw new Error('anchor failed');
+a.setAttribute('href', 'case_js_node_ops_dynamic_target.html');
+a.setAttribute('style', 'display:block;width:260px;height:120px;background:#8d8;font-size:28px;line-height:120px;padding-left:16px;');
+a.appendChild(document.createTextNode('GO'));
+a.setClassName('alpha beta');
+if (!a.hasClass('beta')) throw new Error('hasClass failed');
+if (a.getClassName().indexOf('alpha') < 0) throw new Error('getClassName failed');
+frag.appendChild(comment);
+frag.appendChild(a);
+body.appendChild(frag);
+if (!body.contains(a)) throw new Error('contains descendant failed');
+if (!body.contains(body)) throw new Error('contains self failed');
+if (a.getTextContent() !== 'GO') throw new Error('getTextContent failed');
+var prev = a.getPreviousSibling();
+if (!prev) throw new Error('previousSibling missing');
+if (prev.getTextContent() !== 'LEAD') throw new Error('comment text mismatch');
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_node_ops_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>NODE OPS EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_sibling_ops_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<script>
+var body = document.body;
+var first = document.createElement('a');
+first.setAttribute('href', 'case_js_sibling_ops_wrong_target.html');
+first.setAttribute('style', 'display:block;width:260px;height:120px;background:#d88;font-size:28px;line-height:120px;padding-left:16px;');
+first.appendChild(document.createTextNode('BAD'));
+var second = document.createElement('a');
+second.setAttribute('href', 'case_js_sibling_ops_dynamic_target.html');
+second.setAttribute('style', 'display:block;width:260px;height:120px;background:#8d8;font-size:28px;line-height:120px;padding-left:16px;');
+second.appendChild(document.createTextNode('GO'));
+body.appendChild(first);
+body.appendChild(second);
+if (!first.getNextSibling() || first.getNextSibling().__h !== second.__h) throw new Error('nextSibling failed');
+if (!second.getPreviousSibling() || second.getPreviousSibling().__h !== first.__h) throw new Error('previousSibling failed');
+Node.prototype.replaceChild.call(body, second, first);
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_sibling_ops_wrong_target.html").write_text(
+            "<!doctype html><html><body><h1>SIBLING OPS WRONG TARGET</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_sibling_ops_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>SIBLING OPS EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
 
         cmd = [
             "dotnet",
@@ -660,6 +761,42 @@ if (!toggledOn) throw new Error('expected on to be added');
             )
             print(f"[case 17] toggleClass boolean + visibility: {'PASS' if ok17 else 'FAIL'} ({msg17})")
 
+            ok18, msg18 = run_case_isolated(
+                app_dll,
+                td / "case_js_getattr_start.html",
+                "40,40",
+                "case_js_getattr_dynamic_target.html",
+                pre_click_delay=0.2,
+            )
+            print(f"[case 18] getAttribute read + href rewrite: {'PASS' if ok18 else 'FAIL'} ({msg18})")
+
+            ok19, msg19 = run_case_isolated(
+                app_dll,
+                td / "case_js_getattr_missing_start.html",
+                "40,40",
+                "case_js_getattr_missing_dynamic_target.html",
+                pre_click_delay=0.2,
+            )
+            print(f"[case 19] getAttribute missing -> null: {'PASS' if ok19 else 'FAIL'} ({msg19})")
+
+            ok20, msg20 = run_case_isolated(
+                app_dll,
+                td / "case_js_node_ops_start.html",
+                "40,40",
+                "case_js_node_ops_dynamic_target.html",
+                pre_click_delay=0.2,
+            )
+            print(f"[case 20] fragment/comment/contains/text/class ops: {'PASS' if ok20 else 'FAIL'} ({msg20})")
+
+            ok21, msg21 = run_case_isolated(
+                app_dll,
+                td / "case_js_sibling_ops_start.html",
+                "40,40",
+                "case_js_sibling_ops_dynamic_target.html",
+                pre_click_delay=0.2,
+            )
+            print(f"[case 21] next/previousSibling + replaceChild: {'PASS' if ok21 else 'FAIL'} ({msg21})")
+
             # Capture screenshot for debugging (best effort).
             try:
                 _, status, body = client.cmd(1, b"\x01")
@@ -727,6 +864,18 @@ if (!toggledOn) throw new Error('expected on to be added');
                 return 1
             if not ok17:
                 print("result: toggleClass bridge path is not active")
+                return 1
+            if not ok18:
+                print("result: getAttribute bridge read path is not active")
+                return 1
+            if not ok19:
+                print("result: getAttribute missing/null semantics are not active")
+                return 1
+            if not ok20:
+                print("result: fragment/comment/contains/text/class bridge batch is not active")
+                return 1
+            if not ok21:
+                print("result: sibling navigation bridge batch is not active")
                 return 1
             print("result: DOM+JS integration works in --browse control path")
             return 0
