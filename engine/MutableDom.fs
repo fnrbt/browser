@@ -122,10 +122,36 @@ let removeAttribute (node: DomNode) (key: string) =
         markDirty node
     | _ -> ()
 
+let private parseStyleAttr (styleText: string) : Map<string, string> =
+    styleText.Split([| ';' |], System.StringSplitOptions.RemoveEmptyEntries)
+    |> Array.choose (fun decl ->
+        let idx = decl.IndexOf(':')
+        if idx <= 0 then None
+        else
+            let name = decl.Substring(0, idx).Trim().ToLowerInvariant()
+            let value = decl.Substring(idx + 1).Trim()
+            if name = "" then None else Some (name, value))
+    |> Map.ofArray
+
+let private formatStyleAttr (styles: Map<string, string>) : string =
+    styles
+    |> Map.toList
+    |> List.map (fun (k, v) -> k + ": " + v)
+    |> String.concat "; "
+
 let setStyle (node: DomNode) (prop: string) (value: string) =
     match node.kind with
     | ElementNode (tag, attrs, styles, listeners) ->
-        node.kind <- ElementNode (tag, attrs, Map.add prop value styles, listeners)
+        let normProp = prop.Trim().ToLowerInvariant()
+        let mergedStyles =
+            match Map.tryFind "style" attrs with
+            | Some inlineStyle ->
+                parseStyleAttr inlineStyle
+                |> Map.add normProp value
+            | None ->
+                Map.add normProp value styles
+        let attrsWithStyle = Map.add "style" (formatStyleAttr mergedStyles) attrs
+        node.kind <- ElementNode (tag, attrsWithStyle, mergedStyles, listeners)
         markDirty node
     | _ -> ()
 

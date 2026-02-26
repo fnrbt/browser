@@ -313,6 +313,10 @@ let private applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (script
             let node = Browser.MutableDom.createElement handles.Factory tagName []
             handles.Allocate(node)
 
+        let createTextNodeHandle (text: string) : int =
+            let node = Browser.MutableDom.createText handles.Factory text
+            handles.Allocate(node)
+
         let appendChildByHandle (parentHandle: int) (childHandle: int) : bool =
             let payload = Array.zeroCreate<byte> 8
             System.BitConverter.GetBytes(parentHandle).CopyTo(payload, 0)
@@ -328,12 +332,33 @@ let private applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (script
             Array.Copy(valuePayload, 0, payload, 4 + namePayload.Length, valuePayload.Length)
             sendMutationMessage Browser.NativeBridge.MsgType.SetAttribute payload
 
+        let setStyleByHandle (handle: int) (styleName: string) (styleValue: string) : bool =
+            let namePayload = writeString styleName
+            let valuePayload = writeString styleValue
+            let payload = Array.zeroCreate<byte> (4 + namePayload.Length + valuePayload.Length)
+            System.BitConverter.GetBytes(handle).CopyTo(payload, 0)
+            Array.Copy(namePayload, 0, payload, 4, namePayload.Length)
+            Array.Copy(valuePayload, 0, payload, 4 + namePayload.Length, valuePayload.Length)
+            sendMutationMessage Browser.NativeBridge.MsgType.SetStyle payload
+
         let setTextContentByHandle (handle: int) (text: string) : bool =
             let textPayload = writeString text
             let payload = Array.zeroCreate<byte> (4 + textPayload.Length)
             System.BitConverter.GetBytes(handle).CopyTo(payload, 0)
             Array.Copy(textPayload, 0, payload, 4, textPayload.Length)
             sendMutationMessage Browser.NativeBridge.MsgType.SetTextContent payload
+
+        let setInnerHtmlByHandle (handle: int) (html: string) : bool =
+            let htmlPayload = writeString html
+            let payload = Array.zeroCreate<byte> (4 + htmlPayload.Length)
+            System.BitConverter.GetBytes(handle).CopyTo(payload, 0)
+            Array.Copy(htmlPayload, 0, payload, 4, htmlPayload.Length)
+            sendMutationMessage Browser.NativeBridge.MsgType.SetInnerHTML payload
+
+        let querySelectorHandle (selector: string) : int =
+            match Browser.Query.querySelector mutableRoot selector with
+            | Some node -> handles.GetOrAllocate(node)
+            | None -> 0
 
         let setAttrByIdViaBridge (idValue: string) (attrName: string) (attrValue: string) : bool =
             let handle = getHandleById idValue
@@ -344,9 +369,13 @@ let private applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (script
         Js.Compile.Compile.setDomGetElementByIdHandler (Some getHandleById)
         Js.Compile.Compile.setDomGetBodyHandler (Some getBodyHandle)
         Js.Compile.Compile.setDomCreateElementHandler (Some createElementHandle)
+        Js.Compile.Compile.setDomCreateTextNodeHandler (Some createTextNodeHandle)
         Js.Compile.Compile.setDomAppendChildHandler (Some appendChildByHandle)
         Js.Compile.Compile.setDomSetAttributeHandler (Some setAttributeByHandle)
+        Js.Compile.Compile.setDomSetStyleHandler (Some setStyleByHandle)
         Js.Compile.Compile.setDomSetTextContentHandler (Some setTextContentByHandle)
+        Js.Compile.Compile.setDomSetInnerHtmlHandler (Some setInnerHtmlByHandle)
+        Js.Compile.Compile.setDomQuerySelectorHandler (Some querySelectorHandle)
         try
             let bridgePrelude = $"""
 var __bridgeEventTargetProto = {{}};
@@ -359,6 +388,9 @@ var __bridgeNodeProto = {{
   }},
   setTextContent: function(value) {{
     return $bridge_setTextContent(this.__h, value);
+  }},
+  setInnerHTML: function(value) {{
+    return $bridge_setInnerHTML(this.__h, value);
   }}
 }};
 __bridgeNodeProto.__proto__ = __bridgeEventTargetProto;
@@ -366,10 +398,17 @@ Object.defineProperty(__bridgeNodeProto, "textContent", {{
   get: function() {{ return ""; }},
   set: function(value) {{ $bridge_setTextContent(this.__h, value); }}
 }});
+Object.defineProperty(__bridgeNodeProto, "innerHTML", {{
+  get: function() {{ return ""; }},
+  set: function(value) {{ $bridge_setInnerHTML(this.__h, value); }}
+}});
 
 var __bridgeElementProto = {{
   setAttribute: function(name, value) {{
     return $bridge_setAttribute(this.__h, name, value);
+  }},
+  setStyle: function(name, value) {{
+    return $bridge_setStyle(this.__h, name, value);
   }}
 }};
 __bridgeElementProto.__proto__ = __bridgeNodeProto;
@@ -424,8 +463,14 @@ var __bridgeDocumentProto = {{
   getElementById: function(id) {{
     return bridgeWrapNode($bridge_getElementById(id), __bridgeElementProto);
   }},
+  querySelector: function(selector) {{
+    return bridgeWrapNode($bridge_querySelector(selector), __bridgeElementProto);
+  }},
   createElement: function(tag) {{
     return bridgeWrapNode($bridge_createElement(tag), bridgeProtoForTag(tag));
+  }},
+  createTextNode: function(text) {{
+    return bridgeWrapNode($bridge_createTextNode(text), __bridgeTextProto);
   }}
 }};
 __bridgeDocumentProto.__proto__ = __bridgeNodeProto;
@@ -444,18 +489,28 @@ var HTMLElement = function HTMLElement() {{}};
 HTMLElement.prototype = __bridgeHTMLElementProto;
 var Document = function Document() {{}};
 Document.prototype = __bridgeDocumentProto;
-// Lightweight constructor shims for common DOM classes.
-var HTMLDivElement = {{ prototype: __bridgeHTMLDivElementProto }};
-var HTMLSpanElement = {{ prototype: __bridgeHTMLSpanElementProto }};
-var HTMLAnchorElement = {{ prototype: __bridgeHTMLAnchorElementProto }};
-var HTMLBodyElement = {{ prototype: __bridgeHTMLBodyElementProto }};
-var HTMLInputElement = {{ prototype: __bridgeHTMLInputElementProto }};
-var HTMLCanvasElement = {{ prototype: __bridgeHTMLCanvasElementProto }};
-var HTMLImageElement = {{ prototype: __bridgeHTMLImageElementProto }};
-var HTMLButtonElement = {{ prototype: __bridgeHTMLButtonElementProto }};
-var HTMLFormElement = {{ prototype: __bridgeHTMLFormElementProto }};
-var DocumentFragment = {{ prototype: __bridgeDocumentFragmentProto }};
-var Text = {{ prototype: __bridgeTextProto }};
+var HTMLDivElement = function HTMLDivElement() {{}};
+HTMLDivElement.prototype = __bridgeHTMLDivElementProto;
+var HTMLSpanElement = function HTMLSpanElement() {{}};
+HTMLSpanElement.prototype = __bridgeHTMLSpanElementProto;
+var HTMLAnchorElement = function HTMLAnchorElement() {{}};
+HTMLAnchorElement.prototype = __bridgeHTMLAnchorElementProto;
+var HTMLBodyElement = function HTMLBodyElement() {{}};
+HTMLBodyElement.prototype = __bridgeHTMLBodyElementProto;
+var HTMLInputElement = function HTMLInputElement() {{}};
+HTMLInputElement.prototype = __bridgeHTMLInputElementProto;
+var HTMLCanvasElement = function HTMLCanvasElement() {{}};
+HTMLCanvasElement.prototype = __bridgeHTMLCanvasElementProto;
+var HTMLImageElement = function HTMLImageElement() {{}};
+HTMLImageElement.prototype = __bridgeHTMLImageElementProto;
+var HTMLButtonElement = function HTMLButtonElement() {{}};
+HTMLButtonElement.prototype = __bridgeHTMLButtonElementProto;
+var HTMLFormElement = function HTMLFormElement() {{}};
+HTMLFormElement.prototype = __bridgeHTMLFormElementProto;
+var DocumentFragment = function DocumentFragment() {{}};
+DocumentFragment.prototype = __bridgeDocumentFragmentProto;
+var Text = function Text() {{}};
+Text.prototype = __bridgeTextProto;
 
 var document = {{}};
 document.__proto__ = __bridgeDocumentProto;
@@ -471,9 +526,13 @@ document.__proto__ = __bridgeDocumentProto;
             Js.Compile.Compile.setDomGetElementByIdHandler None
             Js.Compile.Compile.setDomGetBodyHandler None
             Js.Compile.Compile.setDomCreateElementHandler None
+            Js.Compile.Compile.setDomCreateTextNodeHandler None
             Js.Compile.Compile.setDomAppendChildHandler None
             Js.Compile.Compile.setDomSetAttributeHandler None
+            Js.Compile.Compile.setDomSetStyleHandler None
             Js.Compile.Compile.setDomSetTextContentHandler None
+            Js.Compile.Compile.setDomSetInnerHtmlHandler None
+            Js.Compile.Compile.setDomQuerySelectorHandler None
 
 /// Parse HTML and set up live DOM + stylesheet
 let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =

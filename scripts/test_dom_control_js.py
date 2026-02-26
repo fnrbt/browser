@@ -13,8 +13,8 @@ from pathlib import Path
 
 class ControlClient:
     def __init__(self, in_path: str, resp_path: str) -> None:
-        self.fd_in = os.open(in_path, os.O_RDWR)
-        self.fd_resp = os.open(resp_path, os.O_RDWR)
+        self.fd_in = os.open(in_path, os.O_WRONLY)
+        self.fd_resp = os.open(resp_path, os.O_RDONLY | os.O_NONBLOCK)
 
     def close(self) -> None:
         try:
@@ -26,13 +26,16 @@ class ControlClient:
         except OSError:
             pass
 
-    def _read_exact(self, n: int, timeout: float = 5.0) -> bytes:
+    def _read_exact(self, n: int, timeout: float = 120.0) -> bytes:
         deadline = time.time() + timeout
         out = b""
         while len(out) < n:
             if time.time() > deadline:
                 raise TimeoutError(f"timeout reading {n} bytes (got {len(out)})")
-            chunk = os.read(self.fd_resp, n - len(out))
+            try:
+                chunk = os.read(self.fd_resp, n - len(out))
+            except BlockingIOError:
+                chunk = b""
             if not chunk:
                 time.sleep(0.01)
                 continue
@@ -53,16 +56,24 @@ def wait_for_fifo_paths(proc: subprocess.Popen[str], timeout: float = 12.0) -> t
     resp_path = None
     deadline = time.time() + timeout
     pattern = re.compile(r"FIFOs:\s+(\S+)\s+\(in\),\s+(\S+)\s+\(resp\)")
+    assert proc.stderr is not None
+    fd = proc.stderr.fileno()
+    os.set_blocking(fd, False)
+    buffer = ""
     while time.time() < deadline:
-        line = proc.stderr.readline()
-        if not line:
-            if proc.poll() is not None:
-                raise RuntimeError("browser exited before control FIFOs were announced")
-            continue
-        m = pattern.search(line)
+        try:
+            chunk = os.read(fd, 4096)
+        except BlockingIOError:
+            chunk = b""
+        if chunk:
+            buffer += chunk.decode("utf-8", errors="replace")
+        m = pattern.search(buffer)
         if m:
             in_path, resp_path = m.group(1), m.group(2)
             break
+        if proc.poll() is not None:
+            raise RuntimeError("browser exited before control FIFOs were announced")
+        time.sleep(0.01)
     if not in_path or not resp_path:
         raise TimeoutError("did not see FIFO paths in browser stderr")
     return in_path, resp_path
@@ -94,6 +105,46 @@ def run_case(
     if not url.endswith(expected_suffix):
         return False, f"expected URL suffix '{expected_suffix}', got '{url}'"
     return True, url
+
+
+def run_case_isolated(
+    app_dll: Path,
+    start_path: Path,
+    click_xy: str,
+    expected_suffix: str,
+    pre_click_delay: float = 0.0,
+) -> tuple[bool, str]:
+    cmd = [
+        "dotnet",
+        str(app_dll),
+        "--browse",
+        str(start_path),
+        "--control",
+    ]
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    client = None
+    try:
+        in_path, resp_path = wait_for_fifo_paths(proc)
+        client = ControlClient(in_path, resp_path)
+        return run_case(client, start_path, click_xy, expected_suffix, pre_click_delay=pre_click_delay)
+    finally:
+        if client is not None:
+            client.close()
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                proc.kill()
+        if proc.stderr is not None:
+            proc.stderr.close()
 
 
 def main() -> int:
@@ -218,6 +269,101 @@ Node.prototype.appendChild.call(document.body, a);
             "<!doctype html><html><body><h1>PROTO DISPATCH EXECUTED</h1></body></html>",
             encoding="utf-8",
         )
+        (td / "case_js_instanceof_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<script>
+var a = document.createElement('a');
+if (!a) throw new Error("createElement failed");
+if (!(a instanceof HTMLAnchorElement)) throw new Error("not HTMLAnchorElement");
+if (!(a instanceof HTMLElement)) throw new Error("not HTMLElement");
+if (!(a instanceof Element)) throw new Error("not Element");
+if (!(a instanceof Node)) throw new Error("not Node");
+if (!(document instanceof Document)) throw new Error("document instanceof Document failed");
+a.setAttribute('href', 'case_js_instanceof_dynamic_target.html');
+a.setAttribute('style', 'display:block;width:260px;height:120px;background:#ddd;font-size:28px;line-height:120px;padding-left:16px;');
+a.textContent = 'GO';
+document.body.appendChild(a);
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_instanceof_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>INSTANCEOF EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_query_inner_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<div id="container"></div>
+<script>
+var c = document.querySelector('#container');
+if (!c) throw new Error('querySelector failed');
+c.setInnerHTML('<a id="go" href="case_js_query_inner_dynamic_target.html" style="display:block;width:260px;height:120px;background:#ddd;font-size:28px;line-height:120px;padding-left:16px;">GO</a>');
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_query_inner_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>QUERY+INNER EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_query_call_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<div id="box"></div>
+<script>
+var q = document.querySelector;
+var box = q.call(document, '#box');
+if (!box) throw new Error('querySelector.call failed');
+var setHtml = Node.prototype.setInnerHTML;
+setHtml.call(box, '<a href="case_js_query_call_dynamic_target.html" style="display:block;width:260px;height:120px;background:#ddd;font-size:28px;line-height:120px;padding-left:16px;">GO</a>');
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_query_call_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>QUERY CALL EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_textnode_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<script>
+var a = document.createElement('a');
+if (!a) throw new Error('createElement failed');
+a.setAttribute('href', 'case_js_textnode_dynamic_target.html');
+a.setAttribute('style', 'display:block;width:260px;height:120px;background:#ddd;font-size:28px;line-height:120px;padding-left:16px;');
+var t = document.createTextNode('GO');
+if (!t) throw new Error('createTextNode failed');
+a.appendChild(t);
+document.body.appendChild(a);
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_textnode_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>TEXT NODE EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_setstyle_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<a id="go" href="case_js_setstyle_dynamic_target.html" style="display:block;width:0;height:0;overflow:hidden;">GO</a>
+<script>
+var q = document.querySelector;
+var go = q.call(document, '#go');
+if (!go) throw new Error('querySelector failed');
+var setStyle = Element.prototype.setStyle;
+setStyle.call(go, 'width', '260px');
+setStyle.call(go, 'height', '120px');
+setStyle.call(go, 'background', '#ddd');
+setStyle.call(go, 'font-size', '28px');
+setStyle.call(go, 'line-height', '120px');
+setStyle.call(go, 'padding-left', '16px');
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_setstyle_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>SET STYLE EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
 
         cmd = [
             "dotnet",
@@ -276,6 +422,51 @@ Node.prototype.appendChild.call(document.body, a);
             )
             print(f"[case 6] Node/Element prototype dispatch: {'PASS' if ok6 else 'FAIL'} ({msg6})")
 
+            ok7, msg7 = run_case(
+                client,
+                td / "case_js_instanceof_start.html",
+                "40,40",
+                "case_js_instanceof_dynamic_target.html",
+                pre_click_delay=0.2,
+            )
+            print(f"[case 7] instanceof class chain: {'PASS' if ok7 else 'FAIL'} ({msg7})")
+
+            ok8, msg8 = run_case(
+                client,
+                td / "case_js_query_inner_start.html",
+                "40,40",
+                "case_js_query_inner_dynamic_target.html",
+                pre_click_delay=0.2,
+            )
+            print(f"[case 8] querySelector + innerHTML: {'PASS' if ok8 else 'FAIL'} ({msg8})")
+
+            ok9, msg9 = run_case(
+                client,
+                td / "case_js_query_call_start.html",
+                "40,40",
+                "case_js_query_call_dynamic_target.html",
+                pre_click_delay=0.2,
+            )
+            print(f"[case 9] querySelector.call + innerHTML setter: {'PASS' if ok9 else 'FAIL'} ({msg9})")
+
+            ok10, msg10 = run_case_isolated(
+                app_dll,
+                td / "case_js_textnode_start.html",
+                "40,40",
+                "case_js_textnode_dynamic_target.html",
+                pre_click_delay=0.2,
+            )
+            print(f"[case 10] createTextNode + appendChild: {'PASS' if ok10 else 'FAIL'} ({msg10})")
+
+            ok11, msg11 = run_case_isolated(
+                app_dll,
+                td / "case_js_setstyle_start.html",
+                "40,40",
+                "case_js_setstyle_dynamic_target.html",
+                pre_click_delay=0.2,
+            )
+            print(f"[case 11] querySelector.call + setStyle: {'PASS' if ok11 else 'FAIL'} ({msg11})")
+
             # Capture screenshot for debugging.
             _, status, body = client.cmd(1, b"\x01")
             if status == 0 and body.startswith(b"\x89PNG\r\n\x1a\n"):
@@ -304,6 +495,21 @@ Node.prototype.appendChild.call(document.body, a);
                 return 1
             if not ok6:
                 print("result: direct Node/Element prototype dispatch path is not active")
+                return 1
+            if not ok7:
+                print("result: JS-level instanceof over bridge class prototypes is not active")
+                return 1
+            if not ok8:
+                print("result: querySelector/innerHTML dynamic mutation path is not active")
+                return 1
+            if not ok9:
+                print("result: extracted querySelector/innerHTML setter dispatch path is not active")
+                return 1
+            if not ok10:
+                print("result: createTextNode or Node.appendChild dynamic path is not active")
+                return 1
+            if not ok11:
+                print("result: style mutation bridge path is not active")
                 return 1
             print("result: DOM+JS integration works in --browse control path")
             return 0

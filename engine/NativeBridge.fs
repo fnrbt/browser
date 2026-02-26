@@ -459,16 +459,29 @@ let processMessage
             // Clear and rebuild
             MutableDom.clearChildren node
             let parsed = HtmlParser.parse html
-            let newChildren =
-                match parsed with
+            let rec pickBodyChildren (n: Dom.Node) : Dom.Node list option =
+                match n with
+                | Dom.Element (tag, _, _, children) when tag.Equals("body", StringComparison.OrdinalIgnoreCase) ->
+                    Some children
                 | Dom.Element (_, _, _, children) ->
-                    children |> List.map (fun c ->
-                        let m = MutableDom.fromDomNode handles.Factory c
-                        MutableDom.appendChild node m; m)
-                | Dom.Text t ->
-                    let m = MutableDom.createText handles.Factory t
-                    MutableDom.appendChild node m; [m]
-                | _ -> []
+                    children |> List.tryPick pickBodyChildren
+                | _ -> None
+            let parsedChildren =
+                match parsed with
+                | Dom.Element (tag, _, _, children) when tag.Equals("html", StringComparison.OrdinalIgnoreCase) ->
+                    match pickBodyChildren parsed with
+                    | Some bodyChildren -> bodyChildren
+                    | None -> children
+                | Dom.Element (tag, _, _, children) when tag.Equals("body", StringComparison.OrdinalIgnoreCase) ->
+                    children
+                | single ->
+                    [ single ]
+            let newChildren =
+                parsedChildren
+                |> List.map (fun c ->
+                    let m = MutableDom.fromDomNode handles.Factory c
+                    MutableDom.appendChild node m
+                    m)
             for child in newChildren do
                 handles.AllocateTree(child)
                 Interactive.registerNode child
