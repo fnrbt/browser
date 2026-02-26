@@ -723,6 +723,47 @@ bad.remove();
             "<!doctype html><html><body><h1>PARENT REMOVE EXECUTED</h1></body></html>",
             encoding="utf-8",
         )
+        (td / "case_js_children_introspection_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<script>
+var body = document.body;
+var host = document.createElement('div');
+body.appendChild(host);
+var txt1 = document.createTextNode('lead');
+var a1 = document.createElement('a');
+a1.setAttribute('href', 'case_js_children_introspection_wrong_target.html');
+a1.setAttribute('style', 'display:block;width:260px;height:120px;background:#d88;font-size:28px;line-height:120px;padding-left:16px;');
+a1.appendChild(document.createTextNode('BAD'));
+var mid = document.createComment('gap');
+var a2 = document.createElement('a');
+a2.setAttribute('href', 'case_js_children_introspection_dynamic_target.html');
+a2.setAttribute('style', 'display:block;width:260px;height:120px;background:#8d8;font-size:28px;line-height:120px;padding-left:16px;');
+a2.appendChild(document.createTextNode('GO'));
+host.appendChild(txt1);
+host.appendChild(a1);
+host.appendChild(mid);
+host.appendChild(a2);
+if (host.getNodeType() !== 1) throw new Error('nodeType element failed');
+if (txt1.getNodeType() !== 3) throw new Error('nodeType text failed');
+if (mid.getNodeType() !== 8) throw new Error('nodeType comment failed');
+if (host.getTagName() !== 'DIV') throw new Error('tagName failed');
+if (!host.getFirstElementChild() || host.getFirstElementChild().__h !== a1.__h) throw new Error('firstElementChild failed');
+if (!host.getLastElementChild() || host.getLastElementChild().__h !== a2.__h) throw new Error('lastElementChild failed');
+if (!a1.getNextElementSibling() || a1.getNextElementSibling().__h !== a2.__h) throw new Error('nextElementSibling failed');
+if (!a2.getPreviousElementSibling() || a2.getPreviousElementSibling().__h !== a1.__h) throw new Error('previousElementSibling failed');
+a1.remove();
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_children_introspection_wrong_target.html").write_text(
+            "<!doctype html><html><body><h1>CHILDREN INTROSPECTION WRONG TARGET</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_children_introspection_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>CHILDREN INTROSPECTION EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
 
         cmd = [
             "dotnet",
@@ -943,6 +984,15 @@ bad.remove();
             )
             print(f"[case 24] parentNode + hasChildNodes + remove: {'PASS' if ok24 else 'FAIL'} ({msg24})")
 
+            ok25, msg25 = run_case_isolated(
+                app_dll,
+                td / "case_js_children_introspection_start.html",
+                "40,40",
+                "case_js_children_introspection_dynamic_target.html",
+                pre_click_delay=0.2,
+            )
+            print(f"[case 25] childNodes/children/element-sibling introspection: {'PASS' if ok25 else 'FAIL'} ({msg25})")
+
             # Capture screenshot for debugging (best effort).
             try:
                 _, status, body = client.cmd(1, b"\x01")
@@ -1031,6 +1081,9 @@ bad.remove();
                 return 1
             if not ok24:
                 print("result: parent/remove bridge batch is not active")
+                return 1
+            if not ok25:
+                print("result: children/introspection bridge batch is not active")
                 return 1
             print("result: DOM+JS integration works in --browse control path")
             return 0
