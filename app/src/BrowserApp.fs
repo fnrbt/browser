@@ -237,12 +237,82 @@ let private resolveCssUrls (cssBaseUrl: string) (cssText: string) : string =
                 let resolved = Browser.UrlResolver.resolve cssBaseUrl url
                 sprintf "url(\"%s\")" resolved)
 
+/// Extract inline <script> contents from raw HTML.
+/// Note: HtmlParser discards script nodes, so we scan the source text directly.
+let private extractInlineScripts (html: string) : string list =
+    let re = System.Text.RegularExpressions.Regex(
+        @"<script\b([^>]*)>([\s\S]*?)</script>",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase)
+    re.Matches(html)
+    |> Seq.cast<System.Text.RegularExpressions.Match>
+    |> Seq.choose (fun m ->
+        let attrs = m.Groups.[1].Value
+        let code = m.Groups.[2].Value
+        // Skip external scripts for now (src=...).
+        if attrs.IndexOf("src", StringComparison.OrdinalIgnoreCase) >= 0 then None
+        elif String.IsNullOrWhiteSpace(code) then None
+        else Some code)
+    |> Seq.toList
+
+/// Apply a minimal inline JS subset to MutableDom.
+/// Supported patterns:
+///   - document.getElementById("id").setAttribute("k","v")
+///   - var/let/const x = document.getElementById("id"); if (x) x.setAttribute("k","v")
+let private applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: string list) =
+    let bindings = System.Collections.Generic.Dictionary<string, Browser.MutableDom.DomNode>()
+
+    let assignRe = System.Text.RegularExpressions.Regex(
+        @"^\s*(?:var|let|const)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*document\s*\.\s*getElementById\s*\(\s*(['""])([^'""]+)\2\s*\)\s*$")
+    let directSetAttrRe = System.Text.RegularExpressions.Regex(
+        @"document\s*\.\s*getElementById\s*\(\s*(['""])([^'""]+)\1\s*\)\s*\.\s*setAttribute\s*\(\s*(['""])([^'""]+)\3\s*,\s*(['""])([^'""]*)\5\s*\)",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase)
+    let boundSetAttrRe = System.Text.RegularExpressions.Regex(
+        @"^\s*(?:if\s*\(\s*([A-Za-z_$][A-Za-z0-9_$]*)\s*\)\s*)?([A-Za-z_$][A-Za-z0-9_$]*)\s*\.\s*setAttribute\s*\(\s*(['""])([^'""]+)\3\s*,\s*(['""])([^'""]*)\5\s*\)\s*$",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase)
+
+    let trySetAttrById (idValue: string) (attrName: string) (attrValue: string) =
+        match Browser.MutableDom.getElementById mutableRoot idValue with
+        | Some node -> Browser.MutableDom.setAttribute node attrName attrValue
+        | None -> ()
+
+    for script in scripts do
+        let statements = script.Replace("\r", "\n").Split([| ';'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+        for rawStmt in statements do
+            let stmt = rawStmt.Trim()
+            if stmt <> "" then
+                for m in directSetAttrRe.Matches(stmt) |> Seq.cast<System.Text.RegularExpressions.Match> do
+                    let idValue = m.Groups.[2].Value
+                    let attrName = m.Groups.[4].Value
+                    let attrValue = m.Groups.[6].Value
+                    trySetAttrById idValue attrName attrValue
+
+                let assignM = assignRe.Match(stmt)
+                if assignM.Success then
+                    let varName = assignM.Groups.[1].Value
+                    let idValue = assignM.Groups.[3].Value
+                    match Browser.MutableDom.getElementById mutableRoot idValue with
+                    | Some node -> bindings.[varName] <- node
+                    | None -> ()
+                else
+                    let boundM = boundSetAttrRe.Match(stmt)
+                    if boundM.Success then
+                        let varName = boundM.Groups.[2].Value
+                        let attrName = boundM.Groups.[4].Value
+                        let attrValue = boundM.Groups.[6].Value
+                        match bindings.TryGetValue(varName) with
+                        | true, node -> Browser.MutableDom.setAttribute node attrName attrValue
+                        | _ -> ()
+
 /// Parse HTML and set up live DOM + stylesheet
 let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
     try
+        let inlineScripts = extractInlineScripts html
         let dom = Browser.HtmlParser.parse html
         let factory = Browser.MutableDom.createFactory()
         let mutableRoot = Browser.MutableDom.fromDomNode factory dom
+
+        if not inlineScripts.IsEmpty then
+            applyInlineScripts mutableRoot inlineScripts
 
         // Resolve relative URLs in the DOM
         if baseUrl <> "" then

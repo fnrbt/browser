@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+import argparse
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+
+class ControlClient:
+    def __init__(self, in_path: str, resp_path: str) -> None:
+        self.fd_in = os.open(in_path, os.O_RDWR)
+        self.fd_resp = os.open(resp_path, os.O_RDWR)
+
+    def close(self) -> None:
+        try:
+            os.close(self.fd_in)
+        except OSError:
+            pass
+        try:
+            os.close(self.fd_resp)
+        except OSError:
+            pass
+
+    def _read_exact(self, n: int, timeout: float = 5.0) -> bytes:
+        deadline = time.time() + timeout
+        out = b""
+        while len(out) < n:
+            if time.time() > deadline:
+                raise TimeoutError(f"timeout reading {n} bytes (got {len(out)})")
+            chunk = os.read(self.fd_resp, n - len(out))
+            if not chunk:
+                time.sleep(0.01)
+                continue
+            out += chunk
+        return out
+
+    def cmd(self, cmd_id: int, payload: bytes = b"") -> tuple[int, int, bytes]:
+        pkt = struct.pack(">II", cmd_id, len(payload)) + payload
+        os.write(self.fd_in, pkt)
+        hdr = self._read_exact(12)
+        resp_cmd, status, length = struct.unpack(">III", hdr)
+        body = self._read_exact(length) if length else b""
+        return resp_cmd, status, body
+
+
+def wait_for_fifo_paths(proc: subprocess.Popen[str], timeout: float = 12.0) -> tuple[str, str]:
+    in_path = None
+    resp_path = None
+    deadline = time.time() + timeout
+    pattern = re.compile(r"FIFOs:\s+(\S+)\s+\(in\),\s+(\S+)\s+\(resp\)")
+    while time.time() < deadline:
+        line = proc.stderr.readline()
+        if not line:
+            if proc.poll() is not None:
+                raise RuntimeError("browser exited before control FIFOs were announced")
+            continue
+        m = pattern.search(line)
+        if m:
+            in_path, resp_path = m.group(1), m.group(2)
+            break
+    if not in_path or not resp_path:
+        raise TimeoutError("did not see FIFO paths in browser stderr")
+    return in_path, resp_path
+
+
+def run_case(client: ControlClient, start_path: Path, click_xy: str, expected_suffix: str) -> tuple[bool, str]:
+    _, status, body = client.cmd(2, str(start_path).encode("utf-8"))
+    if status != 0:
+        return False, f"navigate failed: {body.decode('utf-8', errors='replace')}"
+
+    _, status, body = client.cmd(12, click_xy.encode("utf-8"))
+    if status != 0:
+        return False, f"click failed: {body.decode('utf-8', errors='replace')}"
+    if body != b"1":
+        return False, f"click returned unhandled={body!r}"
+
+    _, status, body = client.cmd(3)
+    if status != 0:
+        return False, f"get-url failed: {body.decode('utf-8', errors='replace')}"
+    url = body.decode("utf-8", errors="replace")
+    if not url.endswith(expected_suffix):
+        return False, f"expected URL suffix '{expected_suffix}', got '{url}'"
+    return True, url
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Control-protocol HTML+JS DOM smoke test")
+    parser.add_argument(
+        "--app-dll",
+        default="app/bin/Release/net10.0/App.dll",
+        help="path to App.dll",
+    )
+    args = parser.parse_args()
+
+    app_dll = Path(args.app_dll)
+    if not app_dll.exists():
+        print(f"error: app dll not found: {app_dll}", file=sys.stderr)
+        return 2
+
+    with tempfile.TemporaryDirectory(prefix="browser-dom-js-") as tmpdir:
+        td = Path(tmpdir)
+
+        (td / "case_static_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<a href="case_static_target.html" style="display:block;width:260px;height:120px;background:#ddd;font-size:28px;line-height:120px;padding-left:16px;">GO</a>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_static_target.html").write_text(
+            "<!doctype html><html><body><h1>STATIC TARGET</h1></body></html>",
+            encoding="utf-8",
+        )
+
+        (td / "case_js_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<a id="go" href="case_js_static_target.html" style="display:block;width:260px;height:120px;background:#ddd;font-size:28px;line-height:120px;padding-left:16px;">GO</a>
+<script>var a=document.getElementById('go'); if (a) a.setAttribute('href','case_js_dynamic_target.html');</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_static_target.html").write_text(
+            "<!doctype html><html><body><h1>JS NOT EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>JS EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
+
+        cmd = [
+            "dotnet",
+            str(app_dll),
+            "--browse",
+            str(td / "case_static_start.html"),
+            "--control",
+        ]
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
+
+        client = None
+        try:
+            in_path, resp_path = wait_for_fifo_paths(proc)
+            client = ControlClient(in_path, resp_path)
+
+            ok1, msg1 = run_case(client, td / "case_static_start.html", "40,40", "case_static_target.html")
+            print(f"[case 1] static link click: {'PASS' if ok1 else 'FAIL'} ({msg1})")
+
+            ok2, msg2 = run_case(client, td / "case_js_start.html", "40,40", "case_js_dynamic_target.html")
+            print(f"[case 2] inline JS DOM mutation: {'PASS' if ok2 else 'FAIL'} ({msg2})")
+
+            # Capture screenshot for debugging.
+            _, status, body = client.cmd(1, b"\x01")
+            if status == 0 and body.startswith(b"\x89PNG\r\n\x1a\n"):
+                out_png = Path("renders/control-dom-js-smoke.png")
+                out_png.parent.mkdir(parents=True, exist_ok=True)
+                out_png.write_bytes(body)
+                print(f"[artifacts] wrote {out_png}")
+            else:
+                print("[artifacts] screenshot unavailable")
+
+            client.cmd(6)
+
+            if not ok1:
+                return 1
+            if not ok2:
+                print("result: DOM+JS integration is not active in --browse control path")
+                return 1
+            print("result: DOM+JS integration works in --browse control path")
+            return 0
+        finally:
+            if client is not None:
+                client.close()
+            if proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=2)
+                except Exception:
+                    proc.kill()
+            if proc.stderr is not None:
+                proc.stderr.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
