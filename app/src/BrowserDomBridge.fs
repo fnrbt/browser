@@ -780,22 +780,22 @@ var __bridgeNodeProto = {{
     return $bridge_contains(this.__h, other.__h);
   }},
   getNextSibling: function() {{
-    return this.nextSibling;
+    return bridgeWrapNode($bridge_nextSibling(this.__h), __bridgeNodeProto);
   }},
   getPreviousSibling: function() {{
-    return this.previousSibling;
+    return bridgeWrapNode($bridge_previousSibling(this.__h), __bridgeNodeProto);
   }},
   getParentNode: function() {{
-    return this.parentNode;
+    return bridgeWrapNode($bridge_parentNode(this.__h), __bridgeNodeProto);
   }},
   getNodeType: function() {{
-    return this.nodeType;
+    return $bridge_getNodeType(this.__h);
   }},
   getFirstChild: function() {{
-    return this.firstChild;
+    return bridgeWrapNode($bridge_firstChild(this.__h), __bridgeNodeProto);
   }},
   getLastChild: function() {{
-    return this.lastChild;
+    return bridgeWrapNode($bridge_lastChild(this.__h), __bridgeNodeProto);
   }},
   getChildNodes: function() {{
     var arr = [];
