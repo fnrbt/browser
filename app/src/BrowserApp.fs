@@ -2,8 +2,13 @@
 module App.BrowserApp
 
 open System
+open FsPdf
 open Renderer
 open Platform
+open Composit.Ui.Reactive
+open Composit.Ui.Widget
+open Composit.Ui.Layout
+open Composit.Ui.Render
 open App.Chrome
 open App.BrowserDomBridge
 
@@ -68,8 +73,10 @@ type BrowserState = {
     Chrome: ChromeState
     mutable Width: int
     mutable Height: int
-    mutable UILayout: App.Ui.Layout.LayoutNode option
-    ContentScroll: App.Ui.Widget.ScrollState
+    mutable UILayout: LayoutNode option
+    mutable LastUiHover: (bool -> unit) option
+    ContentScrollX: Signal<float>
+    ContentScrollY: Signal<float>
     mutable LastMouse: float * float
     // Live content pipeline state
     mutable DomRoot: Browser.MutableDom.DomNode option
@@ -84,6 +91,8 @@ type BrowserState = {
     mutable History: NavigationHistory
     mutable PageJsBridge: PageJsBridge option
     mutable FocusedHandle: int option
+    mutable PdfViewer: PdfViewer.ViewerState option
+    mutable PdfFilename: string option
     mutable Callbacks: ChromeCallbacks
     // Keyboard modifier state
     mutable ShiftDown: bool
@@ -91,7 +100,7 @@ type BrowserState = {
     // Zoom
     mutable ZoomLevel: float
     // Status bar
-    HoveredLink: App.Ui.Reactive.Signal<string>
+    HoveredLink: Signal<string>
     // Adblock engine
     mutable Adblock: Browser.AdblockEngine.AdblockState option
     // Storage engine
@@ -103,7 +112,9 @@ let private createBrowserState width height = {
     Width = width
     Height = height
     UILayout = None
-    ContentScroll = App.Ui.Widget.createScrollState()
+    LastUiHover = None
+    ContentScrollX = signal 0.0
+    ContentScrollY = signal 0.0
     LastMouse = (0.0, 0.0)
     DomRoot = None
     Stylesheet = Browser.CssParser.parse ""
@@ -117,11 +128,13 @@ let private createBrowserState width height = {
     History = NavigationHistory.empty
     PageJsBridge = None
     FocusedHandle = None
+    PdfViewer = None
+    PdfFilename = None
     Callbacks = defaultCallbacks
     ShiftDown = false
     CtrlDown = false
     ZoomLevel = 1.0
-    HoveredLink = App.Ui.Reactive.signal ""
+    HoveredLink = signal ""
     Adblock = None
     Storage = None
 }
@@ -248,6 +261,8 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
         BrowserDomBridge.clearDomBridgeHandlers ()
         state.PageJsBridge <- None
         state.FocusedHandle <- None
+        state.PdfViewer <- None
+        state.PdfFilename <- None
         let inlineScripts = BrowserDomBridge.extractInlineScripts html
         if System.Environment.GetEnvironmentVariable("JS_BRIDGE_DEBUG") = "1" then
             eprintfn "[js-bridge] inline scripts found: %d" inlineScripts.Length
@@ -298,20 +313,54 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
         state.Stylesheet <- stylesheet
         state.LayoutCache <- Map.empty
         state.LayoutRoot <- None
-        state.ContentScroll.Offset.Value <- 0.0f
+        state.ContentScrollX.Value <- 0.0
+        state.ContentScrollY.Value <- 0.0
         state.ContentDirty <- true
         state.CurrentHtml <- html
     with ex ->
         BrowserDomBridge.clearDomBridgeHandlers ()
         state.PageJsBridge <- None
         state.FocusedHandle <- None
+        state.PdfViewer <- None
+        state.PdfFilename <- None
         eprintfn "HTML parse error: %s" ex.Message
+
+let private loadPdfContent (state: BrowserState) (url: string) (bytes: byte[]) =
+    try
+        BrowserDomBridge.clearDomBridgeHandlers ()
+        state.PageJsBridge <- None
+        state.FocusedHandle <- None
+        state.DomRoot <- None
+        state.LayoutRoot <- None
+        state.LayoutCache <- Map.empty
+        state.ContentCmds <- []
+        state.ContentHeight <- 0.0
+        state.CurrentHtml <- ""
+        state.CurrentCss <- ""
+        state.ContentScrollX.Value <- 0.0
+        state.ContentScrollY.Value <- 0.0
+        let doc = Pdf.openData bytes
+        state.PdfViewer <- Some (PdfViewer.createState doc)
+        state.PdfFilename <-
+            try
+                Some (IO.Path.GetFileName(System.Uri(url).LocalPath))
+            with _ ->
+                Some (IO.Path.GetFileName(url))
+        state.ContentDirty <- false
+    with ex ->
+        eprintfn "PDF load error: %s" ex.Message
+        let fallback = "<html><body><h1>Failed to load PDF</h1><p>" + ex.Message + "</p></body></html>"
+        loadContent state "" fallback
 
 /// Re-layout and re-paint content
 let private updateContent (state: BrowserState) (width: int) (height: int) =
-    match state.DomRoot with
-    | None -> ()
-    | Some domRoot ->
+    match state.PdfViewer, state.DomRoot with
+    | Some viewer, _ ->
+        viewer.ViewportWidth.Value <- float width
+        viewer.ViewportHeight.Value <- float height
+        state.ContentDirty <- false
+    | None, None -> ()
+    | None, Some domRoot ->
         // Clear dirty flag BEFORE rendering so events arriving during paint re-set it
         state.ContentDirty <- false
         try
@@ -329,7 +378,7 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
             state.ContentCmds <- Browser.RendererBackend.translate ops
         with ex ->
             eprintfn "HTML render error: %s" ex.Message
-            let font = App.Ui.Layout.getDefaultFont()
+            let font = font()
             state.ContentCmds <- [ DrawGlyphs(vec2 20.0 40.0, Text.layout font 16.0 (sprintf "Render error: %s" ex.Message), Solid Color.red) ]
 
 /// Render simple HTML content to DrawOps, then translate to Cmds (for --render)
@@ -349,7 +398,7 @@ let private renderHtmlContent (html: string) (width: int) (height: int) : Cmd li
         Browser.RendererBackend.translate ops
     with ex ->
         eprintfn "HTML render error: %s" ex.Message
-        let font = App.Ui.Layout.getDefaultFont()
+        let font = font()
         [ Clear (Color.rgb 30uy 30uy 40uy)
           DrawGlyphs(vec2 20.0 40.0, Text.layout font 16.0 (sprintf "Render error: %s" ex.Message), Solid Color.red) ]
 
@@ -377,6 +426,23 @@ let private findLinkHref (nodeId: Browser.MutableDom.NodeId) : string option =
 /// Fetch HTML content from a URL (HTTP) or file path (local)
 let private fetchPage (url: string) : string =
     Browser.HttpFetch.fetchString url
+
+let private fetchBytesWithContentType (url: string) =
+    Browser.HttpFetch.fetchBytesWithContentType url
+
+let private isPdfContent (url: string) (contentType: string option) (bytes: byte[]) =
+    let ctIsPdf =
+        match contentType with
+        | Some ct -> ct.IndexOf("pdf", StringComparison.OrdinalIgnoreCase) >= 0
+        | None -> false
+    let urlIsPdf = url.EndsWith(".pdf", StringComparison.OrdinalIgnoreCase)
+    let bytesArePdf =
+        bytes.Length >= 4
+        && bytes.[0] = byte '%'
+        && bytes.[1] = byte 'P'
+        && bytes.[2] = byte 'D'
+        && bytes.[3] = byte 'F'
+    ctIsPdf || urlIsPdf || bytesArePdf
 
 let private refreshInteractiveTree (state: BrowserState) =
     match state.DomRoot with
@@ -432,9 +498,31 @@ let private dispatchFocusChangeToJs (state: BrowserState) (nextFocus: Browser.Mu
 let private updateChromeState (state: BrowserState) (url: string) (html: string) =
     let title = pageTitle html url
     state.Chrome.Url.Value <- url
+    state.Chrome.UrlInput.Value <- url
     state.Chrome.CanGoBack.Value <- NavigationHistory.canGoBack state.History
     state.Chrome.CanGoForward.Value <- NavigationHistory.canGoForward state.History
     state.Chrome.Tabs.Value <- [ { Id = 0; Title = title; Url = url } ]
+
+let private updateChromePdfState (state: BrowserState) (url: string) =
+    let title =
+        match state.PdfFilename with
+        | Some name when name <> "" -> name
+        | _ -> "PDF"
+    state.Chrome.Url.Value <- url
+    state.Chrome.UrlInput.Value <- url
+    state.Chrome.CanGoBack.Value <- NavigationHistory.canGoBack state.History
+    state.Chrome.CanGoForward.Value <- NavigationHistory.canGoForward state.History
+    state.Chrome.Tabs.Value <- [ { Id = 0; Title = title; Url = url } ]
+
+let private loadUrlIntoState (state: BrowserState) (resolvedUrl: string) =
+    let bytes, contentType = fetchBytesWithContentType resolvedUrl
+    if isPdfContent resolvedUrl contentType bytes then
+        loadPdfContent state resolvedUrl bytes
+        updateChromePdfState state resolvedUrl
+    else
+        let html = Text.Encoding.UTF8.GetString(bytes)
+        updateChromeState state resolvedUrl html
+        loadContent state resolvedUrl html
 
 /// Navigate to a URL: fetch, push history, load content
 let private navigate (state: BrowserState) (url: string) =
@@ -445,16 +533,14 @@ let private navigate (state: BrowserState) (url: string) =
             Browser.UrlResolver.resolve state.History.Current url
         else url
     try
-        let html = fetchPage resolvedUrl
         state.History <- NavigationHistory.push resolvedUrl state.History
-        updateChromeState state resolvedUrl html
-        loadContent state resolvedUrl html
+        loadUrlIntoState state resolvedUrl
     with ex ->
         eprintfn "Navigation failed: %s - %s" resolvedUrl ex.Message
 
 /// Click content at viewport coordinates (x, y). Returns true if a link was followed.
 let private clickContentAt (state: BrowserState) (x: float) (y: float) : bool =
-    let scrollY = float (state.ContentScroll.Offset.Peek())
+    let scrollY = state.ContentScrollY.Peek()
     match state.LayoutRoot with
     | Some layoutRoot ->
         match Browser.Interactive.hitTest x (y + scrollY) layoutRoot 0.0 0.0 with
@@ -484,9 +570,7 @@ let private goBack (state: BrowserState) () =
     | Some newHistory ->
         state.History <- newHistory
         try
-            let html = fetchPage newHistory.Current
-            updateChromeState state newHistory.Current html
-            loadContent state newHistory.Current html
+            loadUrlIntoState state newHistory.Current
         with ex ->
             eprintfn "Back navigation failed: %s" ex.Message
     | None -> ()
@@ -497,9 +581,7 @@ let private goForward (state: BrowserState) () =
     | Some newHistory ->
         state.History <- newHistory
         try
-            let html = fetchPage newHistory.Current
-            updateChromeState state newHistory.Current html
-            loadContent state newHistory.Current html
+            loadUrlIntoState state newHistory.Current
         with ex ->
             eprintfn "Forward navigation failed: %s" ex.Message
     | None -> ()
@@ -508,9 +590,7 @@ let private goForward (state: BrowserState) () =
 let private reload (state: BrowserState) () =
     if state.History.Current <> "" then
         try
-            let html = fetchPage state.History.Current
-            updateChromeState state state.History.Current html
-            loadContent state state.History.Current html
+            loadUrlIntoState state state.History.Current
         with ex ->
             eprintfn "Reload failed: %s" ex.Message
 
@@ -542,30 +622,43 @@ let private render (state: BrowserState) (width: int) (height: int) : Cmd list =
     if state.ContentDirty then
         updateContent state width (height - chromeH)
 
-    // Build widget tree: chrome + scrollable content canvas + status bar
     let zoom = state.ZoomLevel
-    let zoomedCmds =
-        if zoom <> 1.0 then
-            [ Group(Matrix3x2.scale zoom zoom, 1.0, state.ContentCmds) ]
-        else state.ContentCmds
-    let contentCanvas = App.Ui.Widget.Canvas(zoomedCmds, float32 width, float32 (state.ContentHeight * zoom))
+    let contentWidget =
+        match state.PdfViewer with
+        | Some viewer ->
+            viewer.ViewportWidth.Value <- float width
+            viewer.ViewportHeight.Value <- float (height - chromeH)
+            PdfViewer.viewWithState viewer (defaultArg state.PdfFilename "PDF")
+        | None ->
+            let zoomedCmds =
+                if zoom <> 1.0 then
+                    [ Group(Matrix3x2.scale zoom zoom, 1.0, state.ContentCmds) ]
+                else state.ContentCmds
+            let canvasWidget =
+                canvas (float width) (state.ContentHeight * zoom) (fun _ _ -> zoomedCmds)
+            scrollWith false true state.ContentScrollX state.ContentScrollY canvasWidget
+
     let statusBar =
-        App.Ui.Widget.Dynamic(fun () ->
+        dynamic (fun () ->
             let url = state.HoveredLink.Value
-            if url = "" then App.Ui.Widget.Empty
+            if url = "" then empty
             else
-                App.Ui.Widget.Box(Color.rgb 240uy 240uy 240uy, 0.0f,
-                    App.Ui.Widget.Padding(App.Ui.Widget.EdgeInsets.xy 8.0f 3.0f,
-                        App.Ui.Widget.Text(url, 12.0f, Color.rgb 80uy 80uy 80uy, false))))
-    let ui = App.Ui.Widget.Column(App.Ui.Widget.MStart, App.Ui.Widget.CStretch, 0.0f, [
-        Chrome.chromeWidget state.Chrome state.Callbacks
-        App.Ui.Widget.Expanded(1, App.Ui.Widget.Scrollable(state.ContentScroll, contentCanvas))
-        statusBar
-    ])
-    let bounds : App.Ui.Widget.WRect = { X = 0.0f; Y = 0.0f; Width = float32 width; Height = float32 height }
-    let uiLayout = App.Ui.Layout.layout ui bounds
+                box (Color.rgb 240uy 240uy 240uy) (
+                    padding (EdgeInsets.xy 8.0 3.0)
+                        (textStyled 12.0 (Color.rgb 80uy 80uy 80uy) url)))
+
+    let ui =
+        column [
+            Chrome.chromeWidget state.Chrome state.Callbacks
+            expanded contentWidget
+            statusBar
+        ]
+    let bounds : Rect = { X = 0.0; Y = 0.0; Width = float width; Height = float height }
+    clearOverlays()
+    initOverlayBounds bounds
+    let uiLayout = layout ui bounds
     state.UILayout <- Some uiLayout
-    let result = [ Clear Color.white ] @ App.Ui.Render.paint uiLayout
+    let result = [ Clear Color.white ] @ paint uiLayout @ (getOverlays() |> List.collect paint)
     let totalMs = sw.Elapsed.TotalMilliseconds
 
     // Log timing every ~1 second
@@ -596,100 +689,68 @@ let private domKeyName (keycode: int) (shift: bool) : string option =
 let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent) =
     let chromeH = float Chrome.chromeHeight
     let inContent (_x: float) (y: float) = y > chromeH
+    let hasPdf = state.PdfViewer.IsSome
 
-    // Scroll the content by a pixel delta, clamping to valid range
     let scrollBy (delta: float) =
-        let contentH = state.ContentScroll.ContentHeight.Peek()
-        let viewportH = state.ContentScroll.ViewportHeight.Peek()
-        let maxOffset = max 0.0f (contentH - viewportH)
-        let newOffset = state.ContentScroll.Offset.Peek() + float32 delta
-        state.ContentScroll.Offset.Value <- max 0.0f (min maxOffset newOffset)
-
-    // Scrollbar geometry: returns (trackX, trackY, trackW, trackH, thumbY, thumbH) option
-    let scrollbarGeometry () =
-        let contentH = state.ContentScroll.ContentHeight.Peek()
-        let viewportH = state.ContentScroll.ViewportHeight.Peek()
-        if contentH > viewportH then
-            let trackW = 8.0
-            let trackX = float state.Width - trackW
-            let trackY = chromeH
-            let trackH = float state.Height - chromeH
-            let thumbH = max 20.0 (trackH * float viewportH / float contentH)
-            let scrollRange = trackH - thumbH
-            let maxOffset = max 1.0f (contentH - viewportH)
-            let thumbY = trackY + scrollRange * float (state.ContentScroll.Offset.Peek()) / float maxOffset
-            Some (trackX, trackY, trackW, trackH, thumbY, thumbH)
-        else None
+        let viewportH = float (state.Height - int Chrome.chromeHeight)
+        let maxOffset = max 0.0 (state.ContentHeight * state.ZoomLevel - viewportH)
+        let nextOffset = state.ContentScrollY.Peek() + delta
+        state.ContentScrollY.Value <- max 0.0 (min maxOffset nextOffset)
 
     match ev with
     | Resize(w, h) ->
         state.Width <- w
         state.Height <- h
         state.ContentDirty <- true
+        match state.PdfViewer with
+        | Some viewer ->
+            viewer.ViewportWidth.Value <- float w
+            viewer.ViewportHeight.Value <- float (h - int Chrome.chromeHeight)
+        | None -> ()
         window.RequestRedraw()
 
     | MouseButton(0, true, x, y) ->
         state.LastMouse <- (x, y)
-        // Clicking content area dismisses URL bar editing
-        if inContent x y && state.Chrome.IsEditing.Value then
-            state.Chrome.IsEditing.Value <- false
-        // Check scrollbar click first
-        let mutable handledByScrollbar = false
-        match scrollbarGeometry () with
-        | Some (trackX, trackY, _trackW, trackH, thumbY, thumbH) when x >= trackX && y >= trackY && y <= trackY + trackH ->
-            handledByScrollbar <- true
-            if y >= thumbY && y <= thumbY + thumbH then
-                // Click on thumb — start drag
-                state.ContentScroll.DragStartY <- Some (float32 y)
-                state.ContentScroll.DragStartOffset <- state.ContentScroll.Offset.Peek()
-            else
-                // Click on track — jump scroll position
-                let contentH = state.ContentScroll.ContentHeight.Peek()
-                let viewportH = state.ContentScroll.ViewportHeight.Peek()
-                let maxOffset = max 1.0f (contentH - viewportH)
-                // Map click position to scroll offset, centering thumb on click
-                let scrollRange = trackH - thumbH
-                let clickRatio = (y - trackY - thumbH / 2.0) / scrollRange
-                let newOffset = float32 (max 0.0 (min 1.0 clickRatio)) * maxOffset
-                state.ContentScroll.Offset.Value <- max 0.0f (min maxOffset newOffset)
-        | _ -> ()
-        if not handledByScrollbar && inContent x y then
+        if inContent x y && not hasPdf then
+            Focus.clear()
             ignore (clickContentAt state x (y - chromeH))
-        else
-            // Chrome click — use unified UI layout
-            match state.UILayout with
-            | Some layoutNode ->
-                let (onClick, _, _) = App.Ui.Layout.hitTest layoutNode (float32 x) (float32 y)
-                match onClick with
-                | Some action -> action()
-                | None -> ()
+        match state.UILayout with
+        | Some root ->
+            let (onClick, onHover) = hitTestAll root x y
+            state.LastUiHover |> Option.iter (fun f -> f false)
+            onHover |> Option.iter (fun f -> f true)
+            state.LastUiHover <- onHover
+            onClick |> Option.iter (fun f -> f())
+            match pointerHitTestAll root x y with
+            | Some (handler, lx, ly) -> handler (PointerDown(lx, ly))
             | None -> ()
+        | None -> ()
         window.RequestRedraw()
 
-    | MouseButton(0, false, _x, _y) ->
-        // End scrollbar drag
-        state.ContentScroll.DragStartY <- None
+    | MouseButton(0, false, x, y) ->
+        state.LastMouse <- (x, y)
+        match state.UILayout with
+        | Some root ->
+            match pointerHitTestAll root x y with
+            | Some (handler, lx, ly) -> handler (PointerUp(lx, ly))
+            | None -> ()
+        | None -> ()
+        window.RequestRedraw()
 
     | MouseMove(x, y) ->
         state.LastMouse <- (x, y)
-        // Handle scrollbar drag
-        match state.ContentScroll.DragStartY with
-        | Some startY ->
-            let contentH = state.ContentScroll.ContentHeight.Peek()
-            let viewportH = state.ContentScroll.ViewportHeight.Peek()
-            let maxOffset = max 1.0f (contentH - viewportH)
-            let trackH = float state.Height - chromeH
-            let thumbH = max 20.0 (trackH * float viewportH / float contentH)
-            let scrollRange = trackH - thumbH
-            if scrollRange > 0.0 then
-                let dy = float32 y - startY
-                let offsetDelta = dy * maxOffset / float32 scrollRange
-                let newOffset = state.ContentScroll.DragStartOffset + offsetDelta
-                state.ContentScroll.Offset.Value <- max 0.0f (min maxOffset newOffset)
-            window.RequestRedraw()
-        | None ->
-        if inContent x y then
-            let scrollY = float (state.ContentScroll.Offset.Peek())
+        match state.UILayout with
+        | Some root ->
+            state.LastUiHover |> Option.iter (fun f -> f false)
+            let (_, onHover) = hitTestAll root x y
+            onHover |> Option.iter (fun f -> f true)
+            state.LastUiHover <- onHover
+            match pointerHitTestAll root x y with
+            | Some (handler, lx, ly) -> handler (PointerMove(lx, ly))
+            | None -> ()
+        | None -> ()
+        if inContent x y && not hasPdf then
+            let scrollY = state.ContentScrollY.Peek()
             match state.LayoutRoot, state.DomRoot with
             | Some layoutRoot, Some domRoot ->
                 let contentX = x
@@ -698,7 +759,6 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
                 if changed then
                     state.LayoutCache <- Map.empty
                     state.ContentDirty <- true
-                // Update hovered link URL
                 match Browser.Interactive.hitTest contentX contentY layoutRoot 0.0 0.0 with
                 | Some nodeId ->
                     match findLinkHref nodeId with
@@ -706,46 +766,38 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
                     | None -> state.HoveredLink.Value <- ""
                 | None -> state.HoveredLink.Value <- ""
             | _ -> state.HoveredLink.Value <- ""
-        else
-            // Mouse left content area — clear content hover
+        elif not hasPdf then
             match state.LayoutRoot, state.DomRoot with
             | Some layoutRoot, Some domRoot ->
                 let changed = Browser.Interactive.updateHoverState -1.0 -1.0 layoutRoot domRoot
                 if changed then
                     state.ContentDirty <- true
             | _ -> ()
-            // Chrome hover — use unified UI layout
-            match state.UILayout with
-            | Some layoutNode ->
-                let (_, onHover, _) = App.Ui.Layout.hitTest layoutNode (float32 x) (float32 y)
-                match onHover with
-                | Some action -> action true
-                | None -> ()
-            | None -> ()
             state.HoveredLink.Value <- ""
-        // Always redraw on mouse move — render function re-validates hover
         window.RequestRedraw()
 
     | MouseLeave ->
-        // Mouse left window — clear all content hover
+        state.LastUiHover |> Option.iter (fun f -> f false)
+        state.LastUiHover <- None
         state.HoveredLink.Value <- ""
-        match state.LayoutRoot, state.DomRoot with
-        | Some layoutRoot, Some domRoot ->
-            let changed = Browser.Interactive.updateHoverState -1.0 -1.0 layoutRoot domRoot
-            if changed then
-                state.ContentDirty <- true
-                window.RequestRedraw()
-        | _ -> ()
+        if not hasPdf then
+            match state.LayoutRoot, state.DomRoot with
+            | Some layoutRoot, Some domRoot ->
+                let changed = Browser.Interactive.updateHoverState -1.0 -1.0 layoutRoot domRoot
+                if changed then
+                    state.ContentDirty <- true
+                    window.RequestRedraw()
+            | _ -> ()
 
     | MouseScroll(_dx, dy) ->
-        // Route scroll through widget hit test
         let (mx, my) = state.LastMouse
         match state.UILayout with
-        | Some layoutNode ->
-            let (_, _, onScroll) = App.Ui.Layout.hitTest layoutNode (float32 mx) (float32 my)
-            match onScroll with
-            | Some handler -> handler (0.0, dy)
+        | Some root ->
+            match scrollHitTestAll root mx my with
+            | Some (_sx, sy) -> sy.Value <- sy.Peek() + dy * 60.0
+            | None when not hasPdf -> scrollBy (dy * 60.0)
             | None -> ()
+        | None when not hasPdf -> scrollBy (dy * 60.0)
         | None -> ()
         window.RequestRedraw()
 
@@ -753,92 +805,73 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
         window.Close()
 
     | KeyDown(keycode, _keysym) ->
-        // Track modifier state
         match keycode with
-        | 50 | 62 -> state.ShiftDown <- true   // Shift
-        | 37 | 105 -> state.CtrlDown <- true   // Ctrl
+        | 50 | 62 -> state.ShiftDown <- true
+        | 37 | 105 -> state.CtrlDown <- true
         | _ -> ()
 
-        let keyDefaultAllowed =
-            if state.Chrome.IsEditing.Value then
-                true
-            else
+        let widgetHandled =
+            match state.UILayout with
+            | Some root when not (App.KeyMap.isModifier keycode) ->
+                match App.KeyMap.translate keycode state.ShiftDown with
+                | Some key -> dispatchKey root { Key = key; Shift = state.ShiftDown; Ctrl = state.CtrlDown; Alt = false }
+                | None -> false
+            | _ -> false
+
+        if widgetHandled then
+            window.RequestRedraw()
+        elif hasPdf then
+            window.RequestRedraw()
+        else
+            let keyDefaultAllowed =
                 match domKeyName keycode state.ShiftDown with
                 | Some key -> defaultArg (dispatchKeyToJs state "keydown" key state.CtrlDown state.ShiftDown) true
                 | None -> true
 
-        if state.Chrome.IsEditing.Value then
-            // URL bar is being edited - route keys there
-            match App.KeyMap.translate keycode state.ShiftDown with
-            | Some "Enter" ->
-                let url = state.Chrome.EditText.Value.Trim()
-                state.Chrome.IsEditing.Value <- false
-                if url <> "" then
-                    // Auto-prefix with https:// if no scheme
-                    let finalUrl =
-                        if url.StartsWith("http://") || url.StartsWith("https://") then url
-                        elif url.Contains(".") && not (url.Contains(" ")) then "https://" + url
-                        else url
-                    navigate state finalUrl
-            | Some "Escape" ->
-                state.Chrome.IsEditing.Value <- false
-            | Some "Backspace" ->
-                let t = state.Chrome.EditText.Value
-                if t.Length > 0 then
-                    state.Chrome.EditText.Value <- t.[..t.Length - 2]
-            | Some key when key.Length = 1 ->
-                // Printable character - append to edit text
-                state.Chrome.EditText.Value <- state.Chrome.EditText.Value + key
-            | _ -> ()
-            window.RequestRedraw()
-        else if not keyDefaultAllowed then
-            window.RequestRedraw()
-        else if state.CtrlDown then
-            match keycode with
-            | 21 -> // Ctrl+=: zoom in
-                state.ZoomLevel <- min 5.0 (state.ZoomLevel * 1.25)
-                state.LayoutCache <- Map.empty
-                state.ContentDirty <- true
+            if not keyDefaultAllowed then
                 window.RequestRedraw()
-            | 20 -> // Ctrl+-: zoom out
-                state.ZoomLevel <- max 0.2 (state.ZoomLevel / 1.25)
-                state.LayoutCache <- Map.empty
-                state.ContentDirty <- true
+            elif state.CtrlDown then
+                match keycode with
+                | 21 ->
+                    state.ZoomLevel <- min 5.0 (state.ZoomLevel * 1.25)
+                    state.LayoutCache <- Map.empty
+                    state.ContentDirty <- true
+                    window.RequestRedraw()
+                | 20 ->
+                    state.ZoomLevel <- max 0.2 (state.ZoomLevel / 1.25)
+                    state.LayoutCache <- Map.empty
+                    state.ContentDirty <- true
+                    window.RequestRedraw()
+                | 19 ->
+                    state.ZoomLevel <- 1.0
+                    state.LayoutCache <- Map.empty
+                    state.ContentDirty <- true
+                    window.RequestRedraw()
+                | _ -> window.RequestRedraw()
+            else
+                let viewportH = float state.Height - chromeH
+                match keycode with
+                | 9 -> window.Close()
+                | 68 ->
+                    let cmds = render state state.Width state.Height
+                    let sim = App.Sim.SimWindow.SimWindow(state.Width, state.Height)
+                    let fb = sim.RenderSingle(fun _ _ -> cmds)
+                    let path = "/tmp/browser-live-screenshot.png"
+                    App.Sim.ImageCompare.writePng path fb
+                    printfn "Screenshot saved: %s (%dx%d)" path state.Width state.Height
+                | 111 -> scrollBy -40.0
+                | 116 -> scrollBy 40.0
+                | 112 -> scrollBy (-viewportH * 0.9)
+                | 117 -> scrollBy (viewportH * 0.9)
+                | 65 ->
+                    if state.ShiftDown then scrollBy (-viewportH * 0.9)
+                    else scrollBy (viewportH * 0.9)
+                | 110 -> state.ContentScrollY.Value <- 0.0
+                | 115 ->
+                    let maxOffset = max 0.0 (state.ContentHeight * state.ZoomLevel - viewportH)
+                    state.ContentScrollY.Value <- maxOffset
+                | _ -> ()
                 window.RequestRedraw()
-            | 19 -> // Ctrl+0: reset zoom
-                state.ZoomLevel <- 1.0
-                state.LayoutCache <- Map.empty
-                state.ContentDirty <- true
-                window.RequestRedraw()
-            | _ -> window.RequestRedraw()
-        else
-            // Not editing URL bar
-            let viewportH = float state.Height - chromeH
-            match keycode with
-            | 9 -> window.Close()  // Escape
-            | 68 -> // F2: save screenshot
-                let cmds = render state state.Width state.Height
-                let sim = App.Sim.SimWindow.SimWindow(state.Width, state.Height)
-                let fb = sim.RenderSingle(fun _ _ -> cmds)
-                let path = "/tmp/browser-live-screenshot.png"
-                App.Sim.ImageCompare.writePng path fb
-                printfn "Screenshot saved: %s (%dx%d)" path state.Width state.Height
-            // Scroll keys
-            | 111 -> scrollBy -40.0    // Up arrow
-            | 116 -> scrollBy 40.0     // Down arrow
-            | 112 -> scrollBy (-viewportH * 0.9)  // Page Up
-            | 117 -> scrollBy (viewportH * 0.9)   // Page Down
-            | 65 ->  // Space: page down (Shift+Space: page up)
-                if state.ShiftDown then scrollBy (-viewportH * 0.9)
-                else scrollBy (viewportH * 0.9)
-            | 110 -> // Home: scroll to top
-                state.ContentScroll.Offset.Value <- 0.0f
-            | 115 -> // End: scroll to bottom
-                let contentH = state.ContentScroll.ContentHeight.Peek()
-                let vpH = state.ContentScroll.ViewportHeight.Peek()
-                state.ContentScroll.Offset.Value <- max 0.0f (contentH - vpH)
-            | _ -> ()
-            window.RequestRedraw()
 
     | KeyUp(keycode, _keysym) ->
         let releasedShift =
@@ -851,7 +884,7 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
             | _ -> false
         let keyUpShift = state.ShiftDown && not releasedShift
         let keyUpCtrl = state.CtrlDown && not releasedCtrl
-        if not state.Chrome.IsEditing.Value then
+        if not hasPdf then
             match domKeyName keycode keyUpShift with
             | Some key ->
                 let _ = dispatchKeyToJs state "keyup" key keyUpCtrl keyUpShift
@@ -863,7 +896,6 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
         | _ -> ()
 
     | _ -> ()
-
 // =============================================================================
 // Entry point
 // =============================================================================
@@ -909,7 +941,7 @@ let main argv =
             navigate state nextUrl
             updateContent state width height
         let renderFrame label =
-            let scrollY = float (state.ContentScroll.Offset.Peek())
+            let scrollY = state.ContentScrollY.Peek()
             let zoom = state.ZoomLevel
             let fb = window.RenderSingle(fun w h ->
                 let m = Matrix3x2.multiply (Matrix3x2.scale zoom zoom) (Matrix3x2.translate 0.0 (-scrollY))
@@ -922,13 +954,7 @@ let main argv =
         // Control server for headless automation
         let controlServer = new App.ControlServer.ControlServer()
         controlServer.ScreenshotProvider <- Some (fun _viewportOnly ->
-            // Headless mode has no chrome, so both modes are the same
-            updateContent state width height
-            let scrollY = float (state.ContentScroll.Offset.Peek())
-            let zoom = state.ZoomLevel
-            let fb = window.RenderSingle(fun _ _ ->
-                let m = Matrix3x2.multiply (Matrix3x2.scale zoom zoom) (Matrix3x2.translate 0.0 (-scrollY))
-                [ Clear Color.white; Group(m, 1.0, state.ContentCmds) ])
+            let fb = window.RenderSingle(fun _ _ -> render state width height)
             App.Sim.ImageCompare.writePngToBytes fb)
         // Ack navigate quickly; perform expensive page load in the control loop.
         controlServer.NavigateHandler <- Some (fun nextUrl ->
@@ -942,8 +968,8 @@ let main argv =
             state.ContentDirty <- true)
         controlServer.GetZoomHandler <- Some (fun () -> state.ZoomLevel)
         controlServer.SetScrollHandler <- Some (fun offset ->
-            state.ContentScroll.Offset.Value <- float32 offset)
-        controlServer.GetScrollHandler <- Some (fun () -> float (state.ContentScroll.Offset.Peek()))
+            state.ContentScrollY.Value <- offset)
+        controlServer.GetScrollHandler <- Some (fun () -> state.ContentScrollY.Peek())
         controlServer.GetViewportHandler <- Some (fun () -> (width, height))
         controlServer.ClickHandler <- Some (fun (x, y) ->
             updateContent state width height
@@ -988,10 +1014,10 @@ let main argv =
             | _ -> ()
 
             for step = 1 to scrollSteps do
-                let curOffset = state.ContentScroll.Offset.Peek()
-                let newOffset = curOffset + 200.0f
-                let maxScroll = max 0.0f (float32 (state.ContentHeight * state.ZoomLevel) - float32 height)
-                state.ContentScroll.Offset.Value <- min newOffset maxScroll
+                let curOffset = state.ContentScrollY.Peek()
+                let newOffset = curOffset + 200.0
+                let maxScroll = max 0.0 (state.ContentHeight * state.ZoomLevel - float height)
+                state.ContentScrollY.Value <- min newOffset maxScroll
                 renderFrame (sprintf "scroll%d" step) |> ignore
 
             // Process optional click commands
@@ -1092,10 +1118,8 @@ let main argv =
 
     if initialUrl <> "" then
         try
-            let html = fetchPage initialUrl
             state.History <- NavigationHistory.push initialUrl state.History
-            updateChromeState state initialUrl html
-            loadContent state initialUrl html
+            loadUrlIntoState state initialUrl
         with ex ->
             eprintfn "Failed to load initial URL: %s - %s" initialUrl ex.Message
             let fallback = "<html><body><h1>Failed to load</h1><p>" + ex.Message + "</p></body></html>"
@@ -1119,11 +1143,11 @@ let main argv =
     // Control server for programmatic automation
     let controlServer = new App.ControlServer.ControlServer()
     controlServer.ScreenshotProvider <- Some (fun viewportOnly ->
-        if viewportOnly then
+        if viewportOnly && state.PdfViewer.IsNone then
             // Content only, no chrome
             let contentH = state.Height - int Chrome.chromeHeight
             if state.ContentDirty then updateContent state state.Width contentH
-            let scrollY = float (state.ContentScroll.Offset.Peek())
+            let scrollY = state.ContentScrollY.Peek()
             let zoom = state.ZoomLevel
             let sim = App.Sim.SimWindow.SimWindow(state.Width, contentH)
             let fb = sim.RenderSingle(fun _ _ ->
@@ -1146,8 +1170,8 @@ let main argv =
         state.ContentDirty <- true)
     controlServer.GetZoomHandler <- Some (fun () -> state.ZoomLevel)
     controlServer.SetScrollHandler <- Some (fun offset ->
-        state.ContentScroll.Offset.Value <- float32 offset)
-    controlServer.GetScrollHandler <- Some (fun () -> float (state.ContentScroll.Offset.Peek()))
+        state.ContentScrollY.Value <- offset)
+    controlServer.GetScrollHandler <- Some (fun () -> state.ContentScrollY.Peek())
     controlServer.GetViewportHandler <- Some (fun () ->
         let contentH = state.Height - int Chrome.chromeHeight
         (state.Width, contentH))

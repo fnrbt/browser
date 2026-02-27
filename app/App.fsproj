@@ -29,6 +29,7 @@
     <Compile Include="src/BrowserApp.fs" />
   </ItemGroup>
   <ItemGroup>
+    <ProjectReference Include="/home/dave/Dev/widgets/Widgets.fsproj" />
     <ProjectReference Include="../../renderer/Renderer.fsproj" />
     <ProjectReference Include="../platform/Platform.fsproj" />
     <ProjectReference Include="../engine/Engine.fsproj" />

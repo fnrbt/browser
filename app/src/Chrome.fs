@@ -2,13 +2,10 @@
 module App.Chrome
 
 open Renderer
-open App.Ui.Reactive
-open App.Ui.Widget
-open App.Ui.Menu
-
-// =============================================================================
-// Chrome Colors
-// =============================================================================
+open Composit.Ui.Reactive
+open Composit.Ui.Widget
+open Composit.Ui.Widgets
+open Composit.Ui.Menu
 
 module ChromeColors =
     let toolbar = Color.rgb 38uy 38uy 48uy
@@ -21,10 +18,6 @@ module ChromeColors =
     let navButton = Color.rgb 180uy 180uy 180uy
     let navButtonHover = Color.rgb 255uy 255uy 255uy
     let navButtonDisabled = Color.rgb 80uy 80uy 90uy
-
-// =============================================================================
-// Chrome State
-// =============================================================================
 
 type TabInfo = {
     Id: int
@@ -39,9 +32,8 @@ type ChromeState = {
     CanGoBack: Signal<bool>
     CanGoForward: Signal<bool>
     IsLoading: Signal<bool>
-    // URL bar editing state
-    IsEditing: Signal<bool>
-    EditText: Signal<string>
+    UrlInput: Signal<string>
+    UrlInputFocusId: int
 }
 
 let createChromeState () = {
@@ -51,13 +43,9 @@ let createChromeState () = {
     CanGoBack = signal false
     CanGoForward = signal false
     IsLoading = signal false
-    IsEditing = signal false
-    EditText = signal ""
+    UrlInput = signal ""
+    UrlInputFocusId = Focus.allocId()
 }
-
-// =============================================================================
-// Callbacks
-// =============================================================================
 
 type ChromeCallbacks = {
     OnNavigate: string -> unit
@@ -79,26 +67,23 @@ let defaultCallbacks = {
     OnSelectTab = fun _ -> ()
 }
 
-// =============================================================================
-// Navigation Button
-// =============================================================================
+let private normalizeUrl (rawUrl: string) =
+    let url = rawUrl.Trim()
+    if url = "" then ""
+    elif url.StartsWith("http://") || url.StartsWith("https://") || url.StartsWith("file://") then url
+    elif url.Contains(".") && not (url.Contains(" ")) then "https://" + url
+    else url
 
 let private navButton icon enabled onClick =
     let hovered = signal false
     dynamic (fun () ->
-        let isEnabled = enabled
         let color =
-            if not isEnabled then ChromeColors.navButtonDisabled
+            if not enabled then ChromeColors.navButtonDisabled
             elif hovered.Value then ChromeColors.navButtonHover
             else ChromeColors.navButton
         hoverable (fun h -> hovered.Value <- h)
-            (clickable (fun () -> if isEnabled then onClick())
-                (padXY 8.0f 4.0f
-                    (textStyled 16.0f color icon))))
-
-// =============================================================================
-// Tab Widget
-// =============================================================================
+            (clickable (fun () -> if enabled then onClick())
+                (padXY 8.0 4.0 (textStyled 16.0 color icon))))
 
 let private tabWidget (state: ChromeState) (callbacks: ChromeCallbacks) (tab: TabInfo) =
     let hovered = signal false
@@ -110,103 +95,64 @@ let private tabWidget (state: ChromeState) (callbacks: ChromeCallbacks) (tab: Ta
             else ChromeColors.tabBar
         hoverable (fun h -> hovered.Value <- h)
             (clickable (fun () -> callbacks.OnSelectTab tab.Id)
-                (rounded 4.0f bg
-                    (padXY 12.0f 6.0f
-                        (rowAlign MStart CCenter 8.0f [
-                            // Tab title (truncated)
+                (rounded 4.0 bg
+                    (padXY 12.0 6.0
+                        (rowAlign MStart CCenter 8.0 [
                             let title =
                                 if tab.Title.Length > 20 then tab.Title.Substring(0, 17) + "..."
                                 else tab.Title
-                            textStyled 12.0f (if isActive then Colors.text else Colors.textDim) title
-                            // Close button
+                            textStyled 12.0 (if isActive then Colors.text else Colors.textDim) title
                             if hovered.Value || isActive then
                                 clickable (fun () -> callbacks.OnCloseTab tab.Id)
-                                    (textStyled 10.0f Colors.textDim "\u2715")
+                                    (textStyled 10.0 Colors.textDim "\u2715")
                             else empty
                         ])))))
-
-// =============================================================================
-// Tab Bar
-// =============================================================================
 
 let private tabBar (state: ChromeState) (callbacks: ChromeCallbacks) =
     dynamic (fun () ->
         box ChromeColors.tabBar (
-            padXY 4.0f 2.0f (
-                rowAlign MStart CCenter 2.0f [
-                    // Tabs
+            padXY 4.0 2.0 (
+                rowAlign MStart CCenter 2.0 [
                     for tab in state.Tabs.Value ->
                         tabWidget state callbacks tab
-
-                    // New tab button
                     yield navButton "+" true callbacks.OnNewTab
                 ]
             )
         ))
 
-// =============================================================================
-// URL Bar
-// =============================================================================
-
 let private urlBar (state: ChromeState) (callbacks: ChromeCallbacks) =
     dynamic (fun () ->
-        let isEditing = state.IsEditing.Value
-        let borderColor = if isEditing then Color.rgb 100uy 140uy 255uy else ChromeColors.urlBarBorder
-        let bgColor = if isEditing then Color.rgb 20uy 20uy 28uy else ChromeColors.urlBar
-        clickable (fun () ->
-            if not state.IsEditing.Value then
-                // Enter edit mode: copy current URL into edit buffer
-                state.EditText.Value <- state.Url.Value
-                state.IsEditing.Value <- true)
-            (rounded 4.0f bgColor (
-                padXY 12.0f 6.0f (
-                    textStyled 13.0f ChromeColors.urlText (
-                        if isEditing then
-                            let t = state.EditText.Value
-                            if t = "" then "\u258E" else t + "\u258E"
-                        else
-                            let url = state.Url.Value
-                            if url = "" then "Enter URL..." else url
-                    )
-                )
-            )))
-
-// =============================================================================
-// Toolbar
-// =============================================================================
+        let isFocused = Focus.isFocused state.UrlInputFocusId
+        let borderColor = if isFocused then Color.rgb 100uy 140uy 255uy else ChromeColors.urlBarBorder
+        let bgColor = if isFocused then Color.rgb 20uy 20uy 28uy else ChromeColors.urlBar
+        let tis =
+            { createTextInputState state.UrlInput state.UrlInputFocusId "Enter URL..." 13.0 with
+                OnSubmit = Some (fun rawUrl ->
+                    let finalUrl = normalizeUrl rawUrl
+                    if finalUrl <> "" then callbacks.OnNavigate finalUrl) }
+        stack [
+            rounded 4.0 bgColor empty
+            border borderColor 1.0 4.0
+                (padXY 10.0 4.0 (Focusable(state.UrlInputFocusId, TextInput(tis))))
+        ])
 
 let private toolbar (state: ChromeState) (callbacks: ChromeCallbacks) =
     dynamic (fun () ->
         box ChromeColors.toolbar (
-            padXY 8.0f 4.0f (
-                rowAlign MStart CCenter 4.0f [
-                    // Back
+            padXY 8.0 4.0 (
+                rowAlign MStart CCenter 4.0 [
                     navButton "\u25C0" state.CanGoBack.Value callbacks.OnBack
-                    // Forward
                     navButton "\u25B6" state.CanGoForward.Value callbacks.OnForward
-                    // Reload
                     navButton "\u21BB" true callbacks.OnReload
-                    // URL bar (takes remaining space)
                     expanded (urlBar state callbacks)
                 ]
             )
         ))
 
-// =============================================================================
-// Complete Chrome
-// =============================================================================
+let chromeHeight = 62.0
 
-/// Height of the chrome area in pixels
-let chromeHeight = 62.0f
-
-/// Build the complete chrome widget tree
 let chromeWidget (state: ChromeState) (callbacks: ChromeCallbacks) : Widget =
     column [
         tabBar state callbacks
         toolbar state callbacks
     ]
-
-/// Render chrome to Cmd list
-let renderChrome (state: ChromeState) (callbacks: ChromeCallbacks) (width: int) : Cmd list =
-    let widget = chromeWidget state callbacks
-    App.Ui.Render.renderWidget widget width (int chromeHeight)

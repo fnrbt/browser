@@ -523,6 +523,16 @@ let fetchString (url: string) : string =
     else
         File.ReadAllText(toLocalPath url)
 
+/// Fetch URL as raw bytes plus optional content type.
+/// Handles http(s), file://, and bare file paths.
+let fetchBytesWithContentType (url: string) : byte[] * string option =
+    if isHttpUrl url then
+        httpFetch url
+    elif url.StartsWith("file://") then
+        (File.ReadAllBytes(toLocalPath url), None)
+    else
+        (File.ReadAllBytes(toLocalPath url), None)
+
 /// Fetch URL to a local file path (for image decoder).
 /// For HTTP: returns path to cached .data file. For local: returns path as-is.
 let fetchToFile (url: string) : string =
