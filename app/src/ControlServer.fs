@@ -123,6 +123,9 @@ type ControlServer() =
     /// The FIFO path for sending commands to the browser.
     member _.InPath = inPath
 
+    /// Whether there are unprocessed commands waiting in the queue.
+    member _.HasPendingCommands = not queue.IsEmpty
+
     /// Start the server.
     member this.Start() =
         // Clean up stale FIFOs

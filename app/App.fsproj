@@ -23,6 +23,8 @@
     <Compile Include="src/Sim/WebTest.fs" />
     <!-- Control protocol -->
     <Compile Include="src/ControlServer.fs" />
+    <!-- Browser DOM/JS bridge -->
+    <Compile Include="src/BrowserDomBridge.fs" />
     <!-- Main entry point -->
     <Compile Include="src/BrowserApp.fs" />
   </ItemGroup>

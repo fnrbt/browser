@@ -742,8 +742,15 @@ let rec layoutIncremental
     | _ ->
         stats.layoutsComputed <- stats.layoutsComputed + 1
 
+        let isComment =
+            match node.kind with
+            | CommentNode _ -> true
+            | _ -> false
+
         // Compute style - use indexed/cached path if available
-        let elem = toShallowElement node
+        let elem =
+            if isComment then Unchecked.defaultof<Dom.Element>
+            else toShallowElement node
         let childCount = node.children.Length
         let isRoot = ancestors.IsEmpty && siblingCtx.IsNone
         let rec hasAnyFocusedDescendant (n: DomNode) =
@@ -761,20 +768,24 @@ let rec layoutIncremental
         // Update context with containing width for percentage resolution
         let ctxWithContaining = { ctx with ContainingWidth = Some availWidth }
         let (style, computedMap) =
-            match indexed, styleCache with
-            | Some idx, Some sc ->
-                // Fast path: use indexed stylesheet and style cache
-                let r = Cascade.computeElementStyleIndexedCached ctxWithContaining idx elem parentComputed (Some node.interactiveState) siblingCtx matchCtx sc
-                r
-            | _ ->
-                // Standard path: full cascade
-                Cascade.computeElementStyleResolved ctxWithContaining stylesheet elem parentComputed (Some node.interactiveState) siblingCtx matchCtx
+            if isComment then
+                (Style.Style.defaults, parentComputed)
+            else
+                match indexed, styleCache with
+                | Some idx, Some sc ->
+                    // Fast path: use indexed stylesheet and style cache
+                    let r = Cascade.computeElementStyleIndexedCached ctxWithContaining idx elem parentComputed (Some node.interactiveState) siblingCtx matchCtx sc
+                    r
+                | _ ->
+                    // Standard path: full cascade
+                    Cascade.computeElementStyleResolved ctxWithContaining stylesheet elem parentComputed (Some node.interactiveState) siblingCtx matchCtx
 
         match node.kind with
         | CommentNode _ ->
-            // Comment nodes are invisible — produce zero-size box
+            // JS-created comments should never participate in nodeId-keyed
+            // render bookkeeping.
             let box = {
-                nodeId = node.id; tag = "comment"; text = None; attrs = Map.empty
+                nodeId = 0; tag = "comment"; text = None; attrs = Map.empty
                 style = style; x = 0.0; y = 0.0; width = 0.0; height = 0.0
                 children = []; recomputed = true
             }
