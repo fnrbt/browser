@@ -136,6 +136,115 @@ def run_case_isolated(
                 proc.kill()
 
 
+def screenshot_png(client: ControlClient, viewport_only: bool = True) -> bytes:
+    payload = b"\x01" if viewport_only else b"\x00"
+    _, status, body = client.cmd(1, payload)
+    if status != 0:
+        raise RuntimeError(f"screenshot failed: {body.decode('utf-8', errors='replace')}")
+    if not body.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise RuntimeError("screenshot did not return PNG bytes")
+    return body
+
+
+def run_real_click_event_case(
+    client: ControlClient,
+    start_path: Path,
+    first_click_xy: str,
+    second_click_xy: str,
+    expected_suffix: str,
+    pre_click_delay: float = 0.0,
+) -> tuple[bool, str]:
+    try:
+        _, status, body = client.cmd(2, str(start_path).encode("utf-8"))
+        if status != 0:
+            return False, f"navigate failed: {body.decode('utf-8', errors='replace')}"
+        if pre_click_delay > 0.0:
+            time.sleep(pre_click_delay)
+
+        before_png = screenshot_png(client)
+
+        _, status, body = client.cmd(12, first_click_xy.encode("utf-8"))
+        if status != 0:
+            return False, f"first click failed: {body.decode('utf-8', errors='replace')}"
+        if body != b"1":
+            return False, f"first click returned unhandled={body!r}"
+
+        _, status, body = client.cmd(3)
+        if status != 0:
+            return False, f"get-url after first click failed: {body.decode('utf-8', errors='replace')}"
+        url_after_first = body.decode("utf-8", errors="replace")
+        if not url_after_first.endswith(start_path.name):
+            return False, f"preventDefault failed, URL changed to '{url_after_first}'"
+
+        after_png = screenshot_png(client)
+        if after_png == before_png:
+            return False, "expected rendered output to change after real click event"
+
+        _, status, body = client.cmd(12, second_click_xy.encode("utf-8"))
+        if status != 0:
+            return False, f"second click failed: {body.decode('utf-8', errors='replace')}"
+        if body != b"1":
+            return False, f"second click returned unhandled={body!r}"
+
+        _, status, body = client.cmd(3)
+        if status != 0:
+            return False, f"get-url after second click failed: {body.decode('utf-8', errors='replace')}"
+        final_url = body.decode("utf-8", errors="replace")
+        if not final_url.endswith(expected_suffix):
+            return False, f"expected URL suffix '{expected_suffix}', got '{final_url}'"
+        return True, final_url
+    except TimeoutError as ex:
+        return False, f"timeout: {ex}"
+    except Exception as ex:
+        return False, f"exception: {ex}"
+
+
+def run_real_click_event_case_isolated(
+    app_dll: Path,
+    start_path: Path,
+    first_click_xy: str,
+    second_click_xy: str,
+    expected_suffix: str,
+    pre_click_delay: float = 0.0,
+) -> tuple[bool, str]:
+    cmd = [
+        "dotnet",
+        str(app_dll),
+        "--browse",
+        str(start_path),
+        "--control",
+    ]
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        bufsize=1,
+    )
+    client = None
+    try:
+        in_path, resp_path = wait_for_fifo_paths(proc)
+        client = ControlClient(in_path, resp_path)
+        return run_real_click_event_case(
+            client,
+            start_path,
+            first_click_xy,
+            second_click_xy,
+            expected_suffix,
+            pre_click_delay=pre_click_delay,
+        )
+    finally:
+        if client is not None:
+            client.close()
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                proc.kill()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Control-protocol HTML+JS DOM smoke test")
     parser.add_argument(
@@ -983,6 +1092,39 @@ host.innerHTML = '<a href="case_js_large_blob_dynamic_target.html" style="displa
             "<!doctype html><html><body><h1>LARGE BLOB EXECUTED</h1></body></html>",
             encoding="utf-8",
         )
+        (td / "case_js_real_click_start.html").write_text(
+            """<!doctype html><html><body style="margin:0;font-family:sans-serif">
+<a id="go" href="case_js_real_click_wrong_target.html" style="display:block;width:260px;height:120px;background:#ddd;font-size:28px;line-height:120px;padding-left:16px;">GO</a>
+<div id="status" style="width:260px;height:48px;background:#f4d35e;color:#222;font-size:24px;line-height:48px;padding-left:16px;">WAITING</div>
+<script>
+document.addEventListener('click', function(ev) {
+  var tgt = ev.target;
+  if (!tgt || tgt.id !== 'go') return;
+  ev.preventDefault();
+  var status = document.getElementById('status');
+  if (status) status.textContent = 'CLICKED';
+  var next = document.getElementById('next');
+  if (!next) {
+    next = document.createElement('a');
+    next.id = 'next';
+    next.setAttribute('href', 'case_js_real_click_dynamic_target.html');
+    next.setAttribute('style', 'display:block;width:260px;height:120px;background:#8d8;font-size:28px;line-height:120px;padding-left:16px;margin-top:20px;');
+    next.textContent = 'NEXT';
+    document.body.appendChild(next);
+  }
+});
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_real_click_wrong_target.html").write_text(
+            "<!doctype html><html><body><h1>REAL CLICK WRONG TARGET</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_real_click_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>REAL CLICK EVENT EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
 
         cmd = [
             "dotnet",
@@ -1275,6 +1417,16 @@ host.innerHTML = '<a href="case_js_large_blob_dynamic_target.html" style="displa
             )
             print(f"[case 32] large textContent/innerHTML blob payloads: {'PASS' if ok32 else 'FAIL'} ({msg32})")
 
+            ok33, msg33 = run_real_click_event_case_isolated(
+                app_dll,
+                td / "case_js_real_click_start.html",
+                "40,40",
+                "40,220",
+                "case_js_real_click_dynamic_target.html",
+                pre_click_delay=0.2,
+            )
+            print(f"[case 33] real click -> document listener -> preventDefault -> DOM mutation: {'PASS' if ok33 else 'FAIL'} ({msg33})")
+
             # Capture screenshot for debugging (best effort).
             try:
                 _, status, body = client.cmd(1, b"\x01")
@@ -1387,6 +1539,9 @@ host.innerHTML = '<a href="case_js_large_blob_dynamic_target.html" style="displa
                 return 1
             if not ok32:
                 print("result: large DOM blob payload bridge path is not active")
+                return 1
+            if not ok33:
+                print("result: real browser click dispatch into JS listeners is not active")
                 return 1
             print("result: DOM+JS integration works in --browse control path")
             return 0

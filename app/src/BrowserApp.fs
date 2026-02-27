@@ -35,6 +35,11 @@ type NavigationHistory = {
     Current: string
 }
 
+type PageJsBridge = {
+    Region: Browser.SharedMemory.SharedRegion
+    Handles: Browser.NativeBridge.HandleTable
+}
+
 module NavigationHistory =
     let empty = { BackStack = []; ForwardStack = []; Current = "" }
 
@@ -81,6 +86,7 @@ type BrowserState = {
     mutable CurrentHtml: string
     mutable CurrentCss: string
     mutable History: NavigationHistory
+    mutable PageJsBridge: PageJsBridge option
     mutable Callbacks: ChromeCallbacks
     // Keyboard modifier state
     mutable ShiftDown: bool
@@ -112,6 +118,7 @@ let private createBrowserState width height = {
     CurrentHtml = ""
     CurrentCss = ""
     History = NavigationHistory.empty
+    PageJsBridge = None
     Callbacks = defaultCallbacks
     ShiftDown = false
     CtrlDown = false
@@ -254,10 +261,49 @@ let private extractInlineScripts (html: string) : string list =
         else Some code)
     |> Seq.toList
 
+let private clearDomBridgeHandlers () =
+    Js.Compile.Compile.setDomSetAttrByIdHandler None
+    Js.Compile.Compile.setDomGetElementByIdHandler None
+    Js.Compile.Compile.setDomGetBodyHandler None
+    Js.Compile.Compile.setDomCreateElementHandler None
+    Js.Compile.Compile.setDomCreateTextNodeHandler None
+    Js.Compile.Compile.setDomCreateCommentHandler None
+    Js.Compile.Compile.setDomCreateDocumentFragmentHandler None
+    Js.Compile.Compile.setDomAppendChildHandler None
+    Js.Compile.Compile.setDomRemoveChildHandler None
+    Js.Compile.Compile.setDomInsertBeforeHandler None
+    Js.Compile.Compile.setDomReplaceChildHandler None
+    Js.Compile.Compile.setDomContainsHandler None
+    Js.Compile.Compile.setDomGetNextSiblingHandler None
+    Js.Compile.Compile.setDomGetPreviousSiblingHandler None
+    Js.Compile.Compile.setDomGetParentNodeHandler None
+    Js.Compile.Compile.setDomGetFirstChildHandler None
+    Js.Compile.Compile.setDomGetLastChildHandler None
+    Js.Compile.Compile.setDomIsElementHandler None
+    Js.Compile.Compile.setDomGetNodeTypeHandler None
+    Js.Compile.Compile.setDomGetTagNameHandler None
+    Js.Compile.Compile.setDomSetAttributeHandler None
+    Js.Compile.Compile.setDomGetAttributeHandler None
+    Js.Compile.Compile.setDomHasAttributeHandler None
+    Js.Compile.Compile.setDomRemoveAttributeHandler None
+    Js.Compile.Compile.setDomAddClassHandler None
+    Js.Compile.Compile.setDomHasClassHandler None
+    Js.Compile.Compile.setDomRemoveClassHandler None
+    Js.Compile.Compile.setDomToggleClassHandler None
+    Js.Compile.Compile.setDomSetClassNameHandler None
+    Js.Compile.Compile.setDomGetClassNameHandler None
+    Js.Compile.Compile.setDomGetTextContentHandler None
+    Js.Compile.Compile.setDomSetStyleHandler None
+    Js.Compile.Compile.setDomSetTextContentHandler None
+    Js.Compile.Compile.setDomSetInnerHtmlHandler None
+    Js.Compile.Compile.setDomQuerySelectorHandler None
+    Js.Compile.Compile.setDomMatchesHandler None
+    Js.Compile.Compile.setDomQuerySelectorAllNthHandler None
+
 /// Execute inline page scripts through JS JIT, bridging DOM writes via
 /// SharedMemory (async mutations) + host-side id lookup (sync query).
-let private applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: string list) =
-    if scripts.IsEmpty then ()
+let private applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: string list) : PageJsBridge option =
+    if scripts.IsEmpty then None
     else
         let region = Browser.SharedMemory.create Browser.SharedMemory.DEFAULT_RING_SIZE
         let handles = Browser.NativeBridge.HandleTable()
@@ -633,7 +679,7 @@ var __bridgeEventProto = {{
     var n = this.target;
     while (n) {{
       bridgeArrayPush(out, n);
-      n = n.parentNode;
+      n = bridgeEventParent(n);
     }}
     return out;
   }}
@@ -704,6 +750,7 @@ function bridgeArrayPush(arr, value) {{
 }}
 var __bridgeEventTargetId = 1;
 var __bridgeEventCallbackId = 1;
+var __bridgeHasEventListeners = false;
 function evCallbackId(listener) {{
   if (!listener.__bridgeEventCallbackId) {{
     listener.__bridgeEventCallbackId = __bridgeEventCallbackId;
@@ -820,7 +867,7 @@ function evDispatchListenersForTarget(currentTarget, ev, capturePhase) {{
 }}
 function evDispatchCapture(node, target, ev) {{
   if (!node) return;
-  var parent = node.parentNode;
+  var parent = bridgeEventParent(node);
   if (parent) evDispatchCapture(parent, target, ev);
   if (node !== target && !ev.__stopped) {{
     ev.eventPhase = Event.CAPTURING_PHASE;
@@ -831,6 +878,7 @@ function evDispatchCapture(node, target, ev) {{
 }}
 function bridgeAddEventListener(target, type, listener, options) {{
   if (!type || !listener) return;
+  __bridgeHasEventListeners = true;
   var opts = evNormalizeListenerOptions(options);
   var list = evListenerList(target, true);
   var callbacks = evListenerCallbacks(target, true);
@@ -898,14 +946,14 @@ function bridgeDispatchEvent(target, ev) {{
   }}
 
   if (ev.bubbles && !ev.__stopped) {{
-    var bubbleTarget = target.parentNode;
+    var bubbleTarget = bridgeEventParent(target);
     while (bubbleTarget) {{
       if (ev.__stopped) break;
       ev.eventPhase = Event.BUBBLING_PHASE;
       ev.currentTarget = bubbleTarget;
       ev.__stopImmediate = false;
       evDispatchListenersForTarget(bubbleTarget, ev, false);
-      bubbleTarget = bubbleTarget.parentNode;
+      bubbleTarget = bridgeEventParent(bubbleTarget);
     }}
   }}
 
@@ -961,7 +1009,7 @@ var __bridgeNodeProto = {{
     return bridgeWrapNode($bridge_nextSibling(this.__h), __bridgeNodeProto);
   }},
   getPreviousSibling: function() {{
-    return bridgeWrapNode($bridge_previousSibling(this.__h), __bridgeNodeProto);
+    return this.previousSibling;
   }},
   getParentNode: function() {{
     return bridgeWrapNode($bridge_parentNode(this.__h), __bridgeNodeProto);
@@ -1403,6 +1451,16 @@ function bridgeFirstMatch(rootNode, selector, includeRoot) {{
   return arr.length > 0 ? arr[0] : null;
 }}
 
+function bridgeEventParent(node) {{
+  if (!node) return null;
+  if (node === document) return null;
+  if (!node.__h) return null;
+  var parent = node.parentNode;
+  if (parent) return parent;
+  if (node.__h) return document;
+  return null;
+}}
+
 function bridgeDocumentRoot(docObj) {{
   if (docObj && docObj.body && docObj.body.__h) return docObj.body;
   var html = bridgeWrapNode($bridge_querySelector("html"), __bridgeElementProto);
@@ -1546,55 +1604,44 @@ try {{
     configurable: true
   }});
 }} catch (_e3) {{}}
+
+function __bridgeDispatchHostEvent(handle, type, bubbles, cancelable) {{
+  var proto = __bridgeNodeProto;
+  if ($bridge_isElement(handle)) {{
+    proto = bridgeProtoForTag($bridge_getTagName(handle));
+  }} else {{
+    var nodeType = $bridge_getNodeType(handle);
+    if (nodeType === 3) proto = __bridgeTextProto;
+    else if (nodeType === 8) proto = __bridgeCommentProto;
+  }}
+  var target = bridgeWrapNode(handle, proto);
+  if (!target) return true;
+  var ev = new Event(type || "", {{ bubbles: !!bubbles, cancelable: !!cancelable }});
+  return bridgeDispatchEvent(target, ev);
+}}
+
+function __bridgeShouldDispatchHostEvents() {{
+  return !!__bridgeHasEventListeners;
+}}
 """
+            Js.Program.runWithBuiltinAccess bridgePrelude |> ignore
             for script in scripts do
                 try
-                    Js.Program.runWithBuiltinAccess (bridgePrelude + "\n" + script) |> ignore
+                    Js.Program.runWithBuiltinAccess script |> ignore
                     Browser.NativeBridge.processMessages region handles |> ignore
                 with ex ->
                     eprintfn "[js-bridge] inline script error: %s" ex.Message
-        finally
-            Js.Compile.Compile.setDomSetAttrByIdHandler None
-            Js.Compile.Compile.setDomGetElementByIdHandler None
-            Js.Compile.Compile.setDomGetBodyHandler None
-            Js.Compile.Compile.setDomCreateElementHandler None
-            Js.Compile.Compile.setDomCreateTextNodeHandler None
-            Js.Compile.Compile.setDomCreateCommentHandler None
-            Js.Compile.Compile.setDomCreateDocumentFragmentHandler None
-            Js.Compile.Compile.setDomAppendChildHandler None
-            Js.Compile.Compile.setDomRemoveChildHandler None
-            Js.Compile.Compile.setDomInsertBeforeHandler None
-            Js.Compile.Compile.setDomReplaceChildHandler None
-            Js.Compile.Compile.setDomContainsHandler None
-            Js.Compile.Compile.setDomGetNextSiblingHandler None
-            Js.Compile.Compile.setDomGetPreviousSiblingHandler None
-            Js.Compile.Compile.setDomGetParentNodeHandler None
-            Js.Compile.Compile.setDomGetFirstChildHandler None
-            Js.Compile.Compile.setDomGetLastChildHandler None
-            Js.Compile.Compile.setDomIsElementHandler None
-            Js.Compile.Compile.setDomGetNodeTypeHandler None
-            Js.Compile.Compile.setDomGetTagNameHandler None
-            Js.Compile.Compile.setDomSetAttributeHandler None
-            Js.Compile.Compile.setDomGetAttributeHandler None
-            Js.Compile.Compile.setDomHasAttributeHandler None
-            Js.Compile.Compile.setDomRemoveAttributeHandler None
-            Js.Compile.Compile.setDomAddClassHandler None
-            Js.Compile.Compile.setDomHasClassHandler None
-            Js.Compile.Compile.setDomRemoveClassHandler None
-            Js.Compile.Compile.setDomToggleClassHandler None
-            Js.Compile.Compile.setDomSetClassNameHandler None
-            Js.Compile.Compile.setDomGetClassNameHandler None
-            Js.Compile.Compile.setDomGetTextContentHandler None
-            Js.Compile.Compile.setDomSetStyleHandler None
-            Js.Compile.Compile.setDomSetTextContentHandler None
-            Js.Compile.Compile.setDomSetInnerHtmlHandler None
-            Js.Compile.Compile.setDomQuerySelectorHandler None
-            Js.Compile.Compile.setDomMatchesHandler None
-            Js.Compile.Compile.setDomQuerySelectorAllNthHandler None
+            Some { Region = region; Handles = handles }
+        with ex ->
+            clearDomBridgeHandlers ()
+            eprintfn "[js-bridge] setup error: %s" ex.Message
+            None
 
 /// Parse HTML and set up live DOM + stylesheet
 let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
     try
+        clearDomBridgeHandlers ()
+        state.PageJsBridge <- None
         let inlineScripts = extractInlineScripts html
         if System.Environment.GetEnvironmentVariable("JS_BRIDGE_DEBUG") = "1" then
             eprintfn "[js-bridge] inline scripts found: %d" inlineScripts.Length
@@ -1603,7 +1650,7 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
         let mutableRoot = Browser.MutableDom.fromDomNode factory dom
 
         if not inlineScripts.IsEmpty then
-            applyInlineScripts mutableRoot inlineScripts
+            state.PageJsBridge <- applyInlineScripts mutableRoot inlineScripts
 
         // Resolve relative URLs in the DOM
         if baseUrl <> "" then
@@ -1649,6 +1696,8 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
         state.ContentDirty <- true
         state.CurrentHtml <- html
     with ex ->
+        clearDomBridgeHandlers ()
+        state.PageJsBridge <- None
         eprintfn "HTML parse error: %s" ex.Message
 
 /// Re-layout and re-paint content
@@ -1702,7 +1751,7 @@ let private renderHtmlContent (html: string) (width: int) (height: int) : Cmd li
 // =============================================================================
 
 /// Walk up from a DOM node to find an <a> ancestor with href
-let private findLinkHref (nodeId: Browser.MutableDom.NodeId) : string option =
+let private findLinkHrefInNode (node: Browser.MutableDom.DomNode) : string option =
     let rec walk (node: Browser.MutableDom.DomNode) =
         match node.kind with
         | Browser.MutableDom.ElementNode(tag, attrs, _, _) when tag = "a" ->
@@ -1711,13 +1760,61 @@ let private findLinkHref (nodeId: Browser.MutableDom.NodeId) : string option =
             match node.parent with
             | Some parent -> walk parent
             | None -> None
+    walk node
+
+let private findLinkHref (nodeId: Browser.MutableDom.NodeId) : string option =
     match Browser.Interactive.getNodeById nodeId with
-    | Some node -> walk node
+    | Some node -> findLinkHrefInNode node
     | None -> None
 
 /// Fetch HTML content from a URL (HTTP) or file path (local)
 let private fetchPage (url: string) : string =
     Browser.HttpFetch.fetchString url
+
+let private refreshInteractiveTree (state: BrowserState) =
+    match state.DomRoot with
+    | Some domRoot ->
+        Browser.Interactive.clearRegistry()
+        Browser.Interactive.registerNode domRoot
+    | None -> ()
+
+let rec private clickEventTargetNode (node: Browser.MutableDom.DomNode) : Browser.MutableDom.DomNode =
+    match node.kind with
+    | Browser.MutableDom.ElementNode _ -> node
+    | _ ->
+        match node.parent with
+        | Some parent -> clickEventTargetNode parent
+        | None -> node
+
+let private shouldDispatchClickToJs (state: BrowserState) : bool =
+    match state.PageJsBridge with
+    | None -> false
+    | Some _ ->
+        try
+            let result = Js.Program.runWithBuiltinAccess "__bridgeShouldDispatchHostEvents()"
+            result.IsBool && result.ToBool()
+        with ex ->
+            eprintfn "[js-bridge] host event dispatch probe error: %s" ex.Message
+            true
+
+let private dispatchClickToJs (state: BrowserState) (targetNode: Browser.MutableDom.DomNode) : bool option =
+    match state.PageJsBridge with
+    | None -> None
+    | Some _ when not (shouldDispatchClickToJs state) -> None
+    | Some bridge ->
+        let eventTarget = clickEventTargetNode targetNode
+        let handle = bridge.Handles.GetOrAllocate(eventTarget)
+        try
+            let result =
+                Js.Program.runWithBuiltinAccess (sprintf "__bridgeDispatchHostEvent(%d, \"click\", true, true)" handle)
+            Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore
+            refreshInteractiveTree state
+            state.LayoutCache <- Map.empty
+            state.ContentDirty <- true
+            if result.IsBool then Some (result.ToBool()) else Some true
+        with ex ->
+            eprintfn "[js-bridge] host click dispatch error: %s" ex.Message
+            Some true
 
 /// Update chrome state to reflect current navigation
 let private updateChromeState (state: BrowserState) (url: string) (html: string) =
@@ -1750,10 +1847,18 @@ let private clickContentAt (state: BrowserState) (x: float) (y: float) : bool =
     | Some layoutRoot ->
         match Browser.Interactive.hitTest x (y + scrollY) layoutRoot 0.0 0.0 with
         | Some nodeId ->
-            match findLinkHref nodeId with
-            | Some href ->
-                navigate state href
-                true
+            match Browser.Interactive.getNodeById nodeId with
+            | Some targetNode ->
+                let defaultAllowed = defaultArg (dispatchClickToJs state targetNode) true
+                let href = findLinkHrefInNode targetNode
+                if defaultAllowed then
+                    match href with
+                    | Some nextHref ->
+                        navigate state nextHref
+                        true
+                    | None -> state.PageJsBridge.IsSome
+                else
+                    true
             | None -> false
         | None -> false
     | None -> false
@@ -1926,19 +2031,7 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
                 state.ContentScroll.Offset.Value <- max 0.0f (min maxOffset newOffset)
         | _ -> ()
         if not handledByScrollbar && inContent x y then
-            // Content click - hit test for links
-            let scrollY = float (state.ContentScroll.Offset.Peek())
-            match state.LayoutRoot with
-            | Some layoutRoot ->
-                let contentX = x
-                let contentY = y - chromeH + scrollY
-                match Browser.Interactive.hitTest contentX contentY layoutRoot 0.0 0.0 with
-                | Some nodeId ->
-                    match findLinkHref nodeId with
-                    | Some href -> navigate state href
-                    | None -> ()
-                | None -> ()
-            | None -> ()
+            ignore (clickContentAt state x (y - chromeH))
         else
             // Chrome click — use unified UI layout
             match state.UILayout with
