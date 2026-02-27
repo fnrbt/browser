@@ -1157,6 +1157,20 @@ var __bridgeHTMLBodyElementProto = {{}};
 __bridgeHTMLBodyElementProto.__proto__ = __bridgeHTMLElementProto;
 var __bridgeHTMLInputElementProto = {{}};
 __bridgeHTMLInputElementProto.__proto__ = __bridgeHTMLElementProto;
+Object.defineProperty(__bridgeHTMLInputElementProto, "value", {{
+  get: function() {{
+    var v = $bridge_getAttribute(this.__h, "value");
+    return v === null ? "" : v;
+  }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "value", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLInputElementProto, "placeholder", {{
+  get: function() {{
+    var v = $bridge_getAttribute(this.__h, "placeholder");
+    return v === null ? "" : v;
+  }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "placeholder", value == null ? "" : "" + value); }}
+}});
 var __bridgeHTMLCanvasElementProto = {{}};
 __bridgeHTMLCanvasElementProto.__proto__ = __bridgeHTMLElementProto;
 var __bridgeHTMLImageElementProto = {{}};
@@ -1519,3 +1533,29 @@ let dispatchFocusChangeToJs (bridge: PageJsBridge) (prevHandle: int option) (nex
         | None -> ()
         onMutated ()
     nextHandle
+
+let dispatchHostEventToJs
+    (bridge: PageJsBridge)
+    (targetNode: Browser.MutableDom.DomNode)
+    (eventType: string)
+    (bubbles: bool)
+    (cancelable: bool)
+    (onMutated: unit -> unit)
+    : bool option =
+    if not (shouldDispatchHostEvents()) then None
+    else
+        let handle = bridge.Handles.GetOrAllocate(targetNode)
+        try
+            let result =
+                Js.Program.runWithBuiltinAccess(
+                    sprintf "__bridgeDispatchHostEvent(%d, \"%s\", %s, %s)"
+                        handle
+                        eventType
+                        (if bubbles then "true" else "false")
+                        (if cancelable then "true" else "false"))
+            Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore
+            onMutated ()
+            if result.IsBool then Some (result.ToBool()) else Some true
+        with ex ->
+            eprintfn "[js-bridge] host %s dispatch error: %s" eventType ex.Message
+            Some true

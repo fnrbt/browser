@@ -195,9 +195,24 @@ let private findEditableAncestor (nodeId: NodeId) : NodeId option =
     match Browser.Interactive.getNodeById nodeId with
     | Some startNode ->
         let rec walkUp (n: DomNode) =
-            match getAttribute n "contenteditable" with
-            | Some "true" -> Some n.id
-            | _ ->
+            let isEditableNode =
+                match n.kind with
+                | ElementNode (tag, attrs, _, _) ->
+                    match tag.ToLowerInvariant() with
+                    | "input" ->
+                        let inputType = attrs.TryFind "type" |> Option.defaultValue "text" |> fun t -> t.ToLowerInvariant()
+                        inputType = "text" || inputType = "password" || inputType = ""
+                    | "textarea" -> true
+                    | _ ->
+                        match getAttribute n "contenteditable" with
+                        | Some "true" -> true
+                        | _ -> false
+                | _ ->
+                    match getAttribute n "contenteditable" with
+                    | Some "true" -> true
+                    | _ -> false
+            if isEditableNode then Some n.id
+            else
                 match n.parent with
                 | Some p -> walkUp p
                 | None -> None

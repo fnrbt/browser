@@ -93,6 +93,7 @@ type BrowserState = {
     mutable FocusedHandle: int option
     mutable PdfViewer: PdfViewer.ViewerState option
     mutable PdfFilename: string option
+    mutable FormValues: Map<Browser.MutableDom.NodeId, string>
     mutable Callbacks: ChromeCallbacks
     // Keyboard modifier state
     mutable ShiftDown: bool
@@ -130,6 +131,7 @@ let private createBrowserState width height = {
     FocusedHandle = None
     PdfViewer = None
     PdfFilename = None
+    FormValues = Map.empty
     Callbacks = defaultCallbacks
     ShiftDown = false
     CtrlDown = false
@@ -311,18 +313,22 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
 
         state.DomRoot <- Some mutableRoot
         state.Stylesheet <- stylesheet
+        state.FormValues <- Map.empty
         state.LayoutCache <- Map.empty
         state.LayoutRoot <- None
         state.ContentScrollX.Value <- 0.0
         state.ContentScrollY.Value <- 0.0
         state.ContentDirty <- true
         state.CurrentHtml <- html
+        Browser.Selection.clearSelection ()
+        Browser.Selection.clearEditFocus ()
     with ex ->
         BrowserDomBridge.clearDomBridgeHandlers ()
         state.PageJsBridge <- None
         state.FocusedHandle <- None
         state.PdfViewer <- None
         state.PdfFilename <- None
+        state.FormValues <- Map.empty
         eprintfn "HTML parse error: %s" ex.Message
 
 let private loadPdfContent (state: BrowserState) (url: string) (bytes: byte[]) =
@@ -339,6 +345,7 @@ let private loadPdfContent (state: BrowserState) (url: string) (bytes: byte[]) =
         state.CurrentCss <- ""
         state.ContentScrollX.Value <- 0.0
         state.ContentScrollY.Value <- 0.0
+        state.FormValues <- Map.empty
         let doc = Pdf.openData bytes
         state.PdfViewer <- Some (PdfViewer.createState doc)
         state.PdfFilename <-
@@ -374,6 +381,8 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
             state.LayoutCache <- newCache
             state.ContentHeight <- layoutBox.height
 
+            Browser.Selection.setDomRoot domRoot
+            Browser.Paint.setFormValues state.FormValues
             let ops = Browser.Paint.paint layoutBox
             state.ContentCmds <- Browser.RendererBackend.translate ops
         with ex ->
@@ -470,10 +479,13 @@ let private dispatchKeyToJs (state: BrowserState) (eventType: string) (key: stri
             state.LayoutCache <- Map.empty
             state.ContentDirty <- true)
 
-let private pressKeyInPage (state: BrowserState) (key: string) : bool =
-    let keyDownAllowed = defaultArg (dispatchKeyToJs state "keydown" key state.CtrlDown state.ShiftDown) true
-    ignore (dispatchKeyToJs state "keyup" key state.CtrlDown state.ShiftDown)
-    keyDownAllowed || state.PageJsBridge.IsSome
+let private dispatchSimpleEventToJs (state: BrowserState) (targetNode: Browser.MutableDom.DomNode) (eventType: string) =
+    match state.PageJsBridge with
+    | None -> ()
+    | Some bridge ->
+        ignore (BrowserDomBridge.dispatchHostEventToJs bridge targetNode eventType true false (fun () ->
+            state.LayoutCache <- Map.empty
+            state.ContentDirty <- true))
 
 let private isFocusableNode (node: Browser.MutableDom.DomNode) : bool =
     match node.kind with
@@ -484,6 +496,130 @@ let private isFocusableNode (node: Browser.MutableDom.DomNode) : bool =
         || tag.Equals("select", StringComparison.OrdinalIgnoreCase)
         || attrs.ContainsKey("tabindex")
     | _ -> false
+
+let private isTextInputNode (node: Browser.MutableDom.DomNode) : bool =
+    match node.kind with
+    | Browser.MutableDom.ElementNode (tag, attrs, _, _) when tag.Equals("input", StringComparison.OrdinalIgnoreCase) ->
+        let inputType = attrs.TryFind "type" |> Option.defaultValue "text" |> fun t -> t.ToLowerInvariant()
+        inputType = "text" || inputType = "password" || inputType = ""
+    | Browser.MutableDom.ElementNode (tag, _, _, _) when tag.Equals("textarea", StringComparison.OrdinalIgnoreCase) ->
+        true
+    | _ -> false
+
+let private isTextInput (nodeId: Browser.MutableDom.NodeId) : bool =
+    match Browser.Interactive.getNodeById nodeId with
+    | Some node -> isTextInputNode node
+    | None -> false
+
+let private getFormValue (state: BrowserState) (nodeId: Browser.MutableDom.NodeId) : string =
+    match Map.tryFind nodeId state.FormValues with
+    | Some value -> value
+    | None ->
+        match Browser.Interactive.getNodeById nodeId with
+        | Some node -> Browser.MutableDom.getAttribute node "value" |> Option.defaultValue ""
+        | None -> ""
+
+let private setFormValue (state: BrowserState) (nodeId: Browser.MutableDom.NodeId) (value: string) =
+    state.FormValues <- Map.add nodeId value state.FormValues
+    match Browser.Interactive.getNodeById nodeId with
+    | Some node ->
+        Browser.MutableDom.setAttribute node "value" value
+        markBridgeMutation state
+    | None -> ()
+
+let private tryFindLayoutBoxByNodeId (layoutRoot: Browser.IncrementalLayout.MLayoutBox) (nodeId: Browser.MutableDom.NodeId) =
+    let rec walk (box: Browser.IncrementalLayout.MLayoutBox) =
+        if box.nodeId = nodeId then Some box
+        else box.children |> List.tryPick walk
+    walk layoutRoot
+
+let private setInputCaretFromClick (state: BrowserState) (nodeId: Browser.MutableDom.NodeId) (contentX: float) =
+    match state.LayoutRoot |> Option.bind (fun layoutRoot -> tryFindLayoutBoxByNodeId layoutRoot nodeId) with
+    | Some box ->
+        let value = getFormValue state nodeId
+        let displayText =
+            match Browser.Interactive.getNodeById nodeId with
+            | Some node ->
+                match node.kind with
+                | Browser.MutableDom.ElementNode (_, attrs, _, _) ->
+                    let inputType = attrs.TryFind "type" |> Option.defaultValue "text" |> fun t -> t.ToLowerInvariant()
+                    if inputType = "password" then System.String('\u2022', value.Length) else value
+                | _ -> value
+            | None -> value
+        let textLeft = box.x + 4.0
+        let relX = max 0.0 (contentX - textLeft)
+        let mutable best = 0
+        let mutable bestDist = System.Double.MaxValue
+        for i = 0 to displayText.Length do
+            let prefix = displayText.Substring(0, i)
+            let px = Browser.FontCache.measureTextForStyle box.style prefix
+            let dist = abs (px - relX)
+            if dist < bestDist then
+                best <- i
+                bestDist <- dist
+        Browser.Selection.startSelection { Browser.Selection.NodeId = nodeId; CharOffset = best }
+    | None ->
+        let value = getFormValue state nodeId
+        Browser.Selection.startSelection { Browser.Selection.NodeId = nodeId; CharOffset = value.Length }
+
+let private dispatchInputEventToJs (state: BrowserState) (nodeId: Browser.MutableDom.NodeId) =
+    match Browser.Interactive.getNodeById nodeId with
+    | Some node -> dispatchSimpleEventToJs state node "input"
+    | None -> ()
+
+let private dispatchChangeEventToJs (state: BrowserState) (nodeId: Browser.MutableDom.NodeId) =
+    match Browser.Interactive.getNodeById nodeId with
+    | Some node -> dispatchSimpleEventToJs state node "change"
+    | None -> ()
+
+let private applyTextInputEdit (state: BrowserState) (key: string) : bool =
+    match Browser.Selection.focusedEditableId with
+    | Some nodeId when isTextInput nodeId ->
+        let value = getFormValue state nodeId
+        let caretPos =
+            match Browser.Selection.getCaretPosition() with
+            | Some pos -> min (max 0 pos.CharOffset) value.Length
+            | None -> value.Length
+        match key with
+        | "Backspace" when caretPos > 0 ->
+            let newValue = value.Substring(0, caretPos - 1) + value.Substring(caretPos)
+            setFormValue state nodeId newValue
+            Browser.Selection.startSelection { Browser.Selection.NodeId = nodeId; CharOffset = caretPos - 1 }
+            true
+        | "Delete" when caretPos < value.Length ->
+            let newValue = value.Substring(0, caretPos) + value.Substring(caretPos + 1)
+            setFormValue state nodeId newValue
+            Browser.Selection.startSelection { Browser.Selection.NodeId = nodeId; CharOffset = caretPos }
+            true
+        | "ArrowLeft" ->
+            Browser.Selection.startSelection { Browser.Selection.NodeId = nodeId; CharOffset = max 0 (caretPos - 1) }
+            true
+        | "ArrowRight" ->
+            Browser.Selection.startSelection { Browser.Selection.NodeId = nodeId; CharOffset = min value.Length (caretPos + 1) }
+            true
+        | "Home" ->
+            Browser.Selection.startSelection { Browser.Selection.NodeId = nodeId; CharOffset = 0 }
+            true
+        | "End" ->
+            Browser.Selection.startSelection { Browser.Selection.NodeId = nodeId; CharOffset = value.Length }
+            true
+        | "Enter" ->
+            dispatchChangeEventToJs state nodeId
+            true
+        | _ when key.Length = 1 && not state.CtrlDown ->
+            let newValue = value.Substring(0, caretPos) + key + value.Substring(caretPos)
+            setFormValue state nodeId newValue
+            Browser.Selection.startSelection { Browser.Selection.NodeId = nodeId; CharOffset = caretPos + key.Length }
+            dispatchInputEventToJs state nodeId
+            true
+        | _ -> false
+    | _ -> false
+
+let private pressKeyInPage (state: BrowserState) (key: string) : bool =
+    let keyDownAllowed = defaultArg (dispatchKeyToJs state "keydown" key state.CtrlDown state.ShiftDown) true
+    let edited = if keyDownAllowed then applyTextInputEdit state key else false
+    ignore (dispatchKeyToJs state "keyup" key state.CtrlDown state.ShiftDown)
+    keyDownAllowed || edited || state.PageJsBridge.IsSome || Browser.Selection.hasEditFocus()
 
 let private dispatchFocusChangeToJs (state: BrowserState) (nextFocus: Browser.MutableDom.DomNode option) =
     match state.PageJsBridge with
@@ -543,16 +679,25 @@ let private clickContentAt (state: BrowserState) (x: float) (y: float) : bool =
     let scrollY = state.ContentScrollY.Peek()
     match state.LayoutRoot with
     | Some layoutRoot ->
-        match Browser.Interactive.hitTest x (y + scrollY) layoutRoot 0.0 0.0 with
+        let contentY = y + scrollY
+        match Browser.Interactive.hitTest x contentY layoutRoot 0.0 0.0 with
         | Some nodeId ->
             match Browser.Interactive.getNodeById nodeId with
             | Some targetNode ->
                 let focusTarget =
                     if isFocusableNode targetNode then Some targetNode else None
                 dispatchFocusChangeToJs state focusTarget
+                let isInput = isTextInputNode targetNode
+                if isInput then
+                    Browser.Selection.clearSelection ()
+                    Browser.Selection.setEditFocus targetNode.id
+                    setInputCaretFromClick state targetNode.id x
+                else
+                    Browser.Selection.clearSelection ()
+                    Browser.Selection.clearEditFocus ()
                 let defaultAllowed = defaultArg (dispatchClickToJs state targetNode) true
                 let href = findLinkHrefInNode targetNode
-                if defaultAllowed then
+                if defaultAllowed && not isInput then
                     match href with
                     | Some nextHref ->
                         navigate state nextHref
@@ -634,8 +779,7 @@ let private render (state: BrowserState) (width: int) (height: int) : Cmd list =
                 if zoom <> 1.0 then
                     [ Group(Matrix3x2.scale zoom zoom, 1.0, state.ContentCmds) ]
                 else state.ContentCmds
-            let canvasWidget =
-                canvas (float width) (state.ContentHeight * zoom) (fun _ _ -> zoomedCmds)
+            let canvasWidget = canvas (float width) (state.ContentHeight * zoom) (fun _ _ -> zoomedCmds)
             scrollWith false true state.ContentScrollX state.ContentScrollY canvasWidget
 
     let statusBar =
@@ -711,20 +855,29 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
 
     | MouseButton(0, true, x, y) ->
         state.LastMouse <- (x, y)
-        if inContent x y && not hasPdf then
-            Focus.clear()
-            ignore (clickContentAt state x (y - chromeH))
+        let mutable uiHandled = false
         match state.UILayout with
         | Some root ->
             let (onClick, onHover) = hitTestAll root x y
             state.LastUiHover |> Option.iter (fun f -> f false)
             onHover |> Option.iter (fun f -> f true)
             state.LastUiHover <- onHover
+            uiHandled <- onClick.IsSome
             onClick |> Option.iter (fun f -> f())
             match pointerHitTestAll root x y with
-            | Some (handler, lx, ly) -> handler (PointerDown(lx, ly))
+            | Some (handler, lx, ly) ->
+                uiHandled <- true
+                handler (PointerDown(lx, ly))
             | None -> ()
         | None -> ()
+        if inContent x y && not hasPdf then
+            Focus.clear()
+            if not uiHandled then
+                ignore (clickContentAt state x (y - chromeH))
+        else
+            Browser.Selection.clearSelection()
+            Browser.Selection.clearEditFocus()
+            dispatchFocusChangeToJs state None
         window.RequestRedraw()
 
     | MouseButton(0, false, x, y) ->
@@ -849,29 +1002,33 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
                     window.RequestRedraw()
                 | _ -> window.RequestRedraw()
             else
-                let viewportH = float state.Height - chromeH
-                match keycode with
-                | 9 -> window.Close()
-                | 68 ->
-                    let cmds = render state state.Width state.Height
-                    let sim = App.Sim.SimWindow.SimWindow(state.Width, state.Height)
-                    let fb = sim.RenderSingle(fun _ _ -> cmds)
-                    let path = "/tmp/browser-live-screenshot.png"
-                    App.Sim.ImageCompare.writePng path fb
-                    printfn "Screenshot saved: %s (%dx%d)" path state.Width state.Height
-                | 111 -> scrollBy -40.0
-                | 116 -> scrollBy 40.0
-                | 112 -> scrollBy (-viewportH * 0.9)
-                | 117 -> scrollBy (viewportH * 0.9)
-                | 65 ->
-                    if state.ShiftDown then scrollBy (-viewportH * 0.9)
-                    else scrollBy (viewportH * 0.9)
-                | 110 -> state.ContentScrollY.Value <- 0.0
-                | 115 ->
-                    let maxOffset = max 0.0 (state.ContentHeight * state.ZoomLevel - viewportH)
-                    state.ContentScrollY.Value <- maxOffset
-                | _ -> ()
-                window.RequestRedraw()
+                match domKeyName keycode state.ShiftDown with
+                | Some key when applyTextInputEdit state key ->
+                    window.RequestRedraw()
+                | _ ->
+                    let viewportH = float state.Height - chromeH
+                    match keycode with
+                    | 9 -> window.Close()
+                    | 68 ->
+                        let cmds = render state state.Width state.Height
+                        let sim = App.Sim.SimWindow.SimWindow(state.Width, state.Height)
+                        let fb = sim.RenderSingle(fun _ _ -> cmds)
+                        let path = "/tmp/browser-live-screenshot.png"
+                        App.Sim.ImageCompare.writePng path fb
+                        printfn "Screenshot saved: %s (%dx%d)" path state.Width state.Height
+                    | 111 -> scrollBy -40.0
+                    | 116 -> scrollBy 40.0
+                    | 112 -> scrollBy (-viewportH * 0.9)
+                    | 117 -> scrollBy (viewportH * 0.9)
+                    | 65 ->
+                        if state.ShiftDown then scrollBy (-viewportH * 0.9)
+                        else scrollBy (viewportH * 0.9)
+                    | 110 -> state.ContentScrollY.Value <- 0.0
+                    | 115 ->
+                        let maxOffset = max 0.0 (state.ContentHeight * state.ZoomLevel - viewportH)
+                        state.ContentScrollY.Value <- maxOffset
+                    | _ -> ()
+                    window.RequestRedraw()
 
     | KeyUp(keycode, _keysym) ->
         let releasedShift =
@@ -954,8 +1111,12 @@ let main argv =
         // Control server for headless automation
         let controlServer = new App.ControlServer.ControlServer()
         controlServer.ScreenshotProvider <- Some (fun _viewportOnly ->
-            let fb = window.RenderSingle(fun _ _ -> render state width height)
-            App.Sim.ImageCompare.writePngToBytes fb)
+            try
+                let fb = window.RenderSingle(fun _ _ -> render state width height)
+                App.Sim.ImageCompare.writePngToBytes fb
+            with ex ->
+                eprintfn "[browse-control screenshot] EXCEPTION: %s" (ex.ToString())
+                raise ex)
         // Ack navigate quickly; perform expensive page load in the control loop.
         controlServer.NavigateHandler <- Some (fun nextUrl ->
             pendingNavigate <- Some nextUrl)
@@ -1143,23 +1304,27 @@ let main argv =
     // Control server for programmatic automation
     let controlServer = new App.ControlServer.ControlServer()
     controlServer.ScreenshotProvider <- Some (fun viewportOnly ->
-        if viewportOnly && state.PdfViewer.IsNone then
-            // Content only, no chrome
-            let contentH = state.Height - int Chrome.chromeHeight
-            if state.ContentDirty then updateContent state state.Width contentH
-            let scrollY = state.ContentScrollY.Peek()
-            let zoom = state.ZoomLevel
-            let sim = App.Sim.SimWindow.SimWindow(state.Width, contentH)
-            let fb = sim.RenderSingle(fun _ _ ->
-                let m = Matrix3x2.multiply (Matrix3x2.scale zoom zoom) (Matrix3x2.translate 0.0 (-scrollY))
-                [ Clear Color.white; Group(m, 1.0, state.ContentCmds) ])
-            App.Sim.ImageCompare.writePngToBytes fb
-        else
-            // Full window with chrome
-            let cmds = render state state.Width state.Height
-            let sim = App.Sim.SimWindow.SimWindow(state.Width, state.Height)
-            let fb = sim.RenderSingle(fun _ _ -> cmds)
-            App.Sim.ImageCompare.writePngToBytes fb)
+        try
+            if viewportOnly && state.PdfViewer.IsNone then
+                // Content only, no chrome
+                let contentH = state.Height - int Chrome.chromeHeight
+                if state.ContentDirty then updateContent state state.Width contentH
+                let scrollY = state.ContentScrollY.Peek()
+                let zoom = state.ZoomLevel
+                let sim = App.Sim.SimWindow.SimWindow(state.Width, contentH)
+                let fb = sim.RenderSingle(fun _ _ ->
+                    let m = Matrix3x2.multiply (Matrix3x2.scale zoom zoom) (Matrix3x2.translate 0.0 (-scrollY))
+                    [ Clear Color.white; Group(m, 1.0, state.ContentCmds) ])
+                App.Sim.ImageCompare.writePngToBytes fb
+            else
+                // Full window with chrome
+                let cmds = render state state.Width state.Height
+                let sim = App.Sim.SimWindow.SimWindow(state.Width, state.Height)
+                let fb = sim.RenderSingle(fun _ _ -> cmds)
+                App.Sim.ImageCompare.writePngToBytes fb
+        with ex ->
+            eprintfn "[screenshot] EXCEPTION: %s" (ex.ToString())
+            raise ex)
     controlServer.NavigateHandler <- Some (navigate state)
     controlServer.GetUrlHandler <- Some (fun () -> state.History.Current)
     controlServer.GetHtmlHandler <- Some (fun () -> state.CurrentHtml)
@@ -1185,7 +1350,10 @@ let main argv =
         clicked)
     controlServer.KeyPressHandler <- Some (fun key ->
         let contentH = state.Height - int Chrome.chromeHeight
-        let handled = pressKeyInPage state key
+        let keyDownAllowed = defaultArg (dispatchKeyToJs state "keydown" key state.CtrlDown state.ShiftDown) true
+        let edited = if keyDownAllowed then applyTextInputEdit state key else false
+        ignore (dispatchKeyToJs state "keyup" key state.CtrlDown state.ShiftDown)
+        let handled = keyDownAllowed || edited || state.PageJsBridge.IsSome || Browser.Selection.hasEditFocus()
         if state.ContentDirty then updateContent state state.Width contentH
         window.RequestRedraw()
         handled)

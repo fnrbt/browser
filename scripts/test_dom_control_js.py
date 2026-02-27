@@ -1345,6 +1345,29 @@ if (second) second.addEventListener('focus', function() {
             "<!doctype html><html><body><h1>REAL FOCUS TRANSFER EXECUTED</h1></body></html>",
             encoding="utf-8",
         )
+        (td / "case_js_form_widget_start.html").write_text(
+            """<!doctype html><html><body style="margin:0;font-family:sans-serif;background:#f6f6f6">
+<div style="padding:18px 24px;background:#dde6f5;border-bottom:1px solid #b8c7dd">FORM WIDGET TEST</div>
+<input id="name" type="text" value="" placeholder="Type abc" style="display:block;width:260px;height:44px;font-size:22px;margin:24px;padding:8px;border:2px solid #7f8ea3;" />
+<div id="status" style="margin:24px;width:280px;height:48px;background:#ece8d8;color:#223;font-size:24px;line-height:48px;padding-left:16px;">EMPTY</div>
+<a id="next" href="case_js_form_widget_dynamic_target.html" style="display:none;width:260px;height:120px;background:#8fca7a;font-size:28px;line-height:120px;padding-left:16px;margin:24px;">NEXT</a>
+<script>
+var input = document.getElementById('name');
+var status = document.getElementById('status');
+var next = document.getElementById('next');
+function refresh() {
+  if (status) status.textContent = input && input.value ? input.value : 'EMPTY';
+  if (next && input && input.value === 'abc') next.setAttribute('style', 'display:block;width:260px;height:120px;background:#8fca7a;font-size:28px;line-height:120px;padding-left:16px;margin:24px;');
+}
+if (input) input.addEventListener('input', refresh);
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_form_widget_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>FORM WIDGET EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
 
         cmd = [
             "dotnet",
@@ -1675,6 +1698,61 @@ if (second) second.addEventListener('focus', function() {
                 pre_click_delay=0.2,
             )
             print(f"[case 36] real focus transfer -> blur + activeElement + button focus: {'PASS' if ok36 else 'FAIL'} ({msg36})")
+            ok37, msg37 = run_real_click_sequence_case_isolated(
+                app_dll,
+                td / "case_js_form_widget_start.html",
+                ["60,100"],
+                "case_js_form_widget_start.html",
+                pre_click_delay=0.2,
+            )
+            print(f"[case 37] native html input focus: {'PASS' if ok37 else 'FAIL'} ({msg37})")
+            if ok37:
+                client2_proc = subprocess.Popen(
+                    ["dotnet", str(app_dll), "--browse", str(td / "case_js_form_widget_start.html"), "--control"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    bufsize=1,
+                )
+                client2 = None
+                try:
+                    in2, resp2 = wait_for_fifo_paths(client2_proc)
+                    client2 = ControlClient(in2, resp2)
+                    client2.cmd(2, str(td / "case_js_form_widget_start.html").encode("utf-8"))
+                    before_full = screenshot_png(client2, viewport_only=False)
+                    client2.cmd(12, b"60,100")
+                    for ch in ["a", "b", "c"]:
+                        ok_key, _ = press_key(client2, ch)
+                        if not ok_key:
+                            raise RuntimeError("keypress failed")
+                    after_full = screenshot_png(client2, viewport_only=False)
+                    if after_full == before_full:
+                        ok37 = False
+                        msg37 = "full-window screenshot with chrome did not change after typing"
+                    else:
+                        _, _, body = client2.cmd(12, b"60,260")
+                        if body != b"1":
+                            ok37 = False
+                            msg37 = f"click next failed: {body!r}"
+                        else:
+                            _, _, body = client2.cmd(3)
+                            final_url = body.decode("utf-8", errors="replace")
+                            if not final_url.endswith("case_js_form_widget_dynamic_target.html"):
+                                ok37 = False
+                                msg37 = f"expected form widget target URL, got {final_url}"
+                            else:
+                                msg37 = final_url
+                finally:
+                    if client2 is not None:
+                        client2.close()
+                    if client2_proc.poll() is None:
+                        try:
+                            client2_proc.terminate()
+                            client2_proc.wait(timeout=2)
+                        except Exception:
+                            client2_proc.kill()
+            print(f"[case 37b] native html input typing + chrome screenshot: {'PASS' if ok37 else 'FAIL'} ({msg37})")
 
             # Capture screenshot for debugging (best effort).
             try:
@@ -1800,6 +1878,9 @@ if (second) second.addEventListener('focus', function() {
                 return 1
             if not ok36:
                 print("result: real browser focus transfer/blur dispatch is not active")
+                return 1
+            if not ok37:
+                print("result: native html text input path is not active")
                 return 1
             print("result: DOM+JS integration works in --browse control path")
             return 0
