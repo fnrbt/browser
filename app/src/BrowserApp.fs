@@ -732,6 +732,18 @@ function CustomEvent(type, options) {{
 }}
 CustomEvent.prototype = {{}};
 CustomEvent.prototype.__proto__ = __bridgeEventProto;
+function KeyboardEvent(type, options) {{
+  Event.call(this, type, options);
+  this.key = (options && options.key !== undefined) ? ("" + options.key) : "";
+  this.code = (options && options.code !== undefined) ? ("" + options.code) : "";
+  this.ctrlKey = !!(options && options.ctrlKey);
+  this.shiftKey = !!(options && options.shiftKey);
+  this.altKey = !!(options && options.altKey);
+  this.metaKey = !!(options && options.metaKey);
+  this.repeat = !!(options && options.repeat);
+}}
+KeyboardEvent.prototype = {{}};
+KeyboardEvent.prototype.__proto__ = __bridgeEventProto;
 function evNormalizeListenerOptions(opts) {{
   var capture = false;
   var once = false;
@@ -1590,6 +1602,8 @@ var Text = function Text() {{}};
 Text.prototype = __bridgeTextProto;
 var Comment = function Comment() {{}};
 Comment.prototype = __bridgeCommentProto;
+var KeyboardEventCtor = function KeyboardEventCtor() {{}};
+KeyboardEventCtor.prototype = KeyboardEvent.prototype;
 
 var document = {{}};
 document.__bridgeProto = __bridgeDocumentProto;
@@ -1622,6 +1636,20 @@ function __bridgeDispatchHostEvent(handle, type, bubbles, cancelable) {{
 
 function __bridgeShouldDispatchHostEvents() {{
   return !!__bridgeHasEventListeners;
+}}
+
+function __bridgeDispatchHostKeyboardEvent(type, key, ctrlKey, shiftKey, altKey, metaKey) {{
+  var ev = new KeyboardEvent(type || "", {{
+    bubbles: true,
+    cancelable: true,
+    key: key || "",
+    code: key || "",
+    ctrlKey: !!ctrlKey,
+    shiftKey: !!shiftKey,
+    altKey: !!altKey,
+    metaKey: !!metaKey
+  }});
+  return bridgeDispatchEvent(document, ev);
 }}
 """
             Js.Program.runWithBuiltinAccess bridgePrelude |> ignore
@@ -1816,6 +1844,33 @@ let private dispatchClickToJs (state: BrowserState) (targetNode: Browser.Mutable
             eprintfn "[js-bridge] host click dispatch error: %s" ex.Message
             Some true
 
+let private dispatchKeyToJs (state: BrowserState) (eventType: string) (key: string) (ctrlDown: bool) (shiftDown: bool) : bool option =
+    match state.PageJsBridge with
+    | None -> None
+    | Some _ when not (shouldDispatchClickToJs state) -> None
+    | Some _ ->
+        try
+            let jsKey =
+                key.Replace("\\", "\\\\").Replace("\"", "\\\"")
+            let result =
+                Js.Program.runWithBuiltinAccess (
+                    sprintf "__bridgeDispatchHostKeyboardEvent(\"%s\", \"%s\", %s, %s, false, false)"
+                        eventType
+                        jsKey
+                        (if ctrlDown then "true" else "false")
+                        (if shiftDown then "true" else "false"))
+            state.LayoutCache <- Map.empty
+            state.ContentDirty <- true
+            if result.IsBool then Some (result.ToBool()) else Some true
+        with ex ->
+            eprintfn "[js-bridge] host %s dispatch error: %s" eventType ex.Message
+            Some true
+
+let private pressKeyInPage (state: BrowserState) (key: string) : bool =
+    let keyDownAllowed = defaultArg (dispatchKeyToJs state "keydown" key state.CtrlDown state.ShiftDown) true
+    ignore (dispatchKeyToJs state "keyup" key state.CtrlDown state.ShiftDown)
+    keyDownAllowed || state.PageJsBridge.IsSome
+
 /// Update chrome state to reflect current navigation
 let private updateChromeState (state: BrowserState) (url: string) (html: string) =
     let title = pageTitle html url
@@ -1965,6 +2020,14 @@ let private render (state: BrowserState) (width: int) (height: int) : Cmd list =
         lastFrameLog <- now
 
     result
+
+let private domKeyName (keycode: int) (shift: bool) : string option =
+    match keycode with
+    | 50 | 62 -> Some "Shift"
+    | 37 | 105 -> Some "Control"
+    | 64 | 108 -> Some "Alt"
+    | 133 | 134 -> Some "Meta"
+    | _ -> App.KeyMap.translate keycode shift
 
 // =============================================================================
 // Input handling
@@ -2136,6 +2199,14 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
         | 37 | 105 -> state.CtrlDown <- true   // Ctrl
         | _ -> ()
 
+        let keyDefaultAllowed =
+            if state.Chrome.IsEditing.Value then
+                true
+            else
+                match domKeyName keycode state.ShiftDown with
+                | Some key -> defaultArg (dispatchKeyToJs state "keydown" key state.CtrlDown state.ShiftDown) true
+                | None -> true
+
         if state.Chrome.IsEditing.Value then
             // URL bar is being edited - route keys there
             match App.KeyMap.translate keycode state.ShiftDown with
@@ -2159,6 +2230,8 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
                 // Printable character - append to edit text
                 state.Chrome.EditText.Value <- state.Chrome.EditText.Value + key
             | _ -> ()
+            window.RequestRedraw()
+        else if not keyDefaultAllowed then
             window.RequestRedraw()
         else if state.CtrlDown then
             match keycode with
@@ -2208,6 +2281,22 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
             window.RequestRedraw()
 
     | KeyUp(keycode, _keysym) ->
+        let releasedShift =
+            match keycode with
+            | 50 | 62 -> true
+            | _ -> false
+        let releasedCtrl =
+            match keycode with
+            | 37 | 105 -> true
+            | _ -> false
+        let keyUpShift = state.ShiftDown && not releasedShift
+        let keyUpCtrl = state.CtrlDown && not releasedCtrl
+        if not state.Chrome.IsEditing.Value then
+            match domKeyName keycode keyUpShift with
+            | Some key ->
+                let _ = dispatchKeyToJs state "keyup" key keyUpCtrl keyUpShift
+                ()
+            | None -> ()
         match keycode with
         | 50 | 62 -> state.ShiftDown <- false
         | 37 | 105 -> state.CtrlDown <- false
@@ -2301,6 +2390,10 @@ let main argv =
             let clicked = clickContentAt state x y
             if clicked then updateContent state width height
             clicked)
+        controlServer.KeyPressHandler <- Some (fun key ->
+            let handled = pressKeyInPage state key
+            if state.ContentDirty then updateContent state width height
+            handled)
         let mutable controlRunning = true
         controlServer.ExitHandler <- Some (fun () -> controlRunning <- false)
         // Start control FIFOs before expensive compile/layout work.
@@ -2506,6 +2599,12 @@ let main argv =
             if state.ContentDirty then updateContent state state.Width contentH
             window.RequestRedraw()
         clicked)
+    controlServer.KeyPressHandler <- Some (fun key ->
+        let contentH = state.Height - int Chrome.chromeHeight
+        let handled = pressKeyInPage state key
+        if state.ContentDirty then updateContent state state.Width contentH
+        window.RequestRedraw()
+        handled)
     controlServer.OnCommandReceived <- Some (fun () -> window.RequestRedraw())
     controlServer.Start()
 

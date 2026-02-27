@@ -2455,8 +2455,20 @@ let rec layoutIncremental
 
             // Apply min/max width constraints
             let width =
-                let minW = style.BoxModel.MinWidth |> Option.defaultValue 0.0
-                let maxW = style.BoxModel.MaxWidth |> Option.defaultValue System.Double.MaxValue
+                let minW =
+                    match style.BoxModel.MinWidth with
+                    | Some w ->
+                        match style.BoxModel.BoxSizing with
+                        | ContentBox -> w + padding.Left + padding.Right + borderH
+                        | BorderBox -> w
+                    | None -> 0.0
+                let maxW =
+                    match style.BoxModel.MaxWidth with
+                    | Some w ->
+                        match style.BoxModel.BoxSizing with
+                        | ContentBox -> w + padding.Left + padding.Right + borderH
+                        | BorderBox -> w
+                    | None -> System.Double.MaxValue
                 rawWidth |> max minW |> min maxW
 
             // Calculate final height based on box-sizing and aspect-ratio

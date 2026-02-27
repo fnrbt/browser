@@ -146,6 +146,15 @@ def screenshot_png(client: ControlClient, viewport_only: bool = True) -> bytes:
     return body
 
 
+def press_key(client: ControlClient, key: str) -> tuple[bool, str]:
+    _, status, body = client.cmd(13, key.encode("utf-8"))
+    if status != 0:
+        return False, body.decode("utf-8", errors="replace")
+    if body != b"1":
+        return False, f"keypress returned unhandled={body!r}"
+    return True, key
+
+
 def run_real_click_event_case(
     client: ControlClient,
     start_path: Path,
@@ -234,6 +243,75 @@ def run_real_click_event_case_isolated(
             expected_suffix,
             pre_click_delay=pre_click_delay,
         )
+    finally:
+        if client is not None:
+            client.close()
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                proc.kill()
+
+
+def run_real_key_event_case_isolated(
+    app_dll: Path,
+    start_path: Path,
+    key: str,
+    click_xy: str,
+    expected_suffix: str,
+    pre_key_delay: float = 0.0,
+) -> tuple[bool, str]:
+    cmd = [
+        "dotnet",
+        str(app_dll),
+        "--browse",
+        str(start_path),
+        "--control",
+    ]
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        bufsize=1,
+    )
+    client = None
+    try:
+        in_path, resp_path = wait_for_fifo_paths(proc)
+        client = ControlClient(in_path, resp_path)
+        _, status, body = client.cmd(2, str(start_path).encode("utf-8"))
+        if status != 0:
+            return False, f"navigate failed: {body.decode('utf-8', errors='replace')}"
+        if pre_key_delay > 0.0:
+            time.sleep(pre_key_delay)
+
+        before_png = screenshot_png(client)
+        ok, msg = press_key(client, key)
+        if not ok:
+            return False, f"keypress failed: {msg}"
+        after_png = screenshot_png(client)
+        if after_png == before_png:
+            return False, "expected rendered output to change after keypress"
+
+        _, status, body = client.cmd(12, click_xy.encode("utf-8"))
+        if status != 0:
+            return False, f"click failed: {body.decode('utf-8', errors='replace')}"
+        if body != b"1":
+            return False, f"click returned unhandled={body!r}"
+
+        _, status, body = client.cmd(3)
+        if status != 0:
+            return False, f"get-url failed: {body.decode('utf-8', errors='replace')}"
+        final_url = body.decode("utf-8", errors="replace")
+        if not final_url.endswith(expected_suffix):
+            return False, f"expected URL suffix '{expected_suffix}', got '{final_url}'"
+        return True, final_url
+    except TimeoutError as ex:
+        return False, f"timeout: {ex}"
+    except Exception as ex:
+        return False, f"exception: {ex}"
     finally:
         if client is not None:
             client.close()
@@ -1125,6 +1203,26 @@ document.addEventListener('click', function(ev) {
             "<!doctype html><html><body><h1>REAL CLICK EVENT EXECUTED</h1></body></html>",
             encoding="utf-8",
         )
+        (td / "case_js_real_key_start.html").write_text(
+            """<!doctype html><html><body style="margin:0;font-family:sans-serif">
+<div id="status" style="width:260px;height:48px;background:#d9e2f2;color:#223;font-size:24px;line-height:48px;padding-left:16px;">WAITING</div>
+<a id="next" href="case_js_real_key_dynamic_target.html" style="display:none;width:260px;height:120px;background:#9cd67f;font-size:28px;line-height:120px;padding-left:16px;margin-top:20px;">NEXT</a>
+<script>
+document.addEventListener('keydown', function(ev) {
+  if (!ev || ev.key !== 'a') return;
+  var status = document.getElementById('status');
+  if (status) status.textContent = 'KEY A';
+  var next = document.getElementById('next');
+  if (next) next.setAttribute('style', 'display:block;width:260px;height:120px;background:#9cd67f;font-size:28px;line-height:120px;padding-left:16px;margin-top:20px;');
+});
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_real_key_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>REAL KEY EVENT EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
 
         cmd = [
             "dotnet",
@@ -1427,6 +1525,16 @@ document.addEventListener('click', function(ev) {
             )
             print(f"[case 33] real click -> document listener -> preventDefault -> DOM mutation: {'PASS' if ok33 else 'FAIL'} ({msg33})")
 
+            ok34, msg34 = run_real_key_event_case_isolated(
+                app_dll,
+                td / "case_js_real_key_start.html",
+                "a",
+                "40,100",
+                "case_js_real_key_dynamic_target.html",
+                pre_key_delay=0.2,
+            )
+            print(f"[case 34] real keydown -> document listener -> DOM mutation: {'PASS' if ok34 else 'FAIL'} ({msg34})")
+
             # Capture screenshot for debugging (best effort).
             try:
                 _, status, body = client.cmd(1, b"\x01")
@@ -1542,6 +1650,9 @@ document.addEventListener('click', function(ev) {
                 return 1
             if not ok33:
                 print("result: real browser click dispatch into JS listeners is not active")
+                return 1
+            if not ok34:
+                print("result: real browser key dispatch into JS listeners is not active")
                 return 1
             print("result: DOM+JS integration works in --browse control path")
             return 0

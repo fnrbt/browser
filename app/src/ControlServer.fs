@@ -32,6 +32,7 @@ type CommandId =
     | GetScroll = 10
     | GetViewport = 11
     | Click = 12
+    | KeyPress = 13
 
 type private PendingCommand = {
     CmdId: int
@@ -71,6 +72,7 @@ type ControlServer() =
     let respPath = sprintf "/tmp/browser-ctl-%d-resp" (Environment.ProcessId)
     let queue = ConcurrentQueue<PendingCommand>()
     let mutable readThread: Thread option = None
+    let mutable respStream: FileStream option = None
     let mutable disposed = false
 
     /// Callback to capture a screenshot as PNG bytes.
@@ -110,6 +112,9 @@ type ControlServer() =
     /// Callback to click content at viewport coordinates (x, y).
     /// Returns true if a target was hit/handled.
     member val ClickHandler: (float * float -> bool) option = None with get, set
+
+    /// Callback to inject a key press into the browser/page.
+    member val KeyPressHandler: (string -> bool) option = None with get, set
 
     /// Called when a command is enqueued — wire this to window.RequestRedraw()
     /// so the render loop wakes up and calls ProcessCommands.
@@ -171,10 +176,20 @@ type ControlServer() =
                     eprintfn "[control] Read error: %s" ex.Message
                     Thread.Sleep(100)  // avoid tight loop on errors
 
+    member private _.GetResponseStream() : FileStream =
+        match respStream with
+        | Some s -> s
+        | None ->
+            // Open blocks until a reader connects; this is fine because
+            // we only send responses after receiving a command.
+            let s = new FileStream(respPath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite)
+            respStream <- Some s
+            s
+
     /// Write a response to the response FIFO.
-    member private _.WriteResponse (cmdId: int) (status: int) (payload: byte[]) =
+    member private this.WriteResponse (cmdId: int) (status: int) (payload: byte[]) =
         try
-            use respStream = new FileStream(respPath, FileMode.Open, FileAccess.Write, FileShare.ReadWrite)
+            let respStream = this.GetResponseStream()
             let header = Array.zeroCreate 12
             writeU32 (uint32 cmdId) header 0
             writeU32 (uint32 status) header 4
@@ -184,6 +199,12 @@ type ControlServer() =
                 respStream.Write(payload, 0, payload.Length)
             respStream.Flush()
         with ex ->
+            // Drop stale writer and allow reopen on next response.
+            match respStream with
+            | Some s ->
+                try s.Dispose() with _ -> ()
+                respStream <- None
+            | None -> ()
             eprintfn "[control] Response write error: %s" ex.Message
 
     /// Process pending commands. Call this from the render/main loop.
@@ -299,6 +320,15 @@ type ControlServer() =
                     | None ->
                         this.WriteResponse cmd.CmdId 1 (Text.Encoding.UTF8.GetBytes("No click handler"))
 
+                | CommandId.KeyPress ->
+                    match this.KeyPressHandler with
+                    | Some handler ->
+                        let key = Text.Encoding.UTF8.GetString(cmd.Payload)
+                        let handled = handler key
+                        this.WriteResponse cmd.CmdId 0 (Text.Encoding.UTF8.GetBytes(if handled then "1" else "0"))
+                    | None ->
+                        this.WriteResponse cmd.CmdId 1 (Text.Encoding.UTF8.GetBytes("No keypress handler"))
+
                 | _ ->
                     this.WriteResponse cmd.CmdId 1
                         (Text.Encoding.UTF8.GetBytes(sprintf "Unknown command: %d" cmd.CmdId))
@@ -311,5 +341,10 @@ type ControlServer() =
         member _.Dispose() =
             if not disposed then
                 disposed <- true
+                match respStream with
+                | Some s ->
+                    try s.Dispose() with _ -> ()
+                    respStream <- None
+                | None -> ()
                 try File.Delete(inPath) with _ -> ()
                 try File.Delete(respPath) with _ -> ()
