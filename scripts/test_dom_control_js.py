@@ -1415,6 +1415,41 @@ go.addEventListener('click', function(ev) {
             "<!doctype html><html><body><h1>WINDOW/MOUSE EXECUTED</h1></body></html>",
             encoding="utf-8",
         )
+        (td / "case_js_window_misc_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<a id="go" name="goName" href="case_js_window_misc_wrong_target.html" style="display:block;width:260px;height:120px;background:#a7d8b2;font-size:28px;line-height:120px;padding-left:16px;">GO</a>
+<script>
+var go = document.getElementById('go');
+if (!go) throw new Error('missing go');
+if (!go.isConnected) throw new Error('isConnected attached failed');
+var ghost = document.createElement('div');
+document.body.appendChild(ghost);
+if (!ghost.isConnected) throw new Error('isConnected attach missing');
+ghost.remove();
+if (ghost.isConnected) throw new Error('isConnected detach failed');
+var synthSeen = false;
+go.addEventListener('click', function(ev) {
+  if (!ev.isTrusted && ev.srcElement === go) synthSeen = true;
+});
+go.click();
+if (!synthSeen) throw new Error('element.click/srcElement failed');
+window.addEventListener('click', function(ev) {
+  if (ev.isTrusted && ev.target === go && ev.srcElement === go) {
+    go.setAttribute('href', 'case_js_window_misc_dynamic_target.html');
+  }
+});
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_window_misc_wrong_target.html").write_text(
+            "<!doctype html><html><body><h1>WINDOW MISC WRONG TARGET</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_window_misc_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>WINDOW MISC EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
 
         cmd = [
             "dotnet",
@@ -1617,8 +1652,8 @@ go.addEventListener('click', function(ev) {
             )
             print(f"[case 22] node/element property accessors: {'PASS' if ok22 else 'FAIL'} ({msg22})")
 
-            ok23, msg23 = run_case_isolated(
-                app_dll,
+            ok23, msg23 = run_case(
+                client,
                 td / "case_js_method_child_access_start.html",
                 "40,40",
                 "case_js_method_child_access_dynamic_target.html",
@@ -1800,14 +1835,22 @@ go.addEventListener('click', function(ev) {
                         except Exception:
                             client2_proc.kill()
             print(f"[case 37b] native html input typing + chrome screenshot: {'PASS' if ok37 else 'FAIL'} ({msg37})")
-            ok38, msg38 = run_case_isolated(
-                app_dll,
+            ok38, msg38 = run_case(
+                client,
                 td / "case_js_window_mouse_start.html",
                 "40,40",
                 "case_js_window_mouse_dynamic_target.html",
                 pre_click_delay=0.2,
             )
             print(f"[case 38] window globals + MouseEvent host payload: {'PASS' if ok38 else 'FAIL'} ({msg38})")
+            ok39, msg39 = run_case_isolated(
+                app_dll,
+                td / "case_js_window_misc_start.html",
+                "40,40",
+                "case_js_window_misc_dynamic_target.html",
+                pre_click_delay=0.2,
+            )
+            print(f"[case 39] window bubbling + click/srcElement + isConnected APIs: {'PASS' if ok39 else 'FAIL'} ({msg39})")
 
             # Capture screenshot for debugging (best effort).
             try:
@@ -1939,6 +1982,9 @@ go.addEventListener('click', function(ev) {
                 return 1
             if not ok38:
                 print("result: window/global + host MouseEvent payload path is not active")
+                return 1
+            if not ok39:
+                print("result: window bubbling + click/srcElement + isConnected APIs are not active")
                 return 1
             print("result: DOM+JS integration works in --browse control path")
             return 0

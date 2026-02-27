@@ -455,6 +455,9 @@ Object.defineProperty(__bridgeEventProto, "returnValue", {{
   get: function() {{ return !this.defaultPrevented; }},
   set: function(v) {{ if (!v) this.preventDefault(); }}
 }});
+Object.defineProperty(__bridgeEventProto, "srcElement", {{
+  get: function() {{ return this.target || null; }}
+}});
 function Event(type, options) {{
   this.type = type || "";
   this.bubbles = !!(options && options.bubbles);
@@ -947,6 +950,9 @@ Object.defineProperty(__bridgeNodeProto, "childNodes", {{
 Object.defineProperty(__bridgeNodeProto, "nodeType", {{
   get: function() {{ return this.getNodeType(); }}
 }});
+Object.defineProperty(__bridgeNodeProto, "isConnected", {{
+  get: function() {{ return bridgeIsConnected(this); }}
+}});
 
 var __bridgeElementProto = {{
   setAttribute: function(name, value) {{
@@ -1099,6 +1105,18 @@ var __bridgeElementProto = {{
   insertAdjacentHTML: function(position, html) {{
     // Minimal bridge path: treat HTML payload as text content for now.
     this.insertAdjacentText(position, html);
+  }},
+  click: function() {{
+    var ev = new MouseEvent("click", {{
+      bubbles: true,
+      cancelable: true,
+      isTrusted: false,
+      clientX: 0,
+      clientY: 0,
+      button: 0,
+      buttons: 1
+    }});
+    return bridgeDispatchEvent(this, ev);
   }}
 }};
 __bridgeElementProto.__proto__ = __bridgeNodeProto;
@@ -1253,12 +1271,23 @@ function bridgeFirstMatch(rootNode, selector, includeRoot) {{
 
 function bridgeEventParent(node) {{
   if (!node) return null;
-  if (node === document) return null;
+  if (node === window) return null;
+  if (node === document) return window;
   if (!node.__h) return null;
   var parent = node.parentNode;
   if (parent) return parent;
-  if (node.__h) return document;
+  if (bridgeIsConnected(node)) return document;
   return null;
+}}
+
+function bridgeIsConnected(node) {{
+  if (!node) return false;
+  if (node === document || node === window) return true;
+  if (!node.__h) return false;
+  var html = $bridge_querySelector("html");
+  if (!html || html <= 0) return false;
+  if (node.__h === html) return true;
+  return $bridge_contains(html, node.__h);
 }}
 
 function bridgeDocumentRoot(docObj) {{
