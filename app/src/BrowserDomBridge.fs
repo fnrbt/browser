@@ -1,6 +1,7 @@
 module App.BrowserDomBridge
 
 open System
+open System.Globalization
 
 // Live JS bridge state for the current page.
 type PageJsBridge = {
@@ -458,6 +459,8 @@ function Event(type, options) {{
   this.type = type || "";
   this.bubbles = !!(options && options.bubbles);
   this.cancelable = !!(options && options.cancelable);
+  this.isTrusted = !!(options && options.isTrusted);
+  this.timeStamp = 0;
   this.defaultPrevented = false;
   this.target = null;
   this.currentTarget = null;
@@ -506,6 +509,15 @@ function KeyboardEvent(type, options) {{
 }}
 KeyboardEvent.prototype = {{}};
 KeyboardEvent.prototype.__proto__ = __bridgeEventProto;
+function MouseEvent(type, options) {{
+  Event.call(this, type, options);
+  this.clientX = (options && options.clientX !== undefined) ? (+options.clientX) : 0;
+  this.clientY = (options && options.clientY !== undefined) ? (+options.clientY) : 0;
+  this.button = (options && options.button !== undefined) ? (options.button | 0) : 0;
+  this.buttons = (options && options.buttons !== undefined) ? (options.buttons | 0) : ((this.type === "mouseup") ? 0 : 1);
+}}
+MouseEvent.prototype = {{}};
+MouseEvent.prototype.__proto__ = __bridgeEventProto;
 function evNormalizeListenerOptions(opts) {{
   var capture = false;
   var once = false;
@@ -1342,6 +1354,12 @@ Object.defineProperty(__bridgeDocumentProto, "head", {{
 Object.defineProperty(__bridgeDocumentProto, "activeElement", {{
   get: function() {{ return __bridgeActiveElement || this.body || null; }}
 }});
+Object.defineProperty(__bridgeDocumentProto, "defaultView", {{
+  get: function() {{ return window; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "readyState", {{
+  get: function() {{ return "complete"; }}
+}});
 
 var EventTarget = function EventTarget() {{
   this.addEventListener = bridgeBindAddEventListener(this);
@@ -1383,6 +1401,8 @@ var Comment = function Comment() {{}};
 Comment.prototype = __bridgeCommentProto;
 var KeyboardEventCtor = function KeyboardEventCtor() {{}};
 KeyboardEventCtor.prototype = KeyboardEvent.prototype;
+var MouseEventCtor = function MouseEventCtor() {{}};
+MouseEventCtor.prototype = MouseEvent.prototype;
 var __bridgeActiveElement = null;
 
 var document = {{}};
@@ -1399,6 +1419,46 @@ try {{
   }});
 }} catch (_e3) {{}}
 
+var window = {{}};
+window.__bridgeProto = __bridgeEventTargetProto;
+window.addEventListener = bridgeBindAddEventListener(window);
+window.removeEventListener = bridgeBindRemoveEventListener(window);
+window.dispatchEvent = bridgeBindDispatchEvent(window);
+window.__proto__ = __bridgeEventTargetProto;
+window.window = window;
+window.self = window;
+window.document = document;
+window.Event = Event;
+window.CustomEvent = CustomEvent;
+window.KeyboardEvent = KeyboardEvent;
+window.MouseEvent = MouseEvent;
+window.EventTarget = EventTarget;
+window.Node = Node;
+window.Element = Element;
+window.HTMLElement = HTMLElement;
+window.Document = Document;
+window.HTMLDivElement = HTMLDivElement;
+window.HTMLSpanElement = HTMLSpanElement;
+window.HTMLAnchorElement = HTMLAnchorElement;
+window.HTMLBodyElement = HTMLBodyElement;
+window.HTMLInputElement = HTMLInputElement;
+window.HTMLCanvasElement = HTMLCanvasElement;
+window.HTMLImageElement = HTMLImageElement;
+window.HTMLButtonElement = HTMLButtonElement;
+window.HTMLFormElement = HTMLFormElement;
+window.DocumentFragment = DocumentFragment;
+window.Text = Text;
+window.Comment = Comment;
+try {{
+  Object.defineProperty(window, "__proto__", {{
+    value: __bridgeEventTargetProto,
+    writable: true,
+    configurable: true
+  }});
+}} catch (_e4) {{}}
+var self = window;
+var globalThis = window;
+
 function __bridgeDispatchHostEvent(handle, type, bubbles, cancelable) {{
   var proto = __bridgeNodeProto;
   if ($bridge_isElement(handle)) {{
@@ -1410,7 +1470,30 @@ function __bridgeDispatchHostEvent(handle, type, bubbles, cancelable) {{
   }}
   var target = bridgeWrapNode(handle, proto);
   if (!target) return true;
-  var ev = new Event(type || "", {{ bubbles: !!bubbles, cancelable: !!cancelable }});
+  var ev = new Event(type || "", {{ bubbles: !!bubbles, cancelable: !!cancelable, isTrusted: true }});
+  return bridgeDispatchEvent(target, ev);
+}}
+
+function __bridgeDispatchHostMouseEvent(handle, type, clientX, clientY, button, bubbles, cancelable) {{
+  var proto = __bridgeNodeProto;
+  if ($bridge_isElement(handle)) {{
+    proto = bridgeProtoForTag($bridge_getTagName(handle));
+  }} else {{
+    var nodeType = $bridge_getNodeType(handle);
+    if (nodeType === 3) proto = __bridgeTextProto;
+    else if (nodeType === 8) proto = __bridgeCommentProto;
+  }}
+  var target = bridgeWrapNode(handle, proto);
+  if (!target) return true;
+  var ev = new MouseEvent(type || "", {{
+    bubbles: !!bubbles,
+    cancelable: !!cancelable,
+    isTrusted: true,
+    clientX: +clientX,
+    clientY: +clientY,
+    button: (button | 0),
+    buttons: (type === "mouseup") ? 0 : 1
+  }});
   return bridgeDispatchEvent(target, ev);
 }}
 
@@ -1422,6 +1505,7 @@ function __bridgeDispatchHostKeyboardEvent(type, key, ctrlKey, shiftKey, altKey,
   var ev = new KeyboardEvent(type || "", {{
     bubbles: true,
     cancelable: true,
+    isTrusted: true,
     key: key || "",
     code: key || "",
     ctrlKey: !!ctrlKey,
@@ -1445,7 +1529,7 @@ function __bridgeDispatchHostFocusEvent(handle, type) {{
   if (!target) return true;
   if (type === "focus") __bridgeActiveElement = target;
   else if (type === "blur" && __bridgeActiveElement && __bridgeActiveElement.__h === handle) __bridgeActiveElement = null;
-  var ev = new Event(type || "", {{ bubbles: false, cancelable: false }});
+  var ev = new Event(type || "", {{ bubbles: false, cancelable: false, isTrusted: true }});
   return bridgeDispatchEvent(target, ev);
 }}
 """
@@ -1480,14 +1564,23 @@ let shouldDispatchHostEvents () : bool =
         eprintfn "[js-bridge] host event dispatch probe error: %s" ex.Message
         true
 
-let dispatchClickToJs (bridge: PageJsBridge) (targetNode: Browser.MutableDom.DomNode) (onMutated: unit -> unit) : bool option =
+let dispatchClickToJs
+    (bridge: PageJsBridge)
+    (targetNode: Browser.MutableDom.DomNode)
+    (x: float)
+    (y: float)
+    (onMutated: unit -> unit)
+    : bool option =
     if not (shouldDispatchHostEvents ()) then None
     else
         let eventTarget = clickEventTargetNode targetNode
         let handle = bridge.Handles.GetOrAllocate(eventTarget)
         try
+            let xJs = x.ToString("0.###", CultureInfo.InvariantCulture)
+            let yJs = y.ToString("0.###", CultureInfo.InvariantCulture)
             let result =
-                Js.Program.runWithBuiltinAccess (sprintf "__bridgeDispatchHostEvent(%d, \"click\", true, true)" handle)
+                Js.Program.runWithBuiltinAccess (
+                    sprintf "__bridgeDispatchHostMouseEvent(%d, \"click\", %s, %s, 0, true, true)" handle xJs yJs)
             Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore
             onMutated ()
             if result.IsBool then Some (result.ToBool()) else Some true

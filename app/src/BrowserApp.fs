@@ -465,11 +465,11 @@ let private markBridgeMutation (state: BrowserState) =
     state.LayoutCache <- Map.empty
     state.ContentDirty <- true
 
-let private dispatchClickToJs (state: BrowserState) (targetNode: Browser.MutableDom.DomNode) : bool option =
+let private dispatchClickToJs (state: BrowserState) (targetNode: Browser.MutableDom.DomNode) (x: float) (y: float) : bool option =
     match state.PageJsBridge with
     | None -> None
     | Some bridge ->
-        BrowserDomBridge.dispatchClickToJs bridge targetNode (fun () -> markBridgeMutation state)
+        BrowserDomBridge.dispatchClickToJs bridge targetNode x y (fun () -> markBridgeMutation state)
 
 let private dispatchKeyToJs (state: BrowserState) (eventType: string) (key: string) (ctrlDown: bool) (shiftDown: bool) : bool option =
     match state.PageJsBridge with
@@ -695,7 +695,7 @@ let private clickContentAt (state: BrowserState) (x: float) (y: float) : bool =
                 else
                     Browser.Selection.clearSelection ()
                     Browser.Selection.clearEditFocus ()
-                let defaultAllowed = defaultArg (dispatchClickToJs state targetNode) true
+                let defaultAllowed = defaultArg (dispatchClickToJs state targetNode x y) true
                 let href = findLinkHrefInNode targetNode
                 if defaultAllowed && not isInput then
                     match href with

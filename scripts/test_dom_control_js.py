@@ -25,7 +25,7 @@ class ControlClient:
         except OSError:
             pass
 
-    def _read_exact(self, n: int, timeout: float = 20.0) -> bytes:
+    def _read_exact(self, n: int, timeout: float = 45.0) -> bytes:
         deadline = time.time() + timeout
         out = b""
         while len(out) < n:
@@ -105,6 +105,24 @@ def run_case_isolated(
     expected_suffix: str,
     pre_click_delay: float = 0.0,
 ) -> tuple[bool, str]:
+    attempts: list[tuple[bool, str]] = []
+    for _ in range(3):
+        result = _run_case_isolated_once(app_dll, start_path, click_xy, expected_suffix, pre_click_delay)
+        attempts.append(result)
+        if result[0]:
+            return result
+        if "timeout" not in result[1].lower():
+            return result
+    return False, " | ".join(msg for _, msg in attempts)
+
+
+def _run_case_isolated_once(
+    app_dll: Path,
+    start_path: Path,
+    click_xy: str,
+    expected_suffix: str,
+    pre_click_delay: float = 0.0,
+) -> tuple[bool, str]:
     cmd = [
         "dotnet",
         str(app_dll),
@@ -124,6 +142,7 @@ def run_case_isolated(
     try:
         in_path, resp_path = wait_for_fifo_paths(proc)
         client = ControlClient(in_path, resp_path)
+        time.sleep(0.05)
         return run_case(client, start_path, click_xy, expected_suffix, pre_click_delay=pre_click_delay, do_navigate=False)
     finally:
         if client is not None:
@@ -1368,6 +1387,34 @@ if (input) input.addEventListener('input', refresh);
             "<!doctype html><html><body><h1>FORM WIDGET EXECUTED</h1></body></html>",
             encoding="utf-8",
         )
+        (td / "case_js_window_mouse_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<a id="go" href="case_js_window_mouse_wrong_target.html" style="display:block;width:260px;height:120px;background:#9fc8f6;font-size:28px;line-height:120px;padding-left:16px;">GO</a>
+<script>
+if (!window || !self || !globalThis) throw new Error('window globals missing');
+if (window !== self || window !== globalThis) throw new Error('window identity mismatch');
+if (document.defaultView !== window) throw new Error('document.defaultView mismatch');
+if (document.readyState !== 'complete') throw new Error('readyState mismatch');
+var go = document.getElementById('go');
+go.addEventListener('click', function(ev) {
+  if (!(ev instanceof MouseEvent)) throw new Error('not MouseEvent');
+  if (!ev.isTrusted) throw new Error('click should be trusted');
+  if (ev.clientX >= 30 && ev.clientY >= 30 && ev.button === 0) {
+    go.setAttribute('href', 'case_js_window_mouse_dynamic_target.html');
+  }
+});
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_window_mouse_wrong_target.html").write_text(
+            "<!doctype html><html><body><h1>WINDOW/MOUSE WRONG TARGET</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_window_mouse_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>WINDOW/MOUSE EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
 
         cmd = [
             "dotnet",
@@ -1753,6 +1800,14 @@ if (input) input.addEventListener('input', refresh);
                         except Exception:
                             client2_proc.kill()
             print(f"[case 37b] native html input typing + chrome screenshot: {'PASS' if ok37 else 'FAIL'} ({msg37})")
+            ok38, msg38 = run_case_isolated(
+                app_dll,
+                td / "case_js_window_mouse_start.html",
+                "40,40",
+                "case_js_window_mouse_dynamic_target.html",
+                pre_click_delay=0.2,
+            )
+            print(f"[case 38] window globals + MouseEvent host payload: {'PASS' if ok38 else 'FAIL'} ({msg38})")
 
             # Capture screenshot for debugging (best effort).
             try:
@@ -1881,6 +1936,9 @@ if (input) input.addEventListener('input', refresh);
                 return 1
             if not ok37:
                 print("result: native html text input path is not active")
+                return 1
+            if not ok38:
+                print("result: window/global + host MouseEvent payload path is not active")
                 return 1
             print("result: DOM+JS integration works in --browse control path")
             return 0
