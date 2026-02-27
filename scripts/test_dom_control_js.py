@@ -254,6 +254,78 @@ def run_real_click_event_case_isolated(
                 proc.kill()
 
 
+def run_real_click_sequence_case_isolated(
+    app_dll: Path,
+    start_path: Path,
+    click_points: list[str],
+    expected_suffix: str,
+    pre_click_delay: float = 0.0,
+) -> tuple[bool, str]:
+    cmd = [
+        "dotnet",
+        str(app_dll),
+        "--browse",
+        str(start_path),
+        "--control",
+    ]
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        bufsize=1,
+    )
+    client = None
+    try:
+        in_path, resp_path = wait_for_fifo_paths(proc)
+        client = ControlClient(in_path, resp_path)
+
+        _, status, body = client.cmd(2, str(start_path).encode("utf-8"))
+        if status != 0:
+            return False, f"navigate failed: {body.decode('utf-8', errors='replace')}"
+        if pre_click_delay > 0.0:
+            time.sleep(pre_click_delay)
+
+        before_png = screenshot_png(client)
+        saw_visual_change = False
+
+        for index, click_xy in enumerate(click_points, start=1):
+            _, status, body = client.cmd(12, click_xy.encode("utf-8"))
+            if status != 0:
+                return False, f"click {index} failed: {body.decode('utf-8', errors='replace')}"
+            if body != b"1":
+                return False, f"click {index} returned unhandled={body!r}"
+            after_png = screenshot_png(client)
+            if after_png != before_png:
+                saw_visual_change = True
+            before_png = after_png
+
+        if not saw_visual_change:
+            return False, "expected rendered output to change during click sequence"
+
+        _, status, body = client.cmd(3)
+        if status != 0:
+            return False, f"get-url failed: {body.decode('utf-8', errors='replace')}"
+        final_url = body.decode("utf-8", errors="replace")
+        if not final_url.endswith(expected_suffix):
+            return False, f"expected URL suffix '{expected_suffix}', got '{final_url}'"
+        return True, final_url
+    except TimeoutError as ex:
+        return False, f"timeout: {ex}"
+    except Exception as ex:
+        return False, f"exception: {ex}"
+    finally:
+        if client is not None:
+            client.close()
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=2)
+            except Exception:
+                proc.kill()
+
+
 def run_real_key_event_case_isolated(
     app_dll: Path,
     start_path: Path,
@@ -1223,6 +1295,56 @@ document.addEventListener('keydown', function(ev) {
             "<!doctype html><html><body><h1>REAL KEY EVENT EXECUTED</h1></body></html>",
             encoding="utf-8",
         )
+        (td / "case_js_real_focus_start.html").write_text(
+            """<!doctype html><html><body style="margin:0;font-family:sans-serif">
+<input id="name" type="text" value="" style="display:block;width:260px;height:44px;font-size:22px;margin:24px;padding:8px;border:2px solid #7f8ea3;" />
+<div id="status" style="margin:24px;width:260px;height:48px;background:#ece8d8;color:#223;font-size:24px;line-height:48px;padding-left:16px;">WAITING</div>
+<a id="next" href="case_js_real_focus_dynamic_target.html" style="display:none;width:260px;height:120px;background:#b7d98c;font-size:28px;line-height:120px;padding-left:16px;margin:24px;">NEXT</a>
+<script>
+var input = document.getElementById('name');
+var status = document.getElementById('status');
+var next = document.getElementById('next');
+input.addEventListener('focus', function() {
+  if (status) status.textContent = 'FOCUS ' + (document.activeElement ? document.activeElement.id : 'none');
+  if (next) next.setAttribute('style', 'display:block;width:260px;height:120px;background:#b7d98c;font-size:28px;line-height:120px;padding-left:16px;margin:24px;');
+});
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_real_focus_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>REAL FOCUS EVENT EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_real_focus_transfer_start.html").write_text(
+            """<!doctype html><html><body style="margin:0;font-family:sans-serif">
+<input id="first" type="text" value="" style="display:block;width:260px;height:44px;font-size:22px;margin:24px;padding:8px;border:2px solid #7f8ea3;" />
+<button id="second" style="display:block;width:260px;height:60px;margin:24px;background:#d7e4ff;font-size:24px;">SECOND</button>
+<div id="status" style="margin:24px;width:380px;height:56px;background:#ece8d8;color:#223;font-size:20px;line-height:56px;padding-left:16px;">WAITING</div>
+<a id="next" href="case_js_real_focus_transfer_dynamic_target.html" style="display:none;width:260px;height:120px;background:#9ecb8f;font-size:28px;line-height:120px;padding-left:16px;margin:24px;">NEXT</a>
+<script>
+var first = document.getElementById('first');
+var second = document.getElementById('second');
+var status = document.getElementById('status');
+var next = document.getElementById('next');
+if (first) first.addEventListener('focus', function() {
+  if (status) status.textContent = 'FOCUS ' + (document.activeElement ? document.activeElement.id : 'none');
+});
+if (first) first.addEventListener('blur', function() {
+  if (status) status.textContent = status.textContent + ' -> BLUR first';
+});
+if (second) second.addEventListener('focus', function() {
+  if (status) status.textContent = status.textContent + ' -> FOCUS ' + (document.activeElement ? document.activeElement.id : 'none');
+  if (next) next.setAttribute('style', 'display:block;width:260px;height:120px;background:#9ecb8f;font-size:28px;line-height:120px;padding-left:16px;margin:24px;');
+});
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_real_focus_transfer_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>REAL FOCUS TRANSFER EXECUTED</h1></body></html>",
+            encoding="utf-8",
+        )
 
         cmd = [
             "dotnet",
@@ -1535,6 +1657,25 @@ document.addEventListener('keydown', function(ev) {
             )
             print(f"[case 34] real keydown -> document listener -> DOM mutation: {'PASS' if ok34 else 'FAIL'} ({msg34})")
 
+            ok35, msg35 = run_real_click_event_case_isolated(
+                app_dll,
+                td / "case_js_real_focus_start.html",
+                "60,40",
+                "40,170",
+                "case_js_real_focus_dynamic_target.html",
+                pre_click_delay=0.2,
+            )
+            print(f"[case 35] real input focus -> focus listener -> activeElement/DOM mutation: {'PASS' if ok35 else 'FAIL'} ({msg35})")
+
+            ok36, msg36 = run_real_click_sequence_case_isolated(
+                app_dll,
+                td / "case_js_real_focus_transfer_start.html",
+                ["60,40", "60,140"],
+                "case_js_real_focus_transfer_start.html",
+                pre_click_delay=0.2,
+            )
+            print(f"[case 36] real focus transfer -> blur + activeElement + button focus: {'PASS' if ok36 else 'FAIL'} ({msg36})")
+
             # Capture screenshot for debugging (best effort).
             try:
                 _, status, body = client.cmd(1, b"\x01")
@@ -1653,6 +1794,12 @@ document.addEventListener('keydown', function(ev) {
                 return 1
             if not ok34:
                 print("result: real browser key dispatch into JS listeners is not active")
+                return 1
+            if not ok35:
+                print("result: real browser focus dispatch into JS listeners is not active")
+                return 1
+            if not ok36:
+                print("result: real browser focus transfer/blur dispatch is not active")
                 return 1
             print("result: DOM+JS integration works in --browse control path")
             return 0

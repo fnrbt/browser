@@ -87,6 +87,7 @@ type BrowserState = {
     mutable CurrentCss: string
     mutable History: NavigationHistory
     mutable PageJsBridge: PageJsBridge option
+    mutable FocusedHandle: int option
     mutable Callbacks: ChromeCallbacks
     // Keyboard modifier state
     mutable ShiftDown: bool
@@ -119,6 +120,7 @@ let private createBrowserState width height = {
     CurrentCss = ""
     History = NavigationHistory.empty
     PageJsBridge = None
+    FocusedHandle = None
     Callbacks = defaultCallbacks
     ShiftDown = false
     CtrlDown = false
@@ -1563,6 +1565,9 @@ Object.defineProperty(__bridgeDocumentProto, "documentElement", {{
 Object.defineProperty(__bridgeDocumentProto, "head", {{
   get: function() {{ return bridgeWrapNode($bridge_querySelector("head"), __bridgeElementProto); }}
 }});
+Object.defineProperty(__bridgeDocumentProto, "activeElement", {{
+  get: function() {{ return __bridgeActiveElement || this.body || null; }}
+}});
 
 var EventTarget = function EventTarget() {{
   this.addEventListener = bridgeBindAddEventListener(this);
@@ -1604,6 +1609,7 @@ var Comment = function Comment() {{}};
 Comment.prototype = __bridgeCommentProto;
 var KeyboardEventCtor = function KeyboardEventCtor() {{}};
 KeyboardEventCtor.prototype = KeyboardEvent.prototype;
+var __bridgeActiveElement = null;
 
 var document = {{}};
 document.__bridgeProto = __bridgeDocumentProto;
@@ -1651,6 +1657,23 @@ function __bridgeDispatchHostKeyboardEvent(type, key, ctrlKey, shiftKey, altKey,
   }});
   return bridgeDispatchEvent(document, ev);
 }}
+
+function __bridgeDispatchHostFocusEvent(handle, type) {{
+  var proto = __bridgeNodeProto;
+  if ($bridge_isElement(handle)) {{
+    proto = bridgeProtoForTag($bridge_getTagName(handle));
+  }} else {{
+    var nodeType = $bridge_getNodeType(handle);
+    if (nodeType === 3) proto = __bridgeTextProto;
+    else if (nodeType === 8) proto = __bridgeCommentProto;
+  }}
+  var target = bridgeWrapNode(handle, proto);
+  if (!target) return true;
+  if (type === "focus") __bridgeActiveElement = target;
+  else if (type === "blur" && __bridgeActiveElement && __bridgeActiveElement.__h === handle) __bridgeActiveElement = null;
+  var ev = new Event(type || "", {{ bubbles: false, cancelable: false }});
+  return bridgeDispatchEvent(target, ev);
+}}
 """
             Js.Program.runWithBuiltinAccess bridgePrelude |> ignore
             for script in scripts do
@@ -1670,6 +1693,7 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
     try
         clearDomBridgeHandlers ()
         state.PageJsBridge <- None
+        state.FocusedHandle <- None
         let inlineScripts = extractInlineScripts html
         if System.Environment.GetEnvironmentVariable("JS_BRIDGE_DEBUG") = "1" then
             eprintfn "[js-bridge] inline scripts found: %d" inlineScripts.Length
@@ -1726,6 +1750,7 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
     with ex ->
         clearDomBridgeHandlers ()
         state.PageJsBridge <- None
+        state.FocusedHandle <- None
         eprintfn "HTML parse error: %s" ex.Message
 
 /// Re-layout and re-paint content
@@ -1871,6 +1896,43 @@ let private pressKeyInPage (state: BrowserState) (key: string) : bool =
     ignore (dispatchKeyToJs state "keyup" key state.CtrlDown state.ShiftDown)
     keyDownAllowed || state.PageJsBridge.IsSome
 
+let private isFocusableNode (node: Browser.MutableDom.DomNode) : bool =
+    match node.kind with
+    | Browser.MutableDom.ElementNode (tag, attrs, _, _) ->
+        tag.Equals("input", StringComparison.OrdinalIgnoreCase)
+        || tag.Equals("button", StringComparison.OrdinalIgnoreCase)
+        || tag.Equals("textarea", StringComparison.OrdinalIgnoreCase)
+        || tag.Equals("select", StringComparison.OrdinalIgnoreCase)
+        || attrs.ContainsKey("tabindex")
+    | _ -> false
+
+let private dispatchFocusChangeToJs (state: BrowserState) (nextFocus: Browser.MutableDom.DomNode option) =
+    match state.PageJsBridge with
+    | None -> ()
+    | Some bridge ->
+        let prevHandle = state.FocusedHandle
+        let nextHandle =
+            nextFocus
+            |> Option.map bridge.Handles.GetOrAllocate
+        if prevHandle <> nextHandle then
+            match prevHandle with
+            | Some handle ->
+                try
+                    Js.Program.runWithBuiltinAccess (sprintf "__bridgeDispatchHostFocusEvent(%d, \"blur\")" handle) |> ignore
+                with ex ->
+                    eprintfn "[js-bridge] host blur dispatch error: %s" ex.Message
+            | None -> ()
+            match nextHandle with
+            | Some handle ->
+                try
+                    Js.Program.runWithBuiltinAccess (sprintf "__bridgeDispatchHostFocusEvent(%d, \"focus\")" handle) |> ignore
+                with ex ->
+                    eprintfn "[js-bridge] host focus dispatch error: %s" ex.Message
+            | None -> ()
+            state.FocusedHandle <- nextHandle
+            state.LayoutCache <- Map.empty
+            state.ContentDirty <- true
+
 /// Update chrome state to reflect current navigation
 let private updateChromeState (state: BrowserState) (url: string) (html: string) =
     let title = pageTitle html url
@@ -1904,6 +1966,9 @@ let private clickContentAt (state: BrowserState) (x: float) (y: float) : bool =
         | Some nodeId ->
             match Browser.Interactive.getNodeById nodeId with
             | Some targetNode ->
+                let focusTarget =
+                    if isFocusableNode targetNode then Some targetNode else None
+                dispatchFocusChangeToJs state focusTarget
                 let defaultAllowed = defaultArg (dispatchClickToJs state targetNode) true
                 let href = findLinkHrefInNode targetNode
                 if defaultAllowed then
