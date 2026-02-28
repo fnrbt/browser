@@ -824,6 +824,47 @@ var __bridgeNodeProto = {{
   hasChildNodes: function() {{
     return this.getFirstChild() !== null;
   }},
+  cloneNode: function(deep) {{
+    var nt = this.getNodeType();
+    if (nt === 3) {{
+      var t = bridgeWrapNode($bridge_createTextNode(this.textContent || ""), __bridgeTextProto);
+      return t;
+    }}
+    if (nt === 8) {{
+      var c = bridgeWrapNode($bridge_createComment(this.textContent || ""), __bridgeCommentProto);
+      return c;
+    }}
+    var tag = $bridge_getTagName(this.__h);
+    if (!tag) return null;
+    var clone = bridgeWrapNode($bridge_createElement(tag), bridgeProtoForTag(tag));
+    if (!clone) return null;
+    // Copy attributes via className and id (approximation)
+    var cn = $bridge_getClassName(this.__h);
+    if (cn) $bridge_setClassName(clone.__h, cn);
+    var id = $bridge_getAttribute(this.__h, "id");
+    if (id !== null) $bridge_setAttribute(clone.__h, "id", id);
+    var st = $bridge_getAttribute(this.__h, "style");
+    if (st !== null) $bridge_setAttribute(clone.__h, "style", st);
+    if (deep) {{
+      var child = bridgeWrapNode($bridge_firstChild(this.__h), __bridgeNodeProto);
+      while (child) {{
+        var childClone = child.cloneNode(true);
+        if (childClone && childClone.__h) clone.appendChild(childClone);
+        child = bridgeWrapNode($bridge_nextSibling(child.__h), __bridgeNodeProto);
+      }}
+    }}
+    return clone;
+  }},
+  normalize: function() {{}},
+  isSameNode: function(other) {{
+    if (!other) return false;
+    return this.__h === other.__h;
+  }},
+  isEqualNode: function(other) {{
+    if (!other) return false;
+    return this.__h === other.__h;
+  }},
+  compareDocumentPosition: function(_other) {{ return 0; }},
   remove: function() {{
     var p = bridgeWrapNode($bridge_parentNode(this.__h), __bridgeNodeProto);
     if (p) p.removeChild(this);
@@ -923,7 +964,21 @@ Object.defineProperty(__bridgeNodeProto, "textContent", {{
   set: function(value) {{ $bridge_setTextContent(this.__h, value); }}
 }});
 Object.defineProperty(__bridgeNodeProto, "innerHTML", {{
-  get: function() {{ return ""; }},
+  get: function() {{
+    var out = "";
+    var child = bridgeWrapNode($bridge_firstChild(this.__h), __bridgeNodeProto);
+    while (child) {{
+      var nt = child.getNodeType();
+      if (nt === 3) {{
+        out = out + ($bridge_getTextContent(child.__h) || "");
+      }} else if (nt === 1) {{
+        var tag = ($bridge_getTagName(child.__h) || "").toLowerCase();
+        out = out + "<" + tag + ">" + (child.innerHTML || "") + "</" + tag + ">";
+      }}
+      child = bridgeWrapNode($bridge_nextSibling(child.__h), __bridgeNodeProto);
+    }}
+    return out;
+  }},
   set: function(value) {{ $bridge_setInnerHTML(this.__h, value); }}
 }});
 Object.defineProperty(__bridgeNodeProto, "nextSibling", {{
@@ -952,6 +1007,18 @@ Object.defineProperty(__bridgeNodeProto, "nodeType", {{
 }});
 Object.defineProperty(__bridgeNodeProto, "isConnected", {{
   get: function() {{ return bridgeIsConnected(this); }}
+}});
+Object.defineProperty(__bridgeNodeProto, "ownerDocument", {{
+  get: function() {{ return document; }}
+}});
+Object.defineProperty(__bridgeNodeProto, "nodeName", {{
+  get: function() {{
+    var nt = this.getNodeType();
+    if (nt === 3) return "#text";
+    if (nt === 8) return "#comment";
+    var t = $bridge_getTagName(this.__h);
+    return t === null ? "" : t;
+  }}
 }});
 
 var __bridgeElementProto = {{
@@ -1152,6 +1219,9 @@ Object.defineProperty(__bridgeElementProto, "nodeName", {{
 Object.defineProperty(__bridgeElementProto, "children", {{
   get: function() {{ return this.getChildren(); }}
 }});
+Object.defineProperty(__bridgeElementProto, "childElementCount", {{
+  get: function() {{ return this.getChildren().length; }}
+}});
 Object.defineProperty(__bridgeElementProto, "firstElementChild", {{
   get: function() {{ return this.getFirstElementChild(); }}
 }});
@@ -1174,15 +1244,230 @@ Object.defineProperty(__bridgeElementProto, "dataset", {{
     }};
   }}
 }});
+Object.defineProperty(__bridgeElementProto, "outerHTML", {{
+  get: function() {{
+    var tag = (this.getTagName() || "").toLowerCase();
+    if (!tag) return "";
+    var cn = $bridge_getClassName(this.__h);
+    var idAttr = $bridge_getAttribute(this.__h, "id");
+    var open = "<" + tag;
+    if (idAttr !== null) open = open + " id=\"" + idAttr + "\"";
+    if (cn) open = open + " class=\"" + cn + "\"";
+    open = open + ">";
+    return open + (this.innerHTML || this.textContent || "") + "</" + tag + ">";
+  }}
+}});
+Object.defineProperty(__bridgeElementProto, "innerText", {{
+  get: function() {{ return this.textContent; }},
+  set: function(value) {{ this.textContent = value == null ? "" : "" + value; }}
+}});
+Object.defineProperty(__bridgeElementProto, "style", {{
+  get: function() {{
+    var self = this;
+    var styleObj = {{
+      setProperty: function(name, value) {{ return $bridge_setStyle(self.__h, name, value == null ? "" : "" + value); }},
+      getPropertyValue: function(name) {{
+        var styleText = $bridge_getAttribute(self.__h, "style");
+        if (styleText === null) return "";
+        var text = ("" + styleText).toLowerCase();
+        var needle = ("" + name).toLowerCase();
+        var parts = text.split(";");
+        var i = 0;
+        while (i < parts.length) {{
+          var p = parts[i];
+          var k = p.indexOf(":");
+          if (k > 0) {{
+            var key = p.slice(0, k).trim();
+            if (key === needle) return p.slice(k + 1).trim();
+          }}
+          i = i + 1;
+        }}
+        return "";
+      }},
+      removeProperty: function(name) {{
+        var prev = this.getPropertyValue(name);
+        $bridge_setStyle(self.__h, name, "");
+        return prev;
+      }}
+    }};
+    try {{
+      Object.defineProperty(styleObj, "cssText", {{
+        get: function() {{
+          var v = $bridge_getAttribute(self.__h, "style");
+          return v === null ? "" : ("" + v);
+        }},
+        set: function(value) {{
+          $bridge_setAttribute(self.__h, "style", value == null ? "" : "" + value);
+        }}
+      }});
+    }} catch (_styleErr) {{}}
+    return styleObj;
+  }}
+}});
 
 var __bridgeHTMLElementProto = {{}};
 __bridgeHTMLElementProto.__proto__ = __bridgeElementProto;
+__bridgeHTMLElementProto.focus = function() {{
+  __bridgeActiveElement = this;
+  return bridgeDispatchEvent(this, new Event("focus", {{ bubbles: false, cancelable: false, isTrusted: false }}));
+}};
+__bridgeHTMLElementProto.blur = function() {{
+  if (__bridgeActiveElement && __bridgeActiveElement.__h === this.__h) __bridgeActiveElement = null;
+  return bridgeDispatchEvent(this, new Event("blur", {{ bubbles: false, cancelable: false, isTrusted: false }}));
+}};
+__bridgeHTMLElementProto.getBoundingClientRect = function() {{
+  return {{ top: 0, right: 0, bottom: 0, left: 0, width: 0, height: 0, x: 0, y: 0 }};
+}};
+Object.defineProperty(__bridgeHTMLElementProto, "hidden", {{
+  get: function() {{ return $bridge_hasAttribute(this.__h, "hidden"); }},
+  set: function(value) {{
+    if (value) $bridge_setAttribute(this.__h, "hidden", "");
+    else $bridge_removeAttribute(this.__h, "hidden");
+  }}
+}});
+Object.defineProperty(__bridgeHTMLElementProto, "tabIndex", {{
+  get: function() {{
+    var v = $bridge_getAttribute(this.__h, "tabindex");
+    return v === null ? -1 : (+v || 0);
+  }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "tabindex", "" + (value | 0)); }}
+}});
+Object.defineProperty(__bridgeHTMLElementProto, "title", {{
+  get: function() {{
+    var v = $bridge_getAttribute(this.__h, "title");
+    return v === null ? "" : ("" + v);
+  }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "title", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLElementProto, "dir", {{
+  get: function() {{
+    var v = $bridge_getAttribute(this.__h, "dir");
+    return v === null ? "" : ("" + v);
+  }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "dir", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLElementProto, "lang", {{
+  get: function() {{
+    var v = $bridge_getAttribute(this.__h, "lang");
+    return v === null ? "" : ("" + v);
+  }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "lang", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLElementProto, "offsetWidth", {{
+  get: function() {{ return 0; }}
+}});
+Object.defineProperty(__bridgeHTMLElementProto, "offsetHeight", {{
+  get: function() {{ return 0; }}
+}});
+Object.defineProperty(__bridgeHTMLElementProto, "offsetLeft", {{
+  get: function() {{ return 0; }}
+}});
+Object.defineProperty(__bridgeHTMLElementProto, "offsetTop", {{
+  get: function() {{ return 0; }}
+}});
+Object.defineProperty(__bridgeHTMLElementProto, "offsetParent", {{
+  get: function() {{ return null; }}
+}});
+Object.defineProperty(__bridgeHTMLElementProto, "scrollWidth", {{
+  get: function() {{ return 0; }}
+}});
+Object.defineProperty(__bridgeHTMLElementProto, "scrollHeight", {{
+  get: function() {{ return 0; }}
+}});
+Object.defineProperty(__bridgeHTMLElementProto, "scrollLeft", {{
+  get: function() {{ return 0; }},
+  set: function(_v) {{}}
+}});
+Object.defineProperty(__bridgeHTMLElementProto, "scrollTop", {{
+  get: function() {{ return 0; }},
+  set: function(_v) {{}}
+}});
+Object.defineProperty(__bridgeHTMLElementProto, "clientWidth", {{
+  get: function() {{ return 0; }}
+}});
+Object.defineProperty(__bridgeHTMLElementProto, "clientHeight", {{
+  get: function() {{ return 0; }}
+}});
 var __bridgeHTMLDivElementProto = {{}};
 __bridgeHTMLDivElementProto.__proto__ = __bridgeHTMLElementProto;
 var __bridgeHTMLSpanElementProto = {{}};
 __bridgeHTMLSpanElementProto.__proto__ = __bridgeHTMLElementProto;
 var __bridgeHTMLAnchorElementProto = {{}};
 __bridgeHTMLAnchorElementProto.__proto__ = __bridgeHTMLElementProto;
+Object.defineProperty(__bridgeHTMLAnchorElementProto, "href", {{
+  get: function() {{
+    var v = $bridge_getAttribute(this.__h, "href");
+    return v === null ? "" : ("" + v);
+  }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "href", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLAnchorElementProto, "target", {{
+  get: function() {{
+    var v = $bridge_getAttribute(this.__h, "target");
+    return v === null ? "" : ("" + v);
+  }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "target", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLAnchorElementProto, "rel", {{
+  get: function() {{
+    var v = $bridge_getAttribute(this.__h, "rel");
+    return v === null ? "" : ("" + v);
+  }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "rel", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLAnchorElementProto, "textContent", {{
+  get: function() {{ return $bridge_getTextContent(this.__h); }},
+  set: function(value) {{ $bridge_setTextContent(this.__h, value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLAnchorElementProto, "protocol", {{
+  get: function() {{
+    try {{ var u = this.href; var i = u.indexOf("://"); return i > 0 ? u.slice(0, i + 1) : ""; }} catch(_e) {{ return ""; }}
+  }}
+}});
+Object.defineProperty(__bridgeHTMLAnchorElementProto, "hostname", {{
+  get: function() {{
+    try {{
+      var u = this.href; var i = u.indexOf("://");
+      if (i < 0) return "";
+      var rest = u.slice(i + 3);
+      var j = rest.indexOf("/"); var k = rest.indexOf(":");
+      if (k > 0 && (j < 0 || k < j)) return rest.slice(0, k);
+      return j > 0 ? rest.slice(0, j) : rest;
+    }} catch(_e) {{ return ""; }}
+  }}
+}});
+Object.defineProperty(__bridgeHTMLAnchorElementProto, "pathname", {{
+  get: function() {{
+    try {{
+      var u = this.href; var i = u.indexOf("://");
+      if (i < 0) return u;
+      var rest = u.slice(i + 3);
+      var j = rest.indexOf("/");
+      if (j < 0) return "/";
+      var k = rest.indexOf("?", j);
+      var l = rest.indexOf("#", j);
+      var end = rest.length;
+      if (k > 0 && k < end) end = k;
+      if (l > 0 && l < end) end = l;
+      return rest.slice(j, end);
+    }} catch(_e) {{ return "/"; }}
+  }}
+}});
+Object.defineProperty(__bridgeHTMLAnchorElementProto, "search", {{
+  get: function() {{
+    try {{
+      var u = this.href; var i = u.indexOf("?");
+      if (i < 0) return "";
+      var j = u.indexOf("#", i);
+      return j > 0 ? u.slice(i, j) : u.slice(i);
+    }} catch(_e) {{ return ""; }}
+  }}
+}});
+Object.defineProperty(__bridgeHTMLAnchorElementProto, "hash", {{
+  get: function() {{
+    try {{ var u = this.href; var i = u.indexOf("#"); return i >= 0 ? u.slice(i) : ""; }} catch(_e) {{ return ""; }}
+  }}
+}});
 var __bridgeHTMLBodyElementProto = {{}};
 __bridgeHTMLBodyElementProto.__proto__ = __bridgeHTMLElementProto;
 var __bridgeHTMLInputElementProto = {{}};
@@ -1201,20 +1486,310 @@ Object.defineProperty(__bridgeHTMLInputElementProto, "placeholder", {{
   }},
   set: function(value) {{ $bridge_setAttribute(this.__h, "placeholder", value == null ? "" : "" + value); }}
 }});
+Object.defineProperty(__bridgeHTMLInputElementProto, "type", {{
+  get: function() {{
+    var v = $bridge_getAttribute(this.__h, "type");
+    return v === null ? "text" : ("" + v);
+  }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "type", value == null ? "text" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLInputElementProto, "name", {{
+  get: function() {{
+    var v = $bridge_getAttribute(this.__h, "name");
+    return v === null ? "" : ("" + v);
+  }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "name", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLInputElementProto, "checked", {{
+  get: function() {{ return $bridge_hasAttribute(this.__h, "checked"); }},
+  set: function(value) {{
+    if (value) $bridge_setAttribute(this.__h, "checked", "");
+    else $bridge_removeAttribute(this.__h, "checked");
+  }}
+}});
+Object.defineProperty(__bridgeHTMLInputElementProto, "disabled", {{
+  get: function() {{ return $bridge_hasAttribute(this.__h, "disabled"); }},
+  set: function(value) {{
+    if (value) $bridge_setAttribute(this.__h, "disabled", "");
+    else $bridge_removeAttribute(this.__h, "disabled");
+  }}
+}});
 var __bridgeHTMLCanvasElementProto = {{}};
 __bridgeHTMLCanvasElementProto.__proto__ = __bridgeHTMLElementProto;
 var __bridgeHTMLImageElementProto = {{}};
 __bridgeHTMLImageElementProto.__proto__ = __bridgeHTMLElementProto;
+Object.defineProperty(__bridgeHTMLImageElementProto, "src", {{
+  get: function() {{
+    var v = $bridge_getAttribute(this.__h, "src");
+    return v === null ? "" : ("" + v);
+  }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "src", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLImageElementProto, "alt", {{
+  get: function() {{
+    var v = $bridge_getAttribute(this.__h, "alt");
+    return v === null ? "" : ("" + v);
+  }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "alt", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLImageElementProto, "width", {{
+  get: function() {{
+    var v = $bridge_getAttribute(this.__h, "width");
+    return v === null ? 0 : (+v || 0);
+  }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "width", "" + (value | 0)); }}
+}});
+Object.defineProperty(__bridgeHTMLImageElementProto, "height", {{
+  get: function() {{
+    var v = $bridge_getAttribute(this.__h, "height");
+    return v === null ? 0 : (+v || 0);
+  }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "height", "" + (value | 0)); }}
+}});
+Object.defineProperty(__bridgeHTMLImageElementProto, "naturalWidth", {{
+  get: function() {{ return 0; }}
+}});
+Object.defineProperty(__bridgeHTMLImageElementProto, "naturalHeight", {{
+  get: function() {{ return 0; }}
+}});
+Object.defineProperty(__bridgeHTMLImageElementProto, "complete", {{
+  get: function() {{ return true; }}
+}});
 var __bridgeHTMLButtonElementProto = {{}};
 __bridgeHTMLButtonElementProto.__proto__ = __bridgeHTMLElementProto;
+Object.defineProperty(__bridgeHTMLButtonElementProto, "disabled", {{
+  get: function() {{ return $bridge_hasAttribute(this.__h, "disabled"); }},
+  set: function(value) {{
+    if (value) $bridge_setAttribute(this.__h, "disabled", "");
+    else $bridge_removeAttribute(this.__h, "disabled");
+  }}
+}});
+Object.defineProperty(__bridgeHTMLButtonElementProto, "name", {{
+  get: function() {{
+    var v = $bridge_getAttribute(this.__h, "name");
+    return v === null ? "" : ("" + v);
+  }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "name", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLButtonElementProto, "value", {{
+  get: function() {{
+    var v = $bridge_getAttribute(this.__h, "value");
+    return v === null ? "" : ("" + v);
+  }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "value", value == null ? "" : "" + value); }}
+}});
 var __bridgeHTMLFormElementProto = {{}};
 __bridgeHTMLFormElementProto.__proto__ = __bridgeHTMLElementProto;
+Object.defineProperty(__bridgeHTMLFormElementProto, "action", {{
+  get: function() {{
+    var v = $bridge_getAttribute(this.__h, "action");
+    return v === null ? "" : ("" + v);
+  }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "action", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLFormElementProto, "method", {{
+  get: function() {{
+    var v = $bridge_getAttribute(this.__h, "method");
+    return v === null ? "get" : ("" + v).toLowerCase();
+  }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "method", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLFormElementProto, "elements", {{
+  get: function() {{
+    var arr = [];
+    var stack = [this];
+    var rootH = this.__h;
+    while (stack.length) {{
+      var node = stack.pop();
+      if (!node || !node.__h) continue;
+      if (node.__h !== rootH && $bridge_isElement(node.__h)) {{
+        var t = ($bridge_getTagName(node.__h) || "").toLowerCase();
+        if (t === "input" || t === "select" || t === "textarea" || t === "button") {{
+          bridgeArrayPush(arr, bridgeWrapNode(node.__h, __bridgeElementProto));
+        }}
+      }}
+      var child = bridgeWrapNode($bridge_firstChild(node.__h), __bridgeNodeProto);
+      var rev = [];
+      while (child) {{ bridgeArrayPush(rev, child); child = bridgeWrapNode($bridge_nextSibling(child.__h), __bridgeNodeProto); }}
+      var i = rev.length - 1;
+      while (i >= 0) {{ bridgeArrayPush(stack, rev[i]); i = i - 1; }}
+    }}
+    return arr;
+  }}
+}});
+__bridgeHTMLFormElementProto.submit = function() {{}};
+__bridgeHTMLFormElementProto.reset = function() {{}};
+var __bridgeHTMLSelectElementProto = {{}};
+__bridgeHTMLSelectElementProto.__proto__ = __bridgeHTMLElementProto;
+Object.defineProperty(__bridgeHTMLSelectElementProto, "value", {{
+  get: function() {{
+    var v = $bridge_getAttribute(this.__h, "value");
+    return v === null ? "" : ("" + v);
+  }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "value", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLSelectElementProto, "selectedIndex", {{
+  get: function() {{ return -1; }},
+  set: function(_v) {{}}
+}});
+Object.defineProperty(__bridgeHTMLSelectElementProto, "options", {{
+  get: function() {{ return bridgeCollectMatches(this, "option", false); }}
+}});
+Object.defineProperty(__bridgeHTMLSelectElementProto, "disabled", {{
+  get: function() {{ return $bridge_hasAttribute(this.__h, "disabled"); }},
+  set: function(value) {{
+    if (value) $bridge_setAttribute(this.__h, "disabled", "");
+    else $bridge_removeAttribute(this.__h, "disabled");
+  }}
+}});
+Object.defineProperty(__bridgeHTMLSelectElementProto, "name", {{
+  get: function() {{
+    var v = $bridge_getAttribute(this.__h, "name");
+    return v === null ? "" : ("" + v);
+  }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "name", value == null ? "" : "" + value); }}
+}});
+var __bridgeHTMLOptionElementProto = {{}};
+__bridgeHTMLOptionElementProto.__proto__ = __bridgeHTMLElementProto;
+Object.defineProperty(__bridgeHTMLOptionElementProto, "value", {{
+  get: function() {{
+    var v = $bridge_getAttribute(this.__h, "value");
+    return v === null ? this.textContent : ("" + v);
+  }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "value", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLOptionElementProto, "selected", {{
+  get: function() {{ return $bridge_hasAttribute(this.__h, "selected"); }},
+  set: function(value) {{
+    if (value) $bridge_setAttribute(this.__h, "selected", "");
+    else $bridge_removeAttribute(this.__h, "selected");
+  }}
+}});
+Object.defineProperty(__bridgeHTMLOptionElementProto, "text", {{
+  get: function() {{ return this.textContent; }},
+  set: function(value) {{ this.textContent = value == null ? "" : "" + value; }}
+}});
+Object.defineProperty(__bridgeHTMLOptionElementProto, "label", {{
+  get: function() {{
+    var v = $bridge_getAttribute(this.__h, "label");
+    return v === null ? this.textContent : ("" + v);
+  }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "label", value == null ? "" : "" + value); }}
+}});
+var __bridgeHTMLTextAreaElementProto = {{}};
+__bridgeHTMLTextAreaElementProto.__proto__ = __bridgeHTMLElementProto;
+Object.defineProperty(__bridgeHTMLTextAreaElementProto, "value", {{
+  get: function() {{
+    var v = $bridge_getAttribute(this.__h, "value");
+    if (v !== null) return "" + v;
+    return this.textContent;
+  }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "value", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLTextAreaElementProto, "placeholder", {{
+  get: function() {{
+    var v = $bridge_getAttribute(this.__h, "placeholder");
+    return v === null ? "" : ("" + v);
+  }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "placeholder", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLTextAreaElementProto, "rows", {{
+  get: function() {{
+    var v = $bridge_getAttribute(this.__h, "rows");
+    return v === null ? 2 : (+v || 2);
+  }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "rows", "" + (value | 0)); }}
+}});
+Object.defineProperty(__bridgeHTMLTextAreaElementProto, "cols", {{
+  get: function() {{
+    var v = $bridge_getAttribute(this.__h, "cols");
+    return v === null ? 20 : (+v || 20);
+  }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "cols", "" + (value | 0)); }}
+}});
+Object.defineProperty(__bridgeHTMLTextAreaElementProto, "disabled", {{
+  get: function() {{ return $bridge_hasAttribute(this.__h, "disabled"); }},
+  set: function(value) {{
+    if (value) $bridge_setAttribute(this.__h, "disabled", "");
+    else $bridge_removeAttribute(this.__h, "disabled");
+  }}
+}});
+Object.defineProperty(__bridgeHTMLTextAreaElementProto, "name", {{
+  get: function() {{
+    var v = $bridge_getAttribute(this.__h, "name");
+    return v === null ? "" : ("" + v);
+  }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "name", value == null ? "" : "" + value); }}
+}});
+var __bridgeHTMLTableElementProto = {{}};
+__bridgeHTMLTableElementProto.__proto__ = __bridgeHTMLElementProto;
+Object.defineProperty(__bridgeHTMLTableElementProto, "rows", {{
+  get: function() {{ return bridgeCollectMatches(this, "tr", false); }}
+}});
+var __bridgeHTMLTableRowElementProto = {{}};
+__bridgeHTMLTableRowElementProto.__proto__ = __bridgeHTMLElementProto;
+Object.defineProperty(__bridgeHTMLTableRowElementProto, "cells", {{
+  get: function() {{
+    var arr = [];
+    var child = bridgeWrapNode($bridge_firstChild(this.__h), __bridgeNodeProto);
+    while (child) {{
+      if ($bridge_isElement(child.__h)) {{
+        var t = ($bridge_getTagName(child.__h) || "").toLowerCase();
+        if (t === "td" || t === "th") bridgeArrayPush(arr, bridgeWrapNode(child.__h, __bridgeElementProto));
+      }}
+      child = bridgeWrapNode($bridge_nextSibling(child.__h), __bridgeNodeProto);
+    }}
+    return arr;
+  }}
+}});
+Object.defineProperty(__bridgeHTMLTableRowElementProto, "rowIndex", {{
+  get: function() {{ return -1; }}
+}});
+var __bridgeHTMLTableCellElementProto = {{}};
+__bridgeHTMLTableCellElementProto.__proto__ = __bridgeHTMLElementProto;
+Object.defineProperty(__bridgeHTMLTableCellElementProto, "colSpan", {{
+  get: function() {{
+    var v = $bridge_getAttribute(this.__h, "colspan");
+    return v === null ? 1 : (+v || 1);
+  }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "colspan", "" + (value | 0)); }}
+}});
+Object.defineProperty(__bridgeHTMLTableCellElementProto, "rowSpan", {{
+  get: function() {{
+    var v = $bridge_getAttribute(this.__h, "rowspan");
+    return v === null ? 1 : (+v || 1);
+  }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "rowspan", "" + (value | 0)); }}
+}});
+var __bridgeHTMLLabelElementProto = {{}};
+__bridgeHTMLLabelElementProto.__proto__ = __bridgeHTMLElementProto;
+Object.defineProperty(__bridgeHTMLLabelElementProto, "htmlFor", {{
+  get: function() {{
+    var v = $bridge_getAttribute(this.__h, "for");
+    return v === null ? "" : ("" + v);
+  }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "for", value == null ? "" : "" + value); }}
+}});
 var __bridgeDocumentFragmentProto = {{}};
 __bridgeDocumentFragmentProto.__proto__ = __bridgeNodeProto;
 var __bridgeTextProto = {{}};
 __bridgeTextProto.__proto__ = __bridgeNodeProto;
+Object.defineProperty(__bridgeTextProto, "data", {{
+  get: function() {{ return $bridge_getTextContent(this.__h); }},
+  set: function(value) {{ $bridge_setTextContent(this.__h, value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeTextProto, "length", {{
+  get: function() {{ return ($bridge_getTextContent(this.__h) || "").length; }}
+}});
+Object.defineProperty(__bridgeTextProto, "wholeText", {{
+  get: function() {{ return $bridge_getTextContent(this.__h); }}
+}});
 var __bridgeCommentProto = {{}};
 __bridgeCommentProto.__proto__ = __bridgeNodeProto;
+Object.defineProperty(__bridgeCommentProto, "data", {{
+  get: function() {{ return $bridge_getTextContent(this.__h); }},
+  set: function(value) {{ $bridge_setTextContent(this.__h, value == null ? "" : "" + value); }}
+}});
 
 function bridgeProtoForTag(tag) {{
   var t = (tag || "").toLowerCase();
@@ -1227,6 +1802,13 @@ function bridgeProtoForTag(tag) {{
   if (t === "img") return __bridgeHTMLImageElementProto;
   if (t === "button") return __bridgeHTMLButtonElementProto;
   if (t === "form") return __bridgeHTMLFormElementProto;
+  if (t === "select") return __bridgeHTMLSelectElementProto;
+  if (t === "option") return __bridgeHTMLOptionElementProto;
+  if (t === "textarea") return __bridgeHTMLTextAreaElementProto;
+  if (t === "table") return __bridgeHTMLTableElementProto;
+  if (t === "tr") return __bridgeHTMLTableRowElementProto;
+  if (t === "td" || t === "th") return __bridgeHTMLTableCellElementProto;
+  if (t === "label") return __bridgeHTMLLabelElementProto;
   return __bridgeHTMLElementProto;
 }}
 
@@ -1303,6 +1885,11 @@ var __bridgeNodeCache = {{}};
 
 function bridgeWrapNode(handle, protoObj) {{
   if (!handle || handle <= 0) return null;
+  // Auto-resolve tag-specific prototype for elements wrapped with a generic proto
+  if ((protoObj === __bridgeElementProto || protoObj === __bridgeHTMLElementProto) && $bridge_isElement(handle)) {{
+    var __tag = $bridge_getTagName(handle);
+    if (__tag) protoObj = bridgeProtoForTag(__tag);
+  }}
   var key = "" + handle;
   var node = __bridgeNodeCache[key];
   if (!node) {{
@@ -1389,6 +1976,120 @@ Object.defineProperty(__bridgeDocumentProto, "defaultView", {{
 Object.defineProperty(__bridgeDocumentProto, "readyState", {{
   get: function() {{ return "complete"; }}
 }});
+Object.defineProperty(__bridgeDocumentProto, "hidden", {{
+  get: function() {{ return false; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "visibilityState", {{
+  get: function() {{ return "visible"; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "scrollingElement", {{
+  get: function() {{ return this.documentElement || this.body || null; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "title", {{
+  get: function() {{
+    var t = bridgeWrapNode($bridge_querySelector("title"), __bridgeElementProto);
+    return t ? t.textContent : "";
+  }},
+  set: function(value) {{
+    var t = bridgeWrapNode($bridge_querySelector("title"), __bridgeElementProto);
+    if (!t) {{
+      var head = bridgeWrapNode($bridge_querySelector("head"), __bridgeElementProto);
+      if (!head) return;
+      t = bridgeWrapNode($bridge_createElement("title"), __bridgeElementProto);
+      if (!t) return;
+      head.appendChild(t);
+    }}
+    t.textContent = value == null ? "" : "" + value;
+  }}
+}});
+__bridgeDocumentProto.hasFocus = function() {{
+  return !!__bridgeActiveElement;
+}};
+__bridgeDocumentProto.createEvent = function(type) {{
+  return new Event("", {{ bubbles: false, cancelable: false }});
+}};
+__bridgeDocumentProto.createRange = function() {{
+  return {{
+    setStart: function() {{}},
+    setEnd: function() {{}},
+    collapse: function() {{}},
+    cloneRange: function() {{ return this; }},
+    getBoundingClientRect: function() {{
+      return {{ top: 0, right: 0, bottom: 0, left: 0, width: 0, height: 0 }};
+    }},
+    getClientRects: function() {{ return []; }},
+    selectNode: function() {{}},
+    selectNodeContents: function() {{}},
+    deleteContents: function() {{}},
+    extractContents: function() {{ return document.createDocumentFragment(); }},
+    insertNode: function() {{}},
+    surroundContents: function() {{}},
+    toString: function() {{ return ""; }}
+  }};
+}};
+Object.defineProperty(__bridgeDocumentProto, "cookie", {{
+  get: function() {{ return ""; }},
+  set: function(_v) {{}}
+}});
+Object.defineProperty(__bridgeDocumentProto, "characterSet", {{
+  get: function() {{ return "UTF-8"; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "contentType", {{
+  get: function() {{ return "text/html"; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "compatMode", {{
+  get: function() {{ return "CSS1Compat"; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "nodeType", {{
+  get: function() {{ return 9; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "nodeName", {{
+  get: function() {{ return "#document"; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "childNodes", {{
+  get: function() {{
+    var de = this.documentElement;
+    return de ? [de] : [];
+  }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "children", {{
+  get: function() {{
+    var de = this.documentElement;
+    return de ? [de] : [];
+  }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "firstChild", {{
+  get: function() {{ return this.documentElement || null; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "lastChild", {{
+  get: function() {{ return this.documentElement || null; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "firstElementChild", {{
+  get: function() {{ return this.documentElement || null; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "lastElementChild", {{
+  get: function() {{ return this.documentElement || null; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "childElementCount", {{
+  get: function() {{ return this.documentElement ? 1 : 0; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "ownerDocument", {{
+  get: function() {{ return null; }}
+}});
+__bridgeDocumentProto.contains = function(other) {{
+  if (!other) return false;
+  if (other === this) return true;
+  var de = this.documentElement;
+  if (!de) return false;
+  if (other === de) return true;
+  if (de.contains) return de.contains(other);
+  return false;
+}};
+__bridgeDocumentProto.implementation = {{
+  createHTMLDocument: function(title) {{
+    return document;
+  }}
+}};
 
 var EventTarget = function EventTarget() {{
   this.addEventListener = bridgeBindAddEventListener(this);
@@ -1398,6 +2099,16 @@ var EventTarget = function EventTarget() {{
 EventTarget.prototype = __bridgeEventTargetProto;
 var Node = function Node() {{}};
 Node.prototype = __bridgeNodeProto;
+Node.ELEMENT_NODE = 1;
+Node.TEXT_NODE = 3;
+Node.COMMENT_NODE = 8;
+Node.DOCUMENT_NODE = 9;
+Node.DOCUMENT_FRAGMENT_NODE = 11;
+__bridgeNodeProto.ELEMENT_NODE = 1;
+__bridgeNodeProto.TEXT_NODE = 3;
+__bridgeNodeProto.COMMENT_NODE = 8;
+__bridgeNodeProto.DOCUMENT_NODE = 9;
+__bridgeNodeProto.DOCUMENT_FRAGMENT_NODE = 11;
 var Element = function Element() {{}};
 Element.prototype = __bridgeElementProto;
 var HTMLElement = function HTMLElement() {{}};
@@ -1428,6 +2139,41 @@ var Text = function Text() {{}};
 Text.prototype = __bridgeTextProto;
 var Comment = function Comment() {{}};
 Comment.prototype = __bridgeCommentProto;
+var HTMLSelectElement = function HTMLSelectElement() {{}};
+HTMLSelectElement.prototype = __bridgeHTMLSelectElementProto;
+var HTMLOptionElement = function HTMLOptionElement() {{}};
+HTMLOptionElement.prototype = __bridgeHTMLOptionElementProto;
+var HTMLTextAreaElement = function HTMLTextAreaElement() {{}};
+HTMLTextAreaElement.prototype = __bridgeHTMLTextAreaElementProto;
+var HTMLTableElement = function HTMLTableElement() {{}};
+HTMLTableElement.prototype = __bridgeHTMLTableElementProto;
+var HTMLTableRowElement = function HTMLTableRowElement() {{}};
+HTMLTableRowElement.prototype = __bridgeHTMLTableRowElementProto;
+var HTMLTableCellElement = function HTMLTableCellElement() {{}};
+HTMLTableCellElement.prototype = __bridgeHTMLTableCellElementProto;
+var HTMLLabelElement = function HTMLLabelElement() {{}};
+HTMLLabelElement.prototype = __bridgeHTMLLabelElementProto;
+function FocusEvent(type, options) {{
+  Event.call(this, type, options);
+  this.relatedTarget = (options && options.relatedTarget) ? options.relatedTarget : null;
+}}
+FocusEvent.prototype = {{}};
+FocusEvent.prototype.__proto__ = __bridgeEventProto;
+function UIEvent(type, options) {{
+  Event.call(this, type, options);
+  this.detail = (options && options.detail !== undefined) ? options.detail : 0;
+  this.view = (options && options.view) ? options.view : null;
+}}
+UIEvent.prototype = {{}};
+UIEvent.prototype.__proto__ = __bridgeEventProto;
+function InputEvent(type, options) {{
+  Event.call(this, type, options);
+  this.data = (options && options.data !== undefined) ? options.data : null;
+  this.inputType = (options && options.inputType !== undefined) ? ("" + options.inputType) : "";
+  this.isComposing = !!(options && options.isComposing);
+}}
+InputEvent.prototype = {{}};
+InputEvent.prototype.__proto__ = __bridgeEventProto;
 var KeyboardEventCtor = function KeyboardEventCtor() {{}};
 KeyboardEventCtor.prototype = KeyboardEvent.prototype;
 var MouseEventCtor = function MouseEventCtor() {{}};
@@ -1478,6 +2224,183 @@ window.HTMLFormElement = HTMLFormElement;
 window.DocumentFragment = DocumentFragment;
 window.Text = Text;
 window.Comment = Comment;
+window.HTMLSelectElement = HTMLSelectElement;
+window.HTMLOptionElement = HTMLOptionElement;
+window.HTMLTextAreaElement = HTMLTextAreaElement;
+window.HTMLTableElement = HTMLTableElement;
+window.HTMLTableRowElement = HTMLTableRowElement;
+window.HTMLTableCellElement = HTMLTableCellElement;
+window.HTMLLabelElement = HTMLLabelElement;
+window.FocusEvent = FocusEvent;
+window.UIEvent = UIEvent;
+window.InputEvent = InputEvent;
+window.innerWidth = 1280;
+window.innerHeight = 800;
+window.navigator = {{
+  userAgent: "BrowserBridge/0.1",
+  platform: "BridgeOS",
+  language: "en-US",
+  languages: ["en-US", "en"]
+}};
+var __bridgeTimerId = 1;
+window.setTimeout = function(callback, _delay) {{
+  var id = __bridgeTimerId;
+  __bridgeTimerId = __bridgeTimerId + 1;
+  if (typeof callback === "function") callback();
+  return id;
+}};
+window.clearTimeout = function(_id) {{}};
+window.setInterval = function(callback, _delay) {{
+  var id = __bridgeTimerId;
+  __bridgeTimerId = __bridgeTimerId + 1;
+  if (typeof callback === "function") callback();
+  return id;
+}};
+window.clearInterval = function(_id) {{}};
+window.requestAnimationFrame = function(callback) {{
+  var id = __bridgeTimerId;
+  __bridgeTimerId = __bridgeTimerId + 1;
+  if (typeof callback === "function") callback(0);
+  return id;
+}};
+window.cancelAnimationFrame = function(_id) {{}};
+window.location = {{
+  href: "",
+  protocol: "",
+  host: "",
+  hostname: "",
+  port: "",
+  pathname: "/",
+  search: "",
+  hash: "",
+  origin: "",
+  assign: function(_url) {{}},
+  replace: function(_url) {{}},
+  reload: function() {{}},
+  toString: function() {{ return this.href; }}
+}};
+window.history = {{
+  length: 1,
+  state: null,
+  pushState: function(_state, _title, _url) {{}},
+  replaceState: function(_state, _title, _url) {{}},
+  back: function() {{}},
+  forward: function() {{}},
+  go: function(_delta) {{}}
+}};
+window.screen = {{
+  width: 1280,
+  height: 800,
+  availWidth: 1280,
+  availHeight: 800,
+  colorDepth: 24,
+  pixelDepth: 24
+}};
+window.devicePixelRatio = 1;
+window.scrollX = 0;
+window.scrollY = 0;
+window.pageXOffset = 0;
+window.pageYOffset = 0;
+window.scrollTo = function(_x, _y) {{}};
+window.scrollBy = function(_x, _y) {{}};
+window.scroll = function(_x, _y) {{}};
+window.alert = function(_msg) {{}};
+window.confirm = function(_msg) {{ return true; }};
+window.prompt = function(_msg, _default) {{ return null; }};
+window.atob = function(encoded) {{
+  // Minimal base64 decode (ASCII subset only)
+  var chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  var str = ("" + encoded).replace(/[=]/g, "");
+  var out = "";
+  var bits = 0;
+  var collected = 0;
+  var i = 0;
+  while (i < str.length) {{
+    var idx = chars.indexOf(str[i]);
+    if (idx >= 0) {{
+      bits = (bits * 64) + idx;
+      collected = collected + 6;
+      if (collected >= 8) {{
+        collected = collected - 8;
+        var code = (bits >> collected) & 255;
+        out = out + String.fromCharCode(code);
+        bits = bits & ((1 << collected) - 1);
+      }}
+    }}
+    i = i + 1;
+  }}
+  return out;
+}};
+window.btoa = function(str) {{
+  var chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  var s = "" + str;
+  var out = "";
+  var i = 0;
+  while (i < s.length) {{
+    var a = s.charCodeAt(i);
+    var b = (i + 1 < s.length) ? s.charCodeAt(i + 1) : 0;
+    var c = (i + 2 < s.length) ? s.charCodeAt(i + 2) : 0;
+    var triple = (a << 16) | (b << 8) | c;
+    out = out + chars[(triple >> 18) & 63];
+    out = out + chars[(triple >> 12) & 63];
+    out = out + ((i + 1 < s.length) ? chars[(triple >> 6) & 63] : "=");
+    out = out + ((i + 2 < s.length) ? chars[triple & 63] : "=");
+    i = i + 3;
+  }}
+  return out;
+}};
+window.performance = {{
+  now: function() {{ return 0; }},
+  timing: {{ navigationStart: 0 }}
+}};
+window.matchMedia = function(_query) {{
+  return {{
+    matches: false,
+    media: _query || "",
+    addListener: function(_cb) {{}},
+    removeListener: function(_cb) {{}},
+    addEventListener: function(_type, _cb) {{}},
+    removeEventListener: function(_type, _cb) {{}}
+  }};
+}};
+window.MutationObserver = function MutationObserver(_callback) {{
+  this.observe = function(_target, _options) {{}};
+  this.disconnect = function() {{}};
+  this.takeRecords = function() {{ return []; }};
+}};
+window.ResizeObserver = function ResizeObserver(_callback) {{
+  this.observe = function(_target) {{}};
+  this.unobserve = function(_target) {{}};
+  this.disconnect = function() {{}};
+}};
+window.IntersectionObserver = function IntersectionObserver(_callback, _options) {{
+  this.observe = function(_target) {{}};
+  this.unobserve = function(_target) {{}};
+  this.disconnect = function() {{}};
+}};
+window.getComputedStyle = function(el) {{
+  if (!el || !el.__h) return {{ getPropertyValue: function(_n) {{ return ""; }} }};
+  return {{
+    getPropertyValue: function(name) {{
+      var styleText = $bridge_getAttribute(el.__h, "style");
+      if (styleText === null) return "";
+      var text = ("" + styleText).toLowerCase();
+      var needle = ("" + name).toLowerCase();
+      var parts = text.split(";");
+      var i = 0;
+      while (i < parts.length) {{
+        var p = parts[i];
+        var k = p.indexOf(":");
+        if (k > 0) {{
+          var key = p.slice(0, k).trim();
+          if (key === needle) return p.slice(k + 1).trim();
+        }}
+        i = i + 1;
+      }}
+      return "";
+    }}
+  }};
+}};
 try {{
   Object.defineProperty(window, "__proto__", {{
     value: __bridgeEventTargetProto,
@@ -1487,6 +2410,46 @@ try {{
 }} catch (_e4) {{}}
 var self = window;
 var globalThis = window;
+var setTimeout = window.setTimeout;
+var clearTimeout = window.clearTimeout;
+var setInterval = window.setInterval;
+var clearInterval = window.clearInterval;
+var requestAnimationFrame = window.requestAnimationFrame;
+var cancelAnimationFrame = window.cancelAnimationFrame;
+var location = window.location;
+var history = window.history;
+var navigator = window.navigator;
+var screen = window.screen;
+var alert = window.alert;
+var confirm = window.confirm;
+var prompt = window.prompt;
+var atob = window.atob;
+var btoa = window.btoa;
+var MutationObserver = window.MutationObserver;
+var ResizeObserver = window.ResizeObserver;
+var IntersectionObserver = window.IntersectionObserver;
+var performance = window.performance;
+var console = {{
+  log: function() {{}},
+  warn: function() {{}},
+  error: function() {{}},
+  info: function() {{}},
+  debug: function() {{}},
+  dir: function() {{}},
+  table: function() {{}},
+  time: function() {{}},
+  timeEnd: function() {{}},
+  timeLog: function() {{}},
+  assert: function() {{}},
+  count: function() {{}},
+  countReset: function() {{}},
+  group: function() {{}},
+  groupCollapsed: function() {{}},
+  groupEnd: function() {{}},
+  clear: function() {{}},
+  trace: function() {{}}
+}};
+window.console = console;
 
 function __bridgeDispatchHostEvent(handle, type, bubbles, cancelable) {{
   var proto = __bridgeNodeProto;
@@ -1561,6 +2524,15 @@ function __bridgeDispatchHostFocusEvent(handle, type) {{
   var ev = new Event(type || "", {{ bubbles: false, cancelable: false, isTrusted: true }});
   return bridgeDispatchEvent(target, ev);
 }}
+
+// Fire DOMContentLoaded on document
+try {{
+  bridgeDispatchEvent(document, new Event("DOMContentLoaded", {{ bubbles: true, cancelable: false }}));
+}} catch (_eDcl) {{}}
+// Fire load on window
+try {{
+  bridgeDispatchEvent(window, new Event("load", {{ bubbles: false, cancelable: false }}));
+}} catch (_eLoad) {{}}
 """
             Js.Program.runWithBuiltinAccess bridgePrelude |> ignore
             for script in scripts do
