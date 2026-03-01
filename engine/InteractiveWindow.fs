@@ -96,6 +96,7 @@ type BrowserState = {
     mutable KeyframeMap: Map<string, (float * CssParser.Declaration list) list>
     // Dirty-rect tracking
     mutable PrevLayoutRoot: MLayoutBox option
+    mutable LastJsDoorbell: int64
 }
 
 /// Generate debug draw ops showing layout box boundaries
@@ -159,6 +160,7 @@ let createState (html: string) (css: string) (width: int) (height: int) =
         ActiveAnimations = ResizeArray<ActiveAnimation>()
         KeyframeMap = Cascade.extractKeyframes stylesheet
         PrevLayoutRoot = None
+        LastJsDoorbell = 0L
     }
 
 /// Find bounding keyframes for a given percentage
@@ -249,6 +251,7 @@ let updateLayout (state: BrowserState) =
     state.PrevLayoutRoot <- Some state.LayoutRoot
     Paint.setScrollState state.ScrollState
     Paint.setFormValues state.FormValues
+    Paint.setCanvasFramebuffers (Some (App.BrowserDomBridge.getCanvasFramebuffers()))
 
     // Scan for new CSS animations
     let now = state.Stopwatch.Elapsed.TotalMilliseconds
@@ -936,6 +939,25 @@ type BrowserForm(html: string, css: string) as this =
                                 Array.Copy(msgData, SharedMemory.MSG_HEADER_SIZE, p, 0, int payloadLen)
                                 p
                             else [||]
+                        let msgType, payload =
+                            if msgType = NativeBridge.MsgType.BlobRef && payload.Length >= 16 then
+                                let innerMsgType = System.Runtime.InteropServices.MemoryMarshal.Read<uint16>(System.ReadOnlySpan(payload, 0, 2))
+                                let inlineLen = int (System.Runtime.InteropServices.MemoryMarshal.Read<uint32>(System.ReadOnlySpan(payload, 4, 4)))
+                                let blobOffset = int (System.Runtime.InteropServices.MemoryMarshal.Read<uint32>(System.ReadOnlySpan(payload, 8, 4)))
+                                let blobLen = int (System.Runtime.InteropServices.MemoryMarshal.Read<uint32>(System.ReadOnlySpan(payload, 12, 4)))
+                                if payload.Length >= 16 + inlineLen then
+                                    match SharedMemory.readBlobFromJs region blobOffset blobLen with
+                                    | Some blobBytes ->
+                                        let expanded = Array.zeroCreate<byte> (inlineLen + blobBytes.Length)
+                                        Array.Copy(payload, 16, expanded, 0, inlineLen)
+                                        Array.Copy(blobBytes, 0, expanded, inlineLen, blobBytes.Length)
+                                        innerMsgType, expanded
+                                    | None ->
+                                        msgType, payload
+                                else
+                                    msgType, payload
+                            else
+                                msgType, payload
                         match msgType with
                         | NativeBridge.MsgType.CancelDefault ->
                             let eventId = System.Runtime.InteropServices.MemoryMarshal.Read<int>(System.ReadOnlySpan(payload, 0, 4))
@@ -1110,8 +1132,14 @@ type BrowserForm(html: string, css: string) as this =
         while eventQueue.TryDequeue(&event) do
             processEvent state event
 
-        // Process JS messages (may contain CancelDefault/StopPropagation)
-        this.ProcessJsMessages()
+        // Drain JS messages only when the shared-memory doorbell advances.
+        match state.SharedRegion with
+        | Some region ->
+            let doorbell = SharedMemory.getJsToBrowserDoorbell region
+            if doorbell <> state.LastJsDoorbell || SharedMemory.hasDataFromJs region then
+                state.LastJsDoorbell <- doorbell
+                this.ProcessJsMessages()
+        | None -> ()
 
         // Execute pending default actions (those not cancelled by JS)
         executeDefaults state

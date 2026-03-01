@@ -2444,6 +2444,15 @@ let rec layoutIncremental
                     | None ->
                         let (mw, _) = Browser.MathLayout.measure node style
                         mw + padding.Left + padding.Right + borderH
+                elif tag = "canvas" || tag = "video" then
+                    match style.Width with
+                    | Some w ->
+                        match style.BoxModel.BoxSizing with
+                        | ContentBox -> w + padding.Left + padding.Right + borderH
+                        | BorderBox -> w
+                    | None ->
+                        let attrWidth = parseAttrFloat "width" |> Option.defaultValue 300.0
+                        attrWidth + padding.Left + padding.Right + borderH
                 else
                     match style.Width with
                     | Some w ->
@@ -2551,6 +2560,15 @@ let rec layoutIncremental
                     | None ->
                         let (_, mh) = Browser.MathLayout.measure node style
                         mh + padding.Top + padding.Bottom + borderV
+                elif tag = "canvas" || tag = "video" then
+                    match style.Height with
+                    | Some h ->
+                        match style.BoxModel.BoxSizing with
+                        | ContentBox -> h + padding.Top + padding.Bottom + borderV
+                        | BorderBox -> h
+                    | None ->
+                        let attrHeight = parseAttrFloat "height" |> Option.defaultValue 150.0
+                        attrHeight + padding.Top + padding.Bottom + borderV
                 elif tag = "ruby" then
                     // Ruby needs extra height for annotation (furigana)
                     // Annotation is ~50% of base font size, plus some line height

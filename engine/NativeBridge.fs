@@ -114,6 +114,10 @@ module MsgType =
     [<Literal>]
     let ConsoleWarn = 0x52us
 
+    // Shared blob descriptor (payload stored in shared blob arena)
+    [<Literal>]
+    let BlobRef = 0x70us
+
 /// Event types from Host → JS (async, via ring buffer)
 module EventType =
     // DOM events (0x10-0x1F)
@@ -147,6 +151,10 @@ module EventType =
     let FetchResponse = 0x60us  // requestId: i32, status: i32, bodyPtr: i64, bodyLen: i32
     [<Literal>]
     let FetchError = 0x61us     // requestId: i32, error: string
+
+    // IndexedDB callback events (0x80-0x8F)
+    [<Literal>]
+    let IdbCallback = 0x80us    // requestHandle:i32, callbackType:u8 (0=success, 1=error, 2=complete)
 
 /// Modifier key flags (DOM spec bit layout)
 module ModifierFlags =
@@ -604,8 +612,9 @@ let processMessage
 /// Process all pending async mutation messages from JS
 let processMessages (region: SharedRegion) (handles: HandleTable) : int =
     let mutable processed = 0
+    let mutable keepProcessing = true
 
-    while hasDataFromJs region do
+    while keepProcessing && hasDataFromJs region do
         match peekMessageHeader region with
         | Some (msgType, payloadLen) ->
             let totalLen = MSG_HEADER_SIZE + int payloadLen
@@ -620,15 +629,36 @@ let processMessages (region: SharedRegion) (handles: HandleTable) : int =
                         p
                     else
                         [||]
-
-                processMessage handles msgType payload
-                processed <- processed + 1
+                if msgType = MsgType.BlobRef then
+                    if payload.Length >= 16 then
+                        let innerMsgType = MemoryMarshal.Read<uint16>(ReadOnlySpan(payload, 0, 2))
+                        let inlineLen = int (MemoryMarshal.Read<uint32>(ReadOnlySpan(payload, 4, 4)))
+                        let blobOffset = int (MemoryMarshal.Read<uint32>(ReadOnlySpan(payload, 8, 4)))
+                        let blobLen = int (MemoryMarshal.Read<uint32>(ReadOnlySpan(payload, 12, 4)))
+                        if payload.Length >= 16 + inlineLen then
+                            match readBlobFromJs region blobOffset blobLen with
+                            | Some blobBytes ->
+                                let expanded = Array.zeroCreate<byte> (inlineLen + blobBytes.Length)
+                                Array.Copy(payload, 16, expanded, 0, inlineLen)
+                                Array.Copy(blobBytes, 0, expanded, inlineLen, blobBytes.Length)
+                                processMessage handles innerMsgType expanded
+                                processed <- processed + 1
+                            | None ->
+                                keepProcessing <- false
+                        else
+                            processed <- processed + 1
+                    else
+                        processed <- processed + 1
+                else
+                    processMessage handles msgType payload
+                    processed <- processed + 1
             | None ->
-                // Not enough data, stop processing
-                ()
+                // Header became visible before the full payload was committed.
+                // Stop and retry on the next pump instead of spinning.
+                keepProcessing <- false
         | None ->
-            // Not enough data for header
-            ()
+            // Not enough data for a full header yet.
+            keepProcessing <- false
 
     processed
 
@@ -861,6 +891,34 @@ let sendCustomEvent
         let payload = Array.zeroCreate<byte> payloadLen
         writeCustomEventPayload (Span(payload)) eventId targetHandle currentTargetHandle nameUtf8 detailUtf8
         writeToJs region (buildEvent EventType.CustomEvent payload)
+
+/// Write IDB callback payload (5 bytes) to a span
+let inline writeIdbCallbackPayload (p: Span<byte>) requestHandle (callbackType: byte) =
+    writeInt32ToSpan p requestHandle
+    p.[4] <- callbackType
+
+/// Send an IDB callback event to JS (zero-copy)
+/// callbackType: 0=success, 1=error, 2=complete
+let sendIdbCallback
+    (region: SharedRegion)
+    (requestHandle: int)
+    (callbackType: byte)
+    : bool =
+    let payloadLen = 5
+    let totalLen = MSG_HEADER_SIZE + payloadLen
+    if not (canWriteToJs region totalLen) then false
+    else
+    let struct(wp, contig) = getWritePosition region
+    if totalLen <= contig then
+        let s = region.Memory.Span.Slice(region.BrowserToJsDataOffset + wp, totalLen)
+        writeEventHeader s EventType.IdbCallback payloadLen
+        writeIdbCallbackPayload (s.Slice(MSG_HEADER_SIZE)) requestHandle callbackType
+        advanceWriteHead region totalLen
+        true
+    else
+        let payload = Array.zeroCreate<byte> payloadLen
+        writeIdbCallbackPayload (Span(payload)) requestHandle callbackType
+        writeToJs region (buildEvent EventType.IdbCallback payload)
 
 /// Send WASM ready event to JS
 let sendWasmReady

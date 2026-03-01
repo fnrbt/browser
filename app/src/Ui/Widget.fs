@@ -63,6 +63,62 @@ type ScrollState = {
     mutable DragStartOffset: float32
 }
 
+type TextInputState = {
+    IsEditing: Signal<bool>
+    Text: Signal<string>
+    Placeholder: string
+}
+
+type TextInputOutcome =
+    | ContinueEditing
+    | Submit of string
+    | Cancel
+
+let createTextInputState (placeholder: string) = {
+    IsEditing = signal false
+    Text = signal ""
+    Placeholder = placeholder
+}
+
+module TextInputState =
+    let beginEdit (seedText: string) (state: TextInputState) =
+        state.Text.Value <- seedText
+        state.IsEditing.Value <- true
+
+    let stopEdit (state: TextInputState) =
+        state.IsEditing.Value <- false
+
+    let displayText (fallbackText: string) (state: TextInputState) =
+        if state.IsEditing.Value then
+            let t = state.Text.Value
+            if t = "" then "\u258E" else t + "\u258E"
+        elif fallbackText <> "" then
+            fallbackText
+        else
+            state.Placeholder
+
+    let handleKey (key: string) (state: TextInputState) : TextInputOutcome =
+        if not state.IsEditing.Value then
+            ContinueEditing
+        else
+            match key with
+            | "Enter" ->
+                state.IsEditing.Value <- false
+                Submit state.Text.Value
+            | "Escape" ->
+                state.IsEditing.Value <- false
+                Cancel
+            | "Backspace" ->
+                let t = state.Text.Value
+                if t.Length > 0 then
+                    state.Text.Value <- t.[..t.Length - 2]
+                ContinueEditing
+            | _ when key.Length = 1 ->
+                state.Text.Value <- state.Text.Value + key
+                ContinueEditing
+            | _ ->
+                ContinueEditing
+
 // =============================================================================
 // Widget Tree
 // =============================================================================

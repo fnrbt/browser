@@ -18,6 +18,10 @@ let setFormValues v = formValues <- v
 let mutable styleOverrides: Map<Browser.MutableDom.NodeId, Browser.Style.Style> = Map.empty
 let setStyleOverrides s = styleOverrides <- s
 
+/// Canvas framebuffers per node (set by InteractiveWindow before painting)
+let mutable canvasFramebuffers: System.Collections.Generic.Dictionary<Browser.MutableDom.NodeId, Renderer.Types.Framebuffer> option = None
+let setCanvasFramebuffers v = canvasFramebuffers <- v
+
 /// Forward reference for SVG image rendering (set after paintBoxWithContext is defined)
 let mutable private renderSvgImageImpl : (string -> float -> float -> float -> float -> DrawOp list) option = None
 
@@ -1269,6 +1273,22 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     drawPlaceholder ops contentX contentY contentW contentH
             | None ->
                 drawPlaceholder ops x y box.width box.height
+
+        | "canvas", _ ->
+            // Canvas element: blit the JS-drawn framebuffer if available
+            let border = style.BoxModel.Border
+            let pad = style.BoxModel.Padding
+            let contentX = x + border.Left.Width + pad.Left
+            let contentY = y + border.Top.Width + pad.Top
+            let contentW = box.width - border.Left.Width - border.Right.Width - pad.Left - pad.Right
+            let contentH = box.height - border.Top.Width - border.Bottom.Width - pad.Top - pad.Bottom
+            match canvasFramebuffers with
+            | Some fbs ->
+                match fbs.TryGetValue(box.nodeId) with
+                | true, fb ->
+                    ops.Add(DrawImage(contentX, contentY, contentW, contentH, fb))
+                | _ -> ()
+            | None -> ()
 
         | "hr", _ ->
             // Horizontal rule - draw a line

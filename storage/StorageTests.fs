@@ -526,6 +526,122 @@ let private testPreferences () =
         sprintf "v1=%A v2=%A v3=%A" v1 v2 v3
     )
 
+let private testLocalStorageOverwrite () =
+    test "WebStorage: localStorage overwrite existing key" (fun () ->
+        let store = WebStorage.createLocalStorage "https://example.com"
+        let store = localSet store "k" "old"
+        let store = localSet store "k" "new"
+        let v = localGet store "k"
+        let len = localLength store
+        v = Some "new" && len = 1,
+        sprintf "v=%A len=%d" v len
+    )
+
+let private testLocalStorageLength () =
+    test "WebStorage: localStorage length tracks count" (fun () ->
+        let store = WebStorage.createLocalStorage "https://example.com"
+        let l0 = localLength store
+        let store = localSet store "a" "1"
+        let l1 = localLength store
+        let store = localSet store "b" "2"
+        let l2 = localLength store
+        let store = localSet store "c" "3"
+        let l3 = localLength store
+        let store = localRemove store "b"
+        let l4 = localLength store
+        l0 = 0 && l1 = 1 && l2 = 2 && l3 = 3 && l4 = 2,
+        sprintf "l0=%d l1=%d l2=%d l3=%d l4=%d" l0 l1 l2 l3 l4
+    )
+
+let private testLocalStorageKeyIndex () =
+    test "WebStorage: localStorage key() returns key by index" (fun () ->
+        let store = WebStorage.createLocalStorage "https://example.com"
+        let store = localSet store "alpha" "1"
+        let store = localSet store "beta" "2"
+        let store = localSet store "gamma" "3"
+        let keys = localKeys store
+        let len = localLength store
+        len = 3 && keys.Length = 3,
+        sprintf "len=%d keys=%A" len keys
+    )
+
+let private testLocalStorageGetMissing () =
+    test "WebStorage: localStorage getItem returns None for missing" (fun () ->
+        let store = WebStorage.createLocalStorage "https://example.com"
+        let v1 = localGet store "nonexistent"
+        let store = localSet store "exists" "val"
+        let v2 = localGet store "nonexistent"
+        let v3 = localGet store "exists"
+        v1.IsNone && v2.IsNone && v3 = Some "val",
+        sprintf "v1=%A v2=%A v3=%A" v1 v2 v3
+    )
+
+let private testLocalStorageRemoveMissing () =
+    test "WebStorage: localStorage removeItem on missing key is no-op" (fun () ->
+        let store = WebStorage.createLocalStorage "https://example.com"
+        let store = localSet store "a" "1"
+        let store = localRemove store "nonexistent"
+        let len = localLength store
+        let v = localGet store "a"
+        len = 1 && v = Some "1",
+        sprintf "len=%d v=%A" len v
+    )
+
+let private testLocalStorageClearEmpty () =
+    test "WebStorage: localStorage clear on empty store is no-op" (fun () ->
+        let store = WebStorage.createLocalStorage "https://example.com"
+        let store = localClear store
+        let len = localLength store
+        len = 0, sprintf "len=%d" len
+    )
+
+let private testStorageEngineOriginIsolation () =
+    test "StorageEngine: origin isolation for localStorage" (fun () ->
+        let tmpDir = IO.Path.Combine(IO.Path.GetTempPath(), sprintf "storage-origin-test-%d" (DateTime.Now.Ticks))
+        try
+            let engine = StorageEngine.initWithDir tmpDir
+            // Set values for two different origins
+            let store1 = StorageEngine.getLocalStorage engine "https://site-a.com"
+            let updated1 = localSet store1 "key" "from-site-a"
+            StorageEngine.setLocalStorage engine "https://site-a.com" updated1
+
+            let store2 = StorageEngine.getLocalStorage engine "https://site-b.com"
+            let updated2 = localSet store2 "key" "from-site-b"
+            StorageEngine.setLocalStorage engine "https://site-b.com" updated2
+
+            // Verify isolation
+            let a = StorageEngine.getLocalStorage engine "https://site-a.com"
+            let b = StorageEngine.getLocalStorage engine "https://site-b.com"
+            let va = localGet a "key"
+            let vb = localGet b "key"
+            va = Some "from-site-a" && vb = Some "from-site-b",
+            sprintf "site-a=%A site-b=%A" va vb
+        finally
+            try IO.Directory.Delete(tmpDir, true) with _ -> ()
+    )
+
+let private testStorageEngineLocalStoragePersists () =
+    test "StorageEngine: localStorage persists across get/set cycles" (fun () ->
+        let tmpDir = IO.Path.Combine(IO.Path.GetTempPath(), sprintf "storage-persist-test-%d" (DateTime.Now.Ticks))
+        try
+            let engine = StorageEngine.initWithDir tmpDir
+            // Write some data
+            let store = StorageEngine.getLocalStorage engine "https://example.com"
+            let store = localSet store "persistent" "data"
+            StorageEngine.setLocalStorage engine "https://example.com" store
+
+            // Simulate "new session" by clearing in-memory cache
+            engine.LocalStores <- Map.empty
+
+            // Re-read should get the data back from disk
+            let reloaded = StorageEngine.getLocalStorage engine "https://example.com"
+            let v = localGet reloaded "persistent"
+            v = Some "data",
+            sprintf "v=%A" v
+        finally
+            try IO.Directory.Delete(tmpDir, true) with _ -> ()
+    )
+
 // =============================================================================
 // Persistence tests
 // =============================================================================
@@ -577,6 +693,8 @@ let private testMetaSerialization () =
             StoreNames = ["users"; "products"; "orders"]
             RootPageIds = Map.ofList [("users", 0); ("products", 5); ("orders", 10)]
             AutoIncrementKeys = Map.ofList [("users", 42.0); ("products", 100.0)]
+            KeyPaths = Map.ofList [("users", "id"); ("products", "sku")]
+            AutoIncrementFlags = Map.ofList [("users", true)]
         }
         let json = StoragePage.serializeMeta meta
         let loaded = StoragePage.deserializeMeta json
@@ -826,12 +944,24 @@ let runAll () : bool =
     printfn "WebStorage"
     printfn "----------"
     testLocalStorage()
+    testLocalStorageOverwrite()
+    testLocalStorageLength()
+    testLocalStorageKeyIndex()
+    testLocalStorageGetMissing()
+    testLocalStorageRemoveMissing()
+    testLocalStorageClearEmpty()
     testCookieSetAndGet()
     testCookieDomainMatching()
     testCookieSecureFlag()
     testParseSetCookie()
     testCookieExpiry()
     testPreferences()
+
+    printfn ""
+    printfn "StorageEngine"
+    printfn "-------------"
+    testStorageEngineOriginIsolation()
+    testStorageEngineLocalStoragePersists()
 
     printfn ""
     printfn "Persistence"

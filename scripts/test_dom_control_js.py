@@ -1989,6 +1989,888 @@ go.setAttribute('href', 'case_js_events_lifecycle_dynamic_target.html');
             encoding="utf-8",
         )
 
+        # --- Case 47: Style named properties ---
+        (td / "case_js_style_named_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<a id="go" href="case_js_style_named_wrong_target.html" style="display:block;width:260px;height:120px;background:#a7d8b2;font-size:28px;line-height:120px;padding-left:16px;">GO</a>
+<div id="test">content</div>
+<script>
+var go = document.getElementById('go');
+var el = document.getElementById('test');
+
+el.style.display = 'none';
+if (el.style.display !== 'none') throw new Error('style.display set: ' + el.style.display);
+el.style.display = 'block';
+if (el.style.display !== 'block') throw new Error('style.display block: ' + el.style.display);
+
+el.style.backgroundColor = 'red';
+if (el.style.backgroundColor !== 'red') throw new Error('style.backgroundColor: ' + el.style.backgroundColor);
+
+el.style.fontSize = '16px';
+if (el.style.fontSize !== '16px') throw new Error('style.fontSize: ' + el.style.fontSize);
+
+el.style.zIndex = '10';
+if (el.style.zIndex !== '10') throw new Error('style.zIndex: ' + el.style.zIndex);
+
+el.style.margin = '5px';
+if (el.style.margin !== '5px') throw new Error('style.margin: ' + el.style.margin);
+
+el.style.padding = '10px';
+if (el.style.padding !== '10px') throw new Error('style.padding: ' + el.style.padding);
+
+el.style.cssFloat = 'left';
+if (el.style.cssFloat !== 'left') throw new Error('style.cssFloat: ' + el.style.cssFloat);
+
+if (el.style !== el.style) throw new Error('style caching failed');
+
+el.style.setProperty('color', 'blue');
+if (el.style.getPropertyValue('color') !== 'blue') throw new Error('getPropertyValue: ' + el.style.getPropertyValue('color'));
+el.style.removeProperty('color');
+if (el.style.getPropertyValue('color') !== '') throw new Error('removeProperty: ' + el.style.getPropertyValue('color'));
+
+el.style.opacity = '0.5';
+if (el.style.opacity !== '0.5') throw new Error('style.opacity: ' + el.style.opacity);
+if (el.style.getPropertyValue('opacity') !== '0.5') throw new Error('opacity via getPropertyValue: ' + el.style.getPropertyValue('opacity'));
+
+go.setAttribute('href', 'case_js_style_named_dynamic_target.html');
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_style_named_wrong_target.html").write_text(
+            "<!doctype html><html><body><h1>STYLE NAMED WRONG</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_style_named_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>STYLE NAMED OK</h1></body></html>",
+            encoding="utf-8",
+        )
+
+        # --- Case 48: classList expansion ---
+        (td / "case_js_classlist_expand_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<a id="go" href="case_js_classlist_expand_wrong_target.html" style="display:block;width:260px;height:120px;background:#a7d8b2;font-size:28px;line-height:120px;padding-left:16px;">GO</a>
+<div id="test" class="a b c">content</div>
+<script>
+var go = document.getElementById('go');
+var el = document.getElementById('test');
+var cl = el.classList;
+
+// length
+if (cl.length !== 3) throw new Error('classList.length: ' + cl.length);
+
+// value
+if (cl.value !== 'a b c') throw new Error('classList.value: ' + cl.value);
+
+// item
+if (cl.item(0) !== 'a') throw new Error('classList.item(0): ' + cl.item(0));
+if (cl.item(1) !== 'b') throw new Error('classList.item(1): ' + cl.item(1));
+if (cl.item(5) !== null) throw new Error('classList.item(5): ' + cl.item(5));
+
+// replace
+var replaced = cl.replace('b', 'x');
+if (!replaced) throw new Error('classList.replace returned false');
+if (!cl.contains('x')) throw new Error('classList after replace missing x');
+if (cl.contains('b')) throw new Error('classList after replace still has b');
+
+// replace non-existent returns false
+var replaced2 = cl.replace('zzz', 'yyy');
+if (replaced2) throw new Error('classList.replace non-existent returned true');
+
+// forEach
+var collected = [];
+cl.forEach(function(val) { collected.push(val); });
+if (collected.length !== 3) throw new Error('classList.forEach count: ' + collected.length);
+
+// values
+var vals = cl.values();
+if (vals.length !== 3) throw new Error('classList.values: ' + vals.length);
+
+// entries
+var entries = cl.entries();
+if (entries.length !== 3) throw new Error('classList.entries: ' + entries.length);
+if (entries[0][0] !== 0) throw new Error('classList.entries[0][0]: ' + entries[0][0]);
+
+// keys
+var keys = cl.keys();
+if (keys.length !== 3) throw new Error('classList.keys: ' + keys.length);
+
+// toggle with force
+cl.toggle('forced', true);
+if (!cl.contains('forced')) throw new Error('classList.toggle force true');
+cl.toggle('forced', false);
+if (cl.contains('forced')) throw new Error('classList.toggle force false');
+
+// multi-arg add
+cl.add('m1', 'm2');
+if (!cl.contains('m1')) throw new Error('classList.add multi m1');
+if (!cl.contains('m2')) throw new Error('classList.add multi m2');
+
+// multi-arg remove
+cl.remove('m1', 'm2');
+if (cl.contains('m1')) throw new Error('classList.remove multi m1');
+
+// caching
+if (el.classList !== el.classList) throw new Error('classList caching failed');
+
+go.setAttribute('href', 'case_js_classlist_expand_dynamic_target.html');
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_classlist_expand_wrong_target.html").write_text(
+            "<!doctype html><html><body><h1>CLASSLIST EXPAND WRONG</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_classlist_expand_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>CLASSLIST EXPAND OK</h1></body></html>",
+            encoding="utf-8",
+        )
+
+        # --- Case 49: getComputedStyle with defaults and named properties ---
+        (td / "case_js_computed_style_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<a id="go" href="case_js_computed_style_wrong_target.html" style="display:block;width:260px;height:120px;background:#a7d8b2;font-size:28px;line-height:120px;padding-left:16px;">GO</a>
+<div id="blk">block</div>
+<span id="inl">inline</span>
+<div id="styled" style="color: red; display: flex;">styled</div>
+<script>
+var go = document.getElementById('go');
+
+var cs1 = window.getComputedStyle(document.getElementById('blk'));
+if (cs1.getPropertyValue('display') !== 'block') throw new Error('div computed display: ' + cs1.getPropertyValue('display'));
+
+var cs2 = window.getComputedStyle(document.getElementById('inl'));
+if (cs2.getPropertyValue('display') !== 'inline') throw new Error('span computed display: ' + cs2.getPropertyValue('display'));
+
+var cs3 = window.getComputedStyle(document.getElementById('styled'));
+if (cs3.getPropertyValue('display') !== 'flex') throw new Error('styled computed display: ' + cs3.getPropertyValue('display'));
+if (cs3.getPropertyValue('color') !== 'red') throw new Error('styled computed color: ' + cs3.getPropertyValue('color'));
+
+if (cs3.display !== 'flex') throw new Error('cs3.display named: ' + cs3.display);
+if (cs3.color !== 'red') throw new Error('cs3.color named: ' + cs3.color);
+
+if (cs1.visibility !== 'visible') throw new Error('default visibility: ' + cs1.visibility);
+if (cs1.position !== 'static') throw new Error('default position: ' + cs1.position);
+if (cs1.opacity !== '1') throw new Error('default opacity: ' + cs1.opacity);
+
+if (typeof cs1.length !== 'number') throw new Error('cs.length type: ' + typeof cs1.length);
+if (typeof cs1.item !== 'function') throw new Error('cs.item type: ' + typeof cs1.item);
+
+go.setAttribute('href', 'case_js_computed_style_dynamic_target.html');
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_computed_style_wrong_target.html").write_text(
+            "<!doctype html><html><body><h1>COMPUTED STYLE WRONG</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_computed_style_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>COMPUTED STYLE OK</h1></body></html>",
+            encoding="utf-8",
+        )
+
+        # --- Case 50: Tag-specific prototypes + instanceof ---
+        (td / "case_js_tag_protos_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<a id="go" href="case_js_tag_protos_wrong_target.html" style="display:block;width:260px;height:120px;background:#a7d8b2;font-size:28px;line-height:120px;padding-left:16px;">GO</a>
+<script>
+var go = document.getElementById('go');
+
+// Tag-specific constructors exist
+var tags = [
+  ['p', 'HTMLParagraphElement'],
+  ['h1', 'HTMLHeadingElement'],
+  ['ul', 'HTMLUListElement'],
+  ['ol', 'HTMLOListElement'],
+  ['li', 'HTMLLIElement'],
+  ['pre', 'HTMLPreElement'],
+  ['hr', 'HTMLHRElement'],
+  ['br', 'HTMLBRElement'],
+  ['video', 'HTMLVideoElement'],
+  ['audio', 'HTMLAudioElement'],
+  ['source', 'HTMLSourceElement'],
+  ['iframe', 'HTMLIFrameElement'],
+  ['script', 'HTMLScriptElement'],
+  ['link', 'HTMLLinkElement'],
+  ['meta', 'HTMLMetaElement']
+];
+var i = 0;
+while (i < tags.length) {
+  var tag = tags[i][0];
+  var ctorName = tags[i][1];
+  var el = document.createElement(tag);
+  if (!el) throw new Error('createElement ' + tag + ' failed');
+  if (!window[ctorName]) throw new Error('missing constructor: ' + ctorName);
+  i = i + 1;
+}
+
+// Video/audio stub properties
+var video = document.createElement('video');
+video.src = 'test.mp4';
+if (video.src !== 'test.mp4') throw new Error('video.src: ' + video.src);
+if (video.paused !== true) throw new Error('video.paused: ' + video.paused);
+if (video.duration !== 0) throw new Error('video.duration: ' + video.duration);
+if (typeof video.play !== 'function') throw new Error('video.play type');
+if (typeof video.pause !== 'function') throw new Error('video.pause type');
+if (typeof video.load !== 'function') throw new Error('video.load type');
+video.muted = true;
+if (!video.muted) throw new Error('video.muted');
+video.controls = true;
+if (!video.controls) throw new Error('video.controls');
+
+// iframe
+var iframe = document.createElement('iframe');
+iframe.src = 'about:blank';
+if (iframe.src !== 'about:blank') throw new Error('iframe.src: ' + iframe.src);
+if (iframe.contentWindow !== null) throw new Error('iframe.contentWindow');
+if (iframe.contentDocument !== null) throw new Error('iframe.contentDocument');
+
+// script
+var script = document.createElement('script');
+script.src = 'test.js';
+script.type = 'module';
+script.async = true;
+if (script.src !== 'test.js') throw new Error('script.src: ' + script.src);
+if (script.type !== 'module') throw new Error('script.type: ' + script.type);
+if (!script.async) throw new Error('script.async');
+script.defer = true;
+if (!script.defer) throw new Error('script.defer');
+
+// link
+var link = document.createElement('link');
+link.href = 'style.css';
+link.rel = 'stylesheet';
+if (link.href !== 'style.css') throw new Error('link.href: ' + link.href);
+if (link.rel !== 'stylesheet') throw new Error('link.rel: ' + link.rel);
+
+// meta
+var meta = document.createElement('meta');
+meta.content = 'utf-8';
+meta.name = 'charset';
+if (meta.content !== 'utf-8') throw new Error('meta.content: ' + meta.content);
+if (meta.name !== 'charset') throw new Error('meta.name: ' + meta.name);
+
+// blockquote cite
+var bq = document.createElement('blockquote');
+bq.cite = 'http://example.com';
+if (bq.cite !== 'http://example.com') throw new Error('bq.cite: ' + bq.cite);
+
+// ol start/reversed
+var ol = document.createElement('ol');
+ol.start = 5;
+if (ol.start !== 5) throw new Error('ol.start: ' + ol.start);
+ol.reversed = true;
+if (!ol.reversed) throw new Error('ol.reversed');
+
+go.setAttribute('href', 'case_js_tag_protos_dynamic_target.html');
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_tag_protos_wrong_target.html").write_text(
+            "<!doctype html><html><body><h1>TAG PROTOS WRONG</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_tag_protos_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>TAG PROTOS OK</h1></body></html>",
+            encoding="utf-8",
+        )
+
+        # --- Case 51: Form element expansion ---
+        (td / "case_js_form_expand_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<a id="go" href="case_js_form_expand_wrong_target.html" style="display:block;width:260px;height:120px;background:#a7d8b2;font-size:28px;line-height:120px;padding-left:16px;">GO</a>
+<form id="form" action="/submit" method="post">
+  <input id="inp" type="text" name="user" value="test" required readonly maxlength="100" pattern="[a-z]+" autocomplete="off">
+  <textarea id="ta" name="desc" required readonly maxlength="500" wrap="hard">text</textarea>
+  <select id="sel" name="color" multiple><option value="a">A</option><option value="b" selected>B</option></select>
+  <button id="btn" name="go" value="yes" type="submit">Submit</button>
+</form>
+<script>
+var go = document.getElementById('go');
+var inp = document.getElementById('inp');
+var ta = document.getElementById('ta');
+var sel = document.getElementById('sel');
+var btn = document.getElementById('btn');
+var form = document.getElementById('form');
+
+// Input expansion
+if (!inp.required) throw new Error('inp.required');
+if (!inp.readOnly) throw new Error('inp.readOnly');
+if (inp.maxLength !== 100) throw new Error('inp.maxLength: ' + inp.maxLength);
+if (inp.pattern !== '[a-z]+') throw new Error('inp.pattern: ' + inp.pattern);
+if (inp.autocomplete !== 'off') throw new Error('inp.autocomplete: ' + inp.autocomplete);
+if (inp.defaultValue !== 'test') throw new Error('inp.defaultValue: ' + inp.defaultValue);
+if (typeof inp.select !== 'function') throw new Error('inp.select type');
+if (typeof inp.setSelectionRange !== 'function') throw new Error('inp.setSelectionRange type');
+if (inp.checkValidity() !== true) throw new Error('inp.checkValidity');
+if (inp.reportValidity() !== true) throw new Error('inp.reportValidity');
+if (typeof inp.selectionStart !== 'number') throw new Error('inp.selectionStart type: ' + typeof inp.selectionStart);
+if (!inp.form) throw new Error('inp.form null');
+
+// Textarea expansion
+if (!ta.required) throw new Error('ta.required');
+if (!ta.readOnly) throw new Error('ta.readOnly');
+if (ta.maxLength !== 500) throw new Error('ta.maxLength: ' + ta.maxLength);
+if (ta.wrap !== 'hard') throw new Error('ta.wrap: ' + ta.wrap);
+if (ta.defaultValue !== 'text') throw new Error('ta.defaultValue: ' + ta.defaultValue);
+if (typeof ta.select !== 'function') throw new Error('ta.select type');
+if (ta.checkValidity() !== true) throw new Error('ta.checkValidity');
+if (!ta.form) throw new Error('ta.form null');
+
+// Select expansion
+if (!sel.multiple) throw new Error('sel.multiple');
+if (sel.type !== 'select-multiple') throw new Error('sel.type: ' + sel.type);
+if (sel.length !== 2) throw new Error('sel.length: ' + sel.length);
+var selOpts = sel.selectedOptions;
+if (selOpts.length !== 1) throw new Error('sel.selectedOptions: ' + selOpts.length);
+if (typeof sel.add !== 'function') throw new Error('sel.add type');
+if (typeof sel.item !== 'function') throw new Error('sel.item type');
+
+// Option expansion
+var opt = sel.options[0];
+if (opt.index !== 0) throw new Error('opt.index: ' + opt.index);
+if (typeof opt.disabled !== 'boolean') throw new Error('opt.disabled type');
+
+// Button expansion
+if (btn.type !== 'submit') throw new Error('btn.type: ' + btn.type);
+if (!btn.form) throw new Error('btn.form null');
+if (btn.checkValidity() !== true) throw new Error('btn.checkValidity');
+
+// Form expansion
+if (form.enctype !== 'application/x-www-form-urlencoded') throw new Error('form.enctype: ' + form.enctype);
+if (typeof form.noValidate !== 'boolean') throw new Error('form.noValidate type');
+if (typeof form.requestSubmit !== 'function') throw new Error('form.requestSubmit type');
+if (form.checkValidity() !== true) throw new Error('form.checkValidity');
+if (typeof form.length !== 'number') throw new Error('form.length type');
+
+go.setAttribute('href', 'case_js_form_expand_dynamic_target.html');
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_form_expand_wrong_target.html").write_text(
+            "<!doctype html><html><body><h1>FORM EXPAND WRONG</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_form_expand_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>FORM EXPAND OK</h1></body></html>",
+            encoding="utf-8",
+        )
+
+        # --- Case 52: Anchor expansion ---
+        (td / "case_js_anchor_expand_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<a id="go" href="case_js_anchor_expand_wrong_target.html" style="display:block;width:260px;height:120px;background:#a7d8b2;font-size:28px;line-height:120px;padding-left:16px;">GO</a>
+<a id="link" href="https://example.com:8080/path?q=1#hash">Test Link</a>
+<script>
+var go = document.getElementById('go');
+var link = document.getElementById('link');
+
+if (link.host !== 'example.com:8080') throw new Error('link.host: ' + link.host);
+if (link.port !== '8080') throw new Error('link.port: ' + link.port);
+if (link.origin !== 'https://example.com:8080') throw new Error('link.origin: ' + link.origin);
+if (link.text !== 'Test Link') throw new Error('link.text: ' + link.text);
+if (link.toString() !== 'https://example.com:8080/path?q=1#hash') throw new Error('link.toString: ' + link.toString());
+
+link.download = 'file.pdf';
+if (link.download !== 'file.pdf') throw new Error('link.download: ' + link.download);
+link.referrerPolicy = 'no-referrer';
+if (link.referrerPolicy !== 'no-referrer') throw new Error('link.referrerPolicy: ' + link.referrerPolicy);
+
+go.setAttribute('href', 'case_js_anchor_expand_dynamic_target.html');
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_anchor_expand_wrong_target.html").write_text(
+            "<!doctype html><html><body><h1>ANCHOR EXPAND WRONG</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_anchor_expand_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>ANCHOR EXPAND OK</h1></body></html>",
+            encoding="utf-8",
+        )
+
+        # --- Case 53: Image expansion ---
+        (td / "case_js_image_expand_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<a id="go" href="case_js_image_expand_wrong_target.html" style="display:block;width:260px;height:120px;background:#a7d8b2;font-size:28px;line-height:120px;padding-left:16px;">GO</a>
+<img id="img" src="test.png" alt="test">
+<script>
+var go = document.getElementById('go');
+var img = document.getElementById('img');
+
+img.crossOrigin = 'anonymous';
+if (img.crossOrigin !== 'anonymous') throw new Error('img.crossOrigin: ' + img.crossOrigin);
+img.loading = 'lazy';
+if (img.loading !== 'lazy') throw new Error('img.loading: ' + img.loading);
+img.decoding = 'async';
+if (img.decoding !== 'async') throw new Error('img.decoding: ' + img.decoding);
+if (img.currentSrc !== 'test.png') throw new Error('img.currentSrc: ' + img.currentSrc);
+img.srcset = 'test-2x.png 2x';
+if (img.srcset !== 'test-2x.png 2x') throw new Error('img.srcset: ' + img.srcset);
+img.sizes = '100vw';
+if (img.sizes !== '100vw') throw new Error('img.sizes: ' + img.sizes);
+if (typeof img.decode !== 'function') throw new Error('img.decode type');
+
+go.setAttribute('href', 'case_js_image_expand_dynamic_target.html');
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_image_expand_wrong_target.html").write_text(
+            "<!doctype html><html><body><h1>IMAGE EXPAND WRONG</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_image_expand_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>IMAGE EXPAND OK</h1></body></html>",
+            encoding="utf-8",
+        )
+
+        # --- Case 54: Table expansion ---
+        (td / "case_js_table_expand_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<a id="go" href="case_js_table_expand_wrong_target.html" style="display:block;width:260px;height:120px;background:#a7d8b2;font-size:28px;line-height:120px;padding-left:16px;">GO</a>
+<script>
+var go = document.getElementById('go');
+
+var table = document.createElement('table');
+document.body.appendChild(table);
+
+// createTHead
+var thead = table.createTHead();
+if (!thead) throw new Error('createTHead null');
+if (!table.tHead) throw new Error('tHead null after create');
+// calling again returns same element
+var thead2 = table.createTHead();
+if (thead2.__h !== thead.__h) throw new Error('createTHead not idempotent');
+
+// createTBody
+var tbody = table.createTBody();
+if (!tbody) throw new Error('createTBody null');
+if (table.tBodies.length < 1) throw new Error('tBodies empty');
+
+// createTFoot
+var tfoot = table.createTFoot();
+if (!tfoot) throw new Error('createTFoot null');
+if (!table.tFoot) throw new Error('tFoot null');
+
+// createCaption
+var caption = table.createCaption();
+if (!caption) throw new Error('createCaption null');
+if (!table.caption) throw new Error('caption null');
+
+// insertRow
+var row = table.insertRow();
+if (!row) throw new Error('insertRow null');
+if (table.rows.length < 1) throw new Error('rows empty after insertRow');
+
+// row.insertCell
+var cell = row.insertCell();
+if (!cell) throw new Error('insertCell null');
+cell.textContent = 'data';
+if (row.cells.length !== 1) throw new Error('cells after insertCell: ' + row.cells.length);
+
+// cellIndex
+if (cell.cellIndex !== 0) throw new Error('cellIndex: ' + cell.cellIndex);
+
+// rowIndex
+if (typeof row.rowIndex !== 'number') throw new Error('rowIndex type');
+
+// sectionRowIndex
+if (typeof row.sectionRowIndex !== 'number') throw new Error('sectionRowIndex type');
+
+// deleteCell
+row.insertCell();
+row.deleteCell(1);
+if (row.cells.length !== 1) throw new Error('cells after deleteCell: ' + row.cells.length);
+
+// deleteCaption/deleteTHead/deleteTFoot
+table.deleteCaption();
+if (table.caption !== null) throw new Error('caption after delete');
+table.deleteTHead();
+if (table.tHead !== null) throw new Error('tHead after delete');
+table.deleteTFoot();
+if (table.tFoot !== null) throw new Error('tFoot after delete');
+
+// headers and scope
+cell.headers = 'h1 h2';
+if (cell.headers !== 'h1 h2') throw new Error('cell.headers: ' + cell.headers);
+cell.scope = 'col';
+if (cell.scope !== 'col') throw new Error('cell.scope: ' + cell.scope);
+
+go.setAttribute('href', 'case_js_table_expand_dynamic_target.html');
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_table_expand_wrong_target.html").write_text(
+            "<!doctype html><html><body><h1>TABLE EXPAND WRONG</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_table_expand_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>TABLE EXPAND OK</h1></body></html>",
+            encoding="utf-8",
+        )
+
+        # --- Case 55: Document expansion ---
+        (td / "case_js_document_expand_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<a id="go" href="case_js_document_expand_wrong_target.html" style="display:block;width:260px;height:120px;background:#a7d8b2;font-size:28px;line-height:120px;padding-left:16px;">GO</a>
+<form id="f1"></form>
+<img id="img1" src="test.png">
+<a id="link1" href="/">link</a>
+<script>
+var go = document.getElementById('go');
+
+// Collection getters
+if (typeof document.forms !== 'object') throw new Error('forms type');
+if (document.forms.length < 1) throw new Error('forms empty');
+if (typeof document.images !== 'object') throw new Error('images type');
+if (document.images.length < 1) throw new Error('images empty');
+if (typeof document.links !== 'object') throw new Error('links type');
+if (document.links.length < 1) throw new Error('links empty');
+
+// URL properties
+if (typeof document.URL !== 'string') throw new Error('document.URL type: ' + typeof document.URL);
+if (typeof document.documentURI !== 'string') throw new Error('documentURI type');
+if (typeof document.domain !== 'string') throw new Error('domain type');
+if (typeof document.referrer !== 'string') throw new Error('referrer type');
+
+// adoptNode
+var div = document.createElement('div');
+var adopted = document.adoptNode(div);
+if (!adopted) throw new Error('adoptNode null');
+
+// importNode
+var div2 = document.createElement('div');
+div2.textContent = 'test';
+var imported = document.importNode(div2, true);
+if (!imported) throw new Error('importNode null');
+
+// createTreeWalker
+var tw = document.createTreeWalker(document.body);
+if (!tw) throw new Error('createTreeWalker null');
+if (typeof tw.nextNode !== 'function') throw new Error('tw.nextNode type');
+
+// createNodeIterator
+var ni = document.createNodeIterator(document.body);
+if (!ni) throw new Error('createNodeIterator null');
+
+// elementFromPoint
+var efp = document.elementFromPoint(0, 0);
+// may return null, just check it doesn't throw
+
+// getSelection
+var sel = document.getSelection();
+if (!sel) throw new Error('getSelection null');
+if (typeof sel.rangeCount !== 'number') throw new Error('selection.rangeCount type');
+
+// execCommand
+var ec = document.execCommand('bold');
+if (ec !== false) throw new Error('execCommand: ' + ec);
+
+go.setAttribute('href', 'case_js_document_expand_dynamic_target.html');
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_document_expand_wrong_target.html").write_text(
+            "<!doctype html><html><body><h1>DOCUMENT EXPAND WRONG</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_document_expand_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>DOCUMENT EXPAND OK</h1></body></html>",
+            encoding="utf-8",
+        )
+
+        # --- Case 56: Window expansion ---
+        (td / "case_js_window_expand_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<a id="go" href="case_js_window_expand_wrong_target.html" style="display:block;width:260px;height:120px;background:#a7d8b2;font-size:28px;line-height:120px;padding-left:16px;">GO</a>
+<script>
+var go = document.getElementById('go');
+
+// structuredClone
+var obj = { a: 1, b: [2, 3] };
+var cloned = structuredClone(obj);
+if (cloned.a !== 1) throw new Error('structuredClone.a: ' + cloned.a);
+if (cloned.b.length !== 2) throw new Error('structuredClone.b: ' + cloned.b.length);
+if (cloned === obj) throw new Error('structuredClone same ref');
+
+// queueMicrotask
+var mtCalled = false;
+queueMicrotask(function() { mtCalled = true; });
+if (!mtCalled) throw new Error('queueMicrotask not called');
+
+// URL constructor
+var u = new URL('https://example.com:8080/path?q=1#hash');
+if (u.hostname !== 'example.com') throw new Error('URL.hostname: ' + u.hostname);
+if (u.port !== '8080') throw new Error('URL.port: ' + u.port);
+if (u.pathname !== '/path') throw new Error('URL.pathname: ' + u.pathname);
+if (u.hash !== '#hash') throw new Error('URL.hash: ' + u.hash);
+if (u.protocol !== 'https:') throw new Error('URL.protocol: ' + u.protocol);
+if (u.origin !== 'https://example.com:8080') throw new Error('URL.origin: ' + u.origin);
+if (u.toString() !== 'https://example.com:8080/path?q=1#hash') throw new Error('URL.toString: ' + u.toString());
+
+// URL with base
+var u2 = new URL('/other', 'https://example.com/base/');
+if (u2.pathname !== '/other') throw new Error('URL base pathname: ' + u2.pathname);
+
+// URLSearchParams
+var usp = new URLSearchParams('a=1');
+if (typeof usp.get !== 'function') throw new Error('USP.get type');
+if (typeof usp.toString !== 'function') throw new Error('USP.toString type');
+
+// TextEncoder/TextDecoder
+var te = new TextEncoder();
+if (te.encoding !== 'utf-8') throw new Error('TextEncoder.encoding: ' + te.encoding);
+var td2 = new TextDecoder();
+if (td2.encoding !== 'utf-8') throw new Error('TextDecoder.encoding: ' + td2.encoding);
+
+// AbortController
+var ac = new AbortController();
+if (ac.signal.aborted !== false) throw new Error('AC.signal.aborted: ' + ac.signal.aborted);
+ac.abort('test');
+if (ac.signal.aborted !== true) throw new Error('AC.abort failed');
+
+// DOMParser
+var dp = new DOMParser();
+if (typeof dp.parseFromString !== 'function') throw new Error('DOMParser.parseFromString type');
+
+// XMLSerializer
+var xs = new XMLSerializer();
+if (typeof xs.serializeToString !== 'function') throw new Error('XMLSerializer.serializeToString type');
+
+// outerWidth/outerHeight
+if (typeof window.outerWidth !== 'number') throw new Error('outerWidth type');
+if (typeof window.outerHeight !== 'number') throw new Error('outerHeight type');
+
+// window.getSelection
+var wsel = window.getSelection();
+if (!wsel) throw new Error('window.getSelection null');
+
+// No-op functions don't throw
+window.open();
+window.close();
+window.print();
+window.postMessage('test', '*');
+window.focus();
+window.blur();
+window.stop();
+
+go.setAttribute('href', 'case_js_window_expand_dynamic_target.html');
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_window_expand_wrong_target.html").write_text(
+            "<!doctype html><html><body><h1>WINDOW EXPAND WRONG</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_window_expand_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>WINDOW EXPAND OK</h1></body></html>",
+            encoding="utf-8",
+        )
+
+        # --- Case 57: Event expansion ---
+        (td / "case_js_event_expand_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<a id="go" href="case_js_event_expand_wrong_target.html" style="display:block;width:260px;height:120px;background:#a7d8b2;font-size:28px;line-height:120px;padding-left:16px;">GO</a>
+<script>
+var go = document.getElementById('go');
+
+// MouseEvent expanded properties
+var me = new MouseEvent('click', {
+  clientX: 10, clientY: 20,
+  pageX: 30, pageY: 40,
+  screenX: 50, screenY: 60,
+  offsetX: 70, offsetY: 80,
+  movementX: 1, movementY: 2,
+  button: 0, buttons: 1,
+  ctrlKey: true, shiftKey: true, altKey: false, metaKey: false,
+  relatedTarget: null
+});
+if (me.clientX !== 10) throw new Error('me.clientX: ' + me.clientX);
+if (me.pageX !== 30) throw new Error('me.pageX: ' + me.pageX);
+if (me.screenX !== 50) throw new Error('me.screenX: ' + me.screenX);
+if (me.offsetX !== 70) throw new Error('me.offsetX: ' + me.offsetX);
+if (me.movementX !== 1) throw new Error('me.movementX: ' + me.movementX);
+if (!me.ctrlKey) throw new Error('me.ctrlKey');
+if (!me.shiftKey) throw new Error('me.shiftKey');
+if (me.relatedTarget !== null) throw new Error('me.relatedTarget');
+if (me.getModifierState('Control') !== true) throw new Error('me.getModifierState Control');
+if (me.getModifierState('Alt') !== false) throw new Error('me.getModifierState Alt');
+
+// KeyboardEvent expanded
+var ke = new KeyboardEvent('keydown', {
+  key: 'a', code: 'KeyA', location: 1,
+  isComposing: true, keyCode: 65
+});
+if (ke.key !== 'a') throw new Error('ke.key: ' + ke.key);
+if (ke.code !== 'KeyA') throw new Error('ke.code: ' + ke.code);
+if (ke.location !== 1) throw new Error('ke.location: ' + ke.location);
+if (!ke.isComposing) throw new Error('ke.isComposing');
+if (ke.keyCode !== 65) throw new Error('ke.keyCode: ' + ke.keyCode);
+if (typeof ke.getModifierState !== 'function') throw new Error('ke.getModifierState type');
+
+// WheelEvent
+var we = new WheelEvent('wheel', { deltaX: 1, deltaY: 2, deltaZ: 3, deltaMode: 1 });
+if (we.deltaX !== 1) throw new Error('we.deltaX: ' + we.deltaX);
+if (we.deltaY !== 2) throw new Error('we.deltaY: ' + we.deltaY);
+if (we.deltaMode !== 1) throw new Error('we.deltaMode: ' + we.deltaMode);
+
+// PointerEvent
+var pe = new PointerEvent('pointerdown', {
+  pointerId: 1, width: 2, height: 3,
+  pressure: 0.5, pointerType: 'touch', isPrimary: true
+});
+if (pe.pointerId !== 1) throw new Error('pe.pointerId: ' + pe.pointerId);
+if (pe.pointerType !== 'touch') throw new Error('pe.pointerType: ' + pe.pointerType);
+if (!pe.isPrimary) throw new Error('pe.isPrimary');
+
+// TouchEvent
+var te2 = new TouchEvent('touchstart', { touches: [1, 2] });
+if (te2.touches.length !== 2) throw new Error('te.touches: ' + te2.touches.length);
+
+// AnimationEvent
+var ae = new AnimationEvent('animationend', { animationName: 'fade', elapsedTime: 1.5 });
+if (ae.animationName !== 'fade') throw new Error('ae.animationName: ' + ae.animationName);
+if (ae.elapsedTime !== 1.5) throw new Error('ae.elapsedTime: ' + ae.elapsedTime);
+
+// TransitionEvent
+var tre = new TransitionEvent('transitionend', { propertyName: 'opacity', elapsedTime: 0.3 });
+if (tre.propertyName !== 'opacity') throw new Error('tre.propertyName: ' + tre.propertyName);
+
+// ErrorEvent
+var ee = new ErrorEvent('error', { message: 'test', lineno: 10, colno: 5 });
+if (ee.message !== 'test') throw new Error('ee.message: ' + ee.message);
+if (ee.lineno !== 10) throw new Error('ee.lineno: ' + ee.lineno);
+
+// ProgressEvent
+var pre = new ProgressEvent('progress', { loaded: 50, total: 100, lengthComputable: true });
+if (pre.loaded !== 50) throw new Error('pre.loaded: ' + pre.loaded);
+if (!pre.lengthComputable) throw new Error('pre.lengthComputable');
+
+// HashChangeEvent
+var hce = new HashChangeEvent('hashchange', { oldURL: 'a', newURL: 'b' });
+if (hce.oldURL !== 'a') throw new Error('hce.oldURL');
+if (hce.newURL !== 'b') throw new Error('hce.newURL');
+
+// PopStateEvent
+var pse = new PopStateEvent('popstate', { state: { page: 1 } });
+if (pse.state.page !== 1) throw new Error('pse.state');
+
+// SubmitEvent
+var se = new SubmitEvent('submit', {});
+if (se.type !== 'submit') throw new Error('se.type: ' + se.type);
+
+// Constructor availability on window
+var evCtors = ['WheelEvent','PointerEvent','TouchEvent','AnimationEvent','TransitionEvent',
+  'ClipboardEvent','DragEvent','ErrorEvent','ProgressEvent','HashChangeEvent',
+  'PopStateEvent','SubmitEvent','PageTransitionEvent','MediaQueryListEvent'];
+var ei = 0;
+while (ei < evCtors.length) {
+  if (!window[evCtors[ei]]) throw new Error('missing: ' + evCtors[ei]);
+  ei = ei + 1;
+}
+
+go.setAttribute('href', 'case_js_event_expand_dynamic_target.html');
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_event_expand_wrong_target.html").write_text(
+            "<!doctype html><html><body><h1>EVENT EXPAND WRONG</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_event_expand_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>EVENT EXPAND OK</h1></body></html>",
+            encoding="utf-8",
+        )
+
+        # --- Case 58: Node/Element gaps ---
+        (td / "case_js_node_elem_gaps_start.html").write_text(
+            """<!doctype html><html><body style="margin:0">
+<a id="go" href="case_js_node_elem_gaps_wrong_target.html" style="display:block;width:260px;height:120px;background:#a7d8b2;font-size:28px;line-height:120px;padding-left:16px;">GO</a>
+<div id="test">content</div>
+<script>
+var go = document.getElementById('go');
+var el = document.getElementById('test');
+
+// nodeValue - element returns null
+if (el.nodeValue !== null) throw new Error('element.nodeValue: ' + el.nodeValue);
+
+// nodeValue - text node returns content
+var txt = document.createTextNode('hello');
+if (txt.nodeValue !== 'hello') throw new Error('text.nodeValue: ' + txt.nodeValue);
+txt.nodeValue = 'world';
+if (txt.nodeValue !== 'world') throw new Error('text.nodeValue set: ' + txt.nodeValue);
+
+// nodeValue - comment
+var comment = document.createComment('test comment');
+if (comment.nodeValue !== 'test comment') throw new Error('comment.nodeValue: ' + comment.nodeValue);
+
+// baseURI
+if (typeof el.baseURI !== 'string') throw new Error('baseURI type: ' + typeof el.baseURI);
+
+// getRootNode
+el.appendChild(txt);
+var root = txt.getRootNode();
+if (!root) throw new Error('getRootNode null');
+
+// lookupPrefix / lookupNamespaceURI / isDefaultNamespace
+if (el.lookupPrefix('test') !== null) throw new Error('lookupPrefix');
+if (el.lookupNamespaceURI('test') !== null) throw new Error('lookupNamespaceURI');
+if (el.isDefaultNamespace('test') !== true) throw new Error('isDefaultNamespace');
+
+// Element.scrollIntoView
+el.scrollIntoView();
+el.scrollIntoView(true);
+el.scrollIntoView({ behavior: 'smooth' });
+
+// Element.getClientRects
+var rects = el.getClientRects();
+if (!rects || rects.length < 1) throw new Error('getClientRects empty');
+
+// Element.getBoundingClientRect
+var rect = el.getBoundingClientRect();
+if (typeof rect.top !== 'number') throw new Error('rect.top type');
+
+// Element.slot
+el.slot = 'my-slot';
+if (el.slot !== 'my-slot') throw new Error('slot: ' + el.slot);
+
+// Element.assignedSlot
+if (el.assignedSlot !== null) throw new Error('assignedSlot');
+
+// Element.attributes
+var attrs = el.attributes;
+if (typeof attrs !== 'object') throw new Error('attributes type');
+if (typeof attrs.length !== 'number') throw new Error('attributes.length type');
+
+// Element.attachShadow
+var shadow = el.attachShadow({ mode: 'open' });
+if (!shadow) throw new Error('attachShadow null');
+if (shadow.mode !== 'open') throw new Error('shadow.mode: ' + shadow.mode);
+
+go.setAttribute('href', 'case_js_node_elem_gaps_dynamic_target.html');
+</script>
+</body></html>""",
+            encoding="utf-8",
+        )
+        (td / "case_js_node_elem_gaps_wrong_target.html").write_text(
+            "<!doctype html><html><body><h1>NODE ELEM GAPS WRONG</h1></body></html>",
+            encoding="utf-8",
+        )
+        (td / "case_js_node_elem_gaps_dynamic_target.html").write_text(
+            "<!doctype html><html><body><h1>NODE ELEM GAPS OK</h1></body></html>",
+            encoding="utf-8",
+        )
+
         cmd = [
             "dotnet",
             str(app_dll),
@@ -2000,9 +2882,7 @@ go.setAttribute('href', 'case_js_events_lifecycle_dynamic_target.html');
             cmd,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            bufsize=1,
+            stderr=open(str(td / "browser_stderr.log"), "w"),
         )
 
         client = None
@@ -2290,6 +3170,117 @@ go.setAttribute('href', 'case_js_events_lifecycle_dynamic_target.html');
             )
             print(f"[case 33] real click -> document listener -> preventDefault -> DOM mutation: {'PASS' if ok33 else 'FAIL'} ({msg33})")
 
+            # --- Run new DOM API tests (47-58) before risky real-click/key tests ---
+            # Use longer pre_click_delay for tests with heavy Object.defineProperty usage
+            ok47, msg47 = run_case(
+                client,
+                td / "case_js_style_named_start.html",
+                "40,40",
+                "case_js_style_named_dynamic_target.html",
+                pre_click_delay=0.3,
+            )
+            print(f"[case 47] style named properties (display/backgroundColor/fontSize/zIndex/caching): {'PASS' if ok47 else 'FAIL'} ({msg47})")
+
+            ok48, msg48 = run_case(
+                client,
+                td / "case_js_classlist_expand_start.html",
+                "40,40",
+                "case_js_classlist_expand_dynamic_target.html",
+                pre_click_delay=0.3,
+            )
+            print(f"[case 48] classList expansion (replace/value/length/item/forEach/entries/keys/values): {'PASS' if ok48 else 'FAIL'} ({msg48})")
+
+            ok49, msg49 = run_case(
+                client,
+                td / "case_js_computed_style_start.html",
+                "40,40",
+                "case_js_computed_style_dynamic_target.html",
+                pre_click_delay=0.3,
+            )
+            print(f"[case 49] getComputedStyle defaults and named properties: {'PASS' if ok49 else 'FAIL'} ({msg49})")
+
+            ok50, msg50 = run_case(
+                client,
+                td / "case_js_tag_protos_start.html",
+                "40,40",
+                "case_js_tag_protos_dynamic_target.html",
+                pre_click_delay=0.3,
+            )
+            print(f"[case 50] tag-specific prototypes (video/audio/iframe/script/link/meta/ol/blockquote): {'PASS' if ok50 else 'FAIL'} ({msg50})")
+
+            ok51, msg51 = run_case(
+                client,
+                td / "case_js_form_expand_start.html",
+                "40,40",
+                "case_js_form_expand_dynamic_target.html",
+                pre_click_delay=0.3,
+            )
+            print(f"[case 51] form element expansion (input/textarea/select/option/button/form): {'PASS' if ok51 else 'FAIL'} ({msg51})")
+
+            ok52, msg52 = run_case(
+                client,
+                td / "case_js_anchor_expand_start.html",
+                "40,40",
+                "case_js_anchor_expand_dynamic_target.html",
+                pre_click_delay=0.3,
+            )
+            print(f"[case 52] anchor expansion (host/port/origin/text/toString/download): {'PASS' if ok52 else 'FAIL'} ({msg52})")
+
+            ok53, msg53 = run_case(
+                client,
+                td / "case_js_image_expand_start.html",
+                "40,40",
+                "case_js_image_expand_dynamic_target.html",
+                pre_click_delay=0.3,
+            )
+            print(f"[case 53] image expansion (crossOrigin/loading/decoding/srcset/sizes): {'PASS' if ok53 else 'FAIL'} ({msg53})")
+
+            ok54, msg54 = run_case(
+                client,
+                td / "case_js_table_expand_start.html",
+                "40,40",
+                "case_js_table_expand_dynamic_target.html",
+                pre_click_delay=0.3,
+            )
+            print(f"[case 54] table expansion (tBodies/tHead/createTHead/insertRow/insertCell/cellIndex): {'PASS' if ok54 else 'FAIL'} ({msg54})")
+
+            ok55, msg55 = run_case(
+                client,
+                td / "case_js_document_expand_start.html",
+                "40,40",
+                "case_js_document_expand_dynamic_target.html",
+                pre_click_delay=0.3,
+            )
+            print(f"[case 55] document expansion (forms/images/links/URL/adoptNode/createTreeWalker/getSelection): {'PASS' if ok55 else 'FAIL'} ({msg55})")
+
+            ok56, msg56 = run_case(
+                client,
+                td / "case_js_window_expand_start.html",
+                "40,40",
+                "case_js_window_expand_dynamic_target.html",
+                pre_click_delay=0.3,
+            )
+            print(f"[case 56] window expansion (structuredClone/queueMicrotask/URL/AbortController/TextEncoder): {'PASS' if ok56 else 'FAIL'} ({msg56})")
+
+            ok57, msg57 = run_case(
+                client,
+                td / "case_js_event_expand_start.html",
+                "40,40",
+                "case_js_event_expand_dynamic_target.html",
+                pre_click_delay=0.3,
+            )
+            print(f"[case 57] event expansion (MouseEvent/KeyboardEvent/WheelEvent/PointerEvent/TouchEvent/...): {'PASS' if ok57 else 'FAIL'} ({msg57})")
+
+            ok58, msg58 = run_case(
+                client,
+                td / "case_js_node_elem_gaps_start.html",
+                "40,40",
+                "case_js_node_elem_gaps_dynamic_target.html",
+                pre_click_delay=0.3,
+            )
+            print(f"[case 58] Node/Element gaps (nodeValue/baseURI/getRootNode/scrollIntoView/getClientRects/attachShadow): {'PASS' if ok58 else 'FAIL'} ({msg58})")
+
+            # --- Risky real-click/key/focus tests (may crash browser) ---
             ok34, msg34 = run_real_key_event_case_shared(
                 client,
                 td / "case_js_real_key_start.html",
@@ -2553,6 +3544,44 @@ go.setAttribute('href', 'case_js_events_lifecycle_dynamic_target.html');
             if not ok33:
                 print("result: real browser click dispatch into JS listeners is not active")
                 return 1
+            # Check new DOM API tests (47-58) before risky tests (34-46)
+            if not ok47:
+                print("result: style named properties are not active")
+                return 1
+            if not ok48:
+                print("result: classList expansion is not active")
+                return 1
+            if not ok49:
+                print("result: getComputedStyle defaults and named properties are not active")
+                return 1
+            if not ok50:
+                print("result: tag-specific prototypes are not active")
+                return 1
+            if not ok51:
+                print("result: form element expansion is not active")
+                return 1
+            if not ok52:
+                print("result: anchor expansion is not active")
+                return 1
+            if not ok53:
+                print("result: image expansion is not active")
+                return 1
+            if not ok54:
+                print("result: table expansion is not active")
+                return 1
+            if not ok55:
+                print("result: document expansion is not active")
+                return 1
+            if not ok56:
+                print("result: window expansion is not active")
+                return 1
+            if not ok57:
+                print("result: event expansion is not active")
+                return 1
+            if not ok58:
+                print("result: Node/Element gaps are not active")
+                return 1
+            # Check risky real-click/key/focus tests (34-46)
             if not ok34:
                 print("result: real browser key dispatch into JS listeners is not active")
                 return 1
@@ -2603,6 +3632,17 @@ go.setAttribute('href', 'case_js_events_lifecycle_dynamic_target.html');
                     proc.wait(timeout=2)
                 except Exception:
                     proc.kill()
+            # Print last 50 lines of browser stderr for diagnostics
+            stderr_log = td / "browser_stderr.log"
+            if stderr_log.exists():
+                lines = stderr_log.read_text().splitlines()
+                # Print error/diagnostic lines from browser stderr
+                for line in lines:
+                    if "[js-bridge]" in line:
+                        print(f"[stderr] {line}")
+                # Print last 10 lines
+                for line in lines[-10:]:
+                    print(f"[stderr-tail] {line}")
 
 
 if __name__ == "__main__":

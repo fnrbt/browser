@@ -354,8 +354,8 @@ let private matchesSimpleSelector (node: DomNode) (selector: SimpleSelector) : b
     | Element tagName ->
         match node.kind with
         | ElementNode (tag, _, _, _) ->
-            // Match tag name against element tag
-            tag = tagName
+            // HTML tag name matching is case-insensitive.
+            tag.Equals(tagName, System.StringComparison.OrdinalIgnoreCase)
         | _ -> false
 
     | Class className ->

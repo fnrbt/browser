@@ -10,12 +10,16 @@ open System.Runtime.InteropServices
 /// Offset 0:  Head (int64) - Write position (producer)
 /// Offset 8:  Tail (int64) - Read position (consumer)
 /// Offset 16: Capacity (int64) - Buffer size
+/// Offset 24: Doorbell sequence (int64) - increments after each write
 /// NOTE: Ring buffer is fire-and-forget only. Sync calls use delegates.
 [<Literal>]
 let HEADER_SIZE = 64
 
 [<Literal>]
 let DEFAULT_RING_SIZE = 64 * 1024  // 64KB
+
+[<Literal>]
+let DEFAULT_BLOB_SIZE = 256 * 1024  // 256KB
 
 /// Message header layout (8 bytes) - simplified, no response tracking
 /// Offset 0: MsgType (uint16)
@@ -40,16 +44,25 @@ type SharedRegion = {
     BrowserToJsDataOffset: int
     /// Ring capacity (same for both rings)
     RingCapacity: int
+    /// JS -> Browser blob header offset
+    JsToBrowserBlobHeaderOffset: int
+    /// JS -> Browser blob data offset
+    JsToBrowserBlobDataOffset: int
+    /// Blob arena capacity
+    BlobCapacity: int
 }
 
 /// Create a shared memory region with two ring buffers
 let create (ringSize: int) : SharedRegion =
+    let blobSize = DEFAULT_BLOB_SIZE
     // Layout:
     // [0..64)       - JS→Browser header
     // [64..64+ringSize) - JS→Browser data
     // [64+ringSize..128+ringSize) - Browser→JS header
     // [128+ringSize..128+2*ringSize) - Browser→JS data
-    let totalSize = HEADER_SIZE * 2 + ringSize * 2
+    // [128+2*ringSize..192+2*ringSize) - JS→Browser blob header
+    // [192+2*ringSize..192+2*ringSize+blobSize) - JS→Browser blob data
+    let totalSize = HEADER_SIZE * 3 + ringSize * 2 + blobSize
     let buffer = Array.zeroCreate<byte> totalSize
 
     let region = {
@@ -60,6 +73,9 @@ let create (ringSize: int) : SharedRegion =
         BrowserToJsHeaderOffset = HEADER_SIZE + ringSize
         BrowserToJsDataOffset = HEADER_SIZE * 2 + ringSize
         RingCapacity = ringSize
+        JsToBrowserBlobHeaderOffset = HEADER_SIZE * 2 + ringSize * 2
+        JsToBrowserBlobDataOffset = HEADER_SIZE * 3 + ringSize * 2
+        BlobCapacity = blobSize
     }
 
     // Initialize headers
@@ -78,6 +94,13 @@ let create (ringSize: int) : SharedRegion =
     MemoryMarshal.Write(span.Slice(b2jHeader + 8), &zero)     // Tail
     MemoryMarshal.Write(span.Slice(b2jHeader + 16), &capacity) // Capacity
 
+    // JS→Browser blob header
+    let mutable blobCapacity = int64 blobSize
+    let blobHeader = region.JsToBrowserBlobHeaderOffset
+    MemoryMarshal.Write(span.Slice(blobHeader), &zero)
+    MemoryMarshal.Write(span.Slice(blobHeader + 8), &zero)
+    MemoryMarshal.Write(span.Slice(blobHeader + 16), &blobCapacity)
+
     region
 
 /// Read int64 from memory with memory barrier
@@ -90,6 +113,13 @@ let inline writeInt64 (span: Span<byte>) (offset: int) (value: int64) =
     let mutable v = value
     MemoryMarshal.Write(span.Slice(offset), &v)
     Thread.MemoryBarrier()
+
+let inline readDoorbell (span: Span<byte>) (headerOffset: int) : int64 =
+    readInt64 span (headerOffset + 24)
+
+let inline bumpDoorbell (span: Span<byte>) (headerOffset: int) =
+    let next = readDoorbell span headerOffset + 1L
+    writeInt64 span (headerOffset + 24) next
 
 /// Get number of bytes available to read from ring
 let ringReadable (span: Span<byte>) (headerOffset: int) : int =
@@ -156,6 +186,7 @@ let ringWrite (region: SharedRegion) (headerOffset: int) (dataOffset: int) (data
 
         // Update head
         writeInt64 span headerOffset (head + int64 len)
+        bumpDoorbell span headerOffset
 
         true
 
@@ -224,3 +255,49 @@ let advanceWriteHead (region: SharedRegion) (len: int) =
 let getPointer (region: SharedRegion) : nativeint =
     let handle = GCHandle.Alloc(region.Buffer, GCHandleType.Pinned)
     handle.AddrOfPinnedObject()
+
+let getJsToBrowserDoorbell (region: SharedRegion) : int64 =
+    readDoorbell region.Memory.Span region.JsToBrowserHeaderOffset
+
+let getBrowserToJsDoorbell (region: SharedRegion) : int64 =
+    readDoorbell region.Memory.Span region.BrowserToJsHeaderOffset
+
+let private blobReadAt (region: SharedRegion) (offset: int) (len: int) : byte[] =
+    let span = region.Memory.Span
+    let data = Array.zeroCreate<byte> len
+    let firstPart = min len (region.BlobCapacity - offset)
+    span.Slice(region.JsToBrowserBlobDataOffset + offset, firstPart).CopyTo(Span(data, 0, firstPart))
+    if firstPart < len then
+        span.Slice(region.JsToBrowserBlobDataOffset, len - firstPart).CopyTo(Span(data, firstPart, len - firstPart))
+    data
+
+let writeBlobFromJs (region: SharedRegion) (data: byte[]) : int option =
+    let span = region.Memory.Span
+    let headerOffset = region.JsToBrowserBlobHeaderOffset
+    let len = data.Length
+    if len > ringAvailable span headerOffset then
+        None
+    else
+        let head = readInt64 span headerOffset
+        let mask = int64 region.BlobCapacity - 1L
+        let writePos = int (head &&& mask)
+        let firstPart = min len (region.BlobCapacity - writePos)
+        ReadOnlySpan(data, 0, firstPart).CopyTo(span.Slice(region.JsToBrowserBlobDataOffset + writePos, firstPart))
+        if firstPart < len then
+            ReadOnlySpan(data, firstPart, len - firstPart).CopyTo(span.Slice(region.JsToBrowserBlobDataOffset, len - firstPart))
+        writeInt64 span headerOffset (head + int64 len)
+        Some writePos
+
+let readBlobFromJs (region: SharedRegion) (offset: int) (len: int) : byte[] option =
+    let span = region.Memory.Span
+    let headerOffset = region.JsToBrowserBlobHeaderOffset
+    let tail = readInt64 span (headerOffset + 8)
+    let expectedOffset = int (tail &&& (int64 region.BlobCapacity - 1L))
+    if offset <> expectedOffset then
+        None
+    elif len > ringReadable span headerOffset then
+        None
+    else
+        let data = blobReadAt region offset len
+        writeInt64 span (headerOffset + 8) (tail + int64 len)
+        Some data

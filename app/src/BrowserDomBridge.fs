@@ -63,9 +63,1398 @@ let clearDomBridgeHandlers () =
     Js.Compile.Compile.setDomMatchesHandler None
     Js.Compile.Compile.setDomQuerySelectorAllNthHandler None
 
+// ============================================================================
+// Storage Bridge: IndexedDB + localStorage via BridgeClass system
+// ============================================================================
+
+/// Mutable handle tables for IDB objects (per-page, reset on navigation)
+let mutable private idbDatabases = System.Collections.Generic.Dictionary<int, Storage.IndexedDb.Database>()
+let mutable private idbTransactions = System.Collections.Generic.Dictionary<int, Storage.IndexedDb.Transaction>()
+let mutable private idbCursors = System.Collections.Generic.Dictionary<int, Storage.IndexedDb.Cursor>()
+let mutable private idbObjectStores = System.Collections.Generic.Dictionary<int, int * string>()  // handle → (txHandle, storeName)
+let mutable private nextIdbHandle = 1
+/// Per-page session storage (in-memory only, cleared on navigation)
+let mutable private sessionStore = System.Collections.Generic.Dictionary<string, string>()
+
+let private resetStorageHandles () =
+    idbDatabases.Clear()
+    idbTransactions.Clear()
+    idbCursors.Clear()
+    idbObjectStores.Clear()
+
+    nextIdbHandle <- 1
+    sessionStore.Clear()
+
+let private allocIdbHandle () =
+    let h = nextIdbHandle
+    nextIdbHandle <- h + 1
+    h
+
+/// Convert a JIT compressed int32 value to a Storage.StorageKey.DbKey
+let private jitToDbKey (bits: int32) : Storage.StorageKey.DbKey option =
+    if Js.Value.Tagged.isSmi bits then
+        Some (Storage.StorageKey.NumberKey (float (Js.Value.Tagged.smiValue bits)))
+    elif bits = Js.Value.Tagged.jsNull || bits = Js.Value.Tagged.jsUndefined then
+        None
+    elif Js.Value.Tagged.isHeap bits then
+        let ptr = nativeint (Js.Value.Tagged.heapAbsolute bits)
+        let tag = System.Runtime.InteropServices.Marshal.ReadByte(ptr)
+        match int tag with
+        | 0 ->  // HeapNumber
+            let d = System.BitConverter.Int64BitsToDouble(System.Runtime.InteropServices.Marshal.ReadInt64(ptr + 4n))
+            Some (Storage.StorageKey.NumberKey d)
+        | 1 ->  // String
+            let heap = Js.Runtime.Heap.get()
+            Some (Storage.StorageKey.StringKey (heap.ReadString(ptr)))
+        | _ -> None
+    else None
+
+/// Convert a Storage.StorageKey.DbKey back to a JIT int64 value
+let private dbKeyToJit (key: Storage.StorageKey.DbKey) : int64 =
+    match key with
+    | Storage.StorageKey.NumberKey n ->
+        if n = System.Math.Floor(n) && n >= -1073741824.0 && n <= 1073741823.0 then
+            Js.Compile.Compile.domInt (int n)
+        else
+            let heap = Js.Runtime.Heap.get()
+            let ptr = heap.AllocRaw(12)
+            let header = 0 ||| (0x42 <<< 8) ||| (2 <<< 16)
+            System.Runtime.InteropServices.Marshal.WriteInt32(ptr, header)
+            System.Runtime.InteropServices.Marshal.WriteInt64(ptr + 4n, System.BitConverter.DoubleToInt64Bits n)
+            int64 (int32 (int64 ptr - int64 Js.Value.Tagged.heapBase))
+    | Storage.StorageKey.StringKey s -> Js.Compile.Compile.domString s
+    | Storage.StorageKey.DateKey d -> Js.Compile.Compile.domInt (int d)
+    | Storage.StorageKey.BinaryKey _ -> Js.Compile.Compile.domNull()
+    | Storage.StorageKey.ArrayKey _ -> Js.Compile.Compile.domNull()
+
+/// Extract a DbKey from a JS object using a dot-separated keyPath.
+/// E.g., keyPath="id" reads obj.id; keyPath="user.name" reads obj.user.name.
+let private extractKeyFromJsObject (objBits: int64) (keyPath: string) : Storage.StorageKey.DbKey option =
+    let parts = keyPath.Split('.')
+    let rec walk (bits: int64) (partIdx: int) =
+        if partIdx >= parts.Length then
+            jitToDbKey (int32 bits)
+        else
+            let compressed = int32 bits
+            if Js.Value.Tagged.isHeap compressed then
+                let ptr = nativeint (Js.Value.Tagged.heapAbsolute compressed)
+                let tag = System.Runtime.InteropServices.Marshal.ReadByte(ptr)
+                if int tag = 2 then  // Object
+                    let shapeId = int64 (System.Runtime.InteropServices.Marshal.ReadInt32(ptr + 4n))
+                    let props = Js.Runtime.StructuredClone.enumerateNativeProperties shapeId
+                    match props |> List.tryFind (fun (name, _) -> name = parts.[partIdx]) with
+                    | Some (_, slotIdx) ->
+                        let slotVal = System.Runtime.InteropServices.Marshal.ReadInt32(ptr + nativeint (8 + slotIdx * 4))
+                        walk (int64 slotVal) (partIdx + 1)
+                    | None -> None
+                else None
+            else None
+    walk objBits 0
+
+/// Read a named property's raw int32 bits from a JIT heap object.
+/// Returns the slot value as int32, or jsUndefined if not found.
+let private readJsPropRaw (objBits: int64) (propName: string) : int32 =
+    try
+        let compressed = int32 objBits
+        if Js.Value.Tagged.isHeap compressed then
+            let ptr = nativeint (Js.Value.Tagged.heapAbsolute compressed)
+            let shapeId = int64 (System.Runtime.InteropServices.Marshal.ReadInt32(ptr + 4n))
+            let props = Js.Runtime.StructuredClone.enumerateNativeProperties shapeId
+            match props |> List.tryFind (fun (name, _) -> name = propName) with
+            | Some (_, slotIdx) ->
+                System.Runtime.InteropServices.Marshal.ReadInt32(ptr + nativeint (8 + slotIdx * 4))
+            | None -> Js.Value.Tagged.jsUndefined
+        else Js.Value.Tagged.jsUndefined
+    with _ -> Js.Value.Tagged.jsUndefined
+
+/// Read an integer property from a JIT heap object by name.
+/// Returns the int value, or 0 if not found.
+let private readJsIntProp (objBits: int64) (propName: string) : int =
+    let raw = readJsPropRaw objBits propName
+    if Js.Value.Tagged.isSmi raw then Js.Value.Tagged.smiValue raw
+    else 0
+
+/// Read a string property from a JIT heap object by name.
+/// Returns the string value, or "" if not found.
+let private readJsStringProp (objBits: int64) (propName: string) : string option =
+    let raw = readJsPropRaw objBits propName
+    if raw = Js.Value.Tagged.jsUndefined || raw = Js.Value.Tagged.jsNull then None
+    elif Js.Value.Tagged.isHeap raw then
+        try
+            let ptr = nativeint (Js.Value.Tagged.heapAbsolute raw)
+            let tag = System.Runtime.InteropServices.Marshal.ReadByte(ptr)
+            if int tag = 1 then  // String
+                let heap = Js.Runtime.Heap.get()
+                Some (heap.ReadString(ptr))
+            else None
+        with _ -> None
+    else None
+
+/// Read a bool property from a JIT heap object by name.
+let private readJsBoolProp (objBits: int64) (propName: string) : bool =
+    let raw = readJsPropRaw objBits propName
+    raw = Js.Value.Tagged.jsTrue
+
+/// Convert a JIT value to a Storage.StorageKey.KeyRange.
+/// Handles IDBKeyRange-like objects (with __lower, __upper, __lopen, __uopen, __only props)
+/// or primitive values (treated as Only(key)).
+let private jitToKeyRange (bits: int64) : Storage.StorageKey.KeyRange =
+    let compressed = int32 bits
+    if compressed = Js.Value.Tagged.jsNull || compressed = Js.Value.Tagged.jsUndefined then
+        Storage.StorageKey.All
+    else
+        // Check if it's an IDBKeyRange-like object
+        let only = readJsIntProp bits "__only"
+        if only = 1 then
+            match jitToDbKey compressed with
+            | Some k -> Storage.StorageKey.Only k
+            | None ->
+                // Try reading __val property for IDBKeyRange.only()
+                let valProp = readJsIntProp bits "__val"
+                match jitToDbKey (int32 valProp) with
+                | Some k -> Storage.StorageKey.Only k
+                | None -> Storage.StorageKey.All
+        else
+            let hasLower = readJsIntProp bits "__hasLower"
+            let hasUpper = readJsIntProp bits "__hasUpper"
+            if hasLower = 1 && hasUpper = 1 then
+                let lower = readJsIntProp bits "__lowerVal"
+                let upper = readJsIntProp bits "__upperVal"
+                let lopen = readJsIntProp bits "__lopen" <> 0
+                let uopen = readJsIntProp bits "__uopen" <> 0
+                match jitToDbKey (int32 lower), jitToDbKey (int32 upper) with
+                | Some l, Some u -> Storage.StorageKey.Bound(l, u, lopen, uopen)
+                | _ -> Storage.StorageKey.All
+            elif hasLower = 1 then
+                let lower = readJsIntProp bits "__lowerVal"
+                let lopen = readJsIntProp bits "__lopen" <> 0
+                match jitToDbKey (int32 lower) with
+                | Some l -> Storage.StorageKey.LowerBound(l, lopen)
+                | None -> Storage.StorageKey.All
+            elif hasUpper = 1 then
+                let upper = readJsIntProp bits "__upperVal"
+                let uopen = readJsIntProp bits "__uopen" <> 0
+                match jitToDbKey (int32 upper) with
+                | Some u -> Storage.StorageKey.UpperBound(u, uopen)
+                | None -> Storage.StorageKey.All
+            else
+                // Primitive value → Only(key)
+                match jitToDbKey compressed with
+                | Some k -> Storage.StorageKey.Only k
+                | None -> Storage.StorageKey.All
+
+
+/// Deserialize a StoredValue (byte[]) back to a JIT int32 compressed value.
+let private storedValueToJit (sv: Storage.ObjectStore.StoredValue) : int32 =
+    // Sync heap from JIT context before deserializing, since StructuredClone.deserialize
+    // allocates directly on the heap and the F# heap's nextFree may be behind the JIT's R12.
+    Js.Compile.BridgeClass.syncHeapFromContext()
+    Js.Runtime.StructuredClone.deserialize sv
+
+/// Serialize a JIT int32 compressed value to a StoredValue (byte[]).
+let private jitToStoredValue (bits: int32) : Storage.ObjectStore.StoredValue =
+    Js.Runtime.StructuredClone.serialize bits
+
+let mutable private storageBuiltinsRegistered = false
+
+/// Register storage builtins as named JIT builtins (like DOM bridge builtins).
+/// Returns JS glue string that creates localStorage/sessionStorage objects.
+/// Builtins survive resetForNavigation; the JS glue re-creates objects each time the bridge prelude runs.
+let mutable private storageGlueCache : string = ""
+
+let private registerStorageTrampolines (jit: Js.Asm.Jit.JitCompiler) (storage: Storage.StorageEngine.StorageEngine) (origin: string) : string =
+    resetStorageHandles()
+    if storageBuiltinsRegistered then storageGlueCache
+    else
+    storageBuiltinsRegistered <- true
+    let domInt = Js.Compile.Compile.domInt
+    let domBool = Js.Compile.Compile.domBool
+    let domString = Js.Compile.Compile.domString
+    let domNull = Js.Compile.Compile.domNull
+    let domUndefined = Js.Compile.Compile.domUndefined
+    let domValueToString = Js.Compile.Compile.domValueToString
+    let domValueToInt32 = Js.Compile.Compile.domValueToInt32
+    let reg1 = Js.Compile.Compile.registerDomBuiltin1
+    let reg2 = Js.Compile.Compile.registerDomBuiltin2
+    let reg3 = Js.Compile.Compile.registerDomBuiltin3
+    let reg0 = Js.Compile.Compile.registerDomBuiltin0
+
+    // ---- localStorage builtins ----
+    reg1 jit "bc_ls_getItem" (Js.Compile.Compile.DomUnaryDelegate(fun key ->
+        try
+            let k = domValueToString key
+            let store = Storage.StorageEngine.getLocalStorage storage origin
+            match Storage.WebStorage.localGet store k with
+            | Some v -> domString v
+            | None -> int64 Js.Value.Tagged.jsNull
+        with _ -> int64 Js.Value.Tagged.jsNull))
+    reg2 jit "bc_ls_setItem" (Js.Compile.Compile.DomBinaryDelegate(fun key value ->
+        try
+            let k = domValueToString key
+            let v = domValueToString value
+            let store = Storage.StorageEngine.getLocalStorage storage origin
+            let updated = Storage.WebStorage.localSet store k v
+            Storage.StorageEngine.setLocalStorage storage origin updated
+            domUndefined()
+        with _ -> domUndefined()))
+    reg1 jit "bc_ls_removeItem" (Js.Compile.Compile.DomUnaryDelegate(fun key ->
+        try
+            let k = domValueToString key
+            let store = Storage.StorageEngine.getLocalStorage storage origin
+            let updated = Storage.WebStorage.localRemove store k
+            Storage.StorageEngine.setLocalStorage storage origin updated
+            domUndefined()
+        with _ -> domUndefined()))
+    reg0 jit "bc_ls_clear" (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+        try
+            let store = Storage.StorageEngine.getLocalStorage storage origin
+            let updated = Storage.WebStorage.localClear store
+            Storage.StorageEngine.setLocalStorage storage origin updated
+            domUndefined()
+        with _ -> domUndefined()))
+    reg1 jit "bc_ls_key" (Js.Compile.Compile.DomUnaryDelegate(fun index ->
+        try
+            let i = domValueToInt32 index |> Option.defaultValue 0
+            let store = Storage.StorageEngine.getLocalStorage storage origin
+            let keys = Storage.WebStorage.localKeys store
+            if i >= 0 && i < keys.Length then domString keys.[i]
+            else int64 Js.Value.Tagged.jsNull
+        with _ -> int64 Js.Value.Tagged.jsNull))
+    reg0 jit "bc_ls_length" (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+        try
+            let store = Storage.StorageEngine.getLocalStorage storage origin
+            domInt (Storage.WebStorage.localLength store)
+        with _ -> domInt 0))
+
+    // ---- sessionStorage builtins ----
+    reg1 jit "bc_ss_getItem" (Js.Compile.Compile.DomUnaryDelegate(fun key ->
+        try
+            let k = domValueToString key
+            match sessionStore.TryGetValue(k) with
+            | true, v -> domString v
+            | _ -> int64 Js.Value.Tagged.jsNull
+        with _ -> int64 Js.Value.Tagged.jsNull))
+    reg2 jit "bc_ss_setItem" (Js.Compile.Compile.DomBinaryDelegate(fun key value ->
+        try
+            let k = domValueToString key
+            let v = domValueToString value
+            sessionStore.[k] <- v
+            domUndefined()
+        with _ -> domUndefined()))
+    reg1 jit "bc_ss_removeItem" (Js.Compile.Compile.DomUnaryDelegate(fun key ->
+        try
+            let k = domValueToString key
+            sessionStore.Remove(k) |> ignore
+            domUndefined()
+        with _ -> domUndefined()))
+    reg0 jit "bc_ss_clear" (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+        sessionStore.Clear()
+        domUndefined()))
+    reg1 jit "bc_ss_key" (Js.Compile.Compile.DomUnaryDelegate(fun index ->
+        try
+            let i = domValueToInt32 index |> Option.defaultValue 0
+            let keys = sessionStore.Keys |> Seq.toArray
+            if i >= 0 && i < keys.Length then domString keys.[i]
+            else int64 Js.Value.Tagged.jsNull
+        with _ -> int64 Js.Value.Tagged.jsNull))
+    reg0 jit "bc_ss_length" (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+        domInt sessionStore.Count))
+
+    // JS glue: creates localStorage/sessionStorage objects with wrapper methods
+    let glue = """
+var localStorage = {
+  getItem: function(k) { return $bc_ls_getItem(k); },
+  setItem: function(k, v) { return $bc_ls_setItem(k, v); },
+  removeItem: function(k) { return $bc_ls_removeItem(k); },
+  clear: function() { return $bc_ls_clear(); },
+  key: function(i) { return $bc_ls_key(i); }
+};
+Object.defineProperty(localStorage, "length", {
+  get: function() { return $bc_ls_length(); },
+  configurable: true
+});
+var sessionStorage = {
+  getItem: function(k) { return $bc_ss_getItem(k); },
+  setItem: function(k, v) { return $bc_ss_setItem(k, v); },
+  removeItem: function(k) { return $bc_ss_removeItem(k); },
+  clear: function() { return $bc_ss_clear(); },
+  key: function(i) { return $bc_ss_key(i); }
+};
+Object.defineProperty(sessionStorage, "length", {
+  get: function() { return $bc_ss_length(); },
+  configurable: true
+});
+if (typeof window !== 'undefined') {
+  window.localStorage = localStorage;
+  window.sessionStorage = sessionStorage;
+}
+"""
+    storageGlueCache <- glue
+    glue
+
+// ============================================================================
+// Canvas 2D API via BridgeClass
+// ============================================================================
+
+module R = Renderer.Types
+
+type CanvasSavedState = {
+    FillColor: R.Color
+    StrokeColor: R.Color
+    LineWidth: float
+    GlobalAlpha: float
+    Transform: System.Numerics.Matrix3x2
+    Font: string
+    FontSize: float
+}
+
+type CanvasState = {
+    mutable Framebuffer: R.Framebuffer
+    mutable Width: int
+    mutable Height: int
+    mutable FillColor: R.Color
+    mutable StrokeColor: R.Color
+    mutable LineWidth: float
+    mutable GlobalAlpha: float
+    mutable Transform: System.Numerics.Matrix3x2
+    mutable CurrentPath: R.PathSeg list
+    mutable Font: string
+    mutable FontSize: float
+    mutable SaveStack: CanvasSavedState list
+    NodeId: int
+}
+
+/// Context object bits → CanvasState
+let mutable private canvasByCtxBits = System.Collections.Generic.Dictionary<int64, CanvasState>()
+/// NodeId → Framebuffer (for paint phase)
+let mutable private canvasFBsByNodeId = System.Collections.Generic.Dictionary<int, R.Framebuffer>()
+/// Track whether canvas trampolines have been registered (survives navigation)
+let mutable private canvasBuiltinsRegistered = false
+/// Cached RegisteredClass for ctx2d (survives navigation)
+let mutable private cachedCtx2dRegistered : Js.Compile.BridgeClass.RegisteredClass option = None
+/// Cached ctx2d class definition (for accessor glue generation)
+let mutable private cachedCtx2dClassDef : Js.Compile.BridgeClass.ClassDef option = None
+/// Cached materialized prototype bits (reset per navigation since heap objects don't survive)
+let mutable private cachedCtx2dProtoBits : int32 option = None
+
+/// Get canvas framebuffers for paint phase
+let getCanvasFramebuffers () : System.Collections.Generic.Dictionary<int, R.Framebuffer> = canvasFBsByNodeId
+
+let private resetCanvasHandles () =
+    canvasByCtxBits.Clear()
+    canvasFBsByNodeId.Clear()
+    cachedCtx2dProtoBits <- None  // heap objects don't survive navigation reset
+
+let private parseCanvasColor (s: string) : R.Color =
+    match Browser.CssParser.parseColorValue s with
+    | Some (r, g, b, a) -> R.Color.rgba r g b a
+    | None -> R.Color.black
+
+let private lookupCtx (thisBits: int64) : CanvasState option =
+    match canvasByCtxBits.TryGetValue(thisBits) with
+    | true, state -> Some state
+    | _ -> None
+
+/// Read a string property from a canvas JS heap object. Returns None if not found or not a string.
+let private readCanvasStringProp (ctxBits: int64) (propName: string) : string option =
+    let objPtr = nativeint (ctxBits + int64 Js.Value.Tagged.heapBase)
+    let v = Js.Object.JsObject.getProperty objPtr propName
+    if v.IsUndefined then None
+    else
+        try Some (Js.Runtime.NetRuntime.valueToString v) with _ -> None
+
+/// Read a float property from a canvas JS heap object. Returns None if not found.
+let private readCanvasFloatProp (ctxBits: int64) (propName: string) : float option =
+    let objPtr = nativeint (ctxBits + int64 Js.Value.Tagged.heapBase)
+    let v = Js.Object.JsObject.getProperty objPtr propName
+    if v.IsUndefined then None
+    else
+        try Some (v.AsDouble) with _ -> None
+
+/// Sync mutable style properties from the JS ctx object into the CanvasState.
+/// Called before each draw operation so that `ctx.fillStyle = "red"` takes effect.
+let private syncStyleFromJsObject (ctxBits: int64) (state: CanvasState) =
+    match readCanvasStringProp ctxBits "fillStyle" with
+    | Some s -> state.FillColor <- parseCanvasColor s
+    | None -> ()
+    match readCanvasStringProp ctxBits "strokeStyle" with
+    | Some s -> state.StrokeColor <- parseCanvasColor s
+    | None -> ()
+    match readCanvasFloatProp ctxBits "lineWidth" with
+    | Some v -> state.LineWidth <- v
+    | None -> ()
+    match readCanvasFloatProp ctxBits "globalAlpha" with
+    | Some v -> state.GlobalAlpha <- v
+    | None -> ()
+    match readCanvasStringProp ctxBits "font" with
+    | Some s ->
+        state.Font <- s
+        // Parse font size from "Npx family"
+        let parts = s.Split(' ')
+        if parts.Length > 0 then
+            let sizePart = parts.[0].TrimEnd('p', 'x')
+            match System.Double.TryParse(sizePart) with
+            | true, sz -> state.FontSize <- sz
+            | _ -> ()
+    | None -> ()
+
+let private renderCmd (state: CanvasState) (cmd: Renderer.Cmd) =
+    let xf = state.Transform
+    let alpha = state.GlobalAlpha
+    let wrapped =
+        if xf = System.Numerics.Matrix3x2.Identity && alpha >= 1.0 then cmd
+        else
+            let m : R.Matrix3x2 = { M11 = float xf.M11; M12 = float xf.M12; M21 = float xf.M21; M22 = float xf.M22; DX = float xf.M31; DY = float xf.M32 }
+            Renderer.Cmd.Group(m, alpha, [cmd])
+    Renderer.Raster.dispatch state.Framebuffer wrapped
+
+/// Arc(cx, cy, r, startAngle, endAngle) → PathSeg list
+/// Canvas arc angles are clockwise (Y-down), matching SVG ArcTo convention.
+let private arcToPathSegs (cx: float) (cy: float) (r: float) (startAngle: float) (endAngle: float) (anticlockwise: bool) : R.PathSeg list =
+    let twoPi = 2.0 * System.Math.PI
+    // Normalize sweep
+    let mutable sweep = endAngle - startAngle
+    if anticlockwise then
+        while sweep > 0.0 do sweep <- sweep - twoPi
+        if sweep = 0.0 && endAngle <> startAngle then sweep <- -twoPi
+    else
+        while sweep < 0.0 do sweep <- sweep + twoPi
+        if sweep = 0.0 && endAngle <> startAngle then sweep <- twoPi
+    if abs sweep < 1e-10 then [] // degenerate
+    else
+    let sx = cx + r * cos startAngle
+    let sy = cy + r * sin startAngle
+    let ex = cx + r * cos (startAngle + sweep)
+    let ey = cy + r * sin (startAngle + sweep)
+    let rpx = r * 1.0<R.px>
+    if abs sweep >= twoPi - 1e-10 then
+        // Full circle: two half-arcs
+        let mx = cx + r * cos (startAngle + sweep / 2.0)
+        let my = cy + r * sin (startAngle + sweep / 2.0)
+        [ R.MoveTo (R.vec2 sx sy)
+          R.ArcTo(rpx, rpx, 0.0, false, (sweep > 0.0), R.vec2 mx my)
+          R.ArcTo(rpx, rpx, 0.0, false, (sweep > 0.0), R.vec2 ex ey) ]
+    elif abs sweep > System.Math.PI then
+        // Large arc
+        [ R.MoveTo (R.vec2 sx sy)
+          R.ArcTo(rpx, rpx, 0.0, true, (sweep > 0.0), R.vec2 ex ey) ]
+    else
+        // Small arc
+        [ R.MoveTo (R.vec2 sx sy)
+          R.ArcTo(rpx, rpx, 0.0, false, (sweep > 0.0), R.vec2 ex ey) ]
+
+let private ctx2dClassDef () : Js.Compile.BridgeClass.ClassDef =
+    let mfThis (frame: nativeint) = Js.Compile.Compile.MethodFrame.thisArg frame
+    let mfArg (frame: nativeint) (i: int) = Js.Compile.Compile.MethodFrame.arg frame i
+    let valToFloat = Js.Compile.Compile.domValueToFloat64
+    let domUndefined () = int64 Js.Value.Tagged.jsUndefined
+    {
+        Name = "CanvasRenderingContext2D"
+        Methods = [
+            // --- Rects ---
+            { Name = "fillRect"; Arity = 4; Handler = fun (frame: nativeint) ->
+                let thisBits = mfThis frame
+                match lookupCtx thisBits with
+                | Some state ->
+                    syncStyleFromJsObject thisBits state
+                    let x = valToFloat (mfArg frame 0)
+                    let y = valToFloat (mfArg frame 1)
+                    let w = valToFloat (mfArg frame 2)
+                    let h = valToFloat (mfArg frame 3)
+                    let c = R.Color.toPremul state.FillColor
+                    renderCmd state (Renderer.Cmd.FillRect(R.rect x y w h, c))
+                | None -> ()
+                domUndefined() }
+            { Name = "strokeRect"; Arity = 4; Handler = fun (frame: nativeint) ->
+                let thisBits = mfThis frame
+                match lookupCtx thisBits with
+                | Some state ->
+                    syncStyleFromJsObject thisBits state
+                    let x = valToFloat (mfArg frame 0)
+                    let y = valToFloat (mfArg frame 1)
+                    let w = valToFloat (mfArg frame 2)
+                    let h = valToFloat (mfArg frame 3)
+                    let c = R.Color.toPremul state.StrokeColor
+                    renderCmd state (Renderer.Cmd.StrokeRect(R.rect x y w h, c, state.LineWidth * 1.0<R.px>))
+                | None -> ()
+                domUndefined() }
+            { Name = "clearRect"; Arity = 4; Handler = fun (frame: nativeint) ->
+                match lookupCtx (mfThis frame) with
+                | Some state ->
+                    let x = valToFloat (mfArg frame 0)
+                    let y = valToFloat (mfArg frame 1)
+                    let w = valToFloat (mfArg frame 2)
+                    let h = valToFloat (mfArg frame 3)
+                    // Write transparent pixels directly
+                    let fb = state.Framebuffer
+                    let x0 = max 0 (int x)
+                    let y0 = max 0 (int y)
+                    let x1 = min fb.W (int (x + w))
+                    let y1 = min fb.H (int (y + h))
+                    let span = fb.Px.Span
+                    for row in y0 .. y1 - 1 do
+                        for col in x0 .. x1 - 1 do
+                            span.[row * fb.W + col] <- 0u
+                | None -> ()
+                domUndefined() }
+            // --- Path ---
+            { Name = "beginPath"; Arity = 0; Handler = fun (frame: nativeint) ->
+                match lookupCtx (mfThis frame) with
+                | Some state -> state.CurrentPath <- []
+                | None -> ()
+                domUndefined() }
+            { Name = "moveTo"; Arity = 2; Handler = fun (frame: nativeint) ->
+                match lookupCtx (mfThis frame) with
+                | Some state ->
+                    let x = valToFloat (mfArg frame 0)
+                    let y = valToFloat (mfArg frame 1)
+                    state.CurrentPath <- state.CurrentPath @ [R.MoveTo(R.vec2 x y)]
+                | None -> ()
+                domUndefined() }
+            { Name = "lineTo"; Arity = 2; Handler = fun (frame: nativeint) ->
+                match lookupCtx (mfThis frame) with
+                | Some state ->
+                    let x = valToFloat (mfArg frame 0)
+                    let y = valToFloat (mfArg frame 1)
+                    state.CurrentPath <- state.CurrentPath @ [R.LineTo(R.vec2 x y)]
+                | None -> ()
+                domUndefined() }
+            { Name = "closePath"; Arity = 0; Handler = fun (frame: nativeint) ->
+                match lookupCtx (mfThis frame) with
+                | Some state ->
+                    state.CurrentPath <- state.CurrentPath @ [R.Close]
+                | None -> ()
+                domUndefined() }
+            { Name = "fill"; Arity = 0; Handler = fun (frame: nativeint) ->
+                let thisBits = mfThis frame
+                match lookupCtx thisBits with
+                | Some state when not state.CurrentPath.IsEmpty ->
+                    syncStyleFromJsObject thisBits state
+                    let paint = R.Solid (R.Color.toPremul state.FillColor)
+                    renderCmd state (Renderer.Cmd.FillPath(state.CurrentPath, paint, R.NonZero))
+                | _ -> ()
+                domUndefined() }
+            { Name = "stroke"; Arity = 0; Handler = fun (frame: nativeint) ->
+                let thisBits = mfThis frame
+                match lookupCtx thisBits with
+                | Some state when not state.CurrentPath.IsEmpty ->
+                    syncStyleFromJsObject thisBits state
+                    let style : R.StrokeStyle = {
+                        Width = state.LineWidth * 1.0<R.px>
+                        Cap = R.Butt
+                        Join = R.Miter
+                        Paint = R.Solid (R.Color.toPremul state.StrokeColor)
+                        DashArray = []
+                        DashOffset = 0.0<R.px>
+                        MiterLimit = 10.0
+                    }
+                    renderCmd state (Renderer.Cmd.StrokePath(state.CurrentPath, style))
+                | _ -> ()
+                domUndefined() }
+            { Name = "arc"; Arity = 5; Handler = fun (frame: nativeint) ->
+                match lookupCtx (mfThis frame) with
+                | Some state ->
+                    let cx = valToFloat (mfArg frame 0)
+                    let cy = valToFloat (mfArg frame 1)
+                    let r = valToFloat (mfArg frame 2)
+                    let startAngle = valToFloat (mfArg frame 3)
+                    let endAngle = valToFloat (mfArg frame 4)
+                    // 6th arg (anticlockwise) is optional, defaults to false
+                    let acw =
+                        if Js.Compile.Compile.MethodFrame.argCount frame > 5L then
+                            let raw = mfArg frame 5
+                            raw = int64 Js.Value.Tagged.jsTrue
+                        else false
+                    let segs = arcToPathSegs cx cy r startAngle endAngle acw
+                    state.CurrentPath <- state.CurrentPath @ segs
+                | None -> ()
+                domUndefined() }
+            { Name = "rect"; Arity = 4; Handler = fun (frame: nativeint) ->
+                match lookupCtx (mfThis frame) with
+                | Some state ->
+                    let x = valToFloat (mfArg frame 0)
+                    let y = valToFloat (mfArg frame 1)
+                    let w = valToFloat (mfArg frame 2)
+                    let h = valToFloat (mfArg frame 3)
+                    state.CurrentPath <- state.CurrentPath @
+                        [ R.MoveTo(R.vec2 x y); R.LineTo(R.vec2 (x+w) y); R.LineTo(R.vec2 (x+w) (y+h)); R.LineTo(R.vec2 x (y+h)); R.Close ]
+                | None -> ()
+                domUndefined() }
+            { Name = "quadraticCurveTo"; Arity = 4; Handler = fun (frame: nativeint) ->
+                match lookupCtx (mfThis frame) with
+                | Some state ->
+                    let cpx = valToFloat (mfArg frame 0)
+                    let cpy = valToFloat (mfArg frame 1)
+                    let x = valToFloat (mfArg frame 2)
+                    let y = valToFloat (mfArg frame 3)
+                    state.CurrentPath <- state.CurrentPath @ [R.QuadTo(R.vec2 cpx cpy, R.vec2 x y)]
+                | None -> ()
+                domUndefined() }
+            { Name = "bezierCurveTo"; Arity = 6; Handler = fun (frame: nativeint) ->
+                match lookupCtx (mfThis frame) with
+                | Some state ->
+                    let cp1x = valToFloat (mfArg frame 0)
+                    let cp1y = valToFloat (mfArg frame 1)
+                    let cp2x = valToFloat (mfArg frame 2)
+                    let cp2y = valToFloat (mfArg frame 3)
+                    let x = valToFloat (mfArg frame 4)
+                    let y = valToFloat (mfArg frame 5)
+                    state.CurrentPath <- state.CurrentPath @ [R.CubicTo(R.vec2 cp1x cp1y, R.vec2 cp2x cp2y, R.vec2 x y)]
+                | None -> ()
+                domUndefined() }
+            // --- Transform ---
+            { Name = "save"; Arity = 0; Handler = fun (frame: nativeint) ->
+                match lookupCtx (mfThis frame) with
+                | Some state ->
+                    let saved = {
+                        FillColor = state.FillColor
+                        StrokeColor = state.StrokeColor
+                        LineWidth = state.LineWidth
+                        GlobalAlpha = state.GlobalAlpha
+                        Transform = state.Transform
+                        Font = state.Font
+                        FontSize = state.FontSize
+                    }
+                    state.SaveStack <- saved :: state.SaveStack
+                | None -> ()
+                domUndefined() }
+            { Name = "restore"; Arity = 0; Handler = fun (frame: nativeint) ->
+                match lookupCtx (mfThis frame) with
+                | Some state ->
+                    match state.SaveStack with
+                    | saved :: rest ->
+                        state.FillColor <- saved.FillColor
+                        state.StrokeColor <- saved.StrokeColor
+                        state.LineWidth <- saved.LineWidth
+                        state.GlobalAlpha <- saved.GlobalAlpha
+                        state.Transform <- saved.Transform
+                        state.Font <- saved.Font
+                        state.FontSize <- saved.FontSize
+                        state.SaveStack <- rest
+                    | [] -> ()
+                | None -> ()
+                domUndefined() }
+            { Name = "translate"; Arity = 2; Handler = fun (frame: nativeint) ->
+                match lookupCtx (mfThis frame) with
+                | Some state ->
+                    let tx = valToFloat (mfArg frame 0)
+                    let ty = valToFloat (mfArg frame 1)
+                    state.Transform <- System.Numerics.Matrix3x2.Multiply(
+                        System.Numerics.Matrix3x2.CreateTranslation(float32 tx, float32 ty),
+                        state.Transform)
+                | None -> ()
+                domUndefined() }
+            { Name = "rotate"; Arity = 1; Handler = fun (frame: nativeint) ->
+                match lookupCtx (mfThis frame) with
+                | Some state ->
+                    let angle = valToFloat (mfArg frame 0)
+                    state.Transform <- System.Numerics.Matrix3x2.Multiply(
+                        System.Numerics.Matrix3x2.CreateRotation(float32 angle),
+                        state.Transform)
+                | None -> ()
+                domUndefined() }
+            { Name = "scale"; Arity = 2; Handler = fun (frame: nativeint) ->
+                match lookupCtx (mfThis frame) with
+                | Some state ->
+                    let sx = valToFloat (mfArg frame 0)
+                    let sy = valToFloat (mfArg frame 1)
+                    state.Transform <- System.Numerics.Matrix3x2.Multiply(
+                        System.Numerics.Matrix3x2.CreateScale(float32 sx, float32 sy),
+                        state.Transform)
+                | None -> ()
+                domUndefined() }
+            { Name = "setTransform"; Arity = 6; Handler = fun (frame: nativeint) ->
+                match lookupCtx (mfThis frame) with
+                | Some state ->
+                    let a = valToFloat (mfArg frame 0)
+                    let b = valToFloat (mfArg frame 1)
+                    let c = valToFloat (mfArg frame 2)
+                    let d = valToFloat (mfArg frame 3)
+                    let e = valToFloat (mfArg frame 4)
+                    let f = valToFloat (mfArg frame 5)
+                    state.Transform <- System.Numerics.Matrix3x2(
+                        float32 a, float32 b, float32 c, float32 d, float32 e, float32 f)
+                | None -> ()
+                domUndefined() }
+            { Name = "resetTransform"; Arity = 0; Handler = fun (frame: nativeint) ->
+                match lookupCtx (mfThis frame) with
+                | Some state -> state.Transform <- System.Numerics.Matrix3x2.Identity
+                | None -> ()
+                domUndefined() }
+            // --- Text ---
+            { Name = "fillText"; Arity = 3; Handler = fun (_frame: nativeint) ->
+                // Stub: text rendering requires font support
+                domUndefined() }
+            { Name = "measureText"; Arity = 1; Handler = fun (_frame: nativeint) ->
+                // Return a minimal object with width property
+                let objBits = Js.Compile.BridgeClass.createObject 4
+                Js.Compile.BridgeClass.setProperty objBits "width" (int32 (Js.Compile.Compile.domInt 0))
+                Js.Compile.BridgeClass.syncAllocPtr()
+                int64 objBits }
+        ]
+        // Style properties (fillStyle, strokeStyle, etc.) are handled by direct property
+        // assignment on the ctx JS object. Draw handlers sync them via syncStyleFromJsObject.
+        Properties = []
+        ParentProto = None
+        StaticMethods = []
+    }
+
+// ============================================================================
+// IndexedDB simple builtins (delegate + JS prelude pattern)
+// ============================================================================
+
+let mutable private idbBuiltinsRegistered = false
+
+/// Helper: look up store+tx from a store handle
+let private lookupStoreAndTx (storeHandle: int) =
+    match idbObjectStores.TryGetValue(storeHandle) with
+    | true, (txHandle, storeName) ->
+        match idbTransactions.TryGetValue(txHandle) with
+        | true, tx -> Some (tx, storeName)
+        | _ -> None
+    | _ -> None
+
+/// Helper: parse store names from a JIT value (string or array)
+let private parseStoreNames (storeNamesVal: int64) : string list =
+    let compressed = int32 storeNamesVal
+    if Js.Value.Tagged.isHeap compressed then
+        let ptr = nativeint (Js.Value.Tagged.heapAbsolute compressed)
+        let tag = System.Runtime.InteropServices.Marshal.ReadByte(ptr)
+        if int tag = 4 then  // Array
+            let len = System.Runtime.InteropServices.Marshal.ReadInt32(ptr + 4n)
+            [ for i in 0..len-1 do
+                let elemBits = System.Runtime.InteropServices.Marshal.ReadInt32(ptr + nativeint (8 + i * 4))
+                yield Js.Compile.Compile.domValueToString (int64 elemBits) ]
+        elif int tag = 1 then  // String
+            let heap = Js.Runtime.Heap.get()
+            [heap.ReadString(ptr)]
+        else []
+    else
+        let s = Js.Compile.Compile.domValueToString storeNamesVal
+        [s]
+
+/// Helper: build a JS array on the heap from a list of int32 element bits
+let private buildJsArray (elements: int32 list) : int64 =
+    let heap = Js.Runtime.Heap.get()
+    let arrPtr = heap.AllocRaw(8 + elements.Length * 4)
+    let gcSlotCount = (8 + elements.Length * 4 - 4) / 4
+    let header = 4 ||| (0x42 <<< 8) ||| (gcSlotCount <<< 16)
+    System.Runtime.InteropServices.Marshal.WriteInt32(arrPtr, header)
+    System.Runtime.InteropServices.Marshal.WriteInt32(arrPtr + 4n, elements.Length)
+    for i in 0..elements.Length-1 do
+        System.Runtime.InteropServices.Marshal.WriteInt32(arrPtr + nativeint (8 + i * 4), elements.[i])
+    let arrBits = int32 (int64 arrPtr - int64 Js.Value.Tagged.heapBase)
+    Js.Compile.BridgeClass.syncAllocPtr()
+    int64 arrBits
+
+/// Helper: parse optional key range argument
+let private parseOptionalRange (queryBits: int64) : Storage.StorageKey.KeyRange option =
+    let compressed = int32 queryBits
+    if compressed = Js.Value.Tagged.jsUndefined || compressed = Js.Value.Tagged.jsNull then None
+    else Some (jitToKeyRange queryBits)
+
+/// Helper: parse optional count argument
+let private parseOptionalCount (countBits: int64) : int option =
+    let cb = int32 countBits
+    if cb = Js.Value.Tagged.jsUndefined || cb = Js.Value.Tagged.jsNull then None
+    elif Js.Value.Tagged.isSmi cb then Some (Js.Value.Tagged.smiValue cb)
+    else None
+
+let private registerIdbTrampolines (jit: Js.Asm.Jit.JitCompiler) (storage: Storage.StorageEngine.StorageEngine) (origin: string) : unit =
+    if idbBuiltinsRegistered then ()
+    else
+    idbBuiltinsRegistered <- true
+    // Register property names that StructuredClone needs for IDB option objects
+    for name in ["keyPath"; "autoIncrement"; "__h"; "__txh"; "__dbh";
+                  "__only"; "__val"; "__hasLower"; "__hasUpper"; "__lowerVal"; "__upperVal"; "__lopen"; "__uopen";
+                  "__ov"; "__nv"; "__new"] do
+        Js.Runtime.StructuredClone.registerPropertyName name
+    let domInt = Js.Compile.Compile.domInt
+    let domString = Js.Compile.Compile.domString
+    let domNull = Js.Compile.Compile.domNull
+    let domUndefined = Js.Compile.Compile.domUndefined
+    let domValueToString = Js.Compile.Compile.domValueToString
+    let domValueToFloat64 = Js.Compile.Compile.domValueToFloat64
+    let reg0 = Js.Compile.Compile.registerDomBuiltin0
+    let reg1 = Js.Compile.Compile.registerDomBuiltin1
+    let reg2 = Js.Compile.Compile.registerDomBuiltin2
+    let reg3 = Js.Compile.Compile.registerDomBuiltin3
+
+    // ---- Database operations ----
+
+    // $bc_idb_open(name, version) → object with __h, __new, __ov, __nv, __txh
+    reg2 jit "bc_idb_open" (Js.Compile.Compile.DomBinaryDelegate(fun nameVal versionVal ->
+        try
+            let dbName = domValueToString nameVal
+            let versionF = domValueToFloat64 versionVal
+            let version = if System.Double.IsNaN(versionF) || versionF < 1.0 then 1 else int versionF
+            let baseDir = storage.BaseDir
+            let db, isNew, oldVersion =
+                match Storage.IndexedDb.loadDatabase baseDir origin dbName with
+                | Some existing ->
+                    if existing.Meta.Version < version then
+                        (existing, true, existing.Meta.Version)
+                    else
+                        (existing, false, existing.Meta.Version)
+                | None ->
+                    let newDb = Storage.IndexedDb.createDatabase baseDir origin dbName version
+                    (newDb, true, 0)
+            let dbHandle = allocIdbHandle()
+            idbDatabases.[dbHandle] <- db
+            // Build result object: { __h: dbHandle, __new: bool, __ov: oldVer, __nv: newVer, __txh: txHandle }
+            let obj = Js.Compile.BridgeClass.createObject 8
+            Js.Compile.BridgeClass.setProperty obj "__h" (Js.Value.Tagged.mkSmi dbHandle)
+            if isNew then
+                db.Meta <- { db.Meta with Version = version }
+                let storeNames = db.Meta.ObjectStores |> Map.toList |> List.map fst
+                let tx = Storage.IndexedDb.startTransaction db storeNames Storage.IndexedDb.VersionChange
+                let txHandle = allocIdbHandle()
+                idbTransactions.[txHandle] <- tx
+                Js.Compile.BridgeClass.setProperty obj "__new" Js.Value.Tagged.jsTrue
+                Js.Compile.BridgeClass.setProperty obj "__ov" (Js.Value.Tagged.mkSmi oldVersion)
+                Js.Compile.BridgeClass.setProperty obj "__nv" (Js.Value.Tagged.mkSmi version)
+                Js.Compile.BridgeClass.setProperty obj "__txh" (Js.Value.Tagged.mkSmi txHandle)
+            else
+                Js.Compile.BridgeClass.setProperty obj "__new" Js.Value.Tagged.jsFalse
+            Js.Compile.BridgeClass.syncAllocPtr()
+            int64 obj
+        with ex ->
+            eprintfn "[idb] open error: %A" ex.Message
+            int64 Js.Value.Tagged.jsNull))
+
+    // $bc_idb_db_close(dbHandle) → undefined
+    reg1 jit "bc_idb_db_close" (Js.Compile.Compile.DomUnaryDelegate(fun handleVal ->
+        try
+            let handle = int (domValueToFloat64 handleVal)
+            idbDatabases.Remove(handle) |> ignore
+        with _ -> ()
+        domUndefined()))
+
+    // $bc_idb_db_name(dbHandle) → string
+    reg1 jit "bc_idb_db_name" (Js.Compile.Compile.DomUnaryDelegate(fun handleVal ->
+        try
+            let handle = int (domValueToFloat64 handleVal)
+            match idbDatabases.TryGetValue(handle) with
+            | true, db -> domString db.Meta.Name
+            | _ -> domNull()
+        with _ -> domNull()))
+
+    // $bc_idb_db_version(dbHandle) → SMI
+    reg1 jit "bc_idb_db_version" (Js.Compile.Compile.DomUnaryDelegate(fun handleVal ->
+        try
+            let handle = int (domValueToFloat64 handleVal)
+            match idbDatabases.TryGetValue(handle) with
+            | true, db -> domInt db.Meta.Version
+            | _ -> domNull()
+        with _ -> domNull()))
+
+    // $bc_idb_db_store_names(dbHandle) → JS array of strings
+    reg1 jit "bc_idb_db_store_names" (Js.Compile.Compile.DomUnaryDelegate(fun handleVal ->
+        try
+            let handle = int (domValueToFloat64 handleVal)
+            match idbDatabases.TryGetValue(handle) with
+            | true, db ->
+                let names = db.Meta.ObjectStores |> Map.toList |> List.map fst
+                let elems = names |> List.map (fun n -> int32 (domString n))
+                buildJsArray elems
+            | _ -> domNull()
+        with _ -> domNull()))
+
+    // $bc_idb_create_store(dbHandle, name, optsObj) → storeHandle:SMI
+    reg3 jit "bc_idb_create_store" (Js.Compile.Compile.DomTernaryDelegate(fun dbHandleVal nameVal optsVal ->
+        try
+            let dbHandle = int (domValueToFloat64 dbHandleVal)
+            let storeName = domValueToString nameVal
+            let keyPath = readJsStringProp optsVal "keyPath"
+            let autoIncrement = readJsBoolProp optsVal "autoIncrement"
+            // Find versionchange tx for this DB
+            let txOpt = idbTransactions |> Seq.tryFind (fun kv ->
+                kv.Value.Db.Meta.Name = (match idbDatabases.TryGetValue(dbHandle) with true, d -> d.Meta.Name | _ -> "") &&
+                kv.Value.Mode = Storage.IndexedDb.VersionChange)
+            match txOpt with
+            | Some kv ->
+                match Storage.IndexedDb.createObjectStore kv.Value storeName keyPath autoIncrement with
+                | Ok () ->
+                    let storeHandle = allocIdbHandle()
+                    idbObjectStores.[storeHandle] <- (kv.Key, storeName)
+                    domInt storeHandle
+                | Error _ -> domNull()
+            | None -> domNull()
+        with _ -> domNull()))
+
+    // $bc_idb_delete_store(dbHandle, name) → undefined
+    reg2 jit "bc_idb_delete_store" (Js.Compile.Compile.DomBinaryDelegate(fun dbHandleVal nameVal ->
+        try
+            let dbHandle = int (domValueToFloat64 dbHandleVal)
+            let storeName = domValueToString nameVal
+            let txOpt = idbTransactions |> Seq.tryFind (fun kv ->
+                kv.Value.Db.Meta.Name = (match idbDatabases.TryGetValue(dbHandle) with true, d -> d.Meta.Name | _ -> "") &&
+                kv.Value.Mode = Storage.IndexedDb.VersionChange)
+            match txOpt with
+            | Some kv -> Storage.IndexedDb.deleteObjectStore kv.Value storeName |> ignore
+            | None -> ()
+        with _ -> ()
+        domUndefined()))
+
+    // ---- Transaction operations ----
+
+    // $bc_idb_tx(dbHandle, stores, mode) → txHandle:SMI
+    reg3 jit "bc_idb_tx" (Js.Compile.Compile.DomTernaryDelegate(fun dbHandleVal storesVal modeVal ->
+        try
+            let dbHandle = int (domValueToFloat64 dbHandleVal)
+            match idbDatabases.TryGetValue(dbHandle) with
+            | true, db ->
+                let storeNames = parseStoreNames storesVal
+                let mode =
+                    let modeStr = domValueToString modeVal
+                    match modeStr with
+                    | "readwrite" -> Storage.IndexedDb.ReadWrite
+                    | "versionchange" -> Storage.IndexedDb.VersionChange
+                    | _ -> Storage.IndexedDb.ReadOnly
+                let tx = Storage.IndexedDb.startTransaction db storeNames mode
+                let txHandle = allocIdbHandle()
+                idbTransactions.[txHandle] <- tx
+                domInt txHandle
+            | _ -> domNull()
+        with _ -> domNull()))
+
+    // $bc_idb_tx_commit(txHandle) → undefined
+    reg1 jit "bc_idb_tx_commit" (Js.Compile.Compile.DomUnaryDelegate(fun txHandleVal ->
+        try
+            let txHandle = int (domValueToFloat64 txHandleVal)
+            match idbTransactions.TryGetValue(txHandle) with
+            | true, tx -> Storage.IndexedDb.commit tx |> ignore
+            | _ -> ()
+        with _ -> ()
+        domUndefined()))
+
+    // $bc_idb_tx_abort(txHandle) → undefined
+    reg1 jit "bc_idb_tx_abort" (Js.Compile.Compile.DomUnaryDelegate(fun txHandleVal ->
+        try
+            let txHandle = int (domValueToFloat64 txHandleVal)
+            match idbTransactions.TryGetValue(txHandle) with
+            | true, tx -> Storage.IndexedDb.abort tx
+            | _ -> ()
+        with _ -> ()
+        domUndefined()))
+
+    // $bc_idb_tx_mode(txHandle) → string
+    reg1 jit "bc_idb_tx_mode" (Js.Compile.Compile.DomUnaryDelegate(fun txHandleVal ->
+        try
+            let txHandle = int (domValueToFloat64 txHandleVal)
+            match idbTransactions.TryGetValue(txHandle) with
+            | true, tx ->
+                let s = match tx.Mode with Storage.IndexedDb.ReadOnly -> "readonly" | Storage.IndexedDb.ReadWrite -> "readwrite" | Storage.IndexedDb.VersionChange -> "versionchange"
+                domString s
+            | _ -> domNull()
+        with _ -> domNull()))
+
+    // $bc_idb_store(txHandle, name) → storeHandle:SMI
+    reg2 jit "bc_idb_store" (Js.Compile.Compile.DomBinaryDelegate(fun txHandleVal nameVal ->
+        try
+            let txHandle = int (domValueToFloat64 txHandleVal)
+            let storeName = domValueToString nameVal
+            match idbTransactions.TryGetValue(txHandle) with
+            | true, _tx ->
+                let storeHandle = allocIdbHandle()
+                idbObjectStores.[storeHandle] <- (txHandle, storeName)
+                domInt storeHandle
+            | _ -> domNull()
+        with _ -> domNull()))
+
+    // ---- ObjectStore CRUD ----
+
+    // $bc_idb_put(storeHandle, value, key) → resultKey or null on error
+    reg3 jit "bc_idb_put" (Js.Compile.Compile.DomTernaryDelegate(fun storeHandleVal valueBits keyBits ->
+        try
+            let storeHandle = int (domValueToFloat64 storeHandleVal)
+            match lookupStoreAndTx storeHandle with
+            | Some (tx, storeName) ->
+                let storedValue = jitToStoredValue (int32 valueBits)
+                let key =
+                    let kb = int32 keyBits
+                    if kb = Js.Value.Tagged.jsUndefined || kb = Js.Value.Tagged.jsNull then None
+                    else jitToDbKey kb
+                let key =
+                    match key with
+                    | Some _ -> key
+                    | None ->
+                        match Storage.IndexedDb.getStore' tx storeName with
+                        | Some store ->
+                            match store.Def.KeyPath with
+                            | Some kp -> extractKeyFromJsObject valueBits kp
+                            | None -> None
+                        | None -> None
+                match Storage.IndexedDb.put tx storeName key storedValue with
+                | Ok resultKey -> dbKeyToJit resultKey
+                | Error _msg -> domNull()
+            | None -> domNull()
+        with _ -> domNull()))
+
+    // $bc_idb_add(storeHandle, value, key) → resultKey or null on error
+    reg3 jit "bc_idb_add" (Js.Compile.Compile.DomTernaryDelegate(fun storeHandleVal valueBits keyBits ->
+        try
+            let storeHandle = int (domValueToFloat64 storeHandleVal)
+            match lookupStoreAndTx storeHandle with
+            | Some (tx, storeName) ->
+                let storedValue = jitToStoredValue (int32 valueBits)
+                let key =
+                    let kb = int32 keyBits
+                    if kb = Js.Value.Tagged.jsUndefined || kb = Js.Value.Tagged.jsNull then None
+                    else jitToDbKey kb
+                let key =
+                    match key with
+                    | Some _ -> key
+                    | None ->
+                        match Storage.IndexedDb.getStore' tx storeName with
+                        | Some store ->
+                            match store.Def.KeyPath with
+                            | Some kp -> extractKeyFromJsObject valueBits kp
+                            | None -> None
+                        | None -> None
+                match Storage.IndexedDb.put tx storeName key storedValue with
+                | Ok resultKey -> dbKeyToJit resultKey
+                | Error _msg -> domNull()
+            | None -> domNull()
+        with _ -> domNull()))
+
+    // $bc_idb_get(storeHandle, key) → value or undefined
+    reg2 jit "bc_idb_get" (Js.Compile.Compile.DomBinaryDelegate(fun storeHandleVal keyVal ->
+        try
+            let storeHandle = int (domValueToFloat64 storeHandleVal)
+            match lookupStoreAndTx storeHandle with
+            | Some (tx, storeName) ->
+                match jitToDbKey (int32 keyVal) with
+                | Some key ->
+                    match Storage.IndexedDb.get tx storeName key with
+                    | Ok (Some sv) ->
+                        let resultBits = storedValueToJit sv
+                        Js.Compile.BridgeClass.syncAllocPtr()
+                        int64 resultBits
+                    | Ok None -> domUndefined()
+                    | Error _msg -> domNull()
+                | None -> domUndefined()
+            | None -> domNull()
+        with _ -> domNull()))
+
+    // $bc_idb_delete(storeHandle, key) → undefined or null on error
+    reg2 jit "bc_idb_delete" (Js.Compile.Compile.DomBinaryDelegate(fun storeHandleVal keyVal ->
+        try
+            let storeHandle = int (domValueToFloat64 storeHandleVal)
+            match lookupStoreAndTx storeHandle with
+            | Some (tx, storeName) ->
+                match jitToDbKey (int32 keyVal) with
+                | Some key ->
+                    match Storage.IndexedDb.delete tx storeName key with
+                    | Ok () -> domUndefined()
+                    | Error _msg -> domNull()
+                | None -> domUndefined()
+            | None -> domNull()
+        with _ -> domNull()))
+
+    // $bc_idb_clear(storeHandle) → undefined or null on error
+    reg1 jit "bc_idb_clear" (Js.Compile.Compile.DomUnaryDelegate(fun storeHandleVal ->
+        try
+            let storeHandle = int (domValueToFloat64 storeHandleVal)
+            match lookupStoreAndTx storeHandle with
+            | Some (tx, storeName) ->
+                match Storage.IndexedDb.clear tx storeName with
+                | Ok () -> domUndefined()
+                | Error _msg -> domNull()
+            | None -> domNull()
+        with _ -> domNull()))
+
+    // $bc_idb_count(storeHandle, query) → SMI
+    reg2 jit "bc_idb_count" (Js.Compile.Compile.DomBinaryDelegate(fun storeHandleVal queryVal ->
+        try
+            let storeHandle = int (domValueToFloat64 storeHandleVal)
+            match lookupStoreAndTx storeHandle with
+            | Some (tx, storeName) ->
+                let range = parseOptionalRange queryVal
+                match Storage.IndexedDb.count tx storeName range with
+                | Ok n -> domInt n
+                | Error _msg -> domNull()
+            | None -> domNull()
+        with _ -> domNull()))
+
+    // $bc_idb_getAll(storeHandle, query, count) → JS array
+    reg3 jit "bc_idb_getAll" (Js.Compile.Compile.DomTernaryDelegate(fun storeHandleVal queryVal countVal ->
+        try
+            let storeHandle = int (domValueToFloat64 storeHandleVal)
+            match lookupStoreAndTx storeHandle with
+            | Some (tx, storeName) ->
+                let range = parseOptionalRange queryVal
+                let count = parseOptionalCount countVal
+                match Storage.IndexedDb.getAll tx storeName range count with
+                | Ok results ->
+                    let elems = results |> List.map (fun (_key, sv) ->
+                        let bits = storedValueToJit sv
+                        bits)
+                    buildJsArray elems
+                | Error _msg -> domNull()
+            | None -> domNull()
+        with _ -> domNull()))
+
+    // $bc_idb_getAllKeys(storeHandle, query, count) → JS array
+    reg3 jit "bc_idb_getAllKeys" (Js.Compile.Compile.DomTernaryDelegate(fun storeHandleVal queryVal countVal ->
+        try
+            let storeHandle = int (domValueToFloat64 storeHandleVal)
+            match lookupStoreAndTx storeHandle with
+            | Some (tx, storeName) ->
+                let range = parseOptionalRange queryVal
+                let count = parseOptionalCount countVal
+                match Storage.IndexedDb.getAllKeys tx storeName range count with
+                | Ok keys ->
+                    let elems = keys |> List.map (fun key -> int32 (dbKeyToJit key))
+                    buildJsArray elems
+                | Error _msg -> domNull()
+            | None -> domNull()
+        with _ -> domNull()))
+
+    // ---- Cursor ----
+
+    // $bc_idb_openCursor(storeHandle, query, direction) → cursorHandle:SMI or null
+    reg3 jit "bc_idb_openCursor" (Js.Compile.Compile.DomTernaryDelegate(fun storeHandleVal queryVal dirVal ->
+        try
+            let storeHandle = int (domValueToFloat64 storeHandleVal)
+            match lookupStoreAndTx storeHandle with
+            | Some (tx, storeName) ->
+                let range =
+                    let compressed = int32 queryVal
+                    if compressed = Js.Value.Tagged.jsUndefined || compressed = Js.Value.Tagged.jsNull then Storage.StorageKey.All
+                    else jitToKeyRange queryVal
+                let direction =
+                    let dirStr = domValueToString dirVal
+                    match dirStr with
+                    | "prev" | "prevunique" -> Storage.ObjectStore.Reverse
+                    | _ -> Storage.ObjectStore.Forward
+                match Storage.IndexedDb.openCursor tx storeName range direction with
+                | Ok cursor ->
+                    let cursorHandle = allocIdbHandle()
+                    idbCursors.[cursorHandle] <- cursor
+                    match cursor.Current with
+                    | Some (key, sv) ->
+                        // Return object with { __h, key, primaryKey, value }
+                        let obj = Js.Compile.BridgeClass.createObject 8
+                        Js.Compile.BridgeClass.setProperty obj "__h" (Js.Value.Tagged.mkSmi cursorHandle)
+                        let keyJit = int32 (dbKeyToJit key)
+                        let valJit = storedValueToJit sv
+                        Js.Compile.BridgeClass.setProperty obj "key" keyJit
+                        Js.Compile.BridgeClass.setProperty obj "primaryKey" keyJit
+                        Js.Compile.BridgeClass.setProperty obj "value" valJit
+                        Js.Compile.BridgeClass.syncAllocPtr()
+                        int64 obj
+                    | None -> domNull()
+                | Error _msg -> domNull()
+            | None -> domNull()
+        with _ -> domNull()))
+
+    // $bc_idb_cursor_continue(cursorHandle) → object with {key, primaryKey, value} or null
+    reg1 jit "bc_idb_cursor_continue" (Js.Compile.Compile.DomUnaryDelegate(fun cursorHandleVal ->
+        try
+            let cursorHandle = int (domValueToFloat64 cursorHandleVal)
+            match idbCursors.TryGetValue(cursorHandle) with
+            | true, cursor ->
+                match Storage.IndexedDb.cursorContinue cursor with
+                | Ok (Some (key, sv)) ->
+                    let obj = Js.Compile.BridgeClass.createObject 4
+                    let keyJit = int32 (dbKeyToJit key)
+                    let valJit = storedValueToJit sv
+                    Js.Compile.BridgeClass.setProperty obj "key" keyJit
+                    Js.Compile.BridgeClass.setProperty obj "primaryKey" keyJit
+                    Js.Compile.BridgeClass.setProperty obj "value" valJit
+                    Js.Compile.BridgeClass.syncAllocPtr()
+                    int64 obj
+                | Ok None ->
+                    idbCursors.Remove(cursorHandle) |> ignore
+                    domNull()
+                | Error _ -> domNull()
+            | _ -> domNull()
+        with _ -> domNull()))
+
+    // $bc_idb_cursor_advance(cursorHandle, count) → object with {key, primaryKey, value} or null
+    reg2 jit "bc_idb_cursor_advance" (Js.Compile.Compile.DomBinaryDelegate(fun cursorHandleVal countVal ->
+        try
+            let cursorHandle = int (domValueToFloat64 cursorHandleVal)
+            let count = if Js.Value.Tagged.isSmi (int32 countVal) then Js.Value.Tagged.smiValue (int32 countVal) else 1
+            match idbCursors.TryGetValue(cursorHandle) with
+            | true, cursor ->
+                let mutable i = 0
+                let mutable last = cursor.Current
+                while i < count do
+                    match Storage.IndexedDb.cursorContinue cursor with
+                    | Ok r -> last <- r
+                    | Error _ -> last <- None
+                    i <- i + 1
+                match last with
+                | Some (key, sv) ->
+                    let obj = Js.Compile.BridgeClass.createObject 4
+                    let keyJit = int32 (dbKeyToJit key)
+                    let valJit = storedValueToJit sv
+                    Js.Compile.BridgeClass.setProperty obj "key" keyJit
+                    Js.Compile.BridgeClass.setProperty obj "primaryKey" keyJit
+                    Js.Compile.BridgeClass.setProperty obj "value" valJit
+                    Js.Compile.BridgeClass.syncAllocPtr()
+                    int64 obj
+                | None ->
+                    idbCursors.Remove(cursorHandle) |> ignore
+                    domNull()
+            | _ -> domNull()
+        with _ -> domNull()))
+
+    // $bc_idb_cursor_key(cursorHandle) → key value
+    reg1 jit "bc_idb_cursor_key" (Js.Compile.Compile.DomUnaryDelegate(fun cursorHandleVal ->
+        try
+            let cursorHandle = int (domValueToFloat64 cursorHandleVal)
+            match idbCursors.TryGetValue(cursorHandle) with
+            | true, cursor ->
+                match cursor.Current with
+                | Some (key, _) -> dbKeyToJit key
+                | None -> domNull()
+            | _ -> domNull()
+        with _ -> domNull()))
+
+    // $bc_idb_cursor_value(cursorHandle) → value
+    reg1 jit "bc_idb_cursor_value" (Js.Compile.Compile.DomUnaryDelegate(fun cursorHandleVal ->
+        try
+            let cursorHandle = int (domValueToFloat64 cursorHandleVal)
+            match idbCursors.TryGetValue(cursorHandle) with
+            | true, cursor ->
+                match cursor.Current with
+                | Some (_, sv) ->
+                    let bits = storedValueToJit sv
+                    Js.Compile.BridgeClass.syncAllocPtr()
+                    int64 bits
+                | None -> domNull()
+            | _ -> domNull()
+        with _ -> domNull()))
+
+    // $bc_idb_cursor_direction(cursorHandle) → string
+    reg1 jit "bc_idb_cursor_direction" (Js.Compile.Compile.DomUnaryDelegate(fun cursorHandleVal ->
+        try
+            let cursorHandle = int (domValueToFloat64 cursorHandleVal)
+            match idbCursors.TryGetValue(cursorHandle) with
+            | true, cursor ->
+                let s = match cursor.Direction with Storage.ObjectStore.Forward -> "next" | Storage.ObjectStore.Reverse -> "prev"
+                domString s
+            | _ -> domString "next"
+        with _ -> domString "next"))
+
+    // ---- Schema ----
+
+    // $bc_idb_create_index(storeHandle, name, keyPath) → undefined
+    reg3 jit "bc_idb_create_index" (Js.Compile.Compile.DomTernaryDelegate(fun storeHandleVal nameVal keyPathVal ->
+        try
+            let storeHandle = int (domValueToFloat64 storeHandleVal)
+            match idbObjectStores.TryGetValue(storeHandle) with
+            | true, (txHandle, storeName) ->
+                match idbTransactions.TryGetValue(txHandle) with
+                | true, tx ->
+                    let indexName = domValueToString nameVal
+                    let keyPath = domValueToString keyPathVal
+                    Storage.IndexedDb.createIndex tx storeName indexName keyPath false false |> ignore
+                | _ -> ()
+            | _ -> ()
+        with _ -> ()
+        domUndefined()))
+
+    // ---- Helpers ----
+
+    // $bc_idb_set_proto(obj, proto) → undefined (set __proto__ from JS)
+    reg2 jit "bc_idb_set_proto" (Js.Compile.Compile.DomBinaryDelegate(fun objVal protoVal ->
+        try
+            let objBits = int32 objVal
+            let protoBits = int32 protoVal
+            if Js.Value.Tagged.isHeap objBits && Js.Value.Tagged.isHeap protoBits then
+                Js.Compile.BridgeClass.setProto objBits protoBits
+        with _ -> ()
+        domUndefined()))
+
+/// Register canvas trampolines (JIT code, survives heap reset).
+/// Also registers the EBuiltinCall-convention getContext builtin.
+let private registerCanvasTrampolines (jit: Js.Asm.Jit.JitCompiler) (handles: Browser.NativeBridge.HandleTable) : unit =
+    if canvasBuiltinsRegistered then ()
+    else
+    canvasBuiltinsRegistered <- true
+    let classDef = ctx2dClassDef ()
+    cachedCtx2dClassDef <- Some classDef
+    let registered = Js.Compile.BridgeClass.registerClass jit classDef
+    cachedCtx2dRegistered <- Some registered
+
+    // Register getContext builtin (EBuiltinCall convention — called from JS wrapper)
+    // Arg: nodeHandle (int)
+    Js.Compile.Compile.registerDomBuiltin1 jit "bc_cvs_getContext"
+        (Js.Compile.Compile.DomUnaryDelegate(fun handleVal ->
+            try
+                let handle = int (Js.Compile.Compile.domValueToFloat64 handleVal)
+                // Materialize the prototype once per navigation (cached)
+                let protoBits =
+                    match cachedCtx2dProtoBits with
+                    | Some bits -> bits
+                    | None ->
+                        let bits =
+                            match cachedCtx2dRegistered with
+                            | Some reg -> let (proto, _) = Js.Compile.BridgeClass.materializeClass reg in proto
+                            | None -> Js.Compile.BridgeClass.createObject 4
+                        cachedCtx2dProtoBits <- Some bits
+                        bits
+                // Create context object
+                let ctxBits = Js.Compile.BridgeClass.createObject 20
+                Js.Compile.BridgeClass.setProto ctxBits protoBits
+                // Determine canvas size from DOM attrs
+                let (w, h) =
+                    match handles.TryGetNode(handle) with
+                    | Some node ->
+                        let getAttr name def =
+                            match node.kind with
+                            | Browser.MutableDom.ElementNode(_, attrs, _, _) ->
+                                match Map.tryFind name attrs with
+                                | Some v ->
+                                    match System.Int32.TryParse(v) with
+                                    | true, n -> n
+                                    | _ -> def
+                                | None -> def
+                            | _ -> def
+                        (getAttr "width" 300, getAttr "height" 150)
+                    | None -> (300, 150)
+                // Create framebuffer
+                let fb = R.Framebuffer.create w h R.Color.white
+                // Determine nodeId for paint phase
+                let nodeId =
+                    match handles.TryGetNode(handle) with
+                    | Some node -> node.id
+                    | None -> 0
+                let state = {
+                    Framebuffer = fb
+                    Width = w; Height = h
+                    FillColor = R.Color.black
+                    StrokeColor = R.Color.black
+                    LineWidth = 1.0
+                    GlobalAlpha = 1.0
+                    Transform = System.Numerics.Matrix3x2.Identity
+                    CurrentPath = []
+                    Font = "10px sans-serif"
+                    FontSize = 10.0
+                    SaveStack = []
+                    NodeId = nodeId
+                }
+                canvasByCtxBits.[int64 ctxBits] <- state
+                canvasFBsByNodeId.[nodeId] <- fb
+                // CRITICAL: sync context AllocPtr with Heap after F# allocations
+                // Without this, subsequent JIT allocations overwrite our objects
+                Js.Compile.BridgeClass.syncAllocPtr()
+                int64 ctxBits
+            with ex ->
+                eprintfn "[canvas] getContext error: %A" ex.Message
+                int64 Js.Value.Tagged.jsNull))
+
+/// Materialize canvas prototype (called during getContext).
+/// Returns empty string since style properties are handled via direct JS property sync.
+let private materializeCanvasPrototype () : string = ""
+
 /// Execute inline page scripts through JS JIT, bridging DOM writes via
 /// SharedMemory (async mutations) + host-side id lookup (sync query).
-let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: string list) : PageJsBridge option =
+let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: string list) (storage: Storage.StorageEngine.StorageEngine option) (origin: string option) : PageJsBridge option =
     if scripts.IsEmpty then None
     else
         let region = Browser.SharedMemory.create Browser.SharedMemory.DEFAULT_RING_SIZE
@@ -422,6 +1811,31 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: strin
         Js.Compile.Compile.setDomQuerySelectorHandler (Some querySelectorHandle)
         Js.Compile.Compile.setDomMatchesHandler (Some matchesHandle)
         Js.Compile.Compile.setDomQuerySelectorAllNthHandler (Some querySelectorAllNthHandle)
+        // Register storage trampolines (JIT code, survives heap reset)
+        let storageGlue =
+            match storage, origin with
+            | Some st, Some orig ->
+                let jit = Js.Program.ensureJitInitialized()
+                registerStorageTrampolines jit st orig
+            | _ -> ""
+        // Register canvas trampolines (JIT code, survives heap reset)
+        let jit = Js.Program.ensureJitInitialized()
+        registerCanvasTrampolines jit handles
+        resetCanvasHandles()
+        // Register IDB trampolines (JIT code, survives heap reset)
+        match storage, origin with
+        | Some st, Some orig ->
+            registerIdbTrampolines jit st orig
+        | _ -> ()
+        // Debug: register $debug_log builtin for inspecting JS values
+        Js.Compile.Compile.registerDomBuiltin1 jit "debug_log"
+            (Js.Compile.Compile.DomUnaryDelegate(fun value ->
+                try
+                    let str = Js.Compile.Compile.domValueToString value
+                    eprintfn "[debug_log] %s" str
+                with _ ->
+                    eprintfn "[debug_log] value=%d (0x%X)" value value
+                int64 Js.Value.Tagged.jsUndefined))
         try
             let bridgePrelude = $"""
 var __bridgeEventTargetProto = {{}};
@@ -509,15 +1923,51 @@ function KeyboardEvent(type, options) {{
   this.altKey = !!(options && options.altKey);
   this.metaKey = !!(options && options.metaKey);
   this.repeat = !!(options && options.repeat);
+  this.location = (options && options.location !== undefined) ? (options.location | 0) : 0;
+  this.isComposing = !!(options && options.isComposing);
+  this.charCode = (options && options.charCode !== undefined) ? (options.charCode | 0) : 0;
+  this.keyCode = (options && options.keyCode !== undefined) ? (options.keyCode | 0) : 0;
+  this.which = (options && options.which !== undefined) ? (options.which | 0) : this.keyCode;
+  this.getModifierState = function(key) {{
+    if (key === "Control") return this.ctrlKey;
+    if (key === "Shift") return this.shiftKey;
+    if (key === "Alt") return this.altKey;
+    if (key === "Meta") return this.metaKey;
+    return false;
+  }};
 }}
 KeyboardEvent.prototype = {{}};
 KeyboardEvent.prototype.__proto__ = __bridgeEventProto;
+KeyboardEvent.DOM_KEY_LOCATION_STANDARD = 0;
+KeyboardEvent.DOM_KEY_LOCATION_LEFT = 1;
+KeyboardEvent.DOM_KEY_LOCATION_RIGHT = 2;
+KeyboardEvent.DOM_KEY_LOCATION_NUMPAD = 3;
 function MouseEvent(type, options) {{
   Event.call(this, type, options);
   this.clientX = (options && options.clientX !== undefined) ? (+options.clientX) : 0;
   this.clientY = (options && options.clientY !== undefined) ? (+options.clientY) : 0;
+  this.pageX = (options && options.pageX !== undefined) ? (+options.pageX) : this.clientX;
+  this.pageY = (options && options.pageY !== undefined) ? (+options.pageY) : this.clientY;
+  this.screenX = (options && options.screenX !== undefined) ? (+options.screenX) : this.clientX;
+  this.screenY = (options && options.screenY !== undefined) ? (+options.screenY) : this.clientY;
+  this.offsetX = (options && options.offsetX !== undefined) ? (+options.offsetX) : 0;
+  this.offsetY = (options && options.offsetY !== undefined) ? (+options.offsetY) : 0;
+  this.movementX = (options && options.movementX !== undefined) ? (+options.movementX) : 0;
+  this.movementY = (options && options.movementY !== undefined) ? (+options.movementY) : 0;
   this.button = (options && options.button !== undefined) ? (options.button | 0) : 0;
   this.buttons = (options && options.buttons !== undefined) ? (options.buttons | 0) : ((this.type === "mouseup") ? 0 : 1);
+  this.ctrlKey = !!(options && options.ctrlKey);
+  this.shiftKey = !!(options && options.shiftKey);
+  this.altKey = !!(options && options.altKey);
+  this.metaKey = !!(options && options.metaKey);
+  this.relatedTarget = (options && options.relatedTarget) ? options.relatedTarget : null;
+  this.getModifierState = function(key) {{
+    if (key === "Control") return this.ctrlKey;
+    if (key === "Shift") return this.shiftKey;
+    if (key === "Alt") return this.altKey;
+    if (key === "Meta") return this.metaKey;
+    return false;
+  }};
 }}
 MouseEvent.prototype = {{}};
 MouseEvent.prototype.__proto__ = __bridgeEventProto;
@@ -1020,6 +2470,32 @@ Object.defineProperty(__bridgeNodeProto, "nodeName", {{
     return t === null ? "" : t;
   }}
 }});
+Object.defineProperty(__bridgeNodeProto, "nodeValue", {{
+  get: function() {{
+    var nt = this.getNodeType();
+    if (nt === 3 || nt === 8) return $bridge_getTextContent(this.__h);
+    return null;
+  }},
+  set: function(value) {{
+    var nt = this.getNodeType();
+    if (nt === 3 || nt === 8) $bridge_setTextContent(this.__h, value == null ? "" : "" + value);
+  }}
+}});
+Object.defineProperty(__bridgeNodeProto, "baseURI", {{
+  get: function() {{ return (window.location && window.location.href) ? window.location.href : ""; }}
+}});
+__bridgeNodeProto.getRootNode = function(options) {{
+  var composed = !!(options && options.composed);
+  var n = this;
+  while (true) {{
+    var p = n.parentNode;
+    if (!p) return n;
+    n = p;
+  }}
+}};
+__bridgeNodeProto.lookupPrefix = function(_ns) {{ return null; }};
+__bridgeNodeProto.lookupNamespaceURI = function(_prefix) {{ return null; }};
+__bridgeNodeProto.isDefaultNamespace = function(_ns) {{ return true; }};
 
 var __bridgeElementProto = {{
   setAttribute: function(name, value) {{
@@ -1184,6 +2660,14 @@ var __bridgeElementProto = {{
       buttons: 1
     }});
     return bridgeDispatchEvent(this, ev);
+  }},
+  scrollIntoView: function(_arg) {{}},
+  getClientRects: function() {{ return [this.getBoundingClientRect()]; }},
+  getBoundingClientRect: function() {{
+    return {{ top: 0, right: 0, bottom: 0, left: 0, width: 0, height: 0, x: 0, y: 0 }};
+  }},
+  attachShadow: function(_init) {{
+    return {{ host: this, mode: (_init && _init.mode) || "open", innerHTML: "" }};
   }}
 }};
 __bridgeElementProto.__proto__ = __bridgeNodeProto;
@@ -1200,14 +2684,102 @@ Object.defineProperty(__bridgeElementProto, "className", {{
 }});
 Object.defineProperty(__bridgeElementProto, "classList", {{
   get: function() {{
+    if (this.__bridgeClassList) return this.__bridgeClassList;
     var self = this;
-    return {{
-      add: function(name) {{ return self.addClass(name); }},
-      remove: function(name) {{ return self.removeClass(name); }},
-      toggle: function(name) {{ return self.toggleClass(name); }},
+    var cl = {{
+      add: function() {{
+        var i = 0;
+        while (i < arguments.length) {{ self.addClass(arguments[i]); i = i + 1; }}
+      }},
+      remove: function() {{
+        var i = 0;
+        while (i < arguments.length) {{ self.removeClass(arguments[i]); i = i + 1; }}
+      }},
+      toggle: function(name, force) {{
+        if (force === true) {{ self.addClass(name); return true; }}
+        if (force === false) {{ self.removeClass(name); return false; }}
+        return self.toggleClass(name);
+      }},
       contains: function(name) {{ return self.hasClass(name); }},
+      replace: function(oldToken, newToken) {{
+        if (!self.hasClass(oldToken)) return false;
+        self.removeClass(oldToken);
+        self.addClass(newToken);
+        return true;
+      }},
+      item: function(index) {{
+        var cn = self.getClassName();
+        if (!cn) return null;
+        var parts = cn.split(" ");
+        var filtered = [];
+        var i = 0;
+        while (i < parts.length) {{ if (parts[i] !== "") bridgeArrayPush(filtered, parts[i]); i = i + 1; }}
+        return (index >= 0 && index < filtered.length) ? filtered[index] : null;
+      }},
+      forEach: function(cb, thisArg) {{
+        var cn = self.getClassName();
+        if (!cn) return;
+        var parts = cn.split(" ");
+        var idx = 0;
+        var i = 0;
+        while (i < parts.length) {{
+          if (parts[i] !== "") {{ cb.call(thisArg, parts[i], idx, cl); idx = idx + 1; }}
+          i = i + 1;
+        }}
+      }},
+      entries: function() {{
+        var cn = self.getClassName();
+        var arr = [];
+        if (cn) {{
+          var parts = cn.split(" ");
+          var idx = 0;
+          var i = 0;
+          while (i < parts.length) {{ if (parts[i] !== "") {{ bridgeArrayPush(arr, [idx, parts[i]]); idx = idx + 1; }} i = i + 1; }}
+        }}
+        return arr;
+      }},
+      keys: function() {{
+        var cn = self.getClassName();
+        var arr = [];
+        if (cn) {{
+          var parts = cn.split(" ");
+          var idx = 0;
+          var i = 0;
+          while (i < parts.length) {{ if (parts[i] !== "") {{ bridgeArrayPush(arr, idx); idx = idx + 1; }} i = i + 1; }}
+        }}
+        return arr;
+      }},
+      values: function() {{
+        var cn = self.getClassName();
+        var arr = [];
+        if (cn) {{
+          var parts = cn.split(" ");
+          var i = 0;
+          while (i < parts.length) {{ if (parts[i] !== "") bridgeArrayPush(arr, parts[i]); i = i + 1; }}
+        }}
+        return arr;
+      }},
       toString: function() {{ return self.getClassName(); }}
     }};
+    try {{
+      Object.defineProperty(cl, "value", {{
+        get: function() {{ return self.getClassName(); }},
+        set: function(v) {{ self.setClassName(v == null ? "" : "" + v); }}
+      }});
+      Object.defineProperty(cl, "length", {{
+        get: function() {{
+          var cn = self.getClassName();
+          if (!cn) return 0;
+          var parts = cn.split(" ");
+          var count = 0;
+          var i = 0;
+          while (i < parts.length) {{ if (parts[i] !== "") count = count + 1; i = i + 1; }}
+          return count;
+        }}
+      }});
+    }} catch (_clErr) {{}}
+    this.__bridgeClassList = cl;
+    return cl;
   }}
 }});
 Object.defineProperty(__bridgeElementProto, "tagName", {{
@@ -1261,8 +2833,78 @@ Object.defineProperty(__bridgeElementProto, "innerText", {{
   get: function() {{ return this.textContent; }},
   set: function(value) {{ this.textContent = value == null ? "" : "" + value; }}
 }});
+Object.defineProperty(__bridgeElementProto, "slot", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "slot"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "slot", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeElementProto, "assignedSlot", {{
+  get: function() {{ return null; }}
+}});
+Object.defineProperty(__bridgeElementProto, "attributes", {{
+  get: function() {{
+    return {{
+      length: 0,
+      getNamedItem: function(name) {{
+        var v = $bridge_getAttribute(this.__h, name);
+        return v === null ? null : {{ name: name, value: v, specified: true }};
+      }},
+      setNamedItem: function(_attr) {{}},
+      removeNamedItem: function(_name) {{}},
+      item: function(_index) {{ return null; }}
+    }};
+  }}
+}});
+var __cssProps = [["display","display"],["visibility","visibility"],["opacity","opacity"],
+["position","position"],["overflow","overflow"],["overflowX","overflow-x"],["overflowY","overflow-y"],
+["width","width"],["height","height"],["minWidth","min-width"],["minHeight","min-height"],
+["maxWidth","max-width"],["maxHeight","max-height"],["color","color"],
+["backgroundColor","background-color"],["backgroundImage","background-image"],
+["backgroundSize","background-size"],["backgroundPosition","background-position"],
+["backgroundRepeat","background-repeat"],["background","background"],
+["fontSize","font-size"],["fontFamily","font-family"],["fontWeight","font-weight"],
+["fontStyle","font-style"],["lineHeight","line-height"],["letterSpacing","letter-spacing"],
+["textAlign","text-align"],["textDecoration","text-decoration"],["textTransform","text-transform"],
+["textOverflow","text-overflow"],["textIndent","text-indent"],["whiteSpace","white-space"],
+["wordBreak","word-break"],["wordWrap","word-wrap"],["overflowWrap","overflow-wrap"],
+["margin","margin"],["marginTop","margin-top"],["marginRight","margin-right"],
+["marginBottom","margin-bottom"],["marginLeft","margin-left"],["padding","padding"],
+["paddingTop","padding-top"],["paddingRight","padding-right"],["paddingBottom","padding-bottom"],
+["paddingLeft","padding-left"],["border","border"],["borderTop","border-top"],
+["borderRight","border-right"],["borderBottom","border-bottom"],["borderLeft","border-left"],
+["borderWidth","border-width"],["borderStyle","border-style"],["borderColor","border-color"],
+["borderRadius","border-radius"],["borderTopLeftRadius","border-top-left-radius"],
+["borderTopRightRadius","border-top-right-radius"],["borderBottomLeftRadius","border-bottom-left-radius"],
+["borderBottomRightRadius","border-bottom-right-radius"],["outline","outline"],
+["outlineWidth","outline-width"],["outlineStyle","outline-style"],["outlineColor","outline-color"],
+["top","top"],["left","left"],["right","right"],["bottom","bottom"],
+["zIndex","z-index"],["float","float"],["cssFloat","float"],["clear","clear"],
+["transform","transform"],["transition","transition"],["animation","animation"],
+["flexDirection","flex-direction"],["flexWrap","flex-wrap"],["flex","flex"],
+["flexGrow","flex-grow"],["flexShrink","flex-shrink"],["flexBasis","flex-basis"],
+["justifyContent","justify-content"],["alignItems","align-items"],["alignSelf","align-self"],
+["alignContent","align-content"],["gap","gap"],["rowGap","row-gap"],["columnGap","column-gap"],
+["gridTemplateColumns","grid-template-columns"],["gridTemplateRows","grid-template-rows"],
+["gridColumn","grid-column"],["gridRow","grid-row"],["gridArea","grid-area"],
+["gridAutoFlow","grid-auto-flow"],["gridAutoColumns","grid-auto-columns"],
+["gridAutoRows","grid-auto-rows"],["order","order"],
+["cursor","cursor"],["pointerEvents","pointer-events"],["userSelect","user-select"],
+["boxShadow","box-shadow"],["boxSizing","box-sizing"],["content","content"],
+["listStyle","list-style"],["listStyleType","list-style-type"],
+["verticalAlign","vertical-align"],["objectFit","object-fit"],["objectPosition","object-position"],
+["resize","resize"],["appearance","appearance"],["willChange","will-change"],
+["filter","filter"],["clipPath","clip-path"],["contain","contain"],
+["touchAction","touch-action"],["overscrollBehavior","overscroll-behavior"],
+["tableLayout","table-layout"],["borderCollapse","border-collapse"],["borderSpacing","border-spacing"],
+["emptyCells","empty-cells"],["captionSide","caption-side"],
+["fontVariant","font-variant"],["textShadow","text-shadow"],
+["webkitLineClamp","webkit-line-clamp"],["webkitBoxOrient","webkit-box-orient"],
+["backdropFilter","backdrop-filter"],["isolation","isolation"],["mixBlendMode","mix-blend-mode"],
+["scrollBehavior","scroll-behavior"],["scrollMargin","scroll-margin"],["scrollPadding","scroll-padding"],
+["aspectRatio","aspect-ratio"],["inset","inset"],["columnCount","column-count"],
+["columnWidth","column-width"],["columns","columns"]];
 Object.defineProperty(__bridgeElementProto, "style", {{
   get: function() {{
+    if (this.__bridgeStyleObj) return this.__bridgeStyleObj;
     var self = this;
     var styleObj = {{
       setProperty: function(name, value) {{ return $bridge_setStyle(self.__h, name, value == null ? "" : "" + value); }},
@@ -1301,6 +2943,20 @@ Object.defineProperty(__bridgeElementProto, "style", {{
         }}
       }});
     }} catch (_styleErr) {{}}
+    var _si = 0;
+    while (_si < __cssProps.length) {{
+      (function(camel, css) {{
+        try {{
+          Object.defineProperty(styleObj, camel, {{
+            get: function() {{ return styleObj.getPropertyValue(css); }},
+            set: function(v) {{ styleObj.setProperty(css, v == null ? "" : "" + v); }},
+            configurable: true
+          }});
+        }} catch (_cpe) {{}}
+      }})(__cssProps[_si][0], __cssProps[_si][1]);
+      _si = _si + 1;
+    }}
+    this.__bridgeStyleObj = styleObj;
     return styleObj;
   }}
 }});
@@ -1468,6 +3124,55 @@ Object.defineProperty(__bridgeHTMLAnchorElementProto, "hash", {{
     try {{ var u = this.href; var i = u.indexOf("#"); return i >= 0 ? u.slice(i) : ""; }} catch(_e) {{ return ""; }}
   }}
 }});
+Object.defineProperty(__bridgeHTMLAnchorElementProto, "host", {{
+  get: function() {{
+    try {{
+      var u = this.href; var i = u.indexOf("://");
+      if (i < 0) return "";
+      var rest = u.slice(i + 3);
+      var j = rest.indexOf("/");
+      return j > 0 ? rest.slice(0, j) : rest;
+    }} catch(_e) {{ return ""; }}
+  }}
+}});
+Object.defineProperty(__bridgeHTMLAnchorElementProto, "port", {{
+  get: function() {{
+    try {{
+      var h = this.host; var i = h.indexOf(":");
+      return i > 0 ? h.slice(i + 1) : "";
+    }} catch(_e) {{ return ""; }}
+  }}
+}});
+Object.defineProperty(__bridgeHTMLAnchorElementProto, "origin", {{
+  get: function() {{
+    try {{ return this.protocol + "//" + this.host; }} catch(_e) {{ return ""; }}
+  }}
+}});
+Object.defineProperty(__bridgeHTMLAnchorElementProto, "text", {{
+  get: function() {{ return this.textContent; }},
+  set: function(value) {{ this.textContent = value == null ? "" : "" + value; }}
+}});
+__bridgeHTMLAnchorElementProto.toString = function() {{ return this.href; }};
+Object.defineProperty(__bridgeHTMLAnchorElementProto, "download", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "download"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "download", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLAnchorElementProto, "referrerPolicy", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "referrerpolicy"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "referrerpolicy", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLAnchorElementProto, "ping", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "ping"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "ping", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLAnchorElementProto, "type", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "type"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "type", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLAnchorElementProto, "hreflang", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "hreflang"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "hreflang", value == null ? "" : "" + value); }}
+}});
 var __bridgeHTMLBodyElementProto = {{}};
 __bridgeHTMLBodyElementProto.__proto__ = __bridgeHTMLElementProto;
 var __bridgeHTMLInputElementProto = {{}};
@@ -1514,8 +3219,106 @@ Object.defineProperty(__bridgeHTMLInputElementProto, "disabled", {{
     else $bridge_removeAttribute(this.__h, "disabled");
   }}
 }});
+Object.defineProperty(__bridgeHTMLInputElementProto, "required", {{
+  get: function() {{ return $bridge_hasAttribute(this.__h, "required"); }},
+  set: function(value) {{ if (value) $bridge_setAttribute(this.__h, "required", ""); else $bridge_removeAttribute(this.__h, "required"); }}
+}});
+Object.defineProperty(__bridgeHTMLInputElementProto, "readOnly", {{
+  get: function() {{ return $bridge_hasAttribute(this.__h, "readonly"); }},
+  set: function(value) {{ if (value) $bridge_setAttribute(this.__h, "readonly", ""); else $bridge_removeAttribute(this.__h, "readonly"); }}
+}});
+Object.defineProperty(__bridgeHTMLInputElementProto, "multiple", {{
+  get: function() {{ return $bridge_hasAttribute(this.__h, "multiple"); }},
+  set: function(value) {{ if (value) $bridge_setAttribute(this.__h, "multiple", ""); else $bridge_removeAttribute(this.__h, "multiple"); }}
+}});
+Object.defineProperty(__bridgeHTMLInputElementProto, "autofocus", {{
+  get: function() {{ return $bridge_hasAttribute(this.__h, "autofocus"); }},
+  set: function(value) {{ if (value) $bridge_setAttribute(this.__h, "autofocus", ""); else $bridge_removeAttribute(this.__h, "autofocus"); }}
+}});
+Object.defineProperty(__bridgeHTMLInputElementProto, "maxLength", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "maxlength"); return v === null ? -1 : (+v || -1); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "maxlength", "" + (value | 0)); }}
+}});
+Object.defineProperty(__bridgeHTMLInputElementProto, "minLength", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "minlength"); return v === null ? -1 : (+v || -1); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "minlength", "" + (value | 0)); }}
+}});
+Object.defineProperty(__bridgeHTMLInputElementProto, "min", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "min"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "min", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLInputElementProto, "max", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "max"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "max", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLInputElementProto, "step", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "step"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "step", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLInputElementProto, "pattern", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "pattern"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "pattern", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLInputElementProto, "size", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "size"); return v === null ? 20 : (+v || 20); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "size", "" + (value | 0)); }}
+}});
+Object.defineProperty(__bridgeHTMLInputElementProto, "autocomplete", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "autocomplete"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "autocomplete", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLInputElementProto, "defaultValue", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "value"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "value", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLInputElementProto, "form", {{
+  get: function() {{
+    var n = this.parentNode;
+    while (n) {{
+      if ($bridge_isElement(n.__h) && ($bridge_getTagName(n.__h) || "").toLowerCase() === "form") return n;
+      n = n.parentNode;
+    }}
+    return null;
+  }}
+}});
+Object.defineProperty(__bridgeHTMLInputElementProto, "selectionStart", {{
+  get: function() {{ return 0; }}, set: function(_v) {{}}
+}});
+Object.defineProperty(__bridgeHTMLInputElementProto, "selectionEnd", {{
+  get: function() {{ return 0; }}, set: function(_v) {{}}
+}});
+__bridgeHTMLInputElementProto.select = function() {{}};
+__bridgeHTMLInputElementProto.setSelectionRange = function(_start, _end, _dir) {{}};
+__bridgeHTMLInputElementProto.checkValidity = function() {{ return true; }};
+__bridgeHTMLInputElementProto.reportValidity = function() {{ return true; }};
+__bridgeHTMLInputElementProto.setCustomValidity = function(_msg) {{}};
 var __bridgeHTMLCanvasElementProto = {{}};
 __bridgeHTMLCanvasElementProto.__proto__ = __bridgeHTMLElementProto;
+__bridgeHTMLCanvasElementProto.getContext = function(type) {{
+  if (type === "2d") {{
+    if (this.__ctx) return this.__ctx;
+    var ctx = $bc_cvs_getContext(this.__h);
+    this.__ctx = ctx;
+    return ctx;
+  }}
+  return null;
+}};
+__bridgeHTMLCanvasElementProto.toDataURL = function() {{ return "data:,"; }};
+__bridgeHTMLCanvasElementProto.toBlob = function(cb) {{ if (cb) cb(null); }};
+Object.defineProperty(__bridgeHTMLCanvasElementProto, "width", {{
+  get: function() {{
+    var v = $bridge_getAttribute(this.__h, "width");
+    return v === null ? 300 : (+v || 300);
+  }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "width", "" + (value | 0)); }}
+}});
+Object.defineProperty(__bridgeHTMLCanvasElementProto, "height", {{
+  get: function() {{
+    var v = $bridge_getAttribute(this.__h, "height");
+    return v === null ? 150 : (+v || 150);
+  }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "height", "" + (value | 0)); }}
+}});
 var __bridgeHTMLImageElementProto = {{}};
 __bridgeHTMLImageElementProto.__proto__ = __bridgeHTMLElementProto;
 Object.defineProperty(__bridgeHTMLImageElementProto, "src", {{
@@ -1555,6 +3358,38 @@ Object.defineProperty(__bridgeHTMLImageElementProto, "naturalHeight", {{
 Object.defineProperty(__bridgeHTMLImageElementProto, "complete", {{
   get: function() {{ return true; }}
 }});
+Object.defineProperty(__bridgeHTMLImageElementProto, "crossOrigin", {{
+  get: function() {{ return $bridge_getAttribute(this.__h, "crossorigin"); }},
+  set: function(value) {{ if (value === null) $bridge_removeAttribute(this.__h, "crossorigin"); else $bridge_setAttribute(this.__h, "crossorigin", "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLImageElementProto, "loading", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "loading"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "loading", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLImageElementProto, "decoding", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "decoding"); return v === null ? "auto" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "decoding", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLImageElementProto, "currentSrc", {{
+  get: function() {{ return this.src; }}
+}});
+Object.defineProperty(__bridgeHTMLImageElementProto, "srcset", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "srcset"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "srcset", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLImageElementProto, "sizes", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "sizes"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "sizes", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLImageElementProto, "useMap", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "usemap"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "usemap", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLImageElementProto, "isMap", {{
+  get: function() {{ return $bridge_hasAttribute(this.__h, "ismap"); }},
+  set: function(value) {{ if (value) $bridge_setAttribute(this.__h, "ismap", ""); else $bridge_removeAttribute(this.__h, "ismap"); }}
+}});
+__bridgeHTMLImageElementProto.decode = function() {{ return undefined; }};
 var __bridgeHTMLButtonElementProto = {{}};
 __bridgeHTMLButtonElementProto.__proto__ = __bridgeHTMLElementProto;
 Object.defineProperty(__bridgeHTMLButtonElementProto, "disabled", {{
@@ -1578,6 +3413,30 @@ Object.defineProperty(__bridgeHTMLButtonElementProto, "value", {{
   }},
   set: function(value) {{ $bridge_setAttribute(this.__h, "value", value == null ? "" : "" + value); }}
 }});
+Object.defineProperty(__bridgeHTMLButtonElementProto, "type", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "type"); return v === null ? "submit" : ("" + v).toLowerCase(); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "type", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLButtonElementProto, "form", {{
+  get: function() {{
+    var n = this.parentNode;
+    while (n) {{
+      if ($bridge_isElement(n.__h) && ($bridge_getTagName(n.__h) || "").toLowerCase() === "form") return n;
+      n = n.parentNode;
+    }}
+    return null;
+  }}
+}});
+Object.defineProperty(__bridgeHTMLButtonElementProto, "formAction", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "formaction"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "formaction", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLButtonElementProto, "formMethod", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "formmethod"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "formmethod", value == null ? "" : "" + value); }}
+}});
+__bridgeHTMLButtonElementProto.checkValidity = function() {{ return true; }};
+__bridgeHTMLButtonElementProto.reportValidity = function() {{ return true; }};
 var __bridgeHTMLFormElementProto = {{}};
 __bridgeHTMLFormElementProto.__proto__ = __bridgeHTMLElementProto;
 Object.defineProperty(__bridgeHTMLFormElementProto, "action", {{
@@ -1619,6 +3478,40 @@ Object.defineProperty(__bridgeHTMLFormElementProto, "elements", {{
 }});
 __bridgeHTMLFormElementProto.submit = function() {{}};
 __bridgeHTMLFormElementProto.reset = function() {{}};
+__bridgeHTMLFormElementProto.requestSubmit = function(_submitter) {{}};
+__bridgeHTMLFormElementProto.checkValidity = function() {{ return true; }};
+__bridgeHTMLFormElementProto.reportValidity = function() {{ return true; }};
+Object.defineProperty(__bridgeHTMLFormElementProto, "enctype", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "enctype"); return v === null ? "application/x-www-form-urlencoded" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "enctype", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLFormElementProto, "encoding", {{
+  get: function() {{ return this.enctype; }},
+  set: function(value) {{ this.enctype = value; }}
+}});
+Object.defineProperty(__bridgeHTMLFormElementProto, "acceptCharset", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "accept-charset"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "accept-charset", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLFormElementProto, "autocomplete", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "autocomplete"); return v === null ? "on" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "autocomplete", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLFormElementProto, "noValidate", {{
+  get: function() {{ return $bridge_hasAttribute(this.__h, "novalidate"); }},
+  set: function(value) {{ if (value) $bridge_setAttribute(this.__h, "novalidate", ""); else $bridge_removeAttribute(this.__h, "novalidate"); }}
+}});
+Object.defineProperty(__bridgeHTMLFormElementProto, "target", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "target"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "target", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLFormElementProto, "name", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "name"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "name", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLFormElementProto, "length", {{
+  get: function() {{ return this.elements.length; }}
+}});
 var __bridgeHTMLSelectElementProto = {{}};
 __bridgeHTMLSelectElementProto.__proto__ = __bridgeHTMLElementProto;
 Object.defineProperty(__bridgeHTMLSelectElementProto, "value", {{
@@ -1649,6 +3542,43 @@ Object.defineProperty(__bridgeHTMLSelectElementProto, "name", {{
   }},
   set: function(value) {{ $bridge_setAttribute(this.__h, "name", value == null ? "" : "" + value); }}
 }});
+Object.defineProperty(__bridgeHTMLSelectElementProto, "multiple", {{
+  get: function() {{ return $bridge_hasAttribute(this.__h, "multiple"); }},
+  set: function(value) {{ if (value) $bridge_setAttribute(this.__h, "multiple", ""); else $bridge_removeAttribute(this.__h, "multiple"); }}
+}});
+Object.defineProperty(__bridgeHTMLSelectElementProto, "length", {{
+  get: function() {{ return this.options.length; }}
+}});
+Object.defineProperty(__bridgeHTMLSelectElementProto, "type", {{
+  get: function() {{ return this.multiple ? "select-multiple" : "select-one"; }}
+}});
+Object.defineProperty(__bridgeHTMLSelectElementProto, "selectedOptions", {{
+  get: function() {{
+    var opts = this.options;
+    var selected = [];
+    var i = 0;
+    while (i < opts.length) {{ if (opts[i].selected) bridgeArrayPush(selected, opts[i]); i = i + 1; }}
+    return selected;
+  }}
+}});
+Object.defineProperty(__bridgeHTMLSelectElementProto, "required", {{
+  get: function() {{ return $bridge_hasAttribute(this.__h, "required"); }},
+  set: function(value) {{ if (value) $bridge_setAttribute(this.__h, "required", ""); else $bridge_removeAttribute(this.__h, "required"); }}
+}});
+__bridgeHTMLSelectElementProto.add = function(element, before) {{
+  if (before) this.insertBefore(element, before);
+  else this.appendChild(element);
+}};
+__bridgeHTMLSelectElementProto.remove = function(index) {{
+  var opts = this.options;
+  if (index >= 0 && index < opts.length) this.removeChild(opts[index]);
+}};
+__bridgeHTMLSelectElementProto.item = function(index) {{
+  var opts = this.options;
+  return (index >= 0 && index < opts.length) ? opts[index] : null;
+}};
+__bridgeHTMLSelectElementProto.checkValidity = function() {{ return true; }};
+__bridgeHTMLSelectElementProto.reportValidity = function() {{ return true; }};
 var __bridgeHTMLOptionElementProto = {{}};
 __bridgeHTMLOptionElementProto.__proto__ = __bridgeHTMLElementProto;
 Object.defineProperty(__bridgeHTMLOptionElementProto, "value", {{
@@ -1675,6 +3605,34 @@ Object.defineProperty(__bridgeHTMLOptionElementProto, "label", {{
     return v === null ? this.textContent : ("" + v);
   }},
   set: function(value) {{ $bridge_setAttribute(this.__h, "label", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLOptionElementProto, "index", {{
+  get: function() {{
+    var parent = this.parentNode;
+    if (!parent) return 0;
+    var opts = bridgeCollectMatches(parent, "option", false);
+    var i = 0;
+    while (i < opts.length) {{ if (opts[i].__h === this.__h) return i; i = i + 1; }}
+    return 0;
+  }}
+}});
+Object.defineProperty(__bridgeHTMLOptionElementProto, "disabled", {{
+  get: function() {{ return $bridge_hasAttribute(this.__h, "disabled"); }},
+  set: function(value) {{ if (value) $bridge_setAttribute(this.__h, "disabled", ""); else $bridge_removeAttribute(this.__h, "disabled"); }}
+}});
+Object.defineProperty(__bridgeHTMLOptionElementProto, "defaultSelected", {{
+  get: function() {{ return $bridge_hasAttribute(this.__h, "selected"); }},
+  set: function(value) {{ if (value) $bridge_setAttribute(this.__h, "selected", ""); else $bridge_removeAttribute(this.__h, "selected"); }}
+}});
+Object.defineProperty(__bridgeHTMLOptionElementProto, "form", {{
+  get: function() {{
+    var n = this.parentNode;
+    while (n) {{
+      if ($bridge_isElement(n.__h) && ($bridge_getTagName(n.__h) || "").toLowerCase() === "form") return n;
+      n = n.parentNode;
+    }}
+    return null;
+  }}
 }});
 var __bridgeHTMLTextAreaElementProto = {{}};
 __bridgeHTMLTextAreaElementProto.__proto__ = __bridgeHTMLElementProto;
@@ -1721,11 +3679,134 @@ Object.defineProperty(__bridgeHTMLTextAreaElementProto, "name", {{
   }},
   set: function(value) {{ $bridge_setAttribute(this.__h, "name", value == null ? "" : "" + value); }}
 }});
+Object.defineProperty(__bridgeHTMLTextAreaElementProto, "readOnly", {{
+  get: function() {{ return $bridge_hasAttribute(this.__h, "readonly"); }},
+  set: function(value) {{ if (value) $bridge_setAttribute(this.__h, "readonly", ""); else $bridge_removeAttribute(this.__h, "readonly"); }}
+}});
+Object.defineProperty(__bridgeHTMLTextAreaElementProto, "required", {{
+  get: function() {{ return $bridge_hasAttribute(this.__h, "required"); }},
+  set: function(value) {{ if (value) $bridge_setAttribute(this.__h, "required", ""); else $bridge_removeAttribute(this.__h, "required"); }}
+}});
+Object.defineProperty(__bridgeHTMLTextAreaElementProto, "maxLength", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "maxlength"); return v === null ? -1 : (+v || -1); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "maxlength", "" + (value | 0)); }}
+}});
+Object.defineProperty(__bridgeHTMLTextAreaElementProto, "defaultValue", {{
+  get: function() {{ return this.textContent; }},
+  set: function(value) {{ this.textContent = value == null ? "" : "" + value; }}
+}});
+Object.defineProperty(__bridgeHTMLTextAreaElementProto, "wrap", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "wrap"); return v === null ? "soft" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "wrap", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLTextAreaElementProto, "form", {{
+  get: function() {{
+    var n = this.parentNode;
+    while (n) {{
+      if ($bridge_isElement(n.__h) && ($bridge_getTagName(n.__h) || "").toLowerCase() === "form") return n;
+      n = n.parentNode;
+    }}
+    return null;
+  }}
+}});
+Object.defineProperty(__bridgeHTMLTextAreaElementProto, "selectionStart", {{
+  get: function() {{ return 0; }}, set: function(_v) {{}}
+}});
+Object.defineProperty(__bridgeHTMLTextAreaElementProto, "selectionEnd", {{
+  get: function() {{ return 0; }}, set: function(_v) {{}}
+}});
+__bridgeHTMLTextAreaElementProto.select = function() {{}};
+__bridgeHTMLTextAreaElementProto.setSelectionRange = function(_start, _end, _dir) {{}};
+__bridgeHTMLTextAreaElementProto.checkValidity = function() {{ return true; }};
+__bridgeHTMLTextAreaElementProto.reportValidity = function() {{ return true; }};
 var __bridgeHTMLTableElementProto = {{}};
 __bridgeHTMLTableElementProto.__proto__ = __bridgeHTMLElementProto;
 Object.defineProperty(__bridgeHTMLTableElementProto, "rows", {{
   get: function() {{ return bridgeCollectMatches(this, "tr", false); }}
 }});
+Object.defineProperty(__bridgeHTMLTableElementProto, "tBodies", {{
+  get: function() {{ return bridgeCollectMatches(this, "tbody", false); }}
+}});
+Object.defineProperty(__bridgeHTMLTableElementProto, "tHead", {{
+  get: function() {{ return bridgeFirstMatch(this, "thead", false); }},
+  set: function(_v) {{}}
+}});
+Object.defineProperty(__bridgeHTMLTableElementProto, "tFoot", {{
+  get: function() {{ return bridgeFirstMatch(this, "tfoot", false); }},
+  set: function(_v) {{}}
+}});
+Object.defineProperty(__bridgeHTMLTableElementProto, "caption", {{
+  get: function() {{ return bridgeFirstMatch(this, "caption", false); }},
+  set: function(_v) {{}}
+}});
+__bridgeHTMLTableElementProto.createTHead = function() {{
+  var existing = bridgeFirstMatch(this, "thead", false);
+  if (existing) return existing;
+  var thead = bridgeWrapNode($bridge_createElement("thead"), bridgeProtoForTag("thead"));
+  var first = this.getFirstChild();
+  if (first) this.insertBefore(thead, first);
+  else this.appendChild(thead);
+  return thead;
+}};
+__bridgeHTMLTableElementProto.createTBody = function() {{
+  var tbody = bridgeWrapNode($bridge_createElement("tbody"), bridgeProtoForTag("tbody"));
+  this.appendChild(tbody);
+  return tbody;
+}};
+__bridgeHTMLTableElementProto.createTFoot = function() {{
+  var existing = bridgeFirstMatch(this, "tfoot", false);
+  if (existing) return existing;
+  var tfoot = bridgeWrapNode($bridge_createElement("tfoot"), bridgeProtoForTag("tfoot"));
+  this.appendChild(tfoot);
+  return tfoot;
+}};
+__bridgeHTMLTableElementProto.createCaption = function() {{
+  var existing = bridgeFirstMatch(this, "caption", false);
+  if (existing) return existing;
+  var caption = bridgeWrapNode($bridge_createElement("caption"), bridgeProtoForTag("caption"));
+  var first = this.getFirstChild();
+  if (first) this.insertBefore(caption, first);
+  else this.appendChild(caption);
+  return caption;
+}};
+__bridgeHTMLTableElementProto.insertRow = function(index) {{
+  var row = bridgeWrapNode($bridge_createElement("tr"), bridgeProtoForTag("tr"));
+  var rows = this.rows;
+  if (index === undefined || index < 0 || index >= rows.length) {{
+    var tbody = bridgeFirstMatch(this, "tbody", false);
+    if (!tbody) {{
+      tbody = bridgeWrapNode($bridge_createElement("tbody"), bridgeProtoForTag("tbody"));
+      this.appendChild(tbody);
+    }}
+    tbody.appendChild(row);
+  }} else {{
+    var ref = rows[index];
+    var p = ref.parentNode;
+    if (p) p.insertBefore(row, ref);
+    else this.appendChild(row);
+  }}
+  return row;
+}};
+__bridgeHTMLTableElementProto.deleteRow = function(index) {{
+  var rows = this.rows;
+  if (index >= 0 && index < rows.length) {{
+    var row = rows[index];
+    var p = row.parentNode;
+    if (p) p.removeChild(row);
+  }}
+}};
+__bridgeHTMLTableElementProto.deleteCaption = function() {{
+  var c = bridgeFirstMatch(this, "caption", false);
+  if (c) this.removeChild(c);
+}};
+__bridgeHTMLTableElementProto.deleteTHead = function() {{
+  var h = bridgeFirstMatch(this, "thead", false);
+  if (h) this.removeChild(h);
+}};
+__bridgeHTMLTableElementProto.deleteTFoot = function() {{
+  var f = bridgeFirstMatch(this, "tfoot", false);
+  if (f) this.removeChild(f);
+}};
 var __bridgeHTMLTableRowElementProto = {{}};
 __bridgeHTMLTableRowElementProto.__proto__ = __bridgeHTMLElementProto;
 Object.defineProperty(__bridgeHTMLTableRowElementProto, "cells", {{
@@ -1743,8 +3824,42 @@ Object.defineProperty(__bridgeHTMLTableRowElementProto, "cells", {{
   }}
 }});
 Object.defineProperty(__bridgeHTMLTableRowElementProto, "rowIndex", {{
-  get: function() {{ return -1; }}
+  get: function() {{
+    var table = this.parentNode;
+    if (!table) return -1;
+    var parentTag = ($bridge_getTagName(table.__h) || "").toLowerCase();
+    if (parentTag === "thead" || parentTag === "tbody" || parentTag === "tfoot") table = table.parentNode;
+    if (!table) return -1;
+    var rows = bridgeCollectMatches(table, "tr", false);
+    var i = 0;
+    while (i < rows.length) {{ if (rows[i].__h === this.__h) return i; i = i + 1; }}
+    return -1;
+  }}
 }});
+Object.defineProperty(__bridgeHTMLTableRowElementProto, "sectionRowIndex", {{
+  get: function() {{
+    var section = this.parentNode;
+    if (!section) return -1;
+    var rows = bridgeCollectMatches(section, "tr", false);
+    var i = 0;
+    while (i < rows.length) {{ if (rows[i].__h === this.__h) return i; i = i + 1; }}
+    return -1;
+  }}
+}});
+__bridgeHTMLTableRowElementProto.insertCell = function(index) {{
+  var cell = bridgeWrapNode($bridge_createElement("td"), bridgeProtoForTag("td"));
+  var cells = this.cells;
+  if (index === undefined || index < 0 || index >= cells.length) {{
+    this.appendChild(cell);
+  }} else {{
+    this.insertBefore(cell, cells[index]);
+  }}
+  return cell;
+}};
+__bridgeHTMLTableRowElementProto.deleteCell = function(index) {{
+  var cells = this.cells;
+  if (index >= 0 && index < cells.length) this.removeChild(cells[index]);
+}};
 var __bridgeHTMLTableCellElementProto = {{}};
 __bridgeHTMLTableCellElementProto.__proto__ = __bridgeHTMLElementProto;
 Object.defineProperty(__bridgeHTMLTableCellElementProto, "colSpan", {{
@@ -1760,6 +3875,32 @@ Object.defineProperty(__bridgeHTMLTableCellElementProto, "rowSpan", {{
     return v === null ? 1 : (+v || 1);
   }},
   set: function(value) {{ $bridge_setAttribute(this.__h, "rowspan", "" + (value | 0)); }}
+}});
+Object.defineProperty(__bridgeHTMLTableCellElementProto, "cellIndex", {{
+  get: function() {{
+    var row = this.parentNode;
+    if (!row) return -1;
+    var cells = [];
+    var c = bridgeWrapNode($bridge_firstChild(row.__h), __bridgeNodeProto);
+    while (c) {{
+      if ($bridge_isElement(c.__h)) {{
+        var ct = ($bridge_getTagName(c.__h) || "").toLowerCase();
+        if (ct === "td" || ct === "th") bridgeArrayPush(cells, c);
+      }}
+      c = bridgeWrapNode($bridge_nextSibling(c.__h), __bridgeNodeProto);
+    }}
+    var i = 0;
+    while (i < cells.length) {{ if (cells[i].__h === this.__h) return i; i = i + 1; }}
+    return -1;
+  }}
+}});
+Object.defineProperty(__bridgeHTMLTableCellElementProto, "headers", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "headers"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "headers", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLTableCellElementProto, "scope", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "scope"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "scope", value == null ? "" : "" + value); }}
 }});
 var __bridgeHTMLLabelElementProto = {{}};
 __bridgeHTMLLabelElementProto.__proto__ = __bridgeHTMLElementProto;
@@ -1791,6 +3932,255 @@ Object.defineProperty(__bridgeCommentProto, "data", {{
   set: function(value) {{ $bridge_setTextContent(this.__h, value == null ? "" : "" + value); }}
 }});
 
+var __bridgeHTMLParagraphElementProto = {{}};
+__bridgeHTMLParagraphElementProto.__proto__ = __bridgeHTMLElementProto;
+var __bridgeHTMLHeadingElementProto = {{}};
+__bridgeHTMLHeadingElementProto.__proto__ = __bridgeHTMLElementProto;
+var __bridgeHTMLUListElementProto = {{}};
+__bridgeHTMLUListElementProto.__proto__ = __bridgeHTMLElementProto;
+var __bridgeHTMLOListElementProto = {{}};
+__bridgeHTMLOListElementProto.__proto__ = __bridgeHTMLElementProto;
+Object.defineProperty(__bridgeHTMLOListElementProto, "start", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "start"); return v === null ? 1 : (+v || 1); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "start", "" + (value | 0)); }}
+}});
+Object.defineProperty(__bridgeHTMLOListElementProto, "reversed", {{
+  get: function() {{ return $bridge_hasAttribute(this.__h, "reversed"); }},
+  set: function(value) {{ if (value) $bridge_setAttribute(this.__h, "reversed", ""); else $bridge_removeAttribute(this.__h, "reversed"); }}
+}});
+var __bridgeHTMLLIElementProto = {{}};
+__bridgeHTMLLIElementProto.__proto__ = __bridgeHTMLElementProto;
+Object.defineProperty(__bridgeHTMLLIElementProto, "value", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "value"); return v === null ? 0 : (+v || 0); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "value", "" + (value | 0)); }}
+}});
+var __bridgeHTMLPreElementProto = {{}};
+__bridgeHTMLPreElementProto.__proto__ = __bridgeHTMLElementProto;
+var __bridgeHTMLHRElementProto = {{}};
+__bridgeHTMLHRElementProto.__proto__ = __bridgeHTMLElementProto;
+var __bridgeHTMLBRElementProto = {{}};
+__bridgeHTMLBRElementProto.__proto__ = __bridgeHTMLElementProto;
+var __bridgeHTMLQuoteElementProto = {{}};
+__bridgeHTMLQuoteElementProto.__proto__ = __bridgeHTMLElementProto;
+Object.defineProperty(__bridgeHTMLQuoteElementProto, "cite", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "cite"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "cite", value == null ? "" : "" + value); }}
+}});
+
+var __bridgeHTMLMediaElementProto = {{}};
+__bridgeHTMLMediaElementProto.__proto__ = __bridgeHTMLElementProto;
+Object.defineProperty(__bridgeHTMLMediaElementProto, "src", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "src"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "src", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLMediaElementProto, "currentTime", {{
+  get: function() {{ return 0; }}, set: function(_v) {{}}
+}});
+Object.defineProperty(__bridgeHTMLMediaElementProto, "duration", {{
+  get: function() {{ return 0; }}
+}});
+Object.defineProperty(__bridgeHTMLMediaElementProto, "paused", {{
+  get: function() {{ return true; }}
+}});
+Object.defineProperty(__bridgeHTMLMediaElementProto, "ended", {{
+  get: function() {{ return false; }}
+}});
+Object.defineProperty(__bridgeHTMLMediaElementProto, "volume", {{
+  get: function() {{ return 1; }}, set: function(_v) {{}}
+}});
+Object.defineProperty(__bridgeHTMLMediaElementProto, "muted", {{
+  get: function() {{ return $bridge_hasAttribute(this.__h, "muted"); }},
+  set: function(value) {{ if (value) $bridge_setAttribute(this.__h, "muted", ""); else $bridge_removeAttribute(this.__h, "muted"); }}
+}});
+Object.defineProperty(__bridgeHTMLMediaElementProto, "autoplay", {{
+  get: function() {{ return $bridge_hasAttribute(this.__h, "autoplay"); }},
+  set: function(value) {{ if (value) $bridge_setAttribute(this.__h, "autoplay", ""); else $bridge_removeAttribute(this.__h, "autoplay"); }}
+}});
+Object.defineProperty(__bridgeHTMLMediaElementProto, "loop", {{
+  get: function() {{ return $bridge_hasAttribute(this.__h, "loop"); }},
+  set: function(value) {{ if (value) $bridge_setAttribute(this.__h, "loop", ""); else $bridge_removeAttribute(this.__h, "loop"); }}
+}});
+Object.defineProperty(__bridgeHTMLMediaElementProto, "controls", {{
+  get: function() {{ return $bridge_hasAttribute(this.__h, "controls"); }},
+  set: function(value) {{ if (value) $bridge_setAttribute(this.__h, "controls", ""); else $bridge_removeAttribute(this.__h, "controls"); }}
+}});
+Object.defineProperty(__bridgeHTMLMediaElementProto, "preload", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "preload"); return v === null ? "auto" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "preload", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLMediaElementProto, "readyState", {{
+  get: function() {{ return 0; }}
+}});
+Object.defineProperty(__bridgeHTMLMediaElementProto, "networkState", {{
+  get: function() {{ return 0; }}
+}});
+__bridgeHTMLMediaElementProto.play = function() {{ return undefined; }};
+__bridgeHTMLMediaElementProto.pause = function() {{}};
+__bridgeHTMLMediaElementProto.load = function() {{}};
+__bridgeHTMLMediaElementProto.canPlayType = function(_type) {{ return ""; }};
+
+var __bridgeHTMLVideoElementProto = {{}};
+__bridgeHTMLVideoElementProto.__proto__ = __bridgeHTMLMediaElementProto;
+Object.defineProperty(__bridgeHTMLVideoElementProto, "width", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "width"); return v === null ? 0 : (+v || 0); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "width", "" + (value | 0)); }}
+}});
+Object.defineProperty(__bridgeHTMLVideoElementProto, "height", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "height"); return v === null ? 0 : (+v || 0); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "height", "" + (value | 0)); }}
+}});
+Object.defineProperty(__bridgeHTMLVideoElementProto, "videoWidth", {{ get: function() {{ return 0; }} }});
+Object.defineProperty(__bridgeHTMLVideoElementProto, "videoHeight", {{ get: function() {{ return 0; }} }});
+Object.defineProperty(__bridgeHTMLVideoElementProto, "poster", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "poster"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "poster", value == null ? "" : "" + value); }}
+}});
+
+var __bridgeHTMLAudioElementProto = {{}};
+__bridgeHTMLAudioElementProto.__proto__ = __bridgeHTMLMediaElementProto;
+
+var __bridgeHTMLSourceElementProto = {{}};
+__bridgeHTMLSourceElementProto.__proto__ = __bridgeHTMLElementProto;
+Object.defineProperty(__bridgeHTMLSourceElementProto, "src", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "src"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "src", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLSourceElementProto, "type", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "type"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "type", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLSourceElementProto, "media", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "media"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "media", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLSourceElementProto, "srcset", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "srcset"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "srcset", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLSourceElementProto, "sizes", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "sizes"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "sizes", value == null ? "" : "" + value); }}
+}});
+
+var __bridgeHTMLIFrameElementProto = {{}};
+__bridgeHTMLIFrameElementProto.__proto__ = __bridgeHTMLElementProto;
+Object.defineProperty(__bridgeHTMLIFrameElementProto, "src", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "src"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "src", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLIFrameElementProto, "name", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "name"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "name", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLIFrameElementProto, "sandbox", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "sandbox"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "sandbox", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLIFrameElementProto, "width", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "width"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "width", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLIFrameElementProto, "height", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "height"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "height", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLIFrameElementProto, "contentWindow", {{ get: function() {{ return null; }} }});
+Object.defineProperty(__bridgeHTMLIFrameElementProto, "contentDocument", {{ get: function() {{ return null; }} }});
+
+var __bridgeHTMLStyleElementProto = {{}};
+__bridgeHTMLStyleElementProto.__proto__ = __bridgeHTMLElementProto;
+Object.defineProperty(__bridgeHTMLStyleElementProto, "type", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "type"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "type", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLStyleElementProto, "media", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "media"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "media", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLStyleElementProto, "sheet", {{ get: function() {{ return null; }} }});
+
+var __bridgeHTMLScriptElementProto = {{}};
+__bridgeHTMLScriptElementProto.__proto__ = __bridgeHTMLElementProto;
+Object.defineProperty(__bridgeHTMLScriptElementProto, "src", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "src"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "src", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLScriptElementProto, "type", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "type"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "type", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLScriptElementProto, "async", {{
+  get: function() {{ return $bridge_hasAttribute(this.__h, "async"); }},
+  set: function(value) {{ if (value) $bridge_setAttribute(this.__h, "async", ""); else $bridge_removeAttribute(this.__h, "async"); }}
+}});
+Object.defineProperty(__bridgeHTMLScriptElementProto, "defer", {{
+  get: function() {{ return $bridge_hasAttribute(this.__h, "defer"); }},
+  set: function(value) {{ if (value) $bridge_setAttribute(this.__h, "defer", ""); else $bridge_removeAttribute(this.__h, "defer"); }}
+}});
+Object.defineProperty(__bridgeHTMLScriptElementProto, "crossOrigin", {{
+  get: function() {{ return $bridge_getAttribute(this.__h, "crossorigin"); }},
+  set: function(value) {{ if (value === null) $bridge_removeAttribute(this.__h, "crossorigin"); else $bridge_setAttribute(this.__h, "crossorigin", "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLScriptElementProto, "integrity", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "integrity"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "integrity", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLScriptElementProto, "noModule", {{
+  get: function() {{ return $bridge_hasAttribute(this.__h, "nomodule"); }},
+  set: function(value) {{ if (value) $bridge_setAttribute(this.__h, "nomodule", ""); else $bridge_removeAttribute(this.__h, "nomodule"); }}
+}});
+Object.defineProperty(__bridgeHTMLScriptElementProto, "text", {{
+  get: function() {{ return this.textContent; }},
+  set: function(value) {{ this.textContent = value == null ? "" : "" + value; }}
+}});
+
+var __bridgeHTMLLinkElementProto = {{}};
+__bridgeHTMLLinkElementProto.__proto__ = __bridgeHTMLElementProto;
+Object.defineProperty(__bridgeHTMLLinkElementProto, "href", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "href"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "href", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLLinkElementProto, "rel", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "rel"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "rel", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLLinkElementProto, "type", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "type"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "type", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLLinkElementProto, "media", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "media"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "media", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLLinkElementProto, "crossOrigin", {{
+  get: function() {{ return $bridge_getAttribute(this.__h, "crossorigin"); }},
+  set: function(value) {{ if (value === null) $bridge_removeAttribute(this.__h, "crossorigin"); else $bridge_setAttribute(this.__h, "crossorigin", "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLLinkElementProto, "integrity", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "integrity"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "integrity", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLLinkElementProto, "sheet", {{ get: function() {{ return null; }} }});
+
+var __bridgeHTMLMetaElementProto = {{}};
+__bridgeHTMLMetaElementProto.__proto__ = __bridgeHTMLElementProto;
+Object.defineProperty(__bridgeHTMLMetaElementProto, "content", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "content"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "content", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLMetaElementProto, "name", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "name"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "name", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLMetaElementProto, "httpEquiv", {{
+  get: function() {{ var v = $bridge_getAttribute(this.__h, "http-equiv"); return v === null ? "" : ("" + v); }},
+  set: function(value) {{ $bridge_setAttribute(this.__h, "http-equiv", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLMetaElementProto, "charset", {{
+  get: function() {{ return $bridge_getAttribute(this.__h, "charset"); }},
+  set: function(value) {{ if (value === null) $bridge_removeAttribute(this.__h, "charset"); else $bridge_setAttribute(this.__h, "charset", "" + value); }}
+}});
+
 function bridgeProtoForTag(tag) {{
   var t = (tag || "").toLowerCase();
   if (t === "div") return __bridgeHTMLDivElementProto;
@@ -1809,6 +4199,23 @@ function bridgeProtoForTag(tag) {{
   if (t === "tr") return __bridgeHTMLTableRowElementProto;
   if (t === "td" || t === "th") return __bridgeHTMLTableCellElementProto;
   if (t === "label") return __bridgeHTMLLabelElementProto;
+  if (t === "p") return __bridgeHTMLParagraphElementProto;
+  if (t === "h1" || t === "h2" || t === "h3" || t === "h4" || t === "h5" || t === "h6") return __bridgeHTMLHeadingElementProto;
+  if (t === "ul") return __bridgeHTMLUListElementProto;
+  if (t === "ol") return __bridgeHTMLOListElementProto;
+  if (t === "li") return __bridgeHTMLLIElementProto;
+  if (t === "pre") return __bridgeHTMLPreElementProto;
+  if (t === "hr") return __bridgeHTMLHRElementProto;
+  if (t === "br") return __bridgeHTMLBRElementProto;
+  if (t === "blockquote" || t === "q") return __bridgeHTMLQuoteElementProto;
+  if (t === "video") return __bridgeHTMLVideoElementProto;
+  if (t === "audio") return __bridgeHTMLAudioElementProto;
+  if (t === "source") return __bridgeHTMLSourceElementProto;
+  if (t === "iframe") return __bridgeHTMLIFrameElementProto;
+  if (t === "style") return __bridgeHTMLStyleElementProto;
+  if (t === "script") return __bridgeHTMLScriptElementProto;
+  if (t === "link") return __bridgeHTMLLinkElementProto;
+  if (t === "meta") return __bridgeHTMLMetaElementProto;
   return __bridgeHTMLElementProto;
 }}
 
@@ -2090,6 +4497,101 @@ __bridgeDocumentProto.implementation = {{
     return document;
   }}
 }};
+Object.defineProperty(__bridgeDocumentProto, "forms", {{
+  get: function() {{
+    var root = bridgeDocumentRoot(this);
+    return root ? bridgeCollectMatches(root, "form", true) : [];
+  }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "images", {{
+  get: function() {{
+    var root = bridgeDocumentRoot(this);
+    return root ? bridgeCollectMatches(root, "img", true) : [];
+  }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "links", {{
+  get: function() {{
+    var root = bridgeDocumentRoot(this);
+    return root ? bridgeCollectMatches(root, "a", true) : [];
+  }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "scripts", {{
+  get: function() {{
+    var root = bridgeDocumentRoot(this);
+    return root ? bridgeCollectMatches(root, "script", true) : [];
+  }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "anchors", {{
+  get: function() {{
+    var root = bridgeDocumentRoot(this);
+    return root ? bridgeCollectMatches(root, "a", true) : [];
+  }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "URL", {{
+  get: function() {{ return (window.location && window.location.href) || ""; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "documentURI", {{
+  get: function() {{ return (window.location && window.location.href) || ""; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "domain", {{
+  get: function() {{ return (window.location && window.location.hostname) || ""; }},
+  set: function(_v) {{}}
+}});
+Object.defineProperty(__bridgeDocumentProto, "referrer", {{
+  get: function() {{ return ""; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "lastModified", {{
+  get: function() {{ return ""; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "location", {{
+  get: function() {{ return window.location; }},
+  set: function(v) {{ if (window.location) window.location.href = v; }}
+}});
+__bridgeDocumentProto.adoptNode = function(node) {{ return node; }};
+__bridgeDocumentProto.importNode = function(node, deep) {{
+  if (node && node.cloneNode) return node.cloneNode(!!deep);
+  return node;
+}};
+__bridgeDocumentProto.createTreeWalker = function(root, _whatToShow, _filter) {{
+  var current = root;
+  return {{
+    currentNode: current,
+    nextNode: function() {{ return null; }},
+    previousNode: function() {{ return null; }},
+    firstChild: function() {{ return null; }},
+    lastChild: function() {{ return null; }},
+    nextSibling: function() {{ return null; }},
+    previousSibling: function() {{ return null; }},
+    parentNode: function() {{ return null; }}
+  }};
+}};
+__bridgeDocumentProto.createNodeIterator = function(root, _whatToShow, _filter) {{
+  return {{
+    referenceNode: root,
+    nextNode: function() {{ return null; }},
+    previousNode: function() {{ return null; }},
+    detach: function() {{}}
+  }};
+}};
+__bridgeDocumentProto.elementFromPoint = function(_x, _y) {{ return null; }};
+__bridgeDocumentProto.elementsFromPoint = function(_x, _y) {{ return []; }};
+__bridgeDocumentProto.getSelection = function() {{
+  return {{
+    anchorNode: null, anchorOffset: 0, focusNode: null, focusOffset: 0,
+    isCollapsed: true, rangeCount: 0, type: "None",
+    getRangeAt: function(_i) {{ return null; }},
+    addRange: function(_r) {{}},
+    removeAllRanges: function() {{}},
+    collapse: function() {{}},
+    collapseToStart: function() {{}},
+    collapseToEnd: function() {{}},
+    selectAllChildren: function() {{}},
+    toString: function() {{ return ""; }}
+  }};
+}};
+__bridgeDocumentProto.execCommand = function(_cmd, _show, _value) {{ return false; }};
+__bridgeDocumentProto.queryCommandEnabled = function(_cmd) {{ return false; }};
+__bridgeDocumentProto.queryCommandSupported = function(_cmd) {{ return false; }};
 
 var EventTarget = function EventTarget() {{
   this.addEventListener = bridgeBindAddEventListener(this);
@@ -2174,6 +4676,123 @@ function InputEvent(type, options) {{
 }}
 InputEvent.prototype = {{}};
 InputEvent.prototype.__proto__ = __bridgeEventProto;
+function WheelEvent(type, options) {{
+  MouseEvent.call(this, type, options);
+  this.deltaX = (options && options.deltaX !== undefined) ? (+options.deltaX) : 0;
+  this.deltaY = (options && options.deltaY !== undefined) ? (+options.deltaY) : 0;
+  this.deltaZ = (options && options.deltaZ !== undefined) ? (+options.deltaZ) : 0;
+  this.deltaMode = (options && options.deltaMode !== undefined) ? (options.deltaMode | 0) : 0;
+}}
+WheelEvent.prototype = {{}};
+WheelEvent.prototype.__proto__ = MouseEvent.prototype;
+WheelEvent.DOM_DELTA_PIXEL = 0;
+WheelEvent.DOM_DELTA_LINE = 1;
+WheelEvent.DOM_DELTA_PAGE = 2;
+function PointerEvent(type, options) {{
+  MouseEvent.call(this, type, options);
+  this.pointerId = (options && options.pointerId !== undefined) ? (options.pointerId | 0) : 0;
+  this.width = (options && options.width !== undefined) ? (+options.width) : 1;
+  this.height = (options && options.height !== undefined) ? (+options.height) : 1;
+  this.pressure = (options && options.pressure !== undefined) ? (+options.pressure) : 0;
+  this.tangentialPressure = (options && options.tangentialPressure !== undefined) ? (+options.tangentialPressure) : 0;
+  this.tiltX = (options && options.tiltX !== undefined) ? (options.tiltX | 0) : 0;
+  this.tiltY = (options && options.tiltY !== undefined) ? (options.tiltY | 0) : 0;
+  this.twist = (options && options.twist !== undefined) ? (options.twist | 0) : 0;
+  this.pointerType = (options && options.pointerType !== undefined) ? ("" + options.pointerType) : "";
+  this.isPrimary = !!(options && options.isPrimary);
+}}
+PointerEvent.prototype = {{}};
+PointerEvent.prototype.__proto__ = MouseEvent.prototype;
+function TouchEvent(type, options) {{
+  Event.call(this, type, options);
+  this.touches = (options && options.touches) ? options.touches : [];
+  this.targetTouches = (options && options.targetTouches) ? options.targetTouches : [];
+  this.changedTouches = (options && options.changedTouches) ? options.changedTouches : [];
+  this.ctrlKey = !!(options && options.ctrlKey);
+  this.shiftKey = !!(options && options.shiftKey);
+  this.altKey = !!(options && options.altKey);
+  this.metaKey = !!(options && options.metaKey);
+}}
+TouchEvent.prototype = {{}};
+TouchEvent.prototype.__proto__ = __bridgeEventProto;
+function AnimationEvent(type, options) {{
+  Event.call(this, type, options);
+  this.animationName = (options && options.animationName !== undefined) ? ("" + options.animationName) : "";
+  this.elapsedTime = (options && options.elapsedTime !== undefined) ? (+options.elapsedTime) : 0;
+  this.pseudoElement = (options && options.pseudoElement !== undefined) ? ("" + options.pseudoElement) : "";
+}}
+AnimationEvent.prototype = {{}};
+AnimationEvent.prototype.__proto__ = __bridgeEventProto;
+function TransitionEvent(type, options) {{
+  Event.call(this, type, options);
+  this.propertyName = (options && options.propertyName !== undefined) ? ("" + options.propertyName) : "";
+  this.elapsedTime = (options && options.elapsedTime !== undefined) ? (+options.elapsedTime) : 0;
+  this.pseudoElement = (options && options.pseudoElement !== undefined) ? ("" + options.pseudoElement) : "";
+}}
+TransitionEvent.prototype = {{}};
+TransitionEvent.prototype.__proto__ = __bridgeEventProto;
+function ClipboardEvent(type, options) {{
+  Event.call(this, type, options);
+  this.clipboardData = (options && options.clipboardData) ? options.clipboardData : null;
+}}
+ClipboardEvent.prototype = {{}};
+ClipboardEvent.prototype.__proto__ = __bridgeEventProto;
+function DragEvent(type, options) {{
+  MouseEvent.call(this, type, options);
+  this.dataTransfer = (options && options.dataTransfer) ? options.dataTransfer : null;
+}}
+DragEvent.prototype = {{}};
+DragEvent.prototype.__proto__ = MouseEvent.prototype;
+function ErrorEvent(type, options) {{
+  Event.call(this, type, options);
+  this.message = (options && options.message !== undefined) ? ("" + options.message) : "";
+  this.filename = (options && options.filename !== undefined) ? ("" + options.filename) : "";
+  this.lineno = (options && options.lineno !== undefined) ? (options.lineno | 0) : 0;
+  this.colno = (options && options.colno !== undefined) ? (options.colno | 0) : 0;
+  this.error = (options && options.error !== undefined) ? options.error : null;
+}}
+ErrorEvent.prototype = {{}};
+ErrorEvent.prototype.__proto__ = __bridgeEventProto;
+function ProgressEvent(type, options) {{
+  Event.call(this, type, options);
+  this.lengthComputable = !!(options && options.lengthComputable);
+  this.loaded = (options && options.loaded !== undefined) ? (+options.loaded) : 0;
+  this.total = (options && options.total !== undefined) ? (+options.total) : 0;
+}}
+ProgressEvent.prototype = {{}};
+ProgressEvent.prototype.__proto__ = __bridgeEventProto;
+function HashChangeEvent(type, options) {{
+  Event.call(this, type, options);
+  this.oldURL = (options && options.oldURL !== undefined) ? ("" + options.oldURL) : "";
+  this.newURL = (options && options.newURL !== undefined) ? ("" + options.newURL) : "";
+}}
+HashChangeEvent.prototype = {{}};
+HashChangeEvent.prototype.__proto__ = __bridgeEventProto;
+function PopStateEvent(type, options) {{
+  Event.call(this, type, options);
+  this.state = (options && options.state !== undefined) ? options.state : null;
+}}
+PopStateEvent.prototype = {{}};
+PopStateEvent.prototype.__proto__ = __bridgeEventProto;
+function SubmitEvent(type, options) {{
+  Event.call(this, type, options);
+  this.submitter = (options && options.submitter) ? options.submitter : null;
+}}
+SubmitEvent.prototype = {{}};
+SubmitEvent.prototype.__proto__ = __bridgeEventProto;
+function PageTransitionEvent(type, options) {{
+  Event.call(this, type, options);
+  this.persisted = !!(options && options.persisted);
+}}
+PageTransitionEvent.prototype = {{}};
+PageTransitionEvent.prototype.__proto__ = __bridgeEventProto;
+function MediaQueryListEvent(type, options) {{
+  Event.call(this, type, options);
+  this.media = (options && options.media !== undefined) ? ("" + options.media) : "";
+  this.matches = !!(options && options.matches);
+}}
+MediaQueryListEvent.prototype = {{}};
+MediaQueryListEvent.prototype.__proto__ = __bridgeEventProto;
 var KeyboardEventCtor = function KeyboardEventCtor() {{}};
 KeyboardEventCtor.prototype = KeyboardEvent.prototype;
 var MouseEventCtor = function MouseEventCtor() {{}};
@@ -2231,9 +4850,77 @@ window.HTMLTableElement = HTMLTableElement;
 window.HTMLTableRowElement = HTMLTableRowElement;
 window.HTMLTableCellElement = HTMLTableCellElement;
 window.HTMLLabelElement = HTMLLabelElement;
+var HTMLParagraphElement = function HTMLParagraphElement() {{}};
+HTMLParagraphElement.prototype = __bridgeHTMLParagraphElementProto;
+var HTMLHeadingElement = function HTMLHeadingElement() {{}};
+HTMLHeadingElement.prototype = __bridgeHTMLHeadingElementProto;
+var HTMLUListElement = function HTMLUListElement() {{}};
+HTMLUListElement.prototype = __bridgeHTMLUListElementProto;
+var HTMLOListElement = function HTMLOListElement() {{}};
+HTMLOListElement.prototype = __bridgeHTMLOListElementProto;
+var HTMLLIElement = function HTMLLIElement() {{}};
+HTMLLIElement.prototype = __bridgeHTMLLIElementProto;
+var HTMLPreElement = function HTMLPreElement() {{}};
+HTMLPreElement.prototype = __bridgeHTMLPreElementProto;
+var HTMLHRElement = function HTMLHRElement() {{}};
+HTMLHRElement.prototype = __bridgeHTMLHRElementProto;
+var HTMLBRElement = function HTMLBRElement() {{}};
+HTMLBRElement.prototype = __bridgeHTMLBRElementProto;
+var HTMLQuoteElement = function HTMLQuoteElement() {{}};
+HTMLQuoteElement.prototype = __bridgeHTMLQuoteElementProto;
+var HTMLMediaElement = function HTMLMediaElement() {{}};
+HTMLMediaElement.prototype = __bridgeHTMLMediaElementProto;
+var HTMLVideoElement = function HTMLVideoElement() {{}};
+HTMLVideoElement.prototype = __bridgeHTMLVideoElementProto;
+var HTMLAudioElement = function HTMLAudioElement() {{}};
+HTMLAudioElement.prototype = __bridgeHTMLAudioElementProto;
+var HTMLSourceElement = function HTMLSourceElement() {{}};
+HTMLSourceElement.prototype = __bridgeHTMLSourceElementProto;
+var HTMLIFrameElement = function HTMLIFrameElement() {{}};
+HTMLIFrameElement.prototype = __bridgeHTMLIFrameElementProto;
+var HTMLStyleElement = function HTMLStyleElement() {{}};
+HTMLStyleElement.prototype = __bridgeHTMLStyleElementProto;
+var HTMLScriptElement = function HTMLScriptElement() {{}};
+HTMLScriptElement.prototype = __bridgeHTMLScriptElementProto;
+var HTMLLinkElement = function HTMLLinkElement() {{}};
+HTMLLinkElement.prototype = __bridgeHTMLLinkElementProto;
+var HTMLMetaElement = function HTMLMetaElement() {{}};
+HTMLMetaElement.prototype = __bridgeHTMLMetaElementProto;
+window.HTMLParagraphElement = HTMLParagraphElement;
+window.HTMLHeadingElement = HTMLHeadingElement;
+window.HTMLUListElement = HTMLUListElement;
+window.HTMLOListElement = HTMLOListElement;
+window.HTMLLIElement = HTMLLIElement;
+window.HTMLPreElement = HTMLPreElement;
+window.HTMLHRElement = HTMLHRElement;
+window.HTMLBRElement = HTMLBRElement;
+window.HTMLQuoteElement = HTMLQuoteElement;
+window.HTMLMediaElement = HTMLMediaElement;
+window.HTMLVideoElement = HTMLVideoElement;
+window.HTMLAudioElement = HTMLAudioElement;
+window.HTMLSourceElement = HTMLSourceElement;
+window.HTMLIFrameElement = HTMLIFrameElement;
+window.HTMLStyleElement = HTMLStyleElement;
+window.HTMLScriptElement = HTMLScriptElement;
+window.HTMLLinkElement = HTMLLinkElement;
+window.HTMLMetaElement = HTMLMetaElement;
 window.FocusEvent = FocusEvent;
 window.UIEvent = UIEvent;
 window.InputEvent = InputEvent;
+window.WheelEvent = WheelEvent;
+window.PointerEvent = PointerEvent;
+window.TouchEvent = TouchEvent;
+window.AnimationEvent = AnimationEvent;
+window.TransitionEvent = TransitionEvent;
+window.ClipboardEvent = ClipboardEvent;
+window.DragEvent = DragEvent;
+window.ErrorEvent = ErrorEvent;
+window.ProgressEvent = ProgressEvent;
+window.HashChangeEvent = HashChangeEvent;
+window.PopStateEvent = PopStateEvent;
+window.SubmitEvent = SubmitEvent;
+window.PageTransitionEvent = PageTransitionEvent;
+window.MediaQueryListEvent = MediaQueryListEvent;
 window.innerWidth = 1280;
 window.innerHeight = 800;
 window.navigator = {{
@@ -2378,28 +5065,185 @@ window.IntersectionObserver = function IntersectionObserver(_callback, _options)
   this.unobserve = function(_target) {{}};
   this.disconnect = function() {{}};
 }};
+window.outerWidth = 1280;
+window.outerHeight = 800;
+window.structuredClone = function(value) {{
+  try {{ return JSON.parse(JSON.stringify(value)); }} catch (_e) {{ return value; }}
+}};
+window.queueMicrotask = function(cb) {{
+  if (typeof cb === "function") cb();
+}};
+window.getSelection = function() {{
+  return document.getSelection();
+}};
+window.open = function(_url, _target, _features) {{ return null; }};
+window.close = function() {{}};
+window.print = function() {{}};
+window.postMessage = function(_message, _targetOrigin) {{}};
+window.focus = function() {{}};
+window.blur = function() {{}};
+window.stop = function() {{}};
+window.fetch = function(_url, _options) {{
+  return undefined;
+}};
+window.DOMParser = function DOMParser() {{
+  this.parseFromString = function(str, type) {{ return document; }};
+}};
+window.XMLSerializer = function XMLSerializer() {{
+  this.serializeToString = function(node) {{ return node && node.outerHTML ? node.outerHTML : ""; }};
+}};
+function __BridgeURL(urlStr, base) {{
+  var full = "" + urlStr;
+  if (base !== undefined) {{
+    try {{
+      var b = "" + base;
+      if (full.indexOf("://") < 0) {{
+        if (full[0] === "/") {{
+          var proto = b.indexOf("://");
+          if (proto > 0) {{
+            var slashAfter = b.indexOf("/", proto + 3);
+            full = (slashAfter > 0 ? b.slice(0, slashAfter) : b) + full;
+          }}
+        }} else {{
+          var lastSlash = b.lastIndexOf("/");
+          full = (lastSlash > 0 ? b.slice(0, lastSlash + 1) : b + "/") + full;
+        }}
+      }}
+    }} catch (_be) {{}}
+  }}
+  this.href = full;
+  var protoEnd = full.indexOf("://");
+  this.protocol = protoEnd > 0 ? full.slice(0, protoEnd + 1) : "";
+  var afterProto = protoEnd > 0 ? full.slice(protoEnd + 3) : full;
+  var pathStart = afterProto.indexOf("/");
+  this.host = pathStart > 0 ? afterProto.slice(0, pathStart) : afterProto;
+  var colonIdx = this.host.indexOf(":");
+  this.hostname = colonIdx > 0 ? this.host.slice(0, colonIdx) : this.host;
+  this.port = colonIdx > 0 ? this.host.slice(colonIdx + 1) : "";
+  this.origin = this.protocol + "//" + this.host;
+  var rest = pathStart > 0 ? afterProto.slice(pathStart) : "/";
+  var hashIdx = rest.indexOf("#");
+  this.hash = hashIdx >= 0 ? rest.slice(hashIdx) : "";
+  if (hashIdx >= 0) rest = rest.slice(0, hashIdx);
+  var qIdx = rest.indexOf("?");
+  this.search = qIdx >= 0 ? rest.slice(qIdx) : "";
+  this.pathname = qIdx >= 0 ? rest.slice(0, qIdx) : rest;
+  this.searchParams = {{ get: function(_k) {{ return null; }}, has: function(_k) {{ return false; }}, toString: function() {{ return ""; }} }};
+  this.toString = function() {{ return this.href; }};
+  this.toJSON = function() {{ return this.href; }};
+}}
+window.URL = __BridgeURL;
+window.URLSearchParams = function URLSearchParams(_init) {{
+  this.get = function(_name) {{ return null; }};
+  this.getAll = function(_name) {{ return []; }};
+  this.has = function(_name) {{ return false; }};
+  this.set = function(_name, _value) {{}};
+  this.append = function(_name, _value) {{}};
+  this.delete = function(_name) {{}};
+  this.forEach = function(_cb) {{}};
+  this.entries = function() {{ return []; }};
+  this.keys = function() {{ return []; }};
+  this.values = function() {{ return []; }};
+  this.toString = function() {{ return ""; }};
+  this.sort = function() {{}};
+}};
+window.TextEncoder = function TextEncoder() {{
+  this.encoding = "utf-8";
+  this.encode = function(str) {{ return []; }};
+  this.encodeInto = function(str, dest) {{ return {{ read: 0, written: 0 }}; }};
+}};
+window.TextDecoder = function TextDecoder(_label, _options) {{
+  this.encoding = "utf-8";
+  this.fatal = false;
+  this.ignoreBOM = false;
+  this.decode = function(input) {{ return ""; }};
+}};
+window.AbortController = function AbortController() {{
+  this.signal = {{ aborted: false, reason: undefined, addEventListener: function() {{}}, removeEventListener: function() {{}}, throwIfAborted: function() {{}} }};
+  this.abort = function(_reason) {{ this.signal.aborted = true; this.signal.reason = _reason || "AbortError"; }};
+}};
+window.AbortSignal = {{ abort: function(_r) {{ return {{ aborted: true, reason: _r || "AbortError" }}; }}, timeout: function(_ms) {{ return {{ aborted: false }}; }} }};
 window.getComputedStyle = function(el) {{
-  if (!el || !el.__h) return {{ getPropertyValue: function(_n) {{ return ""; }} }};
-  return {{
+  if (!el || !el.__h) return {{ getPropertyValue: function(_n) {{ return ""; }}, length: 0, item: function(_i) {{ return ""; }} }};
+  var tag = ($bridge_getTagName(el.__h) || "").toLowerCase();
+  var __csDefaults = {{}};
+  if (tag === "div" || tag === "p" || tag === "h1" || tag === "h2" || tag === "h3" || tag === "h4" || tag === "h5" || tag === "h6" ||
+      tag === "ul" || tag === "ol" || tag === "li" || tag === "pre" || tag === "blockquote" || tag === "form" || tag === "hr" ||
+      tag === "table" || tag === "header" || tag === "footer" || tag === "main" || tag === "section" || tag === "article" ||
+      tag === "nav" || tag === "aside" || tag === "figure" || tag === "figcaption" || tag === "details" || tag === "summary") {{
+    __csDefaults["display"] = "block";
+  }} else if (tag === "span" || tag === "a" || tag === "em" || tag === "strong" || tag === "b" || tag === "i" || tag === "u" ||
+             tag === "code" || tag === "small" || tag === "sub" || tag === "sup" || tag === "label" || tag === "abbr" || tag === "cite") {{
+    __csDefaults["display"] = "inline";
+  }} else if (tag === "img" || tag === "input" || tag === "textarea" || tag === "select" || tag === "button" ||
+             tag === "canvas" || tag === "video" || tag === "audio" || tag === "iframe") {{
+    __csDefaults["display"] = "inline-block";
+  }} else if (tag === "td" || tag === "th") {{
+    __csDefaults["display"] = "table-cell";
+  }} else if (tag === "tr") {{
+    __csDefaults["display"] = "table-row";
+  }} else if (tag === "thead" || tag === "tbody" || tag === "tfoot") {{
+    __csDefaults["display"] = "table-row-group";
+  }} else if (tag === "br") {{
+    __csDefaults["display"] = "inline";
+  }} else {{
+    __csDefaults["display"] = "inline";
+  }}
+  __csDefaults["visibility"] = "visible";
+  __csDefaults["opacity"] = "1";
+  __csDefaults["position"] = "static";
+  __csDefaults["overflow"] = "visible";
+  __csDefaults["box-sizing"] = "content-box";
+  __csDefaults["float"] = "none";
+  __csDefaults["clear"] = "none";
+  __csDefaults["cursor"] = "auto";
+  __csDefaults["pointer-events"] = "auto";
+  __csDefaults["font-style"] = "normal";
+  __csDefaults["font-weight"] = "400";
+  __csDefaults["text-align"] = "start";
+  __csDefaults["text-decoration"] = "none";
+  __csDefaults["text-transform"] = "none";
+  __csDefaults["white-space"] = "normal";
+  __csDefaults["vertical-align"] = "baseline";
+  __csDefaults["color"] = "rgb(0, 0, 0)";
+  __csDefaults["background-color"] = "rgba(0, 0, 0, 0)";
+  var csObj = {{
     getPropertyValue: function(name) {{
       var styleText = $bridge_getAttribute(el.__h, "style");
-      if (styleText === null) return "";
-      var text = ("" + styleText).toLowerCase();
-      var needle = ("" + name).toLowerCase();
-      var parts = text.split(";");
-      var i = 0;
-      while (i < parts.length) {{
-        var p = parts[i];
-        var k = p.indexOf(":");
-        if (k > 0) {{
-          var key = p.slice(0, k).trim();
-          if (key === needle) return p.slice(k + 1).trim();
+      if (styleText !== null) {{
+        var text = ("" + styleText).toLowerCase();
+        var needle = ("" + name).toLowerCase();
+        var parts = text.split(";");
+        var i = 0;
+        while (i < parts.length) {{
+          var p = parts[i];
+          var k = p.indexOf(":");
+          if (k > 0) {{
+            var key = p.slice(0, k).trim();
+            if (key === needle) return p.slice(k + 1).trim();
+          }}
+          i = i + 1;
         }}
-        i = i + 1;
       }}
-      return "";
-    }}
+      var def = __csDefaults[("" + name).toLowerCase()];
+      return def !== undefined ? def : "";
+    }},
+    length: 0,
+    item: function(_i) {{ return ""; }}
   }};
+  var _ci = 0;
+  while (_ci < __cssProps.length) {{
+    (function(camel, css) {{
+      try {{
+        Object.defineProperty(csObj, camel, {{
+          get: function() {{ return csObj.getPropertyValue(css); }},
+          configurable: true
+        }});
+      }} catch (_cse) {{}}
+    }})(__cssProps[_ci][0], __cssProps[_ci][1]);
+    _ci = _ci + 1;
+  }}
+  return csObj;
 }};
 try {{
   Object.defineProperty(window, "__proto__", {{
@@ -2429,6 +5273,17 @@ var MutationObserver = window.MutationObserver;
 var ResizeObserver = window.ResizeObserver;
 var IntersectionObserver = window.IntersectionObserver;
 var performance = window.performance;
+var structuredClone = window.structuredClone;
+var queueMicrotask = window.queueMicrotask;
+var fetch = window.fetch;
+var URL = window.URL;
+var URLSearchParams = window.URLSearchParams;
+var TextEncoder = window.TextEncoder;
+var TextDecoder = window.TextDecoder;
+var AbortController = window.AbortController;
+var AbortSignal = window.AbortSignal;
+var DOMParser = window.DOMParser;
+var XMLSerializer = window.XMLSerializer;
 var console = {{
   log: function() {{}},
   warn: function() {{}},
@@ -2525,6 +5380,242 @@ function __bridgeDispatchHostFocusEvent(handle, type) {{
   return bridgeDispatchEvent(target, ev);
 }}
 
+// Storage bridge accessor glue (generated by BridgeClass)
+{storageGlue}
+
+// IndexedDB bridge — simple builtins wrapped by JS prototypes
+var __idbPending = [];
+var __idbPendingLen = 0;
+
+function __idbMakeRequest(result, isError) {{
+  var req = {{}};
+  req.readyState = "done";
+  if (isError) {{
+    req.result = undefined;
+    req.error = result;
+  }} else {{
+    req.result = result;
+    req.error = undefined;
+  }}
+  req.onsuccess = null;
+  req.onerror = null;
+  __idbPending[__idbPendingLen] = {{ req: req, ok: !isError }};
+  __idbPendingLen = __idbPendingLen + 1;
+  return req;
+}}
+
+function __idbDrain() {{
+  while (__idbPendingLen > 0) {{
+    var batch = __idbPending;
+    var batchLen = __idbPendingLen;
+    __idbPending = [];
+    __idbPendingLen = 0;
+    for (var i = 0; i < batchLen; i = i + 1) {{
+      var entry = batch[i];
+      var req = entry.req;
+      if (entry.type === 99) {{
+        // upgradeneeded + onsuccess
+        if (typeof req.onupgradeneeded === "function") {{
+          var ev = {{ type: "upgradeneeded", target: req, bubbles: false, cancelable: false, oldVersion: entry.ov, newVersion: entry.nv }};
+          req.onupgradeneeded(ev);
+        }}
+        if (entry.txh) {{ $bc_idb_tx_commit(entry.txh); }}
+        if (typeof req.onsuccess === "function") {{
+          var ev2 = {{ type: "success", target: req, bubbles: false, cancelable: false }};
+          req.onsuccess(ev2);
+        }}
+      }} else if (entry.ok && typeof req.onsuccess === "function") {{
+        var ev3 = {{ type: "success", target: req, bubbles: false, cancelable: false }};
+        req.onsuccess(ev3);
+      }} else if (!entry.ok && typeof req.onerror === "function") {{
+        var ev4 = {{ type: "error", target: req, bubbles: true, cancelable: true }};
+        req.onerror(ev4);
+      }}
+    }}
+  }}
+}}
+
+// IDBKeyRange (pure JS)
+function IDBKeyRange(lower, upper, lowerOpen, upperOpen) {{
+  this.lower = lower !== undefined ? lower : null;
+  this.upper = upper !== undefined ? upper : null;
+  this.lowerOpen = !!lowerOpen;
+  this.upperOpen = !!upperOpen;
+}}
+IDBKeyRange.only = function(value) {{
+  var r = new IDBKeyRange(value, value, false, false);
+  r.__only = 1;
+  r.__val = value;
+  return r;
+}};
+IDBKeyRange.lowerBound = function(lower, open) {{
+  var r = new IDBKeyRange(lower, null, !!open, false);
+  r.__hasLower = 1;
+  r.__lowerVal = lower;
+  r.__lopen = open ? 1 : 0;
+  return r;
+}};
+IDBKeyRange.upperBound = function(upper, open) {{
+  var r = new IDBKeyRange(null, upper, false, !!open);
+  r.__hasUpper = 1;
+  r.__upperVal = upper;
+  r.__uopen = open ? 1 : 0;
+  return r;
+}};
+IDBKeyRange.bound = function(lower, upper, lowerOpen, upperOpen) {{
+  var r = new IDBKeyRange(lower, upper, !!lowerOpen, !!upperOpen);
+  r.__hasLower = 1;
+  r.__hasUpper = 1;
+  r.__lowerVal = lower;
+  r.__upperVal = upper;
+  r.__lopen = lowerOpen ? 1 : 0;
+  r.__uopen = upperOpen ? 1 : 0;
+  return r;
+}};
+
+// IDBObjectStore prototype — wraps simple builtins
+var __IDBStoreProto = {{}};
+__IDBStoreProto.put = function(val, key) {{
+  var r = $bc_idb_put(this.__h, val, key);
+  return __idbMakeRequest(r, r === null);
+}};
+__IDBStoreProto.add = function(val, key) {{
+  var r = $bc_idb_add(this.__h, val, key);
+  return __idbMakeRequest(r, r === null);
+}};
+__IDBStoreProto.get = function(key) {{
+  var r = $bc_idb_get(this.__h, key);
+  return __idbMakeRequest(r, false);
+}};
+__IDBStoreProto.delete = function(key) {{
+  var r = $bc_idb_delete(this.__h, key);
+  return __idbMakeRequest(r === null ? undefined : r, r === null);
+}};
+__IDBStoreProto.clear = function() {{
+  var r = $bc_idb_clear(this.__h);
+  return __idbMakeRequest(r === null ? undefined : r, r === null);
+}};
+__IDBStoreProto.count = function(q) {{
+  var r = $bc_idb_count(this.__h, q);
+  return __idbMakeRequest(r, r === null);
+}};
+__IDBStoreProto.getAll = function(q, c) {{
+  var r = $bc_idb_getAll(this.__h, q, c);
+  return __idbMakeRequest(r, r === null);
+}};
+__IDBStoreProto.getAllKeys = function(q, c) {{
+  var r = $bc_idb_getAllKeys(this.__h, q, c);
+  return __idbMakeRequest(r, r === null);
+}};
+__IDBStoreProto.openCursor = function(q, d) {{
+  var ch = $bc_idb_openCursor(this.__h, q, d);
+  if (ch === null) return __idbMakeRequest(null, false);
+  var cursor = {{}};
+  cursor.key = ch.key;
+  cursor.primaryKey = ch.primaryKey;
+  cursor.value = ch.value;
+  cursor.__h = ch.__h;
+  cursor.continue = function() {{
+    var next = $bc_idb_cursor_continue(this.__h);
+    if (next) {{
+      this.key = next.key;
+      this.primaryKey = next.primaryKey;
+      this.value = next.value;
+    }} else {{
+      this.key = null;
+      this.primaryKey = null;
+      this.value = null;
+    }}
+  }};
+  return __idbMakeRequest(cursor, false);
+}};
+__IDBStoreProto.createIndex = function(n, kp, opts) {{
+  $bc_idb_create_index(this.__h, n, kp);
+}};
+
+// IDBTransaction prototype
+var __IDBTxProto = {{}};
+__IDBTxProto.objectStore = function(name) {{
+  var sh = $bc_idb_store(this.__h, name);
+  if (sh === null) return null;
+  var s = {{ __h: sh, name: name }};
+  $bc_idb_set_proto(s, __IDBStoreProto);
+  return s;
+}};
+__IDBTxProto.abort = function() {{
+  $bc_idb_tx_abort(this.__h);
+}};
+__IDBTxProto.commit = function() {{
+  $bc_idb_tx_commit(this.__h);
+}};
+
+// IDBDatabase prototype
+var __IDBDbProto = {{}};
+__IDBDbProto.transaction = function(stores, mode) {{
+  var th = $bc_idb_tx(this.__h, stores, mode);
+  if (th === null) return null;
+  var tx = {{ __h: th, mode: mode || "readonly" }};
+  $bc_idb_set_proto(tx, __IDBTxProto);
+  return tx;
+}};
+__IDBDbProto.createObjectStore = function(name, opts) {{
+  var sh = $bc_idb_create_store(this.__h, name, opts || {{}});
+  if (sh === null) return null;
+  var s = {{ __h: sh, name: name }};
+  if (opts && opts.keyPath !== undefined) s.keyPath = opts.keyPath;
+  if (opts && opts.autoIncrement) s.autoIncrement = true;
+  $bc_idb_set_proto(s, __IDBStoreProto);
+  return s;
+}};
+__IDBDbProto.deleteObjectStore = function(name) {{
+  $bc_idb_delete_store(this.__h, name);
+}};
+__IDBDbProto.close = function() {{
+  $bc_idb_db_close(this.__h);
+}};
+
+// indexedDB.open — handles onupgradeneeded + onsuccess
+var indexedDB = {{}};
+indexedDB.open = function(name, version) {{
+  if (version === undefined) version = 1;
+  var rawDb = $bc_idb_open(name, version);
+  if (!rawDb) return __idbMakeRequest(null, true);
+
+  var req = {{}};
+  req.result = null;
+  req.readyState = "pending";
+  req.onsuccess = null;
+  req.onerror = null;
+  req.onupgradeneeded = null;
+
+  var db = {{ __h: rawDb.__h }};
+  $bc_idb_set_proto(db, __IDBDbProto);
+  req.result = db;
+  req.readyState = "done";
+
+  if (rawDb.__new) {{
+    __idbPending[__idbPendingLen] = {{ req: req, type: 99, ov: rawDb.__ov || 0, nv: rawDb.__nv || 1, txh: rawDb.__txh }};
+    __idbPendingLen = __idbPendingLen + 1;
+  }} else {{
+    __idbPending[__idbPendingLen] = {{ req: req, ok: true }};
+    __idbPendingLen = __idbPendingLen + 1;
+  }}
+
+  return req;
+}};
+
+indexedDB.deleteDatabase = function(name) {{
+  return __idbMakeRequest(undefined, false);
+}};
+
+if (typeof window !== "undefined") {{
+  window.indexedDB = indexedDB;
+  window.IDBKeyRange = IDBKeyRange;
+}}
+
+// Fire any pending IDB callbacks before DOM events
+try {{ __idbDrain(); }} catch (_eIdb) {{}}
+
 // Fire DOMContentLoaded on document
 try {{
   bridgeDispatchEvent(document, new Event("DOMContentLoaded", {{ bubbles: true, cancelable: false }}));
@@ -2534,10 +5625,30 @@ try {{
   bridgeDispatchEvent(window, new Event("load", {{ bubbles: false, cancelable: false }}));
 }} catch (_eLoad) {{}}
 """
-            Js.Program.runWithBuiltinAccess bridgePrelude |> ignore
-            for script in scripts do
+            // Reset JS heap and shape table to post-prelude state.
+            // This prevents shape table OOM from accumulating 900+ shapes per navigation.
+            Js.Program.resetForNavigation()
+            Js.Program.runBridgePrelude bridgePrelude |> ignore
+            for i, script in scripts |> List.indexed do
                 try
-                    Js.Program.runWithBuiltinAccess script |> ignore
+                    let result = Js.Program.runWithBuiltinAccess script
+                    Browser.NativeBridge.processMessages region handles |> ignore
+                    // Fire pending IDB callbacks after each script turn.
+                    // __idbDrain walks __idbPending array, fires onsuccess/onerror.
+                    // Callbacks may queue more requests, so loop until quiescent.
+                    try
+                        let mutable idbRounds = 0
+                        let mutable keepFiring = true
+                        while keepFiring && idbRounds < 20 do
+                            idbRounds <- idbRounds + 1
+                            Js.Program.runWithBuiltinAccess "__idbDrain();" |> ignore
+                            Browser.NativeBridge.processMessages region handles |> ignore
+                            // Check if new callbacks were queued during firing
+                            let pendingLen = Js.Runtime.NetRuntime.getGlobalProperty "__idbPendingLen"
+                            let pending = Js.Value.Tagged.JsValue.FromBits(int32 pendingLen)
+                            if pending.IsSmi && pending.ToSmi() <= 0 then
+                                keepFiring <- false
+                    with _ -> ()
                     Browser.NativeBridge.processMessages region handles |> ignore
                 with ex ->
                     eprintfn "[js-bridge] inline script error: %s" ex.Message

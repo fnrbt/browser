@@ -37,7 +37,7 @@ We do NOT follow any ABI (SysV, Windows, etc.). We have our own calling conventi
 ## Build & Test
 
 - Build: `dotnet build app/App.fsproj`
-- Run tests: `dotnet run --project app/App.fsproj -- --test` (expect 32/32 pass)
+- Run tests: `dotnet run --project app/App.fsproj -- --test` (expect 32/32 sim + 44/44 storage)
 - Run browser headed: `dotnet run --project app/App.fsproj -- <url>`
 - Headless browse: `dotnet run --project app/App.fsproj -- --browse <url>`
 

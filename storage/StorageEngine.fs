@@ -107,6 +107,18 @@ let init () : StorageEngine =
         QuotaPerOrigin = 50L * 1024L * 1024L
     }
 
+/// Initialize a storage engine with a custom base directory (for testing).
+let initWithDir (baseDir: string) : StorageEngine =
+    ensureDir baseDir
+    {
+        BaseDir = baseDir
+        Databases = Map.empty
+        LocalStores = Map.empty
+        CookieJar = emptyCookieJar
+        Preferences = emptyPreferences
+        QuotaPerOrigin = 50L * 1024L * 1024L
+    }
+
 // =========================================================================
 // Persistence helpers
 // =========================================================================

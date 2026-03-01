@@ -403,6 +403,8 @@ type DbMeta = {
     StoreNames: string list
     RootPageIds: Map<string, PageId>
     AutoIncrementKeys: Map<string, float>
+    KeyPaths: Map<string, string>         // storeName → keyPath
+    AutoIncrementFlags: Map<string, bool> // storeName → autoIncrement flag
 }
 
 let private defaultMeta = {
@@ -410,6 +412,8 @@ let private defaultMeta = {
     StoreNames = []
     RootPageIds = Map.empty
     AutoIncrementKeys = Map.empty
+    KeyPaths = Map.empty
+    AutoIncrementFlags = Map.empty
 }
 
 /// Serialize metadata to JSON.
@@ -425,8 +429,19 @@ let serializeMeta (meta: DbMeta) : string =
         |> Map.toList
         |> List.map (fun (k, v) -> sprintf "\"%s\":%g" k v)
         |> String.concat ","
-    sprintf "{\"version\":%d,\"stores\":[%s],\"roots\":{%s},\"autoKeys\":{%s}}"
-        meta.Version storeList rootList autoList
+    let keyPathList =
+        meta.KeyPaths
+        |> Map.toList
+        |> List.map (fun (k, v) -> sprintf "\"%s\":\"%s\"" k v)
+        |> String.concat ","
+    let autoIncList =
+        meta.AutoIncrementFlags
+        |> Map.toList
+        |> List.filter snd  // only write true entries
+        |> List.map (fun (k, _) -> sprintf "\"%s\":true" k)
+        |> String.concat ","
+    sprintf "{\"version\":%d,\"stores\":[%s],\"roots\":{%s},\"autoKeys\":{%s},\"keyPaths\":{%s},\"autoInc\":{%s}}"
+        meta.Version storeList rootList autoList keyPathList autoIncList
 
 /// Deserialize metadata from JSON (simple parsing).
 let deserializeMeta (json: string) : DbMeta =
@@ -505,7 +520,50 @@ let deserializeMeta (json: string) : DbMeta =
                 else Map.empty
             else Map.empty
 
-        { Version = version; StoreNames = stores; RootPageIds = roots; AutoIncrementKeys = autoKeys }
+        // Extract key paths
+        let keyPaths =
+            let idx = json.IndexOf("\"keyPaths\":{")
+            if idx >= 0 then
+                let start = idx + 12
+                let endIdx = json.IndexOf("}", start)
+                if endIdx > start then
+                    let content = json.Substring(start, endIdx - start)
+                    if content.Trim() = "" then Map.empty
+                    else
+                        content.Split(',')
+                        |> Array.choose (fun pair ->
+                            let parts = pair.Split(':')
+                            if parts.Length = 2 then
+                                let key = parts.[0].Trim().Trim('"')
+                                let value = parts.[1].Trim().Trim('"')
+                                Some (key, value)
+                            else None)
+                        |> Map.ofArray
+                else Map.empty
+            else Map.empty
+
+        // Extract auto-increment flags
+        let autoIncFlags =
+            let idx = json.IndexOf("\"autoInc\":{")
+            if idx >= 0 then
+                let start = idx + 11
+                let endIdx = json.IndexOf("}", start)
+                if endIdx > start then
+                    let content = json.Substring(start, endIdx - start)
+                    if content.Trim() = "" then Map.empty
+                    else
+                        content.Split(',')
+                        |> Array.choose (fun pair ->
+                            let parts = pair.Split(':')
+                            if parts.Length = 2 then
+                                let key = parts.[0].Trim().Trim('"')
+                                Some (key, true)
+                            else None)
+                        |> Map.ofArray
+                else Map.empty
+            else Map.empty
+
+        { Version = version; StoreNames = stores; RootPageIds = roots; AutoIncrementKeys = autoKeys; KeyPaths = keyPaths; AutoIncrementFlags = autoIncFlags }
     with _ -> defaultMeta
 
 /// Read metadata from a .meta file.

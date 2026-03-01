@@ -92,8 +92,8 @@ let loadDatabase (baseDir: string) (origin: string) (name: string) : Database op
                     |> Option.defaultValue 1.0
                 let storeDef : ObjectStoreDef = {
                     Name = storeName
-                    KeyPath = None  // Will be loaded from full meta
-                    AutoIncrement = false
+                    KeyPath = Map.tryFind storeName pageMeta.KeyPaths
+                    AutoIncrement = Map.tryFind storeName pageMeta.AutoIncrementFlags |> Option.defaultValue false
                 }
                 (storeName, { Def = storeDef; Tree = tree; Indexes = Map.empty; NextAutoKey = autoKey }))
             |> Map.ofList
@@ -138,11 +138,22 @@ let saveDatabase (db: Database) =
             rootPageIds <- Map.add storeName rootPid rootPageIds
         autoKeys <- Map.add storeName store.NextAutoKey autoKeys
 
+    let keyPaths =
+        db.Stores |> Map.toSeq
+        |> Seq.choose (fun (name, store) -> store.Def.KeyPath |> Option.map (fun kp -> name, kp))
+        |> Map.ofSeq
+    let autoIncFlags =
+        db.Stores |> Map.toSeq
+        |> Seq.filter (fun (_, store) -> store.Def.AutoIncrement)
+        |> Seq.map (fun (name, _) -> name, true)
+        |> Map.ofSeq
     let pageMeta : StoragePage.DbMeta = {
         Version = db.Meta.Version
         StoreNames = db.Stores |> Map.toList |> List.map fst
         RootPageIds = rootPageIds
         AutoIncrementKeys = autoKeys
+        KeyPaths = keyPaths
+        AutoIncrementFlags = autoIncFlags
     }
     StoragePage.writeMeta db.MetaPath pageMeta
 
@@ -228,6 +239,15 @@ let startTransaction (db: Database) (storeNames: string list) (mode: Transaction
         Committed = false
         Aborted = false
     }
+
+/// Public store lookup for key extraction (returns Some store or None).
+let getStore' (tx: Transaction) (storeName: string) : ObjectStoreState option =
+    match Map.tryFind storeName tx.Writes with
+    | Some store -> Some store
+    | None ->
+        match Map.tryFind storeName tx.Snapshot with
+        | Some store -> Some store
+        | None -> None
 
 /// Get the working copy of a store in a transaction.
 let private getStore (tx: Transaction) (storeName: string) : Result<ObjectStoreState, string> =

@@ -273,7 +273,16 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
         let mutableRoot = Browser.MutableDom.fromDomNode factory dom
 
         if not inlineScripts.IsEmpty then
-            state.PageJsBridge <- BrowserDomBridge.applyInlineScripts mutableRoot inlineScripts
+            // Initialize storage engine lazily
+            if state.Storage.IsNone then
+                state.Storage <- Some (Storage.StorageEngine.init())
+            // Extract origin from URL
+            let pageOrigin =
+                try
+                    let uri = System.Uri(baseUrl)
+                    sprintf "%s://%s" uri.Scheme uri.Authority
+                with _ -> "file://"
+            state.PageJsBridge <- BrowserDomBridge.applyInlineScripts mutableRoot inlineScripts (Some state.Storage.Value) (Some pageOrigin)
 
         // Resolve relative URLs in the DOM
         if baseUrl <> "" then
@@ -383,6 +392,7 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
 
             Browser.Selection.setDomRoot domRoot
             Browser.Paint.setFormValues state.FormValues
+            Browser.Paint.setCanvasFramebuffers (Some (App.BrowserDomBridge.getCanvasFramebuffers()))
             let ops = Browser.Paint.paint layoutBox
             state.ContentCmds <- Browser.RendererBackend.translate ops
         with ex ->
@@ -1061,8 +1071,9 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
 let main argv =
     // Run simulation tests if --test flag is passed
     if argv.Length > 0 && argv.[0] = "--test" then
-        let allPassed = App.Sim.SimTests.runAll()
-        if allPassed then 0 else 1
+        let simPassed = App.Sim.SimTests.runAll()
+        let storagePassed = Storage.StorageTests.runAll()
+        if simPassed && storagePassed then 0 else 1
 
     // Run web page rendering tests
     elif argv.Length > 0 && argv.[0] = "--webtest" then
