@@ -5993,9 +5993,7 @@ window.outerHeight = 800;
 window.structuredClone = function(value) {{
   try {{ return JSON.parse(JSON.stringify(value)); }} catch (_e) {{ return value; }}
 }};
-window.queueMicrotask = function(cb) {{
-  if (typeof cb === "function") cb();
-}};
+window.queueMicrotask = queueMicrotask;
 window.getSelection = function() {{
   return document.getSelection();
 }};
