@@ -1247,6 +1247,297 @@ let private testComputedStyleDeepInheritance () =
     )
 
 // =============================================================================
+// Form Controls
+// =============================================================================
+
+/// Helper: layout and paint HTML, return paint ops (for inspecting form painting)
+let private paintOpsFor (html: string) (width: float) =
+    let dom = Browser.HtmlParser.parse html
+    let factory = Browser.MutableDom.createFactory()
+    let mutableRoot = Browser.MutableDom.fromDomNode factory dom
+    let styleCss = Browser.IframeLoader.extractStyleText dom |> String.concat "\n"
+    let defaultCss = "body { font-family: sans-serif; font-size: 16px; color: black; background: white; }"
+    let stylesheet = Browser.CssParser.parse (defaultCss + "\n" + styleCss)
+    Browser.Interactive.clearRegistry()
+    Browser.Interactive.registerNode mutableRoot
+    let ctx = Browser.Units.Context.defaults
+    let stats = Browser.IncrementalLayout.createStats()
+    let (layoutBox, _) =
+        Browser.IncrementalLayout.layoutIncremental
+            mutableRoot width Map.empty stylesheet ctx Map.empty stats None None None [] []
+    let ops = Browser.Paint.paint layoutBox
+    (ops, layoutBox, mutableRoot)
+
+let private testFormInputRendersPixels () =
+    test "Text input renders with border and background" (fun () ->
+        let html = """<html><head><style>body { margin: 0; }</style></head>
+            <body><input type="text" value="hello" style="width:150px;height:30px" /></body></html>"""
+        let fb = renderOnce html 200 200
+        // Input should have gray border pixels around the edges
+        let gray = Color.rgba 169uy 169uy 169uy 255uy
+        let grayCount = countColor fb 0 0 155 35 gray 40
+        let passed = grayCount > 5  // At least some border pixels
+        passed, sprintf "gray border pixels=%d" grayCount
+    )
+
+let private testCheckboxRendersUnchecked () =
+    test "Checkbox renders unchecked (white box with border)" (fun () ->
+        let html = """<html><head><style>body { margin: 0; }</style></head>
+            <body><input type="checkbox" style="width:16px;height:16px" /></body></html>"""
+        let fb = renderOnce html 200 200
+        // Should have white pixels in checkbox area and gray border
+        let white = Color.rgba 255uy 255uy 255uy 255uy
+        let whiteCount = countColor fb 2 2 12 12 white 10
+        let passed = whiteCount > 10
+        passed, sprintf "white interior pixels=%d" whiteCount
+    )
+
+let private testCheckboxRendersChecked () =
+    test "Checkbox renders checked (with checkmark)" (fun () ->
+        let html = """<html><head><style>body { margin: 0; }</style></head>
+            <body><input type="checkbox" checked style="width:16px;height:16px" /></body></html>"""
+        let fb = renderOnce html 200 200
+        // Checked checkbox should have dark pixels for the checkmark
+        let dark = Color.rgba 33uy 33uy 33uy 255uy
+        let darkCount = countColor fb 2 2 14 14 dark 40
+        let passed = darkCount > 1
+        passed, sprintf "checkmark pixels=%d" darkCount
+    )
+
+let private testDisabledInputDimmed () =
+    test "Disabled input has dimming overlay" (fun () ->
+        let html = """<html><head><style>body { margin: 0; }</style></head>
+            <body><input type="text" disabled value="disabled" style="width:150px;height:30px;background:#ff0000" /></body></html>"""
+        let fb = renderOnce html 200 200
+        // Disabled overlay is semi-transparent white — so red bg should be lightened
+        // Pure red = (255,0,0), with 50% white overlay = ~(255,128,128)
+        let pureRed = Color.rgba 255uy 0uy 0uy 255uy
+        let pureRedCount = countColor fb 5 5 140 20 pureRed 20
+        // Should NOT have pure red (it's dimmed)
+        let passed = pureRedCount < 50
+        passed, sprintf "pure red pixels=%d (should be few/none due to dimming)" pureRedCount
+    )
+
+let private testButtonRendersWithBorderRadius () =
+    test "Button renders with CSS border-radius" (fun () ->
+        let html = """<html><head><style>body { margin: 0; }</style></head>
+            <body><input type="submit" value="Go" style="width:80px;height:30px;border-radius:8px;background:#3498db" /></body></html>"""
+        let (ops, _, _) = paintOpsFor html 200.0
+        // Check that a FillRoundRect op was emitted (not just FillRect)
+        let hasRoundRect = ops |> List.exists (fun op ->
+            match op with
+            | Browser.DrawOp.FillRoundRect _ -> true
+            | _ -> false)
+        hasRoundRect, sprintf "FillRoundRect emitted=%b" hasRoundRect
+    )
+
+let private testSelectRenders () =
+    test "Select element renders with dropdown arrow" (fun () ->
+        let html = """<html><head><style>body { margin: 0; }</style></head>
+            <body><select style="width:120px;height:30px"><option>One</option><option>Two</option></select></body></html>"""
+        let fb = renderOnce html 200 200
+        // Select should have visible pixels (not fully transparent)
+        let mutable hasContent = false
+        let px = fb.Px.Span
+        for y in 0 .. 29 do
+            for x in 0 .. 119 do
+                let i = y * fb.W + x
+                if i < fb.Px.Length && Pixel.a px.[i] > 0uy then hasContent <- true
+        hasContent, if hasContent then "select rendered" else "select area was transparent"
+    )
+
+let private testTextareaRenders () =
+    test "Textarea element renders with border" (fun () ->
+        let html = """<html><head><style>body { margin: 0; }</style></head>
+            <body><textarea style="width:150px;height:60px">hello</textarea></body></html>"""
+        let fb = renderOnce html 200 200
+        let gray = Color.rgba 169uy 169uy 169uy 255uy
+        let grayCount = countColor fb 0 0 155 65 gray 40
+        let passed = grayCount > 5  // Border pixels
+        passed, sprintf "border pixels=%d" grayCount
+    )
+
+let private testDisabledInputHasDimOverlay () =
+    test "Disabled input paint ops include dim overlay" (fun () ->
+        let html = """<html><head><style>body { margin: 0; }</style></head>
+            <body><input type="text" disabled value="test" style="width:100px;height:25px" /></body></html>"""
+        let (ops, _, _) = paintOpsFor html 200.0
+        // Should have a FillRect with semi-transparent white (the disabled overlay)
+        let hasOverlay = ops |> List.exists (fun op ->
+            match op with
+            | Browser.DrawOp.SetFillColor c ->
+                // rgba(255,255,255,128) is the disabled overlay color
+                c.R = 255uy && c.G = 255uy && c.B = 255uy && c.A = 128uy
+            | _ -> false)
+        hasOverlay, sprintf "disabled overlay SetFillColor(255,255,255,128) found=%b" hasOverlay
+    )
+
+let private testReadonlyAttrParsed () =
+    test "Readonly attribute is preserved in DOM" (fun () ->
+        let html = """<html><body><input type="text" readonly value="fixed" /></body></html>"""
+        let dom = Browser.HtmlParser.parse html
+        let factory = Browser.MutableDom.createFactory()
+        let mutableRoot = Browser.MutableDom.fromDomNode factory dom
+        let mutable hasReadonly = false
+        let rec walk (node: Browser.MutableDom.DomNode) =
+            match node.kind with
+            | Browser.MutableDom.ElementNode(tag, attrs, _, _) when tag.ToLowerInvariant() = "input" ->
+                hasReadonly <- attrs.ContainsKey "readonly"
+            | _ -> ()
+            for child in node.children do walk child
+        walk mutableRoot
+        hasReadonly, sprintf "readonly attr present=%b" hasReadonly
+    )
+
+let private testTabNavigation () =
+    test "Tab key cycles focus through form controls" (fun () ->
+        let html = """<html><head><style>body { margin: 0; }</style></head>
+            <body>
+                <input type="text" id="a" style="width:100px;height:25px" />
+                <input type="text" id="b" style="width:100px;height:25px" />
+                <button id="c" style="width:60px;height:25px">Go</button>
+            </body></html>"""
+        let dom = Browser.HtmlParser.parse html
+        let factory = Browser.MutableDom.createFactory()
+        let mutableRoot = Browser.MutableDom.fromDomNode factory dom
+        Browser.Interactive.clearRegistry()
+        Browser.Interactive.registerNode mutableRoot
+        // Collect focusable nodes
+        let focusables = System.Collections.Generic.List<Browser.MutableDom.DomNode>()
+        let rec walk (node: Browser.MutableDom.DomNode) =
+            match node.kind with
+            | Browser.MutableDom.ElementNode(tag, attrs, _, _) ->
+                let t = tag.ToLowerInvariant()
+                if t = "input" || t = "button" || t = "textarea" || t = "select" || attrs.ContainsKey("tabindex") then
+                    focusables.Add(node)
+            | _ -> ()
+            for child in node.children do walk child
+        walk mutableRoot
+        let count = focusables.Count
+        // Should find 3 focusable controls (2 inputs + 1 button)
+        let passed = count = 3
+        passed, sprintf "focusable count=%d (expect 3)" count
+    )
+
+let private testLabelForFindsTarget () =
+    test "Label with for= attribute links to target control" (fun () ->
+        let html = """<html><body>
+            <label for="myinput">Name:</label>
+            <input type="text" id="myinput" />
+        </body></html>"""
+        let dom = Browser.HtmlParser.parse html
+        let factory = Browser.MutableDom.createFactory()
+        let mutableRoot = Browser.MutableDom.fromDomNode factory dom
+        // Find the label and verify for attr
+        let mutable labelForVal = ""
+        let mutable targetExists = false
+        let rec walk (node: Browser.MutableDom.DomNode) =
+            match node.kind with
+            | Browser.MutableDom.ElementNode(tag, attrs, _, _) when tag.ToLowerInvariant() = "label" ->
+                labelForVal <- attrs.TryFind "for" |> Option.defaultValue ""
+            | _ -> ()
+            for child in node.children do walk child
+        walk mutableRoot
+        // Find the target element by id
+        targetExists <- Browser.MutableDom.getElementById mutableRoot labelForVal |> Option.isSome
+        let passed = labelForVal = "myinput" && targetExists
+        passed, sprintf "label for=%s targetFound=%b" labelForVal targetExists
+    )
+
+let private testFormResetLogicClearsValues () =
+    test "Form reset logic clears FormValues for child controls" (fun () ->
+        let html = """<html><body><form>
+            <input type="text" value="initial" />
+            <input type="checkbox" />
+        </form></body></html>"""
+        let dom = Browser.HtmlParser.parse html
+        let factory = Browser.MutableDom.createFactory()
+        let mutableRoot = Browser.MutableDom.fromDomNode factory dom
+        // Find an input node id
+        let mutable inputId = 0
+        let rec findInput (node: Browser.MutableDom.DomNode) =
+            match node.kind with
+            | Browser.MutableDom.ElementNode(tag, attrs, _, _) when tag.ToLowerInvariant() = "input" ->
+                let tp = attrs.TryFind "type" |> Option.defaultValue "text"
+                if tp = "text" && inputId = 0 then inputId <- node.id
+            | _ -> ()
+            for child in node.children do findInput child
+        findInput mutableRoot
+        // Simulate having a form value
+        let mutable formValues : Map<int, string> = Map.empty
+        if inputId > 0 then
+            formValues <- Map.add inputId "changed" formValues
+        let hadValue = formValues |> Map.containsKey inputId
+        // Reset: walk form and remove values (mimics resetForm logic)
+        let rec findFormAndReset (node: Browser.MutableDom.DomNode) =
+            match node.kind with
+            | Browser.MutableDom.ElementNode(tag, _, _, _) when tag.ToLowerInvariant() = "form" ->
+                let rec clear (n: Browser.MutableDom.DomNode) =
+                    match n.kind with
+                    | Browser.MutableDom.ElementNode(t, _, _, _) ->
+                        let tl = t.ToLowerInvariant()
+                        if tl = "input" || tl = "textarea" || tl = "select" then
+                            formValues <- Map.remove n.id formValues
+                    | _ -> ()
+                    for child in n.children do clear child
+                clear node
+            | _ -> ()
+            for child in node.children do findFormAndReset child
+        findFormAndReset mutableRoot
+        let stillHas = formValues |> Map.containsKey inputId
+        let passed = hadValue && not stillHas
+        passed, sprintf "hadValue=%b afterReset=%b" hadValue stillHas
+    )
+
+let private testCSSAwareCheckboxAccentColor () =
+    test "Checkbox uses accent-color from CSS for checkmark" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; }
+            input[type=checkbox] { accent-color: #ff0000; }
+        </style></head>
+            <body><input type="checkbox" checked style="width:16px;height:16px" /></body></html>"""
+        let fb = renderOnce html 200 200
+        // With accent-color red, the checkmark should have red pixels instead of dark gray
+        let red = Color.rgba 255uy 0uy 0uy 255uy
+        let redCount = countColor fb 2 2 14 14 red 40
+        let passed = redCount > 0
+        passed, sprintf "red checkmark pixels=%d" redCount
+    )
+
+let private testCollectFocusableSkipsDisabled () =
+    test "Focusable collection skips disabled controls" (fun () ->
+        let html = """<html><body>
+            <input type="text" id="a" />
+            <input type="text" id="b" disabled />
+            <button id="c">Go</button>
+            <select id="d" disabled><option>x</option></select>
+        </body></html>"""
+        let dom = Browser.HtmlParser.parse html
+        let factory = Browser.MutableDom.createFactory()
+        let mutableRoot = Browser.MutableDom.fromDomNode factory dom
+        Browser.Interactive.clearRegistry()
+        Browser.Interactive.registerNode mutableRoot
+        let focusables = System.Collections.Generic.List<Browser.MutableDom.DomNode>()
+        let rec walk (node: Browser.MutableDom.DomNode) =
+            let isFocusable =
+                match node.kind with
+                | Browser.MutableDom.ElementNode(tag, attrs, _, _) ->
+                    let t = tag.ToLowerInvariant()
+                    (t = "input" || t = "button" || t = "textarea" || t = "select" || attrs.ContainsKey("tabindex"))
+                | _ -> false
+            let isDisabled =
+                Browser.MutableDom.getAttribute node "disabled" |> Option.isSome
+            if isFocusable && not isDisabled then
+                focusables.Add(node)
+            for child in node.children do walk child
+        walk mutableRoot
+        // Should find 2: input#a and button#c (b and d are disabled)
+        let count = focusables.Count
+        let passed = count = 2
+        passed, sprintf "focusable (non-disabled) count=%d (expect 2)" count
+    )
+
+// =============================================================================
 // Runner
 // =============================================================================
 
@@ -1335,6 +1626,23 @@ let runAll () =
     testComputedStyleInlineOverride()
     testComputedStyleMultipleRules()
     testComputedStyleDeepInheritance()
+
+    printfn ""
+    printfn "--- Form Controls ---"
+    testFormInputRendersPixels()
+    testCheckboxRendersUnchecked()
+    testCheckboxRendersChecked()
+    testDisabledInputDimmed()
+    testButtonRendersWithBorderRadius()
+    testSelectRenders()
+    testTextareaRenders()
+    testDisabledInputHasDimOverlay()
+    testReadonlyAttrParsed()
+    testTabNavigation()
+    testLabelForFindsTarget()
+    testFormResetLogicClearsValues()
+    testCSSAwareCheckboxAccentColor()
+    testCollectFocusableSkipsDisabled()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

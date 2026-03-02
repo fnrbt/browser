@@ -1688,17 +1688,38 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
 
         // Draw <input> form controls
         if box.tag = "input" && box.nodeId > 0 then
+            // CSS-aware form control color helpers
+            let formBg fallback =
+                style.BackgroundColor |> Option.defaultValue fallback
+            let formBorderColor fallback =
+                let b = style.BoxModel.Border.Top
+                if b.Style <> BoxModel.NoBorder && b.Width > 0.0 then b.Color else fallback
+            let formBorderWidth fallback =
+                let b = style.BoxModel.Border.Top
+                if b.Style <> BoxModel.NoBorder && b.Width > 0.0 then b.Width else fallback
+            let formAccent fallback =
+                style.AccentColor |> Option.defaultValue fallback
+
             let inputType =
                 match box.attrs.TryFind "type" with
                 | Some t -> t.ToLowerInvariant()
                 | None -> "text"
-            if inputType = "text" || inputType = "password" || inputType = "" then
+            if inputType = "text" || inputType = "password" || inputType = "" || inputType = "search" || inputType = "email" || inputType = "url" || inputType = "tel" || inputType = "number" then
                 // Draw input border
-                ops.Add(SetStrokeColor(Color.rgb 169uy 169uy 169uy))
-                ops.Add(StrokeRect(x, y, box.width, box.height))
-                // White background
-                ops.Add(SetFillColor(Color.rgb 255uy 255uy 255uy))
-                ops.Add(FillRect(x + 1.0, y + 1.0, box.width - 2.0, box.height - 2.0))
+                let bw = formBorderWidth 1.0
+                let bc = formBorderColor (Color.rgb 169uy 169uy 169uy)
+                ops.Add(SetStrokeColor bc)
+                ops.Add(SetLineWidth bw)
+                match getCornerRadii style with
+                | Some (tl, _, _, _) -> ops.Add(StrokeRoundRect(x, y, box.width, box.height, tl))
+                | None -> ops.Add(StrokeRect(x, y, box.width, box.height))
+                // Background
+                let bg = formBg Color.white
+                ops.Add(SetFillColor bg)
+                let inset = max 1.0 bw
+                match getCornerRadii style with
+                | Some (tl, _, _, _) -> ops.Add(FillRoundRect(x + inset, y + inset, box.width - 2.0 * inset, box.height - 2.0 * inset, max 0.0 (tl - inset)))
+                | None -> ops.Add(FillRect(x + inset, y + inset, box.width - 2.0 * inset, box.height - 2.0 * inset))
                 // Get value (from formValues or from attribute)
                 let value =
                     match Map.tryFind box.nodeId formValues with
@@ -1738,14 +1759,195 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                         | Some pos ->
                             let caretIdx = min (max 0 pos.CharOffset) value.Length
                             let caretX = textX + Browser.FontCache.measureTextForStyle style (displayText.Substring(0, min caretIdx displayText.Length))
-                            ops.Add(SetStrokeColor style.Color)
+                            let caretColor = style.CaretColor |> Option.defaultValue style.Color
+                            ops.Add(SetStrokeColor caretColor)
                             ops.Add(DrawLine(caretX, y + 3.0, caretX, y + box.height - 3.0, DrawOp.LineStyle.Solid))
                         | None ->
                             // Show caret at end if no position
                             let caretX = textX + Browser.FontCache.measureTextForStyle style displayText
-                            ops.Add(SetStrokeColor style.Color)
+                            let caretColor = style.CaretColor |> Option.defaultValue style.Color
+                            ops.Add(SetStrokeColor caretColor)
                             ops.Add(DrawLine(caretX, y + 3.0, caretX, y + box.height - 3.0, DrawOp.LineStyle.Solid))
                     | _ -> ()
+            elif inputType = "checkbox" then
+                let boxSize = 14.0
+                let bx = x + 1.0
+                let by = y + (box.height - boxSize) / 2.0
+                // Background
+                ops.Add(SetFillColor(formBg Color.white))
+                ops.Add(FillRect(bx, by, boxSize, boxSize))
+                // Border
+                ops.Add(SetStrokeColor(formBorderColor (Color.rgb 169uy 169uy 169uy)))
+                ops.Add(SetLineWidth (formBorderWidth 1.0))
+                ops.Add(StrokeRect(bx, by, boxSize, boxSize))
+                // Check if checked (from formValues or DOM attribute)
+                let isChecked =
+                    match Map.tryFind box.nodeId formValues with
+                    | Some v -> v = "true"
+                    | None -> box.attrs.ContainsKey "checked"
+                if isChecked then
+                    // Draw checkmark: two lines forming a check
+                    ops.Add(SetStrokeColor(formAccent (Color.rgb 33uy 33uy 33uy)))
+                    ops.Add(SetLineWidth 2.0)
+                    ops.Add(DrawLine(bx + 3.0, by + 7.0, bx + 6.0, by + 11.0, DrawOp.LineStyle.Solid))
+                    ops.Add(DrawLine(bx + 6.0, by + 11.0, bx + 11.0, by + 3.0, DrawOp.LineStyle.Solid))
+            elif inputType = "radio" then
+                let r = 7.0
+                let cx = x + 1.0 + r
+                let cy = y + box.height / 2.0
+                // Background circle
+                ops.Add(SetFillColor(formBg Color.white))
+                ops.Add(FillCircle(cx, cy, r))
+                // Border circle
+                ops.Add(SetStrokeColor(formBorderColor (Color.rgb 169uy 169uy 169uy)))
+                ops.Add(SetLineWidth (formBorderWidth 1.0))
+                ops.Add(StrokeCircle(cx, cy, r))
+                // Check if checked
+                let isChecked =
+                    match Map.tryFind box.nodeId formValues with
+                    | Some v -> v = "true"
+                    | None -> box.attrs.ContainsKey "checked"
+                if isChecked then
+                    ops.Add(SetFillColor(formAccent (Color.rgb 33uy 33uy 33uy)))
+                    ops.Add(FillCircle(cx, cy, 4.0))
+            elif inputType = "submit" || inputType = "button" || inputType = "reset" then
+                // Button-style input: background with border
+                ops.Add(SetFillColor(formBg (Color.rgb 240uy 240uy 240uy)))
+                ops.Add(fillRectWithRadius x y box.width box.height style)
+                ops.Add(SetStrokeColor(formBorderColor (Color.rgb 169uy 169uy 169uy)))
+                match getCornerRadii style with
+                | Some (tl, _, _, _) -> ops.Add(StrokeRoundRect(x, y, box.width, box.height, tl))
+                | None -> ops.Add(StrokeRect(x, y, box.width, box.height))
+                let label =
+                    match box.attrs.TryFind "value" with
+                    | Some v -> v
+                    | None ->
+                        if inputType = "reset" then "Reset"
+                        elif inputType = "submit" then "Submit"
+                        else ""
+                let fontWeight = fontWeightToInt style.FontWeight
+                let fontItalic = fontStyleToItalic style.FontStyle
+                let fontFamilies = if style.FontFamily.IsEmpty then ["Arial"] else style.FontFamily
+                let textW = Browser.FontCache.measureTextForStyle style label
+                let textX = x + (box.width - textW) / 2.0
+                let textY = y + style.FontSize + (box.height - style.FontSize) / 2.0 - 2.0
+                ops.Add(SetFillColor style.Color)
+                emitShapedText ops label textX textY fontFamilies style.FontSize fontWeight fontItalic 0.0
+            // Disabled overlay for inputs
+            if box.attrs.ContainsKey "disabled" then
+                ops.Add(SetFillColor(Color.rgba 255uy 255uy 255uy 128uy))
+                ops.Add(FillRect(x, y, box.width, box.height))
+
+        // Draw <button> elements
+        if box.tag = "button" && box.nodeId > 0 then
+            let btnBg = style.BackgroundColor |> Option.defaultValue (Color.rgb 240uy 240uy 240uy)
+            let btnBc = let b = style.BoxModel.Border.Top in if b.Style <> BoxModel.NoBorder && b.Width > 0.0 then b.Color else Color.rgb 169uy 169uy 169uy
+            ops.Add(SetFillColor btnBg)
+            ops.Add(fillRectWithRadius x y box.width box.height style)
+            ops.Add(SetStrokeColor btnBc)
+            match getCornerRadii style with
+            | Some (tl, _, _, _) -> ops.Add(StrokeRoundRect(x, y, box.width, box.height, tl))
+            | None -> ops.Add(StrokeRect(x, y, box.width, box.height))
+            if box.attrs.ContainsKey "disabled" then
+                ops.Add(SetFillColor(Color.rgba 255uy 255uy 255uy 128uy))
+                ops.Add(FillRect(x, y, box.width, box.height))
+
+        // Draw <select> elements
+        if box.tag = "select" && box.nodeId > 0 then
+            let selBg = style.BackgroundColor |> Option.defaultValue Color.white
+            let selBc = let b = style.BoxModel.Border.Top in if b.Style <> BoxModel.NoBorder && b.Width > 0.0 then b.Color else Color.rgb 169uy 169uy 169uy
+            ops.Add(SetFillColor selBg)
+            ops.Add(fillRectWithRadius x y box.width box.height style)
+            ops.Add(SetStrokeColor selBc)
+            match getCornerRadii style with
+            | Some (tl, _, _, _) -> ops.Add(StrokeRoundRect(x, y, box.width, box.height, tl))
+            | None -> ops.Add(StrokeRect(x, y, box.width, box.height))
+            // Display selected option text
+            let selectedText =
+                match Map.tryFind box.nodeId formValues with
+                | Some v -> v
+                | None ->
+                    match box.attrs.TryFind "value" with
+                    | Some v -> v
+                    | None -> ""
+            let fontWeight = fontWeightToInt style.FontWeight
+            let fontItalic = fontStyleToItalic style.FontStyle
+            let fontFamilies = if style.FontFamily.IsEmpty then ["Arial"] else style.FontFamily
+            let textX = x + 4.0
+            let textY = y + style.FontSize + (box.height - style.FontSize) / 2.0 - 2.0
+            ops.Add(SetFillColor style.Color)
+            ops.Add(SaveClip(x + 2.0, y, box.width - 20.0, box.height))
+            emitShapedText ops selectedText textX textY fontFamilies style.FontSize fontWeight fontItalic 0.0
+            ops.Add(RestoreClip)
+            // Down arrow on right side
+            let arrowX = x + box.width - 14.0
+            let arrowY = y + box.height / 2.0 - 2.0
+            ops.Add(SetStrokeColor(Color.rgb 100uy 100uy 100uy))
+            ops.Add(SetLineWidth 1.5)
+            ops.Add(DrawLine(arrowX, arrowY, arrowX + 4.0, arrowY + 4.0, DrawOp.LineStyle.Solid))
+            ops.Add(DrawLine(arrowX + 4.0, arrowY + 4.0, arrowX + 8.0, arrowY, DrawOp.LineStyle.Solid))
+            if box.attrs.ContainsKey "disabled" then
+                ops.Add(SetFillColor(Color.rgba 255uy 255uy 255uy 128uy))
+                ops.Add(FillRect(x, y, box.width, box.height))
+
+        // Draw <textarea> elements
+        if box.tag = "textarea" && box.nodeId > 0 then
+            let taBc = let b = style.BoxModel.Border.Top in if b.Style <> BoxModel.NoBorder && b.Width > 0.0 then b.Color else Color.rgb 169uy 169uy 169uy
+            let taBw = let b = style.BoxModel.Border.Top in if b.Style <> BoxModel.NoBorder && b.Width > 0.0 then b.Width else 1.0
+            let taBg = style.BackgroundColor |> Option.defaultValue Color.white
+            // Border
+            ops.Add(SetStrokeColor taBc)
+            ops.Add(SetLineWidth taBw)
+            match getCornerRadii style with
+            | Some (tl, _, _, _) -> ops.Add(StrokeRoundRect(x, y, box.width, box.height, tl))
+            | None -> ops.Add(StrokeRect(x, y, box.width, box.height))
+            // Background
+            let inset = max 1.0 taBw
+            ops.Add(SetFillColor taBg)
+            match getCornerRadii style with
+            | Some (tl, _, _, _) -> ops.Add(FillRoundRect(x + inset, y + inset, box.width - 2.0 * inset, box.height - 2.0 * inset, max 0.0 (tl - inset)))
+            | None -> ops.Add(FillRect(x + inset, y + inset, box.width - 2.0 * inset, box.height - 2.0 * inset))
+            // Get value
+            let value =
+                match Map.tryFind box.nodeId formValues with
+                | Some v -> v
+                | None ->
+                    match box.attrs.TryFind "value" with
+                    | Some v -> v
+                    | None -> ""
+            let placeholder =
+                match box.attrs.TryFind "placeholder" with
+                | Some p -> p
+                | None -> ""
+            let displayText = if value.Length > 0 then value else placeholder
+            let textColor =
+                if value.Length > 0 then style.Color
+                else Color.rgb 169uy 169uy 169uy
+            let fontWeight = fontWeightToInt style.FontWeight
+            let fontItalic = fontStyleToItalic style.FontStyle
+            let fontFamilies = if style.FontFamily.IsEmpty then ["Arial"] else style.FontFamily
+            ops.Add(SetFillColor textColor)
+            ops.Add(SaveClip(x + 2.0, y + 1.0, box.width - 4.0, box.height - 2.0))
+            // Multi-line: split on newlines and render each line
+            let lines = displayText.Split('\n')
+            let lineH = style.FontSize * 1.5
+            for i in 0 .. lines.Length - 1 do
+                let lineY = y + style.FontSize + 2.0 + float i * lineH
+                if lineY < y + box.height then
+                    emitShapedText ops lines.[i] (x + 4.0) lineY fontFamilies style.FontSize fontWeight fontItalic 0.0
+            ops.Add(RestoreClip)
+            // Draw caret if focused
+            if Browser.Selection.hasEditFocus() && Browser.Selection.caretVisible then
+                match Browser.Selection.focusedEditableId with
+                | Some fid when fid = box.nodeId ->
+                    let caretX = x + 4.0 + Browser.FontCache.measureTextForStyle style displayText
+                    let caretColor = style.CaretColor |> Option.defaultValue style.Color
+                    ops.Add(SetStrokeColor caretColor)
+                    ops.Add(DrawLine(caretX, y + 3.0, caretX, y + box.height - 3.0, DrawOp.LineStyle.Solid))
+                | _ -> ()
+            if box.attrs.ContainsKey "disabled" then
+                ops.Add(SetFillColor(Color.rgba 255uy 255uy 255uy 128uy))
+                ops.Add(FillRect(x, y, box.width, box.height))
 
         // Draw list markers for <li> elements
         if box.tag = "li" then

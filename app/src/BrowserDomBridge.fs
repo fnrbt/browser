@@ -10,6 +10,14 @@ type PageJsBridge = {
 }
 
 // =============================================================================
+// Form submit callback (set by BrowserApp to wire form.submit() from JS)
+// =============================================================================
+/// Called when JS invokes form.submit(). Takes the DOM form node.
+let mutable formSubmitCallback : (Browser.MutableDom.DomNode -> unit) option = None
+/// Called when JS invokes form.reset(). Takes the DOM form node.
+let mutable formResetCallback : (Browser.MutableDom.DomNode -> unit) option = None
+
+// =============================================================================
 // Console output collection (for DevTools)
 // =============================================================================
 let mutable private collectedConsoleOutput = ResizeArray<string>()
@@ -3171,6 +3179,67 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: strin
                 with _ ->
                     eprintfn "[debug_log] value=%d (0x%X)" value value
                 int64 Js.Value.Tagged.jsUndefined))
+        // Register $bc_form_submit(formHandle) — triggers form submission from JS
+        Js.Compile.Compile.registerDomBuiltin1 jit "bc_form_submit"
+            (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
+                try
+                    let jv = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
+                    let handle = if jv.IsSmi then jv.ToSmi() else 0
+                    match handles.TryGetNode(handle) with
+                    | Some formNode ->
+                        match formSubmitCallback with
+                        | Some cb -> cb formNode
+                        | None -> ()
+                    | None -> ()
+                with _ -> ()
+                int64 Js.Value.Tagged.jsUndefined))
+        // Register $bc_form_reset(formHandle) — triggers form reset from JS
+        Js.Compile.Compile.registerDomBuiltin1 jit "bc_form_reset"
+            (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
+                try
+                    let jv = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
+                    let handle = if jv.IsSmi then jv.ToSmi() else 0
+                    match handles.TryGetNode(handle) with
+                    | Some formNode ->
+                        match formResetCallback with
+                        | Some cb -> cb formNode
+                        | None -> ()
+                    | None -> ()
+                with _ -> ()
+                int64 Js.Value.Tagged.jsUndefined))
+        // Register $bc_get_caret_pos(handle) — returns caret CharOffset for focused input
+        Js.Compile.Compile.registerDomBuiltin1 jit "bc_get_caret_pos"
+            (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
+                try
+                    let jv = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
+                    let handle = if jv.IsSmi then jv.ToSmi() else 0
+                    let pos =
+                        match handles.TryGetNode(handle) with
+                        | Some node ->
+                            match Browser.Selection.focusedEditableId with
+                            | Some fid when fid = node.id ->
+                                match Browser.Selection.getCaretPosition() with
+                                | Some p -> p.CharOffset
+                                | None -> 0
+                            | _ -> 0
+                        | None -> 0
+                    int64 (Js.Value.Tagged.mkSmi pos)
+                with _ -> int64 (Js.Value.Tagged.mkSmi 0)))
+        // Register $bc_set_caret_pos(handle, pos) — sets caret position for input
+        Js.Compile.Compile.registerDomBuiltin2 jit "bc_set_caret_pos"
+            (Js.Compile.Compile.DomBinaryDelegate(fun handleBits posBits ->
+                try
+                    let jv = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
+                    let handle = if jv.IsSmi then jv.ToSmi() else 0
+                    let pv = Js.Value.Tagged.JsValue.FromBits(int32 posBits)
+                    let pos = if pv.IsSmi then pv.ToSmi() else 0
+                    match handles.TryGetNode(handle) with
+                    | Some node ->
+                        Browser.Selection.setEditFocus node.id
+                        Browser.Selection.startSelection { Browser.Selection.NodeId = node.id; CharOffset = pos }
+                    | None -> ()
+                with _ -> ()
+                int64 Js.Value.Tagged.jsUndefined))
         try
             let bridgePrelude = $"""
 var __bridgeEventTargetProto = {{}};
@@ -4621,16 +4690,64 @@ Object.defineProperty(__bridgeHTMLInputElementProto, "form", {{
   }}
 }});
 Object.defineProperty(__bridgeHTMLInputElementProto, "selectionStart", {{
-  get: function() {{ return 0; }}, set: function(_v) {{}}
+  get: function() {{ return this.__h ? $bc_get_caret_pos(this.__h) : 0; }},
+  set: function(v) {{ if (this.__h) $bc_set_caret_pos(this.__h, v); }}
 }});
 Object.defineProperty(__bridgeHTMLInputElementProto, "selectionEnd", {{
-  get: function() {{ return 0; }}, set: function(_v) {{}}
+  get: function() {{ return this.__h ? $bc_get_caret_pos(this.__h) : 0; }},
+  set: function(v) {{ if (this.__h) $bc_set_caret_pos(this.__h, v); }}
 }});
-__bridgeHTMLInputElementProto.select = function() {{}};
-__bridgeHTMLInputElementProto.setSelectionRange = function(_start, _end, _dir) {{}};
+__bridgeHTMLInputElementProto.select = function() {{
+  if (this.__h) {{
+    var len = (this.value || "").length;
+    $bc_set_caret_pos(this.__h, len);
+  }}
+}};
+__bridgeHTMLInputElementProto.setSelectionRange = function(start, _end, _dir) {{
+  if (this.__h) $bc_set_caret_pos(this.__h, start);
+}};
 __bridgeHTMLInputElementProto.checkValidity = function() {{ return true; }};
 __bridgeHTMLInputElementProto.reportValidity = function() {{ return true; }};
 __bridgeHTMLInputElementProto.setCustomValidity = function(_msg) {{}};
+// validity + validationMessage
+var __validityStateProto = {{
+  valueMissing: false, typeMismatch: false, patternMismatch: false,
+  tooLong: false, tooShort: false, rangeUnderflow: false,
+  rangeOverflow: false, stepMismatch: false, badInput: false,
+  customError: false, valid: true
+}};
+Object.defineProperty(__bridgeHTMLInputElementProto, "validity", {{
+  get: function() {{ return __validityStateProto; }}
+}});
+Object.defineProperty(__bridgeHTMLInputElementProto, "validationMessage", {{
+  get: function() {{ return ""; }}
+}});
+// labels property
+Object.defineProperty(__bridgeHTMLInputElementProto, "labels", {{
+  get: function() {{
+    if (!this.id) return [];
+    var id = this.id;
+    var result = [];
+    var all = document.getElementsByTagName("label");
+    if (all) {{
+      var i = 0;
+      while (i < all.length) {{
+        if (all[i].htmlFor === id) bridgeArrayPush(result, all[i]);
+        i = i + 1;
+      }}
+    }}
+    return result;
+  }}
+}});
+// valueAsNumber / valueAsDate
+Object.defineProperty(__bridgeHTMLInputElementProto, "valueAsNumber", {{
+  get: function() {{ var n = parseFloat(this.value); return n; }},
+  set: function(v) {{ this.value = "" + v; }}
+}});
+Object.defineProperty(__bridgeHTMLInputElementProto, "valueAsDate", {{
+  get: function() {{ try {{ return new Date(this.value); }} catch(e) {{ return null; }} }},
+  set: function(v) {{ this.value = v ? v.toISOString().split("T")[0] : ""; }}
+}});
 var __bridgeHTMLCanvasElementProto = {{}};
 __bridgeHTMLCanvasElementProto.__proto__ = __bridgeHTMLElementProto;
 __bridgeHTMLCanvasElementProto.getContext = function(type) {{
@@ -4776,6 +4893,28 @@ Object.defineProperty(__bridgeHTMLButtonElementProto, "formMethod", {{
 }});
 __bridgeHTMLButtonElementProto.checkValidity = function() {{ return true; }};
 __bridgeHTMLButtonElementProto.reportValidity = function() {{ return true; }};
+Object.defineProperty(__bridgeHTMLButtonElementProto, "validity", {{
+  get: function() {{ return __validityStateProto; }}
+}});
+Object.defineProperty(__bridgeHTMLButtonElementProto, "validationMessage", {{
+  get: function() {{ return ""; }}
+}});
+Object.defineProperty(__bridgeHTMLButtonElementProto, "labels", {{
+  get: function() {{
+    if (!this.id) return [];
+    var id = this.id;
+    var result = [];
+    var all = document.getElementsByTagName("label");
+    if (all) {{
+      var i = 0;
+      while (i < all.length) {{
+        if (all[i].htmlFor === id) bridgeArrayPush(result, all[i]);
+        i = i + 1;
+      }}
+    }}
+    return result;
+  }}
+}});
 var __bridgeHTMLFormElementProto = {{}};
 __bridgeHTMLFormElementProto.__proto__ = __bridgeHTMLElementProto;
 Object.defineProperty(__bridgeHTMLFormElementProto, "action", {{
@@ -4815,9 +4954,17 @@ Object.defineProperty(__bridgeHTMLFormElementProto, "elements", {{
     return arr;
   }}
 }});
-__bridgeHTMLFormElementProto.submit = function() {{}};
-__bridgeHTMLFormElementProto.reset = function() {{}};
-__bridgeHTMLFormElementProto.requestSubmit = function(_submitter) {{}};
+__bridgeHTMLFormElementProto.submit = function() {{ if (this.__h) $bc_form_submit(this.__h); }};
+__bridgeHTMLFormElementProto.reset = function() {{
+  var ev = new Event("reset", {{ bubbles: true, cancelable: true }});
+  var ok = bridgeDispatchEvent(this, ev);
+  if (ok && this.__h) $bc_form_reset(this.__h);
+}};
+__bridgeHTMLFormElementProto.requestSubmit = function(_submitter) {{
+  var ev = new Event("submit", {{ bubbles: true, cancelable: true }});
+  var ok = bridgeDispatchEvent(this, ev);
+  if (ok) this.submit();
+}};
 __bridgeHTMLFormElementProto.checkValidity = function() {{ return true; }};
 __bridgeHTMLFormElementProto.reportValidity = function() {{ return true; }};
 Object.defineProperty(__bridgeHTMLFormElementProto, "enctype", {{
@@ -4861,8 +5008,23 @@ Object.defineProperty(__bridgeHTMLSelectElementProto, "value", {{
   set: function(value) {{ $bridge_setAttribute(this.__h, "value", value == null ? "" : "" + value); }}
 }});
 Object.defineProperty(__bridgeHTMLSelectElementProto, "selectedIndex", {{
-  get: function() {{ return -1; }},
-  set: function(_v) {{}}
+  get: function() {{
+    var opts = this.options;
+    if (!opts) return -1;
+    var val = this.value;
+    var i = 0;
+    while (i < opts.length) {{
+      if (opts[i].value === val) return i;
+      i = i + 1;
+    }}
+    return opts.length > 0 ? 0 : -1;
+  }},
+  set: function(idx) {{
+    var opts = this.options;
+    if (opts && idx >= 0 && idx < opts.length) {{
+      this.value = opts[idx].value;
+    }}
+  }}
 }});
 Object.defineProperty(__bridgeHTMLSelectElementProto, "options", {{
   get: function() {{ return bridgeCollectMatches(this, "option", false); }}
@@ -4918,6 +5080,28 @@ __bridgeHTMLSelectElementProto.item = function(index) {{
 }};
 __bridgeHTMLSelectElementProto.checkValidity = function() {{ return true; }};
 __bridgeHTMLSelectElementProto.reportValidity = function() {{ return true; }};
+Object.defineProperty(__bridgeHTMLSelectElementProto, "validity", {{
+  get: function() {{ return __validityStateProto; }}
+}});
+Object.defineProperty(__bridgeHTMLSelectElementProto, "validationMessage", {{
+  get: function() {{ return ""; }}
+}});
+Object.defineProperty(__bridgeHTMLSelectElementProto, "labels", {{
+  get: function() {{
+    if (!this.id) return [];
+    var id = this.id;
+    var result = [];
+    var all = document.getElementsByTagName("label");
+    if (all) {{
+      var i = 0;
+      while (i < all.length) {{
+        if (all[i].htmlFor === id) bridgeArrayPush(result, all[i]);
+        i = i + 1;
+      }}
+    }}
+    return result;
+  }}
+}});
 var __bridgeHTMLOptionElementProto = {{}};
 __bridgeHTMLOptionElementProto.__proto__ = __bridgeHTMLElementProto;
 Object.defineProperty(__bridgeHTMLOptionElementProto, "value", {{
@@ -5049,15 +5233,46 @@ Object.defineProperty(__bridgeHTMLTextAreaElementProto, "form", {{
   }}
 }});
 Object.defineProperty(__bridgeHTMLTextAreaElementProto, "selectionStart", {{
-  get: function() {{ return 0; }}, set: function(_v) {{}}
+  get: function() {{ return this.__h ? $bc_get_caret_pos(this.__h) : 0; }},
+  set: function(v) {{ if (this.__h) $bc_set_caret_pos(this.__h, v); }}
 }});
 Object.defineProperty(__bridgeHTMLTextAreaElementProto, "selectionEnd", {{
-  get: function() {{ return 0; }}, set: function(_v) {{}}
+  get: function() {{ return this.__h ? $bc_get_caret_pos(this.__h) : 0; }},
+  set: function(v) {{ if (this.__h) $bc_set_caret_pos(this.__h, v); }}
 }});
-__bridgeHTMLTextAreaElementProto.select = function() {{}};
-__bridgeHTMLTextAreaElementProto.setSelectionRange = function(_start, _end, _dir) {{}};
+__bridgeHTMLTextAreaElementProto.select = function() {{
+  if (this.__h) {{
+    var len = (this.value || "").length;
+    $bc_set_caret_pos(this.__h, len);
+  }}
+}};
+__bridgeHTMLTextAreaElementProto.setSelectionRange = function(start, _end, _dir) {{
+  if (this.__h) $bc_set_caret_pos(this.__h, start);
+}};
 __bridgeHTMLTextAreaElementProto.checkValidity = function() {{ return true; }};
 __bridgeHTMLTextAreaElementProto.reportValidity = function() {{ return true; }};
+Object.defineProperty(__bridgeHTMLTextAreaElementProto, "validity", {{
+  get: function() {{ return __validityStateProto; }}
+}});
+Object.defineProperty(__bridgeHTMLTextAreaElementProto, "validationMessage", {{
+  get: function() {{ return ""; }}
+}});
+Object.defineProperty(__bridgeHTMLTextAreaElementProto, "labels", {{
+  get: function() {{
+    if (!this.id) return [];
+    var id = this.id;
+    var result = [];
+    var all = document.getElementsByTagName("label");
+    if (all) {{
+      var i = 0;
+      while (i < all.length) {{
+        if (all[i].htmlFor === id) bridgeArrayPush(result, all[i]);
+        i = i + 1;
+      }}
+    }}
+    return result;
+  }}
+}});
 var __bridgeHTMLTableElementProto = {{}};
 __bridgeHTMLTableElementProto.__proto__ = __bridgeHTMLElementProto;
 Object.defineProperty(__bridgeHTMLTableElementProto, "rows", {{
@@ -5249,6 +5464,12 @@ Object.defineProperty(__bridgeHTMLLabelElementProto, "htmlFor", {{
     return v === null ? "" : ("" + v);
   }},
   set: function(value) {{ $bridge_setAttribute(this.__h, "for", value == null ? "" : "" + value); }}
+}});
+Object.defineProperty(__bridgeHTMLLabelElementProto, "control", {{
+  get: function() {{
+    var forId = this.htmlFor;
+    return forId ? document.getElementById(forId) : null;
+  }}
 }});
 var __bridgeDocumentFragmentProto = {{}};
 __bridgeDocumentFragmentProto.__proto__ = __bridgeNodeProto;
@@ -6473,7 +6694,19 @@ window.fetch = function(url, options) {{
   if (options) {{
     var parts = [];
     parts.push("\"method\":\"" + (options.method || "GET") + "\"");
-    if (options.body) parts.push("\"body\":\"" + ("" + options.body).split("\\\\").join("\\\\\\\\").split("\"").join("\\\\\"") + "\"");
+    var bodyStr = null;
+    if (options.body) {{
+      if (options.body._entries) {{
+        bodyStr = options.body.toString();
+        if (!options.headers || !options.headers["Content-Type"]) {{
+          if (!options.headers) options.headers = {{}};
+          options.headers["Content-Type"] = "application/x-www-form-urlencoded";
+        }}
+      }} else {{
+        bodyStr = "" + options.body;
+      }}
+      parts.push("\"body\":\"" + bodyStr.split("\\\\").join("\\\\\\\\").split("\"").join("\\\\\"") + "\"");
+    }}
     if (options.headers) {{
       var hParts = [];
       var hObj = options.headers;
@@ -7082,8 +7315,13 @@ function __bridgeDispatchHostFocusEvent(handle, type) {{
   }}
   var target = bridgeWrapNode(handle, proto);
   if (!target) return true;
-  if (type === "focus") __bridgeActiveElement = target;
-  else if (type === "blur" && __bridgeActiveElement && __bridgeActiveElement.__h === handle) __bridgeActiveElement = null;
+  if (type === "focus") {{
+    __bridgeActiveElement = target;
+    bridgeDispatchEvent(target, new Event("focusin", {{ bubbles: true, cancelable: false, isTrusted: true }}));
+  }} else if (type === "blur" && __bridgeActiveElement && __bridgeActiveElement.__h === handle) {{
+    __bridgeActiveElement = null;
+    bridgeDispatchEvent(target, new Event("focusout", {{ bubbles: true, cancelable: false, isTrusted: true }}));
+  }}
   var ev = new Event(type || "", {{ bubbles: false, cancelable: false, isTrusted: true }});
   return bridgeDispatchEvent(target, ev);
 }}
@@ -7544,6 +7782,144 @@ function __wsDrain() {{
   }}
   __wsPendingLen = (handle > 0) ? 1 : 0;
 }}
+
+// =================================================================
+// FormData API
+// =================================================================
+function FormData(form) {{
+    this._entries = [];
+    if (form && form.elements) {{
+        var elements = form.elements;
+        for (var i = 0; i < elements.length; i++) {{
+            var el = elements[i];
+            var name = el.name;
+            if (!name) continue;
+            var tag = el.tagName ? el.tagName.toLowerCase() : "";
+            var type = (el.type || "").toLowerCase();
+            if (tag === "input" && (type === "checkbox" || type === "radio")) {{
+                if (el.checked) this._entries.push([name, el.value || "on"]);
+            }} else if (tag === "select") {{
+                this._entries.push([name, el.value]);
+            }} else {{
+                this._entries.push([name, el.value || ""]);
+            }}
+        }}
+    }}
+}}
+FormData.prototype.append = function(name, value) {{ this._entries.push(["" + name, "" + value]); }};
+FormData.prototype.delete = function(name) {{ var n = "" + name; this._entries = this._entries.filter(function(e) {{ return e[0] !== n; }}); }};
+FormData.prototype.get = function(name) {{ var n = "" + name; for (var i = 0; i < this._entries.length; i++) if (this._entries[i][0] === n) return this._entries[i][1]; return null; }};
+FormData.prototype.getAll = function(name) {{ var n = "" + name; return this._entries.filter(function(e) {{ return e[0] === n; }}).map(function(e) {{ return e[1]; }}); }};
+FormData.prototype.has = function(name) {{ var n = "" + name; for (var i = 0; i < this._entries.length; i++) if (this._entries[i][0] === n) return true; return false; }};
+FormData.prototype.set = function(name, value) {{ this.delete(name); this.append(name, value); }};
+FormData.prototype.entries = function() {{ return this._entries.slice(); }};
+FormData.prototype.keys = function() {{ return this._entries.map(function(e) {{ return e[0]; }}); }};
+FormData.prototype.values = function() {{ return this._entries.map(function(e) {{ return e[1]; }}); }};
+FormData.prototype.forEach = function(cb) {{ for (var i = 0; i < this._entries.length; i++) cb(this._entries[i][1], this._entries[i][0], this); }};
+FormData.prototype.toString = function() {{
+    return this._entries.map(function(e) {{ return encodeURIComponent(e[0]) + "=" + encodeURIComponent(e[1]); }}).join("&");
+}};
+window.FormData = FormData;
+
+// =================================================================
+// Blob / File / FileReader / URL.createObjectURL
+// =================================================================
+function Blob(parts, options) {{
+    this._data = "";
+    if (parts) {{
+        for (var i = 0; i < parts.length; i++) {{
+            var p = parts[i];
+            if (typeof p === "string") this._data = this._data + p;
+            else if (p && p._data !== undefined) this._data = this._data + p._data;
+            else this._data = this._data + ("" + p);
+        }}
+    }}
+    this.size = this._data.length;
+    this.type = (options && options.type) ? options.type : "";
+}}
+Blob.prototype.text = function() {{
+    var d = this._data;
+    return {{ then: function(cb) {{ cb(d); return this; }}, catch: function() {{ return this; }} }};
+}};
+Blob.prototype.arrayBuffer = function() {{
+    var d = this._data;
+    var arr = new Uint8Array(d.length);
+    for (var i = 0; i < d.length; i++) arr[i] = d.charCodeAt(i) & 255;
+    return {{ then: function(cb) {{ cb(arr); return this; }}, catch: function() {{ return this; }} }};
+}};
+Blob.prototype.slice = function(start, end, type) {{
+    var s = this._data.substring(start || 0, end || this._data.length);
+    return new Blob([s], {{ type: type || this.type }});
+}};
+
+function File(parts, name, options) {{
+    Blob.call(this, parts, options);
+    this.name = name || "";
+    this.lastModified = Date.now();
+}}
+File.prototype = Object.create(Blob.prototype);
+File.prototype.constructor = File;
+
+// URL.createObjectURL / revokeObjectURL
+var __blobUrls = {{}};
+var __nextBlobId = 1;
+if (typeof URL === "undefined") var URL = {{}};
+URL.createObjectURL = function(blob) {{
+    var id = __nextBlobId; __nextBlobId = __nextBlobId + 1;
+    var url = "blob:null/" + id;
+    __blobUrls[url] = blob;
+    return url;
+}};
+URL.revokeObjectURL = function(url) {{ delete __blobUrls[url]; }};
+window.URL = URL;
+
+// FileReader
+function FileReader() {{
+    this.readyState = 0;
+    this.result = null;
+    this.error = null;
+    this.onload = null;
+    this.onerror = null;
+    this.onloadend = null;
+}}
+FileReader.EMPTY = 0; FileReader.LOADING = 1; FileReader.DONE = 2;
+FileReader.prototype.readAsText = function(blob) {{
+    var self = this;
+    self.readyState = 1;
+    setTimeout(function() {{
+        self.result = blob._data || "";
+        self.readyState = 2;
+        if (self.onload) self.onload({{ target: self }});
+        if (self.onloadend) self.onloadend({{ target: self }});
+    }}, 0);
+}};
+FileReader.prototype.readAsDataURL = function(blob) {{
+    var self = this;
+    self.readyState = 1;
+    setTimeout(function() {{
+        self.result = "data:" + (blob.type || "application/octet-stream") + ";base64," + btoa(blob._data || "");
+        self.readyState = 2;
+        if (self.onload) self.onload({{ target: self }});
+        if (self.onloadend) self.onloadend({{ target: self }});
+    }}, 0);
+}};
+FileReader.prototype.readAsArrayBuffer = function(blob) {{
+    var self = this;
+    self.readyState = 1;
+    setTimeout(function() {{
+        var d = blob._data || "";
+        var arr = new Uint8Array(d.length);
+        for (var i = 0; i < d.length; i++) arr[i] = d.charCodeAt(i) & 255;
+        self.result = arr;
+        self.readyState = 2;
+        if (self.onload) self.onload({{ target: self }});
+        if (self.onloadend) self.onloadend({{ target: self }});
+    }}, 0);
+}};
+FileReader.prototype.abort = function() {{ this.readyState = 2; }};
+window.Blob = Blob;
+window.File = File;
+window.FileReader = FileReader;
 
 // Fire any pending IDB callbacks before DOM events
 try {{ __idbDrain(); }} catch (_eIdb) {{}}

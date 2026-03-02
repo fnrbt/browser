@@ -384,6 +384,12 @@ let private createBrowserState width height =
     }
 
 // =============================================================================
+// Forward refs for functions defined later (needed due to F# order constraints)
+// =============================================================================
+let mutable private submitFormRef : (BrowserState -> Browser.MutableDom.DomNode -> unit) = fun _ _ -> ()
+let mutable private resetFormRef : (BrowserState -> Browser.MutableDom.DomNode -> unit) = fun _ _ -> ()
+
+// =============================================================================
 // Helpers
 // =============================================================================
 
@@ -633,6 +639,9 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                     let uri = System.Uri(baseUrl)
                     sprintf "%s://%s" uri.Scheme uri.Authority
                 with _ -> "file://"
+            // Wire form.submit() callback so JS can trigger form submission
+            BrowserDomBridge.formSubmitCallback <- Some (fun formNode -> submitFormRef state formNode)
+            BrowserDomBridge.formResetCallback <- Some (fun formNode -> resetFormRef state formNode)
             tab.PageJsBridge <- BrowserDomBridge.applyInlineScripts mutableRoot inlineScripts (Some state.Storage.Value) (Some pageOrigin)
         tab.FormValues <- Map.empty
         tab.LayoutCache <- Map.empty
@@ -840,10 +849,58 @@ let private isTextInputNode (node: Browser.MutableDom.DomNode) : bool =
         true
     | _ -> false
 
+let private isCheckboxNode (node: Browser.MutableDom.DomNode) : bool =
+    match node.kind with
+    | Browser.MutableDom.ElementNode (tag, attrs, _, _) when tag.Equals("input", StringComparison.OrdinalIgnoreCase) ->
+        let inputType = attrs.TryFind "type" |> Option.defaultValue "" |> fun t -> t.ToLowerInvariant()
+        inputType = "checkbox"
+    | _ -> false
+
+let private isRadioNode (node: Browser.MutableDom.DomNode) : bool =
+    match node.kind with
+    | Browser.MutableDom.ElementNode (tag, attrs, _, _) when tag.Equals("input", StringComparison.OrdinalIgnoreCase) ->
+        let inputType = attrs.TryFind "type" |> Option.defaultValue "" |> fun t -> t.ToLowerInvariant()
+        inputType = "radio"
+    | _ -> false
+
+let private isSubmitButtonNode (node: Browser.MutableDom.DomNode) : bool =
+    match node.kind with
+    | Browser.MutableDom.ElementNode (tag, attrs, _, _) when tag.Equals("input", StringComparison.OrdinalIgnoreCase) ->
+        let inputType = attrs.TryFind "type" |> Option.defaultValue "" |> fun t -> t.ToLowerInvariant()
+        inputType = "submit"
+    | Browser.MutableDom.ElementNode (tag, attrs, _, _) when tag.Equals("button", StringComparison.OrdinalIgnoreCase) ->
+        let btnType = attrs.TryFind "type" |> Option.defaultValue "submit" |> fun t -> t.ToLowerInvariant()
+        btnType = "submit" || btnType = ""
+    | _ -> false
+
+let private isSelectNode (node: Browser.MutableDom.DomNode) : bool =
+    match node.kind with
+    | Browser.MutableDom.ElementNode (tag, _, _, _) -> tag.Equals("select", StringComparison.OrdinalIgnoreCase)
+    | _ -> false
+
+let private isDisabledNode (node: Browser.MutableDom.DomNode) : bool =
+    Browser.MutableDom.getAttribute node "disabled" |> Option.isSome
+
+let private isReadonlyNode (node: Browser.MutableDom.DomNode) : bool =
+    Browser.MutableDom.getAttribute node "readonly" |> Option.isSome
+
 let private isTextInput (nodeId: Browser.MutableDom.NodeId) : bool =
     match Browser.Interactive.getNodeById nodeId with
     | Some node -> isTextInputNode node
     | None -> false
+
+let private collectFocusableNodes (state: BrowserState) : Browser.MutableDom.DomNode list =
+    let tab = getActiveTab state
+    match tab.DomRoot with
+    | None -> []
+    | Some root ->
+        let results = ResizeArray<Browser.MutableDom.DomNode>()
+        let rec walk (node: Browser.MutableDom.DomNode) =
+            if isFocusableNode node && not (isDisabledNode node) then
+                results.Add(node)
+            for child in node.children do walk child
+        walk root
+        results |> Seq.toList
 
 let private getFormValue (state: BrowserState) (nodeId: Browser.MutableDom.NodeId) : string =
     let tab = getActiveTab state
@@ -862,6 +919,122 @@ let private setFormValue (state: BrowserState) (nodeId: Browser.MutableDom.NodeI
         Browser.MutableDom.setAttribute node "value" value
         markBridgeMutation state
     | None -> ()
+
+let private setCheckboxValue (state: BrowserState) (node: Browser.MutableDom.DomNode) (checked': bool) =
+    let tab = getActiveTab state
+    tab.FormValues <- Map.add node.id (if checked' then "true" else "false") tab.FormValues
+    if checked' then
+        Browser.MutableDom.setAttribute node "checked" ""
+    else
+        Browser.MutableDom.removeAttribute node "checked"
+    markBridgeMutation state
+
+let private getCheckboxChecked (state: BrowserState) (node: Browser.MutableDom.DomNode) : bool =
+    let tab = getActiveTab state
+    match Map.tryFind node.id tab.FormValues with
+    | Some v -> v = "true"
+    | None -> Browser.MutableDom.getAttribute node "checked" |> Option.isSome
+
+let private uncheckRadioGroup (state: BrowserState) (clickedNode: Browser.MutableDom.DomNode) =
+    let nameOpt =
+        match clickedNode.kind with
+        | Browser.MutableDom.ElementNode (_, attrs, _, _) -> attrs.TryFind "name"
+        | _ -> None
+    match nameOpt with
+    | None -> ()
+    | Some name ->
+        // Walk the DOM to find all radios with the same name
+        let tab = getActiveTab state
+        match tab.DomRoot with
+        | None -> ()
+        | Some root ->
+            let rec walk (node: Browser.MutableDom.DomNode) =
+                match node.kind with
+                | Browser.MutableDom.ElementNode (tag, attrs, _, _) when tag.Equals("input", StringComparison.OrdinalIgnoreCase) ->
+                    let tp = attrs.TryFind "type" |> Option.defaultValue "" |> fun t -> t.ToLowerInvariant()
+                    if tp = "radio" && attrs.TryFind "name" = Some name && node.id <> clickedNode.id then
+                        setCheckboxValue state node false
+                | _ -> ()
+                for child in node.children do walk child
+            walk root
+
+let rec private findParentForm (node: Browser.MutableDom.DomNode) : Browser.MutableDom.DomNode option =
+    match node.kind with
+    | Browser.MutableDom.ElementNode (tag, _, _, _) when tag.Equals("form", StringComparison.OrdinalIgnoreCase) ->
+        Some node
+    | _ ->
+        match node.parent with
+        | Some p -> findParentForm p
+        | None -> None
+
+/// Walk up ancestors looking for a <label> with a "for" attribute
+let rec private findLabelForAttr (node: Browser.MutableDom.DomNode) : string option =
+    match node.kind with
+    | Browser.MutableDom.ElementNode (tag, attrs, _, _) when tag.Equals("label", StringComparison.OrdinalIgnoreCase) ->
+        attrs.TryFind "for"
+    | _ ->
+        match node.parent with
+        | Some p -> findLabelForAttr p
+        | None -> None
+
+let private collectFormData (state: BrowserState) (formNode: Browser.MutableDom.DomNode) : (string * string) list =
+    let tab = getActiveTab state
+    let results = ResizeArray<string * string>()
+    let rec walk (node: Browser.MutableDom.DomNode) =
+        match node.kind with
+        | Browser.MutableDom.ElementNode (tag, attrs, _, _) ->
+            let tagL = tag.ToLowerInvariant()
+            match attrs.TryFind "name" with
+            | Some name when name.Length > 0 ->
+                if tagL = "input" then
+                    let inputType = attrs.TryFind "type" |> Option.defaultValue "text" |> fun t -> t.ToLowerInvariant()
+                    if inputType = "checkbox" || inputType = "radio" then
+                        let isChecked =
+                            match Map.tryFind node.id tab.FormValues with
+                            | Some v -> v = "true"
+                            | None -> attrs.ContainsKey "checked"
+                        if isChecked then
+                            let value = attrs.TryFind "value" |> Option.defaultValue "on"
+                            results.Add(name, value)
+                    elif inputType = "hidden" || inputType = "text" || inputType = "password" || inputType = "" || inputType = "email" || inputType = "number" || inputType = "tel" || inputType = "url" || inputType = "search" then
+                        let value =
+                            match Map.tryFind node.id tab.FormValues with
+                            | Some v -> v
+                            | None -> attrs.TryFind "value" |> Option.defaultValue ""
+                        results.Add(name, value)
+                    elif inputType = "submit" || inputType = "button" || inputType = "reset" || inputType = "image" || inputType = "file" then
+                        () // Don't include these in form data
+                elif tagL = "textarea" then
+                    let value =
+                        match Map.tryFind node.id tab.FormValues with
+                        | Some v -> v
+                        | None -> attrs.TryFind "value" |> Option.defaultValue ""
+                    results.Add(name, value)
+                elif tagL = "select" then
+                    let value =
+                        match Map.tryFind node.id tab.FormValues with
+                        | Some v -> v
+                        | None -> attrs.TryFind "value" |> Option.defaultValue ""
+                    results.Add(name, value)
+            | _ -> ()
+            for child in node.children do walk child
+        | _ -> ()
+    walk formNode
+    results |> Seq.toList
+
+let private getSelectOptions (node: Browser.MutableDom.DomNode) : (string * string * bool) list =
+    let results = ResizeArray<string * string * bool>()
+    let rec walk (n: Browser.MutableDom.DomNode) =
+        match n.kind with
+        | Browser.MutableDom.ElementNode (tag, attrs, _, _) when tag.Equals("option", StringComparison.OrdinalIgnoreCase) ->
+            let value = attrs.TryFind "value" |> Option.defaultValue (Browser.MutableDom.getTextContent n)
+            let text = Browser.MutableDom.getTextContent n
+            let selected = attrs.ContainsKey "selected"
+            results.Add(value, text, selected)
+        | _ ->
+            for child in n.children do walk child
+    walk node
+    results |> Seq.toList
 
 let private tryFindLayoutBoxByNodeId (layoutRoot: Browser.IncrementalLayout.MLayoutBox) (nodeId: Browser.MutableDom.NodeId) =
     let rec walk (box: Browser.IncrementalLayout.MLayoutBox) =
@@ -909,21 +1082,27 @@ let private dispatchChangeEventToJs (state: BrowserState) (nodeId: Browser.Mutab
     | Some node -> dispatchSimpleEventToJs state node "change"
     | None -> ()
 
+// Forward ref: set after submitForm is defined (below navigate)
+let mutable private trySubmitParentFormRef : (BrowserState -> Browser.MutableDom.NodeId -> unit) = fun _ _ -> ()
+
 let private applyTextInputEdit (state: BrowserState) (key: string) : bool =
     match Browser.Selection.focusedEditableId with
     | Some nodeId when isTextInput nodeId ->
+        // Check disabled/readonly — allow cursor movement but block mutations
+        let nodeOpt = Browser.Interactive.getNodeById nodeId
+        let isRO = nodeOpt |> Option.map (fun n -> isReadonlyNode n || isDisabledNode n) |> Option.defaultValue false
         let value = getFormValue state nodeId
         let caretPos =
             match Browser.Selection.getCaretPosition() with
             | Some pos -> min (max 0 pos.CharOffset) value.Length
             | None -> value.Length
         match key with
-        | "Backspace" when caretPos > 0 ->
+        | "Backspace" when caretPos > 0 && not isRO ->
             let newValue = value.Substring(0, caretPos - 1) + value.Substring(caretPos)
             setFormValue state nodeId newValue
             Browser.Selection.startSelection { Browser.Selection.NodeId = nodeId; CharOffset = caretPos - 1 }
             true
-        | "Delete" when caretPos < value.Length ->
+        | "Delete" when caretPos < value.Length && not isRO ->
             let newValue = value.Substring(0, caretPos) + value.Substring(caretPos + 1)
             setFormValue state nodeId newValue
             Browser.Selection.startSelection { Browser.Selection.NodeId = nodeId; CharOffset = caretPos }
@@ -940,10 +1119,11 @@ let private applyTextInputEdit (state: BrowserState) (key: string) : bool =
         | "End" ->
             Browser.Selection.startSelection { Browser.Selection.NodeId = nodeId; CharOffset = value.Length }
             true
-        | "Enter" ->
+        | "Enter" when not isRO ->
             dispatchChangeEventToJs state nodeId
+            trySubmitParentFormRef state nodeId
             true
-        | _ when key.Length = 1 && not state.CtrlDown ->
+        | _ when key.Length = 1 && not state.CtrlDown && not isRO ->
             let newValue = value.Substring(0, caretPos) + key + value.Substring(caretPos)
             setFormValue state nodeId newValue
             Browser.Selection.startSelection { Browser.Selection.NodeId = nodeId; CharOffset = caretPos + key.Length }
@@ -951,13 +1131,6 @@ let private applyTextInputEdit (state: BrowserState) (key: string) : bool =
             true
         | _ -> false
     | _ -> false
-
-let private pressKeyInPage (state: BrowserState) (key: string) : bool =
-    let tab = getActiveTab state
-    let keyDownAllowed = defaultArg (dispatchKeyToJs state "keydown" key state.CtrlDown state.ShiftDown) true
-    let edited = if keyDownAllowed then applyTextInputEdit state key else false
-    ignore (dispatchKeyToJs state "keyup" key state.CtrlDown state.ShiftDown)
-    keyDownAllowed || edited || tab.PageJsBridge.IsSome || Browser.Selection.hasEditFocus()
 
 let private dispatchFocusChangeToJs (state: BrowserState) (nextFocus: Browser.MutableDom.DomNode option) =
     let tab = getActiveTab state
@@ -968,6 +1141,38 @@ let private dispatchFocusChangeToJs (state: BrowserState) (nextFocus: Browser.Mu
             BrowserDomBridge.dispatchFocusChangeToJs bridge tab.FocusedHandle nextFocus (fun () ->
                 tab.LayoutCache <- Map.empty
                 tab.ContentDirty <- true)
+
+let private pressKeyInPage (state: BrowserState) (key: string) : bool =
+    let tab = getActiveTab state
+    // Tab key: cycle focus through focusable elements
+    if key = "Tab" then
+        let focusables = collectFocusableNodes state
+        if focusables.IsEmpty then false
+        else
+            let currentId = Browser.Selection.focusedEditableId
+            let currentIdx = currentId |> Option.bind (fun id ->
+                focusables |> List.tryFindIndex (fun n -> n.id = id))
+            let nextIdx =
+                if state.ShiftDown then
+                    match currentIdx with
+                    | Some i -> (i - 1 + focusables.Length) % focusables.Length
+                    | None -> focusables.Length - 1
+                else
+                    match currentIdx with
+                    | Some i -> (i + 1) % focusables.Length
+                    | None -> 0
+            let nextNode = focusables.[nextIdx]
+            dispatchFocusChangeToJs state (Some nextNode)
+            if isTextInputNode nextNode then
+                Browser.Selection.setEditFocus nextNode.id
+            else
+                Browser.Selection.clearEditFocus ()
+            true
+    else
+    let keyDownAllowed = defaultArg (dispatchKeyToJs state "keydown" key state.CtrlDown state.ShiftDown) true
+    let edited = if keyDownAllowed then applyTextInputEdit state key else false
+    ignore (dispatchKeyToJs state "keyup" key state.CtrlDown state.ShiftDown)
+    keyDownAllowed || edited || tab.PageJsBridge.IsSome || Browser.Selection.hasEditFocus()
 
 /// Build tab list for chrome from current tabs map
 let private buildChromeTabList (state: BrowserState) : TabInfo list =
@@ -1165,6 +1370,75 @@ let private navigate (state: BrowserState) (url: string) =
         state.Chrome.IsLoading.Value <- false
         eprintfn "Navigation failed: %s - %s" resolvedUrl ex.Message
 
+/// Submit a form: collect data, navigate with GET or POST
+let private submitForm (state: BrowserState) (formNode: Browser.MutableDom.DomNode) =
+    let tab = getActiveTab state
+    let data = collectFormData state formNode
+    let action =
+        match Browser.MutableDom.getAttribute formNode "action" with
+        | Some a -> a
+        | None -> tab.History.Current
+    let httpMethod =
+        (Browser.MutableDom.getAttribute formNode "method" |> Option.defaultValue "GET").ToUpperInvariant()
+    let resolvedAction =
+        if Browser.UrlResolver.isAbsoluteUrl action then action
+        elif tab.History.Current <> "" then
+            Browser.UrlResolver.resolve tab.History.Current action
+        else action
+    let encoded =
+        data |> List.map (fun (k, v) ->
+            System.Uri.EscapeDataString(k) + "=" + System.Uri.EscapeDataString(v))
+        |> String.concat "&"
+    if httpMethod = "POST" then
+        try
+            state.Chrome.IsLoading.Value <- true
+            let (_status, html) =
+                Browser.HttpFetch.fetchWithOptions resolvedAction "POST"
+                    [("Content-Type", "application/x-www-form-urlencoded")] (Some encoded)
+            tab.History <- NavigationHistory.push resolvedAction tab.History
+            updateChromeState state resolvedAction html
+            loadContent state resolvedAction html
+            recordHistory state resolvedAction html
+            syncDevTools state
+            syncIsBookmarked state
+            state.Chrome.IsLoading.Value <- false
+        with ex ->
+            state.Chrome.IsLoading.Value <- false
+            eprintfn "Form POST failed: %s - %s" resolvedAction ex.Message
+    else
+        let sep = if resolvedAction.Contains("?") then "&" else "?"
+        let url = if encoded.Length > 0 then resolvedAction + sep + encoded else resolvedAction
+        navigate state url
+
+/// Try to submit the parent form of a given node
+let private trySubmitParentForm (state: BrowserState) (nodeId: Browser.MutableDom.NodeId) =
+    match Browser.Interactive.getNodeById nodeId with
+    | Some node ->
+        match findParentForm node with
+        | Some formNode -> submitForm state formNode
+        | None -> ()
+    | None -> ()
+
+/// Reset a form: clear all FormValues for controls inside the form
+let private resetForm (state: BrowserState) (formNode: Browser.MutableDom.DomNode) =
+    let tab = getActiveTab state
+    let rec walk (node: Browser.MutableDom.DomNode) =
+        match node.kind with
+        | Browser.MutableDom.ElementNode (tag, _, _, _) ->
+            let tagL = tag.ToLowerInvariant()
+            if tagL = "input" || tagL = "textarea" || tagL = "select" then
+                tab.FormValues <- Map.remove node.id tab.FormValues
+            for child in node.children do walk child
+        | _ ->
+            for child in node.children do walk child
+    walk formNode
+    markBridgeMutation state
+
+// Wire up the forward ref for Enter-to-submit
+do trySubmitParentFormRef <- trySubmitParentForm
+do submitFormRef <- submitForm
+do resetFormRef <- resetForm
+
 /// Click content at viewport coordinates (x, y). Returns true if a link was followed.
 let private clickContentAt (state: BrowserState) (x: float) (y: float) : bool =
     let tab = getActiveTab state
@@ -1176,25 +1450,93 @@ let private clickContentAt (state: BrowserState) (x: float) (y: float) : bool =
         | Some nodeId ->
             match Browser.Interactive.getNodeById nodeId with
             | Some targetNode ->
+                let isDisabled = isDisabledNode targetNode
                 let focusTarget =
-                    if isFocusableNode targetNode then Some targetNode else None
+                    if isFocusableNode targetNode && not isDisabled then Some targetNode else None
                 dispatchFocusChangeToJs state focusTarget
                 let isInput = isTextInputNode targetNode
-                if isInput then
+                let isCheckbox = isCheckboxNode targetNode
+                let isRadio = isRadioNode targetNode
+                let isSelect = isSelectNode targetNode
+                if isInput && not isDisabled then
                     Browser.Selection.clearSelection ()
                     Browser.Selection.setEditFocus targetNode.id
                     setInputCaretFromClick state targetNode.id x
                 else
                     Browser.Selection.clearSelection ()
                     Browser.Selection.clearEditFocus ()
+                // Disabled form controls: skip click dispatch and all default actions
+                if isDisabled && (isInput || isCheckbox || isRadio || isSelect || isSubmitButtonNode targetNode) then
+                    true
+                else
                 let defaultAllowed = defaultArg (dispatchClickToJs state targetNode x y) true
+                // Handle checkbox toggle
+                if defaultAllowed && isCheckbox then
+                    let current = getCheckboxChecked state targetNode
+                    setCheckboxValue state targetNode (not current)
+                    dispatchInputEventToJs state targetNode.id
+                    dispatchChangeEventToJs state targetNode.id
+                // Handle radio toggle
+                elif defaultAllowed && isRadio then
+                    uncheckRadioGroup state targetNode
+                    setCheckboxValue state targetNode true
+                    dispatchInputEventToJs state targetNode.id
+                    dispatchChangeEventToJs state targetNode.id
+                // Handle select click: cycle through options
+                elif defaultAllowed && isSelect then
+                    let options = getSelectOptions targetNode
+                    if not options.IsEmpty then
+                        let currentValue =
+                            match Map.tryFind targetNode.id tab.FormValues with
+                            | Some v -> v
+                            | None ->
+                                match Browser.MutableDom.getAttribute targetNode "value" with
+                                | Some v -> v
+                                | None ->
+                                    // Default to first option
+                                    let (v, _, _) = options.[0]
+                                    v
+                        let currentIdx = options |> List.tryFindIndex (fun (v, _, _) -> v = currentValue) |> Option.defaultValue -1
+                        let nextIdx = (currentIdx + 1) % options.Length
+                        let (nextValue, nextText, _) = options.[nextIdx]
+                        setFormValue state targetNode.id nextText
+                        Browser.MutableDom.setAttribute targetNode "value" nextValue
+                        dispatchInputEventToJs state targetNode.id
+                        dispatchChangeEventToJs state targetNode.id
                 let href = findLinkHrefInNode targetNode
-                if defaultAllowed && not isInput then
-                    match href with
-                    | Some nextHref ->
-                        navigate state nextHref
+                if defaultAllowed && not isInput && not isCheckbox && not isRadio && not isSelect then
+                    // Check for submit button
+                    if isSubmitButtonNode targetNode then
+                        match findParentForm targetNode with
+                        | Some formNode -> submitForm state formNode
+                        | None -> ()
                         true
-                    | None -> tab.PageJsBridge.IsSome
+                    else
+                        // Label click forwarding: if inside <label for="id">, activate the target control
+                        match findLabelForAttr targetNode with
+                        | Some forId ->
+                            match tab.DomRoot |> Option.bind (fun root -> Browser.MutableDom.getElementById root forId) with
+                            | Some targetControl when isFocusableNode targetControl && not (isDisabledNode targetControl) ->
+                                dispatchFocusChangeToJs state (Some targetControl)
+                                if isTextInputNode targetControl then
+                                    Browser.Selection.setEditFocus targetControl.id
+                                if isCheckboxNode targetControl then
+                                    let current = getCheckboxChecked state targetControl
+                                    setCheckboxValue state targetControl (not current)
+                                    dispatchInputEventToJs state targetControl.id
+                                    dispatchChangeEventToJs state targetControl.id
+                                elif isRadioNode targetControl then
+                                    uncheckRadioGroup state targetControl
+                                    setCheckboxValue state targetControl true
+                                    dispatchInputEventToJs state targetControl.id
+                                    dispatchChangeEventToJs state targetControl.id
+                            | _ -> ()
+                        | None -> ()
+                        match href with
+                        | Some nextHref ->
+                            navigate state nextHref
+                            true
+                        | None -> tab.PageJsBridge.IsSome
                 else
                     true
             | None -> false
