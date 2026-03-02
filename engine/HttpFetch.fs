@@ -319,6 +319,49 @@ let private httpClient = lazy (
     c)
 
 // =============================================================================
+// Cookie jar integration
+// =============================================================================
+
+/// Mutable cookie jar reference — set by BrowserApp during init.
+/// When set, outgoing requests get Cookie: headers, and Set-Cookie responses are stored.
+let mutable cookieJar : Storage.WebStorage.CookieJar option = None
+
+/// Add Cookie header to a request from the jar
+let private addCookieHeader (request: HttpRequestMessage) (url: string) =
+    match cookieJar with
+    | None -> ()
+    | Some jar ->
+        let secure = url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
+        let cookies = Storage.WebStorage.getCookies jar url secure true
+        if not cookies.IsEmpty then
+            let header = Storage.WebStorage.formatCookieHeader cookies
+            request.Headers.TryAddWithoutValidation("Cookie", header) |> ignore
+
+/// Process Set-Cookie headers from a response
+let private processSetCookieHeaders (response: HttpResponseMessage) (url: string) =
+    match cookieJar with
+    | None -> ()
+    | Some jar ->
+        let uri = try Some (Uri(url)) with _ -> None
+        match uri with
+        | None -> ()
+        | Some uri ->
+            let domain = uri.Host
+            let path = uri.AbsolutePath
+            let mutable updatedJar = jar
+            let mutable found = false
+            for header in response.Headers do
+                if header.Key.Equals("Set-Cookie", StringComparison.OrdinalIgnoreCase) then
+                    for value in header.Value do
+                        match Storage.WebStorage.parseSetCookie value domain path with
+                        | Some cookie ->
+                            updatedJar <- Storage.WebStorage.setCookie updatedJar cookie
+                            found <- true
+                        | None -> ()
+            if found then
+                cookieJar <- Some updatedJar
+
+// =============================================================================
 // Content-type tracking for recently fetched URLs
 // =============================================================================
 
@@ -375,6 +418,7 @@ let private httpFetch (url: string) : byte[] * string option =
         else
             // Stale: try conditional request if we have validators
             let request = new HttpRequestMessage(HttpMethod.Get, url)
+            addCookieHeader request url
             match entry.ETag with
             | Some etag -> request.Headers.TryAddWithoutValidation("If-None-Match", etag) |> ignore
             | None -> ()
@@ -384,6 +428,7 @@ let private httpFetch (url: string) : byte[] * string option =
 
             try
                 let response = httpClient.Value.SendAsync(request).Result
+                processSetCookieHeaders response url
                 if response.StatusCode = Net.HttpStatusCode.NotModified then
                     // 304: update freshness, return cached body
                     let cc =
@@ -461,7 +506,10 @@ let private httpFetch (url: string) : byte[] * string option =
 
     | _ ->
         // No cache: full fetch
-        let response = httpClient.Value.GetAsync(url).Result
+        let request = new HttpRequestMessage(HttpMethod.Get, url)
+        addCookieHeader request url
+        let response = httpClient.Value.SendAsync(request).Result
+        processSetCookieHeaders response url
         response.EnsureSuccessStatusCode() |> ignore
         let bytes = response.Content.ReadAsByteArrayAsync().Result
         let ct =

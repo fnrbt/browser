@@ -64,20 +64,15 @@ type WasmHost() =
             use jit = new Js.Asm.Jit.JitCompiler(1024 * 1024)
             let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
 
-            // Translate to IR
-            let irProgram = WasmEngine.ToIR.translateModule wasmModule
+            // Translate to IR with baked-in memory pointer
+            let irProgram = WasmEngine.ToIR.translateModuleWithArgs wasmModule [] (int64 memPtr)
 
             // Compile to native via proper pipeline: HL → CPS → Linearity → LowIR
-            let cpsProg = Js.IR.Pipeline.compile irProgram
-            let linearProg = Js.IR.Linearity.linearizeProgram cpsProg
-            let lowProg = Js.IR.LowerToLowIR.lowerProgram linearProg false false
-            let code = Js.IR.LowCodeGen.compileProgramToBytes backend Js.IR.Types.BuiltinRegistry.empty lowProg false
-            let mainAddr = jit.WriteCode(code)
+            let addr = WasmEngine.Compile.compileProgramToMachineCode backend jit irProgram
 
             // Build function table
             // For now, just main entry point
-            // TODO: Build proper table with all exported functions
-            let funcTable = [| mainAddr |]
+            let funcTable = [| addr |]
 
             // Build exports map
             let exports =
