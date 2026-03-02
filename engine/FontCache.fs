@@ -196,6 +196,16 @@ let shapeForRendering (families: string list) (size: float) (weight: int) (itali
         }
     | None -> None
 
+/// Register a web font (from @font-face) by loading raw font bytes
+let registerWebFont (family: string) (weight: int) (italic: bool) (fontBytes: byte[]) =
+    let key = (buildFcSpec family weight italic).ToLowerInvariant()
+    if not (fontCache.ContainsKey(key)) then
+        try
+            let font = Renderer.Text.loadFont fontBytes
+            fontCache.[key] <- font
+        with ex ->
+            eprintfn "[font-face] Failed to load %s: %s" family ex.Message
+
 /// Clear the font cache
 let clearCache () =
     defaultFont <- None

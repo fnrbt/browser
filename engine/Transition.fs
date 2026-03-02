@@ -2,6 +2,7 @@
 module Browser.Transition
 
 open Browser.Style
+open Browser.BoxModel
 open Browser.DrawOp
 
 /// Cubic bezier easing function
@@ -76,6 +77,12 @@ let interpolateTransform (t1: TransformFunction) (t2: TransformFunction) (t: flo
         TransformFunction.Scale (interpolateFloat x1 x2 t, interpolateFloat y1 y2 t)
     | TransformFunction.Skew (x1, y1), TransformFunction.Skew (x2, y2) ->
         TransformFunction.Skew (interpolateFloat x1 x2 t, interpolateFloat y1 y2 t)
+    | TransformFunction.Translate3d (x1, y1, z1), TransformFunction.Translate3d (x2, y2, z2) ->
+        TransformFunction.Translate3d (interpolateFloat x1 x2 t, interpolateFloat y1 y2 t, interpolateFloat z1 z2 t)
+    | TransformFunction.Scale3d (x1, y1, z1), TransformFunction.Scale3d (x2, y2, z2) ->
+        TransformFunction.Scale3d (interpolateFloat x1 x2 t, interpolateFloat y1 y2 t, interpolateFloat z1 z2 t)
+    | TransformFunction.Perspective d1, TransformFunction.Perspective d2 ->
+        TransformFunction.Perspective (interpolateFloat d1 d2 t)
     | _ -> if t < 0.5 then t1 else t2  // Snap for incompatible transforms
 
 /// Interpolate between two styles for a specific property
@@ -106,9 +113,58 @@ let interpolateStyle (style1: Style) (style2: Style) (property: string) (progres
             let interpolated = List.map2 (fun tf1 tf2 -> interpolateTransform tf1 tf2 t) t1s t2s
             { style1 with Transform = Some interpolated }
         | None, Some t2s ->
-            // Fade in transforms from identity
             { style1 with Transform = Some t2s }  // Simplified: just snap
         | _ -> style1
+
+    | "margin-top" ->
+        let m = style1.BoxModel
+        let m2 = style2.BoxModel
+        { style1 with BoxModel = { m with Margin = { m.Margin with Top = interpolateFloat m.Margin.Top m2.Margin.Top t } } }
+    | "margin-right" ->
+        let m = style1.BoxModel
+        let m2 = style2.BoxModel
+        { style1 with BoxModel = { m with Margin = { m.Margin with Right = interpolateFloat m.Margin.Right m2.Margin.Right t } } }
+    | "margin-bottom" ->
+        let m = style1.BoxModel
+        let m2 = style2.BoxModel
+        { style1 with BoxModel = { m with Margin = { m.Margin with Bottom = interpolateFloat m.Margin.Bottom m2.Margin.Bottom t } } }
+    | "margin-left" ->
+        let m = style1.BoxModel
+        let m2 = style2.BoxModel
+        { style1 with BoxModel = { m with Margin = { m.Margin with Left = interpolateFloat m.Margin.Left m2.Margin.Left t } } }
+
+    | "padding-top" ->
+        let m = style1.BoxModel
+        let m2 = style2.BoxModel
+        { style1 with BoxModel = { m with Padding = { m.Padding with Top = interpolateFloat m.Padding.Top m2.Padding.Top t } } }
+    | "padding-right" ->
+        let m = style1.BoxModel
+        let m2 = style2.BoxModel
+        { style1 with BoxModel = { m with Padding = { m.Padding with Right = interpolateFloat m.Padding.Right m2.Padding.Right t } } }
+    | "padding-bottom" ->
+        let m = style1.BoxModel
+        let m2 = style2.BoxModel
+        { style1 with BoxModel = { m with Padding = { m.Padding with Bottom = interpolateFloat m.Padding.Bottom m2.Padding.Bottom t } } }
+    | "padding-left" ->
+        let m = style1.BoxModel
+        let m2 = style2.BoxModel
+        { style1 with BoxModel = { m with Padding = { m.Padding with Left = interpolateFloat m.Padding.Left m2.Padding.Left t } } }
+
+    | "font-size" ->
+        { style1 with FontSize = interpolateFloat style1.FontSize style2.FontSize t }
+
+    | "top" -> { style1 with Top = interpolateFloatOpt style1.Top style2.Top t }
+    | "right" -> { style1 with Right = interpolateFloatOpt style1.Right style2.Right t }
+    | "bottom" -> { style1 with Bottom = interpolateFloatOpt style1.Bottom style2.Bottom t }
+    | "left" -> { style1 with Left = interpolateFloatOpt style1.Left style2.Left t }
+
+    | "border-radius" ->
+        { style1 with BorderRadius = interpolateFloatOpt style1.BorderRadius style2.BorderRadius t }
+
+    | "max-width" ->
+        { style1 with Width = interpolateFloatOpt style1.Width style2.Width t }
+    | "max-height" ->
+        { style1 with Height = interpolateFloatOpt style1.Height style2.Height t }
 
     | "all" ->
         // Interpolate all animatable properties
@@ -118,6 +174,17 @@ let interpolateStyle (style1: Style) (style2: Style) (property: string) (progres
         let s = { s with Color = interpolateColor style1.Color style2.Color t }
         let s = { s with Width = interpolateFloatOpt style1.Width style2.Width t }
         let s = { s with Height = interpolateFloatOpt style1.Height style2.Height t }
+        let s = { s with FontSize = interpolateFloat style1.FontSize style2.FontSize t }
+        let s = { s with BorderRadius = interpolateFloatOpt style1.BorderRadius style2.BorderRadius t }
+        let s = { s with Top = interpolateFloatOpt style1.Top style2.Top t }
+        let s = { s with Right = interpolateFloatOpt style1.Right style2.Right t }
+        let s = { s with Bottom = interpolateFloatOpt style1.Bottom style2.Bottom t }
+        let s = { s with Left = interpolateFloatOpt style1.Left style2.Left t }
+        let m1 = style1.BoxModel
+        let m2 = style2.BoxModel
+        let newMargin = { Top = interpolateFloat m1.Margin.Top m2.Margin.Top t; Right = interpolateFloat m1.Margin.Right m2.Margin.Right t; Bottom = interpolateFloat m1.Margin.Bottom m2.Margin.Bottom t; Left = interpolateFloat m1.Margin.Left m2.Margin.Left t }
+        let newPadding = { Top = interpolateFloat m1.Padding.Top m2.Padding.Top t; Right = interpolateFloat m1.Padding.Right m2.Padding.Right t; Bottom = interpolateFloat m1.Padding.Bottom m2.Padding.Bottom t; Left = interpolateFloat m1.Padding.Left m2.Padding.Left t }
+        let s = { s with BoxModel = { m1 with Margin = newMargin; Padding = newPadding } }
         // Add transform interpolation for "all"
         match style1.Transform, style2.Transform with
         | Some t1s, Some t2s when t1s.Length = t2s.Length ->

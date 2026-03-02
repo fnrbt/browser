@@ -103,6 +103,9 @@ type TransformFunction =
     | Scale of x: float * y: float
     | Skew of x: float * y: float
     | Matrix of a: float * b: float * c: float * d: float * e: float * f: float
+    | Translate3d of x: float * y: float * z: float
+    | Scale3d of x: float * y: float * z: float
+    | Perspective of d: float
 
 // CSS Filter functions
 type FilterFunction =
@@ -294,6 +297,10 @@ type Style = {
     GridColumn: GridPlacement option
     GridRow: GridPlacement option
 
+    // Grid template areas
+    GridTemplateAreas: Map<string, int * int * int * int> option  // name -> (rowStart, colStart, rowEnd, colEnd)
+    GridArea: string option
+
     // Multi-column layout
     ColumnCount: int option
     ColumnWidth: float option
@@ -324,6 +331,8 @@ type Style = {
     Transform: TransformFunction list option
     TransformOrigin: (float * float) option  // (x%, y%) - default (50%, 50%)
     Filter: FilterFunction list option
+    BackdropFilter: FilterFunction list option
+    MixBlendMode: string option
 
     // CSS Transitions
     Transition: Transition list option
@@ -458,6 +467,8 @@ module Style =
         GridAutoColumns = None
         GridColumn = None
         GridRow = None
+        GridTemplateAreas = None
+        GridArea = None
         ColumnCount = None
         ColumnWidth = None
         Position = Static
@@ -477,6 +488,8 @@ module Style =
         Transform = None
         TransformOrigin = None
         Filter = None
+        BackdropFilter = None
+        MixBlendMode = None
         Transition = None
         Animation = None
         Content = None

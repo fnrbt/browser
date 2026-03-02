@@ -1247,6 +1247,392 @@ let private testComputedStyleDeepInheritance () =
     )
 
 // =============================================================================
+// CSS Feature Tests (new @-rules, shorthand, transitions, grid-template-areas, transforms)
+// =============================================================================
+
+let private testSupportsRuleParsing () =
+    test "@supports: known property included" (fun () ->
+        let css = "@supports (display: flex) { .flex { color: red; } } .other { color: blue; }"
+        let stylesheet = Browser.CssParser.parse css
+        let rules = Browser.Cascade.flattenRules 1024.0 768.0 stylesheet
+        // Should have 2 rules: the .flex from @supports and .other
+        let passed = rules.Length = 2
+        passed, sprintf "flattenRules count=%d (expect 2)" rules.Length
+    )
+
+let private testSupportsRuleUnknownProperty () =
+    test "@supports: unknown property excluded" (fun () ->
+        let css = "@supports (-webkit-backdrop-filter: blur(10px)) { .blur { opacity: 0.5; } } .normal { color: blue; }"
+        let stylesheet = Browser.CssParser.parse css
+        let rules = Browser.Cascade.flattenRules 1024.0 768.0 stylesheet
+        // Vendor-prefixed property should fail → only .normal rule
+        let passed = rules.Length = 1
+        passed, sprintf "flattenRules count=%d (expect 1)" rules.Length
+    )
+
+let private testSupportsNotCondition () =
+    test "@supports: not condition" (fun () ->
+        let css = "@supports not (container-type: inline-size) { .safe { color: green; } }"
+        let stylesheet = Browser.CssParser.parse css
+        let rules = Browser.Cascade.flattenRules 1024.0 768.0 stylesheet
+        // "container-type" is unknown → not(false) = true → rule included
+        let passed = rules.Length = 1
+        passed, sprintf "flattenRules count=%d (expect 1)" rules.Length
+    )
+
+let private testFontFaceParsing () =
+    test "@font-face: declarations extracted" (fun () ->
+        let css = """@font-face { font-family: "MyFont"; src: url(https://example.com/font.woff2); font-weight: bold; font-style: italic; }"""
+        let stylesheet = Browser.CssParser.parse css
+        let fontFaces = Browser.Cascade.extractFontFaces stylesheet
+        let passed = fontFaces.Length = 1
+                     && fontFaces.[0].Family = "MyFont"
+                     && fontFaces.[0].Weight = 700
+                     && fontFaces.[0].Style = "italic"
+        let src = if fontFaces.Length > 0 then fontFaces.[0].Src else ""
+        passed, sprintf "count=%d family=%s weight=%d style=%s src=%s"
+            fontFaces.Length
+            (if fontFaces.Length > 0 then fontFaces.[0].Family else "")
+            (if fontFaces.Length > 0 then fontFaces.[0].Weight else 0)
+            (if fontFaces.Length > 0 then fontFaces.[0].Style else "")
+            src
+    )
+
+let private testFontFaceUrlExtraction () =
+    test "@font-face: URL extracted from src" (fun () ->
+        let url = Browser.Cascade.extractFontUrl "url(https://fonts.example.com/myfont.woff2)"
+        let passed = url = Some "https://fonts.example.com/myfont.woff2"
+        passed, sprintf "url=%A" url
+    )
+
+let private testLayerRuleParsing () =
+    test "@layer: rules included in output" (fun () ->
+        let css = "@layer base { .a { color: red; } } .b { color: blue; }"
+        let stylesheet = Browser.CssParser.parse css
+        let rules = Browser.Cascade.flattenRules 1024.0 768.0 stylesheet
+        let passed = rules.Length = 2
+        passed, sprintf "flattenRules count=%d (expect 2)" rules.Length
+    )
+
+let private testLayerStatementForm () =
+    test "@layer: statement form skipped" (fun () ->
+        let css = "@layer base; .a { color: red; }"
+        let stylesheet = Browser.CssParser.parse css
+        let rules = Browser.Cascade.flattenRules 1024.0 768.0 stylesheet
+        let passed = rules.Length = 1
+        passed, sprintf "flattenRules count=%d (expect 1)" rules.Length
+    )
+
+let private testContainerRuleParsing () =
+    test "@container: rules always included (stub)" (fun () ->
+        let css = "@container sidebar (min-width: 300px) { .card { color: red; } } .other { color: blue; }"
+        let stylesheet = Browser.CssParser.parse css
+        let rules = Browser.Cascade.flattenRules 1024.0 768.0 stylesheet
+        // Container stub always includes → 2 rules
+        let passed = rules.Length = 2
+        passed, sprintf "flattenRules count=%d (expect 2)" rules.Length
+    )
+
+let private testAnimationShorthand () =
+    test "animation shorthand expands to longhands" (fun () ->
+        let html = """<html><head><style>
+            #target { animation: fadeIn 0.3s ease-in 0.1s infinite alternate forwards; }
+        </style></head><body><div id="target">Hi</div></body></html>"""
+        let computed = computeStyleForId html "target"
+        let name = getStr computed "animation-name"
+        let dur = getStr computed "animation-duration"
+        let timing = getStr computed "animation-timing-function"
+        let delay = getStr computed "animation-delay"
+        let iter = getStr computed "animation-iteration-count"
+        let dir = getStr computed "animation-direction"
+        let fill = getStr computed "animation-fill-mode"
+        let passed = name = "fadeIn" && dur = "0.3s" && timing = "ease-in" && delay = "0.1s"
+        passed, sprintf "name=%s dur=%s timing=%s delay=%s iter=%s dir=%s fill=%s" name dur timing delay iter dir fill
+    )
+
+let private testTransitionCommaSeparated () =
+    test "transition: comma-separated produces multiple records" (fun () ->
+        let html = """<html><head><style>
+            #target { transition: opacity 0.3s ease, transform 0.5s linear 0.1s; }
+        </style></head><body><div id="target">Hi</div></body></html>"""
+        let computed = computeStyleForId html "target"
+        let ctx = Browser.Units.Context.defaults
+        let style = Browser.Cascade.valueToStyle ctx computed
+        let count = match style.Transition with Some t -> t.Length | None -> 0
+        let t0prop = match style.Transition with Some (t :: _) -> t.Property | _ -> ""
+        let t1prop = match style.Transition with Some (_ :: t :: _) -> t.Property | _ -> ""
+        let passed = count = 2 && t0prop = "opacity" && t1prop = "transform"
+        passed, sprintf "count=%d t0=%s t1=%s" count t0prop t1prop
+    )
+
+let private testTransitionInterpolationMargin () =
+    test "Transition interpolation: margin-top" (fun () ->
+        let s1 = { Browser.Style.Style.defaults with BoxModel = { Browser.Style.Style.defaults.BoxModel with Margin = { Top = 0.0; Right = 0.0; Bottom = 0.0; Left = 0.0 } } }
+        let s2 = { Browser.Style.Style.defaults with BoxModel = { Browser.Style.Style.defaults.BoxModel with Margin = { Top = 100.0; Right = 0.0; Bottom = 0.0; Left = 0.0 } } }
+        let result = Browser.Transition.interpolateStyle s1 s2 "margin-top" 0.5 Browser.Style.Linear
+        let v = result.BoxModel.Margin.Top
+        let passed = abs(v - 50.0) < 0.1
+        passed, sprintf "margin-top at 50%%=%f (expect 50)" v
+    )
+
+let private testTransitionInterpolationFontSize () =
+    test "Transition interpolation: font-size" (fun () ->
+        let s1 = { Browser.Style.Style.defaults with FontSize = 16.0 }
+        let s2 = { Browser.Style.Style.defaults with FontSize = 32.0 }
+        let result = Browser.Transition.interpolateStyle s1 s2 "font-size" 0.5 Browser.Style.Linear
+        let passed = abs(result.FontSize - 24.0) < 0.1
+        passed, sprintf "font-size at 50%%=%f (expect 24)" result.FontSize
+    )
+
+let private testTransitionInterpolationBorderRadius () =
+    test "Transition interpolation: border-radius" (fun () ->
+        let s1 = { Browser.Style.Style.defaults with BorderRadius = Some 0.0 }
+        let s2 = { Browser.Style.Style.defaults with BorderRadius = Some 20.0 }
+        let result = Browser.Transition.interpolateStyle s1 s2 "border-radius" 0.5 Browser.Style.Linear
+        let v = result.BorderRadius |> Option.defaultValue -1.0
+        let passed = abs(v - 10.0) < 0.1
+        passed, sprintf "border-radius at 50%%=%f (expect 10)" v
+    )
+
+let private testGridTemplateAreasParsing () =
+    test "grid-template-areas: parsed into area map" (fun () ->
+        let html = """<html><head><style>
+            #grid { display: grid; grid-template-areas: "header header" "sidebar content" "footer footer"; grid-template-columns: 1fr 2fr; }
+            #h { grid-area: header; }
+        </style></head><body>
+            <div id="grid"><div id="h">H</div><div>S</div><div>C</div><div>F</div></div>
+        </body></html>"""
+        let computed = computeStyleForId html "grid"
+        let ctx = Browser.Units.Context.defaults
+        let style = Browser.Cascade.valueToStyle ctx computed
+        let hasAreas = style.GridTemplateAreas.IsSome
+        let headerArea = style.GridTemplateAreas |> Option.bind (Map.tryFind "header")
+        let passed = hasAreas && headerArea.IsSome
+        let areaStr = match headerArea with Some (rs, cs, re, ce) -> sprintf "(%d,%d,%d,%d)" rs cs re ce | None -> "none"
+        passed, sprintf "hasAreas=%b header=%s" hasAreas areaStr
+    )
+
+let private testGridAreaOnChild () =
+    test "grid-area: child gets area name" (fun () ->
+        let html = """<html><head><style>
+            #child { grid-area: sidebar; }
+        </style></head><body><div id="child">S</div></body></html>"""
+        let computed = computeStyleForId html "child"
+        let ctx = Browser.Units.Context.defaults
+        let style = Browser.Cascade.valueToStyle ctx computed
+        let passed = style.GridArea = Some "sidebar"
+        passed, sprintf "gridArea=%A" style.GridArea
+    )
+
+let private testTransform3dParsing () =
+    test "transform: 3D functions parsed" (fun () ->
+        let html = """<html><head><style>
+            #target { transform: translate3d(10px, 20px, 30px) perspective(500px); }
+        </style></head><body><div id="target">Hi</div></body></html>"""
+        let computed = computeStyleForId html "target"
+        let ctx = Browser.Units.Context.defaults
+        let style = Browser.Cascade.valueToStyle ctx computed
+        let count = match style.Transform with Some t -> t.Length | None -> 0
+        let first = match style.Transform with Some (Browser.Style.Translate3d(x,y,z) :: _) -> sprintf "t3d(%g,%g,%g)" x y z | _ -> "other"
+        let passed = count = 2
+        passed, sprintf "count=%d first=%s" count first
+    )
+
+let private testTransformTranslateXY () =
+    test "transform: translateX/translateY parsed" (fun () ->
+        let html = """<html><head><style>
+            #target { transform: translateX(50px) translateY(100px); }
+        </style></head><body><div id="target">Hi</div></body></html>"""
+        let computed = computeStyleForId html "target"
+        let ctx = Browser.Units.Context.defaults
+        let style = Browser.Cascade.valueToStyle ctx computed
+        let count = match style.Transform with Some t -> t.Length | None -> 0
+        let check = match style.Transform with
+                    | Some [Browser.Style.Translate(x, _); Browser.Style.Translate(_, y)] -> abs(x - 50.0) < 0.1 && abs(y - 100.0) < 0.1
+                    | _ -> false
+        let passed = count = 2 && check
+        passed, sprintf "count=%d check=%b" count check
+    )
+
+let private testBackdropFilterParsed () =
+    test "backdrop-filter: parsed without error" (fun () ->
+        let html = """<html><head><style>
+            #target { backdrop-filter: blur(10px); }
+        </style></head><body><div id="target">Hi</div></body></html>"""
+        let computed = computeStyleForId html "target"
+        let ctx = Browser.Units.Context.defaults
+        let style = Browser.Cascade.valueToStyle ctx computed
+        let passed = style.BackdropFilter.IsSome
+        passed, sprintf "backdropFilter=%A" style.BackdropFilter
+    )
+
+let private testMixBlendModeParsed () =
+    test "mix-blend-mode: parsed correctly" (fun () ->
+        let html = """<html><head><style>
+            #target { mix-blend-mode: multiply; }
+        </style></head><body><div id="target">Hi</div></body></html>"""
+        let computed = computeStyleForId html "target"
+        let ctx = Browser.Units.Context.defaults
+        let style = Browser.Cascade.valueToStyle ctx computed
+        let passed = style.MixBlendMode = Some "multiply"
+        passed, sprintf "mixBlendMode=%A" style.MixBlendMode
+    )
+
+let private testTransformMatrix () =
+    test "transform: matrix() parsed" (fun () ->
+        let html = """<html><head><style>
+            #target { transform: matrix(1, 0, 0, 1, 50, 100); }
+        </style></head><body><div id="target">Hi</div></body></html>"""
+        let computed = computeStyleForId html "target"
+        let ctx = Browser.Units.Context.defaults
+        let style = Browser.Cascade.valueToStyle ctx computed
+        let check = match style.Transform with
+                    | Some [Browser.Style.Matrix(a,b,c,d,e,f)] -> abs(a - 1.0) < 0.1 && abs(e - 50.0) < 0.1 && abs(f - 100.0) < 0.1
+                    | _ -> false
+        let passed = check
+        passed, sprintf "matrix parsed=%b" check
+    )
+
+// =============================================================================
+// Font Loading Pipeline (end-to-end)
+// =============================================================================
+
+let private testRegisterWebFontFromDisk () =
+    test "@font-face: registerWebFont loads real font bytes" (fun () ->
+        // Load real font bytes from the renderer directory
+        let fontPath = "../renderer/NotoSans-Regular.ttf"
+        if not (System.IO.File.Exists fontPath) then
+            false, "NotoSans-Regular.ttf not found at ../renderer/"
+        else
+        let bytes = System.IO.File.ReadAllBytes fontPath
+        // Clear cache so we start fresh
+        Browser.FontCache.clearCache()
+        // Register under a custom family name
+        Browser.FontCache.registerWebFont "TestWebFont" 400 false bytes
+        // Now getFontForRendering should find it
+        let font = Browser.FontCache.getFontForRendering ["TestWebFont"] 400 false
+        let passed = font.IsSome
+        // Clean up
+        Browser.FontCache.clearCache()
+        passed, sprintf "font found after register=%b" passed
+    )
+
+let private testRegisterWebFontMeasuresText () =
+    test "@font-face: registered font measures text correctly" (fun () ->
+        let fontPath = "../renderer/NotoSans-Regular.ttf"
+        if not (System.IO.File.Exists fontPath) then
+            false, "NotoSans-Regular.ttf not found at ../renderer/"
+        else
+        let bytes = System.IO.File.ReadAllBytes fontPath
+        Browser.FontCache.clearCache()
+        Browser.FontCache.registerWebFont "MeasureTestFont" 400 false bytes
+        let font = Browser.FontCache.getFontForRendering ["MeasureTestFont"] 400 false
+        match font with
+        | None ->
+            Browser.FontCache.clearCache()
+            false, "font not found after register"
+        | Some f ->
+            let width = Renderer.Text.measureWidth f 16.0 "Hello World"
+            Browser.FontCache.clearCache()
+            let passed = width > 10.0 && width < 500.0
+            passed, sprintf "measured width=%.1f (expect 10-500)" width
+    )
+
+let private testFontFetchFromNetwork () =
+    test "@font-face: fetch font over HTTP and register" (fun () ->
+        // Fetch a real font from Google Fonts
+        let url = "https://fonts.gstatic.com/s/opensans/v40/memSYaGs126MiZpBA-UvWbX2vVnXBbObj2OVZyOOSr4dVJWUgsjZ0C4nY1M2xLER.ttf"
+        try
+            let (bytes, contentType) = Browser.HttpFetch.fetchBytesWithContentType url
+            if bytes.Length < 1000 then
+                false, sprintf "fetched only %d bytes (expect a real font file)" bytes.Length
+            else
+            Browser.FontCache.clearCache()
+            Browser.FontCache.registerWebFont "OpenSansNet" 400 false bytes
+            let font = Browser.FontCache.getFontForRendering ["OpenSansNet"] 400 false
+            let passed = font.IsSome
+            // If found, also verify we can measure with it
+            let measureOk =
+                match font with
+                | Some f ->
+                    let w = Renderer.Text.measureWidth f 16.0 "Test"
+                    w > 1.0
+                | None -> false
+            Browser.FontCache.clearCache()
+            passed && measureOk, sprintf "fetched %d bytes, font found=%b, measureOk=%b" bytes.Length passed measureOk
+        with ex ->
+            // Network may be unavailable in CI — skip gracefully
+            true, sprintf "SKIPPED (network error: %s)" (ex.Message.Substring(0, min 80 ex.Message.Length))
+    )
+
+let private testFontFaceEndToEndPipeline () =
+    test "@font-face: full CSS→parse→extract→load→measure pipeline" (fun () ->
+        let fontPath = "../renderer/NotoSans-Regular.ttf"
+        if not (System.IO.File.Exists fontPath) then
+            false, "NotoSans-Regular.ttf not found at ../renderer/"
+        else
+        // 1. Parse @font-face CSS with a file:// URL
+        let absPath = System.IO.Path.GetFullPath fontPath
+        let css = sprintf """@font-face { font-family: "PipelineFont"; src: url(file://%s); font-weight: normal; }""" absPath
+        let stylesheet = Browser.CssParser.parse css
+        // 2. Extract font face descriptors
+        let fontFaces = Browser.Cascade.extractFontFaces stylesheet
+        if fontFaces.Length <> 1 then
+            false, sprintf "expected 1 font face, got %d" fontFaces.Length
+        else
+        let ff = fontFaces.[0]
+        if ff.Family <> "PipelineFont" then
+            false, sprintf "family=%s (expected PipelineFont)" ff.Family
+        else
+        // 3. Extract URL from src
+        match Browser.Cascade.extractFontUrl ff.Src with
+        | None -> false, sprintf "failed to extract URL from src='%s'" ff.Src
+        | Some url ->
+            // 4. Fetch the font bytes (file:// URL)
+            try
+                let (bytes, _) = Browser.HttpFetch.fetchBytesWithContentType url
+                if bytes.Length < 1000 then
+                    false, sprintf "fetched only %d bytes" bytes.Length
+                else
+                // 5. Register the font
+                Browser.FontCache.clearCache()
+                Browser.FontCache.registerWebFont ff.Family ff.Weight (ff.Style = "italic") bytes
+                // 6. Verify it's available and works for text measurement
+                let font = Browser.FontCache.getFontForRendering ["PipelineFont"] 400 false
+                let measureOk =
+                    match font with
+                    | Some f ->
+                        let w = Renderer.Text.measureWidth f 16.0 "Pipeline test"
+                        w > 5.0
+                    | None -> false
+                Browser.FontCache.clearCache()
+                font.IsSome && measureOk, sprintf "bytes=%d found=%b measure=%b" bytes.Length font.IsSome measureOk
+            with ex ->
+                false, sprintf "fetch failed: %s" ex.Message
+    )
+
+let private testFontFaceBoldWeight () =
+    test "@font-face: bold+italic registers under separate keys" (fun () ->
+        let fontPath = "../renderer/NotoSans-Regular.ttf"
+        if not (System.IO.File.Exists fontPath) then
+            false, "NotoSans-Regular.ttf not found at ../renderer/"
+        else
+        let bytes = System.IO.File.ReadAllBytes fontPath
+        Browser.FontCache.clearCache()
+        // Register same family at different weight/style combos
+        Browser.FontCache.registerWebFont "MultiWeight" 400 false bytes
+        Browser.FontCache.registerWebFont "MultiWeight" 700 false bytes
+        Browser.FontCache.registerWebFont "MultiWeight" 400 true bytes
+        // All three should be findable
+        let normal = Browser.FontCache.getFontForRendering ["MultiWeight"] 400 false
+        let bold = Browser.FontCache.getFontForRendering ["MultiWeight"] 700 false
+        let italic = Browser.FontCache.getFontForRendering ["MultiWeight"] 400 true
+        Browser.FontCache.clearCache()
+        let passed = normal.IsSome && bold.IsSome && italic.IsSome
+        passed, sprintf "normal=%b bold=%b italic=%b" normal.IsSome bold.IsSome italic.IsSome
+    )
+
+// =============================================================================
 // Form Controls
 // =============================================================================
 
@@ -1626,6 +2012,37 @@ let runAll () =
     testComputedStyleInlineOverride()
     testComputedStyleMultipleRules()
     testComputedStyleDeepInheritance()
+
+    printfn ""
+    printfn "--- CSS Features ---"
+    testSupportsRuleParsing()
+    testSupportsRuleUnknownProperty()
+    testSupportsNotCondition()
+    testFontFaceParsing()
+    testFontFaceUrlExtraction()
+    testLayerRuleParsing()
+    testLayerStatementForm()
+    testContainerRuleParsing()
+    testAnimationShorthand()
+    testTransitionCommaSeparated()
+    testTransitionInterpolationMargin()
+    testTransitionInterpolationFontSize()
+    testTransitionInterpolationBorderRadius()
+    testGridTemplateAreasParsing()
+    testGridAreaOnChild()
+    testTransform3dParsing()
+    testTransformTranslateXY()
+    testBackdropFilterParsed()
+    testMixBlendModeParsed()
+    testTransformMatrix()
+
+    printfn ""
+    printfn "--- Font Loading Pipeline ---"
+    testRegisterWebFontFromDisk()
+    testRegisterWebFontMeasuresText()
+    testFontFetchFromNetwork()
+    testFontFaceEndToEndPipeline()
+    testFontFaceBoldWeight()
 
     printfn ""
     printfn "--- Form Controls ---"

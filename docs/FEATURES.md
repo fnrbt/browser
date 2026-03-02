@@ -204,7 +204,7 @@ This document tracks the completion status of HTML/CSS features in the browser e
 | `column-gap` | ✅ | Length values |
 | `place-items` | ✅ | Shorthand for align-items and justify-items |
 | `place-content` | ✅ | Shorthand for align-content and justify-content |
-| `grid-template-areas` | ❌ | Not supported |
+| `grid-template-areas` | ✅ | Named grid areas with quoted row strings |
 
 ### CSS Grid (Item)
 
@@ -212,7 +212,7 @@ This document tracks the completion status of HTML/CSS features in the browser e
 |----------|--------|-----------------|
 | `grid-column` | ✅ | `N`, `N / M`, `span N` |
 | `grid-row` | ✅ | `N`, `N / M`, `span N` |
-| `grid-area` | ❌ | Not supported |
+| `grid-area` | ✅ | Named area placement |
 
 ### Typography
 
@@ -283,28 +283,28 @@ This document tracks the completion status of HTML/CSS features in the browser e
 | `outline-color` | ✅ | Color values, `currentColor` |
 | `outline-offset` | ✅ | Distance from border edge |
 | `filter` | ✅ | `grayscale()`, `sepia()`, `brightness()`, `contrast()`, `saturate()`, `invert()`, `opacity()`, `blur()`, `hue-rotate()` |
-| `backdrop-filter` | ❌ | Not supported |
-| `mix-blend-mode` | ❌ | Not supported |
+| `backdrop-filter` | 📝 | Parsed, no rendering effect |
+| `mix-blend-mode` | 📝 | Parsed, no rendering effect |
 
 ### Transforms
 
 | Property | Status | Supported Values |
 |----------|--------|-----------------|
-| `transform` | ✅ | `translate()`, `rotate()`, `scale()`, `skew()`, `matrix()` |
+| `transform` | ✅ | `translate()`, `rotate()`, `scale()`, `skew()`, `matrix()`, `translate3d()`, `scale3d()`, `translateX/Y()`, `scaleX/Y()`, `rotateX/Y/Z()`, `perspective()` |
 | `transform-origin` | ✅ | `X% Y%` |
 | `backface-visibility` | ✅ | `visible`, `hidden` |
 | `will-change` | ✅ | Performance optimization hint |
 | `transform-style` | ❌ | Not supported |
-| `perspective` | ❌ | Not supported |
+| `perspective` | 📝 | Parsed as transform function, 2D fallback (no-op) |
 
 ### Transitions & Animations
 
 | Property | Status | Notes |
 |----------|--------|-------|
-| `transition` | 📝 | Parsed, not animated |
-| `transition-*` | 📝 | Parsed, not animated |
-| `animation` | 📝 | Parsed, not animated |
-| `animation-*` | 📝 | Parsed, not animated |
+| `transition` | 🔶 | Parsed with comma-separated multi-transition support; interpolation for opacity, color, width, height, margin, padding, font-size, border-radius, top/right/bottom/left, transform |
+| `transition-*` | 🔶 | Parsed, interpolation infrastructure in place |
+| `animation` | 🔶 | Shorthand parsed and expanded to longhands |
+| `animation-*` | 🔶 | Parsed with all longhands (name, duration, timing, delay, iteration-count, direction, fill-mode, play-state) |
 | `@keyframes` | 📝 | Parsed, not executed |
 
 ### Table
@@ -368,12 +368,12 @@ This document tracks the completion status of HTML/CSS features in the browser e
 |------|--------|-------|
 | `@media` | 🔶 | min/max-width/height, orientation |
 | `@keyframes` | 📝 | Parsed, no animation |
-| `@font-face` | 📝 | Parsed, fonts not loaded |
+| `@font-face` | ✅ | Parsed, web fonts fetched and registered via fontconfig |
 | `@import` | 📝 | Parsed, not processed |
-| `@supports` | 📝 | Parsed, not evaluated |
+| `@supports` | ✅ | Parsed and evaluated; checks known properties, `not`, `and`, `or` combinators |
 | `@page` | 📝 | Parsed, not used |
-| `@layer` | 📝 | Parsed, not prioritized |
-| `@container` | 📝 | Parsed, not evaluated |
+| `@layer` | ✅ | Parsed, rules included at source position |
+| `@container` | 📝 | Parsed, rules always included (stub) |
 | `@property` | 📝 | Parsed, not used |
 | `@scope` | 📝 | Parsed, not evaluated |
 

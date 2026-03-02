@@ -739,7 +739,7 @@ let parseValueTokens tokens =
             loop ((prefix + s) :: acc) false rest
         | (TString s) :: rest ->
             let prefix = if acc.IsEmpty || List.head acc = "(" then "" else " "
-            loop ((prefix + s) :: acc) false rest
+            loop ((prefix + "\"" + s + "\"") :: acc) false rest
         | (THash s) :: rest ->
             let prefix = if acc.IsEmpty || List.head acc = "(" then "" else " "
             loop ((prefix + "#" + s) :: acc) false rest
@@ -1941,6 +1941,119 @@ and private parseMediaRule state =
 
     MediaRule { Query = query.Trim(); Items = List.ofSeq items }
 
+and private parseBlockItems state =
+    let items = ResizeArray<StyleSheetItem>()
+    skipWS state
+    while not (check state TRBrace) && not (check state TEof) && not (ParserCombinators.atEnd state) do
+        let posBefore = state.Pos
+        try
+            match parseStyleSheetItem state with
+            | Some item -> items.Add(item)
+            | None -> ()
+        with _ ->
+            let mutable depth = 0
+            let mutable found = false
+            while not found do
+                match ParserCombinators.peek state with
+                | None | Some TEof -> found <- true
+                | Some TLBrace ->
+                    ParserCombinators.advance state |> ignore
+                    depth <- depth + 1
+                | Some TRBrace ->
+                    if depth > 0 then
+                        ParserCombinators.advance state |> ignore
+                        depth <- depth - 1
+                        if depth = 0 then found <- true
+                    else
+                        found <- true
+                | _ ->
+                    ParserCombinators.advance state |> ignore
+        if state.Pos = posBefore then
+            ParserCombinators.advance state |> ignore
+        skipWS state
+    expect state TRBrace
+    List.ofSeq items
+
+and private parseSupportsRule state =
+    skipWS state
+    // Read condition tokens until '{'
+    let mutable tokens = []
+    while not (check state TLBrace) && not (check state TEof) do
+        match ParserCombinators.advance state with
+        | Some tok -> tokens <- tok :: tokens
+        | None -> ()
+    let condition =
+        tokens
+        |> List.rev
+        |> List.choose (function
+            | TIdent s -> Some s
+            | TNumber n -> Some (string n)
+            | TColon -> Some ":"
+            | TSemi -> Some ";"
+            | TComma -> Some ","
+            | TLParen -> Some "("
+            | TRParen -> Some ")"
+            | TString s -> Some s
+            | _ -> None)
+        |> String.concat " "
+    expect state TLBrace
+    let items = parseBlockItems state
+    SupportsRule { Condition = condition.Trim(); Items = items }
+
+and private parseFontFaceRule state =
+    skipWS state
+    expect state TLBrace
+    let decls = parseDeclarations state
+    skipWS state
+    expect state TRBrace
+    FontFaceRule { Declarations = decls }
+
+and private parseLayerRule state =
+    skipWS state
+    // Check if block form (@layer name { ... }) or statement form (@layer name;)
+    let mutable name = ""
+    match ParserCombinators.peek state with
+    | Some (TIdent n) ->
+        ParserCombinators.advance state |> ignore
+        name <- n
+    | _ -> ()
+    skipWS state
+    match ParserCombinators.peek state with
+    | Some TLBrace ->
+        expect state TLBrace
+        let items = parseBlockItems state
+        Some (LayerRule { Name = (if name = "" then None else Some name); Items = items })
+    | Some TSemi ->
+        ParserCombinators.advance state |> ignore
+        None  // Statement form - just ordering declaration, skip
+    | _ ->
+        // Skip to next semicolon or brace block
+        skipUntil state TSemi
+        None
+
+and private parseContainerRule state =
+    skipWS state
+    let mutable tokens = []
+    while not (check state TLBrace) && not (check state TEof) do
+        match ParserCombinators.advance state with
+        | Some tok -> tokens <- tok :: tokens
+        | None -> ()
+    let query =
+        tokens
+        |> List.rev
+        |> List.choose (function
+            | TIdent s -> Some s
+            | TNumber n -> Some (string n)
+            | TColon -> Some ":"
+            | TLParen -> Some "("
+            | TRParen -> Some ")"
+            | TString s -> Some s
+            | _ -> None)
+        |> String.concat " "
+    expect state TLBrace
+    let items = parseBlockItems state
+    ContainerRule { Query = query.Trim(); Items = items }
+
 and private parseKeyframesRule state =
     skipWS state
     let name = match ParserCombinators.advance state with
@@ -1989,13 +2102,25 @@ and private parseStyleSheetItem state =
     | Some (TAtKeyword "keyframes") | Some (TAtKeyword "-webkit-keyframes") ->
         ParserCombinators.advance state |> ignore
         Some (parseKeyframesRule state)
+    | Some (TAtKeyword "supports") ->
+        ParserCombinators.advance state |> ignore
+        Some (parseSupportsRule state)
+    | Some (TAtKeyword "font-face") ->
+        ParserCombinators.advance state |> ignore
+        Some (parseFontFaceRule state)
+    | Some (TAtKeyword "layer") ->
+        ParserCombinators.advance state |> ignore
+        parseLayerRule state
+    | Some (TAtKeyword "container") ->
+        ParserCombinators.advance state |> ignore
+        Some (parseContainerRule state)
     | Some (TAtKeyword name) ->
         // Skip other @-rules
         ParserCombinators.advance state |> ignore
         // @charset, @import, @namespace are semicolon-terminated (no block)
-        // Other at-rules (@supports, @font-face, etc.) are brace-terminated
+        // Other at-rules are brace-terminated
         match name with
-        | "charset" | "import" | "namespace" | "layer" ->
+        | "charset" | "import" | "namespace" ->
             skipUntil state TSemi
         | _ ->
             skipUntil state TRBrace

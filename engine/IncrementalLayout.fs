@@ -1319,8 +1319,20 @@ let rec layoutIncremental
                     let positionedItems = ResizeArray<MLayoutBox>()
 
                     for (idx, childBox) in childList |> List.indexed do
+                        // Resolve grid-area name to placement if parent has grid-template-areas
+                        let (areaCol, areaColSpan, areaRow, areaRowSpan) =
+                            match childBox.style.GridArea, style.GridTemplateAreas with
+                            | Some areaName, Some areas ->
+                                match Map.tryFind areaName areas with
+                                | Some (rs, cs, re, ce) -> (Some cs, ce - cs, Some rs, re - rs)
+                                | None -> (None, 1, None, 1)
+                            | _ -> (None, 1, None, 1)
+
                         // Determine grid position
                         let (gridCol, colSpan) =
+                            match areaCol with
+                            | Some c -> (c, areaColSpan)
+                            | None ->
                             match childBox.style.GridColumn with
                             | Some gc ->
                                 let col = gc.Start |> Option.defaultValue (currentCol + 1)
@@ -1329,6 +1341,9 @@ let rec layoutIncremental
                             | None -> (currentCol + 1, 1)
 
                         let (gridRow, rowSpan) =
+                            match areaRow with
+                            | Some r -> (r, areaRowSpan)
+                            | None ->
                             match childBox.style.GridRow with
                             | Some gr ->
                                 let row = gr.Start |> Option.defaultValue (currentRow + 1)

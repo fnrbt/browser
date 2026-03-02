@@ -134,6 +134,67 @@ let indexStylesheet (stylesheet: StyleSheet) : IndexedStylesheet =
         MediaRules = List.rev mediaRules
     }
 
+/// Descriptor for an @font-face rule
+type FontFaceDescriptor = {
+    Family: string
+    Src: string
+    Weight: int
+    Style: string  // "normal" or "italic"
+}
+
+/// Extract font URL from src descriptor (e.g. "url(https://...)")
+let extractFontUrl (src: string) : string option =
+    let s = src.Trim()
+    let idx = s.IndexOf("url(")
+    if idx >= 0 then
+        let start = idx + 4
+        let mutable endIdx = start
+        let mutable depth = 0
+        let mutable found = false
+        while endIdx < s.Length && not found do
+            if s.[endIdx] = '(' then depth <- depth + 1; endIdx <- endIdx + 1
+            elif s.[endIdx] = ')' then
+                if depth = 0 then found <- true  // don't advance past ')'
+                else depth <- depth - 1; endIdx <- endIdx + 1
+            else endIdx <- endIdx + 1
+        let urlPart = s.Substring(start, endIdx - start).Trim().Trim(''', '"')
+        if urlPart.Length > 0 then Some urlPart else None
+    else None
+
+/// Extract @font-face rules from stylesheet
+let extractFontFaces (stylesheet: CssParser.StyleSheet) : FontFaceDescriptor list =
+    stylesheet
+    |> List.choose (function
+        | CssParser.FontFaceRule ff -> Some ff
+        | _ -> None)
+    |> List.choose (fun ff ->
+        let get prop =
+            ff.Declarations |> List.tryPick (fun d ->
+                if d.Property = prop then
+                    match d.Value with
+                    | CssParser.Keyword s -> Some s
+                    | CssParser.Length (n, u) -> Some (sprintf "%g%s" n u)
+                    | _ -> None
+                else None)
+        match get "font-family", get "src" with
+        | Some family, Some src ->
+            let family = family.Trim().Trim(''', '"')
+            let weight =
+                match get "font-weight" with
+                | Some "bold" -> 700
+                | Some "normal" -> 400
+                | Some s ->
+                    match System.Int32.TryParse(s) with
+                    | (true, w) -> w
+                    | _ -> 400
+                | None -> 400
+            let style =
+                match get "font-style" with
+                | Some "italic" | Some "oblique" -> "italic"
+                | _ -> "normal"
+            Some { Family = family; Src = src; Weight = weight; Style = style }
+        | _ -> None)
+
 /// Extract @keyframes rules into a lookup map: name -> sorted (percentage, declarations) list
 let extractKeyframes (stylesheet: CssParser.StyleSheet) : Map<string, (float * CssParser.Declaration list) list> =
     stylesheet
@@ -728,6 +789,47 @@ let evaluateMediaQuery (query: string) (viewportWidth: float) (viewportHeight: f
         // Empty query or "screen" alone - always matches
         q = "" || q = "all"
 
+/// Evaluate @supports condition: checks if (property: value) pairs reference known CSS properties
+let rec evaluateSupportsCondition (condition: string) : bool =
+    let knownProperties = Set.ofList [
+        "display"; "color"; "background-color"; "background"; "width"; "height"; "margin"; "padding"
+        "font-size"; "font-family"; "font-weight"; "font-style"; "line-height"; "text-align"
+        "position"; "top"; "right"; "bottom"; "left"; "z-index"; "overflow"; "opacity"
+        "flex"; "flex-direction"; "flex-wrap"; "justify-content"; "align-items"; "align-content"
+        "flex-grow"; "flex-shrink"; "flex-basis"; "order"; "align-self"
+        "grid-template-columns"; "grid-template-rows"; "grid-auto-flow"; "grid-column"; "grid-row"; "gap"
+        "border"; "border-radius"; "box-shadow"; "text-shadow"; "transform"; "transition"; "animation"
+        "filter"; "backdrop-filter"; "mix-blend-mode"; "visibility"; "cursor"; "pointer-events"
+        "white-space"; "word-break"; "overflow-wrap"; "text-overflow"; "text-transform"; "text-decoration"
+        "letter-spacing"; "word-spacing"; "box-sizing"; "min-width"; "max-width"; "min-height"; "max-height"
+        "float"; "clear"; "object-fit"; "aspect-ratio"; "outline"; "list-style"; "content"
+        "border-collapse"; "table-layout"; "vertical-align"; "column-count"; "column-width"
+        "resize"; "user-select"; "will-change"; "backface-visibility"; "color-scheme"; "appearance"
+    ]
+    let c = condition.Trim()
+    // Handle "not (...)"
+    if c.StartsWith("not ") || c.StartsWith("not(") then
+        not (evaluateSupportsCondition (c.Substring(3).Trim().TrimStart('(').TrimEnd(')')))
+    // Handle "(...) and (...)" / "(...) or (...)"
+    elif c.Contains(") and (") then
+        c.Split([| ") and (" |], System.StringSplitOptions.RemoveEmptyEntries)
+        |> Array.forall (fun part -> evaluateSupportsCondition (part.Trim().TrimStart('(').TrimEnd(')')))
+    elif c.Contains(") or (") then
+        c.Split([| ") or (" |], System.StringSplitOptions.RemoveEmptyEntries)
+        |> Array.exists (fun part -> evaluateSupportsCondition (part.Trim().TrimStart('(').TrimEnd(')')))
+    else
+        // Single condition: (property: value) or property: value
+        let inner = c.TrimStart('(').TrimEnd(')')
+        let colonIdx = inner.IndexOf(':')
+        if colonIdx > 0 then
+            let prop = inner.Substring(0, colonIdx).Trim().ToLower()
+            // Check for vendor-prefixed properties (always say no) or known properties
+            if prop.StartsWith("-") then false
+            elif prop.StartsWith("--") then true  // CSS custom properties always supported
+            else knownProperties.Contains(prop)
+        else
+            false  // Can't parse, don't match
+
 /// Recursively flatten StyleSheetItems into Rules, evaluating @media queries
 let rec flattenRules (viewportWidth: float) (viewportHeight: float) (items: StyleSheetItem list) : Rule list =
     items |> List.collect (function
@@ -736,6 +838,15 @@ let rec flattenRules (viewportWidth: float) (viewportHeight: float) (items: Styl
             if evaluateMediaQuery mediaRule.Query viewportWidth viewportHeight then
                 flattenRules viewportWidth viewportHeight mediaRule.Items
             else []
+        | CssParser.SupportsRule sr ->
+            if evaluateSupportsCondition sr.Condition then
+                flattenRules viewportWidth viewportHeight sr.Items
+            else []
+        | CssParser.LayerRule lr ->
+            flattenRules viewportWidth viewportHeight lr.Items
+        | CssParser.ContainerRule cr ->
+            // Stub: always include container query rules (progressive enhancement)
+            flattenRules viewportWidth viewportHeight cr.Items
         | _ -> [])
 
 /// Match stylesheet rules against element (with optional interactive state and sibling context)
@@ -1122,6 +1233,48 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
                     results.Add({ decl with Property = "list-style-type"; Value = Keyword partLower })
                 elif List.contains partLower positionKeywords then
                     results.Add({ decl with Property = "list-style-position"; Value = Keyword partLower })
+            if results.Count > 0 then List.ofSeq results else [decl]
+        | _ -> [decl]
+    | "animation" ->
+        // animation shorthand: name duration [timing] [delay] [iteration-count] [direction] [fill-mode] [play-state]
+        match decl.Value with
+        | Keyword "none" -> [{ decl with Property = "animation-name"; Value = Keyword "none" }]
+        | Keyword s ->
+            let parts = s.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
+            let isDuration (p: string) =
+                if p.EndsWith("ms") then
+                    match System.Double.TryParse(p.Substring(0, p.Length - 2)) with (true, _) -> true | _ -> false
+                elif p.EndsWith("s") then
+                    match System.Double.TryParse(p.Substring(0, p.Length - 1)) with (true, _) -> true | _ -> false
+                else false
+            let isTimingFn (p: string) = List.contains p ["ease"; "linear"; "ease-in"; "ease-out"; "ease-in-out"]
+            let isDirection (p: string) = List.contains p ["normal"; "reverse"; "alternate"; "alternate-reverse"]
+            let isFillMode (p: string) = List.contains p ["none"; "forwards"; "backwards"; "both"]
+            let isPlayState (p: string) = p = "running" || p = "paused"
+            let isIterCount (p: string) = p = "infinite" || (match System.Double.TryParse(p) with (true, _) -> true | _ -> false)
+
+            let results = ResizeArray<MatchedDecl>()
+            let mutable durationFound = false
+            let mutable nameFound = false
+            for part in parts do
+                if isDuration part && not durationFound then
+                    results.Add({ decl with Property = "animation-duration"; Value = Keyword part })
+                    durationFound <- true
+                elif isDuration part && durationFound then
+                    results.Add({ decl with Property = "animation-delay"; Value = Keyword part })
+                elif isTimingFn part then
+                    results.Add({ decl with Property = "animation-timing-function"; Value = Keyword part })
+                elif isDirection part && nameFound then
+                    results.Add({ decl with Property = "animation-direction"; Value = Keyword part })
+                elif isFillMode part && nameFound then
+                    results.Add({ decl with Property = "animation-fill-mode"; Value = Keyword part })
+                elif isPlayState part then
+                    results.Add({ decl with Property = "animation-play-state"; Value = Keyword part })
+                elif isIterCount part && nameFound then
+                    results.Add({ decl with Property = "animation-iteration-count"; Value = Keyword part })
+                elif not nameFound then
+                    results.Add({ decl with Property = "animation-name"; Value = Keyword part })
+                    nameFound <- true
             if results.Count > 0 then List.ofSeq results else [decl]
         | _ -> [decl]
     | "word-wrap" ->
@@ -2303,6 +2456,36 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                     | _ -> None
             | _ -> None
 
+        // Grid template areas
+        GridTemplateAreas =
+            match get "grid-template-areas" with
+            | Some (Keyword s) when s <> "none" ->
+                // Parse quoted row strings: "header header" "sidebar content" "footer footer"
+                let rows = System.Text.RegularExpressions.Regex.Matches(s, "\"([^\"]+)\"")
+                           |> Seq.cast<System.Text.RegularExpressions.Match>
+                           |> Seq.map (fun m -> m.Groups.[1].Value)
+                           |> Seq.toList
+                if rows.IsEmpty then None
+                else
+                    let areas = System.Collections.Generic.Dictionary<string, int * int * int * int>()
+                    for rowIdx in 0 .. rows.Length - 1 do
+                        let cells = rows.[rowIdx].Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
+                        for colIdx in 0 .. cells.Length - 1 do
+                            let name = cells.[colIdx]
+                            if name <> "." then
+                                match areas.TryGetValue(name) with
+                                | true, (rs, cs, _, _) ->
+                                    areas.[name] <- (rs, cs, rowIdx + 2, colIdx + 2)
+                                | false, _ ->
+                                    areas.[name] <- (rowIdx + 1, colIdx + 1, rowIdx + 2, colIdx + 2)
+                    if areas.Count = 0 then None
+                    else Some (areas |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq)
+            | _ -> None
+        GridArea =
+            match get "grid-area" with
+            | Some (Keyword s) when s <> "auto" -> Some s
+            | _ -> None
+
         // Multi-column layout
         ColumnCount =
             match get "column-count" with
@@ -2613,11 +2796,68 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                             | (true, x), (true, y) -> Some (Style.Skew(x, y))
                             | _ -> None
                         else None
+                    elif s.StartsWith("translate3d(") && s.EndsWith(")") then
+                        let args = s.Substring(12, s.Length - 13).Split(',')
+                        if args.Length >= 3 then
+                            let p a = match parseLengthFromString a with Some v -> Units.resolve ctx v | None -> None
+                            match p args.[0], p args.[1], p args.[2] with
+                            | Some x, Some y, Some z -> Some (Style.Translate3d(x, y, z))
+                            | _ -> None
+                        else None
+                    elif s.StartsWith("translateX(") && s.EndsWith(")") then
+                        match parseLengthFromString (s.Substring(11, s.Length - 12)) |> Option.bind (Units.resolve ctx) with
+                        | Some x -> Some (Style.Translate(x, 0.0))
+                        | None -> None
+                    elif s.StartsWith("translateY(") && s.EndsWith(")") then
+                        match parseLengthFromString (s.Substring(11, s.Length - 12)) |> Option.bind (Units.resolve ctx) with
+                        | Some y -> Some (Style.Translate(0.0, y))
+                        | None -> None
+                    elif s.StartsWith("scale3d(") && s.EndsWith(")") then
+                        let args = s.Substring(8, s.Length - 9).Split(',')
+                        if args.Length >= 3 then
+                            match System.Double.TryParse(args.[0].Trim()), System.Double.TryParse(args.[1].Trim()), System.Double.TryParse(args.[2].Trim()) with
+                            | (true, x), (true, y), (true, z) -> Some (Style.Scale3d(x, y, z))
+                            | _ -> None
+                        else None
+                    elif s.StartsWith("scaleX(") && s.EndsWith(")") then
+                        match System.Double.TryParse(s.Substring(7, s.Length - 8).Trim()) with
+                        | (true, x) -> Some (Style.Scale(x, 1.0))
+                        | _ -> None
+                    elif s.StartsWith("scaleY(") && s.EndsWith(")") then
+                        match System.Double.TryParse(s.Substring(7, s.Length - 8).Trim()) with
+                        | (true, y) -> Some (Style.Scale(1.0, y))
+                        | _ -> None
+                    elif s.StartsWith("perspective(") && s.EndsWith(")") then
+                        match parseLengthFromString (s.Substring(12, s.Length - 13)) |> Option.bind (Units.resolve ctx) with
+                        | Some d -> Some (Style.Perspective d)
+                        | None -> None
+                    elif s.StartsWith("rotateX(") && s.EndsWith(")") then
+                        // rotateX/Y map to no-op in 2D; rotateZ maps to rotate
+                        Some (Style.Rotate 0.0)  // No-op in 2D
+                    elif s.StartsWith("rotateY(") && s.EndsWith(")") then
+                        Some (Style.Rotate 0.0)  // No-op in 2D
+                    elif s.StartsWith("rotateZ(") && s.EndsWith(")") then
+                        let arg = s.Substring(8, s.Length - 9).Trim()
+                        if arg.EndsWith("deg") then
+                            match System.Double.TryParse(arg.Substring(0, arg.Length - 3)) with
+                            | (true, deg) -> Some (Style.Rotate deg)
+                            | _ -> None
+                        else None
+                    elif s.StartsWith("matrix(") && s.EndsWith(")") then
+                        let args = s.Substring(7, s.Length - 8).Split(',')
+                        if args.Length >= 6 then
+                            match System.Double.TryParse(args.[0].Trim()), System.Double.TryParse(args.[1].Trim()),
+                                  System.Double.TryParse(args.[2].Trim()), System.Double.TryParse(args.[3].Trim()),
+                                  System.Double.TryParse(args.[4].Trim()), System.Double.TryParse(args.[5].Trim()) with
+                            | (true, a), (true, b), (true, c), (true, d), (true, e), (true, f) ->
+                                Some (Style.Matrix(a, b, c, d, e, f))
+                            | _ -> None
+                        else None
                     else
                         None
 
-                // Split by spaces (simple - doesn't handle nested parens)
-                let funcs = System.Text.RegularExpressions.Regex.Matches(transformStr, @"[a-z]+\([^)]+\)")
+                // Match transform functions including 3d variants, vendor prefixes
+                let funcs = System.Text.RegularExpressions.Regex.Matches(transformStr, @"[a-zA-Z3]+\([^)]+\)")
                               |> Seq.cast<System.Text.RegularExpressions.Match>
                               |> Seq.map (fun m -> m.Value)
                               |> Seq.choose parseTransformFunc
@@ -2690,56 +2930,53 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                 if List.isEmpty funcs then None else Some funcs
             | _ -> None
 
+        BackdropFilter =
+            match get "backdrop-filter" with
+            | Some (Keyword "none") -> None
+            | Some (Keyword _) -> Some []  // Stub: parse but no rendering
+            | _ -> None
+
+        MixBlendMode =
+            match get "mix-blend-mode" with
+            | Some (Keyword s) when List.contains s ["normal"; "multiply"; "screen"; "overlay"; "darken"; "lighten"; "color-dodge"; "color-burn"; "hard-light"; "soft-light"; "difference"; "exclusion"; "hue"; "saturation"; "color"; "luminosity"] -> Some s
+            | _ -> None
+
         // CSS Transitions
         Transition =
             match get "transition" with
             | Some (Keyword "none") -> None
             | Some (Keyword transStr) ->
-                // Parse "property duration timing delay"
-                // Examples: "all 0.3s ease", "opacity 200ms linear", "width 1s ease-in-out 100ms"
-                let parts = transStr.Split([| ' '; ',' |], System.StringSplitOptions.RemoveEmptyEntries)
-
-                if parts.Length = 0 then None
-                else
-                    // Simple parser: assume "property duration [timing] [delay]"
-                    let property = if parts.Length > 0 then parts.[0] else "all"
-                    let duration =
-                        if parts.Length > 1 then
-                            let durStr = parts.[1].Replace("ms", "").Replace("s", "")
-                            match System.Double.TryParse(durStr) with
-                            | (true, d) ->
-                                if parts.[1].EndsWith("ms") then d
-                                else d * 1000.0  // Convert seconds to ms
-                            | _ -> 300.0  // Default 300ms
-                        else 300.0
-
-                    let timing =
-                        if parts.Length > 2 then
-                            match parts.[2] with
-                            | "linear" -> Style.Linear
-                            | "ease" -> Style.Ease
-                            | "ease-in" -> Style.EaseIn
-                            | "ease-out" -> Style.EaseOut
-                            | "ease-in-out" -> Style.EaseInOut
-                            | _ -> Style.Ease
-                        else Style.Ease
-
-                    let delay =
-                        if parts.Length > 3 then
-                            let delayStr = parts.[3].Replace("ms", "").Replace("s", "")
-                            match System.Double.TryParse(delayStr) with
-                            | (true, d) ->
-                                if parts.[3].EndsWith("ms") then d
-                                else d * 1000.0
-                            | _ -> 0.0
-                        else 0.0
-
-                    Some [{
-                        Property = property
-                        Duration = duration
-                        Timing = timing
-                        Delay = delay
-                    }]
+                // Parse comma-separated transitions: "opacity 0.3s, transform 0.5s ease"
+                let parseDuration (s: string) =
+                    let s = s.Trim()
+                    if s.EndsWith("ms") then
+                        match System.Double.TryParse(s.Substring(0, s.Length - 2)) with
+                        | (true, d) -> d | _ -> 300.0
+                    elif s.EndsWith("s") then
+                        match System.Double.TryParse(s.Substring(0, s.Length - 1)) with
+                        | (true, d) -> d * 1000.0 | _ -> 300.0
+                    else
+                        match System.Double.TryParse(s) with
+                        | (true, d) -> d * 1000.0 | _ -> 300.0
+                let parseTiming (s: string) =
+                    match s.Trim() with
+                    | "linear" -> Style.Linear | "ease" -> Style.Ease
+                    | "ease-in" -> Style.EaseIn | "ease-out" -> Style.EaseOut
+                    | "ease-in-out" -> Style.EaseInOut | _ -> Style.Ease
+                let parseOneTransition (s: string) =
+                    let parts = s.Trim().Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
+                    if parts.Length = 0 then None
+                    else
+                        let property = parts.[0]
+                        let duration = if parts.Length > 1 then parseDuration parts.[1] else 300.0
+                        let timing = if parts.Length > 2 then parseTiming parts.[2] else Style.Ease
+                        let delay = if parts.Length > 3 then parseDuration parts.[3] else 0.0
+                        Some { Property = property; Duration = duration; Timing = timing; Delay = delay }
+                let transitions =
+                    transStr.Split(',')
+                    |> Array.choose parseOneTransition
+                    |> Array.toList
+                if transitions.IsEmpty then None else Some transitions
             | _ -> None
 
         // Table Properties

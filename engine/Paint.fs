@@ -798,6 +798,10 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     | Style.Skew(sx, sy) -> ops.Add(Skew(sx, sy))
                     | Style.Matrix(a, b, c, d, e, f) ->
                         ops.Add(ConcatMatrix(a, b, c, d, e, f))
+                    // 3D transforms: 2D fallback
+                    | Style.Translate3d(tx, ty, _) -> ops.Add(Translate(tx, ty))
+                    | Style.Scale3d(sx, sy, _) -> ops.Add(Scale(sx, sy))
+                    | Style.Perspective _ -> ()  // No-op in 2D
             | None -> ()
 
             // Translate back from origin

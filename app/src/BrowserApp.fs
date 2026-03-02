@@ -619,6 +619,19 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                     not (Browser.AdblockEngine.shouldBlock ab imgUrl baseUrl rt))
             | _ -> None
 
+        // Load @font-face web fonts
+        let fontFaces = Browser.Cascade.extractFontFaces stylesheet
+        for ff in fontFaces do
+            match Browser.Cascade.extractFontUrl ff.Src with
+            | Some url ->
+                let resolved = if Browser.UrlResolver.isAbsoluteUrl url then url
+                               else Browser.UrlResolver.resolve baseUrl url
+                try
+                    let (bytes, _) = Browser.HttpFetch.fetchBytesWithContentType resolved
+                    Browser.FontCache.registerWebFont ff.Family ff.Weight (ff.Style = "italic") bytes
+                with _ -> ()
+            | None -> ()
+
         tab.DomRoot <- Some mutableRoot
         tab.Stylesheet <- stylesheet
         BrowserDomBridge.setStyleContext stylesheet (Some mutableRoot)
