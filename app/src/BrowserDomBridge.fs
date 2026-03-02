@@ -9,20 +9,32 @@ type PageJsBridge = {
     Handles: Browser.NativeBridge.HandleTable
 }
 
-let extractInlineScripts (html: string) : string list =
+type ScriptEntry =
+    | InlineScript of string
+    | ExternalScript of string
+
+let extractScripts (html: string) : ScriptEntry list =
     let re = System.Text.RegularExpressions.Regex(
         @"<script\b([^>]*)>([\s\S]*?)</script>",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase)
+    let srcRe = System.Text.RegularExpressions.Regex(
+        @"src\s*=\s*[""']([^""']+)[""']",
         System.Text.RegularExpressions.RegexOptions.IgnoreCase)
     re.Matches(html)
     |> Seq.cast<System.Text.RegularExpressions.Match>
     |> Seq.choose (fun m ->
         let attrs = m.Groups.[1].Value
         let code = m.Groups.[2].Value
-        // Skip external scripts for now (src=...).
-        if attrs.IndexOf("src", StringComparison.OrdinalIgnoreCase) >= 0 then None
+        let srcMatch = srcRe.Match(attrs)
+        if srcMatch.Success then
+            Some (ExternalScript srcMatch.Groups.[1].Value)
         elif String.IsNullOrWhiteSpace(code) then None
-        else Some code)
+        else Some (InlineScript code))
     |> Seq.toList
+
+let extractInlineScripts (html: string) : string list =
+    extractScripts html
+    |> List.choose (function InlineScript s -> Some s | _ -> None)
 
 let clearDomBridgeHandlers () =
     Js.Compile.Compile.setDomSetAttrByIdHandler None
@@ -1154,6 +1166,213 @@ let private registerTimerTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
             domUndefined()))
 
 // ============================================================================
+// TextEncoder / TextDecoder builtins
+// ============================================================================
+
+let mutable private textEncodingBuiltinsRegistered = false
+
+let private registerTextEncodingTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
+    if textEncodingBuiltinsRegistered then ()
+    else
+    textEncodingBuiltinsRegistered <- true
+    let domString = Js.Compile.Compile.domString
+    let domValueToString = Js.Compile.Compile.domValueToString
+
+    // $bc_text_encode(str) → comma-separated decimal UTF-8 bytes
+    Js.Compile.Compile.registerDomBuiltin1 jit "bc_text_encode"
+        (Js.Compile.Compile.DomUnaryDelegate(fun strBits ->
+            try
+                let s = domValueToString strBits
+                let bytes = System.Text.Encoding.UTF8.GetBytes(s)
+                if bytes.Length = 0 then domString ""
+                else domString (String.concat "," (bytes |> Array.map (fun b -> string (int b))))
+            with _ -> domString ""))
+
+    // $bc_text_decode(csv) → decoded UTF-8 string from comma-separated bytes
+    Js.Compile.Compile.registerDomBuiltin1 jit "bc_text_decode"
+        (Js.Compile.Compile.DomUnaryDelegate(fun csvBits ->
+            try
+                let csv = domValueToString csvBits
+                if String.IsNullOrEmpty(csv) then domString ""
+                else
+                    let parts = csv.Split(',')
+                    let bytes = parts |> Array.map (fun p -> byte (Int32.Parse(p.Trim())))
+                    domString (System.Text.Encoding.UTF8.GetString(bytes))
+            with _ -> domString ""))
+
+// ============================================================================
+// URI encoding/decoding builtins
+// ============================================================================
+
+let mutable private uriBuiltinsRegistered = false
+
+let private registerUriTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
+    if uriBuiltinsRegistered then ()
+    else
+    uriBuiltinsRegistered <- true
+    let domString = Js.Compile.Compile.domString
+    let domValueToString = Js.Compile.Compile.domValueToString
+
+    // $bc_encode_uri_component(str) → percent-encoded string
+    Js.Compile.Compile.registerDomBuiltin1 jit "bc_encode_uri_component"
+        (Js.Compile.Compile.DomUnaryDelegate(fun strBits ->
+            try
+                let s = domValueToString strBits
+                domString (Uri.EscapeDataString(s))
+            with _ -> domString ""))
+
+    // $bc_decode_uri_component(str) → decoded string
+    Js.Compile.Compile.registerDomBuiltin1 jit "bc_decode_uri_component"
+        (Js.Compile.Compile.DomUnaryDelegate(fun strBits ->
+            try
+                let s = domValueToString strBits
+                domString (Uri.UnescapeDataString(s))
+            with _ -> domString ""))
+
+    // $bc_encode_uri(str) → URI-encoded string (preserves reserved chars)
+    Js.Compile.Compile.registerDomBuiltin1 jit "bc_encode_uri"
+        (Js.Compile.Compile.DomUnaryDelegate(fun strBits ->
+            try
+                let s = domValueToString strBits
+                // EscapeDataString encodes everything; we need to unescape reserved URI chars
+                let encoded = Uri.EscapeDataString(s)
+                encoded
+                    .Replace("%3A", ":").Replace("%2F", "/").Replace("%3F", "?")
+                    .Replace("%23", "#").Replace("%5B", "[").Replace("%5D", "]")
+                    .Replace("%40", "@").Replace("%21", "!").Replace("%24", "$")
+                    .Replace("%26", "&").Replace("%27", "'").Replace("%28", "(")
+                    .Replace("%29", ")").Replace("%2A", "*").Replace("%2B", "+")
+                    .Replace("%2C", ",").Replace("%3B", ";").Replace("%3D", "=")
+                |> domString
+            with _ -> domString ""))
+
+    // $bc_decode_uri(str) → decoded URI string
+    Js.Compile.Compile.registerDomBuiltin1 jit "bc_decode_uri"
+        (Js.Compile.Compile.DomUnaryDelegate(fun strBits ->
+            try
+                let s = domValueToString strBits
+                domString (Uri.UnescapeDataString(s))
+            with _ -> domString ""))
+
+// ============================================================================
+// Date builtins
+// ============================================================================
+
+let mutable private dateBuiltinsRegistered = false
+
+let private registerDateTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
+    if dateBuiltinsRegistered then ()
+    else
+    dateBuiltinsRegistered <- true
+    let domFloat = Js.Compile.Compile.domFloat
+    let domString = Js.Compile.Compile.domString
+    let domValueToString = Js.Compile.Compile.domValueToString
+
+    // $bc_date_now_ms() → current time in milliseconds since epoch
+    Js.Compile.Compile.registerDomBuiltin0 jit "bc_date_now_ms"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+            let ms = float (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
+            domFloat ms))
+
+    // $bc_date_parts(ms) → "year,month,day,hours,minutes,seconds,ms,dow,tzOffsetMin" (local time)
+    Js.Compile.Compile.registerDomBuiltin1 jit "bc_date_parts"
+        (Js.Compile.Compile.DomUnaryDelegate(fun msBits ->
+            try
+                let msStr = domValueToString msBits
+                let ms = Double.Parse(msStr, Globalization.CultureInfo.InvariantCulture)
+                let dto = DateTimeOffset.FromUnixTimeMilliseconds(int64 ms)
+                let local = dto.ToLocalTime()
+                let parts = sprintf "%d,%d,%d,%d,%d,%d,%d,%d,%d"
+                                local.Year (local.Month - 1) local.Day
+                                local.Hour local.Minute local.Second local.Millisecond
+                                (int local.DayOfWeek) (int -local.Offset.TotalMinutes)
+                domString parts
+            with _ -> domString "1970,0,1,0,0,0,0,4,0"))
+
+    // $bc_date_utc_parts(ms) → "year,month,day,hours,minutes,seconds,ms,dow" (UTC)
+    Js.Compile.Compile.registerDomBuiltin1 jit "bc_date_utc_parts"
+        (Js.Compile.Compile.DomUnaryDelegate(fun msBits ->
+            try
+                let msStr = domValueToString msBits
+                let ms = Double.Parse(msStr, Globalization.CultureInfo.InvariantCulture)
+                let dto = DateTimeOffset.FromUnixTimeMilliseconds(int64 ms)
+                let utc = dto.UtcDateTime
+                let parts = sprintf "%d,%d,%d,%d,%d,%d,%d,%d"
+                                utc.Year (utc.Month - 1) utc.Day
+                                utc.Hour utc.Minute utc.Second utc.Millisecond
+                                (int utc.DayOfWeek)
+                domString parts
+            with _ -> domString "1970,0,1,0,0,0,0,4"))
+
+    // $bc_date_make(y,m,d,h,mi,s,ms) → ms timestamp from local time parts
+    // Args passed as comma-separated string: "year,month,day,hour,minute,second,ms"
+    Js.Compile.Compile.registerDomBuiltin1 jit "bc_date_make"
+        (Js.Compile.Compile.DomUnaryDelegate(fun argsBits ->
+            try
+                let argsStr = domValueToString argsBits
+                let parts = argsStr.Split(',') |> Array.map (fun s -> Int32.Parse(s.Trim()))
+                let y = if parts.[0] >= 0 && parts.[0] <= 99 then 1900 + parts.[0] else parts.[0]
+                let m = parts.[1] + 1  // JS months are 0-based
+                let d = if parts.Length > 2 then parts.[2] else 1
+                let h = if parts.Length > 3 then parts.[3] else 0
+                let mi = if parts.Length > 4 then parts.[4] else 0
+                let s = if parts.Length > 5 then parts.[5] else 0
+                let ms = if parts.Length > 6 then parts.[6] else 0
+                let dt = new DateTime(y, m, d, h, mi, s, ms, DateTimeKind.Local)
+                let local = new DateTimeOffset(dt)
+                let result = float (local.ToUnixTimeMilliseconds())
+                domFloat result
+            with _ -> domFloat nan))
+
+    // $bc_date_parse(str) → ms timestamp from ISO 8601 or common date string
+    Js.Compile.Compile.registerDomBuiltin1 jit "bc_date_parse"
+        (Js.Compile.Compile.DomUnaryDelegate(fun strBits ->
+            try
+                let s = domValueToString strBits
+                let style = Globalization.DateTimeStyles.RoundtripKind
+                let dto = DateTimeOffset.Parse(s, Globalization.CultureInfo.InvariantCulture, style)
+                let result = float (dto.ToUnixTimeMilliseconds())
+                domFloat result
+            with _ -> domFloat nan))
+
+    // $bc_date_to_string(ms) → local date string like "Mon Jan 01 2024 12:00:00 GMT+0000"
+    Js.Compile.Compile.registerDomBuiltin1 jit "bc_date_to_string"
+        (Js.Compile.Compile.DomUnaryDelegate(fun msBits ->
+            try
+                let msStr = domValueToString msBits
+                let ms = Double.Parse(msStr, Globalization.CultureInfo.InvariantCulture)
+                let dto = DateTimeOffset.FromUnixTimeMilliseconds(int64 ms).ToLocalTime()
+                let dayNames = [| "Sun"; "Mon"; "Tue"; "Wed"; "Thu"; "Fri"; "Sat" |]
+                let monthNames = [| "Jan"; "Feb"; "Mar"; "Apr"; "May"; "Jun"; "Jul"; "Aug"; "Sep"; "Oct"; "Nov"; "Dec" |]
+                let tz = dto.Offset
+                let sign = if tz < TimeSpan.Zero then "-" else "+"
+                let tzStr = sprintf "GMT%s%02d%02d" sign (abs tz.Hours) tz.Minutes
+                domString (sprintf "%s %s %02d %04d %02d:%02d:%02d %s"
+                    dayNames.[int dto.DayOfWeek] monthNames.[dto.Month - 1] dto.Day dto.Year
+                    dto.Hour dto.Minute dto.Second tzStr)
+            with _ -> domString "Invalid Date"))
+
+    // $bc_date_to_iso(ms) → ISO 8601 UTC string
+    Js.Compile.Compile.registerDomBuiltin1 jit "bc_date_to_iso"
+        (Js.Compile.Compile.DomUnaryDelegate(fun msBits ->
+            try
+                let msStr = domValueToString msBits
+                let ms = Double.Parse(msStr, Globalization.CultureInfo.InvariantCulture)
+                let dto = DateTimeOffset.FromUnixTimeMilliseconds(int64 ms)
+                domString (dto.UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss.fffZ"))
+            with _ -> domString "Invalid Date"))
+
+    // $bc_date_to_utc_string(ms) → UTC date string like "Mon, 01 Jan 2024 12:00:00 GMT"
+    Js.Compile.Compile.registerDomBuiltin1 jit "bc_date_to_utc_string"
+        (Js.Compile.Compile.DomUnaryDelegate(fun msBits ->
+            try
+                let msStr = domValueToString msBits
+                let ms = Double.Parse(msStr, Globalization.CultureInfo.InvariantCulture)
+                let dto = DateTimeOffset.FromUnixTimeMilliseconds(int64 ms)
+                domString (dto.UtcDateTime.ToString("ddd, dd MMM yyyy HH:mm:ss", Globalization.CultureInfo.InvariantCulture) + " GMT")
+            with _ -> domString "Invalid Date"))
+
+// ============================================================================
 // Fetch async (fetch() with background HTTP)
 // ============================================================================
 
@@ -1192,16 +1411,52 @@ let private registerFetchTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
     let domUndefined = Js.Compile.Compile.domUndefined
     let domValueToString = Js.Compile.Compile.domValueToString
 
-    // $bc_fetch_start(id, url)
-    Js.Compile.Compile.registerDomBuiltin2 jit "bc_fetch_start"
-        (Js.Compile.Compile.DomBinaryDelegate(fun idBits urlBits ->
+    // $bc_fetch_start(id, url, optsJson) — optsJson encodes method/headers/body
+    Js.Compile.Compile.registerDomBuiltin3 jit "bc_fetch_start"
+        (Js.Compile.Compile.DomTernaryDelegate(fun idBits urlBits optsBits ->
             let idJv = Js.Value.Tagged.JsValue.FromBits(int32 idBits)
             let id = if idJv.IsSmi then idJv.ToSmi() else 0
             let url = domValueToString urlBits
+            let optsJson = try domValueToString optsBits with _ -> "{}"
+            // Parse simple fetch options from JSON-like string
+            let parseSimpleField (json: string) (field: string) =
+                let key = sprintf "\"%s\":" field
+                let altKey = sprintf "\"%s\" :" field
+                let idx = json.IndexOf(key)
+                let idx = if idx < 0 then json.IndexOf(altKey) else idx
+                if idx < 0 then None
+                else
+                    let afterColon = json.Substring(idx + key.Length).TrimStart()
+                    if afterColon.Length = 0 then None
+                    elif afterColon.[0] = '"' then
+                        let endQ = afterColon.IndexOf('"', 1)
+                        if endQ > 0 then Some (afterColon.Substring(1, endQ - 1))
+                        else None
+                    elif afterColon.StartsWith("null") then None
+                    else None
+            let httpMethod = parseSimpleField optsJson "method" |> Option.defaultValue "GET"
+            let body = parseSimpleField optsJson "body"
+            // Parse headers object: simple extraction of "key":"value" pairs from "headers":{...}
+            let headers =
+                let hIdx = optsJson.IndexOf("\"headers\":")
+                if hIdx < 0 then []
+                else
+                    let afterH = optsJson.Substring(hIdx + 10).TrimStart()
+                    if afterH.Length = 0 || afterH.[0] <> '{' then []
+                    else
+                        let endBrace = afterH.IndexOf('}')
+                        if endBrace < 0 then []
+                        else
+                            let hBlock = afterH.Substring(1, endBrace - 1)
+                            let re = System.Text.RegularExpressions.Regex("\"([^\"]+)\"\\s*:\\s*\"([^\"]+)\"")
+                            [ for m in re.Matches(hBlock) -> (m.Groups.[1].Value, m.Groups.[2].Value) ]
             let task = System.Threading.Tasks.Task.Run(fun () ->
                 try
-                    let content = Browser.HttpFetch.fetchString url
-                    (200, content)
+                    if httpMethod.Equals("GET", StringComparison.OrdinalIgnoreCase) && List.isEmpty headers && body.IsNone then
+                        let content = Browser.HttpFetch.fetchString url
+                        (200, content)
+                    else
+                        Browser.HttpFetch.fetchWithOptions url httpMethod headers body
                 with ex ->
                     (0, ex.Message))
             fetchTasks.[id] <- task
@@ -2457,6 +2712,9 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: strin
         registerFetchTrampolines jit
         registerWasmTrampolines jit
         registerComputedStyleTrampoline jit
+        registerTextEncodingTrampolines jit
+        registerUriTrampolines jit
+        registerDateTrampolines jit
         resetTimers()
         resetFetches()
         resetWasmInstances()
@@ -5756,8 +6014,24 @@ window.fetch = function(url, options) {{
   var thenQ = [];
   var catchQ = [];
   __fetchWaiting[id] = {{ thenQ: thenQ, catchQ: catchQ }};
-  var urlStr = typeof url === "string" ? url : "";
-  $bc_fetch_start(id, urlStr);
+  var urlStr = typeof url === "string" ? url : (url && url.href ? url.href : "" + url);
+  var opts = "{{}}";
+  if (options) {{
+    var parts = [];
+    parts.push("\"method\":\"" + (options.method || "GET") + "\"");
+    if (options.body) parts.push("\"body\":\"" + ("" + options.body).split("\\\\").join("\\\\\\\\").split("\"").join("\\\\\"") + "\"");
+    if (options.headers) {{
+      var hParts = [];
+      var hObj = options.headers;
+      for (var hk in hObj) {{
+        if (hObj.hasOwnProperty && hObj.hasOwnProperty(hk)) hParts.push("\"" + hk + "\":\"" + hObj[hk] + "\"");
+        else hParts.push("\"" + hk + "\":\"" + hObj[hk] + "\"");
+      }}
+      parts.push("\"headers\":{{" + hParts.join(",") + "}}");
+    }}
+    opts = "{{" + parts.join(",") + "}}";
+  }}
+  $bc_fetch_start(id, urlStr, opts);
   var thenable = {{
     __url: urlStr,
     then: function(cb, errCb) {{
@@ -5785,6 +6059,12 @@ function __fetchDrain() {{
         ok: ok,
         status: status,
         statusText: ok ? "OK" : "Error",
+        url: "",
+        headers: {{
+          get: function(_n) {{ return null; }},
+          has: function(_n) {{ return false; }},
+          forEach: function(_cb) {{}}
+        }},
         text: function() {{
           var b = bodyText;
           return {{ then: function(cb) {{ cb(b); return this; }}, catch: function() {{ return this; }} }};
@@ -5799,6 +6079,11 @@ function __fetchDrain() {{
           for (var k = 0; k < b.length; k = k + 1) arr[k] = b.charCodeAt(k) & 255;
           arr.buffer = arr;
           return {{ then: function(cb) {{ cb(arr); return this; }}, catch: function() {{ return this; }} }};
+        }},
+        blob: function() {{
+          var b = bodyText;
+          var blobObj = {{ size: b.length, type: "text/plain", text: function() {{ return {{ then: function(cb) {{ cb(b); return this; }}, catch: function() {{ return this; }} }}; }} }};
+          return {{ then: function(cb) {{ cb(blobObj); return this; }}, catch: function() {{ return this; }} }};
         }},
         clone: function() {{ return resp; }}
       }};
@@ -6025,6 +6310,44 @@ WebAssembly.LinkError = function LinkError(msg) {{ this.message = msg; this.name
 WebAssembly.RuntimeError = function RuntimeError(msg) {{ this.message = msg; this.name = "RuntimeError"; }};
 window.WebAssembly = WebAssembly;
 
+var encodeURIComponent = function(s) {{ return $bc_encode_uri_component("" + s); }};
+var decodeURIComponent = function(s) {{ return $bc_decode_uri_component("" + s); }};
+var encodeURI = function(s) {{ return $bc_encode_uri("" + s); }};
+var decodeURI = function(s) {{ return $bc_decode_uri("" + s); }};
+window.encodeURIComponent = encodeURIComponent;
+window.decodeURIComponent = decodeURIComponent;
+window.encodeURI = encodeURI;
+window.decodeURI = decodeURI;
+
+window.URLSearchParams = function URLSearchParams(init) {{
+  this.__e = [];
+  if (typeof init === "string") {{
+    var s = init; if (s[0] === "?") s = s.slice(1);
+    var pairs = s.split("&");
+    for (var __upi = 0; __upi < pairs.length; __upi = __upi + 1) {{
+      if (pairs[__upi] === "") continue;
+      var eq = pairs[__upi].indexOf("=");
+      var k = eq >= 0 ? pairs[__upi].slice(0, eq) : pairs[__upi];
+      var v = eq >= 0 ? pairs[__upi].slice(eq + 1) : "";
+      this.__e.push([decodeURIComponent(k.split("+").join(" ")), decodeURIComponent(v.split("+").join(" "))]);
+    }}
+  }}
+  this.get = function(n) {{ for (var i=0;i<this.__e.length;i=i+1) if(this.__e[i][0]===n) return this.__e[i][1]; return null; }};
+  this.getAll = function(n) {{ var r=[]; for(var i=0;i<this.__e.length;i=i+1) if(this.__e[i][0]===n) r.push(this.__e[i][1]); return r; }};
+  this.has = function(n) {{ for(var i=0;i<this.__e.length;i=i+1) if(this.__e[i][0]===n) return true; return false; }};
+  this.set = function(n,v) {{ var found=false; var ne=[]; for(var i=0;i<this.__e.length;i=i+1) {{ if(this.__e[i][0]===n) {{ if(!found) {{ ne.push([n,v]); found=true; }} }} else ne.push(this.__e[i]); }} if(!found) ne.push([n,v]); this.__e=ne; }};
+  this.append = function(n,v) {{ this.__e.push([n,v]); }};
+  this.delete = function(n) {{ var ne=[]; for(var i=0;i<this.__e.length;i=i+1) if(this.__e[i][0]!==n) ne.push(this.__e[i]); this.__e=ne; }};
+  this.forEach = function(cb) {{ for(var i=0;i<this.__e.length;i=i+1) cb(this.__e[i][1],this.__e[i][0],this); }};
+  this.entries = function() {{ return this.__e.slice(); }};
+  this.keys = function() {{ var r=[]; for(var i=0;i<this.__e.length;i=i+1) r.push(this.__e[i][0]); return r; }};
+  this.values = function() {{ var r=[]; for(var i=0;i<this.__e.length;i=i+1) r.push(this.__e[i][1]); return r; }};
+  this.toString = function() {{ var r=[]; for(var i=0;i<this.__e.length;i=i+1) r.push(encodeURIComponent(this.__e[i][0])+"="+encodeURIComponent(this.__e[i][1])); return r.join("&"); }};
+  this.sort = function() {{ this.__e.sort(function(a,b){{ return a[0]<b[0]?-1:a[0]>b[0]?1:0; }}); }};
+  this.size = this.__e.length;
+}};
+var URLSearchParams = window.URLSearchParams;
+
 function __BridgeURL(urlStr, base) {{
   var full = "" + urlStr;
   if (base !== undefined) {{
@@ -6061,25 +6384,11 @@ function __BridgeURL(urlStr, base) {{
   var qIdx = rest.indexOf("?");
   this.search = qIdx >= 0 ? rest.slice(qIdx) : "";
   this.pathname = qIdx >= 0 ? rest.slice(0, qIdx) : rest;
-  this.searchParams = {{ get: function(_k) {{ return null; }}, has: function(_k) {{ return false; }}, toString: function() {{ return ""; }} }};
+  this.searchParams = new URLSearchParams(this.search);
   this.toString = function() {{ return this.href; }};
   this.toJSON = function() {{ return this.href; }};
 }}
 window.URL = __BridgeURL;
-window.URLSearchParams = function URLSearchParams(_init) {{
-  this.get = function(_name) {{ return null; }};
-  this.getAll = function(_name) {{ return []; }};
-  this.has = function(_name) {{ return false; }};
-  this.set = function(_name, _value) {{}};
-  this.append = function(_name, _value) {{}};
-  this.delete = function(_name) {{}};
-  this.forEach = function(_cb) {{}};
-  this.entries = function() {{ return []; }};
-  this.keys = function() {{ return []; }};
-  this.values = function() {{ return []; }};
-  this.toString = function() {{ return ""; }};
-  this.sort = function() {{}};
-}};
 function __TypedArray(source) {{
   if (typeof source === "number") {{
     for (var __ti = 0; __ti < source; __ti = __ti + 1) this[__ti] = 0;
@@ -6135,14 +6444,30 @@ var DataView = function(buf) {{
 window.DataView = DataView;
 window.TextEncoder = function TextEncoder() {{
   this.encoding = "utf-8";
-  this.encode = function(str) {{ return []; }};
-  this.encodeInto = function(str, dest) {{ return {{ read: 0, written: 0 }}; }};
+  this.encode = function(str) {{
+    var csv = $bc_text_encode("" + str);
+    if (csv === "") return new Uint8Array(0);
+    var parts = csv.split(",");
+    var arr = new Uint8Array(parts.length);
+    for (var __tei = 0; __tei < parts.length; __tei = __tei + 1) arr[__tei] = parseInt(parts[__tei]);
+    return arr;
+  }};
+  this.encodeInto = function(str, dest) {{
+    var enc = this.encode(str);
+    dest.set(enc);
+    return {{ read: str.length, written: enc.length }};
+  }};
 }};
 window.TextDecoder = function TextDecoder(_label, _options) {{
   this.encoding = "utf-8";
   this.fatal = false;
   this.ignoreBOM = false;
-  this.decode = function(input) {{ return ""; }};
+  this.decode = function(input) {{
+    if (!input || input.length === 0) return "";
+    var parts = [];
+    for (var __tdi = 0; __tdi < input.length; __tdi = __tdi + 1) parts[__tdi] = input[__tdi];
+    return $bc_text_decode(parts.join(","));
+  }};
 }};
 window.AbortController = function AbortController() {{
   this.signal = {{ aborted: false, reason: undefined, addEventListener: function() {{}}, removeEventListener: function() {{}}, throwIfAborted: function() {{}} }};
@@ -6307,6 +6632,74 @@ function __bridgeDispatchHostFocusEvent(handle, type) {{
   var ev = new Event(type || "", {{ bubbles: false, cancelable: false, isTrusted: true }});
   return bridgeDispatchEvent(target, ev);
 }}
+
+// ---- Date constructor (overrides core prelude stub) ----
+var __DateProto = {{}};
+__DateProto.getTime = function() {{ return this.__ms; }};
+__DateProto.valueOf = function() {{ return this.__ms; }};
+__DateProto.getFullYear = function() {{ var p = $bc_date_parts("" + this.__ms).split(","); return parseInt(p[0]); }};
+__DateProto.getMonth = function() {{ var p = $bc_date_parts("" + this.__ms).split(","); return parseInt(p[1]); }};
+__DateProto.getDate = function() {{ var p = $bc_date_parts("" + this.__ms).split(","); return parseInt(p[2]); }};
+__DateProto.getHours = function() {{ var p = $bc_date_parts("" + this.__ms).split(","); return parseInt(p[3]); }};
+__DateProto.getMinutes = function() {{ var p = $bc_date_parts("" + this.__ms).split(","); return parseInt(p[4]); }};
+__DateProto.getSeconds = function() {{ var p = $bc_date_parts("" + this.__ms).split(","); return parseInt(p[5]); }};
+__DateProto.getMilliseconds = function() {{ var p = $bc_date_parts("" + this.__ms).split(","); return parseInt(p[6]); }};
+__DateProto.getDay = function() {{ var p = $bc_date_parts("" + this.__ms).split(","); return parseInt(p[7]); }};
+__DateProto.getTimezoneOffset = function() {{ var p = $bc_date_parts("" + this.__ms).split(","); return parseInt(p[8]); }};
+__DateProto.getUTCFullYear = function() {{ var p = $bc_date_utc_parts("" + this.__ms).split(","); return parseInt(p[0]); }};
+__DateProto.getUTCMonth = function() {{ var p = $bc_date_utc_parts("" + this.__ms).split(","); return parseInt(p[1]); }};
+__DateProto.getUTCDate = function() {{ var p = $bc_date_utc_parts("" + this.__ms).split(","); return parseInt(p[2]); }};
+__DateProto.getUTCHours = function() {{ var p = $bc_date_utc_parts("" + this.__ms).split(","); return parseInt(p[3]); }};
+__DateProto.getUTCMinutes = function() {{ var p = $bc_date_utc_parts("" + this.__ms).split(","); return parseInt(p[4]); }};
+__DateProto.getUTCSeconds = function() {{ var p = $bc_date_utc_parts("" + this.__ms).split(","); return parseInt(p[5]); }};
+__DateProto.getUTCMilliseconds = function() {{ var p = $bc_date_utc_parts("" + this.__ms).split(","); return parseInt(p[6]); }};
+__DateProto.getUTCDay = function() {{ var p = $bc_date_utc_parts("" + this.__ms).split(","); return parseInt(p[7]); }};
+__DateProto.toISOString = function() {{ return $bc_date_to_iso("" + this.__ms); }};
+__DateProto.toUTCString = function() {{ return $bc_date_to_utc_string("" + this.__ms); }};
+__DateProto.toGMTString = __DateProto.toUTCString;
+__DateProto.toString = function() {{ return $bc_date_to_string("" + this.__ms); }};
+__DateProto.toDateString = function() {{ var s = this.toString(); return s.slice(0, 15); }};
+__DateProto.toTimeString = function() {{ var s = this.toString(); return s.slice(16); }};
+__DateProto.toJSON = function() {{ return this.toISOString(); }};
+__DateProto.toLocaleDateString = function() {{ return this.getFullYear() + "/" + (this.getMonth() + 1) + "/" + this.getDate(); }};
+__DateProto.toLocaleTimeString = function() {{ return this.getHours() + ":" + (this.getMinutes() < 10 ? "0" : "") + this.getMinutes() + ":" + (this.getSeconds() < 10 ? "0" : "") + this.getSeconds(); }};
+__DateProto.toLocaleString = function() {{ return this.toLocaleDateString() + " " + this.toLocaleTimeString(); }};
+__DateProto.setTime = function(ms) {{ this.__ms = +ms; return this.__ms; }};
+__DateProto.setFullYear = function(y) {{ var p = $bc_date_parts("" + this.__ms).split(","); this.__ms = +$bc_date_make(y + "," + p[1] + "," + p[2] + "," + p[3] + "," + p[4] + "," + p[5] + "," + p[6]); return this.__ms; }};
+__DateProto.setMonth = function(m) {{ var p = $bc_date_parts("" + this.__ms).split(","); this.__ms = +$bc_date_make(p[0] + "," + m + "," + p[2] + "," + p[3] + "," + p[4] + "," + p[5] + "," + p[6]); return this.__ms; }};
+__DateProto.setDate = function(d) {{ var p = $bc_date_parts("" + this.__ms).split(","); this.__ms = +$bc_date_make(p[0] + "," + p[1] + "," + d + "," + p[3] + "," + p[4] + "," + p[5] + "," + p[6]); return this.__ms; }};
+__DateProto.setHours = function(h) {{ var p = $bc_date_parts("" + this.__ms).split(","); this.__ms = +$bc_date_make(p[0] + "," + p[1] + "," + p[2] + "," + h + "," + p[4] + "," + p[5] + "," + p[6]); return this.__ms; }};
+__DateProto.setMinutes = function(mi) {{ var p = $bc_date_parts("" + this.__ms).split(","); this.__ms = +$bc_date_make(p[0] + "," + p[1] + "," + p[2] + "," + p[3] + "," + mi + "," + p[5] + "," + p[6]); return this.__ms; }};
+__DateProto.setSeconds = function(s) {{ var p = $bc_date_parts("" + this.__ms).split(","); this.__ms = +$bc_date_make(p[0] + "," + p[1] + "," + p[2] + "," + p[3] + "," + p[4] + "," + s + "," + p[6]); return this.__ms; }};
+__DateProto.setMilliseconds = function(ms) {{ var p = $bc_date_parts("" + this.__ms).split(","); this.__ms = +$bc_date_make(p[0] + "," + p[1] + "," + p[2] + "," + p[3] + "," + p[4] + "," + p[5] + "," + ms); return this.__ms; }};
+Date = function Date(a, b, c, d, e, f, g) {{
+  var obj = {{ __proto__: __DateProto }};
+  if (a === undefined) {{
+    obj.__ms = $bc_date_now_ms();
+  }} else if (typeof a === "string" && b === undefined) {{
+    obj.__ms = +$bc_date_parse(a);
+  }} else if (typeof a === "number" && b === undefined) {{
+    obj.__ms = a;
+  }} else {{
+    var parts = "" + (+a);
+    if (b !== undefined) parts = parts + "," + (+b); else parts = parts + ",0";
+    if (c !== undefined) parts = parts + "," + (+c); else parts = parts + ",1";
+    if (d !== undefined) parts = parts + "," + (+d); else parts = parts + ",0";
+    if (e !== undefined) parts = parts + "," + (+e); else parts = parts + ",0";
+    if (f !== undefined) parts = parts + "," + (+f); else parts = parts + ",0";
+    if (g !== undefined) parts = parts + "," + (+g); else parts = parts + ",0";
+    obj.__ms = +$bc_date_make(parts);
+  }}
+  return obj;
+}};
+Date.now = function() {{ return $bc_date_now_ms(); }};
+Date.parse = function(s) {{ return +$bc_date_parse("" + s); }};
+Date.UTC = function(y, m, d, h, mi, s, ms) {{
+  var dt = Date(y, m !== undefined ? m : 0, d !== undefined ? d : 1, h !== undefined ? h : 0, mi !== undefined ? mi : 0, s !== undefined ? s : 0, ms !== undefined ? ms : 0);
+  var offset = dt.getTimezoneOffset();
+  return dt.getTime() + offset * 60000;
+}};
+window.Date = Date;
 
 // Storage bridge accessor glue (generated by BridgeClass)
 {storageGlue}

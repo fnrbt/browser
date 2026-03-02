@@ -292,9 +292,23 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
         tab.FocusedHandle <- None
         tab.PdfViewer <- None
         tab.PdfFilename <- None
-        let inlineScripts = BrowserDomBridge.extractInlineScripts html
+        let scriptEntries = BrowserDomBridge.extractScripts html
+        let scripts =
+            scriptEntries |> List.choose (fun entry ->
+                match entry with
+                | BrowserDomBridge.InlineScript code -> Some code
+                | BrowserDomBridge.ExternalScript url ->
+                    let resolved =
+                        if Browser.UrlResolver.isAbsoluteUrl url then url
+                        else Browser.UrlResolver.resolve baseUrl url
+                    try
+                        Some (Browser.HttpFetch.fetchString resolved)
+                    with ex ->
+                        eprintfn "[script] Failed to fetch %s: %s" resolved ex.Message
+                        None)
+        let inlineScripts = scripts
         if System.Environment.GetEnvironmentVariable("JS_BRIDGE_DEBUG") = "1" then
-            eprintfn "[js-bridge] inline scripts found: %d" inlineScripts.Length
+            eprintfn "[js-bridge] scripts found: %d (from %d entries)" inlineScripts.Length scriptEntries.Length
         let dom = Browser.HtmlParser.parse html
         let factory = Browser.MutableDom.createFactory()
         let mutableRoot = Browser.MutableDom.fromDomNode factory dom

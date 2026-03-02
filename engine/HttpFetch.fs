@@ -560,6 +560,24 @@ let private httpFetch (url: string) : byte[] * string option =
 // Public API
 // =============================================================================
 
+/// Fetch URL with HTTP method, custom headers, and optional body.
+/// Returns (statusCode, responseBody). Does not use cache.
+let fetchWithOptions (url: string) (httpMethod: string) (headers: (string*string) list) (body: string option) : int * string =
+    let request = new HttpRequestMessage(new HttpMethod(httpMethod), url)
+    addCookieHeader request url
+    for (k, v) in headers do
+        request.Headers.TryAddWithoutValidation(k, v) |> ignore
+    match body with
+    | Some b ->
+        let ct = headers |> List.tryFind (fun (k,_) -> k.Equals("Content-Type", StringComparison.OrdinalIgnoreCase))
+        let mediaType = ct |> Option.map snd |> Option.defaultValue "text/plain"
+        request.Content <- new StringContent(b, Encoding.UTF8, mediaType)
+    | None -> ()
+    let response = httpClient.Value.Send(request)
+    processSetCookieHeaders response url
+    let bytes = response.Content.ReadAsByteArrayAsync().Result
+    (int response.StatusCode, Encoding.UTF8.GetString(bytes))
+
 /// Fetch URL as string. Handles http(s), file://, bare file paths.
 /// HTTP responses are cached with RFC 9111 freshness semantics.
 let fetchString (url: string) : string =
