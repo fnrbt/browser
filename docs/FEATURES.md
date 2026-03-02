@@ -194,8 +194,8 @@ This document tracks the completion status of HTML/CSS features in the browser e
 
 | Property | Status | Supported Values |
 |----------|--------|-----------------|
-| `grid-template-columns` | ✅ | `px`, `fr`, `%`, `auto`, `min-content`, `max-content` |
-| `grid-template-rows` | ✅ | Same as columns |
+| `grid-template-columns` | ✅ | `px`, `fr`, `%`, `auto`, `min-content`, `max-content`, `subgrid` |
+| `grid-template-rows` | ✅ | Same as columns (subgrid parsed but not functional for rows) |
 | `grid-auto-flow` | ✅ | `row`, `column`, `row dense`, `column dense` |
 | `grid-auto-rows` | ✅ | `auto`, `px` |
 | `grid-auto-columns` | ✅ | `auto`, `px` |
@@ -495,7 +495,7 @@ All 147 CSS named colors including `aliceblue`, `antiquewhite`, `aqua`, `aquamar
 
 1. **No animation execution** - @keyframes parsed but frames don't tick
 2. **Transitions partial** - Parsing and interpolation infrastructure exists, but property changes are still instant in practice
-3. **No subgrid** - Grid items can't be subgrids
+3. **Subgrid columns only** - Row subgrid not yet supported
 4. **No blend modes rendering** - mix-blend-mode parsed but no compositing
 5. **3D transforms are 2D fallback** - translate3d/scale3d parsed, perspective is no-op, rotateX/Y are no-op
 6. **No multi-column layout** - column-count etc. not supported

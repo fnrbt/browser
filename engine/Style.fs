@@ -301,6 +301,10 @@ type Style = {
     GridTemplateAreas: Map<string, int * int * int * int> option  // name -> (rowStart, colStart, rowEnd, colEnd)
     GridArea: string option
 
+    // Subgrid: inherit parent grid tracks instead of defining own
+    SubgridColumns: bool
+    SubgridRows: bool
+
     // Multi-column layout
     ColumnCount: int option
     ColumnWidth: float option
@@ -469,6 +473,8 @@ module Style =
         GridRow = None
         GridTemplateAreas = None
         GridArea = None
+        SubgridColumns = false
+        SubgridRows = false
         ColumnCount = None
         ColumnWidth = None
         Position = Static

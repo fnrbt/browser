@@ -2318,7 +2318,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         // Grid container properties
         GridTemplateColumns =
             match get "grid-template-columns" with
-            | Some (Keyword s) ->
+            | Some (Keyword s) when s.Trim() <> "subgrid" ->
                 // Parse track list: "1fr 2fr 100px auto"
                 let parseTrack (t: string) =
                     let t = t.Trim()
@@ -2344,7 +2344,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | _ -> None
         GridTemplateRows =
             match get "grid-template-rows" with
-            | Some (Keyword s) ->
+            | Some (Keyword s) when s.Trim() <> "subgrid" ->
                 let parseTrack (t: string) =
                     let t = t.Trim()
                     if t = "auto" then Style.GridAuto
@@ -2367,6 +2367,14 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                 let tracks = s.Split(' ') |> Array.map parseTrack |> Array.toList
                 if tracks.IsEmpty then None else Some tracks
             | _ -> None
+        SubgridColumns =
+            match get "grid-template-columns" with
+            | Some (Keyword s) when s.Trim() = "subgrid" -> true
+            | _ -> false
+        SubgridRows =
+            match get "grid-template-rows" with
+            | Some (Keyword s) when s.Trim() = "subgrid" -> true
+            | _ -> false
         GridAutoFlow =
             match get "grid-auto-flow" with
             | Some (Keyword "row") -> Some Style.GridRow

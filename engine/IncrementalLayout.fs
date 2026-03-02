@@ -14,6 +14,11 @@ open Browser.BoxModel
 /// Set by ImageLoader after it's initialized.
 let mutable imageSizeLookup : (string -> (int * int) option) option = None
 
+/// Parent grid track state for subgrid children.
+/// Set by a Grid container before re-laying-out a subgrid child.
+let mutable private parentGridColumns: float[] option = None
+let mutable private parentGridGap: float = 0.0
+
 /// Measure text and return (width, height)
 let measureText (style: Style.Style) (text: string) (availWidth: float) : float * float =
     let whiteSpace = parseWhiteSpace style.WhiteSpace
@@ -1256,16 +1261,33 @@ let rec layoutIncremental
                     (cWidth, cHeight, positionedItems |> List.ofSeq)
 
                 | Grid ->
-                    // CSS Grid layout
-                    let childList = allChildBoxes
-                    let gap = style.Gap |> Option.defaultValue 0.0
+                    // CSS Grid layout — filter whitespace text nodes (like flex)
+                    let childList = allChildBoxes |> List.filter (fun c -> not (isWhitespaceOnly c))
+                    // Subgrid inherits parent gap if own gap not set
+                    let useSubgridColumns = style.SubgridColumns && parentGridColumns.IsSome
+                    let gap =
+                        // Subgrid inherits parent gap (CSS spec: subgrid shares parent's gaps)
+                        if useSubgridColumns then parentGridGap
+                        else style.Gap |> Option.defaultValue 0.0
+
+                    // Compute effective span from a GridPlacement (handles both Span and End-Start)
+                    let effectiveSpan (gp: Style.GridPlacement) (startLine: int) : int =
+                        match gp.Span with
+                        | Some s -> s
+                        | None ->
+                            match gp.End with
+                            | Some e -> max 1 (e - startLine)
+                            | None -> 1
 
                     // Parse track sizes
                     let colTracks = style.GridTemplateColumns |> Option.defaultValue []
                     let rowTracks = style.GridTemplateRows |> Option.defaultValue []
 
                     // Default to auto-placement if no explicit tracks
-                    let numCols = if colTracks.IsEmpty then 1 else colTracks.Length
+                    let numCols =
+                        if useSubgridColumns then parentGridColumns.Value.Length
+                        elif colTracks.IsEmpty then 1
+                        else colTracks.Length
                     let numRows = if rowTracks.IsEmpty then childList.Length else rowTracks.Length
 
                     // Calculate column widths
@@ -1278,24 +1300,31 @@ let rec layoutIncremental
                         | Style.GridMinContent -> 0.0  // TODO: measure content
                         | Style.GridMaxContent -> available  // TODO: measure content
 
-                    // Calculate total fr units in columns
-                    let colFrTotal = colTracks |> List.sumBy (function Style.GridFr f -> f | _ -> 0.0)
-                    let colFixedTotal = colTracks |> List.sumBy (function
-                        | Style.GridPx px -> px
-                        | Style.GridPercent pct -> childAvailWidth * pct / 100.0
-                        | _ -> 0.0)
-                    let colGapsTotal = gap * float (max 0 (numCols - 1))
-                    let colFrSpace = max 0.0 (childAvailWidth - colFixedTotal - colGapsTotal)
-                    let colFrUnit = if colFrTotal > 0.0 then colFrSpace / colFrTotal else 0.0
-
                     let columnWidths =
-                        if colTracks.IsEmpty then
-                            [| childAvailWidth |]
+                        if useSubgridColumns then
+                            // Subgrid: use parent's column widths directly
+                            parentGridColumns.Value
                         else
-                            colTracks |> List.map (fun t -> resolveTrackSize t childAvailWidth colFrTotal colFrUnit) |> Array.ofList
+                            // Calculate total fr units in columns
+                            let colFrTotal = colTracks |> List.sumBy (function Style.GridFr f -> f | _ -> 0.0)
+                            let colFixedTotal = colTracks |> List.sumBy (function
+                                | Style.GridPx px -> px
+                                | Style.GridPercent pct -> childAvailWidth * pct / 100.0
+                                | _ -> 0.0)
+                            let colGapsTotal' = gap * float (max 0 (numCols - 1))
+                            let colFrSpace = max 0.0 (childAvailWidth - colFixedTotal - colGapsTotal')
+                            let colFrUnit = if colFrTotal > 0.0 then colFrSpace / colFrTotal else 0.0
+                            if colTracks.IsEmpty then
+                                [| childAvailWidth |]
+                            else
+                                colTracks |> List.map (fun t -> resolveTrackSize t childAvailWidth colFrTotal colFrUnit) |> Array.ofList
 
-                    // Auto-size columns marked as auto based on content
+                    let colGapsTotal = gap * float (max 0 (numCols - 1))
+
+                    // Auto-size columns marked as auto based on content (skip for subgrid)
                     let columnWidths =
+                        if useSubgridColumns then columnWidths
+                        else
                         columnWidths |> Array.mapi (fun col w ->
                             if w = 0.0 then
                                 // Find max width of items in this column
@@ -1309,6 +1338,42 @@ let rec layoutIncremental
                                 |> List.map (fun (_, c) -> c.width)
                                 |> (fun ws -> if ws.IsEmpty then 100.0 else List.max ws)
                             else w)
+
+                    // Re-layout subgrid children: now that we know this grid's column widths,
+                    // any child that is display:grid + SubgridColumns needs to be re-laid-out
+                    // with these tracks injected via module-level state.
+                    let childList =
+                        childList |> List.mapi (fun idx childBox ->
+                            if childBox.style.Display = Grid && childBox.style.SubgridColumns then
+                                // Determine which parent columns this child spans
+                                let colStart =
+                                    match childBox.style.GridColumn with
+                                    | Some gc -> gc.Start |> Option.defaultValue (idx % numCols + 1)
+                                    | None -> idx % numCols + 1
+                                let colIdx = colStart - 1
+                                let colSpan =
+                                    match childBox.style.GridColumn with
+                                    | Some gc -> effectiveSpan gc colStart
+                                    | None -> 1
+                                let endCol = min (colIdx + colSpan) columnWidths.Length
+                                let slicedTracks = columnWidths.[colIdx .. endCol - 1]
+                                // Inject parent tracks and re-layout this child
+                                let prevParentCols = parentGridColumns
+                                let prevParentGap = parentGridGap
+                                parentGridColumns <- Some slicedTracks
+                                parentGridGap <- gap
+                                // Find DOM child by nodeId (idx doesn't map after whitespace filtering)
+                                let childNode =
+                                    node.children |> List.find (fun c -> c.id = childBox.nodeId)
+                                let spanWidth = (slicedTracks |> Array.sum) + gap * float (max 0 (slicedTracks.Length - 1))
+                                let (reLayouted, newCache') =
+                                    layoutIncremental childNode spanWidth computedMap stylesheet ctx cache stats siblingCtx indexed styleCache ancestors precedingSiblings
+                                cache <- newCache'
+                                parentGridColumns <- prevParentCols
+                                parentGridGap <- prevParentGap
+                                reLayouted
+                            else
+                                childBox)
 
                     // Calculate row heights (using auto for now, sized by content)
                     let rowHeights = ResizeArray<float>()
@@ -1336,7 +1401,7 @@ let rec layoutIncremental
                             match childBox.style.GridColumn with
                             | Some gc ->
                                 let col = gc.Start |> Option.defaultValue (currentCol + 1)
-                                let span = gc.Span |> Option.defaultValue 1
+                                let span = effectiveSpan gc col
                                 (col, span)
                             | None -> (currentCol + 1, 1)
 
@@ -1347,7 +1412,7 @@ let rec layoutIncremental
                             match childBox.style.GridRow with
                             | Some gr ->
                                 let row = gr.Start |> Option.defaultValue (currentRow + 1)
-                                let span = gr.Span |> Option.defaultValue 1
+                                let span = effectiveSpan gr row
                                 (row, span)
                             | None ->
                                 // Auto-placement
@@ -1394,7 +1459,9 @@ let rec layoutIncremental
                         let childBox = childList.[idx]
                         let (gridRow, rowSpan) =
                             match childBox.style.GridRow with
-                            | Some gr -> (gr.Start |> Option.defaultValue (idx / numCols + 1), gr.Span |> Option.defaultValue 1)
+                            | Some gr ->
+                                let row = gr.Start |> Option.defaultValue (idx / numCols + 1)
+                                (row, effectiveSpan gr row)
                             | None -> (idx / numCols + 1, 1)
                         let rowIdx = max 0 (gridRow - 1)
                         let yPos = inset.Top +

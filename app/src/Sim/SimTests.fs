@@ -1494,6 +1494,205 @@ let private testTransformMatrix () =
     )
 
 // =============================================================================
+// Subgrid
+// =============================================================================
+
+/// Helper: layout HTML, return layout box tree for inspection
+let private layoutFor (html: string) (width: float) =
+    let dom = Browser.HtmlParser.parse html
+    let factory = Browser.MutableDom.createFactory()
+    let mutableRoot = Browser.MutableDom.fromDomNode factory dom
+    let styleCss = Browser.IframeLoader.extractStyleText dom |> String.concat "\n"
+    let defaultCss = "body { font-family: sans-serif; font-size: 16px; color: black; background: white; margin: 0; }"
+    let stylesheet = Browser.CssParser.parse (defaultCss + "\n" + styleCss)
+    Browser.Interactive.clearRegistry()
+    Browser.Interactive.registerNode mutableRoot
+    let ctx = Browser.Units.Context.defaults
+    let stats = Browser.IncrementalLayout.createStats()
+    let (layoutBox, _) =
+        Browser.IncrementalLayout.layoutIncremental
+            mutableRoot width Map.empty stylesheet ctx Map.empty stats None None None [] []
+    layoutBox
+
+/// Find a layout box by tag and occurrence index (0-based)
+let rec private findBoxByTag (tag: string) (idx: int) (box: Browser.IncrementalLayout.MLayoutBox) : Browser.IncrementalLayout.MLayoutBox option =
+    let mutable found = ResizeArray<Browser.IncrementalLayout.MLayoutBox>()
+    let rec collect (b: Browser.IncrementalLayout.MLayoutBox) =
+        if b.tag = tag then found.Add(b)
+        for c in b.children do collect c
+    collect box
+    if idx < found.Count then Some found.[idx] else None
+
+let private testSubgridColumnsInherited () =
+    test "subgrid: child inherits parent column widths" (fun () ->
+        // Parent: 3 columns (100px, 200px, 100px), child spans all 3 with subgrid
+        let html = """<html><head><style>
+            body { margin: 0; }
+            .parent { display: grid; grid-template-columns: 100px 200px 100px; }
+            .child { display: grid; grid-template-columns: subgrid; grid-column: 1 / 4; }
+            .a { background: red; }
+            .b { background: green; }
+            .c { background: blue; }
+        </style></head><body>
+            <div class="parent">
+                <div class="child">
+                    <div class="a">A</div>
+                    <div class="b">B</div>
+                    <div class="c">C</div>
+                </div>
+            </div>
+        </body></html>"""
+        let root = layoutFor html 600.0
+        // Find the three grandchildren (a, b, c)
+        let a = findBoxByTag "div" 2 root  // parent=0, child=1, a=2
+        let b = findBoxByTag "div" 3 root  // b=3
+        let c = findBoxByTag "div" 4 root  // c=4
+        match a, b, c with
+        | Some a, Some b, Some c ->
+            // a should be 100px, b should be 200px, c should be 100px
+            let aOk = abs(a.width - 100.0) < 1.0
+            let bOk = abs(b.width - 200.0) < 1.0
+            let cOk = abs(c.width - 100.0) < 1.0
+            let passed = aOk && bOk && cOk
+            passed, sprintf "a=%.0f b=%.0f c=%.0f (expect 100, 200, 100)" a.width b.width c.width
+        | _ -> false, "Could not find grandchild layout boxes"
+    )
+
+let private testSubgridPartialSpan () =
+    test "subgrid: child spanning 2 of 3 parent columns" (fun () ->
+        // Parent: 3 columns (100px, 200px, 300px), child spans columns 2-3
+        let html = """<html><head><style>
+            body { margin: 0; }
+            .parent { display: grid; grid-template-columns: 100px 200px 300px; }
+            .child { display: grid; grid-template-columns: subgrid; grid-column: 2 / 4; }
+            .x { background: red; }
+            .y { background: green; }
+        </style></head><body>
+            <div class="parent">
+                <div class="child">
+                    <div class="x">X</div>
+                    <div class="y">Y</div>
+                </div>
+            </div>
+        </body></html>"""
+        let root = layoutFor html 800.0
+        // x should get 200px (parent col 2), y should get 300px (parent col 3)
+        let x = findBoxByTag "div" 2 root
+        let y = findBoxByTag "div" 3 root
+        match x, y with
+        | Some x, Some y ->
+            let xOk = abs(x.width - 200.0) < 1.0
+            let yOk = abs(y.width - 300.0) < 1.0
+            let passed = xOk && yOk
+            passed, sprintf "x=%.0f y=%.0f (expect 200, 300)" x.width y.width
+        | _ -> false, "Could not find grandchild layout boxes"
+    )
+
+let private testSubgridWithGap () =
+    test "subgrid: inherits parent gap" (fun () ->
+        // Parent: 3 columns with 10px gap, child is subgrid and should inherit gap
+        let html = """<html><head><style>
+            body { margin: 0; }
+            .parent { display: grid; grid-template-columns: 100px 100px 100px; gap: 10px; }
+            .child { display: grid; grid-template-columns: subgrid; grid-column: 1 / 4; }
+        </style></head><body>
+            <div class="parent">
+                <div class="child">
+                    <div class="a">A</div>
+                    <div class="b">B</div>
+                    <div class="c">C</div>
+                </div>
+            </div>
+        </body></html>"""
+        let root = layoutFor html 600.0
+        // Find a, b, c — positions should reflect gap
+        let a = findBoxByTag "div" 2 root
+        let b = findBoxByTag "div" 3 root
+        let c = findBoxByTag "div" 4 root
+        match a, b, c with
+        | Some a, Some b, Some c ->
+            // a at x=0, b at x=110 (100+10gap), c at x=220 (200+20gap)
+            // positions are relative to parent's content area
+            let bOffset = b.x - a.x  // should be 110
+            let cOffset = c.x - a.x  // should be 220
+            let bOk = abs(bOffset - 110.0) < 2.0
+            let cOk = abs(cOffset - 220.0) < 2.0
+            let passed = bOk && cOk
+            passed, sprintf "b-a=%.0f c-a=%.0f (expect 110, 220)" bOffset cOffset
+        | _ -> false, "Could not find grandchild layout boxes"
+    )
+
+let private testSubgridWithFr () =
+    test "subgrid: parent fr units passed through" (fun () ->
+        // Parent: 1fr 2fr at 600px wide → 200px, 400px
+        let html = """<html><head><style>
+            body { margin: 0; }
+            .parent { display: grid; grid-template-columns: 1fr 2fr; }
+            .child { display: grid; grid-template-columns: subgrid; grid-column: 1 / 3; }
+        </style></head><body>
+            <div class="parent">
+                <div class="child">
+                    <div class="a">A</div>
+                    <div class="b">B</div>
+                </div>
+            </div>
+        </body></html>"""
+        let root = layoutFor html 600.0
+        let a = findBoxByTag "div" 2 root
+        let b = findBoxByTag "div" 3 root
+        match a, b with
+        | Some a, Some b ->
+            // 1fr = 200px, 2fr = 400px
+            let aOk = abs(a.width - 200.0) < 2.0
+            let bOk = abs(b.width - 400.0) < 2.0
+            let passed = aOk && bOk
+            passed, sprintf "a=%.0f b=%.0f (expect 200, 400)" a.width b.width
+        | _ -> false, "Could not find grandchild layout boxes"
+    )
+
+let private testSubgridParsing () =
+    test "subgrid: CSS property parsed correctly" (fun () ->
+        let html = """<html><head><style>
+            #target { display: grid; grid-template-columns: subgrid; grid-template-rows: subgrid; }
+        </style></head><body><div id="target">Hi</div></body></html>"""
+        let computed = computeStyleForId html "target"
+        let ctx = Browser.Units.Context.defaults
+        let style = Browser.Cascade.valueToStyle ctx computed
+        let passed = style.SubgridColumns && style.SubgridRows
+                     && style.GridTemplateColumns.IsNone  // subgrid means no own tracks
+        passed, sprintf "subgridCols=%b subgridRows=%b templateCols=%A" style.SubgridColumns style.SubgridRows style.GridTemplateColumns
+    )
+
+let private testNonSubgridUnchanged () =
+    test "subgrid: normal grid child not affected by subgrid logic" (fun () ->
+        // A normal nested grid (not subgrid) should still compute its own tracks
+        let html = """<html><head><style>
+            body { margin: 0; }
+            .parent { display: grid; grid-template-columns: 100px 200px 300px; }
+            .child { display: grid; grid-template-columns: 1fr 1fr; grid-column: 1 / 4; }
+        </style></head><body>
+            <div class="parent">
+                <div class="child">
+                    <div class="a">A</div>
+                    <div class="b">B</div>
+                </div>
+            </div>
+        </body></html>"""
+        let root = layoutFor html 600.0
+        // Normal nested grid: child is 600px total (100+200+300), its two 1fr columns = 300px each
+        let a = findBoxByTag "div" 2 root
+        let b = findBoxByTag "div" 3 root
+        match a, b with
+        | Some a, Some b ->
+            // Both should be 300px (half of 600px parent)
+            let aOk = abs(a.width - 300.0) < 2.0
+            let bOk = abs(b.width - 300.0) < 2.0
+            let passed = aOk && bOk
+            passed, sprintf "a=%.0f b=%.0f (expect 300, 300)" a.width b.width
+        | _ -> false, "Could not find grandchild layout boxes"
+    )
+
+// =============================================================================
 // Font Loading Pipeline (end-to-end)
 // =============================================================================
 
@@ -2035,6 +2234,15 @@ let runAll () =
     testBackdropFilterParsed()
     testMixBlendModeParsed()
     testTransformMatrix()
+
+    printfn ""
+    printfn "--- Subgrid ---"
+    testSubgridParsing()
+    testSubgridColumnsInherited()
+    testSubgridPartialSpan()
+    testSubgridWithGap()
+    testSubgridWithFr()
+    testNonSubgridUnchanged()
 
     printfn ""
     printfn "--- Font Loading Pipeline ---"
