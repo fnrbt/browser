@@ -9,6 +9,7 @@ open Composit.Ui.Reactive
 open Composit.Ui.Widget
 open Composit.Ui.Layout
 open Composit.Ui.Render
+open Composit.Ui.Menu
 open App.Chrome
 open App.BrowserDomBridge
 
@@ -113,8 +114,213 @@ let private createTabState () : TabState = {
 }
 
 // =============================================================================
+// Context menu state
+// =============================================================================
+
+type ContextMenuState = {
+    MenuState: Composit.Ui.Menu.PulldownMenuState
+    Items: Composit.Ui.Menu.MenuItem list
+    X: float
+    Y: float
+    HitLink: string option
+}
+
+// =============================================================================
+// DevTools state
+// =============================================================================
+
+type DevToolsTab = ConsoleTab | NetworkTab
+
+type ConsoleEntry = {
+    Level: string
+    Message: string
+    Timestamp: float
+}
+
+type NetworkEntry = {
+    Id: int
+    Url: string
+    Method: string
+    Status: int
+    Size: int
+    StartTime: float
+    EndTime: float option
+}
+
+type DevToolsState = {
+    IsOpen: Signal<bool>
+    ActiveTab: Signal<DevToolsTab>
+    ConsoleEntries: RefSignal<ConsoleEntry list>
+    NetworkEntries: RefSignal<NetworkEntry list>
+    ConsoleScrollY: Signal<float>
+    NetworkScrollY: Signal<float>
+}
+
+let createDevToolsState () : DevToolsState = {
+    IsOpen = signal false
+    ActiveTab = signal ConsoleTab
+    ConsoleEntries = refSignal []
+    NetworkEntries = refSignal []
+    ConsoleScrollY = signal 0.0
+    NetworkScrollY = signal 0.0
+}
+
+module DevToolsColors =
+    let panelBg = Color.rgb 30uy 30uy 38uy
+    let tabBg = Color.rgb 38uy 38uy 48uy
+    let tabActive = Color.rgb 50uy 50uy 62uy
+    let tabText = Color.rgb 200uy 200uy 200uy
+    let tabTextDim = Color.rgb 130uy 130uy 140uy
+    let border = Color.rgb 55uy 55uy 65uy
+    let logText = Color.rgb 200uy 200uy 210uy
+    let warnText = Color.rgb 255uy 200uy 50uy
+    let errorText = Color.rgb 255uy 100uy 100uy
+    let urlText = Color.rgb 160uy 160uy 200uy
+    let statusOk = Color.rgb 100uy 200uy 100uy
+    let statusErr = Color.rgb 255uy 100uy 100uy
+
+let renderDevToolsPanel (dt: DevToolsState) : Widget =
+    let tabButton label tab =
+        let hovered = signal false
+        dynamic (fun () ->
+            let isActive = dt.ActiveTab.Value = tab
+            let bg = if isActive then DevToolsColors.tabActive elif hovered.Value then DevToolsColors.tabBg else DevToolsColors.panelBg
+            let tc = if isActive then DevToolsColors.tabText else DevToolsColors.tabTextDim
+            hoverable (fun h -> hovered.Value <- h)
+                (clickable (fun () -> dt.ActiveTab.Value <- tab)
+                    (box bg (padXY 12.0 6.0 (textStyled 12.0 tc label)))))
+    let closeButton =
+        let hovered = signal false
+        dynamic (fun () ->
+            let tc = if hovered.Value then DevToolsColors.tabText else DevToolsColors.tabTextDim
+            hoverable (fun h -> hovered.Value <- h)
+                (clickable (fun () -> dt.IsOpen.Value <- false)
+                    (padXY 8.0 6.0 (textStyled 12.0 tc "\u2715"))))
+    let tabBar =
+        box DevToolsColors.tabBg (
+            rowAlign MStart CCenter 0.0 [
+                tabButton "Console" ConsoleTab
+                tabButton "Network" NetworkTab
+                expanded empty
+                closeButton
+            ])
+    let content =
+        dynamic (fun () ->
+            match dt.ActiveTab.Value with
+            | ConsoleTab ->
+                let entries = dt.ConsoleEntries.Value
+                if entries.IsEmpty then
+                    pad 8.0 (textStyled 12.0 DevToolsColors.tabTextDim "No console output")
+                else
+                    let scrollY = dt.ConsoleScrollY
+                    scrollWith false true (signal 0.0) scrollY (
+                        column [
+                            for entry in entries ->
+                                let color =
+                                    match entry.Level with
+                                    | "warn" -> DevToolsColors.warnText
+                                    | "error" -> DevToolsColors.errorText
+                                    | _ -> DevToolsColors.logText
+                                padXY 8.0 2.0 (textStyled 11.0 color entry.Message)
+                        ])
+            | NetworkTab ->
+                let entries = dt.NetworkEntries.Value
+                if entries.IsEmpty then
+                    pad 8.0 (textStyled 12.0 DevToolsColors.tabTextDim "No network requests")
+                else
+                    let scrollY = dt.NetworkScrollY
+                    scrollWith false true (signal 0.0) scrollY (
+                        column [
+                            // Header row
+                            yield box DevToolsColors.tabBg (
+                                padXY 8.0 4.0 (
+                                    rowAlign MStart CCenter 0.0 [
+                                        sizedW 48.0 (textStyled 11.0 DevToolsColors.tabTextDim "Status")
+                                        sizedW 50.0 (textStyled 11.0 DevToolsColors.tabTextDim "Method")
+                                        expanded (textStyled 11.0 DevToolsColors.tabTextDim "URL")
+                                        sizedW 70.0 (textStyled 11.0 DevToolsColors.tabTextDim "Size")
+                                        sizedW 60.0 (textStyled 11.0 DevToolsColors.tabTextDim "Time")
+                                    ]))
+                            for entry in entries ->
+                                let statusColor = if entry.Status >= 200 && entry.Status < 400 then DevToolsColors.statusOk else DevToolsColors.statusErr
+                                let sizeStr =
+                                    if entry.Size >= 1024 then sprintf "%.1f KB" (float entry.Size / 1024.0)
+                                    else sprintf "%d B" entry.Size
+                                let timeStr =
+                                    match entry.EndTime with
+                                    | Some endT -> sprintf "%.0f ms" (endT - entry.StartTime)
+                                    | None -> "..."
+                                padXY 8.0 3.0 (
+                                    rowAlign MStart CCenter 0.0 [
+                                        sizedW 48.0 (textStyled 11.0 statusColor (string entry.Status))
+                                        sizedW 50.0 (textStyled 11.0 DevToolsColors.logText entry.Method)
+                                        expanded (textStyled 11.0 DevToolsColors.urlText (
+                                            if entry.Url.Length > 80 then entry.Url.Substring(0, 77) + "..." else entry.Url))
+                                        sizedW 70.0 (textStyled 11.0 DevToolsColors.logText sizeStr)
+                                        sizedW 60.0 (textStyled 11.0 DevToolsColors.logText timeStr)
+                                    ])
+                        ]))
+
+    box DevToolsColors.panelBg (
+        column [
+            sizedH 1.0 (box DevToolsColors.border empty)
+            tabBar
+            sizedH 1.0 (box DevToolsColors.border empty)
+            sizedH 200.0 (expanded content)
+        ])
+
+// =============================================================================
 // Browser state
 // =============================================================================
+
+// =============================================================================
+// Settings panel
+// =============================================================================
+
+let searchEnginePresets = [
+    ("Google", "https://www.google.com/search?q=%s")
+    ("DuckDuckGo", "https://duckduckgo.com/?q=%s")
+    ("Bing", "https://www.bing.com/search?q=%s")
+    ("Brave", "https://search.brave.com/search?q=%s")
+]
+
+type SettingsState = {
+    IsOpen: Signal<bool>
+    SearchEngine: Signal<string>
+    ProxyEnabled: Signal<bool>
+    ProxyType: Signal<string>
+    ProxyHost: Signal<string>
+    ProxyPort: Signal<string>
+    AdblockEnabled: Signal<bool>
+    // Focus IDs for text inputs
+    ProxyHostFocusId: int
+    ProxyPortFocusId: int
+}
+
+let createSettingsState () : SettingsState = {
+    IsOpen = signal false
+    SearchEngine = signal Chrome.defaultSearchEngine
+    ProxyEnabled = signal false
+    ProxyType = signal "http"
+    ProxyHost = signal ""
+    ProxyPort = signal ""
+    AdblockEnabled = signal true
+    ProxyHostFocusId = Focus.allocId()
+    ProxyPortFocusId = Focus.allocId()
+}
+
+module SettingsColors =
+    let panelBg = Color.rgb 35uy 35uy 45uy
+    let headerBg = Color.rgb 42uy 42uy 55uy
+    let sectionBg = Color.rgb 30uy 30uy 40uy
+    let text = Color.rgb 220uy 220uy 220uy
+    let textDim = Color.rgb 140uy 140uy 150uy
+    let accent = Color.rgb 100uy 140uy 255uy
+    let border = Color.rgb 55uy 55uy 65uy
+    let buttonBg = Color.rgb 50uy 50uy 65uy
+    let buttonHover = Color.rgb 65uy 65uy 80uy
+    let checkboxOn = Color.rgb 100uy 180uy 100uy
+    let checkboxOff = Color.rgb 80uy 80uy 90uy
 
 type BrowserState = {
     Chrome: ChromeState
@@ -127,6 +333,7 @@ type BrowserState = {
     // Keyboard modifier state
     mutable ShiftDown: bool
     mutable CtrlDown: bool
+    mutable AltDown: bool
     // Zoom
     mutable ZoomLevel: float
     // Status bar
@@ -139,6 +346,12 @@ type BrowserState = {
     mutable Tabs: Map<int, TabState>
     mutable ActiveTabId: int
     mutable NextTabId: int
+    // Context menu
+    mutable ContextMenu: ContextMenuState option
+    // DevTools
+    mutable DevTools: DevToolsState option
+    // Settings
+    mutable Settings: SettingsState option
 }
 
 /// Get the active tab state
@@ -157,6 +370,7 @@ let private createBrowserState width height =
         Callbacks = defaultCallbacks
         ShiftDown = false
         CtrlDown = false
+        AltDown = false
         ZoomLevel = 1.0
         HoveredLink = signal ""
         Adblock = None
@@ -164,6 +378,9 @@ let private createBrowserState width height =
         Tabs = Map.ofList [ (0, tab0) ]
         ActiveTabId = 0
         NextTabId = 1
+        ContextMenu = None
+        DevTools = Some (createDevToolsState())
+        Settings = Some (createSettingsState())
     }
 
 // =============================================================================
@@ -282,6 +499,18 @@ let private resolveCssUrls (cssBaseUrl: string) (cssText: string) : string =
                 let resolved = Browser.UrlResolver.resolve cssBaseUrl url
                 sprintf "url(\"%s\")" resolved)
 
+/// Check whether a resource fetch should proceed (adblock filtering)
+let private shouldFetchResource (state: BrowserState) (url: string) (pageUrl: string) (tag: string) : bool =
+    match state.Adblock with
+    | Some ab when ab.Enabled ->
+        let rt = Browser.AdblockEngine.inferResourceType url tag
+        not (Browser.AdblockEngine.shouldBlock ab url pageUrl rt)
+    | _ -> true
+
+/// Module-level adblock ref for ImageLoader access
+let mutable private adblockRef : Browser.AdblockEngine.AdblockState option = None
+let mutable private currentPageUrl : string = ""
+
 /// Parse HTML and set up live DOM + stylesheet
 let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
     let tab = getActiveTab state
@@ -301,6 +530,10 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                     let resolved =
                         if Browser.UrlResolver.isAbsoluteUrl url then url
                         else Browser.UrlResolver.resolve baseUrl url
+                    if not (shouldFetchResource state resolved baseUrl "script") then
+                        eprintfn "[adblock] Blocked script: %s" resolved
+                        None
+                    else
                     try
                         Some (Browser.HttpFetch.fetchString resolved)
                     with ex ->
@@ -330,6 +563,10 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                 let resolvedHref =
                     if Browser.UrlResolver.isAbsoluteUrl href then href
                     else Browser.UrlResolver.resolve baseUrl href
+                if not (shouldFetchResource state resolvedHref baseUrl "link") then
+                    eprintfn "[adblock] Blocked stylesheet: %s" resolvedHref
+                    ""
+                else
                 try
                     let css = Browser.HttpFetch.fetchString resolvedHref
                     let css = resolveImports css resolvedHref 0
@@ -340,10 +577,41 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                     "")
             |> String.concat "\n"
 
+        // Cosmetic filtering (adblock element hiding CSS)
+        let cosmeticCss =
+            match state.Adblock with
+            | Some ab when ab.Enabled ->
+                let domain = try System.Uri(baseUrl).Host with _ -> ""
+                let cosmeticRules = Browser.AdblockEngine.cosmeticStylesheet ab domain
+                if cosmeticRules.IsEmpty then "" else
+                    // cosmeticStylesheet returns parsed rules; extract as CSS text
+                    ""  // Cosmetic rules are already parsed, will be merged below
+            | _ -> ""
+
         // Cascade: default < external < inline
-        let combinedCss = defaultCss + "\n" + externalCss + "\n" + inlineCss
+        let combinedCss = defaultCss + "\n" + externalCss + "\n" + inlineCss + "\n" + cosmeticCss
         tab.CurrentCss <- externalCss + "\n" + inlineCss
         let stylesheet = Browser.CssParser.parse combinedCss
+
+        // Merge cosmetic rules from adblock
+        let stylesheet =
+            match state.Adblock with
+            | Some ab when ab.Enabled ->
+                let domain = try System.Uri(baseUrl).Host with _ -> ""
+                let cosmeticRules = Browser.AdblockEngine.cosmeticStylesheet ab domain
+                stylesheet @ cosmeticRules
+            | _ -> stylesheet
+
+        // Update adblock ref for image loader
+        adblockRef <- state.Adblock
+        currentPageUrl <- baseUrl
+        Browser.ImageLoader.imageFilter <-
+            match state.Adblock with
+            | Some ab when ab.Enabled ->
+                Some (fun imgUrl ->
+                    let rt = Browser.AdblockEngine.inferResourceType imgUrl "img"
+                    not (Browser.AdblockEngine.shouldBlock ab imgUrl baseUrl rt))
+            | _ -> None
 
         tab.DomRoot <- Some mutableRoot
         tab.Stylesheet <- stylesheet
@@ -735,15 +1003,143 @@ let private updateChromePdfState (state: BrowserState) (url: string) =
     state.Chrome.ActiveTabId.Value <- state.ActiveTabId
     state.Chrome.Tabs.Value <- buildChromeTabList state
 
-let private loadUrlIntoState (state: BrowserState) (resolvedUrl: string) =
-    let bytes, contentType = fetchBytesWithContentType resolvedUrl
-    if isPdfContent resolvedUrl contentType bytes then
-        loadPdfContent state resolvedUrl bytes
-        updateChromePdfState state resolvedUrl
+/// Sync bookmark bar items from storage
+let private syncBookmarkBar (state: BrowserState) =
+    match state.Storage with
+    | Some engine ->
+        let rootBookmarks = Storage.StorageEngine.getBookmarkEntries engine ""
+        Chrome.bookmarkBarItems <-
+            rootBookmarks
+            |> List.sortBy (fun bm -> bm.AddedAt)
+            |> List.truncate 12
+            |> List.map (fun bm ->
+                let title = if bm.Title <> "" then bm.Title else bm.Url
+                (title, bm.Url))
+    | None ->
+        Chrome.bookmarkBarItems <- []
+
+/// Sync IsBookmarked signal for current URL
+let private syncIsBookmarked (state: BrowserState) =
+    let tab = getActiveTab state
+    let url = tab.History.Current
+    let bookmarked =
+        match state.Storage with
+        | Some engine -> Storage.StorageEngine.isUrlBookmarked engine url
+        | None -> false
+    state.Chrome.IsBookmarked.Value <- bookmarked
+
+/// Toggle bookmark for current page
+let private toggleBookmark (state: BrowserState) () =
+    let tab = getActiveTab state
+    let url = tab.History.Current
+    if url = "" || url.StartsWith("browser://") then ()
     else
-        let html = Text.Encoding.UTF8.GetString(bytes)
+        // Ensure storage
+        if state.Storage.IsNone then
+            state.Storage <- Some (Storage.StorageEngine.init())
+        match state.Storage with
+        | Some engine ->
+            if Storage.StorageEngine.isUrlBookmarked engine url then
+                Storage.StorageEngine.removeBookmarkEntry engine url ""
+            else
+                let title = pageTitle tab.CurrentHtml url
+                Storage.StorageEngine.addBookmarkEntry engine url title ""
+            syncIsBookmarked state
+            syncBookmarkBar state
+        | None -> ()
+
+/// Generate HTML for browser://bookmarks page
+let private renderBookmarksPage (state: BrowserState) : string =
+    match state.Storage with
+    | Some engine ->
+        let bookmarks = Storage.StorageEngine.getAllBookmarks engine
+        let rows =
+            bookmarks
+            |> List.sortByDescending (fun bm -> bm.AddedAt)
+            |> List.map (fun bm ->
+                let ts = bm.AddedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm")
+                let escapedTitle = bm.Title.Replace("&", "&amp;").Replace("<", "&lt;")
+                let escapedUrl = bm.Url.Replace("&", "&amp;").Replace("<", "&lt;").Replace("\"", "&quot;")
+                let folder = if bm.Folder = "" then "" else sprintf " <span style='color:#666;font-size:11px'>[%s]</span>" (bm.Folder.Replace("<", "&lt;"))
+                sprintf "<tr><td style='padding:4px 12px;color:#888;font-size:12px;white-space:nowrap'>%s</td><td style='padding:4px 12px'><a href=\"%s\" style='color:#4a9eff'>%s</a>%s<div style='font-size:11px;color:#888'>%s</div></td></tr>"
+                    ts escapedUrl escapedTitle folder escapedUrl)
+            |> String.concat "\n"
+        sprintf "<html><head><title>Bookmarks</title></head><body style='background:#1e1e26;color:#ddd;font-family:sans-serif;margin:0;padding:20px'><h2 style='margin:0 0 16px'>Bookmarks</h2><table style='width:100%%'>%s</table></body></html>" rows
+    | None ->
+        "<html><body style='background:#1e1e26;color:#ddd;padding:20px'><h2>Bookmarks</h2><p>Storage not available.</p></body></html>"
+
+/// Generate HTML for browser://history page
+let private renderHistoryPage (state: BrowserState) : string =
+    match state.Storage with
+    | Some engine ->
+        let entries = Storage.StorageEngine.getRecentHistory engine 200
+        let rows =
+            entries
+            |> List.map (fun e ->
+                let ts = e.Timestamp.ToLocalTime().ToString("yyyy-MM-dd HH:mm")
+                let escapedTitle = e.Title.Replace("&", "&amp;").Replace("<", "&lt;")
+                let escapedUrl = e.Url.Replace("&", "&amp;").Replace("<", "&lt;").Replace("\"", "&quot;")
+                sprintf "<tr><td style='padding:4px 12px;color:#888;font-size:12px;white-space:nowrap'>%s</td><td style='padding:4px 12px'><a href=\"%s\" style='color:#4a9eff'>%s</a><div style='font-size:11px;color:#888'>%s</div></td></tr>"
+                    ts escapedUrl escapedTitle escapedUrl)
+            |> String.concat "\n"
+        sprintf "<html><head><title>History</title></head><body style='background:#1e1e26;color:#ddd;font-family:sans-serif;margin:0;padding:20px'><h2 style='margin:0 0 16px'>Browsing History</h2><table style='width:100%%'>%s</table></body></html>" rows
+    | None ->
+        "<html><body style='background:#1e1e26;color:#ddd;padding:20px'><h2>Browsing History</h2><p>Storage not available.</p></body></html>"
+
+let private loadUrlIntoState (state: BrowserState) (resolvedUrl: string) =
+    // Handle browser:// internal URLs
+    if resolvedUrl.StartsWith("browser://") then
+        let page = resolvedUrl.Substring(10).TrimEnd('/')
+        let html =
+            match page with
+            | "history" -> renderHistoryPage state
+            | "bookmarks" -> renderBookmarksPage state
+            | _ -> sprintf "<html><body style='background:#1e1e26;color:#ddd;padding:20px'><h2>Not Found</h2><p>Unknown page: %s</p></body></html>" page
         updateChromeState state resolvedUrl html
         loadContent state resolvedUrl html
+    else
+        // Track network request for DevTools
+        BrowserDomBridge.clearNetworkLog()
+        let netId = BrowserDomBridge.recordNetworkStart resolvedUrl "GET"
+        let bytes, contentType = fetchBytesWithContentType resolvedUrl
+        BrowserDomBridge.recordNetworkComplete netId 200 bytes.Length
+        if isPdfContent resolvedUrl contentType bytes then
+            loadPdfContent state resolvedUrl bytes
+            updateChromePdfState state resolvedUrl
+        else
+            let html = Text.Encoding.UTF8.GetString(bytes)
+            updateChromeState state resolvedUrl html
+            loadContent state resolvedUrl html
+
+/// Record a page visit to persistent history
+let private recordHistory (state: BrowserState) (url: string) (html: string) =
+    if not (url.StartsWith("browser://")) then
+        match state.Storage with
+        | Some engine ->
+            let title = pageTitle html url
+            Storage.StorageEngine.addHistoryEntry engine url title
+        | None -> ()
+
+/// Sync DevTools state from bridge data (console + network)
+let private syncDevTools (state: BrowserState) =
+    match state.DevTools with
+    | Some dt ->
+        // Console: collect any new output
+        let lines = BrowserDomBridge.takeConsoleOutput()
+        if not lines.IsEmpty then
+            let sw = System.Diagnostics.Stopwatch.GetTimestamp()
+            let ms = float sw / float System.Diagnostics.Stopwatch.Frequency * 1000.0
+            let newEntries = lines |> List.map (fun line ->
+                { Level = "log"; Message = line; Timestamp = ms })
+            dt.ConsoleEntries.Value <- dt.ConsoleEntries.Value @ newEntries
+        // Network: refresh from log
+        let netRecords = BrowserDomBridge.takeNetworkLog()
+        if not netRecords.IsEmpty then
+            dt.NetworkEntries.Value <-
+                netRecords |> List.map (fun r ->
+                    { Id = r.Id; Url = r.Url; Method = r.Method; Status = r.Status
+                      Size = r.BodySize; StartTime = r.StartTime; EndTime = r.EndTime })
+    | None -> ()
 
 /// Navigate to a URL: fetch, push history, load content
 let private navigate (state: BrowserState) (url: string) =
@@ -755,9 +1151,18 @@ let private navigate (state: BrowserState) (url: string) =
             Browser.UrlResolver.resolve tab.History.Current url
         else url
     try
+        state.Chrome.IsLoading.Value <- true
         tab.History <- NavigationHistory.push resolvedUrl tab.History
         loadUrlIntoState state resolvedUrl
+        // Record in persistent history
+        recordHistory state resolvedUrl tab.CurrentHtml
+        // Sync devtools
+        syncDevTools state
+        // Sync bookmark state
+        syncIsBookmarked state
+        state.Chrome.IsLoading.Value <- false
     with ex ->
+        state.Chrome.IsLoading.Value <- false
         eprintfn "Navigation failed: %s - %s" resolvedUrl ex.Message
 
 /// Click content at viewport coordinates (x, y). Returns true if a link was followed.
@@ -881,6 +1286,12 @@ let private closeTab (state: BrowserState) (tabId: int) =
         state.Chrome.Tabs.Value <- buildChromeTabList state
         (getActiveTab state).ContentDirty <- true
 
+/// Open settings panel
+let private openSettings (state: BrowserState) () =
+    match state.Settings with
+    | Some settings -> settings.IsOpen.Value <- true
+    | None -> ()
+
 /// Create ChromeCallbacks wired to navigation functions
 let private makeChromeCallbacks (state: BrowserState) : ChromeCallbacks = {
     OnNavigate = navigate state
@@ -890,6 +1301,8 @@ let private makeChromeCallbacks (state: BrowserState) : ChromeCallbacks = {
     OnNewTab = newTab state
     OnCloseTab = closeTab state
     OnSelectTab = fun id -> switchToTab state id
+    OnToggleBookmark = toggleBookmark state
+    OnOpenSettings = openSettings state
 }
 
 // =============================================================================
@@ -899,6 +1312,197 @@ let private makeChromeCallbacks (state: BrowserState) : ChromeCallbacks = {
 let private sw = System.Diagnostics.Stopwatch()
 let mutable private frameCount = 0
 let mutable private lastFrameLog = 0L
+
+/// Save a setting preference and persist
+let private saveSetting (state: BrowserState) (key: string) (value: string) =
+    match state.Storage with
+    | Some engine ->
+        engine.Preferences <- Storage.WebStorage.setPref engine.Preferences key value
+        Storage.StorageEngine.setPreferences engine engine.Preferences
+    | None -> ()
+
+/// Apply proxy settings from settings state to HttpFetch
+let private applyProxySettings (state: BrowserState) =
+    match state.Settings with
+    | Some settings ->
+        if settings.ProxyEnabled.Value then
+            let ptype = settings.ProxyType.Value
+            let host = settings.ProxyHost.Value
+            let port = match System.Int32.TryParse(settings.ProxyPort.Value) with true, p -> p | _ -> 8080
+            if host <> "" then
+                Browser.HttpFetch.proxyConfig <- Some (ptype, host, port)
+            else
+                Browser.HttpFetch.proxyConfig <- None
+        else
+            Browser.HttpFetch.proxyConfig <- None
+        Browser.HttpFetch.resetHttpClient()
+    | None -> ()
+
+/// Render the settings panel overlay
+let private renderSettingsPanel (state: BrowserState) (settings: SettingsState) : Widget =
+    let closeButton =
+        let hovered = signal false
+        dynamic (fun () ->
+            let tc = if hovered.Value then SettingsColors.text else SettingsColors.textDim
+            hoverable (fun h -> hovered.Value <- h)
+                (clickable (fun () -> settings.IsOpen.Value <- false)
+                    (padXY 8.0 6.0 (textStyled 14.0 tc "\u2715"))))
+
+    let sectionHeader label =
+        padXY 0.0 4.0 (textStyled 13.0 SettingsColors.accent label)
+
+    let settingsCheckbox (label: string) (sig': Signal<bool>) (onToggle: bool -> unit) =
+        let hovered = signal false
+        dynamic (fun () ->
+            let isOn = sig'.Value
+            let boxColor = if isOn then SettingsColors.checkboxOn else SettingsColors.checkboxOff
+            let icon = if isOn then "\u2611" else "\u2610"
+            hoverable (fun h -> hovered.Value <- h)
+                (clickable (fun () ->
+                    let newVal = not isOn
+                    sig'.Value <- newVal
+                    onToggle newVal)
+                    (padXY 0.0 4.0 (rowAlign MStart CCenter 6.0 [
+                        textStyled 14.0 boxColor icon
+                        textStyled 12.0 (if hovered.Value then SettingsColors.text else SettingsColors.textDim) label
+                    ]))))
+
+    let selectButton (options: (string * string) list) (currentValue: Signal<string>) (onSelect: string -> unit) =
+        let menuState = createPulldownMenuState()
+        let hovered = signal false
+        dynamic (fun () ->
+            let currentLabel =
+                options |> List.tryFind (fun (_, v) -> v = currentValue.Value)
+                |> Option.map fst |> Option.defaultValue "Custom"
+            stack [
+                hoverable (fun h -> hovered.Value <- h)
+                    (clickable (fun () -> menuState.IsOpen.Value <- not (menuState.IsOpen.Peek()))
+                        (rounded 3.0 (if hovered.Value then SettingsColors.buttonHover else SettingsColors.buttonBg)
+                            (padXY 10.0 6.0 (rowAlign MStart CCenter 4.0 [
+                                textStyled 12.0 SettingsColors.text currentLabel
+                                textStyled 10.0 SettingsColors.textDim " \u25BC"
+                            ]))))
+                if menuState.IsOpen.Value then
+                    let items =
+                        options |> List.map (fun (lbl, value) ->
+                            menuItem lbl (fun () ->
+                                currentValue.Value <- value
+                                onSelect value
+                                menuState.IsOpen.Value <- false))
+                    pulldownMenuOverlay menuState (fun () -> items) 0.0 24.0 200.0
+            ])
+
+    let proxyHostInput =
+        let tis = createTextInputState settings.ProxyHost settings.ProxyHostFocusId "hostname" 12.0
+        let tisWithSubmit =
+            { tis with
+                OnSubmit = Some (fun host ->
+                    saveSetting state "proxy.host" host
+                    applyProxySettings state) }
+        border SettingsColors.border 1.0 3.0
+            (padXY 6.0 3.0 (Focusable(settings.ProxyHostFocusId, TextInput(tisWithSubmit))))
+
+    let proxyPortInput =
+        let tis = createTextInputState settings.ProxyPort settings.ProxyPortFocusId "8080" 12.0
+        let tisWithSubmit =
+            { tis with
+                OnSubmit = Some (fun port ->
+                    saveSetting state "proxy.port" port
+                    applyProxySettings state) }
+        border SettingsColors.border 1.0 3.0
+            (padXY 6.0 3.0 (Focusable(settings.ProxyPortFocusId, TextInput(tisWithSubmit))))
+
+    let panelWidth = 400.0
+    let px = (float state.Width - panelWidth) / 2.0
+    let py = (float state.Height - 420.0) / 2.0
+
+    let backdrop =
+        clickable (fun () -> settings.IsOpen.Value <- false)
+            (box (Color.rgba 0uy 0uy 0uy 128uy) (sized (float state.Width) (float state.Height) empty))
+
+    let header =
+        box SettingsColors.headerBg (
+            padXY 16.0 8.0 (
+                rowAlign MStart CCenter 0.0 [
+                    textStyled 15.0 SettingsColors.text "Settings"
+                    expanded empty
+                    closeButton
+                ]))
+
+    let proxyDetails =
+        dynamic (fun () ->
+            if settings.ProxyEnabled.Value then
+                padXY 0.0 4.0 (column [
+                    selectButton
+                        [("HTTP", "http"); ("SOCKS5", "socks5")]
+                        settings.ProxyType
+                        (fun value ->
+                            saveSetting state "proxy.type" value
+                            applyProxySettings state)
+                    padXY 0.0 4.0 (
+                        rowAlign MStart CCenter 8.0 [
+                            textStyled 12.0 SettingsColors.textDim "Host:"
+                            sizedW 180.0 proxyHostInput
+                            textStyled 12.0 SettingsColors.textDim "Port:"
+                            sizedW 60.0 proxyPortInput
+                        ])
+                ])
+            else empty)
+
+    let adblockStats =
+        dynamic (fun () ->
+            match state.Adblock with
+            | Some ab ->
+                padXY 0.0 4.0 (textStyled 11.0 SettingsColors.textDim
+                    (sprintf "Checked: %d requests, Blocked: %d" ab.RequestsChecked ab.RequestsBlocked))
+            | None ->
+                padXY 0.0 4.0 (textStyled 11.0 SettingsColors.textDim "Not loaded"))
+
+    let body =
+        padXY 16.0 12.0 (column [
+            sectionHeader "Search Engine"
+            selectButton searchEnginePresets settings.SearchEngine (fun value ->
+                state.Chrome.SearchEngine.Value <- value
+                saveSetting state "search.engine" value)
+
+            padXY 0.0 8.0 empty
+
+            sectionHeader "Proxy"
+            settingsCheckbox "Enable proxy" settings.ProxyEnabled (fun enabled ->
+                saveSetting state "proxy.enabled" (if enabled then "true" else "false")
+                applyProxySettings state)
+            proxyDetails
+
+            padXY 0.0 8.0 empty
+
+            sectionHeader "Ad Blocking"
+            settingsCheckbox "Enable ad blocker" settings.AdblockEnabled (fun enabled ->
+                saveSetting state "adblock.enabled" (if enabled then "true" else "false")
+                match state.Adblock with
+                | Some _ -> ()
+                | None ->
+                    if enabled then
+                        let thread = Threading.Thread(fun () ->
+                            try
+                                let ab = Browser.AdblockEngine.loadDefault()
+                                state.Adblock <- Some ab
+                            with _ -> ())
+                        thread.IsBackground <- true
+                        thread.Start())
+            adblockStats
+        ])
+
+    let panel =
+        offset px py (
+            sizedW panelWidth (
+                rounded 6.0 SettingsColors.panelBg (
+                    column [
+                        header
+                        sizedH 1.0 (box SettingsColors.border empty)
+                        body
+                    ])))
+
+    stack [ backdrop; panel ]
 
 let private render (state: BrowserState) (width: int) (height: int) : Cmd list =
     sw.Restart()
@@ -927,18 +1531,55 @@ let private render (state: BrowserState) (width: int) (height: int) : Cmd list =
 
     let statusBar =
         dynamic (fun () ->
-            let url = state.HoveredLink.Value
-            if url = "" then empty
-            else
+            let isLoading = state.Chrome.IsLoading.Value
+            let hovUrl = state.HoveredLink.Value
+            if isLoading then
                 box (Color.rgb 240uy 240uy 240uy) (
                     padding (EdgeInsets.xy 8.0 3.0)
-                        (textStyled 12.0 (Color.rgb 80uy 80uy 80uy) url)))
+                        (textStyled 12.0 (Color.rgb 80uy 80uy 160uy) "Loading..."))
+            elif hovUrl <> "" then
+                box (Color.rgb 240uy 240uy 240uy) (
+                    padding (EdgeInsets.xy 8.0 3.0)
+                        (textStyled 12.0 (Color.rgb 80uy 80uy 80uy) hovUrl))
+            else empty)
+
+    // DevTools panel (bottom panel when open)
+    let devToolsPanel =
+        match state.DevTools with
+        | Some dt ->
+            dynamic (fun () ->
+                if dt.IsOpen.Value then
+                    renderDevToolsPanel dt
+                else empty)
+        | None -> empty
+
+    // Context menu overlay
+    let contextMenuOverlay =
+        match state.ContextMenu with
+        | Some ctx ->
+            let ctxItems = ctx.Items
+            pulldownMenuOverlay ctx.MenuState (fun () -> ctxItems) ctx.X ctx.Y 220.0
+        | None -> empty
+
+    let settingsOverlay =
+        match state.Settings with
+        | Some settings ->
+            dynamic (fun () ->
+                if settings.IsOpen.Value then
+                    renderSettingsPanel state settings
+                else empty)
+        | None -> empty
 
     let ui =
-        column [
-            Chrome.chromeWidget state.Chrome state.Callbacks
-            expanded contentWidget
-            statusBar
+        stack [
+            column [
+                Chrome.chromeWidget state.Chrome state.Callbacks
+                expanded contentWidget
+                devToolsPanel
+                statusBar
+            ]
+            contextMenuOverlay
+            settingsOverlay
         ]
     let bounds : Rect = { X = 0.0; Y = 0.0; Width = float width; Height = float height }
     clearOverlays()
@@ -970,6 +1611,67 @@ let private domKeyName (keycode: int) (shift: bool) : string option =
     | _ -> App.KeyMap.translate keycode shift
 
 // =============================================================================
+// Context menu
+// =============================================================================
+
+let private buildContextMenuItems (state: BrowserState) (linkHref: string option) : Composit.Ui.Menu.MenuItem list =
+    let tab = getActiveTab state
+    let items = ResizeArray<Composit.Ui.Menu.MenuItem>()
+
+    // Link-specific items
+    match linkHref with
+    | Some href ->
+        items.Add(menuItemShortcut "Open Link in New Tab" "" (fun () ->
+            state.Callbacks.OnNewTab()
+            navigate state href))
+        items.Add(menuSeparator)
+    | None -> ()
+
+    // Navigation
+    let canBack = NavigationHistory.canGoBack tab.History
+    let canFwd = NavigationHistory.canGoForward tab.History
+    let backItem = menuItemShortcut "Back" "Alt+\u2190" (fun () -> state.Callbacks.OnBack())
+    let fwdItem = menuItemShortcut "Forward" "Alt+\u2192" (fun () -> state.Callbacks.OnForward())
+    items.Add(if canBack then backItem else disabled backItem)
+    items.Add(if canFwd then fwdItem else disabled fwdItem)
+    items.Add(menuItemShortcut "Reload" "F5" (fun () -> state.Callbacks.OnReload()))
+    items.Add(menuSeparator)
+
+    // View source
+    items.Add(menuItem "View Page Source" (fun () ->
+        let html = tab.CurrentHtml
+        let escaped = html.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;")
+        let sourceHtml = sprintf "<html><body><pre style='white-space:pre-wrap;font-family:monospace;font-size:12px'>%s</pre></body></html>" escaped
+        loadContent state "" sourceHtml))
+
+    // DevTools
+    items.Add(menuItemShortcut "Inspect" "F12" (fun () ->
+        match state.DevTools with
+        | Some dt -> dt.IsOpen.Value <- true
+        | None -> ()))
+
+    items |> Seq.toList
+
+let private openContextMenu (state: BrowserState) (x: float) (y: float) (linkHref: string option) =
+    let items = buildContextMenuItems state linkHref
+    let menuState = createPulldownMenuState()
+    menuState.IsOpen.Value <- true
+    state.ContextMenu <- Some {
+        MenuState = menuState
+        Items = items
+        X = x
+        Y = y
+        HitLink = linkHref
+    }
+
+let private closeContextMenu (state: BrowserState) =
+    match state.ContextMenu with
+    | Some ctx ->
+        ctx.MenuState.IsOpen.Value <- false
+        state.ContextMenu <- None
+    | None -> ()
+
+// =============================================================================
 // Input handling
 // =============================================================================
 
@@ -999,6 +1701,8 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
 
     | MouseButton(0, true, x, y) ->
         state.LastMouse <- (x, y)
+        // Close context menu on left-click
+        closeContextMenu state
         let mutable uiHandled = false
         match state.UILayout with
         | Some root ->
@@ -1022,6 +1726,25 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
             Browser.Selection.clearSelection()
             Browser.Selection.clearEditFocus()
             dispatchFocusChangeToJs state None
+        window.RequestRedraw()
+
+    // Right-click — context menu
+    | MouseButton(2, true, x, y) ->
+        state.LastMouse <- (x, y)
+        if inContent x y && not hasPdf then
+            let scrollY = tab.ContentScrollY.Peek()
+            let contentY = y - chromeH + scrollY
+            let linkHref =
+                match tab.LayoutRoot with
+                | Some layoutRoot ->
+                    match Browser.Interactive.hitTest x contentY layoutRoot 0.0 0.0 with
+                    | Some nodeId -> findLinkHref nodeId
+                    | None -> None
+                | None -> None
+            openContextMenu state x y linkHref
+        else
+            // Context menu in chrome area — just basic nav
+            openContextMenu state x y None
         window.RequestRedraw()
 
     | MouseButton(0, false, x, y) ->
@@ -1102,16 +1825,83 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
         window.Close()
 
     | KeyDown(keycode, _keysym) ->
+        // Track modifier state
         match keycode with
         | 50 | 62 -> state.ShiftDown <- true
         | 37 | 105 -> state.CtrlDown <- true
+        | 64 | 108 -> state.AltDown <- true
         | _ -> ()
+
+        // ── Global shortcuts (always active, before widget dispatch) ──
+        let mutable globalHandled = false
+
+        // Close context menu on Escape
+        if keycode = 9 (* Escape *) then
+            match state.ContextMenu with
+            | Some ctx ->
+                ctx.MenuState.IsOpen.Value <- false
+                state.ContextMenu <- None
+                globalHandled <- true
+            | None -> ()
+
+        // Ctrl+L — focus URL bar
+        if state.CtrlDown && keycode = 46 (* l *) then
+            Focus.request state.Chrome.UrlInputFocusId
+            globalHandled <- true
+        // Ctrl+T — new tab
+        if state.CtrlDown && keycode = 28 (* t *) then
+            state.Callbacks.OnNewTab()
+            globalHandled <- true
+        // Ctrl+W — close tab
+        if state.CtrlDown && keycode = 25 (* w *) then
+            state.Callbacks.OnCloseTab state.ActiveTabId
+            globalHandled <- true
+        // Ctrl+D — toggle bookmark
+        if state.CtrlDown && keycode = 40 (* d *) then
+            state.Callbacks.OnToggleBookmark()
+            globalHandled <- true
+        // Ctrl+, — open settings
+        if state.CtrlDown && keycode = 59 (* comma *) then
+            state.Callbacks.OnOpenSettings()
+            globalHandled <- true
+        // Ctrl+R — reload
+        if state.CtrlDown && keycode = 27 (* r *) then
+            state.Callbacks.OnReload()
+            globalHandled <- true
+        // F5 — reload
+        if keycode = 71 (* F5 *) then
+            state.Callbacks.OnReload()
+            globalHandled <- true
+        // F12 — toggle devtools
+        if keycode = 96 (* F12 *) then
+            match state.DevTools with
+            | Some dt -> dt.IsOpen.Value <- not (dt.IsOpen.Peek())
+            | None -> ()
+            globalHandled <- true
+        // Ctrl+Shift+I — toggle devtools
+        if state.CtrlDown && state.ShiftDown && keycode = 31 (* i *) then
+            match state.DevTools with
+            | Some dt -> dt.IsOpen.Value <- not (dt.IsOpen.Peek())
+            | None -> ()
+            globalHandled <- true
+        // Alt+Left — back
+        if state.AltDown && keycode = 113 (* Left *) then
+            state.Callbacks.OnBack()
+            globalHandled <- true
+        // Alt+Right — forward
+        if state.AltDown && keycode = 114 (* Right *) then
+            state.Callbacks.OnForward()
+            globalHandled <- true
+
+        if globalHandled then
+            window.RequestRedraw()
+        else
 
         let widgetHandled =
             match state.UILayout with
             | Some root when not (App.KeyMap.isModifier keycode) ->
                 match App.KeyMap.translate keycode state.ShiftDown with
-                | Some key -> dispatchKey root { Key = key; Shift = state.ShiftDown; Ctrl = state.CtrlDown; Alt = false }
+                | Some key -> dispatchKey root { Key = key; Shift = state.ShiftDown; Ctrl = state.CtrlDown; Alt = state.AltDown }
                 | None -> false
             | _ -> false
 
@@ -1152,7 +1942,7 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
                 | _ ->
                     let viewportH = float state.Height - chromeH
                     match keycode with
-                    | 9 -> window.Close()
+                    | 9 -> () // Escape — don't close window
                     | 68 ->
                         let cmds = render state state.Width state.Height
                         let sim = App.Sim.SimWindow.SimWindow(state.Width, state.Height)
@@ -1194,23 +1984,65 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
         match keycode with
         | 50 | 62 -> state.ShiftDown <- false
         | 37 | 105 -> state.CtrlDown <- false
+        | 64 | 108 -> state.AltDown <- false
         | _ -> ()
 
     | _ -> ()
+
+// =============================================================================
+// Test helpers (exposed for SimTests)
+// =============================================================================
+
+module TestHelpers =
+    /// Create a BrowserState with default settings, load HTML, and wire callbacks.
+    let createTestBrowser (width: int) (height: int) (html: string) =
+        let state = createBrowserState width height
+        state.Callbacks <- makeChromeCallbacks state
+        loadContent state "" html
+        state
+
+    /// Render the full UI (chrome + content + devtools + status bar) and return Cmd list.
+    let renderFull (state: BrowserState) =
+        render state state.Width state.Height
+
+    /// Render to a framebuffer via SimWindow.
+    let renderToFb (state: BrowserState) =
+        let window = App.Sim.SimWindow.SimWindow(state.Width, state.Height)
+        let cmds = render state state.Width state.Height
+        window.RenderSingle(fun _ _ -> cmds)
+
+    /// Send an input event to the browser state (needs a mock window).
+    let sendInput (state: BrowserState) (ev: InputEvent) =
+        // Create a minimal mock window that just tracks redraw requests
+        let mutable redrawRequested = false
+        let mockWindow =
+            { new IWindow with
+                member _.Run(_, _) = ()
+                member _.RequestRedraw() = redrawRequested <- true
+                member _.Close() = () }
+        handleInput state mockWindow ev
+        redrawRequested
+
+    /// Render bookmarks page HTML
+    let renderBookmarksPage (state: BrowserState) = renderBookmarksPage state
+
+    /// Sync bookmark bar from storage
+    let syncBookmarkBar (state: BrowserState) = syncBookmarkBar state
+
+    /// Get the active tab state
+    let getActiveTab (state: BrowserState) = getActiveTab state
+
+    /// Navigate the browser to a URL (loads content in-place for test)
+    let loadHtml (state: BrowserState) (html: string) =
+        loadContent state "" html
+
 // =============================================================================
 // Entry point
 // =============================================================================
 
-[<EntryPoint>]
-let main argv =
-    // Run simulation tests if --test flag is passed
-    if argv.Length > 0 && argv.[0] = "--test" then
-        let simPassed = App.Sim.SimTests.runAll()
-        let storagePassed = Storage.StorageTests.runAll()
-        if simPassed && storagePassed then 0 else 1
-
+let run (argv: string array) =
     // Run web page rendering tests
-    elif argv.Length > 0 && argv.[0] = "--webtest" then
+    if argv.Length > 0 && argv.[0] = "--webtest" then
         App.Sim.WebTest.runAll()
         0
 
@@ -1319,12 +2151,14 @@ let main argv =
                     try Js.Program.runWithBuiltinAccess "__wsDrain();" |> ignore with _ -> ()
                     asyncChanged <- true
                 if asyncChanged then
+                    BrowserDomBridge.flushAndCollectConsole() |> ignore
                     let tab = getActiveTab state
                     tab.ContentDirty <- true
                     match tab.PageJsBridge with
                     | Some bridge ->
                         try Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore with _ -> ()
                     | None -> ()
+                    syncDevTools state
                     if tab.ContentDirty then updateContent state width height
                 Threading.Thread.Sleep(10)
         else
@@ -1462,6 +2296,69 @@ let main argv =
     // Wire up chrome callbacks now that we have the state
     state.Callbacks <- makeChromeCallbacks state
 
+    // Initialize storage early for preferences/bookmarks
+    if state.Storage.IsNone then
+        state.Storage <- Some (Storage.StorageEngine.init())
+        Browser.HttpFetch.cookieJar <- Some (Storage.StorageEngine.getCookieJar state.Storage.Value)
+
+    // Load preferences
+    match state.Storage with
+    | Some engine ->
+        // Search engine
+        match Storage.WebStorage.getPref engine.Preferences "search.engine" with
+        | Some se ->
+            state.Chrome.SearchEngine.Value <- se
+            match state.Settings with
+            | Some settings -> settings.SearchEngine.Value <- se
+            | None -> ()
+        | None -> ()
+
+        // Proxy settings
+        match state.Settings with
+        | Some settings ->
+            match Storage.WebStorage.getPref engine.Preferences "proxy.enabled" with
+            | Some "true" -> settings.ProxyEnabled.Value <- true
+            | _ -> ()
+            match Storage.WebStorage.getPref engine.Preferences "proxy.type" with
+            | Some t -> settings.ProxyType.Value <- t
+            | None -> ()
+            match Storage.WebStorage.getPref engine.Preferences "proxy.host" with
+            | Some h -> settings.ProxyHost.Value <- h
+            | None -> ()
+            match Storage.WebStorage.getPref engine.Preferences "proxy.port" with
+            | Some p -> settings.ProxyPort.Value <- p
+            | None -> ()
+            // Apply proxy if enabled
+            if settings.ProxyEnabled.Value then
+                applyProxySettings state
+        | None -> ()
+
+        // Adblock preference
+        let adblockEnabled =
+            match Storage.WebStorage.getPref engine.Preferences "adblock.enabled" with
+            | Some "false" -> false
+            | _ -> true
+        match state.Settings with
+        | Some settings -> settings.AdblockEnabled.Value <- adblockEnabled
+        | None -> ()
+
+        // Sync bookmark bar
+        syncBookmarkBar state
+
+        // Load adblock in background
+        if adblockEnabled then
+            let thread = Threading.Thread(fun () ->
+                try
+                    let ab = Browser.AdblockEngine.loadDefault()
+                    state.Adblock <- Some ab
+                    eprintfn "[adblock] Loaded: %d rules" ab.FilterSet.NetworkFilters.Length
+                with ex ->
+                    eprintfn "[adblock] Failed to load: %s" ex.Message)
+            thread.IsBackground <- true
+            thread.Name <- "AdblockLoader"
+            thread.Start()
+    | None -> ()
+
     // Start persistent image decoder worker
     try Platform.ImageDecode.init (fun () ->
             (getActiveTab state).ContentDirty <- true
@@ -1566,12 +2463,14 @@ let main argv =
                 try Js.Program.runWithBuiltinAccess "__wsDrain();" |> ignore with _ -> ()
                 asyncChanged <- true
             if asyncChanged then
+                BrowserDomBridge.flushAndCollectConsole() |> ignore
                 let tab = getActiveTab state
                 tab.ContentDirty <- true
                 match tab.PageJsBridge with
                 | Some bridge ->
                     try Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore with _ -> ()
                 | None -> ()
+                syncDevTools state
             render state w h))
 
     controlPumpRunning <- false

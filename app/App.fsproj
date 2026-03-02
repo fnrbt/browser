@@ -25,8 +25,12 @@
     <Compile Include="src/ControlServer.fs" />
     <!-- Browser DOM/JS bridge -->
     <Compile Include="src/BrowserDomBridge.fs" />
-    <!-- Main entry point -->
+    <!-- Main browser application -->
     <Compile Include="src/BrowserApp.fs" />
+    <!-- Chrome feature tests (needs BrowserApp types) -->
+    <Compile Include="src/Sim/ChromeTests.fs" />
+    <!-- Entry point -->
+    <Compile Include="src/Main.fs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="/home/dave/Dev/widgets/Widgets.fsproj" />

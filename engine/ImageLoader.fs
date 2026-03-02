@@ -93,8 +93,16 @@ let getImageSize (url: string) : (int * int) option =
 // Wire up image size lookup for layout's aspect ratio calculation
 do Browser.IncrementalLayout.imageSizeLookup <- Some getImageSize
 
+/// Optional filter function — set by BrowserApp to check adblock before image fetch
+let mutable imageFilter : (string -> bool) option = None
+
 /// Load image from URL or file path (async-aware with cache).
 let loadImage (url: string) : Result<Framebuffer, string> =
+    // Check adblock filter before loading
+    match imageFilter with
+    | Some filter when not (filter url) ->
+        Error "blocked"
+    | _ ->
     // Check decoder cache first (completed async decodes land here)
     match Platform.ImageDecode.tryGetResult url with
     | Some result ->

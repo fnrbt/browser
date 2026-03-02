@@ -220,3 +220,96 @@ let deletePref (prefs: Preferences) (key: string) : Preferences =
 
 let allPrefs (prefs: Preferences) : (string * string) list =
     BPlusTree.toSeq prefs.Tree |> Seq.toList
+
+// =========================================================================
+// Browsing history
+// =========================================================================
+
+/// A single browsing history entry.
+type HistoryEntry = {
+    Url: string
+    Title: string
+    Timestamp: System.DateTime
+}
+
+/// Persistent browsing history store.
+/// Key = ISO timestamp string (sorts chronologically in B+ tree).
+type HistoryStore = {
+    Tree: BPlusTree<string, HistoryEntry>
+}
+
+let emptyHistory : HistoryStore = {
+    Tree = BPlusTree.empty stringCompare
+}
+
+/// Add a history entry (keyed by ISO timestamp for chronological order).
+let addHistory (store: HistoryStore) (url: string) (title: string) : HistoryStore =
+    let now = System.DateTime.UtcNow
+    let key = now.ToString("o")  // ISO 8601 — sorts chronologically
+    let entry = { Url = url; Title = title; Timestamp = now }
+    { store with Tree = BPlusTree.insert key entry store.Tree }
+
+/// Get the N most recent history entries (newest first).
+let recentHistory (store: HistoryStore) (count: int) : HistoryEntry list =
+    BPlusTree.toSeq store.Tree
+    |> Seq.map snd
+    |> Seq.toList
+    |> List.rev
+    |> List.truncate count
+
+/// Get all history entries (newest first).
+let allHistory (store: HistoryStore) : HistoryEntry list =
+    BPlusTree.toSeq store.Tree
+    |> Seq.map snd
+    |> Seq.toList
+    |> List.rev
+
+/// Clear all history.
+let clearHistory (store: HistoryStore) : HistoryStore =
+    { store with Tree = BPlusTree.empty stringCompare }
+
+// =========================================================================
+// Bookmarks
+// =========================================================================
+
+type Bookmark = {
+    Url: string
+    Title: string
+    Folder: string        // "" for root, or folder name
+    AddedAt: System.DateTime
+}
+
+type BookmarkStore = {
+    Tree: BPlusTree<string, Bookmark>   // key: "folder\turl"
+}
+
+let emptyBookmarks : BookmarkStore = {
+    Tree = BPlusTree.empty stringCompare
+}
+
+let private bookmarkKey (folder: string) (url: string) : string =
+    sprintf "%s\t%s" folder url
+
+let addBookmark (store: BookmarkStore) (url: string) (title: string) (folder: string) : BookmarkStore =
+    let key = bookmarkKey folder url
+    let bm = { Url = url; Title = title; Folder = folder; AddedAt = System.DateTime.UtcNow }
+    { store with Tree = BPlusTree.insert key bm store.Tree }
+
+let removeBookmark (store: BookmarkStore) (url: string) (folder: string) : BookmarkStore =
+    let key = bookmarkKey folder url
+    { store with Tree = BPlusTree.delete key store.Tree }
+
+let getBookmarks (store: BookmarkStore) (folder: string) : Bookmark list =
+    BPlusTree.toSeq store.Tree
+    |> Seq.map snd
+    |> Seq.filter (fun bm -> bm.Folder = folder)
+    |> Seq.toList
+
+let allBookmarks (store: BookmarkStore) : Bookmark list =
+    BPlusTree.toSeq store.Tree
+    |> Seq.map snd
+    |> Seq.toList
+
+let isBookmarked (store: BookmarkStore) (url: string) : bool =
+    BPlusTree.toSeq store.Tree
+    |> Seq.exists (fun (_, bm) -> bm.Url = url)

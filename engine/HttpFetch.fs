@@ -312,11 +312,39 @@ let private evictIfNeeded () =
 // Shared HttpClient
 // =============================================================================
 
-let private httpClient = lazy (
-    let c = new HttpClient()
+/// Proxy configuration: (type, host, port)
+let mutable proxyConfig : (string * string * int) option = None
+
+let private createHttpClient () =
+    let handler = new HttpClientHandler()
+    match proxyConfig with
+    | Some (ptype, host, port) ->
+        let proxyUrl = sprintf "%s://%s:%d" ptype host port
+        handler.Proxy <- System.Net.WebProxy(proxyUrl)
+        handler.UseProxy <- true
+    | None ->
+        handler.UseProxy <- false
+    let c = new HttpClient(handler)
     c.Timeout <- TimeSpan.FromSeconds(15.0)
     c.DefaultRequestHeaders.Add("User-Agent", "Mozilla/5.0 (compatible; BrowserBrowser/1.0)")
-    c)
+    c
+
+let mutable private currentClient : HttpClient option = None
+
+let private getHttpClient () =
+    match currentClient with
+    | Some c -> c
+    | None ->
+        let c = createHttpClient()
+        currentClient <- Some c
+        c
+
+/// Called when proxy settings change — recreates HttpClient
+let resetHttpClient () =
+    match currentClient with
+    | Some c -> c.Dispose()
+    | None -> ()
+    currentClient <- None
 
 // =============================================================================
 // Cookie jar integration
@@ -427,7 +455,7 @@ let private httpFetch (url: string) : byte[] * string option =
             | None -> ()
 
             try
-                let response = httpClient.Value.SendAsync(request).Result
+                let response = getHttpClient().SendAsync(request).Result
                 processSetCookieHeaders response url
                 if response.StatusCode = Net.HttpStatusCode.NotModified then
                     // 304: update freshness, return cached body
@@ -508,7 +536,7 @@ let private httpFetch (url: string) : byte[] * string option =
         // No cache: full fetch
         let request = new HttpRequestMessage(HttpMethod.Get, url)
         addCookieHeader request url
-        let response = httpClient.Value.SendAsync(request).Result
+        let response = getHttpClient().SendAsync(request).Result
         processSetCookieHeaders response url
         response.EnsureSuccessStatusCode() |> ignore
         let bytes = response.Content.ReadAsByteArrayAsync().Result
@@ -573,7 +601,7 @@ let fetchWithOptions (url: string) (httpMethod: string) (headers: (string*string
         let mediaType = ct |> Option.map snd |> Option.defaultValue "text/plain"
         request.Content <- new StringContent(b, Encoding.UTF8, mediaType)
     | None -> ()
-    let response = httpClient.Value.Send(request)
+    let response = getHttpClient().Send(request)
     processSetCookieHeaders response url
     let bytes = response.Content.ReadAsByteArrayAsync().Result
     (int response.StatusCode, Encoding.UTF8.GetString(bytes))

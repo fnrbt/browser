@@ -9,6 +9,72 @@ type PageJsBridge = {
     Handles: Browser.NativeBridge.HandleTable
 }
 
+// =============================================================================
+// Console output collection (for DevTools)
+// =============================================================================
+let mutable private collectedConsoleOutput = ResizeArray<string>()
+
+/// Flush the JIT console output buffer and collect the lines.
+let flushAndCollectConsole () : string list =
+    try
+        match Js.Runtime.Context.flushConsoleOutput() with
+        | Some output ->
+            let lines = output.Split('\n')
+            for line in lines do
+                if line.Length > 0 then
+                    collectedConsoleOutput.Add(line)
+            lines |> Array.toList |> List.filter (fun s -> s.Length > 0)
+        | None -> []
+    with _ -> []
+
+/// Take all collected console output and clear the buffer.
+let takeConsoleOutput () : string list =
+    let result = collectedConsoleOutput |> Seq.toList
+    collectedConsoleOutput.Clear()
+    result
+
+// =============================================================================
+// Network tracking (for DevTools)
+// =============================================================================
+
+type NetworkRecord = {
+    Id: int
+    Url: string
+    Method: string
+    StartTime: float
+    mutable Status: int
+    mutable BodySize: int
+    mutable EndTime: float option
+}
+
+let mutable private networkLog = ResizeArray<NetworkRecord>()
+let mutable private nextNetworkId = 1
+
+let recordNetworkStart (url: string) (meth: string) : int =
+    let id = nextNetworkId
+    nextNetworkId <- nextNetworkId + 1
+    let sw = System.Diagnostics.Stopwatch.GetTimestamp()
+    let ms = float sw / float System.Diagnostics.Stopwatch.Frequency * 1000.0
+    networkLog.Add({ Id = id; Url = url; Method = meth; StartTime = ms; Status = 0; BodySize = 0; EndTime = None })
+    id
+
+let recordNetworkComplete (id: int) (status: int) (bodySize: int) =
+    let sw = System.Diagnostics.Stopwatch.GetTimestamp()
+    let ms = float sw / float System.Diagnostics.Stopwatch.Frequency * 1000.0
+    for entry in networkLog do
+        if entry.Id = id then
+            entry.Status <- status
+            entry.BodySize <- bodySize
+            entry.EndTime <- Some ms
+
+let takeNetworkLog () : NetworkRecord list =
+    let result = networkLog |> Seq.toList
+    result
+
+let clearNetworkLog () =
+    networkLog.Clear()
+    nextNetworkId <- 1
+
 type ScriptEntry =
     | InlineScript of string
     | ExternalScript of string
@@ -2005,6 +2071,102 @@ let private parseOptionalCount (countBits: int64) : int option =
     elif Js.Value.Tagged.isSmi cb then Some (Js.Value.Tagged.smiValue cb)
     else None
 
+// ============================================================================
+// Bulk DOM query builtins ($bridge_queryByClass, $bridge_queryByTag, $bridge_queryAll)
+// ============================================================================
+
+let mutable private bulkQueryBuiltinsRegistered = false
+let mutable private bulkQueryHandles : Browser.NativeBridge.HandleTable option = None
+let mutable private bulkQueryRoot : Browser.MutableDom.DomNode option = None
+
+let setBulkQueryContext (ht: Browser.NativeBridge.HandleTable) (root: Browser.MutableDom.DomNode) =
+    bulkQueryHandles <- Some ht
+    bulkQueryRoot <- Some root
+
+let private bulkQueryCollect (rootHandle: int) (nodes: Browser.MutableDom.DomNode list) : int64 =
+    match bulkQueryHandles with
+    | Some ht ->
+        let handleIds = nodes |> List.map (fun node -> Js.Value.Tagged.mkSmi (ht.GetOrAllocate(node)))
+        Js.Compile.BridgeClass.syncHeapFromContext()
+        buildJsArray handleIds
+    | None ->
+        Js.Compile.BridgeClass.syncHeapFromContext()
+        buildJsArray []
+
+let private registerBulkQueryTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
+    if bulkQueryBuiltinsRegistered then ()
+    else
+    bulkQueryBuiltinsRegistered <- true
+    let domValueToString = Js.Compile.Compile.domValueToString
+    let domValueToInt32 = Js.Compile.Compile.domValueToInt32
+    let reg2 = Js.Compile.Compile.registerDomBuiltin2
+
+    // $bridge_queryByClass(rootHandle, className) → JS array of SMI handles
+    reg2 jit "bridge_queryByClass" (Js.Compile.Compile.DomBinaryDelegate(fun rootHandleVal classNameVal ->
+        try
+            let className = domValueToString classNameVal
+            let rootNode =
+                match domValueToInt32 rootHandleVal with
+                | Some h when h > 0 ->
+                    match bulkQueryHandles with
+                    | Some ht -> ht.TryGetNode(h)
+                    | None -> None
+                | _ -> bulkQueryRoot
+            match rootNode with
+            | Some root ->
+                let results = Browser.Query.getElementsByClassName root className
+                bulkQueryCollect 0 results
+            | None ->
+                Js.Compile.BridgeClass.syncHeapFromContext()
+                buildJsArray []
+        with _ ->
+            Js.Compile.BridgeClass.syncHeapFromContext()
+            buildJsArray []))
+
+    // $bridge_queryByTag(rootHandle, tagName) → JS array of SMI handles
+    reg2 jit "bridge_queryByTag" (Js.Compile.Compile.DomBinaryDelegate(fun rootHandleVal tagNameVal ->
+        try
+            let tagName = domValueToString tagNameVal
+            let rootNode =
+                match domValueToInt32 rootHandleVal with
+                | Some h when h > 0 ->
+                    match bulkQueryHandles with
+                    | Some ht -> ht.TryGetNode(h)
+                    | None -> None
+                | _ -> bulkQueryRoot
+            match rootNode with
+            | Some root ->
+                let results = Browser.Query.getElementsByTagName root tagName
+                bulkQueryCollect 0 results
+            | None ->
+                Js.Compile.BridgeClass.syncHeapFromContext()
+                buildJsArray []
+        with _ ->
+            Js.Compile.BridgeClass.syncHeapFromContext()
+            buildJsArray []))
+
+    // $bridge_queryAll(rootHandle, selector) → JS array of SMI handles
+    reg2 jit "bridge_queryAll" (Js.Compile.Compile.DomBinaryDelegate(fun rootHandleVal selectorVal ->
+        try
+            let selector = domValueToString selectorVal
+            let rootNode =
+                match domValueToInt32 rootHandleVal with
+                | Some h when h > 0 ->
+                    match bulkQueryHandles with
+                    | Some ht -> ht.TryGetNode(h)
+                    | None -> None
+                | _ -> bulkQueryRoot
+            match rootNode with
+            | Some root ->
+                let results = Browser.Query.querySelectorAll root selector
+                bulkQueryCollect 0 results
+            | None ->
+                Js.Compile.BridgeClass.syncHeapFromContext()
+                buildJsArray []
+        with _ ->
+            Js.Compile.BridgeClass.syncHeapFromContext()
+            buildJsArray []))
+
 let private registerIdbTrampolines (jit: Js.Asm.Jit.JitCompiler) (storage: Storage.StorageEngine.StorageEngine) (origin: string) : unit =
     if idbBuiltinsRegistered then ()
     else
@@ -2990,6 +3152,8 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: strin
         registerTextEncodingTrampolines jit
         registerUriTrampolines jit
         registerDateTrampolines jit
+        registerBulkQueryTrampolines jit
+        setBulkQueryContext handles mutableRoot
         resetTimers()
         resetFetches()
         resetWasmInstances()
@@ -3791,10 +3955,12 @@ var __bridgeElementProto = {{
     return arr.length > 0 ? arr[0] : null;
   }},
   getElementsByClassName: function(className) {{
-    return bridgeCollectMatches(this, "." + className, false);
+    if (!this || !this.__h) return [];
+    return bridgeWrapHandleArray($bridge_queryByClass(this.__h, className));
   }},
   getElementsByTagName: function(tagName) {{
-    return bridgeCollectMatches(this, tagName, false);
+    if (!this || !this.__h) return [];
+    return bridgeWrapHandleArray($bridge_queryByTag(this.__h, tagName));
   }},
   insertAdjacentElement: function(position, element) {{
     var pos = (position || "").toLowerCase();
@@ -5399,31 +5565,22 @@ function bridgeNodeFromArg(arg) {{
   return bridgeWrapNode($bridge_createTextNode("" + arg), __bridgeTextProto);
 }}
 
-function bridgeCollectMatches(rootNode, selector, includeRoot) {{
+function bridgeWrapHandleArray(handles) {{
   var arr = [];
-  if (!rootNode || !rootNode.__h) return arr;
-  var stack = [rootNode];
-  var rootHandle = rootNode.__h;
-  while (stack.length) {{
-    var node = stack.pop();
-    if (!node || !node.__h) continue;
-    var isRoot = (node.__h === rootHandle);
-    if ((includeRoot || !isRoot) && $bridge_isElement(node.__h) && $bridge_matches(node.__h, selector)) {{
-      bridgeArrayPush(arr, bridgeWrapNode(node.__h, __bridgeElementProto));
-    }}
-    var child = bridgeWrapNode($bridge_firstChild(node.__h), __bridgeNodeProto);
-    var revChildren = [];
-    while (child) {{
-      bridgeArrayPush(revChildren, child);
-      child = bridgeWrapNode($bridge_nextSibling(child.__h), __bridgeNodeProto);
-    }}
-    var i = revChildren.length - 1;
-    while (i >= 0) {{
-      bridgeArrayPush(stack, revChildren[i]);
-      i = i - 1;
-    }}
+  var i = 0;
+  while (i < handles.length) {{
+    var w = bridgeWrapNode(handles[i], __bridgeElementProto);
+    if (w) bridgeArrayPush(arr, w);
+    i = i + 1;
   }}
   return arr;
+}}
+
+function bridgeCollectMatches(rootNode, selector, includeRoot) {{
+  var rootH = rootNode ? rootNode.__h : 0;
+  if (!rootH) return [];
+  var handles = $bridge_queryAll(rootH, selector);
+  return bridgeWrapHandleArray(handles);
 }}
 
 function bridgeFirstMatch(rootNode, selector, includeRoot) {{
@@ -5511,14 +5668,10 @@ var __bridgeDocumentProto = {{
     return bridgeCollectMatches(root, selector, true);
   }},
   getElementsByClassName: function(className) {{
-    var root = bridgeDocumentRoot(this);
-    if (!root) return [];
-    return bridgeCollectMatches(root, "." + className, true);
+    return bridgeWrapHandleArray($bridge_queryByClass(0, className));
   }},
   getElementsByTagName: function(tagName) {{
-    var root = bridgeDocumentRoot(this);
-    if (!root) return [];
-    return bridgeCollectMatches(root, tagName, true);
+    return bridgeWrapHandleArray($bridge_queryByTag(0, tagName));
   }},
   createElement: function(tag) {{
     return bridgeWrapNode($bridge_createElement(tag), bridgeProtoForTag(tag));
@@ -7419,6 +7572,7 @@ try {{
             for i, script in scripts |> List.indexed do
                 try
                     let result = Js.Program.runWithBuiltinAccess script
+                    flushAndCollectConsole() |> ignore
                     Browser.NativeBridge.processMessages region handles |> ignore
                     // Fire pending IDB callbacks + postMessage after each script turn.
                     // __idbDrain walks __idbPending array, fires onsuccess/onerror.
@@ -7444,6 +7598,7 @@ try {{
                             if idbDone && pmDone && fetchDone && wsDone then
                                 keepFiring <- false
                     with _ -> ()
+                    flushAndCollectConsole() |> ignore
                     Browser.NativeBridge.processMessages region handles |> ignore
                 with ex ->
                     eprintfn "[js-bridge] inline script error: %s" ex.Message

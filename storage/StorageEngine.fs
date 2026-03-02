@@ -16,6 +16,8 @@ type StorageEngine = {
     mutable LocalStores: Map<string, LocalStorage>   // origin → localStorage
     mutable CookieJar: CookieJar
     mutable Preferences: Preferences
+    mutable History: HistoryStore                    // browsing history
+    mutable Bookmarks: BookmarkStore                 // bookmarks
     QuotaPerOrigin: int64                            // Default: 50 MB
 }
 
@@ -98,12 +100,56 @@ let init () : StorageEngine =
             with _ -> emptyPreferences
         else emptyPreferences
 
+    // Load browsing history
+    let history =
+        let histPath = Path.Combine(baseDir, "_history.dat")
+        if File.Exists(histPath) then
+            try
+                let lines = File.ReadAllLines(histPath)
+                let mutable h = emptyHistory
+                for line in lines do
+                    // Format: timestamp\turl\ttitle
+                    let parts = line.Split('\t')
+                    if parts.Length >= 3 then
+                        match DateTime.TryParse(parts.[0]) with
+                        | true, ts ->
+                            let entry : HistoryEntry = { Url = parts.[1]; Title = parts.[2]; Timestamp = ts }
+                            h <- { h with Tree = BPlusTree.insert parts.[0] entry h.Tree }
+                        | _ -> ()
+                h
+            with _ -> emptyHistory
+        else emptyHistory
+
+    // Load bookmarks
+    let bookmarks =
+        let bmPath = Path.Combine(baseDir, "_bookmarks.dat")
+        if File.Exists(bmPath) then
+            try
+                let lines = File.ReadAllLines(bmPath)
+                let mutable bm = emptyBookmarks
+                for line in lines do
+                    // Format: folder|url|title|timestamp
+                    let parts = line.Split('|')
+                    if parts.Length >= 4 then
+                        match DateTime.TryParse(parts.[3]) with
+                        | true, ts ->
+                            let bookmark : Bookmark = {
+                                Folder = parts.[0]; Url = parts.[1]; Title = parts.[2]; AddedAt = ts
+                            }
+                            bm <- { bm with Tree = BPlusTree.insert (sprintf "%s\t%s" parts.[0] parts.[1]) bookmark bm.Tree }
+                        | _ -> ()
+                bm
+            with _ -> emptyBookmarks
+        else emptyBookmarks
+
     {
         BaseDir = baseDir
         Databases = Map.empty
         LocalStores = Map.empty
         CookieJar = cookieJar
         Preferences = prefs
+        History = history
+        Bookmarks = bookmarks
         QuotaPerOrigin = 50L * 1024L * 1024L
     }
 
@@ -116,6 +162,8 @@ let initWithDir (baseDir: string) : StorageEngine =
         LocalStores = Map.empty
         CookieJar = emptyCookieJar
         Preferences = emptyPreferences
+        History = emptyHistory
+        Bookmarks = emptyBookmarks
         QuotaPerOrigin = 50L * 1024L * 1024L
     }
 
@@ -147,6 +195,29 @@ let private savePreferences (engine: StorageEngine) =
         |> Seq.map (fun (k, v) -> sprintf "%s=%s" k v)
         |> Seq.toArray
     File.WriteAllLines(prefsPath, lines)
+
+/// Save browsing history to disk.
+let private saveHistory (engine: StorageEngine) =
+    let histPath = Path.Combine(engine.BaseDir, "_history.dat")
+    ensureDir engine.BaseDir
+    let lines =
+        BPlusTree.toSeq engine.History.Tree
+        |> Seq.map (fun (_, e: HistoryEntry) ->
+            sprintf "%s\t%s\t%s" (e.Timestamp.ToString("o")) e.Url e.Title)
+        |> Seq.toArray
+    File.WriteAllLines(histPath, lines)
+
+/// Save bookmarks to disk.
+let private saveBookmarks (engine: StorageEngine) =
+    let bmPath = Path.Combine(engine.BaseDir, "_bookmarks.dat")
+    ensureDir engine.BaseDir
+    let lines =
+        BPlusTree.toSeq engine.Bookmarks.Tree
+        |> Seq.map (fun (_, bm: Bookmark) ->
+            // folder|url|title|timestamp
+            sprintf "%s|%s|%s|%s" bm.Folder bm.Url bm.Title (bm.AddedAt.ToString("o")))
+        |> Seq.toArray
+    File.WriteAllLines(bmPath, lines)
 
 /// Save localStorage to disk.
 let private saveLocalStorage (engine: StorageEngine) (origin: string) (store: LocalStorage) =
@@ -226,6 +297,42 @@ let getPreferences (engine: StorageEngine) : Preferences =
 let setPreferences (engine: StorageEngine) (prefs: Preferences) =
     engine.Preferences <- prefs
     savePreferences engine
+
+/// Add a history entry and persist.
+let addHistoryEntry (engine: StorageEngine) (url: string) (title: string) =
+    engine.History <- addHistory engine.History url title
+    saveHistory engine
+
+/// Get the N most recent history entries (newest first).
+let getRecentHistory (engine: StorageEngine) (count: int) : HistoryEntry list =
+    recentHistory engine.History count
+
+/// Clear all history and persist.
+let clearBrowsingHistory (engine: StorageEngine) =
+    engine.History <- emptyHistory
+    saveHistory engine
+
+/// Add a bookmark and persist.
+let addBookmarkEntry (engine: StorageEngine) (url: string) (title: string) (folder: string) =
+    engine.Bookmarks <- addBookmark engine.Bookmarks url title folder
+    saveBookmarks engine
+
+/// Remove a bookmark and persist.
+let removeBookmarkEntry (engine: StorageEngine) (url: string) (folder: string) =
+    engine.Bookmarks <- removeBookmark engine.Bookmarks url folder
+    saveBookmarks engine
+
+/// Check if a URL is bookmarked.
+let isUrlBookmarked (engine: StorageEngine) (url: string) : bool =
+    isBookmarked engine.Bookmarks url
+
+/// Get all bookmarks in a folder.
+let getBookmarkEntries (engine: StorageEngine) (folder: string) : Bookmark list =
+    getBookmarks engine.Bookmarks folder
+
+/// Get all bookmarks.
+let getAllBookmarks (engine: StorageEngine) : Bookmark list =
+    allBookmarks engine.Bookmarks
 
 /// Open or create an IndexedDB database.
 let openIndexedDb (engine: StorageEngine) (origin: string) (name: string) (version: int) : Result<Database * bool, string> =
