@@ -1890,6 +1890,49 @@ let private registerWebSocketTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
             | _ -> domString ""))
 
 // ============================================================================
+// performance.now() and crypto.getRandomValues() builtins
+// ============================================================================
+
+let mutable private perfBuiltinsRegistered = false
+let private perfStopwatch = System.Diagnostics.Stopwatch()
+
+let private registerPerfCryptoTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
+    if perfBuiltinsRegistered then ()
+    else
+    perfBuiltinsRegistered <- true
+    if not perfStopwatch.IsRunning then perfStopwatch.Start()
+    let domInt = Js.Compile.Compile.domInt
+    let domString = Js.Compile.Compile.domString
+
+    // $bc_perf_now() -> float ms since page load
+    Js.Compile.Compile.registerDomBuiltin0 jit "bc_perf_now"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+            let ms = perfStopwatch.Elapsed.TotalMilliseconds
+            // Return as a heap-allocated Number
+            let heap = Js.Runtime.Heap.get()
+            let ptr = heap.AllocRaw(16)
+            System.Runtime.InteropServices.Marshal.WriteByte(ptr, 0uy) // HeapTag.Number = 0
+            System.Runtime.InteropServices.Marshal.WriteByte(ptr + 1n, 0x42uy) // magic
+            System.Runtime.InteropServices.Marshal.WriteInt16(ptr + 2n, 3s) // payload (gcSlotCount for 16 bytes)
+            let bits = System.BitConverter.DoubleToInt64Bits(ms)
+            System.Runtime.InteropServices.Marshal.WriteInt64(ptr + 4n, bits)
+            let offset = int32 (int64 ptr - int64 Js.Value.Tagged.heapBase)
+            Js.Compile.BridgeClass.syncAllocPtr()
+            int64 offset))
+
+    // $bc_crypto_random(count) -> comma-separated random bytes
+    Js.Compile.Compile.registerDomBuiltin1 jit "bc_crypto_random"
+        (Js.Compile.Compile.DomUnaryDelegate(fun countBits ->
+            let jv = Js.Value.Tagged.JsValue.FromBits(int32 countBits)
+            let count = if jv.IsSmi then jv.ToSmi() else 0
+            if count <= 0 then domInt 0
+            else
+                let bytes = Array.zeroCreate<byte> count
+                System.Security.Cryptography.RandomNumberGenerator.Fill(bytes)
+                let csv = System.String.Join(",", bytes |> Array.map (fun b -> string (int b)))
+                domString csv))
+
+// ============================================================================
 // IndexedDB simple builtins (delegate + JS prelude pattern)
 // ============================================================================
 
@@ -2930,6 +2973,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: strin
         registerFetchTrampolines jit
         registerWasmTrampolines jit
         registerWebSocketTrampolines jit
+        registerPerfCryptoTrampolines jit
         registerComputedStyleTrampoline jit
         registerTextEncodingTrampolines jit
         registerUriTrampolines jit
@@ -6180,8 +6224,35 @@ window.btoa = function(str) {{
   return out;
 }};
 window.performance = {{
-  now: function() {{ return 0; }},
+  now: function() {{ return $bc_perf_now(); }},
   timing: {{ navigationStart: 0 }}
+}};
+window.crypto = {{
+  getRandomValues: function(arr) {{
+    var csv = $bc_crypto_random(arr.length);
+    if (csv !== 0) {{
+      var parts = ("" + csv).split(",");
+      for (var ci = 0; ci < parts.length; ci++) {{
+        arr[ci] = parseInt(parts[ci]);
+      }}
+    }}
+    return arr;
+  }},
+  randomUUID: function() {{
+    var bytes = [];
+    var csv = $bc_crypto_random(16);
+    var parts = ("" + csv).split(",");
+    for (var ui = 0; ui < 16; ui++) bytes.push(parseInt(parts[ui]));
+    bytes[6] = (bytes[6] & 15) | 64;
+    bytes[8] = (bytes[8] & 63) | 128;
+    var hex = "";
+    for (var hi = 0; hi < 16; hi++) {{
+      var b = bytes[hi];
+      hex = hex + (b < 16 ? "0" : "") + b.toString(16);
+      if (hi === 3 || hi === 5 || hi === 7 || hi === 9) hex = hex + "-";
+    }}
+    return hex;
+  }}
 }};
 window.matchMedia = function(_query) {{
   return {{
@@ -6744,6 +6815,7 @@ var MutationObserver = window.MutationObserver;
 var ResizeObserver = window.ResizeObserver;
 var IntersectionObserver = window.IntersectionObserver;
 var performance = window.performance;
+var crypto = window.crypto;
 var structuredClone = window.structuredClone;
 var queueMicrotask = window.queueMicrotask;
 var fetch = window.fetch;
