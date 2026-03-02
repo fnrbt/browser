@@ -402,7 +402,7 @@ This document tracks the completion status of HTML/CSS features in the browser e
 | `min()` | ✅ | Returns minimum of multiple values |
 | `max()` | ✅ | Returns maximum of multiple values |
 | `clamp()` | ✅ | Clamps value between min and max: `clamp(min, val, max)` |
-| `var()` | ❌ | CSS variables not supported |
+| `var()` | ✅ | Custom properties with fallbacks, inheritance, recursive resolution |
 
 ### Color Formats
 
@@ -493,12 +493,12 @@ All 147 CSS named colors including `aliceblue`, `antiquewhite`, `aqua`, `aquamar
 
 ## Known Limitations
 
-1. **No CSS variables** - Custom properties not supported
-2. **No animations** - @keyframes parsed but don't run
-3. **No transitions** - Property changes are instant
-4. **No subgrid** - Grid items can't be subgrids
-5. **Filters parsed only** - grayscale, blur, etc. parsed but not rendered
-6. **No blend modes** - mix-blend-mode not supported
+1. **No animations** - @keyframes parsed but don't run
+2. **No transitions** - Property changes are instant
+3. **No subgrid** - Grid items can't be subgrids
+4. **No blend modes** - mix-blend-mode not supported
+5. **No 3D transforms** - perspective, transform-style not supported
+6. **No multi-column layout** - column-count etc. not supported
 
 ---
 
