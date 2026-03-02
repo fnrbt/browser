@@ -2390,13 +2390,49 @@ let rec layoutIncremental
             // SVG, iframe, and input elements get intrinsic size from width/height attributes
             let rawWidth =
                 if tag = "input" then
+                    let inputType = attrs.TryFind "type" |> Option.defaultValue "text" |> fun t -> t.ToLowerInvariant()
                     match style.Width with
                     | Some w ->
                         match style.BoxModel.BoxSizing with
                         | ContentBox -> w + padding.Left + padding.Right + borderH
                         | BorderBox -> w
                     | None ->
-                        // Default intrinsic width for <input>: ~173px
+                        if inputType = "checkbox" || inputType = "radio" then
+                            16.0 + padding.Left + padding.Right + borderH
+                        elif inputType = "submit" || inputType = "button" || inputType = "reset" then
+                            let label = attrs.TryFind "value" |> Option.defaultValue (if inputType = "reset" then "Reset" elif inputType = "submit" then "Submit" else "")
+                            let textW = Browser.FontCache.measureTextForStyle style label
+                            textW + 16.0 + padding.Left + padding.Right + borderH
+                        else
+                            // Default intrinsic width for text/password/etc: ~173px
+                            173.0 + padding.Left + padding.Right + borderH
+                elif tag = "button" then
+                    match style.Width with
+                    | Some w ->
+                        match style.BoxModel.BoxSizing with
+                        | ContentBox -> w + padding.Left + padding.Right + borderH
+                        | BorderBox -> w
+                    | None ->
+                        // Shrink-to-fit: content width + padding
+                        let btnW = max contentWidth 20.0
+                        btnW + 16.0 + padding.Left + padding.Right + borderH
+                elif tag = "textarea" then
+                    match style.Width with
+                    | Some w ->
+                        match style.BoxModel.BoxSizing with
+                        | ContentBox -> w + padding.Left + padding.Right + borderH
+                        | BorderBox -> w
+                    | None ->
+                        let cols = attrs.TryFind "cols" |> Option.bind (fun s -> try Some (float s) with _ -> None) |> Option.defaultValue 20.0
+                        let charW = Browser.FontCache.measureTextForStyle style "m"
+                        cols * charW + padding.Left + padding.Right + borderH
+                elif tag = "select" then
+                    match style.Width with
+                    | Some w ->
+                        match style.BoxModel.BoxSizing with
+                        | ContentBox -> w + padding.Left + padding.Right + borderH
+                        | BorderBox -> w
+                    | None ->
                         173.0 + padding.Left + padding.Right + borderH
                 elif tag = "svg" then
                     // CSS width first, then HTML attribute, then viewBox, then content
@@ -2495,15 +2531,47 @@ let rec layoutIncremental
             // SVG, iframe, and input elements get intrinsic size from width/height attributes
             let rawHeight =
                 if tag = "input" then
+                    let inputType = attrs.TryFind "type" |> Option.defaultValue "text" |> fun t -> t.ToLowerInvariant()
                     match style.Height with
                     | Some h ->
                         match style.BoxModel.BoxSizing with
                         | ContentBox -> h + padding.Top + padding.Bottom + borderV
                         | BorderBox -> h
                     | None ->
-                        // Default intrinsic height for <input>: fontSize * 1.5 + 4
-                        let inputHeight = style.FontSize * 1.5 + 4.0
-                        inputHeight + padding.Top + padding.Bottom + borderV
+                        if inputType = "checkbox" || inputType = "radio" then
+                            16.0 + padding.Top + padding.Bottom + borderV
+                        else
+                            // Default intrinsic height for <input>: fontSize * 1.5 + 4
+                            let inputHeight = style.FontSize * 1.5 + 4.0
+                            inputHeight + padding.Top + padding.Bottom + borderV
+                elif tag = "button" then
+                    match style.Height with
+                    | Some h ->
+                        match style.BoxModel.BoxSizing with
+                        | ContentBox -> h + padding.Top + padding.Bottom + borderV
+                        | BorderBox -> h
+                    | None ->
+                        let btnHeight = max contentHeight (style.FontSize * 1.5 + 8.0)
+                        btnHeight + padding.Top + padding.Bottom + borderV
+                elif tag = "textarea" then
+                    match style.Height with
+                    | Some h ->
+                        match style.BoxModel.BoxSizing with
+                        | ContentBox -> h + padding.Top + padding.Bottom + borderV
+                        | BorderBox -> h
+                    | None ->
+                        let rows = attrs.TryFind "rows" |> Option.bind (fun s -> try Some (float s) with _ -> None) |> Option.defaultValue 2.0
+                        let lineH = style.FontSize * 1.5
+                        rows * lineH + 4.0 + padding.Top + padding.Bottom + borderV
+                elif tag = "select" then
+                    match style.Height with
+                    | Some h ->
+                        match style.BoxModel.BoxSizing with
+                        | ContentBox -> h + padding.Top + padding.Bottom + borderV
+                        | BorderBox -> h
+                    | None ->
+                        let selectHeight = style.FontSize * 1.5 + 4.0
+                        selectHeight + padding.Top + padding.Bottom + borderV
                 elif tag = "svg" then
                     // CSS height first, then HTML attribute, then content
                     match style.Height with

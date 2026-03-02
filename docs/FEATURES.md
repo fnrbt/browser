@@ -40,7 +40,12 @@ This document tracks the completion status of HTML/CSS features in the browser e
 | `<img>` | ✅ | Images with loading |
 | `<br>` | ✅ | Line break |
 | `<hr>` | ✅ | Horizontal rule with border styling |
-| `<input>` | 📝 | Parsed, no interaction |
+| `<input>` | ✅ | Text, checkbox, radio, submit, button, search, email, url, tel, number |
+| `<button>` | ✅ | Button element with click handling |
+| `<select>` | ✅ | Dropdown cycling through options |
+| `<textarea>` | ✅ | Multi-line text input |
+| `<label>` | ✅ | Click forwarding via `for` attribute |
+| `<form>` | ✅ | Submit and reset with FormData |
 
 ### Void Elements
 | Element | Status | Notes |
@@ -48,7 +53,7 @@ This document tracks the completion status of HTML/CSS features in the browser e
 | `<img>` | ✅ | Self-closing |
 | `<br>` | ✅ | Self-closing |
 | `<hr>` | ✅ | Self-closing, renders border |
-| `<input>` | 📝 | Self-closing |
+| `<input>` | ✅ | Self-closing, interactive |
 | `<meta>` | 📝 | Parsed, ignored |
 | `<link>` | 📝 | Parsed, ignored |
 
@@ -464,10 +469,16 @@ All 147 CSS named colors including `aliceblue`, `antiquewhite`, `aqua`, `aquamar
 | Hover detection | ✅ | Mouse tracking |
 | Focus tracking | ✅ | |
 | Active/click state | ✅ | |
-| Scrolling | ❌ | Not interactive |
-| Text selection | ❌ | Not supported |
-| Form inputs | ❌ | Not interactive |
-| Links | ❌ | No navigation |
+| Scrolling | ✅ | Mouse wheel + keyboard scroll |
+| Text selection | 🔶 | Caret positioning in form inputs |
+| Form inputs | ✅ | Text input, checkbox, radio, select, textarea, button |
+| Form disabled/readonly | ✅ | Disabled skips interaction, readonly blocks mutation |
+| Tab navigation | ✅ | Tab/Shift+Tab cycles focusable form elements |
+| Label click forwarding | ✅ | `<label for="id">` focuses and toggles target |
+| Form submission | ✅ | FormData collection and dispatch |
+| Form reset | ✅ | Clears form values to defaults |
+| Links | ✅ | Click navigation with history |
+| CSS-aware form rendering | ✅ | Controls respect background-color, border, border-radius, accent-color, caret-color |
 
 ---
 

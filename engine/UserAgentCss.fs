@@ -76,7 +76,7 @@ tfoot { display: table-footer-group; }
 
 /* Form elements */
 input, textarea, select, button { font-family: inherit; font-size: inherit; }
-button { display: inline-block; }
+input, textarea, select, button { display: inline-block; }
 
 /* Hidden elements */
 head, title, meta, link, style, script { display: none; }
