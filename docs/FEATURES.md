@@ -493,12 +493,14 @@ All 147 CSS named colors including `aliceblue`, `antiquewhite`, `aqua`, `aquamar
 
 ## Known Limitations
 
-1. **No animations** - @keyframes parsed but don't run
-2. **No transitions** - Property changes are instant
+1. **No animation execution** - @keyframes parsed but frames don't tick
+2. **Transitions partial** - Parsing and interpolation infrastructure exists, but property changes are still instant in practice
 3. **No subgrid** - Grid items can't be subgrids
-4. **No blend modes** - mix-blend-mode not supported
-5. **No 3D transforms** - perspective, transform-style not supported
+4. **No blend modes rendering** - mix-blend-mode parsed but no compositing
+5. **3D transforms are 2D fallback** - translate3d/scale3d parsed, perspective is no-op, rotateX/Y are no-op
 6. **No multi-column layout** - column-count etc. not supported
+7. **@import not processed** - Parsed but external sheets not fetched/merged
+8. **@container stub** - Rules always included regardless of container size
 
 ---
 
