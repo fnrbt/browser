@@ -1106,6 +1106,147 @@ let private testDescendantVsCompoundSelector () =
     )
 
 // =============================================================================
+// 16. getComputedStyle / CSS cascade tests
+// =============================================================================
+
+/// Helper: parse HTML, build mutable DOM, parse CSS, compute cascade for a node
+let private computeStyleForId (html: string) (elementId: string) : Map<string, Browser.CssParser.Value> =
+    let dom = Browser.HtmlParser.parse html
+    let factory = Browser.MutableDom.createFactory()
+    let mutableRoot = Browser.MutableDom.fromDomNode factory dom
+    let styleCss = Browser.IframeLoader.extractStyleText dom |> String.concat "\n"
+    let defaultCss = "body { font-family: sans-serif; font-size: 16px; color: black; background: white; }"
+    let stylesheet = Browser.CssParser.parse (defaultCss + "\n" + styleCss)
+    // Find the target node by id attribute
+    let rec findById (node: Browser.MutableDom.DomNode) : Browser.MutableDom.DomNode option =
+        match node.kind with
+        | Browser.MutableDom.ElementNode(_, attrs, _, _) ->
+            if Map.tryFind "id" attrs = Some elementId then Some node
+            else node.children |> List.tryPick findById
+        | _ -> node.children |> List.tryPick findById
+    match findById mutableRoot with
+    | None -> Map.empty
+    | Some node ->
+        // Walk ancestors (root first) computing cascade at each level
+        let rec ancestors acc (n: Browser.MutableDom.DomNode) =
+            match n.parent with
+            | Some p -> ancestors (n :: acc) p
+            | None -> n :: acc
+        let chain = ancestors [] node
+        let ctx = Browser.Units.Context.defaults
+        let mutable parentComputed = Map.empty
+        let mutable result = Map.empty
+        for n in chain do
+            match n.kind with
+            | Browser.MutableDom.ElementNode(tag, attrs, _, _) ->
+                let elem = Browser.Dom.Element(tag, Browser.Dom.HTML, Map.toList attrs, [])
+                let computed = Browser.Cascade.computeElementStyle ctx stylesheet elem parentComputed (Some n.interactiveState) None None
+                if n.id = node.id then result <- computed
+                parentComputed <- computed
+            | _ ->
+                if n.id = node.id then result <- parentComputed
+        result
+
+let private getStr (m: Map<string, Browser.CssParser.Value>) (prop: string) =
+    match Map.tryFind prop m with
+    | Some v -> Browser.Cascade.valueToString v
+    | None -> ""
+
+let private testComputedStyleTagSelector () =
+    test "getComputedStyle: tag selector" (fun () ->
+        let html = """<html><head><style>p { font-size: 20px; }</style></head>
+            <body><p id="target">Hello</p></body></html>"""
+        let computed = computeStyleForId html "target"
+        let fs = getStr computed "font-size"
+        let passed = fs = "20px"
+        passed, sprintf "font-size=%s" fs
+    )
+
+let private testComputedStyleClassSelector () =
+    test "getComputedStyle: class selector" (fun () ->
+        let html = """<html><head><style>.red { color: red; }</style></head>
+            <body><div id="target" class="red">Hi</div></body></html>"""
+        let computed = computeStyleForId html "target"
+        let c = getStr computed "color"
+        let passed = c = "rgb(255, 0, 0)"
+        passed, sprintf "color=%s" c
+    )
+
+let private testComputedStyleIdSelector () =
+    test "getComputedStyle: id selector" (fun () ->
+        let html = """<html><head><style>#box { display: flex; background-color: blue; }</style></head>
+            <body><div id="box">Test</div></body></html>"""
+        let computed = computeStyleForId html "box"
+        let d = getStr computed "display"
+        let bg = getStr computed "background-color"
+        let passed = d = "flex" && bg = "rgb(0, 0, 255)"
+        passed, sprintf "display=%s bg=%s" d bg
+    )
+
+let private testComputedStyleSpecificity () =
+    test "getComputedStyle: id beats class" (fun () ->
+        let html = """<html><head><style>
+            .green { color: green; }
+            #target { color: red; }
+        </style></head>
+            <body><div id="target" class="green">Hi</div></body></html>"""
+        let computed = computeStyleForId html "target"
+        let c = getStr computed "color"
+        // id selector has higher specificity than class
+        let passed = c = "rgb(255, 0, 0)"
+        passed, sprintf "color=%s (expect red from #id)" c
+    )
+
+let private testComputedStyleInheritance () =
+    test "getComputedStyle: color inherited from parent" (fun () ->
+        let html = """<html><head><style>.red { color: red; }</style></head>
+            <body><div class="red"><span id="child">Inherited</span></div></body></html>"""
+        let computed = computeStyleForId html "child"
+        let c = getStr computed "color"
+        let passed = c = "rgb(255, 0, 0)"
+        passed, sprintf "color=%s (expect inherited red)" c
+    )
+
+let private testComputedStyleInlineOverride () =
+    test "getComputedStyle: inline style overrides stylesheet" (fun () ->
+        let html = """<html><head><style>#box { color: blue; }</style></head>
+            <body><div id="box" style="color: red">Hi</div></body></html>"""
+        let computed = computeStyleForId html "box"
+        let c = getStr computed "color"
+        let passed = c = "rgb(255, 0, 0)"
+        passed, sprintf "color=%s (expect red from inline)" c
+    )
+
+let private testComputedStyleMultipleRules () =
+    test "getComputedStyle: multiple rules combine" (fun () ->
+        let html = """<html><head><style>
+            .box { display: flex; }
+            .red { color: red; }
+            #main { background-color: blue; }
+        </style></head>
+            <body><div id="main" class="box red">Multi</div></body></html>"""
+        let computed = computeStyleForId html "main"
+        let d = getStr computed "display"
+        let c = getStr computed "color"
+        let bg = getStr computed "background-color"
+        let passed = d = "flex" && c = "rgb(255, 0, 0)" && bg = "rgb(0, 0, 255)"
+        passed, sprintf "display=%s color=%s bg=%s" d c bg
+    )
+
+let private testComputedStyleDeepInheritance () =
+    test "getComputedStyle: deep inheritance chain" (fun () ->
+        let html = """<html><head><style>
+            #outer { color: green; font-size: 24px; }
+        </style></head>
+            <body><div id="outer"><div><span><em id="deep">Deep</em></span></div></div></body></html>"""
+        let computed = computeStyleForId html "deep"
+        let c = getStr computed "color"
+        let fs = getStr computed "font-size"
+        let passed = c = "rgb(0, 128, 0)" && fs = "24px"
+        passed, sprintf "color=%s font-size=%s (expect inherited green 24px)" c fs
+    )
+
+// =============================================================================
 // Runner
 // =============================================================================
 
@@ -1183,6 +1324,17 @@ let runAll () =
     printfn ""
     printfn "--- Benchmark ---"
     testRasterBenchmark()
+
+    printfn ""
+    printfn "--- getComputedStyle ---"
+    testComputedStyleTagSelector()
+    testComputedStyleClassSelector()
+    testComputedStyleIdSelector()
+    testComputedStyleSpecificity()
+    testComputedStyleInheritance()
+    testComputedStyleInlineOverride()
+    testComputedStyleMultipleRules()
+    testComputedStyleDeepInheritance()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

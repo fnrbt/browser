@@ -393,6 +393,69 @@ if (typeof window !== 'undefined') {
     glue
 
 // ============================================================================
+// Cookie builtins for document.cookie
+// ============================================================================
+
+let mutable private cookieBuiltinsRegistered = false
+let mutable private cookieGlueCache : string = ""
+
+/// Register document.cookie get/set builtins.
+/// Returns JS glue for Object.defineProperty(document, "cookie", ...).
+let private registerCookieTrampolines (jit: Js.Asm.Jit.JitCompiler) (storage: Storage.StorageEngine.StorageEngine) (origin: string) : string =
+    if cookieBuiltinsRegistered then cookieGlueCache
+    else
+    cookieBuiltinsRegistered <- true
+    let domString = Js.Compile.Compile.domString
+    let domUndefined = Js.Compile.Compile.domUndefined
+    let domValueToString = Js.Compile.Compile.domValueToString
+    let reg0 = Js.Compile.Compile.registerDomBuiltin0
+    let reg1 = Js.Compile.Compile.registerDomBuiltin1
+
+    // $bc_cookie_get() → returns formatted cookie string for current origin
+    reg0 jit "bc_cookie_get" (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+        try
+            let jar = Storage.StorageEngine.getCookieJar storage
+            let secure = origin.StartsWith("https://")
+            // httpOnly=false: JS cannot see httpOnly cookies
+            let cookies = Storage.WebStorage.getCookies jar origin secure false
+            let result = Storage.WebStorage.formatCookieHeader cookies
+            domString result
+        with _ -> domString ""))
+
+    // $bc_cookie_set(cookieStr) → parse and store a cookie
+    reg1 jit "bc_cookie_set" (Js.Compile.Compile.DomUnaryDelegate(fun cookieStr ->
+        try
+            let s = domValueToString cookieStr
+            let uri = try Some (System.Uri(origin)) with _ -> None
+            match uri with
+            | Some uri ->
+                let domain = uri.Host
+                let path = uri.AbsolutePath
+                match Storage.WebStorage.parseSetCookie s domain path with
+                | Some cookie when not cookie.HttpOnly ->
+                    let jar = Storage.StorageEngine.getCookieJar storage
+                    let updated = Storage.WebStorage.setCookie jar cookie
+                    Storage.StorageEngine.setCookieJar storage updated
+                    // Also update HttpFetch cookie jar
+                    Browser.HttpFetch.cookieJar <- Some updated
+                | _ -> ()
+            | None -> ()
+            domUndefined()
+        with _ -> domUndefined()))
+
+    let glue = """
+if (typeof document !== 'undefined') {
+  Object.defineProperty(document, "cookie", {
+    get: function() { return $bc_cookie_get(); },
+    set: function(v) { $bc_cookie_set(v); },
+    configurable: true
+  });
+}
+"""
+    cookieGlueCache <- glue
+    glue
+
+// ============================================================================
 // Canvas 2D API via BridgeClass
 // ============================================================================
 
@@ -444,6 +507,105 @@ let private resetCanvasHandles () =
     canvasByCtxBits.Clear()
     canvasFBsByNodeId.Clear()
     cachedCtx2dProtoBits <- None  // heap objects don't survive navigation reset
+
+// ============================================================================
+// Per-tab bridge state save/restore (for tab switching)
+// ============================================================================
+
+type TimerEntry = { Expiry: DateTime; IsInterval: bool; DelayMs: int }
+
+// Mutable state for timers and fetches (referenced by BridgeTabState save/restore and later code)
+let mutable private timerEntries = System.Collections.Generic.Dictionary<int, TimerEntry>()
+let mutable private fetchTasks = System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<int * string>>()
+let mutable private completedFetches = System.Collections.Generic.Queue<int * int * string>()
+
+// WASM instance state
+type WasmInstanceInfo = {
+    CompiledFunc: WasmEngine.Compile.CompiledFunc
+    Exports: (string * int) list  // (name, funcIdx) pairs
+    Runtime: WasmEngine.Compile.WasmRuntime option
+    FuncTypes: Map<int, WasmEngine.Ast.FuncType>  // funcIdx → type info
+}
+
+/// Pinned buffer for passing args to WASM functions at call time
+/// Slot 0 = function index, slots 1..N = arguments
+let private wasmCallArgs = Array.zeroCreate<int64> 16
+let private wasmCallArgsHandle = System.Runtime.InteropServices.GCHandle.Alloc(wasmCallArgs, System.Runtime.InteropServices.GCHandleType.Pinned)
+let wasmCallArgsPtr = int64 (wasmCallArgsHandle.AddrOfPinnedObject())
+
+let mutable private wasmInstances = System.Collections.Generic.Dictionary<int, WasmInstanceInfo>()
+let mutable private nextWasmInstanceId = 1
+
+/// Per-tab bridge state snapshot
+type BridgeTabState = {
+    IdbDatabases: System.Collections.Generic.Dictionary<int, Storage.IndexedDb.Database>
+    IdbTransactions: System.Collections.Generic.Dictionary<int, Storage.IndexedDb.Transaction>
+    IdbCursors: System.Collections.Generic.Dictionary<int, Storage.IndexedDb.Cursor>
+    IdbObjectStores: System.Collections.Generic.Dictionary<int, int * string>
+    NextIdbHandle: int
+    SessionStore: System.Collections.Generic.Dictionary<string, string>
+    CanvasByCtxBits: System.Collections.Generic.Dictionary<int64, CanvasState>
+    CanvasFBsByNodeId: System.Collections.Generic.Dictionary<int, R.Framebuffer>
+    CachedCtx2dProtoBits: int32 option
+    TimerEntries: System.Collections.Generic.Dictionary<int, TimerEntry>
+    FetchTasks: System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<int * string>>
+    CompletedFetches: System.Collections.Generic.Queue<int * int * string>
+    WasmInstances: System.Collections.Generic.Dictionary<int, WasmInstanceInfo>
+    NextWasmInstanceId: int
+}
+
+/// Save current module-level bridge state into a snapshot
+let saveBridgeState () : BridgeTabState = {
+    IdbDatabases = idbDatabases
+    IdbTransactions = idbTransactions
+    IdbCursors = idbCursors
+    IdbObjectStores = idbObjectStores
+    NextIdbHandle = nextIdbHandle
+    SessionStore = sessionStore
+    CanvasByCtxBits = canvasByCtxBits
+    CanvasFBsByNodeId = canvasFBsByNodeId
+    CachedCtx2dProtoBits = cachedCtx2dProtoBits
+    TimerEntries = timerEntries
+    FetchTasks = fetchTasks
+    CompletedFetches = completedFetches
+    WasmInstances = wasmInstances
+    NextWasmInstanceId = nextWasmInstanceId
+}
+
+/// Restore module-level bridge state from a snapshot
+let restoreBridgeState (s: BridgeTabState) =
+    idbDatabases <- s.IdbDatabases
+    idbTransactions <- s.IdbTransactions
+    idbCursors <- s.IdbCursors
+    idbObjectStores <- s.IdbObjectStores
+    nextIdbHandle <- s.NextIdbHandle
+    sessionStore <- s.SessionStore
+    canvasByCtxBits <- s.CanvasByCtxBits
+    canvasFBsByNodeId <- s.CanvasFBsByNodeId
+    cachedCtx2dProtoBits <- s.CachedCtx2dProtoBits
+    timerEntries <- s.TimerEntries
+    fetchTasks <- s.FetchTasks
+    completedFetches <- s.CompletedFetches
+    wasmInstances <- s.WasmInstances
+    nextWasmInstanceId <- s.NextWasmInstanceId
+
+/// Create a fresh (empty) bridge state for a new tab
+let freshBridgeState () : BridgeTabState = {
+    IdbDatabases = System.Collections.Generic.Dictionary<int, Storage.IndexedDb.Database>()
+    IdbTransactions = System.Collections.Generic.Dictionary<int, Storage.IndexedDb.Transaction>()
+    IdbCursors = System.Collections.Generic.Dictionary<int, Storage.IndexedDb.Cursor>()
+    IdbObjectStores = System.Collections.Generic.Dictionary<int, int * string>()
+    NextIdbHandle = 1
+    SessionStore = System.Collections.Generic.Dictionary<string, string>()
+    CanvasByCtxBits = System.Collections.Generic.Dictionary<int64, CanvasState>()
+    CanvasFBsByNodeId = System.Collections.Generic.Dictionary<int, R.Framebuffer>()
+    CachedCtx2dProtoBits = None
+    TimerEntries = System.Collections.Generic.Dictionary<int, TimerEntry>()
+    FetchTasks = System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<int * string>>()
+    CompletedFetches = System.Collections.Generic.Queue<int * int * string>()
+    WasmInstances = System.Collections.Generic.Dictionary<int, WasmInstanceInfo>()
+    NextWasmInstanceId = 1
+}
 
 let private parseCanvasColor (s: string) : R.Color =
     match Browser.CssParser.parseColorValue s with
@@ -798,6 +960,461 @@ let private ctx2dClassDef () : Js.Compile.BridgeClass.ClassDef =
         ParentProto = None
         StaticMethods = []
     }
+
+// ============================================================================
+// Layout rect lookup (getBoundingClientRect / offset dimensions)
+// ============================================================================
+
+let mutable private currentLayoutRoot : Browser.IncrementalLayout.MLayoutBox option = None
+let mutable private currentHandleTable : Browser.NativeBridge.HandleTable option = None
+
+let setLayoutContext (lr: Browser.IncrementalLayout.MLayoutBox option) (ht: Browser.NativeBridge.HandleTable option) =
+    currentLayoutRoot <- lr
+    currentHandleTable <- ht
+
+// Stylesheet context for getComputedStyle
+let mutable private currentStylesheet : Browser.CssParser.StyleSheet = []
+let mutable private currentDomRoot : Browser.MutableDom.DomNode option = None
+
+let setStyleContext (ss: Browser.CssParser.StyleSheet) (root: Browser.MutableDom.DomNode option) =
+    currentStylesheet <- ss
+    currentDomRoot <- root
+
+// Convert MutableDom node to Dom.Node for cascade matching
+let private toShallowElement (node: Browser.MutableDom.DomNode) : Browser.Dom.Node =
+    match node.kind with
+    | Browser.MutableDom.TextNode text -> Browser.Dom.Text text
+    | Browser.MutableDom.CommentNode text -> Browser.Dom.Comment text
+    | Browser.MutableDom.ElementNode (tag, attrs, _, _) ->
+        Browser.Dom.Element (tag, Browser.Dom.HTML, Map.toList attrs, [])
+
+// Compute full cascaded style for a node by walking ancestors
+let mutable private lastComputedHandle = -1
+let mutable private lastComputedMap : Map<string, Browser.CssParser.Value> = Map.empty
+
+let private computeNodeStyle (node: Browser.MutableDom.DomNode) : Map<string, Browser.CssParser.Value> =
+    // Build ancestor chain (root first)
+    let rec ancestors acc (n: Browser.MutableDom.DomNode) =
+        match n.parent with
+        | Some p -> ancestors (n :: acc) p
+        | None -> n :: acc
+    let chain = ancestors [] node  // [root; ...; parent; node]
+    let ctx = Browser.Units.Context.defaults
+    let mutable parentComputed = Map.empty
+    let mutable result = Map.empty
+    for n in chain do
+        match n.kind with
+        | Browser.MutableDom.ElementNode _ ->
+            let elem = toShallowElement n
+            let computed = Browser.Cascade.computeElementStyle ctx currentStylesheet elem parentComputed (Some n.interactiveState) None None
+            if n.id = node.id then
+                result <- computed
+            parentComputed <- computed
+        | _ ->
+            if n.id = node.id then
+                result <- parentComputed  // text/comment inherits parent
+    result
+
+// Cache to avoid repeated tree walks for consecutive x/y/w/h reads on the same handle
+let mutable private lastRectHandle = -1
+let mutable private lastRectBox : Browser.IncrementalLayout.MLayoutBox option = None
+
+let private tryFindLayoutBoxByNodeId (layoutRoot: Browser.IncrementalLayout.MLayoutBox) (nodeId: Browser.MutableDom.NodeId) =
+    let rec walk (box: Browser.IncrementalLayout.MLayoutBox) =
+        if box.nodeId = nodeId then Some box
+        else box.children |> List.tryPick walk
+    walk layoutRoot
+
+let private computeRect (handleBits: int64) =
+    let jv = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
+    let handle = if jv.IsSmi then jv.ToSmi() else 0
+    if handle <> lastRectHandle then
+        lastRectHandle <- handle
+        lastRectBox <-
+            match currentHandleTable, currentLayoutRoot with
+            | Some ht, Some lr ->
+                match ht.TryGetNode(handle) with
+                | Some node -> tryFindLayoutBoxByNodeId lr node.id
+                | None -> None
+            | _ -> None
+
+let mutable private rectBuiltinsRegistered = false
+
+let private registerRectTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
+    if rectBuiltinsRegistered then ()
+    else
+    rectBuiltinsRegistered <- true
+    let domFloat = Js.Compile.Compile.domFloat
+    let domUndefined = Js.Compile.Compile.domUndefined
+    let reg1 = Js.Compile.Compile.registerDomBuiltin1
+
+    reg1 jit "bridge_rect_x" (Js.Compile.Compile.DomUnaryDelegate(fun h ->
+        computeRect h
+        match lastRectBox with Some b -> domFloat b.x | None -> domFloat 0.0))
+
+    reg1 jit "bridge_rect_y" (Js.Compile.Compile.DomUnaryDelegate(fun h ->
+        computeRect h
+        match lastRectBox with Some b -> domFloat b.y | None -> domFloat 0.0))
+
+    reg1 jit "bridge_rect_w" (Js.Compile.Compile.DomUnaryDelegate(fun h ->
+        computeRect h
+        match lastRectBox with Some b -> domFloat b.width | None -> domFloat 0.0))
+
+    reg1 jit "bridge_rect_h" (Js.Compile.Compile.DomUnaryDelegate(fun h ->
+        computeRect h
+        match lastRectBox with Some b -> domFloat b.height | None -> domFloat 0.0))
+
+// ============================================================================
+// Computed style builtin ($bc_computed_style)
+// ============================================================================
+
+let mutable private computedStyleBuiltinRegistered = false
+
+let private registerComputedStyleTrampoline (jit: Js.Asm.Jit.JitCompiler) : unit =
+    if computedStyleBuiltinRegistered then ()
+    else
+    computedStyleBuiltinRegistered <- true
+    let domString = Js.Compile.Compile.domString
+    let reg2 = Js.Compile.Compile.registerDomBuiltin2
+    reg2 jit "bc_computed_style" (Js.Compile.Compile.DomBinaryDelegate(fun handleBits propBits ->
+        let jv = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
+        let handle = if jv.IsSmi then jv.ToSmi() else 0
+        let propName = Js.Compile.Compile.domValueToString propBits
+        match currentHandleTable with
+        | Some ht ->
+            match ht.TryGetNode(handle) with
+            | Some node ->
+                // Use cache if same handle
+                if handle <> lastComputedHandle then
+                    lastComputedHandle <- handle
+                    lastComputedMap <- computeNodeStyle node
+                match Map.tryFind propName lastComputedMap with
+                | Some v -> domString (Browser.Cascade.valueToString v)
+                | None -> domString ""
+            | None -> domString ""
+        | None -> domString ""))
+
+// ============================================================================
+// Timer queue (setTimeout / setInterval / requestAnimationFrame)
+// ============================================================================
+
+let mutable private timerBuiltinsRegistered = false
+
+let resetTimers () =
+    timerEntries.Clear()
+
+/// Check for expired timers, build JS snippet, run it. Returns true if any fired.
+let fireExpiredTimers () : bool =
+    if timerEntries.Count = 0 then false
+    else
+    let now = DateTime.UtcNow
+    let fired = System.Collections.Generic.List<int>()
+    for kv in timerEntries |> Seq.toList do
+        if kv.Value.Expiry <= now then
+            fired.Add(kv.Key)
+    if fired.Count = 0 then false
+    else
+        let sb = System.Text.StringBuilder()
+        for id in fired do
+            let entry = timerEntries.[id]
+            if entry.IsInterval then
+                timerEntries.[id] <- { entry with Expiry = now.AddMilliseconds(float entry.DelayMs) }
+            else
+                timerEntries.Remove(id) |> ignore
+            sb.Append(sprintf "__timerFire(%d);" id) |> ignore
+        try
+            Js.Program.runWithBuiltinAccess (sb.ToString()) |> ignore
+        with _ -> ()
+        true
+
+let private registerTimerTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
+    if timerBuiltinsRegistered then ()
+    else
+    timerBuiltinsRegistered <- true
+    let domUndefined = Js.Compile.Compile.domUndefined
+
+    // $bc_timer_set(id, delay, isInterval)
+    Js.Compile.Compile.registerDomBuiltin3 jit "bc_timer_set"
+        (Js.Compile.Compile.DomTernaryDelegate(fun idBits delayBits repeatBits ->
+            let idJv = Js.Value.Tagged.JsValue.FromBits(int32 idBits)
+            let id = if idJv.IsSmi then idJv.ToSmi() else 0
+            let delayJv = Js.Value.Tagged.JsValue.FromBits(int32 delayBits)
+            let delay = if delayJv.IsSmi then max 0 (delayJv.ToSmi()) else 0
+            let repeatJv = Js.Value.Tagged.JsValue.FromBits(int32 repeatBits)
+            let isRepeat = repeatJv.IsSmi && repeatJv.ToSmi() <> 0
+            timerEntries.[id] <- { Expiry = DateTime.UtcNow.AddMilliseconds(float delay); IsInterval = isRepeat; DelayMs = delay }
+            domUndefined()))
+
+    // $bc_timer_clear(id)
+    Js.Compile.Compile.registerDomBuiltin1 jit "bc_timer_clear"
+        (Js.Compile.Compile.DomUnaryDelegate(fun idBits ->
+            let idJv = Js.Value.Tagged.JsValue.FromBits(int32 idBits)
+            let id = if idJv.IsSmi then idJv.ToSmi() else 0
+            timerEntries.Remove(id) |> ignore
+            domUndefined()))
+
+// ============================================================================
+// Fetch async (fetch() with background HTTP)
+// ============================================================================
+
+let mutable private fetchBuiltinsRegistered = false
+
+let resetFetches () =
+    fetchTasks.Clear()
+    completedFetches.Clear()
+
+/// Move completed tasks to the completed queue. Returns true if any completed.
+let checkCompletedFetches () : bool =
+    if fetchTasks.Count = 0 then false
+    else
+    let completed = System.Collections.Generic.List<int>()
+    for kv in fetchTasks |> Seq.toList do
+        if kv.Value.IsCompleted then
+            completed.Add(kv.Key)
+    for id in completed do
+        let task = fetchTasks.[id]
+        fetchTasks.Remove(id) |> ignore
+        if task.IsFaulted then
+            completedFetches.Enqueue((id, 0, task.Exception.InnerException.Message))
+        else
+            let (status, body) = task.Result
+            completedFetches.Enqueue((id, status, body))
+    completed.Count > 0
+
+let hasPendingFetches () = fetchTasks.Count > 0 || completedFetches.Count > 0
+
+let private registerFetchTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
+    if fetchBuiltinsRegistered then ()
+    else
+    fetchBuiltinsRegistered <- true
+    let domInt = Js.Compile.Compile.domInt
+    let domString = Js.Compile.Compile.domString
+    let domUndefined = Js.Compile.Compile.domUndefined
+    let domValueToString = Js.Compile.Compile.domValueToString
+
+    // $bc_fetch_start(id, url)
+    Js.Compile.Compile.registerDomBuiltin2 jit "bc_fetch_start"
+        (Js.Compile.Compile.DomBinaryDelegate(fun idBits urlBits ->
+            let idJv = Js.Value.Tagged.JsValue.FromBits(int32 idBits)
+            let id = if idJv.IsSmi then idJv.ToSmi() else 0
+            let url = domValueToString urlBits
+            let task = System.Threading.Tasks.Task.Run(fun () ->
+                try
+                    let content = Browser.HttpFetch.fetchString url
+                    (200, content)
+                with ex ->
+                    (0, ex.Message))
+            fetchTasks.[id] <- task
+            domUndefined()))
+
+    // $bc_fetch_poll() -> next completed fetch id, or 0
+    Js.Compile.Compile.registerDomBuiltin0 jit "bc_fetch_poll"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+            if completedFetches.Count > 0 then
+                let (id, _, _) = completedFetches.Peek()
+                domInt id
+            else domInt 0))
+
+    // $bc_fetch_status(id) -> HTTP status of front completed fetch
+    Js.Compile.Compile.registerDomBuiltin1 jit "bc_fetch_status"
+        (Js.Compile.Compile.DomUnaryDelegate(fun _idBits ->
+            if completedFetches.Count > 0 then
+                let (_, status, _) = completedFetches.Peek()
+                domInt status
+            else domInt 0))
+
+    // $bc_fetch_body(id) -> body of front completed fetch, dequeues it
+    Js.Compile.Compile.registerDomBuiltin1 jit "bc_fetch_body"
+        (Js.Compile.Compile.DomUnaryDelegate(fun _idBits ->
+            if completedFetches.Count > 0 then
+                let (_, _, body) = completedFetches.Dequeue()
+                domString body
+            else domString ""))
+
+// ============================================================================
+// WebAssembly builtins
+// ============================================================================
+
+let mutable private wasmBuiltinsRegistered = false
+
+let resetWasmInstances () =
+    // Free pinned memory for each instance
+    for kv in wasmInstances do
+        match kv.Value.Runtime with
+        | Some rt -> WasmEngine.Compile.freeRuntime rt
+        | None -> ()
+    wasmInstances.Clear()
+    nextWasmInstanceId <- 1
+
+let mutable private wasmByteBuffer = ResizeArray<byte>()
+
+let private compileWasmFromBuffer (jit: Js.Asm.Jit.JitCompiler) : int =
+    let wasmBytes = wasmByteBuffer.ToArray()
+    wasmByteBuffer.Clear()
+    if wasmBytes.Length = 0 then 0
+    else
+    try
+        let memPages = WasmEngine.Compile.getMemoryPages wasmBytes
+        let rt =
+            if memPages > 0 then Some (WasmEngine.Compile.createRuntime memPages)
+            else None
+        let memPtr =
+            match rt with
+            | Some r -> int64 r.MemoryPtr
+            | None -> 0L
+        let compiled = WasmEngine.Compile.compileWasmCallable jit wasmBytes memPtr wasmCallArgsPtr
+        let exports = WasmEngine.Compile.getExports wasmBytes
+        let funcTypes = WasmEngine.Compile.getFuncTypes wasmBytes
+        let id = nextWasmInstanceId
+        nextWasmInstanceId <- id + 1
+        wasmInstances.[id] <- { CompiledFunc = compiled; Exports = exports; Runtime = rt; FuncTypes = funcTypes }
+        id
+    with ex ->
+        eprintfn "[WASM] compile failed: %s" ex.Message
+        0
+
+let private registerWasmTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
+    if wasmBuiltinsRegistered then ()
+    else
+    wasmBuiltinsRegistered <- true
+    let domInt = Js.Compile.Compile.domInt
+    let domString = Js.Compile.Compile.domString
+    let domUndefined = Js.Compile.Compile.domUndefined
+    let domValueToString = Js.Compile.Compile.domValueToString
+
+    // $bc_wasm_instantiate(url) -> instanceId or 0 on failure
+    Js.Compile.Compile.registerDomBuiltin1 jit "bc_wasm_instantiate"
+        (Js.Compile.Compile.DomUnaryDelegate(fun urlBits ->
+            try
+                let url = domValueToString urlBits
+                let (wasmBytes, _) = Browser.HttpFetch.fetchBytesWithContentType url
+                wasmByteBuffer.Clear()
+                wasmByteBuffer.AddRange(wasmBytes)
+                domInt (compileWasmFromBuffer jit)
+            with ex ->
+                eprintfn "[WASM] instantiate failed: %s" ex.Message
+                domInt 0))
+
+    // $bc_wasm_push_byte(byteValue) -> undefined
+    // Push a byte to the WASM byte buffer
+    Js.Compile.Compile.registerDomBuiltin1 jit "bc_wasm_push_byte"
+        (Js.Compile.Compile.DomUnaryDelegate(fun byteBits ->
+            let jv = Js.Value.Tagged.JsValue.FromBits(int32 byteBits)
+            let b = if jv.IsSmi then byte (jv.ToSmi() &&& 0xFF) else 0uy
+            wasmByteBuffer.Add(b)
+            domUndefined()))
+
+    // $bc_wasm_compile() -> instanceId or 0 on failure
+    // Compile the accumulated byte buffer into a WASM instance
+    Js.Compile.Compile.registerDomBuiltin0 jit "bc_wasm_compile"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+            domInt (compileWasmFromBuffer jit)))
+
+    // $bc_wasm_set_arg(index, value) -> undefined
+    // Stores raw JIT value bits; bc_wasm_call converts based on WASM param types
+    Js.Compile.Compile.registerDomBuiltin2 jit "bc_wasm_set_arg"
+        (Js.Compile.Compile.DomBinaryDelegate(fun indexBits valueBits ->
+            let idxJv = Js.Value.Tagged.JsValue.FromBits(int32 indexBits)
+            let idx = if idxJv.IsSmi then idxJv.ToSmi() else 0
+            if idx >= 0 && idx < wasmCallArgs.Length then
+                wasmCallArgs.[idx] <- valueBits  // Store raw JIT value
+            domUndefined()))
+
+    // $bc_wasm_call(instanceId) -> result (SMI for i32, float for f64)
+    Js.Compile.Compile.registerDomBuiltin1 jit "bc_wasm_call"
+        (Js.Compile.Compile.DomUnaryDelegate(fun idBits ->
+            let idJv = Js.Value.Tagged.JsValue.FromBits(int32 idBits)
+            let id = if idJv.IsSmi then idJv.ToSmi() else 0
+            match wasmInstances.TryGetValue(id) with
+            | true, inst ->
+                try
+                    // Extract funcIdx from slot 0 (always an Smi)
+                    let slot0Jv = Js.Value.Tagged.JsValue.FromBits(int32 wasmCallArgs.[0])
+                    let funcIdx = if slot0Jv.IsSmi then slot0Jv.ToSmi() else 0
+                    wasmCallArgs.[0] <- int64 funcIdx  // Store as raw int for dispatch
+
+                    // Look up function type for param/return conversion
+                    let funcType = Map.tryFind funcIdx inst.FuncTypes
+
+                    // Convert args from JIT values to WASM values based on param types
+                    match funcType with
+                    | Some ft ->
+                        for i in 0..ft.Params.Length-1 do
+                            let rawBits = wasmCallArgs.[i+1]
+                            match ft.Params.[i] with
+                            | WasmEngine.Ast.F64 | WasmEngine.Ast.F32 ->
+                                // Float param: extract double from JIT value, store as IEEE 754 bits
+                                let d = Js.Compile.Compile.domValueToFloat64 rawBits
+                                wasmCallArgs.[i+1] <- System.BitConverter.DoubleToInt64Bits(d)
+                            | WasmEngine.Ast.I32 | WasmEngine.Ast.I64 ->
+                                // Integer param: extract int from JIT value
+                                let jv = Js.Value.Tagged.JsValue.FromBits(int32 rawBits)
+                                wasmCallArgs.[i+1] <- if jv.IsSmi then int64 (jv.ToSmi()) else 0L
+                    | None -> ()
+
+                    let result = WasmEngine.Compile.run inst.CompiledFunc Js.Runtime.Context.contextPtr
+
+                    // Convert result based on return type
+                    let returnsFloat =
+                        match funcType with
+                        | Some ft ->
+                            match ft.Results with
+                            | [WasmEngine.Ast.F64] | [WasmEngine.Ast.F32] -> true
+                            | _ -> false
+                        | None -> false
+                    if returnsFloat then
+                        let d = System.BitConverter.Int64BitsToDouble(result)
+                        Js.Compile.Compile.domFloat d
+                    else
+                        domInt (int result)
+                with ex ->
+                    eprintfn "[WASM] call failed: %s" ex.Message
+                    domInt 0
+            | false, _ -> domInt 0))
+
+    // $bc_wasm_export_count(instanceId) -> number of exported functions
+    Js.Compile.Compile.registerDomBuiltin1 jit "bc_wasm_export_count"
+        (Js.Compile.Compile.DomUnaryDelegate(fun idBits ->
+            let idJv = Js.Value.Tagged.JsValue.FromBits(int32 idBits)
+            let id = if idJv.IsSmi then idJv.ToSmi() else 0
+            match wasmInstances.TryGetValue(id) with
+            | true, inst -> domInt inst.Exports.Length
+            | false, _ -> domInt 0))
+
+    // $bc_wasm_export_name(instanceId, index) -> export name
+    Js.Compile.Compile.registerDomBuiltin2 jit "bc_wasm_export_name"
+        (Js.Compile.Compile.DomBinaryDelegate(fun idBits indexBits ->
+            let idJv = Js.Value.Tagged.JsValue.FromBits(int32 idBits)
+            let id = if idJv.IsSmi then idJv.ToSmi() else 0
+            let idxJv = Js.Value.Tagged.JsValue.FromBits(int32 indexBits)
+            let idx = if idxJv.IsSmi then idxJv.ToSmi() else 0
+            match wasmInstances.TryGetValue(id) with
+            | true, inst when idx >= 0 && idx < inst.Exports.Length ->
+                let (name, _) = inst.Exports.[idx]
+                domString name
+            | _ -> domString ""))
+
+    // $bc_wasm_export_idx(instanceId, index) -> funcIdx for that export
+    Js.Compile.Compile.registerDomBuiltin2 jit "bc_wasm_export_idx"
+        (Js.Compile.Compile.DomBinaryDelegate(fun idBits indexBits ->
+            let idJv = Js.Value.Tagged.JsValue.FromBits(int32 idBits)
+            let id = if idJv.IsSmi then idJv.ToSmi() else 0
+            let idxJv = Js.Value.Tagged.JsValue.FromBits(int32 indexBits)
+            let idx = if idxJv.IsSmi then idxJv.ToSmi() else 0
+            match wasmInstances.TryGetValue(id) with
+            | true, inst when idx >= 0 && idx < inst.Exports.Length ->
+                let (_, funcIdx) = inst.Exports.[idx]
+                domInt funcIdx
+            | _ -> domInt 0))
+
+    // $bc_register_global(name, value) -> undefined
+    // Sets property directly on globalThis without going through var hoisting
+    Js.Compile.Compile.registerDomBuiltin2 jit "bc_register_global"
+        (Js.Compile.Compile.DomBinaryDelegate(fun nameBits valueBits ->
+            let name = domValueToString nameBits
+            if name <> "" then
+                Js.Runtime.NetRuntime.setGlobalProperty name (int64 (int32 valueBits))
+            domUndefined()))
 
 // ============================================================================
 // IndexedDB simple builtins (delegate + JS prelude pattern)
@@ -1818,6 +2435,13 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: strin
                 let jit = Js.Program.ensureJitInitialized()
                 registerStorageTrampolines jit st orig
             | _ -> ""
+        // Register cookie trampolines for document.cookie
+        let cookieGlue =
+            match storage, origin with
+            | Some st, Some orig ->
+                let jit = Js.Program.ensureJitInitialized()
+                registerCookieTrampolines jit st orig
+            | _ -> ""
         // Register canvas trampolines (JIT code, survives heap reset)
         let jit = Js.Program.ensureJitInitialized()
         registerCanvasTrampolines jit handles
@@ -1827,6 +2451,19 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: strin
         | Some st, Some orig ->
             registerIdbTrampolines jit st orig
         | _ -> ()
+        // Register rect, timer, fetch, and computed style trampolines
+        registerRectTrampolines jit
+        registerTimerTrampolines jit
+        registerFetchTrampolines jit
+        registerWasmTrampolines jit
+        registerComputedStyleTrampoline jit
+        resetTimers()
+        resetFetches()
+        resetWasmInstances()
+        lastRectHandle <- -1
+        lastRectBox <- None
+        lastComputedHandle <- -1
+        lastComputedMap <- Map.empty
         // Debug: register $debug_log builtin for inspecting JS values
         Js.Compile.Compile.registerDomBuiltin1 jit "debug_log"
             (Js.Compile.Compile.DomUnaryDelegate(fun value ->
@@ -2664,7 +3301,12 @@ var __bridgeElementProto = {{
   scrollIntoView: function(_arg) {{}},
   getClientRects: function() {{ return [this.getBoundingClientRect()]; }},
   getBoundingClientRect: function() {{
-    return {{ top: 0, right: 0, bottom: 0, left: 0, width: 0, height: 0, x: 0, y: 0 }};
+    var h = this.__h || 0;
+    var x = $bridge_rect_x(h);
+    var y = $bridge_rect_y(h);
+    var w = $bridge_rect_w(h);
+    var ht = $bridge_rect_h(h);
+    return {{ left: x, top: y, right: x + w, bottom: y + ht, width: w, height: ht, x: x, y: y }};
   }},
   attachShadow: function(_init) {{
     return {{ host: this, mode: (_init && _init.mode) || "open", innerHTML: "" }};
@@ -2971,9 +3613,6 @@ __bridgeHTMLElementProto.blur = function() {{
   if (__bridgeActiveElement && __bridgeActiveElement.__h === this.__h) __bridgeActiveElement = null;
   return bridgeDispatchEvent(this, new Event("blur", {{ bubbles: false, cancelable: false, isTrusted: false }}));
 }};
-__bridgeHTMLElementProto.getBoundingClientRect = function() {{
-  return {{ top: 0, right: 0, bottom: 0, left: 0, width: 0, height: 0, x: 0, y: 0 }};
-}};
 Object.defineProperty(__bridgeHTMLElementProto, "hidden", {{
   get: function() {{ return $bridge_hasAttribute(this.__h, "hidden"); }},
   set: function(value) {{
@@ -3010,25 +3649,25 @@ Object.defineProperty(__bridgeHTMLElementProto, "lang", {{
   set: function(value) {{ $bridge_setAttribute(this.__h, "lang", value == null ? "" : "" + value); }}
 }});
 Object.defineProperty(__bridgeHTMLElementProto, "offsetWidth", {{
-  get: function() {{ return 0; }}
+  get: function() {{ return $bridge_rect_w(this.__h || 0); }}
 }});
 Object.defineProperty(__bridgeHTMLElementProto, "offsetHeight", {{
-  get: function() {{ return 0; }}
+  get: function() {{ return $bridge_rect_h(this.__h || 0); }}
 }});
 Object.defineProperty(__bridgeHTMLElementProto, "offsetLeft", {{
-  get: function() {{ return 0; }}
+  get: function() {{ return $bridge_rect_x(this.__h || 0); }}
 }});
 Object.defineProperty(__bridgeHTMLElementProto, "offsetTop", {{
-  get: function() {{ return 0; }}
+  get: function() {{ return $bridge_rect_y(this.__h || 0); }}
 }});
 Object.defineProperty(__bridgeHTMLElementProto, "offsetParent", {{
   get: function() {{ return null; }}
 }});
 Object.defineProperty(__bridgeHTMLElementProto, "scrollWidth", {{
-  get: function() {{ return 0; }}
+  get: function() {{ return $bridge_rect_w(this.__h || 0); }}
 }});
 Object.defineProperty(__bridgeHTMLElementProto, "scrollHeight", {{
-  get: function() {{ return 0; }}
+  get: function() {{ return $bridge_rect_h(this.__h || 0); }}
 }});
 Object.defineProperty(__bridgeHTMLElementProto, "scrollLeft", {{
   get: function() {{ return 0; }},
@@ -3039,10 +3678,10 @@ Object.defineProperty(__bridgeHTMLElementProto, "scrollTop", {{
   set: function(_v) {{}}
 }});
 Object.defineProperty(__bridgeHTMLElementProto, "clientWidth", {{
-  get: function() {{ return 0; }}
+  get: function() {{ return $bridge_rect_w(this.__h || 0); }}
 }});
 Object.defineProperty(__bridgeHTMLElementProto, "clientHeight", {{
-  get: function() {{ return 0; }}
+  get: function() {{ return $bridge_rect_h(this.__h || 0); }}
 }});
 var __bridgeHTMLDivElementProto = {{}};
 __bridgeHTMLDivElementProto.__proto__ = __bridgeHTMLElementProto;
@@ -4930,27 +5569,53 @@ window.navigator = {{
   languages: ["en-US", "en"]
 }};
 var __bridgeTimerId = 1;
-window.setTimeout = function(callback, _delay) {{
+var __timerCallbacks = {{}};
+var __timerIntervals = {{}};
+window.setTimeout = function(callback, delay) {{
+  if (typeof callback !== "function") return 0;
   var id = __bridgeTimerId;
   __bridgeTimerId = __bridgeTimerId + 1;
-  if (typeof callback === "function") callback();
+  __timerCallbacks[id] = callback;
+  $bc_timer_set(id, delay || 0, 0);
   return id;
 }};
-window.clearTimeout = function(_id) {{}};
-window.setInterval = function(callback, _delay) {{
+window.clearTimeout = function(id) {{
+  delete __timerCallbacks[id];
+  $bc_timer_clear(id);
+}};
+window.setInterval = function(callback, delay) {{
+  if (typeof callback !== "function") return 0;
   var id = __bridgeTimerId;
   __bridgeTimerId = __bridgeTimerId + 1;
-  if (typeof callback === "function") callback();
+  __timerCallbacks[id] = callback;
+  __timerIntervals[id] = 1;
+  $bc_timer_set(id, delay || 0, 1);
   return id;
 }};
-window.clearInterval = function(_id) {{}};
+window.clearInterval = function(id) {{
+  delete __timerCallbacks[id];
+  delete __timerIntervals[id];
+  $bc_timer_clear(id);
+}};
 window.requestAnimationFrame = function(callback) {{
+  if (typeof callback !== "function") return 0;
   var id = __bridgeTimerId;
   __bridgeTimerId = __bridgeTimerId + 1;
-  if (typeof callback === "function") callback(0);
+  __timerCallbacks[id] = callback;
+  $bc_timer_set(id, 0, 0);
   return id;
 }};
-window.cancelAnimationFrame = function(_id) {{}};
+window.cancelAnimationFrame = function(id) {{
+  delete __timerCallbacks[id];
+  $bc_timer_clear(id);
+}};
+function __timerFire(id) {{
+  var cb = __timerCallbacks[id];
+  if (cb) {{
+    if (!__timerIntervals[id]) delete __timerCallbacks[id];
+    try {{ cb(); }} catch(e) {{}}
+  }}
+}};
 window.location = {{
   href: "",
   protocol: "",
@@ -5083,15 +5748,283 @@ window.postMessage = function(_message, _targetOrigin) {{}};
 window.focus = function() {{}};
 window.blur = function() {{}};
 window.stop = function() {{}};
-window.fetch = function(_url, _options) {{
-  return undefined;
+var __nextFetchId = 1;
+var __fetchWaiting = {{}};
+window.fetch = function(url, options) {{
+  var id = __nextFetchId;
+  __nextFetchId = __nextFetchId + 1;
+  var thenQ = [];
+  var catchQ = [];
+  __fetchWaiting[id] = {{ thenQ: thenQ, catchQ: catchQ }};
+  var urlStr = typeof url === "string" ? url : "";
+  $bc_fetch_start(id, urlStr);
+  var thenable = {{
+    __url: urlStr,
+    then: function(cb, errCb) {{
+      thenQ[thenQ.length] = cb;
+      if (errCb) catchQ[catchQ.length] = errCb;
+      return thenable;
+    }},
+    catch: function(cb) {{
+      catchQ[catchQ.length] = cb;
+      return thenable;
+    }}
+  }};
+  return thenable;
 }};
+function __fetchDrain() {{
+  var id = $bc_fetch_poll();
+  while (id > 0) {{
+    var status = $bc_fetch_status(id);
+    var bodyText = $bc_fetch_body(id);
+    var entry = __fetchWaiting[id];
+    delete __fetchWaiting[id];
+    if (entry) {{
+      var ok = status >= 200 && status < 300;
+      var resp = {{
+        ok: ok,
+        status: status,
+        statusText: ok ? "OK" : "Error",
+        text: function() {{
+          var b = bodyText;
+          return {{ then: function(cb) {{ cb(b); return this; }}, catch: function() {{ return this; }} }};
+        }},
+        json: function() {{
+          var b = bodyText;
+          return {{ then: function(cb) {{ cb(JSON.parse(b)); return this; }}, catch: function() {{ return this; }} }};
+        }},
+        arrayBuffer: function() {{
+          var b = bodyText;
+          var arr = [];
+          for (var k = 0; k < b.length; k = k + 1) arr[k] = b.charCodeAt(k) & 255;
+          arr.buffer = arr;
+          return {{ then: function(cb) {{ cb(arr); return this; }}, catch: function() {{ return this; }} }};
+        }},
+        clone: function() {{ return resp; }}
+      }};
+      if (ok) {{
+        for (var i = 0; i < entry.thenQ.length; i = i + 1) {{
+          try {{ entry.thenQ[i](resp); }} catch(e) {{}}
+        }}
+      }} else {{
+        for (var j = 0; j < entry.catchQ.length; j = j + 1) {{
+          try {{ entry.catchQ[j](resp); }} catch(e) {{}}
+        }}
+      }}
+    }}
+    id = $bc_fetch_poll();
+  }}
+}};
+function XMLHttpRequest() {{
+  this.readyState = 0;
+  this.status = 0;
+  this.statusText = "";
+  this.responseText = "";
+  this.response = "";
+  this.responseType = "";
+  this.responseURL = "";
+  this.timeout = 0;
+  this.withCredentials = false;
+  this._method = "GET";
+  this._url = "";
+  this._async = true;
+  this._headers = {{}};
+  this._onreadystatechange = null;
+  this._onload = null;
+  this._onerror = null;
+  this._onloadend = null;
+  this._onprogress = null;
+  this._ontimeout = null;
+  this._listeners = {{}};
+  this.upload = {{ addEventListener: function() {{}} }};
+}}
+XMLHttpRequest.UNSENT = 0;
+XMLHttpRequest.OPENED = 1;
+XMLHttpRequest.HEADERS_RECEIVED = 2;
+XMLHttpRequest.LOADING = 3;
+XMLHttpRequest.DONE = 4;
+XMLHttpRequest.prototype.open = function(method, url, isAsync) {{
+  this._method = method || "GET";
+  this._url = typeof url === "string" ? url : "";
+  this._async = isAsync !== false;
+  this.readyState = 1;
+  this._fireRsc();
+}};
+XMLHttpRequest.prototype.setRequestHeader = function(name, value) {{
+  this._headers[name] = value;
+}};
+XMLHttpRequest.prototype.getResponseHeader = function(name) {{
+  if (name && name.toLowerCase() === "content-type") return "text/html";
+  return null;
+}};
+XMLHttpRequest.prototype.getAllResponseHeaders = function() {{
+  return "content-type: text/html\r\n";
+}};
+XMLHttpRequest.prototype.overrideMimeType = function(_mime) {{}};
+XMLHttpRequest.prototype.abort = function() {{
+  this.readyState = 0;
+}};
+XMLHttpRequest.prototype.addEventListener = function(type, fn) {{
+  if (!this._listeners[type]) this._listeners[type] = [];
+  this._listeners[type][this._listeners[type].length] = fn;
+}};
+XMLHttpRequest.prototype.removeEventListener = function(type, fn) {{
+  if (!this._listeners[type]) return;
+  var arr = this._listeners[type];
+  for (var i = 0; i < arr.length; i = i + 1) {{
+    if (arr[i] === fn) {{ arr.splice(i, 1); return; }}
+  }}
+}};
+XMLHttpRequest.prototype._fireRsc = function() {{
+  if (this._onreadystatechange) try {{ this._onreadystatechange(); }} catch(e) {{}}
+  var fns = this._listeners["readystatechange"];
+  if (fns) for (var i = 0; i < fns.length; i = i + 1) try {{ fns[i](); }} catch(e) {{}}
+}};
+XMLHttpRequest.prototype._fireEvent = function(name) {{
+  var prop = "_on" + name;
+  if (this[prop]) try {{ this[prop](); }} catch(e) {{}}
+  var fns = this._listeners[name];
+  if (fns) for (var i = 0; i < fns.length; i = i + 1) try {{ fns[i](); }} catch(e) {{}}
+}};
+XMLHttpRequest.prototype.send = function(_body) {{
+  var self = this;
+  var url = self._url;
+  fetch(url).then(function(resp) {{
+    self.status = resp.status;
+    self.statusText = resp.statusText;
+    self.responseURL = url;
+    self.readyState = 2;
+    self._fireRsc();
+    resp.text().then(function(txt) {{
+      self.responseText = txt;
+      self.response = txt;
+      self.readyState = 4;
+      self._fireRsc();
+      self._fireEvent("load");
+      self._fireEvent("loadend");
+    }});
+  }}).catch(function(err) {{
+    self.readyState = 4;
+    self.status = 0;
+    self._fireRsc();
+    self._fireEvent("error");
+    self._fireEvent("loadend");
+  }});
+}};
+Object.defineProperty(XMLHttpRequest.prototype, "onreadystatechange", {{
+  get: function() {{ return this._onreadystatechange; }},
+  set: function(v) {{ this._onreadystatechange = v; }}
+}});
+Object.defineProperty(XMLHttpRequest.prototype, "onload", {{
+  get: function() {{ return this._onload; }},
+  set: function(v) {{ this._onload = v; }}
+}});
+Object.defineProperty(XMLHttpRequest.prototype, "onerror", {{
+  get: function() {{ return this._onerror; }},
+  set: function(v) {{ this._onerror = v; }}
+}});
+Object.defineProperty(XMLHttpRequest.prototype, "onloadend", {{
+  get: function() {{ return this._onloadend; }},
+  set: function(v) {{ this._onloadend = v; }}
+}});
+Object.defineProperty(XMLHttpRequest.prototype, "onprogress", {{
+  get: function() {{ return this._onprogress; }},
+  set: function(v) {{ this._onprogress = v; }}
+}});
+Object.defineProperty(XMLHttpRequest.prototype, "ontimeout", {{
+  get: function() {{ return this._ontimeout; }},
+  set: function(v) {{ this._ontimeout = v; }}
+}});
+window.XMLHttpRequest = XMLHttpRequest;
 window.DOMParser = function DOMParser() {{
   this.parseFromString = function(str, type) {{ return document; }};
 }};
 window.XMLSerializer = function XMLSerializer() {{
   this.serializeToString = function(node) {{ return node && node.outerHTML ? node.outerHTML : ""; }};
 }};
+
+// WebAssembly API
+var WebAssembly = {{}};
+function __wasmBuildExports(instanceId) {{
+  var exports = {{}};
+  var count = $bc_wasm_export_count(instanceId);
+  for (var i = 0; i < count; i = i + 1) {{
+    var name = $bc_wasm_export_name(instanceId, i);
+    var funcIdx = $bc_wasm_export_idx(instanceId, i);
+    (function(fIdx) {{
+      exports[name] = function() {{
+        $bc_wasm_set_arg(0, fIdx);
+        for (var j = 0; j < arguments.length; j = j + 1) {{
+          $bc_wasm_set_arg(j + 1, arguments[j]);
+        }}
+        return $bc_wasm_call(instanceId);
+      }};
+    }})(funcIdx);
+  }}
+  return exports;
+}}
+function __wasmPushBytes(bytes) {{
+  var len = bytes.length || 0;
+  for (var i = 0; i < len; i = i + 1) {{
+    $bc_wasm_push_byte((bytes[i] || 0) & 255);
+  }}
+  return $bc_wasm_compile();
+}}
+WebAssembly.instantiate = function(source, importObject) {{
+  var instanceId = __wasmPushBytes(source);
+  if (instanceId > 0) {{
+    var exports = __wasmBuildExports(instanceId);
+    var inst = {{ exports: exports }};
+    var result = {{ module: {{}}, instance: inst }};
+    return {{ then: function(cb) {{ if (cb) try {{ cb(result); }} catch(e) {{}} return this; }}, catch: function() {{ return this; }} }};
+  }} else {{
+    var err = {{ message: "WASM compilation failed" }};
+    return {{ then: function() {{ return this; }}, catch: function(cb) {{ if (cb) try {{ cb(err); }} catch(e) {{}} return this; }} }};
+  }}
+}};
+WebAssembly.instantiateStreaming = function(fetchPromise, importObject) {{
+  var url = fetchPromise && fetchPromise.__url ? fetchPromise.__url : "";
+  if (!url) {{
+    return {{ then: function() {{ return this; }}, catch: function(cb) {{ if (cb) try {{ cb({{ message: "No URL" }}); }} catch(e) {{}} return this; }} }};
+  }}
+  var instanceId = $bc_wasm_instantiate(url);
+  if (instanceId > 0) {{
+    var exports = __wasmBuildExports(instanceId);
+    var inst = {{ exports: exports }};
+    var result = {{ module: {{}}, instance: inst }};
+    return {{ then: function(cb) {{ if (cb) try {{ cb(result); }} catch(e) {{}} return this; }}, catch: function() {{ return this; }} }};
+  }} else {{
+    var err = {{ message: "WASM streaming compilation failed" }};
+    return {{ then: function() {{ return this; }}, catch: function(cb) {{ if (cb) try {{ cb(err); }} catch(e) {{}} return this; }} }};
+  }}
+}};
+WebAssembly.compile = function(source) {{
+  return {{ then: function(cb) {{ if (cb) try {{ cb(source); }} catch(e) {{}} return this; }}, catch: function() {{ return this; }} }};
+}};
+WebAssembly.compileStreaming = function(fetchPromise) {{
+  return WebAssembly.compile(null);
+}};
+WebAssembly.validate = function(source) {{ return true; }};
+WebAssembly.Module = function WasmModule(bytes) {{ this.__bytes = bytes; }};
+WebAssembly.Instance = function WasmInstance(module, importObject) {{
+  var instanceId = __wasmPushBytes(module.__bytes || module);
+  this.exports = instanceId > 0 ? __wasmBuildExports(instanceId) : {{}};
+}};
+WebAssembly.Memory = function WasmMemory(descriptor) {{
+  this.buffer = new ArrayBuffer((descriptor && descriptor.initial || 1) * 65536);
+  this.grow = function(delta) {{ return 0; }};
+}};
+WebAssembly.Table = function WasmTable(descriptor) {{
+  this.length = (descriptor && descriptor.initial) || 0;
+  this.get = function(idx) {{ return null; }};
+  this.set = function(idx, value) {{}};
+  this.grow = function(delta) {{ return this.length; }};
+}};
+WebAssembly.CompileError = function CompileError(msg) {{ this.message = msg; this.name = "CompileError"; }};
+WebAssembly.LinkError = function LinkError(msg) {{ this.message = msg; this.name = "LinkError"; }};
+WebAssembly.RuntimeError = function RuntimeError(msg) {{ this.message = msg; this.name = "RuntimeError"; }};
+window.WebAssembly = WebAssembly;
+
 function __BridgeURL(urlStr, base) {{
   var full = "" + urlStr;
   if (base !== undefined) {{
@@ -5147,6 +6080,59 @@ window.URLSearchParams = function URLSearchParams(_init) {{
   this.toString = function() {{ return ""; }};
   this.sort = function() {{}};
 }};
+function __TypedArray(source) {{
+  if (typeof source === "number") {{
+    for (var __ti = 0; __ti < source; __ti = __ti + 1) this[__ti] = 0;
+    this.length = source;
+  }} else if (source && source.length !== undefined) {{
+    for (var __ti = 0; __ti < source.length; __ti = __ti + 1) this[__ti] = (source[__ti] || 0) & 0xff;
+    this.length = source.length;
+  }} else {{ this.length = 0; }}
+  this.buffer = this;
+  this.byteLength = this.length;
+  this.byteOffset = 0;
+  this.set = function(arr, off) {{
+    off = off || 0;
+    for (var __si = 0; __si < arr.length; __si = __si + 1) this[off + __si] = arr[__si];
+  }};
+  this.slice = function(start, end) {{
+    if (end === undefined) end = this.length;
+    var r = new __TypedArray(end - start);
+    for (var __si = 0; __si < r.length; __si = __si + 1) r[__si] = this[start + __si];
+    return r;
+  }};
+  this.subarray = this.slice;
+}}
+var Uint8Array = __TypedArray;
+var Int8Array = __TypedArray;
+var Uint16Array = __TypedArray;
+var Int16Array = __TypedArray;
+var Uint32Array = __TypedArray;
+var Int32Array = __TypedArray;
+var Float32Array = __TypedArray;
+var Float64Array = __TypedArray;
+var Uint8ClampedArray = __TypedArray;
+window.Uint8Array = __TypedArray;
+window.Int8Array = __TypedArray;
+window.Uint16Array = __TypedArray;
+window.Int16Array = __TypedArray;
+window.Uint32Array = __TypedArray;
+window.Int32Array = __TypedArray;
+window.Float32Array = __TypedArray;
+window.Float64Array = __TypedArray;
+window.Uint8ClampedArray = __TypedArray;
+var ArrayBuffer = function(len) {{ this.byteLength = len || 0; }};
+window.ArrayBuffer = ArrayBuffer;
+var DataView = function(buf) {{
+  this.buffer = buf;
+  this.getUint8 = function(off) {{ return 0; }};
+  this.setUint8 = function(off, v) {{}};
+  this.getUint16 = function(off) {{ return 0; }};
+  this.getUint32 = function(off) {{ return 0; }};
+  this.getFloat32 = function(off) {{ return 0; }};
+  this.getFloat64 = function(off) {{ return 0; }};
+}};
+window.DataView = DataView;
 window.TextEncoder = function TextEncoder() {{
   this.encoding = "utf-8";
   this.encode = function(str) {{ return []; }};
@@ -5165,68 +6151,10 @@ window.AbortController = function AbortController() {{
 window.AbortSignal = {{ abort: function(_r) {{ return {{ aborted: true, reason: _r || "AbortError" }}; }}, timeout: function(_ms) {{ return {{ aborted: false }}; }} }};
 window.getComputedStyle = function(el) {{
   if (!el || !el.__h) return {{ getPropertyValue: function(_n) {{ return ""; }}, length: 0, item: function(_i) {{ return ""; }} }};
-  var tag = ($bridge_getTagName(el.__h) || "").toLowerCase();
-  var __csDefaults = {{}};
-  if (tag === "div" || tag === "p" || tag === "h1" || tag === "h2" || tag === "h3" || tag === "h4" || tag === "h5" || tag === "h6" ||
-      tag === "ul" || tag === "ol" || tag === "li" || tag === "pre" || tag === "blockquote" || tag === "form" || tag === "hr" ||
-      tag === "table" || tag === "header" || tag === "footer" || tag === "main" || tag === "section" || tag === "article" ||
-      tag === "nav" || tag === "aside" || tag === "figure" || tag === "figcaption" || tag === "details" || tag === "summary") {{
-    __csDefaults["display"] = "block";
-  }} else if (tag === "span" || tag === "a" || tag === "em" || tag === "strong" || tag === "b" || tag === "i" || tag === "u" ||
-             tag === "code" || tag === "small" || tag === "sub" || tag === "sup" || tag === "label" || tag === "abbr" || tag === "cite") {{
-    __csDefaults["display"] = "inline";
-  }} else if (tag === "img" || tag === "input" || tag === "textarea" || tag === "select" || tag === "button" ||
-             tag === "canvas" || tag === "video" || tag === "audio" || tag === "iframe") {{
-    __csDefaults["display"] = "inline-block";
-  }} else if (tag === "td" || tag === "th") {{
-    __csDefaults["display"] = "table-cell";
-  }} else if (tag === "tr") {{
-    __csDefaults["display"] = "table-row";
-  }} else if (tag === "thead" || tag === "tbody" || tag === "tfoot") {{
-    __csDefaults["display"] = "table-row-group";
-  }} else if (tag === "br") {{
-    __csDefaults["display"] = "inline";
-  }} else {{
-    __csDefaults["display"] = "inline";
-  }}
-  __csDefaults["visibility"] = "visible";
-  __csDefaults["opacity"] = "1";
-  __csDefaults["position"] = "static";
-  __csDefaults["overflow"] = "visible";
-  __csDefaults["box-sizing"] = "content-box";
-  __csDefaults["float"] = "none";
-  __csDefaults["clear"] = "none";
-  __csDefaults["cursor"] = "auto";
-  __csDefaults["pointer-events"] = "auto";
-  __csDefaults["font-style"] = "normal";
-  __csDefaults["font-weight"] = "400";
-  __csDefaults["text-align"] = "start";
-  __csDefaults["text-decoration"] = "none";
-  __csDefaults["text-transform"] = "none";
-  __csDefaults["white-space"] = "normal";
-  __csDefaults["vertical-align"] = "baseline";
-  __csDefaults["color"] = "rgb(0, 0, 0)";
-  __csDefaults["background-color"] = "rgba(0, 0, 0, 0)";
+  var h = el.__h;
   var csObj = {{
     getPropertyValue: function(name) {{
-      var styleText = $bridge_getAttribute(el.__h, "style");
-      if (styleText !== null) {{
-        var text = ("" + styleText).toLowerCase();
-        var needle = ("" + name).toLowerCase();
-        var parts = text.split(";");
-        var i = 0;
-        while (i < parts.length) {{
-          var p = parts[i];
-          var k = p.indexOf(":");
-          if (k > 0) {{
-            var key = p.slice(0, k).trim();
-            if (key === needle) return p.slice(k + 1).trim();
-          }}
-          i = i + 1;
-        }}
-      }}
-      var def = __csDefaults[("" + name).toLowerCase()];
-      return def !== undefined ? def : "";
+      return $bc_computed_style(h, "" + name) || "";
     }},
     length: 0,
     item: function(_i) {{ return ""; }}
@@ -5382,6 +6310,9 @@ function __bridgeDispatchHostFocusEvent(handle, type) {{
 
 // Storage bridge accessor glue (generated by BridgeClass)
 {storageGlue}
+
+// Cookie bridge glue
+{cookieGlue}
 
 // IndexedDB bridge — simple builtins wrapped by JS prototypes
 var __idbPending = [];
@@ -5613,8 +6544,56 @@ if (typeof window !== "undefined") {{
   window.IDBKeyRange = IDBKeyRange;
 }}
 
+// ---- postMessage / MessageEvent ----
+function MessageEvent(type, init) {{
+  this.type = type;
+  this.data = init && init.data !== undefined ? init.data : null;
+  this.origin = init && init.origin !== undefined ? init.origin : "";
+  this.source = init && init.source !== undefined ? init.source : null;
+  this.lastEventId = "";
+  this.ports = [];
+  this.bubbles = false;
+  this.cancelable = false;
+  this.defaultPrevented = false;
+  this.timeStamp = 0;
+}}
+MessageEvent.prototype.preventDefault = function() {{ this.defaultPrevented = true; }};
+MessageEvent.prototype.stopPropagation = function() {{}};
+MessageEvent.prototype.stopImmediatePropagation = function() {{}};
+
+var __pmPending = [];
+var __pmPendingLen = 0;
+
+window.postMessage = function(message, targetOrigin) {{
+  var ev = new MessageEvent("message", {{
+    data: message,
+    origin: window.location ? window.location.origin : "",
+    source: window
+  }});
+  __pmPending[__pmPendingLen] = ev;
+  __pmPendingLen = __pmPendingLen + 1;
+}};
+
+function __postMessageDrain() {{
+  while (__pmPendingLen > 0) {{
+    var batch = __pmPending;
+    var batchLen = __pmPendingLen;
+    __pmPending = [];
+    __pmPendingLen = 0;
+    for (var i = 0; i < batchLen; i = i + 1) {{
+      bridgeDispatchEvent(window, batch[i]);
+    }}
+  }}
+}}
+
+window.MessageEvent = MessageEvent;
+
 // Fire any pending IDB callbacks before DOM events
 try {{ __idbDrain(); }} catch (_eIdb) {{}}
+// Fire any pending postMessages
+try {{ __postMessageDrain(); }} catch (_ePm) {{}}
+// Fire any completed fetch callbacks
+try {{ __fetchDrain(); }} catch (_eF) {{}}
 
 // Fire DOMContentLoaded on document
 try {{
@@ -5625,6 +6604,8 @@ try {{
   bridgeDispatchEvent(window, new Event("load", {{ bubbles: false, cancelable: false }}));
 }} catch (_eLoad) {{}}
 """
+            // Make handle table available for builtins (e.g. $bc_computed_style)
+            currentHandleTable <- Some handles
             // Reset JS heap and shape table to post-prelude state.
             // This prevents shape table OOM from accumulating 900+ shapes per navigation.
             Js.Program.resetForNavigation()
@@ -5633,20 +6614,27 @@ try {{
                 try
                     let result = Js.Program.runWithBuiltinAccess script
                     Browser.NativeBridge.processMessages region handles |> ignore
-                    // Fire pending IDB callbacks after each script turn.
+                    // Fire pending IDB callbacks + postMessage after each script turn.
                     // __idbDrain walks __idbPending array, fires onsuccess/onerror.
-                    // Callbacks may queue more requests, so loop until quiescent.
+                    // __postMessageDrain fires queued postMessage events.
+                    // Callbacks may queue more work, so loop until quiescent.
                     try
-                        let mutable idbRounds = 0
+                        let mutable rounds = 0
                         let mutable keepFiring = true
-                        while keepFiring && idbRounds < 20 do
-                            idbRounds <- idbRounds + 1
-                            Js.Program.runWithBuiltinAccess "__idbDrain();" |> ignore
+                        while keepFiring && rounds < 20 do
+                            rounds <- rounds + 1
+                            checkCompletedFetches() |> ignore
+                            Js.Program.runWithBuiltinAccess "__idbDrain(); __postMessageDrain(); __fetchDrain();" |> ignore
                             Browser.NativeBridge.processMessages region handles |> ignore
                             // Check if new callbacks were queued during firing
-                            let pendingLen = Js.Runtime.NetRuntime.getGlobalProperty "__idbPendingLen"
-                            let pending = Js.Value.Tagged.JsValue.FromBits(int32 pendingLen)
-                            if pending.IsSmi && pending.ToSmi() <= 0 then
+                            let idbPendingLen = Js.Runtime.NetRuntime.getGlobalProperty "__idbPendingLen"
+                            let idbPending = Js.Value.Tagged.JsValue.FromBits(int32 idbPendingLen)
+                            let pmPendingLen = Js.Runtime.NetRuntime.getGlobalProperty "__pmPendingLen"
+                            let pmPending = Js.Value.Tagged.JsValue.FromBits(int32 pmPendingLen)
+                            let idbDone = idbPending.IsSmi && idbPending.ToSmi() <= 0
+                            let pmDone = pmPending.IsSmi && pmPending.ToSmi() <= 0
+                            let fetchDone = not (hasPendingFetches())
+                            if idbDone && pmDone && fetchDone then
                                 keepFiring <- false
                     with _ -> ()
                     Browser.NativeBridge.processMessages region handles |> ignore

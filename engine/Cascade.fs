@@ -1594,7 +1594,7 @@ let computeStyle (cascaded: Map<string, Value>) (parentStyle: Map<string, Value>
     style
 
 /// Convert a CSS Value to its string representation for var() substitution
-let private valueToString (v: Value) : string =
+let valueToString (v: Value) : string =
     match v with
     | Keyword s -> s
     | Length (n, u) -> sprintf "%g%s" n u

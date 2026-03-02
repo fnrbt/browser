@@ -1,0 +1,27 @@
+<html>
+<head>
+<style>
+  .red { color: red; }
+  #box { display: flex; background-color: blue; }
+  p { font-size: 20px; }
+</style>
+</head>
+<body>
+<div id="box" class="red"><p id="inner">Hello</p></div>
+<div id="result"></div>
+<script>
+  var box = document.getElementById("box");
+  var inner = document.getElementById("inner");
+  var cs = window.getComputedStyle(box);
+  var results = [];
+  results.push("display=" + cs.display);
+  results.push("bg=" + cs.backgroundColor);
+  results.push("color=" + cs.color);
+  var ics = window.getComputedStyle(inner);
+  results.push("p-font=" + ics.fontSize);
+  results.push("p-color=" + ics.color);
+  document.getElementById("result").textContent = results.join("; ");
+  document.title = results.join("; ");
+</script>
+</body>
+</html>

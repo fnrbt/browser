@@ -66,19 +66,10 @@ module NavigationHistory =
     let canGoForward (h: NavigationHistory) : bool = not h.ForwardStack.IsEmpty
 
 // =============================================================================
-// Browser state
+// Per-tab state
 // =============================================================================
 
-type BrowserState = {
-    Chrome: ChromeState
-    mutable Width: int
-    mutable Height: int
-    mutable UILayout: LayoutNode option
-    mutable LastUiHover: (bool -> unit) option
-    ContentScrollX: Signal<float>
-    ContentScrollY: Signal<float>
-    mutable LastMouse: float * float
-    // Live content pipeline state
+type TabState = {
     mutable DomRoot: Browser.MutableDom.DomNode option
     mutable Stylesheet: Browser.CssParser.StyleSheet
     mutable LayoutRoot: Browser.IncrementalLayout.MLayoutBox option
@@ -94,29 +85,13 @@ type BrowserState = {
     mutable PdfViewer: PdfViewer.ViewerState option
     mutable PdfFilename: string option
     mutable FormValues: Map<Browser.MutableDom.NodeId, string>
-    mutable Callbacks: ChromeCallbacks
-    // Keyboard modifier state
-    mutable ShiftDown: bool
-    mutable CtrlDown: bool
-    // Zoom
-    mutable ZoomLevel: float
-    // Status bar
-    HoveredLink: Signal<string>
-    // Adblock engine
-    mutable Adblock: Browser.AdblockEngine.AdblockState option
-    // Storage engine
-    mutable Storage: Storage.StorageEngine.StorageEngine option
+    ContentScrollX: Signal<float>
+    ContentScrollY: Signal<float>
+    // Per-tab bridge state (IDB handles, session storage, canvas state)
+    mutable BridgeState: BrowserDomBridge.BridgeTabState
 }
 
-let private createBrowserState width height = {
-    Chrome = createChromeState()
-    Width = width
-    Height = height
-    UILayout = None
-    LastUiHover = None
-    ContentScrollX = signal 0.0
-    ContentScrollY = signal 0.0
-    LastMouse = (0.0, 0.0)
+let private createTabState () : TabState = {
     DomRoot = None
     Stylesheet = Browser.CssParser.parse ""
     LayoutRoot = None
@@ -132,14 +107,64 @@ let private createBrowserState width height = {
     PdfViewer = None
     PdfFilename = None
     FormValues = Map.empty
-    Callbacks = defaultCallbacks
-    ShiftDown = false
-    CtrlDown = false
-    ZoomLevel = 1.0
-    HoveredLink = signal ""
-    Adblock = None
-    Storage = None
+    ContentScrollX = signal 0.0
+    ContentScrollY = signal 0.0
+    BridgeState = BrowserDomBridge.freshBridgeState()
 }
+
+// =============================================================================
+// Browser state
+// =============================================================================
+
+type BrowserState = {
+    Chrome: ChromeState
+    mutable Width: int
+    mutable Height: int
+    mutable UILayout: LayoutNode option
+    mutable LastUiHover: (bool -> unit) option
+    mutable LastMouse: float * float
+    mutable Callbacks: ChromeCallbacks
+    // Keyboard modifier state
+    mutable ShiftDown: bool
+    mutable CtrlDown: bool
+    // Zoom
+    mutable ZoomLevel: float
+    // Status bar
+    HoveredLink: Signal<string>
+    // Adblock engine
+    mutable Adblock: Browser.AdblockEngine.AdblockState option
+    // Storage engine
+    mutable Storage: Storage.StorageEngine.StorageEngine option
+    // Tab management
+    mutable Tabs: Map<int, TabState>
+    mutable ActiveTabId: int
+    mutable NextTabId: int
+}
+
+/// Get the active tab state
+let inline private getActiveTab (state: BrowserState) : TabState =
+    state.Tabs.[state.ActiveTabId]
+
+let private createBrowserState width height =
+    let tab0 = createTabState()
+    {
+        Chrome = createChromeState()
+        Width = width
+        Height = height
+        UILayout = None
+        LastUiHover = None
+        LastMouse = (0.0, 0.0)
+        Callbacks = defaultCallbacks
+        ShiftDown = false
+        CtrlDown = false
+        ZoomLevel = 1.0
+        HoveredLink = signal ""
+        Adblock = None
+        Storage = None
+        Tabs = Map.ofList [ (0, tab0) ]
+        ActiveTabId = 0
+        NextTabId = 1
+    }
 
 // =============================================================================
 // Helpers
@@ -259,30 +284,20 @@ let private resolveCssUrls (cssBaseUrl: string) (cssText: string) : string =
 
 /// Parse HTML and set up live DOM + stylesheet
 let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
+    let tab = getActiveTab state
     try
         BrowserDomBridge.clearDomBridgeHandlers ()
-        state.PageJsBridge <- None
-        state.FocusedHandle <- None
-        state.PdfViewer <- None
-        state.PdfFilename <- None
+        BrowserDomBridge.setLayoutContext None None
+        tab.PageJsBridge <- None
+        tab.FocusedHandle <- None
+        tab.PdfViewer <- None
+        tab.PdfFilename <- None
         let inlineScripts = BrowserDomBridge.extractInlineScripts html
         if System.Environment.GetEnvironmentVariable("JS_BRIDGE_DEBUG") = "1" then
             eprintfn "[js-bridge] inline scripts found: %d" inlineScripts.Length
         let dom = Browser.HtmlParser.parse html
         let factory = Browser.MutableDom.createFactory()
         let mutableRoot = Browser.MutableDom.fromDomNode factory dom
-
-        if not inlineScripts.IsEmpty then
-            // Initialize storage engine lazily
-            if state.Storage.IsNone then
-                state.Storage <- Some (Storage.StorageEngine.init())
-            // Extract origin from URL
-            let pageOrigin =
-                try
-                    let uri = System.Uri(baseUrl)
-                    sprintf "%s://%s" uri.Scheme uri.Authority
-                with _ -> "file://"
-            state.PageJsBridge <- BrowserDomBridge.applyInlineScripts mutableRoot inlineScripts (Some state.Storage.Value) (Some pageOrigin)
 
         // Resolve relative URLs in the DOM
         if baseUrl <> "" then
@@ -313,56 +328,72 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
 
         // Cascade: default < external < inline
         let combinedCss = defaultCss + "\n" + externalCss + "\n" + inlineCss
-        state.CurrentCss <- externalCss + "\n" + inlineCss
+        tab.CurrentCss <- externalCss + "\n" + inlineCss
         let stylesheet = Browser.CssParser.parse combinedCss
+
+        tab.DomRoot <- Some mutableRoot
+        tab.Stylesheet <- stylesheet
+        BrowserDomBridge.setStyleContext stylesheet (Some mutableRoot)
 
         // Register nodes for hit testing
         Browser.Interactive.clearRegistry()
         Browser.Interactive.registerNode mutableRoot
 
-        state.DomRoot <- Some mutableRoot
-        state.Stylesheet <- stylesheet
-        state.FormValues <- Map.empty
-        state.LayoutCache <- Map.empty
-        state.LayoutRoot <- None
-        state.ContentScrollX.Value <- 0.0
-        state.ContentScrollY.Value <- 0.0
-        state.ContentDirty <- true
-        state.CurrentHtml <- html
+        if not inlineScripts.IsEmpty then
+            // Initialize storage engine lazily
+            if state.Storage.IsNone then
+                state.Storage <- Some (Storage.StorageEngine.init())
+                // Wire cookie jar into HTTP layer
+                Browser.HttpFetch.cookieJar <- Some (Storage.StorageEngine.getCookieJar state.Storage.Value)
+            // Extract origin from URL
+            let pageOrigin =
+                try
+                    let uri = System.Uri(baseUrl)
+                    sprintf "%s://%s" uri.Scheme uri.Authority
+                with _ -> "file://"
+            tab.PageJsBridge <- BrowserDomBridge.applyInlineScripts mutableRoot inlineScripts (Some state.Storage.Value) (Some pageOrigin)
+        tab.FormValues <- Map.empty
+        tab.LayoutCache <- Map.empty
+        tab.LayoutRoot <- None
+        tab.ContentScrollX.Value <- 0.0
+        tab.ContentScrollY.Value <- 0.0
+        tab.ContentDirty <- true
+        tab.CurrentHtml <- html
         Browser.Selection.clearSelection ()
         Browser.Selection.clearEditFocus ()
     with ex ->
         BrowserDomBridge.clearDomBridgeHandlers ()
-        state.PageJsBridge <- None
-        state.FocusedHandle <- None
-        state.PdfViewer <- None
-        state.PdfFilename <- None
-        state.FormValues <- Map.empty
+        tab.PageJsBridge <- None
+        tab.FocusedHandle <- None
+        tab.PdfViewer <- None
+        tab.PdfFilename <- None
+        tab.FormValues <- Map.empty
         eprintfn "HTML parse error: %s" ex.Message
 
 let private loadPdfContent (state: BrowserState) (url: string) (bytes: byte[]) =
+    let tab = getActiveTab state
     try
         BrowserDomBridge.clearDomBridgeHandlers ()
-        state.PageJsBridge <- None
-        state.FocusedHandle <- None
-        state.DomRoot <- None
-        state.LayoutRoot <- None
-        state.LayoutCache <- Map.empty
-        state.ContentCmds <- []
-        state.ContentHeight <- 0.0
-        state.CurrentHtml <- ""
-        state.CurrentCss <- ""
-        state.ContentScrollX.Value <- 0.0
-        state.ContentScrollY.Value <- 0.0
-        state.FormValues <- Map.empty
+        tab.PageJsBridge <- None
+        tab.FocusedHandle <- None
+        tab.DomRoot <- None
+        tab.LayoutRoot <- None
+        tab.LayoutCache <- Map.empty
+        tab.ContentCmds <- []
+        tab.ContentHeight <- 0.0
+        tab.CurrentHtml <- ""
+        tab.CurrentCss <- ""
+        tab.ContentScrollX.Value <- 0.0
+        tab.ContentScrollY.Value <- 0.0
+        tab.FormValues <- Map.empty
         let doc = Pdf.openData bytes
-        state.PdfViewer <- Some (PdfViewer.createState doc)
-        state.PdfFilename <-
+        tab.PdfViewer <- Some (PdfViewer.createState doc)
+        tab.PdfFilename <-
             try
                 Some (IO.Path.GetFileName(System.Uri(url).LocalPath))
             with _ ->
                 Some (IO.Path.GetFileName(url))
-        state.ContentDirty <- false
+        tab.ContentDirty <- false
     with ex ->
         eprintfn "PDF load error: %s" ex.Message
         let fallback = "<html><body><h1>Failed to load PDF</h1><p>" + ex.Message + "</p></body></html>"
@@ -370,35 +401,41 @@ let private loadPdfContent (state: BrowserState) (url: string) (bytes: byte[]) =
 
 /// Re-layout and re-paint content
 let private updateContent (state: BrowserState) (width: int) (height: int) =
-    match state.PdfViewer, state.DomRoot with
+    let tab = getActiveTab state
+    match tab.PdfViewer, tab.DomRoot with
     | Some viewer, _ ->
         viewer.ViewportWidth.Value <- float width
         viewer.ViewportHeight.Value <- float height
-        state.ContentDirty <- false
+        tab.ContentDirty <- false
     | None, None -> ()
     | None, Some domRoot ->
         // Clear dirty flag BEFORE rendering so events arriving during paint re-set it
-        state.ContentDirty <- false
+        tab.ContentDirty <- false
         try
             let ctx = Browser.Units.Context.defaults
             let stats = Browser.IncrementalLayout.createStats()
             let layoutWidth = float width / state.ZoomLevel
             let (layoutBox, newCache) =
                 Browser.IncrementalLayout.layoutRoot
-                    domRoot layoutWidth (float height) state.Stylesheet ctx state.LayoutCache stats
-            state.LayoutRoot <- Some layoutBox
-            state.LayoutCache <- newCache
-            state.ContentHeight <- layoutBox.height
+                    domRoot layoutWidth (float height) tab.Stylesheet ctx tab.LayoutCache stats
+            tab.LayoutRoot <- Some layoutBox
+            tab.LayoutCache <- newCache
+            tab.ContentHeight <- layoutBox.height
+
+            // Update layout context for getBoundingClientRect / offset dimensions
+            let handles = tab.PageJsBridge |> Option.map (fun b -> b.Handles)
+            BrowserDomBridge.setLayoutContext (Some layoutBox) handles
+            BrowserDomBridge.setStyleContext tab.Stylesheet tab.DomRoot
 
             Browser.Selection.setDomRoot domRoot
-            Browser.Paint.setFormValues state.FormValues
+            Browser.Paint.setFormValues tab.FormValues
             Browser.Paint.setCanvasFramebuffers (Some (App.BrowserDomBridge.getCanvasFramebuffers()))
             let ops = Browser.Paint.paint layoutBox
-            state.ContentCmds <- Browser.RendererBackend.translate ops
+            tab.ContentCmds <- Browser.RendererBackend.translate ops
         with ex ->
             eprintfn "HTML render error: %s" ex.Message
             let font = font()
-            state.ContentCmds <- [ DrawGlyphs(vec2 20.0 40.0, Text.layout font 16.0 (sprintf "Render error: %s" ex.Message), Solid Color.red) ]
+            tab.ContentCmds <- [ DrawGlyphs(vec2 20.0 40.0, Text.layout font 16.0 (sprintf "Render error: %s" ex.Message), Solid Color.red) ]
 
 /// Render simple HTML content to DrawOps, then translate to Cmds (for --render)
 let private renderHtmlContent (html: string) (width: int) (height: int) : Cmd list =
@@ -464,38 +501,43 @@ let private isPdfContent (url: string) (contentType: string option) (bytes: byte
     ctIsPdf || urlIsPdf || bytesArePdf
 
 let private refreshInteractiveTree (state: BrowserState) =
-    match state.DomRoot with
+    let tab = getActiveTab state
+    match tab.DomRoot with
     | Some domRoot ->
         Browser.Interactive.clearRegistry()
         Browser.Interactive.registerNode domRoot
     | None -> ()
 
 let private markBridgeMutation (state: BrowserState) =
+    let tab = getActiveTab state
     refreshInteractiveTree state
-    state.LayoutCache <- Map.empty
-    state.ContentDirty <- true
+    tab.LayoutCache <- Map.empty
+    tab.ContentDirty <- true
 
 let private dispatchClickToJs (state: BrowserState) (targetNode: Browser.MutableDom.DomNode) (x: float) (y: float) : bool option =
-    match state.PageJsBridge with
+    let tab = getActiveTab state
+    match tab.PageJsBridge with
     | None -> None
     | Some bridge ->
         BrowserDomBridge.dispatchClickToJs bridge targetNode x y (fun () -> markBridgeMutation state)
 
 let private dispatchKeyToJs (state: BrowserState) (eventType: string) (key: string) (ctrlDown: bool) (shiftDown: bool) : bool option =
-    match state.PageJsBridge with
+    let tab = getActiveTab state
+    match tab.PageJsBridge with
     | None -> None
     | Some _ ->
         BrowserDomBridge.dispatchKeyToJs eventType key ctrlDown shiftDown (fun () ->
-            state.LayoutCache <- Map.empty
-            state.ContentDirty <- true)
+            tab.LayoutCache <- Map.empty
+            tab.ContentDirty <- true)
 
 let private dispatchSimpleEventToJs (state: BrowserState) (targetNode: Browser.MutableDom.DomNode) (eventType: string) =
-    match state.PageJsBridge with
+    let tab = getActiveTab state
+    match tab.PageJsBridge with
     | None -> ()
     | Some bridge ->
         ignore (BrowserDomBridge.dispatchHostEventToJs bridge targetNode eventType true false (fun () ->
-            state.LayoutCache <- Map.empty
-            state.ContentDirty <- true))
+            tab.LayoutCache <- Map.empty
+            tab.ContentDirty <- true))
 
 let private isFocusableNode (node: Browser.MutableDom.DomNode) : bool =
     match node.kind with
@@ -522,7 +564,8 @@ let private isTextInput (nodeId: Browser.MutableDom.NodeId) : bool =
     | None -> false
 
 let private getFormValue (state: BrowserState) (nodeId: Browser.MutableDom.NodeId) : string =
-    match Map.tryFind nodeId state.FormValues with
+    let tab = getActiveTab state
+    match Map.tryFind nodeId tab.FormValues with
     | Some value -> value
     | None ->
         match Browser.Interactive.getNodeById nodeId with
@@ -530,7 +573,8 @@ let private getFormValue (state: BrowserState) (nodeId: Browser.MutableDom.NodeI
         | None -> ""
 
 let private setFormValue (state: BrowserState) (nodeId: Browser.MutableDom.NodeId) (value: string) =
-    state.FormValues <- Map.add nodeId value state.FormValues
+    let tab = getActiveTab state
+    tab.FormValues <- Map.add nodeId value tab.FormValues
     match Browser.Interactive.getNodeById nodeId with
     | Some node ->
         Browser.MutableDom.setAttribute node "value" value
@@ -544,7 +588,8 @@ let private tryFindLayoutBoxByNodeId (layoutRoot: Browser.IncrementalLayout.MLay
     walk layoutRoot
 
 let private setInputCaretFromClick (state: BrowserState) (nodeId: Browser.MutableDom.NodeId) (contentX: float) =
-    match state.LayoutRoot |> Option.bind (fun layoutRoot -> tryFindLayoutBoxByNodeId layoutRoot nodeId) with
+    let tab = getActiveTab state
+    match tab.LayoutRoot |> Option.bind (fun layoutRoot -> tryFindLayoutBoxByNodeId layoutRoot nodeId) with
     | Some box ->
         let value = getFormValue state nodeId
         let displayText =
@@ -626,39 +671,55 @@ let private applyTextInputEdit (state: BrowserState) (key: string) : bool =
     | _ -> false
 
 let private pressKeyInPage (state: BrowserState) (key: string) : bool =
+    let tab = getActiveTab state
     let keyDownAllowed = defaultArg (dispatchKeyToJs state "keydown" key state.CtrlDown state.ShiftDown) true
     let edited = if keyDownAllowed then applyTextInputEdit state key else false
     ignore (dispatchKeyToJs state "keyup" key state.CtrlDown state.ShiftDown)
-    keyDownAllowed || edited || state.PageJsBridge.IsSome || Browser.Selection.hasEditFocus()
+    keyDownAllowed || edited || tab.PageJsBridge.IsSome || Browser.Selection.hasEditFocus()
 
 let private dispatchFocusChangeToJs (state: BrowserState) (nextFocus: Browser.MutableDom.DomNode option) =
-    match state.PageJsBridge with
+    let tab = getActiveTab state
+    match tab.PageJsBridge with
     | None -> ()
     | Some bridge ->
-        state.FocusedHandle <-
-            BrowserDomBridge.dispatchFocusChangeToJs bridge state.FocusedHandle nextFocus (fun () ->
-                state.LayoutCache <- Map.empty
-                state.ContentDirty <- true)
+        tab.FocusedHandle <-
+            BrowserDomBridge.dispatchFocusChangeToJs bridge tab.FocusedHandle nextFocus (fun () ->
+                tab.LayoutCache <- Map.empty
+                tab.ContentDirty <- true)
+
+/// Build tab list for chrome from current tabs map
+let private buildChromeTabList (state: BrowserState) : TabInfo list =
+    state.Tabs
+    |> Map.toList
+    |> List.map (fun (id, tab) ->
+        let title =
+            match tab.PdfFilename with
+            | Some name when name <> "" -> name
+            | _ ->
+                if tab.CurrentHtml <> "" then pageTitle tab.CurrentHtml tab.History.Current
+                elif tab.History.Current <> "" then tab.History.Current
+                else "New Tab"
+        let url = tab.History.Current
+        { Id = id; Title = title; Url = url })
 
 /// Update chrome state to reflect current navigation
 let private updateChromeState (state: BrowserState) (url: string) (html: string) =
-    let title = pageTitle html url
+    let tab = getActiveTab state
     state.Chrome.Url.Value <- url
     state.Chrome.UrlInput.Value <- url
-    state.Chrome.CanGoBack.Value <- NavigationHistory.canGoBack state.History
-    state.Chrome.CanGoForward.Value <- NavigationHistory.canGoForward state.History
-    state.Chrome.Tabs.Value <- [ { Id = 0; Title = title; Url = url } ]
+    state.Chrome.CanGoBack.Value <- NavigationHistory.canGoBack tab.History
+    state.Chrome.CanGoForward.Value <- NavigationHistory.canGoForward tab.History
+    state.Chrome.ActiveTabId.Value <- state.ActiveTabId
+    state.Chrome.Tabs.Value <- buildChromeTabList state
 
 let private updateChromePdfState (state: BrowserState) (url: string) =
-    let title =
-        match state.PdfFilename with
-        | Some name when name <> "" -> name
-        | _ -> "PDF"
+    let tab = getActiveTab state
     state.Chrome.Url.Value <- url
     state.Chrome.UrlInput.Value <- url
-    state.Chrome.CanGoBack.Value <- NavigationHistory.canGoBack state.History
-    state.Chrome.CanGoForward.Value <- NavigationHistory.canGoForward state.History
-    state.Chrome.Tabs.Value <- [ { Id = 0; Title = title; Url = url } ]
+    state.Chrome.CanGoBack.Value <- NavigationHistory.canGoBack tab.History
+    state.Chrome.CanGoForward.Value <- NavigationHistory.canGoForward tab.History
+    state.Chrome.ActiveTabId.Value <- state.ActiveTabId
+    state.Chrome.Tabs.Value <- buildChromeTabList state
 
 let private loadUrlIntoState (state: BrowserState) (resolvedUrl: string) =
     let bytes, contentType = fetchBytesWithContentType resolvedUrl
@@ -672,22 +733,24 @@ let private loadUrlIntoState (state: BrowserState) (resolvedUrl: string) =
 
 /// Navigate to a URL: fetch, push history, load content
 let private navigate (state: BrowserState) (url: string) =
+    let tab = getActiveTab state
     // Resolve relative URL against current page
     let resolvedUrl =
         if Browser.UrlResolver.isAbsoluteUrl url then url
-        elif state.History.Current <> "" then
-            Browser.UrlResolver.resolve state.History.Current url
+        elif tab.History.Current <> "" then
+            Browser.UrlResolver.resolve tab.History.Current url
         else url
     try
-        state.History <- NavigationHistory.push resolvedUrl state.History
+        tab.History <- NavigationHistory.push resolvedUrl tab.History
         loadUrlIntoState state resolvedUrl
     with ex ->
         eprintfn "Navigation failed: %s - %s" resolvedUrl ex.Message
 
 /// Click content at viewport coordinates (x, y). Returns true if a link was followed.
 let private clickContentAt (state: BrowserState) (x: float) (y: float) : bool =
-    let scrollY = state.ContentScrollY.Peek()
-    match state.LayoutRoot with
+    let tab = getActiveTab state
+    let scrollY = tab.ContentScrollY.Peek()
+    match tab.LayoutRoot with
     | Some layoutRoot ->
         let contentY = y + scrollY
         match Browser.Interactive.hitTest x contentY layoutRoot 0.0 0.0 with
@@ -712,7 +775,7 @@ let private clickContentAt (state: BrowserState) (x: float) (y: float) : bool =
                     | Some nextHref ->
                         navigate state nextHref
                         true
-                    | None -> state.PageJsBridge.IsSome
+                    | None -> tab.PageJsBridge.IsSome
                 else
                     true
             | None -> false
@@ -721,9 +784,10 @@ let private clickContentAt (state: BrowserState) (x: float) (y: float) : bool =
 
 /// Go back in history
 let private goBack (state: BrowserState) () =
-    match NavigationHistory.goBack state.History with
+    let tab = getActiveTab state
+    match NavigationHistory.goBack tab.History with
     | Some newHistory ->
-        state.History <- newHistory
+        tab.History <- newHistory
         try
             loadUrlIntoState state newHistory.Current
         with ex ->
@@ -732,9 +796,10 @@ let private goBack (state: BrowserState) () =
 
 /// Go forward in history
 let private goForward (state: BrowserState) () =
-    match NavigationHistory.goForward state.History with
+    let tab = getActiveTab state
+    match NavigationHistory.goForward tab.History with
     | Some newHistory ->
-        state.History <- newHistory
+        tab.History <- newHistory
         try
             loadUrlIntoState state newHistory.Current
         with ex ->
@@ -743,11 +808,64 @@ let private goForward (state: BrowserState) () =
 
 /// Reload current page
 let private reload (state: BrowserState) () =
-    if state.History.Current <> "" then
+    let tab = getActiveTab state
+    if tab.History.Current <> "" then
         try
-            loadUrlIntoState state state.History.Current
+            loadUrlIntoState state tab.History.Current
         with ex ->
             eprintfn "Reload failed: %s" ex.Message
+
+/// Switch active tab (saves current, restores new)
+let private switchToTab (state: BrowserState) (newTabId: int) =
+    if newTabId <> state.ActiveTabId && Map.containsKey newTabId state.Tabs then
+        // Save current tab's bridge state
+        let curTab = getActiveTab state
+        curTab.BridgeState <- BrowserDomBridge.saveBridgeState()
+        // Switch
+        state.ActiveTabId <- newTabId
+        let newTab = getActiveTab state
+        // Restore new tab's bridge state
+        BrowserDomBridge.restoreBridgeState newTab.BridgeState
+        // Update chrome
+        let url = newTab.History.Current
+        state.Chrome.Url.Value <- url
+        state.Chrome.UrlInput.Value <- url
+        state.Chrome.CanGoBack.Value <- NavigationHistory.canGoBack newTab.History
+        state.Chrome.CanGoForward.Value <- NavigationHistory.canGoForward newTab.History
+        state.Chrome.ActiveTabId.Value <- newTabId
+        state.Chrome.Tabs.Value <- buildChromeTabList state
+        newTab.ContentDirty <- true
+
+/// Create a new tab and switch to it
+let private newTab (state: BrowserState) () =
+    let tabId = state.NextTabId
+    state.NextTabId <- tabId + 1
+    let tab = createTabState()
+    state.Tabs <- Map.add tabId tab state.Tabs
+    switchToTab state tabId
+    // Load a blank page
+    let defaultHtml = "<html><body></body></html>"
+    loadContent state "" defaultHtml
+
+/// Close a tab
+let private closeTab (state: BrowserState) (tabId: int) =
+    if Map.count state.Tabs > 1 then
+        state.Tabs <- Map.remove tabId state.Tabs
+        if state.ActiveTabId = tabId then
+            // Switch to an adjacent tab
+            let remaining = state.Tabs |> Map.toList |> List.map fst
+            let nextId = remaining |> List.head
+            state.ActiveTabId <- nextId
+            let newTab = getActiveTab state
+            BrowserDomBridge.restoreBridgeState newTab.BridgeState
+            let url = newTab.History.Current
+            state.Chrome.Url.Value <- url
+            state.Chrome.UrlInput.Value <- url
+            state.Chrome.CanGoBack.Value <- NavigationHistory.canGoBack newTab.History
+            state.Chrome.CanGoForward.Value <- NavigationHistory.canGoForward newTab.History
+        state.Chrome.ActiveTabId.Value <- state.ActiveTabId
+        state.Chrome.Tabs.Value <- buildChromeTabList state
+        (getActiveTab state).ContentDirty <- true
 
 /// Create ChromeCallbacks wired to navigation functions
 let private makeChromeCallbacks (state: BrowserState) : ChromeCallbacks = {
@@ -755,9 +873,9 @@ let private makeChromeCallbacks (state: BrowserState) : ChromeCallbacks = {
     OnBack = goBack state
     OnForward = goForward state
     OnReload = reload state
-    OnNewTab = fun () -> ()
-    OnCloseTab = fun _ -> ()
-    OnSelectTab = fun _ -> ()
+    OnNewTab = newTab state
+    OnCloseTab = closeTab state
+    OnSelectTab = fun id -> switchToTab state id
 }
 
 // =============================================================================
@@ -770,27 +888,28 @@ let mutable private lastFrameLog = 0L
 
 let private render (state: BrowserState) (width: int) (height: int) : Cmd list =
     sw.Restart()
+    let tab = getActiveTab state
     let chromeH = int Chrome.chromeHeight
 
     // Re-render content if dirty
-    let wasDirty = state.ContentDirty
-    if state.ContentDirty then
+    let wasDirty = tab.ContentDirty
+    if tab.ContentDirty then
         updateContent state width (height - chromeH)
 
     let zoom = state.ZoomLevel
     let contentWidget =
-        match state.PdfViewer with
+        match tab.PdfViewer with
         | Some viewer ->
             viewer.ViewportWidth.Value <- float width
             viewer.ViewportHeight.Value <- float (height - chromeH)
-            PdfViewer.viewWithState viewer (defaultArg state.PdfFilename "PDF")
+            PdfViewer.viewWithState viewer (defaultArg tab.PdfFilename "PDF")
         | None ->
             let zoomedCmds =
                 if zoom <> 1.0 then
-                    [ Group(Matrix3x2.scale zoom zoom, 1.0, state.ContentCmds) ]
-                else state.ContentCmds
-            let canvasWidget = canvas (float width) (state.ContentHeight * zoom) (fun _ _ -> zoomedCmds)
-            scrollWith false true state.ContentScrollX state.ContentScrollY canvasWidget
+                    [ Group(Matrix3x2.scale zoom zoom, 1.0, tab.ContentCmds) ]
+                else tab.ContentCmds
+            let canvasWidget = canvas (float width) (tab.ContentHeight * zoom) (fun _ _ -> zoomedCmds)
+            scrollWith false true tab.ContentScrollX tab.ContentScrollY canvasWidget
 
     let statusBar =
         dynamic (fun () ->
@@ -841,22 +960,23 @@ let private domKeyName (keycode: int) (shift: bool) : string option =
 // =============================================================================
 
 let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent) =
+    let tab = getActiveTab state
     let chromeH = float Chrome.chromeHeight
     let inContent (_x: float) (y: float) = y > chromeH
-    let hasPdf = state.PdfViewer.IsSome
+    let hasPdf = tab.PdfViewer.IsSome
 
     let scrollBy (delta: float) =
         let viewportH = float (state.Height - int Chrome.chromeHeight)
-        let maxOffset = max 0.0 (state.ContentHeight * state.ZoomLevel - viewportH)
-        let nextOffset = state.ContentScrollY.Peek() + delta
-        state.ContentScrollY.Value <- max 0.0 (min maxOffset nextOffset)
+        let maxOffset = max 0.0 (tab.ContentHeight * state.ZoomLevel - viewportH)
+        let nextOffset = tab.ContentScrollY.Peek() + delta
+        tab.ContentScrollY.Value <- max 0.0 (min maxOffset nextOffset)
 
     match ev with
     | Resize(w, h) ->
         state.Width <- w
         state.Height <- h
-        state.ContentDirty <- true
-        match state.PdfViewer with
+        tab.ContentDirty <- true
+        match tab.PdfViewer with
         | Some viewer ->
             viewer.ViewportWidth.Value <- float w
             viewer.ViewportHeight.Value <- float (h - int Chrome.chromeHeight)
@@ -913,15 +1033,15 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
             | None -> ()
         | None -> ()
         if inContent x y && not hasPdf then
-            let scrollY = state.ContentScrollY.Peek()
-            match state.LayoutRoot, state.DomRoot with
+            let scrollY = tab.ContentScrollY.Peek()
+            match tab.LayoutRoot, tab.DomRoot with
             | Some layoutRoot, Some domRoot ->
                 let contentX = x
                 let contentY = y - chromeH + scrollY
                 let changed = Browser.Interactive.updateHoverState contentX contentY layoutRoot domRoot
                 if changed then
-                    state.LayoutCache <- Map.empty
-                    state.ContentDirty <- true
+                    tab.LayoutCache <- Map.empty
+                    tab.ContentDirty <- true
                 match Browser.Interactive.hitTest contentX contentY layoutRoot 0.0 0.0 with
                 | Some nodeId ->
                     match findLinkHref nodeId with
@@ -930,11 +1050,11 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
                 | None -> state.HoveredLink.Value <- ""
             | _ -> state.HoveredLink.Value <- ""
         elif not hasPdf then
-            match state.LayoutRoot, state.DomRoot with
+            match tab.LayoutRoot, tab.DomRoot with
             | Some layoutRoot, Some domRoot ->
                 let changed = Browser.Interactive.updateHoverState -1.0 -1.0 layoutRoot domRoot
                 if changed then
-                    state.ContentDirty <- true
+                    tab.ContentDirty <- true
             | _ -> ()
             state.HoveredLink.Value <- ""
         window.RequestRedraw()
@@ -944,11 +1064,11 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
         state.LastUiHover <- None
         state.HoveredLink.Value <- ""
         if not hasPdf then
-            match state.LayoutRoot, state.DomRoot with
+            match tab.LayoutRoot, tab.DomRoot with
             | Some layoutRoot, Some domRoot ->
                 let changed = Browser.Interactive.updateHoverState -1.0 -1.0 layoutRoot domRoot
                 if changed then
-                    state.ContentDirty <- true
+                    tab.ContentDirty <- true
                     window.RequestRedraw()
             | _ -> ()
 
@@ -997,18 +1117,18 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
                 match keycode with
                 | 21 ->
                     state.ZoomLevel <- min 5.0 (state.ZoomLevel * 1.25)
-                    state.LayoutCache <- Map.empty
-                    state.ContentDirty <- true
+                    tab.LayoutCache <- Map.empty
+                    tab.ContentDirty <- true
                     window.RequestRedraw()
                 | 20 ->
                     state.ZoomLevel <- max 0.2 (state.ZoomLevel / 1.25)
-                    state.LayoutCache <- Map.empty
-                    state.ContentDirty <- true
+                    tab.LayoutCache <- Map.empty
+                    tab.ContentDirty <- true
                     window.RequestRedraw()
                 | 19 ->
                     state.ZoomLevel <- 1.0
-                    state.LayoutCache <- Map.empty
-                    state.ContentDirty <- true
+                    tab.LayoutCache <- Map.empty
+                    tab.ContentDirty <- true
                     window.RequestRedraw()
                 | _ -> window.RequestRedraw()
             else
@@ -1033,10 +1153,10 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
                     | 65 ->
                         if state.ShiftDown then scrollBy (-viewportH * 0.9)
                         else scrollBy (viewportH * 0.9)
-                    | 110 -> state.ContentScrollY.Value <- 0.0
+                    | 110 -> tab.ContentScrollY.Value <- 0.0
                     | 115 ->
-                        let maxOffset = max 0.0 (state.ContentHeight * state.ZoomLevel - viewportH)
-                        state.ContentScrollY.Value <- maxOffset
+                        let maxOffset = max 0.0 (tab.ContentHeight * state.ZoomLevel - viewportH)
+                        tab.ContentScrollY.Value <- maxOffset
                     | _ -> ()
                     window.RequestRedraw()
 
@@ -1109,14 +1229,15 @@ let main argv =
             navigate state nextUrl
             updateContent state width height
         let renderFrame label =
-            let scrollY = state.ContentScrollY.Peek()
+            let tab = getActiveTab state
+            let scrollY = tab.ContentScrollY.Peek()
             let zoom = state.ZoomLevel
             let fb = window.RenderSingle(fun w h ->
                 let m = Matrix3x2.multiply (Matrix3x2.scale zoom zoom) (Matrix3x2.translate 0.0 (-scrollY))
-                [ Clear Color.white; Group(m, 1.0, state.ContentCmds) ])
+                [ Clear Color.white; Group(m, 1.0, tab.ContentCmds) ])
             let path = IO.Path.Combine(outDir, sprintf "browse-%s.png" label)
             App.Sim.ImageCompare.writePng path fb
-            printfn "Wrote %s (%dx%d, content height=%.0f)" path width height state.ContentHeight
+            printfn "Wrote %s (%dx%d, content height=%.0f)" path width height tab.ContentHeight
             fb
 
         // Control server for headless automation
@@ -1131,17 +1252,18 @@ let main argv =
         // Ack navigate quickly; perform expensive page load in the control loop.
         controlServer.NavigateHandler <- Some (fun nextUrl ->
             pendingNavigate <- Some nextUrl)
-        controlServer.GetUrlHandler <- Some (fun () -> state.History.Current)
-        controlServer.GetHtmlHandler <- Some (fun () -> state.CurrentHtml)
-        controlServer.GetCssHandler <- Some (fun () -> state.CurrentCss)
+        controlServer.GetUrlHandler <- Some (fun () -> (getActiveTab state).History.Current)
+        controlServer.GetHtmlHandler <- Some (fun () -> (getActiveTab state).CurrentHtml)
+        controlServer.GetCssHandler <- Some (fun () -> (getActiveTab state).CurrentCss)
         controlServer.SetZoomHandler <- Some (fun level ->
             state.ZoomLevel <- max 0.2 (min 5.0 level)
-            state.LayoutCache <- Map.empty
-            state.ContentDirty <- true)
+            let tab = getActiveTab state
+            tab.LayoutCache <- Map.empty
+            tab.ContentDirty <- true)
         controlServer.GetZoomHandler <- Some (fun () -> state.ZoomLevel)
         controlServer.SetScrollHandler <- Some (fun offset ->
-            state.ContentScrollY.Value <- offset)
-        controlServer.GetScrollHandler <- Some (fun () -> state.ContentScrollY.Peek())
+            (getActiveTab state).ContentScrollY.Value <- offset)
+        controlServer.GetScrollHandler <- Some (fun () -> (getActiveTab state).ContentScrollY.Peek())
         controlServer.GetViewportHandler <- Some (fun () -> (width, height))
         controlServer.ClickHandler <- Some (fun (x, y) ->
             updateContent state width height
@@ -1150,7 +1272,7 @@ let main argv =
             clicked)
         controlServer.KeyPressHandler <- Some (fun key ->
             let handled = pressKeyInPage state key
-            if state.ContentDirty then updateContent state width height
+            if (getActiveTab state).ContentDirty then updateContent state width height
             handled)
         let mutable controlRunning = true
         controlServer.ExitHandler <- Some (fun () -> controlRunning <- false)
@@ -1172,6 +1294,21 @@ let main argv =
                     pendingNavigate <- None
                     performNavigate nextUrl
                 | None -> ()
+                // Fire expired timers and check completed fetches
+                let mutable asyncChanged = false
+                if BrowserDomBridge.fireExpiredTimers() then
+                    asyncChanged <- true
+                if BrowserDomBridge.checkCompletedFetches() then
+                    try Js.Program.runWithBuiltinAccess "__fetchDrain();" |> ignore with _ -> ()
+                    asyncChanged <- true
+                if asyncChanged then
+                    let tab = getActiveTab state
+                    tab.ContentDirty <- true
+                    match tab.PageJsBridge with
+                    | Some bridge ->
+                        try Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore with _ -> ()
+                    | None -> ()
+                    if tab.ContentDirty then updateContent state width height
                 Threading.Thread.Sleep(10)
         else
             performNavigate url
@@ -1186,10 +1323,11 @@ let main argv =
             | _ -> ()
 
             for step = 1 to scrollSteps do
-                let curOffset = state.ContentScrollY.Peek()
+                let tab = getActiveTab state
+                let curOffset = tab.ContentScrollY.Peek()
                 let newOffset = curOffset + 200.0
-                let maxScroll = max 0.0 (state.ContentHeight * state.ZoomLevel - float height)
-                state.ContentScrollY.Value <- min newOffset maxScroll
+                let maxScroll = max 0.0 (tab.ContentHeight * state.ZoomLevel - float height)
+                tab.ContentScrollY.Value <- min newOffset maxScroll
                 renderFrame (sprintf "scroll%d" step) |> ignore
 
             // Process optional click commands
@@ -1290,7 +1428,8 @@ let main argv =
 
     if initialUrl <> "" then
         try
-            state.History <- NavigationHistory.push initialUrl state.History
+            let tab = getActiveTab state
+            tab.History <- NavigationHistory.push initialUrl tab.History
             loadUrlIntoState state initialUrl
         with ex ->
             eprintfn "Failed to load initial URL: %s - %s" initialUrl ex.Message
@@ -1308,7 +1447,7 @@ let main argv =
 
     // Start persistent image decoder worker
     try Platform.ImageDecode.init (fun () ->
-            state.ContentDirty <- true
+            (getActiveTab state).ContentDirty <- true
             window.RequestRedraw())
     with ex -> eprintfn "[img-decoder] init failed: %s (image decode disabled)" ex.Message
 
@@ -1316,16 +1455,17 @@ let main argv =
     let controlServer = new App.ControlServer.ControlServer()
     controlServer.ScreenshotProvider <- Some (fun viewportOnly ->
         try
-            if viewportOnly && state.PdfViewer.IsNone then
+            let tab = getActiveTab state
+            if viewportOnly && tab.PdfViewer.IsNone then
                 // Content only, no chrome
                 let contentH = state.Height - int Chrome.chromeHeight
-                if state.ContentDirty then updateContent state state.Width contentH
-                let scrollY = state.ContentScrollY.Peek()
+                if tab.ContentDirty then updateContent state state.Width contentH
+                let scrollY = tab.ContentScrollY.Peek()
                 let zoom = state.ZoomLevel
                 let sim = App.Sim.SimWindow.SimWindow(state.Width, contentH)
                 let fb = sim.RenderSingle(fun _ _ ->
                     let m = Matrix3x2.multiply (Matrix3x2.scale zoom zoom) (Matrix3x2.translate 0.0 (-scrollY))
-                    [ Clear Color.white; Group(m, 1.0, state.ContentCmds) ])
+                    [ Clear Color.white; Group(m, 1.0, tab.ContentCmds) ])
                 App.Sim.ImageCompare.writePngToBytes fb
             else
                 // Full window with chrome
@@ -1337,35 +1477,38 @@ let main argv =
             eprintfn "[screenshot] EXCEPTION: %s" (ex.ToString())
             raise ex)
     controlServer.NavigateHandler <- Some (navigate state)
-    controlServer.GetUrlHandler <- Some (fun () -> state.History.Current)
-    controlServer.GetHtmlHandler <- Some (fun () -> state.CurrentHtml)
-    controlServer.GetCssHandler <- Some (fun () -> state.CurrentCss)
+    controlServer.GetUrlHandler <- Some (fun () -> (getActiveTab state).History.Current)
+    controlServer.GetHtmlHandler <- Some (fun () -> (getActiveTab state).CurrentHtml)
+    controlServer.GetCssHandler <- Some (fun () -> (getActiveTab state).CurrentCss)
     controlServer.SetZoomHandler <- Some (fun level ->
         state.ZoomLevel <- max 0.2 (min 5.0 level)
-        state.LayoutCache <- Map.empty
-        state.ContentDirty <- true)
+        let tab = getActiveTab state
+        tab.LayoutCache <- Map.empty
+        tab.ContentDirty <- true)
     controlServer.GetZoomHandler <- Some (fun () -> state.ZoomLevel)
     controlServer.SetScrollHandler <- Some (fun offset ->
-        state.ContentScrollY.Value <- offset)
-    controlServer.GetScrollHandler <- Some (fun () -> state.ContentScrollY.Peek())
+        (getActiveTab state).ContentScrollY.Value <- offset)
+    controlServer.GetScrollHandler <- Some (fun () -> (getActiveTab state).ContentScrollY.Peek())
     controlServer.GetViewportHandler <- Some (fun () ->
         let contentH = state.Height - int Chrome.chromeHeight
         (state.Width, contentH))
     controlServer.ClickHandler <- Some (fun (x, y) ->
         let contentH = state.Height - int Chrome.chromeHeight
-        if state.ContentDirty then updateContent state state.Width contentH
+        let tab = getActiveTab state
+        if tab.ContentDirty then updateContent state state.Width contentH
         let clicked = clickContentAt state x y
         if clicked then
-            if state.ContentDirty then updateContent state state.Width contentH
+            if tab.ContentDirty then updateContent state state.Width contentH
             window.RequestRedraw()
         clicked)
     controlServer.KeyPressHandler <- Some (fun key ->
         let contentH = state.Height - int Chrome.chromeHeight
+        let tab = getActiveTab state
         let keyDownAllowed = defaultArg (dispatchKeyToJs state "keydown" key state.CtrlDown state.ShiftDown) true
         let edited = if keyDownAllowed then applyTextInputEdit state key else false
         ignore (dispatchKeyToJs state "keyup" key state.CtrlDown state.ShiftDown)
-        let handled = keyDownAllowed || edited || state.PageJsBridge.IsSome || Browser.Selection.hasEditFocus()
-        if state.ContentDirty then updateContent state state.Width contentH
+        let handled = keyDownAllowed || edited || tab.PageJsBridge.IsSome || Browser.Selection.hasEditFocus()
+        if tab.ContentDirty then updateContent state state.Width contentH
         window.RequestRedraw()
         handled)
     controlServer.OnCommandReceived <- Some (fun () -> window.RequestRedraw())
@@ -1393,6 +1536,20 @@ let main argv =
             state.Width <- w
             state.Height <- h
             controlServer.ProcessCommands()
+            // Fire expired timers and check completed fetches
+            let mutable asyncChanged = false
+            if BrowserDomBridge.fireExpiredTimers() then
+                asyncChanged <- true
+            if BrowserDomBridge.checkCompletedFetches() then
+                try Js.Program.runWithBuiltinAccess "__fetchDrain();" |> ignore with _ -> ()
+                asyncChanged <- true
+            if asyncChanged then
+                let tab = getActiveTab state
+                tab.ContentDirty <- true
+                match tab.PageJsBridge with
+                | Some bridge ->
+                    try Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore with _ -> ()
+                | None -> ()
             render state w h))
 
     controlPumpRunning <- false
