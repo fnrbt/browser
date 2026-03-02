@@ -13,6 +13,16 @@ type ScriptEntry =
     | InlineScript of string
     | ExternalScript of string
 
+let private isJsScriptType (attrs: string) =
+    let typeRe = System.Text.RegularExpressions.Regex(
+        @"type\s*=\s*[""']([^""']+)[""']",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase)
+    let m = typeRe.Match(attrs)
+    if not m.Success then true  // no type attribute = JS
+    else
+        let t = m.Groups.[1].Value.Trim().ToLowerInvariant()
+        t = "" || t = "text/javascript" || t = "application/javascript" || t = "module"
+
 let extractScripts (html: string) : ScriptEntry list =
     let re = System.Text.RegularExpressions.Regex(
         @"<script\b([^>]*)>([\s\S]*?)</script>",
@@ -24,6 +34,8 @@ let extractScripts (html: string) : ScriptEntry list =
     |> Seq.cast<System.Text.RegularExpressions.Match>
     |> Seq.choose (fun m ->
         let attrs = m.Groups.[1].Value
+        if not (isJsScriptType attrs) then None  // skip non-JS scripts
+        else
         let code = m.Groups.[2].Value
         let srcMatch = srcRe.Match(attrs)
         if srcMatch.Success then
