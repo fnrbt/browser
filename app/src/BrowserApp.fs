@@ -1315,6 +1315,9 @@ let main argv =
                 if BrowserDomBridge.checkCompletedFetches() then
                     try Js.Program.runWithBuiltinAccess "__fetchDrain();" |> ignore with _ -> ()
                     asyncChanged <- true
+                if BrowserDomBridge.hasPendingWebSocketEvents() then
+                    try Js.Program.runWithBuiltinAccess "__wsDrain();" |> ignore with _ -> ()
+                    asyncChanged <- true
                 if asyncChanged then
                     let tab = getActiveTab state
                     tab.ContentDirty <- true
@@ -1534,7 +1537,9 @@ let main argv =
     let controlPumpThread =
         let thread = Threading.Thread(fun () ->
             while controlPumpRunning do
-                if controlServer.HasPendingCommands then
+                if controlServer.HasPendingCommands
+                   || BrowserDomBridge.hasPendingWebSocketEvents()
+                   || BrowserDomBridge.hasPendingFetches() then
                     try window.RequestRedraw() with _ -> ()
                 Threading.Thread.Sleep(5))
         thread.IsBackground <- true
@@ -1556,6 +1561,9 @@ let main argv =
                 asyncChanged <- true
             if BrowserDomBridge.checkCompletedFetches() then
                 try Js.Program.runWithBuiltinAccess "__fetchDrain();" |> ignore with _ -> ()
+                asyncChanged <- true
+            if BrowserDomBridge.hasPendingWebSocketEvents() then
+                try Js.Program.runWithBuiltinAccess "__wsDrain();" |> ignore with _ -> ()
                 asyncChanged <- true
             if asyncChanged then
                 let tab = getActiveTab state

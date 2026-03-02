@@ -548,6 +548,20 @@ let wasmCallArgsPtr = int64 (wasmCallArgsHandle.AddrOfPinnedObject())
 let mutable private wasmInstances = System.Collections.Generic.Dictionary<int, WasmInstanceInfo>()
 let mutable private nextWasmInstanceId = 1
 
+// WebSocket state
+type WsEventKind = WsOpen | WsMessage of string | WsClose of int * string | WsError of string
+
+type WsConnection = {
+    Socket: System.Net.WebSockets.ClientWebSocket
+    Url: string
+    mutable Protocols: string
+    CancelSource: System.Threading.CancellationTokenSource
+}
+
+let mutable private wsConnections = System.Collections.Generic.Dictionary<int, WsConnection>()
+let mutable private wsEvents = System.Collections.Concurrent.ConcurrentQueue<int * WsEventKind>()
+let mutable private nextWsId = 1
+
 /// Per-tab bridge state snapshot
 type BridgeTabState = {
     IdbDatabases: System.Collections.Generic.Dictionary<int, Storage.IndexedDb.Database>
@@ -564,6 +578,9 @@ type BridgeTabState = {
     CompletedFetches: System.Collections.Generic.Queue<int * int * string>
     WasmInstances: System.Collections.Generic.Dictionary<int, WasmInstanceInfo>
     NextWasmInstanceId: int
+    WsConnections: System.Collections.Generic.Dictionary<int, WsConnection>
+    WsEvents: System.Collections.Concurrent.ConcurrentQueue<int * WsEventKind>
+    NextWsId: int
 }
 
 /// Save current module-level bridge state into a snapshot
@@ -582,6 +599,9 @@ let saveBridgeState () : BridgeTabState = {
     CompletedFetches = completedFetches
     WasmInstances = wasmInstances
     NextWasmInstanceId = nextWasmInstanceId
+    WsConnections = wsConnections
+    WsEvents = wsEvents
+    NextWsId = nextWsId
 }
 
 /// Restore module-level bridge state from a snapshot
@@ -600,6 +620,9 @@ let restoreBridgeState (s: BridgeTabState) =
     completedFetches <- s.CompletedFetches
     wasmInstances <- s.WasmInstances
     nextWasmInstanceId <- s.NextWasmInstanceId
+    wsConnections <- s.WsConnections
+    wsEvents <- s.WsEvents
+    nextWsId <- s.NextWsId
 
 /// Create a fresh (empty) bridge state for a new tab
 let freshBridgeState () : BridgeTabState = {
@@ -617,6 +640,9 @@ let freshBridgeState () : BridgeTabState = {
     CompletedFetches = System.Collections.Generic.Queue<int * int * string>()
     WasmInstances = System.Collections.Generic.Dictionary<int, WasmInstanceInfo>()
     NextWasmInstanceId = 1
+    WsConnections = System.Collections.Generic.Dictionary<int, WsConnection>()
+    WsEvents = System.Collections.Concurrent.ConcurrentQueue<int * WsEventKind>()
+    NextWsId = 1
 }
 
 let private parseCanvasColor (s: string) : R.Color =
@@ -1672,6 +1698,198 @@ let private registerWasmTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
             domUndefined()))
 
 // ============================================================================
+// WebSocket builtins
+// ============================================================================
+
+let mutable private wsBuiltinsRegistered = false
+
+let resetWebSockets () =
+    for kv in wsConnections do
+        try kv.Value.CancelSource.Cancel() with _ -> ()
+        try kv.Value.Socket.Dispose() with _ -> ()
+    wsConnections.Clear()
+    wsEvents <- System.Collections.Concurrent.ConcurrentQueue<int * WsEventKind>()
+    nextWsId <- 1
+
+let hasPendingWebSocketEvents () = not wsEvents.IsEmpty
+
+let private registerWebSocketTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
+    if wsBuiltinsRegistered then ()
+    else
+    wsBuiltinsRegistered <- true
+    let domInt = Js.Compile.Compile.domInt
+    let domString = Js.Compile.Compile.domString
+    let domUndefined = Js.Compile.Compile.domUndefined
+    let domValueToString = Js.Compile.Compile.domValueToString
+
+    // $bc_ws_open(url, protocols) -> handle
+    Js.Compile.Compile.registerDomBuiltin2 jit "bc_ws_open"
+        (Js.Compile.Compile.DomBinaryDelegate(fun urlBits protocolsBits ->
+            let url = domValueToString urlBits
+            let protocols = try domValueToString protocolsBits with _ -> ""
+            let id = nextWsId
+            nextWsId <- nextWsId + 1
+            let cts = new System.Threading.CancellationTokenSource()
+            let ws = new System.Net.WebSockets.ClientWebSocket()
+            if protocols <> "" then
+                for p in protocols.Split(',') do
+                    let p = p.Trim()
+                    if p <> "" then ws.Options.AddSubProtocol(p)
+            let conn = { Socket = ws; Url = url; Protocols = ""; CancelSource = cts }
+            wsConnections.[id] <- conn
+            // Start connect + receive loop as background task
+            let wsId = id
+            System.Threading.Tasks.Task.Run(fun () ->
+                task {
+                    try
+                        let uri = System.Uri(url)
+                        do! ws.ConnectAsync(uri, cts.Token)
+                        conn.Protocols <- if ws.SubProtocol <> null then ws.SubProtocol else ""
+                        wsEvents.Enqueue((wsId, WsOpen))
+                        // Receive loop
+                        let buf = Array.zeroCreate<byte> 65536
+                        let seg = System.ArraySegment<byte>(buf)
+                        let sb = System.Text.StringBuilder()
+                        let mutable running = true
+                        while running && not cts.Token.IsCancellationRequested do
+                            try
+                                let! result = ws.ReceiveAsync(seg, cts.Token)
+                                if result.MessageType = System.Net.WebSockets.WebSocketMessageType.Close then
+                                    let code = if ws.CloseStatus.HasValue then int ws.CloseStatus.Value else 1000
+                                    let reason = if ws.CloseStatusDescription <> null then ws.CloseStatusDescription else ""
+                                    wsEvents.Enqueue((wsId, WsClose(code, reason)))
+                                    running <- false
+                                elif result.MessageType = System.Net.WebSockets.WebSocketMessageType.Text then
+                                    let chunk = System.Text.Encoding.UTF8.GetString(buf, 0, result.Count)
+                                    if result.EndOfMessage then
+                                        if sb.Length > 0 then
+                                            sb.Append(chunk) |> ignore
+                                            wsEvents.Enqueue((wsId, WsMessage(sb.ToString())))
+                                            sb.Clear() |> ignore
+                                        else
+                                            wsEvents.Enqueue((wsId, WsMessage(chunk)))
+                                    else
+                                        sb.Append(chunk) |> ignore
+                                elif result.MessageType = System.Net.WebSockets.WebSocketMessageType.Binary then
+                                    // Binary frames: skip for now
+                                    ()
+                            with
+                            | :? System.Threading.Tasks.TaskCanceledException -> running <- false
+                            | :? System.OperationCanceledException -> running <- false
+                            | ex ->
+                                wsEvents.Enqueue((wsId, WsError(ex.Message)))
+                                wsEvents.Enqueue((wsId, WsClose(1006, "")))
+                                running <- false
+                    with
+                    | :? System.Threading.Tasks.TaskCanceledException -> ()
+                    | :? System.OperationCanceledException -> ()
+                    | ex ->
+                        wsEvents.Enqueue((wsId, WsError(ex.Message)))
+                        wsEvents.Enqueue((wsId, WsClose(1006, "")))
+                } |> ignore) |> ignore
+            domInt id))
+
+    // $bc_ws_send(handle, data)
+    Js.Compile.Compile.registerDomBuiltin2 jit "bc_ws_send"
+        (Js.Compile.Compile.DomBinaryDelegate(fun handleBits dataBits ->
+            let hJv = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
+            let handle = if hJv.IsSmi then hJv.ToSmi() else 0
+            let data = domValueToString dataBits
+            match wsConnections.TryGetValue(handle) with
+            | true, conn ->
+                try
+                    let bytes = System.Text.Encoding.UTF8.GetBytes(data)
+                    let seg = System.ArraySegment<byte>(bytes)
+                    conn.Socket.SendAsync(seg, System.Net.WebSockets.WebSocketMessageType.Text, true, conn.CancelSource.Token)
+                        .GetAwaiter().GetResult()
+                with _ -> ()
+            | _ -> ()
+            domUndefined()))
+
+    // $bc_ws_close(handle, code)
+    Js.Compile.Compile.registerDomBuiltin2 jit "bc_ws_close"
+        (Js.Compile.Compile.DomBinaryDelegate(fun handleBits codeBits ->
+            let hJv = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
+            let handle = if hJv.IsSmi then hJv.ToSmi() else 0
+            let cJv = Js.Value.Tagged.JsValue.FromBits(int32 codeBits)
+            let code = if cJv.IsSmi then cJv.ToSmi() else 1000
+            match wsConnections.TryGetValue(handle) with
+            | true, conn ->
+                // Start async close — the receive loop will pick up the close frame
+                // and enqueue WsClose, so we don't enqueue one here
+                System.Threading.Tasks.Task.Run(fun () ->
+                    task {
+                        try
+                            let statusCode = enum<System.Net.WebSockets.WebSocketCloseStatus>(code)
+                            do! conn.Socket.CloseAsync(statusCode, "", conn.CancelSource.Token)
+                        with _ -> ()
+                    } |> ignore) |> ignore
+            | _ -> ()
+            domUndefined()))
+
+    // $bc_ws_poll() -> handle of front event, or 0
+    Js.Compile.Compile.registerDomBuiltin0 jit "bc_ws_poll"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+            match wsEvents.TryPeek() with
+            | true, (handle, _) -> domInt handle
+            | _ -> domInt 0))
+
+    // $bc_ws_event_type() -> 1=open, 2=message, 3=close, 4=error
+    Js.Compile.Compile.registerDomBuiltin0 jit "bc_ws_event_type"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+            match wsEvents.TryPeek() with
+            | true, (_, WsOpen) -> domInt 1
+            | true, (_, WsMessage _) -> domInt 2
+            | true, (_, WsClose _) -> domInt 3
+            | true, (_, WsError _) -> domInt 4
+            | _ -> domInt 0))
+
+    // $bc_ws_event_code() -> close status code from front event
+    Js.Compile.Compile.registerDomBuiltin0 jit "bc_ws_event_code"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+            match wsEvents.TryPeek() with
+            | true, (_, WsClose(code, _)) -> domInt code
+            | _ -> domInt 0))
+
+    // $bc_ws_event_data() -> dequeue front event, return data/reason string
+    Js.Compile.Compile.registerDomBuiltin0 jit "bc_ws_event_data"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+            match wsEvents.TryDequeue() with
+            | true, (_, WsMessage data) -> domString data
+            | true, (_, WsClose(_, reason)) -> domString reason
+            | true, (_, WsError msg) -> domString msg
+            | true, (_, WsOpen) -> domString ""
+            | _ -> domString ""))
+
+    // $bc_ws_state(handle) -> JS readyState (0=CONNECTING, 1=OPEN, 2=CLOSING, 3=CLOSED)
+    Js.Compile.Compile.registerDomBuiltin1 jit "bc_ws_state"
+        (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
+            let hJv = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
+            let handle = if hJv.IsSmi then hJv.ToSmi() else 0
+            match wsConnections.TryGetValue(handle) with
+            | true, conn ->
+                let state =
+                    match conn.Socket.State with
+                    | System.Net.WebSockets.WebSocketState.Connecting -> 0
+                    | System.Net.WebSockets.WebSocketState.Open -> 1
+                    | System.Net.WebSockets.WebSocketState.CloseSent -> 2
+                    | System.Net.WebSockets.WebSocketState.CloseReceived -> 2
+                    | System.Net.WebSockets.WebSocketState.Closed -> 3
+                    | System.Net.WebSockets.WebSocketState.Aborted -> 3
+                    | _ -> 3
+                domInt state
+            | _ -> domInt 3))
+
+    // $bc_ws_protocol(handle) -> negotiated sub-protocol string
+    Js.Compile.Compile.registerDomBuiltin1 jit "bc_ws_protocol"
+        (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
+            let hJv = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
+            let handle = if hJv.IsSmi then hJv.ToSmi() else 0
+            match wsConnections.TryGetValue(handle) with
+            | true, conn -> domString conn.Protocols
+            | _ -> domString ""))
+
+// ============================================================================
 // IndexedDB simple builtins (delegate + JS prelude pattern)
 // ============================================================================
 
@@ -2711,6 +2929,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: strin
         registerTimerTrampolines jit
         registerFetchTrampolines jit
         registerWasmTrampolines jit
+        registerWebSocketTrampolines jit
         registerComputedStyleTrampoline jit
         registerTextEncodingTrampolines jit
         registerUriTrampolines jit
@@ -2718,6 +2937,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: strin
         resetTimers()
         resetFetches()
         resetWasmInstances()
+        resetWebSockets()
         lastRectHandle <- -1
         lastRectBox <- None
         lastComputedHandle <- -1
@@ -6979,12 +7199,123 @@ function __postMessageDrain() {{
 
 window.MessageEvent = MessageEvent;
 
+// ---- WebSocket ----
+var __wsRegistry = {{}};
+
+function CloseEvent(type, init) {{
+  this.type = type;
+  this.code = init && init.code !== undefined ? init.code : 1000;
+  this.reason = init && init.reason !== undefined ? init.reason : "";
+  this.wasClean = !!(init && init.wasClean);
+  this.bubbles = false;
+  this.cancelable = false;
+  this.defaultPrevented = false;
+  this.timeStamp = 0;
+}}
+CloseEvent.prototype.preventDefault = function() {{ this.defaultPrevented = true; }};
+CloseEvent.prototype.stopPropagation = function() {{}};
+CloseEvent.prototype.stopImmediatePropagation = function() {{}};
+window.CloseEvent = CloseEvent;
+
+function WebSocket(url, protocols) {{
+  var protocolStr = "";
+  if (typeof protocols === "string") protocolStr = protocols;
+  else if (protocols && typeof protocols.length === "number") {{
+    for (var pi = 0; pi < protocols.length; pi = pi + 1) {{
+      if (pi > 0) protocolStr = protocolStr + ",";
+      protocolStr = protocolStr + protocols[pi];
+    }}
+  }}
+  this.__handle = $bc_ws_open(url, protocolStr);
+  this.url = url;
+  this.readyState = 0;
+  this.protocol = "";
+  this.extensions = "";
+  this.bufferedAmount = 0;
+  this.binaryType = "blob";
+  this.onopen = null;
+  this.onmessage = null;
+  this.onclose = null;
+  this.onerror = null;
+  this.__listeners = {{}};
+  __wsRegistry[this.__handle] = this;
+  this.addEventListener = bridgeBindAddEventListener(this);
+  this.removeEventListener = bridgeBindRemoveEventListener(this);
+  this.dispatchEvent = bridgeBindDispatchEvent(this);
+}}
+WebSocket.prototype.CONNECTING = 0;
+WebSocket.prototype.OPEN = 1;
+WebSocket.prototype.CLOSING = 2;
+WebSocket.prototype.CLOSED = 3;
+WebSocket.prototype.send = function(data) {{
+  if (this.readyState !== 1) return;
+  $bc_ws_send(this.__handle, "" + data);
+}};
+WebSocket.prototype.close = function(code, reason) {{
+  if (this.readyState === 2 || this.readyState === 3) return;
+  this.readyState = 2;
+  $bc_ws_close(this.__handle, code !== undefined ? code : 1000);
+}};
+window.WebSocket = WebSocket;
+
+var __wsPendingLen = 0;
+function __wsDrain() {{
+  var handle = $bc_ws_poll();
+  var count = 0;
+  while (handle > 0 && count < 200) {{
+    count = count + 1;
+    var evType = $bc_ws_event_type();
+    var ws = __wsRegistry[handle];
+    if (evType === 1) {{
+      // open — dequeue the event
+      $bc_ws_event_data();
+      if (ws) {{
+        ws.readyState = 1;
+        ws.protocol = $bc_ws_protocol(ws.__handle);
+        var openEv = new Event("open", {{ bubbles: false, cancelable: false }});
+        bridgeDispatchEvent(ws, openEv);
+      }}
+    }} else if (evType === 2) {{
+      // message
+      var msgData = $bc_ws_event_data();
+      if (ws) {{
+        var msgEv = new MessageEvent("message", {{ data: msgData, origin: ws.url }});
+        bridgeDispatchEvent(ws, msgEv);
+      }}
+    }} else if (evType === 3) {{
+      // close
+      var closeCode = $bc_ws_event_code();
+      var closeReason = $bc_ws_event_data();
+      if (ws) {{
+        ws.readyState = 3;
+        var closeEv = new CloseEvent("close", {{ code: closeCode, reason: closeReason, wasClean: closeCode === 1000 }});
+        bridgeDispatchEvent(ws, closeEv);
+        delete __wsRegistry[handle];
+      }}
+    }} else if (evType === 4) {{
+      // error
+      var errMsg = $bc_ws_event_data();
+      if (ws) {{
+        var errEv = new Event("error", {{ bubbles: false, cancelable: false }});
+        errEv.message = errMsg;
+        bridgeDispatchEvent(ws, errEv);
+      }}
+    }} else {{
+      $bc_ws_event_data();
+    }}
+    handle = $bc_ws_poll();
+  }}
+  __wsPendingLen = (handle > 0) ? 1 : 0;
+}}
+
 // Fire any pending IDB callbacks before DOM events
 try {{ __idbDrain(); }} catch (_eIdb) {{}}
 // Fire any pending postMessages
 try {{ __postMessageDrain(); }} catch (_ePm) {{}}
 // Fire any completed fetch callbacks
 try {{ __fetchDrain(); }} catch (_eF) {{}}
+// Fire any pending WebSocket events
+try {{ __wsDrain(); }} catch (_eWs) {{}}
 
 // Fire DOMContentLoaded on document
 try {{
@@ -7015,7 +7346,7 @@ try {{
                         while keepFiring && rounds < 20 do
                             rounds <- rounds + 1
                             checkCompletedFetches() |> ignore
-                            Js.Program.runWithBuiltinAccess "__idbDrain(); __postMessageDrain(); __fetchDrain();" |> ignore
+                            Js.Program.runWithBuiltinAccess "__idbDrain(); __postMessageDrain(); __fetchDrain(); __wsDrain();" |> ignore
                             Browser.NativeBridge.processMessages region handles |> ignore
                             // Check if new callbacks were queued during firing
                             let idbPendingLen = Js.Runtime.NetRuntime.getGlobalProperty "__idbPendingLen"
@@ -7025,7 +7356,8 @@ try {{
                             let idbDone = idbPending.IsSmi && idbPending.ToSmi() <= 0
                             let pmDone = pmPending.IsSmi && pmPending.ToSmi() <= 0
                             let fetchDone = not (hasPendingFetches())
-                            if idbDone && pmDone && fetchDone then
+                            let wsDone = not (hasPendingWebSocketEvents())
+                            if idbDone && pmDone && fetchDone && wsDone then
                                 keepFiring <- false
                     with _ -> ()
                     Browser.NativeBridge.processMessages region handles |> ignore

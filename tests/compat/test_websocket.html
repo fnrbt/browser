@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html>
+<head><title>WebSocket Test</title></head>
+<body>
+<h1>WebSocket Test</h1>
+<div id="log"></div>
+<script>
+var logEl = document.getElementById("log");
+function log(msg) {
+  console.log(msg);
+  var p = document.createElement("p");
+  p.textContent = msg;
+  logEl.appendChild(p);
+}
+
+log("1. WebSocket exists: " + (typeof WebSocket !== "undefined"));
+log("2. CloseEvent exists: " + (typeof CloseEvent !== "undefined"));
+
+var ws = new WebSocket("ws://127.0.0.1:9876/");
+log("3. Created ws, readyState=" + ws.readyState);
+log("4. url=" + ws.url);
+
+ws.onopen = function() {
+  log("5. OPEN readyState=" + ws.readyState);
+  ws.send("hello from browser engine");
+  log("6. Sent message");
+};
+
+ws.onmessage = function(e) {
+  log("7. MESSAGE: " + e.data);
+  log("8. e.type=" + e.type);
+  ws.close();
+  log("9. Called close, readyState=" + ws.readyState);
+};
+
+ws.onclose = function(e) {
+  log("10. CLOSED code=" + e.code + " wasClean=" + e.wasClean);
+  log("11. Final readyState=" + ws.readyState);
+};
+
+ws.onerror = function(e) {
+  log("ERROR: " + (e.message || "unknown"));
+};
+</script>
+</body>
+</html>
