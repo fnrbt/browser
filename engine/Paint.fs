@@ -2103,6 +2103,33 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             ops.AddRange(paintBoxWithContext childAbsX childAbsY child (Some box.tag) idx childSvgCtx)
             idx <- idx + 1
 
+    // Draw column rules between multi-column columns
+    if style.ColumnCount.IsSome || style.ColumnWidth.IsSome then
+        let ruleWidth = style.ColumnRuleWidth |> Option.defaultValue 0.0
+        let ruleStyle = style.ColumnRuleStyle |> Option.defaultValue "none"
+        if ruleWidth > 0.0 && ruleStyle <> "none" then
+            let ruleColor = style.ColumnRuleColor |> Option.defaultValue style.Color
+            let colGap = style.ColumnGap |> Option.defaultValue 0.0
+            let padding = style.BoxModel.Padding
+            let border = style.BoxModel.Border
+            let insetLeft = padding.Left + border.Left.Width
+            let insetTop = padding.Top + border.Top.Width
+            let availW = box.width - insetLeft - padding.Right - border.Right.Width
+            let numCols =
+                match style.ColumnCount with
+                | Some c -> c
+                | None ->
+                    match style.ColumnWidth with
+                    | Some w -> max 1 (int ((availW + colGap) / (w + colGap)))
+                    | None -> 1
+            let colWidth = (availW - colGap * float (numCols - 1)) / float numCols
+            for i in 1 .. numCols - 1 do
+                let ruleX = x + insetLeft + float i * (colWidth + colGap) - colGap / 2.0
+                let ruleY = y + insetTop
+                let ruleH = box.height - insetTop - padding.Bottom - border.Bottom.Width
+                ops.Add(SetFillColor ruleColor)
+                ops.Add(FillRect(ruleX - ruleWidth / 2.0, ruleY, ruleWidth, ruleH))
+
     // Restore scroll offset
     if hasScrollOffset then
         ops.Add(Restore)

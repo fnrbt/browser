@@ -1037,6 +1037,37 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
             { decl with Property = "row-gap" }
             { decl with Property = "column-gap" }
         ]
+    | "columns" ->
+        // columns shorthand: columns: <width> <count> or <count> <width>
+        match decl.Value with
+        | Keyword s ->
+            let parts = s.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
+            let mutable countDecl = None
+            let mutable widthDecl = None
+            for part in parts do
+                if part = "auto" then ()
+                else
+                    match System.Int32.TryParse(part) with
+                    | true, _ -> countDecl <- Some { decl with Property = "column-count"; Value = Keyword part }
+                    | _ -> widthDecl <- Some { decl with Property = "column-width"; Value = CssParser.parseValue part }
+            [ yield! countDecl |> Option.toList; yield! widthDecl |> Option.toList ]
+        | _ -> [decl]
+    | "column-rule" ->
+        // column-rule: <width> <style> <color>
+        match decl.Value with
+        | Keyword s ->
+            let parts = s.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
+            let results = ResizeArray<MatchedDecl>()
+            for part in parts do
+                let partLower = part.ToLower()
+                if List.contains partLower ["none"; "solid"; "dashed"; "dotted"; "double"] then
+                    results.Add({ decl with Property = "column-rule-style"; Value = Keyword partLower })
+                elif System.Char.IsDigit(partLower.[0]) || partLower.[0] = '.' then
+                    results.Add({ decl with Property = "column-rule-width"; Value = CssParser.parseValue part })
+                else
+                    results.Add({ decl with Property = "column-rule-color"; Value = CssParser.parseValue part })
+            results |> List.ofSeq
+        | _ -> [decl]
     | "flex" ->
         // flex shorthand: flex: <grow> [<shrink>] [<basis>]
         // flex: none → 0 0 auto
@@ -2506,6 +2537,16 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | _ -> None
         ColumnWidth =
             get "column-width" |> Option.bind parseLength
+        ColumnRuleWidth =
+            get "column-rule-width" |> Option.bind parseLength
+        ColumnRuleStyle =
+            match get "column-rule-style" with
+            | Some (Keyword s) when s = "solid" || s = "dashed" || s = "dotted" || s = "double" || s = "none" -> Some s
+            | _ -> None
+        ColumnRuleColor =
+            match get "column-rule-color" with
+            | Some v -> parseColor v
+            | _ -> None
 
         // CSS Positioning
         Position =

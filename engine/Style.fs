@@ -308,6 +308,9 @@ type Style = {
     // Multi-column layout
     ColumnCount: int option
     ColumnWidth: float option
+    ColumnRuleWidth: float option
+    ColumnRuleStyle: string option
+    ColumnRuleColor: Color option
 
     // CSS Positioning
     Position: Position
@@ -477,6 +480,9 @@ module Style =
         SubgridRows = false
         ColumnCount = None
         ColumnWidth = None
+        ColumnRuleWidth = None
+        ColumnRuleStyle = None
+        ColumnRuleColor = None
         Position = Static
         Top = None
         Right = None

@@ -1831,6 +1831,145 @@ let private testSubgridPercentColumns () =
     )
 
 // =============================================================================
+// Multi-Column Layout
+// =============================================================================
+
+let private testMultiColumnBasic () =
+    test "multi-column: 3 items distributed into 2 columns" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; }
+            .cols { column-count: 2; }
+            .item { height: 50px; }
+        </style></head><body>
+            <div class="cols">
+                <div class="item">A</div>
+                <div class="item">B</div>
+                <div class="item">C</div>
+            </div>
+        </body></html>"""
+        let root = layoutFor html 600.0
+        // 3 items at 50px each → 150px total → target 75px per col
+        // Col 1: A (50px), then B would make it 100px > 75, so B goes to col 2
+        // Actually: A goes in col 1 (50px < 75), B: 50+50=100 > 75 → col 2, C: 50 < 75 stays in col 2
+        let a = findBoxByTag "div" 1 root  // first .item
+        let b = findBoxByTag "div" 2 root  // second .item
+        let c = findBoxByTag "div" 3 root  // third .item
+        match a, b, c with
+        | Some a, Some b, Some c ->
+            // a should be in left column (x near 0), b and c in right column (x near 300)
+            let aInLeft = a.x < 10.0
+            let bInRight = b.x > 250.0
+            let cInRight = c.x > 250.0
+            let passed = aInLeft && bInRight && cInRight
+            passed, sprintf "a.x=%.0f b.x=%.0f c.x=%.0f (expect ~0, ~300, ~300)" a.x b.x c.x
+        | _ -> false, "Could not find item layout boxes"
+    )
+
+let private testMultiColumnWidth () =
+    test "multi-column: column-width determines column count" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; }
+            .cols { column-width: 150px; }
+            .item { height: 40px; }
+        </style></head><body>
+            <div class="cols">
+                <div class="item">A</div>
+                <div class="item">B</div>
+                <div class="item">C</div>
+                <div class="item">D</div>
+            </div>
+        </body></html>"""
+        let root = layoutFor html 600.0
+        // 600px / 150px = 4 columns, each 150px wide
+        // 4 items → 1 per column → all at y=0 with different x positions
+        let a = findBoxByTag "div" 1 root
+        let b = findBoxByTag "div" 2 root
+        match a, b with
+        | Some a, Some b ->
+            // Items should be in different columns (different x positions)
+            let passed = abs(b.x - a.x) > 100.0
+            passed, sprintf "a.x=%.0f b.x=%.0f (expect different columns)" a.x b.x
+        | _ -> false, "Could not find item layout boxes"
+    )
+
+let private testMultiColumnGap () =
+    test "multi-column: column-gap adds space between columns" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; }
+            .cols { column-count: 2; column-gap: 20px; }
+            .item { height: 100px; }
+        </style></head><body>
+            <div class="cols">
+                <div class="item">A</div>
+                <div class="item">B</div>
+            </div>
+        </body></html>"""
+        let root = layoutFor html 600.0
+        // 2 columns with 20px gap: each column = (600 - 20) / 2 = 290px
+        let a = findBoxByTag "div" 1 root
+        let b = findBoxByTag "div" 2 root
+        match a, b with
+        | Some a, Some b ->
+            // a at x=0, b at x=290+20=310
+            let colWidth = abs(a.width)
+            let gap = b.x - (a.x + colWidth)
+            let passed = abs(colWidth - 290.0) < 2.0 && abs(gap - 20.0) < 2.0
+            passed, sprintf "colWidth=%.0f gap=%.0f (expect 290, 20)" colWidth gap
+        | _ -> false, "Could not find item layout boxes"
+    )
+
+let private testMultiColumnChildRelayout () =
+    test "multi-column: children re-laid-out at column width" (fun () ->
+        // Child would be 600px wide without columns. With 2 columns, each child
+        // should be re-laid-out at ~300px width.
+        let html = """<html><head><style>
+            body { margin: 0; }
+            .cols { column-count: 2; }
+            .item { height: 50px; background: red; }
+        </style></head><body>
+            <div class="cols">
+                <div class="item">A</div>
+                <div class="item">B</div>
+            </div>
+        </body></html>"""
+        let root = layoutFor html 600.0
+        let a = findBoxByTag "div" 1 root
+        match a with
+        | Some a ->
+            // Column width should be 300px (600/2)
+            let passed = abs(a.width - 300.0) < 2.0
+            passed, sprintf "child width=%.0f (expect 300)" a.width
+        | None -> false, "Could not find item layout box"
+    )
+
+let private testColumnsShorthand () =
+    test "multi-column: 'columns' shorthand parses to count+width" (fun () ->
+        let html = """<html><head><style>
+            #target { columns: 3 200px; }
+        </style></head><body><div id="target">Hi</div></body></html>"""
+        let computed = computeStyleForId html "target"
+        let ctx = Browser.Units.Context.defaults
+        let style = Browser.Cascade.valueToStyle ctx computed
+        let passed = style.ColumnCount = Some 3 && style.ColumnWidth = Some 200.0
+        passed, sprintf "count=%A width=%A" style.ColumnCount style.ColumnWidth
+    )
+
+let private testColumnRuleProperties () =
+    test "multi-column: column-rule properties parsed" (fun () ->
+        let html = """<html><head><style>
+            #target { column-rule-width: 2px; column-rule-style: solid; column-rule-color: red; }
+        </style></head><body><div id="target">Hi</div></body></html>"""
+        let computed = computeStyleForId html "target"
+        let ctx = Browser.Units.Context.defaults
+        let style = Browser.Cascade.valueToStyle ctx computed
+        let hasWidth = style.ColumnRuleWidth = Some 2.0
+        let hasStyle = style.ColumnRuleStyle = Some "solid"
+        let hasColor = style.ColumnRuleColor = Some { R = 255uy; G = 0uy; B = 0uy; A = 255uy }
+        let passed = hasWidth && hasStyle && hasColor
+        passed, sprintf "width=%A style=%A color=%A" style.ColumnRuleWidth style.ColumnRuleStyle style.ColumnRuleColor
+    )
+
+// =============================================================================
 // Font Loading Pipeline (end-to-end)
 // =============================================================================
 
@@ -2385,6 +2524,15 @@ let runAll () =
     testSubgridRendersPixels()
     testSubgridWithAreas()
     testSubgridPercentColumns()
+
+    printfn ""
+    printfn "--- Multi-Column Layout ---"
+    testMultiColumnBasic()
+    testMultiColumnWidth()
+    testMultiColumnGap()
+    testMultiColumnChildRelayout()
+    testColumnsShorthand()
+    testColumnRuleProperties()
 
     printfn ""
     printfn "--- Font Loading Pipeline ---"

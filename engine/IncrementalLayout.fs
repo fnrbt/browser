@@ -2066,9 +2066,22 @@ let rec layoutIncremental
                             | None, None ->
                                 (1, childAvailWidth)  // shouldn't happen
 
+                        // Re-layout children at column width so text wraps correctly
+                        let reLayoutedChildren =
+                            childList |> List.mapi (fun idx child ->
+                                if child.tag = "text" then child  // text nodes don't re-layout
+                                else
+                                    match node.children |> List.tryFind (fun c -> c.id = child.nodeId) with
+                                    | Some childNode ->
+                                        let (reChild, newCache') =
+                                            layoutIncremental childNode colWidth computedMap stylesheet ctx cache stats siblingCtx indexed styleCache ancestors precedingSiblings
+                                        cache <- newCache'
+                                        reChild
+                                    | None -> { child with width = min child.width colWidth })
+
                         // Calculate total child height for balancing
                         let totalChildHeight =
-                            childList |> List.sumBy (fun c -> c.height + c.style.BoxModel.Margin.Top + c.style.BoxModel.Margin.Bottom)
+                            reLayoutedChildren |> List.sumBy (fun c -> c.height + c.style.BoxModel.Margin.Top + c.style.BoxModel.Margin.Bottom)
                         let targetHeight = totalChildHeight / float numCols
 
                         // Distribute children into columns
@@ -2076,7 +2089,8 @@ let rec layoutIncremental
                         let mutable currentCol = 0
                         let mutable colHeight = 0.0
 
-                        for child in childList do
+                        for child in reLayoutedChildren do
+                            if isWhitespaceOnly child then () else
                             let childMargin = child.style.BoxModel.Margin
                             let childTotalHeight = child.height + childMargin.Top + childMargin.Bottom
 
@@ -2099,7 +2113,7 @@ let rec layoutIncremental
                             for child in columns.[colIdx] do
                                 let childMargin = child.style.BoxModel.Margin
                                 y <- y + childMargin.Top
-                                let positioned = { child with x = colX; y = y; width = min child.width colWidth }
+                                let positioned = { child with x = colX; y = y; width = colWidth }
                                 positionedItems.Add(positioned)
                                 y <- y + child.height + childMargin.Bottom
 

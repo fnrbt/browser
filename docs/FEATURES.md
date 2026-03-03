@@ -214,6 +214,19 @@ This document tracks the completion status of HTML/CSS features in the browser e
 | `grid-row` | ✅ | `N`, `N / M`, `span N` |
 | `grid-area` | ✅ | Named area placement |
 
+### Multi-Column Layout
+
+| Property | Status | Supported Values |
+|----------|--------|-----------------|
+| `column-count` | ✅ | Integer values |
+| `column-width` | ✅ | Length values (`px`) |
+| `column-gap` | ✅ | Length values |
+| `columns` | ✅ | Shorthand for column-count and column-width |
+| `column-rule-width` | ✅ | Length values |
+| `column-rule-style` | ✅ | `solid`, `dashed`, `dotted`, `double`, `none` |
+| `column-rule-color` | ✅ | Color values |
+| `column-rule` | ✅ | Shorthand for rule width/style/color |
+
 ### Typography
 
 | Property | Status | Supported Values |
@@ -433,7 +446,7 @@ All 147 CSS named colors including `aliceblue`, `antiquewhite`, `aqua`, `aquamar
 | Flexbox | ✅ | Multi-line with wrap, align-content |
 | Grid | ✅ | Explicit tracks, auto-placement |
 | Table | 🔶 | Basic layout |
-| Multi-column | ❌ | Not supported |
+| Multi-column | ✅ | column-count, column-width, column-gap, column-rule, columns shorthand |
 
 ---
 
@@ -498,7 +511,7 @@ All 147 CSS named colors including `aliceblue`, `antiquewhite`, `aqua`, `aquamar
 3. **Subgrid columns only** - Row subgrid not yet supported
 4. **No blend modes rendering** - mix-blend-mode parsed but no compositing
 5. **3D transforms are 2D fallback** - translate3d/scale3d parsed, perspective is no-op, rotateX/Y are no-op
-6. **No multi-column layout** - column-count etc. not supported
+6. **Multi-column is element-wise** - column-count distributes whole block children; no mid-element breaking
 7. **@import not processed** - Parsed but external sheets not fetched/merged
 8. **@container stub** - Rules always included regardless of container size
 
