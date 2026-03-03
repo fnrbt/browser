@@ -1692,6 +1692,144 @@ let private testNonSubgridUnchanged () =
         | _ -> false, "Could not find grandchild layout boxes"
     )
 
+let private testSubgridMultipleSiblings () =
+    test "subgrid: two subgrid children in same parent" (fun () ->
+        // Parent: 3 columns (100px, 200px, 100px). Two children each spanning 2 cols.
+        let html = """<html><head><style>
+            body { margin: 0; }
+            .parent { display: grid; grid-template-columns: 100px 200px 100px; }
+            .left { display: grid; grid-template-columns: subgrid; grid-column: 1 / 3; }
+            .right { display: grid; grid-template-columns: subgrid; grid-column: 2 / 4; }
+        </style></head><body>
+            <div class="parent">
+                <div class="left">
+                    <div class="a">A</div>
+                    <div class="b">B</div>
+                </div>
+                <div class="right">
+                    <div class="c">C</div>
+                    <div class="d">D</div>
+                </div>
+            </div>
+        </body></html>"""
+        let root = layoutFor html 600.0
+        // left child spans cols 1-2 → subgrid tracks [100, 200]
+        // right child spans cols 2-3 → subgrid tracks [200, 100]
+        // Depth-first: parent=0, left=1, a=2, b=3, right=4, c=5, d=6
+        let a = findBoxByTag "div" 2 root
+        let b = findBoxByTag "div" 3 root
+        let c = findBoxByTag "div" 5 root
+        let d = findBoxByTag "div" 6 root
+        match a, b, c, d with
+        | Some a, Some b, Some c, Some d ->
+            let passed = abs(a.width - 100.0) < 1.0
+                         && abs(b.width - 200.0) < 1.0
+                         && abs(c.width - 200.0) < 1.0
+                         && abs(d.width - 100.0) < 1.0
+            passed, sprintf "a=%.0f b=%.0f c=%.0f d=%.0f (expect 100,200,200,100)" a.width b.width c.width d.width
+        | _ -> false, "Could not find all grandchild layout boxes"
+    )
+
+let private testSubgridRendersPixels () =
+    test "subgrid: renders aligned columns visually" (fun () ->
+        // Parent: 3 cols (200px each at 600px). Subgrid child spans all 3.
+        // Each grandchild gets a different background color filling its column.
+        let html = """<html><head><style>
+            body { margin: 0; }
+            .parent { display: grid; grid-template-columns: 200px 200px 200px; }
+            .child { display: grid; grid-template-columns: subgrid; grid-column: 1 / 4; }
+            .r { background: red; height: 50px; }
+            .g { background: green; height: 50px; }
+            .b { background: blue; height: 50px; }
+        </style></head><body>
+            <div class="parent">
+                <div class="child">
+                    <div class="r"></div>
+                    <div class="g"></div>
+                    <div class="b"></div>
+                </div>
+            </div>
+        </body></html>"""
+        let fb = renderOnce html 600 100
+        let red = Color.rgba 255uy 0uy 0uy 255uy
+        let green = Color.rgba 0uy 128uy 0uy 255uy
+        let blue = Color.rgba 0uy 0uy 255uy 255uy
+        // Red in col 1 (x=0..199), green in col 2 (x=200..399), blue in col 3 (x=400..599)
+        let redCount = countColor fb 10 5 180 40 red 30
+        let greenCount = countColor fb 210 5 180 40 green 30
+        let blueCount = countColor fb 410 5 180 40 blue 30
+        let passed = redCount > 100 && greenCount > 100 && blueCount > 100
+        passed, sprintf "red=%d green=%d blue=%d (each expect >100)" redCount greenCount blueCount
+    )
+
+let private testSubgridWithAreas () =
+    test "subgrid: works alongside grid-template-areas" (fun () ->
+        // Parent defines areas + explicit columns. Subgrid child placed via grid-area name.
+        let html = """<html><head><style>
+            body { margin: 0; }
+            .parent {
+                display: grid;
+                grid-template-columns: 150px 300px 150px;
+                grid-template-areas: "side main extra";
+            }
+            .filler { grid-area: side; }
+            .child {
+                display: grid;
+                grid-template-columns: subgrid;
+                grid-column: 2 / 4;
+            }
+        </style></head><body>
+            <div class="parent">
+                <div class="filler">F</div>
+                <div class="child">
+                    <div class="a">A</div>
+                    <div class="b">B</div>
+                </div>
+            </div>
+        </body></html>"""
+        let root = layoutFor html 600.0
+        // filler=div0(body), parent=div1... actually let's count
+        // depth-first divs: parent=0, filler=1, child=2, a=3, b=4
+        let a = findBoxByTag "div" 3 root
+        let b = findBoxByTag "div" 4 root
+        match a, b with
+        | Some a, Some b ->
+            // Child spans cols 2-3 → subgrid tracks [300, 150]
+            let passed = abs(a.width - 300.0) < 2.0
+                         && abs(b.width - 150.0) < 2.0
+            passed, sprintf "a=%.0f b=%.0f (expect 300, 150)" a.width b.width
+        | _ -> false, "Could not find grandchild layout boxes"
+    )
+
+let private testSubgridPercentColumns () =
+    test "subgrid: parent percentage columns passed through" (fun () ->
+        // Parent: 25% 50% 25% at 400px → 100px 200px 100px
+        let html = """<html><head><style>
+            body { margin: 0; }
+            .parent { display: grid; grid-template-columns: 25% 50% 25%; }
+            .child { display: grid; grid-template-columns: subgrid; grid-column: 1 / 4; }
+        </style></head><body>
+            <div class="parent">
+                <div class="child">
+                    <div>A</div>
+                    <div>B</div>
+                    <div>C</div>
+                </div>
+            </div>
+        </body></html>"""
+        let root = layoutFor html 400.0
+        let a = findBoxByTag "div" 2 root
+        let b = findBoxByTag "div" 3 root
+        let c = findBoxByTag "div" 4 root
+        match a, b, c with
+        | Some a, Some b, Some c ->
+            let passed = abs(a.width - 100.0) < 2.0
+                         && abs(b.width - 200.0) < 2.0
+                         && abs(c.width - 100.0) < 2.0
+            passed, sprintf "a=%.0f b=%.0f c=%.0f (expect 100, 200, 100)" a.width b.width c.width
+        | _ -> false, "Could not find grandchild layout boxes"
+    )
+
 // =============================================================================
 // Font Loading Pipeline (end-to-end)
 // =============================================================================
@@ -2243,6 +2381,10 @@ let runAll () =
     testSubgridWithGap()
     testSubgridWithFr()
     testNonSubgridUnchanged()
+    testSubgridMultipleSiblings()
+    testSubgridRendersPixels()
+    testSubgridWithAreas()
+    testSubgridPercentColumns()
 
     printfn ""
     printfn "--- Font Loading Pipeline ---"
