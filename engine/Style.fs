@@ -99,6 +99,7 @@ type TextShadow = {
 // CSS Transform functions
 type TransformFunction =
     | Translate of x: float * y: float
+    | TranslatePercent of xPct: float * yPct: float  // Percentage values (resolved at layout time against own box)
     | Rotate of degrees: float
     | Scale of x: float * y: float
     | Skew of x: float * y: float

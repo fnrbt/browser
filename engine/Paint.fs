@@ -793,6 +793,8 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 for transform in transforms do
                     match transform with
                     | Style.Translate(tx, ty) -> ops.Add(Translate(tx, ty))
+                    | Style.TranslatePercent(xPct, yPct) ->
+                        ops.Add(Translate(box.width * xPct / 100.0, box.height * yPct / 100.0))
                     | Style.Rotate deg -> ops.Add(Rotate deg)
                     | Style.Scale(sx, sy) -> ops.Add(Scale(sx, sy))
                     | Style.Skew(sx, sy) -> ops.Add(Skew(sx, sy))

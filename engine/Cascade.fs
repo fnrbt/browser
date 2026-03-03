@@ -2044,6 +2044,72 @@ let rec resolveVar (computed: Map<string, Value>) (v: Value) : Value =
         CssParser.parseValue substituted
     | other -> other
 
+/// Parse a single grid track size token (e.g. "1fr", "100px", "auto", "50%")
+let private parseGridTrack (t: string) : Style.GridTrackSize =
+    let t = t.Trim()
+    if t = "auto" then Style.GridAuto
+    elif t = "min-content" then Style.GridMinContent
+    elif t = "max-content" then Style.GridMaxContent
+    elif t.EndsWith("fr") then
+        match System.Double.TryParse(t.Substring(0, t.Length - 2)) with
+        | (true, v) -> Style.GridFr v
+        | _ -> Style.GridAuto
+    elif t.EndsWith("px") then
+        match System.Double.TryParse(t.Substring(0, t.Length - 2)) with
+        | (true, v) -> Style.GridPx v
+        | _ -> Style.GridAuto
+    elif t.EndsWith("%") then
+        match System.Double.TryParse(t.Substring(0, t.Length - 1)) with
+        | (true, v) -> Style.GridPercent v
+        | _ -> Style.GridAuto
+    else
+        Style.GridAuto
+
+/// Parse grid track list, handling repeat() function and space-separated values
+/// e.g. "repeat(3, 1fr)" → [GridFr 1; GridFr 1; GridFr 1]
+///      "220px 1fr" → [GridPx 220; GridFr 1]
+///      "repeat(2, 100px 1fr)" → [GridPx 100; GridFr 1; GridPx 100; GridFr 1]
+let private parseGridTrackList (s: string) : Style.GridTrackSize list =
+    let s = s.Trim()
+    let result = ResizeArray<Style.GridTrackSize>()
+    let mutable i = 0
+    while i < s.Length do
+        // Skip whitespace
+        while i < s.Length && s.[i] = ' ' do i <- i + 1
+        if i < s.Length then
+            if s.Substring(i).StartsWith("repeat(") then
+                // Parse repeat(count, track-list)
+                let repeatStart = i + 7  // skip "repeat("
+                // Find matching closing paren
+                let mutable depth = 1
+                let mutable j = repeatStart
+                while j < s.Length && depth > 0 do
+                    if s.[j] = '(' then depth <- depth + 1
+                    elif s.[j] = ')' then depth <- depth - 1
+                    if depth > 0 then j <- j + 1
+                let inner = s.Substring(repeatStart, j - repeatStart)
+                // Split on first comma: "3, 1fr" or "3, 100px 1fr"
+                let commaIdx = inner.IndexOf(',')
+                if commaIdx > 0 then
+                    let countStr = inner.Substring(0, commaIdx).Trim()
+                    let trackStr = inner.Substring(commaIdx + 1).Trim()
+                    match System.Int32.TryParse(countStr) with
+                    | (true, count) ->
+                        let trackTokens = trackStr.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
+                        let tracks = trackTokens |> Array.map parseGridTrack
+                        for _ in 1..count do
+                            for t in tracks do result.Add(t)
+                    | _ -> ()
+                i <- j + 1  // skip past ')'
+            else
+                // Regular token: read until space or end
+                let start = i
+                while i < s.Length && s.[i] <> ' ' do i <- i + 1
+                let token = s.Substring(start, i - start)
+                if token.Length > 0 then
+                    result.Add(parseGridTrack token)
+    result |> Seq.toList
+
 /// Convert CSS Value to Style properties with unit resolution
 let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Style =
     let get key =
@@ -2093,6 +2159,22 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                     | Keyword s -> parseLengthFromString s |> Option.defaultValue value
                     | other -> other
         Units.resolve selfCtx value
+
+    // For height/min-height/max-height: percentages resolve against containing block height
+    let parseHeightLength value =
+        let value = match value with
+                    | Keyword s -> parseLengthFromString s |> Option.defaultValue value
+                    | other -> other
+        match selfCtx.ContainingHeight with
+        | Some ch ->
+            // Use containing height for percentage resolution
+            let heightCtx = { selfCtx with ContainingWidth = Some ch }
+            Units.resolve heightCtx value
+        | None ->
+            // No containing height — only resolve non-percentage values
+            match value with
+            | Length (_, "%") -> None  // Can't resolve % height without containing height
+            | _ -> Units.resolve selfCtx value
 
     let parseHexColor (hex: string) : DrawOp.Color option =
         let hex = hex.TrimStart('#')
@@ -2226,8 +2308,8 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
     // Constraints
     let minWidth = get "min-width" |> Option.bind parseLength
     let maxWidth = get "max-width" |> Option.bind parseLength
-    let minHeight = get "min-height" |> Option.bind parseLength
-    let maxHeight = get "max-height" |> Option.bind parseLength
+    let minHeight = get "min-height" |> Option.bind parseHeightLength
+    let maxHeight = get "max-height" |> Option.bind parseHeightLength
 
     let boxModel : BoxModel.BoxModel = {
         Padding = padding
@@ -2245,7 +2327,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
     {
         Display = display
         Width = get "width" |> Option.bind parseLength
-        Height = get "height" |> Option.bind parseLength
+        Height = get "height" |> Option.bind parseHeightLength
         BoxModel = boxModel
         Color = textColor
         BackgroundColor = get "background-color" |> Option.bind parseColor
@@ -2549,52 +2631,13 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         GridTemplateColumns =
             match get "grid-template-columns" with
             | Some (Keyword s) when s.Trim() <> "subgrid" ->
-                // Parse track list: "1fr 2fr 100px auto"
-                let parseTrack (t: string) =
-                    let t = t.Trim()
-                    if t = "auto" then Style.GridAuto
-                    elif t = "min-content" then Style.GridMinContent
-                    elif t = "max-content" then Style.GridMaxContent
-                    elif t.EndsWith("fr") then
-                        match System.Double.TryParse(t.Substring(0, t.Length - 2)) with
-                        | (true, v) -> Style.GridFr v
-                        | _ -> Style.GridAuto
-                    elif t.EndsWith("px") then
-                        match System.Double.TryParse(t.Substring(0, t.Length - 2)) with
-                        | (true, v) -> Style.GridPx v
-                        | _ -> Style.GridAuto
-                    elif t.EndsWith("%") then
-                        match System.Double.TryParse(t.Substring(0, t.Length - 1)) with
-                        | (true, v) -> Style.GridPercent v
-                        | _ -> Style.GridAuto
-                    else
-                        Style.GridAuto
-                let tracks = s.Split(' ') |> Array.map parseTrack |> Array.toList
+                let tracks = parseGridTrackList s
                 if tracks.IsEmpty then None else Some tracks
             | _ -> None
         GridTemplateRows =
             match get "grid-template-rows" with
             | Some (Keyword s) when s.Trim() <> "subgrid" ->
-                let parseTrack (t: string) =
-                    let t = t.Trim()
-                    if t = "auto" then Style.GridAuto
-                    elif t = "min-content" then Style.GridMinContent
-                    elif t = "max-content" then Style.GridMaxContent
-                    elif t.EndsWith("fr") then
-                        match System.Double.TryParse(t.Substring(0, t.Length - 2)) with
-                        | (true, v) -> Style.GridFr v
-                        | _ -> Style.GridAuto
-                    elif t.EndsWith("px") then
-                        match System.Double.TryParse(t.Substring(0, t.Length - 2)) with
-                        | (true, v) -> Style.GridPx v
-                        | _ -> Style.GridAuto
-                    elif t.EndsWith("%") then
-                        match System.Double.TryParse(t.Substring(0, t.Length - 1)) with
-                        | (true, v) -> Style.GridPercent v
-                        | _ -> Style.GridAuto
-                    else
-                        Style.GridAuto
-                let tracks = s.Split(' ') |> Array.map parseTrack |> Array.toList
+                let tracks = parseGridTrackList s
                 if tracks.IsEmpty then None else Some tracks
             | _ -> None
         SubgridColumns =
@@ -3016,13 +3059,26 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                     if s.StartsWith("translate(") && s.EndsWith(")") then
                         let args = s.Substring(10, s.Length - 11).Split(',')
                         if args.Length >= 2 then
-                            let parseLen (s: string) =
-                                match parseLengthFromString s with
-                                | Some v -> Units.resolve ctx v
-                                | None -> None
-                            match parseLen (args.[0].Trim()), parseLen (args.[1].Trim()) with
-                            | Some x, Some y -> Some (Style.Translate(x, y))
-                            | _ -> None
+                            let a0 = args.[0].Trim()
+                            let a1 = args.[1].Trim()
+                            // Check for percentage values — resolve at layout time against own box
+                            let isPct (s: string) = s.EndsWith("%")
+                            let parsePct (s: string) =
+                                match System.Double.TryParse(s.Substring(0, s.Length - 1)) with
+                                | (true, v) -> Some v
+                                | _ -> None
+                            if isPct a0 || isPct a1 then
+                                let xPct = if isPct a0 then parsePct a0 |> Option.defaultValue 0.0 else 0.0
+                                let yPct = if isPct a1 then parsePct a1 |> Option.defaultValue 0.0 else 0.0
+                                Some (Style.TranslatePercent(xPct, yPct))
+                            else
+                                let parseLen (s: string) =
+                                    match parseLengthFromString s with
+                                    | Some v -> Units.resolve ctx v
+                                    | None -> None
+                                match parseLen a0, parseLen a1 with
+                                | Some x, Some y -> Some (Style.Translate(x, y))
+                                | _ -> None
                         else None
                     elif s.StartsWith("rotate(") && s.EndsWith(")") then
                         let arg = s.Substring(7, s.Length - 8).Trim()

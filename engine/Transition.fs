@@ -95,6 +95,8 @@ let interpolateTransform (t1: TransformFunction) (t2: TransformFunction) (t: flo
     match t1, t2 with
     | TransformFunction.Translate (x1, y1), TransformFunction.Translate (x2, y2) ->
         TransformFunction.Translate (interpolateFloat x1 x2 t, interpolateFloat y1 y2 t)
+    | TransformFunction.TranslatePercent (x1, y1), TransformFunction.TranslatePercent (x2, y2) ->
+        TransformFunction.TranslatePercent (interpolateFloat x1 x2 t, interpolateFloat y1 y2 t)
     | TransformFunction.Rotate deg1, TransformFunction.Rotate deg2 ->
         TransformFunction.Rotate (interpolateFloat deg1 deg2 t)
     | TransformFunction.Scale (x1, y1), TransformFunction.Scale (x2, y2) ->

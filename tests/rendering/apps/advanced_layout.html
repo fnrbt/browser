@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: sans-serif; background: #f1f5f9; padding: 24px; }
+h2 { font-size: 13px; color: #64748b; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 10px; }
+.section { margin-bottom: 32px; }
+
+/* Test 1: min-width / max-width constraints */
+.constrained { display: flex; gap: 12px; }
+.constrained > div {
+  padding: 16px; border-radius: 8px; background: white;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 14px; color: #334155; font-weight: 500;
+}
+.c-min { min-width: 200px; flex: 1; border: 2px solid #3b82f6; }
+.c-max { max-width: 300px; flex: 2; border: 2px solid #22c55e; }
+.c-both { min-width: 150px; max-width: 400px; flex: 3; border: 2px solid #ef4444; }
+
+/* Test 2: Nested flex containers */
+.nested-flex { display: flex; gap: 16px; }
+.nf-sidebar { width: 240px; flex-shrink: 0; background: #1e293b; border-radius: 12px; padding: 20px; }
+.nf-sidebar-item { padding: 10px 16px; border-radius: 8px; color: #94a3b8; font-size: 14px; cursor: pointer; margin-bottom: 4px; }
+.nf-sidebar-item.active { background: #334155; color: white; }
+.nf-main { flex: 1; display: flex; flex-direction: column; gap: 16px; }
+.nf-header { display: flex; justify-content: space-between; align-items: center; background: white; border-radius: 12px; padding: 16px 24px; }
+.nf-content { display: flex; gap: 16px; flex: 1; }
+.nf-card { flex: 1; background: white; border-radius: 12px; padding: 20px; }
+.nf-card h3 { font-size: 16px; color: #1e293b; margin-bottom: 8px; }
+.nf-card p { font-size: 13px; color: #64748b; line-height: 1.5; }
+
+/* Test 3: Auto margins for centering */
+.auto-margin-container { background: white; border-radius: 8px; padding: 24px; }
+.am-box { width: 200px; height: 50px; background: #3b82f6; border-radius: 8px; margin: 0 auto 12px auto; display: flex; align-items: center; justify-content: center; color: white; font-size: 14px; font-weight: 500; }
+.am-right { margin-left: auto; margin-right: 0; }
+.am-left { margin-left: 0; margin-right: auto; }
+
+/* Test 4: Percentage widths in grid */
+.pct-grid { display: grid; grid-template-columns: 25% 50% 25%; background: white; border-radius: 8px; overflow: hidden; }
+.pct-cell { padding: 16px; font-size: 14px; color: #334155; border: 1px solid #e2e8f0; text-align: center; }
+
+/* Test 5: Overflow hidden with positioned children */
+.overflow-test { position: relative; width: 400px; height: 200px; background: white; border-radius: 12px; overflow: hidden; border: 2px solid #e2e8f0; }
+.ov-circle { position: absolute; width: 120px; height: 120px; border-radius: 50%; }
+.ov-c1 { background: rgba(59,130,246,0.6); top: -30px; left: -30px; }
+.ov-c2 { background: rgba(239,68,68,0.6); bottom: -30px; right: -30px; }
+.ov-text { position: relative; z-index: 1; padding: 20px; font-size: 14px; color: #334155; }
+
+/* Test 6: Flex wrap with percentage widths */
+.wrap-pct { display: flex; flex-wrap: wrap; gap: 8px; background: white; border-radius: 8px; padding: 16px; }
+.wp-item { height: 60px; border-radius: 6px; display: flex; align-items: center; justify-content: center; color: white; font-weight: bold; font-size: 13px; }
+.wp-33 { width: calc(33.333% - 6px); background: #3b82f6; }
+.wp-50 { width: calc(50% - 4px); background: #22c55e; }
+.wp-100 { width: 100%; background: #ef4444; }
+
+/* Test 7: Grid with named areas */
+.named-grid {
+  display: grid;
+  grid-template-columns: 200px 1fr 200px;
+  grid-template-rows: 60px 1fr 40px;
+  gap: 8px;
+  height: 300px;
+  background: white;
+  border-radius: 12px;
+  padding: 8px;
+}
+.ng-header { grid-column: 1 / -1; background: #1e293b; border-radius: 8px; display: flex; align-items: center; padding: 0 20px; color: white; font-weight: 500; }
+.ng-nav { background: #f1f5f9; border-radius: 8px; padding: 16px; font-size: 13px; color: #475569; }
+.ng-main { background: #eff6ff; border-radius: 8px; padding: 16px; font-size: 14px; color: #1e3a5f; }
+.ng-aside { background: #fef3c7; border-radius: 8px; padding: 16px; font-size: 13px; color: #92400e; }
+.ng-footer { grid-column: 1 / -1; background: #f1f5f9; border-radius: 8px; display: flex; align-items: center; justify-content: center; font-size: 12px; color: #94a3b8; }
+
+/* Test 8: inline-block with vertical-align */
+.ib-container { background: white; border-radius: 8px; padding: 16px; line-height: 1; }
+.ib-box { display: inline-block; width: 60px; background: #e2e8f0; border-radius: 4px; margin: 0 4px; text-align: center; font-size: 12px; color: #475569; }
+.ib-top { vertical-align: top; height: 40px; }
+.ib-mid { vertical-align: middle; height: 60px; }
+.ib-bot { vertical-align: bottom; height: 80px; }
+.ib-base { vertical-align: baseline; height: 50px; }
+
+/* Test 9: Deeply nested border-radius with different backgrounds */
+.deep-nest {
+  background: linear-gradient(135deg, #667eea, #764ba2);
+  border-radius: 16px;
+  padding: 24px;
+}
+.dn-inner1 {
+  background: rgba(255,255,255,0.1);
+  border-radius: 12px;
+  padding: 20px;
+}
+.dn-inner2 {
+  background: rgba(255,255,255,0.15);
+  border-radius: 8px;
+  padding: 16px;
+  display: flex;
+  gap: 12px;
+}
+.dn-chip {
+  padding: 8px 16px;
+  background: rgba(255,255,255,0.2);
+  border-radius: 20px;
+  color: white;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+/* Test 10: Table with various column widths */
+.width-table { width: 100%; background: white; border-radius: 8px; overflow: hidden; border: 1px solid #e2e8f0; }
+.width-table th, .width-table td { padding: 10px 14px; text-align: left; font-size: 13px; border-bottom: 1px solid #f1f5f9; }
+.width-table th { background: #f8fafc; color: #64748b; font-weight: 600; text-transform: uppercase; font-size: 11px; }
+.width-table td { color: #334155; }
+.w-narrow { width: 80px; }
+.w-wide { width: 40%; }
+</style>
+</head>
+<body>
+  <div class="section">
+    <h2>Min/Max Width Constraints in Flex</h2>
+    <div class="constrained">
+      <div class="c-min">min: 200px</div>
+      <div class="c-max">max: 300px</div>
+      <div class="c-both">min:150 max:400</div>
+    </div>
+  </div>
+
+  <div class="section">
+    <h2>Nested Flex Layout</h2>
+    <div class="nested-flex">
+      <div class="nf-sidebar">
+        <div class="nf-sidebar-item active">Dashboard</div>
+        <div class="nf-sidebar-item">Analytics</div>
+        <div class="nf-sidebar-item">Settings</div>
+        <div class="nf-sidebar-item">Help</div>
+      </div>
+      <div class="nf-main">
+        <div class="nf-header">
+          <span style="font-size:18px;font-weight:600;color:#1e293b">Dashboard</span>
+          <span style="font-size:14px;color:#64748b">Welcome back</span>
+        </div>
+        <div class="nf-content">
+          <div class="nf-card">
+            <h3>Revenue</h3>
+            <p>Total revenue this month has grown 12% compared to the previous period.</p>
+          </div>
+          <div class="nf-card">
+            <h3>Users</h3>
+            <p>Active users increased by 8% with strong retention metrics across segments.</p>
+          </div>
+          <div class="nf-card">
+            <h3>Orders</h3>
+            <p>Order volume reached a new high with average order value up significantly.</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="section">
+    <h2>Auto Margin Centering</h2>
+    <div class="auto-margin-container">
+      <div class="am-box">Centered</div>
+      <div class="am-box am-right">Right-aligned</div>
+      <div class="am-box am-left">Left-aligned</div>
+    </div>
+  </div>
+
+  <div class="section">
+    <h2>Percentage Grid Columns</h2>
+    <div class="pct-grid">
+      <div class="pct-cell">25%</div>
+      <div class="pct-cell">50%</div>
+      <div class="pct-cell">25%</div>
+      <div class="pct-cell">Quarter</div>
+      <div class="pct-cell">Half</div>
+      <div class="pct-cell">Quarter</div>
+    </div>
+  </div>
+
+  <div class="section">
+    <h2>Overflow Hidden + Positioned</h2>
+    <div class="overflow-test">
+      <div class="ov-circle ov-c1"></div>
+      <div class="ov-circle ov-c2"></div>
+      <div class="ov-text">
+        Content visible within the overflow:hidden container. The circles at the corners should be clipped.
+      </div>
+    </div>
+  </div>
+
+  <div class="section">
+    <h2>Grid with Spanning Header/Footer</h2>
+    <div class="named-grid">
+      <div class="ng-header">Header (spans all columns)</div>
+      <div class="ng-nav">Navigation</div>
+      <div class="ng-main">Main content area with some text to fill the space</div>
+      <div class="ng-aside">Sidebar widgets</div>
+      <div class="ng-footer">Footer (spans all columns)</div>
+    </div>
+  </div>
+
+  <div class="section">
+    <h2>Deeply Nested Borders + Gradients</h2>
+    <div class="deep-nest">
+      <div class="dn-inner1">
+        <div class="dn-inner2">
+          <div class="dn-chip">Design</div>
+          <div class="dn-chip">Develop</div>
+          <div class="dn-chip">Deploy</div>
+          <div class="dn-chip">Monitor</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="section">
+    <h2>Table with Mixed Column Widths</h2>
+    <table class="width-table">
+      <thead>
+        <tr>
+          <th class="w-narrow">#</th>
+          <th class="w-wide">Description</th>
+          <th>Category</th>
+          <th class="w-narrow">Status</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td>1</td><td>Implement authentication flow</td><td>Backend</td><td>Done</td></tr>
+        <tr><td>2</td><td>Design responsive navigation</td><td>Frontend</td><td>WIP</td></tr>
+        <tr><td>3</td><td>Set up CI/CD pipeline</td><td>DevOps</td><td>Todo</td></tr>
+        <tr><td>4</td><td>Write integration tests</td><td>QA</td><td>Done</td></tr>
+      </tbody>
+    </table>
+  </div>
+</body>
+</html>

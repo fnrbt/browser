@@ -1,0 +1,109 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: sans-serif; background: #f5f5f5; padding: 20px; }
+
+.card-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+  max-width: 800px;
+}
+.card {
+  flex: 1 1 200px;
+  background: white;
+  border-radius: 8px;
+  padding: 16px;
+  box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+}
+.card h3 { color: #333; margin-bottom: 8px; font-size: 16px; }
+.card p { color: #666; font-size: 14px; line-height: 1.5; }
+
+.nav {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  background: #2563eb;
+  color: white;
+  padding: 12px 24px;
+  margin-bottom: 20px;
+  border-radius: 8px;
+}
+.nav-links { display: flex; gap: 16px; }
+.nav-links a { color: white; text-decoration: none; font-size: 14px; }
+
+.hero {
+  display: flex;
+  align-items: center;
+  gap: 24px;
+  margin-bottom: 20px;
+  padding: 24px;
+  background: white;
+  border-radius: 8px;
+}
+.hero-text { flex: 1; }
+.hero-text h1 { font-size: 24px; color: #111; margin-bottom: 8px; }
+.hero-text p { color: #555; line-height: 1.6; }
+.hero-img {
+  width: 120px;
+  height: 120px;
+  background: linear-gradient(135deg, #667eea, #764ba2);
+  border-radius: 12px;
+  flex-shrink: 0;
+}
+
+.footer {
+  display: flex;
+  justify-content: center;
+  gap: 32px;
+  padding: 16px;
+  margin-top: 20px;
+  border-top: 1px solid #ddd;
+  color: #888;
+  font-size: 12px;
+}
+</style>
+</head>
+<body>
+  <div class="nav">
+    <strong>AppName</strong>
+    <div class="nav-links">
+      <a href="#">Home</a>
+      <a href="#">About</a>
+      <a href="#">Contact</a>
+    </div>
+  </div>
+
+  <div class="hero">
+    <div class="hero-text">
+      <h1>Welcome to the App</h1>
+      <p>This is a hero section with flexbox layout. The image sits to the right and the text fills the remaining space.</p>
+    </div>
+    <div class="hero-img"></div>
+  </div>
+
+  <div class="card-grid">
+    <div class="card">
+      <h3>Feature One</h3>
+      <p>Cards use flex-wrap to flow into rows. Each card has a minimum width of 200px.</p>
+    </div>
+    <div class="card">
+      <h3>Feature Two</h3>
+      <p>Box shadows and border-radius create a modern card appearance.</p>
+    </div>
+    <div class="card">
+      <h3>Feature Three</h3>
+      <p>Gap property provides consistent spacing between flex items.</p>
+    </div>
+  </div>
+
+  <div class="footer">
+    <span>Terms</span>
+    <span>Privacy</span>
+    <span>2024 AppName</span>
+  </div>
+</body>
+</html>

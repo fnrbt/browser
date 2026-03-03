@@ -1,0 +1,230 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: sans-serif; background: #f1f5f9; padding: 24px; }
+
+h2 { font-size: 14px; color: #94a3b8; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 12px; }
+
+.section { margin-bottom: 32px; }
+
+/* Test 1: Nested flex with various alignments */
+.flex-center {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  height: 120px;
+  background: white;
+  border-radius: 8px;
+  gap: 16px;
+}
+.circle {
+  width: 48px;
+  height: 48px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: white;
+  font-weight: bold;
+  font-size: 18px;
+}
+
+/* Test 2: CSS Grid with auto-fill */
+.auto-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 12px;
+}
+.grid-item {
+  background: white;
+  border-radius: 8px;
+  padding: 16px;
+  text-align: center;
+}
+.grid-item .number {
+  font-size: 32px;
+  font-weight: bold;
+  color: #1e293b;
+}
+.grid-item .label {
+  font-size: 12px;
+  color: #94a3b8;
+  margin-top: 4px;
+}
+
+/* Test 3: Absolute positioning with transforms */
+.transform-box {
+  position: relative;
+  width: 300px;
+  height: 200px;
+  background: white;
+  border-radius: 8px;
+  overflow: hidden;
+}
+.rotated {
+  position: absolute;
+  width: 80px;
+  height: 80px;
+  background: #3b82f6;
+  border-radius: 8px;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%) rotate(45deg);
+  opacity: 0.8;
+}
+.scaled {
+  position: absolute;
+  width: 60px;
+  height: 60px;
+  background: #ef4444;
+  border-radius: 50%;
+  bottom: 16px;
+  right: 16px;
+  opacity: 0.6;
+}
+
+/* Test 4: Overlapping z-index with opacity */
+.overlap-container {
+  position: relative;
+  height: 100px;
+  background: white;
+  border-radius: 8px;
+}
+.overlap-box {
+  position: absolute;
+  width: 120px;
+  height: 80px;
+  border-radius: 8px;
+  top: 10px;
+}
+.ov-1 { left: 20px; background: rgba(59,130,246,0.7); z-index: 1; }
+.ov-2 { left: 80px; background: rgba(239,68,68,0.7); z-index: 2; }
+.ov-3 { left: 140px; background: rgba(34,197,94,0.7); z-index: 3; }
+
+/* Test 5: Text overflow with ellipsis */
+.text-truncate {
+  background: white;
+  border-radius: 8px;
+  padding: 16px;
+}
+.truncate-line {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  padding: 8px 0;
+  border-bottom: 1px solid #f1f5f9;
+  font-size: 14px;
+  color: #334155;
+}
+
+/* Test 6: Nested borders and shadows */
+.nested-card {
+  background: white;
+  border-radius: 12px;
+  padding: 16px;
+  box-shadow: 0 4px 6px rgba(0,0,0,0.1);
+}
+.inner-card {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 12px;
+  margin-top: 12px;
+}
+
+/* Test 7: Flex column with space-between */
+.flex-col {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  height: 200px;
+  background: white;
+  border-radius: 8px;
+  padding: 16px;
+}
+.flex-col > div {
+  padding: 8px;
+  background: #f1f5f9;
+  border-radius: 4px;
+  font-size: 13px;
+  color: #475569;
+}
+</style>
+</head>
+<body>
+  <div class="section">
+    <h2>Flex Center + Circles</h2>
+    <div class="flex-center">
+      <div class="circle" style="background:#ef4444">A</div>
+      <div class="circle" style="background:#3b82f6">B</div>
+      <div class="circle" style="background:#22c55e">C</div>
+      <div class="circle" style="background:#eab308">D</div>
+      <div class="circle" style="background:#8b5cf6">E</div>
+    </div>
+  </div>
+
+  <div class="section">
+    <h2>Grid Stats</h2>
+    <div class="auto-grid">
+      <div class="grid-item"><div class="number">42</div><div class="label">Projects</div></div>
+      <div class="grid-item"><div class="number">128</div><div class="label">Tasks</div></div>
+      <div class="grid-item"><div class="number">89%</div><div class="label">Complete</div></div>
+      <div class="grid-item"><div class="number">7</div><div class="label">Team</div></div>
+    </div>
+  </div>
+
+  <div class="section" style="display:flex;gap:16px">
+    <div>
+      <h2>Transforms</h2>
+      <div class="transform-box">
+        <div class="rotated"></div>
+        <div class="scaled"></div>
+      </div>
+    </div>
+    <div>
+      <h2>Z-Index Overlap</h2>
+      <div class="overlap-container" style="width:300px">
+        <div class="overlap-box ov-1"></div>
+        <div class="overlap-box ov-2"></div>
+        <div class="overlap-box ov-3"></div>
+      </div>
+    </div>
+    <div style="flex:1">
+      <h2>Flex Column Space-Between</h2>
+      <div class="flex-col">
+        <div>Top item</div>
+        <div>Middle item</div>
+        <div>Bottom item</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="section">
+    <h2>Text Truncation</h2>
+    <div class="text-truncate">
+      <div class="truncate-line">This is a very long line of text that should be truncated with an ellipsis when it overflows the container boundary</div>
+      <div class="truncate-line">Short text</div>
+      <div class="truncate-line">Another long line that demonstrates text-overflow: ellipsis behavior in our custom browser engine rendering pipeline</div>
+    </div>
+  </div>
+
+  <div class="section">
+    <h2>Nested Cards</h2>
+    <div class="nested-card">
+      <div style="font-size:16px;font-weight:bold;color:#1e293b">Outer Card</div>
+      <div style="font-size:13px;color:#64748b;margin-top:4px">With shadow and nested inner cards</div>
+      <div class="inner-card">
+        <div style="font-size:14px;color:#334155">Inner Card 1</div>
+        <div style="font-size:12px;color:#94a3b8;margin-top:4px">With border and different background</div>
+      </div>
+      <div class="inner-card">
+        <div style="font-size:14px;color:#334155">Inner Card 2</div>
+        <div style="font-size:12px;color:#94a3b8;margin-top:4px">Testing nested border-radius and background</div>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

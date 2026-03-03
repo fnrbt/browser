@@ -916,6 +916,12 @@ let rec layoutIncremental
                 }
                 containerStack <- info :: containerStack
 
+            // Propagate containing height for % height resolution on children
+            let ctx =
+                match style.Height with
+                | Some h -> { ctx with ContainingHeight = Some h }
+                | None -> ctx
+
             // Layout children incrementally (each child may hit its own cache)
             let mutable cache = cache
             let childBoxes = ResizeArray<MLayoutBox>()
@@ -1102,8 +1108,8 @@ let rec layoutIncremental
                             itemsWithFactors |> List.sumBy (fun (_, _, s, basis) -> s * basis)
 
                         let itemsWithSize =
-                            if freeSpace > 0.0 && totalGrow > 0.0 then
-                                // Positive free space: distribute via flex-grow
+                            if freeSpace > 0.0 && totalGrow > 0.0 && containerMainSize < 50000.0 then
+                                // Positive free space: distribute via flex-grow (only when container has definite size)
                                 itemsWithFactors |> List.map (fun (c, grow, _, mainSize) ->
                                     let newSize = mainSize + (freeSpace * grow / totalGrow)
                                     (c, newSize)
@@ -1124,9 +1130,22 @@ let rec layoutIncremental
                                     (c, mainSize)
                                 )
 
+                        // Clamp items by min/max constraints on main axis
+                        let clampedItems =
+                            if isRow then
+                                itemsWithSize |> List.map (fun (c, sz) ->
+                                    let sz = match c.style.BoxModel.MinWidth with Some minW -> max minW sz | None -> sz
+                                    let sz = match c.style.BoxModel.MaxWidth with Some maxW -> min maxW sz | None -> sz
+                                    (c, sz))
+                            else
+                                itemsWithSize |> List.map (fun (c, sz) ->
+                                    let sz = match c.style.BoxModel.MinHeight with Some minH -> max minH sz | None -> sz
+                                    let sz = match c.style.BoxModel.MaxHeight with Some maxH -> min maxH sz | None -> sz
+                                    (c, sz))
+
                         // Calculate line cross size (max height/width in line)
                         let lineCrossSize = lineItems |> List.map (fun c -> if isRow then c.height else c.width) |> List.max
-                        (itemsWithSize, lineCrossSize)
+                        (clampedItems, lineCrossSize)
 
                     let laidOutLines = lines |> List.map layoutLine
 
@@ -1150,7 +1169,7 @@ let rec layoutIncremental
                                         (newBox, mainSize)
                                     | _ -> (box, mainSize))
                                 let newCrossSize = newItems |> List.map (fun (c, _) -> c.height) |> List.fold max 0.0
-                                (newItems, max crossSize newCrossSize))
+                                (newItems, newCrossSize))
                         else laidOutLines
 
                     let lineCrossSizes = laidOutLines |> List.map snd
@@ -1301,13 +1320,21 @@ let rec layoutIncremental
                         if useSubgridColumns || useSubgridRows then parentGridGap
                         else style.Gap |> Option.defaultValue 0.0
 
+                    // Resolve negative grid line numbers: -1 = last line, -2 = second-to-last, etc.
+                    // For N columns, grid lines are 1..N+1, so -1 = N+1, -2 = N, etc.
+                    let resolveGridLine (line: int) (numTracks: int) : int =
+                        if line < 0 then numTracks + 1 + line + 1  // -1 → numTracks+1, -2 → numTracks, etc.
+                        else line
+
                     // Compute effective span from a GridPlacement (handles both Span and End-Start)
-                    let effectiveSpan (gp: Style.GridPlacement) (startLine: int) : int =
+                    let effectiveSpan (gp: Style.GridPlacement) (startLine: int) (numTracks: int) : int =
                         match gp.Span with
                         | Some s -> s
                         | None ->
                             match gp.End with
-                            | Some e -> max 1 (e - startLine)
+                            | Some e ->
+                                let resolvedEnd = resolveGridLine e numTracks
+                                max 1 (resolvedEnd - startLine)
                             | None -> 1
 
                     // Parse track sizes
@@ -1391,7 +1418,7 @@ let rec layoutIncremental
                                         let colIdx = colStart - 1
                                         let colSpan =
                                             match childBox.style.GridColumn with
-                                            | Some gc -> effectiveSpan gc colStart
+                                            | Some gc -> effectiveSpan gc colStart numCols
                                             | None -> 1
                                         let endCol = min (colIdx + colSpan) columnWidths.Length
                                         let slicedTracks = columnWidths.[colIdx .. endCol - 1]
@@ -1415,16 +1442,27 @@ let rec layoutIncremental
                             else
                                 childBox)
 
-                    // Calculate row heights (using auto for now, sized by content)
+                    // Calculate row heights — pre-initialize from grid-template-rows if present
                     // For subgrid rows, inherit parent row heights
                     let rowHeights = ResizeArray<float>()
                     if useSubgridRows then
                         for h in parentGridRows.Value do rowHeights.Add(h)
+                    elif not rowTracks.IsEmpty then
+                        // Pre-initialize rows from track definitions (fixed/percent sizes)
+                        // Fr tracks start at 0.0, will be resolved after content pass
+                        for track in rowTracks do
+                            match track with
+                            | Style.GridPx px -> rowHeights.Add(px)
+                            | Style.GridPercent pct ->
+                                let availH = style.Height |> Option.defaultValue 600.0
+                                rowHeights.Add(availH * pct / 100.0)
+                            | _ -> rowHeights.Add(0.0)  // auto/fr/min-content start at 0
 
                     // Place items into grid cells
                     let mutable currentRow = 0
                     let mutable currentCol = 0
                     let positionedItems = ResizeArray<MLayoutBox>()
+                    let gridPositions = ResizeArray<int * int * int * int>()  // (gridCol, colSpan, gridRow, rowSpan)
 
                     for (idx, childBox) in childList |> List.indexed do
                         // Resolve grid-area name to placement if parent has grid-template-areas
@@ -1444,7 +1482,7 @@ let rec layoutIncremental
                             match childBox.style.GridColumn with
                             | Some gc ->
                                 let col = gc.Start |> Option.defaultValue (currentCol + 1)
-                                let span = effectiveSpan gc col
+                                let span = effectiveSpan gc col numCols
                                 (col, span)
                             | None -> (currentCol + 1, 1)
 
@@ -1455,12 +1493,13 @@ let rec layoutIncremental
                             match childBox.style.GridRow with
                             | Some gr ->
                                 let row = gr.Start |> Option.defaultValue (currentRow + 1)
-                                let span = effectiveSpan gr row
+                                let span = effectiveSpan gr row numRows
                                 (row, span)
                             | None ->
-                                // Auto-placement
-                                let row = idx / numCols + 1
-                                (row, 1)
+                                // Auto-placement using cursor
+                                (currentRow + 1, 1)
+
+                        gridPositions.Add((gridCol, colSpan, gridRow, rowSpan))
 
                         // Calculate position
                         let colIdx = max 0 (gridCol - 1)
@@ -1476,6 +1515,16 @@ let rec layoutIncremental
                             let endCol = min (colIdx + colSpan) columnWidths.Length
                             (columnWidths |> Array.skip colIdx |> Array.take (endCol - colIdx) |> Array.sum) +
                             gap * float (max 0 (colSpan - 1))
+
+                        // Re-layout child if grid cell width differs from initial layout width
+                        let childBox =
+                            if abs (spanWidth - childBox.width) > 1.0 then
+                                let childNode = node.children |> List.find (fun c -> c.id = childBox.nodeId)
+                                let (reLayouted, newCache') =
+                                    layoutIncremental childNode spanWidth computedMap stylesheet ctx cache stats siblingCtx indexed styleCache ancestors precedingSiblings
+                                cache <- newCache'
+                                reLayouted
+                            else childBox
 
                         // Ensure we have enough row heights
                         while rowHeights.Count <= rowIdx do
@@ -1497,6 +1546,30 @@ let rec layoutIncremental
                         currentCol <- (colIdx + colSpan) % numCols
                         if currentCol = 0 then currentRow <- currentRow + 1
 
+                    // Resolve fr-based row tracks: distribute remaining height among fr rows
+                    do
+                        let hasFrRows = not rowTracks.IsEmpty && not useSubgridRows && rowTracks |> List.exists (function Style.GridFr _ -> true | _ -> false)
+                        if hasFrRows then
+                            let h = style.Height |> Option.defaultValue 0.0
+                            let minH = style.BoxModel.MinHeight |> Option.defaultValue 0.0
+                            let availH = max h minH
+                            if availH > 0.0 then
+                                let rowGapsTotal = gap * float (max 0 (rowHeights.Count - 1))
+                                let mutable fixedTotal = 0.0
+                                rowTracks |> List.iteri (fun i t ->
+                                    match t with
+                                    | Style.GridFr _ -> ()
+                                    | _ -> if i < rowHeights.Count then fixedTotal <- fixedTotal + rowHeights.[i])
+                                let frTotal = rowTracks |> List.sumBy (function Style.GridFr f -> f | _ -> 0.0)
+                                let frSpace = max 0.0 (availH - fixedTotal - rowGapsTotal - inset.Top - inset.Bottom)
+                                let frUnit = frSpace / frTotal
+                                rowTracks |> List.iteri (fun i t ->
+                                    match t with
+                                    | Style.GridFr f ->
+                                        if i < rowHeights.Count then
+                                            rowHeights.[i] <- max rowHeights.[i] (f * frUnit)
+                                    | _ -> ())
+
                     // Re-layout subgrid row children: now that rowHeights are known,
                     // any child with SubgridRows gets parent row heights injected
                     let positionedItems =
@@ -1506,15 +1579,8 @@ let rec layoutIncremental
                             for (idx, item) in positionedItems |> Seq.indexed do
                                 let childBox = childList.[idx]
                                 if childBox.style.Display = Grid && childBox.style.SubgridRows && rowHeights.Count > 0 then
-                                    let rowStart =
-                                        match childBox.style.GridRow with
-                                        | Some gr -> gr.Start |> Option.defaultValue (idx / numCols + 1)
-                                        | None -> idx / numCols + 1
+                                    let (_, _, rowStart, rowSpan) = gridPositions.[idx]
                                     let rowIdx = rowStart - 1
-                                    let rowSpan =
-                                        match childBox.style.GridRow with
-                                        | Some gr -> effectiveSpan gr rowStart
-                                        | None -> 1
                                     let endRow = min (rowIdx + rowSpan) rowHeights.Count
                                     let slicedRows = rowHeights |> Seq.skip rowIdx |> Seq.take (endRow - rowIdx) |> Seq.toArray
                                     let prevParentRows = parentGridRows
@@ -1536,13 +1602,7 @@ let rec layoutIncremental
                     // Recalculate y positions now that we know all row heights
                     let finalItems = ResizeArray<MLayoutBox>()
                     for (idx, item) in positionedItems |> Seq.indexed do
-                        let childBox = childList.[idx]
-                        let (gridRow, rowSpan) =
-                            match childBox.style.GridRow with
-                            | Some gr ->
-                                let row = gr.Start |> Option.defaultValue (idx / numCols + 1)
-                                (row, effectiveSpan gr row)
-                            | None -> (idx / numCols + 1, 1)
+                        let (_, _, gridRow, rowSpan) = gridPositions.[idx]
                         let rowIdx = max 0 (gridRow - 1)
                         let yPos = inset.Top +
                                    (rowHeights |> Seq.take rowIdx |> Seq.sum) +
@@ -1554,7 +1614,7 @@ let rec layoutIncremental
                             (rowHeights |> Seq.skip rowIdx |> Seq.take (endRow - rowIdx) |> Seq.sum) +
                             gap * float (max 0 (rowSpan - 1))
                         let verticalOffset =
-                            match childBox.style.VerticalAlign with
+                            match childList.[idx].style.VerticalAlign with
                             | Some va when va = Style.VerticalAlign.Middle -> (cellHeight - item.height) / 2.0
                             | Some va when va = Style.VerticalAlign.Bottom -> cellHeight - item.height
                             | _ -> 0.0  // Top or Baseline defaults to top
