@@ -256,6 +256,53 @@ let getPointer (region: SharedRegion) : nativeint =
     let handle = GCHandle.Alloc(region.Buffer, GCHandleType.Pinned)
     handle.AddrOfPinnedObject()
 
+/// Check if there's data available to read from Browser→JS ring (readable by JIT side)
+let hasDataToJs (region: SharedRegion) : bool =
+    ringReadable region.Memory.Span region.BrowserToJsHeaderOffset > 0
+
+/// Peek at Browser→JS message header without consuming (returns msgType, payloadLen)
+let peekBrowserToJsHeader (region: SharedRegion) : (uint16 * uint32) option =
+    let span = region.Memory.Span
+    let headerOffset = region.BrowserToJsHeaderOffset
+
+    if ringReadable span headerOffset < MSG_HEADER_SIZE then
+        None
+    else
+        let tail = readInt64 span (headerOffset + 8)
+        let capacity = int64 region.RingCapacity
+        let mask = capacity - 1L
+        let readPos = int (tail &&& mask)
+        let dataOffset = region.BrowserToJsDataOffset
+
+        // Read header bytes (handle wrap)
+        let headerBytes = Array.zeroCreate<byte> MSG_HEADER_SIZE
+        let firstPart = min MSG_HEADER_SIZE (region.RingCapacity - readPos)
+        span.Slice(dataOffset + readPos, firstPart).CopyTo(Span(headerBytes, 0, firstPart))
+        if firstPart < MSG_HEADER_SIZE then
+            span.Slice(dataOffset, MSG_HEADER_SIZE - firstPart).CopyTo(Span(headerBytes, firstPart, MSG_HEADER_SIZE - firstPart))
+
+        let headerSpan = ReadOnlySpan(headerBytes)
+        let msgType = MemoryMarshal.Read<uint16>(headerSpan)
+        let payloadLen = MemoryMarshal.Read<uint32>(headerSpan.Slice(4))
+
+        Some (msgType, payloadLen)
+
+/// Read and consume next message from Browser→JS ring. Returns payload bytes.
+let readBrowserToJs (region: SharedRegion) (len: int) : byte[] option =
+    ringRead region region.BrowserToJsHeaderOffset region.BrowserToJsDataOffset len
+
+/// Drain all pending messages from Browser→JS ring (discard them)
+let drainBrowserToJs (region: SharedRegion) : unit =
+    let mutable keepDraining = true
+    while keepDraining && hasDataToJs region do
+        match peekBrowserToJsHeader region with
+        | Some (_, payloadLen) ->
+            let totalLen = MSG_HEADER_SIZE + int payloadLen
+            match readBrowserToJs region totalLen with
+            | Some _ -> ()
+            | None -> keepDraining <- false
+        | None -> keepDraining <- false
+
 let getJsToBrowserDoorbell (region: SharedRegion) : int64 =
     readDoorbell region.Memory.Span region.JsToBrowserHeaderOffset
 

@@ -688,6 +688,13 @@ let mutable private wsConnections = System.Collections.Generic.Dictionary<int, W
 let mutable private wsEvents = System.Collections.Concurrent.ConcurrentQueue<int * WsEventKind>()
 let mutable private nextWsId = 1
 
+// Ring buffer event polling state
+let mutable private currentRegion : Browser.SharedMemory.SharedRegion option = None
+let mutable private currentPayload : byte[] = [||]
+let mutable private ringBuiltinsRegistered = false
+/// Set to true by JS when an event's default is prevented (reset before each dispatch)
+let mutable private lastEventDefaultPrevented = false
+
 /// Per-tab bridge state snapshot
 type BridgeTabState = {
     IdbDatabases: System.Collections.Generic.Dictionary<int, Storage.IndexedDb.Database>
@@ -1267,8 +1274,11 @@ let mutable private timerBuiltinsRegistered = false
 let resetTimers () =
     timerEntries.Clear()
 
-/// Check for expired timers, build JS snippet, run it. Returns true if any fired.
-let fireExpiredTimers () : bool =
+/// Sweep expired timers into the Browser→JS ring buffer. Returns true if any written.
+let sweepTimersToRing () : bool =
+    match currentRegion with
+    | None -> false
+    | Some region ->
     if timerEntries.Count = 0 then false
     else
     let now = DateTime.UtcNow
@@ -1278,17 +1288,14 @@ let fireExpiredTimers () : bool =
             fired.Add(kv.Key)
     if fired.Count = 0 then false
     else
-        let sb = System.Text.StringBuilder()
+        let ts = float (DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())
         for id in fired do
             let entry = timerEntries.[id]
             if entry.IsInterval then
                 timerEntries.[id] <- { entry with Expiry = now.AddMilliseconds(float entry.DelayMs) }
             else
                 timerEntries.Remove(id) |> ignore
-            sb.Append(sprintf "__timerFire(%d);" id) |> ignore
-        try
-            Js.Program.runWithBuiltinAccess (sb.ToString()) |> ignore
-        with _ -> ()
+            Browser.NativeBridge.sendTimerFired region id ts |> ignore
         true
 
 let private registerTimerTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
@@ -1553,6 +1560,45 @@ let checkCompletedFetches () : bool =
     completed.Count > 0
 
 let hasPendingFetches () = fetchTasks.Count > 0 || completedFetches.Count > 0
+
+/// Sweep completed fetches into ring. Moves from tasks→completedFetches, then writes IDs to ring.
+let sweepFetchesToRing () : bool =
+    match currentRegion with
+    | None -> false
+    | Some region ->
+    // First move completed tasks to the completed queue
+    checkCompletedFetches () |> ignore
+    if completedFetches.Count = 0 then false
+    else
+        // Write one FetchResponse ring event per completed fetch.
+        // The body stays in completedFetches for $bc_fetch_status/$bc_fetch_body builtins.
+        let mutable wrote = false
+        for (id, _, _) in completedFetches |> Seq.toList do
+            Browser.NativeBridge.sendFetchResponse region id |> ignore
+            wrote <- true
+        wrote
+
+/// Sweep pending WS events into ring. Returns true if any written.
+/// Each ring message corresponds to one wsEvents queue entry, consumed in order by JS builtins.
+let sweepWsEventsToRing () : bool =
+    match currentRegion with
+    | None -> false
+    | Some region ->
+    if wsEvents.IsEmpty then false
+    else
+        let mutable count = 0
+        // Write one ring event per queue entry. The data stays in wsEvents queue,
+        // consumed by $bc_ws_event_data() which JS calls from __tick().
+        for (handle, kind) in wsEvents.ToArray() do
+            let subType =
+                match kind with
+                | WsOpen -> 1uy
+                | WsMessage _ -> 2uy
+                | WsClose _ -> 3uy
+                | WsError _ -> 4uy
+            Browser.NativeBridge.sendWsEvent region handle subType |> ignore
+            count <- count + 1
+        count > 0
 
 let private registerFetchTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
     if fetchBuiltinsRegistered then ()
@@ -1838,6 +1884,118 @@ let resetWebSockets () =
     nextWsId <- 1
 
 let hasPendingWebSocketEvents () = not wsEvents.IsEmpty
+
+// ============================================================================
+// Ring buffer event polling builtins + sweep/tick infrastructure
+// ============================================================================
+
+/// Sweep all async completions into the Browser→JS ring buffer.
+let sweepAsyncToRing () : bool =
+    let t = sweepTimersToRing ()
+    let f = sweepFetchesToRing ()
+    let w = sweepWsEventsToRing ()
+    t || f || w
+
+/// Check if there is any pending async work that might produce events.
+let hasPendingWork () : bool =
+    timerEntries.Count > 0
+    || fetchTasks.Count > 0
+    || completedFetches.Count > 0
+    || not wsEvents.IsEmpty
+
+/// Set the current shared region (called during bridge setup).
+let setCurrentRegion (region: Browser.SharedMemory.SharedRegion) =
+    currentRegion <- Some region
+
+/// The single JS entry point for async event processing.
+/// Calls __tick() which polls the ring and dispatches events.
+let runTick () =
+    try
+        Js.Program.runWithBuiltinAccess "__tick();" |> ignore
+    with _ -> ()
+
+let private registerRingEventBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
+    if ringBuiltinsRegistered then ()
+    else
+    ringBuiltinsRegistered <- true
+    let domInt = Js.Compile.Compile.domInt
+    let domString = Js.Compile.Compile.domString
+    let domFloat = Js.Compile.Compile.domFloat
+
+    // $bc_ev_poll() -> eventType SMI (0=nothing)
+    Js.Compile.Compile.registerDomBuiltin0 jit "bc_ev_poll"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+            match currentRegion with
+            | None ->
+                currentPayload <- [||]
+                domInt 0
+            | Some region ->
+                match Browser.NativeBridge.readNextBrowserToJsEvent region with
+                | Some (eventType, payload) ->
+                    currentPayload <- payload
+                    domInt (int eventType)
+                | None ->
+                    currentPayload <- [||]
+                    domInt 0))
+
+    // $bc_ev_i32(offset) -> int32 at byte offset in current payload
+    Js.Compile.Compile.registerDomBuiltin1 jit "bc_ev_i32"
+        (Js.Compile.Compile.DomUnaryDelegate(fun offsetBits ->
+            let jv = Js.Value.Tagged.JsValue.FromBits(int32 offsetBits)
+            let offset = if jv.IsSmi then jv.ToSmi() else 0
+            if offset >= 0 && offset + 4 <= currentPayload.Length then
+                let v = System.Runtime.InteropServices.MemoryMarshal.Read<int>(System.ReadOnlySpan(currentPayload, offset, 4))
+                domInt v
+            else domInt 0))
+
+    // $bc_ev_u16(offset) -> uint16 at byte offset in current payload
+    Js.Compile.Compile.registerDomBuiltin1 jit "bc_ev_u16"
+        (Js.Compile.Compile.DomUnaryDelegate(fun offsetBits ->
+            let jv = Js.Value.Tagged.JsValue.FromBits(int32 offsetBits)
+            let offset = if jv.IsSmi then jv.ToSmi() else 0
+            if offset >= 0 && offset + 2 <= currentPayload.Length then
+                let v = System.Runtime.InteropServices.MemoryMarshal.Read<uint16>(System.ReadOnlySpan(currentPayload, offset, 2))
+                domInt (int v)
+            else domInt 0))
+
+    // $bc_ev_f32(offset) -> float32 at byte offset in current payload
+    Js.Compile.Compile.registerDomBuiltin1 jit "bc_ev_f32"
+        (Js.Compile.Compile.DomUnaryDelegate(fun offsetBits ->
+            let jv = Js.Value.Tagged.JsValue.FromBits(int32 offsetBits)
+            let offset = if jv.IsSmi then jv.ToSmi() else 0
+            if offset >= 0 && offset + 4 <= currentPayload.Length then
+                let v = System.Runtime.InteropServices.MemoryMarshal.Read<float32>(System.ReadOnlySpan(currentPayload, offset, 4))
+                domFloat (float v)
+            else domFloat 0.0))
+
+    // $bc_ev_f64(offset) -> float64 at byte offset in current payload
+    Js.Compile.Compile.registerDomBuiltin1 jit "bc_ev_f64"
+        (Js.Compile.Compile.DomUnaryDelegate(fun offsetBits ->
+            let jv = Js.Value.Tagged.JsValue.FromBits(int32 offsetBits)
+            let offset = if jv.IsSmi then jv.ToSmi() else 0
+            if offset >= 0 && offset + 8 <= currentPayload.Length then
+                let v = System.Runtime.InteropServices.MemoryMarshal.Read<float>(System.ReadOnlySpan(currentPayload, offset, 8))
+                domFloat v
+            else domFloat 0.0))
+
+    // $bc_ev_str(offset) -> length-prefixed UTF-8 string from payload
+    Js.Compile.Compile.registerDomBuiltin1 jit "bc_ev_str"
+        (Js.Compile.Compile.DomUnaryDelegate(fun offsetBits ->
+            let jv = Js.Value.Tagged.JsValue.FromBits(int32 offsetBits)
+            let offset = if jv.IsSmi then jv.ToSmi() else 0
+            if offset >= 0 && offset + 2 <= currentPayload.Length then
+                let len = int (System.Runtime.InteropServices.MemoryMarshal.Read<uint16>(System.ReadOnlySpan(currentPayload, offset, 2)))
+                if offset + 2 + len <= currentPayload.Length then
+                    let s = System.Text.Encoding.UTF8.GetString(currentPayload, offset + 2, len)
+                    domString s
+                else domString ""
+            else domString ""))
+
+    // $bc_ev_set_cancelled() -> sets lastEventDefaultPrevented flag
+    Js.Compile.Compile.registerDomBuiltin0 jit "bc_ev_set_cancelled"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+            lastEventDefaultPrevented <- true
+            domInt 0))
 
 let private registerWebSocketTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
     if wsBuiltinsRegistered then ()
@@ -3279,7 +3437,9 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: strin
         registerUriTrampolines jit
         registerDateTrampolines jit
         registerBulkQueryTrampolines jit
+        registerRingEventBuiltins jit
         setBulkQueryContext handles mutableRoot
+        setCurrentRegion region
         resetTimers()
         resetFetches()
         resetWasmInstances()
@@ -3447,6 +3607,56 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: strin
                 match getViewportHeightCallback with
                 | Some cb -> int64 (Js.Value.Tagged.mkSmi (cb()))
                 | None -> int64 (Js.Value.Tagged.mkSmi 800)))
+        // DOMParser: parse HTML string and return handle to root element
+        Js.Compile.Compile.registerDomBuiltin1 jit "bc_dom_parse_html"
+            (Js.Compile.Compile.DomUnaryDelegate(fun htmlBits ->
+                try
+                    let html = Js.Compile.Compile.domValueToString htmlBits
+                    let parsed = Browser.HtmlParser.parse html
+                    let root = Browser.MutableDom.fromDomNode handles.Factory parsed
+                    handles.AllocateTree(root)
+                    let handle = handles.TryGetHandle(root) |> Option.defaultValue 0
+                    int64 (Js.Value.Tagged.mkSmi handle)
+                with _ -> int64 Js.Value.Tagged.jsNull))
+        // matchMedia: evaluate media query string against viewport
+        Js.Compile.Compile.registerDomBuiltin1 jit "bc_match_media"
+            (Js.Compile.Compile.DomUnaryDelegate(fun queryBits ->
+                try
+                    let query = Js.Compile.Compile.domValueToString queryBits
+                    let vw =
+                        match getViewportWidthCallback with
+                        | Some cb -> float (cb())
+                        | None -> 1280.0
+                    let vh =
+                        match getViewportHeightCallback with
+                        | Some cb -> float (cb())
+                        | None -> 800.0
+                    let matches = Browser.Cascade.evaluateMediaQuery query vw vh
+                    if matches then int64 Js.Value.Tagged.jsTrue
+                    else int64 Js.Value.Tagged.jsFalse
+                with _ -> int64 Js.Value.Tagged.jsFalse))
+        // console.log/warn/error: output to stdout
+        Js.Compile.Compile.registerDomBuiltin1 jit "bc_console_log"
+            (Js.Compile.Compile.DomUnaryDelegate(fun msgBits ->
+                try
+                    let msg = Js.Compile.Compile.domValueToString msgBits
+                    printfn "[console.log] %s" msg
+                with _ -> ()
+                int64 Js.Value.Tagged.jsUndefined))
+        Js.Compile.Compile.registerDomBuiltin1 jit "bc_console_warn"
+            (Js.Compile.Compile.DomUnaryDelegate(fun msgBits ->
+                try
+                    let msg = Js.Compile.Compile.domValueToString msgBits
+                    eprintfn "[console.warn] %s" msg
+                with _ -> ()
+                int64 Js.Value.Tagged.jsUndefined))
+        Js.Compile.Compile.registerDomBuiltin1 jit "bc_console_error"
+            (Js.Compile.Compile.DomUnaryDelegate(fun msgBits ->
+                try
+                    let msg = Js.Compile.Compile.domValueToString msgBits
+                    eprintfn "[console.error] %s" msg
+                with _ -> ()
+                int64 Js.Value.Tagged.jsUndefined))
         // Parse page URL for window.location fields
         let locHref, locProtocol, locHost, locHostname, locPort, locPathname, locSearch, locHash, locOrigin =
             match pageUrl with
@@ -4448,11 +4658,36 @@ Object.defineProperty(__bridgeElementProto, "previousElementSibling", {{
 Object.defineProperty(__bridgeElementProto, "dataset", {{
   get: function() {{
     var self = this;
-    return {{
-      get: function(name) {{ return self.getData(name); }},
-      set: function(name, value) {{ self.setData(name, value); }},
-      remove: function(name) {{ self.removeData(name); }}
+    if (self.__datasetProxy) return self.__datasetProxy;
+    var toAttr = function(name) {{
+      var r = "data-";
+      var i = 0;
+      while (i < name.length) {{
+        var c = name[i];
+        if (c >= "A" && c <= "Z") {{ r = r + "-" + c.toLowerCase(); }}
+        else {{ r = r + c; }}
+        i = i + 1;
+      }}
+      return r;
     }};
+    var p = new Proxy({{}}, {{
+      get: function(_t, prop) {{
+        if (typeof prop !== "string") return undefined;
+        return self.getAttribute(toAttr(prop));
+      }},
+      set: function(_t, prop, val) {{
+        if (typeof prop !== "string") return true;
+        self.setAttribute(toAttr(prop), "" + val);
+        return true;
+      }},
+      deleteProperty: function(_t, prop) {{
+        if (typeof prop !== "string") return true;
+        self.removeAttribute(toAttr(prop));
+        return true;
+      }}
+    }});
+    self.__datasetProxy = p;
+    return p;
   }}
 }});
 Object.defineProperty(__bridgeElementProto, "outerHTML", {{
@@ -6707,6 +6942,7 @@ window.navigator = {{
 var __bridgeTimerId = 1;
 var __timerCallbacks = {{}};
 var __timerIntervals = {{}};
+var __timerIsRaf = {{}};
 window.setTimeout = function(callback, delay) {{
   if (typeof callback !== "function") return 0;
   var id = __bridgeTimerId;
@@ -6738,18 +6974,22 @@ window.requestAnimationFrame = function(callback) {{
   var id = __bridgeTimerId;
   __bridgeTimerId = __bridgeTimerId + 1;
   __timerCallbacks[id] = callback;
+  __timerIsRaf[id] = 1;
   $bc_timer_set(id, 0, 0);
   return id;
 }};
 window.cancelAnimationFrame = function(id) {{
   delete __timerCallbacks[id];
+  delete __timerIsRaf[id];
   $bc_timer_clear(id);
 }};
 function __timerFire(id) {{
   var cb = __timerCallbacks[id];
   if (cb) {{
     if (!__timerIntervals[id]) delete __timerCallbacks[id];
-    try {{ cb(); }} catch(e) {{}}
+    var isRaf = __timerIsRaf[id];
+    if (isRaf) delete __timerIsRaf[id];
+    try {{ if (isRaf) cb($bc_perf_now()); else cb(); }} catch(e) {{}}
   }}
 }};
 window.location = {{
@@ -6881,14 +7121,31 @@ window.crypto = {{
   }}
 }};
 window.matchMedia = function(_query) {{
-  return {{
-    matches: false,
-    media: _query || "",
-    addListener: function(_cb) {{}},
-    removeListener: function(_cb) {{}},
-    addEventListener: function(_type, _cb) {{}},
-    removeEventListener: function(_type, _cb) {{}}
+  var q = _query || "";
+  var _listeners = [];
+  var mql = {{
+    matches: !!$bc_match_media(q),
+    media: q,
+    onchange: null,
+    addListener: function(cb) {{ if (cb) _listeners[_listeners.length] = cb; }},
+    removeListener: function(cb) {{
+      var i = 0;
+      while (i < _listeners.length) {{
+        if (_listeners[i] === cb) {{ _listeners.splice(i, 1); return; }}
+        i = i + 1;
+      }}
+    }},
+    addEventListener: function(type, cb) {{ if (type === "change" && cb) _listeners[_listeners.length] = cb; }},
+    removeEventListener: function(type, cb) {{
+      if (type !== "change") return;
+      var i = 0;
+      while (i < _listeners.length) {{
+        if (_listeners[i] === cb) {{ _listeners.splice(i, 1); return; }}
+        i = i + 1;
+      }}
+    }}
   }};
+  return mql;
 }};
 window.MutationObserver = function MutationObserver(_callback) {{
   this.observe = function(_target, _options) {{}};
@@ -6896,14 +7153,60 @@ window.MutationObserver = function MutationObserver(_callback) {{
   this.takeRecords = function() {{ return []; }};
 }};
 window.ResizeObserver = function ResizeObserver(_callback) {{
-  this.observe = function(_target) {{}};
-  this.unobserve = function(_target) {{}};
-  this.disconnect = function() {{}};
+  var cb = _callback;
+  var targets = [];
+  this.observe = function(target) {{
+    if (!target) return;
+    targets[targets.length] = target;
+    var rect = target.getBoundingClientRect ? target.getBoundingClientRect() : {{ width: 0, height: 0 }};
+    var entry = {{
+      target: target,
+      contentRect: {{ x: 0, y: 0, width: rect.width, height: rect.height, top: 0, left: 0, bottom: rect.height, right: rect.width }},
+      borderBoxSize: [{{ inlineSize: rect.width, blockSize: rect.height }}],
+      contentBoxSize: [{{ inlineSize: rect.width, blockSize: rect.height }}]
+    }};
+    if (cb) {{
+      try {{ window.setTimeout(function() {{ cb([entry], this); }}, 0); }} catch(_e) {{}}
+    }}
+  }};
+  this.unobserve = function(target) {{
+    var i = 0;
+    while (i < targets.length) {{
+      if (targets[i] === target) {{ targets.splice(i, 1); return; }}
+      i = i + 1;
+    }}
+  }};
+  this.disconnect = function() {{ targets = []; cb = null; }};
 }};
 window.IntersectionObserver = function IntersectionObserver(_callback, _options) {{
-  this.observe = function(_target) {{}};
-  this.unobserve = function(_target) {{}};
-  this.disconnect = function() {{}};
+  var cb = _callback;
+  var targets = [];
+  var threshold = (_options && _options.threshold) || 0;
+  this.observe = function(target) {{
+    if (!target) return;
+    targets[targets.length] = target;
+    var entry = {{
+      target: target,
+      isIntersecting: true,
+      intersectionRatio: 1.0,
+      boundingClientRect: target.getBoundingClientRect ? target.getBoundingClientRect() : {{ top: 0, left: 0, bottom: 0, right: 0, width: 0, height: 0 }},
+      intersectionRect: target.getBoundingClientRect ? target.getBoundingClientRect() : {{ top: 0, left: 0, bottom: 0, right: 0, width: 0, height: 0 }},
+      rootBounds: null,
+      time: $bc_perf_now()
+    }};
+    if (cb) {{
+      try {{ window.setTimeout(function() {{ cb([entry], this); }}, 0); }} catch(_e) {{}}
+    }}
+  }};
+  this.unobserve = function(target) {{
+    var i = 0;
+    while (i < targets.length) {{
+      if (targets[i] === target) {{ targets.splice(i, 1); return; }}
+      i = i + 1;
+    }}
+  }};
+  this.disconnect = function() {{ targets = []; cb = null; }};
+  this.takeRecords = function() {{ return []; }};
 }};
 Object.defineProperty(window, "outerWidth", {{ get: function() {{ return $bc_viewport_width(); }} }});
 Object.defineProperty(window, "outerHeight", {{ get: function() {{ return $bc_viewport_height(); }} }});
@@ -6972,60 +7275,6 @@ window.fetch = function(url, options) {{
     }}
   }};
   return thenable;
-}};
-function __fetchDrain() {{
-  var id = $bc_fetch_poll();
-  while (id > 0) {{
-    var status = $bc_fetch_status(id);
-    var bodyText = $bc_fetch_body(id);
-    var entry = __fetchWaiting[id];
-    delete __fetchWaiting[id];
-    if (entry) {{
-      var ok = status >= 200 && status < 300;
-      var resp = {{
-        ok: ok,
-        status: status,
-        statusText: ok ? "OK" : "Error",
-        url: "",
-        headers: {{
-          get: function(_n) {{ return null; }},
-          has: function(_n) {{ return false; }},
-          forEach: function(_cb) {{}}
-        }},
-        text: function() {{
-          var b = bodyText;
-          return {{ then: function(cb) {{ cb(b); return this; }}, catch: function() {{ return this; }} }};
-        }},
-        json: function() {{
-          var b = bodyText;
-          return {{ then: function(cb) {{ cb(JSON.parse(b)); return this; }}, catch: function() {{ return this; }} }};
-        }},
-        arrayBuffer: function() {{
-          var b = bodyText;
-          var arr = [];
-          for (var k = 0; k < b.length; k = k + 1) arr[k] = b.charCodeAt(k) & 255;
-          arr.buffer = arr;
-          return {{ then: function(cb) {{ cb(arr); return this; }}, catch: function() {{ return this; }} }};
-        }},
-        blob: function() {{
-          var b = bodyText;
-          var blobObj = {{ size: b.length, type: "text/plain", text: function() {{ return {{ then: function(cb) {{ cb(b); return this; }}, catch: function() {{ return this; }} }}; }} }};
-          return {{ then: function(cb) {{ cb(blobObj); return this; }}, catch: function() {{ return this; }} }};
-        }},
-        clone: function() {{ return resp; }}
-      }};
-      if (ok) {{
-        for (var i = 0; i < entry.thenQ.length; i = i + 1) {{
-          try {{ entry.thenQ[i](resp); }} catch(e) {{}}
-        }}
-      }} else {{
-        for (var j = 0; j < entry.catchQ.length; j = j + 1) {{
-          try {{ entry.catchQ[j](resp); }} catch(e) {{}}
-        }}
-      }}
-    }}
-    id = $bc_fetch_poll();
-  }}
 }};
 function XMLHttpRequest() {{
   this.readyState = 0;
@@ -7149,7 +7398,57 @@ Object.defineProperty(XMLHttpRequest.prototype, "ontimeout", {{
 }});
 window.XMLHttpRequest = XMLHttpRequest;
 window.DOMParser = function DOMParser() {{
-  this.parseFromString = function(str, type) {{ return document; }};
+  this.parseFromString = function(str, type) {{
+    var rootH = $bc_dom_parse_html(str || "");
+    if (!rootH || rootH <= 0) return document;
+    var rootNode = bridgeWrapNode(rootH, __bridgeElementProto);
+    var _findByTag = function(h, tag) {{
+      var all = $bridge_queryByTag(h, tag);
+      return all && all.length > 0 ? bridgeWrapNode(all[0], bridgeProtoForTag(tag)) : null;
+    }};
+    var docEl = rootNode;
+    var headEl = _findByTag(rootH, "head");
+    var bodyEl = _findByTag(rootH, "body");
+    var parsedDoc = {{
+      nodeType: 9,
+      nodeName: "#document",
+      documentElement: docEl,
+      head: headEl,
+      body: bodyEl,
+      childNodes: docEl ? [docEl] : [],
+      children: docEl ? [docEl] : [],
+      firstChild: docEl,
+      querySelector: function(sel) {{
+        var handles = $bridge_queryAll(rootH, sel);
+        if (handles && handles.length > 0) return bridgeWrapNode(handles[0], __bridgeElementProto);
+        return null;
+      }},
+      querySelectorAll: function(sel) {{
+        return bridgeWrapHandleArray($bridge_queryAll(rootH, sel));
+      }},
+      getElementById: function(id) {{
+        var handles = $bridge_queryAll(rootH, "#" + id);
+        if (handles && handles.length > 0) return bridgeWrapNode(handles[0], __bridgeElementProto);
+        return null;
+      }},
+      getElementsByTagName: function(tag) {{
+        return bridgeWrapHandleArray($bridge_queryByTag(rootH, tag));
+      }},
+      getElementsByClassName: function(cls) {{
+        return bridgeWrapHandleArray($bridge_queryByClass(rootH, cls));
+      }},
+      createDocumentFragment: function() {{
+        return document.createDocumentFragment();
+      }},
+      createElement: function(tag) {{
+        return document.createElement(tag);
+      }},
+      createTextNode: function(text) {{
+        return document.createTextNode(text);
+      }}
+    }};
+    return parsedDoc;
+  }};
 }};
 window.XMLSerializer = function XMLSerializer() {{
   this.serializeToString = function(node) {{ return node && node.outerHTML ? node.outerHTML : ""; }};
@@ -7471,14 +7770,30 @@ var AbortController = window.AbortController;
 var AbortSignal = window.AbortSignal;
 var DOMParser = window.DOMParser;
 var XMLSerializer = window.XMLSerializer;
-var console = {{
-  log: function() {{}},
-  warn: function() {{}},
-  error: function() {{}},
-  info: function() {{}},
-  debug: function() {{}},
-  dir: function() {{}},
-  table: function() {{}},
+var console = (function() {{
+  var _fmt = function(args) {{
+    var s = "";
+    var i = 0;
+    while (i < args.length) {{
+      if (i > 0) s = s + " ";
+      var v = args[i];
+      if (v === null) s = s + "null";
+      else if (v === undefined) s = s + "undefined";
+      else if (typeof v === "object") {{
+        try {{ s = s + JSON.stringify(v); }} catch(_e) {{ s = s + "" + v; }}
+      }} else s = s + "" + v;
+      i = i + 1;
+    }}
+    return s;
+  }};
+  return {{
+  log: function() {{ $bc_console_log(_fmt(arguments)); }},
+  warn: function() {{ $bc_console_warn(_fmt(arguments)); }},
+  error: function() {{ $bc_console_error(_fmt(arguments)); }},
+  info: function() {{ $bc_console_log(_fmt(arguments)); }},
+  debug: function() {{ $bc_console_log(_fmt(arguments)); }},
+  dir: function() {{ $bc_console_log(_fmt(arguments)); }},
+  table: function() {{ $bc_console_log(_fmt(arguments)); }},
   time: function() {{}},
   timeEnd: function() {{}},
   timeLog: function() {{}},
@@ -7490,86 +7805,225 @@ var console = {{
   groupEnd: function() {{}},
   clear: function() {{}},
   trace: function() {{}}
-}};
+  }};
+}})();
 window.console = console;
 
-function __bridgeDispatchHostEvent(handle, type, bubbles, cancelable) {{
+// Ring-based event dispatch helpers (called from __tick)
+function __dispatchMouseFromRing() {{
+  // Payload: [subType:u16][eventId:i32][target:i32][curTarget:i32][x:f32][y:f32][btn:u16][mods:u16]
+  var subType = $bc_ev_u16(0);
+  var targetH = $bc_ev_i32(6);
+  var x = $bc_ev_f32(14);
+  var y = $bc_ev_f32(18);
+  var btn = $bc_ev_u16(22);
+  var mods = $bc_ev_u16(24);
+  var types = ["", "mousedown", "mouseup", "mousemove", "click", "dblclick"];
+  var type = types[subType] || "click";
   var proto = __bridgeNodeProto;
-  if ($bridge_isElement(handle)) {{
-    proto = bridgeProtoForTag($bridge_getTagName(handle));
+  if ($bridge_isElement(targetH)) {{
+    proto = bridgeProtoForTag($bridge_getTagName(targetH));
   }} else {{
-    var nodeType = $bridge_getNodeType(handle);
-    if (nodeType === 3) proto = __bridgeTextProto;
-    else if (nodeType === 8) proto = __bridgeCommentProto;
+    var nt = $bridge_getNodeType(targetH);
+    if (nt === 3) proto = __bridgeTextProto;
+    else if (nt === 8) proto = __bridgeCommentProto;
   }}
-  var target = bridgeWrapNode(handle, proto);
-  if (!target) return true;
-  var ev = new Event(type || "", {{ bubbles: !!bubbles, cancelable: !!cancelable, isTrusted: true }});
-  return bridgeDispatchEvent(target, ev);
-}}
-
-function __bridgeDispatchHostMouseEvent(handle, type, clientX, clientY, button, bubbles, cancelable) {{
-  var proto = __bridgeNodeProto;
-  if ($bridge_isElement(handle)) {{
-    proto = bridgeProtoForTag($bridge_getTagName(handle));
-  }} else {{
-    var nodeType = $bridge_getNodeType(handle);
-    if (nodeType === 3) proto = __bridgeTextProto;
-    else if (nodeType === 8) proto = __bridgeCommentProto;
-  }}
-  var target = bridgeWrapNode(handle, proto);
-  if (!target) return true;
-  var ev = new MouseEvent(type || "", {{
-    bubbles: !!bubbles,
-    cancelable: !!cancelable,
-    isTrusted: true,
-    clientX: +clientX,
-    clientY: +clientY,
-    button: (button | 0),
-    buttons: (type === "mouseup") ? 0 : 1
-  }});
-  return bridgeDispatchEvent(target, ev);
-}}
-
-function __bridgeShouldDispatchHostEvents() {{
-  return !!__bridgeHasEventListeners;
-}}
-
-function __bridgeDispatchHostKeyboardEvent(type, key, ctrlKey, shiftKey, altKey, metaKey) {{
-  var ev = new KeyboardEvent(type || "", {{
+  var target = bridgeWrapNode(targetH, proto);
+  if (!target) return;
+  var ev = new MouseEvent(type, {{
     bubbles: true,
     cancelable: true,
     isTrusted: true,
-    key: key || "",
-    code: key || "",
-    ctrlKey: !!ctrlKey,
-    shiftKey: !!shiftKey,
-    altKey: !!altKey,
-    metaKey: !!metaKey
+    clientX: x,
+    clientY: y,
+    button: btn,
+    buttons: (type === "mouseup") ? 0 : 1
   }});
-  return bridgeDispatchEvent(document, ev);
+  var result = bridgeDispatchEvent(target, ev);
+  if (!result) $bc_ev_set_cancelled();
 }}
 
-function __bridgeDispatchHostFocusEvent(handle, type) {{
+function __dispatchKeyFromRing() {{
+  // Payload: [subType:u16][eventId:i32][target:i32][curTarget:i32][keyCode:u16][mods:u16][keyStr:string]
+  var subType = $bc_ev_u16(0);
+  var mods = $bc_ev_u16(16);
+  var keyStr = $bc_ev_str(18);
+  var types = ["", "keydown", "keyup", "keypress"];
+  var type = types[subType] || "keydown";
+  var ev = new KeyboardEvent(type, {{
+    bubbles: true,
+    cancelable: true,
+    isTrusted: true,
+    key: keyStr,
+    code: keyStr,
+    ctrlKey: !!(mods & 1),
+    shiftKey: !!(mods & 2),
+    altKey: !!(mods & 4),
+    metaKey: !!(mods & 8)
+  }});
+  var keyResult = bridgeDispatchEvent(document, ev);
+  if (!keyResult) $bc_ev_set_cancelled();
+}}
+
+function __dispatchFocusFromRing() {{
+  // Payload: [subType:u16][eventId:i32][target:i32][curTarget:i32]
+  var subType = $bc_ev_u16(0);
+  var targetH = $bc_ev_i32(6);
+  var type = (subType === 1) ? "focus" : "blur";
   var proto = __bridgeNodeProto;
-  if ($bridge_isElement(handle)) {{
-    proto = bridgeProtoForTag($bridge_getTagName(handle));
+  if ($bridge_isElement(targetH)) {{
+    proto = bridgeProtoForTag($bridge_getTagName(targetH));
   }} else {{
-    var nodeType = $bridge_getNodeType(handle);
-    if (nodeType === 3) proto = __bridgeTextProto;
-    else if (nodeType === 8) proto = __bridgeCommentProto;
+    var nt = $bridge_getNodeType(targetH);
+    if (nt === 3) proto = __bridgeTextProto;
+    else if (nt === 8) proto = __bridgeCommentProto;
   }}
-  var target = bridgeWrapNode(handle, proto);
-  if (!target) return true;
+  var target = bridgeWrapNode(targetH, proto);
+  if (!target) return;
   if (type === "focus") {{
     __bridgeActiveElement = target;
     bridgeDispatchEvent(target, new Event("focusin", {{ bubbles: true, cancelable: false, isTrusted: true }}));
-  }} else if (type === "blur" && __bridgeActiveElement && __bridgeActiveElement.__h === handle) {{
+  }} else if (type === "blur" && __bridgeActiveElement && __bridgeActiveElement.__h === targetH) {{
     __bridgeActiveElement = null;
     bridgeDispatchEvent(target, new Event("focusout", {{ bubbles: true, cancelable: false, isTrusted: true }}));
   }}
-  var ev = new Event(type || "", {{ bubbles: false, cancelable: false, isTrusted: true }});
-  return bridgeDispatchEvent(target, ev);
+  var ev = new Event(type, {{ bubbles: false, cancelable: false, isTrusted: true }});
+  bridgeDispatchEvent(target, ev);
+}}
+
+function __handleFetchReady(fetchId) {{
+  var status = $bc_fetch_status(fetchId);
+  var bodyText = $bc_fetch_body(fetchId);
+  var entry = __fetchWaiting[fetchId];
+  delete __fetchWaiting[fetchId];
+  if (entry) {{
+    var ok = status >= 200 && status < 300;
+    var resp = {{
+      ok: ok,
+      status: status,
+      statusText: ok ? "OK" : "Error",
+      url: "",
+      headers: {{
+        get: function(_n) {{ return null; }},
+        has: function(_n) {{ return false; }},
+        forEach: function(_cb) {{}}
+      }},
+      text: function() {{
+        var b = bodyText;
+        return {{ then: function(cb) {{ cb(b); return this; }}, catch: function() {{ return this; }} }};
+      }},
+      json: function() {{
+        var b = bodyText;
+        return {{ then: function(cb) {{ cb(JSON.parse(b)); return this; }}, catch: function() {{ return this; }} }};
+      }},
+      arrayBuffer: function() {{
+        var b = bodyText;
+        var arr = [];
+        for (var k = 0; k < b.length; k = k + 1) arr[k] = b.charCodeAt(k) & 255;
+        arr.buffer = arr;
+        return {{ then: function(cb) {{ cb(arr); return this; }}, catch: function() {{ return this; }} }};
+      }},
+      blob: function() {{
+        var b = bodyText;
+        var blobObj = {{ size: b.length, type: "text/plain", text: function() {{ return {{ then: function(cb) {{ cb(b); return this; }}, catch: function() {{ return this; }} }}; }} }};
+        return {{ then: function(cb) {{ cb(blobObj); return this; }}, catch: function() {{ return this; }} }};
+      }},
+      clone: function() {{ return resp; }}
+    }};
+    if (ok) {{
+      for (var i = 0; i < entry.thenQ.length; i = i + 1) {{
+        try {{ entry.thenQ[i](resp); }} catch(e) {{}}
+      }}
+    }} else {{
+      for (var j = 0; j < entry.catchQ.length; j = j + 1) {{
+        try {{ entry.catchQ[j](resp); }} catch(e) {{}}
+      }}
+    }}
+  }}
+}}
+
+function __handleWsEvent(handle, subType) {{
+  var ws = __wsRegistry[handle];
+  if (subType === 1) {{
+    $bc_ws_event_data();
+    if (ws) {{
+      ws.readyState = 1;
+      ws.protocol = $bc_ws_protocol(ws.__handle);
+      var openEv = new Event("open", {{ bubbles: false, cancelable: false }});
+      bridgeDispatchEvent(ws, openEv);
+    }}
+  }} else if (subType === 2) {{
+    var msgData = $bc_ws_event_data();
+    if (ws) {{
+      var msgEv = new MessageEvent("message", {{ data: msgData, origin: ws.url }});
+      bridgeDispatchEvent(ws, msgEv);
+    }}
+  }} else if (subType === 3) {{
+    var closeCode = $bc_ws_event_code();
+    var closeReason = $bc_ws_event_data();
+    if (ws) {{
+      ws.readyState = 3;
+      var closeEv = new CloseEvent("close", {{ code: closeCode, reason: closeReason, wasClean: closeCode === 1000 }});
+      bridgeDispatchEvent(ws, closeEv);
+      delete __wsRegistry[handle];
+    }}
+  }} else if (subType === 4) {{
+    var errMsg = $bc_ws_event_data();
+    if (ws) {{
+      var errEv = new Event("error", {{ bubbles: false, cancelable: false }});
+      errEv.message = errMsg;
+      bridgeDispatchEvent(ws, errEv);
+    }}
+  }} else {{
+    $bc_ws_event_data();
+  }}
+}}
+
+// Main event loop entry point — polls ring buffer and dispatches events
+function __tick() {{
+  var evType = $bc_ev_poll();
+  var rounds = 0;
+  while (evType > 0 && rounds < 500) {{
+    rounds = rounds + 1;
+    if (evType === 16) __dispatchMouseFromRing();
+    else if (evType === 17) __dispatchKeyFromRing();
+    else if (evType === 18) __dispatchFocusFromRing();
+    else if (evType === 23) {{
+      // TimerFired: [callbackId:i32][timestamp:f64]
+      var timerId = $bc_ev_i32(0);
+      __timerFire(timerId);
+    }}
+    else if (evType === 96) {{
+      // FetchResponse: [fetchId:i32]
+      var fetchId = $bc_ev_i32(0);
+      __handleFetchReady(fetchId);
+    }}
+    else if (evType === 24) {{
+      // CustomEvent: [eventId:i32][target:i32][curTarget:i32][eventName:string][detail:string]
+      var custTargetH = $bc_ev_i32(4);
+      var custName = $bc_ev_str(12);
+      var proto = __bridgeNodeProto;
+      if ($bridge_isElement(custTargetH)) {{
+        proto = bridgeProtoForTag($bridge_getTagName(custTargetH));
+      }}
+      var custTarget = bridgeWrapNode(custTargetH, proto);
+      if (custTarget) {{
+        var custEv = new Event(custName, {{ bubbles: true, cancelable: true, isTrusted: true }});
+        var custResult = bridgeDispatchEvent(custTarget, custEv);
+        if (!custResult) $bc_ev_set_cancelled();
+      }}
+    }}
+    else if (evType === 98) {{
+      // WsEvent: [wsHandle:i32][subType:i32]
+      var wsH = $bc_ev_i32(0);
+      var wsSub = $bc_ev_i32(4);
+      __handleWsEvent(wsH, wsSub);
+    }}
+    evType = $bc_ev_poll();
+  }}
+  // Also drain IDB and postMessage (these use internal JS queues, not the ring)
+  __idbDrain();
+  __postMessageDrain();
 }}
 
 // ---- Date constructor (overrides core prelude stub) ----
@@ -7979,55 +8433,6 @@ WebSocket.prototype.close = function(code, reason) {{
 }};
 window.WebSocket = WebSocket;
 
-var __wsPendingLen = 0;
-function __wsDrain() {{
-  var handle = $bc_ws_poll();
-  var count = 0;
-  while (handle > 0 && count < 200) {{
-    count = count + 1;
-    var evType = $bc_ws_event_type();
-    var ws = __wsRegistry[handle];
-    if (evType === 1) {{
-      // open — dequeue the event
-      $bc_ws_event_data();
-      if (ws) {{
-        ws.readyState = 1;
-        ws.protocol = $bc_ws_protocol(ws.__handle);
-        var openEv = new Event("open", {{ bubbles: false, cancelable: false }});
-        bridgeDispatchEvent(ws, openEv);
-      }}
-    }} else if (evType === 2) {{
-      // message
-      var msgData = $bc_ws_event_data();
-      if (ws) {{
-        var msgEv = new MessageEvent("message", {{ data: msgData, origin: ws.url }});
-        bridgeDispatchEvent(ws, msgEv);
-      }}
-    }} else if (evType === 3) {{
-      // close
-      var closeCode = $bc_ws_event_code();
-      var closeReason = $bc_ws_event_data();
-      if (ws) {{
-        ws.readyState = 3;
-        var closeEv = new CloseEvent("close", {{ code: closeCode, reason: closeReason, wasClean: closeCode === 1000 }});
-        bridgeDispatchEvent(ws, closeEv);
-        delete __wsRegistry[handle];
-      }}
-    }} else if (evType === 4) {{
-      // error
-      var errMsg = $bc_ws_event_data();
-      if (ws) {{
-        var errEv = new Event("error", {{ bubbles: false, cancelable: false }});
-        errEv.message = errMsg;
-        bridgeDispatchEvent(ws, errEv);
-      }}
-    }} else {{
-      $bc_ws_event_data();
-    }}
-    handle = $bc_ws_poll();
-  }}
-  __wsPendingLen = (handle > 0) ? 1 : 0;
-}}
 
 // =================================================================
 // FormData API
@@ -8167,14 +8572,8 @@ window.Blob = Blob;
 window.File = File;
 window.FileReader = FileReader;
 
-// Fire any pending IDB callbacks before DOM events
-try {{ __idbDrain(); }} catch (_eIdb) {{}}
-// Fire any pending postMessages
-try {{ __postMessageDrain(); }} catch (_ePm) {{}}
-// Fire any completed fetch callbacks
-try {{ __fetchDrain(); }} catch (_eF) {{}}
-// Fire any pending WebSocket events
-try {{ __wsDrain(); }} catch (_eWs) {{}}
+// Drain any pending IDB/postMessage work from prelude setup
+try {{ __tick(); }} catch (_eTick) {{}}
 
 // Fire DOMContentLoaded on document
 try {{
@@ -8190,25 +8589,24 @@ try {{
             // Reset JS heap and shape table to post-prelude state.
             // This prevents shape table OOM from accumulating 900+ shapes per navigation.
             Js.Program.resetForNavigation()
+            // Drain stale ring events from previous page
+            Browser.SharedMemory.drainBrowserToJs region
             Js.Program.runBridgePrelude bridgePrelude |> ignore
             for i, script in scripts |> List.indexed do
                 try
                     let result = Js.Program.runWithBuiltinAccess script
                     flushAndCollectConsole() |> ignore
                     Browser.NativeBridge.processMessages region handles |> ignore
-                    // Fire pending IDB callbacks + postMessage after each script turn.
-                    // __idbDrain walks __idbPending array, fires onsuccess/onerror.
-                    // __postMessageDrain fires queued postMessage events.
-                    // Callbacks may queue more work, so loop until quiescent.
+                    // Sweep async completions + drain via __tick(), loop until quiescent.
                     try
                         let mutable rounds = 0
                         let mutable keepFiring = true
                         while keepFiring && rounds < 20 do
                             rounds <- rounds + 1
-                            checkCompletedFetches() |> ignore
-                            Js.Program.runWithBuiltinAccess "__idbDrain(); __postMessageDrain(); __fetchDrain(); __wsDrain();" |> ignore
+                            sweepAsyncToRing() |> ignore
+                            runTick()
                             Browser.NativeBridge.processMessages region handles |> ignore
-                            // Check if new callbacks were queued during firing
+                            // Check quiescence: IDB/PM queues empty + no pending fetches/WS
                             let idbPendingLen = Js.Runtime.NetRuntime.getGlobalProperty "__idbPendingLen"
                             let idbPending = Js.Value.Tagged.JsValue.FromBits(int32 idbPendingLen)
                             let pmPendingLen = Js.Runtime.NetRuntime.getGlobalProperty "__pmPendingLen"
@@ -8240,14 +8638,6 @@ let private clickEventTargetNode (node: Browser.MutableDom.DomNode) : Browser.Mu
             | None -> current
     walk node
 
-let shouldDispatchHostEvents () : bool =
-    try
-        let result = Js.Program.runWithBuiltinAccess "__bridgeShouldDispatchHostEvents()"
-        result.IsBool && result.ToBool()
-    with ex ->
-        eprintfn "[js-bridge] host event dispatch probe error: %s" ex.Message
-        true
-
 let dispatchClickToJs
     (bridge: PageJsBridge)
     (targetNode: Browser.MutableDom.DomNode)
@@ -8255,41 +8645,43 @@ let dispatchClickToJs
     (y: float)
     (onMutated: unit -> unit)
     : bool option =
-    if not (shouldDispatchHostEvents ()) then None
-    else
-        let eventTarget = clickEventTargetNode targetNode
-        let handle = bridge.Handles.GetOrAllocate(eventTarget)
-        try
-            let xJs = x.ToString("0.###", CultureInfo.InvariantCulture)
-            let yJs = y.ToString("0.###", CultureInfo.InvariantCulture)
-            let result =
-                Js.Program.runWithBuiltinAccess (
-                    sprintf "__bridgeDispatchHostMouseEvent(%d, \"click\", %s, %s, 0, true, true)" handle xJs yJs)
-            Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore
-            onMutated ()
-            if result.IsBool then Some (result.ToBool()) else Some true
-        with ex ->
-            eprintfn "[js-bridge] host click dispatch error: %s" ex.Message
-            Some true
+    let eventTarget = clickEventTargetNode targetNode
+    let handle = bridge.Handles.GetOrAllocate(eventTarget)
+    try
+        lastEventDefaultPrevented <- false
+        Browser.NativeBridge.sendMouseEvent bridge.Region
+            Browser.NativeBridge.MouseSubType.Click 0 handle handle
+            (float32 x) (float32 y) 0us 0us |> ignore
+        runTick()
+        Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore
+        onMutated ()
+        Some (not lastEventDefaultPrevented)
+    with ex ->
+        eprintfn "[js-bridge] host click dispatch error: %s" ex.Message
+        Some true
 
 let dispatchKeyToJs (eventType: string) (key: string) (ctrlDown: bool) (shiftDown: bool) (onMutated: unit -> unit) : bool option =
-    if not (shouldDispatchHostEvents ()) then None
-    else
-        try
-            let jsKey =
-                key.Replace("\\", "\\\\").Replace("\"", "\\\"")
-            let result =
-                Js.Program.runWithBuiltinAccess (
-                    sprintf "__bridgeDispatchHostKeyboardEvent(\"%s\", \"%s\", %s, %s, false, false)"
-                        eventType
-                        jsKey
-                        (if ctrlDown then "true" else "false")
-                        (if shiftDown then "true" else "false"))
-            onMutated ()
-            if result.IsBool then Some (result.ToBool()) else Some true
-        with ex ->
-            eprintfn "[js-bridge] host %s dispatch error: %s" eventType ex.Message
-            Some true
+    match currentRegion with
+    | None -> None
+    | Some region ->
+    try
+        lastEventDefaultPrevented <- false
+        let subType =
+            match eventType with
+            | "keydown" -> Browser.NativeBridge.KeySubType.KeyDown
+            | "keyup" -> Browser.NativeBridge.KeySubType.KeyUp
+            | "keypress" -> Browser.NativeBridge.KeySubType.KeyPress
+            | _ -> Browser.NativeBridge.KeySubType.KeyDown
+        let mods =
+            (if ctrlDown then Browser.NativeBridge.ModifierFlags.Ctrl else 0us)
+            ||| (if shiftDown then Browser.NativeBridge.ModifierFlags.Shift else 0us)
+        Browser.NativeBridge.sendKeyboardEvent region subType 0 0 0 0us mods key |> ignore
+        runTick()
+        onMutated ()
+        Some (not lastEventDefaultPrevented)
+    with ex ->
+        eprintfn "[js-bridge] host %s dispatch error: %s" eventType ex.Message
+        Some true
 
 let dispatchFocusChangeToJs (bridge: PageJsBridge) (prevHandle: int option) (nextFocus: Browser.MutableDom.DomNode option) (onMutated: unit -> unit) : int option =
     let nextHandle = nextFocus |> Option.map bridge.Handles.GetOrAllocate
@@ -8297,17 +8689,18 @@ let dispatchFocusChangeToJs (bridge: PageJsBridge) (prevHandle: int option) (nex
         match prevHandle with
         | Some handle ->
             try
-                Js.Program.runWithBuiltinAccess (sprintf "__bridgeDispatchHostFocusEvent(%d, \"blur\")" handle) |> ignore
+                Browser.NativeBridge.sendFocusEvent bridge.Region Browser.NativeBridge.FocusSubType.Blur 0 handle handle |> ignore
             with ex ->
                 eprintfn "[js-bridge] host blur dispatch error: %s" ex.Message
         | None -> ()
         match nextHandle with
         | Some handle ->
             try
-                Js.Program.runWithBuiltinAccess (sprintf "__bridgeDispatchHostFocusEvent(%d, \"focus\")" handle) |> ignore
+                Browser.NativeBridge.sendFocusEvent bridge.Region Browser.NativeBridge.FocusSubType.Focus 0 handle handle |> ignore
             with ex ->
                 eprintfn "[js-bridge] host focus dispatch error: %s" ex.Message
         | None -> ()
+        runTick()
         onMutated ()
     nextHandle
 
@@ -8319,20 +8712,14 @@ let dispatchHostEventToJs
     (cancelable: bool)
     (onMutated: unit -> unit)
     : bool option =
-    if not (shouldDispatchHostEvents()) then None
-    else
-        let handle = bridge.Handles.GetOrAllocate(targetNode)
-        try
-            let result =
-                Js.Program.runWithBuiltinAccess(
-                    sprintf "__bridgeDispatchHostEvent(%d, \"%s\", %s, %s)"
-                        handle
-                        eventType
-                        (if bubbles then "true" else "false")
-                        (if cancelable then "true" else "false"))
-            Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore
-            onMutated ()
-            if result.IsBool then Some (result.ToBool()) else Some true
-        with ex ->
-            eprintfn "[js-bridge] host %s dispatch error: %s" eventType ex.Message
-            Some true
+    let handle = bridge.Handles.GetOrAllocate(targetNode)
+    try
+        lastEventDefaultPrevented <- false
+        Browser.NativeBridge.sendCustomEvent bridge.Region 0 handle handle eventType "" |> ignore
+        runTick()
+        Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore
+        onMutated ()
+        Some (not lastEventDefaultPrevented)
+    with ex ->
+        eprintfn "[js-bridge] host %s dispatch error: %s" eventType ex.Message
+        Some true

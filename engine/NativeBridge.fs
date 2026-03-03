@@ -148,9 +148,11 @@ module EventType =
 
     // Fetch events (0x60-0x6F)
     [<Literal>]
-    let FetchResponse = 0x60us  // requestId: i32, status: i32, bodyPtr: i64, bodyLen: i32
+    let FetchResponse = 0x60us  // requestId: i32
     [<Literal>]
     let FetchError = 0x61us     // requestId: i32, error: string
+    [<Literal>]
+    let WsEvent = 0x62us        // wsHandle: i32, subType: u8 (1=open, 2=message, 3=close, 4=error)
 
     // IndexedDB callback events (0x80-0x8F)
     [<Literal>]
@@ -919,6 +921,69 @@ let sendIdbCallback
         let payload = Array.zeroCreate<byte> payloadLen
         writeIdbCallbackPayload (Span(payload)) requestHandle callbackType
         writeToJs region (buildEvent EventType.IdbCallback payload)
+
+/// Send a fetch response event to JS (just the fetchId, body accessed via existing builtins)
+let sendFetchResponse
+    (region: SharedRegion)
+    (fetchId: int)
+    : bool =
+    let payloadLen = 4
+    let totalLen = MSG_HEADER_SIZE + payloadLen
+    if not (canWriteToJs region totalLen) then false
+    else
+    let struct(wp, contig) = getWritePosition region
+    if totalLen <= contig then
+        let s = region.Memory.Span.Slice(region.BrowserToJsDataOffset + wp, totalLen)
+        writeEventHeader s EventType.FetchResponse payloadLen
+        writeInt32ToSpan (s.Slice(MSG_HEADER_SIZE)) fetchId
+        advanceWriteHead region totalLen
+        true
+    else
+        let payload = Array.zeroCreate<byte> payloadLen
+        writeInt32ToSpan (Span(payload)) fetchId
+        writeToJs region (buildEvent EventType.FetchResponse payload)
+
+/// Send a WebSocket event to JS (handle + subType, data accessed via existing builtins)
+let sendWsEvent
+    (region: SharedRegion)
+    (wsHandle: int)
+    (subType: byte)
+    : bool =
+    let payloadLen = 8  // [wsHandle:i32][subType:i32]
+    let totalLen = MSG_HEADER_SIZE + payloadLen
+    if not (canWriteToJs region totalLen) then false
+    else
+    let struct(wp, contig) = getWritePosition region
+    if totalLen <= contig then
+        let s = region.Memory.Span.Slice(region.BrowserToJsDataOffset + wp, totalLen)
+        writeEventHeader s EventType.WsEvent payloadLen
+        writeInt32ToSpan (s.Slice(MSG_HEADER_SIZE)) wsHandle
+        writeInt32ToSpan (s.Slice(MSG_HEADER_SIZE + 4)) (int subType)
+        advanceWriteHead region totalLen
+        true
+    else
+        let payload = Array.zeroCreate<byte> payloadLen
+        writeInt32ToSpan (Span(payload)) wsHandle
+        writeInt32ToSpan (Span(payload).Slice(4)) (int subType)
+        writeToJs region (buildEvent EventType.WsEvent payload)
+
+/// Read next event from Browser→JS ring. Returns (eventType, payload) or None.
+let readNextBrowserToJsEvent (region: SharedRegion) : (uint16 * byte[]) option =
+    match peekBrowserToJsHeader region with
+    | Some (msgType, payloadLen) ->
+        let totalLen = MSG_HEADER_SIZE + int payloadLen
+        match readBrowserToJs region totalLen with
+        | Some msgData ->
+            let payload =
+                if payloadLen > 0u then
+                    let p = Array.zeroCreate<byte> (int payloadLen)
+                    Array.Copy(msgData, MSG_HEADER_SIZE, p, 0, int payloadLen)
+                    p
+                else
+                    [||]
+            Some (msgType, payload)
+        | None -> None
+    | None -> None
 
 /// Send WASM ready event to JS
 let sendWasmReady

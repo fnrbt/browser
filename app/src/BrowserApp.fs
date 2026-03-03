@@ -2758,17 +2758,12 @@ let run (argv: string array) =
                     pendingNavigate <- None
                     performNavigate nextUrl
                 | None -> ()
-                // Fire expired timers and check completed fetches
+                // Sweep async completions into ring, run __tick() to dispatch
                 let mutable asyncChanged = false
-                if BrowserDomBridge.fireExpiredTimers() then
-                    asyncChanged <- true
-                if BrowserDomBridge.checkCompletedFetches() then
-                    try Js.Program.runWithBuiltinAccess "__fetchDrain();" |> ignore with _ -> ()
-                    asyncChanged <- true
-                if BrowserDomBridge.hasPendingWebSocketEvents() then
-                    try Js.Program.runWithBuiltinAccess "__wsDrain();" |> ignore with _ -> ()
+                if BrowserDomBridge.sweepAsyncToRing() then
                     asyncChanged <- true
                 if asyncChanged then
+                    BrowserDomBridge.runTick()
                     BrowserDomBridge.flushAndCollectConsole() |> ignore
                     let tab = getActiveTab state
                     tab.ContentDirty <- true
@@ -3070,17 +3065,12 @@ let run (argv: string array) =
             state.Width <- w
             state.Height <- h
             controlServer.ProcessCommands()
-            // Fire expired timers and check completed fetches
+            // Sweep async completions into ring, run __tick() to dispatch
             let mutable asyncChanged = false
-            if BrowserDomBridge.fireExpiredTimers() then
-                asyncChanged <- true
-            if BrowserDomBridge.checkCompletedFetches() then
-                try Js.Program.runWithBuiltinAccess "__fetchDrain();" |> ignore with _ -> ()
-                asyncChanged <- true
-            if BrowserDomBridge.hasPendingWebSocketEvents() then
-                try Js.Program.runWithBuiltinAccess "__wsDrain();" |> ignore with _ -> ()
+            if BrowserDomBridge.sweepAsyncToRing() then
                 asyncChanged <- true
             if asyncChanged then
+                BrowserDomBridge.runTick()
                 BrowserDomBridge.flushAndCollectConsole() |> ignore
                 let tab = getActiveTab state
                 tab.ContentDirty <- true
