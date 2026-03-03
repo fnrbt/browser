@@ -52,6 +52,13 @@ type IndexedRule = {
     RuleIndex: int
 }
 
+/// Container query context for @container evaluation
+type ContainerInfo = {
+    Name: string option
+    Width: float
+    Height: float
+}
+
 /// Indexed stylesheet for fast selector matching
 type IndexedStylesheet = {
     ById: Map<string, IndexedRule list>
@@ -59,6 +66,7 @@ type IndexedStylesheet = {
     ByTag: Map<string, IndexedRule list>
     Universal: IndexedRule list
     MediaRules: CssParser.StyleSheetItem list  // Media rules need runtime evaluation
+    ContainerRules: CssParser.StyleSheetItem list  // Container rules need per-element evaluation
 }
 
 /// Extract the key selector (rightmost simple selector) from a selector
@@ -94,6 +102,7 @@ let indexStylesheet (stylesheet: StyleSheet) : IndexedStylesheet =
     let mutable byTag = Map.empty<string, IndexedRule list>
     let mutable universal = []
     let mutable mediaRules = []
+    let mutable containerRules = []
     let mutable ruleIndex = 0
 
     for cssRule in stylesheet do
@@ -123,6 +132,9 @@ let indexStylesheet (stylesheet: StyleSheet) : IndexedStylesheet =
         | CssParser.MediaRule _ as mr ->
             mediaRules <- mr :: mediaRules
             ruleIndex <- ruleIndex + 1
+        | CssParser.ContainerRule _ as cr ->
+            containerRules <- cr :: containerRules
+            ruleIndex <- ruleIndex + 1
         | _ ->
             ruleIndex <- ruleIndex + 1
 
@@ -132,6 +144,7 @@ let indexStylesheet (stylesheet: StyleSheet) : IndexedStylesheet =
         ByTag = byTag |> Map.map (fun _ rules -> List.rev rules)
         Universal = List.rev universal
         MediaRules = List.rev mediaRules
+        ContainerRules = List.rev containerRules
     }
 
 /// Descriptor for an @font-face rule
@@ -830,6 +843,105 @@ let rec evaluateSupportsCondition (condition: string) : bool =
         else
             false  // Can't parse, don't match
 
+/// Parse a container query condition like "(min-width: 500px)" or "(width > 500px)"
+/// Note: the CSS parser tokenizes queries, so "500px" may appear as "500 px" with spaces
+let private parseContainerCondition (cond: string) (containerWidth: float) (containerHeight: float) : bool =
+    let c = cond.Trim().TrimStart('(').TrimEnd(')').Trim()
+    // Normalize tokenized values: "500 px" → "500px", "1.5 em" → "1.5em", "16 rem" → "16rem"
+    let c = System.Text.RegularExpressions.Regex.Replace(c, @"(\d+\.?\d*)\s+(px|em|rem|%|vw|vh)", "$1$2")
+    // Parse "min-width: Npx", "max-width: Npx", "width > N", "width < N", "width >= N", "width <= N"
+    // Also min-height/max-height/height
+    let parseLength (s: string) =
+        let s = s.Trim().TrimEnd(')')
+        if s.EndsWith("px") then
+            match System.Double.TryParse(s.Replace("px", "").Trim()) with
+            | true, v -> Some v
+            | _ -> None
+        elif s.EndsWith("em") || s.EndsWith("rem") then
+            match System.Double.TryParse(s.Replace("em", "").Replace("r", "").Trim()) with
+            | true, v -> Some (v * 16.0)
+            | _ -> None
+        else
+            match System.Double.TryParse(s.Trim()) with
+            | true, v -> Some v
+            | _ -> None
+
+    let cl = c.ToLowerInvariant()
+    if cl.StartsWith("min-width") then
+        match parseLength (cl.Substring(cl.IndexOf(':') + 1)) with
+        | Some v -> containerWidth >= v
+        | None -> false
+    elif cl.StartsWith("max-width") then
+        match parseLength (cl.Substring(cl.IndexOf(':') + 1)) with
+        | Some v -> containerWidth <= v
+        | None -> false
+    elif cl.StartsWith("min-height") then
+        match parseLength (cl.Substring(cl.IndexOf(':') + 1)) with
+        | Some v -> containerHeight >= v
+        | None -> false
+    elif cl.StartsWith("max-height") then
+        match parseLength (cl.Substring(cl.IndexOf(':') + 1)) with
+        | Some v -> containerHeight <= v
+        | None -> false
+    elif cl.StartsWith("width") then
+        let rest = cl.Substring(5).Trim()
+        if rest.StartsWith(">=") then
+            match parseLength (rest.Substring(2)) with Some v -> containerWidth >= v | None -> false
+        elif rest.StartsWith("<=") then
+            match parseLength (rest.Substring(2)) with Some v -> containerWidth <= v | None -> false
+        elif rest.StartsWith(">") then
+            match parseLength (rest.Substring(1)) with Some v -> containerWidth > v | None -> false
+        elif rest.StartsWith("<") then
+            match parseLength (rest.Substring(1)) with Some v -> containerWidth < v | None -> false
+        elif rest.StartsWith(":") then
+            match parseLength (rest.Substring(1)) with Some v -> abs(containerWidth - v) < 0.5 | None -> false
+        else false
+    elif cl.StartsWith("height") then
+        let rest = cl.Substring(6).Trim()
+        if rest.StartsWith(">=") then
+            match parseLength (rest.Substring(2)) with Some v -> containerHeight >= v | None -> false
+        elif rest.StartsWith("<=") then
+            match parseLength (rest.Substring(2)) with Some v -> containerHeight <= v | None -> false
+        elif rest.StartsWith(">") then
+            match parseLength (rest.Substring(1)) with Some v -> containerHeight > v | None -> false
+        elif rest.StartsWith("<") then
+            match parseLength (rest.Substring(1)) with Some v -> containerHeight < v | None -> false
+        elif rest.StartsWith(":") then
+            match parseLength (rest.Substring(1)) with Some v -> abs(containerHeight - v) < 0.5 | None -> false
+        else false
+    else false
+
+/// Evaluate a container query against the nearest matching container
+let evaluateContainerQuery (query: string) (containers: ContainerInfo list) : bool =
+    // Query format: "[name] (condition) [and (condition)]..."
+    // Parse optional name and conditions
+    let q = query.Trim()
+    let (nameFilter, condPart) =
+        let parenIdx = q.IndexOf('(')
+        if parenIdx <= 0 then (None, q)
+        else
+            let before = q.Substring(0, parenIdx).Trim()
+            if before.Length > 0 then (Some before, q.Substring(parenIdx))
+            else (None, q)
+
+    // Find matching container
+    let container =
+        match nameFilter with
+        | Some name ->
+            containers |> List.tryFind (fun c -> c.Name = Some name)
+        | None ->
+            containers |> List.tryHead  // nearest container ancestor (first in list)
+
+    match container with
+    | None -> false  // no matching container, don't apply rules
+    | Some c ->
+        // Split on " and " to handle multiple conditions
+        if condPart.Contains(") and (") then
+            condPart.Split([| ") and (" |], System.StringSplitOptions.RemoveEmptyEntries)
+            |> Array.forall (fun part -> parseContainerCondition part c.Width c.Height)
+        else
+            parseContainerCondition condPart c.Width c.Height
+
 /// Recursively flatten StyleSheetItems into Rules, evaluating @media queries
 let rec flattenRules (viewportWidth: float) (viewportHeight: float) (items: StyleSheetItem list) : Rule list =
     items |> List.collect (function
@@ -844,9 +956,10 @@ let rec flattenRules (viewportWidth: float) (viewportHeight: float) (items: Styl
             else []
         | CssParser.LayerRule lr ->
             flattenRules viewportWidth viewportHeight lr.Items
-        | CssParser.ContainerRule cr ->
-            // Stub: always include container query rules (progressive enhancement)
-            flattenRules viewportWidth viewportHeight cr.Items
+        | CssParser.ContainerRule _ ->
+            // Container rules are evaluated per-element against ancestor container context
+            // They are handled by matchRulesIndexed when container info is available
+            []
         | _ -> [])
 
 /// Match stylesheet rules against element (with optional interactive state and sibling context)
@@ -870,7 +983,7 @@ let matchRules (stylesheet: StyleSheet) (elem: Element) (interactiveState: Mutab
     |> List.concat
 
 /// Match indexed stylesheet rules against element (optimized version)
-let matchRulesIndexed (indexed: IndexedStylesheet) (elem: Element) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (viewportWidth: float) (viewportHeight: float) : MatchedDecl list =
+let matchRulesIndexed (indexed: IndexedStylesheet) (elem: Element) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (viewportWidth: float) (viewportHeight: float) (containers: ContainerInfo list) : MatchedDecl list =
     // Get element's id, classes, and tag for lookup
     let elemId = Dom.Node.attr "id" elem
     let elemClasses =
@@ -954,7 +1067,35 @@ let matchRulesIndexed (indexed: IndexedStylesheet) (elem: Element) (interactiveS
             | None -> [])
         |> Seq.toList
 
-    normalDecls @ mediaDecls
+    // Process container rules (evaluated against ancestor container context)
+    let containerDecls =
+        if containers.IsEmpty then []
+        else
+            indexed.ContainerRules
+            |> List.collect (fun item ->
+                match item with
+                | CssParser.ContainerRule cr ->
+                    if evaluateContainerQuery cr.Query containers then
+                        flattenRules viewportWidth viewportHeight cr.Items
+                    else []
+                | _ -> [])
+            |> List.collect (fun rule ->
+                let matched = rule.Selectors |> List.tryFind (matches elem interactiveState siblingCtx matchCtx)
+                match matched with
+                | Some selector ->
+                    let spec = specificity selector
+                    rule.Declarations
+                    |> List.mapi (fun declIdx decl ->
+                        {
+                            Property = decl.Property
+                            Value = decl.Value
+                            Specificity = spec
+                            Order = 200000 + declIdx  // Container rules come after media rules
+                            Important = decl.Important
+                        })
+                | None -> [])
+
+    normalDecls @ mediaDecls @ containerDecls
 
 /// Expand CSS shorthand properties
 let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
@@ -1067,6 +1208,21 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
                 else
                     results.Add({ decl with Property = "column-rule-color"; Value = CssParser.parseValue part })
             results |> List.ofSeq
+        | _ -> [decl]
+    | "container" ->
+        // container shorthand: container: <name> / <type>
+        match decl.Value with
+        | Keyword s when s.Contains("/") ->
+            let parts = s.Split('/')
+            let name = parts.[0].Trim()
+            let ctype = parts.[1].Trim()
+            [
+                { decl with Property = "container-name"; Value = Keyword name }
+                { decl with Property = "container-type"; Value = Keyword ctype }
+            ]
+        | Keyword s ->
+            // Just a type (no name)
+            [{ decl with Property = "container-type"; Value = Keyword (s.Trim()) }]
         | _ -> [decl]
     | "flex" ->
         // flex shorthand: flex: <grow> [<shrink>] [<basis>]
@@ -2548,6 +2704,16 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | Some v -> parseColor v
             | _ -> None
 
+        // Container queries
+        ContainerType =
+            match get "container-type" with
+            | Some (Keyword s) when s = "inline-size" || s = "size" || s = "normal" -> Some s
+            | _ -> None
+        ContainerName =
+            match get "container-name" with
+            | Some (Keyword s) when s <> "none" -> Some s
+            | _ -> None
+
         // CSS Positioning
         Position =
             match get "position" with
@@ -3571,9 +3737,9 @@ let computePseudoElementStyle (ctx: Units.Context) (stylesheet: StyleSheet) (ele
 // ============================================================================
 
 /// Compute style using indexed stylesheet (faster for large stylesheets)
-let computeElementStyleIndexed (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) (parentComputed: Map<string, Value>) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) : Map<string, Value> =
+let computeElementStyleIndexed (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) (parentComputed: Map<string, Value>) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (containers: ContainerInfo list) : Map<string, Value> =
     // 1. Match rules using index
-    let sheetDecls = matchRulesIndexed indexed elem interactiveState siblingCtx matchCtx ctx.ViewportWidth ctx.ViewportHeight
+    let sheetDecls = matchRulesIndexed indexed elem interactiveState siblingCtx matchCtx ctx.ViewportWidth ctx.ViewportHeight containers
 
     // 2. Get inline styles
     let inlineDecls = getInlineStyle elem
@@ -3587,13 +3753,13 @@ let computeElementStyleIndexed (ctx: Units.Context) (indexed: IndexedStylesheet)
     computeStyle cascaded parentComputed tagName (Some elem)
 
 /// Compute style with indexed matching and unit resolution
-let computeElementStyleIndexedResolved (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) (parentComputed: Map<string, Value>) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) : Style.Style * Map<string, Value> =
-    let computed = computeElementStyleIndexed ctx indexed elem parentComputed interactiveState siblingCtx matchCtx
+let computeElementStyleIndexedResolved (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) (parentComputed: Map<string, Value>) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (containers: ContainerInfo list) : Style.Style * Map<string, Value> =
+    let computed = computeElementStyleIndexed ctx indexed elem parentComputed interactiveState siblingCtx matchCtx containers
     let style = valueToStyle ctx computed
     (style, computed)
 
 /// Compute style with indexed matching and style caching
-let computeElementStyleIndexedCached (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) (parentComputed: Map<string, Value>) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (cache: StyleCache) : Style.Style * Map<string, Value> =
-    let computed = computeElementStyleIndexed ctx indexed elem parentComputed interactiveState siblingCtx matchCtx
+let computeElementStyleIndexedCached (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) (parentComputed: Map<string, Value>) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (cache: StyleCache) (containers: ContainerInfo list) : Style.Style * Map<string, Value> =
+    let computed = computeElementStyleIndexed ctx indexed elem parentComputed interactiveState siblingCtx matchCtx containers
     let style = cache.GetOrAdd(computed, fun () -> valueToStyle ctx computed)
     (style, computed)

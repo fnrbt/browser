@@ -312,6 +312,10 @@ type Style = {
     ColumnRuleStyle: string option
     ColumnRuleColor: Color option
 
+    // Container queries
+    ContainerType: string option   // "inline-size", "size", "normal"
+    ContainerName: string option
+
     // CSS Positioning
     Position: Position
     Top: float option
@@ -483,6 +487,8 @@ module Style =
         ColumnRuleWidth = None
         ColumnRuleStyle = None
         ColumnRuleColor = None
+        ContainerType = None
+        ContainerName = None
         Position = Static
         Top = None
         Right = None

@@ -18,6 +18,8 @@ let mutable imageSizeLookup : (string -> (int * int) option) option = None
 /// Set by a Grid container before re-laying-out a subgrid child.
 let mutable private parentGridColumns: float[] option = None
 let mutable private parentGridGap: float = 0.0
+/// Container query context: list of ancestor containers (nearest first)
+let mutable private containerStack: Cascade.ContainerInfo list = []
 
 /// Measure text and return (width, height)
 let measureText (style: Style.Style) (text: string) (availWidth: float) : float * float =
@@ -779,7 +781,7 @@ let rec layoutIncremental
                 match indexed, styleCache with
                 | Some idx, Some sc ->
                     // Fast path: use indexed stylesheet and style cache
-                    let r = Cascade.computeElementStyleIndexedCached ctxWithContaining idx elem parentComputed (Some node.interactiveState) siblingCtx matchCtx sc
+                    let r = Cascade.computeElementStyleIndexedCached ctxWithContaining idx elem parentComputed (Some node.interactiveState) siblingCtx matchCtx sc containerStack
                     r
                 | _ ->
                     // Standard path: full cascade
@@ -885,6 +887,17 @@ let rec layoutIncremental
                     100000.0
                 else
                     ownWidth
+
+            // If this element is a container, push it onto the container stack for descendants
+            let isContainer = style.ContainerType.IsSome && style.ContainerType.Value <> "normal"
+            let savedContainerStack = containerStack
+            if isContainer then
+                let info : Cascade.ContainerInfo = {
+                    Name = style.ContainerName
+                    Width = ownWidth
+                    Height = 0.0  // Height not known yet; inline-size queries only use width
+                }
+                containerStack <- info :: containerStack
 
             // Layout children incrementally (each child may hit its own cache)
             let mutable cache = cache
@@ -2766,6 +2779,10 @@ let rec layoutIncremental
                 let minH = style.BoxModel.MinHeight |> Option.defaultValue 0.0
                 let maxH = style.BoxModel.MaxHeight |> Option.defaultValue System.Double.MaxValue
                 rawHeight |> max minH |> min maxH
+
+            // Restore container stack after laying out children
+            if isContainer then
+                containerStack <- savedContainerStack
 
             let box = {
                 nodeId = node.id; tag = tag; text = None; attrs = attrs

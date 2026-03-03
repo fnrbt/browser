@@ -227,6 +227,14 @@ This document tracks the completion status of HTML/CSS features in the browser e
 | `column-rule-color` | ✅ | Color values |
 | `column-rule` | ✅ | Shorthand for rule width/style/color |
 
+### Container Queries
+
+| Property | Status | Supported Values |
+|----------|--------|-----------------|
+| `container-type` | ✅ | `inline-size`, `size`, `normal` |
+| `container-name` | ✅ | Custom identifier |
+| `container` | ✅ | Shorthand: `<name> / <type>` |
+
 ### Typography
 
 | Property | Status | Supported Values |
@@ -386,7 +394,7 @@ This document tracks the completion status of HTML/CSS features in the browser e
 | `@supports` | ✅ | Parsed and evaluated; checks known properties, `not`, `and`, `or` combinators |
 | `@page` | 📝 | Parsed, not used |
 | `@layer` | ✅ | Parsed, rules included at source position |
-| `@container` | 📝 | Parsed, rules always included (stub) |
+| `@container` | ✅ | Evaluated against ancestor container width; named containers, min-width/max-width |
 | `@property` | 📝 | Parsed, not used |
 | `@scope` | 📝 | Parsed, not evaluated |
 
@@ -513,7 +521,7 @@ All 147 CSS named colors including `aliceblue`, `antiquewhite`, `aqua`, `aquamar
 5. **3D transforms are 2D fallback** - translate3d/scale3d parsed, perspective is no-op, rotateX/Y are no-op
 6. **Multi-column is element-wise** - column-count distributes whole block children; no mid-element breaking
 7. **@import not processed** - Parsed but external sheets not fetched/merged
-8. **@container stub** - Rules always included regardless of container size
+8. **@container inline-size only** - Only `inline-size` container queries evaluated; no `size` (block axis) queries
 
 ---
 

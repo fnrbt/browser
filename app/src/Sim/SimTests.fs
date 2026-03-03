@@ -1324,13 +1324,17 @@ let private testLayerStatementForm () =
     )
 
 let private testContainerRuleParsing () =
-    test "@container: rules always included (stub)" (fun () ->
+    test "@container: rules parsed and indexed" (fun () ->
         let css = "@container sidebar (min-width: 300px) { .card { color: red; } } .other { color: blue; }"
         let stylesheet = Browser.CssParser.parse css
-        let rules = Browser.Cascade.flattenRules 1024.0 768.0 stylesheet
-        // Container stub always includes → 2 rules
-        let passed = rules.Length = 2
-        passed, sprintf "flattenRules count=%d (expect 2)" rules.Length
+        let indexed = Browser.Cascade.indexStylesheet stylesheet
+        // Container rules collected separately in indexed stylesheet
+        let hasContainerRules = indexed.ContainerRules.Length = 1
+        // Normal rules still present
+        let normalRules = Browser.Cascade.flattenRules 1024.0 768.0 stylesheet
+        let hasNormal = normalRules.Length = 1  // Only .other, not the @container rule
+        let passed = hasContainerRules && hasNormal
+        passed, sprintf "containerRules=%d normalRules=%d (expect 1, 1)" indexed.ContainerRules.Length normalRules.Length
     )
 
 let private testAnimationShorthand () =
@@ -1509,9 +1513,11 @@ let private layoutFor (html: string) (width: float) =
     Browser.Interactive.registerNode mutableRoot
     let ctx = Browser.Units.Context.defaults
     let stats = Browser.IncrementalLayout.createStats()
+    let indexed = Browser.Cascade.indexStylesheet stylesheet
+    let styleCache = Browser.Cascade.StyleCache()
     let (layoutBox, _) =
         Browser.IncrementalLayout.layoutIncremental
-            mutableRoot width Map.empty stylesheet ctx Map.empty stats None None None [] []
+            mutableRoot width Map.empty stylesheet ctx Map.empty stats None (Some indexed) (Some styleCache) [] []
     layoutBox
 
 /// Find a layout box by tag and occurrence index (0-based)
@@ -1828,6 +1834,134 @@ let private testSubgridPercentColumns () =
                          && abs(c.width - 100.0) < 2.0
             passed, sprintf "a=%.0f b=%.0f c=%.0f (expect 100, 200, 100)" a.width b.width c.width
         | _ -> false, "Could not find grandchild layout boxes"
+    )
+
+// =============================================================================
+// Container Queries
+// =============================================================================
+
+let private testContainerQueryMinWidth () =
+    test "@container: min-width applies when container is wide enough" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; }
+            .container { container-type: inline-size; width: 600px; }
+            .child { background: red; height: 50px; }
+            @container (min-width: 500px) {
+                .child { background: green; }
+            }
+        </style></head><body>
+            <div class="container"><div class="child">Hi</div></div>
+        </body></html>"""
+        let root = layoutFor html 800.0
+        let child = findBoxByTag "div" 1 root
+        match child with
+        | Some c ->
+            // Container is 600px, query is min-width: 500px → should match → green
+            let passed = c.style.BackgroundColor = Some { R = 0uy; G = 128uy; B = 0uy; A = 255uy }
+            passed, sprintf "bg=%A (expect green)" c.style.BackgroundColor
+        | None -> false, "Could not find child box"
+    )
+
+let private testContainerQueryMinWidthNoMatch () =
+    test "@container: min-width does NOT apply when container is too narrow" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; }
+            .container { container-type: inline-size; width: 400px; }
+            .child { background: red; height: 50px; }
+            @container (min-width: 500px) {
+                .child { background: green; }
+            }
+        </style></head><body>
+            <div class="container"><div class="child">Hi</div></div>
+        </body></html>"""
+        let root = layoutFor html 800.0
+        let child = findBoxByTag "div" 1 root
+        match child with
+        | Some c ->
+            // Container is 400px, query is min-width: 500px → should NOT match → stays red
+            let passed = c.style.BackgroundColor = Some { R = 255uy; G = 0uy; B = 0uy; A = 255uy }
+            passed, sprintf "bg=%A (expect red)" c.style.BackgroundColor
+        | None -> false, "Could not find child box"
+    )
+
+let private testContainerQueryMaxWidth () =
+    test "@container: max-width applies when container is narrow enough" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; }
+            .container { container-type: inline-size; width: 300px; }
+            .child { background: red; height: 50px; }
+            @container (max-width: 400px) {
+                .child { background: blue; }
+            }
+        </style></head><body>
+            <div class="container"><div class="child">Hi</div></div>
+        </body></html>"""
+        let root = layoutFor html 800.0
+        let child = findBoxByTag "div" 1 root
+        match child with
+        | Some c ->
+            // Container is 300px, query is max-width: 400px → should match → blue
+            let passed = c.style.BackgroundColor = Some { R = 0uy; G = 0uy; B = 255uy; A = 255uy }
+            passed, sprintf "bg=%A (expect blue)" c.style.BackgroundColor
+        | None -> false, "Could not find child box"
+    )
+
+let private testContainerQueryNamed () =
+    test "@container: named container query matches by name" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; }
+            .outer { container-type: inline-size; container-name: sidebar; width: 300px; }
+            .inner { container-type: inline-size; width: 600px; }
+            .child { background: red; height: 50px; }
+            @container sidebar (max-width: 400px) {
+                .child { background: green; }
+            }
+        </style></head><body>
+            <div class="outer"><div class="inner"><div class="child">Hi</div></div></div>
+        </body></html>"""
+        let root = layoutFor html 800.0
+        let child = findBoxByTag "div" 2 root
+        match child with
+        | Some c ->
+            // Named query targets "sidebar" (300px), not nearest container "inner" (600px)
+            // sidebar is 300px ≤ max-width:400px → match → green
+            let passed = c.style.BackgroundColor = Some { R = 0uy; G = 128uy; B = 0uy; A = 255uy }
+            passed, sprintf "bg=%A (expect green)" c.style.BackgroundColor
+        | None -> false, "Could not find child box"
+    )
+
+let private testContainerQueryNoContainer () =
+    test "@container: rules ignored when no container ancestor" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; }
+            .wrapper { width: 600px; }
+            .child { background: red; height: 50px; }
+            @container (min-width: 500px) {
+                .child { background: green; }
+            }
+        </style></head><body>
+            <div class="wrapper"><div class="child">Hi</div></div>
+        </body></html>"""
+        let root = layoutFor html 800.0
+        let child = findBoxByTag "div" 1 root
+        match child with
+        | Some c ->
+            // No container-type on wrapper → query doesn't match → stays red
+            let passed = c.style.BackgroundColor = Some { R = 255uy; G = 0uy; B = 0uy; A = 255uy }
+            passed, sprintf "bg=%A (expect red)" c.style.BackgroundColor
+        | None -> false, "Could not find child box"
+    )
+
+let private testContainerShorthandParsing () =
+    test "@container: 'container' shorthand parses name and type" (fun () ->
+        let html = """<html><head><style>
+            #target { container: sidebar / inline-size; }
+        </style></head><body><div id="target">Hi</div></body></html>"""
+        let computed = computeStyleForId html "target"
+        let ctx = Browser.Units.Context.defaults
+        let style = Browser.Cascade.valueToStyle ctx computed
+        let passed = style.ContainerType = Some "inline-size" && style.ContainerName = Some "sidebar"
+        passed, sprintf "type=%A name=%A" style.ContainerType style.ContainerName
     )
 
 // =============================================================================
@@ -2524,6 +2658,15 @@ let runAll () =
     testSubgridRendersPixels()
     testSubgridWithAreas()
     testSubgridPercentColumns()
+
+    printfn ""
+    printfn "--- Container Queries ---"
+    testContainerQueryMinWidth()
+    testContainerQueryMinWidthNoMatch()
+    testContainerQueryMaxWidth()
+    testContainerQueryNamed()
+    testContainerQueryNoContainer()
+    testContainerShorthandParsing()
 
     printfn ""
     printfn "--- Multi-Column Layout ---"
