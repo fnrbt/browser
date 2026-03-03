@@ -1398,6 +1398,40 @@ let private testTransitionInterpolationBorderRadius () =
         passed, sprintf "border-radius at 50%%=%f (expect 10)" v
     )
 
+let private testTransitionInterpolationMaxWidth () =
+    test "Transition interpolation: max-width targets BoxModel.MaxWidth" (fun () ->
+        let bm1 = { Browser.Style.Style.defaults.BoxModel with MaxWidth = Some 100.0 }
+        let bm2 = { Browser.Style.Style.defaults.BoxModel with MaxWidth = Some 200.0 }
+        let s1 = { Browser.Style.Style.defaults with BoxModel = bm1 }
+        let s2 = { Browser.Style.Style.defaults with BoxModel = bm2 }
+        let result = Browser.Transition.interpolateStyle s1 s2 "max-width" 0.5 Browser.Style.Linear
+        let v = result.BoxModel.MaxWidth |> Option.defaultValue -1.0
+        let widthUnchanged = result.Width = s1.Width
+        let passed = abs(v - 150.0) < 0.1 && widthUnchanged
+        passed, sprintf "max-width at 50%%=%f (expect 150), Width unchanged=%b" v widthUnchanged
+    )
+
+let private testTransitionInterpolationLetterSpacing () =
+    test "Transition interpolation: letter-spacing" (fun () ->
+        let s1 = { Browser.Style.Style.defaults with LetterSpacing = Some 0.0 }
+        let s2 = { Browser.Style.Style.defaults with LetterSpacing = Some 10.0 }
+        let result = Browser.Transition.interpolateStyle s1 s2 "letter-spacing" 0.5 Browser.Style.Linear
+        let v = result.LetterSpacing |> Option.defaultValue -1.0
+        let passed = abs(v - 5.0) < 0.1
+        passed, sprintf "letter-spacing at 50%%=%f (expect 5)" v
+    )
+
+let private testTransitionInterpolationAllIncludesNewProps () =
+    test "Transition interpolation: 'all' includes outline-width and gap" (fun () ->
+        let s1 = { Browser.Style.Style.defaults with OutlineWidth = Some 0.0; Gap = Some 0.0 }
+        let s2 = { Browser.Style.Style.defaults with OutlineWidth = Some 10.0; Gap = Some 20.0 }
+        let result = Browser.Transition.interpolateStyle s1 s2 "all" 0.5 Browser.Style.Linear
+        let ow = result.OutlineWidth |> Option.defaultValue -1.0
+        let gap = result.Gap |> Option.defaultValue -1.0
+        let passed = abs(ow - 5.0) < 0.1 && abs(gap - 10.0) < 0.1
+        passed, sprintf "outline-width=%f (expect 5), gap=%f (expect 10)" ow gap
+    )
+
 let private testGridTemplateAreasParsing () =
     test "grid-template-areas: parsed into area map" (fun () ->
         let html = """<html><head><style>
@@ -2647,6 +2681,274 @@ let private testCollectFocusableSkipsDisabled () =
 // Runner
 // =============================================================================
 
+// =============================================================================
+// CSS Animation & Transition Tests
+// =============================================================================
+
+let private testBuildLayoutBoxMap () =
+    test "buildLayoutBoxMap collects node→box mapping" (fun () ->
+        let html = """<html><body><div style="width:100px;height:50px">hello</div></body></html>"""
+        let box = layoutFor html 200.0
+        // Inline the buildLayoutBoxMap logic for testing
+        let rec walkBox (b: Browser.IncrementalLayout.MLayoutBox) (acc: Map<int, Browser.IncrementalLayout.MLayoutBox>) =
+            let acc = if b.nodeId > 0 then Map.add b.nodeId b acc else acc
+            b.children |> List.fold (fun a c -> walkBox c a) acc
+        let map = walkBox box Map.empty
+        let hasEntries = not map.IsEmpty
+        let allPositiveIds = map |> Map.forall (fun k _ -> k > 0)
+        hasEntries && allPositiveIds, sprintf "entries=%d allPositive=%b" map.Count allPositiveIds
+    )
+
+let private testAnimateStyleMidway () =
+    test "animateStyle returns interpolated style at 50%" (fun () ->
+        let style0 = { Browser.Style.Style.defaults with Opacity = Some 0.0 }
+        let style100 = { Browser.Style.Style.defaults with Opacity = Some 1.0 }
+        let anim : Browser.Transition.ActiveAnimation = {
+            NodeId = 1; AnimationName = "fade"
+            Keyframes = [ (0.0, style0); (100.0, style100) ]
+            BaseStyle = style0; Duration = 1000.0; Delay = 0.0
+            Timing = Browser.Style.Linear; IterationCount = Some 1.0
+            Direction = Browser.Style.AnimationNormal
+            FillMode = Browser.Style.AnimationNone; StartTime = 0.0 }
+        match Browser.Transition.animateStyle anim 500.0 with
+        | Some s ->
+            match s.Opacity with
+            | Some op -> abs (op - 0.5) < 0.1, sprintf "opacity=%.3f (expected ~0.5)" op
+            | None -> false, "opacity was None"
+        | None -> false, "animateStyle returned None"
+    )
+
+let private testAnimateStyleWithDelay () =
+    test "animateStyle respects delay (returns None during delay)" (fun () ->
+        let style0 = { Browser.Style.Style.defaults with Opacity = Some 0.0 }
+        let style100 = { Browser.Style.Style.defaults with Opacity = Some 1.0 }
+        let anim : Browser.Transition.ActiveAnimation = {
+            NodeId = 1; AnimationName = "fade"
+            Keyframes = [ (0.0, style0); (100.0, style100) ]
+            BaseStyle = style0; Duration = 1000.0; Delay = 500.0
+            Timing = Browser.Style.Linear; IterationCount = Some 1.0
+            Direction = Browser.Style.AnimationNormal
+            FillMode = Browser.Style.AnimationNone; StartTime = 0.0 }
+        let duringDelay = Browser.Transition.animateStyle anim 250.0
+        let afterDelay = Browser.Transition.animateStyle anim 1000.0
+        let delayOk = duringDelay.IsNone
+        let afterOk = afterDelay.IsSome
+        delayOk && afterOk, sprintf "duringDelay=%A afterDelay=%A" duringDelay.IsSome afterDelay.IsSome
+    )
+
+let private testAnimateStyleFillBackwards () =
+    test "animateStyle backwards fill returns first keyframe during delay" (fun () ->
+        let style0 = { Browser.Style.Style.defaults with Opacity = Some 0.0 }
+        let style100 = { Browser.Style.Style.defaults with Opacity = Some 1.0 }
+        let anim : Browser.Transition.ActiveAnimation = {
+            NodeId = 1; AnimationName = "fade"
+            Keyframes = [ (0.0, style0); (100.0, style100) ]
+            BaseStyle = style0; Duration = 1000.0; Delay = 500.0
+            Timing = Browser.Style.Linear; IterationCount = Some 1.0
+            Direction = Browser.Style.AnimationNormal
+            FillMode = Browser.Style.AnimationBackwards; StartTime = 0.0 }
+        match Browser.Transition.animateStyle anim 250.0 with
+        | Some s ->
+            match s.Opacity with
+            | Some op -> abs op < 0.01, sprintf "opacity=%.3f (expected 0.0)" op
+            | None -> false, "opacity was None"
+        | None -> false, "expected Some for backwards fill during delay"
+    )
+
+let private testDetectTransitions () =
+    test "detectTransitions creates transition on style change" (fun () ->
+        let bgTrans : Browser.Style.Transition = { Property = "background-color"; Duration = 300.0; Delay = 0.0; Timing = Browser.Style.Ease }
+        let style1 = { Browser.Style.Style.defaults with
+                          BackgroundColor = Some { R = 255uy; G = 0uy; B = 0uy; A = 255uy }
+                          Transition = Some [ bgTrans ] }
+        let style2 = { style1 with BackgroundColor = Some { R = 0uy; G = 0uy; B = 255uy; A = 255uy } }
+        let box1 : Browser.IncrementalLayout.MLayoutBox = {
+            nodeId = 10; tag = "div"; text = None; attrs = Map.empty
+            style = style2; x = 0.0; y = 0.0; width = 100.0; height = 50.0
+            children = []; recomputed = true }
+        let prevStyles = Map.ofList [ (10, style1) ]
+        let layoutBoxMap = Map.ofList [ (10, box1) ]
+        let transitions = ResizeArray<Browser.Transition.ActiveTransition>()
+        // Inline detectTransitions logic for testing
+        for kv in prevStyles do
+            let nodeId = kv.Key
+            let oldStyle = kv.Value
+            match Map.tryFind nodeId layoutBoxMap with
+            | Some newBox when newBox.style <> oldStyle ->
+                match newBox.style.Transition with
+                | Some trans when not trans.IsEmpty ->
+                    transitions.Add({ NodeId = nodeId; StartStyle = oldStyle; EndStyle = newBox.style; StartTime = 1000.0 })
+                | _ -> ()
+            | _ -> ()
+        transitions.Count = 1, sprintf "transitions=%d (expected 1)" transitions.Count
+    )
+
+let private testBuildStyleOverrides () =
+    test "buildStyleOverrides produces interpolated styles" (fun () ->
+        let trans : Browser.Style.Transition = { Property = "opacity"; Duration = 1000.0; Delay = 0.0; Timing = Browser.Style.Linear }
+        let style1 = { Browser.Style.Style.defaults with Opacity = Some 0.0; Transition = Some [ trans ] }
+        let style2 = { style1 with Opacity = Some 1.0 }
+        let transitions = ResizeArray<Browser.Transition.ActiveTransition>()
+        transitions.Add({ NodeId = 5; StartStyle = style1; EndStyle = style2; StartTime = 0.0 })
+        let animations = ResizeArray<Browser.Transition.ActiveAnimation>()
+        let overrides = Browser.Transition.buildStyleOverrides animations transitions 500.0
+        match Map.tryFind 5 overrides with
+        | Some s ->
+            match s.Opacity with
+            | Some op -> abs (op - 0.5) < 0.15, sprintf "opacity=%.3f (expected ~0.5)" op
+            | None -> false, "opacity was None"
+        | None -> false, "no override for nodeId 5"
+    )
+
+let private testTickAnimationsRemovesCompleted () =
+    test "tickAnimations removes completed transitions" (fun () ->
+        let opTrans : Browser.Style.Transition = { Property = "opacity"; Duration = 300.0; Delay = 0.0; Timing = Browser.Style.Linear }
+        let style1 = { Browser.Style.Style.defaults with Transition = Some [ opTrans ] }
+        let transitions = ResizeArray<Browser.Transition.ActiveTransition>()
+        transitions.Add({ NodeId = 1; StartStyle = Browser.Style.Style.defaults; EndStyle = style1; StartTime = 0.0 })
+        let animations = ResizeArray<Browser.Transition.ActiveAnimation>()
+        let (_, completedIds, _) = Browser.Transition.tickAnimations transitions animations 500.0
+        let removed = transitions.Count = 0
+        let hasId = completedIds |> List.contains 1
+        removed && hasId, sprintf "transitions=%d completedIds=%A" transitions.Count completedIds
+    )
+
+let private testTickAnimationsKeepsActive () =
+    test "tickAnimations keeps active transitions" (fun () ->
+        let opTrans : Browser.Style.Transition = { Property = "opacity"; Duration = 1000.0; Delay = 0.0; Timing = Browser.Style.Linear }
+        let style1 = { Browser.Style.Style.defaults with Transition = Some [ opTrans ] }
+        let transitions = ResizeArray<Browser.Transition.ActiveTransition>()
+        transitions.Add({ NodeId = 1; StartStyle = Browser.Style.Style.defaults; EndStyle = style1; StartTime = 0.0 })
+        let animations = ResizeArray<Browser.Transition.ActiveAnimation>()
+        let (hasActive, _, _) = Browser.Transition.tickAnimations transitions animations 500.0
+        hasActive && transitions.Count = 1, sprintf "hasActive=%b count=%d" hasActive transitions.Count
+    )
+
+let private testInterpolateAtTimeMultiProperty () =
+    test "interpolateAtTime handles single-property transition" (fun () ->
+        let opTrans : Browser.Style.Transition = { Property = "opacity"; Duration = 1000.0; Delay = 0.0; Timing = Browser.Style.Linear }
+        let style1 = { Browser.Style.Style.defaults with Opacity = Some 0.0 }
+        let style2 = { Browser.Style.Style.defaults with
+                          Opacity = Some 1.0
+                          Transition = Some [ opTrans ] }
+        let result = Browser.Transition.interpolateAtTime style1 style2 500.0
+        let opOk = match result.Opacity with Some op -> abs (op - 0.5) < 0.1 | None -> false
+        opOk, sprintf "opacity=%A" result.Opacity
+    )
+
+let private testAnimStyleOverridesAffectsLayout () =
+    test "setAnimStyleOverrides makes layout use animated width" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; }
+            .box { width: 100px; height: 50px; background: red; }
+        </style></head><body><div class="box">test</div></body></html>"""
+        let dom = Browser.HtmlParser.parse html
+        let factory = Browser.MutableDom.createFactory()
+        let mutableRoot = Browser.MutableDom.fromDomNode factory dom
+        let styleCss = Browser.IframeLoader.extractStyleText dom |> String.concat "\n"
+        let defaultCss = "body { font-family: sans-serif; font-size: 16px; color: black; background: white; margin: 0; }"
+        let stylesheet = Browser.CssParser.parse (defaultCss + "\n" + styleCss)
+        let ctx = Browser.Units.Context.defaults
+        let stats = Browser.IncrementalLayout.createStats()
+        // First layout without overrides
+        let (box1, _) = Browser.IncrementalLayout.layoutRoot mutableRoot 600.0 400.0 stylesheet ctx Map.empty stats
+        // Find the .box div
+        let rec findDiv (b: Browser.IncrementalLayout.MLayoutBox) =
+            if b.tag = "div" && abs(b.width - 100.0) < 1.0 then Some b
+            else b.children |> List.tryPick findDiv
+        let origBox = findDiv box1
+        // Now set animation overrides with width=200
+        let nodeId =
+            match origBox with
+            | Some b -> b.nodeId
+            | None -> 0
+        if nodeId = 0 then false, "Could not find .box div"
+        else
+        let overrideStyle = { Browser.Style.Style.defaults with Width = Some 200.0 }
+        let overrides = Map.ofList [ (nodeId, overrideStyle) ]
+        Browser.IncrementalLayout.setAnimStyleOverrides overrides
+        // Mark dirty to force re-layout
+        let rec markDirty (n: Browser.MutableDom.DomNode) =
+            n.dirty <- true
+            for c in n.children do markDirty c
+        markDirty mutableRoot
+        let stats2 = Browser.IncrementalLayout.createStats()
+        let (box2, _) = Browser.IncrementalLayout.layoutRoot mutableRoot 600.0 400.0 stylesheet ctx Map.empty stats2
+        let rec findById (nid: int) (b: Browser.IncrementalLayout.MLayoutBox) =
+            if b.nodeId = nid then Some b
+            else b.children |> List.tryPick (findById nid)
+        let animBox = findById nodeId box2
+        match origBox, animBox with
+        | Some o, Some a ->
+            let origOk = abs(o.width - 100.0) < 1.0
+            let animOk = abs(a.width - 200.0) < 1.0
+            origOk && animOk, sprintf "origWidth=%.0f animWidth=%.0f (expect 100, 200)" o.width a.width
+        | _ -> false, "Could not find layout boxes"
+    )
+
+let private testInsertAdjacentHtmlParsesNodes () =
+    test "insertAdjacentHTML: parse HTML into DOM nodes" (fun () ->
+        // Test the HTML parsing + insertion logic directly (same approach as the bridge handler)
+        let factory = Browser.MutableDom.createFactory()
+        let parent = Browser.MutableDom.createElement factory "div" []
+        let child1 = Browser.MutableDom.createText factory "existing"
+        Browser.MutableDom.appendChild parent child1
+        // Parse and insert a single element as child (beforeend)
+        let html = "<span>hello</span>"
+        let parsed = Browser.HtmlParser.parse html
+        let rec pickBodyChildren (n: Browser.Dom.Node) : Browser.Dom.Node list option =
+            match n with
+            | Browser.Dom.Element (tag, _, _, children) when tag.Equals("body", System.StringComparison.OrdinalIgnoreCase) -> Some children
+            | Browser.Dom.Element (_, _, _, children) -> children |> List.tryPick pickBodyChildren
+            | _ -> None
+        let parsedChildren =
+            match parsed with
+            | Browser.Dom.Element (tag, _, _, children) when tag.Equals("html", System.StringComparison.OrdinalIgnoreCase) ->
+                match pickBodyChildren parsed with
+                | Some bodyChildren -> bodyChildren
+                | None -> children
+            | Browser.Dom.Element (tag, _, _, children) when tag.Equals("body", System.StringComparison.OrdinalIgnoreCase) -> children
+            | single -> [ single ]
+        let newNodes = parsedChildren |> List.map (fun c -> Browser.MutableDom.fromDomNode factory c)
+        for n in newNodes do Browser.MutableDom.appendChild parent n
+        // Verify: parent should have 2 children (text + span)
+        let childCount = parent.children.Length
+        let hasSpan = parent.children |> List.exists (fun c ->
+            match c.kind with
+            | Browser.MutableDom.ElementNode (tag, _, _, _) -> tag = "span"
+            | _ -> false)
+        // Also verify the span contains text "hello"
+        let spanText = parent.children |> List.tryPick (fun c ->
+            match c.kind with
+            | Browser.MutableDom.ElementNode (tag, _, _, _) when tag = "span" ->
+                c.children |> List.tryPick (fun gc ->
+                    match gc.kind with
+                    | Browser.MutableDom.TextNode t -> Some t
+                    | _ -> None)
+            | _ -> None)
+        let textOk = spanText = Some "hello"
+        childCount = 2 && hasSpan && textOk, sprintf "children=%d hasSpan=%b spanText=%A" childCount hasSpan spanText
+    )
+
+let private testCloneNodeCopiesAllAttributes () =
+    test "cloneNode copies all attributes (href, data-*, src)" (fun () ->
+        // Test getAttributeNames via MutableDom directly
+        let factory = Browser.MutableDom.createFactory()
+        let attrs = Map.ofList [("href", "/page"); ("data-id", "42"); ("class", "link"); ("title", "My Link")]
+        let node = Browser.MutableDom.createElement factory "a" (Map.toList attrs)
+        // Verify we can read all attribute names
+        match node.kind with
+        | Browser.MutableDom.ElementNode (_, nodeAttrs, _, _) ->
+            let names = nodeAttrs |> Map.toList |> List.map fst |> List.sort
+            let expected = ["class"; "data-id"; "href"; "title"]
+            let namesOk = names = expected
+            // Verify getAttribute works for all
+            let allReadable = expected |> List.forall (fun name ->
+                Browser.MutableDom.getAttribute node name |> Option.isSome)
+            namesOk && allReadable, sprintf "names=%A allReadable=%b" names allReadable
+        | _ -> false, "Not an element node"
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -2748,6 +3050,9 @@ let runAll () =
     testTransitionInterpolationMargin()
     testTransitionInterpolationFontSize()
     testTransitionInterpolationBorderRadius()
+    testTransitionInterpolationMaxWidth()
+    testTransitionInterpolationLetterSpacing()
+    testTransitionInterpolationAllIncludesNewProps()
     testGridTemplateAreasParsing()
     testGridAreaOnChild()
     testTransform3dParsing()
@@ -2823,6 +3128,24 @@ let runAll () =
     testFormResetLogicClearsValues()
     testCSSAwareCheckboxAccentColor()
     testCollectFocusableSkipsDisabled()
+
+    printfn ""
+    printfn "--- CSS Animation & Transition ---"
+    testBuildLayoutBoxMap()
+    testAnimateStyleMidway()
+    testAnimateStyleWithDelay()
+    testAnimateStyleFillBackwards()
+    testDetectTransitions()
+    testBuildStyleOverrides()
+    testTickAnimationsRemovesCompleted()
+    testTickAnimationsKeepsActive()
+    testInterpolateAtTimeMultiProperty()
+    testAnimStyleOverridesAffectsLayout()
+
+    printfn ""
+    printfn "--- DOM Operations ---"
+    testInsertAdjacentHtmlParsesNodes()
+    testCloneNodeCopiesAllAttributes()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

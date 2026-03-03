@@ -21,6 +21,9 @@ let mutable private parentGridRows: float[] option = None
 let mutable private parentGridGap: float = 0.0
 /// Container query context: list of ancestor containers (nearest first)
 let mutable private containerStack: Cascade.ContainerInfo list = []
+/// Animation/transition style overrides: applied during layout for layout-affecting properties
+let mutable private animStyleOverrides: Map<MutableDom.NodeId, Style.Style> = Map.empty
+let setAnimStyleOverrides (s: Map<MutableDom.NodeId, Style.Style>) = animStyleOverrides <- s
 
 /// Measure text and return (width, height)
 let measureText (style: Style.Style) (text: string) (availWidth: float) : float * float =
@@ -742,7 +745,8 @@ let rec layoutIncremental
     | Some entry
         when not node.dirty
           && not node.subtreeDirty
-          && entry.availableWidth = availWidth ->
+          && entry.availableWidth = availWidth
+          && not (Map.containsKey node.id animStyleOverrides) ->
         // Cache hit! Skip entire subtree.
         stats.cacheHits <- stats.cacheHits + 1
         // Debug: printfn "  #%d: CACHE HIT" node.id
@@ -787,6 +791,12 @@ let rec layoutIncremental
                 | _ ->
                     // Standard path: full cascade
                     Cascade.computeElementStyleResolved ctxWithContaining stylesheet elem parentComputed (Some node.interactiveState) siblingCtx matchCtx
+
+        // Apply animation/transition overrides (layout-affecting properties like width/height/margin)
+        let style =
+            match Map.tryFind node.id animStyleOverrides with
+            | Some s -> s
+            | None -> style
 
         match node.kind with
         | CommentNode _ ->
@@ -2867,6 +2877,7 @@ let layoutRoot
     // Second pass: position absolute/fixed elements
     let rootContainingBlock = ContainingBlock.viewport viewportWidth viewportHeight
     let finalBox = positionAbsoluteElements layoutBox rootContainingBlock 0.0 0.0 viewportWidth viewportHeight
+    animStyleOverrides <- Map.empty
 
     (finalBox, newCache)
 
@@ -2891,5 +2902,6 @@ let layoutRootOptimized
     // Second pass: position absolute/fixed elements
     let rootContainingBlock = ContainingBlock.viewport viewportWidth viewportHeight
     let finalBox = positionAbsoluteElements layoutBox rootContainingBlock 0.0 0.0 viewportWidth viewportHeight
+    animStyleOverrides <- Map.empty
 
     (finalBox, newLayoutCache, indexed, styleCache)

@@ -322,11 +322,11 @@ This document tracks the completion status of HTML/CSS features in the browser e
 
 | Property | Status | Notes |
 |----------|--------|-------|
-| `transition` | 🔶 | Parsed with comma-separated multi-transition support; interpolation for opacity, color, width, height, margin, padding, font-size, border-radius, top/right/bottom/left, transform |
-| `transition-*` | 🔶 | Parsed, interpolation infrastructure in place |
-| `animation` | 🔶 | Shorthand parsed and expanded to longhands |
-| `animation-*` | 🔶 | Parsed with all longhands (name, duration, timing, delay, iteration-count, direction, fill-mode, play-state) |
-| `@keyframes` | 📝 | Parsed, not executed |
+| `transition` | ✅ | Parsed and executed; interpolation for opacity, color, background-color, width, height, min/max-width/height, margin, padding, font-size, border-radius (all corners), border-color, border-width, top/right/bottom/left, transform, letter-spacing, word-spacing, line-height, outline-width/offset/color, flex-grow/shrink, gap/row-gap/column-gap; triggered by hover and JS DOM mutations |
+| `transition-*` | ✅ | Parsed and executed with per-property duration, delay, timing |
+| `animation` | ✅ | Shorthand parsed and executed with keyframe interpolation; supports infinite/finite iteration, direction, fill-mode |
+| `animation-*` | ✅ | All longhands (name, duration, timing, delay, iteration-count, direction, fill-mode, play-state) parsed and active |
+| `@keyframes` | ✅ | Parsed and executed; keyframe styles resolved via cascade |
 
 ### Table
 
@@ -388,7 +388,7 @@ This document tracks the completion status of HTML/CSS features in the browser e
 | Rule | Status | Notes |
 |------|--------|-------|
 | `@media` | 🔶 | min/max-width/height, orientation |
-| `@keyframes` | 📝 | Parsed, no animation |
+| `@keyframes` | ✅ | Parsed and executed; keyframe styles resolved via cascade |
 | `@font-face` | ✅ | Parsed, web fonts fetched and registered via fontconfig |
 | `@import` | ✅ | Fetches external CSS, resolves relative URLs, prepends rules |
 | `@supports` | ✅ | Parsed and evaluated; checks known properties, `not`, `and`, `or` combinators |
@@ -500,6 +500,13 @@ All 147 CSS named colors including `aliceblue`, `antiquewhite`, `aqua`, `aquamar
 | Form reset | ✅ | Clears form values to defaults |
 | Links | ✅ | Click navigation with history |
 | CSS-aware form rendering | ✅ | Controls respect background-color, border, border-radius, accent-color, caret-color |
+| `window.scrollTo`/`scrollBy` | ✅ | Positional and options-object forms |
+| `Element.scrollIntoView` | ✅ | Scrolls to element's layout position |
+| `window.location` | ✅ | All fields populated from page URL (href, protocol, host, hostname, port, pathname, search, hash, origin) |
+| `history.pushState`/`replaceState` | ✅ | Updates history and URL bar; relative URL resolution |
+| `history.back`/`forward`/`go` | ✅ | Full history navigation from JS |
+| `location.assign`/`replace`/`reload` | ✅ | JS-triggered navigation and reload |
+| `window.innerWidth`/`innerHeight` | ✅ | Dynamic, reflects actual viewport dimensions |
 
 ---
 
@@ -514,9 +521,7 @@ All 147 CSS named colors including `aliceblue`, `antiquewhite`, `aqua`, `aquamar
 
 ## Known Limitations
 
-1. **No animation execution** - @keyframes parsed but frames don't tick
-2. **Transitions partial** - Parsing and interpolation infrastructure exists, but property changes are still instant in practice
-3. **No blend modes rendering** - mix-blend-mode parsed but no compositing
+1. **No blend modes rendering** - mix-blend-mode parsed but no compositing
 5. **3D transforms are 2D fallback** - translate3d/scale3d parsed, perspective is no-op, rotateX/Y are no-op
 6. **Multi-column is element-wise** - column-count distributes whole block children; no mid-element breaking
 7. **@container size type** - `container-type: size` uses explicit CSS height for height queries; no intrinsic containment

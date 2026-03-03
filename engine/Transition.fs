@@ -4,6 +4,30 @@ module Browser.Transition
 open Browser.Style
 open Browser.BoxModel
 open Browser.DrawOp
+open Browser.MutableDom
+
+/// Active CSS transition for a node
+type ActiveTransition = {
+    NodeId: NodeId
+    StartStyle: Style
+    EndStyle: Style
+    StartTime: float  // ms
+}
+
+/// Active CSS animation for a node
+type ActiveAnimation = {
+    NodeId: NodeId
+    AnimationName: string
+    Keyframes: (float * Style) list  // (percentage 0-100, resolved style) sorted
+    BaseStyle: Style
+    Duration: float
+    Delay: float
+    Timing: TransitionTiming
+    IterationCount: float option   // None = infinite
+    Direction: AnimationDirection
+    FillMode: AnimationFillMode
+    StartTime: float
+}
 
 /// Cubic bezier easing function
 let cubicBezier (p1x: float) (p1y: float) (p2x: float) (p2y: float) (t: float) : float =
@@ -162,9 +186,88 @@ let interpolateStyle (style1: Style) (style2: Style) (property: string) (progres
         { style1 with BorderRadius = interpolateFloatOpt style1.BorderRadius style2.BorderRadius t }
 
     | "max-width" ->
-        { style1 with Width = interpolateFloatOpt style1.Width style2.Width t }
+        let m = style1.BoxModel
+        let m2 = style2.BoxModel
+        { style1 with BoxModel = { m with MaxWidth = interpolateFloatOpt m.MaxWidth m2.MaxWidth t } }
     | "max-height" ->
-        { style1 with Height = interpolateFloatOpt style1.Height style2.Height t }
+        let m = style1.BoxModel
+        let m2 = style2.BoxModel
+        { style1 with BoxModel = { m with MaxHeight = interpolateFloatOpt m.MaxHeight m2.MaxHeight t } }
+
+    | "min-width" ->
+        let m = style1.BoxModel
+        let m2 = style2.BoxModel
+        { style1 with BoxModel = { m with MinWidth = interpolateFloatOpt m.MinWidth m2.MinWidth t } }
+    | "min-height" ->
+        let m = style1.BoxModel
+        let m2 = style2.BoxModel
+        { style1 with BoxModel = { m with MinHeight = interpolateFloatOpt m.MinHeight m2.MinHeight t } }
+
+    | "letter-spacing" ->
+        { style1 with LetterSpacing = interpolateFloatOpt style1.LetterSpacing style2.LetterSpacing t }
+    | "word-spacing" ->
+        { style1 with WordSpacing = interpolateFloatOpt style1.WordSpacing style2.WordSpacing t }
+    | "line-height" ->
+        { style1 with LineHeight = interpolateFloatOpt style1.LineHeight style2.LineHeight t }
+
+    | "outline-width" ->
+        { style1 with OutlineWidth = interpolateFloatOpt style1.OutlineWidth style2.OutlineWidth t }
+    | "outline-offset" ->
+        { style1 with OutlineOffset = interpolateFloatOpt style1.OutlineOffset style2.OutlineOffset t }
+    | "outline-color" ->
+        { style1 with OutlineColor = interpolateColorOpt style1.OutlineColor style2.OutlineColor t }
+
+    | "border-top-left-radius" ->
+        { style1 with BorderTopLeftRadius = interpolateFloatOpt style1.BorderTopLeftRadius style2.BorderTopLeftRadius t }
+    | "border-top-right-radius" ->
+        { style1 with BorderTopRightRadius = interpolateFloatOpt style1.BorderTopRightRadius style2.BorderTopRightRadius t }
+    | "border-bottom-left-radius" ->
+        { style1 with BorderBottomLeftRadius = interpolateFloatOpt style1.BorderBottomLeftRadius style2.BorderBottomLeftRadius t }
+    | "border-bottom-right-radius" ->
+        { style1 with BorderBottomRightRadius = interpolateFloatOpt style1.BorderBottomRightRadius style2.BorderBottomRightRadius t }
+
+    | "flex-grow" ->
+        { style1 with FlexGrow = interpolateFloatOpt style1.FlexGrow style2.FlexGrow t }
+    | "flex-shrink" ->
+        { style1 with FlexShrink = interpolateFloatOpt style1.FlexShrink style2.FlexShrink t }
+
+    | "gap" ->
+        { style1 with Gap = interpolateFloatOpt style1.Gap style2.Gap t }
+    | "row-gap" ->
+        { style1 with RowGap = interpolateFloatOpt style1.RowGap style2.RowGap t }
+    | "column-gap" ->
+        { style1 with ColumnGap = interpolateFloatOpt style1.ColumnGap style2.ColumnGap t }
+
+    | "border-top-color" ->
+        let m = style1.BoxModel
+        let m2 = style2.BoxModel
+        { style1 with BoxModel = { m with Border = { m.Border with Top = { m.Border.Top with Color = interpolateColor m.Border.Top.Color m2.Border.Top.Color t } } } }
+    | "border-right-color" ->
+        let m = style1.BoxModel
+        let m2 = style2.BoxModel
+        { style1 with BoxModel = { m with Border = { m.Border with Right = { m.Border.Right with Color = interpolateColor m.Border.Right.Color m2.Border.Right.Color t } } } }
+    | "border-bottom-color" ->
+        let m = style1.BoxModel
+        let m2 = style2.BoxModel
+        { style1 with BoxModel = { m with Border = { m.Border with Bottom = { m.Border.Bottom with Color = interpolateColor m.Border.Bottom.Color m2.Border.Bottom.Color t } } } }
+    | "border-left-color" ->
+        let m = style1.BoxModel
+        let m2 = style2.BoxModel
+        { style1 with BoxModel = { m with Border = { m.Border with Left = { m.Border.Left with Color = interpolateColor m.Border.Left.Color m2.Border.Left.Color t } } } }
+    | "border-color" ->
+        let m = style1.BoxModel
+        let m2 = style2.BoxModel
+        let b = m.Border
+        let b2 = m2.Border
+        let nb = { Top = { b.Top with Color = interpolateColor b.Top.Color b2.Top.Color t }; Right = { b.Right with Color = interpolateColor b.Right.Color b2.Right.Color t }; Bottom = { b.Bottom with Color = interpolateColor b.Bottom.Color b2.Bottom.Color t }; Left = { b.Left with Color = interpolateColor b.Left.Color b2.Left.Color t } }
+        { style1 with BoxModel = { m with Border = nb } }
+    | "border-width" ->
+        let m = style1.BoxModel
+        let m2 = style2.BoxModel
+        let b = m.Border
+        let b2 = m2.Border
+        let nb = { Top = { b.Top with Width = interpolateFloat b.Top.Width b2.Top.Width t }; Right = { b.Right with Width = interpolateFloat b.Right.Width b2.Right.Width t }; Bottom = { b.Bottom with Width = interpolateFloat b.Bottom.Width b2.Bottom.Width t }; Left = { b.Left with Width = interpolateFloat b.Left.Width b2.Left.Width t } }
+        { style1 with BoxModel = { m with Border = nb } }
 
     | "all" ->
         // Interpolate all animatable properties
@@ -180,11 +283,31 @@ let interpolateStyle (style1: Style) (style2: Style) (property: string) (progres
         let s = { s with Right = interpolateFloatOpt style1.Right style2.Right t }
         let s = { s with Bottom = interpolateFloatOpt style1.Bottom style2.Bottom t }
         let s = { s with Left = interpolateFloatOpt style1.Left style2.Left t }
+        let s = { s with LetterSpacing = interpolateFloatOpt style1.LetterSpacing style2.LetterSpacing t }
+        let s = { s with WordSpacing = interpolateFloatOpt style1.WordSpacing style2.WordSpacing t }
+        let s = { s with LineHeight = interpolateFloatOpt style1.LineHeight style2.LineHeight t }
+        let s = { s with OutlineWidth = interpolateFloatOpt style1.OutlineWidth style2.OutlineWidth t }
+        let s = { s with OutlineOffset = interpolateFloatOpt style1.OutlineOffset style2.OutlineOffset t }
+        let s = { s with OutlineColor = interpolateColorOpt style1.OutlineColor style2.OutlineColor t }
+        let s = { s with BorderTopLeftRadius = interpolateFloatOpt style1.BorderTopLeftRadius style2.BorderTopLeftRadius t }
+        let s = { s with BorderTopRightRadius = interpolateFloatOpt style1.BorderTopRightRadius style2.BorderTopRightRadius t }
+        let s = { s with BorderBottomLeftRadius = interpolateFloatOpt style1.BorderBottomLeftRadius style2.BorderBottomLeftRadius t }
+        let s = { s with BorderBottomRightRadius = interpolateFloatOpt style1.BorderBottomRightRadius style2.BorderBottomRightRadius t }
+        let s = { s with FlexGrow = interpolateFloatOpt style1.FlexGrow style2.FlexGrow t }
+        let s = { s with FlexShrink = interpolateFloatOpt style1.FlexShrink style2.FlexShrink t }
+        let s = { s with Gap = interpolateFloatOpt style1.Gap style2.Gap t }
+        let s = { s with RowGap = interpolateFloatOpt style1.RowGap style2.RowGap t }
+        let s = { s with ColumnGap = interpolateFloatOpt style1.ColumnGap style2.ColumnGap t }
         let m1 = style1.BoxModel
         let m2 = style2.BoxModel
         let newMargin = { Top = interpolateFloat m1.Margin.Top m2.Margin.Top t; Right = interpolateFloat m1.Margin.Right m2.Margin.Right t; Bottom = interpolateFloat m1.Margin.Bottom m2.Margin.Bottom t; Left = interpolateFloat m1.Margin.Left m2.Margin.Left t }
         let newPadding = { Top = interpolateFloat m1.Padding.Top m2.Padding.Top t; Right = interpolateFloat m1.Padding.Right m2.Padding.Right t; Bottom = interpolateFloat m1.Padding.Bottom m2.Padding.Bottom t; Left = interpolateFloat m1.Padding.Left m2.Padding.Left t }
-        let s = { s with BoxModel = { m1 with Margin = newMargin; Padding = newPadding } }
+        let newBorder =
+            { Top = { m1.Border.Top with Width = interpolateFloat m1.Border.Top.Width m2.Border.Top.Width t; Color = interpolateColor m1.Border.Top.Color m2.Border.Top.Color t }
+              Right = { m1.Border.Right with Width = interpolateFloat m1.Border.Right.Width m2.Border.Right.Width t; Color = interpolateColor m1.Border.Right.Color m2.Border.Right.Color t }
+              Bottom = { m1.Border.Bottom with Width = interpolateFloat m1.Border.Bottom.Width m2.Border.Bottom.Width t; Color = interpolateColor m1.Border.Bottom.Color m2.Border.Bottom.Color t }
+              Left = { m1.Border.Left with Width = interpolateFloat m1.Border.Left.Width m2.Border.Left.Width t; Color = interpolateColor m1.Border.Left.Color m2.Border.Left.Color t } }
+        let s = { s with BoxModel = { m1 with Margin = newMargin; Padding = newPadding; Border = newBorder; MaxWidth = interpolateFloatOpt m1.MaxWidth m2.MaxWidth t; MaxHeight = interpolateFloatOpt m1.MaxHeight m2.MaxHeight t; MinWidth = interpolateFloatOpt m1.MinWidth m2.MinWidth t; MinHeight = interpolateFloatOpt m1.MinHeight m2.MinHeight t } }
         // Add transform interpolation for "all"
         match style1.Transform, style2.Transform with
         | Some t1s, Some t2s when t1s.Length = t2s.Length ->
@@ -214,3 +337,102 @@ let interpolateAtTime (startStyle: Style) (endStyle: Style) (elapsedMs: float) :
                 else
                     interpolateStyle startStyle endStyle trans.Property progress trans.Timing
         ) startStyle
+
+// ============================================================================
+// Animation runtime helpers (pure functions, no mutable state)
+// ============================================================================
+
+/// Find bounding keyframes for a given percentage
+let findBoundingKeyframes (pct: float) (kfs: (float * Style) list) =
+    let mutable before = List.head kfs
+    let mutable after = List.last kfs
+    for kf in kfs do
+        if fst kf <= pct then before <- kf
+    for kf in List.rev kfs do
+        if fst kf >= pct then after <- kf
+    (before, after)
+
+/// Calculate the animated style at the current time
+let animateStyle (anim: ActiveAnimation) (now: float) : Style option =
+    let elapsed = now - anim.StartTime - anim.Delay
+    if elapsed < 0.0 then
+        match anim.FillMode with
+        | AnimationBackwards | AnimationBoth ->
+            Some (snd anim.Keyframes.[0])
+        | _ -> None
+    elif anim.Duration <= 0.0 then None
+    else
+        let totalIter = elapsed / anim.Duration
+        let maxIter = anim.IterationCount |> Option.defaultValue infinity
+        if totalIter >= maxIter then
+            match anim.FillMode with
+            | AnimationForwards | AnimationBoth ->
+                Some (snd (List.last anim.Keyframes))
+            | _ -> None
+        else
+            let frac = totalIter - floor totalIter
+            let pct =
+                match anim.Direction with
+                | AnimationNormal -> frac * 100.0
+                | AnimationReverse -> (1.0 - frac) * 100.0
+                | AnimationAlternate ->
+                    if int (floor totalIter) % 2 = 0 then frac * 100.0
+                    else (1.0 - frac) * 100.0
+                | AnimationAlternateReverse ->
+                    if int (floor totalIter) % 2 = 0 then (1.0 - frac) * 100.0
+                    else frac * 100.0
+            let (bPct, bStyle), (aPct, aStyle) = findBoundingKeyframes pct anim.Keyframes
+            let local = if aPct = bPct then 1.0
+                        else (pct - bPct) / (aPct - bPct)
+            let eased = applyEasing anim.Timing local
+            Some (interpolateStyle bStyle aStyle "all" eased Linear)
+
+/// Build style overrides map from active animations and transitions
+let buildStyleOverrides
+    (activeAnimations: ResizeArray<ActiveAnimation>)
+    (activeTransitions: ResizeArray<ActiveTransition>)
+    (now: float) : Map<NodeId, Style> =
+    let mutable overrides = Map.empty
+    for anim in activeAnimations do
+        match animateStyle anim now with
+        | Some s -> overrides <- Map.add anim.NodeId s overrides
+        | None -> ()
+    for t in activeTransitions do
+        let elapsed = now - t.StartTime
+        let interpolated = interpolateAtTime t.StartStyle t.EndStyle elapsed
+        overrides <- Map.add t.NodeId interpolated overrides
+    overrides
+
+/// Tick animations: remove completed ones, return whether any are still active
+let tickAnimations
+    (activeTransitions: ResizeArray<ActiveTransition>)
+    (activeAnimations: ResizeArray<ActiveAnimation>)
+    (now: float)
+    : bool * NodeId list * (NodeId * string) list =
+    // Find completed transitions
+    let completedTransitions =
+        activeTransitions |> Seq.filter (fun t ->
+            let maxDur =
+                t.EndStyle.Transition |> Option.defaultValue []
+                |> List.map (fun tr -> tr.Duration + tr.Delay)
+                |> (fun ds -> if ds.IsEmpty then 0.0 else List.max ds)
+            now - t.StartTime >= maxDur) |> Seq.toList
+    let completedTransitionIds = completedTransitions |> List.map (fun t -> t.NodeId)
+    activeTransitions.RemoveAll(fun t ->
+        completedTransitions |> List.exists (fun c -> c.NodeId = t.NodeId && c.StartTime = t.StartTime)) |> ignore
+
+    // Find completed animations (only finite ones can complete)
+    let isAnimComplete (a: ActiveAnimation) =
+        match a.IterationCount with
+        | Some count ->
+            let totalDur = a.Duration * count + a.Delay
+            now - a.StartTime >= totalDur
+        | None -> false
+    let completedAnimations = activeAnimations |> Seq.filter isAnimComplete |> Seq.toList
+    let completedAnimNames = completedAnimations |> List.map (fun a -> (a.NodeId, a.AnimationName))
+    activeAnimations.RemoveAll(fun a ->
+        completedAnimations |> List.exists (fun c -> c.NodeId = a.NodeId && c.AnimationName = a.AnimationName && c.StartTime = a.StartTime)) |> ignore
+
+    let hasActive = activeTransitions.Count > 0 || activeAnimations.Count > 0
+    (hasActive, completedTransitionIds, completedAnimNames)
+

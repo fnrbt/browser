@@ -18,6 +18,33 @@ let mutable formSubmitCallback : (Browser.MutableDom.DomNode -> unit) option = N
 let mutable formResetCallback : (Browser.MutableDom.DomNode -> unit) option = None
 
 // =============================================================================
+// Scroll callbacks (set by BrowserApp)
+// =============================================================================
+let mutable scrollToCallback : (float -> float -> unit) option = None
+let mutable scrollByCallback : (float -> float -> unit) option = None
+let mutable scrollIntoViewCallback : (int -> unit) option = None
+
+// =============================================================================
+// History callbacks (set by BrowserApp)
+// =============================================================================
+let mutable pushStateCallback : (string -> unit) option = None
+let mutable replaceStateCallback : (string -> unit) option = None
+
+// =============================================================================
+// Navigation callbacks (set by BrowserApp)
+// =============================================================================
+let mutable navigateCallback : (string -> unit) option = None
+let mutable reloadCallback : (unit -> unit) option = None
+let mutable goBackCallback : (unit -> unit) option = None
+let mutable goForwardCallback : (unit -> unit) option = None
+
+// =============================================================================
+// Viewport size callbacks (set by BrowserApp)
+// =============================================================================
+let mutable getViewportWidthCallback : (unit -> int) option = None
+let mutable getViewportHeightCallback : (unit -> int) option = None
+
+// =============================================================================
 // Console output collection (for DevTools)
 // =============================================================================
 let mutable private collectedConsoleOutput = ResizeArray<string>()
@@ -160,6 +187,19 @@ let clearDomBridgeHandlers () =
     Js.Compile.Compile.setDomQuerySelectorHandler None
     Js.Compile.Compile.setDomMatchesHandler None
     Js.Compile.Compile.setDomQuerySelectorAllNthHandler None
+    Js.Compile.Compile.setDomInsertAdjacentHtmlHandler None
+    Js.Compile.Compile.setDomGetAttributeNamesHandler None
+    scrollToCallback <- None
+    scrollByCallback <- None
+    scrollIntoViewCallback <- None
+    pushStateCallback <- None
+    replaceStateCallback <- None
+    navigateCallback <- None
+    reloadCallback <- None
+    goBackCallback <- None
+    goForwardCallback <- None
+    getViewportWidthCallback <- None
+    getViewportHeightCallback <- None
 
 // ============================================================================
 // Storage Bridge: IndexedDB + localStorage via BridgeClass system
@@ -2769,7 +2809,7 @@ let private materializeCanvasPrototype () : string = ""
 
 /// Execute inline page scripts through JS JIT, bridging DOM writes via
 /// SharedMemory (async mutations) + host-side id lookup (sync query).
-let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: string list) (storage: Storage.StorageEngine.StorageEngine option) (origin: string option) : PageJsBridge option =
+let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: string list) (storage: Storage.StorageEngine.StorageEngine option) (origin: string option) (pageUrl: string option) : PageJsBridge option =
     if scripts.IsEmpty then None
     else
         let region = Browser.SharedMemory.create Browser.SharedMemory.DEFAULT_RING_SIZE
@@ -3062,6 +3102,82 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: strin
                 Array.Copy(htmlPayload, 0, payload, 4, htmlPayload.Length)
                 sendMutationMessage Browser.NativeBridge.MsgType.SetInnerHTML payload
 
+        let insertAdjacentHtmlByHandle (handle: int) (position: string) (html: string) : bool =
+            match handles.TryGetNode(handle) with
+            | Some node ->
+                let parsed = Browser.HtmlParser.parse html
+                let rec pickBodyChildren (n: Browser.Dom.Node) : Browser.Dom.Node list option =
+                    match n with
+                    | Browser.Dom.Element (tag, _, _, children) when tag.Equals("body", StringComparison.OrdinalIgnoreCase) ->
+                        Some children
+                    | Browser.Dom.Element (_, _, _, children) ->
+                        children |> List.tryPick pickBodyChildren
+                    | _ -> None
+                let parsedChildren =
+                    match parsed with
+                    | Browser.Dom.Element (tag, _, _, children) when tag.Equals("html", StringComparison.OrdinalIgnoreCase) ->
+                        match pickBodyChildren parsed with
+                        | Some bodyChildren -> bodyChildren
+                        | None -> children
+                    | Browser.Dom.Element (tag, _, _, children) when tag.Equals("body", StringComparison.OrdinalIgnoreCase) ->
+                        children
+                    | single ->
+                        [ single ]
+                let newNodes =
+                    parsedChildren
+                    |> List.map (fun c -> Browser.MutableDom.fromDomNode handles.Factory c)
+                let pos = position.ToLowerInvariant()
+                match pos with
+                | "beforeend" ->
+                    for child in newNodes do
+                        Browser.MutableDom.appendChild node child
+                        handles.AllocateTree(child)
+                        Browser.Interactive.registerNode child
+                | "afterbegin" ->
+                    let firstChild = node.children |> List.tryHead
+                    for child in List.rev newNodes do
+                        match firstChild with
+                        | Some ref -> Browser.MutableDom.insertBefore node child ref
+                        | None -> Browser.MutableDom.appendChild node child
+                        handles.AllocateTree(child)
+                        Browser.Interactive.registerNode child
+                | "beforebegin" ->
+                    match node.parent with
+                    | Some parent ->
+                        for child in List.rev newNodes do
+                            Browser.MutableDom.insertBefore parent child node
+                            handles.AllocateTree(child)
+                            Browser.Interactive.registerNode child
+                    | None -> ()
+                | "afterend" ->
+                    match node.parent with
+                    | Some parent ->
+                        let nextSib =
+                            let siblings = parent.children
+                            let idx = siblings |> List.tryFindIndex (fun c -> c.id = node.id)
+                            match idx with
+                            | Some i when i + 1 < siblings.Length -> Some siblings.[i + 1]
+                            | _ -> None
+                        for child in List.rev newNodes do
+                            match nextSib with
+                            | Some ref -> Browser.MutableDom.insertBefore parent child ref
+                            | None -> Browser.MutableDom.appendChild parent child
+                            handles.AllocateTree(child)
+                            Browser.Interactive.registerNode child
+                    | None -> ()
+                | _ -> ()
+                true
+            | None -> false
+
+        let getAttributeNamesByHandle (handle: int) : string =
+            match handles.TryGetNode(handle) with
+            | Some node ->
+                match node.kind with
+                | Browser.MutableDom.ElementNode (_, attrs, _, _) ->
+                    attrs |> Map.toList |> List.map fst |> String.concat ","
+                | _ -> ""
+            | None -> ""
+
         let querySelectorHandle (selector: string) : int =
             match Browser.Query.querySelector mutableRoot selector with
             | Some node -> handles.GetOrAllocate(node)
@@ -3126,6 +3242,8 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: strin
         Js.Compile.Compile.setDomQuerySelectorHandler (Some querySelectorHandle)
         Js.Compile.Compile.setDomMatchesHandler (Some matchesHandle)
         Js.Compile.Compile.setDomQuerySelectorAllNthHandler (Some querySelectorAllNthHandle)
+        Js.Compile.Compile.setDomInsertAdjacentHtmlHandler (Some insertAdjacentHtmlByHandle)
+        Js.Compile.Compile.setDomGetAttributeNamesHandler (Some getAttributeNamesByHandle)
         // Register storage trampolines (JIT code, survives heap reset)
         let storageGlue =
             match storage, origin with
@@ -3240,6 +3358,108 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: strin
                     | None -> ()
                 with _ -> ()
                 int64 Js.Value.Tagged.jsUndefined))
+        // Register scroll builtins
+        Js.Compile.Compile.registerDomBuiltin2 jit "bc_scroll_to"
+            (Js.Compile.Compile.DomBinaryDelegate(fun xBits yBits ->
+                try
+                    let x = Js.Compile.Compile.domValueToFloat64 xBits
+                    let y = Js.Compile.Compile.domValueToFloat64 yBits
+                    match scrollToCallback with
+                    | Some cb -> cb x y
+                    | None -> ()
+                with _ -> ()
+                int64 Js.Value.Tagged.jsUndefined))
+        Js.Compile.Compile.registerDomBuiltin2 jit "bc_scroll_by"
+            (Js.Compile.Compile.DomBinaryDelegate(fun xBits yBits ->
+                try
+                    let x = Js.Compile.Compile.domValueToFloat64 xBits
+                    let y = Js.Compile.Compile.domValueToFloat64 yBits
+                    match scrollByCallback with
+                    | Some cb -> cb x y
+                    | None -> ()
+                with _ -> ()
+                int64 Js.Value.Tagged.jsUndefined))
+        Js.Compile.Compile.registerDomBuiltin1 jit "bc_scroll_into_view"
+            (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
+                try
+                    let jv = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
+                    let handle = if jv.IsSmi then jv.ToSmi() else 0
+                    match scrollIntoViewCallback with
+                    | Some cb -> cb handle
+                    | None -> ()
+                with _ -> ()
+                int64 Js.Value.Tagged.jsUndefined))
+        // Register history builtins
+        Js.Compile.Compile.registerDomBuiltin1 jit "bc_push_state"
+            (Js.Compile.Compile.DomUnaryDelegate(fun urlBits ->
+                try
+                    let url = Js.Compile.Compile.domValueToString urlBits
+                    match pushStateCallback with
+                    | Some cb -> cb url
+                    | None -> ()
+                with _ -> ()
+                int64 Js.Value.Tagged.jsUndefined))
+        Js.Compile.Compile.registerDomBuiltin1 jit "bc_replace_state"
+            (Js.Compile.Compile.DomUnaryDelegate(fun urlBits ->
+                try
+                    let url = Js.Compile.Compile.domValueToString urlBits
+                    match replaceStateCallback with
+                    | Some cb -> cb url
+                    | None -> ()
+                with _ -> ()
+                int64 Js.Value.Tagged.jsUndefined))
+        // Register navigation builtins
+        Js.Compile.Compile.registerDomBuiltin1 jit "bc_navigate"
+            (Js.Compile.Compile.DomUnaryDelegate(fun urlBits ->
+                try
+                    let url = Js.Compile.Compile.domValueToString urlBits
+                    match navigateCallback with
+                    | Some cb -> cb url
+                    | None -> ()
+                with _ -> ()
+                int64 Js.Value.Tagged.jsUndefined))
+        Js.Compile.Compile.registerDomBuiltin0 jit "bc_reload"
+            (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+                match reloadCallback with
+                | Some cb -> cb ()
+                | None -> ()
+                int64 Js.Value.Tagged.jsUndefined))
+        Js.Compile.Compile.registerDomBuiltin0 jit "bc_go_back"
+            (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+                match goBackCallback with
+                | Some cb -> cb ()
+                | None -> ()
+                int64 Js.Value.Tagged.jsUndefined))
+        Js.Compile.Compile.registerDomBuiltin0 jit "bc_go_forward"
+            (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+                match goForwardCallback with
+                | Some cb -> cb ()
+                | None -> ()
+                int64 Js.Value.Tagged.jsUndefined))
+        // Register viewport size builtins
+        Js.Compile.Compile.registerDomBuiltin0 jit "bc_viewport_width"
+            (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+                match getViewportWidthCallback with
+                | Some cb -> int64 (Js.Value.Tagged.mkSmi (cb()))
+                | None -> int64 (Js.Value.Tagged.mkSmi 1280)))
+        Js.Compile.Compile.registerDomBuiltin0 jit "bc_viewport_height"
+            (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+                match getViewportHeightCallback with
+                | Some cb -> int64 (Js.Value.Tagged.mkSmi (cb()))
+                | None -> int64 (Js.Value.Tagged.mkSmi 800)))
+        // Parse page URL for window.location fields
+        let locHref, locProtocol, locHost, locHostname, locPort, locPathname, locSearch, locHash, locOrigin =
+            match pageUrl with
+            | Some url when url.Length > 0 ->
+                try
+                    let uri = System.Uri(url)
+                    let proto = uri.Scheme + ":"
+                    let host = if uri.IsDefaultPort then uri.Host else sprintf "%s:%d" uri.Host uri.Port
+                    let port = if uri.IsDefaultPort then "" else string uri.Port
+                    let origin = sprintf "%s://%s" uri.Scheme (if uri.IsDefaultPort then uri.Host else sprintf "%s:%d" uri.Host uri.Port)
+                    (url, proto, host, uri.Host, port, uri.AbsolutePath, uri.Query, uri.Fragment, origin)
+                with _ -> (url, "", "", "", "", "/", "", "", "")
+            | _ -> ("", "", "", "", "", "/", "", "", "")
         try
             let bridgePrelude = $"""
 var __bridgeEventTargetProto = {{}};
@@ -3692,13 +3912,22 @@ var __bridgeNodeProto = {{
     if (!tag) return null;
     var clone = bridgeWrapNode($bridge_createElement(tag), bridgeProtoForTag(tag));
     if (!clone) return null;
-    // Copy attributes via className and id (approximation)
+    // Copy all attributes
+    var names = $bridge_getAttributeNames(this.__h);
+    if (names && names.length > 0) {{
+      var parts = names.split(",");
+      var ai = 0;
+      while (ai < parts.length) {{
+        var aname = parts[ai];
+        if (aname && aname.length > 0) {{
+          var aval = $bridge_getAttribute(this.__h, aname);
+          if (aval !== null) $bridge_setAttribute(clone.__h, aname, aval);
+        }}
+        ai = ai + 1;
+      }}
+    }}
     var cn = $bridge_getClassName(this.__h);
     if (cn) $bridge_setClassName(clone.__h, cn);
-    var id = $bridge_getAttribute(this.__h, "id");
-    if (id !== null) $bridge_setAttribute(clone.__h, "id", id);
-    var st = $bridge_getAttribute(this.__h, "style");
-    if (st !== null) $bridge_setAttribute(clone.__h, "style", st);
     if (deep) {{
       var child = bridgeWrapNode($bridge_firstChild(this.__h), __bridgeNodeProto);
       while (child) {{
@@ -4052,8 +4281,7 @@ var __bridgeElementProto = {{
     else if (pos === "afterend") this.after(t);
   }},
   insertAdjacentHTML: function(position, html) {{
-    // Minimal bridge path: treat HTML payload as text content for now.
-    this.insertAdjacentText(position, html);
+    $bridge_insertAdjacentHTML(this.__h, position || "", html || "");
   }},
   click: function() {{
     var ev = new MouseEvent("click", {{
@@ -4067,7 +4295,7 @@ var __bridgeElementProto = {{
     }});
     return bridgeDispatchEvent(this, ev);
   }},
-  scrollIntoView: function(_arg) {{}},
+  scrollIntoView: function(_arg) {{ $bc_scroll_into_view(this.__h); }},
   getClientRects: function() {{ return [this.getBoundingClientRect()]; }},
   getBoundingClientRect: function() {{
     var h = this.__h || 0;
@@ -6468,8 +6696,8 @@ window.PopStateEvent = PopStateEvent;
 window.SubmitEvent = SubmitEvent;
 window.PageTransitionEvent = PageTransitionEvent;
 window.MediaQueryListEvent = MediaQueryListEvent;
-window.innerWidth = 1280;
-window.innerHeight = 800;
+Object.defineProperty(window, "innerWidth", {{ get: function() {{ return $bc_viewport_width(); }} }});
+Object.defineProperty(window, "innerHeight", {{ get: function() {{ return $bc_viewport_height(); }} }});
 window.navigator = {{
   userAgent: "BrowserBridge/0.1",
   platform: "BridgeOS",
@@ -6525,28 +6753,32 @@ function __timerFire(id) {{
   }}
 }};
 window.location = {{
-  href: "",
-  protocol: "",
-  host: "",
-  hostname: "",
-  port: "",
-  pathname: "/",
-  search: "",
-  hash: "",
-  origin: "",
-  assign: function(_url) {{}},
-  replace: function(_url) {{}},
-  reload: function() {{}},
+  href: "{locHref}",
+  protocol: "{locProtocol}",
+  host: "{locHost}",
+  hostname: "{locHostname}",
+  port: "{locPort}",
+  pathname: "{locPathname}",
+  search: "{locSearch}",
+  hash: "{locHash}",
+  origin: "{locOrigin}",
+  assign: function(url) {{ if (url !== undefined && url !== null) $bc_navigate("" + url); }},
+  replace: function(url) {{ if (url !== undefined && url !== null) $bc_navigate("" + url); }},
+  reload: function() {{ $bc_reload(); }},
   toString: function() {{ return this.href; }}
 }};
 window.history = {{
   length: 1,
   state: null,
-  pushState: function(_state, _title, _url) {{}},
-  replaceState: function(_state, _title, _url) {{}},
-  back: function() {{}},
-  forward: function() {{}},
-  go: function(_delta) {{}}
+  pushState: function(_state, _title, url) {{
+    if (url !== undefined && url !== null) $bc_push_state("" + url);
+  }},
+  replaceState: function(_state, _title, url) {{
+    if (url !== undefined && url !== null) $bc_replace_state("" + url);
+  }},
+  back: function() {{ $bc_go_back(); }},
+  forward: function() {{ $bc_go_forward(); }},
+  go: function(delta) {{ if (delta === -1) $bc_go_back(); else if (delta === 1) $bc_go_forward(); else if (delta === 0) $bc_reload(); }}
 }};
 window.screen = {{
   width: 1280,
@@ -6561,9 +6793,17 @@ window.scrollX = 0;
 window.scrollY = 0;
 window.pageXOffset = 0;
 window.pageYOffset = 0;
-window.scrollTo = function(_x, _y) {{}};
-window.scrollBy = function(_x, _y) {{}};
-window.scroll = function(_x, _y) {{}};
+window.scrollTo = function(xOrOpts, y) {{
+  if (typeof xOrOpts === "object" && xOrOpts !== null) {{
+    $bc_scroll_to(xOrOpts.left || 0, xOrOpts.top || 0);
+  }} else {{ $bc_scroll_to(xOrOpts || 0, y || 0); }}
+}};
+window.scroll = window.scrollTo;
+window.scrollBy = function(xOrOpts, y) {{
+  if (typeof xOrOpts === "object" && xOrOpts !== null) {{
+    $bc_scroll_by(xOrOpts.left || 0, xOrOpts.top || 0);
+  }} else {{ $bc_scroll_by(xOrOpts || 0, y || 0); }}
+}};
 window.alert = function(_msg) {{}};
 window.confirm = function(_msg) {{ return true; }};
 window.prompt = function(_msg, _default) {{ return null; }};
@@ -6665,8 +6905,8 @@ window.IntersectionObserver = function IntersectionObserver(_callback, _options)
   this.unobserve = function(_target) {{}};
   this.disconnect = function() {{}};
 }};
-window.outerWidth = 1280;
-window.outerHeight = 800;
+Object.defineProperty(window, "outerWidth", {{ get: function() {{ return $bc_viewport_width(); }} }});
+Object.defineProperty(window, "outerHeight", {{ get: function() {{ return $bc_viewport_height(); }} }});
 window.structuredClone = function(value) {{
   try {{ return JSON.parse(JSON.stringify(value)); }} catch (_e) {{ return value; }}
 }};

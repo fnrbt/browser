@@ -90,6 +90,12 @@ type TabState = {
     ContentScrollY: Signal<float>
     // Per-tab bridge state (IDB handles, session storage, canvas state)
     mutable BridgeState: BrowserDomBridge.BridgeTabState
+    // CSS animation/transition runtime state
+    mutable ActiveTransitions: ResizeArray<Browser.Transition.ActiveTransition>
+    mutable ActiveAnimations: ResizeArray<Browser.Transition.ActiveAnimation>
+    mutable KeyframeMap: Map<string, (float * Browser.CssParser.Declaration list) list>
+    mutable LayoutBoxMap: Map<Browser.MutableDom.NodeId, Browser.IncrementalLayout.MLayoutBox>
+    mutable PendingTransitionSnapshot: Map<Browser.MutableDom.NodeId, Browser.Style.Style> option
 }
 
 let private createTabState () : TabState = {
@@ -111,6 +117,11 @@ let private createTabState () : TabState = {
     ContentScrollX = signal 0.0
     ContentScrollY = signal 0.0
     BridgeState = BrowserDomBridge.freshBridgeState()
+    ActiveTransitions = ResizeArray<Browser.Transition.ActiveTransition>()
+    ActiveAnimations = ResizeArray<Browser.Transition.ActiveAnimation>()
+    KeyframeMap = Map.empty
+    LayoutBoxMap = Map.empty
+    PendingTransitionSnapshot = None
 }
 
 // =============================================================================
@@ -388,6 +399,13 @@ let private createBrowserState width height =
 // =============================================================================
 let mutable private submitFormRef : (BrowserState -> Browser.MutableDom.DomNode -> unit) = fun _ _ -> ()
 let mutable private resetFormRef : (BrowserState -> Browser.MutableDom.DomNode -> unit) = fun _ _ -> ()
+let mutable private navigateRef : (BrowserState -> string -> unit) = fun _ _ -> ()
+let mutable private goBackRef : (BrowserState -> unit -> unit) = fun _ _ -> ()
+let mutable private goForwardRef : (BrowserState -> unit -> unit) = fun _ _ -> ()
+let mutable private reloadRef : (BrowserState -> unit -> unit) = fun _ _ -> ()
+
+/// Shared clock for CSS animation/transition timing
+let private animClock = System.Diagnostics.Stopwatch.StartNew()
 
 // =============================================================================
 // Helpers
@@ -674,7 +692,53 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
             // Wire form.submit() callback so JS can trigger form submission
             BrowserDomBridge.formSubmitCallback <- Some (fun formNode -> submitFormRef state formNode)
             BrowserDomBridge.formResetCallback <- Some (fun formNode -> resetFormRef state formNode)
-            tab.PageJsBridge <- BrowserDomBridge.applyInlineScripts mutableRoot inlineScripts (Some state.Storage.Value) (Some pageOrigin)
+            // Wire scroll callbacks
+            BrowserDomBridge.scrollToCallback <- Some (fun _x y ->
+                let viewportH = float (state.Height - int Chrome.chromeHeight)
+                let maxOffset = max 0.0 (tab.ContentHeight * state.ZoomLevel - viewportH)
+                tab.ContentScrollY.Value <- max 0.0 (min maxOffset y))
+            BrowserDomBridge.scrollByCallback <- Some (fun _x dy ->
+                let viewportH = float (state.Height - int Chrome.chromeHeight)
+                let maxOffset = max 0.0 (tab.ContentHeight * state.ZoomLevel - viewportH)
+                tab.ContentScrollY.Value <- max 0.0 (min maxOffset (tab.ContentScrollY.Peek() + dy)))
+            BrowserDomBridge.scrollIntoViewCallback <- Some (fun handle ->
+                match tab.PageJsBridge with
+                | Some bridge ->
+                    match bridge.Handles.TryGetNode(handle) with
+                    | Some node ->
+                        match Map.tryFind node.id tab.LayoutBoxMap with
+                        | Some box -> tab.ContentScrollY.Value <- max 0.0 box.y
+                        | None -> ()
+                    | None -> ()
+                | None -> ())
+            // Wire history callbacks
+            BrowserDomBridge.pushStateCallback <- Some (fun url ->
+                let resolved =
+                    if Browser.UrlResolver.isAbsoluteUrl url then url
+                    else Browser.UrlResolver.resolve baseUrl url
+                tab.History <- NavigationHistory.push resolved tab.History
+                state.Chrome.Url.Value <- resolved
+                state.Chrome.UrlInput.Value <- resolved
+                state.Chrome.CanGoBack.Value <- NavigationHistory.canGoBack tab.History
+                state.Chrome.CanGoForward.Value <- NavigationHistory.canGoForward tab.History)
+            BrowserDomBridge.replaceStateCallback <- Some (fun url ->
+                let resolved =
+                    if Browser.UrlResolver.isAbsoluteUrl url then url
+                    else Browser.UrlResolver.resolve baseUrl url
+                tab.History <- { tab.History with Current = resolved }
+                state.Chrome.Url.Value <- resolved
+                state.Chrome.UrlInput.Value <- resolved
+                state.Chrome.CanGoBack.Value <- NavigationHistory.canGoBack tab.History
+                state.Chrome.CanGoForward.Value <- NavigationHistory.canGoForward tab.History)
+            // Wire navigation callbacks
+            BrowserDomBridge.navigateCallback <- Some (fun url -> navigateRef state url)
+            BrowserDomBridge.reloadCallback <- Some (fun () -> reloadRef state ())
+            BrowserDomBridge.goBackCallback <- Some (fun () -> goBackRef state ())
+            BrowserDomBridge.goForwardCallback <- Some (fun () -> goForwardRef state ())
+            // Wire viewport size callbacks
+            BrowserDomBridge.getViewportWidthCallback <- Some (fun () -> state.Width)
+            BrowserDomBridge.getViewportHeightCallback <- Some (fun () -> state.Height - int Chrome.chromeHeight)
+            tab.PageJsBridge <- BrowserDomBridge.applyInlineScripts mutableRoot inlineScripts (Some state.Storage.Value) (Some pageOrigin) (Some baseUrl)
         tab.FormValues <- Map.empty
         tab.LayoutCache <- Map.empty
         tab.LayoutRoot <- None
@@ -682,6 +746,13 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
         tab.ContentScrollY.Value <- 0.0
         tab.ContentDirty <- true
         tab.CurrentHtml <- html
+        // Reset animation/transition state
+        tab.ActiveTransitions.Clear()
+        tab.ActiveAnimations.Clear()
+        tab.KeyframeMap <- Map.empty
+        tab.LayoutBoxMap <- Map.empty
+        tab.PendingTransitionSnapshot <- None
+        Browser.Paint.setStyleOverrides Map.empty
         Browser.Selection.clearSelection ()
         Browser.Selection.clearEditFocus ()
     with ex ->
@@ -722,6 +793,75 @@ let private loadPdfContent (state: BrowserState) (url: string) (bytes: byte[]) =
         let fallback = "<html><body><h1>Failed to load PDF</h1><p>" + ex.Message + "</p></body></html>"
         loadContent state "" fallback
 
+// =============================================================================
+// Animation/transition helpers (need MLayoutBox, so live here not in Transition.fs)
+// =============================================================================
+
+/// Build a map from nodeId to MLayoutBox by walking the layout tree
+let rec private buildLayoutBoxMap (box: Browser.IncrementalLayout.MLayoutBox) (acc: Map<Browser.MutableDom.NodeId, Browser.IncrementalLayout.MLayoutBox>) =
+    let acc = if box.nodeId > 0 then Map.add box.nodeId box acc else acc
+    box.children |> List.fold (fun a child -> buildLayoutBoxMap child a) acc
+
+/// Scan layout boxes for new CSS animations, adding to the active list
+let private scanAnimations
+    (layoutBoxMap: Map<Browser.MutableDom.NodeId, Browser.IncrementalLayout.MLayoutBox>)
+    (activeAnimations: ResizeArray<Browser.Transition.ActiveAnimation>)
+    (keyframeMap: Map<string, (float * Browser.CssParser.Declaration list) list>)
+    (now: float) =
+    let ctx = Browser.Units.Context.defaults
+    for kv in layoutBoxMap do
+        let nodeId = kv.Key
+        let box = kv.Value
+        match box.style.Animation with
+        | Some anims ->
+            for anim in anims do
+                if anim.Name <> "" && anim.PlayState = Browser.Style.AnimationRunning &&
+                   not (activeAnimations |> Seq.exists (fun a ->
+                       a.NodeId = nodeId && a.AnimationName = anim.Name)) then
+                    match Map.tryFind anim.Name keyframeMap with
+                    | Some frames when not frames.IsEmpty ->
+                        let resolved = frames |> List.map (fun (pct, decls) ->
+                            let kfComputed = decls |> List.fold (fun acc d ->
+                                Map.add d.Property d.Value acc) Map.empty
+                            (pct, Browser.Cascade.valueToStyle ctx kfComputed))
+                        activeAnimations.Add({
+                            NodeId = nodeId; AnimationName = anim.Name
+                            Keyframes = resolved; BaseStyle = box.style
+                            Duration = anim.Duration; Delay = anim.Delay
+                            Timing = anim.Timing
+                            IterationCount = anim.IterationCount
+                            Direction = anim.Direction
+                            FillMode = anim.FillMode
+                            StartTime = now })
+                    | _ -> ()
+        | None -> ()
+
+/// Detect style changes between previous and current layout, starting transitions
+let private detectTransitions
+    (prevStyles: Map<Browser.MutableDom.NodeId, Browser.Style.Style>)
+    (layoutBoxMap: Map<Browser.MutableDom.NodeId, Browser.IncrementalLayout.MLayoutBox>)
+    (activeTransitions: ResizeArray<Browser.Transition.ActiveTransition>)
+    (now: float) =
+    for kv in prevStyles do
+        let nodeId = kv.Key
+        let oldStyle = kv.Value
+        match Map.tryFind nodeId layoutBoxMap with
+        | Some newBox when newBox.style <> oldStyle ->
+            match newBox.style.Transition with
+            | Some transitions when not transitions.IsEmpty ->
+                activeTransitions.RemoveAll(fun t -> t.NodeId = nodeId) |> ignore
+                activeTransitions.Add({
+                    NodeId = nodeId; StartStyle = oldStyle
+                    EndStyle = newBox.style; StartTime = now })
+            | _ -> ()
+        | _ -> ()
+
+/// Snapshot styles of nodes that have transitions defined
+let private snapshotTransitionStyles (layoutBoxMap: Map<Browser.MutableDom.NodeId, Browser.IncrementalLayout.MLayoutBox>) =
+    layoutBoxMap
+    |> Map.filter (fun _ box -> box.style.Transition.IsSome)
+    |> Map.map (fun _ box -> box.style)
+
 /// Re-layout and re-paint content
 let private updateContent (state: BrowserState) (width: int) (height: int) =
     let tab = getActiveTab state
@@ -738,6 +878,13 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
             let ctx = Browser.Units.Context.defaults
             let stats = Browser.IncrementalLayout.createStats()
             let layoutWidth = float width / state.ZoomLevel
+            let now = animClock.Elapsed.TotalMilliseconds
+
+            // Pre-layout: compute overrides from already-active animations/transitions
+            // so that layout-affecting properties (width, height, margin, padding) take effect
+            let preOverrides = Browser.Transition.buildStyleOverrides tab.ActiveAnimations tab.ActiveTransitions now
+            Browser.IncrementalLayout.setAnimStyleOverrides preOverrides
+
             let (layoutBox, newCache) =
                 Browser.IncrementalLayout.layoutRoot
                     domRoot layoutWidth (float height) tab.Stylesheet ctx tab.LayoutCache stats
@@ -749,6 +896,19 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
             let handles = tab.PageJsBridge |> Option.map (fun b -> b.Handles)
             BrowserDomBridge.setLayoutContext (Some layoutBox) handles
             BrowserDomBridge.setStyleContext tab.Stylesheet tab.DomRoot
+
+            // Post-layout: detect new animations/transitions, recompute overrides for paint
+            tab.LayoutBoxMap <- buildLayoutBoxMap layoutBox Map.empty
+            tab.KeyframeMap <- Browser.Cascade.extractKeyframes tab.Stylesheet
+            // Detect transitions from pending snapshot (hover/DOM changes)
+            match tab.PendingTransitionSnapshot with
+            | Some prevStyles ->
+                detectTransitions prevStyles tab.LayoutBoxMap tab.ActiveTransitions now
+                tab.PendingTransitionSnapshot <- None
+            | None -> ()
+            scanAnimations tab.LayoutBoxMap tab.ActiveAnimations tab.KeyframeMap now
+            let overrides = Browser.Transition.buildStyleOverrides tab.ActiveAnimations tab.ActiveTransitions now
+            Browser.Paint.setStyleOverrides overrides
 
             Browser.Selection.setDomRoot domRoot
             Browser.Paint.setFormValues tab.FormValues
@@ -833,9 +993,12 @@ let private refreshInteractiveTree (state: BrowserState) =
 
 let private markBridgeMutation (state: BrowserState) =
     let tab = getActiveTab state
+    let prevStyles = snapshotTransitionStyles tab.LayoutBoxMap
     refreshInteractiveTree state
     tab.LayoutCache <- Map.empty
     tab.ContentDirty <- true
+    if not prevStyles.IsEmpty then
+        tab.PendingTransitionSnapshot <- Some prevStyles
 
 let private dispatchClickToJs (state: BrowserState) (targetNode: Browser.MutableDom.DomNode) (x: float) (y: float) : bool option =
     let tab = getActiveTab state
@@ -1470,6 +1633,7 @@ let private resetForm (state: BrowserState) (formNode: Browser.MutableDom.DomNod
 do trySubmitParentFormRef <- trySubmitParentForm
 do submitFormRef <- submitForm
 do resetFormRef <- resetForm
+do navigateRef <- navigate
 
 /// Click content at viewport coordinates (x, y). Returns true if a link was followed.
 let private clickContentAt (state: BrowserState) (x: float) (y: float) : bool =
@@ -1607,6 +1771,11 @@ let private reload (state: BrowserState) () =
             loadUrlIntoState state tab.History.Current
         with ex ->
             eprintfn "Reload failed: %s" ex.Message
+
+// Wire up forward refs for navigation builtins (must be after goBack/goForward/reload definitions)
+do goBackRef <- goBack
+do goForwardRef <- goForward
+do reloadRef <- reload
 
 /// Switch active tab (saves current, restores new)
 let private switchToTab (state: BrowserState) (newTabId: int) =
@@ -2149,10 +2318,13 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
             | Some layoutRoot, Some domRoot ->
                 let contentX = x
                 let contentY = y - chromeH + scrollY
+                let prevStyles = snapshotTransitionStyles tab.LayoutBoxMap
                 let changed = Browser.Interactive.updateHoverState contentX contentY layoutRoot domRoot
                 if changed then
                     tab.LayoutCache <- Map.empty
                     tab.ContentDirty <- true
+                    if not prevStyles.IsEmpty then
+                        tab.PendingTransitionSnapshot <- Some prevStyles
                 match Browser.Interactive.hitTest contentX contentY layoutRoot 0.0 0.0 with
                 | Some nodeId ->
                     match findLinkHref nodeId with
@@ -2163,9 +2335,12 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
         elif not hasPdf then
             match tab.LayoutRoot, tab.DomRoot with
             | Some layoutRoot, Some domRoot ->
+                let prevStyles = snapshotTransitionStyles tab.LayoutBoxMap
                 let changed = Browser.Interactive.updateHoverState -1.0 -1.0 layoutRoot domRoot
                 if changed then
                     tab.ContentDirty <- true
+                    if not prevStyles.IsEmpty then
+                        tab.PendingTransitionSnapshot <- Some prevStyles
             | _ -> ()
             state.HoveredLink.Value <- ""
         window.RequestRedraw()
@@ -2175,11 +2350,14 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
         state.LastUiHover <- None
         state.HoveredLink.Value <- ""
         if not hasPdf then
+            let prevStyles = snapshotTransitionStyles tab.LayoutBoxMap
             match tab.LayoutRoot, tab.DomRoot with
             | Some layoutRoot, Some domRoot ->
                 let changed = Browser.Interactive.updateHoverState -1.0 -1.0 layoutRoot domRoot
                 if changed then
                     tab.ContentDirty <- true
+                    if not prevStyles.IsEmpty then
+                        tab.PendingTransitionSnapshot <- Some prevStyles
                     window.RequestRedraw()
             | _ -> ()
 
@@ -2845,6 +3023,12 @@ let run (argv: string array) =
                     try Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore with _ -> ()
                 | None -> ()
                 syncDevTools state
+            // Tick CSS animations/transitions
+            let animNow = animClock.Elapsed.TotalMilliseconds
+            let tab = getActiveTab state
+            let (hasActive, _, _) = Browser.Transition.tickAnimations tab.ActiveTransitions tab.ActiveAnimations animNow
+            if hasActive then
+                tab.ContentDirty <- true
             render state w h))
 
     controlPumpRunning <- false
