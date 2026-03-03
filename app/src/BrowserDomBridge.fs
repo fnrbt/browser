@@ -1588,7 +1588,7 @@ let sweepWsEventsToRing () : bool =
     else
         let mutable count = 0
         // Write one ring event per queue entry. The data stays in wsEvents queue,
-        // consumed by $bc_ws_event_data() which JS calls from __tick().
+        // consumed by $bc_ws_event_data() which JS calls from __Tick().
         for (handle, kind) in wsEvents.ToArray() do
             let subType =
                 match kind with
@@ -1908,10 +1908,10 @@ let setCurrentRegion (region: Browser.SharedMemory.SharedRegion) =
     currentRegion <- Some region
 
 /// The single JS entry point for async event processing.
-/// Calls __tick() which polls the ring and dispatches events.
+/// Calls __Tick() which polls the ring and dispatches events.
 let runTick () =
     try
-        Js.Program.runWithBuiltinAccess "__tick();" |> ignore
+        Js.Program.runWithBuiltinAccess "__Tick();" |> ignore
     with _ -> ()
 
 let private registerRingEventBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
@@ -7809,7 +7809,7 @@ var console = (function() {{
 }})();
 window.console = console;
 
-// Ring-based event dispatch helpers (called from __tick)
+// Ring-based event dispatch helpers (called from __Tick)
 function __dispatchMouseFromRing() {{
   // Payload: [subType:u16][eventId:i32][target:i32][curTarget:i32][x:f32][y:f32][btn:u16][mods:u16]
   var subType = $bc_ev_u16(0);
@@ -7980,7 +7980,7 @@ function __handleWsEvent(handle, subType) {{
 }}
 
 // Main event loop entry point — polls ring buffer and dispatches events
-function __tick() {{
+function __Tick() {{
   var evType = $bc_ev_poll();
   var rounds = 0;
   while (evType > 0 && rounds < 500) {{
@@ -8573,7 +8573,7 @@ window.File = File;
 window.FileReader = FileReader;
 
 // Drain any pending IDB/postMessage work from prelude setup
-try {{ __tick(); }} catch (_eTick) {{}}
+try {{ __Tick(); }} catch (_eTick) {{}}
 
 // Fire DOMContentLoaded on document
 try {{
@@ -8597,7 +8597,7 @@ try {{
                     let result = Js.Program.runWithBuiltinAccess script
                     flushAndCollectConsole() |> ignore
                     Browser.NativeBridge.processMessages region handles |> ignore
-                    // Sweep async completions + drain via __tick(), loop until quiescent.
+                    // Sweep async completions + drain via __Tick(), loop until quiescent.
                     try
                         let mutable rounds = 0
                         let mutable keepFiring = true
