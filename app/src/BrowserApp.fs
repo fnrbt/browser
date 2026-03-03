@@ -599,6 +599,25 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
         tab.CurrentCss <- externalCss + "\n" + inlineCss
         let stylesheet = Browser.CssParser.parse combinedCss
 
+        // Process @import rules: fetch external CSS and prepend to stylesheet
+        let stylesheet =
+            let imports = Browser.Cascade.extractImports stylesheet
+            if imports.IsEmpty then stylesheet
+            else
+                let importedRules =
+                    imports |> List.collect (fun (url, _mediaQuery) ->
+                        let resolved =
+                            if Browser.UrlResolver.isAbsoluteUrl url then url
+                            else Browser.UrlResolver.resolve baseUrl url
+                        try
+                            let importedCss = Browser.HttpFetch.fetchString resolved
+                            let importedCss = resolveCssUrls resolved importedCss
+                            Browser.CssParser.parse importedCss
+                        with _ -> [])
+                // @import rules should come before other rules (per CSS spec)
+                let nonImportRules = stylesheet |> List.filter (function Browser.CssParser.ImportRule _ -> false | _ -> true)
+                importedRules @ nonImportRules
+
         // Merge cosmetic rules from adblock
         let stylesheet =
             match state.Adblock with

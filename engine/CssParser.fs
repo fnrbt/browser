@@ -2114,13 +2114,39 @@ and private parseStyleSheetItem state =
     | Some (TAtKeyword "container") ->
         ParserCombinators.advance state |> ignore
         Some (parseContainerRule state)
+    | Some (TAtKeyword "import") ->
+        ParserCombinators.advance state |> ignore
+        skipWS state
+        // Extract URL from: @import url("..."); or @import "...";
+        // The tokenizer converts url("x") into TIdent "url(\"x\")"
+        let mutable url = ""
+        match ParserCombinators.peek state with
+        | Some (TString s) ->
+            url <- s
+            ParserCombinators.advance state |> ignore
+        | Some (TIdent s) when s.StartsWith("url(") ->
+            let inner = s.Substring(4).TrimEnd(')')
+            url <- inner.Trim('"').Trim('\'')
+            ParserCombinators.advance state |> ignore
+        | _ -> ()
+        // Collect optional media query tokens until semicolon
+        let mutable media = ""
+        while not (check state TSemi) && not (check state TEof) do
+            match ParserCombinators.advance state with
+            | Some (TIdent s) -> media <- if media = "" then s else media + " " + s
+            | _ -> ()
+        if check state TSemi then expect state TSemi
+        if url <> "" then
+            Some (ImportRule { Url = url; MediaQuery = if media = "" then None else Some media })
+        else
+            None
     | Some (TAtKeyword name) ->
         // Skip other @-rules
         ParserCombinators.advance state |> ignore
-        // @charset, @import, @namespace are semicolon-terminated (no block)
+        // @charset, @namespace are semicolon-terminated (no block)
         // Other at-rules are brace-terminated
         match name with
-        | "charset" | "import" | "namespace" ->
+        | "charset" | "namespace" ->
             skipUntil state TSemi
         | _ ->
             skipUntil state TRBrace

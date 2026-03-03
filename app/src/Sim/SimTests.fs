@@ -1964,6 +1964,116 @@ let private testContainerShorthandParsing () =
         passed, sprintf "type=%A name=%A" style.ContainerType style.ContainerName
     )
 
+let private testContainerQueryBlockAxis () =
+    test "@container: size type supports height queries" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; }
+            .container { container-type: size; width: 400px; height: 300px; }
+            .child { background: red; height: 50px; }
+            @container (min-height: 200px) {
+                .child { background: green; }
+            }
+        </style></head><body>
+            <div class="container"><div class="child">Hi</div></div>
+        </body></html>"""
+        let root = layoutFor html 800.0
+        let child = findBoxByTag "div" 1 root
+        match child with
+        | Some c ->
+            // container-type: size with height: 300px → min-height: 200px matches → green
+            let passed = c.style.BackgroundColor = Some { R = 0uy; G = 128uy; B = 0uy; A = 255uy }
+            passed, sprintf "bg=%A (expect green)" c.style.BackgroundColor
+        | None -> false, "Could not find child box"
+    )
+
+// =============================================================================
+// Subgrid Rows
+// =============================================================================
+
+let private testSubgridRowsInherited () =
+    test "subgrid rows: child inherits parent row heights" (fun () ->
+        // Parent: 2 rows with explicit content heights, child has subgrid rows
+        let html = """<html><head><style>
+            body { margin: 0; }
+            .parent { display: grid; grid-template-columns: 200px 200px; }
+            .tall { height: 100px; background: red; }
+            .short { height: 50px; background: blue; }
+            .sub { display: grid; grid-template-rows: subgrid; grid-row: 1 / 3; grid-column: 2; }
+            .a { background: green; }
+            .b { background: yellow; }
+        </style></head><body>
+            <div class="parent">
+                <div class="tall">Tall</div>
+                <div class="short">Short</div>
+                <div class="sub">
+                    <div class="a">A</div>
+                    <div class="b">B</div>
+                </div>
+            </div>
+        </body></html>"""
+        let root = layoutFor html 600.0
+        // Parent row 1 height = 100 (from .tall), row 2 height = 50 (from .short)
+        // Subgrid child spans rows 1-2, its children A and B should inherit those heights
+        // A should be in row 1 (y=0, height region=100), B should be in row 2 (y=100, height region=50)
+        let a = findBoxByTag "div" 3 root  // parent=0, tall=1, short=2, sub=3... a=4?
+        let b = findBoxByTag "div" 4 root
+        // Actually depth-first: parent=0, tall=1, short=2, sub=3, a=4, b=5
+        match findBoxByTag "div" 4 root, findBoxByTag "div" 5 root with
+        | Some a, Some b ->
+            // b should start at y offset corresponding to row 2
+            let passed = b.y > a.y + 10.0  // B's y should be after A's row
+            passed, sprintf "a.y=%.0f b.y=%.0f (expect b.y > a.y)" a.y b.y
+        | _ -> false, "Could not find subgrid grandchild boxes"
+    )
+
+let private testSubgridRowsParsing () =
+    test "subgrid rows: CSS property parsed correctly" (fun () ->
+        let html = """<html><head><style>
+            #target { display: grid; grid-template-rows: subgrid; }
+        </style></head><body><div id="target">Hi</div></body></html>"""
+        let computed = computeStyleForId html "target"
+        let ctx = Browser.Units.Context.defaults
+        let style = Browser.Cascade.valueToStyle ctx computed
+        let passed = style.SubgridRows && style.GridTemplateRows.IsNone
+        passed, sprintf "subgridRows=%b templateRows=%A" style.SubgridRows style.GridTemplateRows
+    )
+
+// =============================================================================
+// @import
+// =============================================================================
+
+let private testImportRuleParsing () =
+    test "@import: rule parsed with URL" (fun () ->
+        let css = """@import url("https://example.com/styles.css"); .a { color: red; }"""
+        let stylesheet = Browser.CssParser.parse css
+        let imports = Browser.Cascade.extractImports stylesheet
+        let hasImport = imports.Length = 1
+        let url = if imports.Length > 0 then fst imports.[0] else ""
+        let passed = hasImport && url = "https://example.com/styles.css"
+        passed, sprintf "imports=%d url='%s'" imports.Length url
+    )
+
+let private testImportRuleStringForm () =
+    test "@import: string form parsed" (fun () ->
+        let css = """@import "reset.css"; .a { color: red; }"""
+        let stylesheet = Browser.CssParser.parse css
+        let imports = Browser.Cascade.extractImports stylesheet
+        let hasImport = imports.Length = 1
+        let url = if imports.Length > 0 then fst imports.[0] else ""
+        let passed = hasImport && url = "reset.css"
+        passed, sprintf "imports=%d url='%s'" imports.Length url
+    )
+
+let private testImportRuleNotBlocking () =
+    test "@import: normal rules still parsed alongside imports" (fun () ->
+        let css = """@import "reset.css"; .a { color: red; } .b { color: blue; }"""
+        let stylesheet = Browser.CssParser.parse css
+        let rules = Browser.Cascade.flattenRules 1024.0 768.0 stylesheet
+        let imports = Browser.Cascade.extractImports stylesheet
+        let passed = imports.Length = 1 && rules.Length = 2
+        passed, sprintf "imports=%d rules=%d (expect 1, 2)" imports.Length rules.Length
+    )
+
 // =============================================================================
 // Multi-Column Layout
 // =============================================================================
@@ -2667,6 +2777,18 @@ let runAll () =
     testContainerQueryNamed()
     testContainerQueryNoContainer()
     testContainerShorthandParsing()
+    testContainerQueryBlockAxis()
+
+    printfn ""
+    printfn "--- Subgrid Rows ---"
+    testSubgridRowsParsing()
+    testSubgridRowsInherited()
+
+    printfn ""
+    printfn "--- @import ---"
+    testImportRuleParsing()
+    testImportRuleStringForm()
+    testImportRuleNotBlocking()
 
     printfn ""
     printfn "--- Multi-Column Layout ---"

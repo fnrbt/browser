@@ -17,6 +17,7 @@ let mutable imageSizeLookup : (string -> (int * int) option) option = None
 /// Parent grid track state for subgrid children.
 /// Set by a Grid container before re-laying-out a subgrid child.
 let mutable private parentGridColumns: float[] option = None
+let mutable private parentGridRows: float[] option = None
 let mutable private parentGridGap: float = 0.0
 /// Container query context: list of ancestor containers (nearest first)
 let mutable private containerStack: Cascade.ContainerInfo list = []
@@ -892,10 +893,16 @@ let rec layoutIncremental
             let isContainer = style.ContainerType.IsSome && style.ContainerType.Value <> "normal"
             let savedContainerStack = containerStack
             if isContainer then
+                // For container-type: size, use explicit height if set (containment means
+                // height doesn't depend on content). For inline-size, height queries won't match.
+                let containerHeight =
+                    if style.ContainerType = Some "size" then
+                        style.Height |> Option.defaultValue 0.0
+                    else 0.0
                 let info : Cascade.ContainerInfo = {
                     Name = style.ContainerName
                     Width = ownWidth
-                    Height = 0.0  // Height not known yet; inline-size queries only use width
+                    Height = containerHeight
                 }
                 containerStack <- info :: containerStack
 
@@ -1278,9 +1285,10 @@ let rec layoutIncremental
                     let childList = allChildBoxes |> List.filter (fun c -> not (isWhitespaceOnly c))
                     // Subgrid inherits parent gap if own gap not set
                     let useSubgridColumns = style.SubgridColumns && parentGridColumns.IsSome
+                    let useSubgridRows = style.SubgridRows && parentGridRows.IsSome
                     let gap =
                         // Subgrid inherits parent gap (CSS spec: subgrid shares parent's gaps)
-                        if useSubgridColumns then parentGridGap
+                        if useSubgridColumns || useSubgridRows then parentGridGap
                         else style.Gap |> Option.defaultValue 0.0
 
                     // Compute effective span from a GridPlacement (handles both Span and End-Start)
@@ -1353,43 +1361,55 @@ let rec layoutIncremental
                             else w)
 
                     // Re-layout subgrid children: now that we know this grid's column widths,
-                    // any child that is display:grid + SubgridColumns needs to be re-laid-out
-                    // with these tracks injected via module-level state.
+                    // any child that is display:grid + SubgridColumns/SubgridRows needs to be
+                    // re-laid-out with these tracks injected via module-level state.
                     let childList =
                         childList |> List.mapi (fun idx childBox ->
                             if childBox.style.Display = Grid && childBox.style.SubgridColumns then
-                                // Determine which parent columns this child spans
-                                let colStart =
-                                    match childBox.style.GridColumn with
-                                    | Some gc -> gc.Start |> Option.defaultValue (idx % numCols + 1)
-                                    | None -> idx % numCols + 1
-                                let colIdx = colStart - 1
-                                let colSpan =
-                                    match childBox.style.GridColumn with
-                                    | Some gc -> effectiveSpan gc colStart
-                                    | None -> 1
-                                let endCol = min (colIdx + colSpan) columnWidths.Length
-                                let slicedTracks = columnWidths.[colIdx .. endCol - 1]
-                                // Inject parent tracks and re-layout this child
                                 let prevParentCols = parentGridColumns
+                                let prevParentRows = parentGridRows
                                 let prevParentGap = parentGridGap
-                                parentGridColumns <- Some slicedTracks
                                 parentGridGap <- gap
+
+                                // Inject parent column tracks if child uses subgrid columns
+                                let spanWidth =
+                                    if childBox.style.SubgridColumns then
+                                        let colStart =
+                                            match childBox.style.GridColumn with
+                                            | Some gc -> gc.Start |> Option.defaultValue (idx % numCols + 1)
+                                            | None -> idx % numCols + 1
+                                        let colIdx = colStart - 1
+                                        let colSpan =
+                                            match childBox.style.GridColumn with
+                                            | Some gc -> effectiveSpan gc colStart
+                                            | None -> 1
+                                        let endCol = min (colIdx + colSpan) columnWidths.Length
+                                        let slicedTracks = columnWidths.[colIdx .. endCol - 1]
+                                        parentGridColumns <- Some slicedTracks
+                                        (slicedTracks |> Array.sum) + gap * float (max 0 (slicedTracks.Length - 1))
+                                    else
+                                        childBox.width
+
+                                // Row subgrid injection happens in the second pass after rowHeights are known
+
                                 // Find DOM child by nodeId (idx doesn't map after whitespace filtering)
                                 let childNode =
                                     node.children |> List.find (fun c -> c.id = childBox.nodeId)
-                                let spanWidth = (slicedTracks |> Array.sum) + gap * float (max 0 (slicedTracks.Length - 1))
                                 let (reLayouted, newCache') =
                                     layoutIncremental childNode spanWidth computedMap stylesheet ctx cache stats siblingCtx indexed styleCache ancestors precedingSiblings
                                 cache <- newCache'
                                 parentGridColumns <- prevParentCols
+                                parentGridRows <- prevParentRows
                                 parentGridGap <- prevParentGap
                                 reLayouted
                             else
                                 childBox)
 
                     // Calculate row heights (using auto for now, sized by content)
+                    // For subgrid rows, inherit parent row heights
                     let rowHeights = ResizeArray<float>()
+                    if useSubgridRows then
+                        for h in parentGridRows.Value do rowHeights.Add(h)
 
                     // Place items into grid cells
                     let mutable currentRow = 0
@@ -1451,8 +1471,9 @@ let rec layoutIncremental
                         while rowHeights.Count <= rowIdx do
                             rowHeights.Add(0.0)
 
-                        // Update row height based on content
-                        rowHeights.[rowIdx] <- max rowHeights.[rowIdx] childBox.height
+                        // Update row height based on content (skip for subgrid rows — inherited)
+                        if not useSubgridRows then
+                            rowHeights.[rowIdx] <- max rowHeights.[rowIdx] childBox.height
 
                         // Calculate y position (sum of row heights + gaps before this row)
                         let yPos = inset.Top +
@@ -1465,6 +1486,42 @@ let rec layoutIncremental
                         // Update auto-placement cursor
                         currentCol <- (colIdx + colSpan) % numCols
                         if currentCol = 0 then currentRow <- currentRow + 1
+
+                    // Re-layout subgrid row children: now that rowHeights are known,
+                    // any child with SubgridRows gets parent row heights injected
+                    let positionedItems =
+                        let hasRowSubgrid = childList |> List.exists (fun c -> c.style.Display = Grid && c.style.SubgridRows)
+                        if hasRowSubgrid then
+                            let result = ResizeArray<MLayoutBox>()
+                            for (idx, item) in positionedItems |> Seq.indexed do
+                                let childBox = childList.[idx]
+                                if childBox.style.Display = Grid && childBox.style.SubgridRows && rowHeights.Count > 0 then
+                                    let rowStart =
+                                        match childBox.style.GridRow with
+                                        | Some gr -> gr.Start |> Option.defaultValue (idx / numCols + 1)
+                                        | None -> idx / numCols + 1
+                                    let rowIdx = rowStart - 1
+                                    let rowSpan =
+                                        match childBox.style.GridRow with
+                                        | Some gr -> effectiveSpan gr rowStart
+                                        | None -> 1
+                                    let endRow = min (rowIdx + rowSpan) rowHeights.Count
+                                    let slicedRows = rowHeights |> Seq.skip rowIdx |> Seq.take (endRow - rowIdx) |> Seq.toArray
+                                    let prevParentRows = parentGridRows
+                                    let prevParentGap = parentGridGap
+                                    parentGridRows <- Some slicedRows
+                                    parentGridGap <- gap
+                                    let childNode = node.children |> List.find (fun c -> c.id = childBox.nodeId)
+                                    let (reLayouted, newCache') =
+                                        layoutIncremental childNode item.width computedMap stylesheet ctx cache stats siblingCtx indexed styleCache ancestors precedingSiblings
+                                    cache <- newCache'
+                                    parentGridRows <- prevParentRows
+                                    parentGridGap <- prevParentGap
+                                    result.Add({ reLayouted with x = item.x })
+                                else
+                                    result.Add(item)
+                            result
+                        else positionedItems
 
                     // Recalculate y positions now that we know all row heights
                     let finalItems = ResizeArray<MLayoutBox>()

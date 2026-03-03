@@ -208,6 +208,13 @@ let extractFontFaces (stylesheet: CssParser.StyleSheet) : FontFaceDescriptor lis
             Some { Family = family; Src = src; Weight = weight; Style = style }
         | _ -> None)
 
+/// Extract @import URLs from stylesheet (in source order)
+let extractImports (stylesheet: CssParser.StyleSheet) : (string * string option) list =
+    stylesheet
+    |> List.choose (function
+        | CssParser.ImportRule ir -> Some (ir.Url, ir.MediaQuery)
+        | _ -> None)
+
 /// Extract @keyframes rules into a lookup map: name -> sorted (percentage, declarations) list
 let extractKeyframes (stylesheet: CssParser.StyleSheet) : Map<string, (float * CssParser.Declaration list) list> =
     stylesheet

@@ -195,7 +195,7 @@ This document tracks the completion status of HTML/CSS features in the browser e
 | Property | Status | Supported Values |
 |----------|--------|-----------------|
 | `grid-template-columns` | ✅ | `px`, `fr`, `%`, `auto`, `min-content`, `max-content`, `subgrid` |
-| `grid-template-rows` | ✅ | Same as columns (subgrid parsed but not functional for rows) |
+| `grid-template-rows` | ✅ | Same as columns, `subgrid` (inherits parent row heights) |
 | `grid-auto-flow` | ✅ | `row`, `column`, `row dense`, `column dense` |
 | `grid-auto-rows` | ✅ | `auto`, `px` |
 | `grid-auto-columns` | ✅ | `auto`, `px` |
@@ -390,11 +390,11 @@ This document tracks the completion status of HTML/CSS features in the browser e
 | `@media` | 🔶 | min/max-width/height, orientation |
 | `@keyframes` | 📝 | Parsed, no animation |
 | `@font-face` | ✅ | Parsed, web fonts fetched and registered via fontconfig |
-| `@import` | 📝 | Parsed, not processed |
+| `@import` | ✅ | Fetches external CSS, resolves relative URLs, prepends rules |
 | `@supports` | ✅ | Parsed and evaluated; checks known properties, `not`, `and`, `or` combinators |
 | `@page` | 📝 | Parsed, not used |
 | `@layer` | ✅ | Parsed, rules included at source position |
-| `@container` | ✅ | Evaluated against ancestor container width; named containers, min-width/max-width |
+| `@container` | ✅ | Evaluated against ancestor containers; inline-size + size types; named containers; min/max width/height |
 | `@property` | 📝 | Parsed, not used |
 | `@scope` | 📝 | Parsed, not evaluated |
 
@@ -516,12 +516,10 @@ All 147 CSS named colors including `aliceblue`, `antiquewhite`, `aqua`, `aquamar
 
 1. **No animation execution** - @keyframes parsed but frames don't tick
 2. **Transitions partial** - Parsing and interpolation infrastructure exists, but property changes are still instant in practice
-3. **Subgrid columns only** - Row subgrid not yet supported
-4. **No blend modes rendering** - mix-blend-mode parsed but no compositing
+3. **No blend modes rendering** - mix-blend-mode parsed but no compositing
 5. **3D transforms are 2D fallback** - translate3d/scale3d parsed, perspective is no-op, rotateX/Y are no-op
 6. **Multi-column is element-wise** - column-count distributes whole block children; no mid-element breaking
-7. **@import not processed** - Parsed but external sheets not fetched/merged
-8. **@container inline-size only** - Only `inline-size` container queries evaluated; no `size` (block axis) queries
+7. **@container size type** - `container-type: size` uses explicit CSS height for height queries; no intrinsic containment
 
 ---
 
