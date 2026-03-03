@@ -124,7 +124,7 @@ This document tracks the completion status of HTML/CSS features in the browser e
 | Property | Status | Supported Values |
 |----------|--------|-----------------|
 | `display` | ✅ | `block`, `inline`, `inline-block`, `flex`, `grid`, `table`, `table-row`, `table-cell`, `none` |
-| `position` | ✅ | `static`, `relative`, `absolute`, `fixed`, `sticky` (sticky acts as relative in static render) |
+| `position` | ✅ | `static`, `relative`, `absolute`, `fixed`, `sticky` (sticks to viewport edge during scroll) |
 | `top`, `right`, `bottom`, `left` | ✅ | Length values |
 | `inset` | ✅ | Shorthand for top/right/bottom/left |
 | `z-index` | ✅ | Integer values |
@@ -387,7 +387,7 @@ This document tracks the completion status of HTML/CSS features in the browser e
 
 | Rule | Status | Notes |
 |------|--------|-------|
-| `@media` | 🔶 | min/max-width/height, orientation |
+| `@media` | ✅ | min/max-width/height, orientation, prefers-*, hover/pointer, `not` operator, `print`/`screen`/`all` types, comma-separated OR, em/rem units |
 | `@keyframes` | ✅ | Parsed and executed; keyframe styles resolved via cascade |
 | `@font-face` | ✅ | Parsed, web fonts fetched and registered via fontconfig |
 | `@import` | ✅ | Fetches external CSS, resolves relative URLs, prepends rules |
@@ -553,7 +553,7 @@ All 147 CSS named colors including `aliceblue`, `antiquewhite`, `aqua`, `aquamar
 | Indexed stylesheet | ✅ | O(1) selector lookup by tag/class/id |
 | Style caching | ✅ | Deduplicated Style records |
 | Ancestor tracking | ✅ | Descendant/child selectors work |
-| Media queries | 🔶 | min/max-width/height |
+| Media queries | ✅ | min/max-width/height, not, print/screen, comma OR, em/rem |
 
 ### Optimization Infrastructure
 

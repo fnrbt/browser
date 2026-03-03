@@ -7404,12 +7404,18 @@ window.AbortSignal = {{ abort: function(_r) {{ return {{ aborted: true, reason: 
 window.getComputedStyle = function(el) {{
   if (!el || !el.__h) return {{ getPropertyValue: function(_n) {{ return ""; }}, length: 0, item: function(_i) {{ return ""; }} }};
   var h = el.__h;
+  var _cssPropNames = [];
+  var _ci2 = 0;
+  while (_ci2 < __cssProps.length) {{
+    _cssPropNames[_cssPropNames.length] = __cssProps[_ci2][1];
+    _ci2 = _ci2 + 1;
+  }}
   var csObj = {{
     getPropertyValue: function(name) {{
       return $bc_computed_style(h, "" + name) || "";
     }},
-    length: 0,
-    item: function(_i) {{ return ""; }}
+    length: _cssPropNames.length,
+    item: function(i) {{ return (i >= 0 && i < _cssPropNames.length) ? _cssPropNames[i] : ""; }}
   }};
   var _ci = 0;
   while (_ci < __cssProps.length) {{

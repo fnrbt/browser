@@ -96,6 +96,8 @@ type TabState = {
     mutable KeyframeMap: Map<string, (float * Browser.CssParser.Declaration list) list>
     mutable LayoutBoxMap: Map<Browser.MutableDom.NodeId, Browser.IncrementalLayout.MLayoutBox>
     mutable PendingTransitionSnapshot: Map<Browser.MutableDom.NodeId, Browser.Style.Style> option
+    mutable HasStickyElements: bool
+    mutable LastStickyScrollY: float
 }
 
 let private createTabState () : TabState = {
@@ -122,6 +124,8 @@ let private createTabState () : TabState = {
     KeyframeMap = Map.empty
     LayoutBoxMap = Map.empty
     PendingTransitionSnapshot = None
+    HasStickyElements = false
+    LastStickyScrollY = 0.0
 }
 
 // =============================================================================
@@ -797,10 +801,47 @@ let private loadPdfContent (state: BrowserState) (url: string) (bytes: byte[]) =
 // Animation/transition helpers (need MLayoutBox, so live here not in Transition.fs)
 // =============================================================================
 
+/// Check if any layout box has position: sticky
+let rec private hasStickyDescendant (box: Browser.IncrementalLayout.MLayoutBox) : bool =
+    if box.style.Position = Browser.Style.Sticky then true
+    else box.children |> List.exists hasStickyDescendant
+
 /// Build a map from nodeId to MLayoutBox by walking the layout tree
 let rec private buildLayoutBoxMap (box: Browser.IncrementalLayout.MLayoutBox) (acc: Map<Browser.MutableDom.NodeId, Browser.IncrementalLayout.MLayoutBox>) =
     let acc = if box.nodeId > 0 then Map.add box.nodeId box acc else acc
     box.children |> List.fold (fun a child -> buildLayoutBoxMap child a) acc
+
+/// Apply sticky positioning fixup: adjust sticky elements based on scroll offset.
+/// Sticky elements stick to the viewport edge (scroll + top/bottom) but are
+/// constrained within their containing block.
+let rec private applyStickyFixup (scrollY: float) (viewportH: float) (box: Browser.IncrementalLayout.MLayoutBox) : Browser.IncrementalLayout.MLayoutBox =
+    let fixedChildren =
+        box.children |> List.map (fun child ->
+            let child = applyStickyFixup scrollY viewportH child
+            if child.style.Position = Browser.Style.Sticky then
+                let stickyTop = child.style.Top |> Option.defaultValue 0.0
+                let stickyBottom = child.style.Bottom
+                // The child's normal-flow y is child.y (relative to page root)
+                // It should stick when scrolled past: clamp y >= scrollY + stickyTop
+                // but not below parent bottom - child height
+                let parentBottom = box.y + box.height
+                let maxY = parentBottom - child.height
+                match stickyBottom with
+                | Some botVal ->
+                    // bottom-sticky: stick when element would scroll above viewport bottom
+                    let stickY = scrollY + viewportH - botVal - child.height
+                    let adjustedY = min (max child.y stickY) maxY
+                    if adjustedY <> child.y then { child with y = adjustedY }
+                    else child
+                | None ->
+                    // top-sticky (default): stick when element scrolls above threshold
+                    let stickY = scrollY + stickyTop
+                    let adjustedY = max child.y (min stickY maxY)
+                    if adjustedY <> child.y then { child with y = adjustedY }
+                    else child
+            else child)
+    if fixedChildren <> box.children then { box with children = fixedChildren }
+    else box
 
 /// Scan layout boxes for new CSS animations, adding to the active list
 let private scanAnimations
@@ -910,10 +951,20 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
             let overrides = Browser.Transition.buildStyleOverrides tab.ActiveAnimations tab.ActiveTransitions now
             Browser.Paint.setStyleOverrides overrides
 
+            // Detect and apply sticky positioning fixup
+            tab.HasStickyElements <- hasStickyDescendant layoutBox
+            let scrollY = tab.ContentScrollY.Peek()
+            let viewportH = float height
+            let paintBox =
+                if tab.HasStickyElements then
+                    tab.LastStickyScrollY <- scrollY
+                    applyStickyFixup scrollY viewportH layoutBox
+                else layoutBox
+
             Browser.Selection.setDomRoot domRoot
             Browser.Paint.setFormValues tab.FormValues
             Browser.Paint.setCanvasFramebuffers (Some (App.BrowserDomBridge.getCanvasFramebuffers()))
-            let ops = Browser.Paint.paint layoutBox
+            let ops = Browser.Paint.paint paintBox
             tab.ContentCmds <- Browser.RendererBackend.translate ops
         with ex ->
             eprintfn "HTML render error: %s" ex.Message
@@ -2056,6 +2107,21 @@ let private render (state: BrowserState) (width: int) (height: int) : Cmd list =
     let wasDirty = tab.ContentDirty
     if tab.ContentDirty then
         updateContent state width (height - chromeH)
+
+    // Re-apply sticky fixup if scroll position changed since last render
+    if tab.HasStickyElements && not tab.ContentDirty then
+        let curScroll = tab.ContentScrollY.Peek()
+        if curScroll <> tab.LastStickyScrollY then
+            tab.LastStickyScrollY <- curScroll
+            match tab.LayoutRoot with
+            | Some layoutBox ->
+                let viewportH = float (height - chromeH)
+                let paintBox = applyStickyFixup curScroll viewportH layoutBox
+                Browser.Paint.setFormValues tab.FormValues
+                Browser.Paint.setCanvasFramebuffers (Some (App.BrowserDomBridge.getCanvasFramebuffers()))
+                let ops = Browser.Paint.paint paintBox
+                tab.ContentCmds <- Browser.RendererBackend.translate ops
+            | None -> ()
 
     let zoom = state.ZoomLevel
     let contentWidget =

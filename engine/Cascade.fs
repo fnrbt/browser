@@ -746,12 +746,22 @@ let getInlineStyle (elem: Element) : MatchedDecl list =
 
 /// Simple media query evaluator
 let evaluateMediaQuery (query: string) (viewportWidth: float) (viewportHeight: float) : bool =
-    let q = query.Trim().ToLower()
-
-    // Remove "only screen" / "screen" prefix
-    let q = if q.StartsWith("only screen") then q.Substring(11).Trim() else q
-    let q = if q.StartsWith("screen") then q.Substring(6).Trim() else q
-    let q = if q.StartsWith("and ") then q.Substring(4).Trim() else q
+    // Parse a length value with units (px, em, rem)
+    let parseMediaValue (valueStr: string) =
+        if valueStr.EndsWith("px") then
+            match System.Double.TryParse(valueStr.Substring(0, valueStr.Length - 2)) with
+            | (true, v) -> Some v
+            | _ -> None
+        elif valueStr.EndsWith("em") || valueStr.EndsWith("rem") then
+            let numStr = if valueStr.EndsWith("rem") then valueStr.Substring(0, valueStr.Length - 3)
+                         else valueStr.Substring(0, valueStr.Length - 2)
+            match System.Double.TryParse(numStr) with
+            | (true, v) -> Some (v * 16.0)  // 1em/1rem = 16px default
+            | _ -> None
+        else
+            match System.Double.TryParse(valueStr) with
+            | (true, v) -> Some v
+            | _ -> None
 
     // Evaluate a single condition like "(min-width: 300px)"
     let evalCondition (cond: string) =
@@ -760,54 +770,80 @@ let evaluateMediaQuery (query: string) (viewportWidth: float) (viewportHeight: f
         if parts.Length = 2 then
             let property = parts.[0]
             let valueStr = parts.[1]
-            let value =
-                if valueStr.EndsWith("px") then
-                    match System.Double.TryParse(valueStr.Substring(0, valueStr.Length - 2)) with
-                    | (true, v) -> Some v
-                    | _ -> None
-                else
-                    match System.Double.TryParse(valueStr) with
-                    | (true, v) -> Some v
-                    | _ -> None
+            let value = parseMediaValue valueStr
             match property, value with
             | "min-width", Some v -> viewportWidth >= v
             | "max-width", Some v -> viewportWidth <= v
             | "min-height", Some v -> viewportHeight >= v
             | "max-height", Some v -> viewportHeight <= v
+            | "width", Some v -> abs(viewportWidth - v) < 0.5
+            | "height", Some v -> abs(viewportHeight - v) < 0.5
             | "orientation", _ ->
                 if valueStr = "landscape" then viewportWidth > viewportHeight
                 elif valueStr = "portrait" then viewportHeight >= viewportWidth
                 else false
-            | "prefers-color-scheme", _ -> valueStr = "light"  // Default to light mode
-            | "prefers-contrast", _ -> false  // Default: no contrast preference
-            | "prefers-reduced-motion", _ -> false  // Default: no motion preference
-            | "prefers-reduced-transparency", _ -> false
+            | "prefers-color-scheme", _ -> valueStr = "light"
+            | "prefers-contrast", _ -> valueStr = "no-preference"
+            | "prefers-reduced-motion", _ -> valueStr = "no-preference"
+            | "prefers-reduced-transparency", _ -> valueStr = "no-preference"
+            | "color", _ -> true          // We support color
+            | "color-index", _ -> false   // No color index
+            | "monochrome", _ -> false    // Not monochrome
+            | "hover", _ -> valueStr = "hover"  // We support hover
+            | "pointer", _ -> valueStr = "fine"  // Mouse pointer
+            | "any-hover", _ -> valueStr = "hover"
+            | "any-pointer", _ -> valueStr = "fine"
+            | "display-mode", _ -> valueStr = "browser"
             | _ -> false  // Unknown condition - don't match
+        elif c.Length > 0 then
+            // Bare feature like "(color)" or "(hover)" — assume matches for common features
+            let feat = c.Trim()
+            feat = "color" || feat = "hover" || feat = "pointer" || feat = "grid" || feat = "screen"
         else
-            true  // Can't parse (bare feature like "(color)") - assume matches
+            true
 
-    if q.Contains("(") then
-        // Extract all conditions: split by ") and ("
-        let mutable conditions = ResizeArray<string>()
-        let mutable start = 0
-        let mutable i = 0
-        while i < q.Length do
-            if q.[i] = '(' then
-                start <- i
-                let mutable depth = 1
-                i <- i + 1
-                while i < q.Length && depth > 0 do
-                    if q.[i] = '(' then depth <- depth + 1
-                    elif q.[i] = ')' then depth <- depth - 1
-                    i <- i + 1
-                conditions.Add(q.Substring(start, i - start))
+    // Evaluate a single media query branch (handles "not", type prefixes, conditions)
+    let evalSingle (q: string) =
+        let q = q.Trim().ToLower()
+        // Handle "not" prefix
+        let isNegated = q.StartsWith("not ")
+        let q = if isNegated then q.Substring(4).Trim() else q
+        // Handle "only" prefix
+        let q = if q.StartsWith("only ") then q.Substring(5).Trim() else q
+        // Check media type — "print" never matches, "screen" and "all" match
+        let q, typeMatch =
+            if q.StartsWith("print") then q.Substring(5).Trim(), false
+            elif q.StartsWith("speech") then q.Substring(6).Trim(), false
+            elif q.StartsWith("screen") then q.Substring(6).Trim(), true
+            elif q.StartsWith("all") then q.Substring(3).Trim(), true
+            else q, true  // No explicit type = matches
+        let q = if q.StartsWith("and ") then q.Substring(4).Trim() else q
+        let result =
+            if not typeMatch then false
+            elif q.Contains("(") then
+                let conditions = ResizeArray<string>()
+                let mutable start = 0
+                let mutable i = 0
+                while i < q.Length do
+                    if q.[i] = '(' then
+                        start <- i
+                        let mutable depth = 1
+                        i <- i + 1
+                        while i < q.Length && depth > 0 do
+                            if q.[i] = '(' then depth <- depth + 1
+                            elif q.[i] = ')' then depth <- depth - 1
+                            i <- i + 1
+                        conditions.Add(q.Substring(start, i - start))
+                    else
+                        i <- i + 1
+                conditions |> Seq.forall evalCondition
             else
-                i <- i + 1
-        // All conditions must match (AND logic)
-        conditions |> Seq.forall evalCondition
-    else
-        // Empty query or "screen" alone - always matches
-        q = "" || q = "all"
+                q = "" || q = "all" || q = "screen"
+        if isNegated then not result else result
+
+    // Support comma-separated queries (OR logic): "@media screen, print" etc.
+    let branches = query.Split(',')
+    branches |> Array.exists evalSingle
 
 /// Evaluate @supports condition: checks if (property: value) pairs reference known CSS properties
 let rec evaluateSupportsCondition (condition: string) : bool =

@@ -1432,6 +1432,43 @@ let private testTransitionInterpolationAllIncludesNewProps () =
         passed, sprintf "outline-width=%f (expect 5), gap=%f (expect 10)" ow gap
     )
 
+let private testMediaQueryNotPrint () =
+    test "@media not print matches, @media print does not" (fun () ->
+        let notPrint = Browser.Cascade.evaluateMediaQuery "not print" 1280.0 800.0
+        let print = Browser.Cascade.evaluateMediaQuery "print" 1280.0 800.0
+        let screen = Browser.Cascade.evaluateMediaQuery "screen" 1280.0 800.0
+        let passed = notPrint && not print && screen
+        passed, sprintf "not print=%b print=%b screen=%b" notPrint print screen
+    )
+
+let private testMediaQueryCommaOr () =
+    test "@media comma-separated OR: screen, print matches" (fun () ->
+        let result = Browser.Cascade.evaluateMediaQuery "screen, print" 1280.0 800.0
+        let result2 = Browser.Cascade.evaluateMediaQuery "print, speech" 1280.0 800.0
+        let passed = result && not result2
+        passed, sprintf "screen,print=%b print,speech=%b" result result2
+    )
+
+let private testMediaQueryEmUnits () =
+    test "@media em units: (min-width: 40em) at 1280 viewport" (fun () ->
+        let result = Browser.Cascade.evaluateMediaQuery "(min-width: 40em)" 1280.0 800.0  // 40*16=640, 1280>=640
+        let result2 = Browser.Cascade.evaluateMediaQuery "(min-width: 100em)" 1280.0 800.0  // 100*16=1600, 1280<1600
+        let passed = result && not result2
+        passed, sprintf "40em=%b 100em=%b" result result2
+    )
+
+let private testStickyPositionParsed () =
+    test "position: sticky parsed and treated as positioned" (fun () ->
+        let html = """<html><head><style>
+            #header { position: sticky; top: 0; height: 50px; }
+        </style></head><body><div id="header">Sticky</div></body></html>"""
+        let computed = computeStyleForId html "header"
+        let ctx = Browser.Units.Context.defaults
+        let style = Browser.Cascade.valueToStyle ctx computed
+        let passed = style.Position = Browser.Style.Sticky && style.Top = Some 0.0
+        passed, sprintf "position=%A top=%A" style.Position style.Top
+    )
+
 let private testGridTemplateAreasParsing () =
     test "grid-template-areas: parsed into area map" (fun () ->
         let html = """<html><head><style>
@@ -3053,6 +3090,10 @@ let runAll () =
     testTransitionInterpolationMaxWidth()
     testTransitionInterpolationLetterSpacing()
     testTransitionInterpolationAllIncludesNewProps()
+    testMediaQueryNotPrint()
+    testMediaQueryCommaOr()
+    testMediaQueryEmUnits()
+    testStickyPositionParsed()
     testGridTemplateAreasParsing()
     testGridAreaOnChild()
     testTransform3dParsing()
