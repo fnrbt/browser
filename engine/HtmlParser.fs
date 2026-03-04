@@ -445,3 +445,20 @@ let parse html =
     with ex ->
         printfn "HTML parse error: %s" ex.Message
         Element ("span", HTML, [], [])
+
+/// Parse an HTML fragment, returning a list of nodes (for innerHTML)
+let parseFragment html =
+    try
+        let tokens = tokenize html
+        let state = create tokens
+        let rec parseAll acc =
+            match peek state with
+            | Some TEof -> List.rev acc
+            | Some (TCloseTag _) ->
+                advance state |> ignore
+                parseAll acc
+            | _ -> parseAll (parseElementNs HTML state :: acc)
+        parseAll []
+    with ex ->
+        printfn "HTML parseFragment error: %s" ex.Message
+        []

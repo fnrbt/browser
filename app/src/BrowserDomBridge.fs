@@ -5468,27 +5468,47 @@ var __bridgeHTMLSelectElementProto = {{}};
 __bridgeHTMLSelectElementProto.__proto__ = __bridgeHTMLElementProto;
 Object.defineProperty(__bridgeHTMLSelectElementProto, "value", {{
   get: function() {{
-    var v = $bridge_getAttribute(this.__h, "value");
-    return v === null ? "" : ("" + v);
+    var opts = this.options;
+    if (!opts || opts.length === 0) return "";
+    var i = 0;
+    while (i < opts.length) {{
+      if (opts[i].selected) return opts[i].value;
+      i = i + 1;
+    }}
+    return opts[0].value;
   }},
-  set: function(value) {{ $bridge_setAttribute(this.__h, "value", value == null ? "" : "" + value); }}
+  set: function(value) {{
+    var opts = this.options;
+    if (!opts) return;
+    var i = 0;
+    while (i < opts.length) {{
+      if (opts[i].value === ("" + value)) {{
+        opts[i].selected = true;
+      }} else {{
+        opts[i].selected = false;
+      }}
+      i = i + 1;
+    }}
+  }}
 }});
 Object.defineProperty(__bridgeHTMLSelectElementProto, "selectedIndex", {{
   get: function() {{
     var opts = this.options;
     if (!opts) return -1;
-    var val = this.value;
     var i = 0;
     while (i < opts.length) {{
-      if (opts[i].value === val) return i;
+      if (opts[i].selected) return i;
       i = i + 1;
     }}
     return opts.length > 0 ? 0 : -1;
   }},
   set: function(idx) {{
     var opts = this.options;
-    if (opts && idx >= 0 && idx < opts.length) {{
-      this.value = opts[idx].value;
+    if (!opts) return;
+    var i = 0;
+    while (i < opts.length) {{
+      opts[i].selected = (i === idx);
+      i = i + 1;
     }}
   }}
 }});

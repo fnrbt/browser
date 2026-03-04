@@ -468,24 +468,7 @@ let processMessage
             for c in node.children do invalidateTree c
             // Clear and rebuild
             MutableDom.clearChildren node
-            let parsed = HtmlParser.parse html
-            let rec pickBodyChildren (n: Dom.Node) : Dom.Node list option =
-                match n with
-                | Dom.Element (tag, _, _, children) when tag.Equals("body", StringComparison.OrdinalIgnoreCase) ->
-                    Some children
-                | Dom.Element (_, _, _, children) ->
-                    children |> List.tryPick pickBodyChildren
-                | _ -> None
-            let parsedChildren =
-                match parsed with
-                | Dom.Element (tag, _, _, children) when tag.Equals("html", StringComparison.OrdinalIgnoreCase) ->
-                    match pickBodyChildren parsed with
-                    | Some bodyChildren -> bodyChildren
-                    | None -> children
-                | Dom.Element (tag, _, _, children) when tag.Equals("body", StringComparison.OrdinalIgnoreCase) ->
-                    children
-                | single ->
-                    [ single ]
+            let parsedChildren = HtmlParser.parseFragment html
             let newChildren =
                 parsedChildren
                 |> List.map (fun c ->
