@@ -2254,10 +2254,11 @@ let private parseStoreNames (storeNamesVal: int64) : string list =
 let private buildJsArray (elements: int32 list) : int64 =
     let heap = Js.Runtime.Heap.get()
     let arrPtr = heap.AllocRaw(8 + elements.Length * 4)
-    let gcSlotCount = (8 + elements.Length * 4 - 4) / 4
-    let header = 4 ||| (0x42 <<< 8) ||| (gcSlotCount <<< 16)
+    // Array header: [tag:8|magic:8|length:16] at offset 0, companion at offset 4
+    // length = number of elements (GC adds +1 for companion slot separately)
+    let header = 4 ||| (0x42 <<< 8) ||| (elements.Length <<< 16)
     System.Runtime.InteropServices.Marshal.WriteInt32(arrPtr, header)
-    System.Runtime.InteropServices.Marshal.WriteInt32(arrPtr + 4n, elements.Length)
+    System.Runtime.InteropServices.Marshal.WriteInt32(arrPtr + 4n, 0)  // no companion
     for i in 0..elements.Length-1 do
         System.Runtime.InteropServices.Marshal.WriteInt32(arrPtr + nativeint (8 + i * 4), elements.[i])
     let arrBits = int32 (int64 arrPtr - int64 Js.Value.Tagged.heapBase)
