@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>DOM Mutation Test</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: sans-serif; padding: 10px; background: #f5f5f5; }
+h2 { margin: 8px 0 4px; font-size: 14px; color: #333; }
+.result {
+  padding: 5px 8px;
+  margin: 2px 0;
+  font-size: 12px;
+  font-family: monospace;
+}
+.pass { background: #d4edda; color: #155724; }
+.fail { background: #f8d7da; color: #721c24; }
+#test-area { background: #eee; padding: 10px; margin-bottom: 10px; min-height: 30px; }
+</style>
+</head>
+<body>
+  <h2>DOM Mutation Tests</h2>
+  <div id="test-area"></div>
+  <div id="results"></div>
+
+  <script>
+    var results = document.getElementById("results");
+    var area = document.getElementById("test-area");
+
+    function log(name, pass) {
+      var div = document.createElement("div");
+      div.className = "result " + (pass ? "pass" : "fail");
+      div.textContent = (pass ? "PASS" : "FAIL") + ": " + name;
+      results.appendChild(div);
+    }
+
+    // Test 1: createElement + appendChild
+    (function() {
+      var el = document.createElement("div");
+      el.textContent = "Created";
+      area.appendChild(el);
+      log("createElement + appendChild", area.children.length === 1 && area.children[0].textContent === "Created");
+    })();
+
+    // Test 2: insertBefore
+    (function() {
+      var first = document.createElement("span");
+      first.textContent = "First";
+      area.insertBefore(first, area.firstChild);
+      log("insertBefore", area.firstChild.textContent === "First");
+    })();
+
+    // Test 3: removeChild
+    (function() {
+      var count = area.children.length;
+      var last = area.lastChild;
+      area.removeChild(last);
+      log("removeChild", area.children.length === count - 1);
+    })();
+
+    // Test 4: replaceChild
+    (function() {
+      var replacement = document.createElement("div");
+      replacement.textContent = "Replaced";
+      var old = area.firstChild;
+      area.replaceChild(replacement, old);
+      log("replaceChild", area.firstChild.textContent === "Replaced");
+    })();
+
+    // Test 5: innerHTML set
+    (function() {
+      var container = document.createElement("div");
+      container.innerHTML = "<b>Bold</b> and <i>Italic</i>";
+      area.appendChild(container);
+      log("innerHTML set", container.children.length >= 2);
+    })();
+
+    // Test 6: className manipulation
+    (function() {
+      var el = document.createElement("div");
+      el.className = "foo bar";
+      log("className set", el.className === "foo bar");
+    })();
+
+    // Test 7: setAttribute / getAttribute
+    (function() {
+      var el = document.createElement("div");
+      el.setAttribute("data-test", "hello");
+      log("setAttribute/getAttribute", el.getAttribute("data-test") === "hello");
+    })();
+
+    // Test 8: style property setting
+    (function() {
+      var el = document.createElement("div");
+      el.style.backgroundColor = "red";
+      el.style.width = "50px";
+      el.style.height = "20px";
+      el.textContent = "styled";
+      area.appendChild(el);
+      log("style property", el.style.backgroundColor === "red");
+    })();
+
+    // Test 9: Multiple children ordering
+    (function() {
+      var container = document.createElement("div");
+      var letters = ["A", "B", "C", "D", "E"];
+      for (var i = 0; i < letters.length; i++) {
+        var span = document.createElement("span");
+        span.textContent = letters[i];
+        container.appendChild(span);
+      }
+      area.appendChild(container);
+      var text = "";
+      for (var j = 0; j < container.children.length; j++) {
+        text += container.children[j].textContent;
+      }
+      log("children ordering", text === "ABCDE");
+    })();
+
+    // Test 10: cloneNode (shallow)
+    (function() {
+      var original = document.createElement("div");
+      original.textContent = "original";
+      original.setAttribute("data-x", "1");
+      var clone = original.cloneNode(false);
+      log("cloneNode shallow", clone.getAttribute("data-x") === "1" && clone.textContent === "");
+    })();
+
+    // Test 11: cloneNode (deep)
+    (function() {
+      var parent = document.createElement("div");
+      var child = document.createElement("span");
+      child.textContent = "child";
+      parent.appendChild(child);
+      var clone = parent.cloneNode(true);
+      log("cloneNode deep", clone.children.length === 1 && clone.children[0].textContent === "child");
+    })();
+
+    // Test 12: parentNode / childNodes
+    (function() {
+      var p = document.createElement("div");
+      var c = document.createElement("span");
+      p.appendChild(c);
+      log("parentNode", c.parentNode === p);
+    })();
+
+    // Test 13: textContent vs innerHTML
+    (function() {
+      var el = document.createElement("div");
+      el.innerHTML = "<b>hello</b> world";
+      var tc = el.textContent;
+      log("textContent strips tags", tc === "hello world");
+    })();
+
+    // Test 14: Document fragment behavior (simple)
+    (function() {
+      var container = document.createElement("div");
+      var a = document.createElement("span");
+      a.textContent = "X";
+      var b = document.createElement("span");
+      b.textContent = "Y";
+      container.appendChild(a);
+      container.appendChild(b);
+      area.appendChild(container);
+      log("multiple append", container.children.length === 2);
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>JS Async Test</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: sans-serif; padding: 10px; background: #f5f5f5; }
+h2 { margin: 8px 0 4px; font-size: 14px; color: #333; }
+.result { padding: 4px 8px; margin: 1px 0; font-size: 12px; font-family: monospace; }
+.pass { background: #d4edda; color: #155724; }
+.fail { background: #f8d7da; color: #721c24; }
+.pending { background: #fff3cd; color: #856404; }
+</style>
+</head>
+<body>
+  <h2>JS Async Tests</h2>
+  <p style="font-size:11px;color:#666;margin-bottom:8px;">Tests run over 2 seconds. Results appear as they complete.</p>
+  <div id="results"></div>
+
+  <script>
+    var results = document.getElementById("results");
+    function log(name, pass) {
+      var div = document.createElement("div");
+      div.className = "result " + (pass ? "pass" : "fail");
+      div.textContent = (pass ? "PASS" : "FAIL") + ": " + name;
+      results.appendChild(div);
+    }
+
+    // Test 1: setTimeout basic
+    (function() {
+      var done = false;
+      setTimeout(function() {
+        done = true;
+        log("setTimeout fires", true);
+      }, 100);
+      setTimeout(function() {
+        if (!done) log("setTimeout fires", false);
+      }, 500);
+    })();
+
+    // Test 2: setTimeout ordering
+    (function() {
+      var order = [];
+      setTimeout(function() { order.push(1); }, 50);
+      setTimeout(function() { order.push(2); }, 100);
+      setTimeout(function() { order.push(3); }, 150);
+      setTimeout(function() {
+        log("setTimeout ordering", order[0] === 1 && order[1] === 2 && order[2] === 3);
+      }, 300);
+    })();
+
+    // Test 3: setTimeout with 0 delay
+    (function() {
+      var order = [];
+      order.push("sync1");
+      setTimeout(function() {
+        order.push("timeout");
+        log("setTimeout(0) deferred", order[0] === "sync1" && order[1] === "sync2");
+      }, 0);
+      order.push("sync2");
+    })();
+
+    // Test 4: Promise.resolve
+    (function() {
+      var resolved = false;
+      Promise.resolve(42).then(function(val) {
+        resolved = true;
+        log("Promise.resolve", val === 42);
+      });
+      setTimeout(function() {
+        if (!resolved) log("Promise.resolve", false);
+      }, 500);
+    })();
+
+    // Test 5: Promise chain
+    (function() {
+      Promise.resolve(1)
+        .then(function(v) { return v + 1; })
+        .then(function(v) { return v * 3; })
+        .then(function(v) {
+          log("Promise chain", v === 6);
+        });
+    })();
+
+    // Test 6: Promise.all
+    (function() {
+      Promise.all([
+        Promise.resolve("a"),
+        Promise.resolve("b"),
+        Promise.resolve("c")
+      ]).then(function(vals) {
+        log("Promise.all", vals[0] === "a" && vals[1] === "b" && vals[2] === "c");
+      });
+    })();
+
+    // Test 7: Promise error handling
+    (function() {
+      Promise.reject(new Error("oops")).catch(function(e) {
+        log("Promise.catch", e.message === "oops");
+      });
+    })();
+
+    // Test 8: Promise.resolve ordering vs setTimeout
+    (function() {
+      var order = [];
+      setTimeout(function() { order.push("timeout"); }, 0);
+      Promise.resolve().then(function() { order.push("microtask"); });
+      order.push("sync");
+      setTimeout(function() {
+        // Microtask should come before macrotask
+        log("microtask before macrotask",
+          order.indexOf("sync") === 0 &&
+          order.indexOf("microtask") < order.indexOf("timeout"));
+      }, 100);
+    })();
+
+    // Test 9: Nested setTimeout
+    (function() {
+      var val = 0;
+      setTimeout(function() {
+        val = 1;
+        setTimeout(function() {
+          val = 2;
+          log("nested setTimeout", val === 2);
+        }, 50);
+      }, 50);
+    })();
+
+    // Test 10: clearTimeout
+    (function() {
+      var fired = false;
+      var id = setTimeout(function() { fired = true; }, 50);
+      clearTimeout(id);
+      setTimeout(function() {
+        log("clearTimeout", !fired);
+      }, 200);
+    })();
+
+    // Test 11: setInterval + clearInterval
+    (function() {
+      var count = 0;
+      var id = setInterval(function() {
+        count++;
+        if (count === 3) {
+          clearInterval(id);
+          log("setInterval (3 ticks)", true);
+        }
+      }, 80);
+      setTimeout(function() {
+        if (count < 3) {
+          clearInterval(id);
+          log("setInterval (3 ticks)", false);
+        }
+      }, 1500);
+    })();
+
+    // Final status
+    setTimeout(function() {
+      var total = results.children.length;
+      var passes = results.querySelectorAll(".pass").length;
+      var el = document.createElement("div");
+      el.style.marginTop = "10px";
+      el.style.fontWeight = "bold";
+      el.style.fontSize = "13px";
+      el.textContent = "Completed: " + passes + "/" + total + " passed";
+      results.appendChild(el);
+    }, 2000);
+  </script>
+</body>
+</html>

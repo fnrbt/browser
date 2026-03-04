@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Event Handling Test</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: sans-serif; padding: 10px; background: #f5f5f5; }
+h2 { margin: 8px 0 4px; font-size: 14px; color: #333; }
+.result { padding: 4px 8px; margin: 1px 0; font-size: 12px; font-family: monospace; }
+.pass { background: #d4edda; color: #155724; }
+.fail { background: #f8d7da; color: #721c24; }
+
+#bubble-outer {
+  padding: 15px; background: #ffe0e0; border: 2px solid #e74c3c;
+  margin-bottom: 10px;
+}
+#bubble-inner {
+  padding: 10px; background: #e0ffe0; border: 2px solid #2ecc71;
+}
+#bubble-target {
+  padding: 8px; background: #e0e0ff; border: 2px solid #3498db;
+  cursor: pointer; font-size: 12px;
+}
+#delegation-list {
+  list-style: none; margin-bottom: 10px;
+}
+#delegation-list li {
+  padding: 5px 10px; margin: 2px 0; background: #eee; cursor: pointer; font-size: 12px;
+}
+#delegation-list li:hover { background: #ddd; }
+</style>
+</head>
+<body>
+  <h2>Event Handling Tests</h2>
+  <div id="results"></div>
+
+  <h2 style="margin-top:10px;">Bubble Test Area (click innermost)</h2>
+  <div id="bubble-outer">
+    Outer
+    <div id="bubble-inner">
+      Inner
+      <div id="bubble-target">Click Me (Target)</div>
+    </div>
+  </div>
+
+  <h2>Delegation List</h2>
+  <ul id="delegation-list">
+    <li data-id="1">Item 1</li>
+    <li data-id="2">Item 2</li>
+    <li data-id="3">Item 3</li>
+  </ul>
+
+  <script>
+    var results = document.getElementById("results");
+    function log(name, pass) {
+      var div = document.createElement("div");
+      div.className = "result " + (pass ? "pass" : "fail");
+      div.textContent = (pass ? "PASS" : "FAIL") + ": " + name;
+      results.appendChild(div);
+    }
+
+    // Test 1: addEventListener basic
+    (function() {
+      var el = document.createElement("div");
+      var clicked = false;
+      el.addEventListener("click", function() { clicked = true; });
+      var ev = new Event("click");
+      el.dispatchEvent(ev);
+      log("addEventListener + dispatchEvent", clicked);
+    })();
+
+    // Test 2: Multiple listeners
+    (function() {
+      var el = document.createElement("div");
+      var calls = [];
+      el.addEventListener("click", function() { calls.push(1); });
+      el.addEventListener("click", function() { calls.push(2); });
+      el.dispatchEvent(new Event("click"));
+      log("multiple listeners", calls.length === 2 && calls[0] === 1 && calls[1] === 2);
+    })();
+
+    // Test 3: removeEventListener
+    (function() {
+      var el = document.createElement("div");
+      var count = 0;
+      function handler() { count++; }
+      el.addEventListener("click", handler);
+      el.dispatchEvent(new Event("click"));
+      el.removeEventListener("click", handler);
+      el.dispatchEvent(new Event("click"));
+      log("removeEventListener", count === 1);
+    })();
+
+    // Test 4: Event bubbling
+    (function() {
+      var bubbleOrder = [];
+      var outer = document.getElementById("bubble-outer");
+      var inner = document.getElementById("bubble-inner");
+      var target = document.getElementById("bubble-target");
+
+      function outerHandler() { bubbleOrder.push("outer"); }
+      function innerHandler() { bubbleOrder.push("inner"); }
+      function targetHandler() { bubbleOrder.push("target"); }
+
+      outer.addEventListener("click", outerHandler);
+      inner.addEventListener("click", innerHandler);
+      target.addEventListener("click", targetHandler);
+
+      target.dispatchEvent(new Event("click", { bubbles: true }));
+
+      outer.removeEventListener("click", outerHandler);
+      inner.removeEventListener("click", innerHandler);
+      target.removeEventListener("click", targetHandler);
+
+      log("event bubbling order",
+        bubbleOrder[0] === "target" &&
+        bubbleOrder[1] === "inner" &&
+        bubbleOrder[2] === "outer"
+      );
+    })();
+
+    // Test 5: stopPropagation
+    (function() {
+      var reached = [];
+      var outer = document.getElementById("bubble-outer");
+      var inner = document.getElementById("bubble-inner");
+      var target = document.getElementById("bubble-target");
+
+      function h1() { reached.push("target"); }
+      function h2(e) { reached.push("inner"); e.stopPropagation(); }
+      function h3() { reached.push("outer"); }
+
+      target.addEventListener("test5", h1);
+      inner.addEventListener("test5", h2);
+      outer.addEventListener("test5", h3);
+
+      target.dispatchEvent(new Event("test5", { bubbles: true }));
+
+      target.removeEventListener("test5", h1);
+      inner.removeEventListener("test5", h2);
+      outer.removeEventListener("test5", h3);
+
+      log("stopPropagation", reached.length === 2 && reached.indexOf("outer") === -1);
+    })();
+
+    // Test 6: preventDefault
+    (function() {
+      var el = document.createElement("div");
+      var prevented = false;
+      el.addEventListener("test6", function(e) {
+        e.preventDefault();
+      });
+      var ev = new Event("test6", { cancelable: true });
+      el.dispatchEvent(ev);
+      log("preventDefault", ev.defaultPrevented === true);
+    })();
+
+    // Test 7: Event delegation (listening on parent)
+    (function() {
+      var list = document.getElementById("delegation-list");
+      var clickedId = null;
+
+      function delegationHandler(e) {
+        var target = e.target;
+        if (target.tagName === "LI") {
+          clickedId = target.getAttribute("data-id");
+        }
+      }
+
+      list.addEventListener("click", delegationHandler);
+
+      // Simulate click on second item
+      var secondItem = list.children[1];
+      secondItem.dispatchEvent(new Event("click", { bubbles: true }));
+
+      list.removeEventListener("click", delegationHandler);
+
+      log("event delegation", clickedId === "2");
+    })();
+
+    // Test 8: Custom event with detail
+    (function() {
+      var el = document.createElement("div");
+      var received = null;
+      el.addEventListener("myevent", function(e) {
+        received = e.detail;
+      });
+      el.dispatchEvent(new CustomEvent("myevent", { detail: { msg: "hello" } }));
+      log("CustomEvent with detail", received && received.msg === "hello");
+    })();
+
+    // Test 9: once option (addEventListener)
+    (function() {
+      var el = document.createElement("div");
+      var count = 0;
+      el.addEventListener("click", function() { count++; }, { once: true });
+      el.dispatchEvent(new Event("click"));
+      el.dispatchEvent(new Event("click"));
+      log("addEventListener once", count === 1);
+    })();
+
+    // Test 10: onX property handler
+    (function() {
+      var el = document.createElement("div");
+      var clicked = false;
+      el.onclick = function() { clicked = true; };
+      el.dispatchEvent(new Event("click"));
+      log("onclick property", clicked);
+    })();
+
+    // Test 11: onX property replaced
+    (function() {
+      var el = document.createElement("div");
+      var first = false;
+      var second = false;
+      el.onclick = function() { first = true; };
+      el.onclick = function() { second = true; };
+      el.dispatchEvent(new Event("click"));
+      log("onclick replacement", !first && second);
+    })();
+
+    // Test 12: event.target and event.currentTarget
+    (function() {
+      var parent = document.createElement("div");
+      var child = document.createElement("span");
+      parent.appendChild(child);
+      var targetOk = false;
+      var currentTargetOk = false;
+      parent.addEventListener("click", function(e) {
+        targetOk = (e.target === child);
+        currentTargetOk = (e.currentTarget === parent);
+      });
+      child.dispatchEvent(new Event("click", { bubbles: true }));
+      log("event.target vs currentTarget", targetOk && currentTargetOk);
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>React Basic Test</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: sans-serif; padding: 10px; background: #f5f5f5; }
+#root { background: white; padding: 10px; border: 1px solid #ddd; min-height: 200px; }
+#fallback { display: none; padding: 10px; background: #f8d7da; color: #721c24; font-size: 12px; }
+.counter { margin: 10px 0; padding: 10px; background: #e8f4f8; border-radius: 5px; }
+.counter button { padding: 5px 15px; margin: 0 5px; cursor: pointer; }
+.counter span { font-size: 18px; font-weight: bold; }
+.list-item { padding: 4px 8px; margin: 2px 0; background: #f0f0f0; font-size: 13px; }
+.visible { color: green; font-weight: bold; }
+.hidden { color: red; font-style: italic; }
+</style>
+</head>
+<body>
+  <div id="root">Loading React...</div>
+  <div id="fallback"></div>
+
+  <!-- React 18 UMD builds -->
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+
+  <script>
+    // Fallback if React fails to load
+    setTimeout(function() {
+      if (typeof React === "undefined" || typeof ReactDOM === "undefined") {
+        document.getElementById("fallback").style.display = "block";
+        document.getElementById("fallback").textContent = "React failed to load from CDN";
+        document.getElementById("root").textContent = "React not available";
+        return;
+      }
+      renderApp();
+    }, 3000);
+
+    // Check if React loaded synchronously
+    if (typeof React !== "undefined" && typeof ReactDOM !== "undefined") {
+      renderApp();
+    }
+
+    function renderApp() {
+      var e = React.createElement;
+      var useState = React.useState;
+
+      // Counter component
+      function Counter() {
+        var state = useState(0);
+        var count = state[0];
+        var setCount = state[1];
+
+        return e("div", { className: "counter" },
+          e("span", null, "Count: " + count),
+          e("button", { onClick: function() { setCount(count + 1); } }, "+"),
+          e("button", { onClick: function() { setCount(count - 1); } }, "-")
+        );
+      }
+
+      // List component
+      function ItemList() {
+        var items = ["Apple", "Banana", "Cherry", "Date", "Elderberry"];
+        return e("div", null,
+          e("h3", null, "Fruit List"),
+          items.map(function(item, i) {
+            return e("div", { key: i, className: "list-item" }, (i + 1) + ". " + item);
+          })
+        );
+      }
+
+      // Conditional render component
+      function Toggle() {
+        var state = useState(true);
+        var visible = state[0];
+        var setVisible = state[1];
+
+        return e("div", { style: { margin: "10px 0" } },
+          e("button", { onClick: function() { setVisible(!visible); } }, "Toggle"),
+          e("p", { className: visible ? "visible" : "hidden" },
+            visible ? "Content is VISIBLE" : "Content is HIDDEN"
+          )
+        );
+      }
+
+      // Main App
+      function App() {
+        return e("div", null,
+          e("h2", null, "React 18 Basic Test"),
+          e(Counter, null),
+          e(Toggle, null),
+          e(ItemList, null),
+          e("p", { style: { marginTop: "10px", fontSize: "12px", color: "#666" } },
+            "React version: " + React.version
+          )
+        );
+      }
+
+      var root = ReactDOM.createRoot(document.getElementById("root"));
+      root.render(e(App, null));
+    }
+  </script>
+</body>
+</html>

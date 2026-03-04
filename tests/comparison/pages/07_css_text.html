@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>CSS Text Test</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: sans-serif; padding: 10px; background: #f5f5f5; }
+h2 { margin: 8px 0 4px; font-size: 14px; color: #333; }
+.sample { background: white; padding: 8px; margin-bottom: 8px; border: 1px solid #ddd; }
+
+/* Font sizes */
+.fs-small { font-size: 10px; }
+.fs-normal { font-size: 14px; }
+.fs-large { font-size: 20px; }
+.fs-xlarge { font-size: 28px; }
+
+/* Font weights */
+.fw-light { font-weight: 300; }
+.fw-normal { font-weight: 400; }
+.fw-bold { font-weight: 700; }
+
+/* Text alignment */
+.ta-left { text-align: left; }
+.ta-center { text-align: center; }
+.ta-right { text-align: right; }
+
+/* Line height */
+.lh-tight { line-height: 1.0; }
+.lh-normal { line-height: 1.5; }
+.lh-loose { line-height: 2.5; }
+
+/* Text decoration */
+.td-underline { text-decoration: underline; }
+.td-overline { text-decoration: overline; }
+.td-strike { text-decoration: line-through; }
+
+/* Text transform */
+.tt-upper { text-transform: uppercase; }
+.tt-lower { text-transform: lowercase; }
+.tt-cap { text-transform: capitalize; }
+
+/* White space */
+.ws-nowrap {
+  white-space: nowrap;
+  width: 150px;
+  overflow: hidden;
+  background: #eee;
+}
+.ws-pre {
+  white-space: pre;
+  background: #eee;
+}
+
+/* Text overflow */
+.ellipsis {
+  width: 150px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  background: #eee;
+}
+
+/* Word break */
+.wb-break {
+  width: 100px;
+  word-break: break-all;
+  background: #eee;
+}
+
+/* Letter/word spacing */
+.ls-wide { letter-spacing: 3px; }
+.ws-wide { word-spacing: 10px; }
+
+/* Colors and emphasis */
+.color-box { display: inline-block; padding: 3px 8px; margin: 2px; font-size: 12px; }
+</style>
+</head>
+<body>
+  <h2>1. Font Sizes</h2>
+  <div class="sample">
+    <span class="fs-small">10px</span>
+    <span class="fs-normal">14px</span>
+    <span class="fs-large">20px</span>
+    <span class="fs-xlarge">28px</span>
+  </div>
+
+  <h2>2. Font Weights</h2>
+  <div class="sample">
+    <span class="fw-light">Light (300)</span>
+    <span class="fw-normal">Normal (400)</span>
+    <span class="fw-bold">Bold (700)</span>
+  </div>
+
+  <h2>3. Text Alignment</h2>
+  <div class="sample ta-left" style="border-bottom:1px solid #eee;">Left aligned text</div>
+  <div class="sample ta-center" style="border-bottom:1px solid #eee;">Center aligned text</div>
+  <div class="sample ta-right">Right aligned text</div>
+
+  <h2>4. Line Height</h2>
+  <div class="sample lh-tight" style="background:#eee;margin-bottom:3px;">Tight line height (1.0). This text wraps to show line spacing clearly on multiple lines.</div>
+  <div class="sample lh-normal" style="background:#ddd;margin-bottom:3px;">Normal line height (1.5). This text wraps to show line spacing clearly on multiple lines.</div>
+  <div class="sample lh-loose" style="background:#ccc;">Loose line height (2.5). This text wraps to show line spacing clearly on multiple lines.</div>
+
+  <h2>5. Text Decoration</h2>
+  <div class="sample">
+    <span class="td-underline">Underline</span> &nbsp;
+    <span class="td-overline">Overline</span> &nbsp;
+    <span class="td-strike">Strikethrough</span>
+  </div>
+
+  <h2>6. Text Transform</h2>
+  <div class="sample">
+    <span class="tt-upper">uppercase text</span> &nbsp;
+    <span class="tt-lower">LOWERCASE TEXT</span> &nbsp;
+    <span class="tt-cap">capitalize each word</span>
+  </div>
+
+  <h2>7. White Space</h2>
+  <div class="sample">
+    <div class="ws-nowrap">This very long text should not wrap and should be clipped</div>
+    <div class="ws-pre">  Preserved   spaces   and
+    newlines</div>
+  </div>
+
+  <h2>8. Text Overflow Ellipsis</h2>
+  <div class="sample">
+    <div class="ellipsis">This is a very long text that should show ellipsis when truncated</div>
+  </div>
+
+  <h2>9. Word Break</h2>
+  <div class="sample">
+    <div class="wb-break">Superlongwordthatcannotfitinasmallbox</div>
+  </div>
+
+  <h2>10. Spacing</h2>
+  <div class="sample">
+    <div class="ls-wide">Wide letter spacing</div>
+    <div class="ws-wide">Wide word spacing here</div>
+  </div>
+
+  <h2>11. Colors</h2>
+  <div class="sample">
+    <span class="color-box" style="color:red;">Red text</span>
+    <span class="color-box" style="color:#0066cc;">Hex color</span>
+    <span class="color-box" style="color:rgb(128,0,128);">RGB purple</span>
+    <span class="color-box" style="background:#333;color:white;">White on dark</span>
+    <span class="color-box" style="background:yellow;color:black;">Black on yellow</span>
+  </div>
+</body>
+</html>
