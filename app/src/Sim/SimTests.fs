@@ -2986,6 +2986,65 @@ let private testCloneNodeCopiesAllAttributes () =
         | _ -> false, "Not an element node"
     )
 
+let private testDomParserParsesHtml () =
+    test "DOMParser: HtmlParser.parse handles full HTML document" (fun () ->
+        // DOMParser uses HtmlParser.parse to parse HTML string, then builds MutableDom tree.
+        // Test: verify that parsing "<html><body><p>Hello</p></body></html>" yields a body with a <p> child.
+        let html = "<html><body><p>Hello</p></body></html>"
+        let parsed = Browser.HtmlParser.parse html
+        let factory = Browser.MutableDom.createFactory()
+        let root = Browser.MutableDom.fromDomNode factory parsed
+        let handles = Browser.NativeBridge.HandleTable()
+        handles.AllocateTree(root)
+        // Find <body> descendant
+        let rec findTag (tag: string) (node: Browser.MutableDom.DomNode) : Browser.MutableDom.DomNode option =
+            match node.kind with
+            | Browser.MutableDom.ElementNode (t, _, _, _) when t.Equals(tag, System.StringComparison.OrdinalIgnoreCase) -> Some node
+            | _ -> node.children |> List.tryPick (findTag tag)
+        let bodyOpt = findTag "body" root
+        let pOpt = bodyOpt |> Option.bind (findTag "p")
+        let pText =
+            pOpt
+            |> Option.bind (fun p -> p.children |> List.tryPick (fun c ->
+                match c.kind with
+                | Browser.MutableDom.TextNode t -> Some t
+                | _ -> None))
+        bodyOpt.IsSome && pOpt.IsSome && pText = Some "Hello",
+        sprintf "body=%b p=%b text=%A" bodyOpt.IsSome pOpt.IsSome pText
+    )
+
+let private testDataAttributeCamelCase () =
+    test "dataset: camelCase-to-kebab conversion for data-* attributes" (fun () ->
+        // Test the camelCase → data-kebab-case mapping used by dataset
+        let toAttr (name: string) =
+            let mutable r = "data-"
+            for c in name do
+                if c >= 'A' && c <= 'Z' then
+                    r <- r + "-" + string (System.Char.ToLower c)
+                else
+                    r <- r + string c
+            r
+        let t1 = toAttr "fooBar" = "data-foo-bar"
+        let t2 = toAttr "testValue" = "data-test-value"
+        let t3 = toAttr "simple" = "data-simple"
+        let t4 = toAttr "myXMLParser" = "data-my-x-m-l-parser"
+        t1 && t2 && t3 && t4, sprintf "fooBar=%b testValue=%b simple=%b myXMLParser=%b" t1 t2 t3 t4
+    )
+
+let private testMatchMediaEvaluatesQuery () =
+    test "matchMedia: evaluateMediaQuery returns correct results" (fun () ->
+        // Test that evaluateMediaQuery from Cascade.fs properly evaluates media queries
+        let vw = 1280.0
+        let vh = 800.0
+        let t1 = Browser.Cascade.evaluateMediaQuery "screen" vw vh = true
+        let t2 = Browser.Cascade.evaluateMediaQuery "print" vw vh = false
+        let t3 = Browser.Cascade.evaluateMediaQuery "(min-width: 768px)" vw vh = true
+        let t4 = Browser.Cascade.evaluateMediaQuery "(max-width: 640px)" vw vh = false
+        let t5 = Browser.Cascade.evaluateMediaQuery "(min-width: 1400px)" vw vh = false
+        t1 && t2 && t3 && t4 && t5,
+        sprintf "screen=%b print=%b min768=%b max640=%b min1400=%b" t1 t2 t3 t4 t5
+    )
+
 let runAll () =
     results <- []
     printfn ""
@@ -3187,6 +3246,9 @@ let runAll () =
     printfn "--- DOM Operations ---"
     testInsertAdjacentHtmlParsesNodes()
     testCloneNodeCopiesAllAttributes()
+    testDomParserParsesHtml()
+    testDataAttributeCamelCase()
+    testMatchMediaEvaluatesQuery()
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length

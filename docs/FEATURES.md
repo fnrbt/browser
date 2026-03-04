@@ -507,6 +507,13 @@ All 147 CSS named colors including `aliceblue`, `antiquewhite`, `aqua`, `aquamar
 | `history.back`/`forward`/`go` | ✅ | Full history navigation from JS |
 | `location.assign`/`replace`/`reload` | ✅ | JS-triggered navigation and reload |
 | `window.innerWidth`/`innerHeight` | ✅ | Dynamic, reflects actual viewport dimensions |
+| `requestAnimationFrame` | ✅ | Passes `performance.now()` timestamp to callback |
+| `DOMParser` | ✅ | `parseFromString` returns document with querySelector, querySelectorAll, getElementById, getElementsByTagName/ClassName |
+| `element.dataset` | ✅ | Proxy-based property access; camelCase ↔ data-kebab-case conversion |
+| `matchMedia()` | ✅ | Real media query evaluation (width, height, screen/print, orientation, not, comma OR, em/rem units) |
+| `console.log`/`warn`/`error` | ✅ | Routes to stdout/stderr with argument formatting |
+| `IntersectionObserver` | ✅ | Fires callback with `isIntersecting: true` on observe (satisfies lazy-loading) |
+| `ResizeObserver` | ✅ | Fires callback with initial element dimensions on observe |
 
 ---
 

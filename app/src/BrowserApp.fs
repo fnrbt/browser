@@ -2659,6 +2659,13 @@ module TestHelpers =
 // =============================================================================
 
 let run (argv: string array) =
+    // Check for --baseline flag (can be combined with any mode)
+    if argv |> Array.exists (fun a -> a = "--baseline") then
+        Js.Compile.Compile.useBaselineJIT <- true
+        eprintfn "[baseline] Baseline JIT enabled with tier-up threshold=%d" Js.Compile.BaselineJIT.tierUpThreshold
+    // Strip --baseline from argv for subsequent parsing
+    let argv = argv |> Array.filter (fun a -> a <> "--baseline")
+
     // Run web page rendering tests
     if argv.Length > 0 && argv.[0] = "--webtest" then
         App.Sim.WebTest.runAll()
@@ -2870,6 +2877,10 @@ let run (argv: string array) =
             with ex ->
                 eprintfn "Error rendering %s: %s" arg ex.Message
         0
+
+    // Run JS file with baseline JIT: --baseline-run <file.js>
+    elif argv.Length > 1 && argv.[0] = "--baseline-run" then
+        Js.Program.main argv
 
     // Run JS file: --run <file.js>
     elif argv.Length > 1 && argv.[0] = "--run" then

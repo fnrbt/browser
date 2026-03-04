@@ -4052,7 +4052,7 @@ function bridgeBindRemoveEventListener(target) {{
 __bridgeEventTargetProto.dispatchEvent = function(ev) {{
   return bridgeDispatchEvent(this, ev);
 }};
-
+//@@SECTION@@
 var __bridgeNodeProto = {{
   appendChild: function(child) {{
     if (!child || !child.__h) return child;
@@ -4339,7 +4339,7 @@ __bridgeNodeProto.getRootNode = function(options) {{
 __bridgeNodeProto.lookupPrefix = function(_ns) {{ return null; }};
 __bridgeNodeProto.lookupNamespaceURI = function(_prefix) {{ return null; }};
 __bridgeNodeProto.isDefaultNamespace = function(_ns) {{ return true; }};
-
+//@@SECTION@@
 var __bridgeElementProto = {{
   setAttribute: function(name, value) {{
     return $bridge_setAttribute(this.__h, name, value);
@@ -4728,6 +4728,7 @@ Object.defineProperty(__bridgeElementProto, "attributes", {{
     }};
   }}
 }});
+//@@SECTION@@
 var __cssProps = [["display","display"],["visibility","visibility"],["opacity","opacity"],
 ["position","position"],["overflow","overflow"],["overflowX","overflow-x"],["overflowY","overflow-y"],
 ["width","width"],["height","height"],["minWidth","min-width"],["minHeight","min-height"],
@@ -4834,7 +4835,7 @@ Object.defineProperty(__bridgeElementProto, "style", {{
     return styleObj;
   }}
 }});
-
+//@@SECTION@@
 var __bridgeHTMLElementProto = {{}};
 __bridgeHTMLElementProto.__proto__ = __bridgeElementProto;
 __bridgeHTMLElementProto.focus = function() {{
@@ -5211,6 +5212,7 @@ Object.defineProperty(__bridgeHTMLInputElementProto, "valueAsDate", {{
   get: function() {{ try {{ return new Date(this.value); }} catch(e) {{ return null; }} }},
   set: function(v) {{ this.value = v ? v.toISOString().split("T")[0] : ""; }}
 }});
+//@@SECTION@@
 var __bridgeHTMLCanvasElementProto = {{}};
 __bridgeHTMLCanvasElementProto.__proto__ = __bridgeHTMLElementProto;
 __bridgeHTMLCanvasElementProto.getContext = function(type) {{
@@ -5461,6 +5463,7 @@ Object.defineProperty(__bridgeHTMLFormElementProto, "name", {{
 Object.defineProperty(__bridgeHTMLFormElementProto, "length", {{
   get: function() {{ return this.elements.length; }}
 }});
+//@@SECTION@@
 var __bridgeHTMLSelectElementProto = {{}};
 __bridgeHTMLSelectElementProto.__proto__ = __bridgeHTMLElementProto;
 Object.defineProperty(__bridgeHTMLSelectElementProto, "value", {{
@@ -5934,6 +5937,7 @@ Object.defineProperty(__bridgeHTMLLabelElementProto, "control", {{
     return forId ? document.getElementById(forId) : null;
   }}
 }});
+//@@SECTION@@
 var __bridgeDocumentFragmentProto = {{}};
 __bridgeDocumentFragmentProto.__proto__ = __bridgeNodeProto;
 var __bridgeTextProto = {{}};
@@ -6300,6 +6304,7 @@ function bridgeDocumentRoot(docObj) {{
   return null;
 }}
 
+//@@SECTION@@
 // Maintain stable wrapper identity per host node handle so expando properties
 // survive across repeated bridgeWrapNode(...) calls.
 var __bridgeNodeCache = {{}};
@@ -6807,6 +6812,7 @@ var KeyboardEventCtor = function KeyboardEventCtor() {{}};
 KeyboardEventCtor.prototype = KeyboardEvent.prototype;
 var MouseEventCtor = function MouseEventCtor() {{}};
 MouseEventCtor.prototype = MouseEvent.prototype;
+//@@SECTION@@
 var __bridgeActiveElement = null;
 
 var document = {{}};
@@ -6939,6 +6945,7 @@ window.navigator = {{
   language: "en-US",
   languages: ["en-US", "en"]
 }};
+//@@SECTION@@
 var __bridgeTimerId = 1;
 var __timerCallbacks = {{}};
 var __timerIntervals = {{}};
@@ -7224,6 +7231,7 @@ window.postMessage = function(_message, _targetOrigin) {{}};
 window.focus = function() {{}};
 window.blur = function() {{}};
 window.stop = function() {{}};
+//@@SECTION@@
 var __nextFetchId = 1;
 var __fetchWaiting = {{}};
 window.fetch = function(url, options) {{
@@ -7535,7 +7543,7 @@ WebAssembly.CompileError = function CompileError(msg) {{ this.message = msg; thi
 WebAssembly.LinkError = function LinkError(msg) {{ this.message = msg; this.name = "LinkError"; }};
 WebAssembly.RuntimeError = function RuntimeError(msg) {{ this.message = msg; this.name = "RuntimeError"; }};
 window.WebAssembly = WebAssembly;
-
+//@@SECTION@@
 var encodeURIComponent = function(s) {{ return $bc_encode_uri_component("" + s); }};
 var decodeURIComponent = function(s) {{ return $bc_decode_uri_component("" + s); }};
 var encodeURI = function(s) {{ return $bc_encode_uri("" + s); }};
@@ -8025,7 +8033,7 @@ function __Tick() {{
   __idbDrain();
   __postMessageDrain();
 }}
-
+//@@SECTION@@
 // ---- Date constructor (overrides core prelude stub) ----
 var __DateProto = {{}};
 __DateProto.getTime = function() {{ return this.__ms; }};
@@ -8591,7 +8599,13 @@ try {{
             Js.Program.resetForNavigation()
             // Drain stale ring events from previous page
             Browser.SharedMemory.drainBrowserToJs region
-            Js.Program.runBridgePrelude bridgePrelude |> ignore
+            let bridgePreludeSections =
+                if System.Environment.GetEnvironmentVariable("NO_SECTION") <> null then
+                    [bridgePrelude.Replace("//@@SECTION@@\n", "")]
+                else
+                    bridgePrelude.Split([|"//@@SECTION@@\n"|], System.StringSplitOptions.RemoveEmptyEntries)
+                    |> Array.toList
+            Js.Program.runBridgePrelude bridgePreludeSections |> ignore
             for i, script in scripts |> List.indexed do
                 try
                     let result = Js.Program.runWithBuiltinAccess script
