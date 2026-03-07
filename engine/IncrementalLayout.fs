@@ -1969,17 +1969,16 @@ let rec layoutIncremental
                     let spacingWidth = borderSpacing * float (max 0 (numCols + 1))
                     let sumMin = colMinWidths |> Array.sum
                     let sumMax = columnWidths |> Array.sum
-                    // Block-level tables expand to fill their containing block (CSS 2.1 §17.5.2)
-                    // Only shrink-to-fit when floated, absolutely positioned, or inline-table
-                    let shrinkToFit =
-                        match style.Position with
-                        | Absolute | Fixed -> true
-                        | _ -> style.Float <> FloatNone || style.Display = InlineBlock
+                    // Tables with width:auto size to content (shrink-to-fit)
+                    // Apply max-width constraint before column distribution
+                    let maxWConstraint =
+                        match style.BoxModel.MaxWidth with
+                        | Some mw -> mw
+                        | None -> System.Double.MaxValue
                     let tableWidth =
                         match style.Width with
-                        | Some w -> w
-                        | None when shrinkToFit -> sumMax + spacingWidth + inset.Left + inset.Right
-                        | None -> max (sumMax + spacingWidth + inset.Left + inset.Right) childAvailWidth
+                        | Some w -> min w maxWConstraint
+                        | None -> min (sumMax + spacingWidth + inset.Left + inset.Right) maxWConstraint
                     let availableForCols = tableWidth - spacingWidth - inset.Left - inset.Right
                     let columnWidths =
                         if availableForCols <= sumMin then

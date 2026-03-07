@@ -30,8 +30,8 @@ DIFFS_DIR = RESULTS_DIR / "diffs"
 PROJECT_DIR = SCRIPT_DIR.parent.parent
 PORT = int(os.environ.get("COMPARE_PORT", "9871"))
 BASE_URL = f"http://localhost:{PORT}"
-WIDTH = 1280
-HEIGHT = 1024
+WIDTH = 1920
+HEIGHT = 1080
 PIXEL_THRESHOLD = 40  # Per-channel difference threshold (0-255)
 TIMEOUT_SECS = 30  # Max time to wait for our browser per page
 
