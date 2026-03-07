@@ -1029,7 +1029,11 @@ let rec layoutIncremental
                         else
                             match style.Height with
                             | Some _ -> style.Height.Value
-                            | None -> 100000.0  // Column without explicit height: shrink-to-fit
+                            | None ->
+                                // If parent provides a definite height (e.g. flex stretch), use it
+                                match ctx.ContainingHeight with
+                                | Some ch -> ch - inset.Top - inset.Bottom
+                                | None -> 100000.0  // Column without definite height: shrink-to-fit
 
                     // Calculate hypothetical main size for wrapping decisions
                     // Per CSS spec: use flex-basis (clamped by min/max-width), not content size
@@ -1432,8 +1436,9 @@ let rec layoutIncremental
                                 // Find DOM child by nodeId (idx doesn't map after whitespace filtering)
                                 let childNode =
                                     node.children |> List.find (fun c -> c.id = childBox.nodeId)
+                                let childAncestors = elem :: ancestors
                                 let (reLayouted, newCache') =
-                                    layoutIncremental childNode spanWidth computedMap stylesheet ctx cache stats siblingCtx indexed styleCache ancestors precedingSiblings
+                                    layoutIncremental childNode spanWidth computedMap stylesheet ctx cache stats siblingCtx indexed styleCache childAncestors precedingSiblings
                                 cache <- newCache'
                                 parentGridColumns <- prevParentCols
                                 parentGridRows <- prevParentRows
@@ -1520,8 +1525,11 @@ let rec layoutIncremental
                         let childBox =
                             if abs (spanWidth - childBox.width) > 1.0 then
                                 let childNode = node.children |> List.find (fun c -> c.id = childBox.nodeId)
+                                // Must include current element in ancestors so descendant selectors
+                                // (e.g. .grid-areas .sidebar) match during re-layout
+                                let childAncestors = elem :: ancestors
                                 let (reLayouted, newCache') =
-                                    layoutIncremental childNode spanWidth computedMap stylesheet ctx cache stats siblingCtx indexed styleCache ancestors precedingSiblings
+                                    layoutIncremental childNode spanWidth computedMap stylesheet ctx cache stats siblingCtx indexed styleCache childAncestors precedingSiblings
                                 cache <- newCache'
                                 reLayouted
                             else childBox
@@ -1619,7 +1627,7 @@ let rec layoutIncremental
                             | Some va when va = Style.VerticalAlign.Bottom -> cellHeight - item.height
                             | _ -> 0.0  // Top or Baseline defaults to top
 
-                        finalItems.Add({ item with y = yPos + verticalOffset })
+                        finalItems.Add({ item with y = yPos + verticalOffset; height = cellHeight })
 
                     let totalWidth = (columnWidths |> Array.sum) + colGapsTotal + inset.Left + inset.Right
                     let totalHeight = (rowHeights |> Seq.sum) + gap * float (max 0 (rowHeights.Count - 1)) + inset.Top + inset.Bottom
