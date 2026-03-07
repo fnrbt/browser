@@ -97,9 +97,13 @@ def capture_ours(pages):
                 browse_png.unlink()
 
             # Run our browser headless — it renders, saves PNG, and exits
+            # Pages with async JS (setTimeout, etc.) get a --wait flag
+            cmd = ["dotnet", "run", "--project", "app/App.fsproj", "--",
+                   "--browse", url]
+            if "async" in name or "event" in name:
+                cmd += ["--wait", "2000"]
             result = subprocess.run(
-                ["dotnet", "run", "--project", "app/App.fsproj", "--",
-                 "--browse", url],
+                cmd,
                 cwd=str(PROJECT_DIR),
                 capture_output=True, text=True,
                 timeout=120,

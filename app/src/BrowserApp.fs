@@ -2783,6 +2783,30 @@ let run (argv: string array) =
                 Threading.Thread.Sleep(10)
         else
             performNavigate url
+
+            // Optional wait for async events (setTimeout, etc.) before rendering
+            let waitMs =
+                match argv |> Array.tryFindIndex (fun a -> a = "--wait") with
+                | Some i when i + 1 < argv.Length ->
+                    match System.Int32.TryParse(argv.[i + 1]) with
+                    | true, ms -> ms
+                    | _ -> 0
+                | _ -> 0
+            if waitMs > 0 then
+                let sw = System.Diagnostics.Stopwatch.StartNew()
+                while sw.ElapsedMilliseconds < int64 waitMs do
+                    if BrowserDomBridge.sweepAsyncToRing() then
+                        BrowserDomBridge.runTick()
+                        BrowserDomBridge.flushAndCollectConsole() |> ignore
+                        let tab = getActiveTab state
+                        tab.ContentDirty <- true
+                        match tab.PageJsBridge with
+                        | Some bridge ->
+                            try Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore with _ -> ()
+                        | None -> ()
+                        if tab.ContentDirty then updateContent state width height
+                    Threading.Thread.Sleep(10)
+
             // Render (sync mode ensures images are loaded during paint)
             let _fb0 = renderFrame "initial"
 
