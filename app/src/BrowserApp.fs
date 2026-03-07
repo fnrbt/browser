@@ -550,10 +550,12 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
         tab.PdfViewer <- None
         tab.PdfFilename <- None
         let scriptEntries = BrowserDomBridge.extractScripts html
+        // Resolve scripts: classic scripts become (code, false), modules become (code, true)
         let scripts =
             scriptEntries |> List.choose (fun entry ->
                 match entry with
-                | BrowserDomBridge.InlineScript code -> Some code
+                | BrowserDomBridge.InlineScript code -> Some (code, false, baseUrl)
+                | BrowserDomBridge.InlineModule code -> Some (code, true, baseUrl)
                 | BrowserDomBridge.ExternalScript url ->
                     let resolved =
                         if Browser.UrlResolver.isAbsoluteUrl url then url
@@ -563,13 +565,25 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                         None
                     else
                     try
-                        Some (Browser.HttpFetch.fetchString resolved)
+                        Some (Browser.HttpFetch.fetchString resolved, false, resolved)
                     with ex ->
                         eprintfn "[script] Failed to fetch %s: %s" resolved ex.Message
+                        None
+                | BrowserDomBridge.ExternalModule url ->
+                    let resolved =
+                        if Browser.UrlResolver.isAbsoluteUrl url then url
+                        else Browser.UrlResolver.resolve baseUrl url
+                    if not (shouldFetchResource state resolved baseUrl "script") then
+                        eprintfn "[adblock] Blocked module: %s" resolved
+                        None
+                    else
+                    try
+                        Some (Browser.HttpFetch.fetchString resolved, true, resolved)
+                    with ex ->
+                        eprintfn "[script] Failed to fetch module %s: %s" resolved ex.Message
                         None)
-        let inlineScripts = scripts
         if System.Environment.GetEnvironmentVariable("JS_BRIDGE_DEBUG") = "1" then
-            eprintfn "[js-bridge] scripts found: %d (from %d entries)" inlineScripts.Length scriptEntries.Length
+            eprintfn "[js-bridge] scripts found: %d (from %d entries)" scripts.Length scriptEntries.Length
         let dom = Browser.HtmlParser.parse html
         let factory = Browser.MutableDom.createFactory()
         let mutableRoot = Browser.MutableDom.fromDomNode factory dom
@@ -681,7 +695,7 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
         Browser.Interactive.clearRegistry()
         Browser.Interactive.registerNode mutableRoot
 
-        if not inlineScripts.IsEmpty then
+        if not scripts.IsEmpty then
             // Initialize storage engine lazily
             if state.Storage.IsNone then
                 state.Storage <- Some (Storage.StorageEngine.init())
@@ -742,7 +756,7 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
             // Wire viewport size callbacks
             BrowserDomBridge.getViewportWidthCallback <- Some (fun () -> state.Width)
             BrowserDomBridge.getViewportHeightCallback <- Some (fun () -> state.Height - int Chrome.chromeHeight)
-            tab.PageJsBridge <- BrowserDomBridge.applyInlineScripts mutableRoot inlineScripts (Some state.Storage.Value) (Some pageOrigin) (Some baseUrl)
+            tab.PageJsBridge <- BrowserDomBridge.applyInlineScripts mutableRoot scripts (Some state.Storage.Value) (Some pageOrigin) (Some baseUrl)
         tab.FormValues <- Map.empty
         tab.LayoutCache <- Map.empty
         tab.LayoutRoot <- None

@@ -113,16 +113,20 @@ let clearNetworkLog () =
 type ScriptEntry =
     | InlineScript of string
     | ExternalScript of string
+    | InlineModule of string
+    | ExternalModule of string
 
-let private isJsScriptType (attrs: string) =
+let private getScriptType (attrs: string) =
     let typeRe = System.Text.RegularExpressions.Regex(
         @"type\s*=\s*[""']([^""']+)[""']",
         System.Text.RegularExpressions.RegexOptions.IgnoreCase)
     let m = typeRe.Match(attrs)
-    if not m.Success then true  // no type attribute = JS
+    if not m.Success then Some false  // no type = classic JS
     else
         let t = m.Groups.[1].Value.Trim().ToLowerInvariant()
-        t = "" || t = "text/javascript" || t = "application/javascript" || t = "module"
+        if t = "module" then Some true
+        elif t = "" || t = "text/javascript" || t = "application/javascript" then Some false
+        else None  // non-JS type
 
 let extractScripts (html: string) : ScriptEntry list =
     let re = System.Text.RegularExpressions.Regex(
@@ -135,14 +139,16 @@ let extractScripts (html: string) : ScriptEntry list =
     |> Seq.cast<System.Text.RegularExpressions.Match>
     |> Seq.choose (fun m ->
         let attrs = m.Groups.[1].Value
-        if not (isJsScriptType attrs) then None  // skip non-JS scripts
-        else
+        match getScriptType attrs with
+        | None -> None  // skip non-JS scripts
+        | Some isModule ->
         let code = m.Groups.[2].Value
         let srcMatch = srcRe.Match(attrs)
         if srcMatch.Success then
-            Some (ExternalScript srcMatch.Groups.[1].Value)
+            Some (if isModule then ExternalModule srcMatch.Groups.[1].Value
+                  else ExternalScript srcMatch.Groups.[1].Value)
         elif String.IsNullOrWhiteSpace(code) then None
-        else Some (InlineScript code))
+        else Some (if isModule then InlineModule code else InlineScript code))
     |> Seq.toList
 
 let extractInlineScripts (html: string) : string list =
@@ -2968,7 +2974,11 @@ let private materializeCanvasPrototype () : string = ""
 
 /// Execute inline page scripts through JS JIT, bridging DOM writes via
 /// SharedMemory (async mutations) + host-side id lookup (sync query).
-let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: string list) (storage: Storage.StorageEngine.StorageEngine option) (origin: string option) (pageUrl: string option) : PageJsBridge option =
+/// A fetcher for module resolution in browser context
+let private moduleFetcher (url: string) : string =
+    Browser.HttpFetch.fetchString url
+
+let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (string * bool * string) list) (storage: Storage.StorageEngine.StorageEngine option) (origin: string option) (pageUrl: string option) : PageJsBridge option =
     if scripts.IsEmpty then None
     else
         let region = Browser.SharedMemory.create Browser.SharedMemory.DEFAULT_RING_SIZE
@@ -8627,9 +8637,14 @@ try {{
                     bridgePrelude.Split([|"//@@SECTION@@\n"|], System.StringSplitOptions.RemoveEmptyEntries)
                     |> Array.toList
             Js.Program.runBridgePrelude bridgePreludeSections |> ignore
-            for i, script in scripts |> List.indexed do
+            for i, (script, isModule, sourceUrl) in scripts |> List.indexed do
                 try
-                    let result = Js.Program.runWithBuiltinAccess script
+                    let result =
+                        if isModule then
+                            let modules = Js.Compile.ModuleLoader.resolveModulesFromUrl sourceUrl script moduleFetcher
+                            Js.Program.runModuleGraph modules
+                        else
+                            Js.Program.runWithBuiltinAccess script
                     flushAndCollectConsole() |> ignore
                     Browser.NativeBridge.processMessages region handles |> ignore
                     // Sweep async completions + drain via __Tick(), loop until quiescent.
