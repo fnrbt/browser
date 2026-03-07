@@ -4076,8 +4076,12 @@ var __bridgeNodeProto = {{
     return child;
   }},
   insertBefore: function(newChild, refChild) {{
-    if (!newChild || !newChild.__h || !refChild || !refChild.__h) return newChild;
-    $bridge_insertBefore(this.__h, newChild.__h, refChild.__h);
+    if (!newChild || !newChild.__h) return newChild;
+    if (!refChild || !refChild.__h) {{
+      $bridge_appendChild(this.__h, newChild.__h);
+    }} else {{
+      $bridge_insertBefore(this.__h, newChild.__h, refChild.__h);
+    }}
     return newChild;
   }},
   replaceChild: function(newChild, oldChild) {{
