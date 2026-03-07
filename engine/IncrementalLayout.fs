@@ -944,18 +944,25 @@ let rec layoutIncremental
             // <details> without open attribute: only show <summary> children
             let isClosedDetails = tag = "details" && not (attrs |> Map.containsKey "open")
 
+            // Count element-only children for nth-child (CSS nth-child ignores text/comment nodes)
+            let totalElementChildren =
+                node.children |> List.sumBy (fun c ->
+                    match c.kind with MutableDom.ElementNode _ -> 1 | _ -> 0)
+
             let mutable typeIndexMap = Map.empty<string, int>
             let mutable prevSiblings : Dom.Element list = []
+            let mutable elementIdx = 0
 
             for (idx, child) in node.children |> List.indexed do
                 let childTag = childTags.[idx]
+                let isElement = childTag <> "#text" && childTag <> "#comment"
                 let typeIdx = typeIndexMap |> Map.tryFind childTag |> Option.defaultValue 0
                 typeIndexMap <- Map.add childTag (typeIdx + 1) typeIndexMap
                 let typeCount = Map.find childTag tagCounts
 
                 let childSiblingCtx = Some {
-                    Cascade.Index = idx
-                    Cascade.TotalSiblings = totalChildren
+                    Cascade.Index = if isElement then elementIdx else idx
+                    Cascade.TotalSiblings = if isElement then totalElementChildren else totalChildren
                     Cascade.TypeIndex = typeIdx
                     Cascade.TypeCount = typeCount
                     Cascade.TagName = childTag
@@ -974,6 +981,7 @@ let rec layoutIncremental
                 // Track preceding siblings for sibling combinators (~ and +)
                 let childElem = toShallowElement child
                 prevSiblings <- childElem :: prevSiblings
+                if isElement then elementIdx <- elementIdx + 1
 
             // Generate ::before and ::after pseudo-elements if they have content
             let beforeBox =

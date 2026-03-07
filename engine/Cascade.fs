@@ -637,14 +637,21 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
                         matches parent None None parentCtx leftSel
                     | [] -> false
                 | CssParser.AdjacentSibling ->
-                    // Left selector must match immediately preceding sibling
-                    match ctx.PrecedingSiblings with
-                    | prevSib :: _ -> matches prevSib None None None leftSel
+                    // Left selector must match immediately preceding element sibling
+                    // Siblings share the same ancestors, so pass ancestor context
+                    // Skip text/comment nodes — CSS sibling combinators only consider elements
+                    let sibCtx = Some { ctx with PrecedingSiblings = [] }
+                    let prevElements = ctx.PrecedingSiblings |> List.filter (fun sib -> match sib with Dom.Element _ -> true | _ -> false)
+                    match prevElements with
+                    | prevSib :: _ -> matches prevSib None None sibCtx leftSel
                     | [] -> false
                 | CssParser.GeneralSibling ->
-                    // Left selector must match any preceding sibling
+                    // Left selector must match any preceding element sibling
+                    let sibCtx = Some { ctx with PrecedingSiblings = [] }
                     ctx.PrecedingSiblings |> List.exists (fun sib ->
-                        matches sib None None None leftSel)
+                        match sib with
+                        | Dom.Element _ -> matches sib None None sibCtx leftSel
+                        | _ -> false)
 
 /// Calculate specificity of a SimpleSelector (used by :is(), :where(), :not())
 let rec simpleSpecificity (simpleSelector: CssParser.SimpleSelector) : Specificity =

@@ -83,6 +83,11 @@ let rec build (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Element) (par
     let children = Dom.Node.children elem
     let totalChildren = children.Length
 
+    // Count element-only children for nth-child (CSS nth-child ignores text/comment nodes)
+    let totalElementChildren =
+        children |> List.sumBy (fun c ->
+            match c with | Dom.Element _ -> 1 | _ -> 0)
+
     // Precompute tag names and type counts for nth-of-type selectors
     let childTags = children |> List.map Dom.Node.tagName
     let tagCounts =
@@ -94,19 +99,21 @@ let rec build (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Element) (par
 
     // Track type indices as we iterate
     let mutable typeIndexMap = Map.empty<string, int>
+    let mutable elementIdx = 0
 
     let regularChildren =
         children
         |> List.mapi (fun idx child ->
             let childTag = childTags.[idx]
+            let isElement = childTag <> "#text" && childTag <> "#comment"
             // Get and increment type index for this tag
             let typeIdx = typeIndexMap |> Map.tryFind childTag |> Option.defaultValue 0
             typeIndexMap <- Map.add childTag (typeIdx + 1) typeIndexMap
             let typeCount = Map.find childTag tagCounts
 
             let childSiblingCtx = Some {
-                Index = idx
-                TotalSiblings = totalChildren
+                Index = if isElement then elementIdx else idx
+                TotalSiblings = if isElement then totalElementChildren else totalChildren
                 TypeIndex = typeIdx
                 TypeCount = typeCount
                 TagName = childTag
@@ -121,7 +128,9 @@ let rec build (ctx: Units.Context) (stylesheet: StyleSheet) (elem: Element) (par
                 IsRoot = false  // Children are never root elements
                 HasFocusedDescendant = false  // No interactive state in this static build
             }
-            build childCtx stylesheet child computed childSiblingCtx childMatchCtx)
+            let result = build childCtx stylesheet child computed childSiblingCtx childMatchCtx
+            if isElement then elementIdx <- elementIdx + 1
+            result)
 
     // Combine: ::before + regular children + ::after
     let allChildren =
