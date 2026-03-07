@@ -6342,10 +6342,15 @@ var __bridgeNodeCache = {{}};
 
 function bridgeWrapNode(handle, protoObj) {{
   if (!handle || handle <= 0) return null;
-  // Auto-resolve tag-specific prototype for elements wrapped with a generic proto
-  if ((protoObj === __bridgeElementProto || protoObj === __bridgeHTMLElementProto) && $bridge_isElement(handle)) {{
-    var __tag = $bridge_getTagName(handle);
-    if (__tag) protoObj = bridgeProtoForTag(__tag);
+  // Auto-resolve prototype based on node type
+  if (protoObj === __bridgeNodeProto || protoObj === __bridgeElementProto || protoObj === __bridgeHTMLElementProto) {{
+    var __nt = $bridge_getNodeType(handle);
+    if (__nt === 3) protoObj = __bridgeTextProto;
+    else if (__nt === 8) protoObj = __bridgeCommentProto;
+    else if ($bridge_isElement(handle)) {{
+      var __tag = $bridge_getTagName(handle);
+      if (__tag) protoObj = bridgeProtoForTag(__tag);
+    }}
   }}
   var key = "" + handle;
   var node = __bridgeNodeCache[key];
@@ -8644,7 +8649,7 @@ try {{
                             let modules = Js.Compile.ModuleLoader.resolveModulesFromUrl sourceUrl script moduleFetcher
                             Js.Program.runModuleGraph modules
                         else
-                            Js.Program.runWithBuiltinAccess script
+                            Js.Program.runPageScript script
                     flushAndCollectConsole() |> ignore
                     Browser.NativeBridge.processMessages region handles |> ignore
                     // Sweep async completions + drain via __Tick(), loop until quiescent.
