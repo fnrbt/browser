@@ -3152,6 +3152,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
             match handles.TryGetNode(handle) with
             | Some node ->
                 match node.kind with
+                | Browser.MutableDom.ElementNode (tag, _, _, _) when tag = "#fragment" -> 11
                 | Browser.MutableDom.ElementNode _ -> 1
                 | Browser.MutableDom.TextNode _ -> 3
                 | Browser.MutableDom.CommentNode _ -> 8
@@ -4261,12 +4262,6 @@ var __bridgeNodeProto = {{
   }}
 }};
 __bridgeNodeProto.__proto__ = __bridgeEventTargetProto;
-Object.defineProperty(__bridgeNodeProto, "__proto__", {{
-  get: function() {{ return this.__bridgeProto || null; }},
-  set: function(v) {{
-    this.__bridgeProto = v;
-  }}
-}});
 Object.defineProperty(__bridgeNodeProto, "textContent", {{
   get: function() {{ return $bridge_getTextContent(this.__h); }},
   set: function(value) {{ $bridge_setTextContent(this.__h, value); }}
@@ -4318,6 +4313,9 @@ Object.defineProperty(__bridgeNodeProto, "isConnected", {{
 }});
 Object.defineProperty(__bridgeNodeProto, "ownerDocument", {{
   get: function() {{ return document; }}
+}});
+Object.defineProperty(__bridgeNodeProto, "namespaceURI", {{
+  get: function() {{ return "http://www.w3.org/1999/xhtml"; }}
 }});
 Object.defineProperty(__bridgeNodeProto, "nodeName", {{
   get: function() {{
@@ -4373,6 +4371,11 @@ var __bridgeElementProto = {{
   }},
   removeAttribute: function(name) {{
     return $bridge_removeAttribute(this.__h, name);
+  }},
+  getAttributeNames: function() {{
+    var names = $bridge_getAttributeNames(this.__h);
+    if (!names || names.length === 0) return [];
+    return names.split(",");
   }},
   addClass: function(name) {{
     return $bridge_addClass(this.__h, name);
@@ -6360,23 +6363,13 @@ function bridgeWrapNode(handle, protoObj) {{
   var node = __bridgeNodeCache[key];
   if (!node) {{
     node = {{ __h: handle }};
-    node.__bridgeProto = protoObj || __bridgeElementProto;
     node.addEventListener = bridgeBindAddEventListener(node);
     node.removeEventListener = bridgeBindRemoveEventListener(node);
     node.dispatchEvent = bridgeBindDispatchEvent(node);
     node.__proto__ = protoObj || __bridgeElementProto;
-    try {{
-      Object.defineProperty(node, "__proto__", {{
-        value: node.__bridgeProto,
-        writable: true,
-        configurable: true
-      }});
-    }} catch (_e) {{}}
     __bridgeNodeCache[key] = node;
-  }} else if (protoObj && node.__bridgeProto !== protoObj) {{
-    node.__bridgeProto = protoObj;
+  }} else if (protoObj && node.__proto__ !== protoObj) {{
     node.__proto__ = protoObj;
-    try {{ node.__proto__ = protoObj; }} catch (_e2) {{}}
   }}
   if (!node.addEventListener) node.addEventListener = bridgeBindAddEventListener(node);
   if (!node.removeEventListener) node.removeEventListener = bridgeBindRemoveEventListener(node);
@@ -6856,21 +6849,12 @@ MouseEventCtor.prototype = MouseEvent.prototype;
 var __bridgeActiveElement = null;
 
 var document = {{}};
-document.__bridgeProto = __bridgeDocumentProto;
 document.addEventListener = bridgeBindAddEventListener(document);
 document.removeEventListener = bridgeBindRemoveEventListener(document);
 document.dispatchEvent = bridgeBindDispatchEvent(document);
 document.__proto__ = __bridgeDocumentProto;
-try {{
-  Object.defineProperty(document, "__proto__", {{
-    value: __bridgeDocumentProto,
-    writable: true,
-    configurable: true
-  }});
-}} catch (_e3) {{}}
 
-var window = {{}};
-window.__bridgeProto = __bridgeEventTargetProto;
+var window = this;
 window.addEventListener = bridgeBindAddEventListener(window);
 window.removeEventListener = bridgeBindRemoveEventListener(window);
 window.dispatchEvent = bridgeBindDispatchEvent(window);
@@ -6960,6 +6944,14 @@ window.HTMLStyleElement = HTMLStyleElement;
 window.HTMLScriptElement = HTMLScriptElement;
 window.HTMLLinkElement = HTMLLinkElement;
 window.HTMLMetaElement = HTMLMetaElement;
+var SVGElement = function SVGElement() {{}};
+SVGElement.prototype = {{}};
+SVGElement.prototype.__proto__ = __bridgeElementProto;
+window.SVGElement = SVGElement;
+var HTMLTemplateElement = function HTMLTemplateElement() {{}};
+HTMLTemplateElement.prototype = {{}};
+HTMLTemplateElement.prototype.__proto__ = __bridgeHTMLElementProto;
+window.HTMLTemplateElement = HTMLTemplateElement;
 window.FocusEvent = FocusEvent;
 window.UIEvent = UIEvent;
 window.InputEvent = InputEvent;
@@ -7787,17 +7779,6 @@ try {{
 }} catch (_e4) {{}}
 var self = window;
 var globalThis = window;
-var setTimeout = window.setTimeout;
-var clearTimeout = window.clearTimeout;
-var setInterval = window.setInterval;
-var clearInterval = window.clearInterval;
-var requestAnimationFrame = window.requestAnimationFrame;
-var cancelAnimationFrame = window.cancelAnimationFrame;
-var location = window.location;
-var history = window.history;
-var navigator = window.navigator;
-var screen = window.screen;
-var alert = window.alert;
 var confirm = window.confirm;
 var prompt = window.prompt;
 var atob = window.atob;
@@ -8654,6 +8635,90 @@ try {{
                             Js.Program.runModuleGraph modules
                         else
                             Js.Program.runPageScript script
+                    // Diagnostic: check if a TypeError was thrown (return addr captured)
+                    let teRetAddr = Js.IR.LowCodeGen.getTypeErrorRetAddr()
+                    if teRetAddr <> 0L then
+                        let tePropHash = Js.IR.LowCodeGen.getTypeErrorPropHash()
+                        eprintfn "[DIAG] TypeError thrown from IC at return address 0x%X" teRetAddr
+                        eprintfn "[DIAG] property hash: 0x%X" tePropHash
+                        // Try to reverse-lookup property name from hash
+                        let commonProps = [
+                            "length"; "prototype"; "__proto__"; "constructor"; "toString"; "valueOf"
+                            "call"; "apply"; "bind"; "name"; "message"; "stack"
+                            "type"; "key"; "ref"; "props"; "children"; "_owner"
+                            "current"; "tag"; "stateNode"; "return"; "child"; "sibling"
+                            "alternate"; "memoizedState"; "memoizedProps"; "pendingProps"
+                            "updateQueue"; "effectTag"; "flags"; "subtreeFlags"
+                            "firstEffect"; "lastEffect"; "nextEffect"
+                            "fiber"; "mode"; "lanes"; "childLanes"
+                            "elementType"; "pendingLanes"; "suspendedLanes"
+                            "containerInfo"; "context"; "implementation"
+                            "nodeType"; "nodeName"; "tagName"; "parentNode"; "childNodes"
+                            "firstChild"; "lastChild"; "nextSibling"; "previousSibling"
+                            "innerHTML"; "textContent"; "style"; "className"
+                            "ownerDocument"; "documentElement"; "body"; "head"
+                            "createElement"; "createTextNode"; "createComment"
+                            "getElementById"; "querySelector"; "querySelectorAll"
+                            "setAttribute"; "getAttribute"; "removeAttribute"
+                            "addEventListener"; "removeEventListener"; "dispatchEvent"
+                            "appendChild"; "removeChild"; "insertBefore"; "replaceChild"
+                            "contains"; "hasOwnProperty"; "hasAttribute"
+                            "Symbol"; "iterator"; "for"; "keyFor"; "toPrimitive"
+                            "then"; "catch"; "finally"; "resolve"; "reject"
+                            "map"; "filter"; "reduce"; "forEach"; "push"; "pop"; "shift"
+                            "slice"; "splice"; "concat"; "indexOf"; "includes"; "join"
+                            "sort"; "reverse"; "find"; "findIndex"; "some"; "every"
+                            "keys"; "values"; "entries"; "assign"; "create"; "freeze"
+                            "defineProperty"; "getPrototypeOf"; "setPrototypeOf"
+                            "getOwnPropertyDescriptor"; "getOwnPropertyNames"
+                            "isArray"; "from"; "of"; "isPrototypeOf"
+                            "replace"; "match"; "search"; "split"; "test"; "exec"
+                            "charAt"; "charCodeAt"; "substring"; "substr"; "trim"
+                            "toLowerCase"; "toUpperCase"; "startsWith"; "endsWith"
+                            "Number"; "String"; "Boolean"; "Array"; "Object"; "Function"
+                            "Math"; "Date"; "RegExp"; "Error"; "TypeError"; "Promise"
+                            "JSON"; "console"; "window"; "document"; "self"; "globalThis"
+                            "undefined"; "null"; "NaN"; "Infinity"
+                            "data"; "nodeValue"; "textContent"; "value"; "checked"
+                            "disabled"; "selected"; "readOnly"; "multiple"
+                            "expirationTime"; "_reactInternalFiber"; "_reactInternalInstance"
+                            "_reactRootContainer"; "internalRoot"; "_internalRoot"
+                            "render"; "unmount"; "unstable_batchedUpdates"
+                            "shared"; "pending"; "interleaved"; "callback"
+                            "payload"; "next"; "prev"; "baseState"; "baseQueue"
+                            "queue"; "action"; "eagerReducer"; "eagerState"
+                            "lastRenderedReducer"; "lastRenderedState"
+                            "dispatch"; "initialArg"; "init"
+                        ]
+                        let mutable propName = ""
+                        for name in commonProps do
+                            if Js.Runtime.Builtins.hashPropertyName name = tePropHash then
+                                propName <- name
+                        if propName <> "" then
+                            eprintfn "[DIAG] property name: '%s'" propName
+                        else
+                            eprintfn "[DIAG] property name not in common list (hash=0x%X)" tePropHash
+                        // Find the code block containing this address
+                        let mutable foundBlock = false
+                        for (codeBase, codeSize, labels) in Js.Compile.Compile.allCodeBlocks do
+                            let offset = int (teRetAddr - codeBase)
+                            if offset >= 0 && offset < codeSize && not foundBlock then
+                                foundBlock <- true
+                                eprintfn "[DIAG] offset=%d in block 0x%X (size=%d)" offset codeBase codeSize
+                                // Find closest func-like labels (not ic_*) before this offset
+                                let funcLabels =
+                                    labels |> Map.toSeq
+                                    |> Seq.filter (fun (name, off) -> off <= offset && not (name.StartsWith("ic_")) && not (name.StartsWith("pic_")) && not (name.StartsWith("join_")))
+                                    |> Seq.sortByDescending snd
+                                    |> Seq.truncate 40
+                                    |> Seq.toList
+                                for (name, off) in funcLabels do
+                                    eprintfn "[DIAG]   label '%s' at offset %d (delta=%d)" name off (offset - off)
+                        if not foundBlock then
+                            eprintfn "[DIAG] no matching code block found"
+                        // Reset for next check
+                        System.Runtime.InteropServices.Marshal.WriteInt64(Js.IR.LowCodeGen.typeErrorDiagBuf, 0L)
+                        System.Runtime.InteropServices.Marshal.WriteInt64(Js.IR.LowCodeGen.typeErrorDiagBuf + 8n, 0L)
                     flushAndCollectConsole() |> ignore
                     Browser.NativeBridge.processMessages region handles |> ignore
                     // Sweep async completions + drain via __Tick(), loop until quiescent.

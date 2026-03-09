@@ -111,7 +111,7 @@ let rec paintClipped (box: MLayoutBox) (dirtyRects: Rect list) (absX: float) (ab
                         let highlightX = x + float startChar * (charWidth + letterSpacing)
                         let highlightW = float (endChar - startChar) * (charWidth + letterSpacing)
                         ops.Add(SetFillColor (Color.rgba 51uy 144uy 255uy 102uy))
-                        ops.Add(FillRect(highlightX, y, highlightW, box.style.FontSize * 1.2))
+                        ops.Add(FillRect(highlightX, y, highlightW, box.style.FontSize * 1.15))
                     | None -> ()
                 | None -> ()
             | None -> ()
@@ -123,7 +123,7 @@ let rec paintClipped (box: MLayoutBox) (dirtyRects: Rect list) (absX: float) (ab
                 let letterSpacing = box.style.LetterSpacing |> Option.defaultValue 0.0
                 let caretX = x + float caretOffset * (charWidth + letterSpacing)
                 ops.Add(SetFillColor Color.black)
-                ops.Add(FillRect(caretX, y, 1.5, box.style.FontSize * 1.2))
+                ops.Add(FillRect(caretX, y, 1.5, box.style.FontSize * 1.15))
             | _ -> ()
 
             ops.Add(SetFillColor box.style.Color)
@@ -132,9 +132,23 @@ let rec paintClipped (box: MLayoutBox) (dirtyRects: Rect list) (absX: float) (ab
             ops.Add(FillText(text, x, y + box.style.FontSize))
         | None -> ()
 
+        // Apply clipping if overflow is hidden/scroll/auto
+        let shouldClip =
+            match box.style.OverflowX, box.style.OverflowY with
+            | Some Style.Hidden, _ | _, Some Style.Hidden
+            | Some Style.Scroll, _ | _, Some Style.Scroll
+            | Some Style.Auto, _ | _, Some Style.Auto -> true
+            | _ -> false
+
+        if shouldClip then
+            ops.Add(SaveClip(x, y, box.width, box.height))
+
         // Children (recursively, still clipped)
         for child in box.children do
             ops.AddRange(paintClipped child dirtyRects x y)
+
+        if shouldClip then
+            ops.Add(RestoreClip)
 
         ops |> List.ofSeq
 

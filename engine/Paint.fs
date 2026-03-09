@@ -722,7 +722,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
     // (approximately font-size), not the full line-height area.
     let (bgY, bgH) =
         if style.Display = Style.Inline && box.tag <> "text" && not box.children.IsEmpty then
-            let lhMultiplier = style.LineHeight |> Option.defaultValue 1.2
+            let lhMultiplier = style.LineHeight |> Option.defaultValue 1.15
             let halfLeading = max 0.0 (style.FontSize * (lhMultiplier - 1.0) / 2.0)
             (y + halfLeading, box.height - 2.0 * halfLeading)
         else
@@ -1066,7 +1066,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             // Break text into segments and layout into lines
             let segments = TextLayout.breakWords transformedText whiteSpace
             let measuredSegments = segments |> List.map (TextLayout.measureSegment style)
-            let lineHeight = style.LineHeight |> Option.defaultValue 1.2
+            let lineHeight = style.LineHeight |> Option.defaultValue 1.15
             let defaultHeight = style.FontSize * lineHeight
 
             // Use word-break aware layout

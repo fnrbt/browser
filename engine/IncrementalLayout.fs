@@ -34,7 +34,7 @@ let measureText (style: Style.Style) (text: string) (availWidth: float) : float 
     let transformedText = applyTextTransform text style.TextTransform
     let segments = breakWords transformedText whiteSpace
     let measuredSegments = segments |> List.map (measureSegment style)
-    let defaultHeight = style.FontSize * (style.LineHeight |> Option.defaultValue 1.2)
+    let defaultHeight = style.FontSize * (style.LineHeight |> Option.defaultValue 1.15)
     let lines = layoutSegmentsWithBreak measuredSegments availWidth textAlign whiteSpace style.WordSpacing defaultHeight wordBreak overflowWrap (Some style)
     let width = if lines.IsEmpty then 0.0 else lines |> List.map (fun l -> l.Width) |> List.max
     let height = lines |> List.sumBy (fun l -> l.Height)
@@ -504,7 +504,7 @@ let buildLineBoxesWithFloats
 
         // Handle <br> — force a line break
         if child.tag = "br" then
-            let defaultH = child.style.FontSize * (child.style.LineHeight |> Option.defaultValue 1.2)
+            let defaultH = child.style.FontSize * (child.style.LineHeight |> Option.defaultValue 1.15)
             if currentLine.IsEmpty then lineMaxHeight <- max lineMaxHeight defaultH
             finishLine ()
             pendingSpace <- 0.0

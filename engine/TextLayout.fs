@@ -161,7 +161,7 @@ let measureWord (style: Style) (word: string) : Word =
     let baseWidth = measureBaseWidth style word
     let letterSpacing = style.LetterSpacing |> Option.defaultValue 0.0
     let width = baseWidth + float (max 0 (word.Length - 1)) * letterSpacing
-    let height = style.FontSize * (match style.LineHeight with Some lh -> lh | None -> 1.2)
+    let height = style.FontSize * (match style.LineHeight with Some lh -> lh | None -> 1.15)
     { Text = word; Width = width; Height = height }
 
 /// Measure a text segment
@@ -169,7 +169,7 @@ let measureSegment (style: Style) (segment: TextSegment) : MeasuredSegment =
     let baseWidth = measureBaseWidth style segment.Text
     let letterSpacing = style.LetterSpacing |> Option.defaultValue 0.0
     let width = baseWidth + float (max 0 (segment.Text.Length - 1)) * letterSpacing
-    let height = style.FontSize * (match style.LineHeight with Some lh -> lh | None -> 1.2)
+    let height = style.FontSize * (match style.LineHeight with Some lh -> lh | None -> 1.15)
     { Text = segment.Text; Width = width; Height = height; IsNewline = segment.IsNewline }
 
 /// Line of text with positioned words
@@ -184,7 +184,7 @@ type TextLine = {
 let private breakWordAtChars (style: Style) (text: string) (maxWidth: float) (charWidth: float) (letterSpacing: float) : MeasuredSegment list =
     if text.Length = 0 then []
     else
-        let height = style.FontSize * (match style.LineHeight with Some lh -> lh | None -> 1.2)
+        let height = style.FontSize * (match style.LineHeight with Some lh -> lh | None -> 1.15)
         let segments = ResizeArray<MeasuredSegment>()
         let mutable currentStart = 0
         let mutable currentWidth = 0.0
