@@ -688,6 +688,9 @@ let drawPlaceholder (ops: ResizeArray<DrawOp>) x y w h =
 let getSvgFloat (attrs: Map<string, string>) name def =
     getSvgAttr attrs name |> Option.bind (fun s -> try Some (float s) with _ -> None) |> Option.defaultValue def
 
+/// Stack tracking current overflow clip width for text-overflow: ellipsis
+let private clipWidthStack = System.Collections.Generic.Stack<float>()
+
 /// Paint a layout box at absolute canvas coordinates with optional parent context
 let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (parentTag: string option) (childIndex: int) (svgCtx: SvgContext) : DrawOp list =
     // Skip display:none elements entirely — layout gives them zero-size boxes
@@ -1169,12 +1172,17 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     let lineWidth = line.Width
 
                     // Handle text-overflow: ellipsis for last visible line
+                    // Use clip width from parent overflow container if available,
+                    // since text nodes have intrinsic width (not clamped by parent)
+                    let effectiveWidth =
+                        if clipWidthStack.Count > 0 then min box.width (clipWidthStack.Peek())
+                        else box.width
                     let (displayText, displayWidth) =
                         match style.TextOverflow with
-                        | Some Style.TextOverflowEllipsis when lineWidth > box.width ->
+                        | Some Style.TextOverflowEllipsis when lineWidth > effectiveWidth ->
                             let ellipsis = "..."
                             let ellipsisWidth = Browser.FontCache.measureTextForStyle style ellipsis
-                            let availWidth = box.width - ellipsisWidth
+                            let availWidth = effectiveWidth - ellipsisWidth
                             if availWidth > 0.0 then
                                 // Binary search for how many chars fit
                                 let mutable charsToFit = 0
@@ -2049,6 +2057,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
 
     if shouldClip then
         ops.Add(SaveClip(x, y, box.width, box.height))
+        clipWidthStack.Push(box.width)
 
     // Apply scroll offset for this box
     let hasScrollOffset =
@@ -2139,6 +2148,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
     // Restore clipping
     if shouldClip then
         ops.Add(RestoreClip)
+        if clipWidthStack.Count > 0 then clipWidthStack.Pop() |> ignore
 
     // Restore SVG viewport clip (before restoring transform)
     if appliedSvgViewportClip then

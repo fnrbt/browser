@@ -2930,6 +2930,15 @@ let run (argv: string array) =
 
     else
 
+    // Catch unrecognized flags starting with -- before treating as URL
+    if argv.Length > 0 && argv.[0].StartsWith("--") then
+        let knownFlags = [| "--test"; "--webtest"; "--browse"; "--run"; "--baseline-run"; "--baseline"; "--level" |]
+        if not (knownFlags |> Array.exists (fun f -> argv.[0] = f)) then
+            eprintfn "Error: Unknown flag '%s'" argv.[0]
+            eprintfn "Known flags: %s" (String.concat ", " knownFlags)
+            eprintfn "Usage: browser [--browse URL | --run file.js | --baseline --browse URL | URL]"
+            exit 1
+
     let width = 1024
     let height = 768
 

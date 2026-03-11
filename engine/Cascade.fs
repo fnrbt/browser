@@ -1634,6 +1634,8 @@ let inheritedProperties = Set.ofList [
     "direction"
     "text-orientation"
     "--cellpadding"
+    // Not inherited per CSS spec, but text nodes need parent's text-overflow for ellipsis rendering
+    "text-overflow"
 ]
 
 /// Initial values for properties

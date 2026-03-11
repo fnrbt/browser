@@ -1058,7 +1058,9 @@ let rec layoutIncremental
                     // Wrap children into lines based on flex-wrap
                     let wrapChildren (items: MLayoutBox list) : MLayoutBox list list =
                         match flexWrap with
-                        | NoWrap -> [items]  // Single line
+                        | NoWrap ->
+                            if items.IsEmpty then []
+                            else [items]  // Single line
                         | Wrap | WrapReverse ->
                             // Split into lines based on hypothetical main size
                             let rec splitIntoLines (remaining: MLayoutBox list) (currentLine: MLayoutBox list) (currentLineSize: float) =
@@ -1156,7 +1158,9 @@ let rec layoutIncremental
                                     (c, sz))
 
                         // Calculate line cross size (max height/width in line)
-                        let lineCrossSize = lineItems |> List.map (fun c -> if isRow then c.height else c.width) |> List.max
+                        let lineCrossSize =
+                            if lineItems.IsEmpty then 0.0
+                            else lineItems |> List.map (fun c -> if isRow then c.height else c.width) |> List.max
                         (clampedItems, lineCrossSize)
 
                     let laidOutLines = lines |> List.map layoutLine

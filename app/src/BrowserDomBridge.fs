@@ -260,12 +260,7 @@ let private dbKeyToJit (key: Storage.StorageKey.DbKey) : int64 =
         if n = System.Math.Floor(n) && n >= -1073741824.0 && n <= 1073741823.0 then
             Js.Compile.Compile.domInt (int n)
         else
-            let heap = Js.Runtime.Heap.get()
-            let ptr = heap.AllocRaw(12)
-            let header = 0 ||| (0x42 <<< 8) ||| (2 <<< 16)
-            System.Runtime.InteropServices.Marshal.WriteInt32(ptr, header)
-            System.Runtime.InteropServices.Marshal.WriteInt64(ptr + 4n, System.BitConverter.DoubleToInt64Bits n)
-            int64 (int32 (int64 ptr - int64 Js.Value.Tagged.heapBase))
+            Js.Compile.Compile.domFloat n
     | Storage.StorageKey.StringKey s -> Js.Compile.Compile.domString s
     | Storage.StorageKey.DateKey d -> Js.Compile.Compile.domInt (int d)
     | Storage.StorageKey.BinaryKey _ -> Js.Compile.Compile.domNull()
@@ -393,7 +388,10 @@ let private storedValueToJit (sv: Storage.ObjectStore.StoredValue) : int32 =
     // Sync heap from JIT context before deserializing, since StructuredClone.deserialize
     // allocates directly on the heap and the F# heap's nextFree may be behind the JIT's R12.
     Js.Compile.BridgeClass.syncHeapFromContext()
-    Js.Runtime.StructuredClone.deserialize sv
+    let result = Js.Runtime.StructuredClone.deserialize sv
+    // Sync context[0] from heap so JIT's R12 picks up the new position
+    Js.Compile.BridgeClass.syncAllocPtr()
+    result
 
 /// Serialize a JIT int32 compressed value to a StoredValue (byte[]).
 let private jitToStoredValue (bits: int32) : Storage.ObjectStore.StoredValue =
@@ -2198,17 +2196,15 @@ let private registerPerfCryptoTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
     Js.Compile.Compile.registerDomBuiltin0 jit "bc_perf_now"
         (Js.Compile.Compile.DomNullaryDelegate(fun () ->
             let ms = perfStopwatch.Elapsed.TotalMilliseconds
-            // Return as a heap-allocated Number
-            let heap = Js.Runtime.Heap.get()
-            let ptr = heap.AllocRaw(16)
-            System.Runtime.InteropServices.Marshal.WriteByte(ptr, 0uy) // HeapTag.Number = 0
-            System.Runtime.InteropServices.Marshal.WriteByte(ptr + 1n, 0x42uy) // magic
-            System.Runtime.InteropServices.Marshal.WriteInt16(ptr + 2n, 3s) // payload (gcSlotCount for 16 bytes)
-            let bits = System.BitConverter.DoubleToInt64Bits(ms)
-            System.Runtime.InteropServices.Marshal.WriteInt64(ptr + 4n, bits)
-            let offset = int32 (int64 ptr - int64 Js.Value.Tagged.heapBase)
-            Js.Compile.BridgeClass.syncAllocPtr()
-            int64 offset))
+            Js.Compile.Compile.domFloat ms))
+
+    // $bc_diag_buf() -> returns last TypeError property hash (SMI) for debugging
+    Js.Compile.Compile.registerDomBuiltin0 jit "bc_diag_buf"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+            let retAddr = Js.IR.LowCodeGen.getTypeErrorRetAddr()
+            let propHash = Js.IR.LowCodeGen.getTypeErrorPropHash()
+            eprintfn "[diag] TypeError diagBuf: retAddr=0x%X propHash=0x%X" retAddr propHash
+            domInt (int propHash)))
 
     // $bc_crypto_random(count) -> comma-separated random bytes
     Js.Compile.Compile.registerDomBuiltin1 jit "bc_crypto_random"
@@ -2259,6 +2255,7 @@ let private parseStoreNames (storeNamesVal: int64) : string list =
 /// Helper: build a JS array on the heap from a list of int32 element bits
 let private buildJsArray (elements: int32 list) : int64 =
     let heap = Js.Runtime.Heap.get()
+    Js.Compile.BridgeClass.syncHeapFromContext()
     let arrPtr = heap.AllocRaw(8 + elements.Length * 4)
     // Array header: [tag:8|magic:8|length:16] at offset 0, companion at offset 4
     // length = number of elements (GC adds +1 for companion slot separately)
@@ -4276,7 +4273,17 @@ Object.defineProperty(__bridgeNodeProto, "innerHTML", {{
         out = out + ($bridge_getTextContent(child.__h) || "");
       }} else if (nt === 1) {{
         var tag = ($bridge_getTagName(child.__h) || "").toLowerCase();
-        out = out + "<" + tag + ">" + (child.innerHTML || "") + "</" + tag + ">";
+        var open = "<" + tag;
+        var attrNames = $bridge_getAttributeNames(child.__h);
+        if (attrNames && attrNames.length > 0) {{
+          var parts = attrNames.split(",");
+          for (var ai = 0; ai < parts.length; ai++) {{
+            var av = $bridge_getAttribute(child.__h, parts[ai]);
+            if (av === null || av === "") open = open + " " + parts[ai];
+            else open = open + " " + parts[ai] + "=\"" + av + "\"";
+          }}
+        }}
+        out = out + open + ">" + (child.innerHTML || "") + "</" + tag + ">";
       }}
       child = bridgeWrapNode($bridge_nextSibling(child.__h), __bridgeNodeProto);
     }}
@@ -4734,16 +4741,26 @@ Object.defineProperty(__bridgeElementProto, "assignedSlot", {{
 }});
 Object.defineProperty(__bridgeElementProto, "attributes", {{
   get: function() {{
-    return {{
-      length: 0,
-      getNamedItem: function(name) {{
-        var v = $bridge_getAttribute(this.__h, name);
-        return v === null ? null : {{ name: name, value: v, specified: true }};
-      }},
-      setNamedItem: function(_attr) {{}},
-      removeNamedItem: function(_name) {{}},
-      item: function(_index) {{ return null; }}
+    var h = this.__h;
+    var namesStr = $bridge_getAttributeNames(h);
+    var names = (namesStr && namesStr.length > 0) ? namesStr.split(",") : [];
+    var attrs = [];
+    for (var ai = 0; ai < names.length; ai++) {{
+      var aname = names[ai];
+      var aval = $bridge_getAttribute(h, aname);
+      attrs.push({{ name: aname, value: aval !== null ? aval : "", localName: aname, specified: true, nodeName: aname, nodeValue: aval !== null ? aval : "" }});
+    }}
+    attrs.length = names.length;
+    attrs.getNamedItem = function(name) {{
+      for (var gi = 0; gi < attrs.length; gi++) {{
+        if (attrs[gi].name === name) return attrs[gi];
+      }}
+      return null;
     }};
+    attrs.setNamedItem = function(_attr) {{}};
+    attrs.removeNamedItem = function(_name) {{}};
+    attrs.item = function(index) {{ return index >= 0 && index < attrs.length ? attrs[index] : null; }};
+    return attrs;
   }}
 }});
 //@@SECTION@@
@@ -6281,6 +6298,7 @@ function bridgeProtoForTag(tag) {{
   if (t === "script") return __bridgeHTMLScriptElementProto;
   if (t === "link") return __bridgeHTMLLinkElementProto;
   if (t === "meta") return __bridgeHTMLMetaElementProto;
+  if (t === "template") return __bridgeHTMLTemplateElementProto;
   return __bridgeHTMLElementProto;
 }}
 
@@ -6948,9 +6966,44 @@ var SVGElement = function SVGElement() {{}};
 SVGElement.prototype = {{}};
 SVGElement.prototype.__proto__ = __bridgeElementProto;
 window.SVGElement = SVGElement;
+var __bridgeHTMLTemplateElementProto = {{}};
+__bridgeHTMLTemplateElementProto.__proto__ = __bridgeHTMLElementProto;
+Object.defineProperty(__bridgeHTMLTemplateElementProto, "content", {{
+  get: function() {{
+    // Return a DocumentFragment-like object that wraps this template's children
+    // In real DOM, <template>.content is a DocumentFragment holding the children
+    var self = this;
+    if (self.__contentFrag) return self.__contentFrag;
+    var frag = {{ __h: self.__h, nodeType: 11 }};
+    frag.__proto__ = __bridgeDocumentFragmentProto;
+    frag.addEventListener = function() {{}};
+    frag.removeEventListener = function() {{}};
+    frag.dispatchEvent = function() {{}};
+    Object.defineProperty(frag, "firstChild", {{
+      get: function() {{ return self.firstChild; }}
+    }});
+    Object.defineProperty(frag, "lastChild", {{
+      get: function() {{ return self.lastChild; }}
+    }});
+    Object.defineProperty(frag, "childNodes", {{
+      get: function() {{ return self.childNodes; }}
+    }});
+    Object.defineProperty(frag, "children", {{
+      get: function() {{ return self.children; }}
+    }});
+    frag.appendChild = function(child) {{ return self.appendChild(child); }};
+    frag.removeChild = function(child) {{ return self.removeChild(child); }};
+    frag.insertBefore = function(newNode, refNode) {{ return self.insertBefore(newNode, refNode); }};
+    frag.replaceChild = function(newNode, oldNode) {{ return self.replaceChild(newNode, oldNode); }};
+    frag.cloneNode = function(deep) {{ return self.cloneNode(deep); }};
+    frag.querySelectorAll = function(sel) {{ return self.querySelectorAll(sel); }};
+    frag.querySelector = function(sel) {{ return self.querySelector(sel); }};
+    self.__contentFrag = frag;
+    return frag;
+  }}
+}});
 var HTMLTemplateElement = function HTMLTemplateElement() {{}};
-HTMLTemplateElement.prototype = {{}};
-HTMLTemplateElement.prototype.__proto__ = __bridgeHTMLElementProto;
+HTMLTemplateElement.prototype = __bridgeHTMLTemplateElementProto;
 window.HTMLTemplateElement = HTMLTemplateElement;
 window.FocusEvent = FocusEvent;
 window.UIEvent = UIEvent;
@@ -8635,90 +8688,19 @@ try {{
                             Js.Program.runModuleGraph modules
                         else
                             Js.Program.runPageScript script
-                    // Diagnostic: check if a TypeError was thrown (return addr captured)
-                    let teRetAddr = Js.IR.LowCodeGen.getTypeErrorRetAddr()
-                    if teRetAddr <> 0L then
-                        let tePropHash = Js.IR.LowCodeGen.getTypeErrorPropHash()
-                        eprintfn "[DIAG] TypeError thrown from IC at return address 0x%X" teRetAddr
-                        eprintfn "[DIAG] property hash: 0x%X" tePropHash
-                        // Try to reverse-lookup property name from hash
-                        let commonProps = [
-                            "length"; "prototype"; "__proto__"; "constructor"; "toString"; "valueOf"
-                            "call"; "apply"; "bind"; "name"; "message"; "stack"
-                            "type"; "key"; "ref"; "props"; "children"; "_owner"
-                            "current"; "tag"; "stateNode"; "return"; "child"; "sibling"
-                            "alternate"; "memoizedState"; "memoizedProps"; "pendingProps"
-                            "updateQueue"; "effectTag"; "flags"; "subtreeFlags"
-                            "firstEffect"; "lastEffect"; "nextEffect"
-                            "fiber"; "mode"; "lanes"; "childLanes"
-                            "elementType"; "pendingLanes"; "suspendedLanes"
-                            "containerInfo"; "context"; "implementation"
-                            "nodeType"; "nodeName"; "tagName"; "parentNode"; "childNodes"
-                            "firstChild"; "lastChild"; "nextSibling"; "previousSibling"
-                            "innerHTML"; "textContent"; "style"; "className"
-                            "ownerDocument"; "documentElement"; "body"; "head"
-                            "createElement"; "createTextNode"; "createComment"
-                            "getElementById"; "querySelector"; "querySelectorAll"
-                            "setAttribute"; "getAttribute"; "removeAttribute"
-                            "addEventListener"; "removeEventListener"; "dispatchEvent"
-                            "appendChild"; "removeChild"; "insertBefore"; "replaceChild"
-                            "contains"; "hasOwnProperty"; "hasAttribute"
-                            "Symbol"; "iterator"; "for"; "keyFor"; "toPrimitive"
-                            "then"; "catch"; "finally"; "resolve"; "reject"
-                            "map"; "filter"; "reduce"; "forEach"; "push"; "pop"; "shift"
-                            "slice"; "splice"; "concat"; "indexOf"; "includes"; "join"
-                            "sort"; "reverse"; "find"; "findIndex"; "some"; "every"
-                            "keys"; "values"; "entries"; "assign"; "create"; "freeze"
-                            "defineProperty"; "getPrototypeOf"; "setPrototypeOf"
-                            "getOwnPropertyDescriptor"; "getOwnPropertyNames"
-                            "isArray"; "from"; "of"; "isPrototypeOf"
-                            "replace"; "match"; "search"; "split"; "test"; "exec"
-                            "charAt"; "charCodeAt"; "substring"; "substr"; "trim"
-                            "toLowerCase"; "toUpperCase"; "startsWith"; "endsWith"
-                            "Number"; "String"; "Boolean"; "Array"; "Object"; "Function"
-                            "Math"; "Date"; "RegExp"; "Error"; "TypeError"; "Promise"
-                            "JSON"; "console"; "window"; "document"; "self"; "globalThis"
-                            "undefined"; "null"; "NaN"; "Infinity"
-                            "data"; "nodeValue"; "textContent"; "value"; "checked"
-                            "disabled"; "selected"; "readOnly"; "multiple"
-                            "expirationTime"; "_reactInternalFiber"; "_reactInternalInstance"
-                            "_reactRootContainer"; "internalRoot"; "_internalRoot"
-                            "render"; "unmount"; "unstable_batchedUpdates"
-                            "shared"; "pending"; "interleaved"; "callback"
-                            "payload"; "next"; "prev"; "baseState"; "baseQueue"
-                            "queue"; "action"; "eagerReducer"; "eagerState"
-                            "lastRenderedReducer"; "lastRenderedState"
-                            "dispatch"; "initialArg"; "init"
-                        ]
-                        let mutable propName = ""
-                        for name in commonProps do
-                            if Js.Runtime.Builtins.hashPropertyName name = tePropHash then
-                                propName <- name
-                        if propName <> "" then
-                            eprintfn "[DIAG] property name: '%s'" propName
-                        else
-                            eprintfn "[DIAG] property name not in common list (hash=0x%X)" tePropHash
-                        // Find the code block containing this address
-                        let mutable foundBlock = false
-                        for (codeBase, codeSize, labels) in Js.Compile.Compile.allCodeBlocks do
-                            let offset = int (teRetAddr - codeBase)
-                            if offset >= 0 && offset < codeSize && not foundBlock then
-                                foundBlock <- true
-                                eprintfn "[DIAG] offset=%d in block 0x%X (size=%d)" offset codeBase codeSize
-                                // Find closest func-like labels (not ic_*) before this offset
-                                let funcLabels =
-                                    labels |> Map.toSeq
-                                    |> Seq.filter (fun (name, off) -> off <= offset && not (name.StartsWith("ic_")) && not (name.StartsWith("pic_")) && not (name.StartsWith("join_")))
-                                    |> Seq.sortByDescending snd
-                                    |> Seq.truncate 40
-                                    |> Seq.toList
-                                for (name, off) in funcLabels do
-                                    eprintfn "[DIAG]   label '%s' at offset %d (delta=%d)" name off (offset - off)
-                        if not foundBlock then
-                            eprintfn "[DIAG] no matching code block found"
-                        // Reset for next check
-                        System.Runtime.InteropServices.Marshal.WriteInt64(Js.IR.LowCodeGen.typeErrorDiagBuf, 0L)
-                        System.Runtime.InteropServices.Marshal.WriteInt64(Js.IR.LowCodeGen.typeErrorDiagBuf + 8n, 0L)
+                    let diagCount = Js.IR.LowCodeGen.typeErrorDiagCount
+                    let diagCountRaw = Js.IR.LowCodeGen.getTypeErrorDiagCountRaw()
+                    let abortCount = Js.IR.LowCodeGen.typeErrorAbortCount
+                    let twuCount = Js.IR.LowCodeGen.getThrowWithUnwindCount()
+                    let twuValue = Js.IR.LowCodeGen.getThrowWithUnwindLastValue()
+                    let twuCount = Js.IR.LowCodeGen.getThrowWithUnwindCount()
+                    let twuValue = Js.IR.LowCodeGen.getThrowWithUnwindLastValue()
+                    let twuSiteId = Js.IR.LowCodeGen.getThrowWithUnwindLastSiteId()
+                    let teUndefCtx = Js.Runtime.Context.readCtx64(int Js.Runtime.Context.ContextOffsets.TypeErrorUndefinedValue)
+                    let twuChain = Js.IR.LowCodeGen.getThrowWithUnwindLastChain()
+                    let twuAbort = Js.IR.LowCodeGen.getThrowWithUnwindTookAbort()
+                    let tePropHash = Js.IR.LowCodeGen.getTypeErrorPropHash()
+                    eprintfn "[post-script#%d] twu=%d twuVal=0x%X twuSite=%d teUndef=0x%X chain=0x%X abort=%d diagRaw=%d diagManaged=%d icAbort=%d propHash=0x%X" i twuCount (uint64 twuValue) twuSiteId (uint64 teUndefCtx) (uint64 twuChain) twuAbort diagCountRaw diagCount abortCount (uint64 tePropHash)
                     flushAndCollectConsole() |> ignore
                     Browser.NativeBridge.processMessages region handles |> ignore
                     // Sweep async completions + drain via __Tick(), loop until quiescent.
@@ -8746,6 +8728,14 @@ try {{
                     Browser.NativeBridge.processMessages region handles |> ignore
                 with ex ->
                     eprintfn "[js-bridge] inline script error: %s" ex.Message
+                    let retAddr = Js.IR.LowCodeGen.getTypeErrorRetAddr()
+                    let propHash = Js.IR.LowCodeGen.getTypeErrorPropHash()
+                    if retAddr <> 0L || propHash <> 0L then
+                        let propName =
+                            match Js.Runtime.StructuredClone.tryGetPropertyName propHash with
+                            | Some name -> name
+                            | None -> sprintf "hash=0x%X" (uint64 propHash)
+                        eprintfn "[js-bridge] TypeError diag: retAddr=0x%X prop='%s' propHash=0x%X" retAddr propName (uint64 propHash)
             Some { Region = region; Handles = handles }
         with ex ->
             clearDomBridgeHandlers ()
