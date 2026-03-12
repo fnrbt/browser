@@ -105,6 +105,17 @@ let runAll () =
         "var s = Symbol('k'); var obj = { [s]: 'val' }; obj[s]"
         "val"
 
+    printfn ""
+    printfn "--- String.split with regex capture groups ---"
+
+    test "split with regex capture group"
+        "'display:flex'.split(/:([^]+)/).join(',')"
+        "display,flex,"
+
+    test "split with regex capture group multiple"
+        "'a1b2c'.split(/([0-9])/).join(',')"
+        "a,1,b,2,c"
+
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length
     let failed = results |> List.filter (fun r -> not r.Passed) |> List.length
