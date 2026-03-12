@@ -1,0 +1,124 @@
+/// Regression tests for the JS runtime (heap, arrays, prototypes, etc.)
+/// These run actual JS code through the JIT and check results.
+module App.Sim.JsRuntimeTests
+
+type TestResult = { Name: string; Passed: bool; Message: string }
+
+let mutable private results: TestResult list = []
+
+let private test (name: string) (code: string) (expected: string) =
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        let result = Js.Program.run code
+        let resultStr = Js.Runtime.NetRuntime.valueToString result
+        if resultStr = expected then
+            results <- results @ [{ Name = name; Passed = true; Message = "" }]
+            printfn "PASS"
+        else
+            results <- results @ [{ Name = name; Passed = false; Message = sprintf "expected %s, got %s" expected resultStr }]
+            printfn "FAIL: expected %s, got %s" expected resultStr
+    with ex ->
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
+let runAll () =
+    results <- []
+    printfn ""
+    printfn "JS Runtime Regression Tests"
+    printfn "==========================="
+
+    printfn ""
+    printfn "--- Array.unshift heap safety ---"
+
+    // Regression: unshift used to write beyond array capacity, corrupting adjacent heap objects
+    test "unshift preserves adjacent object prototype"
+        "var proto = { stateText: function() { return 'ok'; }, other: function() { return 1; } }; var obj = Object.create(proto); obj.x = 1; var arr = []; for (var i = 0; i < 20; i++) { arr.unshift({ tag: 'tag' + i, children: [] }); if (typeof obj.stateText !== 'function') { throw 'CORRUPT at ' + i; } } typeof obj.stateText"
+        "function"
+
+    test "unshift preserves class methods"
+        "function C() { this.x = 1; } C.prototype.m1 = function() { return 1; }; C.prototype.m2 = function() { return 2; }; C.prototype.m3 = function() { return 3; }; C.prototype.m4 = function() { return 4; }; C.prototype.m5 = function() { return 5; }; var obj = new C(); var arr = []; for (var i = 0; i < 20; i++) { arr.unshift({v:i}); } typeof obj.m5"
+        "function"
+
+    test "unshift returns correct length"
+        "var a = [1,2,3]; a.unshift(0)"
+        "4"
+
+    test "unshift prepends element"
+        "var a = [2,3]; a.unshift(1); a[0]"
+        "1"
+
+    test "unshift preserves existing elements"
+        "var a = [2,3]; a.unshift(1); a[1] + ',' + a[2]"
+        "2,3"
+
+    test "unshift multiple times"
+        "var a = []; for (var i = 5; i >= 1; i--) a.unshift(i); a.join(',')"
+        "1,2,3,4,5"
+
+    test "unshift with objects"
+        "var a = []; a.unshift({x:1}); a.unshift({x:2}); a[0].x + ',' + a[1].x"
+        "2,1"
+
+    test "unshift interleaved with push"
+        "var a = [3]; a.unshift(1); a.push(5); a.unshift(0); a.push(6); a.join(',')"
+        "0,1,3,5,6"
+
+    printfn ""
+    printfn "--- Array.push heap safety ---"
+
+    test "push grows array correctly"
+        "var a = []; for (var i = 0; i < 100; i++) a.push(i); a.length"
+        "100"
+
+    test "push preserves adjacent objects"
+        "var obj = {x:1,y:2,z:3}; var a = []; for (var i = 0; i < 50; i++) a.push(i); obj.x + obj.y + obj.z"
+        "6"
+
+    printfn ""
+    printfn "--- Class prototype integrity ---"
+
+    test "class with many methods"
+        "function BigClass() { this.x = 1; } for (var i = 0; i < 30; i++) { BigClass.prototype['m' + i] = (function(n) { return function() { return n; }; })(i); } var obj = new BigClass(); typeof obj.m0 + ',' + typeof obj.m15 + ',' + typeof obj.m29"
+        "function,function,function"
+
+    test "Object.create preserves prototype chain"
+        "var base = { a: function() { return 1; }, b: function() { return 2; } }; var child = Object.create(base); child.c = 3; child.a() + child.b() + child.c"
+        "6"
+
+    printfn ""
+    printfn "--- Symbol property keys ---"
+
+    test "getOwnPropertySymbols returns symbol keys"
+        "var s1 = Symbol('a'); var s2 = Symbol('b'); var obj = {}; obj[s1] = 'v1'; obj[s2] = 'v2'; obj.normal = 'v3'; Object.getOwnPropertySymbols(obj).length"
+        "2"
+
+    test "getOwnPropertySymbols values accessible"
+        "var s = Symbol('x'); var obj = {}; obj[s] = 'hello'; var syms = Object.getOwnPropertySymbols(obj); obj[syms[0]]"
+        "hello"
+
+    test "Object.keys excludes symbol properties"
+        "var s = Symbol('x'); var obj = { a: 1 }; obj[s] = 2; Object.keys(obj).join(',')"
+        "a"
+
+    test "symbol computed property in object literal"
+        "var s = Symbol('k'); var obj = { [s]: 'val' }; obj[s]"
+        "val"
+
+    // Summary
+    let passed = results |> List.filter (fun r -> r.Passed) |> List.length
+    let failed = results |> List.filter (fun r -> not r.Passed) |> List.length
+    let total = results.Length
+    printfn ""
+    printfn "=========================================="
+    printfn " Results: %d/%d passed, %d failed" passed total failed
+    printfn "=========================================="
+
+    if failed > 0 then
+        printfn ""
+        printfn "Failed tests:"
+        for r in results do
+            if not r.Passed then
+                printfn "  - %s: %s" r.Name r.Message
+
+    failed = 0

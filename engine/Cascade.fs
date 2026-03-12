@@ -2054,11 +2054,19 @@ let rec resolveVar (computed: Map<string, Value>) (v: Value) : Value =
     | other -> other
 
 /// Parse a single grid track size token (e.g. "1fr", "100px", "auto", "50%")
-let private parseGridTrack (t: string) : Style.GridTrackSize =
+let rec private parseGridTrack (t: string) : Style.GridTrackSize =
     let t = t.Trim()
     if t = "auto" then Style.GridAuto
     elif t = "min-content" then Style.GridMinContent
     elif t = "max-content" then Style.GridMaxContent
+    elif t.StartsWith("minmax(") && t.EndsWith(")") then
+        let inner = t.Substring(7, t.Length - 8)
+        let commaIdx = inner.IndexOf(',')
+        if commaIdx > 0 then
+            let minStr = inner.Substring(0, commaIdx).Trim()
+            let maxStr = inner.Substring(commaIdx + 1).Trim()
+            Style.GridMinMax(parseGridTrack minStr, parseGridTrack maxStr)
+        else Style.GridAuto
     elif t.EndsWith("fr") then
         match System.Double.TryParse(t.Substring(0, t.Length - 2)) with
         | (true, v) -> Style.GridFr v
@@ -2074,10 +2082,43 @@ let private parseGridTrack (t: string) : Style.GridTrackSize =
     else
         Style.GridAuto
 
+/// Parse track tokens from a string, respecting parentheses for minmax() etc.
+let private parseTrackTokens (s: string) : Style.GridTrackSize list =
+    let result = ResizeArray<Style.GridTrackSize>()
+    let mutable i = 0
+    while i < s.Length do
+        while i < s.Length && s.[i] = ' ' do i <- i + 1
+        if i < s.Length then
+            let start = i
+            if s.Substring(i).StartsWith("minmax(") then
+                // Read until matching close paren
+                let mutable depth = 0
+                while i < s.Length do
+                    if s.[i] = '(' then depth <- depth + 1
+                    elif s.[i] = ')' then depth <- depth - 1; if depth = 0 then i <- i + 1; i <- i - 1  // will be incremented below
+                    if depth = 0 then i <- i + 1; i <- i - 1  // break
+                    i <- i + 1
+                // Actually, let me just find the matching paren properly
+                () // fall through below
+            else ()
+            // Reset and use a proper approach: read token accounting for parens
+            i <- start
+            let mutable depth = 0
+            let mutable cont = true
+            while i < s.Length && cont do
+                if s.[i] = '(' then depth <- depth + 1; i <- i + 1
+                elif s.[i] = ')' then depth <- depth - 1; i <- i + 1
+                elif s.[i] = ' ' && depth = 0 then cont <- false
+                else i <- i + 1
+            let token = s.Substring(start, i - start).Trim()
+            if token.Length > 0 then
+                result.Add(parseGridTrack token)
+    result |> Seq.toList
+
 /// Parse grid track list, handling repeat() function and space-separated values
 /// e.g. "repeat(3, 1fr)" → [GridFr 1; GridFr 1; GridFr 1]
 ///      "220px 1fr" → [GridPx 220; GridFr 1]
-///      "repeat(2, 100px 1fr)" → [GridPx 100; GridFr 1; GridPx 100; GridFr 1]
+///      "repeat(auto-fill, minmax(260px, 1fr))" → [GridAutoFill [GridMinMax(GridPx 260, GridFr 1)]]
 let private parseGridTrackList (s: string) : Style.GridTrackSize list =
     let s = s.Trim()
     let result = ResizeArray<Style.GridTrackSize>()
@@ -2097,19 +2138,36 @@ let private parseGridTrackList (s: string) : Style.GridTrackSize list =
                     elif s.[j] = ')' then depth <- depth - 1
                     if depth > 0 then j <- j + 1
                 let inner = s.Substring(repeatStart, j - repeatStart)
-                // Split on first comma: "3, 1fr" or "3, 100px 1fr"
+                // Split on first comma: "3, 1fr" or "auto-fill, minmax(260px, 1fr)"
                 let commaIdx = inner.IndexOf(',')
                 if commaIdx > 0 then
                     let countStr = inner.Substring(0, commaIdx).Trim()
                     let trackStr = inner.Substring(commaIdx + 1).Trim()
-                    match System.Int32.TryParse(countStr) with
-                    | (true, count) ->
-                        let trackTokens = trackStr.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
-                        let tracks = trackTokens |> Array.map parseGridTrack
-                        for _ in 1..count do
-                            for t in tracks do result.Add(t)
-                    | _ -> ()
+                    if countStr = "auto-fill" then
+                        let tracks = parseTrackTokens trackStr
+                        result.Add(Style.GridAutoFill tracks)
+                    elif countStr = "auto-fit" then
+                        let tracks = parseTrackTokens trackStr
+                        result.Add(Style.GridAutoFit tracks)
+                    else
+                        match System.Int32.TryParse(countStr) with
+                        | (true, count) ->
+                            let tracks = parseTrackTokens trackStr
+                            for _ in 1..count do
+                                for t in tracks do result.Add(t)
+                        | _ -> ()
                 i <- j + 1  // skip past ')'
+            elif s.Substring(i).StartsWith("minmax(") then
+                // Read minmax() as a single token
+                let start = i
+                let mutable depth = 0
+                let mutable cont = true
+                while i < s.Length && cont do
+                    if s.[i] = '(' then depth <- depth + 1; i <- i + 1
+                    elif s.[i] = ')' then depth <- depth - 1; i <- i + 1; if depth = 0 then cont <- false
+                    else i <- i + 1
+                let token = s.Substring(start, i - start).Trim()
+                result.Add(parseGridTrack token)
             else
                 // Regular token: read until space or end
                 let start = i

@@ -1354,8 +1354,36 @@ let rec layoutIncremental
                             | None -> 1
 
                     // Parse track sizes
-                    let colTracks = style.GridTemplateColumns |> Option.defaultValue []
+                    let rawColTracks = style.GridTemplateColumns |> Option.defaultValue []
                     let rowTracks = style.GridTemplateRows |> Option.defaultValue []
+
+                    // Expand auto-fill/auto-fit: calculate how many repetitions fit
+                    let expandAutoRepeat (tracks: Style.GridTrackSize list) (avail: float) (gap: float) =
+                        let rec minSize (t: Style.GridTrackSize) =
+                            match t with
+                            | Style.GridPx px -> px
+                            | Style.GridPercent pct -> avail * pct / 100.0
+                            | Style.GridMinMax(minT, _) -> minSize minT
+                            | Style.GridMinContent -> 0.0
+                            | _ -> 0.0  // fr/auto: no fixed minimum
+                        let result = ResizeArray<Style.GridTrackSize>()
+                        for t in tracks do
+                            match t with
+                            | Style.GridAutoFill pattern | Style.GridAutoFit pattern ->
+                                // Sum the minimum width of one repetition of the pattern
+                                let patternMinWidth = pattern |> List.sumBy minSize
+                                if patternMinWidth > 0.0 then
+                                    // How many repetitions fit? n*min + (n-1)*gap <= avail
+                                    let n = max 1 (int (floor ((avail + gap) / (patternMinWidth + gap))))
+                                    for _ in 1..n do
+                                        for p in pattern do result.Add(p)
+                                else
+                                    // No fixed minimum, default to 1 repetition
+                                    for p in pattern do result.Add(p)
+                            | other -> result.Add(other)
+                        result |> Seq.toList
+
+                    let colTracks = expandAutoRepeat rawColTracks childAvailWidth gap
 
                     // Default to auto-placement if no explicit tracks
                     let numCols =
@@ -1365,7 +1393,7 @@ let rec layoutIncremental
                     let numRows = if rowTracks.IsEmpty then childList.Length else rowTracks.Length
 
                     // Calculate column widths
-                    let resolveTrackSize (track: Style.GridTrackSize) (available: float) (frTotal: float) (frUnit: float) : float =
+                    let rec resolveTrackSize (track: Style.GridTrackSize) (available: float) (frTotal: float) (frUnit: float) : float =
                         match track with
                         | Style.GridAuto -> 0.0  // Will be sized by content
                         | Style.GridFr f -> f * frUnit
@@ -1373,6 +1401,11 @@ let rec layoutIncremental
                         | Style.GridPercent pct -> available * pct / 100.0
                         | Style.GridMinContent -> 0.0  // TODO: measure content
                         | Style.GridMaxContent -> available  // TODO: measure content
+                        | Style.GridMinMax(minT, maxT) ->
+                            let minV = resolveTrackSize minT available frTotal frUnit
+                            let maxV = resolveTrackSize maxT available frTotal frUnit
+                            max minV maxV
+                        | Style.GridAutoFill _ | Style.GridAutoFit _ -> 0.0  // already expanded
 
                     let columnWidths =
                         if useSubgridColumns then
@@ -1380,11 +1413,16 @@ let rec layoutIncremental
                             parentGridColumns.Value
                         else
                             // Calculate total fr units in columns
-                            let colFrTotal = colTracks |> List.sumBy (function Style.GridFr f -> f | _ -> 0.0)
-                            let colFixedTotal = colTracks |> List.sumBy (function
+                            // For minmax(min, 1fr): treat as fr for distribution, clamp to min afterward
+                            let rec trackFr = function Style.GridFr f -> f | Style.GridMinMax(_, maxT) -> trackFr maxT | _ -> 0.0
+                            let rec trackFixed avail = function
                                 | Style.GridPx px -> px
-                                | Style.GridPercent pct -> childAvailWidth * pct / 100.0
-                                | _ -> 0.0)
+                                | Style.GridPercent pct -> avail * pct / 100.0
+                                | Style.GridMinMax(_, maxT) when trackFr maxT > 0.0 -> 0.0  // fr-max: no fixed reservation
+                                | Style.GridMinMax(minT, _) -> trackFixed avail minT
+                                | _ -> 0.0
+                            let colFrTotal = colTracks |> List.sumBy trackFr
+                            let colFixedTotal = colTracks |> List.sumBy (trackFixed childAvailWidth)
                             let colGapsTotal' = gap * float (max 0 (numCols - 1))
                             let colFrSpace = max 0.0 (childAvailWidth - colFixedTotal - colGapsTotal')
                             let colFrUnit = if colFrTotal > 0.0 then colFrSpace / colFrTotal else 0.0

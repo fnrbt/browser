@@ -4289,7 +4289,9 @@ Object.defineProperty(__bridgeNodeProto, "innerHTML", {{
     }}
     return out;
   }},
-  set: function(value) {{ $bridge_setInnerHTML(this.__h, value); }}
+  set: function(value) {{
+    $bridge_setInnerHTML(this.__h, value);
+  }}
 }});
 Object.defineProperty(__bridgeNodeProto, "nextSibling", {{
   get: function() {{ return bridgeWrapNode($bridge_nextSibling(this.__h), __bridgeNodeProto); }}

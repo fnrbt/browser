@@ -2110,6 +2110,62 @@ let private testSubgridRowsParsing () =
     )
 
 // =============================================================================
+// Grid auto-fill / auto-fit
+// =============================================================================
+
+let private testGridAutoFillMinmax () =
+    test "grid auto-fill: repeat(auto-fill, minmax(100px, 1fr))" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; }
+            .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(100px, 1fr)); gap: 10px; }
+        </style></head><body>
+            <div class="grid">
+                <div class="a">A</div>
+                <div class="b">B</div>
+                <div class="c">C</div>
+                <div class="d">D</div>
+                <div class="e">E</div>
+            </div>
+        </body></html>"""
+        // At 500px width: (500 + 10) / (100 + 10) = 4.6 → 4 columns
+        let root = layoutFor html 500.0
+        let a = findBoxByTag "div" 1 root
+        let b = findBoxByTag "div" 2 root
+        match a, b with
+        | Some a, Some b ->
+            // With 4 columns at 500px: each col = (500 - 3*10) / 4 = 117.5px
+            let colWidth = (500.0 - 30.0) / 4.0
+            let aOk = abs(a.width - colWidth) < 3.0
+            let bSameRow = abs(b.y - a.y) < 2.0  // B should be on same row as A
+            let passed = aOk && bSameRow
+            passed, sprintf "a.w=%.1f (expect ~%.1f) b.y=%.1f a.y=%.1f sameRow=%b" a.width colWidth b.y a.y bSameRow
+        | _ -> false, "Could not find child layout boxes"
+    )
+
+let private testGridAutoFillNarrow () =
+    test "grid auto-fill: 200px min in 250px container → 1 column" (fun () ->
+        let html = """<html><head><style>
+            body { margin: 0; }
+            .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); }
+        </style></head><body>
+            <div class="grid">
+                <div class="a">A</div>
+                <div class="b">B</div>
+            </div>
+        </body></html>"""
+        let root = layoutFor html 250.0
+        let a = findBoxByTag "div" 1 root
+        let b = findBoxByTag "div" 2 root
+        match a, b with
+        | Some a, Some b ->
+            let aFull = abs(a.width - 250.0) < 2.0  // Single column = full width
+            let bBelow = b.y > a.y + 5.0  // B below A
+            let passed = aFull && bBelow
+            passed, sprintf "a.w=%.1f b.y=%.1f (expect 250, below a)" a.width b.y
+        | _ -> false, "Could not find child layout boxes"
+    )
+
+// =============================================================================
 // @import
 // =============================================================================
 
@@ -3188,6 +3244,11 @@ let runAll () =
     printfn "--- Subgrid Rows ---"
     testSubgridRowsParsing()
     testSubgridRowsInherited()
+
+    printfn ""
+    printfn "--- Grid auto-fill ---"
+    testGridAutoFillMinmax()
+    testGridAutoFillNarrow()
 
     printfn ""
     printfn "--- @import ---"

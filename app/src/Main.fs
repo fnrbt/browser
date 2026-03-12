@@ -6,6 +6,7 @@ let main argv =
         let simPassed = App.Sim.SimTests.runAll()
         let chromePassed = App.Sim.ChromeTests.runAll()
         let storagePassed = Storage.StorageTests.runAll()
-        if simPassed && chromePassed && storagePassed then 0 else 1
+        let jsRtPassed = App.Sim.JsRuntimeTests.runAll()
+        if simPassed && chromePassed && storagePassed && jsRtPassed then 0 else 1
     else
         App.BrowserApp.run argv

@@ -21,6 +21,9 @@ type GridTrackSize =
     | GridPercent of float   // Percentage
     | GridMinContent
     | GridMaxContent
+    | GridMinMax of GridTrackSize * GridTrackSize  // minmax(min, max)
+    | GridAutoFill of GridTrackSize list           // repeat(auto-fill, tracks) — expanded at layout
+    | GridAutoFit of GridTrackSize list            // repeat(auto-fit, tracks) — expanded at layout
 
 type GridAutoFlow = GridRow | GridColumn | GridRowDense | GridColumnDense
 

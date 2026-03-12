@@ -30,6 +30,8 @@
     <Compile Include="src/BrowserApp.fs" />
     <!-- Chrome feature tests (needs BrowserApp types) -->
     <Compile Include="src/Sim/ChromeTests.fs" />
+    <!-- JS runtime regression tests -->
+    <Compile Include="src/Sim/JsRuntimeTests.fs" />
     <!-- Entry point -->
     <Compile Include="src/Main.fs" />
   </ItemGroup>
