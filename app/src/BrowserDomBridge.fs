@@ -2978,6 +2978,8 @@ let private moduleFetcher (url: string) : string =
 let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (string * bool * string) list) (storage: Storage.StorageEngine.StorageEngine option) (origin: string option) (pageUrl: string option) : PageJsBridge option =
     if scripts.IsEmpty then None
     else
+        // Wire up dynamic import fetcher so import() expressions can fetch modules
+        Js.Compile.Compile.dynamicImportFetcher <- Some moduleFetcher
         let region = Browser.SharedMemory.create Browser.SharedMemory.DEFAULT_RING_SIZE
         let handles = Browser.NativeBridge.HandleTable()
         handles.AllocateTree mutableRoot
@@ -8703,6 +8705,21 @@ try {{
                     let twuAbort = Js.IR.LowCodeGen.getThrowWithUnwindTookAbort()
                     let tePropHash = Js.IR.LowCodeGen.getTypeErrorPropHash()
                     eprintfn "[post-script#%d] twu=%d twuVal=0x%X twuSite=%d teUndef=0x%X chain=0x%X abort=%d diagRaw=%d diagManaged=%d icAbort=%d propHash=0x%X" i twuCount (uint64 twuValue) twuSiteId (uint64 teUndefCtx) (uint64 twuChain) twuAbort diagCountRaw diagCount abortCount (uint64 tePropHash)
+                    // Look up the function/IC that caused the last TypeError
+                    if diagCountRaw > 0L then
+                        let teRetAddr = Js.IR.LowCodeGen.getTypeErrorRetAddr()
+                        match Js.IR.LowCodeGen.findLabelForAddressHook with
+                        | Some hook ->
+                            match hook teRetAddr with
+                            | Some (label, _, _, delta) -> eprintfn "[post-script#%d] TypeError IC: '%s'+%d" i label delta
+                            | None -> eprintfn "[post-script#%d] TypeError retAddr=0x%X (no IC label)" i (uint64 teRetAddr)
+                        | None -> ()
+                        match Js.IR.LowCodeGen.findFuncLabelForAddressHook with
+                        | Some hook ->
+                            match hook teRetAddr with
+                            | Some (func, _, _, _) -> eprintfn "[post-script#%d] TypeError in function: '%s'" i func
+                            | None -> eprintfn "[post-script#%d] TypeError retAddr=0x%X (no func label)" i (uint64 teRetAddr)
+                        | None -> ()
                     flushAndCollectConsole() |> ignore
                     Browser.NativeBridge.processMessages region handles |> ignore
                     // Sweep async completions + drain via __Tick(), loop until quiescent.

@@ -116,6 +116,26 @@ let runAll () =
         "'a1b2c'.split(/([0-9])/).join(',')"
         "a,1,b,2,c"
 
+    printfn ""
+    printfn "--- var hoisting (declaration without initializer) ---"
+
+    // Regression: var x; without initializer was overwriting previously assigned value
+    test "var without init doesn't clobber assignment"
+        "function f() { q = 42; var q; return q; } f()"
+        "42"
+
+    test "var without init in ternary pattern"
+        "function f() { typeof Date == 'function' ? (q = Date) : 0; var q; return typeof q; } f()"
+        "function"
+
+    test "multiple var without init"
+        "function f() { a = 1; b = 2; c = a + b; var a, b, c; return c; } f()"
+        "3"
+
+    test "var with init still works"
+        "function f() { var x = 10; return x; } f()"
+        "10"
+
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length
     let failed = results |> List.filter (fun r -> not r.Passed) |> List.length
