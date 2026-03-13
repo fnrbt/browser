@@ -6564,7 +6564,27 @@ __bridgeDocumentProto.contains = function(other) {{
 }};
 __bridgeDocumentProto.implementation = {{
   createHTMLDocument: function(title) {{
-    return document;
+    var newBody = document.createElement("body");
+    var newHead = document.createElement("head");
+    var newHtml = document.createElement("html");
+    newHtml.appendChild(newHead);
+    newHtml.appendChild(newBody);
+    var newDoc = {{
+      body: newBody,
+      head: newHead,
+      documentElement: newHtml,
+      createElement: function(tag) {{ return document.createElement(tag); }},
+      createElementNS: function(ns, tag) {{ return document.createElement(tag); }},
+      createTextNode: function(t) {{ return document.createTextNode(t); }},
+      createComment: function(t) {{ return document.createComment(t); }},
+      createDocumentFragment: function() {{ return document.createDocumentFragment(); }},
+      getElementById: function(id) {{ return null; }},
+      querySelector: function(sel) {{ return null; }},
+      querySelectorAll: function(sel) {{ return []; }},
+      implementation: document.implementation
+    }};
+    newDoc.defaultView = {{}};
+    return newDoc;
   }}
 }};
 Object.defineProperty(__bridgeDocumentProto, "forms", {{
