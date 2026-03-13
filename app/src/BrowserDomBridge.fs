@@ -163,6 +163,7 @@ let clearDomBridgeHandlers () =
     Js.Compile.Compile.setDomCreateTextNodeHandler None
     Js.Compile.Compile.setDomCreateCommentHandler None
     Js.Compile.Compile.setDomCreateDocumentFragmentHandler None
+    Js.Compile.Compile.setDomCreateShadowRootHandler None
     Js.Compile.Compile.setDomAppendChildHandler None
     Js.Compile.Compile.setDomRemoveChildHandler None
     Js.Compile.Compile.setDomInsertBeforeHandler None
@@ -3068,6 +3069,13 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
             let node = Browser.MutableDom.createElement handles.Factory "#fragment" []
             handles.Allocate(node)
 
+        let createShadowRootHandle (hostHandle: int) (mode: string) : int =
+            match handles.TryGetNode(hostHandle) with
+            | Some host ->
+                let sr = Browser.MutableDom.createShadowRoot handles.Factory host mode
+                handles.Allocate(sr)
+            | None -> 0
+
         let appendChildByHandle (parentHandle: int) (childHandle: int) : bool =
             let payload = Array.zeroCreate<byte> 8
             System.BitConverter.GetBytes(parentHandle).CopyTo(payload, 0)
@@ -3382,6 +3390,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
         Js.Compile.Compile.setDomCreateTextNodeHandler (Some createTextNodeHandle)
         Js.Compile.Compile.setDomCreateCommentHandler (Some createCommentHandle)
         Js.Compile.Compile.setDomCreateDocumentFragmentHandler (Some createDocumentFragmentHandle)
+        Js.Compile.Compile.setDomCreateShadowRootHandler (Some createShadowRootHandle)
         Js.Compile.Compile.setDomAppendChildHandler (Some appendChildByHandle)
         Js.Compile.Compile.setDomRemoveChildHandler (Some removeChildByHandle)
         Js.Compile.Compile.setDomInsertBeforeHandler (Some insertBeforeByHandle)
@@ -4573,10 +4582,33 @@ var __bridgeElementProto = {{
     return {{ left: x, top: y, right: x + w, bottom: y + ht, width: w, height: ht, x: x, y: y }};
   }},
   attachShadow: function(_init) {{
-    return {{ host: this, mode: (_init && _init.mode) || "open", innerHTML: "" }};
+    var mode = (_init && _init.mode) || "open";
+    var shadowHandle = $bridge_createShadowRoot(this.__h, mode);
+    if (!shadowHandle || shadowHandle <= 0) {{
+      return {{ host: this, mode: mode, innerHTML: "" }};
+    }}
+    var shadow = bridgeWrapNode(shadowHandle, __bridgeNodeProto);
+    shadow.host = this;
+    shadow.mode = mode;
+    shadow.appendChild = __bridgeNodeProto.appendChild;
+    shadow.removeChild = __bridgeNodeProto.removeChild;
+    shadow.insertBefore = __bridgeNodeProto.insertBefore;
+    shadow.querySelector = __bridgeNodeProto.querySelector;
+    shadow.querySelectorAll = __bridgeNodeProto.querySelectorAll;
+    shadow.getElementById = function(id) {{ return document.getElementById(id); }};
+    Object.defineProperty(shadow, "innerHTML", {{
+      get: function() {{ return ""; }},
+      set: function(html) {{ $bridge_setInnerHTML(shadow.__h, html); }}
+    }});
+    if (mode === "open") this.__shadowRoot = shadow;
+    return shadow;
   }}
 }};
 __bridgeElementProto.__proto__ = __bridgeNodeProto;
+Object.defineProperty(__bridgeElementProto, "shadowRoot", {{
+  get: function() {{ return this.__shadowRoot || null; }},
+  configurable: true
+}});
 Object.defineProperty(__bridgeElementProto, "id", {{
   get: function() {{
     var v = $bridge_getAttribute(this.__h, "id");

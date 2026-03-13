@@ -763,12 +763,12 @@ let rec layoutIncremental
         let elem =
             if isComment then Unchecked.defaultof<Dom.Element>
             else toShallowElement node
-        let childCount = node.children.Length
+        let childCount = (MutableDom.effectiveChildren node).Length
         let isRoot = ancestors.IsEmpty && siblingCtx.IsNone
         let rec hasAnyFocusedDescendant (n: DomNode) =
             if n.interactiveState.IsFocused then true
-            else n.children |> List.exists hasAnyFocusedDescendant
-        let hasFocusedDesc = node.children |> List.exists hasAnyFocusedDescendant
+            else (MutableDom.effectiveChildren n) |> List.exists hasAnyFocusedDescendant
+        let hasFocusedDesc = (MutableDom.effectiveChildren node) |> List.exists hasAnyFocusedDescendant
         let matchCtx = Some {
             Cascade.Ancestors = ancestors
             Cascade.PrecedingSiblings = precedingSiblings
@@ -925,7 +925,8 @@ let rec layoutIncremental
             // Layout children incrementally (each child may hit its own cache)
             let mutable cache = cache
             let childBoxes = ResizeArray<MLayoutBox>()
-            let totalChildren = node.children.Length
+            let nodeChildren = MutableDom.effectiveChildren node
+            let totalChildren = nodeChildren.Length
 
             // Precompute tag names and type counts for nth-of-type selectors
             let getTagName (n: MutableDom.DomNode) =
@@ -933,7 +934,7 @@ let rec layoutIncremental
                 | MutableDom.ElementNode (t, _, _, _) -> t
                 | MutableDom.TextNode _ -> "#text"
                 | MutableDom.CommentNode _ -> "#comment"
-            let childTags = node.children |> List.map getTagName
+            let childTags = nodeChildren |> List.map getTagName
             let tagCounts =
                 childTags
                 |> List.fold (fun acc t ->
@@ -946,14 +947,14 @@ let rec layoutIncremental
 
             // Count element-only children for nth-child (CSS nth-child ignores text/comment nodes)
             let totalElementChildren =
-                node.children |> List.sumBy (fun c ->
+                nodeChildren |> List.sumBy (fun c ->
                     match c.kind with MutableDom.ElementNode _ -> 1 | _ -> 0)
 
             let mutable typeIndexMap = Map.empty<string, int>
             let mutable prevSiblings : Dom.Element list = []
             let mutable elementIdx = 0
 
-            for (idx, child) in node.children |> List.indexed do
+            for (idx, child) in nodeChildren |> List.indexed do
                 let childTag = childTags.[idx]
                 let isElement = childTag <> "#text" && childTag <> "#comment"
                 let typeIdx = typeIndexMap |> Map.tryFind childTag |> Option.defaultValue 0
@@ -1172,13 +1173,13 @@ let rec layoutIncremental
                     let laidOutLines =
                         if isRow && childAvailWidth > 50000.0 then
                             let boxToChildIdx = System.Collections.Generic.Dictionary<int, int>()
-                            for idx = 0 to min (childBoxes.Count - 1) (node.children.Length - 1) do
+                            for idx = 0 to min (childBoxes.Count - 1) (nodeChildren.Length - 1) do
                                 boxToChildIdx.[childBoxes.[idx].nodeId] <- idx
                             laidOutLines |> List.map (fun (items, crossSize) ->
                                 let newItems = items |> List.map (fun (box, mainSize) ->
                                     match boxToChildIdx.TryGetValue(box.nodeId) with
-                                    | true, idx when idx < node.children.Length ->
-                                        let domChild = node.children.[idx]
+                                    | true, idx when idx < nodeChildren.Length ->
+                                        let domChild = nodeChildren.[idx]
                                         let childAncestors = elem :: ancestors
                                         let (newBox, nc) = layoutIncremental domChild mainSize computedMap stylesheet ctx cache stats None indexed styleCache childAncestors []
                                         cache <- nc
@@ -1485,7 +1486,7 @@ let rec layoutIncremental
 
                                 // Find DOM child by nodeId (idx doesn't map after whitespace filtering)
                                 let childNode =
-                                    node.children |> List.find (fun c -> c.id = childBox.nodeId)
+                                    nodeChildren |> List.find (fun c -> c.id = childBox.nodeId)
                                 let childAncestors = elem :: ancestors
                                 let (reLayouted, newCache') =
                                     layoutIncremental childNode spanWidth computedMap stylesheet ctx cache stats siblingCtx indexed styleCache childAncestors precedingSiblings
@@ -1574,7 +1575,7 @@ let rec layoutIncremental
                         // Re-layout child if grid cell width differs from initial layout width
                         let childBox =
                             if abs (spanWidth - childBox.width) > 1.0 then
-                                let childNode = node.children |> List.find (fun c -> c.id = childBox.nodeId)
+                                let childNode = nodeChildren |> List.find (fun c -> c.id = childBox.nodeId)
                                 // Must include current element in ancestors so descendant selectors
                                 // (e.g. .grid-areas .sidebar) match during re-layout
                                 let childAncestors = elem :: ancestors
@@ -1645,7 +1646,7 @@ let rec layoutIncremental
                                     let prevParentGap = parentGridGap
                                     parentGridRows <- Some slicedRows
                                     parentGridGap <- gap
-                                    let childNode = node.children |> List.find (fun c -> c.id = childBox.nodeId)
+                                    let childNode = nodeChildren |> List.find (fun c -> c.id = childBox.nodeId)
                                     let (reLayouted, newCache') =
                                         layoutIncremental childNode item.width computedMap stylesheet ctx cache stats siblingCtx indexed styleCache ancestors precedingSiblings
                                     cache <- newCache'
@@ -2268,7 +2269,7 @@ let rec layoutIncremental
                             childList |> List.mapi (fun idx child ->
                                 if child.tag = "text" then child  // text nodes don't re-layout
                                 else
-                                    match node.children |> List.tryFind (fun c -> c.id = child.nodeId) with
+                                    match nodeChildren |> List.tryFind (fun c -> c.id = child.nodeId) with
                                     | Some childNode ->
                                         let (reChild, newCache') =
                                             layoutIncremental childNode colWidth computedMap stylesheet ctx cache stats siblingCtx indexed styleCache ancestors precedingSiblings

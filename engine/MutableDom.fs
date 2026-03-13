@@ -35,6 +35,8 @@ type DomNode = {
     mutable subtreeDirty: bool
     /// Interactive state for :hover, :focus, :active
     mutable interactiveState: InteractiveState
+    /// Shadow root attached to this element (if any)
+    mutable shadowRoot: DomNode option
 }
 
 // --- Dirty tracking ---
@@ -82,7 +84,8 @@ let createText (f: NodeFactory) (text: string) : DomNode =
       parent = None
       dirty = true
       subtreeDirty = true
-      interactiveState = { IsHovered = false; IsFocused = false; IsActive = false } }
+      interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
+      shadowRoot = None }
 
 let createElement (f: NodeFactory) (tag: string) (attrs: (string * string) list) : DomNode =
     { id = allocId f
@@ -91,7 +94,8 @@ let createElement (f: NodeFactory) (tag: string) (attrs: (string * string) list)
       parent = None
       dirty = true
       subtreeDirty = true
-      interactiveState = { IsHovered = false; IsFocused = false; IsActive = false } }
+      interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
+      shadowRoot = None }
 
 let createComment (f: NodeFactory) (text: string) : DomNode =
     { id = allocId f
@@ -100,7 +104,27 @@ let createComment (f: NodeFactory) (text: string) : DomNode =
       parent = None
       dirty = true
       subtreeDirty = true
-      interactiveState = { IsHovered = false; IsFocused = false; IsActive = false } }
+      interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
+      shadowRoot = None }
+
+let createShadowRoot (f: NodeFactory) (host: DomNode) (mode: string) : DomNode =
+    let sr = { id = allocId f
+               kind = ElementNode ("#shadow-root", Map.ofList [("mode", mode)], Map.empty, [])
+               children = []
+               parent = Some host
+               dirty = true
+               subtreeDirty = true
+               interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
+               shadowRoot = None }
+    host.shadowRoot <- Some sr
+    markDirty host
+    sr
+
+/// Get effective children for layout (shadow root children if shadow DOM attached)
+let effectiveChildren (node: DomNode) =
+    match node.shadowRoot with
+    | Some sr -> sr.children
+    | None -> node.children
 
 // --- Mutations ---
 
