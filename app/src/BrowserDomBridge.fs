@@ -8678,6 +8678,12 @@ window.Blob = Blob;
 window.File = File;
 window.FileReader = FileReader;
 
+// Dynamic import: wraps $dynamic_import builtin in a Promise for await support
+var __dynamicImport = function(specifier) {{
+    var ns = $dynamic_import(specifier);
+    return Promise.resolve(ns);
+}};
+
 // Drain any pending IDB/postMessage work from prelude setup
 try {{ __Tick(); }} catch (_eTick) {{}}
 
