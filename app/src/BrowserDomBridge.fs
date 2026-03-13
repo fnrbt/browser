@@ -4069,11 +4069,15 @@ var __bridgeNodeProto = {{
   appendChild: function(child) {{
     if (!child || !child.__h) return child;
     $bridge_appendChild(this.__h, child.__h);
+    __mutNotify("childList", this, {{added: [child]}});
+    if (child.__ceUp && typeof child.connectedCallback === "function") try {{ child.connectedCallback(); }} catch(_e) {{}}
     return child;
   }},
   removeChild: function(child) {{
     if (!child || !child.__h) return child;
     $bridge_removeChild(this.__h, child.__h);
+    __mutNotify("childList", this, {{removed: [child]}});
+    if (child.__ceUp && typeof child.disconnectedCallback === "function") try {{ child.disconnectedCallback(); }} catch(_e) {{}}
     return child;
   }},
   insertBefore: function(newChild, refChild) {{
@@ -4083,11 +4087,16 @@ var __bridgeNodeProto = {{
     }} else {{
       $bridge_insertBefore(this.__h, newChild.__h, refChild.__h);
     }}
+    __mutNotify("childList", this, {{added: [newChild]}});
+    if (newChild.__ceUp && typeof newChild.connectedCallback === "function") try {{ newChild.connectedCallback(); }} catch(_e) {{}}
     return newChild;
   }},
   replaceChild: function(newChild, oldChild) {{
     if (!newChild || !newChild.__h || !oldChild || !oldChild.__h) return oldChild;
     $bridge_replaceChild(this.__h, newChild.__h, oldChild.__h);
+    __mutNotify("childList", this, {{added: [newChild], removed: [oldChild]}});
+    if (oldChild.__ceUp && typeof oldChild.disconnectedCallback === "function") try {{ oldChild.disconnectedCallback(); }} catch(_e) {{}}
+    if (newChild.__ceUp && typeof newChild.connectedCallback === "function") try {{ newChild.connectedCallback(); }} catch(_e) {{}}
     return oldChild;
   }},
   contains: function(other) {{
@@ -4346,7 +4355,11 @@ Object.defineProperty(__bridgeNodeProto, "nodeValue", {{
   }},
   set: function(value) {{
     var nt = this.getNodeType();
-    if (nt === 3 || nt === 8) $bridge_setTextContent(this.__h, value == null ? "" : "" + value);
+    if (nt === 3 || nt === 8) {{
+      var oldVal = (__mutObservers.length > 0) ? $bridge_getTextContent(this.__h) : null;
+      $bridge_setTextContent(this.__h, value == null ? "" : "" + value);
+      __mutNotify("characterData", this, {{oldVal: oldVal}});
+    }}
   }}
 }});
 Object.defineProperty(__bridgeNodeProto, "baseURI", {{
@@ -4367,7 +4380,14 @@ __bridgeNodeProto.isDefaultNamespace = function(_ns) {{ return true; }};
 //@@SECTION@@
 var __bridgeElementProto = {{
   setAttribute: function(name, value) {{
-    return $bridge_setAttribute(this.__h, name, value);
+    var oldVal = (__mutObservers.length > 0) ? $bridge_getAttribute(this.__h, name) : null;
+    $bridge_setAttribute(this.__h, name, value);
+    __mutNotify("attributes", this, {{attrName: name, oldVal: oldVal}});
+    if (this.__ceUp && typeof this.attributeChangedCallback === "function") {{
+      var entry = __ceRegistry && __ceRegistry[this.tagName ? this.tagName.toLowerCase() : ""];
+      if (entry && entry.observedAttrs && entry.observedAttrs.indexOf(name) >= 0)
+        try {{ this.attributeChangedCallback(name, oldVal, "" + value); }} catch(_e) {{}}
+    }}
   }},
   getAttribute: function(name) {{
     return $bridge_getAttribute(this.__h, name);
@@ -4382,7 +4402,14 @@ var __bridgeElementProto = {{
     return $bridge_getClassName(this.__h);
   }},
   removeAttribute: function(name) {{
-    return $bridge_removeAttribute(this.__h, name);
+    var oldVal = (__mutObservers.length > 0) ? $bridge_getAttribute(this.__h, name) : null;
+    $bridge_removeAttribute(this.__h, name);
+    __mutNotify("attributes", this, {{attrName: name, oldVal: oldVal}});
+    if (this.__ceUp && typeof this.attributeChangedCallback === "function") {{
+      var entry = __ceRegistry && __ceRegistry[this.tagName ? this.tagName.toLowerCase() : ""];
+      if (entry && entry.observedAttrs && entry.observedAttrs.indexOf(name) >= 0)
+        try {{ this.attributeChangedCallback(name, oldVal, null); }} catch(_e) {{}}
+    }}
   }},
   getAttributeNames: function() {{
     var names = $bridge_getAttributeNames(this.__h);
@@ -6419,7 +6446,10 @@ var __bridgeDocumentProto = {{
     return bridgeWrapHandleArray($bridge_queryByTag(0, tagName));
   }},
   createElement: function(tag) {{
-    return bridgeWrapNode($bridge_createElement(tag), bridgeProtoForTag(tag));
+    var el = bridgeWrapNode($bridge_createElement(tag), bridgeProtoForTag(tag));
+    var ceName = tag ? tag.toLowerCase() : "";
+    if (__ceRegistry[ceName]) __ceUpgrade(el, ceName);
+    return el;
   }},
   createElementNS: function(namespaceUri, qualifiedName) {{
     return this.createElement(qualifiedName);
@@ -7264,11 +7294,136 @@ window.matchMedia = function(_query) {{
   }};
   return mql;
 }};
-window.MutationObserver = function MutationObserver(_callback) {{
-  this.observe = function(_target, _options) {{}};
-  this.disconnect = function() {{}};
-  this.takeRecords = function() {{ return []; }};
+var __mutObservers = [];
+var __mutPending = false;
+function MutationObserver(callback) {{
+  this._cb = callback;
+  this._obs = [];
+  this._recs = [];
+}}
+MutationObserver.prototype.observe = function(target, options) {{
+  if (!target || !target.__h) return;
+  for (var i = 0; i < this._obs.length; i++) {{
+    if (this._obs[i].target === target) {{ this._obs.splice(i, 1); break; }}
+  }}
+  this._obs.push({{target: target, options: options || {{}}}});
+  if (__mutObservers.indexOf(this) === -1) __mutObservers.push(this);
 }};
+MutationObserver.prototype.disconnect = function() {{
+  this._obs = [];
+  this._recs = [];
+  var idx = __mutObservers.indexOf(this);
+  if (idx >= 0) __mutObservers.splice(idx, 1);
+}};
+MutationObserver.prototype.takeRecords = function() {{
+  var r = this._recs; this._recs = []; return r;
+}};
+function __mutRecord(type, target, opts) {{
+  return {{
+    type: type, target: target,
+    addedNodes: opts.added || [], removedNodes: opts.removed || [],
+    previousSibling: opts.prevSib || null, nextSibling: opts.nextSib || null,
+    attributeName: opts.attrName || null, attributeNamespace: null,
+    oldValue: opts.oldVal !== undefined ? opts.oldVal : null
+  }};
+}}
+function __mutNotify(type, target, opts) {{
+  if (__mutObservers.length === 0) return;
+  for (var i = 0; i < __mutObservers.length; i++) {{
+    var obs = __mutObservers[i];
+    for (var j = 0; j < obs._obs.length; j++) {{
+      var e = obs._obs[j], match = false;
+      if (e.target === target) match = true;
+      if (!match && e.options.subtree) {{
+        var p = target.parentNode;
+        while (p) {{ if (p === e.target) {{ match = true; break; }} p = p.parentNode; }}
+      }}
+      if (!match) continue;
+      if (type === "childList" && e.options.childList) {{
+        obs._recs.push(__mutRecord(type, target, opts));
+      }} else if (type === "attributes" && e.options.attributes) {{
+        if (e.options.attributeFilter) {{
+          if (e.options.attributeFilter.indexOf(opts.attrName) >= 0)
+            obs._recs.push(__mutRecord(type, target, opts));
+        }} else {{
+          obs._recs.push(__mutRecord(type, target, opts));
+        }}
+      }} else if (type === "characterData" && e.options.characterData) {{
+        obs._recs.push(__mutRecord(type, target, opts));
+      }}
+    }}
+  }}
+  if (!__mutPending) {{
+    __mutPending = true;
+    queueMicrotask(function() {{
+      __mutPending = false;
+      for (var k = 0; k < __mutObservers.length; k++) {{
+        var o = __mutObservers[k];
+        if (o._recs.length > 0) {{
+          var recs = o._recs; o._recs = [];
+          try {{ o._cb(recs, o); }} catch(_e) {{}}
+        }}
+      }}
+    }});
+  }}
+}}
+window.MutationObserver = MutationObserver;
+// --- Custom Elements ---
+var __ceRegistry = {{}};
+var __ceWhenDef = {{}};
+function __ceUpgrade(el, name) {{
+  if (el.__ceUp) return;
+  el.__ceUp = true;
+  var entry = __ceRegistry[name];
+  if (!entry) return;
+  var proto = entry.ctor.prototype;
+  if (proto) {{
+    var keys = Object.getOwnPropertyNames(proto);
+    for (var i = 0; i < keys.length; i++) {{
+      if (keys[i] !== "constructor") {{
+        var d = Object.getOwnPropertyDescriptor(proto, keys[i]);
+        if (d) Object.defineProperty(el, keys[i], d);
+      }}
+    }}
+  }}
+  try {{ entry.ctor.call(el); }} catch(_e) {{}}
+  if (el.parentNode && typeof el.connectedCallback === "function") {{
+    try {{ el.connectedCallback(); }} catch(_e2) {{}}
+  }}
+}}
+window.customElements = {{
+  define: function(name, ctor, options) {{
+    if (typeof name !== "string" || name.indexOf("-") === -1)
+      throw new SyntaxError("Invalid custom element name");
+    name = name.toLowerCase();
+    if (__ceRegistry[name]) throw new Error("Already defined: " + name);
+    var observed = [];
+    try {{ observed = ctor.observedAttributes || []; }} catch(_e) {{}}
+    __ceRegistry[name] = {{ctor: ctor, observedAttrs: observed}};
+    if (__ceWhenDef[name]) {{
+      var cbs = __ceWhenDef[name]; delete __ceWhenDef[name];
+      for (var i = 0; i < cbs.length; i++) cbs[i](ctor);
+    }}
+    try {{
+      var els = document.querySelectorAll(name);
+      for (var i = 0; i < els.length; i++) __ceUpgrade(els[i], name);
+    }} catch(_e2) {{}}
+  }},
+  get: function(name) {{
+    var e = __ceRegistry[name ? name.toLowerCase() : ""];
+    return e ? e.ctor : undefined;
+  }},
+  whenDefined: function(name) {{
+    name = name ? name.toLowerCase() : "";
+    if (__ceRegistry[name]) return Promise.resolve(__ceRegistry[name].ctor);
+    return new Promise(function(res) {{
+      if (!__ceWhenDef[name]) __ceWhenDef[name] = [];
+      __ceWhenDef[name].push(res);
+    }});
+  }}
+}};
+window.HTMLElement = function HTMLElement() {{}};
+window.HTMLElement.prototype = __bridgeElementProto;
 window.ResizeObserver = function ResizeObserver(_callback) {{
   var cb = _callback;
   var targets = [];
@@ -7864,6 +8019,8 @@ var btoa = window.btoa;
 var MutationObserver = window.MutationObserver;
 var ResizeObserver = window.ResizeObserver;
 var IntersectionObserver = window.IntersectionObserver;
+var customElements = window.customElements;
+var HTMLElement = window.HTMLElement;
 var performance = window.performance;
 var crypto = window.crypto;
 var structuredClone = window.structuredClone;
