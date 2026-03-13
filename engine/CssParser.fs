@@ -95,6 +95,7 @@ type PseudoClass =
     | Indeterminate                    // :indeterminate - matches indeterminate checkboxes/radios/progress
     | Target                           // :target - matches element with ID matching URL fragment
     | FocusVisible                     // :focus-visible - matches focused elements via keyboard navigation
+    | Host                             // :host - matches shadow host element from within shadow DOM
 
 and SimpleSelector =
     | SElement of string
@@ -1511,6 +1512,7 @@ and private parsePseudoClass name =
     | "indeterminate" -> Indeterminate
     | "target" -> Target
     | "focus-visible" -> FocusVisible
+    | "host" -> Host
     | _ -> failwith (sprintf "Unknown pseudo-class: %s" name)
 
 /// Parse a simple selector for :not() argument

@@ -792,6 +792,60 @@ let rec layoutIncremental
                     // Standard path: full cascade
                     Cascade.computeElementStyleResolved ctxWithContaining stylesheet elem parentComputed (Some node.interactiveState) siblingCtx matchCtx
 
+        // Apply :host styles from shadow stylesheet if this element has a shadow root
+        let (style, computedMap) =
+            match node.shadowRoot with
+            | Some sr ->
+                // Get or build shadow stylesheet
+                let shadowSheet =
+                    match sr.shadowStyles with
+                    | Some cached -> cached :?> StyleSheet
+                    | None ->
+                        let cssTexts =
+                            sr.children |> List.choose (fun child ->
+                                match child.kind with
+                                | MutableDom.ElementNode ("style", _, _, _) ->
+                                    let text =
+                                        child.children |> List.choose (fun tc ->
+                                            match tc.kind with
+                                            | MutableDom.TextNode t -> Some t
+                                            | _ -> None)
+                                        |> String.concat ""
+                                    if text.Length > 0 then Some text else None
+                                | _ -> None)
+                        let sheet = cssTexts |> List.collect (fun css -> CssParser.parse css)
+                        sr.shadowStyles <- Some (box sheet)
+                        sheet
+                // Extract :host rules and apply their declarations
+                let rec isHostSelector (sel: CssParser.Selector) =
+                    match sel with
+                    | CssParser.WithPseudoClass (_, CssParser.Host) -> true
+                    | CssParser.WithPseudoClass (base', _) -> isHostSelector base'
+                    | _ -> false
+                let hostDecls =
+                    shadowSheet |> List.collect (fun item ->
+                        match item with
+                        | CssParser.NormalRule rule ->
+                            if rule.Selectors |> List.exists isHostSelector then
+                                rule.Declarations
+                            else []
+                        | _ -> [])
+                if hostDecls.IsEmpty then (style, computedMap)
+                else
+                    // Run :host declarations through cascade (expands shorthands)
+                    let hostMatched =
+                        hostDecls |> List.mapi (fun i d ->
+                            { Cascade.Property = d.Property; Cascade.Value = d.Value
+                              Cascade.Specificity = (0, 0, 1, 0); Cascade.Order = i
+                              Cascade.Important = d.Important })
+                    let hostCascaded = Cascade.cascade hostMatched
+                    // Merge :host cascaded values into the computed map (host overrides document defaults)
+                    let mergedCascaded = Map.fold (fun acc k v -> Map.add k v acc) computedMap hostCascaded
+                    let hostComputed = Cascade.computeStyle mergedCascaded parentComputed (Dom.Node.tagName elem) (Some elem)
+                    let hostStyle = Cascade.valueToStyle ctx hostComputed
+                    (hostStyle, hostComputed)
+            | None -> (style, computedMap)
+
         // Apply animation/transition overrides (layout-affecting properties like width/height/margin)
         let style =
             match Map.tryFind node.id animStyleOverrides with
@@ -927,6 +981,38 @@ let rec layoutIncremental
             let childBoxes = ResizeArray<MLayoutBox>()
             let nodeChildren = MutableDom.effectiveChildren node
             let totalChildren = nodeChildren.Length
+
+            // Shadow DOM CSS isolation: if this node has a shadow root,
+            // swap to shadow-scoped stylesheet for children
+            let stylesheet, indexed, styleCache =
+                match node.shadowRoot with
+                | Some sr ->
+                    let shadowSheet =
+                        match sr.shadowStyles with
+                        | Some cached -> cached :?> StyleSheet
+                        | None ->
+                            // Extract <style> content from shadow root children
+                            let cssTexts =
+                                sr.children |> List.choose (fun child ->
+                                    match child.kind with
+                                    | MutableDom.ElementNode ("style", _, _, _) ->
+                                        // Get text content from style element's children
+                                        let text =
+                                            child.children |> List.choose (fun tc ->
+                                                match tc.kind with
+                                                | MutableDom.TextNode t -> Some t
+                                                | _ -> None)
+                                            |> String.concat ""
+                                        if text.Length > 0 then Some text else None
+                                    | _ -> None)
+                            let sheet =
+                                cssTexts
+                                |> List.collect (fun css -> CssParser.parse css)
+                            sr.shadowStyles <- Some (box sheet)
+                            sheet
+                    let shadowIndexed = Cascade.indexStylesheet shadowSheet
+                    (shadowSheet, Some shadowIndexed, Some (Cascade.StyleCache()))
+                | None -> (stylesheet, indexed, styleCache)
 
             // Precompute tag names and type counts for nth-of-type selectors
             let getTagName (n: MutableDom.DomNode) =

@@ -37,6 +37,8 @@ type DomNode = {
     mutable interactiveState: InteractiveState
     /// Shadow root attached to this element (if any)
     mutable shadowRoot: DomNode option
+    /// Shadow-scoped stylesheet (only set on #shadow-root nodes)
+    mutable shadowStyles: obj option
 }
 
 // --- Dirty tracking ---
@@ -85,7 +87,8 @@ let createText (f: NodeFactory) (text: string) : DomNode =
       dirty = true
       subtreeDirty = true
       interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
-      shadowRoot = None }
+      shadowRoot = None
+      shadowStyles = None }
 
 let createElement (f: NodeFactory) (tag: string) (attrs: (string * string) list) : DomNode =
     { id = allocId f
@@ -95,7 +98,8 @@ let createElement (f: NodeFactory) (tag: string) (attrs: (string * string) list)
       dirty = true
       subtreeDirty = true
       interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
-      shadowRoot = None }
+      shadowRoot = None
+      shadowStyles = None }
 
 let createComment (f: NodeFactory) (text: string) : DomNode =
     { id = allocId f
@@ -105,7 +109,8 @@ let createComment (f: NodeFactory) (text: string) : DomNode =
       dirty = true
       subtreeDirty = true
       interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
-      shadowRoot = None }
+      shadowRoot = None
+      shadowStyles = None }
 
 let createShadowRoot (f: NodeFactory) (host: DomNode) (mode: string) : DomNode =
     let sr = { id = allocId f
@@ -115,7 +120,8 @@ let createShadowRoot (f: NodeFactory) (host: DomNode) (mode: string) : DomNode =
                dirty = true
                subtreeDirty = true
                interactiveState = { IsHovered = false; IsFocused = false; IsActive = false }
-               shadowRoot = None }
+               shadowRoot = None
+               shadowStyles = None }
     host.shadowRoot <- Some sr
     markDirty host
     sr
@@ -215,11 +221,13 @@ let appendChild (parent: DomNode) (child: DomNode) =
     // Attach to new parent
     child.parent <- Some parent
     parent.children <- parent.children @ [child]
+    parent.shadowStyles <- None  // Invalidate cached shadow stylesheet if shadow root
     markDirty parent
     markDirty child  // Context changed (new parent = new available width)
 
 let removeChild (parent: DomNode) (child: DomNode) =
     parent.children <- parent.children |> List.filter (fun c -> c.id <> child.id)
+    parent.shadowStyles <- None  // Invalidate cached shadow stylesheet if shadow root
     child.parent <- None
 
     // Clean up event listeners (avoid circular dependency - will be called from Events module)
@@ -274,6 +282,7 @@ let clearChildren (node: DomNode) =
     for child in node.children do
         child.parent <- None
     node.children <- []
+    node.shadowStyles <- None  // Invalidate cached shadow stylesheet
     markDirty node
 
 // --- Query and Event Integration (forward declarations for use from other modules) ---

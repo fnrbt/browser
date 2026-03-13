@@ -407,6 +407,9 @@ let matchesSimpleSelector (elem: Element) (interactiveState: MutableDom.Interact
             isFormElement && (Dom.Node.attr "disabled" elem |> Option.isNone)
         | CssParser.AnyLink ->
             Dom.Node.tagName elem = "a" && (Dom.Node.attr "href" elem |> Option.isSome)
+        | CssParser.Host ->
+            // :host matches the shadow host element; handled via shadow stylesheet context
+            false  // Not matched in simple selector context
         | _ -> false
 
 /// Helper to match nth patterns (used by nth-child, nth-last-child, nth-of-type, nth-last-of-type)
@@ -607,6 +610,10 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
                 match matchCtx with
                 | Some ctx -> ctx.ChildCount = 0
                 | None -> false
+            | CssParser.Host ->
+                // :host matches when styling the shadow host from within shadow stylesheet
+                // This is handled specially during shadow DOM style computation
+                false
     | WithPseudoElement (_, _) ->
         // Pseudo-elements don't match real elements
         // They're handled separately during style tree construction
