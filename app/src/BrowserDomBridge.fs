@@ -658,6 +658,7 @@ type TimerEntry = { Expiry: DateTime; IsInterval: bool; DelayMs: int }
 
 // Mutable state for timers and fetches (referenced by BridgeTabState save/restore and later code)
 let mutable private timerEntries = System.Collections.Generic.Dictionary<int, TimerEntry>()
+let timerEntryCount () = timerEntries.Count
 let mutable private fetchTasks = System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<int * string>>()
 let mutable private completedFetches = System.Collections.Generic.Queue<int * int * string>()
 
