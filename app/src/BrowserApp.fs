@@ -2799,13 +2799,14 @@ let run (argv: string array) =
             performNavigate url
 
             // Optional wait for async events (setTimeout, etc.) before rendering
+            // Default 50ms gives React scheduler etc. time to complete initial render
             let waitMs =
                 match argv |> Array.tryFindIndex (fun a -> a = "--wait") with
                 | Some i when i + 1 < argv.Length ->
                     match System.Int32.TryParse(argv.[i + 1]) with
                     | true, ms -> ms
-                    | _ -> 0
-                | _ -> 0
+                    | _ -> 50
+                | _ -> 50
             if waitMs > 0 then
                 let sw = System.Diagnostics.Stopwatch.StartNew()
                 while sw.ElapsedMilliseconds < int64 waitMs do

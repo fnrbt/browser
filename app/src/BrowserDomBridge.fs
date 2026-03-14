@@ -8723,6 +8723,36 @@ function __postMessageDrain() {{
 
 window.MessageEvent = MessageEvent;
 
+// ---- MessageChannel (used by React 18 scheduler) ----
+function MessagePort() {{
+  this.onmessage = null;
+  this._other = null;
+}}
+MessagePort.prototype.postMessage = function(data) {{
+  var other = this._other;
+  if (other && other.onmessage) {{
+    var handler = other.onmessage;
+    setTimeout(function() {{
+      handler(new MessageEvent("message", {{ data: data }}));
+    }}, 0);
+  }}
+}};
+MessagePort.prototype.start = function() {{}};
+MessagePort.prototype.close = function() {{ this.onmessage = null; }};
+MessagePort.prototype.addEventListener = function(type, fn) {{
+  if (type === "message") this.onmessage = fn;
+}};
+MessagePort.prototype.removeEventListener = function() {{}};
+
+function MessageChannel() {{
+  this.port1 = new MessagePort();
+  this.port2 = new MessagePort();
+  this.port1._other = this.port2;
+  this.port2._other = this.port1;
+}}
+window.MessageChannel = MessageChannel;
+window.MessagePort = MessagePort;
+
 // ---- WebSocket ----
 var __wsRegistry = {{}};
 
