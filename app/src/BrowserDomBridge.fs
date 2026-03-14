@@ -2060,6 +2060,7 @@ let private registerVideoTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
     let domInt = Js.Compile.Compile.domInt
     let domUndefined = Js.Compile.Compile.domUndefined
     let domValueToString = Js.Compile.Compile.domValueToString
+    let reg0 = Js.Compile.Compile.registerDomBuiltin0
     let reg1 = Js.Compile.Compile.registerDomBuiltin1
     let reg2 = Js.Compile.Compile.registerDomBuiltin2
 
@@ -2239,20 +2240,17 @@ let private registerVideoTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
             domInt mseId
         with _ -> domInt 0))
 
-    // $bc_mse_append(mseId, dataStr) → append bytes from string
+    // $bc_mse_append(mseId, dataStr) → append bytes from string (fallback path)
     reg2 jit "bc_mse_append" (Js.Compile.Compile.DomBinaryDelegate(fun mseIdBits dataBits ->
         try
             let jv = Js.Value.Tagged.JsValue.FromBits(int32 mseIdBits)
             let mseId = if jv.IsSmi then jv.ToSmi() else 0
             let s = domValueToString dataBits
-            eprintfn "[vid-mse] append mseId=%d len=%d" mseId s.Length
             match mseBuffers.TryGetValue(mseId) with
             | true, buf ->
                 let bytes = Array.init s.Length (fun i -> byte (int s.[i] &&& 0xFF))
                 Platform.VideoDecode.writeDataBuffer buf bytes 0 bytes.Length
-                // Trigger deferred open on first append (enough data for ffmpeg to probe)
                 if buf.WriteOffset > 0L then
-                    // Find which session uses this mseId and trigger open
                     for kvp in videoSessionByHandle do
                         let sid = kvp.Value
                         match Platform.VideoDecode.getSessionState sid with
@@ -2260,6 +2258,43 @@ let private registerVideoTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
                             Platform.VideoDecode.triggerDeferredOpen sid
                         | _ -> ()
             | _ -> ()
+            domUndefined()
+        with _ -> domUndefined()))
+
+    // MSE byte buffer: accumulates bytes from $bc_mse_push_byte, flushed by $bc_mse_flush
+    let mseByteBuf = ResizeArray<byte>(65536)
+    let mutable mseByteBufId = 0
+
+    // $bc_mse_begin(mseId) → start accumulating bytes for this session
+    reg1 jit "bc_mse_begin" (Js.Compile.Compile.DomUnaryDelegate(fun mseIdBits ->
+        let jv = Js.Value.Tagged.JsValue.FromBits(int32 mseIdBits)
+        mseByteBufId <- if jv.IsSmi then jv.ToSmi() else 0
+        mseByteBuf.Clear()
+        domUndefined()))
+
+    // $bc_mse_push(byteValue) → push one byte to buffer
+    reg1 jit "bc_mse_push" (Js.Compile.Compile.DomUnaryDelegate(fun byteBits ->
+        let jv = Js.Value.Tagged.JsValue.FromBits(int32 byteBits)
+        let b = if jv.IsSmi then byte (jv.ToSmi() &&& 0xFF) else 0uy
+        mseByteBuf.Add(b)
+        domUndefined()))
+
+    // $bc_mse_flush() → write accumulated bytes to DataBuffer
+    reg0 jit "bc_mse_flush" (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+        try
+            match mseBuffers.TryGetValue(mseByteBufId) with
+            | true, buf ->
+                let bytes = mseByteBuf.ToArray()
+                Platform.VideoDecode.writeDataBuffer buf bytes 0 bytes.Length
+                if buf.WriteOffset > 0L then
+                    for kvp in videoSessionByHandle do
+                        let sid = kvp.Value
+                        match Platform.VideoDecode.getSessionState sid with
+                        | Some (Platform.VideoDecode.Loading, 0) ->
+                            Platform.VideoDecode.triggerDeferredOpen sid
+                        | _ -> ()
+            | _ -> ()
+            mseByteBuf.Clear()
             domUndefined()
         with _ -> domUndefined()))
 
@@ -8302,28 +8337,34 @@ function __BridgeURL(urlStr, base) {{
 }}
 window.URL = __BridgeURL;
 function __TypedArray(source) {{
+  var d = [];
   if (typeof source === "number") {{
-    for (var __ti = 0; __ti < source; __ti = __ti + 1) this[__ti] = 0;
-    this.length = source;
+    for (var __ti = 0; __ti < source; __ti = __ti + 1) {{ this[__ti] = 0; d[__ti] = 0; }}
+  }} else if (source && source._data) {{
+    for (var __ti = 0; __ti < source._data.length; __ti = __ti + 1) {{ var v = source._data[__ti] & 0xff; this[__ti] = v; d[__ti] = v; }}
   }} else if (source && source.length !== undefined) {{
-    for (var __ti = 0; __ti < source.length; __ti = __ti + 1) this[__ti] = (source[__ti] || 0) & 0xff;
-    this.length = source.length;
-  }} else {{ this.length = 0; }}
+    for (var __ti = 0; __ti < source.length; __ti = __ti + 1) {{ var v = (source[__ti] || 0) & 0xff; this[__ti] = v; d[__ti] = v; }}
+  }}
+  this._data = d;
+  this.length = d.length;
   this.buffer = this;
-  this.byteLength = this.length;
+  this.byteLength = d.length;
   this.byteOffset = 0;
   this.set = function(arr, off) {{
     off = off || 0;
-    for (var __si = 0; __si < arr.length; __si = __si + 1) this[off + __si] = arr[__si];
+    for (var __si = 0; __si < arr.length; __si = __si + 1) {{ var v = (arr[__si] || 0) & 0xff; this[off + __si] = v; this._data[off + __si] = v; }}
+    this.length = this._data.length;
+    this.byteLength = this.length;
   }};
   this.slice = function(start, end) {{
-    if (end === undefined) end = this.length;
+    if (end === undefined) end = this._data.length;
     var r = new __TypedArray(end - start);
-    for (var __si = 0; __si < r.length; __si = __si + 1) r[__si] = this[start + __si];
+    for (var __si = 0; __si < r.length; __si = __si + 1) {{ r[__si] = this._data[start + __si]; r._data[__si] = this._data[start + __si]; }}
     return r;
   }};
   this.subarray = this.slice;
 }}
+__TypedArray.from = function(arr) {{ return new __TypedArray(arr); }};
 var Uint8Array = __TypedArray;
 var Int8Array = __TypedArray;
 var Uint16Array = __TypedArray;
@@ -9295,18 +9336,13 @@ function __SourceBuffer(ms) {{
 __SourceBuffer.prototype.appendBuffer = function(data) {{
   if (this.updating) return;
   this.updating = true;
-  var bytes;
-  if (data && data.length !== undefined) bytes = data;
-  else if (data && data.byteLength !== undefined) bytes = new Uint8Array(data);
+  var d;
+  if (data && data._data) d = data._data;
+  else if (data && data.length !== undefined) d = data;
   else {{ this.updating = false; return; }}
-  var parts = [];
-  for (var i = 0; i < bytes.length; i = i + 512) {{
-    var end = i + 512; if (end > bytes.length) end = bytes.length;
-    var chunk = "";
-    for (var j = i; j < end; j = j + 1) chunk = chunk + String.fromCharCode(bytes[j] & 255);
-    parts.push(chunk);
-  }}
-  $bc_mse_append(this._ms._mseId, parts.join(""));
+  $bc_mse_begin(this._ms._mseId);
+  for (var i = 0; i < d.length; i = i + 1) $bc_mse_push((d[i] || 0) & 255);
+  $bc_mse_flush();
   var self = this;
   setTimeout(function() {{
     self.updating = false;
