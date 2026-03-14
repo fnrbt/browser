@@ -2689,7 +2689,13 @@ let run (argv: string array) =
     // Fetches URL using the browser's full pipeline (HTTP, external CSS, URL rewriting),
     // renders to PNG, optionally scrolls and captures additional frames
     elif argv.Length > 1 && argv.[0] = "--browse" then
-        let url = argv.[1]
+        let rawUrl = argv.[1]
+        // Normalize relative file paths to file:// URLs so script src resolution works
+        let url =
+            if Browser.UrlResolver.isAbsoluteUrl rawUrl then rawUrl
+            elif IO.File.Exists(rawUrl) then
+                "file://" + IO.Path.GetFullPath(rawUrl)
+            else rawUrl
         let outDir =
             argv |> Array.tryFindIndex (fun a -> a = "--out")
             |> Option.bind (fun i -> if i + 1 < argv.Length then Some argv.[i + 1] else None)
