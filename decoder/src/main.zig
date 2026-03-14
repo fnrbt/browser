@@ -5,6 +5,7 @@ const c = @cImport({
     @cInclude("stb_image.h");
     @cInclude("stb_image_resize2.h");
     @cInclude("webp/decode.h");
+    @cInclude("avif_impl.h");
 });
 
 const SLOT_SIZE: usize = 16 * 1024 * 1024; // 16 MB per slot
@@ -79,7 +80,8 @@ fn decode(
     var img_w: c_int = 0;
     var img_h: c_int = 0;
     var rgba: [*]u8 = undefined;
-    var must_free_webp = false;
+    const FreeKind = enum { stb, webp, avif };
+    var free_kind: FreeKind = .stb;
 
     // Try WebP first (check magic bytes: "RIFF" + "WEBP")
     if (file_data.len >= 12 and
@@ -92,7 +94,17 @@ fn decode(
             return;
         }
         rgba = result;
-        must_free_webp = true;
+        free_kind = .webp;
+    } else if (isAvif(file_data)) {
+        // AVIF: ISOBMFF container with "ftyp" box and avif/avis brand
+        var avif_rgba: ?[*]u8 = null;
+        const rc = c.avif_decode(file_data.ptr, file_data.len, &avif_rgba, &img_w, &img_h);
+        if (rc != 0 or avif_rgba == null) {
+            setError(resp, err_msg, "AVIF decode failed");
+            return;
+        }
+        rgba = avif_rgba.?;
+        free_kind = .avif;
     } else {
         // Use stb_image for JPEG, PNG, GIF, BMP
         var channels: c_int = 0;
@@ -104,10 +116,10 @@ fn decode(
         rgba = result;
     }
     defer {
-        if (must_free_webp) {
-            c.WebPFree(rgba);
-        } else {
-            c.stbi_image_free(rgba);
+        switch (free_kind) {
+            .webp => c.WebPFree(rgba),
+            .avif => c.avif_free(rgba),
+            .stb => c.stbi_image_free(rgba),
         }
     }
 
@@ -210,6 +222,26 @@ fn decode(
 
     resp.width = @intCast(final_w);
     resp.height = @intCast(final_h);
+}
+
+/// Check if file data is AVIF: ISOBMFF container with "ftyp" box containing avif/avis brand
+fn isAvif(data: []const u8) bool {
+    // ISOBMFF: bytes 4-7 = "ftyp"
+    if (data.len < 12) return false;
+    if (data[4] != 'f' or data[5] != 't' or data[6] != 'y' or data[7] != 'p') return false;
+    // Major brand at bytes 8-11; also scan compatible brands
+    const box_size = @as(usize, data[0]) << 24 | @as(usize, data[1]) << 16 | @as(usize, data[2]) << 8 | @as(usize, data[3]);
+    const end = @min(if (box_size >= 8) box_size else data.len, data.len);
+    // Check 4-byte brands starting at offset 8 (major brand), then 16,20,24... (compatible brands)
+    var off: usize = 8;
+    while (off + 4 <= end) : (off += 4) {
+        if (off == 12) { off = 16; continue; } // skip minor_version at 12-15
+        const b = data[off .. off + 4];
+        if (std.mem.eql(u8, b, "avif") or std.mem.eql(u8, b, "avis")) return true;
+        // Skip if we're past offset 16 and haven't found it in first 128 bytes
+        if (off > 128) break;
+    }
+    return false;
 }
 
 fn computeOutputSize(

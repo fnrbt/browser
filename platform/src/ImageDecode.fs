@@ -23,7 +23,7 @@ let [<Literal>] SLOT_SIZE = 16 * 1024 * 1024   // 16 MB per slot (fits 2048x2048
 // Native imports
 // ============================================================================
 
-module private Native =
+module internal Native =
     let SYS_MEMFD_CREATE = 319n
 
     [<DllImport("libc", SetLastError = true, EntryPoint = "syscall")>]
@@ -62,6 +62,14 @@ module private Native =
 
     [<DllImport("libc")>]
     extern int posix_spawn(int& pid, nativeint path, nativeint fa, nativeint attrp, nativeint argv, nativeint envp)
+
+    [<DllImport("libc", SetLastError = true)>]
+    extern int eventfd(uint32 initval, int flags)
+
+    [<Literal>]
+    let EFD_NONBLOCK = 0x800
+    [<Literal>]
+    let EFD_CLOEXEC = 0x80000
 
     [<Literal>]
     let AF_UNIX = 1

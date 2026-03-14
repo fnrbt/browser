@@ -1,0 +1,481 @@
+const std = @import("std");
+
+const c = @cImport({
+    @cInclude("libavformat/avformat.h");
+    @cInclude("libavcodec/avcodec.h");
+    @cInclude("libswscale/swscale.h");
+    @cInclude("libavutil/imgutils.h");
+    @cInclude("protocol.h");
+});
+
+const SLOT_SIZE: usize = 8 * 1024 * 1024;
+const PIXEL_OFFSET: usize = 16;
+const DATA_OFFSET: usize = 16;
+const stderr = std.io.getStdErr().writer();
+
+// ============================================================================
+// Codec state (one source at a time)
+// ============================================================================
+
+const Codec = struct {
+    fmt_ctx: ?*c.AVFormatContext = null,
+    codec_ctx: ?*c.AVCodecContext = null,
+    sws_ctx: ?*c.struct_SwsContext = null,
+    frame: ?*c.AVFrame = null,
+    pkt: ?*c.AVPacket = null,
+    video_idx: c_int = -1,
+    width: c_int = 0,
+    height: c_int = 0,
+    duration_us: i64 = 0,
+    time_base: c.AVRational = .{ .num = 0, .den = 1 },
+    // Custom AVIO for streaming
+    avio_ctx: ?*c.AVIOContext = null,
+    avio_buf: ?[*]u8 = null,
+    stream_base: ?[*]u8 = null,
+    stream_read_pos: usize = 0,
+
+    fn close(self: *Codec) void {
+        if (self.sws_ctx) |s| c.sws_freeContext(s);
+        if (self.frame != null) {
+            c.av_frame_free(@ptrCast(&self.frame));
+        }
+        if (self.pkt != null) {
+            c.av_packet_free(@ptrCast(&self.pkt));
+        }
+        if (self.codec_ctx != null) {
+            c.avcodec_free_context(@ptrCast(&self.codec_ctx));
+        }
+        if (self.avio_ctx != null) {
+            c.avio_context_free(@ptrCast(&self.avio_ctx));
+        }
+        if (self.fmt_ctx) |fc| {
+            if (self.avio_ctx != null) {
+                fc.*.pb = null;
+            }
+            c.avformat_close_input(@ptrCast(&self.fmt_ctx));
+        }
+        if (self.stream_base) |base| {
+            // unmap — we don't know the exact size, but the mapping persists until munmap
+            _ = std.posix.munmap(@alignCast(base[0..1]));
+        }
+        self.* = .{};
+    }
+};
+
+var codec: Codec = .{};
+
+// ============================================================================
+// Streaming read callback for ffmpeg custom AVIO
+// ============================================================================
+
+fn streamRead(ctx_ptr: ?*anyopaque, buf: [*c]u8, buf_size: c_int) callconv(.c) c_int {
+    _ = ctx_ptr;
+    const base = codec.stream_base orelse return c.AVERROR_EOF;
+    const hdr: *volatile align(1) u64 = @ptrCast(base);
+
+    while (true) {
+        const written = @atomicLoad(u64, @as(*const volatile u64, @ptrCast(@alignCast(hdr))), .acquire);
+        const pos = codec.stream_read_pos;
+        if (written > pos) {
+            const avail = written - pos;
+            const to_read = @min(avail, @as(usize, @intCast(buf_size)));
+            @memcpy(buf[0..to_read], (base + DATA_OFFSET + pos)[0..to_read]);
+            codec.stream_read_pos = pos + to_read;
+            return @intCast(to_read);
+        }
+        // Check done/error flags
+        const flags = (base + 8)[0];
+        if (flags & 0x01 != 0) return c.AVERROR_EOF;
+        if (flags & 0x02 != 0) return c.AVERROR_EOF;
+        std.time.sleep(2_000_000); // 2ms
+    }
+}
+
+fn streamSeek(ctx_ptr: ?*anyopaque, offset: i64, whence: c_int) callconv(.c) i64 {
+    _ = ctx_ptr;
+    const base = codec.stream_base orelse return -1;
+    const hdr_ptr: *volatile align(1) u64 = @ptrCast(base);
+    const AVSEEK_SIZE = 0x10000;
+
+    if (whence & AVSEEK_SIZE != 0) {
+        // Return total size — wait until download is done
+        while (true) {
+            const flags = (base + 8)[0];
+            if (flags & 0x01 != 0) break; // DONE
+            if (flags & 0x02 != 0) return -1; // ERROR
+            std.time.sleep(5_000_000); // 5ms
+        }
+        return @intCast(@atomicLoad(u64, @as(*const volatile u64, @ptrCast(@alignCast(hdr_ptr))), .acquire));
+    }
+
+    const actual_whence = whence & 0xFF;
+    var new_pos: i64 = undefined;
+    if (actual_whence == 0) { // SEEK_SET
+        new_pos = offset;
+    } else if (actual_whence == 1) { // SEEK_CUR
+        new_pos = @as(i64, @intCast(codec.stream_read_pos)) + offset;
+    } else if (actual_whence == 2) { // SEEK_END
+        // Wait for download to finish to know size
+        while (true) {
+            const flags = (base + 8)[0];
+            if (flags & 0x01 != 0) break;
+            if (flags & 0x02 != 0) return -1;
+            std.time.sleep(5_000_000);
+        }
+        const total: i64 = @intCast(@atomicLoad(u64, @as(*const volatile u64, @ptrCast(@alignCast(hdr_ptr))), .acquire));
+        new_pos = total + offset;
+    } else {
+        return -1;
+    }
+
+    if (new_pos < 0) return -1;
+
+    // Wait until enough data is available for the seek target
+    while (true) {
+        const written = @atomicLoad(u64, @as(*const volatile u64, @ptrCast(@alignCast(hdr_ptr))), .acquire);
+        if (@as(u64, @intCast(new_pos)) <= written) break;
+        const flags = (base + 8)[0];
+        if (flags & 0x01 != 0) break; // DONE — accept even if past end
+        if (flags & 0x02 != 0) return -1;
+        std.time.sleep(2_000_000);
+    }
+
+    codec.stream_read_pos = @intCast(new_pos);
+    return new_pos;
+}
+
+// ============================================================================
+// Open source (file or stream) and probe format
+// ============================================================================
+
+fn openSource(fmt_ctx_ptr: *?*c.AVFormatContext, path: ?[*:0]const u8, is_stream: bool) !void {
+    if (is_stream) {
+        // Allocate AVIO buffer (32KB)
+        const avio_buf_size: usize = 32768;
+        const avio_buf = c.av_malloc(avio_buf_size) orelse return error.OutOfMemory;
+        const avio = c.avio_alloc_context(
+            @ptrCast(avio_buf),
+            @intCast(avio_buf_size),
+            0, // write_flag = 0 (read-only)
+            null, // opaque (we use global codec state)
+            streamRead,
+            null, // write
+            streamSeek,
+        ) orelse {
+            c.av_free(avio_buf);
+            return error.AvioAlloc;
+        };
+        codec.avio_ctx = avio;
+        codec.avio_buf = @ptrCast(avio_buf);
+        avio.*.seekable = c.AVIO_SEEKABLE_NORMAL;
+
+        const fc = c.avformat_alloc_context() orelse return error.FormatAlloc;
+        fc.*.pb = avio;
+        fc.*.flags |= c.AVFMT_FLAG_CUSTOM_IO;
+        fmt_ctx_ptr.* = fc;
+
+        if (c.avformat_open_input(fmt_ctx_ptr, null, null, null) < 0)
+            return error.OpenInput;
+    } else {
+        if (c.avformat_open_input(fmt_ctx_ptr, path, null, null) < 0)
+            return error.OpenInput;
+    }
+
+    if (c.avformat_find_stream_info(fmt_ctx_ptr.*.?, null) < 0)
+        return error.StreamInfo;
+}
+
+fn openCodec() !void {
+    const fc = codec.fmt_ctx orelse return error.NoFormat;
+
+    codec.video_idx = c.av_find_best_stream(fc, c.AVMEDIA_TYPE_VIDEO, -1, -1, null, 0);
+    if (codec.video_idx < 0) return error.NoVideoStream;
+
+    const stream = fc.*.streams[@intCast(codec.video_idx)];
+    codec.time_base = stream.*.time_base;
+
+    const dec = c.avcodec_find_decoder(stream.*.codecpar.*.codec_id) orelse return error.NoDecoder;
+    codec.codec_ctx = c.avcodec_alloc_context3(dec) orelse return error.AllocCodec;
+    _ = c.avcodec_parameters_to_context(codec.codec_ctx.?, stream.*.codecpar);
+    codec.codec_ctx.?.*.thread_count = 2;
+    if (c.avcodec_open2(codec.codec_ctx.?, dec, null) < 0) return error.OpenCodec;
+
+    codec.width = codec.codec_ctx.?.*.width;
+    codec.height = codec.codec_ctx.?.*.height;
+
+    if (stream.*.duration != c.AV_NOPTS_VALUE) {
+        codec.duration_us = c.av_rescale_q(stream.*.duration, stream.*.time_base, .{ .num = 1, .den = 1000000 });
+    } else if (fc.*.duration != c.AV_NOPTS_VALUE) {
+        codec.duration_us = fc.*.duration;
+    }
+
+    codec.sws_ctx = c.sws_getContext(
+        codec.width,
+        codec.height,
+        codec.codec_ctx.?.*.pix_fmt,
+        codec.width,
+        codec.height,
+        c.AV_PIX_FMT_BGRA,
+        c.SWS_BILINEAR,
+        null,
+        null,
+        null,
+    );
+    if (codec.sws_ctx == null) return error.SwsContext;
+
+    codec.frame = c.av_frame_alloc();
+    codec.pkt = c.av_packet_alloc();
+    if (codec.frame == null or codec.pkt == null) return error.AllocFrame;
+}
+
+// ============================================================================
+// Decode one frame into a slot
+// ============================================================================
+
+fn decodeOneFrame(pool: [*]u8, slot: u8) struct { ok: bool, eof: bool, w: u16, h: u16, pts: i64 } {
+    const fc = codec.fmt_ctx orelse return .{ .ok = false, .eof = true, .w = 0, .h = 0, .pts = 0 };
+    const frame = codec.frame orelse return .{ .ok = false, .eof = true, .w = 0, .h = 0, .pts = 0 };
+    const pkt = codec.pkt orelse return .{ .ok = false, .eof = true, .w = 0, .h = 0, .pts = 0 };
+    const cc = codec.codec_ctx orelse return .{ .ok = false, .eof = true, .w = 0, .h = 0, .pts = 0 };
+    const sws = codec.sws_ctx orelse return .{ .ok = false, .eof = true, .w = 0, .h = 0, .pts = 0 };
+
+    // Keep reading packets until we get a video frame
+    while (true) {
+        const read_ret = c.av_read_frame(fc, pkt);
+        if (read_ret < 0) {
+            return .{ .ok = false, .eof = true, .w = 0, .h = 0, .pts = 0 };
+        }
+        defer c.av_packet_unref(pkt);
+
+        if (pkt.*.stream_index != codec.video_idx) continue;
+
+        const send_ret = c.avcodec_send_packet(cc, pkt);
+        if (send_ret < 0) continue;
+
+        const recv_ret = c.avcodec_receive_frame(cc, frame);
+        if (recv_ret < 0) continue; // EAGAIN → need more packets
+
+        defer c.av_frame_unref(frame);
+
+        // Compute PTS
+        var pts_us: i64 = 0;
+        if (frame.*.pts != c.AV_NOPTS_VALUE) {
+            pts_us = c.av_rescale_q(frame.*.pts, codec.time_base, .{ .num = 1, .den = 1000000 });
+        }
+
+        const fw: usize = @intCast(frame.*.width);
+        const fh: usize = @intCast(frame.*.height);
+        if (fw * fh * 4 + PIXEL_OFFSET > SLOT_SIZE) continue;
+
+        // Convert YUV → BGRA directly into slot
+        const dst_base = pool + @as(usize, slot) * SLOT_SIZE;
+        var dst_ptr: [*]u8 = dst_base + PIXEL_OFFSET;
+        var dst_linesize: c_int = @intCast(fw * 4);
+
+        _ = c.sws_scale(
+            sws,
+            &frame.*.data,
+            &frame.*.linesize,
+            0,
+            frame.*.height,
+            @ptrCast(&dst_ptr),
+            &dst_linesize,
+        );
+
+        // Write slot header
+        const hdr: *align(1) c.vid_slot_header_t = @ptrCast(dst_base);
+        hdr.width = @intCast(fw);
+        hdr.height = @intCast(fh);
+        hdr.pts_us = pts_us;
+
+        return .{ .ok = true, .eof = false, .w = @intCast(fw), .h = @intCast(fh), .pts = pts_us };
+    }
+}
+
+// ============================================================================
+// SCM_RIGHTS: receive fd
+// ============================================================================
+
+const scm = @cImport({
+    @cInclude("sys/socket.h");
+});
+
+fn recvFd(sock: std.posix.fd_t) !std.posix.fd_t {
+    var dummy: [1]u8 = .{0};
+    var iov = scm.struct_iovec{
+        .iov_base = &dummy,
+        .iov_len = 1,
+    };
+    var cmsg_buf: [scm.CMSG_SPACE(@sizeOf(c_int))]u8 align(@alignOf(scm.struct_cmsghdr)) = undefined;
+    @memset(&cmsg_buf, 0);
+    var msg: scm.struct_msghdr = std.mem.zeroes(scm.struct_msghdr);
+    msg.msg_iov = @ptrCast(&iov);
+    msg.msg_iovlen = 1;
+    msg.msg_control = &cmsg_buf;
+    msg.msg_controllen = cmsg_buf.len;
+
+    const n = scm.recvmsg(sock, &msg, 0);
+    if (n <= 0) return error.RecvFailed;
+
+    // Manual CMSG parsing — CMSG_FIRSTHDR / CMSG_DATA macros don't translate through @cImport
+    if (msg.msg_controllen < @sizeOf(scm.struct_cmsghdr)) return error.NoCmsg;
+    const cmsg: *scm.struct_cmsghdr = @ptrCast(@alignCast(msg.msg_control));
+    if (cmsg.cmsg_level != scm.SOL_SOCKET or cmsg.cmsg_type != scm.SCM_RIGHTS) return error.NoCmsg;
+
+    // CMSG_DATA = pointer just past the cmsghdr struct (aligned)
+    const data_ptr: [*]u8 = @as([*]u8, @ptrCast(cmsg)) + @sizeOf(scm.struct_cmsghdr);
+    const fd_ptr: *align(1) const c_int = @ptrCast(data_ptr);
+    return fd_ptr.*;
+}
+
+// ============================================================================
+// Main loop: read command, execute, respond
+// ============================================================================
+
+pub fn main() !void {
+    var args = std.process.args();
+    _ = args.skip();
+    const sock_fd: std.posix.fd_t = try std.fmt.parseInt(i32, args.next() orelse return error.MissingArg, 10);
+    const pool_fd: std.posix.fd_t = try std.fmt.parseInt(i32, args.next() orelse return error.MissingArg, 10);
+    const num_slots: usize = try std.fmt.parseInt(usize, args.next() orelse return error.MissingArg, 10);
+
+    const pool_size = num_slots * SLOT_SIZE;
+    const pool: [*]u8 = @ptrCast(try std.posix.mmap(null, pool_size, std.posix.PROT.READ | std.posix.PROT.WRITE, .{ .TYPE = .SHARED }, pool_fd, 0));
+    std.posix.close(pool_fd);
+
+    stderr.print("[vid-decoder] ready (slots={d})\n", .{num_slots}) catch {};
+
+    var cmd: c.vid_cmd_t = undefined;
+    var path_buf: [4096]u8 = undefined;
+
+    while (true) {
+        readExact(sock_fd, std.mem.asBytes(&cmd)) catch break;
+
+        // Read path if present
+        const path_len: usize = @min(cmd.path_len, path_buf.len - 1);
+        if (path_len > 0) {
+            readExact(sock_fd, path_buf[0..path_len]) catch break;
+        }
+        path_buf[path_len] = 0;
+
+        var resp = c.vid_resp_t{
+            .resp = 0,
+            .slot = cmd.slot,
+            .width = 0,
+            .height = 0,
+            .err_len = 0,
+            .pts_us = 0,
+        };
+
+        switch (cmd.op) {
+            c.VID_OP_OPEN_FILE => {
+                codec.close();
+                const path_z: [*:0]const u8 = @ptrCast(&path_buf);
+                openSource(&codec.fmt_ctx, path_z, false) catch {
+                    sendError(sock_fd, "failed to open file");
+                    continue;
+                };
+                openCodec() catch {
+                    sendError(sock_fd, "failed to open codec");
+                    codec.close();
+                    continue;
+                };
+                resp.resp = c.VID_RESP_METADATA;
+                resp.width = @intCast(codec.width);
+                resp.height = @intCast(codec.height);
+                resp.pts_us = codec.duration_us;
+                writeAll(sock_fd, std.mem.asBytes(&resp)) catch break;
+            },
+
+            c.VID_OP_OPEN_STREAM => {
+                codec.close();
+                // Receive data fd via SCM_RIGHTS
+                const data_fd = recvFd(sock_fd) catch {
+                    sendError(sock_fd, "failed to receive data fd");
+                    continue;
+                };
+                // mmap the data memfd — start with 64MB mapping
+                const map_size: usize = 64 * 1024 * 1024;
+                const data_ptr = std.posix.mmap(null, map_size, std.posix.PROT.READ, .{ .TYPE = .SHARED }, data_fd, 0) catch {
+                    std.posix.close(data_fd);
+                    sendError(sock_fd, "failed to mmap data fd");
+                    continue;
+                };
+                codec.stream_base = @ptrCast(data_ptr);
+                codec.stream_read_pos = 0;
+                std.posix.close(data_fd);
+
+                openSource(&codec.fmt_ctx, null, true) catch {
+                    sendError(sock_fd, "failed to open stream");
+                    codec.close();
+                    continue;
+                };
+                openCodec() catch {
+                    sendError(sock_fd, "failed to open stream codec");
+                    codec.close();
+                    continue;
+                };
+                resp.resp = c.VID_RESP_METADATA;
+                resp.width = @intCast(codec.width);
+                resp.height = @intCast(codec.height);
+                resp.pts_us = codec.duration_us;
+                writeAll(sock_fd, std.mem.asBytes(&resp)) catch break;
+            },
+
+            c.VID_OP_DECODE => {
+                const result = decodeOneFrame(pool, cmd.slot);
+                if (result.ok) {
+                    resp.resp = c.VID_RESP_FRAME;
+                    resp.slot = cmd.slot;
+                    resp.width = result.w;
+                    resp.height = result.h;
+                    resp.pts_us = result.pts;
+                } else if (result.eof) {
+                    resp.resp = c.VID_RESP_EOF;
+                } else {
+                    resp.resp = c.VID_RESP_ERROR;
+                }
+                writeAll(sock_fd, std.mem.asBytes(&resp)) catch break;
+            },
+
+            c.VID_OP_CLOSE => {
+                codec.close();
+                // No response needed for close
+            },
+
+            else => {},
+        }
+    }
+
+    codec.close();
+}
+
+fn sendError(sock: std.posix.fd_t, msg: []const u8) void {
+    var resp = c.vid_resp_t{
+        .resp = c.VID_RESP_ERROR,
+        .slot = 0,
+        .width = 0,
+        .height = 0,
+        .err_len = @intCast(@min(msg.len, 65535)),
+        .pts_us = 0,
+    };
+    writeAll(sock, std.mem.asBytes(&resp)) catch return;
+    writeAll(sock, msg[0..@min(msg.len, 65535)]) catch return;
+}
+
+fn readExact(fd: std.posix.fd_t, buf: []u8) !void {
+    var off: usize = 0;
+    while (off < buf.len) {
+        const n = std.posix.read(fd, buf[off..]) catch |e| return e;
+        if (n == 0) return error.EndOfStream;
+        off += n;
+    }
+}
+
+fn writeAll(fd: std.posix.fd_t, buf: []const u8) !void {
+    var off: usize = 0;
+    while (off < buf.len) {
+        const n = std.posix.write(fd, buf[off..]) catch |e| return e;
+        off += n;
+    }
+}

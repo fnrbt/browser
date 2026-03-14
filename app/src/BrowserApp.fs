@@ -978,6 +978,7 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
             Browser.Selection.setDomRoot domRoot
             Browser.Paint.setFormValues tab.FormValues
             Browser.Paint.setCanvasFramebuffers (Some (App.BrowserDomBridge.getCanvasFramebuffers()))
+            Browser.Paint.setVideoFramebuffers (Platform.VideoDecode.getFramebuffers())
             let ops = Browser.Paint.paint paintBox
             tab.ContentCmds <- Browser.RendererBackend.translate ops
         with ex ->
@@ -3043,6 +3044,15 @@ let run (argv: string array) =
             window.RequestRedraw())
     with ex -> eprintfn "[img-decoder] init failed: %s (image decode disabled)" ex.Message
 
+    // Start persistent video decoder worker
+    try Platform.VideoDecode.init (fun () ->
+            (getActiveTab state).ContentDirty <- true
+            window.RequestRedraw())
+    with ex -> eprintfn "[vid-decoder] init failed: %s (video decode disabled)" ex.Message
+    // Ensure redraw after video init (sessions may have been queued before init)
+    if Platform.VideoDecode.hasPlayingSession() then
+        (getActiveTab state).ContentDirty <- true
+
     // Control server for programmatic automation
     let controlServer = new App.ControlServer.ControlServer()
     controlServer.ScreenshotProvider <- Some (fun viewportOnly ->
@@ -3150,6 +3160,13 @@ let run (argv: string array) =
             let (hasActive, _, _) = Browser.Transition.tickAnimations tab.ActiveTransitions tab.ActiveAnimations animNow
             if hasActive then
                 tab.ContentDirty <- true
+            // VIDEO: continuous repaint while any video is playing
+            if Platform.VideoDecode.hasPlayingSession() then
+                tab.ContentDirty <- true
+                window.RequestRedraw()
+            // Keep ticking while async work is pending (fetch, timers, websockets)
+            if BrowserDomBridge.hasPendingWork() then
+                window.RequestRedraw()
             render state w h))
 
     controlPumpRunning <- false

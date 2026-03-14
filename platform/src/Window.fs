@@ -1,6 +1,40 @@
 namespace Platform
 
+open System.Runtime.InteropServices
 open Renderer
+
+/// Native helpers shared across window backends
+module internal WindowNative =
+    [<DllImport("libc", SetLastError = true)>]
+    extern int eventfd(uint32 initval, int flags)
+
+    [<DllImport("libc", SetLastError = true)>]
+    extern nativeint read(int fd, nativeint buf, unativeint count)
+
+    [<DllImport("libc", SetLastError = true)>]
+    extern nativeint write(int fd, nativeint buf, unativeint count)
+
+    let [<Literal>] EFD_NONBLOCK = 0x800
+    let [<Literal>] EFD_CLOEXEC = 0x80000
+
+    /// Create an eventfd for waking the event loop
+    let createWakeFd () =
+        eventfd(0u, EFD_NONBLOCK ||| EFD_CLOEXEC)
+
+    /// Write to eventfd to wake poll
+    let wake (fd: int) =
+        let buf = Array.zeroCreate<byte> 8
+        buf.[0] <- 1uy
+        let pin = GCHandle.Alloc(buf, GCHandleType.Pinned)
+        try write(fd, pin.AddrOfPinnedObject(), 8un) |> ignore
+        finally pin.Free()
+
+    /// Drain eventfd (read the counter)
+    let drain (fd: int) =
+        let buf = Array.zeroCreate<byte> 8
+        let pin = GCHandle.Alloc(buf, GCHandleType.Pinned)
+        try read(fd, pin.AddrOfPinnedObject(), 8un) |> ignore
+        finally pin.Free()
 
 /// Input events from the windowing system
 type InputEvent =

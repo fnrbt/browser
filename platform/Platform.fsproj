@@ -18,6 +18,7 @@
     <Compile Include="src/X11Client.fs" />
     <Compile Include="src/X11Window.fs" />
     <Compile Include="src/ImageDecode.fs" />
+    <Compile Include="src/VideoDecode.fs" />
   </ItemGroup>
   <ItemGroup>
     <ProjectReference Include="../../renderer/Renderer.fsproj" />

@@ -29,5 +29,11 @@ pub fn build(b: *std.Build) void {
         .flags = &.{ "-O2", "-DSTBI_NO_STDIO" },
     });
 
+    // Compile AVIF wrapper (C source, links against libavif)
+    lib.addCSourceFile(.{
+        .file = b.path("src/avif_impl.c"),
+        .flags = &.{"-O2"},
+    });
+
     b.installArtifact(lib);
 }

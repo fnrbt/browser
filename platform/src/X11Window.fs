@@ -222,6 +222,7 @@ type X11Window(title: string, initialWidth: int, initialHeight: int) =
     let mutable height = initialHeight
     let mutable running = false
     let mutable needsRedraw = false
+    let wakeFd = WindowNative.createWakeFd()
 
     let mutable lastMouseX = -1s
     let mutable lastMouseY = -1s
@@ -273,17 +274,22 @@ type X11Window(title: string, initialWidth: int, initialHeight: int) =
             shmWidth <- width
             shmHeight <- height
 
+    member private _.ScheduleRedraw() =
+        if not needsRedraw then
+            needsRedraw <- true
+            WindowNative.wake wakeFd
+
     member private this.HandleEvent(evType: byte, buf: byte[], offset: int) =
         match evType with
         | t when t = X11.KeyPress ->
             let keycode = int buf.[offset + 1]
             emitInput (KeyDown(keycode, uint32 keycode))
-            needsRedraw <- true
+            this.ScheduleRedraw()
 
         | t when t = X11.KeyRelease ->
             let keycode = int buf.[offset + 1]
             emitInput (KeyUp(keycode, uint32 keycode))
-            needsRedraw <- true
+            this.ScheduleRedraw()
 
         | t when t = X11.ButtonPress ->
             let detail = buf.[offset + 1]
@@ -298,7 +304,7 @@ type X11Window(title: string, initialWidth: int, initialHeight: int) =
                 let ex = X11.readI16 buf (offset + 24)
                 let ey = X11.readI16 buf (offset + 26)
                 emitInput (MouseButton(btn, true, float ex, float ey))
-            needsRedraw <- true
+            this.ScheduleRedraw()
 
         | t when t = X11.ButtonRelease ->
             let detail = buf.[offset + 1]
@@ -309,7 +315,7 @@ type X11Window(title: string, initialWidth: int, initialHeight: int) =
                 let ex = X11.readI16 buf (offset + 24)
                 let ey = X11.readI16 buf (offset + 26)
                 emitInput (MouseButton(btn, false, float ex, float ey))
-            needsRedraw <- true
+            this.ScheduleRedraw()
 
         | t when t = X11.MotionNotify ->
             lastMouseX <- X11.readI16 buf (offset + 24)
@@ -330,18 +336,16 @@ type X11Window(title: string, initialWidth: int, initialHeight: int) =
             emitInput MouseLeave
 
         | t when t = X11.Expose ->
-            needsRedraw <- true
+            this.ScheduleRedraw()
 
         | t when t = X11.ConfigureNotify ->
-            // ConfigureNotify: [+4]=event [+8]=window [+12]=aboveSibling
-            //   [+16]=x [+18]=y [+20]=width [+22]=height [+24]=borderWidth
             let newW = int (X11.readU16 buf (offset + 20))
             let newH = int (X11.readU16 buf (offset + 22))
             if newW <> width || newH <> height then
                 width <- newW
                 height <- newH
                 emitInput (Resize(width, height))
-                needsRedraw <- true
+                this.ScheduleRedraw()
 
         | t when t = X11.ClientMessage ->
             let data0 = X11.readU32 buf (offset + 12)
@@ -360,13 +364,15 @@ type X11Window(title: string, initialWidth: int, initialHeight: int) =
                 lastMouseX <- winX
                 lastMouseY <- winY
                 emitInput (MouseMove(float winX, float winY))
-                needsRedraw <- true
+                this.ScheduleRedraw()
             else
                 motionPending <- false)
 
     member private this.RenderFrame() =
         match onRender with
         | Some render ->
+            // Clear before calling render so RequestRedraw() inside the callback works
+            needsRedraw <- false
             try
                 let sw = System.Diagnostics.Stopwatch.StartNew()
                 let cmds = render width height
@@ -396,8 +402,6 @@ type X11Window(title: string, initialWidth: int, initialHeight: int) =
                     eprintfn "[X11] Warning: no SHM, rendering not available"
             with ex ->
                 eprintfn "[render] EXCEPTION: %s" (ex.ToString())
-
-            needsRedraw <- false
         | None -> ()
 
     interface IWindow with
@@ -435,11 +439,11 @@ type X11Window(title: string, initialWidth: int, initialHeight: int) =
                     let len2 = X11Req.shmQueryVersion client.SendBuf client.SendPos shmMajorOpcode
                     client.SendWithReply(len2, fun _buf2 _off2 _len2 ->
                         shmAvailable <- true
-                        needsRedraw <- true
+                        this.ScheduleRedraw()
                         eprintfn "[backend] X11 SHM extension available (opcode %d)" (int shmMajorOpcode))
                 else
                     eprintfn "[backend] X11 SHM extension not available"
-                    needsRedraw <- true)
+                    this.ScheduleRedraw())
 
             // Intern atoms for WM_PROTOCOLS / WM_DELETE_WINDOW
             let len = X11Req.internAtom client.SendBuf client.SendPos true "WM_PROTOCOLS"
@@ -465,27 +469,27 @@ type X11Window(title: string, initialWidth: int, initialHeight: int) =
             // Start async receive loop
             client.SubmitRecv()
 
-            // Timer for render + pointer reconciliation
-            loop.AddTimer(16, fun () ->
+            // Register eventfd for wake-up (RequestRedraw writes to this)
+            loop.AddFd(wakeFd, Composit.EventLoop.PollFlags.In, fun (_fd, _flags, _mem) ->
+                WindowNative.drain wakeFd
                 if motionPending && lastMouseX >= 0s then
                     this.QueryPointerAsync()
                 if needsRedraw then
                     this.RenderFrame()
-                running
             ) |> ignore
 
-            // Run event loop
+            // Run event loop — blocks until I/O or wake-up, no polling
             running <- true
             while running do
-                loop.Dispatch(16) |> ignore
+                loop.Dispatch(1000) |> ignore
 
             // Cleanup
             for buf in shmBuffers do
                 this.DestroyShmBuffer(buf)
             shmBuffers <- [||]
 
-        member _.RequestRedraw() =
-            needsRedraw <- true
+        member this.RequestRedraw() =
+            this.ScheduleRedraw()
 
         member _.Close() =
             running <- false

@@ -22,6 +22,10 @@ let setStyleOverrides s = styleOverrides <- s
 let mutable canvasFramebuffers: System.Collections.Generic.Dictionary<Browser.MutableDom.NodeId, Renderer.Types.Framebuffer> option = None
 let setCanvasFramebuffers v = canvasFramebuffers <- v
 
+/// Video framebuffers per node (set by BrowserApp before painting)
+let mutable videoFramebuffers: System.Collections.Generic.Dictionary<Browser.MutableDom.NodeId, Renderer.Types.Framebuffer> option = None
+let setVideoFramebuffers v = videoFramebuffers <- v
+
 /// Forward reference for SVG image rendering (set after paintBoxWithContext is defined)
 let mutable private renderSvgImageImpl : (string -> float -> float -> float -> float -> DrawOp list) option = None
 
@@ -1303,6 +1307,39 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     ops.Add(DrawImage(contentX, contentY, contentW, contentH, fb))
                 | _ -> ()
             | None -> ()
+
+        | "video", _ ->
+            // Video element: blit the latest decoded frame if available, else poster or black
+            let border = style.BoxModel.Border
+            let pad = style.BoxModel.Padding
+            let contentX = x + border.Left.Width + pad.Left
+            let contentY = y + border.Top.Width + pad.Top
+            let contentW = box.width - border.Left.Width - border.Right.Width - pad.Left - pad.Right
+            let contentH = box.height - border.Top.Width - border.Bottom.Width - pad.Top - pad.Bottom
+            let mutable drawn = false
+            match videoFramebuffers with
+            | Some fbs ->
+                match fbs.TryGetValue(box.nodeId) with
+                | true, fb ->
+                    ops.Add(DrawImage(contentX, contentY, contentW, contentH, fb))
+                    drawn <- true
+                | _ -> ()
+            | None -> ()
+            if not drawn then
+                // Try poster image
+                match box.attrs.TryFind "poster" with
+                | Some posterUrl when posterUrl <> "" ->
+                    match Browser.ImageLoader.loadImage posterUrl with
+                    | Ok fb ->
+                        ops.Add(DrawImage(contentX, contentY, contentW, contentH, fb))
+                    | _ ->
+                        // Black background placeholder
+                        ops.Add(SetFillColor (Color.rgb 0uy 0uy 0uy))
+                        ops.Add(FillRect(contentX, contentY, contentW, contentH))
+                | _ ->
+                    // Black background placeholder
+                    ops.Add(SetFillColor (Color.rgb 0uy 0uy 0uy))
+                    ops.Add(FillRect(contentX, contentY, contentW, contentH))
 
         | "hr", _ ->
             // Horizontal rule - draw a line

@@ -22,6 +22,7 @@ let private guessExtension (url: string) (contentType: string option) : string =
     | Some ct when ct.Contains("gif") -> ".gif"
     | Some ct when ct.Contains("webp") -> ".webp"
     | Some ct when ct.Contains("svg") -> ".svg"
+    | Some ct when ct.Contains("avif") -> ".avif"
     | Some ct when ct.Contains("ico") || ct.Contains("icon") -> ".ico"
     | Some ct when ct.Contains("bmp") -> ".bmp"
     | _ ->
@@ -31,6 +32,7 @@ let private guessExtension (url: string) (contentType: string option) : string =
         elif path.EndsWith(".jpg", System.StringComparison.OrdinalIgnoreCase) || path.EndsWith(".jpeg", System.StringComparison.OrdinalIgnoreCase) then ".jpg"
         elif path.EndsWith(".gif", System.StringComparison.OrdinalIgnoreCase) then ".gif"
         elif path.EndsWith(".webp", System.StringComparison.OrdinalIgnoreCase) then ".webp"
+        elif path.EndsWith(".avif", System.StringComparison.OrdinalIgnoreCase) then ".avif"
         elif path.EndsWith(".svg", System.StringComparison.OrdinalIgnoreCase) then ".svg"
         elif path.EndsWith(".ico", System.StringComparison.OrdinalIgnoreCase) then ".ico"
         elif path.EndsWith(".bmp", System.StringComparison.OrdinalIgnoreCase) then ".bmp"

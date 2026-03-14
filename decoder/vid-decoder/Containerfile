@@ -1,0 +1,31 @@
+FROM alpine:3.21 AS builder
+
+# Build tools + ffmpeg dev libraries
+RUN apk add --no-cache \
+    zig musl-dev gcc \
+    ffmpeg-dev ffmpeg-static \
+    dav1d-dev dav1d-static \
+    zlib-dev zlib-static \
+    bzip2-dev bzip2-static \
+    xz-dev xz-static
+
+WORKDIR /src/vid-decoder
+COPY main.zig build.zig protocol.h ./
+
+# Build with Zig
+RUN zig build -Doptimize=ReleaseSafe
+
+# Provide __zig_probe_stack no-op stub
+RUN printf '.globl __zig_probe_stack\n__zig_probe_stack:\n\tret\n' > stub.S && \
+    gcc -c stub.S
+
+# Final link with gcc -static
+RUN gcc -static -o vid-decoder \
+    zig-out/lib/libvid-decoder.a stub.o \
+    -lavformat -lavcodec -lswscale -lavutil -ldav1d \
+    -lz -lbz2 -llzma -lm -lpthread \
+    && strip vid-decoder
+
+# Output: bare binary
+FROM scratch
+COPY --from=builder /src/vid-decoder/vid-decoder /vid-decoder
