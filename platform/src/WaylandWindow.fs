@@ -43,6 +43,7 @@ type WaylandWindow(title: string, initialWidth: int, initialHeight: int) =
     let mutable running = false
     let mutable needsRedraw = true
     let mutable frameCallbackPending = false
+    let wakeFd = WindowNative.createWakeFd()
     let mutable pendingConfigure = false
     let mutable lastConfigureSerial = 0u
 
@@ -150,12 +151,21 @@ type WaylandWindow(title: string, initialWidth: int, initialHeight: int) =
 
         this.CreateShmPool()
 
+    member private this.ScheduleRedraw() =
+        if not needsRedraw then
+            needsRedraw <- true
+            if configured && not frameCallbackPending then
+                frameCallbackPending <- true
+                this.RequestFrameCallback()
+            WindowNative.wake wakeFd
+
     /// Render a frame
     member private this.RenderFrame() =
         if not configured then () else
 
         match shmPool, onRender with
         | Some pool, Some render ->
+            needsRedraw <- false  // Clear before render so RequestRedraw() in callback works
             match pool.GetBuffer() with
             | Some slot ->
                 // Get Cmd list from app
@@ -175,8 +185,6 @@ type WaylandWindow(title: string, initialWidth: int, initialHeight: int) =
                 this.Send(fun arr -> let buf = Span arr in encodeWlSurfaceAttach buf wlSurfaceId bufferWlId 0 0)
                 this.Send(fun arr -> let buf = Span arr in encodeWlSurfaceDamage buf wlSurfaceId 0 0 (int32 width) (int32 height))
                 this.Send(fun arr -> let buf = Span arr in encodeWlSurfaceCommit buf wlSurfaceId)
-
-                needsRedraw <- false
 
                 // Request frame callback for pacing
                 this.RequestFrameCallback()
@@ -303,14 +311,14 @@ type WaylandWindow(title: string, initialWidth: int, initialHeight: int) =
                 // Linux BTN_LEFT = 0x110
                 let btn = int button - 0x110
                 emitInput (MouseButton(btn, pressed, mouseX, mouseY))
-                needsRedraw <- true
+                this.ScheduleRedraw()
             | Some (WlPointerEvent.Axis(_time, axis, value)) ->
                 let v = float value / 256.0
                 if axis = (uint32 WlPointerAxis.VerticalScroll) then
                     emitInput (MouseScroll(0.0, v))
                 else
                     emitInput (MouseScroll(v, 0.0))
-                needsRedraw <- true
+                this.ScheduleRedraw()
             | Some (WlPointerEvent.Enter(_serial, _surface, surfaceX, surfaceY)) ->
                 mouseX <- float surfaceX / 256.0
                 mouseY <- float surfaceY / 256.0
@@ -327,7 +335,7 @@ type WaylandWindow(title: string, initialWidth: int, initialHeight: int) =
                 let keycode = int key + 8  // Linux evdev to X11 keycode
                 if pressed then emitInput (KeyDown(keycode, uint32 key))
                 else emitInput (KeyUp(keycode, uint32 key))
-                needsRedraw <- true
+                this.ScheduleRedraw()
             | Some (WlKeyboardEvent.Keymap _) -> ()
             | Some (WlKeyboardEvent.Enter _) -> ()
             | Some (WlKeyboardEvent.Leave _) -> ()
@@ -375,17 +383,16 @@ type WaylandWindow(title: string, initialWidth: int, initialHeight: int) =
                     not surfaceCreated  // Keep trying until surface is created
             ) |> ignore
 
+            // Register eventfd for wake-up
+            loop.AddFd(wakeFd, Composit.EventLoop.PollFlags.In, fun (_fd, _flags, _mem) ->
+                WindowNative.drain wakeFd
+            ) |> ignore
+
             while running do
-                loop.Dispatch(16) |> ignore
+                loop.Dispatch(1000) |> ignore
 
         member this.RequestRedraw() =
-            needsRedraw <- true
-            // Ensure a frame callback is pending so we actually render.
-            // Must also commit to trigger the compositor to fire the callback.
-            if configured && not frameCallbackPending then
-                frameCallbackPending <- true
-                this.RequestFrameCallback()
-                this.Send(fun arr -> let buf = Span arr in encodeWlSurfaceCommit buf wlSurfaceId)
+            this.ScheduleRedraw()
 
         member _.Close() =
             running <- false

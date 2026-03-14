@@ -2003,6 +2003,336 @@ let private registerRingEventBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
             lastEventDefaultPrevented <- true
             domInt 0))
 
+// ============================================================================
+// Video builtins ($bc_vid_*)
+// ============================================================================
+
+let mutable private videoBuiltinsRegistered = false
+let mutable private videoSessionByHandle = System.Collections.Generic.Dictionary<int, int>()
+let mutable private nextVideoSessionId = 0
+let mutable private mseBuffers = System.Collections.Generic.Dictionary<int, Platform.VideoDecode.DataBuffer>()
+let mutable private nextMseId = 1
+
+let private resetVideoState () =
+    videoSessionByHandle.Clear()
+    nextVideoSessionId <- 0
+    mseBuffers.Clear()
+    nextMseId <- 1
+
+/// Parse an M3U8 playlist and return segment URLs (resolved against base URL).
+let private parseM3u8 (playlistText: string) (baseUrl: string) : string list * bool =
+    let baseUri = try System.Uri(baseUrl) with _ -> System.Uri("http://localhost/")
+    let lines = playlistText.Split([|'\n'; '\r'|], System.StringSplitOptions.RemoveEmptyEntries)
+    let mutable segments = []
+    let mutable isMaster = false
+    let mutable hasEndList = false
+    for line in lines do
+        if line.StartsWith("#EXT-X-STREAM-INF") then isMaster <- true
+        elif line = "#EXT-X-ENDLIST" then hasEndList <- true
+        elif not (line.StartsWith("#")) && line.Trim().Length > 0 then
+            let url =
+                try (System.Uri(baseUri, line.Trim())).AbsoluteUri
+                with _ -> line.Trim()
+            segments <- url :: segments
+    (List.rev segments, isMaster)
+
+/// Download HLS segments into a DataBuffer.
+let private hlsDownload (playlistUrl: string) (dataBuf: Platform.VideoDecode.DataBuffer) =
+    let playlistText = Browser.HttpFetch.fetchString playlistUrl
+    let (urls, isMaster) = parseM3u8 playlistText playlistUrl
+    let segmentUrls =
+        if isMaster && urls.Length > 0 then
+            // Master playlist — fetch first variant
+            let variantText = Browser.HttpFetch.fetchString urls.[0]
+            let (segs, _) = parseM3u8 variantText urls.[0]
+            segs
+        else urls
+    for segUrl in segmentUrls do
+        let (bytes, _ct) = Browser.HttpFetch.fetchBytesWithContentType segUrl
+        Platform.VideoDecode.writeDataBuffer dataBuf bytes 0 bytes.Length
+    Platform.VideoDecode.finishDataBuffer dataBuf
+
+let private registerVideoTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
+    if videoBuiltinsRegistered then ()
+    else
+    videoBuiltinsRegistered <- true
+    let domFloat = Js.Compile.Compile.domFloat
+    let domInt = Js.Compile.Compile.domInt
+    let domUndefined = Js.Compile.Compile.domUndefined
+    let domValueToString = Js.Compile.Compile.domValueToString
+    let reg0 = Js.Compile.Compile.registerDomBuiltin0
+    let reg1 = Js.Compile.Compile.registerDomBuiltin1
+    let reg2 = Js.Compile.Compile.registerDomBuiltin2
+
+    // $bc_vid_open(handle, path) — open video source, create session (idempotent per handle)
+    reg2 jit "bc_vid_open" (Js.Compile.Compile.DomBinaryDelegate(fun handleBits pathBits ->
+        try
+            let jv = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
+            let handle = if jv.IsSmi then jv.ToSmi() else 0
+            let path = domValueToString pathBits
+            if videoSessionByHandle.ContainsKey(handle) then
+                domUndefined()
+            else
+            let sessionId = nextVideoSessionId
+            nextVideoSessionId <- nextVideoSessionId + 1
+            videoSessionByHandle.[handle] <- sessionId
+
+            let isHls =
+                let lower = path.ToLowerInvariant()
+                let idx = lower.IndexOf(".m3u8")
+                idx >= 0 && (idx + 5 >= lower.Length || lower.[idx + 5] = '?' || lower.[idx + 5] = '#')
+
+            if isHls then
+                // HLS: parse playlist, download segments into data buffer
+                try
+                    let dataBuf = Platform.VideoDecode.createDataBuffer (256 * 1024 * 1024)
+                    Platform.VideoDecode.openVideoStream sessionId handle dataBuf
+                    let buf = dataBuf
+                    System.Threading.Tasks.Task.Run(fun () ->
+                        try hlsDownload path buf
+                        with ex ->
+                            eprintfn "[hls] download error: %s" ex.Message
+                            Platform.VideoDecode.errorDataBuffer buf
+                    ) |> ignore
+                with ex ->
+                    eprintfn "[hls] setup failed: %s" ex.Message
+            elif path.StartsWith("http://") || path.StartsWith("https://") then
+                // HTTP progressive streaming
+                try
+                    let dataBuf = Platform.VideoDecode.createDataBuffer (64 * 1024 * 1024)
+                    Platform.VideoDecode.openVideoStream sessionId handle dataBuf
+                    let buf = dataBuf
+                    System.Threading.Tasks.Task.Run(fun () ->
+                        try
+                            use client = new System.Net.Http.HttpClient()
+                            client.Timeout <- System.TimeSpan.FromSeconds(60.0)
+                            use response = client.Send(new System.Net.Http.HttpRequestMessage(System.Net.Http.HttpMethod.Get, path))
+                            use stream = response.Content.ReadAsStream()
+                            let chunk = Array.zeroCreate<byte> 65536
+                            let mutable n = 1
+                            while n > 0 do
+                                n <- stream.Read(chunk, 0, chunk.Length)
+                                if n > 0 then
+                                    Platform.VideoDecode.writeDataBuffer buf chunk 0 n
+                            Platform.VideoDecode.finishDataBuffer buf
+                        with ex ->
+                            eprintfn "[vid] stream download error: %s" ex.Message
+                            Platform.VideoDecode.errorDataBuffer buf
+                    ) |> ignore
+                with ex ->
+                    eprintfn "[vid] stream setup failed: %s" ex.Message
+            else
+                // Local file
+                let filePath =
+                    if path.StartsWith("file://") then
+                        try System.Uri(path).LocalPath with _ -> path
+                    else path
+                if filePath <> "" then
+                    Platform.VideoDecode.openVideo sessionId handle filePath
+            domUndefined()
+        with _ -> domUndefined()))
+
+    // $bc_vid_play(handle) — start playback
+    reg1 jit "bc_vid_play" (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
+        try
+            let jv = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
+            let handle = if jv.IsSmi then jv.ToSmi() else 0
+            match videoSessionByHandle.TryGetValue(handle) with
+            | true, sid -> Platform.VideoDecode.play sid
+            | _ -> ()
+            domUndefined()
+        with _ -> domUndefined()))
+
+    // $bc_vid_pause(handle) — pause
+    reg1 jit "bc_vid_pause" (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
+        try
+            let jv = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
+            let handle = if jv.IsSmi then jv.ToSmi() else 0
+            match videoSessionByHandle.TryGetValue(handle) with
+            | true, sid -> Platform.VideoDecode.pause sid
+            | _ -> ()
+            domUndefined()
+        with _ -> domUndefined()))
+
+    // $bc_vid_getCurrentTime(handle) → float seconds
+    reg1 jit "bc_vid_getCurrentTime" (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
+        try
+            let jv = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
+            let handle = if jv.IsSmi then jv.ToSmi() else 0
+            match videoSessionByHandle.TryGetValue(handle) with
+            | true, sid -> domFloat (Platform.VideoDecode.getCurrentTime sid)
+            | _ -> domFloat 0.0
+        with _ -> domFloat 0.0))
+
+    // $bc_vid_getDuration(handle) → float seconds
+    reg1 jit "bc_vid_getDuration" (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
+        try
+            let jv = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
+            let handle = if jv.IsSmi then jv.ToSmi() else 0
+            match videoSessionByHandle.TryGetValue(handle) with
+            | true, sid -> domFloat (Platform.VideoDecode.getDuration sid)
+            | _ -> domFloat 0.0
+        with _ -> domFloat 0.0))
+
+    // $bc_vid_getReadyState(handle) → int 0-4
+    reg1 jit "bc_vid_getReadyState" (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
+        try
+            let jv = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
+            let handle = if jv.IsSmi then jv.ToSmi() else 0
+            match videoSessionByHandle.TryGetValue(handle) with
+            | true, sid -> domInt (Platform.VideoDecode.getReadyState sid)
+            | _ -> domInt 0
+        with _ -> domInt 0))
+
+    // $bc_vid_getPaused(handle) → bool
+    reg1 jit "bc_vid_getPaused" (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
+        try
+            let jv = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
+            let handle = if jv.IsSmi then jv.ToSmi() else 0
+            match videoSessionByHandle.TryGetValue(handle) with
+            | true, sid ->
+                if Platform.VideoDecode.isPaused sid then
+                    int64 Js.Value.Tagged.jsTrue
+                else
+                    int64 Js.Value.Tagged.jsFalse
+            | _ -> int64 Js.Value.Tagged.jsTrue
+        with _ -> int64 Js.Value.Tagged.jsTrue))
+
+    // $bc_vid_getVideoWidth(handle) → int
+    reg1 jit "bc_vid_getVideoWidth" (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
+        try
+            let jv = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
+            let handle = if jv.IsSmi then jv.ToSmi() else 0
+            match videoSessionByHandle.TryGetValue(handle) with
+            | true, sid -> domInt (Platform.VideoDecode.getVideoWidth sid)
+            | _ -> domInt 0
+        with _ -> domInt 0))
+
+    // $bc_vid_getVideoHeight(handle) → int
+    reg1 jit "bc_vid_getVideoHeight" (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
+        try
+            let jv = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
+            let handle = if jv.IsSmi then jv.ToSmi() else 0
+            match videoSessionByHandle.TryGetValue(handle) with
+            | true, sid -> domInt (Platform.VideoDecode.getVideoHeight sid)
+            | _ -> domInt 0
+        with _ -> domInt 0))
+
+    // ---- MSE builtins ----
+
+    // $bc_mse_open(handle) → MSE ID (creates data buffer, defers stream open to first append)
+    reg1 jit "bc_mse_open" (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
+        try
+            let jv = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
+            let handle = if jv.IsSmi then jv.ToSmi() else 0
+            let mseId = nextMseId
+            nextMseId <- nextMseId + 1
+            let dataBuf = Platform.VideoDecode.createDataBuffer (256 * 1024 * 1024)
+            mseBuffers.[mseId] <- dataBuf
+            // Store handle for deferred open (done on first append when data is available)
+            if not (videoSessionByHandle.ContainsKey(handle)) then
+                let sessionId = nextVideoSessionId
+                nextVideoSessionId <- nextVideoSessionId + 1
+                videoSessionByHandle.[handle] <- sessionId
+                // Don't open yet — openVideoStream blocks until ffmpeg can probe format.
+                // Store session with Loading state; first append triggers open on background thread.
+                Platform.VideoDecode.openVideoDeferred sessionId handle dataBuf
+            domInt mseId
+        with _ -> domInt 0))
+
+    // $bc_mse_append(mseId, dataStr) → append bytes from string (fallback path)
+    reg2 jit "bc_mse_append" (Js.Compile.Compile.DomBinaryDelegate(fun mseIdBits dataBits ->
+        try
+            let jv = Js.Value.Tagged.JsValue.FromBits(int32 mseIdBits)
+            let mseId = if jv.IsSmi then jv.ToSmi() else 0
+            let s = domValueToString dataBits
+            match mseBuffers.TryGetValue(mseId) with
+            | true, buf ->
+                let bytes = Array.init s.Length (fun i -> byte (int s.[i] &&& 0xFF))
+                Platform.VideoDecode.writeDataBuffer buf bytes 0 bytes.Length
+                if buf.WriteOffset > 0L then
+                    for kvp in videoSessionByHandle do
+                        let sid = kvp.Value
+                        match Platform.VideoDecode.getSessionState sid with
+                        | Some (Platform.VideoDecode.Loading, 0) ->
+                            Platform.VideoDecode.triggerDeferredOpen sid
+                        | _ -> ()
+            | _ -> ()
+            domUndefined()
+        with _ -> domUndefined()))
+
+    // MSE byte buffer: accumulates bytes from $bc_mse_push_byte, flushed by $bc_mse_flush
+    let mseByteBuf = ResizeArray<byte>(65536)
+    let mutable mseByteBufId = 0
+
+    // $bc_mse_begin(mseId) → start accumulating bytes for this session
+    reg1 jit "bc_mse_begin" (Js.Compile.Compile.DomUnaryDelegate(fun mseIdBits ->
+        let jv = Js.Value.Tagged.JsValue.FromBits(int32 mseIdBits)
+        mseByteBufId <- if jv.IsSmi then jv.ToSmi() else 0
+        mseByteBuf.Clear()
+        domUndefined()))
+
+    // $bc_mse_push(byteValue) → push one byte to buffer
+    reg1 jit "bc_mse_push" (Js.Compile.Compile.DomUnaryDelegate(fun byteBits ->
+        let jv = Js.Value.Tagged.JsValue.FromBits(int32 byteBits)
+        let b = if jv.IsSmi then byte (jv.ToSmi() &&& 0xFF) else 0uy
+        mseByteBuf.Add(b)
+        domUndefined()))
+
+    // $bc_mse_flush() → write accumulated bytes to DataBuffer
+    reg0 jit "bc_mse_flush" (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+        try
+            match mseBuffers.TryGetValue(mseByteBufId) with
+            | true, buf ->
+                let bytes = mseByteBuf.ToArray()
+                Platform.VideoDecode.writeDataBuffer buf bytes 0 bytes.Length
+                if buf.WriteOffset > 0L then
+                    for kvp in videoSessionByHandle do
+                        let sid = kvp.Value
+                        match Platform.VideoDecode.getSessionState sid with
+                        | Some (Platform.VideoDecode.Loading, 0) ->
+                            Platform.VideoDecode.triggerDeferredOpen sid
+                        | _ -> ()
+            | _ -> ()
+            mseByteBuf.Clear()
+            domUndefined()
+        with _ -> domUndefined()))
+
+    // $bc_mse_load_url(mseId, url) → download URL directly into data buffer (binary-safe)
+    // Writes all data + finishes buffer + opens stream synchronously
+    reg2 jit "bc_mse_load_url" (Js.Compile.Compile.DomBinaryDelegate(fun mseIdBits urlBits ->
+        try
+            let jv = Js.Value.Tagged.JsValue.FromBits(int32 mseIdBits)
+            let mseId = if jv.IsSmi then jv.ToSmi() else 0
+            let url = domValueToString urlBits
+            match mseBuffers.TryGetValue(mseId) with
+            | true, buf ->
+                let (bytes, _ct) = Browser.HttpFetch.fetchBytesWithContentType url
+                Platform.VideoDecode.writeDataBuffer buf bytes 0 bytes.Length
+                Platform.VideoDecode.finishDataBuffer buf
+                for kvp in videoSessionByHandle do
+                    let sid = kvp.Value
+                    match Platform.VideoDecode.getSessionState sid with
+                    | Some (Platform.VideoDecode.Loading, 0) ->
+                        Platform.VideoDecode.triggerDeferredOpen sid
+                    | _ -> ()
+            | _ -> ()
+            domUndefined()
+        with ex ->
+            eprintfn "[mse-load] error: %s" ex.Message
+            domUndefined()))
+
+    // $bc_mse_end(mseId) → signal end of stream
+    reg1 jit "bc_mse_end" (Js.Compile.Compile.DomUnaryDelegate(fun mseIdBits ->
+        try
+            let jv = Js.Value.Tagged.JsValue.FromBits(int32 mseIdBits)
+            let mseId = if jv.IsSmi then jv.ToSmi() else 0
+            match mseBuffers.TryGetValue(mseId) with
+            | true, buf -> Platform.VideoDecode.finishDataBuffer buf
+            | _ -> ()
+            domUndefined()
+        with _ -> domUndefined()))
+
 let private registerWebSocketTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
     if wsBuiltinsRegistered then ()
     else
@@ -3459,6 +3789,8 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
         registerDateTrampolines jit
         registerBulkQueryTrampolines jit
         registerRingEventBuiltins jit
+        registerVideoTrampolines jit
+        resetVideoState()
         setBulkQueryContext handles mutableRoot
         setCurrentRegion region
         resetTimers()
@@ -6141,16 +6473,31 @@ var __bridgeHTMLMediaElementProto = {{}};
 __bridgeHTMLMediaElementProto.__proto__ = __bridgeHTMLElementProto;
 Object.defineProperty(__bridgeHTMLMediaElementProto, "src", {{
   get: function() {{ var v = $bridge_getAttribute(this.__h, "src"); return v === null ? "" : ("" + v); }},
-  set: function(value) {{ $bridge_setAttribute(this.__h, "src", value == null ? "" : "" + value); }}
+  set: function(value) {{
+    var s = value == null ? "" : "" + value;
+    $bridge_setAttribute(this.__h, "src", s);
+    if (s && s.substring(0, 5) === "blob:") {{
+      var obj = typeof __blobUrls !== "undefined" ? __blobUrls[s] : undefined;
+      if (obj && obj._isMSE) {{
+        var mseId = $bc_mse_open(this.__h);
+        obj._mseId = mseId;
+        obj._videoEl = this;
+        obj.readyState = "open";
+        if (obj._onsourceopen) obj._onsourceopen();
+        return;
+      }}
+    }}
+    if (s) $bc_vid_open(this.__h, s);
+  }}
 }});
 Object.defineProperty(__bridgeHTMLMediaElementProto, "currentTime", {{
-  get: function() {{ return 0; }}, set: function(_v) {{}}
+  get: function() {{ return $bc_vid_getCurrentTime(this.__h); }}, set: function(_v) {{}}
 }});
 Object.defineProperty(__bridgeHTMLMediaElementProto, "duration", {{
-  get: function() {{ return 0; }}
+  get: function() {{ return $bc_vid_getDuration(this.__h); }}
 }});
 Object.defineProperty(__bridgeHTMLMediaElementProto, "paused", {{
-  get: function() {{ return true; }}
+  get: function() {{ return $bc_vid_getPaused(this.__h); }}
 }});
 Object.defineProperty(__bridgeHTMLMediaElementProto, "ended", {{
   get: function() {{ return false; }}
@@ -6179,15 +6526,26 @@ Object.defineProperty(__bridgeHTMLMediaElementProto, "preload", {{
   set: function(value) {{ $bridge_setAttribute(this.__h, "preload", value == null ? "" : "" + value); }}
 }});
 Object.defineProperty(__bridgeHTMLMediaElementProto, "readyState", {{
-  get: function() {{ return 0; }}
+  get: function() {{ return $bc_vid_getReadyState(this.__h); }}
 }});
 Object.defineProperty(__bridgeHTMLMediaElementProto, "networkState", {{
   get: function() {{ return 0; }}
 }});
-__bridgeHTMLMediaElementProto.play = function() {{ return undefined; }};
-__bridgeHTMLMediaElementProto.pause = function() {{}};
-__bridgeHTMLMediaElementProto.load = function() {{}};
-__bridgeHTMLMediaElementProto.canPlayType = function(_type) {{ return ""; }};
+__bridgeHTMLMediaElementProto.play = function() {{
+  var s = $bridge_getAttribute(this.__h, "src");
+  if (s && s !== "" && !(s.substring(0, 5) === "blob:")) $bc_vid_open(this.__h, s);
+  $bc_vid_play(this.__h);
+  return Promise.resolve();
+}};
+__bridgeHTMLMediaElementProto.pause = function() {{ $bc_vid_pause(this.__h); }};
+__bridgeHTMLMediaElementProto.load = function() {{
+  var s = $bridge_getAttribute(this.__h, "src");
+  if (s && s !== "") $bc_vid_open(this.__h, s);
+}};
+__bridgeHTMLMediaElementProto.canPlayType = function(type) {{
+  if (type && (type.indexOf("mp4") >= 0 || type.indexOf("webm") >= 0 || type.indexOf("ogg") >= 0 || type.indexOf("mpegurl") >= 0 || type.indexOf("mp2t") >= 0)) return "maybe";
+  return "";
+}};
 
 var __bridgeHTMLVideoElementProto = {{}};
 __bridgeHTMLVideoElementProto.__proto__ = __bridgeHTMLMediaElementProto;
@@ -6199,8 +6557,8 @@ Object.defineProperty(__bridgeHTMLVideoElementProto, "height", {{
   get: function() {{ var v = $bridge_getAttribute(this.__h, "height"); return v === null ? 0 : (+v || 0); }},
   set: function(value) {{ $bridge_setAttribute(this.__h, "height", "" + (value | 0)); }}
 }});
-Object.defineProperty(__bridgeHTMLVideoElementProto, "videoWidth", {{ get: function() {{ return 0; }} }});
-Object.defineProperty(__bridgeHTMLVideoElementProto, "videoHeight", {{ get: function() {{ return 0; }} }});
+Object.defineProperty(__bridgeHTMLVideoElementProto, "videoWidth", {{ get: function() {{ return $bc_vid_getVideoWidth(this.__h); }} }});
+Object.defineProperty(__bridgeHTMLVideoElementProto, "videoHeight", {{ get: function() {{ return $bc_vid_getVideoHeight(this.__h); }} }});
 Object.defineProperty(__bridgeHTMLVideoElementProto, "poster", {{
   get: function() {{ var v = $bridge_getAttribute(this.__h, "poster"); return v === null ? "" : ("" + v); }},
   set: function(value) {{ $bridge_setAttribute(this.__h, "poster", value == null ? "" : "" + value); }}
@@ -7979,28 +8337,34 @@ function __BridgeURL(urlStr, base) {{
 }}
 window.URL = __BridgeURL;
 function __TypedArray(source) {{
+  var d = [];
   if (typeof source === "number") {{
-    for (var __ti = 0; __ti < source; __ti = __ti + 1) this[__ti] = 0;
-    this.length = source;
+    for (var __ti = 0; __ti < source; __ti = __ti + 1) {{ this[__ti] = 0; d[__ti] = 0; }}
+  }} else if (source && source._data) {{
+    for (var __ti = 0; __ti < source._data.length; __ti = __ti + 1) {{ var v = source._data[__ti] & 0xff; this[__ti] = v; d[__ti] = v; }}
   }} else if (source && source.length !== undefined) {{
-    for (var __ti = 0; __ti < source.length; __ti = __ti + 1) this[__ti] = (source[__ti] || 0) & 0xff;
-    this.length = source.length;
-  }} else {{ this.length = 0; }}
+    for (var __ti = 0; __ti < source.length; __ti = __ti + 1) {{ var v = (source[__ti] || 0) & 0xff; this[__ti] = v; d[__ti] = v; }}
+  }}
+  this._data = d;
+  this.length = d.length;
   this.buffer = this;
-  this.byteLength = this.length;
+  this.byteLength = d.length;
   this.byteOffset = 0;
   this.set = function(arr, off) {{
     off = off || 0;
-    for (var __si = 0; __si < arr.length; __si = __si + 1) this[off + __si] = arr[__si];
+    for (var __si = 0; __si < arr.length; __si = __si + 1) {{ var v = (arr[__si] || 0) & 0xff; this[off + __si] = v; this._data[off + __si] = v; }}
+    this.length = this._data.length;
+    this.byteLength = this.length;
   }};
   this.slice = function(start, end) {{
-    if (end === undefined) end = this.length;
+    if (end === undefined) end = this._data.length;
     var r = new __TypedArray(end - start);
-    for (var __si = 0; __si < r.length; __si = __si + 1) r[__si] = this[start + __si];
+    for (var __si = 0; __si < r.length; __si = __si + 1) {{ r[__si] = this._data[start + __si]; r._data[__si] = this._data[start + __si]; }}
     return r;
   }};
   this.subarray = this.slice;
 }}
+__TypedArray.from = function(arr) {{ return new __TypedArray(arr); }};
 var Uint8Array = __TypedArray;
 var Int8Array = __TypedArray;
 var Uint16Array = __TypedArray;
@@ -8901,6 +9265,93 @@ URL.createObjectURL = function(blob) {{
 }};
 URL.revokeObjectURL = function(url) {{ delete __blobUrls[url]; }};
 window.URL = URL;
+
+// MediaSource + SourceBuffer (MSE)
+function MediaSource() {{
+  this.readyState = "closed";
+  this.duration = NaN;
+  this._sourceBuffers = [];
+  this._activeSourceBuffers = [];
+  this._mseId = 0;
+  this._videoEl = null;
+  this._isMSE = true;
+  this._onsourceopen = null;
+  this._onsourceended = null;
+  var self = this;
+  this.addEventListener = function(type, fn) {{
+    if (type === "sourceopen") self._onsourceopen = fn;
+    else if (type === "sourceended") self._onsourceended = fn;
+  }};
+  this.removeEventListener = function() {{}};
+  this.dispatchEvent = function(ev) {{
+    if (ev && ev.type === "sourceopen" && self._onsourceopen) self._onsourceopen(ev);
+    else if (ev && ev.type === "sourceended" && self._onsourceended) self._onsourceended(ev);
+  }};
+}}
+MediaSource.isTypeSupported = function(mimeType) {{
+  if (!mimeType) return false;
+  var m = mimeType.toLowerCase();
+  return m.indexOf("video/mp4") >= 0 || m.indexOf("video/webm") >= 0
+      || m.indexOf("video/mp2t") >= 0 || m.indexOf("audio/") >= 0;
+}};
+Object.defineProperty(MediaSource.prototype, "sourceBuffers", {{
+  get: function() {{ return this._sourceBuffers; }}
+}});
+Object.defineProperty(MediaSource.prototype, "activeSourceBuffers", {{
+  get: function() {{ return this._activeSourceBuffers; }}
+}});
+MediaSource.prototype.addSourceBuffer = function(mimeType) {{
+  var sb = new __SourceBuffer(this);
+  this._sourceBuffers.push(sb);
+  this._activeSourceBuffers.push(sb);
+  return sb;
+}};
+MediaSource.prototype.removeSourceBuffer = function(sb) {{
+  for (var i = 0; i < this._sourceBuffers.length; i++) {{
+    if (this._sourceBuffers[i] === sb) {{ this._sourceBuffers.splice(i, 1); break; }}
+  }}
+}};
+MediaSource.prototype.loadUrl = function(url) {{
+  $bc_mse_load_url(this._mseId, url);
+}};
+MediaSource.prototype.endOfStream = function(error) {{
+  if (this._mseId > 0) $bc_mse_end(this._mseId);
+  this.readyState = "ended";
+  this.dispatchEvent(new Event("sourceended"));
+}};
+window.MediaSource = MediaSource;
+
+function __SourceBuffer(ms) {{
+  this._ms = ms;
+  this.updating = false;
+  this.buffered = {{ length: 0, start: function() {{ return 0; }}, end: function() {{ return 0; }} }};
+  this.timestampOffset = 0;
+  this.appendWindowStart = 0;
+  this.appendWindowEnd = Infinity;
+  this.mode = "segments";
+  this.addEventListener = bridgeBindAddEventListener(this);
+  this.removeEventListener = bridgeBindRemoveEventListener(this);
+  this.dispatchEvent = bridgeBindDispatchEvent(this);
+}}
+__SourceBuffer.prototype.appendBuffer = function(data) {{
+  if (this.updating) return;
+  this.updating = true;
+  var d;
+  if (data && data._data) d = data._data;
+  else if (data && data.length !== undefined) d = data;
+  else {{ this.updating = false; return; }}
+  $bc_mse_begin(this._ms._mseId);
+  for (var i = 0; i < d.length; i = i + 1) $bc_mse_push((d[i] || 0) & 255);
+  $bc_mse_flush();
+  var self = this;
+  setTimeout(function() {{
+    self.updating = false;
+    self.dispatchEvent(new Event("updateend"));
+  }}, 0);
+}};
+__SourceBuffer.prototype.remove = function(start, end) {{ }};
+__SourceBuffer.prototype.abort = function() {{ this.updating = false; }};
+window.SourceBuffer = __SourceBuffer;
 
 // FileReader
 function FileReader() {{
