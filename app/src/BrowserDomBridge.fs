@@ -4191,7 +4191,31 @@ var __bridgeNodeProto = {{
     if (!other) return false;
     return this.__h === other.__h;
   }},
-  compareDocumentPosition: function(_other) {{ return 0; }},
+  compareDocumentPosition: function(other) {{
+    if (!other || !other.__h) return 35;
+    if (this.__h === other.__h) return 0;
+    var anc1 = []; var n1 = this;
+    while (n1) {{ anc1.push(n1); var p = bridgeWrapNode($bridge_parentNode(n1.__h), __bridgeNodeProto); n1 = (p && p.__h) ? p : null; }}
+    var anc2 = []; var n2 = other;
+    while (n2) {{ anc2.push(n2); var p2 = bridgeWrapNode($bridge_parentNode(n2.__h), __bridgeNodeProto); n2 = (p2 && p2.__h) ? p2 : null; }}
+    if (anc1[anc1.length - 1].__h !== anc2[anc2.length - 1].__h) return 35;
+    var contained = false; var contains = false;
+    for (var ci = 0; ci < anc1.length; ci++) {{ if (anc1[ci].__h === other.__h) {{ contains = true; break; }} }}
+    for (var di = 0; di < anc2.length; di++) {{ if (anc2[di].__h === this.__h) {{ contained = true; break; }} }}
+    if (contains) return 10;
+    if (contained) return 20;
+    var i1 = anc1.length - 1; var i2 = anc2.length - 1;
+    while (i1 > 0 && i2 > 0 && anc1[i1 - 1].__h === anc2[i2 - 1].__h) {{ i1 = i1 - 1; i2 = i2 - 1; }}
+    var commonParent = anc1[i1];
+    var sib1 = anc1[i1 - 1]; var sib2 = anc2[i2 - 1];
+    var child = bridgeWrapNode($bridge_firstChild(commonParent.__h), __bridgeNodeProto);
+    while (child && child.__h) {{
+      if (child.__h === sib1.__h) return 4;
+      if (child.__h === sib2.__h) return 2;
+      child = bridgeWrapNode($bridge_nextSibling(child.__h), __bridgeNodeProto);
+    }}
+    return 1;
+  }},
   remove: function() {{
     var p = bridgeWrapNode($bridge_parentNode(this.__h), __bridgeNodeProto);
     if (p) p.removeChild(this);
@@ -7485,28 +7509,43 @@ window.ResizeObserver = function ResizeObserver(_callback) {{
 window.IntersectionObserver = function IntersectionObserver(_callback, _options) {{
   var cb = _callback;
   var targets = [];
-  var threshold = (_options && _options.threshold) || 0;
+  var opts = _options || {{}};
+  var threshold = opts.threshold;
+  if (threshold === undefined || threshold === null) threshold = [0];
+  else if (typeof threshold === "number") threshold = [threshold];
+  var rootMargin = opts.rootMargin || "0px";
+  var root = opts.root || null;
+  var self = this;
+  this.root = root;
+  this.rootMargin = rootMargin;
+  this.thresholds = threshold;
   this.observe = function(target) {{
     if (!target) return;
+    for (var k = 0; k < targets.length; k++) {{
+      if (targets[k] === target) return;
+    }}
     targets[targets.length] = target;
-    var entry = {{
-      target: target,
-      isIntersecting: true,
-      intersectionRatio: 1.0,
-      boundingClientRect: target.getBoundingClientRect ? target.getBoundingClientRect() : {{ top: 0, left: 0, bottom: 0, right: 0, width: 0, height: 0 }},
-      intersectionRect: target.getBoundingClientRect ? target.getBoundingClientRect() : {{ top: 0, left: 0, bottom: 0, right: 0, width: 0, height: 0 }},
-      rootBounds: null,
-      time: $bc_perf_now()
-    }};
     if (cb) {{
-      try {{ window.setTimeout(function() {{ cb([entry], this); }}, 0); }} catch(_e) {{}}
+      var t = target;
+      window.setTimeout(function() {{
+        if (!cb) return;
+        var rect = t.getBoundingClientRect ? t.getBoundingClientRect() : {{ top: 0, left: 0, bottom: 0, right: 0, width: 0, height: 0 }};
+        var entry = {{
+          target: t,
+          isIntersecting: true,
+          intersectionRatio: 1.0,
+          boundingClientRect: rect,
+          intersectionRect: rect,
+          rootBounds: null,
+          time: $bc_perf_now()
+        }};
+        cb([entry], self);
+      }}, 0);
     }}
   }};
   this.unobserve = function(target) {{
-    var i = 0;
-    while (i < targets.length) {{
+    for (var i = 0; i < targets.length; i++) {{
       if (targets[i] === target) {{ targets.splice(i, 1); return; }}
-      i = i + 1;
     }}
   }};
   this.disconnect = function() {{ targets = []; cb = null; }};
@@ -7532,12 +7571,31 @@ window.stop = function() {{}};
 var __nextFetchId = 1;
 var __fetchWaiting = {{}};
 window.fetch = function(url, options) {{
+  var urlStr = typeof url === "string" ? url : (url && url.href ? url.href : "" + url);
+  if (urlStr.substring(0, 5) === "blob:") {{
+    var blobObj = __blobUrls[urlStr];
+    if (!blobObj) return Promise.reject(new TypeError("Failed to fetch blob URL"));
+    var blobResp = {{
+      ok: true, status: 200, statusText: "OK", url: urlStr,
+      headers: {{ get: function(_n) {{ return null; }}, has: function(_n) {{ return false; }}, forEach: function(_cb) {{}} }},
+      text: function() {{ return Promise.resolve(blobObj._data || ""); }},
+      json: function() {{ return Promise.resolve(JSON.parse(blobObj._data || "")); }},
+      arrayBuffer: function() {{
+        var d = blobObj._data || "";
+        var arr = new Uint8Array(d.length);
+        for (var k = 0; k < d.length; k++) arr[k] = d.charCodeAt(k) & 255;
+        return Promise.resolve(arr.buffer || arr);
+      }},
+      blob: function() {{ return Promise.resolve(blobObj); }},
+      clone: function() {{ return blobResp; }}
+    }};
+    return Promise.resolve(blobResp);
+  }}
   var id = __nextFetchId;
   __nextFetchId = __nextFetchId + 1;
   var thenQ = [];
   var catchQ = [];
   __fetchWaiting[id] = {{ thenQ: thenQ, catchQ: catchQ }};
-  var urlStr = typeof url === "string" ? url : (url && url.href ? url.href : "" + url);
   var opts = "{{}}";
   if (options) {{
     var parts = [];
@@ -8205,24 +8263,19 @@ function __handleFetchReady(fetchId) {{
         forEach: function(_cb) {{}}
       }},
       text: function() {{
-        var b = bodyText;
-        return {{ then: function(cb) {{ cb(b); return this; }}, catch: function() {{ return this; }} }};
+        return Promise.resolve(bodyText);
       }},
       json: function() {{
-        var b = bodyText;
-        return {{ then: function(cb) {{ cb(JSON.parse(b)); return this; }}, catch: function() {{ return this; }} }};
+        return Promise.resolve(JSON.parse(bodyText));
       }},
       arrayBuffer: function() {{
         var b = bodyText;
-        var arr = [];
+        var arr = new Uint8Array(b.length);
         for (var k = 0; k < b.length; k = k + 1) arr[k] = b.charCodeAt(k) & 255;
-        arr.buffer = arr;
-        return {{ then: function(cb) {{ cb(arr); return this; }}, catch: function() {{ return this; }} }};
+        return Promise.resolve(arr.buffer || arr);
       }},
       blob: function() {{
-        var b = bodyText;
-        var blobObj = {{ size: b.length, type: "text/plain", text: function() {{ return {{ then: function(cb) {{ cb(b); return this; }}, catch: function() {{ return this; }} }}; }} }};
-        return {{ then: function(cb) {{ cb(blobObj); return this; }}, catch: function() {{ return this; }} }};
+        return Promise.resolve(new Blob([bodyText], {{ type: "text/plain" }}));
       }},
       clone: function() {{ return resp; }}
     }};
@@ -8785,14 +8838,13 @@ function Blob(parts, options) {{
     this.type = (options && options.type) ? options.type : "";
 }}
 Blob.prototype.text = function() {{
-    var d = this._data;
-    return {{ then: function(cb) {{ cb(d); return this; }}, catch: function() {{ return this; }} }};
+    return Promise.resolve(this._data);
 }};
 Blob.prototype.arrayBuffer = function() {{
     var d = this._data;
     var arr = new Uint8Array(d.length);
     for (var i = 0; i < d.length; i++) arr[i] = d.charCodeAt(i) & 255;
-    return {{ then: function(cb) {{ cb(arr); return this; }}, catch: function() {{ return this; }} }};
+    return Promise.resolve(arr.buffer || arr);
 }};
 Blob.prototype.slice = function(start, end, type) {{
     var s = this._data.substring(start || 0, end || this._data.length);

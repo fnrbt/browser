@@ -24,20 +24,26 @@ type PseudoClass =
     | LastChild
     | OnlyChild
     | Empty
+    | NthChild of int                    // :nth-child(3)
+    | NthChildFormula of int * int       // :nth-child(2n+1) → (2, 1)
+    | Not of SimpleSelector list         // :not(.hidden)
+    | FirstOfType
+    | LastOfType
+    | Root
 
-type CombinatorType =
-    | Descendant        // (space) div p
-    | Child             // > div > p
-    | NextSibling       // + div + p
-    | SubsequentSibling // ~ div ~ p
-
-type SimpleSelector =
+and SimpleSelector =
     | Universal                           // *
     | Element of string                   // div
     | Class of string                     // .container
     | Id of string                        // #header
     | Attribute of AttrSelector           // [attr=value]
     | Pseudo of PseudoClass               // :first-child
+
+type CombinatorType =
+    | Descendant        // (space) div p
+    | Child             // > div > p
+    | NextSibling       // + div + p
+    | SubsequentSibling // ~ div ~ p
 
 type Selector =
     | Simple of SimpleSelector
@@ -62,6 +68,9 @@ type Token =
     | Greater           // >
     | Plus              // +
     | Tilde             // ~
+    | Comma             // ,
+    | LParen            // (
+    | RParen            // )
     | String of string  // "value" or 'value'
     | Whitespace
     | EOF
@@ -153,6 +162,18 @@ let tokenize (input: string) : Token list =
             tokens <- Tilde :: tokens
             pos <- pos + 1
 
+        | ',' ->
+            tokens <- Comma :: tokens
+            pos <- pos + 1
+
+        | '(' ->
+            tokens <- LParen :: tokens
+            pos <- pos + 1
+
+        | ')' ->
+            tokens <- RParen :: tokens
+            pos <- pos + 1
+
         | '"' ->
             let (str, newPos) = parseString input pos '"'
             tokens <- String str :: tokens
@@ -179,14 +200,138 @@ let tokenize (input: string) : Token list =
 
 // --- Parser ---
 
-let rec private parseSimpleSelector (tokens: Token list) : (SimpleSelector * Token list) option =
+/// Parse :nth-child(...) argument: number, odd, even, or An+B formula
+let private parseNthArg (tokens: Token list) : (PseudoClass * Token list) option =
+    let rec skipWs ts = match ts with Whitespace :: r -> skipWs r | _ -> ts
+    let ts = skipWs tokens
+    match ts with
+    | Ident "odd" :: rest ->
+        let rest = skipWs rest
+        match rest with RParen :: r -> Some (NthChildFormula(2, 1), r) | _ -> None
+    | Ident "even" :: rest ->
+        let rest = skipWs rest
+        match rest with RParen :: r -> Some (NthChildFormula(2, 0), r) | _ -> None
+    | Ident "n" :: rest ->
+        // bare "n" means 1n+0
+        let rest = skipWs rest
+        match rest with
+        | Plus :: rest' ->
+            let rest' = skipWs rest'
+            match rest' with
+            | Ident b :: rest'' when System.Int32.TryParse(b) |> fst ->
+                let rest'' = skipWs rest''
+                match rest'' with RParen :: r -> Some (NthChildFormula(1, int b), r) | _ -> None
+            | _ -> match rest with RParen :: r -> Some (NthChildFormula(1, 0), r) | _ -> None
+        | RParen :: r -> Some (NthChildFormula(1, 0), r)
+        | _ -> None
+    | _ ->
+        // Try to parse a number, possibly followed by 'n'
+        // Collect chars that look like a number or "n"
+        let mutable numStr = ""
+        let mutable remaining = ts
+        // Check for minus sign
+        match remaining with
+        | Ident s :: rest when s.Length > 0 ->
+            // Could be "2n+1", "3", "-2n+1", etc.
+            let s = s
+            let nPos = s.IndexOf('n')
+            if nPos >= 0 then
+                let aStr = if nPos = 0 then "1" else s.Substring(0, nPos)
+                let a = try int aStr with _ -> 1
+                let afterN = s.Substring(nPos + 1)
+                let rest = skipWs rest
+                if afterN.Length > 0 then
+                    // e.g. "2n1" — unusual but try
+                    let b = try int afterN with _ -> 0
+                    match rest with RParen :: r -> Some (NthChildFormula(a, b), r) | _ -> None
+                else
+                    // Check for +B or -B after
+                    match rest with
+                    | Plus :: rest' ->
+                        let rest' = skipWs rest'
+                        match rest' with
+                        | Ident b :: rest'' when System.Int32.TryParse(b) |> fst ->
+                            let rest'' = skipWs rest''
+                            match rest'' with RParen :: r -> Some (NthChildFormula(a, int b), r) | _ -> None
+                        | _ -> match rest with RParen :: r -> Some (NthChildFormula(a, 0), r) | _ -> None
+                    | RParen :: r -> Some (NthChildFormula(a, 0), r)
+                    | _ -> None
+            else
+                // Just a number
+                match System.Int32.TryParse(s) with
+                | true, n ->
+                    let rest = skipWs rest
+                    match rest with RParen :: r -> Some (NthChild n, r) | _ -> None
+                | _ -> None
+        | _ -> None
+
+/// Parse :not(...) argument as list of simple selectors
+let rec private parseNotArg (tokens: Token list) : (SimpleSelector list * Token list) option =
+    let rec skipWs ts = match ts with Whitespace :: r -> skipWs r | _ -> ts
+    let rec loop acc ts =
+        let ts = skipWs ts
+        match ts with
+        | RParen :: rest -> Some (List.rev acc, rest)
+        | Comma :: rest -> loop acc rest
+        | _ ->
+            match parseSimpleSelectorInner ts with
+            | Some (sel, rest) -> loop (sel :: acc) rest
+            | None ->
+                match ts with
+                | RParen :: rest -> Some (List.rev acc, rest)
+                | _ -> None
+    loop [] tokens
+
+and private parseSimpleSelectorInner (tokens: Token list) : (SimpleSelector * Token list) option =
     match tokens with
     | Star :: rest -> Some (Universal, rest)
     | Ident name :: rest -> Some (Element name, rest)
     | Hash id :: rest -> Some (Id id, rest)
     | Dot cls :: rest -> Some (Class cls, rest)
     | LBracket :: rest -> parseAttribute rest
-    | Colon :: rest -> parsePseudo rest
+    | Colon :: rest -> parsePseudoInner rest
+    | _ -> None
+
+and private parsePseudoInner (tokens: Token list) : (SimpleSelector * Token list) option =
+    match tokens with
+    | Ident "first-child" :: rest -> Some (Pseudo FirstChild, rest)
+    | Ident "last-child" :: rest -> Some (Pseudo LastChild, rest)
+    | Ident "only-child" :: rest -> Some (Pseudo OnlyChild, rest)
+    | Ident "empty" :: rest -> Some (Pseudo Empty, rest)
+    | Ident "first-of-type" :: rest -> Some (Pseudo FirstOfType, rest)
+    | Ident "last-of-type" :: rest -> Some (Pseudo LastOfType, rest)
+    | Ident "root" :: rest -> Some (Pseudo Root, rest)
+    | Ident "nth-child" :: LParen :: rest ->
+        match parseNthArg rest with
+        | Some (pseudo, rest') -> Some (Pseudo pseudo, rest')
+        | None -> None
+    | Ident "not" :: LParen :: rest ->
+        match parseNotArg rest with
+        | Some (sels, rest') -> Some (Pseudo (Not sels), rest')
+        | None -> None
+    // Skip unknown pseudo-classes with or without parens
+    | Ident _ :: LParen :: rest ->
+        // Skip to matching RParen
+        let rec skipParen depth ts =
+            match ts with
+            | [] -> ts
+            | RParen :: r -> if depth <= 1 then r else skipParen (depth - 1) r
+            | LParen :: r -> skipParen (depth + 1) r
+            | _ :: r -> skipParen depth r
+        Some (Universal, skipParen 1 rest)
+    | Colon :: rest ->
+        // ::pseudo-element — skip it
+        match rest with
+        | Ident _ :: LParen :: rest' ->
+            let rec skipParen depth ts =
+                match ts with
+                | [] -> ts
+                | RParen :: r -> if depth <= 1 then r else skipParen (depth - 1) r
+                | LParen :: r -> skipParen (depth + 1) r
+                | _ :: r -> skipParen depth r
+            Some (Universal, skipParen 1 rest')
+        | Ident _ :: rest' -> Some (Universal, rest')
+        | _ -> None
     | _ -> None
 
 and private parseAttribute (tokens: Token list) : (SimpleSelector * Token list) option =
@@ -197,23 +342,26 @@ and private parseAttribute (tokens: Token list) : (SimpleSelector * Token list) 
         Some (Attribute { Name = name; Op = AttrOperator.Equals; Value = Some value }, rest)
     | Ident name :: TildeEquals :: String value :: RBracket :: rest ->
         Some (Attribute { Name = name; Op = AttrOperator.Contains; Value = Some value }, rest)
+    | Ident name :: TildeEquals :: Ident value :: RBracket :: rest ->
+        Some (Attribute { Name = name; Op = AttrOperator.Contains; Value = Some value }, rest)
     | Ident name :: CaretEquals :: String value :: RBracket :: rest ->
+        Some (Attribute { Name = name; Op = AttrOperator.StartsWith; Value = Some value }, rest)
+    | Ident name :: CaretEquals :: Ident value :: RBracket :: rest ->
         Some (Attribute { Name = name; Op = AttrOperator.StartsWith; Value = Some value }, rest)
     | Ident name :: DollarEquals :: String value :: RBracket :: rest ->
         Some (Attribute { Name = name; Op = AttrOperator.EndsWith; Value = Some value }, rest)
+    | Ident name :: DollarEquals :: Ident value :: RBracket :: rest ->
+        Some (Attribute { Name = name; Op = AttrOperator.EndsWith; Value = Some value }, rest)
     | Ident name :: StarEquals :: String value :: RBracket :: rest ->
+        Some (Attribute { Name = name; Op = AttrOperator.Substring; Value = Some value }, rest)
+    | Ident name :: StarEquals :: Ident value :: RBracket :: rest ->
         Some (Attribute { Name = name; Op = AttrOperator.Substring; Value = Some value }, rest)
     | Ident name :: RBracket :: rest ->
         Some (Attribute { Name = name; Op = AttrOperator.Exists; Value = None }, rest)
     | _ -> None
 
-and private parsePseudo (tokens: Token list) : (SimpleSelector * Token list) option =
-    match tokens with
-    | Ident "first-child" :: rest -> Some (Pseudo FirstChild, rest)
-    | Ident "last-child" :: rest -> Some (Pseudo LastChild, rest)
-    | Ident "only-child" :: rest -> Some (Pseudo OnlyChild, rest)
-    | Ident "empty" :: rest -> Some (Pseudo Empty, rest)
-    | _ -> None
+let rec private parseSimpleSelector (tokens: Token list) : (SimpleSelector * Token list) option =
+    parseSimpleSelectorInner tokens
 
 let rec private parseSequence (tokens: Token list) : (Selector * Token list) option =
     let rec loop acc tokens =
@@ -253,24 +401,27 @@ let rec private parseCombinator (tokens: Token list) : (Selector * Token list) o
 
         match rest with
         | Greater :: rest' ->
+            let rest' = rest' |> List.skipWhile (fun t -> t = Whitespace)
             match parseCombinator rest' with
             | Some (right, rest'') ->
                 Some (Combinator(left, Child, right), rest'')
             | None -> Some (left, rest)
 
         | Plus :: rest' ->
+            let rest' = rest' |> List.skipWhile (fun t -> t = Whitespace)
             match parseCombinator rest' with
             | Some (right, rest'') ->
                 Some (Combinator(left, NextSibling, right), rest'')
             | None -> Some (left, rest)
 
         | Tilde :: rest' ->
+            let rest' = rest' |> List.skipWhile (fun t -> t = Whitespace)
             match parseCombinator rest' with
             | Some (right, rest'') ->
                 Some (Combinator(left, SubsequentSibling, right), rest'')
             | None -> Some (left, rest)
 
-        | (Ident _ :: _ | Hash _ :: _ | Dot _ :: _ | Star :: _) as rest' ->
+        | (Ident _ :: _ | Hash _ :: _ | Dot _ :: _ | Star :: _ | LBracket :: _ | Colon :: _) as rest' ->
             // Descendant combinator (implicit whitespace)
             match parseCombinator rest' with
             | Some (right, rest'') ->
@@ -284,6 +435,24 @@ let parse (selectorString: string) : Selector option =
     match parseCombinator tokens with
     | Some (selector, _) -> Some selector
     | None -> None
+
+/// Parse comma-separated selector list
+let parseList (selectorString: string) : Selector list =
+    let tokens = tokenize selectorString
+    let rec loop acc tokens =
+        let tokens = tokens |> List.skipWhile (fun t -> t = Whitespace)
+        match parseCombinator tokens with
+        | Some (selector, rest) ->
+            let rest = rest |> List.skipWhile (fun t -> t = Whitespace)
+            match rest with
+            | Comma :: rest' -> loop (selector :: acc) rest'
+            | _ -> List.rev (selector :: acc)
+        | None ->
+            // Skip past comma if stuck
+            match tokens with
+            | Comma :: rest' -> loop acc rest'
+            | _ -> List.rev acc
+    loop [] tokens
 
 // --- Matcher ---
 
@@ -321,12 +490,20 @@ let private matchesAttrSelector (node: DomNode) (attrSel: AttrSelector) : bool =
             | Some expected -> value.Contains(expected)
             | None -> false
 
-let private matchesPseudo (node: DomNode) (pseudo: PseudoClass) : bool =
+/// Get only element children (skip text nodes)
+let private elementChildren (node: DomNode) =
+    node.children |> List.filter (fun c ->
+        match c.kind with ElementNode _ -> true | _ -> false)
+
+let private getTag (node: DomNode) =
+    match node.kind with ElementNode (tag, _, _, _) -> Some tag | _ -> None
+
+let rec private matchesPseudo (node: DomNode) (pseudo: PseudoClass) : bool =
     match pseudo with
     | FirstChild ->
         match node.parent with
         | Some p ->
-            match p.children with
+            match elementChildren p with
             | first :: _ -> first.id = node.id
             | [] -> false
         | None -> false
@@ -334,20 +511,75 @@ let private matchesPseudo (node: DomNode) (pseudo: PseudoClass) : bool =
     | LastChild ->
         match node.parent with
         | Some p ->
-            match List.tryLast p.children with
+            match List.tryLast (elementChildren p) with
             | Some last -> last.id = node.id
             | None -> false
         | None -> false
 
     | OnlyChild ->
         match node.parent with
-        | Some p -> p.children.Length = 1
+        | Some p -> (elementChildren p).Length = 1
         | None -> false
 
     | Empty ->
         node.children.IsEmpty
 
-let private matchesSimpleSelector (node: DomNode) (selector: SimpleSelector) : bool =
+    | NthChild n ->
+        match node.parent with
+        | Some p ->
+            let elems = elementChildren p
+            let idx = elems |> List.tryFindIndex (fun c -> c.id = node.id)
+            match idx with Some i -> i + 1 = n | None -> false
+        | None -> false
+
+    | NthChildFormula (a, b) ->
+        match node.parent with
+        | Some p ->
+            let elems = elementChildren p
+            let idx = elems |> List.tryFindIndex (fun c -> c.id = node.id)
+            match idx with
+            | Some i ->
+                let pos = i + 1 // 1-based
+                if a = 0 then pos = b
+                else (pos - b) % a = 0 && (pos - b) / a >= 0
+            | None -> false
+        | None -> false
+
+    | Not sels ->
+        sels |> List.forall (fun s -> not (matchesSimpleSelector node s))
+
+    | FirstOfType ->
+        match node.parent with
+        | Some p ->
+            let tag = getTag node
+            match tag with
+            | None -> false
+            | Some t ->
+                let sameType = elementChildren p |> List.filter (fun c -> getTag c = Some t)
+                match sameType with first :: _ -> first.id = node.id | [] -> false
+        | None -> false
+
+    | LastOfType ->
+        match node.parent with
+        | Some p ->
+            let tag = getTag node
+            match tag with
+            | None -> false
+            | Some t ->
+                let sameType = elementChildren p |> List.filter (fun c -> getTag c = Some t)
+                match List.tryLast sameType with Some last -> last.id = node.id | None -> false
+        | None -> false
+
+    | Root ->
+        match node.parent with
+        | None -> true
+        | Some p ->
+            // Root is the document element (html), whose parent is the document root
+            match p.kind with
+            | ElementNode _ -> false
+            | _ -> true
+
+and private matchesSimpleSelector (node: DomNode) (selector: SimpleSelector) : bool =
     match selector with
     | Universal -> true
 
@@ -378,12 +610,13 @@ let private getPreviousSibling (node: DomNode) : DomNode option =
     match node.parent with
     | None -> None
     | Some parent ->
+        let elems = elementChildren parent
         let rec findPrev prev remaining =
             match remaining with
             | [] -> None
             | current :: _ when current.id = node.id -> prev
             | current :: rest -> findPrev (Some current) rest
-        findPrev None parent.children
+        findPrev None elems
 
 let rec private hasAncestorMatching (node: DomNode) (selector: Selector) : bool =
     match node.parent with
@@ -396,6 +629,7 @@ and private hasPrecedingSiblingMatching (node: DomNode) (selector: Selector) : b
     match node.parent with
     | None -> false
     | Some parent ->
+        let elems = elementChildren parent
         let rec checkSiblings siblings =
             match siblings with
             | [] -> false
@@ -403,7 +637,7 @@ and private hasPrecedingSiblingMatching (node: DomNode) (selector: Selector) : b
             | current :: rest ->
                 if matchesSelector current selector then true
                 else checkSiblings rest
-        checkSiblings parent.children
+        checkSiblings elems
 
 and matchesSelector (node: DomNode) (selector: Selector) : bool =
     match selector with
@@ -435,31 +669,31 @@ and matchesSelector (node: DomNode) (selector: Selector) : bool =
             | SubsequentSibling ->
                 hasPrecedingSiblingMatching node left
 
+/// Match against a list of selectors (any match = true)
+let matchesSelectorList (node: DomNode) (selectors: Selector list) : bool =
+    selectors |> List.exists (matchesSelector node)
+
 // --- Traversal ---
 
 let querySelector (root: DomNode) (selectorString: string) : DomNode option =
-    match parse selectorString with
-    | None -> None
-    | Some selector ->
-        // Depth-first search
+    let selectors = parseList selectorString
+    if selectors.IsEmpty then None
+    else
         let rec search (node: DomNode) =
-            if matchesSelector node selector then
+            if matchesSelectorList node selectors then
                 Some node
             else
                 node.children |> List.tryPick search
-
         search root
 
 let querySelectorAll (root: DomNode) (selectorString: string) : DomNode list =
-    match parse selectorString with
-    | None -> []
-    | Some selector ->
-        // Collect all matches
+    let selectors = parseList selectorString
+    if selectors.IsEmpty then []
+    else
         let rec collect (node: DomNode) =
-            let current = if matchesSelector node selector then [node] else []
+            let current = if matchesSelectorList node selectors then [node] else []
             let descendants = node.children |> List.collect collect
             current @ descendants
-
         collect root
 
 let getElementsByTagName (root: DomNode) (tagName: string) : DomNode list =
@@ -483,15 +717,15 @@ let getElementsByClassName (root: DomNode) (className: string) : DomNode list =
     collect root
 
 let closest (node: DomNode) (selectorString: string) : DomNode option =
-    match parse selectorString with
-    | None -> None
-    | Some selector ->
+    let selectors = parseList selectorString
+    if selectors.IsEmpty then None
+    else
         let rec walkUp (n: DomNode) =
-            if matchesSelector n selector then Some n
+            if matchesSelectorList n selectors then Some n
             else match n.parent with Some p -> walkUp p | None -> None
         walkUp node
 
 let matches (node: DomNode) (selectorString: string) : bool =
-    match parse selectorString with
-    | None -> false
-    | Some selector -> matchesSelector node selector
+    let selectors = parseList selectorString
+    if selectors.IsEmpty then false
+    else matchesSelectorList node selectors
