@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Vue Contacts App</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #f5f5f5; }
+
+.app-shell {
+    display: flex;
+    height: 100vh;
+    max-height: 800px;
+}
+
+.sidebar {
+    width: 320px;
+    background: white;
+    border-right: 1px solid #e0e0e0;
+    display: flex;
+    flex-direction: column;
+}
+
+.sidebar-header {
+    padding: 16px;
+    border-bottom: 1px solid #e0e0e0;
+}
+.sidebar-header h2 { font-size: 20px; margin-bottom: 12px; }
+
+.search-box {
+    width: 100%;
+    padding: 8px 12px;
+    border: 1px solid #ddd;
+    border-radius: 6px;
+    font-size: 14px;
+    outline: none;
+}
+
+.contact-list {
+    flex: 1;
+    overflow-y: auto;
+    list-style: none;
+}
+
+.contact-item {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 16px;
+    border-bottom: 1px solid #f0f0f0;
+    cursor: pointer;
+}
+.contact-item:hover { background: #f8f8f8; }
+.contact-item.active { background: #e3f2fd; border-left: 3px solid #1976d2; }
+
+.avatar {
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: white;
+    font-weight: bold;
+    font-size: 16px;
+    flex-shrink: 0;
+}
+
+.contact-info { flex: 1; min-width: 0; }
+.contact-name { font-weight: 500; font-size: 14px; }
+.contact-email {
+    font-size: 12px;
+    color: #888;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.detail-panel {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+}
+
+.detail-header {
+    padding: 24px;
+    background: white;
+    border-bottom: 1px solid #e0e0e0;
+    display: flex;
+    align-items: center;
+    gap: 20px;
+}
+.detail-avatar {
+    width: 64px;
+    height: 64px;
+    border-radius: 50%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: white;
+    font-weight: bold;
+    font-size: 24px;
+}
+.detail-name { font-size: 24px; font-weight: 600; }
+.detail-title { font-size: 14px; color: #666; margin-top: 4px; }
+
+.detail-body {
+    flex: 1;
+    padding: 24px;
+    overflow-y: auto;
+}
+
+.info-section {
+    background: white;
+    border-radius: 8px;
+    padding: 20px;
+    margin-bottom: 16px;
+}
+.info-section h3 {
+    font-size: 14px;
+    color: #888;
+    text-transform: uppercase;
+    letter-spacing: 1px;
+    margin-bottom: 16px;
+}
+
+.info-row {
+    display: flex;
+    padding: 8px 0;
+    border-bottom: 1px solid #f5f5f5;
+}
+.info-row:last-child { border-bottom: none; }
+.info-label { width: 120px; font-size: 13px; color: #888; flex-shrink: 0; }
+.info-value { font-size: 14px; }
+
+.tags { display: flex; gap: 6px; flex-wrap: wrap; }
+.tag {
+    padding: 3px 10px;
+    border-radius: 12px;
+    font-size: 12px;
+    font-weight: 500;
+}
+
+.empty-state {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex: 1;
+    color: #aaa;
+    font-size: 16px;
+}
+
+.count-badge {
+    background: #e0e0e0;
+    padding: 2px 8px;
+    border-radius: 10px;
+    font-size: 12px;
+    color: #666;
+}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<script src="vue.global.prod.js"></script>
+<script>
+var contacts = [
+    { id: 1, name: "Alice Johnson", email: "alice@example.com", phone: "+1 555-0101", title: "Software Engineer", company: "TechCorp", location: "San Francisco, CA", tags: ["engineering", "frontend"], color: "#e91e63" },
+    { id: 2, name: "Bob Smith", email: "bob.smith@company.org", phone: "+1 555-0102", title: "Product Manager", company: "StartupInc", location: "New York, NY", tags: ["product", "leadership"], color: "#2196f3" },
+    { id: 3, name: "Carol White", email: "carol.w@design.io", phone: "+1 555-0103", title: "UX Designer", company: "DesignLab", location: "Austin, TX", tags: ["design", "ux"], color: "#4caf50" },
+    { id: 4, name: "David Brown", email: "david.brown@enterprise.com", phone: "+1 555-0104", title: "DevOps Engineer", company: "CloudBase", location: "Seattle, WA", tags: ["devops", "infrastructure"], color: "#ff9800" },
+    { id: 5, name: "Eve Davis", email: "eve@security.net", phone: "+1 555-0105", title: "Security Analyst", company: "SecureNet", location: "Denver, CO", tags: ["security", "compliance"], color: "#9c27b0" },
+    { id: 6, name: "Frank Miller", email: "frank.m@data.science", phone: "+1 555-0106", title: "Data Scientist", company: "DataFlow", location: "Boston, MA", tags: ["data", "ml"], color: "#00bcd4" },
+    { id: 7, name: "Grace Lee", email: "grace.lee@mobile.dev", phone: "+1 555-0107", title: "Mobile Developer", company: "AppWorks", location: "Chicago, IL", tags: ["mobile", "ios"], color: "#795548" },
+    { id: 8, name: "Henry Wilson", email: "henry@backend.services", phone: "+1 555-0108", title: "Backend Engineer", company: "APIFirst", location: "Portland, OR", tags: ["backend", "api"], color: "#607d8b" }
+];
+
+var tagColors = {
+    engineering: "#e3f2fd", frontend: "#fce4ec", product: "#fff3e0", leadership: "#f3e5f5",
+    design: "#e8f5e9", ux: "#e0f7fa", devops: "#fff8e1", infrastructure: "#efebe9",
+    security: "#f3e5f5", compliance: "#fce4ec", data: "#e0f2f1", ml: "#e8eaf6",
+    mobile: "#fff3e0", ios: "#e3f2fd", backend: "#f5f5f5", api: "#e8f5e9"
+};
+
+var app = Vue.createApp({
+    data: function() {
+        return {
+            contacts: contacts,
+            search: "",
+            selectedId: 1
+        };
+    },
+    computed: {
+        filtered: function() {
+            var s = this.search.toLowerCase();
+            if (!s) return this.contacts;
+            return this.contacts.filter(function(c) {
+                return c.name.toLowerCase().indexOf(s) >= 0 ||
+                       c.email.toLowerCase().indexOf(s) >= 0 ||
+                       c.company.toLowerCase().indexOf(s) >= 0;
+            });
+        },
+        selected: function() {
+            var id = this.selectedId;
+            for (var i = 0; i < this.contacts.length; i++) {
+                if (this.contacts[i].id === id) return this.contacts[i];
+            }
+            return null;
+        }
+    },
+    template: '<div class="app-shell">' +
+        '<div class="sidebar">' +
+            '<div class="sidebar-header">' +
+                '<div style="display:flex;justify-content:space-between;align-items:center">' +
+                    '<h2>Contacts</h2>' +
+                    '<span class="count-badge">{{ filtered.length }}</span>' +
+                '</div>' +
+                '<input class="search-box" type="text" placeholder="Search contacts..." v-model="search">' +
+            '</div>' +
+            '<ul class="contact-list">' +
+                '<li v-for="c in filtered" :key="c.id" class="contact-item" :class="{active: c.id === selectedId}" @click="selectedId = c.id">' +
+                    '<div class="avatar" :style="{background: c.color}">{{ c.name.charAt(0) }}</div>' +
+                    '<div class="contact-info">' +
+                        '<div class="contact-name">{{ c.name }}</div>' +
+                        '<div class="contact-email">{{ c.email }}</div>' +
+                    '</div>' +
+                '</li>' +
+            '</ul>' +
+        '</div>' +
+        '<div class="detail-panel" v-if="selected">' +
+            '<div class="detail-header">' +
+                '<div class="detail-avatar" :style="{background: selected.color}">{{ selected.name.charAt(0) }}</div>' +
+                '<div>' +
+                    '<div class="detail-name">{{ selected.name }}</div>' +
+                    '<div class="detail-title">{{ selected.title }} at {{ selected.company }}</div>' +
+                '</div>' +
+            '</div>' +
+            '<div class="detail-body">' +
+                '<div class="info-section">' +
+                    '<h3>Contact Information</h3>' +
+                    '<div class="info-row"><span class="info-label">Email</span><span class="info-value">{{ selected.email }}</span></div>' +
+                    '<div class="info-row"><span class="info-label">Phone</span><span class="info-value">{{ selected.phone }}</span></div>' +
+                    '<div class="info-row"><span class="info-label">Location</span><span class="info-value">{{ selected.location }}</span></div>' +
+                    '<div class="info-row"><span class="info-label">Company</span><span class="info-value">{{ selected.company }}</span></div>' +
+                '</div>' +
+                '<div class="info-section">' +
+                    '<h3>Tags</h3>' +
+                    '<div class="tags">' +
+                        '<span v-for="t in selected.tags" :key="t" class="tag" :style="{background: tagColor(t)}">{{ t }}</span>' +
+                    '</div>' +
+                '</div>' +
+            '</div>' +
+        '</div>' +
+        '<div class="empty-state" v-else>Select a contact</div>' +
+    '</div>',
+    methods: {
+        tagColor: function(tag) {
+            return tagColors[tag] || "#f5f5f5";
+        }
+    }
+});
+
+app.mount("#app");
+</script>
+</body>
+</html>
