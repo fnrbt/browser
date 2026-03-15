@@ -7166,6 +7166,13 @@ var HTMLCanvasElement = function HTMLCanvasElement() {{}};
 HTMLCanvasElement.prototype = __bridgeHTMLCanvasElementProto;
 var HTMLImageElement = function HTMLImageElement() {{}};
 HTMLImageElement.prototype = __bridgeHTMLImageElementProto;
+var Image = function Image(width, height) {{
+  var img = bridgeWrapNode($bridge_createElement("img"), __bridgeHTMLImageElementProto);
+  if (width !== undefined) img.width = width;
+  if (height !== undefined) img.height = height;
+  return img;
+}};
+Image.prototype = __bridgeHTMLImageElementProto;
 var HTMLButtonElement = function HTMLButtonElement() {{}};
 HTMLButtonElement.prototype = __bridgeHTMLButtonElementProto;
 var HTMLFormElement = function HTMLFormElement() {{}};
@@ -7365,6 +7372,7 @@ window.HTMLBodyElement = HTMLBodyElement;
 window.HTMLInputElement = HTMLInputElement;
 window.HTMLCanvasElement = HTMLCanvasElement;
 window.HTMLImageElement = HTMLImageElement;
+window.Image = Image;
 window.HTMLButtonElement = HTMLButtonElement;
 window.HTMLFormElement = HTMLFormElement;
 window.DocumentFragment = DocumentFragment;
@@ -7653,6 +7661,26 @@ window.btoa = function(str) {{
 window.performance = {{
   now: function() {{ return $bc_perf_now(); }},
   timing: {{ navigationStart: 0 }}
+}};
+window.ytcsi = window.ytcsi || {{
+  now: function() {{ return Date.now ? Date.now() : 0; }},
+  tick: function() {{}},
+  mark: function() {{}},
+  setStartTime: function() {{}},
+  getReportedTime: function() {{ return 0; }},
+  info: function() {{
+    if (!this._info) this._info = {{}};
+    return this._info;
+  }}
+}};
+document.fonts = document.fonts || {{
+  ready: Promise.resolve([]),
+  status: "loaded",
+  addEventListener: function() {{}},
+  removeEventListener: function() {{}},
+  dispatchEvent: function() {{ return false; }},
+  check: function() {{ return true; }},
+  load: function() {{ return Promise.resolve([]); }}
 }};
 window.crypto = {{
   getRandomValues: function(arr) {{
@@ -9433,8 +9461,69 @@ try {{
                     bridgePrelude.Split([|"//@@SECTION@@\n"|], System.StringSplitOptions.RemoveEmptyEntries)
                     |> Array.toList
             Js.Program.runBridgePrelude bridgePreludeSections |> ignore
+            Js.IR.LowCodeGen.resetTypeErrorDiagnostics()
             for i, (script, isModule, sourceUrl) in scripts |> List.indexed do
                 try
+                    Js.IR.LowCodeGen.resetTypeErrorDiagnostics()
+                    if sourceUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ" && Set.contains i (set [11; 12; 13; 17; 23; 24; 26; 27]) then
+                        let describe bits =
+                            let v = Js.Value.Tagged.JsValue.FromBits(int32 bits)
+                            if v.IsUndefined then "undefined"
+                            elif v.IsNull then "null"
+                            elif v.IsFunction then "function"
+                            elif v.IsString then "string"
+                            elif v.IsArray then "array"
+                            elif v.IsObject then "object"
+                            elif v.IsDouble then "double"
+                            elif v.IsInt32 then "int32"
+                            else sprintf "bits=0x%X" (uint64 bits)
+                        let gtYtcsi = Js.Runtime.NetRuntime.getGlobalProperty "ytcsi"
+                        let gtWindow = Js.Runtime.NetRuntime.getGlobalProperty "window"
+                        let gtDocument = Js.Runtime.NetRuntime.getGlobalProperty "document"
+                        let gtSlot = Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis)
+                        let gtShapeDesc =
+                            if gtSlot <> 0 then
+                                let gtPtr = nativeint (Js.Value.Tagged.heapAbsolute gtSlot)
+                                let shapeId = Js.Object.JsObject.readShapeId gtPtr
+                                let shapeInfo =
+                                    match Js.Object.JsObject.lookupSlotNative gtPtr "window" with
+                                    | Some slot -> sprintf "shape=0x%X windowSlot=%d" shapeId slot
+                                    | None -> sprintf "shape=0x%X windowSlot=<none>" shapeId
+                                shapeInfo
+                            else "shape=<no-global>"
+                        let winYtcsi =
+                            let w = Js.Value.Tagged.JsValue.FromBits(int32 gtWindow)
+                            if w.IsObject then
+                                let objPtr = w.ToPointer()
+                                int64 (Js.Object.JsObject.getProperty objPtr "ytcsi").Bits
+                            else int64 Js.Value.Tagged.Tag.Undefined
+                        let docQuerySelector =
+                            let d = Js.Value.Tagged.JsValue.FromBits(int32 gtDocument)
+                            if d.IsObject then
+                                let objPtr = d.ToPointer()
+                                int64 (Js.Object.JsObject.getProperty objPtr "querySelector").Bits
+                            else int64 Js.Value.Tagged.Tag.Undefined
+                        eprintfn "[pre-script#%d] globalThisSlot=0x%X %s global.ytcsi=%s window=%s window.ytcsi=%s document=%s document.querySelector=%s" i gtSlot gtShapeDesc (describe gtYtcsi) (describe gtWindow) (describe winYtcsi) (describe gtDocument) (describe docQuerySelector)
+                        let probe = """
+try {
+  __yt_probe =
+    "tw=" + (typeof window) +
+    " tyd=" + (typeof window !== "undefined" ? typeof window.ytcsi : "no-window") +
+    " td=" + (typeof document) +
+    " tq=" + (typeof document !== "undefined" ? typeof document.querySelector : "no-document") +
+    " tp=" + (typeof window !== "undefined" ? typeof window.ytplayer : "no-window");
+} catch (e) {
+  __yt_probe = "ERR:" + (e && e.message ? e.message : e);
+}
+"""
+                        Js.Program.runPageScript probe |> ignore
+                        let probeVal = Js.Runtime.NetRuntime.getGlobalProperty "__yt_probe"
+                        let probeDesc =
+                            let v = Js.Value.Tagged.JsValue.FromBits(int32 probeVal)
+                            if v.IsUndefined then "undefined"
+                            elif v.IsString then Js.Runtime.NetRuntime.valueToString v
+                            else describe probeVal
+                        eprintfn "[pre-script#%d] js-probe=%s" i probeDesc
                     let result =
                         if isModule then
                             let modules = Js.Compile.ModuleLoader.resolveModulesFromUrl sourceUrl script moduleFetcher
@@ -9453,9 +9542,19 @@ try {{
                     let twuChain = Js.IR.LowCodeGen.getThrowWithUnwindLastChain()
                     let twuAbort = Js.IR.LowCodeGen.getThrowWithUnwindTookAbort()
                     let tePropHash = Js.IR.LowCodeGen.getTypeErrorPropHash()
-                    eprintfn "[post-script#%d] twu=%d twuVal=0x%X twuSite=%d teUndef=0x%X chain=0x%X abort=%d diagRaw=%d diagManaged=%d icAbort=%d propHash=0x%X" i twuCount (uint64 twuValue) twuSiteId (uint64 teUndefCtx) (uint64 twuChain) twuAbort diagCountRaw diagCount abortCount (uint64 tePropHash)
+                    let tePropName =
+                        match Js.Runtime.StructuredClone.tryGetPropertyName tePropHash with
+                        | Some name -> name
+                        | None when tePropHash = 0L -> "<unknown>"
+                        | None -> sprintf "hash=0x%X" (uint64 tePropHash)
+                    eprintfn "[post-script#%d] twu=%d twuVal=0x%X twuSite=%d teUndef=0x%X chain=0x%X abort=%d diagRaw=%d diagManaged=%d icAbort=%d prop='%s' propHash=0x%X" i twuCount (uint64 twuValue) twuSiteId (uint64 teUndefCtx) (uint64 twuChain) twuAbort diagCountRaw diagCount abortCount tePropName (uint64 tePropHash)
                     // Look up the function/IC that caused the last TypeError
                     if diagCountRaw > 0L then
+                        let preview =
+                            let oneLine = script.Replace("\r", " ").Replace("\n", " ")
+                            if oneLine.Length <= 180 then oneLine else oneLine.Substring(0, 180)
+                        eprintfn "[post-script#%d] src module=%b url=%s" i isModule sourceUrl
+                        eprintfn "[post-script#%d] preview %s" i preview
                         let teRetAddr = Js.IR.LowCodeGen.getTypeErrorRetAddr()
                         match Js.IR.LowCodeGen.findLabelForAddressHook with
                         | Some hook ->
@@ -9495,7 +9594,11 @@ try {{
                     flushAndCollectConsole() |> ignore
                     Browser.NativeBridge.processMessages region handles |> ignore
                 with ex ->
-                    eprintfn "[js-bridge] inline script error: %s" ex.Message
+                    let preview =
+                        let oneLine = script.Replace("\r", " ").Replace("\n", " ")
+                        if oneLine.Length <= 240 then oneLine else oneLine.Substring(0, 240)
+                    eprintfn "[js-bridge] script#%d error (module=%b url=%s): %s" i isModule sourceUrl ex.Message
+                    eprintfn "[js-bridge] script#%d preview: %s" i preview
                     let retAddr = Js.IR.LowCodeGen.getTypeErrorRetAddr()
                     let propHash = Js.IR.LowCodeGen.getTypeErrorPropHash()
                     if retAddr <> 0L || propHash <> 0L then
