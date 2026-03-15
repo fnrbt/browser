@@ -9484,11 +9484,21 @@ try {{
                         let gtShapeDesc =
                             if gtSlot <> 0 then
                                 let gtPtr = nativeint (Js.Value.Tagged.heapAbsolute gtSlot)
+                                let header = System.Runtime.InteropServices.Marshal.ReadInt32(gtPtr)
+                                let headerTag = header &&& 0xFF
                                 let shapeId = Js.Object.JsObject.readShapeId gtPtr
+                                let tableBase = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeTableBase)
+                                let descAddr =
+                                    if tableBase <> 0L then
+                                        nativeint (tableBase + ((shapeId >>> 8) * int64 Js.Runtime.Context.ShapeDescriptorSize))
+                                    else 0n
+                                let propCount =
+                                    if descAddr <> 0n then System.Runtime.InteropServices.Marshal.ReadInt32(descAddr) else -1
+                                let shapeCount = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
                                 let shapeInfo =
                                     match Js.Object.JsObject.lookupSlotNative gtPtr "window" with
-                                    | Some slot -> sprintf "shape=0x%X windowSlot=%d" shapeId slot
-                                    | None -> sprintf "shape=0x%X windowSlot=<none>" shapeId
+                                    | Some slot -> sprintf "hdr=0x%08X tag=%d shape=0x%X propCount=%d shapeCount=%d windowSlot=%d" header headerTag shapeId propCount shapeCount slot
+                                    | None -> sprintf "hdr=0x%08X tag=%d shape=0x%X propCount=%d shapeCount=%d windowSlot=<none>" header headerTag shapeId propCount shapeCount
                                 shapeInfo
                             else "shape=<no-global>"
                         let winYtcsi =
@@ -9548,6 +9558,40 @@ try {
                         | None when tePropHash = 0L -> "<unknown>"
                         | None -> sprintf "hash=0x%X" (uint64 tePropHash)
                     eprintfn "[post-script#%d] twu=%d twuVal=0x%X twuSite=%d teUndef=0x%X chain=0x%X abort=%d diagRaw=%d diagManaged=%d icAbort=%d prop='%s' propHash=0x%X" i twuCount (uint64 twuValue) twuSiteId (uint64 teUndefCtx) (uint64 twuChain) twuAbort diagCountRaw diagCount abortCount tePropName (uint64 tePropHash)
+                    if i = 12 || i = 13 then
+                        let describeBits (bits: int64) =
+                            let v = Js.Value.Tagged.JsValue.FromBits(int32 bits)
+                            if v.IsUndefined then "undefined"
+                            elif v.IsNull then "null"
+                            elif v.IsFunction then "function"
+                            elif v.IsString then "string"
+                            elif v.IsArray then "array"
+                            elif v.IsObject then "object"
+                            elif v.IsDouble then "double"
+                            elif v.IsInt32 then "int32"
+                            else sprintf "bits=0x%X" (uint64 bits)
+                        let gtSlot = Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis)
+                        if gtSlot <> 0 then
+                            let gtPtr = nativeint (Js.Value.Tagged.heapAbsolute gtSlot)
+                            let header = System.Runtime.InteropServices.Marshal.ReadInt32(gtPtr)
+                            let headerTag = header &&& 0xFF
+                            let shapeId = Js.Object.JsObject.readShapeId gtPtr
+                            let tableBase = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeTableBase)
+                            let descAddr =
+                                if tableBase <> 0L then
+                                    nativeint (tableBase + ((shapeId >>> 8) * int64 Js.Runtime.Context.ShapeDescriptorSize))
+                                else 0n
+                            let propCount =
+                                if descAddr <> 0n then System.Runtime.InteropServices.Marshal.ReadInt32(descAddr) else -1
+                            let shapeCount = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
+                            let props =
+                                Js.Runtime.StructuredClone.enumerateNativeProperties(int64 shapeId)
+                                |> List.truncate 20
+                                |> List.map fst
+                                |> String.concat ","
+                            let gtWindow = Js.Runtime.NetRuntime.getGlobalProperty "window"
+                            let gtDocument = Js.Runtime.NetRuntime.getGlobalProperty "document"
+                            eprintfn "[post-script#%d] global hdr=0x%08X tag=%d shape=0x%X propCount=%d shapeCount=%d props=%s window=%s document=%s" i header headerTag shapeId propCount shapeCount props (describeBits gtWindow) (describeBits gtDocument)
                     // Look up the function/IC that caused the last TypeError
                     if diagCountRaw > 0L then
                         let preview =
