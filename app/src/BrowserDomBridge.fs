@@ -9558,7 +9558,7 @@ try {
                         | None when tePropHash = 0L -> "<unknown>"
                         | None -> sprintf "hash=0x%X" (uint64 tePropHash)
                     eprintfn "[post-script#%d] twu=%d twuVal=0x%X twuSite=%d teUndef=0x%X chain=0x%X abort=%d diagRaw=%d diagManaged=%d icAbort=%d prop='%s' propHash=0x%X" i twuCount (uint64 twuValue) twuSiteId (uint64 teUndefCtx) (uint64 twuChain) twuAbort diagCountRaw diagCount abortCount tePropName (uint64 tePropHash)
-                    if i = 12 || i = 13 then
+                    if i = 12 || i = 13 || i = 32 then
                         let describeBits (bits: int64) =
                             let v = Js.Value.Tagged.JsValue.FromBits(int32 bits)
                             if v.IsUndefined then "undefined"
@@ -9592,6 +9592,28 @@ try {
                             let gtWindow = Js.Runtime.NetRuntime.getGlobalProperty "window"
                             let gtDocument = Js.Runtime.NetRuntime.getGlobalProperty "document"
                             eprintfn "[post-script#%d] global hdr=0x%08X tag=%d shape=0x%X propCount=%d shapeCount=%d props=%s window=%s document=%s" i header headerTag shapeId propCount shapeCount props (describeBits gtWindow) (describeBits gtDocument)
+                    if sourceUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ" && i = 32 then
+                        let probe = """
+try {
+  var b = document && document.body;
+  __yt_probe32 =
+    "td=" + (typeof document) +
+    " tb=" + (typeof b) +
+    " bh=" + (b && b.__h) +
+    " tcw=" + (b ? typeof b.clientWidth : "no-body") +
+    " bcw=" + (b ? String(b.clientWidth) : "no-body");
+} catch (e) {
+  __yt_probe32 = "ERR:" + (e && e.message ? e.message : e);
+}
+"""
+                        Js.Program.runPageScript probe |> ignore
+                        let probeVal = Js.Runtime.NetRuntime.getGlobalProperty "__yt_probe32"
+                        let probeDesc =
+                            let v = Js.Value.Tagged.JsValue.FromBits(int32 probeVal)
+                            if v.IsUndefined then "undefined"
+                            elif v.IsString then Js.Runtime.NetRuntime.valueToString v
+                            else sprintf "bits=0x%X" (uint64 probeVal)
+                        eprintfn "[post-script#%d] js-probe32=%s" i probeDesc
                     // Look up the function/IC that caused the last TypeError
                     if diagCountRaw > 0L then
                         let preview =
