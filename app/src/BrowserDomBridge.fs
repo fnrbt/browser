@@ -4943,7 +4943,7 @@ var __bridgeElementProto = {{
     if (!shadowHandle || shadowHandle <= 0) {{
       return {{ host: this, mode: mode, innerHTML: "" }};
     }}
-    var shadow = bridgeWrapNode(shadowHandle, __bridgeNodeProto);
+    var shadow = bridgeWrapNode(shadowHandle, __bridgeShadowRootProto);
     shadow.host = this;
     shadow.mode = mode;
     shadow.appendChild = __bridgeNodeProto.appendChild;
@@ -6415,8 +6415,12 @@ Object.defineProperty(__bridgeHTMLLabelElementProto, "control", {{
 //@@SECTION@@
 var __bridgeDocumentFragmentProto = {{}};
 __bridgeDocumentFragmentProto.__proto__ = __bridgeNodeProto;
+var __bridgeShadowRootProto = {{}};
+__bridgeShadowRootProto.__proto__ = __bridgeDocumentFragmentProto;
+var __bridgeCharacterDataProto = {{}};
+__bridgeCharacterDataProto.__proto__ = __bridgeNodeProto;
 var __bridgeTextProto = {{}};
-__bridgeTextProto.__proto__ = __bridgeNodeProto;
+__bridgeTextProto.__proto__ = __bridgeCharacterDataProto;
 Object.defineProperty(__bridgeTextProto, "data", {{
   get: function() {{ return $bridge_getTextContent(this.__h); }},
   set: function(value) {{ $bridge_setTextContent(this.__h, value == null ? "" : "" + value); }}
@@ -6428,11 +6432,15 @@ Object.defineProperty(__bridgeTextProto, "wholeText", {{
   get: function() {{ return $bridge_getTextContent(this.__h); }}
 }});
 var __bridgeCommentProto = {{}};
-__bridgeCommentProto.__proto__ = __bridgeNodeProto;
+__bridgeCommentProto.__proto__ = __bridgeCharacterDataProto;
 Object.defineProperty(__bridgeCommentProto, "data", {{
   get: function() {{ return $bridge_getTextContent(this.__h); }},
   set: function(value) {{ $bridge_setTextContent(this.__h, value == null ? "" : "" + value); }}
 }});
+var __bridgeCDATASectionProto = {{}};
+__bridgeCDATASectionProto.__proto__ = __bridgeCharacterDataProto;
+var __bridgeProcessingInstructionProto = {{}};
+__bridgeProcessingInstructionProto.__proto__ = __bridgeCharacterDataProto;
 
 var __bridgeHTMLParagraphElementProto = {{}};
 __bridgeHTMLParagraphElementProto.__proto__ = __bridgeHTMLElementProto;
@@ -7088,22 +7096,106 @@ __bridgeDocumentProto.importNode = function(node, deep) {{
   return node;
 }};
 __bridgeDocumentProto.createTreeWalker = function(root, _whatToShow, _filter) {{
-  var current = root;
-  return {{
-    currentNode: current,
-    nextNode: function() {{ return null; }},
+  var whatToShow = (_whatToShow === undefined || _whatToShow === null) ? 0xFFFFFFFF : (_whatToShow >>> 0);
+  var filter = _filter;
+  function nodeMask(node) {{
+    if (!node) return 0;
+    switch (node.nodeType) {{
+      case 1: return 0x1;
+      case 2: return 0x2;
+      case 3: return 0x4;
+      case 4: return 0x8;
+      case 5: return 0x10;
+      case 6: return 0x20;
+      case 7: return 0x40;
+      case 8: return 0x80;
+      case 9: return 0x100;
+      case 10: return 0x200;
+      case 11: return 0x400;
+      default: return 0;
+    }}
+  }}
+  function acceptNode(node) {{
+    if (!node) return false;
+    if (whatToShow !== 0xFFFFFFFF && (nodeMask(node) & whatToShow) === 0) return false;
+    if (!filter) return true;
+    if (typeof filter === "function") return filter(node) === 1;
+    if (typeof filter.acceptNode === "function") return filter.acceptNode(node) === 1;
+    return true;
+  }}
+  function firstDescendant(node) {{
+    return node && node.firstChild ? node.firstChild : null;
+  }}
+  function nextInDocumentOrder(node, stayWithin) {{
+    if (!node) return null;
+    var child = firstDescendant(node);
+    if (child) return child;
+    while (node && node !== stayWithin) {{
+      if (node.nextSibling) return node.nextSibling;
+      node = node.parentNode;
+    }}
+    return null;
+  }}
+  var walker = {{
+    root: root,
+    whatToShow: whatToShow,
+    filter: filter,
+    currentNode: root,
+    nextNode: function() {{
+      var n = nextInDocumentOrder(this.currentNode, this.root);
+      while (n) {{
+        if (acceptNode(n)) {{
+          this.currentNode = n;
+          return n;
+        }}
+        n = nextInDocumentOrder(n, this.root);
+      }}
+      return null;
+    }},
     previousNode: function() {{ return null; }},
-    firstChild: function() {{ return null; }},
+    firstChild: function() {{
+      var n = this.currentNode && this.currentNode.firstChild ? this.currentNode.firstChild : null;
+      while (n) {{
+        if (acceptNode(n)) {{
+          this.currentNode = n;
+          return n;
+        }}
+        n = nextInDocumentOrder(n, this.currentNode);
+      }}
+      return null;
+    }},
     lastChild: function() {{ return null; }},
-    nextSibling: function() {{ return null; }},
+    nextSibling: function() {{
+      var n = this.currentNode ? this.currentNode.nextSibling : null;
+      while (n) {{
+        if (acceptNode(n)) {{
+          this.currentNode = n;
+          return n;
+        }}
+        n = n.nextSibling;
+      }}
+      return null;
+    }},
     previousSibling: function() {{ return null; }},
-    parentNode: function() {{ return null; }}
+    parentNode: function() {{
+      var n = this.currentNode ? this.currentNode.parentNode : null;
+      while (n && n !== this.root) {{
+        if (acceptNode(n)) {{
+          this.currentNode = n;
+          return n;
+        }}
+        n = n.parentNode;
+      }}
+      return null;
+    }}
   }};
+  return walker;
 }};
 __bridgeDocumentProto.createNodeIterator = function(root, _whatToShow, _filter) {{
+  var tw = this.createTreeWalker(root, _whatToShow, _filter);
   return {{
     referenceNode: root,
-    nextNode: function() {{ return null; }},
+    nextNode: function() {{ return tw.nextNode(); }},
     previousNode: function() {{ return null; }},
     detach: function() {{}}
   }};
@@ -7179,10 +7271,25 @@ var HTMLFormElement = function HTMLFormElement() {{}};
 HTMLFormElement.prototype = __bridgeHTMLFormElementProto;
 var DocumentFragment = function DocumentFragment() {{}};
 DocumentFragment.prototype = __bridgeDocumentFragmentProto;
+var ShadowRoot = function ShadowRoot() {{}};
+ShadowRoot.prototype = __bridgeShadowRootProto;
+var CharacterData = function CharacterData() {{}};
+CharacterData.prototype = __bridgeCharacterDataProto;
 var Text = function Text() {{}};
 Text.prototype = __bridgeTextProto;
 var Comment = function Comment() {{}};
 Comment.prototype = __bridgeCommentProto;
+var CDATASection = function CDATASection() {{}};
+CDATASection.prototype = __bridgeCDATASectionProto;
+var ProcessingInstruction = function ProcessingInstruction() {{}};
+ProcessingInstruction.prototype = __bridgeProcessingInstructionProto;
+__bridgeDocumentFragmentProto.constructor = DocumentFragment;
+__bridgeShadowRootProto.constructor = ShadowRoot;
+__bridgeCharacterDataProto.constructor = CharacterData;
+__bridgeTextProto.constructor = Text;
+__bridgeCommentProto.constructor = Comment;
+__bridgeCDATASectionProto.constructor = CDATASection;
+__bridgeProcessingInstructionProto.constructor = ProcessingInstruction;
 var HTMLSelectElement = function HTMLSelectElement() {{}};
 HTMLSelectElement.prototype = __bridgeHTMLSelectElementProto;
 var HTMLOptionElement = function HTMLOptionElement() {{}};
@@ -7356,11 +7463,55 @@ window.__proto__ = __bridgeEventTargetProto;
 window.window = window;
 window.self = window;
 window.document = document;
+window.Object = Object;
+window.Array = Array;
+window.Math = Math;
+window.Number = Number;
+window.Boolean = Boolean;
+window.String = String;
+window.Function = Function;
+var NodeFilter = {{
+  FILTER_ACCEPT: 1,
+  FILTER_REJECT: 2,
+  FILTER_SKIP: 3,
+  SHOW_ALL: 0xFFFFFFFF,
+  SHOW_ELEMENT: 0x1,
+  SHOW_ATTRIBUTE: 0x2,
+  SHOW_TEXT: 0x4,
+  SHOW_CDATA_SECTION: 0x8,
+  SHOW_ENTITY_REFERENCE: 0x10,
+  SHOW_ENTITY: 0x20,
+  SHOW_PROCESSING_INSTRUCTION: 0x40,
+  SHOW_COMMENT: 0x80,
+  SHOW_DOCUMENT: 0x100,
+  SHOW_DOCUMENT_TYPE: 0x200,
+  SHOW_DOCUMENT_FRAGMENT: 0x400,
+  SHOW_NOTATION: 0x800
+}};
+window.NodeFilter = NodeFilter;
+window.Promise = Promise;
+window.Symbol = Symbol;
+window.RegExp = RegExp;
+window.JSON = JSON;
+window.Map = Map;
+window.Set = Set;
+window.WeakMap = WeakMap;
+window.WeakSet = WeakSet;
+window.Error = Error;
+window.TypeError = TypeError;
+window.RangeError = RangeError;
+window.SyntaxError = SyntaxError;
+window.ReferenceError = ReferenceError;
+window.URIError = URIError;
+window.EvalError = EvalError;
+if (typeof Proxy !== "undefined") window.Proxy = Proxy;
+if (typeof Reflect !== "undefined") window.Reflect = Reflect;
 window.Event = Event;
 window.CustomEvent = CustomEvent;
 window.KeyboardEvent = KeyboardEvent;
 window.MouseEvent = MouseEvent;
 window.EventTarget = EventTarget;
+window.Window = Window;
 window.Node = Node;
 window.Element = Element;
 window.HTMLElement = HTMLElement;
@@ -7376,8 +7527,13 @@ window.Image = Image;
 window.HTMLButtonElement = HTMLButtonElement;
 window.HTMLFormElement = HTMLFormElement;
 window.DocumentFragment = DocumentFragment;
+window.ShadowRoot = ShadowRoot;
+window.CustomElementRegistry = CustomElementRegistry;
+window.CharacterData = CharacterData;
 window.Text = Text;
 window.Comment = Comment;
+window.CDATASection = CDATASection;
+window.ProcessingInstruction = ProcessingInstruction;
 window.HTMLSelectElement = HTMLSelectElement;
 window.HTMLOptionElement = HTMLOptionElement;
 window.HTMLTextAreaElement = HTMLTextAreaElement;
@@ -7864,8 +8020,23 @@ window.customElements = {{
     }});
   }}
 }};
-window.HTMLElement = function HTMLElement() {{}};
-window.HTMLElement.prototype = __bridgeElementProto;
+var CustomElementRegistry = function CustomElementRegistry() {{}};
+CustomElementRegistry.prototype = {{}};
+CustomElementRegistry.prototype.constructor = CustomElementRegistry;
+window.CustomElementRegistry = CustomElementRegistry;
+window.customElements.__proto__ = CustomElementRegistry.prototype;
+var Window = function Window() {{}};
+Window.prototype = __bridgeEventTargetProto;
+Window.prototype.constructor = Window;
+window.Window = Window;
+var HTMLElement = function HTMLElement() {{}};
+HTMLElement.prototype = __bridgeElementProto;
+HTMLElement.prototype.constructor = HTMLElement;
+window.HTMLElement = HTMLElement;
+var HTMLUnknownElement = function HTMLUnknownElement() {{}};
+HTMLUnknownElement.prototype = __bridgeHTMLElementProto;
+HTMLUnknownElement.prototype.constructor = HTMLUnknownElement;
+window.HTMLUnknownElement = HTMLUnknownElement;
 window.ResizeObserver = function ResizeObserver(_callback) {{
   var cb = _callback;
   var targets = [];
@@ -9465,7 +9636,11 @@ try {{
             for i, (script, isModule, sourceUrl) in scripts |> List.indexed do
                 try
                     Js.IR.LowCodeGen.resetTypeErrorDiagnostics()
-                    if sourceUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ" && Set.contains i (set [11; 12; 13; 17; 23; 24; 26; 27]) then
+                    let isYoutubeWatch = sourceUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+                    let isWebcomponentsProbe = sourceUrl.StartsWith("file://") && sourceUrl.Contains("test_youtube_webcomponents.html")
+                    if (isYoutubeWatch && Set.contains i (set [11; 12; 13; 17; 23; 24; 26; 27]))
+                       || ((isYoutubeWatch || isWebcomponentsProbe) && Set.contains i (set [7; 8]))
+                       || (isWebcomponentsProbe && Set.contains i (set [0; 1; 2])) then
                         let describe bits =
                             let v = Js.Value.Tagged.JsValue.FromBits(int32 bits)
                             if v.IsUndefined then "undefined"
@@ -9514,7 +9689,54 @@ try {{
                                 int64 (Js.Object.JsObject.getProperty objPtr "querySelector").Bits
                             else int64 Js.Value.Tagged.Tag.Undefined
                         eprintfn "[pre-script#%d] globalThisSlot=0x%X %s global.ytcsi=%s window=%s window.ytcsi=%s document=%s document.querySelector=%s" i gtSlot gtShapeDesc (describe gtYtcsi) (describe gtWindow) (describe winYtcsi) (describe gtDocument) (describe docQuerySelector)
-                        let probe = """
+                        let probe =
+                            if (isYoutubeWatch && (i = 7 || i = 8)) || (isWebcomponentsProbe && Set.contains i (set [0; 1; 2])) then
+                                """
+try {
+  var g = (function(a){
+    var xs = [typeof globalThis === "object" && globalThis, a, typeof window === "object" && window, typeof self === "object" && self, typeof global === "object" && global];
+    for (var j = 0; j < xs.length; ++j) {
+      var c = xs[j];
+      if (c && c.Math === Math) return c;
+    }
+    return null;
+  })(this);
+  __yt_probe =
+    "tO=" + (typeof Object) +
+    " twO=" + (typeof window !== "undefined" ? typeof window.Object : "no-window") +
+    " tgO=" + (typeof globalThis !== "undefined" ? typeof globalThis.Object : "no-global") +
+    " td=" + (typeof document) +
+    " twD=" + (typeof window !== "undefined" ? typeof window.Document : "no-window") +
+    " tE=" + (typeof window !== "undefined" ? typeof window.Event : "no-window") +
+    " tCE=" + (typeof window !== "undefined" ? typeof window.CustomEvent : "no-window") +
+    " tME=" + (typeof window !== "undefined" ? typeof window.MouseEvent : "no-window") +
+    " tCD=" + (typeof window !== "undefined" ? typeof window.CharacterData : "no-window") +
+    " tEl=" + (typeof window !== "undefined" ? typeof window.Element : "no-window") +
+    " tHT=" + (typeof window !== "undefined" ? typeof window.HTMLElement : "no-window") +
+    " tSVG=" + (typeof window !== "undefined" ? typeof window.SVGElement : "no-window") +
+    " tDF=" + (typeof window !== "undefined" ? typeof window.DocumentFragment : "no-window") +
+    " tTpl=" + (typeof window !== "undefined" ? typeof window.HTMLTemplateElement : "no-window") +
+    " tWin=" + (typeof window !== "undefined" ? typeof window.Window : "no-window") +
+    " tSR=" + (typeof window !== "undefined" ? typeof window.ShadowRoot : "no-window") +
+    " tCER=" + (typeof window !== "undefined" ? typeof window.CustomElementRegistry : "no-window") +
+    " tHUE=" + (typeof window !== "undefined" ? typeof window.HTMLUnknownElement : "no-window") +
+    " pE=" + (typeof window !== "undefined" && window.Event ? typeof window.Event.prototype : "no-proto") +
+    " pME=" + (typeof window !== "undefined" && window.MouseEvent ? typeof window.MouseEvent.prototype : "no-proto") +
+    " pCD=" + (typeof window !== "undefined" && window.CharacterData ? typeof window.CharacterData.prototype : "no-proto") +
+    " pEl=" + (typeof window !== "undefined" && window.Element ? typeof window.Element.prototype : "no-proto") +
+    " pDF=" + (typeof window !== "undefined" && window.DocumentFragment ? typeof window.DocumentFragment.prototype : "no-proto") +
+    " gWin=" + (typeof Window) +
+    " gSR=" + (typeof ShadowRoot) +
+    " gCER=" + (typeof CustomElementRegistry) +
+    " gHUE=" + (typeof HTMLUnknownElement) +
+    " g=" + (g === window ? "window" : g === globalThis ? "globalThis" : g === self ? "self" : g === global ? "global" : (g ? "other" : "null")) +
+    " gO=" + (g ? typeof g.Object : "no-g");
+} catch (e) {
+  __yt_probe = "ERR:" + (e && e.message ? e.message : e);
+}
+"""
+                            else
+                                """
 try {
   __yt_probe =
     "tw=" + (typeof window) +
