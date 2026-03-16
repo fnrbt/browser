@@ -25,6 +25,7 @@ let [<Literal>] VID_OP_OPEN_FILE   = 1uy
 let [<Literal>] VID_OP_OPEN_STREAM = 2uy
 let [<Literal>] VID_OP_DECODE      = 3uy
 let [<Literal>] VID_OP_CLOSE       = 4uy
+let [<Literal>] VID_OP_DECODE_RAW  = 5uy
 
 // Response types
 let [<Literal>] VID_RESP_METADATA = 1uy
@@ -314,6 +315,32 @@ let private sendOpenStream (dataBuf: DataBuffer) : VidResp =
         resp)
 
 /// Send CLOSE command (no response expected)
+/// Send a raw frame to the decoder (VID_OP_DECODE_RAW).
+/// codecId: 264=H.264, 86=VP8
+let private sendDecodeRaw (slot: byte) (codecId: int) (data: byte[]) : VidResp =
+    lock sockLock (fun () ->
+        let cmdPtr = cmdPin.AddrOfPinnedObject()
+        let mutable cmd = VidCmd()
+        cmd.Op <- VID_OP_DECODE_RAW
+        cmd.Slot <- slot
+        cmd.Param <- uint32 data.Length
+        cmd.PathLen <- 0u  // no path data
+        cmd.Reserved2 <- uint32 codecId  // codec hint
+        cmd.Reserved <- 0us
+        cmd.Reserved2 <- 0u
+        Marshal.StructureToPtr(cmd, cmdPtr, false)
+        ImageDecode.Native.writeAll sockFd cmdPtr 16
+
+        // Send frame data
+        let dataPin = GCHandle.Alloc(data, GCHandleType.Pinned)
+        try ImageDecode.Native.writeAll sockFd (dataPin.AddrOfPinnedObject()) data.Length
+        finally dataPin.Free()
+
+        // Read response
+        let respPtr = respPin.AddrOfPinnedObject()
+        ImageDecode.Native.readExact sockFd respPtr 16
+        Marshal.PtrToStructure<VidResp>(respPtr))
+
 let private sendClose () =
     lock sockLock (fun () ->
         let cmdPtr = cmdPin.AddrOfPinnedObject()
@@ -630,3 +657,91 @@ let getFramebuffers () : Dictionary<int, Framebuffer> option =
             | Some fb -> dict.[kvp.Value.NodeId] <- fb
             | None -> ()
         if dict.Count > 0 then Some dict else None
+
+// ============================================================================
+// WebRTC raw VP8 frame input — wraps frames in IVF container for the decoder
+// ============================================================================
+
+/// Write an IVF file header (32 bytes) to a DataBuffer.
+/// fourcc = "VP80", width/height from first keyframe, timebase 1/90000 (RTP clock).
+let private writeIvfFileHeader (buf: DataBuffer) (width: int) (height: int) =
+    let hdr = Array.zeroCreate<byte> 32
+    // Signature "DKIF"
+    hdr.[0] <- byte 'D'; hdr.[1] <- byte 'K'; hdr.[2] <- byte 'I'; hdr.[3] <- byte 'F'
+    // Version
+    hdr.[4] <- 0uy; hdr.[5] <- 0uy
+    // Header length
+    hdr.[6] <- 32uy; hdr.[7] <- 0uy
+    // FourCC "VP80"
+    hdr.[8] <- byte 'V'; hdr.[9] <- byte 'P'; hdr.[10] <- byte '8'; hdr.[11] <- byte '0'
+    // Width (LE)
+    hdr.[12] <- byte (width &&& 0xFF); hdr.[13] <- byte ((width >>> 8) &&& 0xFF)
+    // Height (LE)
+    hdr.[14] <- byte (height &&& 0xFF); hdr.[15] <- byte ((height >>> 8) &&& 0xFF)
+    // Timebase denominator (90000 for RTP)
+    let den = 90000
+    hdr.[16] <- byte den; hdr.[17] <- byte (den >>> 8); hdr.[18] <- byte (den >>> 16); hdr.[19] <- byte (den >>> 24)
+    // Timebase numerator (1)
+    hdr.[20] <- 1uy; hdr.[21] <- 0uy; hdr.[22] <- 0uy; hdr.[23] <- 0uy
+    // Number of frames (0 = unknown for streaming)
+    // Unused (bytes 28-31)
+    writeDataBuffer buf hdr 0 32
+
+/// Write one IVF frame header (12 bytes) + frame data to a DataBuffer.
+let private writeIvfFrame (buf: DataBuffer) (data: byte[]) (timestamp: uint32) =
+    let frameHdr = Array.zeroCreate<byte> 12
+    let sz = data.Length
+    frameHdr.[0] <- byte sz; frameHdr.[1] <- byte (sz >>> 8)
+    frameHdr.[2] <- byte (sz >>> 16); frameHdr.[3] <- byte (sz >>> 24)
+    let ts = int64 timestamp
+    frameHdr.[4] <- byte ts; frameHdr.[5] <- byte (ts >>> 8)
+    frameHdr.[6] <- byte (ts >>> 16); frameHdr.[7] <- byte (ts >>> 24)
+    frameHdr.[8] <- byte (ts >>> 32); frameHdr.[9] <- byte (ts >>> 40)
+    frameHdr.[10] <- byte (ts >>> 48); frameHdr.[11] <- byte (ts >>> 56)
+    writeDataBuffer buf frameHdr 0 12
+    writeDataBuffer buf data 0 data.Length
+
+/// Open a WebRTC video session (for receiving remote VP8 video).
+/// Returns sessionId. First keyframe triggers decoder open.
+let openVideoWebRtc (sessionId: int) (nodeId: int) =
+    let dataBuf = createDataBuffer (16 * 1024 * 1024)  // 16 MB ring for incoming frames
+    let s = {
+        State = Loading; Width = 0; Height = 0; DurationUs = 0L
+        CurrentPtsUs = 0L; PlayStartWallUs = 0L; PlayStartPtsUs = 0L
+        Eof = false; HasFirstFrame = false; NextSlot = 0
+        DataBuf = Some dataBuf; NodeId = nodeId; FilePath = StreamPlaceholder
+    }
+    sessions.[sessionId] <- s
+
+/// Feed a depacketized VP8 frame into a WebRTC video session.
+/// On first keyframe, writes IVF header + opens stream with decoder.
+/// Each frame is written as an IVF frame and DECODE is requested immediately.
+/// Feed a raw depacketized video frame to the vid-decoder subprocess.
+/// Uses VID_OP_DECODE_RAW — sends frame data directly, decoder handles codec internally.
+let feedWebRtcFrame (sessionId: int) (data: byte[]) (isKeyframe: bool) (timestamp: uint32) =
+    if not initialized || sockFd < 0 || data.Length < 4 then
+        eprintfn "[vid-webrtc] skip: init=%b sock=%d len=%d" initialized sockFd data.Length
+    else
+    match sessions.TryGetValue(sessionId) with
+    | false, _ ->
+        eprintfn "[vid-webrtc] session %d not found (sessions=%d)" sessionId sessions.Count
+    | true, s ->
+        let isH264 = data.[0] = 0uy && data.[1] = 0uy && data.[2] = 0uy && data.[3] = 1uy
+        let codecId = if isH264 then 264 else 86  // 264=H.264, 86=VP8
+        let slot = byte (s.NextSlot % NUM_SLOTS)
+        s.NextSlot <- s.NextSlot + 1
+        try
+            let resp = sendDecodeRaw slot codecId data
+            if resp.Resp = VID_RESP_FRAME then
+                s.Width <- int resp.Width
+                s.Height <- int resp.Height
+                s.CurrentPtsUs <- resp.PtsUs
+                if not s.HasFirstFrame then
+                    s.HasFirstFrame <- true
+                    s.State <- Playing
+                    s.PlayStartWallUs <- wallClockUs()
+                    s.PlayStartPtsUs <- 0L
+                    onReady()
+                    eprintfn "[vid-webrtc] first decoded frame %dx%d (%s)" s.Width s.Height (if isH264 then "H.264" else "VP8")
+        with _ -> ()
+    | _ -> ()

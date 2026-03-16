@@ -157,6 +157,8 @@ module EventType =
     let FetchError = 0x61us     // requestId: i32, error: string
     [<Literal>]
     let WsEvent = 0x62us        // wsHandle:i32, subType:i32, opcode:i32, code:i32, bufferChainId:i32
+    [<Literal>]
+    let RtcEvent = 0x63us       // pcHandle: i32, subType: i32 (1=icecandidate, 2=connectionstate, 3=icestate, 4=dc_open, 5=dc_msg, 6=dc_close, 7=error)
 
     // IndexedDB callback events (0x80-0x8F)
     [<Literal>]
@@ -1151,6 +1153,30 @@ let sendWsEvent
         writeInt32ToSpan (p.Slice(12)) code
         writeInt32ToSpan (p.Slice(16)) bufferChainId
         writeToJs region (buildEvent EventType.WsEvent payload)
+
+/// Send a WebRTC event to JS (pcHandle + subType, data accessed via builtins)
+let sendRtcEvent
+    (region: SharedRegion)
+    (pcHandle: int)
+    (subType: int)
+    : bool =
+    let payloadLen = 8  // [pcHandle:i32][subType:i32]
+    let totalLen = MSG_HEADER_SIZE + payloadLen
+    if not (canWriteToJs region totalLen) then false
+    else
+    let struct(wp, contig) = getWritePosition region
+    if totalLen <= contig then
+        let s = region.Memory.Span.Slice(region.BrowserToJsDataOffset + wp, totalLen)
+        writeEventHeader s EventType.RtcEvent payloadLen
+        writeInt32ToSpan (s.Slice(MSG_HEADER_SIZE)) pcHandle
+        writeInt32ToSpan (s.Slice(MSG_HEADER_SIZE + 4)) subType
+        advanceWriteHead region totalLen
+        true
+    else
+        let payload = Array.zeroCreate<byte> payloadLen
+        writeInt32ToSpan (Span(payload)) pcHandle
+        writeInt32ToSpan (Span(payload).Slice(4)) subType
+        writeToJs region (buildEvent EventType.RtcEvent payload)
 
 /// Read next event from Browser→JS ring. Returns (eventType, payload) or None.
 let readNextBrowserToJsEvent (region: SharedRegion) : (uint16 * byte[]) option =

@@ -42,5 +42,6 @@
     <ProjectReference Include="../../renderer/Renderer.fsproj" />
     <ProjectReference Include="../platform/Platform.fsproj" />
     <ProjectReference Include="../engine/Engine.fsproj" />
+    <ProjectReference Include="../../sfu/src/Sfu.Signaling/Sfu.Signaling.fsproj" />
   </ItemGroup>
 </Project>

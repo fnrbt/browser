@@ -900,6 +900,9 @@ let mutable private wsConnections = System.Collections.Generic.Dictionary<int, W
 let mutable private wsEvents = System.Collections.Concurrent.ConcurrentQueue<int * WsEventKind>()
 let mutable private nextWsId = 1
 
+// WebRTC state — events come from Platform.WebRtcManager, consumed by JS builtins
+let mutable private rtcEvents = System.Collections.Concurrent.ConcurrentQueue<int * Platform.WebRtcManager.RtcEventKind>()
+
 let private enqueueWsEvent id kind =
     wsEvents.Enqueue((id, kind))
     wakeHostWait()
@@ -1083,6 +1086,7 @@ type BridgeTabState = {
     WsConnections: System.Collections.Generic.Dictionary<int, WsConnection>
     WsEvents: System.Collections.Concurrent.ConcurrentQueue<int * WsEventKind>
     NextWsId: int
+    RtcState: Platform.WebRtcManager.RtcTabState
 }
 
 /// Save current module-level bridge state into a snapshot
@@ -1100,6 +1104,7 @@ let saveBridgeState () : BridgeTabState = {
     WsConnections = wsConnections
     WsEvents = wsEvents
     NextWsId = nextWsId
+    RtcState = Platform.WebRtcManager.saveState()
 }
 
 /// Restore module-level bridge state from a snapshot
@@ -1121,6 +1126,7 @@ let restoreBridgeState (s: BridgeTabState) =
     wsConnections <- s.WsConnections
     wsEvents <- s.WsEvents
     nextWsId <- s.NextWsId
+    Platform.WebRtcManager.restoreState s.RtcState
 
 /// Create a fresh (empty) bridge state for a new tab
 let freshBridgeState () : BridgeTabState = {
@@ -1137,6 +1143,7 @@ let freshBridgeState () : BridgeTabState = {
     WsConnections = System.Collections.Generic.Dictionary<int, WsConnection>()
     WsEvents = System.Collections.Concurrent.ConcurrentQueue<int * WsEventKind>()
     NextWsId = 1
+    RtcState = Platform.WebRtcManager.freshState()
 }
 
 let disposeBridgeState (s: BridgeTabState) : unit =
@@ -1499,6 +1506,35 @@ let resetWebSockets () =
 
 let hasPendingWebSocketEvents () = not wsEvents.IsEmpty
 
+/// Sweep pending RTC events from WebRtcManager into ring. Returns true if any written.
+let sweepRtcEventsToRing () : bool =
+    match currentRegion with
+    | None -> false
+    | Some region ->
+    // Move events from WebRtcManager's queue to our local queue for consumption by JS builtins
+    let mgrEvents = Platform.WebRtcManager.getEvents()
+    let mutable ev = Unchecked.defaultof<int * Platform.WebRtcManager.RtcEventKind>
+    while mgrEvents.TryDequeue(&ev) do
+        rtcEvents.Enqueue(ev)
+
+    if rtcEvents.IsEmpty then false
+    else
+        let mutable count = 0
+        for (pcHandle, kind) in rtcEvents.ToArray() do
+            let subType =
+                match kind with
+                | Platform.WebRtcManager.RtcIceCandidate _ -> 1
+                | Platform.WebRtcManager.RtcConnectionStateChange _ -> 2
+                | Platform.WebRtcManager.RtcIceConnectionStateChange _ -> 3
+                | Platform.WebRtcManager.RtcDataChannelOpen _ -> 4
+                | Platform.WebRtcManager.RtcDataChannelMessage _ -> 5
+                | Platform.WebRtcManager.RtcDataChannelClose _ -> 6
+                | Platform.WebRtcManager.RtcError _ -> 7
+                | Platform.WebRtcManager.RtcTrack _ -> 8
+            Browser.NativeBridge.sendRtcEvent region pcHandle subType |> ignore
+            count <- count + 1
+        count > 0
+
 // ============================================================================
 // Ring buffer event polling builtins + sweep/tick infrastructure
 // ============================================================================
@@ -1510,7 +1546,8 @@ let sweepAsyncToRing () : bool =
     let t = false
     let f = sweepFetchesToRing ()
     let w = sweepWsEventsToRing ()
-    t || f || w
+    let r = sweepRtcEventsToRing ()
+    t || f || w || r
 
 /// Check if there is any pending async work that might produce events.
 let hasPendingWork () : bool =
@@ -1518,6 +1555,8 @@ let hasPendingWork () : bool =
     || fetchTasks.Count > 0
     || completedFetches.Count > 0
     || not wsEvents.IsEmpty
+    || Platform.WebRtcManager.hasPendingEvents()
+    || not rtcEvents.IsEmpty
 
 let hasDueTimers () : bool =
     lock hostTimerLock (fun () ->
@@ -1840,6 +1879,52 @@ let private dispatchLifecycleEventPrimitive (targetKind: int) (eventCode: int) (
 // performance/crypto runtime state
 // ============================================================================
 
+let mutable private videoBuiltinsRegistered = false
+let mutable private videoSessionByHandle = System.Collections.Generic.Dictionary<int, int>()
+let mutable private nextVideoSessionId = 0
+let mutable private mseBuffers = System.Collections.Generic.Dictionary<int, Platform.VideoDecode.DataBuffer>()
+let mutable private nextMseId = 1
+
+let private resetVideoState () =
+    videoSessionByHandle.Clear()
+    nextVideoSessionId <- 0
+    mseBuffers.Clear()
+    nextMseId <- 1
+
+/// Parse an M3U8 playlist and return segment URLs (resolved against base URL).
+let private parseM3u8 (playlistText: string) (baseUrl: string) : string list * bool =
+    let baseUri = try System.Uri(baseUrl) with _ -> System.Uri("http://localhost/")
+    let lines = playlistText.Split([|'\n'; '\r'|], System.StringSplitOptions.RemoveEmptyEntries)
+    let mutable segments = []
+    let mutable isMaster = false
+    let mutable hasEndList = false
+    for line in lines do
+        if line.StartsWith("#EXT-X-STREAM-INF") then isMaster <- true
+        elif line = "#EXT-X-ENDLIST" then hasEndList <- true
+        elif not (line.StartsWith("#")) && line.Trim().Length > 0 then
+            let url =
+                try (System.Uri(baseUri, line.Trim())).AbsoluteUri
+                with _ -> line.Trim()
+            segments <- url :: segments
+    (List.rev segments, isMaster)
+
+/// Download HLS segments into a DataBuffer.
+let private hlsDownload (playlistUrl: string) (dataBuf: Platform.VideoDecode.DataBuffer) =
+    let playlistText = Browser.HttpFetch.fetchString playlistUrl
+    let (urls, isMaster) = parseM3u8 playlistText playlistUrl
+    let segmentUrls =
+        if isMaster && urls.Length > 0 then
+            // Master playlist — fetch first variant
+            let variantText = Browser.HttpFetch.fetchString urls.[0]
+            let (segs, _) = parseM3u8 variantText urls.[0]
+            segs
+        else urls
+    for segUrl in segmentUrls do
+        let (bytes, _ct) = Browser.HttpFetch.fetchBytesWithContentType segUrl
+        Platform.VideoDecode.writeDataBuffer dataBuf bytes 0 bytes.Length
+    Platform.VideoDecode.finishDataBuffer dataBuf
+
+let mutable private perfBuiltinsRegistered = false
 let private perfStopwatch = System.Diagnostics.Stopwatch()
 
 type private ModernDomContext = {
