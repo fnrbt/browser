@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue tbody check</title></head>
+<body>
+<div id="app">
+  <table>
+    <thead>
+      <tr><th>Order</th><th>Customer</th></tr>
+    </thead>
+    <tbody>
+      <tr v-for="order in orders">
+        <td>#{{ order.id }}</td>
+        <td>{{ order.customer }}</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+var appEl = document.getElementById("app");
+var html = appEl.innerHTML;
+console.log("has_tbody: " + (html.indexOf("tbody") >= 0));
+console.log("has_thead: " + (html.indexOf("thead") >= 0));
+console.log("has_vfor: " + (html.indexOf("v-for") >= 0));
+console.log("html: " + html.replace(/\s+/g, ' '));
+console.log("DONE");
+</script>
+</body>
+</html>

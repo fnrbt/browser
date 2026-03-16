@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html>
+<head><title>ES Module Test</title></head>
+<body>
+<div id="results"></div>
+<script type="module">
+// Test ES module basics
+var passed = 0;
+var failed = 0;
+function test(name, fn) {
+  try {
+    var result = fn();
+    if (result === true) { passed++; }
+    else { console.log("FAIL: " + name + " => " + result); failed++; }
+  } catch(e) { console.log("ERROR: " + name + " => " + e.message); failed++; }
+}
+
+// Basic module scope (variables don't leak to global)
+var moduleVar = 42;
+test("module scope", function() { return moduleVar === 42; });
+
+// Template literals
+test("template literals", function() {
+  var x = 10;
+  var s = `value is ${x}`;
+  return s === "value is 10";
+});
+
+// Arrow functions
+test("arrow function", function() {
+  var add = (a, b) => a + b;
+  return add(3, 4) === 7;
+});
+
+// Destructuring
+test("array destructuring", function() {
+  var [a, b, c] = [1, 2, 3];
+  return a === 1 && b === 2 && c === 3;
+});
+
+test("object destructuring", function() {
+  var { x, y } = { x: 10, y: 20 };
+  return x === 10 && y === 20;
+});
+
+// Spread
+test("spread array", function() {
+  var a = [1, 2, 3];
+  var b = [...a, 4, 5];
+  return b.length === 5 && b[3] === 4;
+});
+
+// Default params
+test("default params", function() {
+  function greet(name = "world") { return "hello " + name; }
+  return greet() === "hello world" && greet("alice") === "hello alice";
+});
+
+// Classes
+test("class", function() {
+  class Point {
+    constructor(x, y) { this.x = x; this.y = y; }
+    dist() { return Math.sqrt(this.x * this.x + this.y * this.y); }
+  }
+  var p = new Point(3, 4);
+  return p.dist() === 5;
+});
+
+// Map and Set
+test("Map", function() {
+  var m = new Map();
+  m.set("key", "value");
+  return m.get("key") === "value" && m.size === 1;
+});
+
+test("Set", function() {
+  var s = new Set([1, 2, 2, 3]);
+  return s.size === 3 && s.has(2);
+});
+
+// Promise
+test("Promise.resolve", function() {
+  var done = false;
+  Promise.resolve(1).then(function(v) { done = v === 1; });
+  return true; // async - just check it doesn't crash
+});
+
+// for...of
+test("for...of array", function() {
+  var sum = 0;
+  for (var x of [1, 2, 3, 4]) sum += x;
+  return sum === 10;
+});
+
+document.getElementById("results").textContent =
+  "Results: " + passed + "/" + (passed + failed) + " passed" +
+  (failed > 0 ? " (" + failed + " FAILED)" : " ALL PASSED");
+console.log("Results: " + passed + "/" + (passed + failed) + " passed");
+if (failed > 0) console.log(failed + " FAILED");
+else console.log("ALL PASSED");
+</script>
+</body>
+</html>

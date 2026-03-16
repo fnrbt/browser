@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html>
+<head><title>bisect D - no badge class</title></head>
+<body>
+<div id="app">
+  <div>Welcome, {{ user.name }}</div>
+  <div class="stats-row">
+    <div class="stat-card" v-for="stat in stats">
+      <div>{{ stat.label }}: {{ stat.value }}</div>
+    </div>
+  </div>
+  <div class="content-grid">
+    <div class="main-content">
+      <div class="panel">
+        <h2>Orders</h2>
+        <table>
+          <thead><tr><th>ID</th><th>Name</th><th>Status</th></tr></thead>
+          <tbody>
+            <tr v-for="o in orders"><td>{{ o.id }}</td><td>{{ o.customer }}</td><td><span>{{ o.status }}</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="panel">
+        <h2>Projects</h2>
+        <div v-for="p in projects">{{ p.name }}: {{ p.progress }}%</div>
+      </div>
+    </div>
+    <div class="sidebar">
+      <div class="panel">
+        <h2>Activity</h2>
+        <div v-for="a in activities">{{ a.text }}</div>
+      </div>
+      <div class="panel">
+        <h2>Quick Stats</h2>
+        <div v-for="qs in quickStats">{{ qs.label }}: {{ qs.value }}</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+console.error = function() { for (var i=0;i<arguments.length;i++) if(arguments[i]&&arguments[i].message) console.log("CE:"+arguments[i].message); };
+Vue.createApp({
+  data: function() { return {
+    user: { name: "Admin" },
+    stats: [{ label: "Rev", value: "$48K" }, { label: "Ord", value: "1K" }],
+    orders: [
+      { id: 1, customer: "Alice", status: "Done", sc: "success" },
+      { id: 2, customer: "Bob", status: "Pending", sc: "warning" }
+    ],
+    projects: [{ name: "Web", progress: 75 }, { name: "App", progress: 45 }],
+    activities: [{ text: "Event1" }, { text: "Event2" }],
+    quickStats: [{ label: "Users", value: "2K" }, { label: "Up", value: "99%" }]
+  }; }
+}).mount("#app");
+
+var t = document.getElementById("app").textContent.replace(/\s+/g, ' ');
+console.log("FULL_TEXT: " + t);
+console.log("LEN: " + t.length);
+</script>
+</body>
+</html>

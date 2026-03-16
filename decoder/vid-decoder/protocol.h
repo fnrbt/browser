@@ -16,6 +16,7 @@
 #define VID_OP_OPEN_STREAM 2  /* Open stream: data fd arrives via SCM_RIGHTS */
 #define VID_OP_DECODE      3  /* Decode next frame into specified slot */
 #define VID_OP_CLOSE       4  /* Close current source, free codec state */
+#define VID_OP_DECODE_RAW  5  /* Decode raw frame: param=data_len, slot=target, reserved2=codec_id (264=H.264, 86=VP8). Frame data follows header (after path if path_len>0, but set path_len=0). */
 
 /* Response types (decoder -> F#), 16 bytes */
 #define VID_RESP_METADATA  1  /* Source opened: width/height/duration available */

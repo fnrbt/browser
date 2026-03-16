@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html>
+<head><title>Function constructor test</title></head>
+<body>
+<script>
+// Test whether `new Function(...)` goes through our custom Function constructor
+var origCalled = 0;
+var savedFn = Function;
+Function = function() {
+  origCalled++;
+  console.log("Custom Function called! args=" + arguments.length);
+  return savedFn.apply(this, arguments);
+};
+Function.prototype = savedFn.prototype;
+
+var f = new Function("return 42");
+console.log("origCalled: " + origCalled);
+console.log("f type: " + typeof f);
+console.log("f(): " + f());
+
+Function = savedFn;
+console.log("DONE");
+</script>
+</body>
+</html>

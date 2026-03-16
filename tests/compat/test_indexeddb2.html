@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html>
+<head><title>IndexedDB Test 2</title></head>
+<body>
+<div id="output"></div>
+<script>
+var out = document.getElementById("output");
+function log(msg) {
+  var p = document.createElement("p");
+  p.textContent = msg;
+  out.appendChild(p);
+}
+
+log("Starting IDB test");
+
+var req = indexedDB.open("testdb2", 1);
+log("open returned: " + (req ? "ok" : "fail"));
+
+req.onupgradeneeded = function(e) {
+  log("upgrade: old=" + e.oldVersion + " new=" + e.newVersion);
+  var db = e.target.result;
+  db.createObjectStore("items", { keyPath: "id" });
+  log("store created");
+};
+
+req.onsuccess = function(e) {
+  log("open success");
+  var db = e.target.result;
+  var tx = db.transaction(["items"], "readwrite");
+  var store = tx.objectStore("items");
+  store.put({ id: 1, name: "hello" });
+  store.put({ id: 2, name: "world" });
+  var gr = store.get(1);
+  gr.onsuccess = function(ev) {
+    if (ev.target.result) {
+      log("get(1): " + ev.target.result.name);
+    } else {
+      log("get(1): undefined");
+    }
+  };
+  var cr = store.count();
+  cr.onsuccess = function(ev) {
+    log("count: " + ev.target.result);
+  };
+  log("ops issued");
+};
+</script>
+</body>
+</html>

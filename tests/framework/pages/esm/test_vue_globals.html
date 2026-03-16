@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Vue Globals</title></head>
+<body>
+<script type="module">
+try {
+  console.log("__VUE_OPTIONS_API__ type: " + typeof __VUE_OPTIONS_API__);
+} catch(e) {
+  console.log("__VUE_OPTIONS_API__ access error: " + e.message);
+}
+try {
+  console.log("__VUE_PROD_DEVTOOLS__ type: " + typeof __VUE_PROD_DEVTOOLS__);
+} catch(e) {
+  console.log("__VUE_PROD_DEVTOOLS__ access error: " + e.message);
+}
+try {
+  console.log("__VUE_PROD_HYDRATION_MISMATCH_DETAILS__ type: " + typeof __VUE_PROD_HYDRATION_MISMATCH_DETAILS__);
+} catch(e) {
+  console.log("__VUE_PROD_HYDRATION_MISMATCH_DETAILS__ access error: " + e.message);
+}
+</script>
+</body></html>

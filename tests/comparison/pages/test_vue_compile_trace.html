@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue compile trace</title></head>
+<body>
+<script src="vue.global.prod.js"></script>
+<script>
+console.log("Vue " + Vue.version);
+
+// Monkey-patch Function to see ALL calls and their results
+var RealFunction = Function;
+var callCount = 0;
+Function = function() {
+  callCount++;
+  var args = [];
+  for (var i = 0; i < arguments.length; i++) args.push(arguments[i]);
+  var body = args[args.length - 1] || "";
+  if (body.indexOf && body.indexOf('_Vue') >= 0) {
+    console.log("FUNCTION_CALL#" + callCount + " body_start=" + body.substring(0, 80));
+    console.log("FUNCTION_CALL#" + callCount + " body_end=" + body.substring(body.length - 80));
+    var result = RealFunction.apply(this, args);
+    console.log("FUNCTION_CALL#" + callCount + " result_type=" + typeof result);
+    if (typeof result === 'function') {
+      console.log("FUNCTION_CALL#" + callCount + " result is a function, calling it...");
+      // Don't call it here, let Vue's code do that
+    }
+    return result;
+  }
+  return RealFunction.apply(this, args);
+};
+Function.prototype = RealFunction.prototype;
+
+try {
+  var result = Vue.compile("<div>{{ msg }}</div>");
+  console.log("compile result type: " + typeof result);
+  console.log("compile result keys: " + Object.keys(result));
+  console.log("render type: " + typeof result.render);
+} catch(e) {
+  console.log("ERROR: " + e.message);
+  console.log("stack: " + (e.stack || "").substring(0, 300));
+}
+
+Function = RealFunction;
+console.log("DONE");
+</script>
+</body>
+</html>

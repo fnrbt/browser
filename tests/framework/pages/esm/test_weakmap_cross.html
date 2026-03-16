@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>WeakMap Cross Module</title></head>
+<body>
+<script type="module">
+// Test: Module A exports a WeakMap, Module B uses it
+// Simulating Vue's optionsCache pattern
+
+var cache = new WeakMap();
+
+function resolveOptions(instance) {
+  var type = instance.type;
+  var cached = cache.get(type);
+  if (cached) return cached;
+  
+  // No mixins, no extends
+  if (!type.mixins && !type.extends) {
+    // Return type directly
+    if (typeof type === 'object') cache.set(type, type);
+    return type;
+  }
+  
+  return type;
+}
+
+var compType = { render: function() { return null; } };
+var instance = { type: compType, appContext: { mixins: [], optionsCache: cache, config: { optionMergeStrategies: {} } } };
+
+var opts = resolveOptions(instance);
+console.log("opts === compType: " + (opts === compType));
+console.log("opts.render: " + typeof opts.render);
+console.log("opts.beforeCreate: " + opts.beforeCreate);
+console.log("typeof opts.beforeCreate: " + typeof opts.beforeCreate);
+
+// Now test: does accessing beforeCreate on opts throw?
+if (opts.beforeCreate) {
+  console.log("has beforeCreate");
+} else {
+  console.log("no beforeCreate - OK");
+}
+
+// Also test isObject
+console.log("typeof compType: " + typeof compType);
+console.log("compType !== null: " + (compType !== null));
+var isObj = typeof compType === 'object' && compType !== null;
+console.log("isObject: " + isObj);
+
+console.log("PASS");
+</script>
+</body></html>

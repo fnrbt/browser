@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8">
+<script>
+function boom() {
+  throw 42;
+}
+try {
+  boom();
+} catch (e) {
+  console.log('outer=' + e);
+}
+</script>

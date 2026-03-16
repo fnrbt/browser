@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: sans-serif; background: #f8fafc; padding: 24px; }
+h2 { font-size: 13px; color: #64748b; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 10px; }
+.section { margin-bottom: 32px; }
+.result { background: white; border-radius: 8px; padding: 16px; border: 1px solid #e2e8f0; }
+.pass { color: #166534; }
+.fail { color: #991b1b; }
+.test-row { padding: 6px 0; border-bottom: 1px solid #f1f5f9; font-size: 14px; display: flex; justify-content: space-between; }
+.test-row:last-child { border-bottom: none; }
+
+/* Dynamic style targets */
+.color-box { width: 80px; height: 80px; border-radius: 8px; display: inline-block; margin-right: 8px; transition: background-color 0.3s; }
+.size-box { height: 40px; border-radius: 6px; transition: width 0.3s; }
+#toggle-target { padding: 12px 20px; border-radius: 8px; font-size: 14px; }
+.hidden-class { display: none; }
+.highlight { background: #fef3c7; border: 2px solid #f59e0b; }
+.card { background: white; border-radius: 12px; padding: 20px; border: 1px solid #e2e8f0; margin-bottom: 12px; }
+</style>
+</head>
+<body>
+  <div class="section">
+    <h2>1. createElement + appendChild</h2>
+    <div class="result" id="create-test"></div>
+  </div>
+
+  <div class="section">
+    <h2>2. innerHTML</h2>
+    <div class="result" id="inner-test"></div>
+  </div>
+
+  <div class="section">
+    <h2>3. style.* property manipulation</h2>
+    <div class="result" id="style-test">
+      <div id="style-target" style="width:100px;height:40px;background:#3b82f6;border-radius:6px"></div>
+    </div>
+  </div>
+
+  <div class="section">
+    <h2>4. classList toggle/add/remove</h2>
+    <div class="result">
+      <div id="toggle-target" class="card">This element's classes are manipulated by JS</div>
+      <div id="classlist-results"></div>
+    </div>
+  </div>
+
+  <div class="section">
+    <h2>5. getComputedStyle</h2>
+    <div class="result" id="computed-test">
+      <div id="computed-target" style="width:200px;height:50px;background:#22c55e;padding:10px;margin:5px;border:2px solid #166534;border-radius:8px;font-size:16px;color:#166534"></div>
+    </div>
+  </div>
+
+  <div class="section">
+    <h2>6. Dynamic element creation (list building)</h2>
+    <div class="result" id="list-test"></div>
+  </div>
+
+  <div class="section">
+    <h2>7. setAttribute / getAttribute</h2>
+    <div class="result" id="attr-test"></div>
+  </div>
+
+  <div class="section">
+    <h2>8. parentNode / children / querySelector</h2>
+    <div class="result" id="traverse-test">
+      <div class="card" id="parent-el">
+        <div class="child-a" data-idx="0">Child A</div>
+        <div class="child-b" data-idx="1">Child B</div>
+        <div class="child-c" data-idx="2">Child C</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="section">
+    <h2>9. textContent / innerText</h2>
+    <div class="result" id="text-test">
+      <div id="text-target"><span>Hello</span> <em>World</em></div>
+    </div>
+  </div>
+
+  <div class="section">
+    <h2>10. Dynamic grid/flex via JS</h2>
+    <div class="result" id="dynamic-layout"></div>
+  </div>
+
+<script>
+var results = [];
+function check(name, got, expected) {
+  var pass = got === expected;
+  results.push({ name: name, pass: pass, got: got, expected: expected });
+  return pass;
+}
+
+// Test 1: createElement + appendChild
+(function() {
+  var container = document.getElementById('create-test');
+  var div = document.createElement('div');
+  div.style.display = 'flex';
+  div.style.gap = '8px';
+  var colors = ['#ef4444', '#f59e0b', '#22c55e', '#3b82f6', '#8b5cf6'];
+  for (var i = 0; i < colors.length; i++) {
+    var box = document.createElement('div');
+    box.className = 'color-box';
+    box.style.backgroundColor = colors[i];
+    div.appendChild(box);
+  }
+  container.appendChild(div);
+  check('createElement count', container.querySelectorAll('.color-box').length, 5);
+})();
+
+// Test 2: innerHTML
+(function() {
+  var container = document.getElementById('inner-test');
+  container.innerHTML = '<div style="display:flex;gap:8px;align-items:center">' +
+    '<div style="width:48px;height:48px;border-radius:50%;background:#3b82f6;display:flex;align-items:center;justify-content:center;color:white;font-weight:bold">JS</div>' +
+    '<div><div style="font-size:16px;font-weight:600;color:#1e293b">Dynamic Content</div>' +
+    '<div style="font-size:13px;color:#64748b">Created via innerHTML</div></div></div>';
+  check('innerHTML children', container.children.length, 1);
+  check('innerHTML nested', container.querySelectorAll('div').length, 4);
+})();
+
+// Test 3: style.* property manipulation
+(function() {
+  var target = document.getElementById('style-target');
+  target.style.width = '300px';
+  target.style.backgroundColor = '#ef4444';
+  target.style.height = '60px';
+  target.style.borderRadius = '12px';
+  check('style.width', target.style.width, '300px');
+  check('style.backgroundColor', target.style.backgroundColor, '#ef4444');
+})();
+
+// Test 4: classList
+(function() {
+  var target = document.getElementById('toggle-target');
+  var resultsDiv = document.getElementById('classlist-results');
+
+  target.classList.add('highlight');
+  check('classList.add', target.classList.contains('highlight'), true);
+
+  target.classList.remove('card');
+  check('classList.remove', target.classList.contains('card'), false);
+
+  target.classList.toggle('highlight');
+  check('classList.toggle (remove)', target.classList.contains('highlight'), false);
+
+  target.classList.toggle('highlight');
+  check('classList.toggle (add)', target.classList.contains('highlight'), true);
+})();
+
+// Test 5: getComputedStyle
+(function() {
+  var target = document.getElementById('computed-target');
+  var cs = window.getComputedStyle(target);
+  // Just check that getComputedStyle returns something reasonable
+  check('computedStyle width', cs.width, '200px');
+  check('computedStyle padding', cs.padding, '10px');
+})();
+
+// Test 6: Dynamic list building
+(function() {
+  var container = document.getElementById('list-test');
+  var items = ['Apples', 'Bananas', 'Cherries', 'Dates', 'Elderberries'];
+  var list = document.createElement('div');
+  for (var i = 0; i < items.length; i++) {
+    var item = document.createElement('div');
+    item.style.padding = '10px 16px';
+    item.style.borderBottom = '1px solid #f1f5f9';
+    item.style.fontSize = '14px';
+    item.style.color = '#334155';
+    item.style.display = 'flex';
+    item.style.justifyContent = 'space-between';
+
+    var name = document.createElement('span');
+    name.textContent = items[i];
+    item.appendChild(name);
+
+    var badge = document.createElement('span');
+    badge.style.background = '#dbeafe';
+    badge.style.color = '#1e40af';
+    badge.style.padding = '2px 8px';
+    badge.style.borderRadius = '10px';
+    badge.style.fontSize = '12px';
+    badge.textContent = 'Fruit';
+    item.appendChild(badge);
+
+    list.appendChild(item);
+  }
+  container.appendChild(list);
+  check('dynamic list items', list.children.length, 5);
+})();
+
+// Test 7: setAttribute / getAttribute
+(function() {
+  var container = document.getElementById('attr-test');
+  var el = document.createElement('div');
+  el.setAttribute('data-value', '42');
+  el.setAttribute('title', 'Test element');
+  el.id = 'attr-el';
+  container.appendChild(el);
+
+  check('getAttribute data', el.getAttribute('data-value'), '42');
+  check('getAttribute title', el.getAttribute('title'), 'Test element');
+  check('id property', el.id, 'attr-el');
+})();
+
+// Test 8: DOM traversal
+(function() {
+  var parent = document.getElementById('parent-el');
+  check('children.length', parent.children.length, 3);
+  check('firstChild tag', parent.children[0].className, 'child-a');
+
+  var found = document.querySelector('.child-b');
+  check('querySelector', found !== null, true);
+  check('querySelector text', found ? found.textContent : '', 'Child B');
+
+  var all = document.querySelectorAll('[data-idx]');
+  check('querySelectorAll count', all.length, 3);
+})();
+
+// Test 9: textContent
+(function() {
+  var target = document.getElementById('text-target');
+  check('textContent', target.textContent.trim(), 'Hello World');
+
+  target.textContent = 'Replaced content';
+  check('textContent set', target.textContent, 'Replaced content');
+  check('children after textContent', target.children.length, 0);
+})();
+
+// Test 10: Dynamic layout
+(function() {
+  var container = document.getElementById('dynamic-layout');
+
+  // Create a grid layout dynamically
+  var grid = document.createElement('div');
+  grid.style.display = 'grid';
+  grid.style.gridTemplateColumns = 'repeat(3, 1fr)';
+  grid.style.gap = '12px';
+
+  var cardColors = ['#dbeafe', '#dcfce7', '#fef3c7', '#fee2e2', '#f3e8ff', '#e0f2fe'];
+  var cardLabels = ['Revenue', 'Users', 'Orders', 'Growth', 'Tasks', 'Tickets'];
+  var cardValues = ['$45.2K', '1,284', '892', '+23%', '47', '12'];
+
+  for (var i = 0; i < 6; i++) {
+    var card = document.createElement('div');
+    card.style.background = cardColors[i];
+    card.style.borderRadius = '8px';
+    card.style.padding = '16px';
+
+    var label = document.createElement('div');
+    label.style.fontSize = '12px';
+    label.style.color = '#64748b';
+    label.textContent = cardLabels[i];
+    card.appendChild(label);
+
+    var value = document.createElement('div');
+    value.style.fontSize = '24px';
+    value.style.fontWeight = 'bold';
+    value.style.color = '#1e293b';
+    value.style.marginTop = '4px';
+    value.textContent = cardValues[i];
+    card.appendChild(value);
+
+    grid.appendChild(card);
+  }
+  container.appendChild(grid);
+  check('dynamic grid children', grid.children.length, 6);
+})();
+
+// Render results summary
+var summaryHtml = '<div style="margin-top:24px"><h2 style="font-size:13px;color:#64748b;text-transform:uppercase;letter-spacing:1px;margin-bottom:10px">TEST RESULTS</h2><div class="result">';
+var passCount = 0;
+for (var i = 0; i < results.length; i++) {
+  var r = results[i];
+  if (r.pass) passCount++;
+  summaryHtml += '<div class="test-row"><span>' + r.name + '</span><span class="' + (r.pass ? 'pass' : 'fail') + '">' +
+    (r.pass ? 'PASS' : 'FAIL (got: ' + r.got + ', expected: ' + r.expected + ')') + '</span></div>';
+}
+summaryHtml += '</div><div style="margin-top:12px;font-size:16px;font-weight:600;color:' + (passCount === results.length ? '#166534' : '#991b1b') + '">' +
+  passCount + '/' + results.length + ' tests passed</div></div>';
+
+var summaryDiv = document.createElement('div');
+summaryDiv.innerHTML = summaryHtml;
+document.body.appendChild(summaryDiv);
+</script>
+</body>
+</html>

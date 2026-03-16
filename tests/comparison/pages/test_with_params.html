@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html>
+<head><title>with vs params</title></head>
+<body>
+<script>
+// Test: does `with` shadow function parameters?
+var obj = { x: "FROM_OBJ", y: "FROM_OBJ" };
+
+// Test 1: regular function parameter inside with
+with (obj) {
+  var fn1 = function(x) { return x; };
+  console.log("test1: " + fn1("FROM_PARAM")); // should be "FROM_PARAM"
+}
+
+// Test 2: arrow function parameter inside with
+with (obj) {
+  var fn2 = (x) => { return x; };
+  console.log("test2: " + fn2("FROM_PARAM")); // should be "FROM_PARAM"
+}
+
+// Test 3: with inside the function body
+var fn3 = function(x) {
+  with (obj) {
+    return x;
+  }
+};
+console.log("test3: " + fn3("FROM_PARAM")); // should be "FROM_PARAM" (param shadows with)
+
+// Test 4: with + proxy has trap that claims all properties
+var proxy = new Proxy({}, {
+  get: function(target, prop) {
+    console.log("  proxy.get(" + String(prop) + ")");
+    return "FROM_PROXY";
+  },
+  has: function(target, prop) {
+    console.log("  proxy.has(" + String(prop) + ")");
+    return true; // claim to have everything
+  }
+});
+
+var fn4 = function(x) {
+  with (proxy) {
+    return x;
+  }
+};
+console.log("test4: " + fn4("FROM_PARAM")); // should be "FROM_PARAM" even though proxy.has returns true
+
+// Test 5: arrow function inside with proxy
+with (proxy) {
+  var fn5 = (item) => { return item; };
+}
+console.log("test5: " + fn5("FROM_PARAM")); // should be "FROM_PARAM"
+
+// Test 6: nested - callback that receives parameter, inside with
+with (proxy) {
+  var arr = ["a", "b"];
+  var results = arr.map((item) => {
+    return item;
+  });
+  console.log("test6: " + results.join(",")); // should be "a,b"
+}
+
+console.log("DONE");
+</script>
+</body>
+</html>

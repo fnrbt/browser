@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue badge table</title>
+<style>
+.badge { display: inline-block; padding: 2px 8px; border-radius: 12px; font-size: 11px; }
+.badge-success { background: #d4edda; color: #155724; }
+.badge-warning { background: #fff3cd; color: #856404; }
+.badge-danger { background: #f8d7da; color: #721c24; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 8px; border-bottom: 1px solid #eee; }
+</style>
+</head>
+<body>
+<div id="app">
+  <table>
+    <thead>
+      <tr><th>Order</th><th>Customer</th><th>Amount</th><th>Status</th></tr>
+    </thead>
+    <tbody>
+      <tr v-for="order in orders">
+        <td>#{{ order.id }}</td>
+        <td>{{ order.customer }}</td>
+        <td>${{ order.amount }}</td>
+        <td><span v-bind:class="'badge badge-' + order.statusClass">{{ order.status }}</span></td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+console.error = function() {
+  for (var i = 0; i < arguments.length; i++) {
+    if (arguments[i] && arguments[i].message) console.log("CE: " + arguments[i].message);
+  }
+};
+
+Vue.createApp({
+  data: function() {
+    return {
+      orders: [
+        { id: 1042, customer: "Alice", amount: "125.00", status: "Completed", statusClass: "success" },
+        { id: 1041, customer: "Bob", amount: "89.50", status: "Pending", statusClass: "warning" },
+        { id: 1039, customer: "David", amount: "67.25", status: "Cancelled", statusClass: "danger" }
+      ]
+    };
+  }
+}).mount("#app");
+console.log("TEXT: " + document.getElementById("app").textContent.replace(/\s+/g, ' '));
+console.log("DONE");
+</script>
+</body>
+</html>

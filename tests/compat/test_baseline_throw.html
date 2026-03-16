@@ -1,0 +1,16 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>baseline throw</title>
+<script>
+window.__caught = 'unset';
+try {
+  function boom(x) {
+    throw x + 1;
+  }
+  boom(41);
+  window.__caught = 'no-throw';
+} catch (e) {
+  window.__caught = 'caught:' + e;
+  console.log(window.__caught);
+}
+</script>

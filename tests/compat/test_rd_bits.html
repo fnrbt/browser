@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html><body>
+<div id="status"></div>
+<script>
+var s = document.getElementById("status");
+var m = [];
+function l(msg) { m.push(msg); s.textContent = m.join(" | "); }
+</script>
+<script src="https://unpkg.com/react@17/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@17/umd/react-dom.production.min.js"></script>
+<script>
+var rd = ReactDOM;
+l("type=" + typeof rd);
+l("val=" + rd);
+
+// Try to get the float64 bits
+if (typeof rd === "number") {
+    var buf = new ArrayBuffer(8);
+    var f64 = new Float64Array(buf);
+    var u32 = new Uint32Array(buf);
+    f64[0] = rd;
+    l("lo=0x" + u32[0].toString(16));
+    l("hi=0x" + u32[1].toString(16));
+    l("isNaN=" + isNaN(rd));
+    l("isFinite=" + isFinite(rd));
+    l("rd===0:" + (rd === 0));
+    l("rd>0:" + (rd > 0));
+    l("rd<0:" + (rd < 0));
+}
+
+// Also check what happened during React DOM loading
+// by looking at the error state
+try {
+    l("React.v=" + React.version);
+} catch(e) {
+    l("ReactErr=" + e.message);
+}
+</script>
+</body></html>

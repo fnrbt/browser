@@ -1,0 +1,350 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Vanilla Reactive Signals</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: sans-serif; padding: 20px; background: #f5f5f5; }
+h1 { color: #333; margin-bottom: 10px; }
+h2 { color: #ff3e00; margin-bottom: 8px; }
+p { color: #555; margin-bottom: 8px; }
+ul { margin-left: 20px; margin-bottom: 12px; }
+li { margin-bottom: 4px; }
+button { padding: 6px 14px; margin: 4px; cursor: pointer; font-size: 14px; }
+.status { font-weight: bold; font-size: 18px; margin-top: 20px; padding: 10px; border-radius: 4px; }
+.ok { background: #d4edda; color: #155724; }
+.fail { background: #f8d7da; color: #721c24; }
+.error-box { background: #f8d7da; color: #721c24; padding: 10px; margin: 10px 0; border-radius: 4px; white-space: pre-wrap; }
+.section { background: white; padding: 12px; margin: 8px 0; border-radius: 4px; border: 1px solid #ddd; }
+.signal-display { font-size: 24px; font-weight: bold; color: #ff3e00; margin: 8px 0; }
+.log { font-family: monospace; font-size: 12px; background: #f0f0f0; padding: 6px; margin: 4px 0; border-radius: 2px; }
+</style>
+</head>
+<body>
+<h1>Vanilla Reactive Signals Test</h1>
+<p>Solid.js-style reactive primitives implemented in vanilla JS</p>
+
+<div class="section" id="signal-section">
+  <h2>Basic Signals (getter/setter)</h2>
+  <div class="signal-display" data-testid="count-display">Count: 0</div>
+  <button id="inc-btn" data-testid="inc-btn">+1</button>
+  <button id="dec-btn" data-testid="dec-btn">-1</button>
+  <button id="reset-btn" data-testid="reset-btn">Reset</button>
+  <p data-testid="name-display">Name: --</p>
+</div>
+
+<div class="section" id="computed-section">
+  <h2>Computed Values (derived signals)</h2>
+  <p data-testid="double-display">Double: --</p>
+  <p data-testid="parity-display">Parity: --</p>
+  <p data-testid="greeting-display">Greeting: --</p>
+  <p data-testid="summary-display">Summary: --</p>
+</div>
+
+<div class="section" id="effect-section">
+  <h2>Effects (reactive subscriptions)</h2>
+  <div class="log" data-testid="effect-log">Effects: (none)</div>
+</div>
+
+<div class="section" id="list-section">
+  <h2>Reactive List</h2>
+  <ul data-testid="item-list"></ul>
+  <p data-testid="list-count">Items: 0</p>
+  <button id="add-item-btn" data-testid="add-item">Add Item</button>
+  <button id="remove-item-btn" data-testid="remove-item">Remove Last</button>
+</div>
+
+<div class="section" id="batch-section">
+  <h2>Batched Updates</h2>
+  <p data-testid="batch-a">A: 0</p>
+  <p data-testid="batch-b">B: 0</p>
+  <p data-testid="batch-sum">Sum: 0</p>
+  <p data-testid="batch-update-count">Effect runs: 0</p>
+  <button id="batch-btn" data-testid="batch-btn">Batch Update A+B</button>
+</div>
+
+<div id="status"></div>
+
+<script>
+(function() {
+  var checks = [];
+  var statusEl = document.getElementById('status');
+  var effectLog = [];
+
+  function setStatus(ok, msg) {
+    statusEl.innerHTML = '<div class="status ' + (ok ? 'ok' : 'fail') + '">Status: ' + (ok ? 'OK' : 'FAIL') + ' - ' + msg + '</div>';
+  }
+
+  try {
+    // ==========================================
+    // Reactive Signal System (Solid.js-style)
+    // ==========================================
+
+    var currentEffect = null;
+    var batchQueue = null;
+    var batchDepth = 0;
+
+    function createSignal(initialValue) {
+      var value = initialValue;
+      var subscribers = [];
+
+      function getter() {
+        // Track dependency
+        if (currentEffect && subscribers.indexOf(currentEffect) === -1) {
+          subscribers.push(currentEffect);
+        }
+        return value;
+      }
+
+      function setter(newValue) {
+        if (typeof newValue === 'function') {
+          newValue = newValue(value);
+        }
+        if (newValue !== value) {
+          value = newValue;
+          if (batchDepth > 0) {
+            // Queue notifications
+            for (var i = 0; i < subscribers.length; i++) {
+              if (batchQueue.indexOf(subscribers[i]) === -1) {
+                batchQueue.push(subscribers[i]);
+              }
+            }
+          } else {
+            // Immediate notification
+            var subs = subscribers.slice();
+            for (var i = 0; i < subs.length; i++) {
+              subs[i]();
+            }
+          }
+        }
+      }
+
+      return [getter, setter];
+    }
+
+    function createEffect(fn) {
+      function effect() {
+        var prev = currentEffect;
+        currentEffect = effect;
+        try {
+          fn();
+        } finally {
+          currentEffect = prev;
+        }
+      }
+      effect();
+      return effect;
+    }
+
+    function createMemo(fn) {
+      var signal = createSignal(undefined);
+      var get = signal[0];
+      var set = signal[1];
+      createEffect(function() {
+        set(fn());
+      });
+      return get;
+    }
+
+    function batch(fn) {
+      batchDepth++;
+      if (batchDepth === 1) {
+        batchQueue = [];
+      }
+      try {
+        fn();
+      } finally {
+        batchDepth--;
+        if (batchDepth === 0) {
+          var queue = batchQueue;
+          batchQueue = null;
+          var seen = [];
+          for (var i = 0; i < queue.length; i++) {
+            if (seen.indexOf(queue[i]) === -1) {
+              seen.push(queue[i]);
+              queue[i]();
+            }
+          }
+        }
+      }
+    }
+
+    // ==========================================
+    // Application
+    // ==========================================
+
+    // Basic signals
+    var countSignal = createSignal(0);
+    var count = countSignal[0];
+    var setCount = countSignal[1];
+
+    var nameSignal = createSignal('Alice');
+    var name = nameSignal[0];
+    var setName = nameSignal[1];
+
+    // Computed values
+    var doubleCount = createMemo(function() { return count() * 2; });
+    var parity = createMemo(function() { return count() % 2 === 0 ? 'even' : 'odd'; });
+    var greeting = createMemo(function() { return 'Hello, ' + name() + '!'; });
+    var summary = createMemo(function() { return name() + ' has count ' + count() + ' (' + parity() + ')'; });
+
+    // DOM update effects
+    createEffect(function() {
+      document.querySelector('[data-testid="count-display"]').textContent = 'Count: ' + count();
+    });
+
+    createEffect(function() {
+      document.querySelector('[data-testid="name-display"]').textContent = 'Name: ' + name();
+    });
+
+    createEffect(function() {
+      document.querySelector('[data-testid="double-display"]').textContent = 'Double: ' + doubleCount();
+    });
+
+    createEffect(function() {
+      document.querySelector('[data-testid="parity-display"]').textContent = 'Parity: ' + parity();
+    });
+
+    createEffect(function() {
+      document.querySelector('[data-testid="greeting-display"]').textContent = 'Greeting: ' + greeting();
+    });
+
+    createEffect(function() {
+      document.querySelector('[data-testid="summary-display"]').textContent = 'Summary: ' + summary();
+    });
+
+    // Effect logging
+    createEffect(function() {
+      var c = count();
+      effectLog.push('count=' + c);
+      document.querySelector('[data-testid="effect-log"]').textContent = 'Effects: [' + effectLog.join(', ') + ']';
+    });
+
+    // Reactive list
+    var itemsSignal = createSignal(['Alpha', 'Bravo', 'Charlie']);
+    var items = itemsSignal[0];
+    var setItems = itemsSignal[1];
+    var nextItemId = 4;
+
+    createEffect(function() {
+      var list = items();
+      var ul = document.querySelector('[data-testid="item-list"]');
+      ul.innerHTML = list.map(function(item) {
+        return '<li>' + item + '</li>';
+      }).join('');
+      document.querySelector('[data-testid="list-count"]').textContent = 'Items: ' + list.length;
+    });
+
+    // Batch signals
+    var aSignal = createSignal(0);
+    var getA = aSignal[0];
+    var setA = aSignal[1];
+
+    var bSignal = createSignal(0);
+    var getB = bSignal[0];
+    var setB = bSignal[1];
+
+    var batchEffectCount = 0;
+
+    createEffect(function() {
+      var a = getA();
+      var b = getB();
+      batchEffectCount++;
+      document.querySelector('[data-testid="batch-a"]').textContent = 'A: ' + a;
+      document.querySelector('[data-testid="batch-b"]').textContent = 'B: ' + b;
+      document.querySelector('[data-testid="batch-sum"]').textContent = 'Sum: ' + (a + b);
+      document.querySelector('[data-testid="batch-update-count"]').textContent = 'Effect runs: ' + batchEffectCount;
+    });
+
+    // Wire buttons
+    document.getElementById('inc-btn').addEventListener('click', function() { setCount(function(c) { return c + 1; }); });
+    document.getElementById('dec-btn').addEventListener('click', function() { setCount(function(c) { return c - 1; }); });
+    document.getElementById('reset-btn').addEventListener('click', function() { setCount(0); });
+
+    document.getElementById('add-item-btn').addEventListener('click', function() {
+      setItems(items().concat(['Item #' + nextItemId++]));
+    });
+    document.getElementById('remove-item-btn').addEventListener('click', function() {
+      var current = items();
+      if (current.length > 0) {
+        setItems(current.slice(0, -1));
+      }
+    });
+
+    document.getElementById('batch-btn').addEventListener('click', function() {
+      batch(function() {
+        setA(function(a) { return a + 1; });
+        setB(function(b) { return b + 1; });
+      });
+    });
+
+    // ==========================================
+    // Verification
+    // ==========================================
+
+    checks.push({ name: 'createSignal works', pass: count() === 0 });
+    checks.push({ name: 'createMemo works', pass: doubleCount() === 0 });
+    checks.push({ name: 'Parity computed', pass: parity() === 'even' });
+    checks.push({ name: 'Greeting computed', pass: greeting() === 'Hello, Alice!' });
+
+    // Test signal updates
+    setCount(5);
+    checks.push({ name: 'Signal update', pass: count() === 5 });
+    checks.push({ name: 'Memo recomputes', pass: doubleCount() === 10 });
+    checks.push({ name: 'Parity recomputes', pass: parity() === 'odd' });
+    checks.push({ name: 'Summary recomputes', pass: summary() === 'Alice has count 5 (odd)' });
+
+    // Verify DOM updated
+    checks.push({ name: 'DOM count updated', pass: document.querySelector('[data-testid="count-display"]').textContent === 'Count: 5' });
+    checks.push({ name: 'DOM double updated', pass: document.querySelector('[data-testid="double-display"]').textContent === 'Double: 10' });
+    checks.push({ name: 'DOM parity updated', pass: document.querySelector('[data-testid="parity-display"]').textContent === 'Parity: odd' });
+
+    // Test name change
+    setName('Bob');
+    checks.push({ name: 'Name signal update', pass: name() === 'Bob' });
+    checks.push({ name: 'Greeting recomputes', pass: greeting() === 'Hello, Bob!' });
+    checks.push({ name: 'DOM greeting updated', pass: document.querySelector('[data-testid="greeting-display"]').textContent === 'Greeting: Hello, Bob!' });
+
+    // Test list
+    checks.push({ name: 'List initial render', pass: document.querySelectorAll('[data-testid="item-list"] li').length === 3 });
+    setItems(items().concat(['Delta']));
+    checks.push({ name: 'List item added', pass: document.querySelectorAll('[data-testid="item-list"] li').length === 4 });
+
+    // Test batch
+    var countBefore = batchEffectCount;
+    batch(function() {
+      setA(10);
+      setB(20);
+    });
+    // Batch should run the effect only once for both changes
+    checks.push({ name: 'Batch update A', pass: getA() === 10 });
+    checks.push({ name: 'Batch update B', pass: getB() === 20 });
+    checks.push({ name: 'Batch sum correct', pass: document.querySelector('[data-testid="batch-sum"]').textContent === 'Sum: 30' });
+    // The effect should have run exactly once more
+    checks.push({ name: 'Batch ran effect once', pass: batchEffectCount === countBefore + 1 });
+
+    // Effect log
+    checks.push({ name: 'Effects logged', pass: effectLog.length > 0 });
+    checks.push({ name: 'Effect log contains count=0', pass: effectLog.indexOf('count=0') !== -1 });
+    checks.push({ name: 'Effect log contains count=5', pass: effectLog.indexOf('count=5') !== -1 });
+
+    // Reset for final display
+    setCount(0);
+
+    var allPass = checks.every(function(c) { return c.pass; });
+    var failed = checks.filter(function(c) { return !c.pass; });
+    var summary2 = 'Passed ' + (checks.length - failed.length) + '/' + checks.length;
+    if (failed.length > 0) {
+      summary2 += ' | Failed: ' + failed.map(function(c) { return c.name; }).join(', ');
+    }
+    setStatus(allPass, summary2);
+
+  } catch (err) {
+    statusEl.innerHTML = '<div class="error-box">Error: ' + err.message + '\n' + (err.stack || '') + '</div>';
+    setStatus(false, 'Exception: ' + err.message);
+  }
+})();
+</script>
+</body>
+</html>

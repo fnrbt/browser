@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Vue 3 ESM - Diagnostic 7</title>
+</head>
+<body>
+<div id="status">PENDING</div>
+<div id="app"></div>
+
+<script>
+globalThis.__VUE_OPTIONS_API__ = false;
+globalThis.__VUE_PROD_DEVTOOLS__ = false;
+</script>
+
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3');
+  console.log("D: version=" + Vue.version);
+
+  // Step by step: manually call each API to find exact failure point
+
+  // Step 1: Create the app
+  console.log("D1: createApp...");
+  var app = Vue.createApp({
+    setup: function() {
+      console.log("D: setup");
+      return function() {
+        console.log("D: render");
+        return Vue.h('div', 'hello');
+      };
+    }
+  });
+  console.log("D1: done, app._context type=" + typeof app._context);
+
+  // Step 2: Get the internal renderer
+  // The mount function calls createVNode + render internally
+  // Let's trace each internal step
+
+  // Step 3: Test ReactiveEffect directly
+  console.log("D3: creating ReactiveEffect...");
+  var effectFn = function() {
+    console.log("D3: effect fn called");
+    return 42;
+  };
+  var eff = new Vue.ReactiveEffect(effectFn);
+  console.log("D3: effect created, type=" + typeof eff);
+  console.log("D3: eff.run type=" + typeof eff.run);
+
+  console.log("D3: calling eff.run()...");
+  var result = eff.run();
+  console.log("D3: eff.run() returned " + result);
+
+  // Step 4: Test EffectScope
+  console.log("D4: creating EffectScope...");
+  var scope = new Vue.EffectScope();
+  console.log("D4: scope type=" + typeof scope);
+  console.log("D4: scope.on type=" + typeof scope.on);
+  console.log("D4: scope.off type=" + typeof scope.off);
+
+  console.log("D4: scope.on()...");
+  scope.on();
+  console.log("D4: creating effect in scope...");
+  var eff2 = new Vue.ReactiveEffect(function() { return 99; });
+  console.log("D4: scope.off()...");
+  scope.off();
+  console.log("D4: running eff2...");
+  var r2 = eff2.run();
+  console.log("D4: eff2.run() returned " + r2);
+
+  // Step 5: Test bind
+  console.log("D5: testing .run.bind...");
+  var boundRun = eff2.run.bind(eff2);
+  console.log("D5: boundRun type=" + typeof boundRun);
+  var r3 = boundRun();
+  console.log("D5: boundRun() returned " + r3);
+
+  // Step 6: Test runIfDirty
+  console.log("D6: testing runIfDirty...");
+  if (typeof eff2.runIfDirty === 'function') {
+    var boundDirty = eff2.runIfDirty.bind(eff2);
+    console.log("D6: runIfDirty bound OK");
+  } else {
+    console.log("D6: no runIfDirty method");
+  }
+
+  // Step 7: Try mounting for real
+  console.log("D7: mounting app...");
+  app.mount('#app');
+  console.log("D7: mounted!");
+
+  document.getElementById('status').textContent = 'PASS';
+} catch (e) {
+  console.log("D ERROR: " + e.message);
+  document.getElementById('status').textContent = 'FAIL - ' + e.message;
+}
+</script>
+</body>
+</html>

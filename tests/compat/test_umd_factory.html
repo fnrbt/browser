@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html><body>
+<div id="status"></div>
+<script>
+var s = document.getElementById("status");
+var m = [];
+function l(msg) { m.push(msg); s.textContent = m.join(" | "); }
+
+// Simulate React DOM's UMD wrapper EXACTLY
+(function(n, q) {
+    "object" === typeof exports && "undefined" !== typeof module ?
+        q(exports, require("react")) :
+        "function" === typeof define && define.amd ?
+            define(["exports", "react"], q) :
+            (n = n || self, q(n.TestReactDOM = {}, n.React));
+})(this, function(exports, React) {
+    l("factory called");
+    l("exports_type=" + typeof exports);
+    exports.render = function(element, container) {
+        l("render called!");
+    };
+    exports.__SECRET_INTERNALS = {};
+    l("factory done");
+});
+
+l("TRD=" + typeof TestReactDOM);
+l("gT.TRD=" + typeof globalThis.TestReactDOM);
+if (typeof TestReactDOM === "object") {
+    l("render=" + typeof TestReactDOM.render);
+} else {
+    l("TRD_val=" + TestReactDOM);
+}
+
+// Also test simpler pattern
+this.SimpleLib = { hello: "world" };
+l("SL=" + typeof SimpleLib);
+l("SL.h=" + SimpleLib.hello);
+
+// Even simpler - direct global assignment
+globalThis.DirectLib = { x: 1 };
+l("DL=" + typeof DirectLib);
+</script>
+</body></html>

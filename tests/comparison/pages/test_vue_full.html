@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue Full Test</title></head>
+<body>
+<div id="results">Loading...</div>
+<script src="vue.global.prod.js"></script>
+<script>
+var r = document.getElementById("results");
+var log = [];
+var pass = 0, fail = 0;
+function test(name, fn) {
+  try {
+    var result = fn();
+    if (result === true || result === undefined) {
+      pass++;
+      log.push("PASS: " + name);
+    } else {
+      fail++;
+      log.push("FAIL: " + name + " (" + result + ")");
+    }
+  } catch(e) {
+    fail++;
+    log.push("FAIL: " + name + " (" + e.message + ")");
+  }
+  r.textContent = log.join("\n");
+  console.log(log[log.length-1]);
+}
+
+test("Vue.version", function() { return typeof Vue.version === "string"; });
+test("compile text", function() { Vue.compile("hello"); });
+test("compile element", function() { Vue.compile("<div>test</div>"); });
+test("compile binding", function() { Vue.compile("<div>{{ msg }}</div>"); });
+test("compile v-if", function() { Vue.compile("<div v-if='show'>visible</div>"); });
+test("compile v-for", function() { Vue.compile("<div v-for='item in items'>{{item}}</div>"); });
+test("compile v-on", function() { Vue.compile("<button v-on:click='handler'>Click</button>"); });
+test("compile nested", function() { Vue.compile("<div><span>a</span><span>b</span></div>"); });
+test("ref", function() {
+  var r = Vue.ref(0);
+  r.value = 42;
+  return r.value === 42;
+});
+test("reactive", function() {
+  var obj = Vue.reactive({count: 0});
+  obj.count = 5;
+  return obj.count === 5;
+});
+test("computed", function() {
+  var base = Vue.ref(10);
+  var doubled = Vue.computed(function() { return base.value * 2; });
+  return doubled.value === 20;
+});
+test("createApp+mount", function() {
+  var app = Vue.createApp({
+    template: "<div>{{ msg }}</div>",
+    data: function() { return { msg: "test123" }; }
+  });
+  var el = document.createElement("div");
+  document.body.appendChild(el);
+  app.mount(el);
+  return el.textContent === "test123";
+});
+test("createApp v-if", function() {
+  var app = Vue.createApp({
+    template: "<div><span v-if='show'>yes</span><span v-else>no</span></div>",
+    data: function() { return { show: true }; }
+  });
+  var el = document.createElement("div");
+  document.body.appendChild(el);
+  app.mount(el);
+  return el.textContent.indexOf("yes") >= 0;
+});
+test("createApp v-for", function() {
+  var app = Vue.createApp({
+    template: "<ul><li v-for='item in items'>{{item}}</li></ul>",
+    data: function() { return { items: ["a", "b", "c"] }; }
+  });
+  var el = document.createElement("div");
+  document.body.appendChild(el);
+  app.mount(el);
+  return el.textContent === "abc";
+});
+
+console.log("Results: " + pass + "/" + (pass+fail) + " passed");
+</script>
+</body>
+</html>

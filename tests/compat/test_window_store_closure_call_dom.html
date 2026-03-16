@@ -1,0 +1,11 @@
+<!doctype html>
+<html>
+<body>
+<div id="out">start</div>
+<script>
+var x = 7;
+window.__cl = function() { return x; };
+document.getElementById("out").textContent = String(window.__cl());
+</script>
+</body>
+</html>

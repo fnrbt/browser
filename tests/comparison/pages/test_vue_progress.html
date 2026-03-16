@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue progress</title>
+<style>
+.progress-bar { height: 6px; background: #eee; border-radius: 3px; margin-top: 4px; }
+.progress-bar .fill { height: 100%; border-radius: 3px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div v-for="p in projects" style="margin-bottom: 8px;">
+    <span>{{ p.name }} ({{ p.progress }}%)</span>
+    <div class="progress-bar">
+      <div class="fill" v-bind:style="{ width: p.progress + '%', background: p.color }"></div>
+    </div>
+  </div>
+</div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+console.error = function() {
+  for (var i = 0; i < arguments.length; i++) {
+    if (arguments[i] && arguments[i].message) console.log("CE: " + arguments[i].message);
+  }
+};
+
+Vue.createApp({
+  data: function() { return {
+    projects: [
+      { name: "Web", progress: 75, color: "#3498db" },
+      { name: "Mobile", progress: 45, color: "#2ecc71" }
+    ]
+  }; }
+}).mount("#app");
+console.log("RESULT: " + document.getElementById("app").textContent.replace(/\s+/g, ' '));
+console.log("DONE");
+</script>
+</body>
+</html>

@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue span in td test</title></head>
+<body>
+<div id="app">
+  <div>Before table</div>
+  <table>
+    <tbody>
+      <tr v-for="o in items"><td><span>{{ o.name }}</span></td></tr>
+    </tbody>
+  </table>
+  <div>After table</div>
+</div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+console.error = function() { for (var i=0;i<arguments.length;i++) if(arguments[i]&&arguments[i].message) console.log("CE:"+arguments[i].message); };
+Vue.createApp({
+  data: function() { return {
+    items: [{ name: "Alice" }, { name: "Bob" }]
+  }; }
+}).mount("#app");
+
+var t = document.getElementById("app").textContent.replace(/\s+/g, ' ');
+console.log("TEXT: " + t);
+</script>
+</body>
+</html>

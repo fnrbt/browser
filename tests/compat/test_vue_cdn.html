@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html><body>
+<div id="status"></div>
+<div id="app">{{ message }}</div>
+<script>
+var s = document.getElementById("status");
+var m = [];
+function l(msg) { m.push(msg); s.textContent = m.join(" | "); }
+l("start");
+</script>
+<script src="https://unpkg.com/vue@3/dist/vue.global.prod.js"></script>
+<script>
+l("Vue=" + typeof Vue);
+if (typeof Vue === "object" || typeof Vue === "function") {
+    l("cApp=" + typeof Vue.createApp);
+    l("ver=" + Vue.version);
+    try {
+        var app = Vue.createApp({
+            data: function() { return { message: "Hello Vue!" }; }
+        });
+        app.mount("#app");
+        l("mounted=ok");
+    } catch(e) {
+        l("err=" + e.message);
+    }
+} else {
+    l("raw=" + String(Vue));
+}
+</script>
+</body></html>

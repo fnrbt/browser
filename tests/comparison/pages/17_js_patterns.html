@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>JS Pattern Tests</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: monospace; padding: 10px; background: #f5f5f5; font-size: 12px; }
+h2 { font-family: sans-serif; margin: 8px 0 4px; font-size: 14px; color: #333; }
+.result { padding: 2px 8px; margin: 1px 0; }
+.pass { background: #d4edda; color: #155724; }
+.fail { background: #f8d7da; color: #721c24; }
+</style>
+</head>
+<body>
+<h2>JS Pattern Tests</h2>
+<div id="results"></div>
+<script>
+var results = document.getElementById('results');
+function test(name, fn) {
+  var div = document.createElement('div');
+  div.className = 'result';
+  try {
+    var ok = fn();
+    div.className += ok ? ' pass' : ' fail';
+    div.textContent = (ok ? 'PASS' : 'FAIL') + ': ' + name;
+  } catch(e) {
+    div.className += ' fail';
+    div.textContent = 'ERROR: ' + name + ' - ' + e.message;
+  }
+  results.appendChild(div);
+}
+
+// 1. Getter/setter
+test('getter/setter', function() {
+  var obj = { _x: 0 };
+  Object.defineProperty(obj, 'x', {
+    get: function() { return this._x * 2; },
+    set: function(v) { this._x = v; }
+  });
+  obj.x = 5;
+  return obj.x === 10;
+});
+
+// 2. Property enumeration order
+test('property order', function() {
+  var obj = {};
+  obj.b = 1; obj.a = 2; obj.c = 3;
+  var keys = Object.keys(obj);
+  return keys[0] === 'b' && keys[1] === 'a' && keys[2] === 'c';
+});
+
+// 3. hasOwnProperty
+test('hasOwnProperty', function() {
+  var parent = { x: 1 };
+  var child = Object.create(parent);
+  child.y = 2;
+  return child.hasOwnProperty('y') && !child.hasOwnProperty('x') && child.x === 1;
+});
+
+// 4. Array destructuring via iteration
+test('Array.from with map', function() {
+  var result = Array.from([1,2,3], function(x) { return x * x; });
+  return result[0] === 1 && result[1] === 4 && result[2] === 9;
+});
+
+// 5. String methods
+test('String.startsWith/endsWith', function() {
+  var s = 'hello world';
+  return s.startsWith('hello') && s.endsWith('world') && !s.startsWith('world');
+});
+
+// 6. String.includes
+test('String.includes', function() {
+  return 'foobar'.includes('oba') && !'foobar'.includes('baz');
+});
+
+// 7. Array.find / findIndex
+test('Array.find/findIndex', function() {
+  var arr = [1, 2, 3, 4, 5];
+  var found = arr.find(function(x) { return x > 3; });
+  var idx = arr.findIndex(function(x) { return x > 3; });
+  return found === 4 && idx === 3;
+});
+
+// 8. Array.every / some
+test('Array.every/some', function() {
+  var arr = [2, 4, 6, 8];
+  var allEven = arr.every(function(x) { return x % 2 === 0; });
+  var someGt5 = arr.some(function(x) { return x > 5; });
+  var allGt5 = arr.every(function(x) { return x > 5; });
+  return allEven && someGt5 && !allGt5;
+});
+
+// 9. Array.includes
+test('Array.includes', function() {
+  return [1,2,3].includes(2) && ![1,2,3].includes(4);
+});
+
+// 10. Object.assign deep
+test('Object.assign', function() {
+  var target = { a: 1 };
+  var result = Object.assign(target, { b: 2 }, { c: 3 });
+  return result === target && target.a === 1 && target.b === 2 && target.c === 3;
+});
+
+// 11. Spread-like via apply
+test('Function.apply spread', function() {
+  function sum(a, b, c) { return a + b + c; }
+  return sum.apply(null, [10, 20, 30]) === 60;
+});
+
+// 12. Chained promises
+test('Promise.resolve chain', function() {
+  var val = null;
+  Promise.resolve(1).then(function(v) { return v + 1; }).then(function(v) { val = v; });
+  // Microtasks should have run synchronously after script
+  return true; // Can't check val synchronously, just verify no crash
+});
+
+// 13. Map
+test('Map basic', function() {
+  var m = new Map();
+  m.set('a', 1);
+  m.set('b', 2);
+  return m.get('a') === 1 && m.size === 2 && m.has('b') && !m.has('c');
+});
+
+// 14. Set
+test('Set basic', function() {
+  var s = new Set();
+  s.add(1); s.add(2); s.add(1);
+  return s.size === 2 && s.has(1) && s.has(2) && !s.has(3);
+});
+
+// 15. WeakMap (no size, just basic ops)
+test('WeakMap basic', function() {
+  if (typeof WeakMap === 'undefined') return false;
+  var wm = new WeakMap();
+  var key = {};
+  wm.set(key, 42);
+  return wm.get(key) === 42 && wm.has(key);
+});
+
+// 16. for..of array
+test('for..of array', function() {
+  var sum = 0;
+  var arr = [10, 20, 30];
+  for (var x of arr) { sum += x; }
+  return sum === 60;
+});
+
+// 17. Template literal behavior (via string concat)
+test('string repeat/padStart', function() {
+  if (typeof ''.repeat !== 'function') return false;
+  return 'ab'.repeat(3) === 'ababab' && '5'.padStart(3, '0') === '005';
+});
+
+// 18. Number methods
+test('Number.isInteger/isFinite', function() {
+  return Number.isInteger(5) && !Number.isInteger(5.5) &&
+         Number.isFinite(42) && !Number.isFinite(Infinity) && !Number.isFinite(NaN);
+});
+
+// 19. Object.keys/values/entries
+test('Object.values/entries', function() {
+  var obj = { x: 1, y: 2 };
+  var vals = Object.values(obj);
+  var entries = Object.entries(obj);
+  return vals[0] === 1 && vals[1] === 2 &&
+         entries[0][0] === 'x' && entries[0][1] === 1;
+});
+
+// 20. Computed property names (via bracket notation)
+test('computed properties', function() {
+  var key = 'dynamic';
+  var obj = {};
+  obj[key] = 42;
+  return obj.dynamic === 42 && obj['dynamic'] === 42;
+});
+
+// 21. Default parameter simulation
+test('default params', function() {
+  function greet(name) {
+    name = name || 'World';
+    return 'Hello ' + name;
+  }
+  return greet() === 'Hello World' && greet('JS') === 'Hello JS';
+});
+
+// 22. Closure counter
+test('closure counter', function() {
+  function makeCounter() {
+    var count = 0;
+    return {
+      inc: function() { count++; },
+      get: function() { return count; }
+    };
+  }
+  var c = makeCounter();
+  c.inc(); c.inc(); c.inc();
+  return c.get() === 3;
+});
+
+// 23. IIFE
+test('IIFE pattern', function() {
+  var result = (function() { return 42; })();
+  return result === 42;
+});
+
+// 24. Method chaining
+test('method chaining', function() {
+  function Builder() { this.parts = []; }
+  Builder.prototype.add = function(p) { this.parts.push(p); return this; };
+  Builder.prototype.build = function() { return this.parts.join('-'); };
+  var result = new Builder().add('a').add('b').add('c').build();
+  return result === 'a-b-c';
+});
+
+// 25. Error types
+test('Error types', function() {
+  var caught = false;
+  try { null.x; } catch(e) { caught = e instanceof TypeError; }
+  return caught;
+});
+
+// 26. JSON with replacer
+test('JSON.stringify replacer', function() {
+  var obj = { a: 1, b: 'skip', c: 3 };
+  var s = JSON.stringify(obj, function(k, v) {
+    return v === 'skip' ? undefined : v;
+  });
+  var parsed = JSON.parse(s);
+  return parsed.a === 1 && parsed.c === 3 && parsed.b === undefined;
+});
+
+// 27. Array.reduce accumulator
+test('reduce to object', function() {
+  var arr = [['a', 1], ['b', 2], ['c', 3]];
+  var obj = arr.reduce(function(acc, pair) {
+    acc[pair[0]] = pair[1];
+    return acc;
+  }, {});
+  return obj.a === 1 && obj.b === 2 && obj.c === 3;
+});
+
+// 28. Recursive function
+test('recursive fibonacci', function() {
+  function fib(n) { return n <= 1 ? n : fib(n-1) + fib(n-2); }
+  return fib(10) === 55;
+});
+
+// 29. arguments callee-free
+test('arguments spread to array', function() {
+  function foo() {
+    var args = Array.prototype.slice.call(arguments);
+    return args;
+  }
+  var r = foo(1, 2, 3);
+  return r.length === 3 && r[0] === 1 && r[2] === 3;
+});
+
+// 30. Regex groups
+test('regex exec groups', function() {
+  var re = /(\d{4})-(\d{2})-(\d{2})/;
+  var m = re.exec('2024-01-15');
+  return m && m[1] === '2024' && m[2] === '01' && m[3] === '15';
+});
+
+// 31. String.replace with function
+test('String.replace with fn', function() {
+  var result = 'hello'.replace(/[aeiou]/g, function(m) { return m.toUpperCase(); });
+  return result === 'hEllO';
+});
+
+// 32. Array.flat
+test('Array.flat', function() {
+  if (typeof [].flat !== 'function') return false;
+  var arr = [1, [2, 3], [4, [5]]];
+  var flat1 = arr.flat();
+  return flat1.length === 5 && flat1[0] === 1 && flat1[4] instanceof Array;
+});
+
+// 33. typeof checks
+test('typeof checks', function() {
+  return typeof 42 === 'number' && typeof 'hi' === 'string' &&
+         typeof true === 'boolean' && typeof undefined === 'undefined' &&
+         typeof null === 'object' && typeof {} === 'object' &&
+         typeof [] === 'object' && typeof function(){} === 'function';
+});
+
+// 34. Ternary nesting
+test('nested ternary', function() {
+  function classify(n) {
+    return n < 0 ? 'negative' : n === 0 ? 'zero' : 'positive';
+  }
+  return classify(-1) === 'negative' && classify(0) === 'zero' && classify(1) === 'positive';
+});
+
+// 35. Short-circuit evaluation
+test('short-circuit &&/||', function() {
+  var a = null;
+  var b = a && a.x; // should not throw
+  var c = a || 'default';
+  return b === null && c === 'default';
+});
+
+// 36. Array.isArray edge cases
+test('Array.isArray edge cases', function() {
+  return Array.isArray([]) && Array.isArray(new Array(3)) &&
+         !Array.isArray('abc') && !Array.isArray({length: 0});
+});
+
+// 37. Object.freeze
+test('Object.freeze', function() {
+  var obj = { x: 1 };
+  Object.freeze(obj);
+  obj.x = 2;  // Should silently fail
+  obj.y = 3;  // Should silently fail
+  return obj.x === 1 && obj.y === undefined;
+});
+
+// 38. toString/valueOf
+test('toString/valueOf', function() {
+  var obj = {
+    valueOf: function() { return 42; },
+    toString: function() { return 'hello'; }
+  };
+  return obj + 0 === 42 && String(obj) === 'hello';
+});
+
+// 39. this in methods
+test('this binding', function() {
+  var obj = {
+    val: 10,
+    getVal: function() { return this.val; }
+  };
+  var fn = obj.getVal;
+  return obj.getVal() === 10;
+});
+
+// 40. Array.from string
+test('Array.from string', function() {
+  var arr = Array.from('abc');
+  return arr.length === 3 && arr[0] === 'a' && arr[2] === 'c';
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Vue ESM Debug</title></head>
+<body>
+<div id="app"></div>
+<div id="status">PENDING</div>
+<script type="module">
+try {
+  console.log("Starting Vue import...");
+  var Vue = await import('https://esm.sh/vue@3');
+  console.log("Vue imported, version: " + Vue.version);
+  console.log("createApp type: " + typeof Vue.createApp);
+  console.log("ref type: " + typeof Vue.ref);
+  console.log("h type: " + typeof Vue.h);
+  
+  // Try just creating a basic app without mounting
+  var app = Vue.createApp({
+    setup: function() {
+      console.log("setup called");
+      return {};
+    },
+    render: function() {
+      console.log("render called");
+      return Vue.h('div', 'Hello Vue');
+    }
+  });
+  console.log("createApp returned: " + typeof app);
+  console.log("app.mount type: " + typeof app.mount);
+  
+  app.mount('#app');
+  console.log("mounted");
+  
+  document.getElementById('status').textContent = 'PASS';
+} catch (e) {
+  console.log("ERROR: " + e.message);
+  document.getElementById('status').textContent = 'FAIL - ' + e.message;
+}
+</script>
+</body></html>

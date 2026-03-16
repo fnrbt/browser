@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Alpine.js 3 - Simple</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: sans-serif; padding: 20px; background: #f5f5f5; }
+h1 { color: #333; margin-bottom: 10px; }
+h2 { color: #77c1d2; margin-bottom: 8px; }
+p { color: #555; margin-bottom: 8px; }
+.status { font-weight: bold; font-size: 18px; margin-top: 20px; padding: 10px; border-radius: 4px; }
+.ok { background: #d4edda; color: #155724; }
+.fail { background: #f8d7da; color: #721c24; }
+.error-box { background: #f8d7da; color: #721c24; padding: 10px; margin: 10px 0; border-radius: 4px; white-space: pre-wrap; }
+.section { background: white; padding: 12px; margin: 8px 0; border-radius: 4px; border: 1px solid #ddd; }
+.highlight { color: #77c1d2; font-weight: bold; }
+.active { background: #e8f5e9; padding: 4px 8px; border-radius: 4px; }
+.inactive { background: #fce4ec; padding: 4px 8px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<h1>Alpine.js 3 - Simple Test</h1>
+
+<!-- x-data: basic data binding -->
+<div class="section" x-data="{ greeting: 'Hello from Alpine.js!' }" data-testid="greeting-section">
+  <h2>x-data + x-text</h2>
+  <p x-text="greeting" data-testid="greeting-text"></p>
+</div>
+
+<!-- x-text with expressions -->
+<div class="section" x-data="{ firstName: 'Jane', lastName: 'Doe', age: 30 }" data-testid="text-section">
+  <h2>x-text Expressions</h2>
+  <p data-testid="full-name"><span x-text="firstName + ' ' + lastName"></span></p>
+  <p data-testid="age-text">Age: <span x-text="age"></span></p>
+  <p data-testid="greeting-expr">Hello, <span x-text="firstName"></span>! You are <span x-text="age > 18 ? 'an adult' : 'a minor'"></span>.</p>
+</div>
+
+<!-- x-bind -->
+<div class="section" x-data="{ isActive: true, linkUrl: 'https://alpinejs.dev', tooltipText: 'Alpine tooltip' }" data-testid="bind-section">
+  <h2>x-bind</h2>
+  <p x-bind:class="isActive ? 'active' : 'inactive'" data-testid="bound-class" x-text="isActive ? 'Active state' : 'Inactive state'"></p>
+  <a x-bind:href="linkUrl" data-testid="bound-href" x-text="linkUrl"></a>
+  <p x-bind:title="tooltipText" data-testid="bound-title">Hover me for tooltip</p>
+</div>
+
+<!-- Multiple data properties -->
+<div class="section" x-data="{ items: ['Apple', 'Banana', 'Cherry'], count: 3 }" data-testid="multi-section">
+  <h2>Multiple Properties</h2>
+  <p data-testid="item-count">Items: <span x-text="count"></span></p>
+  <p data-testid="first-item">First: <span x-text="items[0]"></span></p>
+  <p data-testid="last-item">Last: <span x-text="items[items.length - 1]"></span></p>
+</div>
+
+<!-- Nested x-data -->
+<div class="section" x-data="{ outer: 'Outer Value' }" data-testid="nested-section">
+  <h2>Nested Scope</h2>
+  <p data-testid="outer-value">Outer: <span x-text="outer"></span></p>
+  <div x-data="{ inner: 'Inner Value' }">
+    <p data-testid="inner-value">Inner: <span x-text="inner"></span></p>
+    <p data-testid="inner-outer">Outer from inner: <span x-text="outer"></span></p>
+  </div>
+</div>
+
+<div id="status"></div>
+
+<script defer src="https://unpkg.com/alpinejs@3/dist/cdn.min.js"></script>
+<script>
+// Alpine initializes on DOMContentLoaded with defer, so we check after a delay
+setTimeout(function() {
+  var checks = [];
+  var statusEl = document.getElementById('status');
+
+  function setStatus(ok, msg) {
+    statusEl.innerHTML = '<div class="status ' + (ok ? 'ok' : 'fail') + '">Status: ' + (ok ? 'OK' : 'FAIL') + ' - ' + msg + '</div>';
+  }
+
+  try {
+    checks.push({ name: 'Alpine loaded', pass: typeof Alpine !== 'undefined' || typeof window.Alpine !== 'undefined' });
+
+    // Greeting
+    var greetingText = document.querySelector('[data-testid="greeting-text"]');
+    checks.push({ name: 'Greeting x-text', pass: greetingText && greetingText.textContent === 'Hello from Alpine.js!' });
+
+    // Text expressions
+    var fullName = document.querySelector('[data-testid="full-name"]');
+    checks.push({ name: 'Full name concat', pass: fullName && fullName.textContent.trim() === 'Jane Doe' });
+
+    var ageText = document.querySelector('[data-testid="age-text"]');
+    checks.push({ name: 'Age text', pass: ageText && ageText.textContent.indexOf('30') !== -1 });
+
+    // x-bind
+    var boundClass = document.querySelector('[data-testid="bound-class"]');
+    checks.push({ name: 'x-bind:class active', pass: boundClass && boundClass.className.indexOf('active') !== -1 });
+    checks.push({ name: 'Active text shown', pass: boundClass && boundClass.textContent === 'Active state' });
+
+    var boundHref = document.querySelector('[data-testid="bound-href"]');
+    checks.push({ name: 'x-bind:href', pass: boundHref && boundHref.getAttribute('href') === 'https://alpinejs.dev' });
+
+    var boundTitle = document.querySelector('[data-testid="bound-title"]');
+    checks.push({ name: 'x-bind:title', pass: boundTitle && boundTitle.getAttribute('title') === 'Alpine tooltip' });
+
+    // Multiple properties
+    var itemCount = document.querySelector('[data-testid="item-count"]');
+    checks.push({ name: 'Item count', pass: itemCount && itemCount.textContent.indexOf('3') !== -1 });
+
+    var firstItem = document.querySelector('[data-testid="first-item"]');
+    checks.push({ name: 'First item Apple', pass: firstItem && firstItem.textContent.indexOf('Apple') !== -1 });
+
+    var lastItem = document.querySelector('[data-testid="last-item"]');
+    checks.push({ name: 'Last item Cherry', pass: lastItem && lastItem.textContent.indexOf('Cherry') !== -1 });
+
+    // Nested scope
+    var outerVal = document.querySelector('[data-testid="outer-value"]');
+    checks.push({ name: 'Outer value', pass: outerVal && outerVal.textContent.indexOf('Outer Value') !== -1 });
+
+    var innerVal = document.querySelector('[data-testid="inner-value"]');
+    checks.push({ name: 'Inner value', pass: innerVal && innerVal.textContent.indexOf('Inner Value') !== -1 });
+
+    var innerOuter = document.querySelector('[data-testid="inner-outer"]');
+    checks.push({ name: 'Outer from inner scope', pass: innerOuter && innerOuter.textContent.indexOf('Outer Value') !== -1 });
+
+    var allPass = checks.every(function(c) { return c.pass; });
+    var failed = checks.filter(function(c) { return !c.pass; });
+    var summary = 'Passed ' + (checks.length - failed.length) + '/' + checks.length;
+    if (failed.length > 0) {
+      summary += ' | Failed: ' + failed.map(function(c) { return c.name; }).join(', ');
+    }
+    setStatus(allPass, summary);
+
+  } catch (err) {
+    statusEl.innerHTML = '<div class="error-box">Error: ' + err.message + '\n' + (err.stack || '') + '</div>';
+    setStatus(false, 'Exception: ' + err.message);
+  }
+}, 500);
+</script>
+</body>
+</html>

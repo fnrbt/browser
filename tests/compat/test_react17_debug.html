@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html><body>
+<div id="root">Loading...</div>
+<div id="status"></div>
+<script>
+var s = document.getElementById("status");
+var m = [];
+function l(msg) { m.push(msg); s.textContent = m.join(" | "); }
+
+// Intercept console.error to catch React warnings
+var _origConsoleError = console.error;
+console.error = function() {
+    var args = [];
+    for (var i = 0; i < arguments.length; i++) args.push(arguments[i]);
+    l("CE:" + args.join(" ").substring(0, 100));
+    if (_origConsoleError) _origConsoleError.apply(console, arguments);
+};
+
+// Intercept console.warn
+var _origConsoleWarn = console.warn;
+console.warn = function() {
+    var args = [];
+    for (var i = 0; i < arguments.length; i++) args.push(arguments[i]);
+    l("CW:" + args.join(" ").substring(0, 100));
+    if (_origConsoleWarn) _origConsoleWarn.apply(console, arguments);
+};
+</script>
+<script src="https://unpkg.com/react@17/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@17/umd/react-dom.production.min.js"></script>
+<script>
+try {
+    l("v=" + React.version);
+    var rootEl = document.getElementById("root");
+
+    // Check root element state before render
+    l("pre.fc=" + (rootEl.firstChild ? rootEl.firstChild.nodeType : "null"));
+    l("pre.tc=" + rootEl.textContent);
+    l("pre.cN=" + rootEl.childNodes.length);
+
+    ReactDOM.render(React.createElement("span", null, "Hello!"), rootEl);
+
+    // Check after render
+    l("post.tc=" + rootEl.textContent);
+    l("post.cN=" + rootEl.childNodes.length);
+    l("post.fc=" + (rootEl.firstChild ? rootEl.firstChild.nodeName : "null"));
+    l("post.fcNT=" + (rootEl.firstChild ? rootEl.firstChild.nodeType : "null"));
+
+    // Check innerHTML
+    l("post.ih=" + rootEl.innerHTML);
+} catch(e) {
+    l("ERR:" + e.message);
+    l("stack:" + (e.stack || "").substring(0, 200));
+}
+</script>
+</body></html>

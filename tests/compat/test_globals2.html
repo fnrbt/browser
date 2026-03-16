@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html><body>
+<div id="out"></div>
+<script>
+var o = document.getElementById("out");
+var m = [];
+function l(s) { m.push(s); o.textContent = m.join(" | "); }
+
+l("qMT=" + typeof queueMicrotask);
+l("perf=" + typeof performance);
+l("ST=" + typeof setTimeout);
+l("MC=" + typeof MessageChannel);
+l("P=" + typeof Promise);
+
+// Check globalThis has queueMicrotask
+l("gQMT=" + typeof globalThis.queueMicrotask);
+l("wQMT=" + typeof window.queueMicrotask);
+</script>
+</body></html>

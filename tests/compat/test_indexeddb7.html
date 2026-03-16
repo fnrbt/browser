@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html>
+<head><title>IDB Test 7</title></head>
+<body>
+<div id="out"></div>
+<script>
+var out = document.getElementById("out");
+function log(msg) {
+  var p = document.createElement("p");
+  p.textContent = msg;
+  out.appendChild(p);
+}
+
+log("a: start");
+try {
+  log("b: calling $bc_idb_open directly");
+  var raw = $bc_idb_open("test7", 1);
+  log("c: returned type=" + typeof raw);
+} catch (e) {
+  log("b ERR: " + e);
+}
+log("d: done");
+</script>
+</body>
+</html>

@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Vue 3 Global - Medium</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: sans-serif; padding: 20px; background: #f5f5f5; }
+h1 { color: #333; margin-bottom: 10px; }
+h2 { color: #42b883; margin-bottom: 8px; }
+p { color: #555; margin-bottom: 8px; }
+ul { margin-left: 20px; margin-bottom: 12px; }
+li { margin-bottom: 4px; }
+button { padding: 6px 14px; margin: 4px; cursor: pointer; font-size: 14px; }
+input { padding: 6px; margin: 4px; font-size: 14px; border: 1px solid #ccc; border-radius: 4px; }
+.status { font-weight: bold; font-size: 18px; margin-top: 20px; padding: 10px; border-radius: 4px; }
+.ok { background: #d4edda; color: #155724; }
+.fail { background: #f8d7da; color: #721c24; }
+.error-box { background: #f8d7da; color: #721c24; padding: 10px; margin: 10px 0; border-radius: 4px; white-space: pre-wrap; }
+.section { background: white; padding: 12px; margin: 8px 0; border-radius: 4px; border: 1px solid #ddd; }
+.counter-display { font-size: 24px; font-weight: bold; color: #42b883; margin: 8px 0; }
+.hidden { display: none; }
+</style>
+</head>
+<body>
+<h1>Vue 3 Global - Medium Test</h1>
+
+<div id="app">
+  <!-- Reactive state + event handling -->
+  <div class="section">
+    <h2>Reactive Counter</h2>
+    <div class="counter-display" data-testid="counter">{{ count }}</div>
+    <button v-on:click="increment" data-testid="inc-btn">+1</button>
+    <button v-on:click="decrement" data-testid="dec-btn">-1</button>
+    <button v-on:click="reset" data-testid="reset-btn">Reset</button>
+    <p data-testid="double-display">Double: {{ doubleCount }}</p>
+    <p data-testid="parity-display">Parity: {{ parity }}</p>
+  </div>
+
+  <!-- v-for list -->
+  <div class="section">
+    <h2>v-for List</h2>
+    <ul data-testid="fruit-list">
+      <li v-for="(fruit, index) in fruits" v-bind:key="fruit.id" data-testid="fruit-item">
+        {{ index + 1 }}. {{ fruit.name }} ({{ fruit.color }})
+      </li>
+    </ul>
+    <p data-testid="fruit-count">Total fruits: {{ fruits.length }}</p>
+    <button v-on:click="addFruit" data-testid="add-fruit-btn">Add Fruit</button>
+    <button v-on:click="removeLastFruit" data-testid="remove-fruit-btn">Remove Last</button>
+  </div>
+
+  <!-- v-if / v-show -->
+  <div class="section">
+    <h2>v-if / v-show</h2>
+    <button v-on:click="toggleIf" data-testid="toggle-if-btn">Toggle v-if</button>
+    <button v-on:click="toggleShow" data-testid="toggle-show-btn">Toggle v-show</button>
+    <p v-if="showIf" data-testid="if-content">This is rendered with v-if (DOM removed when false)</p>
+    <p v-show="showShow" data-testid="show-content">This is rendered with v-show (CSS hidden when false)</p>
+    <p data-testid="if-state">v-if: {{ showIf }}, v-show: {{ showShow }}</p>
+  </div>
+
+  <!-- Computed properties -->
+  <div class="section">
+    <h2>Computed Properties</h2>
+    <p data-testid="full-name">Full name: {{ fullName }}</p>
+    <p data-testid="item-summary">Items summary: {{ itemSummary }}</p>
+    <p data-testid="filtered-count">Fruits with 'a' in name: {{ fruitsWithA }}</p>
+  </div>
+
+  <!-- Event handling -->
+  <div class="section">
+    <h2>Event Handling</h2>
+    <p data-testid="click-count">Clicks: {{ clickCount }}</p>
+    <button v-on:click="handleClick" data-testid="click-btn">Click me</button>
+    <p data-testid="last-action">Last action: {{ lastAction }}</p>
+  </div>
+</div>
+
+<div id="status"></div>
+
+<script src="https://unpkg.com/vue@3.4.21/dist/vue.global.prod.js"></script>
+<script>
+(function() {
+  var checks = [];
+  var statusEl = document.getElementById('status');
+
+  function setStatus(ok, msg) {
+    statusEl.innerHTML = '<div class="status ' + (ok ? 'ok' : 'fail') + '">Status: ' + (ok ? 'OK' : 'FAIL') + ' - ' + msg + '</div>';
+  }
+
+  try {
+    var nextFruitId = 5;
+
+    var app = Vue.createApp({
+      data: function() {
+        return {
+          count: 0,
+          fruits: [
+            { id: 1, name: 'Apple', color: 'red' },
+            { id: 2, name: 'Banana', color: 'yellow' },
+            { id: 3, name: 'Cherry', color: 'red' },
+            { id: 4, name: 'Date', color: 'brown' }
+          ],
+          showIf: true,
+          showShow: true,
+          firstName: 'Jane',
+          lastName: 'Smith',
+          clickCount: 0,
+          lastAction: '(none)'
+        };
+      },
+      computed: {
+        doubleCount: function() {
+          return this.count * 2;
+        },
+        parity: function() {
+          return this.count % 2 === 0 ? 'even' : 'odd';
+        },
+        fullName: function() {
+          return this.firstName + ' ' + this.lastName;
+        },
+        itemSummary: function() {
+          return this.fruits.length + ' fruits, counter at ' + this.count;
+        },
+        fruitsWithA: function() {
+          return this.fruits.filter(function(f) {
+            return f.name.toLowerCase().indexOf('a') !== -1;
+          }).length;
+        }
+      },
+      methods: {
+        increment: function() {
+          this.count++;
+          this.lastAction = 'increment';
+        },
+        decrement: function() {
+          this.count--;
+          this.lastAction = 'decrement';
+        },
+        reset: function() {
+          this.count = 0;
+          this.lastAction = 'reset';
+        },
+        addFruit: function() {
+          var names = ['Elderberry', 'Fig', 'Grape', 'Honeydew', 'Kiwi'];
+          var colors = ['purple', 'green', 'purple', 'green', 'brown'];
+          var idx = (nextFruitId - 5) % names.length;
+          this.fruits.push({ id: nextFruitId++, name: names[idx], color: colors[idx] });
+          this.lastAction = 'addFruit';
+        },
+        removeLastFruit: function() {
+          if (this.fruits.length > 0) {
+            this.fruits.pop();
+            this.lastAction = 'removeLastFruit';
+          }
+        },
+        toggleIf: function() {
+          this.showIf = !this.showIf;
+          this.lastAction = 'toggleIf';
+        },
+        toggleShow: function() {
+          this.showShow = !this.showShow;
+          this.lastAction = 'toggleShow';
+        },
+        handleClick: function() {
+          this.clickCount++;
+          this.lastAction = 'click #' + this.clickCount;
+        }
+      }
+    });
+
+    app.mount('#app');
+
+    // Verify
+    setTimeout(function() {
+      try {
+        var appEl = document.getElementById('app');
+
+        // Counter
+        checks.push({ name: 'Counter shows 0', pass: appEl.querySelector('[data-testid="counter"]').textContent.trim() === '0' });
+        checks.push({ name: 'Double shows 0', pass: appEl.querySelector('[data-testid="double-display"]').textContent === 'Double: 0' });
+        checks.push({ name: 'Parity shows even', pass: appEl.querySelector('[data-testid="parity-display"]').textContent === 'Parity: even' });
+
+        // List
+        var fruitItems = appEl.querySelectorAll('[data-testid="fruit-item"]');
+        checks.push({ name: 'Fruit list has 4 items', pass: fruitItems.length === 4 });
+        checks.push({ name: 'First fruit is Apple', pass: fruitItems[0] && fruitItems[0].textContent.indexOf('Apple') !== -1 });
+        checks.push({ name: 'Fruit count text', pass: appEl.querySelector('[data-testid="fruit-count"]').textContent === 'Total fruits: 4' });
+
+        // v-if / v-show
+        checks.push({ name: 'v-if content exists', pass: !!appEl.querySelector('[data-testid="if-content"]') });
+        checks.push({ name: 'v-show content visible', pass: !!appEl.querySelector('[data-testid="show-content"]') });
+
+        // Computed
+        checks.push({ name: 'Full name computed', pass: appEl.querySelector('[data-testid="full-name"]').textContent === 'Full name: Jane Smith' });
+        checks.push({ name: 'Item summary computed', pass: appEl.querySelector('[data-testid="item-summary"]').textContent === 'Items summary: 4 fruits, counter at 0' });
+
+        // Fruits with 'a': Apple, Banana, Date = 3
+        var fruitsWithAText = appEl.querySelector('[data-testid="filtered-count"]').textContent;
+        checks.push({ name: 'Filtered fruits count', pass: fruitsWithAText.indexOf('3') !== -1 });
+
+        // Click count
+        checks.push({ name: 'Click count is 0', pass: appEl.querySelector('[data-testid="click-count"]').textContent === 'Clicks: 0' });
+
+        var allPass = checks.every(function(c) { return c.pass; });
+        var failed = checks.filter(function(c) { return !c.pass; });
+        var summary = 'Passed ' + (checks.length - failed.length) + '/' + checks.length;
+        if (failed.length > 0) {
+          summary += ' | Failed: ' + failed.map(function(c) { return c.name; }).join(', ');
+        }
+        setStatus(allPass, summary);
+      } catch (err) {
+        setStatus(false, 'Verification error: ' + err.message);
+      }
+    }, 200);
+
+  } catch (err) {
+    statusEl.innerHTML = '<div class="error-box">Error: ' + err.message + '\n' + (err.stack || '') + '</div>';
+    setStatus(false, 'Exception: ' + err.message);
+  }
+})();
+</script>
+</body>
+</html>

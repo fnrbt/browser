@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue Proxy Trap</title></head>
+<body>
+<div id="results">Loading...</div>
+<script src="http://localhost:9871/vue.global.prod.js"></script>
+<script>
+var r = document.getElementById("results");
+var log = [];
+function addLog(msg) { log.push(msg); r.textContent = log.join("\n"); console.log(msg); }
+
+addLog("Vue " + Vue.version);
+
+// Monkey-patch the compile to wrap nodeTransforms with a Proxy
+var origCompile = Vue.compile;
+Vue.compile = function(template, opts) {
+  // We need to intercept INSIDE the compile where Ta (transform) is called
+  // Instead, let's try patching Array.prototype.push to detect unexpected growth
+
+  // Actually, let's just see what error we get with a stack trace
+  try {
+    return origCompile(template, opts);
+  } catch(e) {
+    addLog("Error: " + e.message);
+    addLog("Stack: " + (e.stack || "no stack").substring(0, 500));
+    throw e;
+  }
+};
+
+try {
+  var result = Vue.compile("hello");
+  addLog("compile OK");
+} catch(e) {
+  addLog("CAUGHT: " + e.message);
+}
+
+addLog("DONE");
+</script>
+</body>
+</html>

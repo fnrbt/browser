@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>CSS Transform & Visual Effects</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: sans-serif; padding: 10px; background: #f5f5f5; }
+h2 { margin: 8px 0 4px; font-size: 14px; color: #333; }
+
+/* 1. Transforms */
+.transform-test { background: #ddd; padding: 10px; margin-bottom: 10px; display: flex; gap: 20px; min-height: 100px; align-items: center; }
+.transform-test .box { width: 60px; height: 60px; background: #e74c3c; color: white; font-size: 9px; display: flex; align-items: center; justify-content: center; text-align: center; }
+.transform-test .rotate { transform: rotate(45deg); }
+.transform-test .scale { transform: scale(1.5); }
+.transform-test .skew { transform: skewX(20deg); }
+.transform-test .translate { transform: translate(20px, -10px); }
+.transform-test .multi { transform: rotate(15deg) scale(0.8); background: #3498db; }
+
+/* 2. Opacity */
+.opacity-test { background: #ddd; padding: 10px; margin-bottom: 10px; display: flex; gap: 10px; }
+.opacity-test .box { width: 80px; height: 40px; background: #e74c3c; color: white; display: flex; align-items: center; justify-content: center; font-size: 10px; }
+.opacity-test .op100 { opacity: 1; }
+.opacity-test .op75 { opacity: 0.75; }
+.opacity-test .op50 { opacity: 0.5; }
+.opacity-test .op25 { opacity: 0.25; }
+
+/* 3. Border radius */
+.radius-test { background: #ddd; padding: 10px; margin-bottom: 10px; display: flex; gap: 15px; align-items: center; }
+.radius-test .box { width: 60px; height: 60px; background: #3498db; }
+.radius-test .small { border-radius: 5px; }
+.radius-test .medium { border-radius: 15px; }
+.radius-test .circle { border-radius: 50%; }
+.radius-test .pill { width: 120px; height: 40px; border-radius: 20px; background: #2ecc71; }
+.radius-test .asymmetric { border-radius: 20px 5px 20px 5px; background: #e74c3c; }
+
+/* 4. Box shadow */
+.shadow-test { background: #eee; padding: 20px; margin-bottom: 10px; display: flex; gap: 30px; align-items: center; }
+.shadow-test .box { width: 80px; height: 60px; background: white; display: flex; align-items: center; justify-content: center; font-size: 9px; }
+.shadow-test .simple { box-shadow: 2px 2px 5px rgba(0,0,0,0.3); }
+.shadow-test .spread { box-shadow: 0 0 10px 3px rgba(52,152,219,0.5); }
+.shadow-test .inset { box-shadow: inset 0 0 10px rgba(0,0,0,0.3); }
+.shadow-test .multi { box-shadow: 2px 2px 5px rgba(0,0,0,0.2), -2px -2px 5px rgba(0,0,0,0.1); }
+
+/* 5. Linear gradients */
+.gradient-test { background: #ddd; padding: 10px; margin-bottom: 10px; }
+.gradient-test .box { height: 40px; margin: 5px 0; font-size: 10px; color: white; display: flex; align-items: center; padding: 0 10px; }
+.gradient-test .lr { background: linear-gradient(to right, #e74c3c, #3498db); }
+.gradient-test .tb { background: linear-gradient(to bottom, #2ecc71, #f39c12); }
+.gradient-test .angle { background: linear-gradient(135deg, #9b59b6, #e74c3c, #f39c12); }
+
+/* 6. Overflow scroll */
+.scroll-test { background: #ddd; padding: 5px; margin-bottom: 10px; }
+.scroll-test .container { width: 200px; height: 80px; overflow: auto; background: white; border: 1px solid #999; font-size: 10px; padding: 5px; }
+.scroll-test .container p { margin: 5px 0; }
+
+/* 7. Visibility vs display */
+.vis-test { background: #ddd; padding: 5px; margin-bottom: 10px; display: flex; gap: 5px; }
+.vis-test .box { width: 60px; height: 30px; background: #e74c3c; color: white; display: flex; align-items: center; justify-content: center; font-size: 9px; }
+.vis-test .hidden-vis { visibility: hidden; }
+.vis-test .hidden-disp { display: none; }
+
+/* 8. Position sticky placeholder */
+.sticky-test { background: #ddd; padding: 5px; margin-bottom: 10px; height: 80px; overflow: auto; }
+.sticky-test .header { position: sticky; top: 0; background: #3498db; color: white; padding: 5px; font-size: 11px; }
+.sticky-test .row { padding: 3px 5px; font-size: 10px; border-bottom: 1px solid #ccc; }
+</style>
+</head>
+<body>
+  <h2>1. CSS Transforms</h2>
+  <div class="transform-test">
+    <div class="box">Normal</div>
+    <div class="box rotate">Rotate 45</div>
+    <div class="box scale">Scale 1.5</div>
+    <div class="box skew">Skew 20</div>
+    <div class="box translate">Trans 20,-10</div>
+    <div class="box multi">Multi</div>
+  </div>
+
+  <h2>2. Opacity</h2>
+  <div class="opacity-test">
+    <div class="box op100">100%</div>
+    <div class="box op75">75%</div>
+    <div class="box op50">50%</div>
+    <div class="box op25">25%</div>
+  </div>
+
+  <h2>3. Border Radius</h2>
+  <div class="radius-test">
+    <div class="box small"></div>
+    <div class="box medium"></div>
+    <div class="box circle"></div>
+    <div class="pill"></div>
+    <div class="box asymmetric"></div>
+  </div>
+
+  <h2>4. Box Shadow</h2>
+  <div class="shadow-test">
+    <div class="box simple">Simple</div>
+    <div class="box spread">Spread</div>
+    <div class="box inset">Inset</div>
+    <div class="box multi">Multi</div>
+  </div>
+
+  <h2>5. Linear Gradients</h2>
+  <div class="gradient-test">
+    <div class="box lr">Left → Right</div>
+    <div class="box tb">Top → Bottom</div>
+    <div class="box angle">135deg 3-stop</div>
+  </div>
+
+  <h2>6. Overflow Scroll</h2>
+  <div class="scroll-test">
+    <div class="container">
+      <p>Line 1: This is scrollable content</p>
+      <p>Line 2: More content here</p>
+      <p>Line 3: Even more text</p>
+      <p>Line 4: Getting longer</p>
+      <p>Line 5: Almost there</p>
+      <p>Line 6: Last line visible?</p>
+    </div>
+  </div>
+
+  <h2>7. Visibility vs Display</h2>
+  <div class="vis-test">
+    <div class="box">Visible</div>
+    <div class="box hidden-vis">Hidden</div>
+    <div class="box">After vis</div>
+    <div class="box hidden-disp">None</div>
+    <div class="box">After disp</div>
+  </div>
+
+  <h2>8. Sticky Header</h2>
+  <div class="sticky-test">
+    <div class="header">Sticky Header</div>
+    <div class="row">Row 1</div>
+    <div class="row">Row 2</div>
+    <div class="row">Row 3</div>
+    <div class="row">Row 4</div>
+    <div class="row">Row 5</div>
+    <div class="row">Row 6</div>
+  </div>
+</body>
+</html>

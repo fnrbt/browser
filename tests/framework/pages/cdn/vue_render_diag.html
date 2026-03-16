@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue CDN Render Test</title></head>
+<body>
+<div id="out"></div>
+<div id="app"></div>
+
+<script src="https://unpkg.com/vue@3.4.21/dist/vue.global.prod.js"></script>
+<script>
+var out = document.getElementById('out');
+function log(msg) {
+    out.textContent += msg + '\n';
+    console.log(msg);
+}
+
+try {
+    log("Vue type: " + typeof Vue);
+    log("Vue.version: " + Vue.version);
+    log("Vue.h type: " + typeof Vue.h);
+    log("Vue.createApp type: " + typeof Vue.createApp);
+    log("Vue.render type: " + typeof Vue.render);
+
+    // Test 1: h() function
+    log("T1: creating vnode...");
+    var vnode = Vue.h('div', 'hello from h()');
+    log("T1: vnode type=" + typeof vnode);
+
+    // Test 2: render element to container
+    log("T2: rendering element...");
+    var c1 = document.createElement('div');
+    document.body.appendChild(c1);
+    Vue.render(Vue.h('span', 'element test'), c1);
+    log("T2: element render OK");
+
+    // Test 3: render component
+    log("T3: rendering component...");
+    var c2 = document.createElement('div');
+    document.body.appendChild(c2);
+    Vue.render(Vue.h({
+        setup: function() {
+            log("T3: setup called");
+            return function() {
+                log("T3: render called");
+                return Vue.h('div', 'from component');
+            };
+        }
+    }), c2);
+    log("T3: component render OK");
+
+    log("PASS");
+} catch(e) {
+    log("ERROR: " + e.message);
+}
+</script>
+</body>
+</html>

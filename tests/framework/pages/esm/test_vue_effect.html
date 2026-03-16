@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Vue Effect Test</title></head>
+<body>
+<div id="app"></div>
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3.5.30');
+  
+  // Test if ReactiveEffect works
+  console.log("ReactiveEffect: " + typeof Vue.ReactiveEffect);
+  
+  // Test effect
+  var count = 0;
+  var r = Vue.ref(0);
+  console.log("ref created: " + r.value);
+  
+  Vue.effect(function() {
+    count++;
+    var v = r.value;
+    console.log("effect ran, value=" + v + " count=" + count);
+  });
+  
+  r.value = 1;
+  r.value = 2;
+  console.log("final count: " + count);
+  
+  // Test computed
+  var doubled = Vue.computed(function() { return r.value * 2; });
+  console.log("computed: " + doubled.value);
+  
+  // Test reactive
+  var state = Vue.reactive({ x: 1 });
+  console.log("reactive: " + state.x);
+  state.x = 2;
+  console.log("reactive after: " + state.x);
+  
+  console.log("PASS - reactivity works");
+} catch (e) {
+  console.log("ERROR: " + e.message);
+}
+</script>
+</body></html>

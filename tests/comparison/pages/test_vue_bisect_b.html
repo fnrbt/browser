@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html>
+<head><title>bisect B</title></head>
+<body>
+<div id="app">
+  <div>Welcome, {{ user.name }}</div>
+  <div class="stats-row">
+    <div class="stat-card" v-for="stat in stats">
+      <div>{{ stat.label }}</div>
+      <div>{{ stat.value }}</div>
+      <div v-bind:class="stat.trend > 0 ? 'change-up' : 'change-down'">{{ stat.trend }}%</div>
+    </div>
+  </div>
+  <div class="content-grid">
+    <div class="main-content">
+      <div class="panel">
+        <h2>Recent Orders</h2>
+        <table>
+          <thead>
+            <tr><th>Order</th><th>Customer</th><th>Amount</th><th>Status</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="order in orders">
+              <td>#{{ order.id }}</td>
+              <td>{{ order.customer }}</td>
+              <td>${{ order.amount }}</td>
+              <td><span v-bind:class="'badge-' + order.statusClass">{{ order.status }}</span></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="panel">
+        <h2>Projects</h2>
+        <div v-for="p in projects" style="margin-bottom: 12px;">
+          <div style="display: flex; justify-content: space-between;">
+            <span>{{ p.name }}</span>
+            <span>{{ p.progress }}%</span>
+          </div>
+          <div class="progress-bar">
+            <div class="fill" v-bind:style="{ width: p.progress + '%', background: p.color }"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <div class="sidebar">
+      <div class="panel">
+        <h2>Activity</h2>
+        <div class="activity-item" v-for="item in activities">
+          <div class="activity-dot" v-bind:style="{ background: item.color }"></div>
+          <span>{{ item.text }}</span>
+          <span>{{ item.time }}</span>
+        </div>
+      </div>
+      <div class="panel">
+        <h2>Quick Stats</h2>
+        <div v-for="qs in quickStats" style="display: flex; justify-content: space-between; padding: 6px 0;">
+          <span>{{ qs.label }}</span>
+          <span>{{ qs.value }}</span>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+console.error = function() { for (var i=0;i<arguments.length;i++) if(arguments[i]&&arguments[i].message) console.log("CE:"+arguments[i].message); };
+Vue.createApp({
+  data: function() { return {
+    user: { name: "Admin" },
+    stats: [
+      { label: "Revenue", value: "$48,250", trend: 12.5 },
+      { label: "Orders", value: "1,284", trend: 8.3 },
+      { label: "Customers", value: "856", trend: -2.1 },
+      { label: "Avg Order", value: "$37.58", trend: 5.7 }
+    ],
+    orders: [
+      { id: 1042, customer: "Alice Johnson", amount: "125.00", status: "Completed", statusClass: "success" },
+      { id: 1041, customer: "Bob Smith", amount: "89.50", status: "Pending", statusClass: "warning" },
+      { id: 1040, customer: "Carol White", amount: "245.00", status: "Completed", statusClass: "success" },
+      { id: 1039, customer: "David Brown", amount: "67.25", status: "Cancelled", statusClass: "danger" },
+      { id: 1038, customer: "Eve Davis", amount: "312.00", status: "Completed", statusClass: "success" },
+      { id: 1037, customer: "Frank Miller", amount: "178.50", status: "Pending", statusClass: "warning" }
+    ],
+    projects: [
+      { name: "Website Redesign", progress: 75, color: "#3498db" },
+      { name: "Mobile App", progress: 45, color: "#2ecc71" },
+      { name: "API Integration", progress: 90, color: "#e67e22" },
+      { name: "Database Migration", progress: 30, color: "#9b59b6" }
+    ],
+    activities: [
+      { text: "New order placed", color: "#3498db", time: "2m ago" },
+      { text: "Payment received", color: "#2ecc71", time: "15m ago" },
+      { text: "User registered", color: "#9b59b6", time: "1h ago" },
+      { text: "Server alert", color: "#e74c3c", time: "2h ago" },
+      { text: "Report generated", color: "#f39c12", time: "3h ago" }
+    ],
+    quickStats: [
+      { label: "Active Users", value: "2,451" },
+      { label: "Server Load", value: "67%" },
+      { label: "Uptime", value: "99.9%" },
+      { label: "Response Time", value: "124ms" },
+      { label: "Error Rate", value: "0.3%" }
+    ]
+  }; }
+}).mount("#app");
+console.log("TEXT: " + document.getElementById("app").textContent.replace(/\s+/g, ' ').substring(0, 500));
+</script>
+</body>
+</html>

@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html><head><title>React ESM Render Test</title></head>
+<body>
+<div id="root"></div>
+<script type="module">
+try {
+  var mod = await import('https://esm.sh/react@18');
+  var React = mod.default || mod;
+  console.log('React: ' + React.version + ' createElement: ' + typeof React.createElement);
+
+  var rdMod = await import('https://esm.sh/react-dom@18/client');
+  console.log('ReactDOM keys: ' + Object.keys(rdMod).join(','));
+
+  // Try using React directly without ReactDOM
+  var el = React.createElement('h1', null, 'Hello from React ESM');
+  console.log('element type: ' + typeof el + ' $$typeof: ' + (el ? el.$$typeof : 'none'));
+
+  // Try createRoot
+  var rootEl = document.getElementById('root');
+  // Try createRoot with rdMod.default (which has createRoot too)
+  var createRoot = rdMod.default ? rdMod.default.createRoot : rdMod.createRoot;
+  console.log('using createRoot from: ' + (rdMod.default ? 'default' : 'named'));
+  try {
+    var root = createRoot(rootEl);
+    console.log('createRoot succeeded');
+    root.render(el);
+    console.log('render called');
+  } catch(e) {
+    console.log('createRoot failed: ' + e.message);
+    // Try the other createRoot
+    try {
+      var cr2 = rdMod.createRoot;
+      console.log('trying named createRoot');
+      var root2 = cr2(rootEl);
+      console.log('named createRoot succeeded');
+    } catch(e3) {
+      console.log('named createRoot also failed: ' + e3.message);
+    }
+    // Try older ReactDOM.render
+    try {
+      var rdDefault = rdMod.default;
+      console.log('rdMod.default keys: ' + (rdDefault ? Object.keys(rdDefault).join(',') : 'null'));
+      if (rdDefault && rdDefault.render) {
+        rdDefault.render(el, rootEl);
+        console.log('legacy render called');
+      }
+    } catch(e2) {
+      console.log('legacy render failed: ' + e2.message);
+    }
+  }
+} catch (e) {
+  console.log('ERROR: ' + e.message);
+}
+</script>
+</body></html>

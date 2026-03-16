@@ -1,0 +1,24 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"></head>
+<body><div id="r"></div>
+<table id="t1">
+<thead><tr><th>A</th></tr></thead>
+<tbody><tr><td>1</td></tr><tr><td>2</td></tr></tbody>
+</table>
+<table id="t2"><tr><td>X</td></tr></table>
+<script>
+var r = document.getElementById("r");
+function show(t) { var d = document.createElement("div"); d.textContent = t; r.appendChild(d); }
+
+var tables = document.getElementsByTagName("table");
+show("table count: " + tables.length);
+if (tables.length > 0) {
+  var rows = tables[0].getElementsByTagName("tr");
+  show("t1 rows: " + rows.length);
+}
+if (tables.length > 1) {
+  var rows2 = tables[1].getElementsByTagName("tr");
+  show("t2 rows: " + rows2.length);
+}
+show("t1 children: " + document.getElementById("t1").children.length);
+show("t1 childNodes: " + document.getElementById("t1").childNodes.length);
+</script></body></html>

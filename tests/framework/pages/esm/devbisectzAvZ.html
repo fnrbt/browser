@@ -1,0 +1,20 @@
+<!DOCTYPE html><html><body><div id='app'></div><script>
+globalThis.__VUE_OPTIONS_API__ = true; globalThis.__VUE_PROD_DEVTOOLS__ = false; globalThis.__VUE_PROD_HYDRATION_MISMATCH_DETAILS__ = false;
+</script><script type='module'>
+try {
+  var Vue = await import('https://esm.sh/vue@3.5.30?dev');
+  var ssrUtils = Vue.ssrUtils;
+  var compDef = { render: function() { console.log('render fn called'); return Vue.h('div', 'hello dev'); } };
+  var vnode = Vue.createVNode(compDef);
+  console.log('vnode shapeFlag='+vnode.shapeFlag);
+  var instance = ssrUtils.createComponentInstance(vnode, null, null);
+  console.log('instance created');
+  ssrUtils.setupComponent(instance);
+  console.log('setup done render='+typeof instance.render);
+  var vtree = ssrUtils.renderComponentRoot(instance);
+  console.log('root type='+vtree.type+' children='+vtree.children);
+  try { Vue.render(vtree, document.getElementById('app')); console.log('element render ok '+document.getElementById('app').textContent); } catch(e) { console.log('element render err '+e.message); }
+  Vue.render(null, document.getElementById('app'));
+  try { Vue.render(vnode, document.getElementById('app')); console.log('component render ok '+document.getElementById('app').textContent); } catch(e) { console.log('component render err '+e.message); }
+} catch (e) { console.log('outer '+e.message); }
+</script></body></html>

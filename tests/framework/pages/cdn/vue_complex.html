@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Vue 3 Global - Complex</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: sans-serif; padding: 20px; background: #f5f5f5; }
+h1 { color: #333; margin-bottom: 10px; }
+h2 { color: #42b883; margin-bottom: 8px; }
+h3 { color: #666; margin-bottom: 6px; }
+p { color: #555; margin-bottom: 8px; }
+button { padding: 6px 14px; margin: 4px; cursor: pointer; font-size: 14px; }
+.status { font-weight: bold; font-size: 18px; margin-top: 20px; padding: 10px; border-radius: 4px; }
+.ok { background: #d4edda; color: #155724; }
+.fail { background: #f8d7da; color: #721c24; }
+.error-box { background: #f8d7da; color: #721c24; padding: 10px; margin: 10px 0; border-radius: 4px; white-space: pre-wrap; }
+.section { background: white; padding: 12px; margin: 8px 0; border-radius: 4px; border: 1px solid #ddd; }
+.log { font-family: monospace; font-size: 12px; background: #f0f0f0; padding: 6px; margin: 4px 0; border-radius: 2px; }
+.slot-wrapper { border: 2px dashed #42b883; padding: 8px; margin: 4px 0; }
+.nested { margin-left: 16px; padding: 8px; border-left: 3px solid #42b883; }
+</style>
+</head>
+<body>
+<h1>Vue 3 Global - Complex Test</h1>
+<div id="app"></div>
+<div id="status"></div>
+
+<script src="https://unpkg.com/vue@3.4.21/dist/vue.global.prod.js"></script>
+<script>
+(function() {
+  var checks = [];
+  var statusEl = document.getElementById('status');
+  var watchLog = [];
+  var effectLog = [];
+
+  function setStatus(ok, msg) {
+    statusEl.innerHTML = '<div class="status ' + (ok ? 'ok' : 'fail') + '">Status: ' + (ok ? 'OK' : 'FAIL') + ' - ' + msg + '</div>';
+  }
+
+  try {
+    var h = Vue.h;
+    var ref = Vue.ref;
+    var computed = Vue.computed;
+    var watch = Vue.watch;
+    var watchEffect = Vue.watchEffect;
+    var nextTick = Vue.nextTick;
+    var provide = Vue.provide;
+    var inject = Vue.inject;
+    var onMounted = Vue.onMounted;
+    var defineComponent = Vue.defineComponent;
+
+    // Child that uses inject
+    var InjectedChild = defineComponent({
+      name: 'InjectedChild',
+      setup: function() {
+        var theme = inject('theme', 'default');
+        var appName = inject('appName', 'unknown');
+        return function() {
+          return h('div', { class: 'nested', 'data-testid': 'injected-child' }, [
+            h('p', null, 'Theme: ' + theme.value),
+            h('p', null, 'App: ' + appName)
+          ]);
+        };
+      }
+    });
+
+    // Slot component
+    var SlotWrapper = defineComponent({
+      name: 'SlotWrapper',
+      props: ['title'],
+      setup: function(props, ctx) {
+        return function() {
+          return h('div', { class: 'slot-wrapper', 'data-testid': 'slot-wrapper' }, [
+            h('h3', null, props.title || 'Slot Container'),
+            h('div', { 'data-testid': 'slot-default' }, ctx.slots.default ? ctx.slots.default() : 'No content'),
+            ctx.slots.footer ? h('div', { 'data-testid': 'slot-footer' }, ctx.slots.footer()) : null
+          ]);
+        };
+      }
+    });
+
+    // Main app
+    var App = defineComponent({
+      name: 'App',
+      setup: function() {
+        var count = ref(0);
+        var name = ref('Alice');
+        var items = ref(['one', 'two', 'three']);
+        var asyncResult = ref('pending');
+        var nextTickResult = ref('not-yet');
+        var theme = ref('dark');
+
+        // Provide
+        provide('theme', theme);
+        provide('appName', 'Vue Complex Test');
+
+        // watch
+        watch(count, function(newVal, oldVal) {
+          watchLog.push('count: ' + oldVal + ' -> ' + newVal);
+        });
+
+        watch(name, function(newVal) {
+          watchLog.push('name: ' + newVal);
+        });
+
+        // watchEffect
+        watchEffect(function() {
+          effectLog.push('effect: count=' + count.value);
+        });
+
+        // Computed
+        var doubleCount = computed(function() { return count.value * 2; });
+        var itemCount = computed(function() { return items.value.length; });
+        var greeting = computed(function() { return 'Hello, ' + name.value + '!'; });
+
+        // Async state update
+        setTimeout(function() {
+          count.value = 5;
+          asyncResult.value = 'step-1';
+        }, 50);
+
+        setTimeout(function() {
+          count.value = 10;
+          name.value = 'Bob';
+          asyncResult.value = 'step-2';
+        }, 150);
+
+        setTimeout(function() {
+          asyncResult.value = 'complete';
+          // Test nextTick
+          nextTick(function() {
+            nextTickResult.value = 'resolved';
+          });
+        }, 250);
+
+        onMounted(function() {
+          effectLog.push('mounted');
+        });
+
+        return function() {
+          return h('div', null, [
+            // Watch section
+            h('div', { class: 'section', 'data-testid': 'watch-section' }, [
+              h('h2', null, 'watch / watchEffect'),
+              h('p', { 'data-testid': 'watch-count' }, 'Count: ' + count.value),
+              h('p', { 'data-testid': 'watch-name' }, 'Name: ' + name.value),
+              h('p', { 'data-testid': 'watch-double' }, 'Double: ' + doubleCount.value),
+              h('p', { 'data-testid': 'watch-greeting' }, greeting.value),
+              h('div', { class: 'log', 'data-testid': 'watch-log' }, 'Watch log: [' + watchLog.join('; ') + ']'),
+              h('div', { class: 'log', 'data-testid': 'effect-log' }, 'Effect log: [' + effectLog.join('; ') + ']'),
+              h('button', { onClick: function() { count.value++; }, 'data-testid': 'inc-btn' }, 'Increment')
+            ]),
+
+            // Async section
+            h('div', { class: 'section', 'data-testid': 'async-section' }, [
+              h('h2', null, 'Async Updates + nextTick'),
+              h('p', { 'data-testid': 'async-result' }, 'Async: ' + asyncResult.value),
+              h('p', { 'data-testid': 'nexttick-result' }, 'nextTick: ' + nextTickResult.value)
+            ]),
+
+            // Slot section
+            h('div', { class: 'section', 'data-testid': 'slot-section' }, [
+              h('h2', null, 'Component Slots'),
+              h(SlotWrapper, { title: 'My Slot Demo' }, {
+                default: function() { return h('p', { 'data-testid': 'slot-content' }, 'This is default slot content'); },
+                footer: function() { return h('p', { 'data-testid': 'slot-footer-content' }, 'This is footer slot'); }
+              })
+            ]),
+
+            // Provide/Inject section
+            h('div', { class: 'section', 'data-testid': 'inject-section' }, [
+              h('h2', null, 'Provide / Inject'),
+              h('p', { 'data-testid': 'theme-display' }, 'Current theme: ' + theme.value),
+              h('button', { onClick: function() { theme.value = theme.value === 'dark' ? 'light' : 'dark'; }, 'data-testid': 'theme-btn' }, 'Toggle Theme'),
+              h(InjectedChild)
+            ]),
+
+            // Items section
+            h('div', { class: 'section', 'data-testid': 'items-section' }, [
+              h('h2', null, 'Reactive Array'),
+              h('p', { 'data-testid': 'item-count' }, 'Items: ' + itemCount.value),
+              h('ul', null, items.value.map(function(item, i) {
+                return h('li', { key: i, 'data-testid': 'item' }, item);
+              })),
+              h('button', { onClick: function() { items.value.push('item-' + (items.value.length + 1)); }, 'data-testid': 'add-item-btn' }, 'Add Item')
+            ])
+          ]);
+        };
+      }
+    });
+
+    var app = Vue.createApp(App);
+    app.mount('#app');
+
+    // Verify after async
+    setTimeout(function() {
+      try {
+        var appEl = document.getElementById('app');
+
+        // Watch checks
+        checks.push({ name: 'Watch section rendered', pass: !!appEl.querySelector('[data-testid="watch-section"]') });
+        checks.push({ name: 'Count is 10', pass: appEl.querySelector('[data-testid="watch-count"]').textContent === 'Count: 10' });
+        checks.push({ name: 'Name is Bob', pass: appEl.querySelector('[data-testid="watch-name"]').textContent === 'Name: Bob' });
+        checks.push({ name: 'Double is 20', pass: appEl.querySelector('[data-testid="watch-double"]').textContent === 'Double: 20' });
+        checks.push({ name: 'Greeting updated', pass: appEl.querySelector('[data-testid="watch-greeting"]').textContent === 'Hello, Bob!' });
+
+        var watchLogText = appEl.querySelector('[data-testid="watch-log"]').textContent;
+        checks.push({ name: 'Watch tracked count changes', pass: watchLogText.indexOf('count:') !== -1 });
+        checks.push({ name: 'Watch tracked name change', pass: watchLogText.indexOf('name: Bob') !== -1 });
+
+        var effectLogText = appEl.querySelector('[data-testid="effect-log"]').textContent;
+        checks.push({ name: 'WatchEffect ran', pass: effectLogText.indexOf('effect:') !== -1 });
+        checks.push({ name: 'Mounted hook ran', pass: effectLogText.indexOf('mounted') !== -1 });
+
+        // Async checks
+        checks.push({ name: 'Async complete', pass: appEl.querySelector('[data-testid="async-result"]').textContent === 'Async: complete' });
+        checks.push({ name: 'nextTick resolved', pass: appEl.querySelector('[data-testid="nexttick-result"]').textContent === 'nextTick: resolved' });
+
+        // Slot checks
+        checks.push({ name: 'Slot wrapper rendered', pass: !!appEl.querySelector('[data-testid="slot-wrapper"]') });
+        checks.push({ name: 'Default slot content', pass: !!appEl.querySelector('[data-testid="slot-content"]') });
+        checks.push({ name: 'Footer slot content', pass: !!appEl.querySelector('[data-testid="slot-footer-content"]') });
+
+        // Provide/Inject checks
+        checks.push({ name: 'Injected child rendered', pass: !!appEl.querySelector('[data-testid="injected-child"]') });
+        var injectedText = appEl.querySelector('[data-testid="injected-child"]').textContent;
+        checks.push({ name: 'Inject received theme', pass: injectedText.indexOf('dark') !== -1 });
+        checks.push({ name: 'Inject received appName', pass: injectedText.indexOf('Vue Complex Test') !== -1 });
+
+        // Items check
+        checks.push({ name: 'Item count correct', pass: appEl.querySelector('[data-testid="item-count"]').textContent === 'Items: 3' });
+        checks.push({ name: '3 list items', pass: appEl.querySelectorAll('[data-testid="item"]').length === 3 });
+
+        var allPass = checks.every(function(c) { return c.pass; });
+        var failed = checks.filter(function(c) { return !c.pass; });
+        var summary = 'Passed ' + (checks.length - failed.length) + '/' + checks.length;
+        if (failed.length > 0) {
+          summary += ' | Failed: ' + failed.map(function(c) { return c.name; }).join(', ');
+        }
+        setStatus(allPass, summary);
+      } catch (err) {
+        setStatus(false, 'Verification error: ' + err.message);
+      }
+    }, 500);
+
+  } catch (err) {
+    statusEl.innerHTML = '<div class="error-box">Error: ' + err.message + '\n' + (err.stack || '') + '</div>';
+    setStatus(false, 'Exception: ' + err.message);
+  }
+})();
+</script>
+</body>
+</html>

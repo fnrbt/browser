@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>React Diag</title>
+<style>body { font-family: sans-serif; padding: 20px; } pre { background: #f0f0f0; padding: 10px; white-space: pre-wrap; }</style>
+</head><body>
+<h1>React Diagnostic</h1>
+<pre id="log"></pre>
+<div id="root"></div>
+
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script>
+var log = document.getElementById('log');
+function L(msg) { log.textContent += msg + '\n'; }
+
+try {
+    L('React: ' + typeof React);
+    L('ReactDOM: ' + typeof ReactDOM);
+    L('createElement: ' + typeof React.createElement);
+    L('createRoot: ' + typeof ReactDOM.createRoot);
+    L('flushSync: ' + typeof ReactDOM.flushSync);
+
+    var e = React.createElement;
+    var el = e('div', null, e('span', null, 'test'));
+    L('createElement result type: ' + typeof el);
+    L('el.type: ' + el.type);
+    L('el.props: ' + typeof el.props);
+
+    var rootEl = document.getElementById('root');
+    L('rootEl: ' + typeof rootEl);
+    L('rootEl.tagName: ' + (rootEl ? rootEl.tagName : 'null'));
+
+    L('--- Creating root ---');
+    var root;
+    try {
+        root = ReactDOM.createRoot(rootEl);
+        L('root created: ' + typeof root);
+        L('root.render: ' + typeof root.render);
+    } catch(e1) {
+        L('createRoot ERROR: ' + e1.message);
+    }
+
+    L('--- Rendering ---');
+    try {
+        ReactDOM.flushSync(function() {
+            root.render(el);
+        });
+        L('render completed');
+    } catch(e2) {
+        L('render ERROR: ' + e2.message);
+        L('stack: ' + (e2.stack || 'no stack'));
+    }
+
+    L('--- Checking DOM ---');
+    var span = rootEl.querySelector('span');
+    L('span found: ' + (span ? span.textContent : 'null'));
+} catch(e) {
+    L('TOP ERROR: ' + e.message);
+}
+</script>
+</body></html>

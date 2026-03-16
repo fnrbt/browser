@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html><body>
+<div id="root">Loading...</div>
+<div id="status"></div>
+<script>
+var s = document.getElementById("status");
+var m = [];
+function l(msg) { m.push(msg); s.textContent = m.join(" | "); }
+
+var root = document.getElementById("root");
+
+// Test 1: createElement + textContent
+var span = document.createElement("span");
+span.textContent = "Hello";
+l("1:created span, tc=" + span.textContent);
+
+// Test 2: appendChild
+root.textContent = "";
+l("2:cleared root, tc=" + root.textContent);
+root.appendChild(span);
+l("3:appended, root.tc=" + root.textContent);
+l("4:root.firstChild=" + root.firstChild);
+l("5:fc.nodeName=" + (root.firstChild ? root.firstChild.nodeName : "null"));
+
+// Test 3: removeChild
+root.removeChild(span);
+l("6:removed, root.tc=" + root.textContent);
+
+// Test 4: insertBefore with null ref
+var div = document.createElement("div");
+div.textContent = "Div1";
+root.insertBefore(div, null);
+l("7:inserted div, root.tc=" + root.textContent);
+
+// Test 5: replaceChild / innerHTML
+root.innerHTML = "<b>bold</b>";
+l("8:innerHTML, root.tc=" + root.textContent);
+</script>
+</body></html>

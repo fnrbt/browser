@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html>
+<head><title>Slice debug</title></head>
+<body>
+<div id="app"><div class="d1"><div class="d2"><div class="d3"><table><tbody><tr v-for="o in items"><td><span>{{ o.status }}</span></td></tr></tbody></table><div>AFTER</div></div></div></div></div>
+
+<script>
+var s = document.getElementById("app").innerHTML;
+console.log("FULL: [" + s + "]");
+console.log("LEN: " + s.length);
+
+// Simulate Vue parser consuming characters
+// Find <div class="d1">
+var i1 = s.indexOf('<div class="d1">');
+console.log("D1_AT: " + i1);
+var after_d1_open = s.slice(i1 + '<div class="d1">'.length);
+console.log("AFTER_D1: [" + after_d1_open.substring(0, 50) + "]");
+
+// Find <span> in remaining
+var span_idx = s.indexOf('<span>');
+console.log("SPAN_AT: " + span_idx);
+var after_span = s.slice(span_idx + '<span>'.length);
+console.log("AFTER_SPAN: [" + after_span.substring(0, 30) + "]");
+
+// Check if {{ is there
+var dblbrace = after_span.indexOf('{{');
+console.log("BRACE_AT: " + dblbrace);
+
+// Test startsWith
+console.log("STARTS_WITH_BRACE: " + after_span.startsWith('{{'));
+
+// Check slice at every position around the span
+for (var i = span_idx - 2; i <= span_idx + 10; i++) {
+  console.log("CHAR[" + i + "]: " + s.charCodeAt(i) + " '" + s.charAt(i) + "'");
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue compile only</title></head>
+<body>
+<script src="vue.global.prod.js"></script>
+<script>
+console.log("Vue " + Vue.version);
+
+// Don't do any manual new Function calls - just test Vue.compile directly
+try {
+  var result = Vue.compile("<div>{{ msg }}</div>");
+  console.log("keys: " + Object.keys(result).join(", "));
+  console.log("render: " + typeof result.render);
+  if (result.render) {
+    console.log("render is: " + result.render);
+  } else {
+    console.log("render is falsy: " + JSON.stringify(result.render));
+    // Check all own properties
+    for (var k in result) {
+      console.log("  result[" + k + "] = " + typeof result[k] + " " + String(result[k]).substring(0, 50));
+    }
+  }
+} catch(e) {
+  console.log("ERROR: " + e.message);
+  console.log("stack: " + (e.stack || "").substring(0, 500));
+}
+
+console.log("DONE");
+</script>
+</body>
+</html>

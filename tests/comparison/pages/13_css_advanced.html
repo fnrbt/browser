@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>CSS Advanced Layout Test</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: sans-serif; padding: 10px; background: #f5f5f5; }
+h2 { margin: 8px 0 4px; font-size: 14px; color: #333; }
+
+/* 1. Flex order */
+.flex-order {
+  display: flex;
+  gap: 5px;
+  background: #ddd;
+  padding: 5px;
+  margin-bottom: 10px;
+}
+.flex-order .item {
+  width: 60px; height: 35px;
+  display: flex; align-items: center; justify-content: center;
+  color: white; font-size: 11px;
+}
+.flex-order .a { order: 3; background: #e74c3c; }
+.flex-order .b { order: 1; background: #3498db; }
+.flex-order .c { order: 2; background: #2ecc71; }
+.flex-order .d { order: 0; background: #9b59b6; }
+
+/* 2. Flex shrink */
+.flex-shrink {
+  display: flex;
+  width: 300px;
+  background: #ddd;
+  padding: 5px;
+  margin-bottom: 10px;
+}
+.flex-shrink .item {
+  height: 35px; display: flex; align-items: center;
+  padding: 0 8px; color: white; font-size: 11px; white-space: nowrap;
+}
+.flex-shrink .no-shrink { flex-shrink: 0; width: 150px; background: #e74c3c; }
+.flex-shrink .shrink { flex-shrink: 1; width: 200px; background: #3498db; }
+.flex-shrink .shrink2 { flex-shrink: 2; width: 200px; background: #2ecc71; }
+
+/* 3. Min/max width */
+.minmax {
+  background: #ddd;
+  padding: 5px;
+  margin-bottom: 10px;
+}
+.minmax .box {
+  height: 30px; margin: 3px 0;
+  display: flex; align-items: center; padding: 0 8px;
+  color: white; font-size: 11px;
+}
+.minmax .min-w { min-width: 200px; width: 50px; background: #e74c3c; }
+.minmax .max-w { max-width: 200px; width: 500px; background: #3498db; }
+.minmax .both { min-width: 100px; max-width: 300px; width: 50%; background: #2ecc71; }
+
+/* 4. Calc */
+.calc-test {
+  background: #ddd;
+  padding: 5px;
+  margin-bottom: 10px;
+}
+.calc-test .box {
+  height: 30px; margin: 3px 0;
+  display: flex; align-items: center; padding: 0 8px;
+  color: white; font-size: 11px;
+}
+.calc-test .c1 { width: calc(50% - 20px); background: #e74c3c; }
+.calc-test .c2 { width: calc(100px + 50px); background: #3498db; }
+.calc-test .c3 { width: calc(100% / 3); background: #2ecc71; }
+
+/* 5. Pseudo-class selectors */
+.selector-test {
+  background: #ddd;
+  padding: 5px;
+  margin-bottom: 10px;
+}
+.selector-test div {
+  height: 25px; margin: 2px 0;
+  display: flex; align-items: center; padding: 0 8px;
+  font-size: 11px;
+}
+.selector-test div:first-child { background: #e74c3c; color: white; }
+.selector-test div:last-child { background: #3498db; color: white; }
+.selector-test div:nth-child(2) { background: #2ecc71; color: white; }
+.selector-test div:nth-child(odd) { font-weight: bold; }
+.selector-test div:nth-child(even) { font-style: italic; }
+
+/* 6. Overflow hidden with positioned children */
+.overflow-pos {
+  position: relative;
+  width: 200px; height: 100px;
+  overflow: hidden;
+  background: #ddd;
+  margin-bottom: 10px;
+  border: 1px solid #999;
+}
+.overflow-pos .inner {
+  position: absolute;
+  width: 80px; height: 80px;
+  color: white; font-size: 10px; padding: 5px;
+}
+.overflow-pos .visible { top: 10px; left: 10px; background: #e74c3c; }
+.overflow-pos .partial { top: 40px; left: 150px; background: #3498db; }
+.overflow-pos .hidden { top: -30px; left: 50px; background: #2ecc71; }
+
+/* 7. Percentage heights */
+.pct-height {
+  height: 120px;
+  background: #ddd;
+  padding: 5px;
+  margin-bottom: 10px;
+}
+.pct-height .child {
+  height: 50%;
+  background: #e74c3c;
+  color: white;
+  padding: 5px;
+  font-size: 11px;
+  display: flex;
+  align-items: center;
+}
+.pct-height .child .inner {
+  height: 50%;
+  background: #3498db;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  padding: 0 5px;
+  font-size: 10px;
+}
+
+/* 8. Auto margins */
+.auto-margin {
+  background: #ddd;
+  padding: 5px;
+  margin-bottom: 10px;
+}
+.auto-margin .centered {
+  width: 200px; height: 30px;
+  margin: 3px auto;
+  background: #e74c3c; color: white;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 11px;
+}
+.auto-margin .right {
+  width: 200px; height: 30px;
+  margin: 3px 0 3px auto;
+  background: #3498db; color: white;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 11px;
+}
+</style>
+</head>
+<body>
+  <h2>1. Flex Order</h2>
+  <div class="flex-order">
+    <div class="item a">A (3)</div>
+    <div class="item b">B (1)</div>
+    <div class="item c">C (2)</div>
+    <div class="item d">D (0)</div>
+  </div>
+
+  <h2>2. Flex Shrink</h2>
+  <div class="flex-shrink">
+    <div class="item no-shrink">No shrink</div>
+    <div class="item shrink">Shrink 1</div>
+    <div class="item shrink2">Shrink 2</div>
+  </div>
+
+  <h2>3. Min/Max Width</h2>
+  <div class="minmax">
+    <div class="box min-w">min-width: 200px (width: 50px)</div>
+    <div class="box max-w">max-width: 200px (width: 500px)</div>
+    <div class="box both">min:100 max:300 width:50%</div>
+  </div>
+
+  <h2>4. Calc</h2>
+  <div class="calc-test">
+    <div class="box c1">calc(50% - 20px)</div>
+    <div class="box c2">calc(100px + 50px)</div>
+    <div class="box c3">calc(100% / 3)</div>
+  </div>
+
+  <h2>5. Pseudo-class Selectors</h2>
+  <div class="selector-test">
+    <div>First child (red, bold)</div>
+    <div>Second (green, italic)</div>
+    <div>Third (bold)</div>
+    <div>Fourth (italic)</div>
+    <div>Last child (blue, bold)</div>
+  </div>
+
+  <h2>6. Overflow Hidden + Positioned</h2>
+  <div class="overflow-pos">
+    <div class="inner visible">Visible</div>
+    <div class="inner partial">Partial</div>
+    <div class="inner hidden">Hidden</div>
+  </div>
+
+  <h2>7. Percentage Heights</h2>
+  <div class="pct-height">
+    <div class="child">50% of parent
+      <div class="inner">50% of child (25% total)</div>
+    </div>
+  </div>
+
+  <h2>8. Auto Margins</h2>
+  <div class="auto-margin">
+    <div class="centered">margin: auto (centered)</div>
+    <div class="right">margin-left: auto (right)</div>
+  </div>
+</body>
+</html>

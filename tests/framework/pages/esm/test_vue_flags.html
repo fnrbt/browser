@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Vue Flags</title></head>
+<body>
+<div id="app"></div>
+<script>
+// Define Vue feature flags BEFORE the ESM module loads
+globalThis.__VUE_OPTIONS_API__ = true;
+globalThis.__VUE_PROD_DEVTOOLS__ = false;
+globalThis.__VUE_PROD_HYDRATION_MISMATCH_DETAILS__ = false;
+</script>
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3.5.30');
+  console.log("Vue " + Vue.version);
+  console.log("__VUE_OPTIONS_API__: " + __VUE_OPTIONS_API__);
+  
+  var app = Vue.createApp({
+    render: function() {
+      return Vue.h('div', 'Hello Vue!');
+    }
+  });
+  
+  app.mount('#app');
+  console.log("MOUNTED OK");
+  
+  var appEl = document.getElementById('app');
+  console.log("app content: " + appEl.textContent);
+  
+  document.getElementById('app').textContent += ' PASS';
+} catch (e) {
+  console.log("ERROR: " + e.message);
+}
+</script>
+</body></html>

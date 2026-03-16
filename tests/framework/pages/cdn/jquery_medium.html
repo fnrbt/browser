@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>jQuery 3 - Medium</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: sans-serif; padding: 20px; background: #f5f5f5; }
+h1 { color: #333; margin-bottom: 10px; }
+h2 { color: #0769ad; margin-bottom: 8px; }
+p { color: #555; margin-bottom: 8px; }
+ul { margin-left: 20px; margin-bottom: 12px; }
+li { margin-bottom: 4px; cursor: pointer; }
+li:hover { background: #e3f2fd; }
+button { padding: 6px 14px; margin: 4px; cursor: pointer; font-size: 14px; }
+.status { font-weight: bold; font-size: 18px; margin-top: 20px; padding: 10px; border-radius: 4px; }
+.ok { background: #d4edda; color: #155724; }
+.fail { background: #f8d7da; color: #721c24; }
+.error-box { background: #f8d7da; color: #721c24; padding: 10px; margin: 10px 0; border-radius: 4px; white-space: pre-wrap; }
+.section { background: white; padding: 12px; margin: 8px 0; border-radius: 4px; border: 1px solid #ddd; }
+.log { font-family: monospace; font-size: 12px; background: #f0f0f0; padding: 6px; margin: 4px 0; border-radius: 2px; }
+.animated { transition: all 0.3s ease; }
+.fade-in { opacity: 1; }
+.fade-out { opacity: 0; }
+.slide-up { transform: translateY(-10px); }
+.highlight-anim { background: #fff3cd; }
+.selected { background: #d4edda; font-weight: bold; }
+.created-item { border-left: 3px solid #0769ad; padding-left: 8px; margin: 4px 0; }
+</style>
+</head>
+<body>
+<h1>jQuery 3 - Medium Test</h1>
+
+<!-- Event delegation -->
+<div class="section" id="delegation-section">
+  <h2>Event Delegation</h2>
+  <ul id="delegated-list">
+    <li class="list-item" data-id="1">Item 1 (click me)</li>
+    <li class="list-item" data-id="2">Item 2 (click me)</li>
+    <li class="list-item" data-id="3">Item 3 (click me)</li>
+  </ul>
+  <button id="add-delegated">Add New Item</button>
+  <p id="delegation-log" class="log">Last clicked: (none)</p>
+  <p id="delegation-count" class="log">Click count: 0</p>
+</div>
+
+<!-- $.each -->
+<div class="section" id="each-section">
+  <h2>$.each</h2>
+  <div id="each-array-result"></div>
+  <div id="each-object-result"></div>
+  <p id="each-summary" class="log"></p>
+</div>
+
+<!-- Animation classes -->
+<div class="section" id="animation-section">
+  <h2>Animation Classes</h2>
+  <div id="anim-target" class="animated fade-in" style="padding: 10px; background: #e3f2fd; margin: 8px 0;">
+    Animated element
+  </div>
+  <button id="toggle-fade">Toggle Fade</button>
+  <button id="toggle-slide">Toggle Slide</button>
+  <button id="toggle-highlight">Toggle Highlight</button>
+  <p id="anim-classes" class="log">Classes: </p>
+</div>
+
+<!-- DOM creation and insertion -->
+<div class="section" id="creation-section">
+  <h2>DOM Creation / Insertion</h2>
+  <div id="insert-before-target">Reference element</div>
+  <div id="creation-container"></div>
+  <button id="create-element">Create Element</button>
+  <button id="create-complex">Create Complex</button>
+  <button id="wrap-element">Wrap Container</button>
+  <p id="creation-count" class="log">Created elements: 0</p>
+</div>
+
+<!-- Chaining -->
+<div class="section" id="chaining-section">
+  <h2>jQuery Chaining</h2>
+  <div id="chain-target" style="padding: 8px;">Chain target</div>
+  <button id="do-chain">Apply Chain</button>
+  <p id="chain-result" class="log">Chain not applied yet</p>
+</div>
+
+<div id="status"></div>
+
+<script src="https://unpkg.com/jquery@3/dist/jquery.min.js"></script>
+<script>
+(function() {
+  var checks = [];
+  var statusEl = document.getElementById('status');
+  var clickCount = 0;
+  var delegatedItemCount = 3;
+  var createdCount = 0;
+
+  function setStatus(ok, msg) {
+    statusEl.innerHTML = '<div class="status ' + (ok ? 'ok' : 'fail') + '">Status: ' + (ok ? 'OK' : 'FAIL') + ' - ' + msg + '</div>';
+  }
+
+  try {
+    // ---- Event delegation ----
+    $('#delegated-list').on('click', '.list-item', function() {
+      clickCount++;
+      var id = $(this).data('id');
+      $('#delegation-log').text('Last clicked: Item ' + id);
+      $('#delegation-count').text('Click count: ' + clickCount);
+      $(this).toggleClass('selected');
+    });
+
+    $('#add-delegated').on('click', function() {
+      delegatedItemCount++;
+      var $newItem = $('<li class="list-item" data-id="' + delegatedItemCount + '">Item ' + delegatedItemCount + ' (dynamic)</li>');
+      $('#delegated-list').append($newItem);
+    });
+
+    // Verify delegation setup
+    checks.push({ name: 'Delegation list exists', pass: $('#delegated-list').length === 1 });
+    checks.push({ name: 'Initial 3 items', pass: $('#delegated-list .list-item').length === 3 });
+
+    // ---- $.each ----
+    var arrayData = ['Alpha', 'Bravo', 'Charlie', 'Delta'];
+    var arrayResults = [];
+    $.each(arrayData, function(index, value) {
+      arrayResults.push(index + ': ' + value);
+    });
+    $('#each-array-result').html('<p><strong>Array iteration:</strong></p><p>' + arrayResults.join(', ') + '</p>');
+    checks.push({ name: '$.each array iterated', pass: arrayResults.length === 4 });
+    checks.push({ name: '$.each array correct', pass: arrayResults[0] === '0: Alpha' && arrayResults[3] === '3: Delta' });
+
+    var objectData = { name: 'jQuery', version: '3.x', type: 'library', language: 'JavaScript' };
+    var objectResults = [];
+    $.each(objectData, function(key, value) {
+      objectResults.push(key + '=' + value);
+    });
+    $('#each-object-result').html('<p><strong>Object iteration:</strong></p><p>' + objectResults.join(', ') + '</p>');
+    checks.push({ name: '$.each object iterated', pass: objectResults.length === 4 });
+    checks.push({ name: '$.each object has name', pass: objectResults.indexOf('name=jQuery') !== -1 });
+
+    $('#each-summary').text('Array: ' + arrayResults.length + ' entries, Object: ' + objectResults.length + ' entries');
+
+    // ---- Animation classes ----
+    $('#toggle-fade').on('click', function() {
+      $('#anim-target').toggleClass('fade-out');
+      updateAnimClasses();
+    });
+
+    $('#toggle-slide').on('click', function() {
+      $('#anim-target').toggleClass('slide-up');
+      updateAnimClasses();
+    });
+
+    $('#toggle-highlight').on('click', function() {
+      $('#anim-target').toggleClass('highlight-anim');
+      updateAnimClasses();
+    });
+
+    function updateAnimClasses() {
+      $('#anim-classes').text('Classes: ' + $('#anim-target').attr('class'));
+    }
+    updateAnimClasses();
+
+    checks.push({ name: 'Anim target has animated class', pass: $('#anim-target').hasClass('animated') });
+    checks.push({ name: 'Anim target has fade-in', pass: $('#anim-target').hasClass('fade-in') });
+
+    // ---- DOM creation / insertion ----
+    $('#create-element').on('click', function() {
+      createdCount++;
+      var $el = $('<div class="created-item">Created element #' + createdCount + '</div>');
+      $('#creation-container').append($el);
+      $('#creation-count').text('Created elements: ' + createdCount);
+    });
+
+    $('#create-complex').on('click', function() {
+      createdCount++;
+      var $complex = $('<div>', {
+        'class': 'created-item',
+        'data-type': 'complex'
+      }).append(
+        $('<strong>').text('Complex #' + createdCount),
+        $('<span>').text(' - with nested elements')
+      );
+      $('#creation-container').append($complex);
+      $('#creation-count').text('Created elements: ' + createdCount);
+    });
+
+    $('#wrap-element').on('click', function() {
+      if (!$('#creation-container').parent().is('.section')) {
+        // Already wrapped, skip
+      }
+    });
+
+    // Create some elements programmatically for testing
+    var $testEl = $('<div>', { id: 'programmatic-el', 'class': 'created-item' }).text('Programmatic element');
+    $('#creation-container').append($testEl);
+    createdCount++;
+    $('#creation-count').text('Created elements: ' + createdCount);
+
+    checks.push({ name: 'Programmatic element created', pass: $('#programmatic-el').length === 1 });
+    checks.push({ name: 'Programmatic element text', pass: $('#programmatic-el').text() === 'Programmatic element' });
+
+    // Insert before
+    $('<p class="created-item" id="inserted-before">Inserted before reference</p>').insertBefore('#insert-before-target');
+    checks.push({ name: 'insertBefore works', pass: $('#inserted-before').length === 1 });
+
+    // Insert after
+    $('<p class="created-item" id="inserted-after">Inserted after reference</p>').insertAfter('#insert-before-target');
+    checks.push({ name: 'insertAfter works', pass: $('#inserted-after').length === 1 });
+
+    // ---- Chaining ----
+    $('#do-chain').on('click', function() {
+      $('#chain-target')
+        .css('background', '#e3f2fd')
+        .addClass('highlight-anim')
+        .text('Chained!')
+        .attr('data-chained', 'true');
+      $('#chain-result').text('Chain applied: bg + class + text + attr');
+    });
+
+    // Test chaining programmatically
+    var $chainTest = $('<div id="chain-test">').appendTo('#chaining-section');
+    $chainTest.text('test').addClass('created-item').attr('data-chain', 'yes');
+    checks.push({ name: 'Chaining text()', pass: $chainTest.text() === 'test' });
+    checks.push({ name: 'Chaining addClass()', pass: $chainTest.hasClass('created-item') });
+    checks.push({ name: 'Chaining attr()', pass: $chainTest.attr('data-chain') === 'yes' });
+
+    // ---- $.map / $.grep ----
+    var nums = [1, 2, 3, 4, 5, 6, 7, 8];
+    var doubled = $.map(nums, function(n) { return n * 2; });
+    checks.push({ name: '$.map doubles', pass: doubled.length === 8 && doubled[0] === 2 && doubled[7] === 16 });
+
+    var evens = $.grep(nums, function(n) { return n % 2 === 0; });
+    checks.push({ name: '$.grep filters evens', pass: evens.length === 4 && evens[0] === 2 && evens[3] === 8 });
+
+    // ---- $.extend ----
+    var obj1 = { a: 1, b: 2 };
+    var obj2 = { b: 3, c: 4 };
+    var merged = $.extend({}, obj1, obj2);
+    checks.push({ name: '$.extend merges', pass: merged.a === 1 && merged.b === 3 && merged.c === 4 });
+
+    // Simulate delegation click
+    var firstItem = $('#delegated-list .list-item').first();
+    firstItem.trigger('click');
+
+    setTimeout(function() {
+      try {
+        checks.push({ name: 'Click delegation worked', pass: clickCount === 1 });
+        checks.push({ name: 'Click log updated', pass: $('#delegation-log').text() === 'Last clicked: Item 1' });
+        checks.push({ name: 'Item got selected class', pass: firstItem.hasClass('selected') });
+
+        // Add a dynamic item and click it
+        $('#add-delegated').trigger('click');
+        checks.push({ name: 'Dynamic item added', pass: $('#delegated-list .list-item').length === 4 });
+
+        var allPass = checks.every(function(c) { return c.pass; });
+        var failed = checks.filter(function(c) { return !c.pass; });
+        var summary = 'Passed ' + (checks.length - failed.length) + '/' + checks.length;
+        if (failed.length > 0) {
+          summary += ' | Failed: ' + failed.map(function(c) { return c.name; }).join(', ');
+        }
+        setStatus(allPass, summary);
+      } catch (err) {
+        setStatus(false, 'Post-interaction error: ' + err.message);
+      }
+    }, 200);
+
+  } catch (err) {
+    statusEl.innerHTML = '<div class="error-box">Error: ' + err.message + '\n' + (err.stack || '') + '</div>';
+    setStatus(false, 'Exception: ' + err.message);
+  }
+})();
+</script>
+</body>
+</html>

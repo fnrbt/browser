@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue Diag2</title></head>
+<body>
+<div id="results">Loading...</div>
+<script src="vue_diag.js"></script>
+<script>
+console.log("Vue " + Vue.version);
+try {
+  var c = Vue.compile("hello");
+  console.log("compile OK");
+} catch(e) {
+  console.log("compile FAIL: " + e.message);
+}
+console.log("DONE");
+</script>
+</body>
+</html>

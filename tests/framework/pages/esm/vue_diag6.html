@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Vue 3 ESM - Diagnostic 6</title>
+</head>
+<body>
+<div id="status">PENDING</div>
+<div id="app"></div>
+
+<script>
+globalThis.__VUE_OPTIONS_API__ = false;
+globalThis.__VUE_PROD_DEVTOOLS__ = false;
+</script>
+
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3');
+  console.log("D: version=" + Vue.version);
+
+  // Monkey-patch ReactiveEffect to trace
+  var origRun = Vue.ReactiveEffect.prototype.run;
+  Vue.ReactiveEffect.prototype.run = function() {
+    console.log("D: ReactiveEffect.run called, fn type=" + typeof this.fn);
+    try {
+      var result = origRun.call(this);
+      console.log("D: ReactiveEffect.run completed");
+      return result;
+    } catch(e) {
+      console.log("D: ReactiveEffect.run threw: " + e.message);
+      throw e;
+    }
+  };
+
+  // Test: component with render function
+  console.log("D: testing component render...");
+  var container = document.createElement('div');
+  document.body.appendChild(container);
+
+  var renderCalled = false;
+  Vue.render(Vue.h({
+    setup: function() {
+      console.log("D: setup called");
+      return function renderFn() {
+        console.log("D: renderFn called");
+        renderCalled = true;
+        return Vue.h('div', 'hello');
+      };
+    }
+  }), container);
+  console.log("D: render done, renderCalled=" + renderCalled);
+
+  document.getElementById('status').textContent = 'PASS';
+} catch (e) {
+  console.log("D ERROR: " + e.message);
+  document.getElementById('status').textContent = 'FAIL - ' + e.message;
+}
+</script>
+</body>
+</html>

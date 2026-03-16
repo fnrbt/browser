@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html><body>
+<div id="root">Loading...</div>
+<div id="status"></div>
+<script>
+var s = document.getElementById("status");
+var m = [];
+function l(msg) { m.push(msg); s.textContent = m.join(" | "); }
+
+var root = document.getElementById("root");
+
+// React's reconciler pattern:
+// 1. Check container for existing React root marker
+l("_rRC=" + root._reactRootContainer);
+
+// 2. Create a text node (React uses createTextNode for text content)
+var textNode = document.createTextNode("Hello React!");
+l("tn=" + textNode.nodeType + ",data=" + textNode.data);
+
+// 3. Clear existing children (React does this by setting textContent = "")
+root.textContent = "";
+l("cleared");
+
+// 4. Append the text node
+root.appendChild(textNode);
+l("appended,tc=" + root.textContent);
+
+// 5. Now try React's actual pattern: create element, set properties, append
+root.textContent = "";
+var span = document.createElement("span");
+
+// React sets properties via direct assignment
+span.setAttribute("data-reactroot", "");
+l("attr set");
+
+// Create text node for span content
+var spanText = document.createTextNode("Hello from span");
+span.appendChild(spanText);
+l("span.tc=" + span.textContent);
+
+// React uses appendChild to mount
+root.appendChild(span);
+l("mounted,root.tc=" + root.textContent);
+
+// Check nodeType of children
+l("root.fc.nt=" + (root.firstChild ? root.firstChild.nodeType : "null"));
+l("root.fc.nn=" + (root.firstChild ? root.firstChild.nodeName : "null"));
+</script>
+</body></html>

@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Vue 3 ESM - Diagnostic 2</title>
+</head>
+<body>
+<div id="status">PENDING</div>
+<div id="app"></div>
+
+<script>
+// Disable Options API before Vue loads
+globalThis.__VUE_OPTIONS_API__ = false;
+globalThis.__VUE_PROD_DEVTOOLS__ = false;
+</script>
+
+<script type="module">
+try {
+  console.log("DIAG: importing with OPTIONS_API=false");
+  var Vue = await import('https://esm.sh/vue@3');
+  console.log("DIAG: import done, version=" + Vue.version);
+
+  // Test: createApp with render function only (no options API needed)
+  console.log("DIAG: creating app");
+  var app = Vue.createApp({
+    setup: function() {
+      return function() {
+        return Vue.h('div', 'Hello Vue');
+      };
+    }
+  });
+  console.log("DIAG: app created");
+
+  console.log("DIAG: mounting...");
+  app.mount('#app');
+  console.log("DIAG: mounted!");
+
+  document.getElementById('status').textContent = 'PASS';
+} catch (e) {
+  console.log("DIAG ERROR: " + e.message);
+  document.getElementById('status').textContent = 'FAIL - ' + e.message;
+}
+</script>
+</body>
+</html>

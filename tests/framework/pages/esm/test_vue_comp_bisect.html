@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Vue Comp Bisect</title></head>
+<body>
+<div id="app"></div>
+<script>
+globalThis.__VUE_OPTIONS_API__ = false;
+globalThis.__VUE_PROD_DEVTOOLS__ = false;
+</script>
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3.5.30');
+  var ssrUtils = Vue.ssrUtils;
+  var container = document.getElementById('app');
+  
+  // Component with setup returning render fn (no Options API)
+  var compDef = {
+    setup: function() {
+      console.log("setup called");
+      return function() {
+        console.log("render fn called");
+        return Vue.h('div', 'hello from setup');
+      };
+    }
+  };
+  
+  // Create vnode
+  var vnode = Vue.createVNode(compDef);
+  console.log("vnode.shapeFlag: " + vnode.shapeFlag);
+  
+  // Manually do what the renderer does
+  // 1. createComponentInstance
+  var instance = ssrUtils.createComponentInstance(vnode, null, null);
+  console.log("instance created");
+  
+  // 2. setupComponent  
+  ssrUtils.setupComponent(instance);
+  console.log("setup done, instance.render: " + typeof instance.render);
+  
+  // 3. renderComponentRoot
+  var vtree = ssrUtils.renderComponentRoot(instance);
+  console.log("renderComponentRoot: type=" + vtree.type + " children=" + vtree.children);
+  
+  // 4. Now try to patch the vtree (element) into the DOM
+  // This should work since it's just an element vnode
+  Vue.render(vtree, container);
+  console.log("element patched: " + container.textContent);
+  
+  // Now try the full component render
+  Vue.render(null, container);
+  console.log("cleared, trying full component render...");
+  
+  // This is the one that fails
+  Vue.render(vnode, container);
+  console.log("component rendered: " + container.textContent);
+  
+  console.log("PASS");
+} catch (e) {
+  console.log("ERROR: " + e.message);
+}
+</script>
+</body></html>

@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue Fragment render</title></head>
+<body>
+<div id="app1"></div>
+<div id="app2"></div>
+<div id="app3"></div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+console.log("Vue " + Vue.version);
+
+console.error = function() {
+  for (var i = 0; i < arguments.length; i++) {
+    if (arguments[i] && arguments[i].message) console.log("CE: " + arguments[i].message);
+  }
+};
+
+// Test 1: Render with Fragment using h()
+try {
+  Vue.createApp({
+    render: function() {
+      return Vue.h(Vue.Fragment, null, [
+        Vue.h("div", null, "A"),
+        Vue.h("div", null, "B"),
+        Vue.h("div", null, "C")
+      ]);
+    }
+  }).mount("#app1");
+  console.log("T1: " + document.getElementById("app1").textContent);
+} catch(e) { console.log("T1 FAIL: " + e.message); }
+
+// Test 2: Render with openBlock + createElementBlock + Fragment
+try {
+  Vue.createApp({
+    render: function() {
+      var items = ["X", "Y", "Z"];
+      Vue.openBlock(true);
+      var children = Vue.renderList(items, function(item) {
+        Vue.openBlock();
+        return Vue.createElementBlock("div", null, item + "!", 1);
+      });
+      return Vue.createElementBlock(Vue.Fragment, null, children, 256);
+    }
+  }).mount("#app2");
+  console.log("T2: " + document.getElementById("app2").textContent);
+} catch(e) { console.log("T2 FAIL: " + e.message); }
+
+// Test 3: Render with the exact compiled code pattern
+try {
+  Vue.createApp({
+    render: function(_ctx, _cache) {
+      var _Vue = Vue;
+      var _renderList = _Vue.renderList;
+      var _Fragment = _Vue.Fragment;
+      var _openBlock = _Vue.openBlock;
+      var _createElementBlock = _Vue.createElementBlock;
+      var _toDisplayString = _Vue.toDisplayString;
+
+      return (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(_ctx.items, function(item) {
+        return (_openBlock(), _createElementBlock("div", null, _toDisplayString(item), 1));
+      }), 256));
+    },
+    data: function() { return { items: ["P", "Q", "R"] }; }
+  }).mount("#app3");
+  console.log("T3: " + document.getElementById("app3").textContent);
+} catch(e) { console.log("T3 FAIL: " + e.message); }
+
+console.log("DONE");
+</script>
+</body>
+</html>

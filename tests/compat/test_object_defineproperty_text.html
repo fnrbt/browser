@@ -1,0 +1,11 @@
+<!doctype html>
+<html>
+<body>
+<div id="out">start</div>
+<script>
+var o = {};
+Object.defineProperty(o, "x", { value: 123, configurable: true, enumerable: true, writable: true });
+document.getElementById("out").textContent = o.x;
+</script>
+</body>
+</html>

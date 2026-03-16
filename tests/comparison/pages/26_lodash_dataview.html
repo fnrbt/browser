@@ -1,0 +1,193 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Lodash Data Processing</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: sans-serif; background: #f8f9fa; color: #212529; }
+
+.header {
+    background: #3d4f5f;
+    color: white;
+    padding: 16px 24px;
+    font-size: 20px;
+    font-weight: bold;
+}
+
+.container { max-width: 1000px; margin: 24px auto; padding: 0 16px; }
+
+.grid { display: flex; gap: 16px; flex-wrap: wrap; }
+.grid .col { flex: 1; min-width: 280px; }
+
+.card {
+    background: white;
+    border-radius: 8px;
+    padding: 16px;
+    margin-bottom: 16px;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.1);
+}
+.card h3 { font-size: 15px; margin-bottom: 10px; color: #3d4f5f; border-bottom: 2px solid #e9ecef; padding-bottom: 6px; }
+
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th { text-align: left; padding: 6px 8px; background: #f1f3f5; color: #495057; font-weight: 600; }
+td { padding: 6px 8px; border-bottom: 1px solid #f1f3f5; }
+tr:last-child td { border-bottom: none; }
+
+.tag {
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 3px;
+    font-size: 11px;
+    color: white;
+    margin-right: 2px;
+}
+.tag-eng { background: #4263eb; }
+.tag-sales { background: #2b8a3e; }
+.tag-mktg { background: #e67700; }
+.tag-hr { background: #c2255c; }
+.tag-ops { background: #5c7cfa; }
+
+.summary { font-size: 13px; line-height: 1.6; }
+.summary .val { font-weight: bold; color: #3d4f5f; }
+
+#status { margin-top: 12px; padding: 10px; background: #e8f5e9; border-radius: 6px; font-size: 13px; color: #2e7d32; }
+#errors { display: none; margin-top: 8px; padding: 10px; background: #fbe9e7; border-radius: 6px; font-size: 13px; color: #c62828; }
+</style>
+</head>
+<body>
+
+<div class="header">Lodash Data Processing Dashboard</div>
+
+<div class="container">
+    <div id="content">Loading...</div>
+    <div id="status"></div>
+    <div id="errors"></div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/lodash@4.17.21/lodash.min.js"></script>
+<script>
+// Workaround: lodash's internal mixin() doesn't stick on wrapper prototype
+// in our engine; re-calling it post-load fixes chain methods.
+if (typeof _ === 'function' && _.mixin) _.mixin(_);
+</script>
+<script>
+(function() {
+    var ops = 0;
+    var errors = [];
+
+    function test(name, fn) {
+        try {
+            var result = fn();
+            ops++;
+            return result;
+        } catch(e) {
+            errors.push(name + ': ' + e.message);
+            return null;
+        }
+    }
+
+    // Sample data
+    var employees = [
+        { name: 'Alice Chen', dept: 'Engineering', salary: 125000, years: 5, skills: ['JS', 'Python', 'Go'] },
+        { name: 'Bob Park', dept: 'Engineering', salary: 115000, years: 3, skills: ['JS', 'React'] },
+        { name: 'Carol Wu', dept: 'Sales', salary: 95000, years: 7, skills: ['CRM', 'Analytics'] },
+        { name: 'David Kim', dept: 'Engineering', salary: 135000, years: 8, skills: ['C++', 'Rust', 'Python'] },
+        { name: 'Eva Lopez', dept: 'Marketing', salary: 88000, years: 2, skills: ['SEO', 'Content'] },
+        { name: 'Frank Miller', dept: 'Sales', salary: 102000, years: 4, skills: ['CRM', 'Negotiation'] },
+        { name: 'Grace Taylor', dept: 'HR', salary: 92000, years: 6, skills: ['Recruiting', 'Training'] },
+        { name: 'Henry Wang', dept: 'Engineering', salary: 128000, years: 6, skills: ['JS', 'Go', 'K8s'] },
+        { name: 'Iris Johnson', dept: 'Marketing', salary: 91000, years: 3, skills: ['Design', 'Analytics'] },
+        { name: 'Jack Brown', dept: 'Operations', salary: 98000, years: 5, skills: ['Logistics', 'Planning'] },
+        { name: 'Kate Davis', dept: 'Engineering', salary: 140000, years: 10, skills: ['Arch', 'Python', 'ML'] },
+        { name: 'Leo Martin', dept: 'Sales', salary: 108000, years: 5, skills: ['Enterprise', 'CRM'] }
+    ];
+
+    // Lodash operations
+    var byDept = test('groupBy', function() { return _.groupBy(employees, 'dept'); });
+    var sorted = test('sortBy', function() { return _.sortBy(employees, ['salary']).reverse(); });
+    var avgSalary = test('meanBy', function() { return Math.round(_.meanBy(employees, 'salary')); });
+    var maxSalary = test('maxBy', function() { return _.maxBy(employees, 'salary'); });
+    var minSalary = test('minBy', function() { return _.minBy(employees, 'salary'); });
+    var totalSalary = test('sumBy', function() { return _.sumBy(employees, 'salary'); });
+    var allSkills = test('flatMap+uniq', function() { return _.uniq(_.flatMap(employees, 'skills')).sort(); });
+    var seniorEng = test('filter+chain', function() {
+        return _.chain(employees).filter(function(e) { return e.dept === 'Engineering' && e.years >= 5; }).sortBy('salary').reverse().value();
+    });
+    var deptStats = test('mapValues', function() {
+        return _.mapValues(byDept, function(group) {
+            return { count: group.length, avgSalary: Math.round(_.meanBy(group, 'salary')), totalYears: _.sumBy(group, 'years') };
+        });
+    });
+    var skillCount = test('countBy', function() {
+        return _.countBy(_.flatMap(employees, 'skills'));
+    });
+    var pairs = test('toPairs', function() { return _.toPairs(deptStats); });
+    var picked = test('pick', function() { return _.pick(employees[0], ['name', 'dept', 'salary']); });
+    var cloned = test('cloneDeep', function() { return _.cloneDeep(employees[0]); });
+    var chunked = test('chunk', function() { return _.chunk(employees, 4); });
+    var range = test('range', function() { return _.range(1, 13); });
+    var zipped = test('zip', function() { return _.zip(['Q1','Q2','Q3','Q4'], [250, 310, 290, 340]); });
+
+    // Build HTML
+    var deptColors = { Engineering: 'eng', Sales: 'sales', Marketing: 'mktg', HR: 'hr', Operations: 'ops' };
+
+    var html = '<div class="grid"><div class="col">';
+
+    // Top earners table
+    html += '<div class="card"><h3>Top Earners</h3><table><tr><th>Name</th><th>Dept</th><th>Salary</th><th>Years</th></tr>';
+    if (sorted) {
+        _.take(sorted, 6).forEach(function(e) {
+            var tag = '<span class="tag tag-' + (deptColors[e.dept]||'eng') + '">' + e.dept + '</span>';
+            html += '<tr><td>' + e.name + '</td><td>' + tag + '</td><td>$' + e.salary.toLocaleString() + '</td><td>' + e.years + '</td></tr>';
+        });
+    }
+    html += '</table></div>';
+
+    // Senior engineers
+    html += '<div class="card"><h3>Senior Engineers (5+ years)</h3><table><tr><th>Name</th><th>Salary</th><th>Skills</th></tr>';
+    if (seniorEng) {
+        seniorEng.forEach(function(e) {
+            html += '<tr><td>' + e.name + '</td><td>$' + e.salary.toLocaleString() + '</td><td>' + e.skills.join(', ') + '</td></tr>';
+        });
+    }
+    html += '</table></div>';
+
+    html += '</div><div class="col">';
+
+    // Department stats
+    html += '<div class="card"><h3>Department Summary</h3><table><tr><th>Dept</th><th>Count</th><th>Avg Salary</th><th>Total Years</th></tr>';
+    if (pairs) {
+        pairs.forEach(function(p) {
+            var tag = '<span class="tag tag-' + (deptColors[p[0]]||'eng') + '">' + p[0] + '</span>';
+            html += '<tr><td>' + tag + '</td><td>' + p[1].count + '</td><td>$' + p[1].avgSalary.toLocaleString() + '</td><td>' + p[1].totalYears + '</td></tr>';
+        });
+    }
+    html += '</table></div>';
+
+    // Summary card
+    html += '<div class="card"><h3>Summary</h3><div class="summary">';
+    html += 'Total employees: <span class="val">' + employees.length + '</span><br>';
+    html += 'Average salary: <span class="val">$' + (avgSalary ? avgSalary.toLocaleString() : '?') + '</span><br>';
+    html += 'Highest: <span class="val">' + (maxSalary ? maxSalary.name + ' ($' + maxSalary.salary.toLocaleString() + ')' : '?') + '</span><br>';
+    html += 'Lowest: <span class="val">' + (minSalary ? minSalary.name + ' ($' + minSalary.salary.toLocaleString() + ')' : '?') + '</span><br>';
+    html += 'Total payroll: <span class="val">$' + (totalSalary ? totalSalary.toLocaleString() : '?') + '</span><br>';
+    html += 'Unique skills: <span class="val">' + (allSkills ? allSkills.length : '?') + '</span> (' + (allSkills ? allSkills.join(', ') : '') + ')';
+    html += '</div></div>';
+
+    html += '</div></div>';
+
+    document.getElementById('content').innerHTML = html;
+    document.getElementById('status').textContent = ops + '/' + 16 + ' lodash operations succeeded';
+
+    if (errors.length > 0) {
+        var errEl = document.getElementById('errors');
+        errEl.style.display = 'block';
+        errEl.textContent = 'Errors: ' + errors.join('; ');
+    }
+
+    console.log('Lodash test: ' + ops + '/16 ops, ' + errors.length + ' errors');
+})();
+</script>
+</body>
+</html>

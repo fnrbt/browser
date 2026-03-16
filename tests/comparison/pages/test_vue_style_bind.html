@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue style bind</title></head>
+<body>
+<div id="app1">
+  <div v-bind:style="{ color: 'red' }">Red text</div>
+</div>
+
+<div id="app2">
+  <div v-bind:style="myStyle">Styled text</div>
+</div>
+
+<div id="app3">
+  <div v-for="item in items" v-bind:style="{ background: item.color }">{{ item.name }}</div>
+</div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+console.error = function() {
+  for (var i = 0; i < arguments.length; i++) {
+    if (arguments[i] && arguments[i].message) console.log("CE: " + arguments[i].message);
+  }
+};
+
+// Test 1: inline style object
+try {
+  Vue.createApp({
+    data: function() { return {}; }
+  }).mount("#app1");
+  console.log("T1: " + document.getElementById("app1").textContent);
+} catch(e) { console.log("T1 FAIL: " + e.message); }
+
+// Test 2: style from data
+try {
+  Vue.createApp({
+    data: function() { return { myStyle: { color: 'blue', fontSize: '20px' } }; }
+  }).mount("#app2");
+  console.log("T2: " + document.getElementById("app2").textContent);
+} catch(e) { console.log("T2 FAIL: " + e.message); }
+
+// Test 3: v-for with v-bind:style
+try {
+  Vue.createApp({
+    data: function() { return { items: [{ name: "A", color: "#f00" }, { name: "B", color: "#0f0" }] }; }
+  }).mount("#app3");
+  console.log("T3: " + document.getElementById("app3").textContent);
+} catch(e) { console.log("T3 FAIL: " + e.message); }
+
+console.log("DONE");
+</script>
+</body>
+</html>

@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Preact 10 ESM - Simple</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: sans-serif; padding: 20px; background: #f5f5f5; }
+#status { padding: 12px 20px; font-size: 18px; font-weight: bold; color: white; border-radius: 6px; margin-bottom: 20px; }
+#status.pass { background: #22c55e; }
+#status.fail { background: #ef4444; }
+#status.pending { background: #a3a3a3; }
+#app { background: white; padding: 20px; border-radius: 8px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }
+#error { background: #fef2f2; color: #991b1b; padding: 16px; border-radius: 8px; margin-top: 12px; white-space: pre-wrap; font-family: monospace; font-size: 13px; display: none; }
+h1 { color: #673ab7; margin-bottom: 16px; font-size: 24px; }
+ul { list-style: disc; padding-left: 24px; }
+li { padding: 4px 0; font-size: 16px; color: #374151; }
+.info { color: #6b7280; margin-bottom: 12px; }
+</style>
+</head>
+<body>
+<div id="status" class="pending">PENDING - Loading Preact 10 via ESM...</div>
+<div id="app"></div>
+<div id="error"></div>
+
+<script type="module">
+try {
+  var preact = await import('https://esm.sh/preact@10');
+  var h = preact.h;
+  var render = preact.render;
+  var hooks = await import('https://esm.sh/preact@10/hooks');
+  var useState = hooks.useState;
+
+  var items = [
+    'Preact loaded via ES modules',
+    'Using esm.sh CDN',
+    'h() hyperscript works',
+    'render() works',
+    'useState hook available'
+  ];
+
+  function App() {
+    var state = useState(0);
+    var count = state[0];
+    var setCount = state[1];
+
+    return h('div', null,
+      h('h1', null, 'Preact 10 ESM - Simple Test'),
+      h('p', { class: 'info' }, 'Preact loaded successfully'),
+      h('p', { style: 'margin-bottom: 12px; font-size: 18px; color: #673ab7;' },
+        'Counter: ' + count
+      ),
+      h('button', {
+        onClick: function() { setCount(count + 1); },
+        style: 'padding: 8px 16px; font-size: 16px; border: 1px solid #d1d5db; border-radius: 6px; background: #f3e8ff; cursor: pointer; margin-bottom: 16px;'
+      }, 'Increment'),
+      h('ul', null,
+        items.map(function(item, i) {
+          return h('li', { key: i }, item);
+        })
+      )
+    );
+  }
+
+  render(h(App), document.getElementById('app'));
+
+  var status = document.getElementById('status');
+  status.textContent = 'PASS - Preact 10 rendered successfully';
+  status.className = 'pass';
+} catch (e) {
+  var status = document.getElementById('status');
+  status.textContent = 'FAIL - ' + e.message;
+  status.className = 'fail';
+  var errEl = document.getElementById('error');
+  errEl.style.display = 'block';
+  errEl.textContent = e.stack || e.message;
+}
+</script>
+</body>
+</html>

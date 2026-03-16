@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html><body>
+<div id="root">Loading...</div>
+<div id="status"></div>
+<script>
+var s = document.getElementById("status");
+var m = [];
+function l(msg) { m.push(msg); s.textContent = m.join(" | "); }
+
+var root = document.getElementById("root");
+
+// Test ownerDocument pattern (React uses this)
+var doc = root.ownerDocument;
+l("od=" + typeof doc);
+l("odCE=" + typeof doc.createElement);
+
+try {
+    var el = doc.createElement("span");
+    l("el=" + el.nodeName);
+} catch(e) {
+    l("CE_ERR=" + e.message);
+}
+
+// Test nextSibling
+l("ns=" + (root.nextSibling ? root.nextSibling.nodeName : "null"));
+
+// Test previousSibling
+l("ps=" + (root.previousSibling ? root.previousSibling.nodeName : "null"));
+
+// Test node.nodeType comparisons
+l("rootNT=" + root.nodeType);
+l("rootNT===1:" + (root.nodeType === 1));
+
+// Test hasOwnProperty on plain objects (React uses this a lot)
+var obj = {a: 1};
+l("objHOP=" + typeof obj.hasOwnProperty);
+l("objHOPa=" + obj.hasOwnProperty("a"));
+
+// Test on DOM nodes
+l("rootHOP=" + typeof root.hasOwnProperty);
+
+// Test Object.prototype.hasOwnProperty.call pattern
+l("OPHOPc=" + Object.prototype.hasOwnProperty.call(obj, "a"));
+try {
+    l("OPHOProot=" + Object.prototype.hasOwnProperty.call(root, "_reactRootContainer"));
+} catch(e) {
+    l("OPHOPerr=" + e.message);
+}
+
+// Test property assignment on DOM nodes (React stores internal data)
+try {
+    root.__reactInternalInstance = "test";
+    l("rII=" + root.__reactInternalInstance);
+} catch(e) {
+    l("rIIerr=" + e.message);
+}
+
+// Test Object.defineProperty on DOM nodes
+try {
+    Object.defineProperty(root, "__test", { value: 42, writable: true });
+    l("ODP=" + root.__test);
+} catch(e) {
+    l("ODPerr=" + e.message);
+}
+
+// Test Math.random (React uses for randomized prop names)
+l("MR=" + typeof Math.random);
+l("MRv=" + (typeof Math.random() === "number"));
+</script>
+</body></html>

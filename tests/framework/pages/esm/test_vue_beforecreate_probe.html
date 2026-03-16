@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Vue beforeCreate Probe</title></head>
+<body>
+<div id="app"></div>
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3.5.30');
+  var compDef = { render: function() { return Vue.h('div', 'probe'); } };
+  Object.defineProperty(compDef, 'beforeCreate', {
+    configurable: true,
+    enumerable: true,
+    get: function() {
+      console.log('GET beforeCreate');
+      return undefined;
+    }
+  });
+
+  var app = Vue.createApp(compDef);
+  console.log('created app');
+  try {
+    app.mount('#app');
+    console.log('mount ok');
+  } catch (e) {
+    console.log('mount error: ' + e.message);
+  }
+} catch (e) {
+  console.log('outer error: ' + e.message);
+}
+</script>
+</body></html>

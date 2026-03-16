@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Vue Instance Trace</title></head>
+<body>
+<div id="app"></div>
+<script>
+globalThis.__VUE_OPTIONS_API__ = false;
+globalThis.__VUE_PROD_DEVTOOLS__ = false;
+</script>
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3.5.30');
+  var ssrUtils = Vue.ssrUtils;
+  var container = document.getElementById('app');
+  
+  var compDef = {
+    setup: function() {
+      return function() {
+        return Vue.h('div', 'hello');
+      };
+    }
+  };
+  
+  var vnode = Vue.createVNode(compDef);
+  
+  // Create component instance
+  var instance = ssrUtils.createComponentInstance(vnode, null, null);
+  
+  // Wrap instance in a Proxy to trace property access
+  var traceProxy = new Proxy(instance, {
+    get: function(target, prop) {
+      var val = target[prop];
+      if (typeof val === 'undefined' && prop !== 'effect' && prop !== 'job' && prop !== 'next') {
+        console.log("instance GET undefined: " + String(prop));
+      }
+      return val;
+    }
+  });
+  
+  // Replace instance reference... but this won't work because the internal code
+  // uses the original instance object
+  
+  // Instead, let me check what properties are undefined before mount
+  var propsToCheck = ['effect', 'job', 'update', 'subTree', 'render', 'scope', 'proxy', 'ctx', 'type', 'vnode', 'parent', 'root', 'appContext', 'isMounted'];
+  for (var i = 0; i < propsToCheck.length; i++) {
+    var p = propsToCheck[i];
+    console.log("  " + p + ": " + typeof instance[p]);
+  }
+  
+  // Setup
+  ssrUtils.setupComponent(instance);
+  console.log("After setup:");
+  for (var i = 0; i < propsToCheck.length; i++) {
+    var p = propsToCheck[i];
+    console.log("  " + p + ": " + typeof instance[p]);
+  }
+  
+  // Now the render should work since all properties are set
+  // But the actual renderer creates its own instance...
+  
+  // Let me try render with the vnode
+  console.log("Attempting render...");
+  Vue.render(vnode, container);
+  console.log("Rendered: " + container.textContent);
+  
+  console.log("PASS");
+} catch (e) {
+  console.log("ERROR: " + e.message);
+}
+</script>
+</body></html>

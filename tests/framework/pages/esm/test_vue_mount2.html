@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Vue Mount Debug</title></head>
+<body>
+<div id="app"></div>
+<div id="status">PENDING</div>
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3.5.30');
+  console.log("Vue " + Vue.version);
+  
+  // Test createVNode first
+  var vnode = Vue.createVNode({
+    render: function() { return null; }
+  });
+  console.log("createVNode type: " + typeof vnode);
+  console.log("vnode.type: " + typeof vnode.type);
+  console.log("vnode.shapeFlag: " + vnode.shapeFlag);
+  
+  // Test render directly
+  var container = document.getElementById('app');
+  console.log("container: " + typeof container);
+  console.log("container.tagName: " + container.tagName);
+  
+  Vue.render(vnode, container);
+  console.log("render completed");
+  
+  document.getElementById('status').textContent = 'PASS';
+} catch (e) {
+  console.log("ERROR at render: " + e.message);
+  document.getElementById('status').textContent = 'FAIL - ' + e.message;
+}
+</script>
+</body></html>

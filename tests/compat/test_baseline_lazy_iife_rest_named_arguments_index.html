@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8">
+<script>
+(function () {
+  console.log("pre-rest-named-arguments-index");
+  function inner(...arguments) {
+    return arguments[0];
+  }
+  console.log("rest-named-arguments-index=" + inner(1, 2, 3));
+  console.log("post-rest-named-arguments-index");
+})();
+</script>

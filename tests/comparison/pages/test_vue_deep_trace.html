@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue deep trace</title></head>
+<body>
+<div id="app"></div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+console.log("Vue " + Vue.version);
+
+console.error = function() {
+  for (var i = 0; i < arguments.length; i++) {
+    if (arguments[i] && arguments[i].message) console.log("CE: " + arguments[i].message);
+  }
+};
+
+// Wrap new Function to trace calls + results + subsequent ()
+var RealFunc = Function;
+Function = function() {
+  var args = [];
+  for (var i = 0; i < arguments.length; i++) args.push(arguments[i]);
+  var body = args[args.length - 1] || "";
+
+  if (typeof body === 'string' && body.indexOf('_Vue') >= 0) {
+    console.log("NF: creating function, body len=" + body.length);
+    var fn = RealFunc.apply(this, args);
+    console.log("NF: fn type=" + typeof fn);
+
+    // Wrap the returned function to trace when IT gets called
+    var wrappedFn = function() {
+      console.log("NF-CALL: calling the new Function result with " + arguments.length + " args");
+      var result = fn.apply(this, arguments);
+      console.log("NF-CALL: result type=" + typeof result);
+      if (typeof result === 'function') {
+        console.log("NF-CALL: result is render fn, name=" + result.name);
+        // Wrap the render function to trace when IT gets called
+        var origRender = result;
+        var wrappedRender = function(_ctx, _cache) {
+          console.log("RENDER: called with _ctx keys=" + (typeof _ctx === 'object' && _ctx !== null ? Object.keys(_ctx).slice(0,5).join(",") : String(_ctx)));
+          try {
+            var vnode = origRender.apply(this, arguments);
+            console.log("RENDER: returned vnode type=" + typeof vnode + " isVNode=" + (vnode && vnode.__v_isVNode));
+            return vnode;
+          } catch(e) {
+            console.log("RENDER ERROR: " + e.message);
+            throw e;
+          }
+        };
+        wrappedRender._rc = true;
+        wrappedRender.name = origRender.name;
+        return wrappedRender;
+      }
+      return result;
+    };
+    return wrappedFn;
+  }
+  return RealFunc.apply(this, args);
+};
+Function.prototype = RealFunc.prototype;
+
+try {
+  Vue.createApp({
+    template: "<div><span v-for='item in items'>{{item}}</span></div>",
+    data: function() { return { items: ["A","B","C"] }; }
+  }).mount("#app");
+  console.log("RESULT: " + document.getElementById("app").textContent);
+} catch(e) {
+  console.log("MOUNT FAIL: " + e.message);
+}
+
+Function = RealFunc;
+console.log("DONE");
+</script>
+</body>
+</html>

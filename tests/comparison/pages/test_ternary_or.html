@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html>
+<head><title>Ternary OR chain test</title></head>
+<body>
+<script>
+// Exact reproduction of Vue's stateText pattern
+function TestTokenizer() {
+  this.inVPre = false;
+  this.delimiterOpen = new Uint8Array([123, 123]);
+  this.delimiterClose = new Uint8Array([125, 125]);
+  this.state = 1;
+  this.delimiterIndex = -1;
+  this.index = 0;
+  this.sectionStart = 0;
+  this.buffer = "";
+  this.baseState = 1;
+  this.inRCDATA = false;
+  this.newlines = [];
+  this.mode = 1;
+  this.cbs = {
+    ontext: function(s, e) {},
+    onopentagname: function(s, e) {},
+    onclosetag: function(s, e) {},
+    onopentagend: function(e) {},
+    onattribname: function(s, e) {},
+    onattribdata: function(s, e) {},
+    onattribend: function(q, e) {},
+    oninterpolation: function(s, e) {}
+  };
+}
+
+TestTokenizer.prototype.stateText = function(e) {
+  60===e?(this.index>this.sectionStart&&this.cbs.ontext(this.sectionStart,this.index),this.state=5,this.sectionStart=this.index):this.inVPre||e!==this.delimiterOpen[0]||(this.state=2,this.delimiterIndex=0,this.stateInterpolationOpen(e));
+};
+
+TestTokenizer.prototype.stateInterpolationOpen = function(e) {
+  if(e===this.delimiterOpen[this.delimiterIndex])
+    if(this.delimiterIndex===this.delimiterOpen.length-1){
+      var idx=this.index+1-this.delimiterOpen.length;
+      idx>this.sectionStart&&this.cbs.ontext(this.sectionStart,idx);
+      this.cbs.oninterpolation(idx,this.index+1);
+      this.state=3;
+    } else this.delimiterIndex++;
+  else this.state=1,this.stateText(e);
+};
+
+TestTokenizer.prototype.stateInterpolation = function(e) {
+  e===this.delimiterClose[0]&&(this.state=4,this.delimiterIndex=0,this.stateInterpolationClose(e));
+};
+
+TestTokenizer.prototype.stateInterpolationClose = function(e) {
+  e===this.delimiterClose[this.delimiterIndex]
+    ?this.delimiterIndex===this.delimiterClose.length-1?(this.cbs.oninterpolation(this.sectionStart,this.index+1),this.state=1,this.sectionStart=this.index+1)
+    :this.delimiterIndex++
+    :(this.state=3,this.stateInterpolation(e));
+};
+
+// Tag parsing states (simplified)
+TestTokenizer.prototype.stateBeforeTagName = function(e) {
+  if (e >= 97 && e <= 122 || e >= 65 && e <= 90) {
+    this.sectionStart = this.index;
+    this.state = 6;
+  } else if (e === 47) {
+    this.state = 8;
+  } else {
+    this.state = 1;
+    this.stateText(e);
+  }
+};
+
+TestTokenizer.prototype.stateInTagName = function(e) {
+  if (e === 62 || e === 47 || e === 32 || e === 10 || e === 9 || e === 12) {
+    this.cbs.onopentagname(this.sectionStart, this.index);
+    this.sectionStart = -1;
+    this.state = 11;
+    if (e === 62) {
+      this.cbs.onopentagend(this.index);
+      this.state = 1;
+      this.sectionStart = this.index + 1;
+    }
+  }
+};
+
+TestTokenizer.prototype.stateBeforeClosingTagName = function(e) {
+  if (e >= 97 && e <= 122 || e >= 65 && e <= 90) {
+    this.state = 9;
+    this.sectionStart = this.index;
+  }
+};
+
+TestTokenizer.prototype.stateInClosingTagName = function(e) {
+  if (e === 62 || e === 32 || e === 10) {
+    this.cbs.onclosetag(this.sectionStart, this.index);
+    this.sectionStart = -1;
+    this.state = 1;
+    this.sectionStart = this.index + 1;
+  }
+};
+
+TestTokenizer.prototype.stateBeforeAttrName = function(e) {
+  if (e === 62) {
+    this.cbs.onopentagend(this.index);
+    this.state = 1;
+    this.sectionStart = this.index + 1;
+  } else if (e === 47) {
+    this.state = 7;
+  } else if (e !== 32 && e !== 10 && e !== 9) {
+    this.sectionStart = this.index;
+    this.state = 13;
+  }
+};
+
+TestTokenizer.prototype.stateInAttrName = function(e) {
+  if (e === 61 || e === 62 || e === 47 || e === 32 || e === 10) {
+    this.cbs.onattribname(this.sectionStart, this.index);
+    this.sectionStart = this.index;
+    this.state = 17;
+    this.stateAfterAttrName(e);
+  }
+};
+
+TestTokenizer.prototype.stateAfterAttrName = function(e) {
+  if (e === 61) {
+    this.state = 18;
+  } else if (e === 62) {
+    this.cbs.onopentagend(this.index);
+    this.state = 1;
+    this.sectionStart = this.index + 1;
+  } else if (e === 47) {
+    this.state = 7;
+  } else if (e !== 32 && e !== 10) {
+    this.sectionStart = this.index;
+    this.state = 13;
+  }
+};
+
+TestTokenizer.prototype.stateBeforeAttrValue = function(e) {
+  if (e === 34) {
+    this.state = 19;
+    this.sectionStart = this.index + 1;
+  } else if (e === 39) {
+    this.state = 20;
+    this.sectionStart = this.index + 1;
+  }
+};
+
+TestTokenizer.prototype.stateInAttrValueDQ = function(e) {
+  if (e === 34) {
+    this.cbs.onattribdata(this.sectionStart, this.index);
+    this.sectionStart = -1;
+    this.cbs.onattribend(3, this.index + 1);
+    this.state = 11;
+  }
+};
+
+TestTokenizer.prototype.stateInSelfClosingTag = function(e) {
+  if (e === 62) {
+    this.cbs.onopentagend(this.index);
+    this.state = 1;
+    this.sectionStart = this.index + 1;
+  }
+};
+
+TestTokenizer.prototype.parse = function(template) {
+  this.buffer = template;
+  this.index = 0;
+  this.state = 1;
+  this.sectionStart = 0;
+
+  for (; this.index < this.buffer.length; ) {
+    var e = this.buffer.charCodeAt(this.index);
+    switch (this.state) {
+      case 1: this.stateText(e); break;
+      case 2: this.stateInterpolationOpen(e); break;
+      case 3: this.stateInterpolation(e); break;
+      case 4: this.stateInterpolationClose(e); break;
+      case 5: this.stateBeforeTagName(e); break;
+      case 6: this.stateInTagName(e); break;
+      case 7: this.stateInSelfClosingTag(e); break;
+      case 8: this.stateBeforeClosingTagName(e); break;
+      case 9: this.stateInClosingTagName(e); break;
+      case 11: this.stateBeforeAttrName(e); break;
+      case 13: this.stateInAttrName(e); break;
+      case 17: this.stateAfterAttrName(e); break;
+      case 18: this.stateBeforeAttrValue(e); break;
+      case 19: this.stateInAttrValueDQ(e); break;
+    }
+    this.index++;
+  }
+};
+
+// Test with the broken template
+var tok = new TestTokenizer();
+var interpCount = 0;
+tok.cbs.oninterpolation = function(s, e) {
+  interpCount++;
+  console.log("INTERP at " + s + "-" + e);
+};
+
+var tmpl = '<div class="d1"><div class="d2"><div class="d3"><table><tbody><tr v-for="o in items"><td><span>{{ o.status }}</span></td></tr></tbody></table></div></div></div>';
+console.log("TEMPLATE LEN: " + tmpl.length);
+tok.parse(tmpl);
+console.log("INTERP_COUNT: " + interpCount);
+console.log("PASS: " + (interpCount > 0));
+</script>
+</body>
+</html>

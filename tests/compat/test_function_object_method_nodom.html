@@ -1,0 +1,37 @@
+<!doctype html>
+<html>
+<body>
+<script>
+var mydp = function(obj, key, desc) {
+  var getter = desc.get;
+  var setter = desc.set;
+  var flags = 0;
+  var e = desc.enumerable;
+  var c = desc.configurable;
+  if (e) flags = flags + 2;
+  if (c) flags = flags + 4;
+  if (getter !== undefined) {
+    $obj_set_prop(obj, key, getter);
+    $obj_set_prop(obj, "__get_" + key, getter);
+    flags = flags + 8;
+  } else {
+    $obj_set_prop(obj, key, undefined);
+  }
+  if (setter !== undefined) {
+    flags = flags + 16;
+    $obj_set_prop(obj, "__set_" + key, setter);
+  }
+  $obj_set_prop_flags(obj, key, flags);
+  return obj;
+};
+var F = function() {};
+F.m = mydp;
+F.m(window, "Polymer", {
+  get: function() { return 1; },
+  set: function(v) { window.__poly = v; },
+  configurable: true,
+  enumerable: true
+});
+</script>
+</body>
+</html>

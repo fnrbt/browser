@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>jQuery 3 - Simple</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: sans-serif; padding: 20px; background: #f5f5f5; }
+h1 { color: #333; margin-bottom: 10px; }
+h2 { color: #0769ad; margin-bottom: 8px; }
+p { color: #555; margin-bottom: 8px; }
+.status { font-weight: bold; font-size: 18px; margin-top: 20px; padding: 10px; border-radius: 4px; }
+.ok { background: #d4edda; color: #155724; }
+.fail { background: #f8d7da; color: #721c24; }
+.error-box { background: #f8d7da; color: #721c24; padding: 10px; margin: 10px 0; border-radius: 4px; white-space: pre-wrap; }
+.section { background: white; padding: 12px; margin: 8px 0; border-radius: 4px; border: 1px solid #ddd; }
+.highlight { color: #0769ad; font-weight: bold; }
+.active { background: #e3f2fd; padding: 4px 8px; border-radius: 4px; }
+.special { border: 2px solid #0769ad; padding: 8px; margin: 4px 0; border-radius: 4px; }
+.hidden-class { display: none; }
+</style>
+</head>
+<body>
+<h1>jQuery 3 - Simple Test</h1>
+
+<div class="section" id="selection-section">
+  <h2>DOM Selection</h2>
+  <p id="para-1">First paragraph</p>
+  <p id="para-2">Second paragraph</p>
+  <p id="para-3" class="target-para">Third paragraph (has class)</p>
+  <div id="nested-container">
+    <span class="inner-span">Span 1</span>
+    <span class="inner-span">Span 2</span>
+    <span class="inner-span">Span 3</span>
+  </div>
+</div>
+
+<div class="section" id="text-section">
+  <h2>Text Manipulation</h2>
+  <p id="text-target">Original text</p>
+  <p id="html-target">Original <strong>HTML</strong></p>
+  <div id="append-target">Base content</div>
+  <div id="prepend-target">End content</div>
+</div>
+
+<div class="section" id="class-section">
+  <h2>addClass / removeClass</h2>
+  <p id="class-target-1">Will get highlight class</p>
+  <p id="class-target-2" class="active">Will lose active class</p>
+  <p id="class-target-3">Will get special class</p>
+  <p id="toggle-target" class="highlight">Toggle highlight</p>
+</div>
+
+<div class="section" id="attr-section">
+  <h2>Attribute Manipulation</h2>
+  <a id="link-target" href="https://example.com">Original link</a>
+  <input id="input-target" type="text" value="original" />
+  <div id="data-target" data-info="initial">Data attribute element</div>
+</div>
+
+<div id="status"></div>
+
+<script src="https://unpkg.com/jquery@3/dist/jquery.min.js"></script>
+<script>
+(function() {
+  var checks = [];
+  var statusEl = document.getElementById('status');
+
+  function setStatus(ok, msg) {
+    statusEl.innerHTML = '<div class="status ' + (ok ? 'ok' : 'fail') + '">Status: ' + (ok ? 'OK' : 'FAIL') + ' - ' + msg + '</div>';
+  }
+
+  try {
+    checks.push({ name: 'jQuery loaded', pass: typeof jQuery !== 'undefined' });
+    checks.push({ name: '$ alias exists', pass: typeof $ !== 'undefined' });
+    checks.push({ name: 'jQuery version 3.x', pass: jQuery.fn.jquery.indexOf('3.') === 0 });
+
+    // DOM Selection
+    checks.push({ name: 'Select by ID', pass: $('#para-1').length === 1 });
+    checks.push({ name: 'Select by class', pass: $('.target-para').length === 1 });
+    checks.push({ name: 'Select multiple spans', pass: $('.inner-span').length === 3 });
+    checks.push({ name: 'Select nested', pass: $('#nested-container .inner-span').length === 3 });
+    checks.push({ name: 'Select all paragraphs in section', pass: $('#selection-section p').length === 3 });
+
+    // Text manipulation
+    $('#text-target').text('jQuery modified text');
+    checks.push({ name: 'text() setter', pass: $('#text-target').text() === 'jQuery modified text' });
+
+    $('#html-target').html('New <em>HTML</em> content');
+    checks.push({ name: 'html() setter', pass: $('#html-target').html().indexOf('<em>HTML</em>') !== -1 });
+
+    $('#append-target').append(' + appended');
+    checks.push({ name: 'append()', pass: $('#append-target').text().indexOf('appended') !== -1 });
+
+    $('#prepend-target').prepend('Prepended + ');
+    checks.push({ name: 'prepend()', pass: $('#prepend-target').text().indexOf('Prepended') !== -1 });
+
+    // addClass / removeClass
+    $('#class-target-1').addClass('highlight');
+    checks.push({ name: 'addClass highlight', pass: $('#class-target-1').hasClass('highlight') });
+
+    $('#class-target-2').removeClass('active');
+    checks.push({ name: 'removeClass active', pass: !$('#class-target-2').hasClass('active') });
+
+    $('#class-target-3').addClass('special');
+    checks.push({ name: 'addClass special', pass: $('#class-target-3').hasClass('special') });
+
+    $('#toggle-target').toggleClass('highlight');
+    checks.push({ name: 'toggleClass removes', pass: !$('#toggle-target').hasClass('highlight') });
+
+    $('#toggle-target').toggleClass('highlight');
+    checks.push({ name: 'toggleClass adds back', pass: $('#toggle-target').hasClass('highlight') });
+
+    // Attribute manipulation
+    $('#link-target').attr('href', 'https://jquery.com');
+    checks.push({ name: 'attr() set href', pass: $('#link-target').attr('href') === 'https://jquery.com' });
+
+    $('#input-target').val('jQuery value');
+    checks.push({ name: 'val() setter', pass: $('#input-target').val() === 'jQuery value' });
+
+    $('#data-target').data('info', 'modified');
+    checks.push({ name: 'data() setter', pass: $('#data-target').data('info') === 'modified' });
+
+    // CSS manipulation
+    $('#para-1').css('color', 'blue');
+    checks.push({ name: 'css() setter', pass: $('#para-1').css('color') === 'blue' || $('#para-1')[0].style.color === 'blue' });
+
+    // Result summary
+    var allPass = checks.every(function(c) { return c.pass; });
+    var failed = checks.filter(function(c) { return !c.pass; });
+    var summary = 'Passed ' + (checks.length - failed.length) + '/' + checks.length;
+    if (failed.length > 0) {
+      summary += ' | Failed: ' + failed.map(function(c) { return c.name; }).join(', ');
+    }
+    setStatus(allPass, summary);
+
+  } catch (err) {
+    statusEl.innerHTML = '<div class="error-box">Error: ' + err.message + '\n' + (err.stack || '') + '</div>';
+    setStatus(false, 'Exception: ' + err.message);
+  }
+})();
+</script>
+</body>
+</html>

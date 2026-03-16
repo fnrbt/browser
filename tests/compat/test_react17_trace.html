@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html><body>
+<div id="status"></div>
+<script>
+var s = document.getElementById("status");
+var m = [];
+function l(msg) { m.push(msg); s.textContent = m.join(" | "); }
+l("start");
+</script>
+<script src="https://unpkg.com/react@17/umd/react.production.min.js"></script>
+<script>
+l("postReact=" + typeof React);
+l("gT.RD_before=" + typeof globalThis.ReactDOM);
+</script>
+<script src="https://unpkg.com/react-dom@17/umd/react-dom.production.min.js"></script>
+<script>
+l("postRD=" + typeof ReactDOM);
+l("gT.RD=" + typeof globalThis.ReactDOM);
+
+// Check if ReactDOM properties exist
+if (typeof ReactDOM === "object" && ReactDOM !== null) {
+    l("render=" + typeof ReactDOM.render);
+    l("version=" + ReactDOM.version);
+} else {
+    l("RD_raw=" + String(ReactDOM));
+
+    // Check if the factory ran at all — look for __SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED
+    l("SI=" + typeof globalThis.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED);
+
+    // Check all globalThis properties that look react-like
+    var keys = Object.keys(globalThis);
+    var reactKeys = [];
+    for (var i = 0; i < keys.length; i++) {
+        if (keys[i].indexOf("React") >= 0 || keys[i].indexOf("react") >= 0) {
+            reactKeys.push(keys[i] + ":" + typeof globalThis[keys[i]]);
+        }
+    }
+    l("reactKeys=" + reactKeys.join(","));
+}
+</script>
+</body></html>

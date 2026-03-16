@@ -1,0 +1,344 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Vanilla News Reader</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #f6f8fa; color: #24292f; }
+
+.topbar {
+    background: #24292f;
+    color: white;
+    padding: 10px 20px;
+    display: flex;
+    align-items: center;
+    gap: 20px;
+}
+.topbar .logo { font-weight: bold; font-size: 18px; }
+.topbar .search {
+    flex: 1;
+    max-width: 400px;
+    padding: 6px 12px;
+    border: 1px solid #444;
+    border-radius: 6px;
+    background: #0d1117;
+    color: white;
+    font-size: 14px;
+}
+.topbar .user-info { font-size: 14px; color: #8b949e; }
+
+.layout {
+    display: flex;
+    max-width: 1200px;
+    margin: 0 auto;
+    gap: 24px;
+    padding: 24px 20px;
+}
+
+.sidebar {
+    width: 240px;
+    flex-shrink: 0;
+}
+.sidebar-section {
+    background: white;
+    border: 1px solid #d0d7de;
+    border-radius: 6px;
+    margin-bottom: 16px;
+    overflow: hidden;
+}
+.sidebar-title {
+    padding: 12px 16px;
+    font-weight: 600;
+    font-size: 14px;
+    border-bottom: 1px solid #d0d7de;
+    background: #f6f8fa;
+}
+.sidebar-list { list-style: none; }
+.sidebar-list li {
+    padding: 8px 16px;
+    font-size: 13px;
+    border-bottom: 1px solid #f0f0f0;
+    cursor: pointer;
+}
+.sidebar-list li:last-child { border-bottom: none; }
+.sidebar-list li.active { background: #ddf4ff; color: #0969da; font-weight: 500; }
+
+.main-content { flex: 1; min-width: 0; }
+
+.article-card {
+    background: white;
+    border: 1px solid #d0d7de;
+    border-radius: 6px;
+    padding: 16px 20px;
+    margin-bottom: 12px;
+}
+.article-card:hover { border-color: #0969da; }
+.article-meta {
+    display: flex;
+    gap: 12px;
+    font-size: 12px;
+    color: #656d76;
+    margin-bottom: 8px;
+}
+.article-meta .tag {
+    background: #ddf4ff;
+    color: #0969da;
+    padding: 1px 6px;
+    border-radius: 9999px;
+    font-size: 11px;
+    font-weight: 500;
+}
+.article-title {
+    font-size: 18px;
+    font-weight: 600;
+    color: #24292f;
+    margin-bottom: 6px;
+    line-height: 1.4;
+}
+.article-excerpt {
+    font-size: 14px;
+    color: #656d76;
+    line-height: 1.5;
+    margin-bottom: 10px;
+}
+.article-footer {
+    display: flex;
+    gap: 16px;
+    font-size: 12px;
+    color: #656d76;
+}
+.article-footer span { display: flex; align-items: center; gap: 4px; }
+
+.right-panel { width: 280px; flex-shrink: 0; }
+.trending-card {
+    background: white;
+    border: 1px solid #d0d7de;
+    border-radius: 6px;
+    margin-bottom: 16px;
+    overflow: hidden;
+}
+.trending-title {
+    padding: 12px 16px;
+    font-weight: 600;
+    font-size: 14px;
+    border-bottom: 1px solid #d0d7de;
+    background: #f6f8fa;
+}
+.trending-item {
+    padding: 10px 16px;
+    border-bottom: 1px solid #f0f0f0;
+}
+.trending-item:last-child { border-bottom: none; }
+.trending-item .rank { font-size: 12px; color: #0969da; font-weight: 600; }
+.trending-item .title { font-size: 13px; font-weight: 500; margin-top: 2px; }
+.trending-item .stats { font-size: 11px; color: #656d76; margin-top: 2px; }
+
+.weather-card {
+    background: linear-gradient(135deg, #667eea, #764ba2);
+    color: white;
+    border-radius: 6px;
+    padding: 20px;
+}
+.weather-temp { font-size: 36px; font-weight: 200; }
+.weather-desc { font-size: 14px; opacity: 0.8; margin-top: 4px; }
+.weather-details {
+    display: flex;
+    justify-content: space-between;
+    margin-top: 16px;
+    font-size: 12px;
+    opacity: 0.8;
+}
+
+.pagination {
+    display: flex;
+    justify-content: center;
+    gap: 4px;
+    margin-top: 20px;
+}
+.pagination button {
+    padding: 6px 12px;
+    border: 1px solid #d0d7de;
+    border-radius: 6px;
+    background: white;
+    font-size: 13px;
+    cursor: pointer;
+}
+.pagination button.active {
+    background: #0969da;
+    color: white;
+    border-color: #0969da;
+}
+</style>
+</head>
+<body>
+<div class="topbar">
+    <span class="logo">TechNews</span>
+    <input class="search" type="text" placeholder="Search articles...">
+    <span class="user-info">Welcome, User</span>
+</div>
+<div class="layout">
+    <div class="sidebar">
+        <div class="sidebar-section">
+            <div class="sidebar-title">Categories</div>
+            <ul class="sidebar-list" id="categories"></ul>
+        </div>
+        <div class="sidebar-section">
+            <div class="sidebar-title">Tags</div>
+            <ul class="sidebar-list" id="tags"></ul>
+        </div>
+    </div>
+    <div class="main-content" id="articles"></div>
+    <div class="right-panel">
+        <div class="trending-card">
+            <div class="trending-title">Trending</div>
+            <div id="trending"></div>
+        </div>
+        <div class="weather-card">
+            <div class="weather-temp">72°</div>
+            <div class="weather-desc">Partly Cloudy</div>
+            <div class="weather-details">
+                <span>Wind: 12mph</span>
+                <span>Humidity: 45%</span>
+                <span>UV: 6</span>
+            </div>
+        </div>
+    </div>
+</div>
+
+<script>
+var categories = [
+    {name: "All", active: true},
+    {name: "JavaScript", active: false},
+    {name: "Rust", active: false},
+    {name: "Systems", active: false},
+    {name: "Web", active: false},
+    {name: "AI/ML", active: false}
+];
+
+var tags = ["browser", "compiler", "performance", "security", "open-source", "tutorial", "deep-dive"];
+
+var articles = [
+    {
+        title: "Building a Browser Engine from Scratch in F#",
+        excerpt: "A deep dive into implementing a complete browser engine with JIT-compiled JavaScript, CSS layout, and DOM rendering. We cover the architecture decisions, NaN-boxing, shape-based property caching, and more.",
+        author: "Dave",
+        time: "2 hours ago",
+        comments: 127,
+        points: 342,
+        tag: "Systems",
+        category: "Systems"
+    },
+    {
+        title: "Understanding V8's Inline Caches and Hidden Classes",
+        excerpt: "How V8 optimizes property access through inline caches and hidden classes (shapes). Learn about monomorphic, polymorphic, and megamorphic access patterns.",
+        author: "mraleph",
+        time: "5 hours ago",
+        comments: 89,
+        points: 256,
+        tag: "JavaScript",
+        category: "JavaScript"
+    },
+    {
+        title: "Rust's Borrow Checker: Zero-Cost Abstractions Explained",
+        excerpt: "Diving deep into how Rust's ownership system eliminates memory safety bugs at compile time without runtime overhead. Includes benchmark comparisons with C++.",
+        author: "fasterthanlime",
+        time: "8 hours ago",
+        comments: 203,
+        points: 489,
+        tag: "Rust",
+        category: "Rust"
+    },
+    {
+        title: "CSS Grid vs Flexbox: When to Use Which",
+        excerpt: "A practical guide to choosing between CSS Grid and Flexbox for modern web layouts. Includes real-world examples and performance considerations.",
+        author: "cssmaster",
+        time: "12 hours ago",
+        comments: 45,
+        points: 134,
+        tag: "Web",
+        category: "Web"
+    },
+    {
+        title: "The State of WebAssembly in 2026",
+        excerpt: "WASM has come a long way. Component model, WASI preview 3, garbage collection, and threading are reshaping what's possible in the browser and beyond.",
+        author: "syrus",
+        time: "1 day ago",
+        comments: 167,
+        points: 398,
+        tag: "Web",
+        category: "Web"
+    },
+    {
+        title: "Implementing a JIT Compiler: Lessons Learned",
+        excerpt: "From baseline to optimizing: practical lessons from building a JavaScript JIT compiler. Covers register allocation, inline caching, and deoptimization.",
+        author: "engine_dev",
+        time: "1 day ago",
+        comments: 78,
+        points: 267,
+        tag: "Systems",
+        category: "Systems"
+    }
+];
+
+var trending = [
+    {rank: 1, title: "GPT-5 Released with 10M Token Context", views: "45.2K", comments: 892},
+    {rank: 2, title: "Linux 7.0 Kernel Ships with Rust Drivers", views: "32.1K", comments: 567},
+    {rank: 3, title: "Firefox Market Share Hits 20% Again", views: "28.9K", comments: 445},
+    {rank: 4, title: "GitHub Copilot X Now Free for OSS", views: "21.4K", comments: 334},
+    {rank: 5, title: "TypeScript 6.0: Pattern Matching Added", views: "19.8K", comments: 289}
+];
+
+// Render categories
+var catEl = document.getElementById("categories");
+for (var i = 0; i < categories.length; i++) {
+    var li = document.createElement("li");
+    li.textContent = categories[i].name;
+    if (categories[i].active) li.className = "active";
+    catEl.appendChild(li);
+}
+
+// Render tags
+var tagEl = document.getElementById("tags");
+for (var i = 0; i < tags.length; i++) {
+    var li = document.createElement("li");
+    li.textContent = "#" + tags[i];
+    tagEl.appendChild(li);
+}
+
+// Render articles
+var artEl = document.getElementById("articles");
+for (var i = 0; i < articles.length; i++) {
+    var a = articles[i];
+    var card = document.createElement("div");
+    card.className = "article-card";
+    card.innerHTML = '<div class="article-meta"><span class="tag">' + a.tag + '</span><span>' + a.author + '</span><span>' + a.time + '</span></div>' +
+        '<div class="article-title">' + a.title + '</div>' +
+        '<div class="article-excerpt">' + a.excerpt + '</div>' +
+        '<div class="article-footer"><span>' + a.points + ' points</span><span>' + a.comments + ' comments</span></div>';
+    artEl.appendChild(card);
+}
+
+// Pagination
+var pagDiv = document.createElement("div");
+pagDiv.className = "pagination";
+for (var i = 1; i <= 5; i++) {
+    var btn = document.createElement("button");
+    btn.textContent = i;
+    if (i === 1) btn.className = "active";
+    pagDiv.appendChild(btn);
+}
+artEl.appendChild(pagDiv);
+
+// Render trending
+var trendEl = document.getElementById("trending");
+for (var i = 0; i < trending.length; i++) {
+    var t = trending[i];
+    var div = document.createElement("div");
+    div.className = "trending-item";
+    div.innerHTML = '<div class="rank">#' + t.rank + '</div><div class="title">' + t.title + '</div><div class="stats">' + t.views + ' views · ' + t.comments + ' comments</div>';
+    trendEl.appendChild(div);
+}
+</script>
+</body>
+</html>

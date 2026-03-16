@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html>
+<head><title>IndexedDB Test</title></head>
+<body>
+<h1>IndexedDB Test</h1>
+<script>
+console.log("Starting IndexedDB test...");
+
+var req = indexedDB.open("testdb", 1);
+console.log("open() returned request: " + (req ? "yes" : "no"));
+
+req.onupgradeneeded = function(e) {
+  console.log("onupgradeneeded fired, oldVersion=" + e.oldVersion + " newVersion=" + e.newVersion);
+  var db = e.target.result;
+  var store = db.createObjectStore("items", { keyPath: "id" });
+  console.log("Created object store: " + store.name);
+};
+
+req.onsuccess = function(e) {
+  console.log("onsuccess fired");
+  var db = e.target.result;
+  console.log("Database name: " + db.name);
+
+  var tx = db.transaction(["items"], "readwrite");
+  console.log("Created transaction, mode: " + tx.mode);
+
+  var store = tx.objectStore("items");
+  console.log("Got object store: " + store.name);
+
+  var putReq = store.put({ id: 1, name: "hello", value: 42 });
+  console.log("put() returned request: " + (putReq ? "yes" : "no"));
+
+  putReq.onsuccess = function(ev) {
+    console.log("put onsuccess fired, result: " + ev.target.result);
+  };
+
+  var putReq2 = store.put({ id: 2, name: "world", value: 99 });
+
+  var getReq = store.get(1);
+  getReq.onsuccess = function(ev) {
+    var result = ev.target.result;
+    if (result) {
+      console.log("get(1) result: name=" + result.name + " value=" + result.value);
+    } else {
+      console.log("get(1) result: undefined");
+    }
+  };
+
+  var countReq = store.count();
+  countReq.onsuccess = function(ev) {
+    console.log("count result: " + ev.target.result);
+  };
+
+  console.log("All IDB operations issued");
+};
+
+req.onerror = function(e) {
+  console.log("onerror fired");
+};
+
+console.log("Script end - callbacks should fire after this");
+</script>
+</body>
+</html>

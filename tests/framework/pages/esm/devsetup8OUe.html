@@ -1,0 +1,9 @@
+<!DOCTYPE html><html><body><div id='app'></div><script>
+globalThis.__VUE_OPTIONS_API__ = true; globalThis.__VUE_PROD_DEVTOOLS__ = false; globalThis.__VUE_PROD_HYDRATION_MISMATCH_DETAILS__ = false;
+</script><script type='module'>
+try {
+  var Vue = await import('https://esm.sh/vue@3.5.30?dev');
+  var compDef = { setup: function(){ return function(){ return Vue.h('div','from setup'); }; } };
+  try { Vue.render(Vue.createVNode(compDef), document.getElementById('app')); console.log('OK '+document.getElementById('app').textContent); } catch(e){ console.log('ERR '+e.message); }
+} catch(e){ console.log('OUTER '+e.message); }
+</script></body></html>

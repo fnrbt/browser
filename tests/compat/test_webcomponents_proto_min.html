@@ -1,0 +1,60 @@
+<!doctype html>
+<html>
+<body>
+  <div id="out">start</div>
+  <script>
+    (function() {
+      var out = document.getElementById('out');
+      function set(msg) { out.textContent = msg; console.log(msg); }
+      try {
+        var y = window.customElements || {};
+        function C(a) { this.ha = new Map; this.H = a; }
+        function Dc() { this.W = []; this.ya = []; }
+        function Zf() { return 1; }
+        function vf() {}
+        function J(proto, src, prefix) {
+          if (!proto) throw new Error('no proto');
+          return typeof proto + ',' + typeof src + ',' + prefix;
+        }
+
+        function Yc() {
+          var a = new Dc;
+          window.CustomElementRegistry = C;
+          a = new C(a);
+          document.__CE_registry = a;
+          Object.defineProperty(window, "customElements", {
+            configurable: true,
+            enumerable: true,
+            value: a
+          });
+        }
+
+        if (!(y && !y.forcePolyfill && typeof y.define === "function")) {
+          Yc();
+        }
+
+        window.customElements.define = Zf;
+        Object.defineProperty(window.CustomElementRegistry.prototype, "define", {
+          value: Zf,
+          configurable: true
+        });
+
+        var frag = document.createDocumentFragment();
+        frag.__proto__ = ShadowRoot.prototype;
+        J(Window.prototype, {}, "__shady_");
+
+        set(
+          "ok:" +
+          typeof window.CustomElementRegistry + "," +
+          typeof window.CustomElementRegistry.prototype + "," +
+          typeof window.customElements.define + "," +
+          typeof ShadowRoot.prototype + "," +
+          typeof Window.prototype
+        );
+      } catch (e) {
+        set("error:" + (e && e.message ? e.message : e));
+      }
+    })();
+  </script>
+</body>
+</html>

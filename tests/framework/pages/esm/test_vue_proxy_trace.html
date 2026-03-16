@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Vue Proxy Trace</title></head>
+<body>
+<div id="app"></div>
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3.5.30');
+  console.log("Vue " + Vue.version);
+  
+  var comp = {
+    render: function() {
+      return Vue.h('div', 'Hello');
+    }
+  };
+  
+  // Wrap the component to track accesses
+  var trackedComp = new Proxy(comp, {
+    get: function(target, prop) {
+      console.log("comp GET: " + String(prop));
+      return target[prop];
+    }
+  });
+  
+  var app = Vue.createApp(trackedComp);
+  console.log("about to mount");
+  app.mount('#app');
+  console.log("PASS");
+} catch (e) {
+  console.log("ERROR: " + e.message);
+}
+</script>
+</body></html>

@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>JS DOM Advanced Test</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: sans-serif; padding: 10px; background: #f5f5f5; }
+h2 { margin: 8px 0 4px; font-size: 14px; color: #333; }
+.result { padding: 4px 8px; margin: 1px 0; font-size: 12px; font-family: monospace; }
+.pass { background: #d4edda; color: #155724; }
+.fail { background: #f8d7da; color: #721c24; }
+</style>
+</head>
+<body>
+  <h2>JS DOM Advanced Tests</h2>
+  <div id="results"></div>
+  <div id="sandbox" style="display:none;"></div>
+
+  <script>
+    var results = document.getElementById("results");
+    var sandbox = document.getElementById("sandbox");
+    function log(name, pass) {
+      var div = document.createElement("div");
+      div.className = "result " + (pass ? "pass" : "fail");
+      div.textContent = (pass ? "PASS" : "FAIL") + ": " + name;
+      results.appendChild(div);
+    }
+
+    // 1. classList
+    (function() {
+      var el = document.createElement("div");
+      el.className = "foo bar";
+      log("classList.contains", el.classList.contains("foo") && el.classList.contains("bar"));
+      el.classList.add("baz");
+      log("classList.add", el.classList.contains("baz"));
+      el.classList.remove("foo");
+      log("classList.remove", !el.classList.contains("foo") && el.classList.contains("bar"));
+      el.classList.toggle("bar");
+      log("classList.toggle off", !el.classList.contains("bar"));
+      el.classList.toggle("bar");
+      log("classList.toggle on", el.classList.contains("bar"));
+    })();
+
+    // 2. dataset
+    (function() {
+      sandbox.innerHTML = '<div data-name="test" data-count="42"></div>';
+      var el = sandbox.firstChild;
+      log("dataset.name", el.dataset.name === "test");
+      log("dataset.count", el.dataset.count === "42");
+      el.dataset.custom = "hello";
+      log("dataset set", el.getAttribute("data-custom") === "hello");
+    })();
+
+    // 3. Style manipulation
+    (function() {
+      var el = document.createElement("div");
+      el.style.color = "red";
+      log("style.color set", el.style.color === "red");
+      el.style.backgroundColor = "blue";
+      log("style.backgroundColor", el.style.backgroundColor === "blue");
+      el.style.cssText = "width: 100px; height: 50px;";
+      log("style.cssText", el.style.width === "100px" && el.style.height === "50px");
+    })();
+
+    // 4. insertBefore and replaceChild
+    (function() {
+      var parent = document.createElement("div");
+      var a = document.createElement("span"); a.textContent = "A";
+      var b = document.createElement("span"); b.textContent = "B";
+      var c = document.createElement("span"); c.textContent = "C";
+      parent.appendChild(a);
+      parent.appendChild(c);
+      parent.insertBefore(b, c);
+      log("insertBefore order", parent.children[0] === a && parent.children[1] === b && parent.children[2] === c);
+
+      var d = document.createElement("span"); d.textContent = "D";
+      parent.replaceChild(d, b);
+      log("replaceChild", parent.children[1] === d && parent.children.length === 3);
+    })();
+
+    // 5. cloneNode
+    (function() {
+      sandbox.innerHTML = '<div class="orig"><span>child</span></div>';
+      var orig = sandbox.firstChild;
+      var shallow = orig.cloneNode(false);
+      log("cloneNode shallow", shallow.className === "orig" && shallow.children.length === 0);
+      var deep = orig.cloneNode(true);
+      log("cloneNode deep", deep.className === "orig" && deep.children.length === 1);
+      log("clone is separate", deep !== orig && deep.firstChild !== orig.firstChild);
+    })();
+
+    // 6. getElementsByClassName
+    (function() {
+      sandbox.innerHTML = '<div class="item a"></div><div class="item b"></div><div class="other"></div><div class="item c"></div>';
+      var items = sandbox.getElementsByClassName("item");
+      log("getElementsByClassName count", items.length === 3);
+    })();
+
+    // 7. querySelector / querySelectorAll
+    (function() {
+      sandbox.innerHTML = '<div class="q"><span class="a">1</span><span class="b">2</span><span class="a">3</span></div>';
+      var first = sandbox.querySelector(".q .a");
+      log("querySelector", first && first.textContent === "1");
+      var all = sandbox.querySelectorAll(".q .a");
+      log("querySelectorAll count", all.length === 2);
+    })();
+
+    // 8. textContent vs innerHTML
+    (function() {
+      var el = document.createElement("div");
+      el.innerHTML = "<b>bold</b> text";
+      log("innerHTML set", el.children.length === 1 && el.children[0].tagName === "B");
+      log("textContent read", el.textContent === "bold text");
+      el.textContent = "<b>not bold</b>";
+      log("textContent escapes html", el.children.length === 0 && el.textContent === "<b>not bold</b>");
+    })();
+
+    // 9. hasAttribute / removeAttribute
+    (function() {
+      var el = document.createElement("div");
+      el.setAttribute("data-x", "1");
+      log("hasAttribute true", el.hasAttribute("data-x"));
+      log("hasAttribute false", !el.hasAttribute("data-y"));
+      el.removeAttribute("data-x");
+      log("removeAttribute", !el.hasAttribute("data-x"));
+    })();
+
+    // 10. parentNode / children / nextSibling
+    (function() {
+      sandbox.innerHTML = '<div id="p"><span id="a"></span><span id="b"></span></div>';
+      var p = sandbox.querySelector("#p");
+      var a = sandbox.querySelector("#a");
+      var b = sandbox.querySelector("#b");
+      log("parentNode", a.parentNode === p);
+      log("children", p.children.length === 2);
+      log("firstChild", p.firstChild === a || p.firstElementChild === a);
+      log("nextSibling", a.nextElementSibling === b);
+    })();
+
+    // 11. Array methods on collections
+    (function() {
+      sandbox.innerHTML = '<div>1</div><div>2</div><div>3</div>';
+      var divs = sandbox.querySelectorAll("div");
+      var arr = Array.from(divs);
+      log("Array.from NodeList", arr.length === 3);
+      var texts = arr.map(function(d) { return d.textContent; });
+      log("Array.map on NodeList", texts.join(",") === "1,2,3");
+    })();
+
+    // 12. Dynamic class-based styling
+    (function() {
+      sandbox.innerHTML = '<style>.dynamic-red { color: red; } .dynamic-blue { color: blue; }</style><div class="dynamic-red" id="dyn">text</div>';
+      var el = sandbox.querySelector("#dyn");
+      var style1 = window.getComputedStyle ? window.getComputedStyle(el) : el.currentStyle;
+      var color1 = style1 ? style1.color : "unknown";
+      el.className = "dynamic-blue";
+      var style2 = window.getComputedStyle ? window.getComputedStyle(el) : el.currentStyle;
+      var color2 = style2 ? style2.color : "unknown";
+      log("dynamic class change", color1 !== color2 || color1 === "unknown");
+    })();
+
+    sandbox.style.display = "none";
+  </script>
+</body>
+</html>

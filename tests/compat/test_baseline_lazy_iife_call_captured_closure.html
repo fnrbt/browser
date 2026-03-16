@@ -1,0 +1,18 @@
+<!doctype html>
+<meta charset="utf-8">
+<script>
+(function () {
+  console.log("pre-captured-call");
+  var suffix = "!";
+  function NX0(a, b) {
+    return a + ":" + b;
+  }
+  function inner() {
+    var arg1 = "hello" + suffix;
+    var arg2 = 7;
+    return NX0(arg1, arg2);
+  }
+  console.log("captured-call=" + inner());
+  console.log("post-captured-call");
+})();
+</script>

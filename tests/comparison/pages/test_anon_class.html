@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html>
+<head><title>Anonymous class test</title></head>
+<body>
+<script>
+// Test 1: simple anonymous class expression
+var obj1 = new class {
+  constructor() { this.x = 1; }
+  hello() { return "hello"; }
+  world() { return "world"; }
+}();
+console.log("T1 hello: " + typeof obj1.hello + " = " + obj1.hello());
+console.log("T1 world: " + typeof obj1.world + " = " + obj1.world());
+
+// Test 2: anonymous class with many methods (like Vue's tokenizer)
+var obj2 = new class {
+  constructor(a, b) {
+    this.state = 1;
+    this.buffer = "";
+    this.index = 0;
+    this.inVPre = false;
+    this.delimiterOpen = new Uint8Array([123, 123]);
+  }
+  reset() { this.state = 1; this.index = 0; }
+  getPos(e) { return e; }
+  peek() { return this.buffer.charCodeAt(this.index + 1); }
+  stateText(e) { return "stateText:" + e; }
+  stateInterpolationOpen(e) { return "interpOpen:" + e; }
+  stateInterpolation(e) { return "interp:" + e; }
+  stateInterpolationClose(e) { return "interpClose:" + e; }
+  stateSpecialStartSequence(e) { return "special:" + e; }
+  stateInRCDATA(e) { return "rcdata:" + e; }
+  stateCDATASequence(e) { return "cdata:" + e; }
+  fastForwardTo(e) { return false; }
+  stateInCommentLike(e) { return "comment:" + e; }
+  startSpecial(e, t) { }
+  enterRCDATA(e, t) { }
+  stateBeforeTagName(e) { return "btag:" + e; }
+  stateInTagName(e) { return "itag:" + e; }
+  stateInSFCRootTagName(e) { return "sfc:" + e; }
+  handleTagName(e) { }
+  stateBeforeClosingTagName(e) { return "bctag:" + e; }
+  stateInClosingTagName(e) { return "ictag:" + e; }
+  stateAfterClosingTagName(e) { return "actag:" + e; }
+  stateBeforeAttrName(e) { return "battr:" + e; }
+  handleAttrStart(e) { }
+  stateInSelfClosingTag(e) { return "selfclose:" + e; }
+  stateInAttrName(e) { return "iattr:" + e; }
+  stateInDirName(e) { return "dir:" + e; }
+  stateInDirArg(e) { return "dirarg:" + e; }
+  stateInDynamicDirArg(e) { return "dyndir:" + e; }
+  stateInDirModifier(e) { return "dirmod:" + e; }
+  handleAttrNameEnd(e) { }
+  stateAfterAttrName(e) { return "aattr:" + e; }
+  stateBeforeAttrValue(e) { return "bval:" + e; }
+  handleInAttrValue(e, t) { }
+  stateInAttrValueDoubleQuotes(e) { return "dq:" + e; }
+  stateInAttrValueSingleQuotes(e) { return "sq:" + e; }
+  stateInAttrValueNoQuotes(e) { return "nq:" + e; }
+  stateBeforeDeclaration(e) { return "decl:" + e; }
+  stateInDeclaration(e) { return "idecl:" + e; }
+  stateInProcessingInstruction(e) { return "pi:" + e; }
+  stateBeforeComment(e) { return "bcomment:" + e; }
+  stateInSpecialComment(e) { return "scomment:" + e; }
+  stateBeforeSpecialS(e) { return "specS:" + e; }
+  stateBeforeSpecialT(e) { return "specT:" + e; }
+  startEntity() { }
+  stateInEntity() { }
+  parse(e) { this.buffer = e; }
+}([], {});
+
+// Check all methods
+var proto = Object.getPrototypeOf(obj2);
+var names = Object.getOwnPropertyNames(proto);
+console.log("T2 proto methods: " + names.length);
+console.log("T2 stateText: " + typeof obj2.stateText);
+console.log("T2 stateBeforeSpecialT: " + typeof obj2.stateBeforeSpecialT);
+console.log("T2 parse: " + typeof obj2.parse);
+
+// Check all methods exist
+var missing = [];
+var expected = ["reset","getPos","peek","stateText","stateInterpolationOpen","stateInterpolation","stateInterpolationClose","stateSpecialStartSequence","stateInRCDATA","stateCDATASequence","fastForwardTo","stateInCommentLike","startSpecial","enterRCDATA","stateBeforeTagName","stateInTagName","stateInSFCRootTagName","handleTagName","stateBeforeClosingTagName","stateInClosingTagName","stateAfterClosingTagName","stateBeforeAttrName","handleAttrStart","stateInSelfClosingTag","stateInAttrName","stateInDirName","stateInDirArg","stateInDynamicDirArg","stateInDirModifier","handleAttrNameEnd","stateAfterAttrName","stateBeforeAttrValue","handleInAttrValue","stateInAttrValueDoubleQuotes","stateInAttrValueSingleQuotes","stateInAttrValueNoQuotes","stateBeforeDeclaration","stateInDeclaration","stateInProcessingInstruction","stateBeforeComment","stateInSpecialComment","stateBeforeSpecialS","stateBeforeSpecialT","startEntity","stateInEntity","parse"];
+for (var i = 0; i < expected.length; i++) {
+  if (typeof obj2[expected[i]] !== "function") {
+    missing.push(expected[i] + "=" + typeof obj2[expected[i]]);
+  }
+}
+console.log("T2 missing: " + (missing.length === 0 ? "none" : missing.join(",")));
+</script>
+</body>
+</html>

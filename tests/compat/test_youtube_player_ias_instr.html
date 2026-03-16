@@ -1,0 +1,57 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>YouTube player_ias instrumented</title>
+</head>
+<body>
+  <pre id="log">start</pre>
+  <script>
+    (function() {
+      function log(msg) {
+        var el = document.getElementById("log");
+        el.textContent += "\n" + msg;
+        if (window.console && console.log) console.log(msg);
+      }
+      window.ytplayer = {};
+      window.ytcfg = window.ytcfg || {
+        data_: {},
+        d: {},
+        get: function(key, defValue) {
+          return Object.prototype.hasOwnProperty.call(this.data_, key) ? this.data_[key] : defValue;
+        },
+        set: function(key, value) {
+          if (arguments.length === 1 && key && typeof key === "object") {
+            for (var k in key) {
+              if (Object.prototype.hasOwnProperty.call(key, k)) this.data_[k] = key[k];
+            }
+            this.d = this.data_;
+            return;
+          }
+          this.data_[key] = value;
+          this.d = this.data_;
+        }
+      };
+      window.yt = window.yt || { config_: window.ytcfg.data_, msgs_: {} };
+      window.ytcfg.set({
+        ID_TOKEN: null,
+        EVENT_ID: "min",
+        INNERTUBE_API_KEY: "min",
+        INNERTUBE_CLIENT_NAME: "WEB",
+        INNERTUBE_CLIENT_VERSION: "2.20250314.00.00",
+        LOGGED_IN: false,
+        STS: 0
+      });
+      log("pre-player");
+    })();
+  </script>
+  <script src="/compat/player_ias_instrumented.js"></script>
+  <script>
+    (function() {
+      var el = document.getElementById("log");
+      el.textContent += "\npost-player";
+      if (window.console && console.log) console.log("post-player");
+    })();
+  </script>
+</body>
+</html>

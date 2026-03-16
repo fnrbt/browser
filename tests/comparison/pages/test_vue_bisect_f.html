@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html>
+<head><title>bisect F - simpler stats + span in td</title>
+<style>
+.stats-row { display: flex; gap: 16px; margin-bottom: 20px; }
+.stat-card { flex: 1; background: white; padding: 16px; }
+.content-grid { display: flex; gap: 20px; }
+.main-content { flex: 2; }
+.sidebar { flex: 1; }
+.panel { background: white; padding: 16px; margin-bottom: 20px; }
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 8px; border-bottom: 1px solid #eee; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div>Welcome, {{ user.name }}</div>
+  <div class="stats-row">
+    <div class="stat-card" v-for="stat in stats">
+      <div>{{ stat.label }}: {{ stat.value }}</div>
+    </div>
+  </div>
+  <div class="content-grid">
+    <div class="main-content">
+      <div class="panel">
+        <h2>Orders</h2>
+        <table>
+          <thead><tr><th>ID</th><th>Name</th><th>Status</th></tr></thead>
+          <tbody>
+            <tr v-for="o in orders"><td>{{ o.id }}</td><td>{{ o.customer }}</td><td><span>{{ o.status }}</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="panel">
+        <h2>Projects</h2>
+        <div v-for="p in projects">{{ p.name }}: {{ p.progress }}%</div>
+      </div>
+    </div>
+    <div class="sidebar">
+      <div class="panel">
+        <h2>Activity</h2>
+        <div v-for="a in activities">{{ a.text }}</div>
+      </div>
+      <div class="panel">
+        <h2>Quick Stats</h2>
+        <div v-for="qs in quickStats">{{ qs.label }}: {{ qs.value }}</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+console.error = function() { for (var i=0;i<arguments.length;i++) if(arguments[i]&&arguments[i].message) console.log("CE:"+arguments[i].message); };
+Vue.createApp({
+  data: function() { return {
+    user: { name: "Admin" },
+    stats: [
+      { label: "Revenue", value: "$48,250", trend: 12.5 },
+      { label: "Orders", value: "1,284", trend: 8.3 },
+      { label: "Customers", value: "856", trend: -2.1 },
+      { label: "Avg Order", value: "$37.58", trend: 5.7 }
+    ],
+    orders: [
+      { id: 1042, customer: "Alice", status: "Done" },
+      { id: 1041, customer: "Bob", status: "Pending" },
+      { id: 1040, customer: "Carol", status: "Done" }
+    ],
+    projects: [
+      { name: "Web", progress: 75 },
+      { name: "Mobile", progress: 45 }
+    ],
+    activities: [
+      { text: "Order placed", time: "2m ago" },
+      { text: "Payment", time: "15m ago" }
+    ],
+    quickStats: [
+      { label: "Users", value: "2,451" },
+      { label: "Uptime", value: "99.9%" }
+    ]
+  }; }
+}).mount("#app");
+
+var t = document.getElementById("app").textContent.replace(/\s+/g, ' ');
+console.log("FULL_TEXT: " + t);
+console.log("LEN: " + t.length);
+</script>
+</body>
+</html>

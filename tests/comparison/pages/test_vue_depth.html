@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue depth test</title></head>
+<body>
+<div id="app">
+  <div class="d1">
+    <div class="d2">
+      <div class="d3">
+        <div v-for="o in items"><span>{{ o.status }}</span></div>
+        <div>AFTER_DIVS</div>
+      </div>
+    </div>
+  </div>
+  <div class="e1">
+    <div class="e2">
+      <div class="e3">
+        <table>
+          <tbody>
+            <tr v-for="o in items"><td>{{ o.id }}</td><td>{{ o.status }}</td></tr>
+          </tbody>
+        </table>
+        <div>AFTER_TABLE_NO_SPAN</div>
+      </div>
+    </div>
+  </div>
+  <div class="f1">
+    <div class="f2">
+      <div class="f3">
+        <table>
+          <tbody>
+            <tr v-for="o in items"><td>{{ o.id }}</td><td><span>{{ o.status }}</span></td></tr>
+          </tbody>
+        </table>
+        <div>AFTER_TABLE_SPAN</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+console.error = function() { for (var i=0;i<arguments.length;i++) if(arguments[i]&&arguments[i].message) console.log("CE:"+arguments[i].message); };
+Vue.createApp({
+  data: function() { return {
+    items: [{ id: 1, status: "Done" }, { id: 2, status: "Pending" }]
+  }; }
+}).mount("#app");
+
+var t = document.getElementById("app").textContent.replace(/\s+/g, ' ');
+console.log("TEXT: " + t);
+</script>
+</body>
+</html>

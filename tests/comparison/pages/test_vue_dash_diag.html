@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue Dashboard Diag</title></head>
+<body>
+<div id="app">
+  <div class="header">
+    <h1>Dashboard</h1>
+    <span class="user">Welcome, {{ user.name }}</span>
+  </div>
+  <div class="container">
+    <div v-for="stat in stats">
+      <div>{{ stat.label }}: {{ stat.value }}</div>
+    </div>
+  </div>
+</div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+console.log("Vue " + Vue.version);
+try {
+  var app = Vue.createApp({
+    data: function() {
+      return {
+        user: { name: "Admin" },
+        stats: [
+          { label: "Revenue", value: "$48,250" },
+          { label: "Orders", value: "1,284" }
+        ]
+      };
+    }
+  });
+  app.mount("#app");
+  console.log("mount OK: " + document.getElementById("app").textContent);
+} catch(e) {
+  console.log("FAIL: " + e.message);
+  console.log("stack: " + (e.stack || "").substring(0, 500));
+}
+console.log("DONE");
+</script>
+</body>
+</html>

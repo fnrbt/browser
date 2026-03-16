@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue v-for array</title></head>
+<body>
+<div id="app1"></div>
+<div id="app2"></div>
+<div id="app3"></div>
+<div id="app4"></div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+console.log("Vue " + Vue.version);
+
+// Intercept errors
+console.error = function() {
+  for (var i = 0; i < arguments.length; i++) {
+    if (arguments[i] && arguments[i].message) {
+      console.log("CE: " + arguments[i].message);
+    }
+  }
+};
+
+// Test 1: v-for with number (integer range)
+try {
+  Vue.createApp({
+    template: "<div><span v-for='n in 3'>{{n}}</span></div>",
+    data: function() { return {}; }
+  }).mount("#app1");
+  console.log("T1: " + document.getElementById("app1").textContent);
+} catch(e) { console.log("T1 FAIL: " + e.message); }
+
+// Test 2: v-for with array of strings
+try {
+  Vue.createApp({
+    template: "<div><span v-for='s in list'>{{s}}</span></div>",
+    data: function() { return { list: ["A","B","C"] }; }
+  }).mount("#app2");
+  console.log("T2: " + document.getElementById("app2").textContent);
+} catch(e) { console.log("T2 FAIL: " + e.message); }
+
+// Test 3: v-for with array of objects
+try {
+  Vue.createApp({
+    template: "<div><span v-for='item in items'>{{item.name}}</span></div>",
+    data: function() { return { items: [{name:"X"},{name:"Y"}] }; }
+  }).mount("#app3");
+  console.log("T3: " + document.getElementById("app3").textContent);
+} catch(e) { console.log("T3 FAIL: " + e.message); }
+
+// Test 4: v-for wrapped in a single root div (no Fragment needed)
+try {
+  Vue.createApp({
+    template: "<div><div v-for='x in arr'>{{x}}</div></div>",
+    data: function() { return { arr: [1,2,3] }; }
+  }).mount("#app4");
+  console.log("T4: " + document.getElementById("app4").textContent);
+} catch(e) { console.log("T4 FAIL: " + e.message); }
+
+console.log("DONE");
+</script>
+</body>
+</html>

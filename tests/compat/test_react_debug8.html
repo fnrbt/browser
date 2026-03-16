@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html>
+<head><title>React Debug 8</title></head>
+<body>
+<div id="root">Loading...</div>
+<div id="status"></div>
+<script>
+var s = document.getElementById("status");
+var m = [];
+function l(msg) { m.push(msg); s.textContent = m.join(" | "); }
+
+// Check all globals React needs
+l("MR=" + typeof Math.random);
+l("DN=" + typeof Date.now);
+l("ST=" + typeof setTimeout);
+l("CT=" + typeof clearTimeout);
+l("SI=" + typeof setInterval);
+l("CI=" + typeof clearInterval);
+l("qMT=" + typeof queueMicrotask);
+
+// Check MessageChannel (React scheduler uses this)
+l("MC=" + typeof MessageChannel);
+
+// Check performance.now
+try { l("pn=" + typeof performance.now); } catch(e) { l("pn=ERR:" + e.message); }
+
+// Check requestAnimationFrame
+l("rAF=" + typeof requestAnimationFrame);
+
+// Check Set and Map
+l("Set=" + typeof Set);
+l("Map=" + typeof Map);
+
+// Check WeakMap/WeakSet
+l("WM=" + typeof WeakMap);
+l("WS=" + typeof WeakSet);
+</script>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script>
+try {
+    l("v=" + React.version);
+
+    // Try to manually invoke what React.render does step by step
+    var rootEl = document.getElementById("root");
+
+    // 1. Create the root
+    l("createRoot=" + typeof ReactDOM.createRoot);
+    var root = ReactDOM.createRoot(rootEl);
+    l("root=" + typeof root);
+
+    // 2. Try rendering
+    root.render(React.createElement("span", null, "hi"));
+    l("rendered");
+} catch(e) {
+    l("ERR:" + e.message);
+}
+</script>
+</body>
+</html>

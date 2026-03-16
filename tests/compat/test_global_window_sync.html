@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html>
+<body>
+<pre id="out"></pre>
+<script>
+var out = document.getElementById("out");
+function log(msg) {
+  out.textContent += msg + "\n";
+  console.log("GWS:" + msg);
+}
+
+var fromVar = 1;
+window.fromWindow = 2;
+function fromFn() { return 3; }
+
+log("s1 typeof fromVar=" + typeof fromVar);
+log("s1 typeof window.fromVar=" + typeof window.fromVar);
+log("s1 typeof fromWindow=" + typeof fromWindow);
+log("s1 typeof window.fromWindow=" + typeof window.fromWindow);
+log("s1 typeof fromFn=" + typeof fromFn);
+log("s1 typeof window.fromFn=" + typeof window.fromFn);
+</script>
+<script>
+log("s2 typeof fromVar=" + typeof fromVar);
+log("s2 typeof window.fromVar=" + typeof window.fromVar);
+log("s2 typeof fromWindow=" + typeof fromWindow);
+log("s2 typeof window.fromWindow=" + typeof window.fromWindow);
+log("s2 typeof fromFn=" + typeof fromFn);
+log("s2 typeof window.fromFn=" + typeof window.fromFn);
+
+window.fromCross = 4;
+log("s2 typeof fromCross=" + typeof fromCross);
+</script>
+<script>
+log("s3 typeof fromCross=" + typeof fromCross);
+log("s3 typeof window.fromCross=" + typeof window.fromCross);
+</script>
+</body>
+</html>

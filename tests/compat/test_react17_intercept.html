@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html><body>
+<div id="root">Loading...</div>
+<div id="status"></div>
+<script>
+var s = document.getElementById("status");
+var m = [];
+function l(msg) { m.push(msg); s.textContent = m.join(" | "); }
+
+// Intercept ALL errors by wrapping Error constructor
+var errorLog = [];
+var _origError = Error;
+var _origTE = TypeError;
+var _origRE = ReferenceError;
+
+window.onerror = function(msg, src, line, col, err) {
+    errorLog.push("ONERR:" + msg);
+};
+
+// Track createElement calls
+var _ceCount = 0;
+var _origCE = document.createElement;
+document.createElement = function(tag) {
+    _ceCount++;
+    return _origCE.call(document, tag);
+};
+
+// Track appendChild calls
+var _acCount = 0;
+var _origNodeProto = Object.getPrototypeOf(document.getElementById("root"));
+</script>
+<script src="https://unpkg.com/react@17/umd/react.production.min.js"></script>
+<script>
+l("React=" + typeof React);
+l("v=" + React.version);
+l("CE_count=" + _ceCount);
+</script>
+<script src="https://unpkg.com/react-dom@17/umd/react-dom.production.min.js"></script>
+<script>
+l("RD=" + typeof ReactDOM);
+l("CE_count=" + _ceCount);
+
+// Now try render
+var rootEl = document.getElementById("root");
+try {
+    ReactDOM.render(React.createElement("span", null, "Hello!"), rootEl, function() {
+        l("CALLBACK");
+    });
+    l("render returned");
+} catch(e) {
+    l("THROW:" + e.message);
+}
+
+l("post.tc=" + rootEl.textContent);
+l("CE_final=" + _ceCount);
+l("errs=" + errorLog.length);
+if (errorLog.length > 0) {
+    l("err0=" + errorLog[0].substring(0, 80));
+}
+</script>
+</body></html>

@@ -1,0 +1,199 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>CSS Dashboard</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #0f172a; color: #e2e8f0; min-height: 100vh; }
+
+.dashboard { display: grid; grid-template-columns: 220px 1fr; grid-template-rows: 60px 1fr; min-height: 100vh; }
+.topbar { grid-column: 1 / -1; background: #1e293b; display: flex; align-items: center; padding: 0 24px; border-bottom: 1px solid #334155; justify-content: space-between; }
+.topbar h1 { font-size: 18px; font-weight: 600; }
+.topbar-right { display: flex; align-items: center; gap: 16px; }
+.avatar { width: 32px; height: 32px; border-radius: 50%; background: #6366f1; display: flex; align-items: center; justify-content: center; font-size: 14px; font-weight: 600; }
+.sidebar { background: #1e293b; padding: 16px 0; border-right: 1px solid #334155; }
+.nav-item { display: flex; align-items: center; gap: 12px; padding: 10px 20px; color: #94a3b8; font-size: 14px; cursor: pointer; transition: all 0.15s; }
+.nav-item:hover { background: #334155; color: #e2e8f0; }
+.nav-item.active { background: #334155; color: #6366f1; border-left: 3px solid #6366f1; }
+.nav-icon { width: 20px; text-align: center; }
+
+.main { padding: 24px; overflow-y: auto; }
+.page-title { font-size: 24px; font-weight: 700; margin-bottom: 24px; }
+
+.kpi-row { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-bottom: 24px; }
+.kpi-card { background: #1e293b; border-radius: 12px; padding: 20px; border: 1px solid #334155; }
+.kpi-label { font-size: 13px; color: #94a3b8; margin-bottom: 8px; }
+.kpi-value { font-size: 32px; font-weight: 700; }
+.kpi-change { font-size: 13px; margin-top: 8px; }
+.kpi-up { color: #22c55e; }
+.kpi-down { color: #ef4444; }
+
+.charts-row { display: grid; grid-template-columns: 2fr 1fr; gap: 16px; margin-bottom: 24px; }
+.chart-card { background: #1e293b; border-radius: 12px; padding: 20px; border: 1px solid #334155; }
+.chart-title { font-size: 16px; font-weight: 600; margin-bottom: 16px; }
+
+.bar-chart { display: flex; align-items: flex-end; gap: 8px; height: 180px; padding-top: 12px; }
+.bar-group { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 4px; }
+.bar { width: 100%; border-radius: 4px 4px 0 0; min-height: 4px; transition: height 0.3s; }
+.bar-blue { background: #6366f1; }
+.bar-cyan { background: #06b6d4; }
+.bar-label { font-size: 11px; color: #64748b; }
+
+.donut-chart { display: flex; align-items: center; gap: 24px; }
+.donut { width: 140px; height: 140px; border-radius: 50%; background: conic-gradient(#6366f1 0% 42%, #06b6d4 42% 68%, #f59e0b 68% 85%, #ef4444 85% 100%); position: relative; }
+.donut-hole { position: absolute; top: 25%; left: 25%; width: 50%; height: 50%; background: #1e293b; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 18px; }
+.donut-legend { display: flex; flex-direction: column; gap: 10px; }
+.legend-item { display: flex; align-items: center; gap: 8px; font-size: 13px; }
+.legend-dot { width: 10px; height: 10px; border-radius: 50%; }
+
+.table-card { background: #1e293b; border-radius: 12px; border: 1px solid #334155; overflow: hidden; }
+.table-header { padding: 16px 20px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid #334155; }
+.table-title { font-size: 16px; font-weight: 600; }
+table { width: 100%; border-collapse: collapse; }
+th { padding: 12px 20px; text-align: left; font-size: 12px; text-transform: uppercase; color: #64748b; background: #0f172a; }
+td { padding: 12px 20px; font-size: 14px; border-bottom: 1px solid #1e293b; }
+tr:hover td { background: #1e293b; }
+.status-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; margin-right: 8px; }
+.dot-green { background: #22c55e; }
+.dot-yellow { background: #f59e0b; }
+.dot-red { background: #ef4444; }
+.progress-bar { height: 6px; background: #334155; border-radius: 3px; overflow: hidden; width: 120px; }
+.progress-fill { height: 100%; border-radius: 3px; }
+.fill-high { background: #22c55e; }
+.fill-mid { background: #f59e0b; }
+.fill-low { background: #ef4444; }
+</style>
+</head>
+<body>
+<div class="dashboard">
+    <div class="topbar">
+        <h1>Analytics Dashboard</h1>
+        <div class="topbar-right">
+            <span style="font-size:14px;color:#94a3b8">John Doe</span>
+            <div class="avatar">JD</div>
+        </div>
+    </div>
+    <div class="sidebar">
+        <div class="nav-item active"><span class="nav-icon">&#9632;</span> Dashboard</div>
+        <div class="nav-item"><span class="nav-icon">&#9650;</span> Analytics</div>
+        <div class="nav-item"><span class="nav-icon">&#9679;</span> Projects</div>
+        <div class="nav-item"><span class="nav-icon">&#9830;</span> Team</div>
+        <div class="nav-item"><span class="nav-icon">&#9733;</span> Reports</div>
+        <div class="nav-item"><span class="nav-icon">&#9881;</span> Settings</div>
+    </div>
+    <div class="main">
+        <div class="page-title">Overview</div>
+
+        <div class="kpi-row">
+            <div class="kpi-card">
+                <div class="kpi-label">Total Revenue</div>
+                <div class="kpi-value">$48.2K</div>
+                <div class="kpi-change kpi-up">+12.5% from last month</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">Active Users</div>
+                <div class="kpi-value">2,847</div>
+                <div class="kpi-change kpi-up">+8.1% from last month</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">Conversion Rate</div>
+                <div class="kpi-value">3.24%</div>
+                <div class="kpi-change kpi-down">-2.3% from last month</div>
+            </div>
+            <div class="kpi-card">
+                <div class="kpi-label">Avg. Session</div>
+                <div class="kpi-value">4m 32s</div>
+                <div class="kpi-change kpi-up">+15.2% from last month</div>
+            </div>
+        </div>
+
+        <div class="charts-row">
+            <div class="chart-card">
+                <div class="chart-title">Revenue (Last 12 Months)</div>
+                <div class="bar-chart">
+                    <div class="bar-group"><div class="bar bar-blue" style="height:45%"></div><div class="bar-label">Jan</div></div>
+                    <div class="bar-group"><div class="bar bar-blue" style="height:52%"></div><div class="bar-label">Feb</div></div>
+                    <div class="bar-group"><div class="bar bar-blue" style="height:48%"></div><div class="bar-label">Mar</div></div>
+                    <div class="bar-group"><div class="bar bar-blue" style="height:61%"></div><div class="bar-label">Apr</div></div>
+                    <div class="bar-group"><div class="bar bar-blue" style="height:55%"></div><div class="bar-label">May</div></div>
+                    <div class="bar-group"><div class="bar bar-blue" style="height:67%"></div><div class="bar-label">Jun</div></div>
+                    <div class="bar-group"><div class="bar bar-cyan" style="height:72%"></div><div class="bar-label">Jul</div></div>
+                    <div class="bar-group"><div class="bar bar-cyan" style="height:65%"></div><div class="bar-label">Aug</div></div>
+                    <div class="bar-group"><div class="bar bar-cyan" style="height:78%"></div><div class="bar-label">Sep</div></div>
+                    <div class="bar-group"><div class="bar bar-cyan" style="height:85%"></div><div class="bar-label">Oct</div></div>
+                    <div class="bar-group"><div class="bar bar-cyan" style="height:80%"></div><div class="bar-label">Nov</div></div>
+                    <div class="bar-group"><div class="bar bar-cyan" style="height:92%"></div><div class="bar-label">Dec</div></div>
+                </div>
+            </div>
+            <div class="chart-card">
+                <div class="chart-title">Traffic Sources</div>
+                <div class="donut-chart">
+                    <div class="donut"><div class="donut-hole">1.2K</div></div>
+                    <div class="donut-legend">
+                        <div class="legend-item"><div class="legend-dot" style="background:#6366f1"></div> Direct (42%)</div>
+                        <div class="legend-item"><div class="legend-dot" style="background:#06b6d4"></div> Search (26%)</div>
+                        <div class="legend-item"><div class="legend-dot" style="background:#f59e0b"></div> Social (17%)</div>
+                        <div class="legend-item"><div class="legend-dot" style="background:#ef4444"></div> Referral (15%)</div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <div class="table-card">
+            <div class="table-header">
+                <div class="table-title">Active Projects</div>
+                <span style="font-size:13px;color:#6366f1;cursor:pointer">View All</span>
+            </div>
+            <table>
+                <thead>
+                    <tr>
+                        <th>Project</th>
+                        <th>Status</th>
+                        <th>Progress</th>
+                        <th>Team</th>
+                        <th>Deadline</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr>
+                        <td><strong>Website Redesign</strong></td>
+                        <td><span class="status-dot dot-green"></span>On Track</td>
+                        <td><div class="progress-bar"><div class="progress-fill fill-high" style="width:75%"></div></div></td>
+                        <td>5 members</td>
+                        <td>Mar 15</td>
+                    </tr>
+                    <tr>
+                        <td><strong>Mobile App v2</strong></td>
+                        <td><span class="status-dot dot-yellow"></span>At Risk</td>
+                        <td><div class="progress-bar"><div class="progress-fill fill-mid" style="width:45%"></div></div></td>
+                        <td>8 members</td>
+                        <td>Apr 01</td>
+                    </tr>
+                    <tr>
+                        <td><strong>API Migration</strong></td>
+                        <td><span class="status-dot dot-green"></span>On Track</td>
+                        <td><div class="progress-bar"><div class="progress-fill fill-high" style="width:90%"></div></div></td>
+                        <td>3 members</td>
+                        <td>Feb 28</td>
+                    </tr>
+                    <tr>
+                        <td><strong>Data Pipeline</strong></td>
+                        <td><span class="status-dot dot-red"></span>Delayed</td>
+                        <td><div class="progress-bar"><div class="progress-fill fill-low" style="width:25%"></div></div></td>
+                        <td>4 members</td>
+                        <td>Mar 30</td>
+                    </tr>
+                    <tr>
+                        <td><strong>Auth System</strong></td>
+                        <td><span class="status-dot dot-green"></span>On Track</td>
+                        <td><div class="progress-bar"><div class="progress-fill fill-high" style="width:60%"></div></div></td>
+                        <td>2 members</td>
+                        <td>Apr 15</td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+</body>
+</html>

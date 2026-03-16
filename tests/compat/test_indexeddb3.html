@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html>
+<head><title>IndexedDB Test 3</title></head>
+<body>
+<div id="output"></div>
+<script>
+var out = document.getElementById("output");
+function log(msg) {
+  var p = document.createElement("p");
+  p.textContent = msg;
+  out.appendChild(p);
+}
+
+log("step 1: start");
+log("step 2: typeof indexedDB = " + typeof indexedDB);
+
+try {
+  log("step 3: calling open");
+  var req = indexedDB.open("testdb3", 1);
+  log("step 4: open returned " + typeof req);
+} catch (e) {
+  log("step 3 ERROR: " + e);
+}
+
+log("step 5: done");
+</script>
+</body>
+</html>

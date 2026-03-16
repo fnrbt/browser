@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue table compile</title></head>
+<body>
+<div id="app">
+  <table>
+    <thead>
+      <tr><th>Order</th><th>Customer</th><th>Amount</th><th>Status</th></tr>
+    </thead>
+    <tbody>
+      <tr v-for="order in orders">
+        <td>#{{ order.id }}</td>
+        <td>{{ order.customer }}</td>
+        <td>${{ order.amount }}</td>
+        <td>{{ order.status }}</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+console.log("Vue " + Vue.version);
+
+// Check what compile produces
+var tmpl = '<table><thead><tr><th>Order</th><th>Customer</th></tr></thead><tbody><tr v-for="order in orders"><td>{{ order.id }}</td><td>{{ order.customer }}</td></tr></tbody></table>';
+
+// Get code
+var _log = console.log;
+var RealFunc = Function;
+Function = function() {
+  var args = [];
+  for (var i = 0; i < arguments.length; i++) args.push(arguments[i]);
+  var body = args[args.length - 1] || "";
+  if (typeof body === 'string' && body.indexOf('_Vue') >= 0) {
+    _log("COMPILED CODE:");
+    _log(body);
+  }
+  return RealFunc.apply(this, args);
+};
+Function.prototype = RealFunc.prototype;
+
+var result = Vue.compile(tmpl);
+_log("compile done, render type=" + typeof result);
+
+Function = RealFunc;
+
+// Now mount
+try {
+  Vue.createApp({
+    data: function() {
+      return {
+        orders: [
+          { id: 1, customer: "Alice" },
+          { id: 2, customer: "Bob" }
+        ]
+      };
+    }
+  }).mount("#app");
+  console.log("RESULT: " + document.getElementById("app").innerHTML.substring(0, 500));
+} catch(e) {
+  console.log("FAIL: " + e.message);
+}
+
+console.log("DONE");
+</script>
+</body>
+</html>

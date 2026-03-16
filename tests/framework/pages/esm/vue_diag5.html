@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Vue 3 ESM - Diagnostic 5</title>
+</head>
+<body>
+<div id="status">PENDING</div>
+
+<script>
+globalThis.__VUE_OPTIONS_API__ = false;
+globalThis.__VUE_PROD_DEVTOOLS__ = false;
+</script>
+
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3');
+  console.log("D: version=" + Vue.version);
+
+  // Test: call isSSRSafeAttrName directly
+  console.log("D: isSSRSafeAttrName type=" + typeof Vue.isSSRSafeAttrName);
+  if (typeof Vue.isSSRSafeAttrName === 'function') {
+    console.log("D: calling isSSRSafeAttrName('class')...");
+    var result = Vue.isSSRSafeAttrName('class');
+    console.log("D: result=" + result);
+  } else {
+    console.log("D: isSSRSafeAttrName not available on Vue namespace");
+  }
+
+  // Test: list all exports
+  var keys = Object.keys(Vue);
+  console.log("D: Vue has " + keys.length + " exports");
+
+  // Test: element render
+  console.log("D: testing element render...");
+  var c1 = document.createElement('div');
+  document.body.appendChild(c1);
+  Vue.render(Vue.h('span', 'test1'), c1);
+  console.log("D: element render OK");
+
+  // Test: component render with render function only (no setup)
+  console.log("D: testing component with inline render...");
+  var c2 = document.createElement('div');
+  document.body.appendChild(c2);
+  Vue.render(Vue.h({ render: function() { return Vue.h('span', 'test2'); } }), c2);
+  console.log("D: component with render OK");
+
+  // Test: component with setup returning render fn
+  console.log("D: testing component with setup...");
+  var c3 = document.createElement('div');
+  document.body.appendChild(c3);
+  Vue.render(Vue.h({
+    setup: function() {
+      return function() { return Vue.h('span', 'test3'); };
+    }
+  }), c3);
+  console.log("D: component with setup OK");
+
+  document.getElementById('status').textContent = 'PASS';
+} catch (e) {
+  console.log("D ERROR: " + e.message);
+  document.getElementById('status').textContent = 'FAIL - ' + e.message;
+}
+</script>
+</body>
+</html>

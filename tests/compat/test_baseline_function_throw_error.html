@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8">
+<script>
+function boom() {
+  throw new Error('x');
+}
+try {
+  boom();
+} catch (e) {
+  console.log('err=' + e);
+}
+</script>

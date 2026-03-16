@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html><body>
+<div id="status"></div>
+<script>
+var s = document.getElementById("status");
+var m = [];
+function l(msg) { m.push(msg); s.textContent = m.join(" | "); }
+l("start");
+</script>
+<script src="https://unpkg.com/lodash@4/lodash.min.js"></script>
+<script>
+l("_=" + typeof _);
+if (typeof _ === "function") {
+    l("ver=" + _.VERSION);
+    try {
+        var arr = [3, 1, 4, 1, 5, 9];
+        l("sorted=" + _.sortBy(arr).join(","));
+        l("uniq=" + _.uniq(arr).join(","));
+        l("map=" + _.map([1,2,3], function(n) { return n * 2; }).join(","));
+    } catch(e) {
+        l("err=" + e.message);
+    }
+}
+</script>
+</body></html>

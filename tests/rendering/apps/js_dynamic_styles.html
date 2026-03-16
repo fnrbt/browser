@@ -1,0 +1,365 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: sans-serif; background: #f8fafc; padding: 24px; }
+h2 { font-size: 13px; color: #64748b; text-transform: uppercase; letter-spacing: 1px; margin-bottom: 10px; }
+.section { margin-bottom: 32px; }
+.result { background: white; border-radius: 8px; padding: 16px; border: 1px solid #e2e8f0; }
+.test-row { padding: 6px 0; border-bottom: 1px solid #f1f5f9; font-size: 14px; display: flex; justify-content: space-between; }
+.test-row:last-child { border-bottom: none; }
+.pass { color: #166534; }
+.fail { color: #991b1b; }
+
+.tab { padding: 10px 20px; cursor: pointer; font-size: 14px; border-bottom: 2px solid transparent; color: #64748b; display: inline-block; }
+.tab.active { border-bottom-color: #3b82f6; color: #3b82f6; font-weight: 600; }
+.tab-content { display: none; padding: 16px; }
+.tab-content.active { display: block; }
+
+.accordion-header { padding: 14px 20px; background: #f8fafc; cursor: pointer; font-size: 14px; font-weight: 500; color: #334155; border-bottom: 1px solid #e2e8f0; display: flex; justify-content: space-between; }
+.accordion-body { padding: 14px 20px; font-size: 14px; color: #64748b; display: none; border-bottom: 1px solid #e2e8f0; }
+.accordion-body.open { display: block; }
+
+.progress-bar { height: 8px; border-radius: 4px; background: #e2e8f0; overflow: hidden; margin-top: 8px; }
+.progress-fill { height: 100%; border-radius: 4px; transition: width 0.3s; }
+
+.toast { position: fixed; bottom: 20px; right: 20px; background: #1e293b; color: white; padding: 12px 20px; border-radius: 8px; font-size: 14px; opacity: 0; }
+.toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+  <div class="section">
+    <h2>1. Tab Switching (JS class toggle)</h2>
+    <div class="result">
+      <div id="tabs">
+        <div class="tab active" data-tab="0">Overview</div>
+        <div class="tab" data-tab="1">Details</div>
+        <div class="tab" data-tab="2">Settings</div>
+      </div>
+      <div id="tab-panels">
+        <div class="tab-content active" data-panel="0">
+          <h3 style="font-size:16px;color:#1e293b;margin-bottom:8px">Overview Panel</h3>
+          <p style="font-size:14px;color:#64748b">This is the overview content visible by default.</p>
+        </div>
+        <div class="tab-content" data-panel="1">
+          <h3 style="font-size:16px;color:#1e293b;margin-bottom:8px">Details Panel</h3>
+          <p style="font-size:14px;color:#64748b">Detailed information shown when the Details tab is active.</p>
+        </div>
+        <div class="tab-content" data-panel="2">
+          <h3 style="font-size:16px;color:#1e293b;margin-bottom:8px">Settings Panel</h3>
+          <p style="font-size:14px;color:#64748b">Configuration options in the settings panel.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="section">
+    <h2>2. Accordion (show/hide)</h2>
+    <div class="result" style="padding:0;overflow:hidden;border-radius:8px">
+      <div class="accordion-header" id="acc-0">What is this browser? <span>+</span></div>
+      <div class="accordion-body open" id="acc-body-0">A custom browser engine built from scratch with JIT-compiled JavaScript, CSS layout, and rendering.</div>
+      <div class="accordion-header" id="acc-1">How does layout work? <span>+</span></div>
+      <div class="accordion-body" id="acc-body-1">The layout engine processes the DOM tree, computes styles via cascade, and positions elements using block, flex, and grid algorithms.</div>
+      <div class="accordion-header" id="acc-2">What about JavaScript? <span>+</span></div>
+      <div class="accordion-body" id="acc-body-2">JavaScript is compiled to x86-64 machine code at runtime via a custom JIT compiler with inline caches.</div>
+    </div>
+  </div>
+
+  <div class="section">
+    <h2>3. Progress Bars (JS width animation)</h2>
+    <div class="result" id="progress-container">
+      <div style="margin-bottom:16px">
+        <div style="display:flex;justify-content:space-between;font-size:13px;color:#334155"><span>Frontend</span><span id="pct-0">0%</span></div>
+        <div class="progress-bar"><div class="progress-fill" id="bar-0" style="width:0%;background:#3b82f6"></div></div>
+      </div>
+      <div style="margin-bottom:16px">
+        <div style="display:flex;justify-content:space-between;font-size:13px;color:#334155"><span>Backend</span><span id="pct-1">0%</span></div>
+        <div class="progress-bar"><div class="progress-fill" id="bar-1" style="width:0%;background:#22c55e"></div></div>
+      </div>
+      <div>
+        <div style="display:flex;justify-content:space-between;font-size:13px;color:#334155"><span>Testing</span><span id="pct-2">0%</span></div>
+        <div class="progress-bar"><div class="progress-fill" id="bar-2" style="width:0%;background:#f59e0b"></div></div>
+      </div>
+    </div>
+  </div>
+
+  <div class="section">
+    <h2>4. Dynamic Table (JS-built rows)</h2>
+    <div class="result" style="padding:0;overflow:hidden">
+      <table id="data-table" style="width:100%;border-collapse:collapse">
+        <thead>
+          <tr style="background:#f8fafc">
+            <th style="padding:10px 16px;text-align:left;font-size:12px;font-weight:600;color:#64748b;text-transform:uppercase;border-bottom:1px solid #e2e8f0">Name</th>
+            <th style="padding:10px 16px;text-align:left;font-size:12px;font-weight:600;color:#64748b;text-transform:uppercase;border-bottom:1px solid #e2e8f0">Role</th>
+            <th style="padding:10px 16px;text-align:left;font-size:12px;font-weight:600;color:#64748b;text-transform:uppercase;border-bottom:1px solid #e2e8f0">Status</th>
+            <th style="padding:10px 16px;text-align:right;font-size:12px;font-weight:600;color:#64748b;text-transform:uppercase;border-bottom:1px solid #e2e8f0">Score</th>
+          </tr>
+        </thead>
+        <tbody id="table-body"></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="section">
+    <h2>5. Computed Values + DOM Measurement</h2>
+    <div class="result" id="measure-results"></div>
+  </div>
+
+  <div class="section">
+    <h2>6. Dynamic Card Grid (createElement + style)</h2>
+    <div class="result" id="card-grid"></div>
+  </div>
+
+  <div class="section">
+    <h2>7. String/Array/Object Operations Rendered</h2>
+    <div class="result" id="js-ops"></div>
+  </div>
+
+  <div id="toast" class="toast">Changes saved!</div>
+
+<script>
+var results = [];
+function check(name, got, expected) {
+  var pass = String(got) === String(expected);
+  results.push({ name: name, pass: pass, got: got, expected: expected });
+  return pass;
+}
+
+// Test 1: Tab switching
+(function() {
+  var tabs = document.querySelectorAll('.tab');
+  var panels = document.querySelectorAll('.tab-content');
+
+  // Simulate clicking tab 1
+  for (var i = 0; i < tabs.length; i++) {
+    tabs[i].classList.remove('active');
+  }
+  for (var i = 0; i < panels.length; i++) {
+    panels[i].classList.remove('active');
+  }
+  tabs[1].classList.add('active');
+  panels[1].classList.add('active');
+
+  check('tab 1 active', tabs[1].classList.contains('active'), true);
+  check('tab 0 inactive', tabs[0].classList.contains('active'), false);
+  check('panel 1 visible', panels[1].classList.contains('active'), true);
+})();
+
+// Test 2: Accordion toggle
+(function() {
+  // First item starts open, toggle it closed then open second
+  var body0 = document.getElementById('acc-body-0');
+  var body1 = document.getElementById('acc-body-1');
+
+  body0.classList.remove('open');
+  body1.classList.add('open');
+
+  check('accordion 0 closed', body0.classList.contains('open'), false);
+  check('accordion 1 open', body1.classList.contains('open'), true);
+})();
+
+// Test 3: Progress bars
+(function() {
+  var values = [78, 92, 45];
+  for (var i = 0; i < 3; i++) {
+    var bar = document.getElementById('bar-' + i);
+    var pct = document.getElementById('pct-' + i);
+    bar.style.width = values[i] + '%';
+    pct.textContent = values[i] + '%';
+  }
+  check('bar-0 width', document.getElementById('bar-0').style.width, '78%');
+  check('bar-2 width', document.getElementById('bar-2').style.width, '45%');
+})();
+
+// Test 4: Dynamic table rows
+(function() {
+  var tbody = document.getElementById('table-body');
+  var people = [
+    { name: 'Alice Johnson', role: 'Engineer', status: 'Active', score: 94, color: '#dcfce7', textColor: '#166534' },
+    { name: 'Bob Smith', role: 'Designer', status: 'Active', score: 87, color: '#dcfce7', textColor: '#166534' },
+    { name: 'Carol White', role: 'Manager', status: 'Away', score: 91, color: '#fef3c7', textColor: '#92400e' },
+    { name: 'Dave Brown', role: 'Developer', status: 'Offline', score: 76, color: '#fee2e2', textColor: '#991b1b' },
+    { name: 'Eve Davis', role: 'Analyst', status: 'Active', score: 88, color: '#dcfce7', textColor: '#166534' }
+  ];
+
+  for (var i = 0; i < people.length; i++) {
+    var p = people[i];
+    var tr = document.createElement('tr');
+    tr.style.borderBottom = '1px solid #f3f4f6';
+
+    var tdName = document.createElement('td');
+    tdName.style.padding = '10px 16px';
+    tdName.style.fontSize = '14px';
+    tdName.style.color = '#334155';
+    tdName.textContent = p.name;
+    tr.appendChild(tdName);
+
+    var tdRole = document.createElement('td');
+    tdRole.style.padding = '10px 16px';
+    tdRole.style.fontSize = '14px';
+    tdRole.style.color = '#64748b';
+    tdRole.textContent = p.role;
+    tr.appendChild(tdRole);
+
+    var tdStatus = document.createElement('td');
+    tdStatus.style.padding = '10px 16px';
+    var badge = document.createElement('span');
+    badge.style.display = 'inline-block';
+    badge.style.padding = '2px 8px';
+    badge.style.borderRadius = '10px';
+    badge.style.fontSize = '12px';
+    badge.style.fontWeight = '500';
+    badge.style.background = p.color;
+    badge.style.color = p.textColor;
+    badge.textContent = p.status;
+    tdStatus.appendChild(badge);
+    tr.appendChild(tdStatus);
+
+    var tdScore = document.createElement('td');
+    tdScore.style.padding = '10px 16px';
+    tdScore.style.textAlign = 'right';
+    tdScore.style.fontSize = '14px';
+    tdScore.style.fontWeight = '600';
+    tdScore.style.color = '#1e293b';
+    tdScore.textContent = p.score;
+    tr.appendChild(tdScore);
+
+    tbody.appendChild(tr);
+  }
+  check('table rows', tbody.children.length, 5);
+})();
+
+// Test 5: DOM measurement
+(function() {
+  var container = document.getElementById('measure-results');
+  var testEl = document.createElement('div');
+  testEl.style.width = '400px';
+  testEl.style.height = '100px';
+  testEl.style.padding = '20px';
+  testEl.style.background = '#eff6ff';
+  testEl.style.borderRadius = '8px';
+  testEl.style.border = '2px solid #3b82f6';
+  testEl.style.fontSize = '14px';
+  testEl.style.color = '#1e3a5f';
+  testEl.textContent = 'This box is 400x100 with 20px padding and 2px border';
+  container.appendChild(testEl);
+
+  var cs = window.getComputedStyle(testEl);
+  check('measured width', cs.width, '400px');
+  check('measured height', cs.height, '100px');
+  check('measured padding', cs.padding, '20px');
+
+  // offsetWidth should be width + padding*2 + border*2 = 400 + 40 + 4 = 444
+  // but with box-sizing: border-box, width IS the total, so offsetWidth = 400
+  check('offsetWidth box-sizing', testEl.offsetWidth, 400);
+})();
+
+// Test 6: Card grid
+(function() {
+  var container = document.getElementById('card-grid');
+  var grid = document.createElement('div');
+  grid.style.display = 'grid';
+  grid.style.gridTemplateColumns = 'repeat(3, 1fr)';
+  grid.style.gap = '12px';
+
+  var icons = ['📊', '👥', '📦', '📈', '✅', '🎫'];
+  var titles = ['Revenue', 'Users', 'Orders', 'Growth', 'Tasks', 'Tickets'];
+  var values = ['$45.2K', '1,284', '892', '+23.1%', '47', '12'];
+  var colors = ['#3b82f6', '#22c55e', '#f59e0b', '#ef4444', '#8b5cf6', '#06b6d4'];
+
+  for (var i = 0; i < 6; i++) {
+    var card = document.createElement('div');
+    card.style.background = 'white';
+    card.style.borderRadius = '8px';
+    card.style.padding = '16px';
+    card.style.borderLeft = '4px solid ' + colors[i];
+
+    var title = document.createElement('div');
+    title.style.fontSize = '12px';
+    title.style.color = '#64748b';
+    title.style.textTransform = 'uppercase';
+    title.textContent = titles[i];
+    card.appendChild(title);
+
+    var val = document.createElement('div');
+    val.style.fontSize = '24px';
+    val.style.fontWeight = 'bold';
+    val.style.color = '#1e293b';
+    val.style.marginTop = '4px';
+    val.textContent = values[i];
+    card.appendChild(val);
+
+    grid.appendChild(card);
+  }
+  container.appendChild(grid);
+  check('card grid children', grid.children.length, 6);
+})();
+
+// Test 7: JS operations rendered to DOM
+(function() {
+  var container = document.getElementById('js-ops');
+
+  // Array operations
+  var arr = [3, 1, 4, 1, 5, 9, 2, 6, 5, 3];
+  var sorted = arr.slice().sort(function(a, b) { return a - b; });
+  var filtered = arr.filter(function(x) { return x > 3; });
+  var sum = arr.reduce(function(a, b) { return a + b; }, 0);
+  var mapped = arr.map(function(x) { return x * 2; });
+
+  var html = '<div style="font-family:monospace;font-size:13px;line-height:2;color:#334155">';
+  html += '<div>Original: [' + arr.join(', ') + ']</div>';
+  html += '<div>Sorted: [' + sorted.join(', ') + ']</div>';
+  html += '<div>Filtered (>3): [' + filtered.join(', ') + ']</div>';
+  html += '<div>Sum: ' + sum + '</div>';
+  html += '<div>Mapped (*2): [' + mapped.join(', ') + ']</div>';
+
+  // String operations
+  var str = 'Hello, World! This is a test.';
+  html += '<div style="margin-top:8px">String: "' + str + '"</div>';
+  html += '<div>toUpperCase: "' + str.toUpperCase() + '"</div>';
+  html += '<div>split words: ' + str.split(' ').length + ' words</div>';
+  html += '<div>indexOf "World": ' + str.indexOf('World') + '</div>';
+  html += '<div>slice(0,5): "' + str.slice(0, 5) + '"</div>';
+
+  // Object operations
+  var obj = { name: 'Test', value: 42, items: [1, 2, 3] };
+  var keys = Object.keys(obj);
+  html += '<div style="margin-top:8px">Object.keys: [' + keys.join(', ') + ']</div>';
+  html += '<div>JSON.stringify: ' + JSON.stringify(obj) + '</div>';
+  html += '</div>';
+
+  container.innerHTML = html;
+
+  check('sort', sorted.join(','), '1,1,2,3,3,4,5,5,6,9');
+  check('filter', filtered.join(','), '4,5,9,6,5');
+  check('reduce sum', sum, 39);
+  check('map', mapped.join(','), '6,2,8,2,10,18,4,12,10,6');
+  check('toUpperCase', str.toUpperCase(), 'HELLO, WORLD! THIS IS A TEST.');
+  check('indexOf', str.indexOf('World'), 7);
+  check('Object.keys', keys.join(','), 'name,value,items');
+})();
+
+// Show toast briefly
+var toast = document.getElementById('toast');
+toast.classList.add('show');
+
+// Render test results
+var summaryHtml = '<div style="margin-top:24px"><h2 style="font-size:13px;color:#64748b;text-transform:uppercase;letter-spacing:1px;margin-bottom:10px">JS/CSS INTERACTION TEST RESULTS</h2><div class="result">';
+var passCount = 0;
+for (var i = 0; i < results.length; i++) {
+  var r = results[i];
+  if (r.pass) passCount++;
+  summaryHtml += '<div class="test-row"><span>' + r.name + '</span><span class="' + (r.pass ? 'pass' : 'fail') + '">' +
+    (r.pass ? 'PASS' : 'FAIL (got: ' + r.got + ', expected: ' + r.expected + ')') + '</span></div>';
+}
+summaryHtml += '</div><div style="margin-top:12px;font-size:16px;font-weight:600;color:' + (passCount === results.length ? '#166534' : '#991b1b') + '">' +
+  passCount + '/' + results.length + ' tests passed</div></div>';
+
+var summaryDiv = document.createElement('div');
+summaryDiv.innerHTML = summaryHtml;
+document.body.appendChild(summaryDiv);
+</script>
+</body>
+</html>

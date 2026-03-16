@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html>
+<head><title>innerHTML deep test</title></head>
+<body>
+<div id="t1"><div class="a"><div class="b"><span>deep</span></div></div></div>
+<div id="t2"><table><tbody><tr><td>cell</td></tr></tbody></table></div>
+<div id="t3"><table><tbody><tr><td><span>tcell</span></td></tr></tbody></table></div>
+<div id="t4">
+  <div class="d1">
+    <div class="d2">
+      <div class="d3">
+        <table>
+          <tbody>
+            <tr><td><span>nested</span></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+console.log("T1: [" + document.getElementById("t1").innerHTML.replace(/\s+/g,' ').trim() + "]");
+console.log("T2: [" + document.getElementById("t2").innerHTML.replace(/\s+/g,' ').trim() + "]");
+console.log("T3: [" + document.getElementById("t3").innerHTML.replace(/\s+/g,' ').trim() + "]");
+console.log("T4: [" + document.getElementById("t4").innerHTML.replace(/\s+/g,' ').trim() + "]");
+</script>
+</body>
+</html>

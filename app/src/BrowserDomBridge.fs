@@ -4023,6 +4023,10 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                     (url, proto, host, uri.Host, port, uri.AbsolutePath, uri.Query, uri.Fragment, origin)
                 with _ -> (url, "", "", "", "", "/", "", "", "")
             | _ -> ("", "", "", "", "", "/", "", "", "")
+        let timerDebugEnabled = System.Environment.GetEnvironmentVariable("JS_TIMER_DEBUG") = "1"
+        let tickDebugEnabled = System.Environment.GetEnvironmentVariable("JS_TICK_DEBUG") = "1"
+        let timerDebugJs = if timerDebugEnabled then "true" else "false"
+        let tickDebugJs = if tickDebugEnabled then "true" else "false"
         try
             let bridgePrelude = $"""
 var __bridgeEventTargetProto = {{}};
@@ -7664,6 +7668,10 @@ window.navigator = {{
   languages: ["en-US", "en"]
 }};
 //@@SECTION@@
+var __bridgeTimerDebug = {timerDebugJs};
+var __bridgeTickDebug = {tickDebugJs};
+var __bridgeTimerDebugCount = 0;
+var __bridgeTickDebugCount = 0;
 var __bridgeTimerId = 1;
 var __timerCallbacks = {{}};
 var __timerIntervals = {{}};
@@ -7710,6 +7718,10 @@ window.cancelAnimationFrame = function(id) {{
 }};
 function __timerFire(id) {{
   var cb = __timerCallbacks[id];
+  if (__bridgeTimerDebug && (__bridgeTimerDebugCount < 200 || (__bridgeTimerDebugCount - ((Math.floor(__bridgeTimerDebugCount / 100)) * 100)) === 0)) {{
+    __bridgeTimerDebugCount = __bridgeTimerDebugCount + 1;
+    try {{ console.log("[timer]", "id=" + id, "hasCb=" + !!cb, "interval=" + !!__timerIntervals[id], "raf=" + !!__timerIsRaf[id]); }} catch(_eDbg) {{}}
+  }}
   if (cb) {{
     if (!__timerIntervals[id]) delete __timerCallbacks[id];
     var isRaf = __timerIsRaf[id];
@@ -8917,6 +8929,10 @@ function __Tick() {{
   var rounds = 0;
   while (evType > 0 && rounds < 500) {{
     rounds = rounds + 1;
+    if (__bridgeTickDebug && (__bridgeTickDebugCount < 200 || (__bridgeTickDebugCount - ((Math.floor(__bridgeTickDebugCount / 100)) * 100)) === 0)) {{
+      __bridgeTickDebugCount = __bridgeTickDebugCount + 1;
+      try {{ console.log("[tick]", "round=" + rounds, "evType=" + evType); }} catch(_eDbg) {{}}
+    }}
     if (evType === 16) __dispatchMouseFromRing();
     else if (evType === 17) __dispatchKeyFromRing();
     else if (evType === 18) __dispatchFocusFromRing();
@@ -8952,6 +8968,9 @@ function __Tick() {{
       __handleWsEvent(wsH, wsSub);
     }}
     evType = $bc_ev_poll();
+  }}
+  if (__bridgeTickDebug && rounds > 0) {{
+    try {{ console.log("[tick]", "drained=" + rounds, "next=" + evType); }} catch(_eDbg) {{}}
   }}
   // Also drain IDB and postMessage (these use internal JS queues, not the ring)
   __idbDrain();

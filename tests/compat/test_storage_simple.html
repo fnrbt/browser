@@ -1,0 +1,25 @@
+<html>
+<body>
+<p id="result">not started</p>
+<script>
+try {
+  var r = "started";
+  if (typeof localStorage !== 'undefined') {
+    r = r + " | localStorage exists";
+    try {
+      localStorage.setItem("test_k", "test_v");
+      var v = localStorage.getItem("test_k");
+      r = r + " | getItem=" + v;
+    } catch(e) {
+      r = r + " | setItem error: " + e;
+    }
+  } else {
+    r = r + " | no localStorage";
+  }
+  document.getElementById("result").textContent = r;
+} catch(e2) {
+  document.getElementById("result").textContent = "error: " + e2;
+}
+</script>
+</body>
+</html>

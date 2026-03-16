@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Vue beforeCreate Probe Direct</title></head>
+<body>
+<div id="app"></div>
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3.5.30');
+  var compDef = { render: function() { return Vue.h('div', 'probe'); } };
+  Object.defineProperty(compDef, 'beforeCreate', {
+    configurable: true,
+    enumerable: true,
+    get: function() {
+      console.log('GET beforeCreate');
+      return undefined;
+    }
+  });
+
+  var vnode = Vue.createVNode(compDef);
+  console.log('created vnode');
+  try {
+    Vue.render(vnode, document.getElementById('app'));
+    console.log('render ok');
+  } catch (e) {
+    console.log('render error: ' + e.message);
+  }
+} catch (e) {
+  console.log('outer error: ' + e.message);
+}
+</script>
+</body></html>

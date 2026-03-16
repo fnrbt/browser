@@ -1,0 +1,15 @@
+<!doctype html>
+<meta charset="utf-8">
+<script>
+(function () {
+  console.log("pre-rest-named-arguments-aliases");
+  function inner(...arguments) {
+    var a = arguments[0];
+    var b = arguments[1];
+    var c = arguments[2];
+    return arguments.length;
+  }
+  console.log("rest-named-arguments-aliases=" + inner(1, 2, 3));
+  console.log("post-rest-named-arguments-aliases");
+})();
+</script>

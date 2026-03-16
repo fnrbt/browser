@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Vue Steps</title></head>
+<body>
+<div id="app"></div>
+<div id="status">PENDING</div>
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3.5.30');
+  console.log("1. Vue imported, version=" + Vue.version);
+  
+  var comp = {
+    render: function() {
+      return Vue.h('div', 'Hello');
+    }
+  };
+  console.log("2. Component defined, render=" + typeof comp.render);
+  
+  var app = Vue.createApp(comp);
+  console.log("3. createApp returned, type=" + typeof app);
+  console.log("3b. app.mount=" + typeof app.mount);
+  console.log("3c. app._component=" + typeof app._component);
+  console.log("3d. app._context=" + typeof app._context);
+  
+  // Try calling mount
+  console.log("4. About to mount...");
+  app.mount('#app');
+  console.log("5. Mounted successfully!");
+  
+  document.getElementById('status').textContent = 'PASS';
+} catch (e) {
+  console.log("ERROR: " + e.message);
+  document.getElementById('status').textContent = 'FAIL - ' + e.message;
+}
+</script>
+</body></html>

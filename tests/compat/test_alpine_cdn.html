@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html><body>
+<div id="status"></div>
+<script>
+var s = document.getElementById("status");
+var m = [];
+function l(msg) { m.push(msg); s.textContent = m.join(" | "); }
+l("start");
+</script>
+<script src="https://unpkg.com/alpinejs@3/dist/cdn.min.js" defer></script>
+<script>
+l("Alpine=" + typeof Alpine);
+// Alpine initializes via DOMContentLoaded, check after a tick
+setTimeout(function() {
+    l("Alpine_later=" + typeof Alpine);
+}, 100);
+</script>
+</body></html>

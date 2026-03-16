@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Vue Function Component</title></head>
+<body>
+<div id="app"></div>
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3.5.30');
+  var FuncComp = function() {
+    return Vue.h('div', 'fn-comp');
+  };
+  var app = Vue.createApp(FuncComp);
+  try {
+    app.mount('#app');
+    console.log('mount ok: ' + document.getElementById('app').textContent);
+  } catch (e) {
+    console.log('mount error: ' + e.message);
+  }
+} catch (e) {
+  console.log('outer error: ' + e.message);
+}
+</script>
+</body></html>

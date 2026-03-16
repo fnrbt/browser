@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue span in td - depth test</title></head>
+<body>
+<div id="app">
+  <table>
+    <tbody>
+      <tr v-for="o in items"><td>{{ o.id }}</td><td><span>{{ o.status }}</span></td></tr>
+    </tbody>
+  </table>
+  <div>AFTER1</div>
+  <div class="wrapper">
+    <table>
+      <tbody>
+        <tr v-for="o in items"><td>{{ o.id }}</td><td><span>{{ o.status }}</span></td></tr>
+      </tbody>
+    </table>
+    <div>AFTER2</div>
+  </div>
+  <div class="w1">
+    <div class="w2">
+      <table>
+        <tbody>
+          <tr v-for="o in items"><td>{{ o.id }}</td><td><span>{{ o.status }}</span></td></tr>
+        </tbody>
+      </table>
+      <div>AFTER3</div>
+    </div>
+  </div>
+  <div class="d1">
+    <div class="d2">
+      <div class="d3">
+        <table>
+          <tbody>
+            <tr v-for="o in items"><td>{{ o.id }}</td><td><span>{{ o.status }}</span></td></tr>
+          </tbody>
+        </table>
+        <div>AFTER4</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+console.error = function() { for (var i=0;i<arguments.length;i++) if(arguments[i]&&arguments[i].message) console.log("CE:"+arguments[i].message); };
+Vue.createApp({
+  data: function() { return {
+    items: [
+      { id: 1, status: "Done" },
+      { id: 2, status: "Pending" }
+    ]
+  }; }
+}).mount("#app");
+
+var t = document.getElementById("app").textContent.replace(/\s+/g, ' ');
+console.log("TEXT: " + t);
+</script>
+</body>
+</html>

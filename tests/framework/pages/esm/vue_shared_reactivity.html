@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="UTF-8"><title>Vue Shared + Reactivity</title></head>
+<body>
+<div id="status">PENDING</div>
+
+<script>
+globalThis.__VUE_OPTIONS_API__ = false;
+globalThis.__VUE_PROD_DEVTOOLS__ = false;
+</script>
+
+<script type="module">
+try {
+  // Load reactivity (which imports shared)
+  var reactivity = await import('https://esm.sh/@vue/reactivity@3.5.13');
+  console.log("reactivity type: " + typeof reactivity);
+  console.log("ref type: " + typeof reactivity.ref);
+
+  // Test ref
+  var r = reactivity.ref(42);
+  console.log("ref value: " + r.value);
+
+  // Now also test shared (loaded as a dependency)
+  var shared = await import('https://esm.sh/@vue/shared@3.5.13');
+  console.log("shared type: " + typeof shared);
+  console.log("isSSRSafeAttrName type: " + typeof shared.isSSRSafeAttrName);
+
+  var result = shared.isSSRSafeAttrName('class');
+  console.log("isSSRSafeAttrName('class'): " + result);
+
+  document.getElementById('status').textContent = 'PASS';
+} catch(e) {
+  console.log("ERROR: " + e.message);
+  console.log("STACK: " + (e.stack || ''));
+  document.getElementById('status').textContent = 'FAIL - ' + e.message;
+}
+</script>
+</body>
+</html>

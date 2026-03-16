@@ -1,0 +1,1313 @@
+[baseline] Baseline JIT enabled with tier-up threshold=1000
+[decoder] ready (slots=8)
+[img-decoder] spawned pid 1242878 (./decoder/img-decoder)
+[control] FIFOs: /tmp/browser-ctl-1242856 (in), /tmp/browser-ctl-1242856-resp (resp)
+[fetch] http://localhost:9878/esm/react_simple.html
+[cps] hlToCore start...
+[cps] hlToCore done in 19ms, closureConvert start...
+[cps] closureConvert done in 36ms, coreToCfg start...
+[CoreToCFG] TLetRec with 175 functions
+[CoreToCFG] extractable=175 capturable=0 lambdaLifted=0
+[cps] coreToCfg done in 34ms, 177 functions to compile...
+[cps-func] 'regex_compile$1' compiled in 172ms (blocks=1230)
+[cps-pipeline] hlToCore=19ms closureConvert=36ms coreToCfg=34ms functions=501ms main=0ms total=590ms
+[LowIR] Total functions: 177, indirect callers of wa/Ta: 0
+[genStackAlloc] frameSize=92704 pages=22 items=46
+[genStackAlloc] frameSize=128544 pages=31 items=64
+[genStackAlloc] frameSize=499296 pages=121 items=244
+[genStackAlloc] frameSize=139488 pages=34 items=70
+[jit-codegen-funcs] 100/177 (187ms)
+[jit-codegen] 177 functions compiled in 247ms
+[jit-codegen] total=446ms (compile=361ms emit=85ms) blocks=133362 codeSize=5277196
+[jit-region] exec base = 0x730A2D999000
+[builtins] compiled 175 builtins in 1260ms
+  registered typeErrorThrow @ 0x730A2DEA160C (throw-from-trampoline)
+[cps] hlToCore start...
+[cps] hlToCore done in 0ms, closureConvert start...
+[cps] closureConvert done in 0ms, coreToCfg start...
+[cps] coreToCfg done in 0ms, 2 functions to compile...
+[LowIR] Total functions: 2, indirect callers of wa/Ta: 0
+[cps] hlToCore start...
+[cps] hlToCore done in 0ms, closureConvert start...
+[cps] closureConvert done in 0ms, coreToCfg start...
+[cps] coreToCfg done in 0ms, 3 functions to compile...
+[LowIR] Total functions: 3, indirect callers of wa/Ta: 0
+[cps] hlToCore start...
+[cps] hlToCore done in 0ms, closureConvert start...
+[cps] closureConvert done in 0ms, coreToCfg start...
+[cps] coreToCfg done in 0ms, 2 functions to compile...
+[LowIR] Total functions: 2, indirect callers of wa/Ta: 0
+[cps] hlToCore start...
+[cps] hlToCore done in 0ms, closureConvert start...
+[cps] closureConvert done in 0ms, coreToCfg start...
+[cps] coreToCfg done in 0ms, 2 functions to compile...
+[LowIR] Total functions: 2, indirect callers of wa/Ta: 0
+[cps] hlToCore start...
+[cps] hlToCore done in 0ms, closureConvert start...
+[cps] closureConvert done in 0ms, coreToCfg start...
+[cps] coreToCfg done in 0ms, 3 functions to compile...
+[LowIR] Total functions: 3, indirect callers of wa/Ta: 0
+[cps] hlToCore start...
+[cps] hlToCore done in 0ms, closureConvert start...
+[cps] closureConvert done in 0ms, coreToCfg start...
+[cps] coreToCfg done in 0ms, 5 functions to compile...
+[LowIR] Total functions: 5, indirect callers of wa/Ta: 0
+[cps] hlToCore start...
+[cps] hlToCore done in 0ms, closureConvert start...
+[cps] closureConvert done in 1ms, coreToCfg start...
+[cps] coreToCfg done in 1ms, 2 functions to compile...
+[LowIR] Total functions: 2, indirect callers of wa/Ta: 0
+[genStackAlloc] frameSize=74560 pages=18 items=38
+[ic-slow-path] code size = 229889 bytes, 2527 labels, 2 functions
+[ic-func] name='scanComp$1' params=6
+[ic-func] name='ic_slow_get$1' params=3
+[ic-slow-path] baseAddr = 0x730A2DEA16A0, size = 229889
+[ic-func-label] <main> @ +0x0 (0)
+[ic-func-label] scanComp$1 @ +0x2E85F (190559)
+[ic-func-label] ic_slow_get$1 @ +0x36C09 (224265)
+[ic-labels] total=2527, first 3: [("<main>", 0); ("__body_K_B108$1", 118); ("__body_K_stmt_22683$1", 156)], last 3: [("join_K_stmt_23225$1", 229884); ("join_K_stmt_23224$1", 229879);
+ ("join_K_stmt_23222$1", 229874)]
+[ic-crash] ic_slow_get offset=0x36C09, code size=229889, remaining after entry=5624
+[ic-prologue] Found 18 occurrences of 'sub rsp, 0x1000' in first 2000 bytes
+[cps] hlToCore start...
+[cps] hlToCore done in 5ms, closureConvert start...
+[cps] closureConvert done in 2ms, coreToCfg start...
+[cps] coreToCfg done in 2ms, 17 functions to compile...
+[LowIR] Total functions: 17, indirect callers of wa/Ta: 0
+[genStackAlloc] frameSize=129776 pages=31 items=64
+[obj_set_prop] code size = 472314 bytes, 4901 labels, 17 functions
+[obj_set_prop-func] name='hashLoop2$1' params=4
+[obj_set_prop-func] name='shl5$1' params=4
+[obj_set_prop-func] name='findSetterCompA$1' params=7
+[obj_set_prop-func] name='scanCompA$1' params=10
+[obj_set_prop-func] name='findTransCompA$1' params=4
+[obj_set_prop-func] name='hashLoop2$u_503$1' params=4
+[obj_set_prop-func] name='shl5$u_565$1' params=4
+[obj_set_prop-func] name='findSetterComp$1' params=7
+[obj_set_prop-func] name='scanComp$1' params=10
+[obj_set_prop-func] name='findTransComp$1' params=4
+[obj_set_prop-func] name='hashLoop$1' params=4
+[obj_set_prop-func] name='setterHashLoop$1' params=4
+[obj_set_prop-func] name='findSetter$1' params=7
+[obj_set_prop-func] name='scanExisting$1' params=10
+[obj_set_prop-func] name='findSetterProto$1' params=7
+[obj_set_prop-func] name='findTransition$1' params=4
+[obj_set_prop-func] name='obj_set_prop$1' params=3
+[obj_set_prop-crash-area] labels near offset 0x191E:
+  __body_K_stmt_24244$1 @ +0x18C4 (6340)
+  __body_K_stmt_24243$1 @ +0x1925 (6437)
+[obj_set_prop-crash] containing label: __body_K_stmt_24244$1 @ +0x18C4, crash is +90 bytes into this block
+[obj_set_prop-crash] next label: __body_K_stmt_24243$1 @ +0x1925 (7 bytes after crash)
+[obj_set_prop] wrote 472314 bytes to /tmp/obj_set_prop_code.bin
+[obj_set_prop-label-near] __body_K_stmt_24244$1 @ +0x18C4 (6340)
+[obj_set_prop-label-near] __body_K_stmt_24243$1 @ +0x1925 (6437)
+[obj_set_prop-func-label] <main> @ +0x0 (0)
+[obj_set_prop-func-label] hashLoop$1 @ +0xBE4 (3044)
+[obj_set_prop-func-label] setterHashLoop$1 @ +0x260C (9740)
+[obj_set_prop-func-label] scanExisting$1 @ +0x2CCB (11467)
+[obj_set_prop-func-label] findSetter$1 @ +0x542A (21546)
+[obj_set_prop-func-label] findTransition$1 @ +0x7C1F (31775)
+[obj_set_prop-func-label] findSetterProto$1 @ +0x2AFBB (176059)
+[obj_set_prop-func-label] hashLoop2$u_503$1 @ +0x3B99D (244125)
+[obj_set_prop-func-label] scanComp$1 @ +0x3C656 (247382)
+[obj_set_prop-func-label] shl5$u_565$1 @ +0x3E963 (256355)
+[obj_set_prop-func-label] findSetterComp$1 @ +0x3EFFF (258047)
+[obj_set_prop-func-label] findTransComp$1 @ +0x40F80 (266112)
+[obj_set_prop-func-label] hashLoop2$1 @ +0x4E325 (320293)
+[obj_set_prop-func-label] scanCompA$1 @ +0x4EFDE (323550)
+[obj_set_prop-func-label] shl5$1 @ +0x512EB (332523)
+[obj_set_prop-func-label] findSetterCompA$1 @ +0x51987 (334215)
+[obj_set_prop-func-label] findTransCompA$1 @ +0x53908 (342280)
+[obj_set_prop-func-label] obj_set_prop$1 @ +0x73368 (471912)
+[obj_set_prop] baseAddr = 0x730A2DED98A1, size = 472314
+[cps] hlToCore start...
+[cps] hlToCore done in 0ms, closureConvert start...
+[cps] closureConvert done in 0ms, coreToCfg start...
+[cps] coreToCfg done in 0ms, 1 functions to compile...
+[LowIR] Total functions: 1, indirect callers of wa/Ta: 0
+[cps] hlToCore start...
+[cps] hlToCore done in 0ms, closureConvert start...
+[cps] closureConvert done in 0ms, coreToCfg start...
+[cps] coreToCfg done in 0ms, 1 functions to compile...
+[LowIR] Total functions: 1, indirect callers of wa/Ta: 0
+[cps] hlToCore start...
+[cps] hlToCore done in 0ms, closureConvert start...
+[cps] closureConvert done in 0ms, coreToCfg start...
+[cps] coreToCfg done in 0ms, 1 functions to compile...
+[LowIR] Total functions: 1, indirect callers of wa/Ta: 0
+[cps] hlToCore start...
+[cps] hlToCore done in 0ms, closureConvert start...
+[cps] closureConvert done in 0ms, coreToCfg start...
+[cps] coreToCfg done in 0ms, 1 functions to compile...
+[LowIR] Total functions: 1, indirect callers of wa/Ta: 0
+[cps] hlToCore start...
+[cps] hlToCore done in 0ms, closureConvert start...
+[cps] closureConvert done in 0ms, coreToCfg start...
+[cps] coreToCfg done in 0ms, 1 functions to compile...
+[LowIR] Total functions: 1, indirect callers of wa/Ta: 0
+[cps] hlToCore start...
+[cps] hlToCore done in 0ms, closureConvert start...
+[cps] closureConvert done in 1ms, coreToCfg start...
+[cps] coreToCfg done in 1ms, 5 functions to compile...
+[LowIR] Total functions: 5, indirect callers of wa/Ta: 0
+[genStackAlloc] frameSize=91024 pages=22 items=46
+[cps] hlToCore start...
+[cps] hlToCore done in 0ms, closureConvert start...
+[cps] closureConvert done in 3ms, coreToCfg start...
+[cps] coreToCfg done in 0ms, 2 functions to compile...
+[LowIR] Total functions: 2, indirect callers of wa/Ta: 0
+[cps] hlToCore start...
+[cps] hlToCore done in 0ms, closureConvert start...
+[cps] closureConvert done in 0ms, coreToCfg start...
+[cps] coreToCfg done in 0ms, 3 functions to compile...
+[LowIR] Total functions: 3, indirect callers of wa/Ta: 0
+[cps] hlToCore start...
+[cps] hlToCore done in 0ms, closureConvert start...
+[cps] closureConvert done in 0ms, coreToCfg start...
+[cps] coreToCfg done in 0ms, 1 functions to compile...
+[LowIR] Total functions: 1, indirect callers of wa/Ta: 0
+[cps] hlToCore start...
+[cps] hlToCore done in 0ms, closureConvert start...
+[cps] closureConvert done in 0ms, coreToCfg start...
+[cps] coreToCfg done in 0ms, 1 functions to compile...
+[LowIR] Total functions: 1, indirect callers of wa/Ta: 0
+[obj_keys_enum] shapeTableOffset=16 propCountOffset=0 flagsOffset=8 shapeDescSize=4096 shapeHeaderSize=16 propDescSize=16 nameStrOffset=12 slotIdxOffset=8 maxPB=254
+[cps] hlToCore start...
+[cps] hlToCore done in 0ms, closureConvert start...
+[cps] closureConvert done in 0ms, coreToCfg start...
+[cps] coreToCfg done in 0ms, 1 functions to compile...
+[LowIR] Total functions: 1, indirect callers of wa/Ta: 0
+[cps] hlToCore start...
+[cps] hlToCore done in 0ms, closureConvert start...
+[cps] closureConvert done in 0ms, coreToCfg start...
+[cps] coreToCfg done in 0ms, 1 functions to compile...
+[LowIR] Total functions: 1, indirect callers of wa/Ta: 0
+[cps] hlToCore start...
+[cps] hlToCore done in 0ms, closureConvert start...
+[cps] closureConvert done in 0ms, coreToCfg start...
+[cps] coreToCfg done in 1ms, 4 functions to compile...
+[LowIR] Total functions: 4, indirect callers of wa/Ta: 0
+[cps] hlToCore start...
+[cps] hlToCore done in 0ms, closureConvert start...
+[cps] closureConvert done in 0ms, coreToCfg start...
+[cps] coreToCfg done in 0ms, 1 functions to compile...
+[LowIR] Total functions: 1, indirect callers of wa/Ta: 0
+[cps] hlToCore start...
+[cps] hlToCore done in 0ms, closureConvert start...
+[cps] closureConvert done in 0ms, coreToCfg start...
+[cps] coreToCfg done in 0ms, 1 functions to compile...
+[LowIR] Total functions: 1, indirect callers of wa/Ta: 0
+[lazy] initialized: counter at 0x5FC97A810C00, __compiledCount builtin at 0x730A2E02212C (25 bytes)
+[lazy] config: threshold=1000000 lowSnapshot=false totalBindings=0
+[lazy] threshold=1000000 total=0 eager=0 deferrable=0 lowReachable=0 hlReachable=0 initReachable=0 strictInit=true (funcTable=0)
+[baseline-jit] compiled in 7ms: 1 functions, 9 blocks, 419 bytes
+[compile-baseline] total=9ms code=419 bytes (tier-up: 0/1 functions)
+[dyn_compile] cache miss srcLen=14
+[dyn_compile] noop factory ready
+  registered dyn_compile(1 params) @ 0x730A2E0222F3
+  registered dynamic_import(1 params) @ 0x730A2E022324
+  registered bridge_setAttrById(3 params) @ 0x730A2E022355
+  registered bridge_getElementById(1 params) @ 0x730A2E02238E
+  registered bridge_getBody(0 params) @ 0x730A2E0223BF
+  registered bridge_createElement(1 params) @ 0x730A2E0223EC
+  registered bridge_createTextNode(1 params) @ 0x730A2E02241D
+  registered bridge_createComment(1 params) @ 0x730A2E02244E
+  registered bridge_createDocumentFragment(0 params) @ 0x730A2E02247F
+  registered bridge_appendChild(2 params) @ 0x730A2E0224AC
+  registered bridge_removeChild(2 params) @ 0x730A2E0224E1
+  registered bridge_insertBefore(3 params) @ 0x730A2E022516
+  registered bridge_replaceChild(3 params) @ 0x730A2E02254F
+  registered bridge_contains(2 params) @ 0x730A2E022588
+  registered bridge_nextSibling(1 params) @ 0x730A2E0225BD
+  registered bridge_previousSibling(1 params) @ 0x730A2E0225EE
+  registered bridge_parentNode(1 params) @ 0x730A2E02261F
+  registered bridge_firstChild(1 params) @ 0x730A2E022650
+  registered bridge_lastChild(1 params) @ 0x730A2E022681
+  registered bridge_isElement(1 params) @ 0x730A2E0226B2
+  registered bridge_getNodeType(1 params) @ 0x730A2E0226E3
+  registered bridge_getTagName(1 params) @ 0x730A2E022714
+  registered bridge_setAttribute(3 params) @ 0x730A2E022745
+  registered bridge_getAttribute(2 params) @ 0x730A2E02277E
+  registered bridge_hasAttribute(2 params) @ 0x730A2E0227B3
+  registered bridge_removeAttribute(2 params) @ 0x730A2E0227E8
+  registered bridge_addClass(2 params) @ 0x730A2E02281D
+  registered bridge_hasClass(2 params) @ 0x730A2E022852
+  registered bridge_removeClass(2 params) @ 0x730A2E022887
+  registered bridge_toggleClass(2 params) @ 0x730A2E0228BC
+  registered bridge_setClassName(2 params) @ 0x730A2E0228F1
+  registered bridge_getClassName(1 params) @ 0x730A2E022926
+  registered bridge_getTextContent(1 params) @ 0x730A2E022957
+  registered bridge_setStyle(3 params) @ 0x730A2E022988
+  registered bridge_setTextContent(2 params) @ 0x730A2E0229C1
+  registered bridge_setInnerHTML(2 params) @ 0x730A2E0229F6
+  registered bridge_querySelector(1 params) @ 0x730A2E022A2B
+  registered bridge_matches(2 params) @ 0x730A2E022A5C
+  registered bridge_querySelectorAllNth(3 params) @ 0x730A2E022A91
+  registered bridge_insertAdjacentHTML(3 params) @ 0x730A2E022ACA
+  registered bridge_getAttributeNames(1 params) @ 0x730A2E022B03
+  registered date_now(1 params) @ 0x730A2E022B34
+  registered bc_str_normalize(2 params) @ 0x730A2E022B65
+  registered bc_func_get_name(1 params) @ 0x730A2E022B9A
+[PARAM-RENAME] param 'g' -> 'g_7703$1' (in func with 7 parms)
+[compile-main] stage=cps (counter=29350)
+[cps] hlToCore start...
+[cps] hlToCore done in 32ms, closureConvert start...
+[cps] closureConvert done in 116ms, coreToCfg start...
+[cps] coreToCfg done in 101ms, 346 functions to compile...
+[compile-main] cps done (counter=59395, delta=30045)
+[compile-main] stage=linearity
+[compile-main] stage=lower
+[lower] lowering 346 functions...
+[lower] funcs 100/346 (16ms)
+[lower] funcs 200/346 (48ms)
+[lower] funcs 300/346 (73ms)
+[lower] lowering main (7 nodes, 0 lifted conts so far)...
+[LowIR] Total functions: 346, indirect callers of wa/Ta: 0
+[compile-main] stage=codegen
+[TWU-compile#1] value=Vreg 51
+[jit-twu-range] func='__markNonEnum' twuSites=1..1
+[TWU-compile#2] value=Vreg 200
+[jit-twu-range] func='_promRej' twuSites=2..2
+[TWU-compile#3] value=Vreg 643
+[jit-twu-range] func='_promRes' twuSites=3..3
+[TWU-compile#4] value=Vreg 2255
+[TWU-compile#5] value=Vreg 1979
+[TWU-compile#6] value=Vreg 1402
+[TWU-compile#7] value=Vreg 1326
+[TWU-compile#8] value=Vreg 1247
+[TWU-compile#9] value=Vreg 1168
+[TWU-compile#10] value=Vreg 1020
+[TWU-compile#11] value=Vreg 942
+[TWU-compile#12] value=Vreg 130
+[jit-twu-range] func='__sortKeys' twuSites=4..12
+[TWU-compile#13] value=Vreg 473
+[TWU-compile#14] value=Vreg 246
+[jit-twu-range] func='__forin_keys' twuSites=13..14
+[TWU-compile#15] value=Vreg 528
+[TWU-compile#16] value=Vreg 288
+[TWU-compile#17] value=Vreg 67
+[jit-twu-range] func='Array' twuSites=15..17
+[TWU-compile#18] value=Vreg 576
+[TWU-compile#19] value=Vreg 497
+[TWU-compile#20] value=Vreg 225
+[jit-twu-range] func='anon_676$1' twuSites=18..20
+[TWU-compile#21] value=Vreg 34
+[jit-twu-range] func='anon_739$1' twuSites=21..21
+[TWU-compile#22] value=Vreg 225
+[TWU-compile#23] value=Vreg 146
+[TWU-compile#24] value=Vreg 35
+[jit-twu-range] func='anon_758$1' twuSites=22..24
+[TWU-compile#25] value=Vreg 1192
+[TWU-compile#26] value=Vreg 1113
+[TWU-compile#27] value=Vreg 872
+[TWU-compile#28] value=Vreg 793
+[TWU-compile#29] value=Vreg 373
+[TWU-compile#30] value=Vreg 298
+[TWU-compile#31] value=Vreg 223
+[TWU-compile#32] value=Vreg 148
+[TWU-compile#33] value=Vreg 73
+[jit-twu-range] func='anon_796$1' twuSites=25..33
+[TWU-compile#34] value=Vreg 95
+[jit-twu-range] func='anon_890$1' twuSites=34..34
+[TWU-compile#35] value=Vreg 2721
+[TWU-compile#36] value=Vreg 2642
+[TWU-compile#37] value=Vreg 2295
+[TWU-compile#38] value=Vreg 2216
+[TWU-compile#39] value=Vreg 1965
+[TWU-compile#40] value=Vreg 1886
+[TWU-compile#41] value=Vreg 1556
+[TWU-compile#42] value=Vreg 1477
+[TWU-compile#43] value=Vreg 1126
+[TWU-compile#44] value=Vreg 1047
+[TWU-compile#45] value=Vreg 822
+[TWU-compile#46] value=Vreg 743
+[TWU-compile#47] value=Vreg 396
+[TWU-compile#48] value=Vreg 317
+[TWU-compile#49] value=Vreg 152
+[TWU-compile#50] value=Vreg 77
+[jit-twu-range] func='anon_922$1' twuSites=35..50
+[TWU-compile#51] value=Vreg 91
+[jit-twu-range] func='anon_1090$1' twuSites=51..51
+[TWU-compile#52] value=Vreg 1872
+[TWU-compile#53] value=Vreg 1796
+[TWU-compile#54] value=Vreg 1717
+[TWU-compile#55] value=Vreg 1638
+[TWU-compile#56] value=Vreg 1480
+[TWU-compile#57] value=Vreg 1392
+[TWU-compile#58] value=Vreg 679
+[TWU-compile#59] value=Vreg 603
+[TWU-compile#60] value=Vreg 524
+[TWU-compile#61] value=Vreg 445
+[TWU-compile#62] value=Vreg 294
+[TWU-compile#63] value=Vreg 215
+[jit-twu-range] func='anon_1123$1' twuSites=52..63
+[TWU-compile#64] value=Vreg 78
+[jit-twu-range] func='anon_1240$1' twuSites=64..64
+[TWU-compile#65] value=Vreg 47
+[jit-twu-range] func='anon_1273$1' twuSites=65..65
+[TWU-compile#66] value=Vreg 105
+[jit-twu-range] func='anon_1299$1' twuSites=66..66
+[TWU-compile#67] value=Vreg 705
+[TWU-compile#68] value=Vreg 474
+[TWU-compile#69] value=Vreg 266
+[jit-twu-range] func='anon_1327$1' twuSites=67..69
+[TWU-compile#70] value=Vreg 467
+[TWU-compile#71] value=Vreg 198
+[jit-twu-range] func='anon_1377$1' twuSites=70..71
+[TWU-compile#72] value=Vreg 631
+[TWU-compile#73] value=Vreg 419
+[TWU-compile#74] value=Vreg 211
+[jit-twu-range] func='anon_1429$1' twuSites=72..74
+[TWU-compile#75] value=Vreg 296
+[TWU-compile#76] value=Vreg 73
+[jit-twu-range] func='anon_1482$1' twuSites=75..76
+[TWU-compile#77] value=Vreg 500
+[TWU-compile#78] value=Vreg 288
+[TWU-compile#79] value=Vreg 137
+[jit-twu-range] func='anon_1507$1' twuSites=77..79
+[TWU-compile#80] value=Vreg 387
+[TWU-compile#81] value=Vreg 175
+[jit-twu-range] func='anon_1553$1' twuSites=80..81
+[TWU-compile#82] value=Vreg 383
+[TWU-compile#83] value=Vreg 171
+[jit-twu-range] func='anon_1594$1' twuSites=82..83
+[TWU-compile#84] value=Vreg 387
+[TWU-compile#85] value=Vreg 175
+[jit-twu-range] func='anon_1634$1' twuSites=84..85
+[TWU-compile#86] value=Vreg 140
+[TWU-compile#87] value=Vreg 53
+[jit-twu-range] func='anon_1679$1' twuSites=86..87
+[TWU-compile#88] value=Vreg 53
+[jit-twu-range] func='anon_1709$1' twuSites=88..88
+[TWU-compile#89] value=Vreg 257
+[TWU-compile#90] value=Vreg 69
+[jit-twu-range] func='anon_1734$1' twuSites=89..90
+[TWU-compile#91] value=Vreg 39
+[jit-twu-range] func='anon_1759$1' twuSites=91..91
+[TWU-compile#92] value=Vreg 23
+[jit-twu-range] func='anon_1798$1' twuSites=92..92
+[TWU-compile#93] value=Vreg 39
+[jit-twu-range] func='anon_1795$1' twuSites=93..93
+[TWU-compile#94] value=Vreg 23
+[jit-twu-range] func='anon_1840$1' twuSites=94..94
+[TWU-compile#95] value=Vreg 39
+[jit-twu-range] func='anon_1837$1' twuSites=95..95
+[TWU-compile#96] value=Vreg 972
+[TWU-compile#97] value=Vreg 440
+[TWU-compile#98] value=Vreg 218
+[jit-twu-range] func='anon_1882$1' twuSites=96..98
+[TWU-compile#99] value=Vreg 312
+[TWU-compile#100] value=Vreg 107
+[jit-twu-range] func='anon_1946$1' twuSites=99..100
+[TWU-compile#101] value=Vreg 37
+[jit-twu-range] func='anon_2012$1' twuSites=101..101
+[TWU-compile#102] value=Vreg 73
+[jit-twu-range] func='anon_2030$1' twuSites=102..102
+[TWU-compile#103] value=Vreg 413
+[TWU-compile#104] value=Vreg 334
+[TWU-compile#105] value=Vreg 91
+[jit-twu-range] func='anon_2057$1' twuSites=103..105
+[TWU-compile#106] value=Vreg 58
+[jit-twu-range] func='anon_2103$1' twuSites=106..106
+[TWU-compile#107] value=Vreg 140
+[TWU-compile#108] value=Vreg 53
+[jit-twu-range] func='anon_2128$1' twuSites=107..108
+[TWU-compile#109] value=Vreg 53
+[jit-twu-range] func='anon_2158$1' twuSites=109..109
+[TWU-compile#110] value=Vreg 265
+[TWU-compile#111] value=Vreg 69
+[jit-twu-range] func='anon_2183$1' twuSites=110..111
+[TWU-compile#112] value=Vreg 52
+[jit-twu-range] func='anon_2208$1' twuSites=112..112
+[TWU-compile#113] value=Vreg 39
+[jit-twu-range] func='anon_2230$1' twuSites=113..113
+[TWU-compile#114] value=Vreg 1593
+[TWU-compile#115] value=Vreg 1423
+[TWU-compile#116] value=Vreg 1217
+[TWU-compile#117] value=Vreg 28
+[jit-twu-range] func='anon_2271$1' twuSites=114..117
+[TWU-compile#118] value=Vreg 321
+[TWU-compile#119] value=Vreg 209
+[TWU-compile#120] value=Vreg 83
+[jit-twu-range] func='anon_2452$1' twuSites=118..120
+[TWU-compile#121] value=Vreg 316
+[TWU-compile#122] value=Vreg 204
+[TWU-compile#123] value=Vreg 78
+[jit-twu-range] func='anon_2494$1' twuSites=121..123
+[jit-codegen-funcs] 100/346 (83ms)
+[TWU-compile#124] value=Vreg 370
+[jit-twu-range] func='anon_2928$1' twuSites=124..124
+[TWU-compile#125] value=Vreg 455
+[TWU-compile#126] value=Vreg 69
+[jit-twu-range] func='anon_3048$1' twuSites=125..126
+[TWU-compile#127] value=Vreg 65
+[jit-twu-range] func='Number_3215$1' twuSites=127..127
+[TWU-compile#128] value=Vreg 5883
+[TWU-compile#129] value=Vreg 5771
+[TWU-compile#130] value=Vreg 5247
+[TWU-compile#131] value=Vreg 5125
+[TWU-compile#132] value=Vreg 4837
+[TWU-compile#133] value=Vreg 4715
+[TWU-compile#134] value=Vreg 2009
+[TWU-compile#135] value=Vreg 1121
+[jit-twu-range] func='anon_3346$1' twuSites=128..135
+[genStackAlloc] frameSize=75376 pages=18 items=38
+[TWU-compile#136] value=Vreg 1464
+[TWU-compile#137] value=Vreg 882
+[TWU-compile#138] value=Vreg 673
+[TWU-compile#139] value=Vreg 218
+[jit-twu-range] func='anon_3691$1' twuSites=136..139
+[TWU-compile#140] value=Vreg 105
+[jit-twu-range] func='anon_3980$1' twuSites=140..140
+[TWU-compile#141] value=Vreg 276
+[jit-twu-range] func='anon_4023$1' twuSites=141..141
+[TWU-compile#142] value=Vreg 28
+[jit-twu-range] func='anon_4342$1' twuSites=142..142
+[TWU-compile#143] value=Vreg 586
+[TWU-compile#144] value=Vreg 179
+[jit-twu-range] func='anon_4260$1' twuSites=143..144
+[TWU-compile#145] value=Vreg 683
+[TWU-compile#146] value=Vreg 289
+[jit-twu-range] func='String_4403$1' twuSites=145..146
+[TWU-compile#147] value=Vreg 116
+[jit-twu-range] func='anon_4551$1' twuSites=147..147
+[TWU-compile#148] value=Vreg 116
+[jit-twu-range] func='anon_4582$1' twuSites=148..148
+[TWU-compile#149] value=Vreg 343
+[TWU-compile#150] value=Vreg 221
+[TWU-compile#151] value=Vreg 68
+[jit-twu-range] func='anon_4613$1' twuSites=149..151
+[TWU-compile#152] value=Vreg 65
+[jit-twu-range] func='Object_4859$1' twuSites=152..152
+[TWU-compile#153] value=Vreg 168
+[TWU-compile#154] value=Vreg 90
+[jit-twu-range] func='anon_4908$1' twuSites=153..154
+[TWU-compile#155] value=Vreg 261
+[TWU-compile#156] value=Vreg 183
+[TWU-compile#157] value=Vreg 105
+[jit-twu-range] func='anon_4946$1' twuSites=155..157
+[TWU-compile#158] value=Vreg 720
+[TWU-compile#159] value=Vreg 641
+[TWU-compile#160] value=Vreg 563
+[TWU-compile#161] value=Vreg 485
+[TWU-compile#162] value=Vreg 247
+[TWU-compile#163] value=Vreg 69
+[jit-twu-range] func='anon_4993$1' twuSites=158..163
+[TWU-compile#164] value=Vreg 3266
+[TWU-compile#165] value=Vreg 2807
+[TWU-compile#166] value=Vreg 2391
+[TWU-compile#167] value=Vreg 1967
+[TWU-compile#168] value=Vreg 536
+[TWU-compile#169] value=Vreg 228
+[jit-twu-range] func='anon_5056$1' twuSites=164..169
+[TWU-compile#170] value=Vreg 873
+[TWU-compile#171] value=Vreg 705
+[TWU-compile#172] value=Vreg 206
+[TWU-compile#173] value=Vreg 127
+[jit-twu-range] func='anon_5403$1' twuSites=170..173
+[TWU-compile#174] value=Vreg 240
+[TWU-compile#175] value=Vreg 126
+[jit-twu-range] func='anon_5533$1' twuSites=174..175
+[TWU-compile#176] value=Vreg 268
+[TWU-compile#177] value=Vreg 138
+[jit-twu-range] func='anon_5576$1' twuSites=176..177
+[TWU-compile#178] value=Vreg 106
+[jit-twu-range] func='anon_5622$1' twuSites=178..178
+[TWU-compile#179] value=Vreg 99
+[jit-twu-range] func='anon_5661$1' twuSites=179..179
+[TWU-compile#180] value=Vreg 1421
+[TWU-compile#181] value=Vreg 1342
+[TWU-compile#182] value=Vreg 1264
+[TWU-compile#183] value=Vreg 1186
+[TWU-compile#184] value=Vreg 1108
+[TWU-compile#185] value=Vreg 547
+[TWU-compile#186] value=Vreg 468
+[TWU-compile#187] value=Vreg 384
+[TWU-compile#188] value=Vreg 26
+[jit-twu-range] func='anon_5699$1' twuSites=180..188
+[TWU-compile#189] value=Vreg 254
+[TWU-compile#190] value=Vreg 176
+[TWU-compile#191] value=Vreg 97
+[jit-twu-range] func='anon_5862$1' twuSites=189..191
+[TWU-compile#192] value=Vreg 389
+[TWU-compile#193] value=Vreg 125
+[jit-twu-range] func='anon_5931$1' twuSites=192..193
+[TWU-compile#194] value=Vreg 157
+[jit-twu-range] func='anon_6049$1' twuSites=194..194
+[TWU-compile#195] value=Vreg 5197
+[TWU-compile#196] value=Vreg 4550
+[TWU-compile#197] value=Vreg 4365
+[TWU-compile#198] value=Vreg 4287
+[TWU-compile#199] value=Vreg 4208
+[TWU-compile#200] value=Vreg 4063
+[TWU-compile#201] value=Vreg 3509
+[TWU-compile#202] value=Vreg 3268
+[TWU-compile#203] value=Vreg 2095
+[TWU-compile#204] value=Vreg 1595
+[TWU-compile#205] value=Vreg 1354
+[jit-twu-range] func='ser' twuSites=195..205
+[TWU-compile#206] value=Vreg 393
+[TWU-compile#207] value=Vreg 314
+[jit-twu-range] func='anon_6085$1' twuSites=206..207
+[TWU-compile#208] value=Vreg 2127
+[TWU-compile#209] value=Vreg 2048
+[TWU-compile#210] value=Vreg 1567
+[TWU-compile#211] value=Vreg 1396
+[TWU-compile#212] value=Vreg 1038
+[TWU-compile#213] value=Vreg 18
+[jit-twu-range] func='walk' twuSites=208..213
+[TWU-compile#214] value=Vreg 470
+[jit-twu-range] func='parseObject' twuSites=214..214
+[jit-codegen-funcs] 200/346 (260ms)
+[TWU-compile#215] value=Vreg 676
+[TWU-compile#216] value=Vreg 146
+[jit-twu-range] func='parseValue' twuSites=215..216
+[TWU-compile#217] value=Vreg 139
+[jit-twu-range] func='anon_7299$1' twuSites=217..217
+[TWU-compile#218] value=Vreg 139
+[jit-twu-range] func='anon_7337$1' twuSites=218..218
+[TWU-compile#219] value=Vreg 139
+[jit-twu-range] func='anon_7375$1' twuSites=219..219
+[TWU-compile#220] value=Vreg 256
+[TWU-compile#221] value=Vreg 176
+[jit-twu-range] func='anon_7460$1' twuSites=220..221
+[TWU-compile#222] value=Vreg 260
+[TWU-compile#223] value=Vreg 176
+[jit-twu-range] func='anon_7508$1' twuSites=222..223
+[TWU-compile#224] value=Vreg 876
+[jit-twu-range] func='Date_7704$1' twuSites=224..224
+[TWU-compile#225] value=Vreg 43
+[jit-twu-range] func='Symbol_7863$1' twuSites=225..225
+[TWU-compile#226] value=Vreg 225
+[TWU-compile#227] value=Vreg 101
+[TWU-compile#228] value=Vreg 25
+[jit-twu-range] func='anon_7954$1' twuSites=226..228
+[TWU-compile#229] value=Vreg 232
+[TWU-compile#230] value=Vreg 155
+[TWU-compile#231] value=Vreg 76
+[jit-twu-range] func='anon_7982$1' twuSites=229..231
+[TWU-compile#232] value=Vreg 543
+[TWU-compile#233] value=Vreg 82
+[jit-twu-range] func='anon_8019$1' twuSites=232..233
+[TWU-compile#234] value=Vreg 2
+[jit-twu-range] func='anon_8376$1' twuSites=234..234
+[TWU-compile#235] value=Vreg 219
+[jit-twu-range] func='anon_8468$1' twuSites=235..235
+[TWU-compile#236] value=Vreg 168
+[jit-twu-range] func='anon_8569$1' twuSites=236..236
+[TWU-compile#237] value=Vreg 332
+[jit-twu-range] func='anon_8655$1' twuSites=237..237
+[TWU-compile#238] value=Vreg 447
+[jit-twu-range] func='anon_8804$1' twuSites=238..238
+[TWU-compile#239] value=Vreg 100
+[jit-twu-range] func='anon_8950$1' twuSites=239..239
+[TWU-compile#240] value=Vreg 291
+[TWU-compile#241] value=Vreg 146
+[jit-twu-range] func='Function_8978$1' twuSites=240..241
+[TWU-compile#242] value=Vreg 744
+[TWU-compile#243] value=Vreg 613
+[TWU-compile#244] value=Vreg 295
+[TWU-compile#245] value=Vreg 150
+[jit-twu-range] func='anon_9043$1' twuSites=242..245
+[TWU-compile#246] value=Vreg 435
+[TWU-compile#247] value=Vreg 357
+[TWU-compile#248] value=Vreg 278
+[TWU-compile#249] value=Vreg 200
+[jit-twu-range] func='Map_9399$1' twuSites=246..249
+[TWU-compile#250] value=Vreg 179
+[TWU-compile#251] value=Vreg 81
+[jit-twu-range] func='anon_9464$1' twuSites=250..251
+[TWU-compile#252] value=Vreg 177
+[TWU-compile#253] value=Vreg 80
+[jit-twu-range] func='anon_9525$1' twuSites=252..253
+[TWU-compile#254] value=Vreg 80
+[jit-twu-range] func='anon_9559$1' twuSites=254..254
+[TWU-compile#255] value=Vreg 80
+[jit-twu-range] func='anon_9584$1' twuSites=255..255
+[TWU-compile#256] value=Vreg 176
+[TWU-compile#257] value=Vreg 91
+[jit-twu-range] func='anon_9635$1' twuSites=256..257
+[TWU-compile#258] value=Vreg 99
+[TWU-compile#259] value=Vreg 23
+[jit-twu-range] func='anon_9680$1' twuSites=258..259
+[TWU-compile#260] value=Vreg 54
+[jit-twu-range] func='anon_9671$1' twuSites=260..260
+[TWU-compile#261] value=Vreg 23
+[jit-twu-range] func='anon_9756$1' twuSites=261..261
+[TWU-compile#262] value=Vreg 45
+[jit-twu-range] func='anon_9750$1' twuSites=262..262
+[TWU-compile#263] value=Vreg 23
+[jit-twu-range] func='anon_9804$1' twuSites=263..263
+[TWU-compile#264] value=Vreg 45
+[jit-twu-range] func='anon_9798$1' twuSites=264..264
+[TWU-compile#265] value=Vreg 119
+[jit-twu-range] func='Set_9865$1' twuSites=265..265
+[TWU-compile#266] value=Vreg 80
+[jit-twu-range] func='anon_9906$1' twuSites=266..266
+[TWU-compile#267] value=Vreg 80
+[jit-twu-range] func='anon_9949$1' twuSites=267..267
+[TWU-compile#268] value=Vreg 80
+[jit-twu-range] func='anon_9974$1' twuSites=268..268
+[TWU-compile#269] value=Vreg 176
+[TWU-compile#270] value=Vreg 91
+[jit-twu-range] func='anon_10017$1' twuSites=269..270
+[TWU-compile#271] value=Vreg 23
+[jit-twu-range] func='anon_10059$1' twuSites=271..271
+[TWU-compile#272] value=Vreg 45
+[jit-twu-range] func='anon_10053$1' twuSites=272..272
+[TWU-compile#273] value=Vreg 23
+[jit-twu-range] func='anon_10120$1' twuSites=273..273
+[TWU-compile#274] value=Vreg 45
+[jit-twu-range] func='anon_10114$1' twuSites=274..274
+[TWU-compile#275] value=Vreg 424
+[TWU-compile#276] value=Vreg 346
+[TWU-compile#277] value=Vreg 267
+[TWU-compile#278] value=Vreg 189
+[jit-twu-range] func='WeakMap_10198$1' twuSites=275..278
+[TWU-compile#279] value=Vreg 155
+[TWU-compile#280] value=Vreg 71
+[jit-twu-range] func='anon_10258$1' twuSites=279..280
+[TWU-compile#281] value=Vreg 153
+[TWU-compile#282] value=Vreg 70
+[jit-twu-range] func='anon_10307$1' twuSites=281..282
+[TWU-compile#283] value=Vreg 70
+[jit-twu-range] func='anon_10339$1' twuSites=283..283
+[TWU-compile#284] value=Vreg 70
+[jit-twu-range] func='anon_10362$1' twuSites=284..284
+[TWU-compile#285] value=Vreg 108
+[jit-twu-range] func='WeakSet_10398$1' twuSites=285..285
+[TWU-compile#286] value=Vreg 70
+[jit-twu-range] func='anon_10434$1' twuSites=286..286
+[TWU-compile#287] value=Vreg 70
+[jit-twu-range] func='anon_10465$1' twuSites=287..287
+[TWU-compile#288] value=Vreg 70
+[jit-twu-range] func='anon_10488$1' twuSites=288..288
+[TWU-compile#289] value=Vreg 12
+[jit-twu-range] func='anon_10918$1' twuSites=289..289
+[TWU-compile#290] value=Vreg 14
+[jit-twu-range] func='anon_10943$1' twuSites=290..290
+[jit-codegen-funcs] 300/346 (357ms)
+[TWU-compile#291] value=Vreg 101
+[jit-twu-range] func='anon_10969$1' twuSites=291..291
+[TWU-compile#292] value=Vreg 703
+[TWU-compile#293] value=Vreg 227
+[jit-twu-range] func='anon_10776$1' twuSites=292..293
+[TWU-compile#294] value=Vreg 16
+[jit-twu-range] func='anon_11004$1' twuSites=294..294
+[TWU-compile#295] value=Vreg 15
+[jit-twu-range] func='anon_11013$1' twuSites=295..295
+[TWU-compile#296] value=Vreg 101
+[jit-twu-range] func='anon_11023$1' twuSites=296..296
+[TWU-compile#297] value=Vreg 68
+[jit-twu-range] func='anon_11722$1' twuSites=297..297
+[TWU-compile#298] value=Vreg 48
+[jit-twu-range] func='anon_11716$1' twuSites=298..298
+[TWU-compile#299] value=Vreg 4863
+[TWU-compile#300] value=Vreg 4784
+[TWU-compile#301] value=Vreg 3154
+[TWU-compile#302] value=Vreg 2929
+[TWU-compile#303] value=Vreg 2372
+[TWU-compile#304] value=Vreg 2288
+[TWU-compile#305] value=Vreg 2204
+[TWU-compile#306] value=Vreg 2120
+[jit-twu-range] func='anon_1$1' twuSites=299..306
+[genStackAlloc] frameSize=163888 pages=40 items=82
+[jit-codegen] 346 functions compiled in 482ms
+[jit-codegen] total=806ms (compile=523ms emit=283ms) blocks=379594 codeSize=6444885
+[code-hash] bytes=6444885 labels=98740 hash=09256319493E36CC
+[compile-main] timing: cps=468ms linearity=96ms lower=98ms codegen=813ms total=1475ms gc0=34 gc1=7 gc2=5
+[code-base] 0x730A2E022BCB (size=6444885)
+[init] heap+jit=14ms builtins=4383ms ic=1424ms prelude=1562ms total=7383ms
+  registered bc_ls_getItem(1 params) @ 0x730A2E648320
+  registered bc_ls_setItem(2 params) @ 0x730A2E648351
+  registered bc_ls_removeItem(1 params) @ 0x730A2E648386
+  registered bc_ls_clear(0 params) @ 0x730A2E6483B7
+  registered bc_ls_key(1 params) @ 0x730A2E6483E4
+  registered bc_ls_length(0 params) @ 0x730A2E648415
+  registered bc_ss_getItem(1 params) @ 0x730A2E648442
+  registered bc_ss_setItem(2 params) @ 0x730A2E648473
+  registered bc_ss_removeItem(1 params) @ 0x730A2E6484A8
+  registered bc_ss_clear(0 params) @ 0x730A2E6484D9
+  registered bc_ss_key(1 params) @ 0x730A2E648506
+  registered bc_ss_length(0 params) @ 0x730A2E648537
+  registered bc_cookie_get(0 params) @ 0x730A2E648564
+  registered bc_cookie_set(1 params) @ 0x730A2E648591
+  registered JsCall trampoline bc_CanvasRenderingContext2D_fillRect @ 0x730A2E6485C2
+  registered JsCall trampoline bc_CanvasRenderingContext2D_strokeRect @ 0x730A2E6485F2
+  registered JsCall trampoline bc_CanvasRenderingContext2D_clearRect @ 0x730A2E648622
+  registered JsCall trampoline bc_CanvasRenderingContext2D_beginPath @ 0x730A2E648652
+  registered JsCall trampoline bc_CanvasRenderingContext2D_moveTo @ 0x730A2E648682
+  registered JsCall trampoline bc_CanvasRenderingContext2D_lineTo @ 0x730A2E6486B2
+  registered JsCall trampoline bc_CanvasRenderingContext2D_closePath @ 0x730A2E6486E2
+  registered JsCall trampoline bc_CanvasRenderingContext2D_fill @ 0x730A2E648712
+  registered JsCall trampoline bc_CanvasRenderingContext2D_stroke @ 0x730A2E648742
+  registered JsCall trampoline bc_CanvasRenderingContext2D_arc @ 0x730A2E648772
+  registered JsCall trampoline bc_CanvasRenderingContext2D_rect @ 0x730A2E6487A2
+  registered JsCall trampoline bc_CanvasRenderingContext2D_quadraticCurveTo @ 0x730A2E6487D2
+  registered JsCall trampoline bc_CanvasRenderingContext2D_bezierCurveTo @ 0x730A2E648802
+  registered JsCall trampoline bc_CanvasRenderingContext2D_save @ 0x730A2E648832
+  registered JsCall trampoline bc_CanvasRenderingContext2D_restore @ 0x730A2E648862
+  registered JsCall trampoline bc_CanvasRenderingContext2D_translate @ 0x730A2E648892
+  registered JsCall trampoline bc_CanvasRenderingContext2D_rotate @ 0x730A2E6488C2
+  registered JsCall trampoline bc_CanvasRenderingContext2D_scale @ 0x730A2E6488F2
+  registered JsCall trampoline bc_CanvasRenderingContext2D_setTransform @ 0x730A2E648922
+  registered JsCall trampoline bc_CanvasRenderingContext2D_resetTransform @ 0x730A2E648952
+  registered JsCall trampoline bc_CanvasRenderingContext2D_fillText @ 0x730A2E648982
+  registered JsCall trampoline bc_CanvasRenderingContext2D_measureText @ 0x730A2E6489B2
+  registered bc_cvs_getContext(1 params) @ 0x730A2E6489E2
+  registered bc_idb_open(2 params) @ 0x730A2E648A13
+  registered bc_idb_db_close(1 params) @ 0x730A2E648A48
+  registered bc_idb_db_name(1 params) @ 0x730A2E648A79
+  registered bc_idb_db_version(1 params) @ 0x730A2E648AAA
+  registered bc_idb_db_store_names(1 params) @ 0x730A2E648ADB
+  registered bc_idb_create_store(3 params) @ 0x730A2E648B0C
+  registered bc_idb_delete_store(2 params) @ 0x730A2E648B45
+  registered bc_idb_tx(3 params) @ 0x730A2E648B7A
+  registered bc_idb_tx_commit(1 params) @ 0x730A2E648BB3
+  registered bc_idb_tx_abort(1 params) @ 0x730A2E648BE4
+  registered bc_idb_tx_mode(1 params) @ 0x730A2E648C15
+  registered bc_idb_store(2 params) @ 0x730A2E648C46
+  registered bc_idb_put(3 params) @ 0x730A2E648C7B
+  registered bc_idb_add(3 params) @ 0x730A2E648CB4
+  registered bc_idb_get(2 params) @ 0x730A2E648CED
+  registered bc_idb_delete(2 params) @ 0x730A2E648D22
+  registered bc_idb_clear(1 params) @ 0x730A2E648D57
+  registered bc_idb_count(2 params) @ 0x730A2E648D88
+  registered bc_idb_getAll(3 params) @ 0x730A2E648DBD
+  registered bc_idb_getAllKeys(3 params) @ 0x730A2E648DF6
+  registered bc_idb_openCursor(3 params) @ 0x730A2E648E2F
+  registered bc_idb_cursor_continue(1 params) @ 0x730A2E648E68
+  registered bc_idb_cursor_advance(2 params) @ 0x730A2E648E99
+  registered bc_idb_cursor_key(1 params) @ 0x730A2E648ECE
+  registered bc_idb_cursor_value(1 params) @ 0x730A2E648EFF
+  registered bc_idb_cursor_direction(1 params) @ 0x730A2E648F30
+  registered bc_idb_create_index(3 params) @ 0x730A2E648F61
+  registered bc_idb_set_proto(2 params) @ 0x730A2E648F9A
+  registered bridge_rect_x(1 params) @ 0x730A2E648FCF
+  registered bridge_rect_y(1 params) @ 0x730A2E649000
+  registered bridge_rect_w(1 params) @ 0x730A2E649031
+  registered bridge_rect_h(1 params) @ 0x730A2E649062
+  registered bc_timer_set(3 params) @ 0x730A2E649093
+  registered bc_timer_clear(1 params) @ 0x730A2E6490CC
+  registered bc_fetch_start(3 params) @ 0x730A2E6490FD
+  registered bc_fetch_poll(0 params) @ 0x730A2E649136
+  registered bc_fetch_status(1 params) @ 0x730A2E649163
+  registered bc_fetch_body(1 params) @ 0x730A2E649194
+  registered bc_wasm_instantiate(1 params) @ 0x730A2E6491C5
+  registered bc_wasm_push_byte(1 params) @ 0x730A2E6491F6
+  registered bc_wasm_compile(0 params) @ 0x730A2E649227
+  registered bc_wasm_set_arg(2 params) @ 0x730A2E649254
+  registered bc_wasm_call(1 params) @ 0x730A2E649289
+  registered bc_wasm_export_count(1 params) @ 0x730A2E6492BA
+  registered bc_wasm_export_name(2 params) @ 0x730A2E6492EB
+  registered bc_wasm_export_idx(2 params) @ 0x730A2E649320
+  registered bc_register_global(2 params) @ 0x730A2E649355
+  registered bc_ws_open(2 params) @ 0x730A2E64938A
+  registered bc_ws_send(2 params) @ 0x730A2E6493BF
+  registered bc_ws_close(2 params) @ 0x730A2E6493F4
+  registered bc_ws_poll(0 params) @ 0x730A2E649429
+  registered bc_ws_event_type(0 params) @ 0x730A2E649456
+  registered bc_ws_event_code(0 params) @ 0x730A2E649483
+  registered bc_ws_event_data(0 params) @ 0x730A2E6494B0
+  registered bc_ws_state(1 params) @ 0x730A2E6494DD
+  registered bc_ws_protocol(1 params) @ 0x730A2E64950E
+  registered bc_perf_now(0 params) @ 0x730A2E64953F
+  registered bc_diag_buf(0 params) @ 0x730A2E64956C
+  registered bc_crypto_random(1 params) @ 0x730A2E649599
+  registered bc_computed_style(2 params) @ 0x730A2E6495CA
+  registered bc_text_encode(1 params) @ 0x730A2E6495FF
+  registered bc_text_decode(1 params) @ 0x730A2E649630
+  registered bc_encode_uri_component(1 params) @ 0x730A2E649661
+  registered bc_decode_uri_component(1 params) @ 0x730A2E649692
+  registered bc_encode_uri(1 params) @ 0x730A2E6496C3
+  registered bc_decode_uri(1 params) @ 0x730A2E6496F4
+  registered bc_date_now_ms(0 params) @ 0x730A2E649725
+  registered bc_date_parts(1 params) @ 0x730A2E649752
+  registered bc_date_utc_parts(1 params) @ 0x730A2E649783
+  registered bc_date_make(1 params) @ 0x730A2E6497B4
+  registered bc_date_parse(1 params) @ 0x730A2E6497E5
+  registered bc_date_to_string(1 params) @ 0x730A2E649816
+  registered bc_date_to_iso(1 params) @ 0x730A2E649847
+  registered bc_date_to_utc_string(1 params) @ 0x730A2E649878
+  registered bridge_queryByClass(2 params) @ 0x730A2E6498A9
+  registered bridge_queryByTag(2 params) @ 0x730A2E6498DE
+  registered bridge_queryAll(2 params) @ 0x730A2E649913
+  registered bc_ev_poll(0 params) @ 0x730A2E649948
+  registered bc_ev_i32(1 params) @ 0x730A2E649975
+  registered bc_ev_u16(1 params) @ 0x730A2E6499A6
+  registered bc_ev_f32(1 params) @ 0x730A2E6499D7
+  registered bc_ev_f64(1 params) @ 0x730A2E649A08
+  registered bc_ev_str(1 params) @ 0x730A2E649A39
+  registered bc_ev_set_cancelled(0 params) @ 0x730A2E649A6A
+  registered debug_log(1 params) @ 0x730A2E649A97
+  registered bc_form_submit(1 params) @ 0x730A2E649AC8
+  registered bc_form_reset(1 params) @ 0x730A2E649AF9
+  registered bc_get_caret_pos(1 params) @ 0x730A2E649B2A
+  registered bc_set_caret_pos(2 params) @ 0x730A2E649B5B
+  registered bc_scroll_to(2 params) @ 0x730A2E649B90
+  registered bc_scroll_by(2 params) @ 0x730A2E649BC5
+  registered bc_scroll_into_view(1 params) @ 0x730A2E649BFA
+  registered bc_push_state(1 params) @ 0x730A2E649C2B
+  registered bc_replace_state(1 params) @ 0x730A2E649C5C
+  registered bc_navigate(1 params) @ 0x730A2E649C8D
+  registered bc_reload(0 params) @ 0x730A2E649CBE
+  registered bc_go_back(0 params) @ 0x730A2E649CEB
+  registered bc_go_forward(0 params) @ 0x730A2E649D18
+  registered bc_viewport_width(0 params) @ 0x730A2E649D45
+  registered bc_viewport_height(0 params) @ 0x730A2E649D72
+  registered bc_dom_parse_html(1 params) @ 0x730A2E649D9F
+  registered bc_match_media(1 params) @ 0x730A2E649DD0
+  registered bc_console_log(1 params) @ 0x730A2E649E01
+  registered bc_console_warn(1 params) @ 0x730A2E649E32
+  registered bc_console_error(1 params) @ 0x730A2E649E63
+[bridge-prelude] compiling 14 sections (204494 chars)...
+[compileWithBuiltinAccess] parse=2ms IR=2ms
+[compile-main] stage=cps (counter=59395)
+[cps] hlToCore start...
+[cps] hlToCore done in 3ms, closureConvert start...
+[cps] closureConvert done in 5ms, coreToCfg start...
+[cps] coreToCfg done in 5ms, 43 functions to compile...
+[compile-main] cps done (counter=63752, delta=4357)
+[compile-main] stage=linearity
+[compile-main] stage=lower
+[LowIR] Total functions: 43, indirect callers of wa/Ta: 0
+[compile-main] stage=codegen
+[TWU-compile#307] value=Vreg 429
+[TWU-compile#308] value=Vreg 357
+[TWU-compile#309] value=Vreg 285
+[TWU-compile#310] value=Vreg 213
+[TWU-compile#311] value=Vreg 141
+[jit-twu-range] func='bridgeRemoveEventListener' twuSites=307..311
+[TWU-compile#312] value=Vreg 78
+[jit-twu-range] func='bridgeAddEventListener' twuSites=312..312
+[TWU-compile#313] value=Vreg 4362
+[TWU-compile#314] value=Vreg 4146
+[TWU-compile#315] value=Vreg 3055
+[TWU-compile#316] value=Vreg 2962
+[TWU-compile#317] value=Vreg 2869
+[TWU-compile#318] value=Vreg 2786
+[TWU-compile#319] value=Vreg 2703
+[TWU-compile#320] value=Vreg 2269
+[TWU-compile#321] value=Vreg 1630
+[TWU-compile#322] value=Vreg 1542
+[TWU-compile#323] value=Vreg 1454
+[TWU-compile#324] value=Vreg 1366
+[TWU-compile#325] value=Vreg 1278
+[TWU-compile#326] value=Vreg 1039
+[TWU-compile#327] value=Vreg 377
+[TWU-compile#328] value=Vreg 161
+[jit-twu-range] func='evDispatchListenersForTarget' twuSites=313..328
+[TWU-compile#329] value=Vreg 361
+[TWU-compile#330] value=Vreg 289
+[TWU-compile#331] value=Vreg 217
+[TWU-compile#332] value=Vreg 145
+[TWU-compile#333] value=Vreg 73
+[jit-twu-range] func='evRemoveListenerRecord' twuSites=329..333
+[TWU-compile#334] value=Vreg 396
+[TWU-compile#335] value=Vreg 242
+[TWU-compile#336] value=Vreg 76
+[jit-twu-range] func='evListenerEqualsAt' twuSites=334..336
+[TWU-compile#337] value=Vreg 32
+[jit-twu-range] func='evCallbackLookup' twuSites=337..337
+[TWU-compile#338] value=Vreg 19
+[jit-twu-range] func='bridgeArrayPush' twuSites=338..338
+[TWU-compile#339] value=Vreg 262
+[TWU-compile#340] value=Vreg 141
+[TWU-compile#341] value=Vreg 66
+[jit-twu-range] func='anon_1693$1' twuSites=339..341
+[TWU-compile#342] value=Vreg 262
+[TWU-compile#343] value=Vreg 141
+[TWU-compile#344] value=Vreg 66
+[jit-twu-range] func='anon_1737$1' twuSites=342..344
+[code-hash] bytes=924138 labels=17362 hash=FDCAA42D4D99B27E
+[compile-main] timing: cps=50ms linearity=15ms lower=14ms codegen=96ms total=175ms gc0=0 gc1=0 gc2=0
+[code-base] 0x730A2E649E94 (size=924138)
+[bridge-prelude] section 1/14: 13680 chars in 183ms
+[compileWithBuiltinAccess] parse=58ms IR=1ms
+[compile-main] stage=cps (counter=63752)
+[cps] hlToCore start...
+[cps] hlToCore done in 2ms, closureConvert start...
+[cps] closureConvert done in 3ms, coreToCfg start...
+[cps] coreToCfg done in 3ms, 51 functions to compile...
+[compile-main] cps done (counter=67411, delta=3659)
+[compile-main] stage=linearity
+[compile-main] stage=lower
+[LowIR] Total functions: 51, indirect callers of wa/Ta: 0
+[compile-main] stage=codegen
+[TWU-compile#345] value=Vreg 1365
+[jit-twu-range] func='anon_195$1' twuSites=345..345
+[TWU-compile#346] value=Vreg 135
+[jit-twu-range] func='anon_360$1' twuSites=346..346
+[TWU-compile#347] value=Vreg 151
+[jit-twu-range] func='anon_393$1' twuSites=347..347
+[TWU-compile#348] value=Vreg 147
+[jit-twu-range] func='anon_436$1' twuSites=348..348
+[TWU-compile#349] value=Vreg 168
+[jit-twu-range] func='anon_474$1' twuSites=349..349
+[TWU-compile#350] value=Vreg 176
+[jit-twu-range] func='anon_522$1' twuSites=350..350
+[TWU-compile#351] value=Vreg 293
+[jit-twu-range] func='anon_575$1' twuSites=351..351
+[TWU-compile#352] value=Vreg 2151
+[TWU-compile#353] value=Vreg 1959
+[TWU-compile#354] value=Vreg 1760
+[jit-twu-range] func='anon_714$1' twuSites=352..354
+[code-hash] bytes=745965 labels=15146 hash=6CA7B645E85EB2D6
+[compile-main] timing: cps=25ms linearity=10ms lower=11ms codegen=61ms total=107ms gc0=0 gc1=0 gc2=0
+[code-base] 0x730A2E72B87E (size=745965)
+[bridge-prelude] section 2/14: 9978 chars in 168ms
+[compileWithBuiltinAccess] parse=2ms IR=2ms
+[compile-main] stage=cps (counter=67411)
+[cps] hlToCore start...
+[cps] hlToCore done in 5ms, closureConvert start...
+[cps] closureConvert done in 10ms, coreToCfg start...
+[cps] coreToCfg done in 8ms, 79 functions to compile...
+[compile-main] cps done (counter=72520, delta=5109)
+[compile-main] stage=linearity
+[compile-main] stage=lower
+[LowIR] Total functions: 79, indirect callers of wa/Ta: 0
+[compile-main] stage=codegen
+[TWU-compile#355] value=Vreg 44
+[jit-twu-range] func='anon_401$1' twuSites=355..355
+[TWU-compile#356] value=Vreg 115
+[jit-twu-range] func='anon_874$1' twuSites=356..356
+[TWU-compile#357] value=Vreg 115
+[jit-twu-range] func='anon_900$1' twuSites=357..357
+[TWU-compile#358] value=Vreg 546
+[TWU-compile#359] value=Vreg 247
+[TWU-compile#360] value=Vreg 114
+[jit-twu-range] func='anon_970$1' twuSites=358..360
+[TWU-compile#361] value=Vreg 258
+[TWU-compile#362] value=Vreg 119
+[jit-twu-range] func='anon_1023$1' twuSites=361..362
+[TWU-compile#363] value=Vreg 337
+[TWU-compile#364] value=Vreg 199
+[jit-twu-range] func='anon_1068$1' twuSites=363..364
+[TWU-compile#365] value=Vreg 165
+[jit-twu-range] func='anon_1113$1' twuSites=365..365
+[TWU-compile#366] value=Vreg 320
+[TWU-compile#367] value=Vreg 187
+[jit-twu-range] func='anon_1147$1' twuSites=366..367
+[TWU-compile#368] value=Vreg 92
+[jit-twu-range] func='anon_1259$1' twuSites=368..368
+[TWU-compile#369] value=Vreg 123
+[jit-twu-range] func='anon_1645$1' twuSites=369..369
+[TWU-compile#370] value=Vreg 144
+[TWU-compile#371] value=Vreg 60
+[jit-twu-range] func='anon_2114$1' twuSites=370..371
+[TWU-compile#372] value=Vreg 43
+[jit-twu-range] func='anon_2153$1' twuSites=372..372
+[TWU-compile#373] value=Vreg 152
+[jit-twu-range] func='anon_2043$1' twuSites=373..373
+[code-hash] bytes=972806 labels=19185 hash=E33555D8CA6EBCF7
+[compile-main] timing: cps=67ms linearity=13ms lower=12ms codegen=77ms total=169ms gc0=1 gc1=0 gc2=0
+[code-base] 0x730A2E7E1A6B (size=972806)
+[bridge-prelude] section 3/14: 13940 chars in 175ms
+[compileWithBuiltinAccess] parse=1ms IR=1ms
+[compile-main] stage=cps (counter=72520)
+[cps] hlToCore start...
+[cps] hlToCore done in 64ms, closureConvert start...
+[cps] closureConvert done in 4ms, coreToCfg start...
+[cps] coreToCfg done in 4ms, 9 functions to compile...
+[compile-main] cps done (counter=82903, delta=10383)
+[compile-main] stage=linearity
+[compile-main] stage=lower
+[LowIR] Total functions: 9, indirect callers of wa/Ta: 0
+[compile-main] stage=codegen
+[TWU-compile#374] value=Vreg 209
+[jit-twu-range] func='anon_4258$1' twuSites=374..374
+[TWU-compile#375] value=Vreg 487
+[TWU-compile#376] value=Vreg 409
+[TWU-compile#377] value=Vreg 324
+[TWU-compile#378] value=Vreg 246
+[jit-twu-range] func='anon_4236$1' twuSites=375..378
+[genStackAlloc] frameSize=232768 pages=56 items=114
+[code-hash] bytes=773792 labels=22024 hash=B523370AE1E3A214
+[compile-main] timing: cps=147ms linearity=51ms lower=28ms codegen=73ms total=299ms gc0=2 gc1=1 gc2=1
+[code-base] 0x730A2E8CF271 (size=773792)
+[bridge-prelude] section 4/14: 5967 chars in 303ms
+[compileWithBuiltinAccess] parse=2ms IR=2ms
+[compile-main] stage=cps (counter=82903)
+[cps] hlToCore start...
+[cps] hlToCore done in 7ms, closureConvert start...
+[cps] closureConvert done in 6ms, coreToCfg start...
+[cps] coreToCfg done in 6ms, 109 functions to compile...
+[compile-main] cps done (counter=91334, delta=8431)
+[compile-main] stage=linearity
+[compile-main] stage=lower
+[LowIR] Total functions: 109, indirect callers of wa/Ta: 0
+[compile-main] stage=codegen
+[jit-codegen-funcs] 100/109 (48ms)
+[TWU-compile#379] value=Vreg 319
+[TWU-compile#380] value=Vreg 194
+[jit-twu-range] func='anon_3671$1' twuSites=379..380
+[TWU-compile#381] value=Vreg 120
+[jit-twu-range] func='anon_3817$1' twuSites=381..381
+[genStackAlloc] frameSize=136192 pages=33 items=68
+[code-hash] bytes=1350874 labels=29241 hash=6DA7E82C5CBDC110
+[compile-main] timing: cps=94ms linearity=28ms lower=19ms codegen=141ms total=282ms gc0=4 gc1=2 gc2=1
+[code-base] 0x730A2E98C111 (size=1350874)
+[bridge-prelude] section 5/14: 16999 chars in 288ms
+[compileWithBuiltinAccess] parse=1ms IR=1ms
+[compile-main] stage=cps (counter=91334)
+[cps] hlToCore start...
+[cps] hlToCore done in 5ms, closureConvert start...
+[cps] closureConvert done in 4ms, coreToCfg start...
+[cps] coreToCfg done in 3ms, 77 functions to compile...
+[compile-main] cps done (counter=97376, delta=6042)
+[compile-main] stage=linearity
+[compile-main] stage=lower
+[LowIR] Total functions: 77, indirect callers of wa/Ta: 0
+[compile-main] stage=codegen
+[TWU-compile#382] value=Vreg 319
+[TWU-compile#383] value=Vreg 194
+[jit-twu-range] func='anon_1658$1' twuSites=382..383
+[TWU-compile#384] value=Vreg 868
+[jit-twu-range] func='anon_1887$1' twuSites=384..384
+[genStackAlloc] frameSize=86688 pages=21 items=44
+[code-hash] bytes=968936 labels=20526 hash=6F7453251B1A3F92
+[compile-main] timing: cps=37ms linearity=41ms lower=13ms codegen=92ms total=183ms gc0=2 gc1=1 gc2=0
+[code-base] 0x730A2EAD5DEB (size=968936)
+[bridge-prelude] section 6/14: 12009 chars in 187ms
+[compileWithBuiltinAccess] parse=3ms IR=1ms
+[compile-main] stage=cps (counter=97376)
+[cps] hlToCore start...
+[cps] hlToCore done in 7ms, closureConvert start...
+[cps] closureConvert done in 6ms, coreToCfg start...
+[cps] coreToCfg done in 5ms, 106 functions to compile...
+[compile-main] cps done (counter=106540, delta=9164)
+[compile-main] stage=linearity
+[compile-main] stage=lower
+[LowIR] Total functions: 106, indirect callers of wa/Ta: 0
+[compile-main] stage=codegen
+[TWU-compile#385] value=Vreg 429
+[TWU-compile#386] value=Vreg 179
+[TWU-compile#387] value=Vreg 91
+[jit-twu-range] func='anon_32$1' twuSites=385..387
+[TWU-compile#388] value=Vreg 425
+[TWU-compile#389] value=Vreg 252
+[TWU-compile#390] value=Vreg 105
+[jit-twu-range] func='anon_75$1' twuSites=388..390
+[TWU-compile#391] value=Vreg 67
+[jit-twu-range] func='anon_146$1' twuSites=391..391
+[TWU-compile#392] value=Vreg 60
+[jit-twu-range] func='anon_170$1' twuSites=392..392
+[TWU-compile#393] value=Vreg 215
+[TWU-compile#394] value=Vreg 85
+[jit-twu-range] func='anon_567$1' twuSites=393..394
+[TWU-compile#395] value=Vreg 63
+[jit-twu-range] func='anon_695$1' twuSites=395..395
+[TWU-compile#396] value=Vreg 48
+[jit-twu-range] func='anon_721$1' twuSites=396..396
+[TWU-compile#397] value=Vreg 319
+[TWU-compile#398] value=Vreg 194
+[jit-twu-range] func='anon_844$1' twuSites=397..398
+[TWU-compile#399] value=Vreg 113
+[jit-twu-range] func='anon_1173$1' twuSites=399..399
+[TWU-compile#400] value=Vreg 319
+[TWU-compile#401] value=Vreg 194
+[jit-twu-range] func='anon_2457$1' twuSites=400..401
+[TWU-compile#402] value=Vreg 872
+[jit-twu-range] func='anon_2946$1' twuSites=402..402
+[TWU-compile#403] value=Vreg 68
+[jit-twu-range] func='anon_3048$1' twuSites=403..403
+[TWU-compile#404] value=Vreg 224
+[jit-twu-range] func='anon_3275$1' twuSites=404..404
+[TWU-compile#405] value=Vreg 102
+[jit-twu-range] func='anon_3383$1' twuSites=405..405
+[TWU-compile#406] value=Vreg 194
+[jit-twu-range] func='anon_3422$1' twuSites=406..406
+[TWU-compile#407] value=Vreg 63
+[jit-twu-range] func='anon_3474$1' twuSites=407..407
+[TWU-compile#408] value=Vreg 868
+[jit-twu-range] func='anon_3661$1' twuSites=408..408
+[jit-codegen-funcs] 100/106 (58ms)
+[genStackAlloc] frameSize=124032 pages=30 items=62
+[code-hash] bytes=1530832 labels=32842 hash=4C11BCF46F5B77E9
+[compile-main] timing: cps=101ms linearity=22ms lower=23ms codegen=176ms total=322ms gc0=4 gc1=2 gc2=1
+[code-base] 0x730A2EBC26D3 (size=1530832)
+[bridge-prelude] section 7/14: 19603 chars in 329ms
+[compileWithBuiltinAccess] parse=2ms IR=2ms
+[compile-main] stage=cps (counter=106540)
+[cps] hlToCore start...
+[cps] hlToCore done in 6ms, closureConvert start...
+[cps] closureConvert done in 6ms, coreToCfg start...
+[cps] coreToCfg done in 18ms, 119 functions to compile...
+[compile-main] cps done (counter=115754, delta=9214)
+[compile-main] stage=linearity
+[compile-main] stage=lower
+[LowIR] Total functions: 119, indirect callers of wa/Ta: 0
+[compile-main] stage=codegen
+[TWU-compile#409] value=Vreg 46
+[jit-twu-range] func='bridgeFirstMatch' twuSites=409..409
+[TWU-compile#410] value=Vreg 82
+[jit-twu-range] func='bridgeWrapHandleArray' twuSites=410..410
+[jit-codegen-funcs] 100/119 (48ms)
+[genStackAlloc] frameSize=139312 pages=34 items=70
+[code-hash] bytes=1479685 labels=31905 hash=C4CE01884D554E00
+[compile-main] timing: cps=91ms linearity=21ms lower=21ms codegen=140ms total=273ms gc0=5 gc1=2 gc2=1
+[code-base] 0x730A2ED382A3 (size=1479685)
+[bridge-prelude] section 8/14: 20391 chars in 279ms
+[compileWithBuiltinAccess] parse=2ms IR=2ms
+[compile-main] stage=cps (counter=115754)
+[cps] hlToCore start...
+[cps] hlToCore done in 5ms, closureConvert start...
+[cps] closureConvert done in 8ms, coreToCfg start...
+[cps] coreToCfg done in 7ms, 139 functions to compile...
+[compile-main] cps done (counter=123162, delta=7408)
+[compile-main] stage=linearity
+[compile-main] stage=lower
+[LowIR] Total functions: 139, indirect callers of wa/Ta: 0
+[compile-main] stage=codegen
+[TWU-compile#411] value=Vreg 819
+[TWU-compile#412] value=Vreg 110
+[jit-twu-range] func='bridgeWrapNode' twuSites=411..412
+[jit-codegen-funcs] 100/139 (51ms)
+[genStackAlloc] frameSize=129696 pages=31 items=64
+[code-hash] bytes=1449818 labels=30929 hash=A17E23248D651951
+[compile-main] timing: cps=80ms linearity=18ms lower=17ms codegen=138ms total=253ms gc0=4 gc1=2 gc2=1
+[code-base] 0x730A2EEA16A8 (size=1449818)
+[bridge-prelude] section 9/14: 21327 chars in 259ms
+[compileWithBuiltinAccess] parse=0ms IR=1ms
+[compile-main] stage=cps (counter=123162)
+[cps] hlToCore start...
+[cps] hlToCore done in 2ms, closureConvert start...
+[cps] closureConvert done in 1ms, coreToCfg start...
+[cps] coreToCfg done in 1ms, 37 functions to compile...
+[compile-main] cps done (counter=125843, delta=2681)
+[compile-main] stage=linearity
+[compile-main] stage=lower
+[LowIR] Total functions: 37, indirect callers of wa/Ta: 0
+[compile-main] stage=codegen
+[genStackAlloc] frameSize=85264 pages=20 items=42
+[code-hash] bytes=553460 labels=12737 hash=D3A0FB45B4F9C0B8
+[compile-main] timing: cps=23ms linearity=7ms lower=5ms codegen=71ms total=106ms gc0=2 gc1=1 gc2=1
+[code-base] 0x730A2F003602 (size=553460)
+[bridge-prelude] section 10/14: 7558 chars in 109ms
+[compileWithBuiltinAccess] parse=2ms IR=2ms
+[compile-main] stage=cps (counter=125843)
+[cps] hlToCore start...
+[cps] hlToCore done in 3ms, closureConvert start...
+[cps] closureConvert done in 5ms, coreToCfg start...
+[cps] coreToCfg done in 4ms, 57 functions to compile...
+[compile-main] cps done (counter=130041, delta=4198)
+[compile-main] stage=linearity
+[compile-main] stage=lower
+[LowIR] Total functions: 57, indirect callers of wa/Ta: 0
+[compile-main] stage=codegen
+[TWU-compile#413] value=Vreg 361
+[TWU-compile#414] value=Vreg 235
+[TWU-compile#415] value=Vreg 19
+[jit-twu-range] func='__timerFire' twuSites=413..415
+[TWU-compile#416] value=Vreg 81
+[jit-twu-range] func='anon_66$1' twuSites=416..416
+[TWU-compile#417] value=Vreg 159
+[TWU-compile#418] value=Vreg 81
+[jit-twu-range] func='anon_118$1' twuSites=417..418
+[TWU-compile#419] value=Vreg 158
+[TWU-compile#420] value=Vreg 80
+[jit-twu-range] func='anon_190$1' twuSites=419..420
+[TWU-compile#421] value=Vreg 446
+[jit-twu-range] func='anon_627$1' twuSites=421..421
+[TWU-compile#422] value=Vreg 1023
+[TWU-compile#423] value=Vreg 788
+[TWU-compile#424] value=Vreg 625
+[TWU-compile#425] value=Vreg 540
+[jit-twu-range] func='anon_751$1' twuSites=422..425
+[TWU-compile#426] value=Vreg 279
+[TWU-compile#427] value=Vreg 197
+[jit-twu-range] func='anon_916$1' twuSites=426..427
+[TWU-compile#428] value=Vreg 751
+[TWU-compile#429] value=Vreg 592
+[TWU-compile#430] value=Vreg 516
+[TWU-compile#431] value=Vreg 445
+[TWU-compile#432] value=Vreg 369
+[TWU-compile#433] value=Vreg 109
+[jit-twu-range] func='anon_961$1' twuSites=428..433
+[TWU-compile#434] value=Vreg 45
+[jit-twu-range] func='anon_1081$1' twuSites=434..434
+[TWU-compile#435] value=Vreg 50
+[jit-twu-range] func='anon_1094$1' twuSites=435..435
+[TWU-compile#436] value=Vreg 88
+[jit-twu-range] func='anon_1111$1' twuSites=436..436
+[TWU-compile#437] value=Vreg 87
+[jit-twu-range] func='anon_1134$1' twuSites=437..437
+[TWU-compile#438] value=Vreg 24
+[jit-twu-range] func='anon_1191$1' twuSites=438..438
+[TWU-compile#439] value=Vreg 50
+[jit-twu-range] func='anon_1302$1' twuSites=439..439
+[TWU-compile#440] value=Vreg 23
+[jit-twu-range] func='anon_1340$1' twuSites=440..440
+[TWU-compile#441] value=Vreg 50
+[jit-twu-range] func='anon_1430$1' twuSites=441..441
+[code-hash] bytes=788471 labels=14439 hash=5E0D621642AE5B2A
+[compile-main] timing: cps=30ms linearity=24ms lower=9ms codegen=50ms total=113ms gc0=1 gc1=1 gc2=0
+[code-base] 0x730A2F08A7F6 (size=788471)
+[bridge-prelude] section 11/14: 9486 chars in 119ms
+[compileWithBuiltinAccess] parse=1ms IR=1ms
+[compile-main] stage=cps (counter=130041)
+[cps] hlToCore start...
+[cps] hlToCore done in 3ms, closureConvert start...
+[cps] closureConvert done in 30ms, coreToCfg start...
+[cps] coreToCfg done in 5ms, 76 functions to compile...
+[compile-main] cps done (counter=134868, delta=4827)
+[compile-main] stage=linearity
+[compile-main] stage=lower
+[LowIR] Total functions: 76, indirect callers of wa/Ta: 0
+[compile-main] stage=codegen
+[TWU-compile#442] value=Vreg 53
+[jit-twu-range] func='__wasmPushBytes' twuSites=442..442
+[TWU-compile#443] value=Vreg 103
+[jit-twu-range] func='anon_121$1' twuSites=443..443
+[TWU-compile#444] value=Vreg 17
+[jit-twu-range] func='anon_120$1' twuSites=444..444
+[TWU-compile#445] value=Vreg 134
+[TWU-compile#446] value=Vreg 21
+[jit-twu-range] func='anon_577$1' twuSites=445..446
+[TWU-compile#447] value=Vreg 20
+[jit-twu-range] func='anon_600$1' twuSites=447..447
+[TWU-compile#448] value=Vreg 5857
+[TWU-compile#449] value=Vreg 5149
+[TWU-compile#450] value=Vreg 2747
+[TWU-compile#451] value=Vreg 2390
+[TWU-compile#452] value=Vreg 2124
+[TWU-compile#453] value=Vreg 60
+[jit-twu-range] func='anon_169$1' twuSites=448..453
+[TWU-compile#454] value=Vreg 19
+[jit-twu-range] func='anon_689$1' twuSites=454..454
+[TWU-compile#455] value=Vreg 561
+[TWU-compile#456] value=Vreg 280
+[TWU-compile#457] value=Vreg 205
+[TWU-compile#458] value=Vreg 125
+[TWU-compile#459] value=Vreg 18
+[jit-twu-range] func='anon_804$1' twuSites=455..459
+[TWU-compile#460] value=Vreg 213
+[TWU-compile#461] value=Vreg 102
+[TWU-compile#462] value=Vreg 20
+[jit-twu-range] func='anon_860$1' twuSites=460..462
+[TWU-compile#463] value=Vreg 122
+[jit-twu-range] func='anon_900$1' twuSites=463..463
+[TWU-compile#464] value=Vreg 168
+[TWU-compile#465] value=Vreg 58
+[jit-twu-range] func='anon_954$1' twuSites=464..465
+[TWU-compile#466] value=Vreg 69
+[jit-twu-range] func='anon_1419$1' twuSites=466..466
+[TWU-compile#467] value=Vreg 36
+[jit-twu-range] func='anon_1497$1' twuSites=467..467
+[TWU-compile#468] value=Vreg 51
+[jit-twu-range] func='anon_1523$1' twuSites=468..468
+[code-hash] bytes=888600 labels=16548 hash=E68E8AB8B5AEBA2E
+[compile-main] timing: cps=58ms linearity=9ms lower=12ms codegen=85ms total=164ms gc0=3 gc1=1 gc2=1
+[code-base] 0x730A2F14AFED (size=888600)
+[bridge-prelude] section 12/14: 11448 chars in 168ms
+[PARAM-RENAME] param 'v' -> 'v_1578$1' (in func with 2 parms)
+[PARAM-RENAME] param 'v' -> 'v_1643$1' (in func with 2 parms)
+[compileWithBuiltinAccess] parse=3ms IR=2ms
+[compile-main] stage=cps (counter=134868)
+[cps] hlToCore start...
+[cps] hlToCore done in 6ms, closureConvert start...
+[cps] closureConvert done in 12ms, coreToCfg start...
+[cps] coreToCfg done in 25ms, 96 functions to compile...
+[compile-main] cps done (counter=141916, delta=7048)
+[compile-main] stage=linearity
+[compile-main] stage=lower

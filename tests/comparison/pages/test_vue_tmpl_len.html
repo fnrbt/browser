@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue template length test</title></head>
+<body>
+<div id="flat">
+  <table>
+    <tbody>
+      <tr v-for="o in items"><td><span>{{ o.status }}</span></td></tr>
+    </tbody>
+  </table>
+  <div>AFTER</div>
+</div>
+
+<div id="deep">
+  <div class="d1">
+    <div class="d2">
+      <div class="d3">
+        <table>
+          <tbody>
+            <tr v-for="o in items"><td><span>{{ o.status }}</span></td></tr>
+          </tbody>
+        </table>
+        <div>AFTER</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+var flat = document.getElementById("flat").innerHTML;
+var deep = document.getElementById("deep").innerHTML;
+console.log("FLAT_LEN: " + flat.length);
+console.log("DEEP_LEN: " + deep.length);
+console.log("FLAT: " + flat.replace(/\s+/g, ' ').trim());
+console.log("DEEP: " + deep.replace(/\s+/g, ' ').trim());
+
+// Test string operations Vue uses
+var idx1 = flat.indexOf("{{");
+var idx2 = deep.indexOf("{{");
+console.log("FLAT_IDX: " + idx1);
+console.log("DEEP_IDX: " + idx2);
+
+// Test charAt at the {{ position
+if (idx2 >= 0) {
+  console.log("DEEP_CHARS: " + deep.charAt(idx2) + deep.charAt(idx2+1) + deep.charAt(idx2+2) + deep.charAt(idx2+3));
+  console.log("DEEP_SUBSTR: [" + deep.substring(idx2, idx2+20) + "]");
+}
+
+// Test lastIndexOf
+console.log("FLAT_LAST: " + flat.lastIndexOf("}}"));
+console.log("DEEP_LAST: " + deep.lastIndexOf("}}"));
+</script>
+</body>
+</html>

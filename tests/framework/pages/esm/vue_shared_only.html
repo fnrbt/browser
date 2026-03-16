@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="UTF-8"><title>Vue Shared Only</title></head>
+<body>
+<div id="status">PENDING</div>
+
+<script>
+globalThis.__VUE_OPTIONS_API__ = false;
+globalThis.__VUE_PROD_DEVTOOLS__ = false;
+</script>
+
+<script type="module">
+try {
+  var shared = await import('https://esm.sh/@vue/shared@3.5.13');
+  console.log("shared type: " + typeof shared);
+  console.log("shared keys: " + Object.keys(shared).length);
+  console.log("isSSRSafeAttrName type: " + typeof shared.isSSRSafeAttrName);
+
+  // This is the function that calls b.hasOwnProperty(e) internally
+  var result = shared.isSSRSafeAttrName('class');
+  console.log("isSSRSafeAttrName('class'): " + result);
+
+  var result2 = shared.isSSRSafeAttrName('on>click');
+  console.log("isSSRSafeAttrName('on>click'): " + result2);
+
+  document.getElementById('status').textContent = 'PASS';
+} catch(e) {
+  console.log("ERROR: " + e.message);
+  document.getElementById('status').textContent = 'FAIL - ' + e.message;
+}
+</script>
+</body>
+</html>

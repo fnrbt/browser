@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html>
+<head><title>innerHTML test</title></head>
+<body>
+<div id="test1">
+  <span>hello</span>
+</div>
+<div id="test2">
+  <table><tbody><tr><td><span>hello</span></td></tr></tbody></table>
+</div>
+<div id="test3">
+  <div class="d1"><div class="d2"><div class="d3">
+    <table><tbody><tr><td><span>{{ o.status }}</span></td></tr></tbody></table>
+  </div></div></div>
+</div>
+<div id="test4">
+  <table><tbody>
+    <tr><td>{{ o.id }}</td><td><span>{{ o.status }}</span></td></tr>
+  </tbody></table>
+</div>
+
+<script>
+console.log("T1: " + document.getElementById("test1").innerHTML);
+console.log("T2: " + document.getElementById("test2").innerHTML);
+console.log("T3: " + document.getElementById("test3").innerHTML);
+console.log("T4: " + document.getElementById("test4").innerHTML);
+</script>
+</body>
+</html>

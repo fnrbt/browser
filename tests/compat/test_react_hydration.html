@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html><body>
+<div id="root">Loading...</div>
+<div id="status"></div>
+<script>
+var s = document.getElementById("status");
+var m = [];
+function l(msg) { m.push(msg); s.textContent = m.join(" | "); }
+
+var root = document.getElementById("root");
+
+// What React checks:
+l("fEC=" + root.firstElementChild);
+l("fECtype=" + typeof root.firstElementChild);
+
+// Test hasAttribute
+try {
+    l("hA=" + typeof root.hasAttribute);
+    l("hA_id=" + root.hasAttribute("id"));
+} catch(e) {
+    l("hAerr=" + e.message);
+}
+
+// Test container.nodeType check
+var ELEMENT_NODE = 1;
+var DOCUMENT_NODE = 9;
+l("nt===1:" + (root.nodeType === ELEMENT_NODE));
+
+// Simulate React's hydration check
+function getReactRootElementInContainer(container) {
+    if (!container) return null;
+    if (container.nodeType === 9) return container.documentElement;
+    else return container.firstElementChild;
+}
+
+function shouldHydrateDueToLegacyHeuristic(container) {
+    var rootElement = getReactRootElementInContainer(container);
+    l("rootEl=" + rootElement);
+    l("rootElNT=" + (rootElement ? rootElement.nodeType : "null"));
+    return !!(rootElement && rootElement.nodeType === 1 && rootElement.hasAttribute && rootElement.hasAttribute('data-reactroot'));
+}
+
+var hydrate = shouldHydrateDueToLegacyHeuristic(root);
+l("hydrate=" + hydrate);
+
+// Test the clear loop
+if (!hydrate) {
+    var rootSibling;
+    var cc = 0;
+    while (rootSibling = root.lastChild) {
+        l("rc:" + rootSibling.nodeType);
+        root.removeChild(rootSibling);
+        cc++;
+        if (cc > 5) break;
+    }
+    l("cleared=" + cc);
+}
+
+// Test creating span and appending (what React's commit phase does)
+var span = document.createElement("span");
+var textNode = document.createTextNode("Hello!");
+span.appendChild(textNode);
+root.appendChild(span);
+l("final=" + root.textContent);
+</script>
+</body></html>

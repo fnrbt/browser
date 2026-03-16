@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Vue 3 ESM - Diagnostic 4</title>
+</head>
+<body>
+<div id="status">PENDING</div>
+<div id="app"></div>
+
+<script>
+globalThis.__VUE_OPTIONS_API__ = false;
+globalThis.__VUE_PROD_DEVTOOLS__ = false;
+</script>
+
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3');
+  console.log("D: imported vue " + Vue.version);
+
+  // Use ssrUtils to access internal functions
+  var ssrUtils = Vue.ssrUtils;
+  console.log("D: ssrUtils keys = " + Object.keys(ssrUtils).join(','));
+
+  var createComponentInstance = ssrUtils.createComponentInstance;
+  var setupComponent = ssrUtils.setupComponent;
+  var renderComponentRoot = ssrUtils.renderComponentRoot;
+
+  console.log("D: createComponentInstance=" + typeof createComponentInstance);
+  console.log("D: setupComponent=" + typeof setupComponent);
+  console.log("D: renderComponentRoot=" + typeof renderComponentRoot);
+
+  // Create a minimal app context
+  var appContext = Vue.createApp({ render: function() { return null; } })._context;
+  console.log("D: appContext type=" + typeof appContext);
+  console.log("D: appContext keys=" + Object.keys(appContext).join(','));
+
+  // Create a vnode for our component
+  var MyComp = {
+    setup: function() {
+      console.log("D: setup called!");
+      return function() {
+        console.log("D: render called!");
+        return Vue.h('div', 'from component');
+      };
+    }
+  };
+
+  var vnode = Vue.h(MyComp);
+  console.log("D: vnode type=" + typeof vnode);
+  console.log("D: vnode.type=" + typeof vnode.type);
+
+  // Create component instance
+  console.log("D: creating instance...");
+  var instance = createComponentInstance(vnode, null, null);
+  console.log("D: instance created, type=" + typeof instance);
+  console.log("D: instance.type=" + typeof instance.type);
+  console.log("D: instance.appContext=" + typeof instance.appContext);
+
+  // Attach app context
+  instance.appContext = appContext;
+  console.log("D: appContext attached");
+
+  // Setup component
+  console.log("D: calling setupComponent...");
+  setupComponent(instance);
+  console.log("D: setupComponent done");
+  console.log("D: instance.render=" + typeof instance.render);
+
+  // Render component root
+  console.log("D: calling renderComponentRoot...");
+  var subTree = renderComponentRoot(instance);
+  console.log("D: renderComponentRoot done, subTree=" + typeof subTree);
+
+  // Now try the full mount via Vue.render
+  console.log("D: trying full Vue.render with component...");
+  var container = document.createElement('div');
+  document.body.appendChild(container);
+  Vue.render(Vue.h(MyComp), container);
+  console.log("D: full render PASS");
+
+  document.getElementById('status').textContent = 'PASS';
+} catch (e) {
+  console.log("D ERROR: " + e.message);
+  document.getElementById('status').textContent = 'FAIL - ' + e.message;
+}
+</script>
+</body>
+</html>

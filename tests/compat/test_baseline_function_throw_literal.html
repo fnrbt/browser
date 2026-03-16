@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8">
+<script>
+try {
+  function boom() {
+    throw 42;
+  }
+  boom();
+} catch (e) {
+  console.log('fnlit=' + e);
+}
+</script>

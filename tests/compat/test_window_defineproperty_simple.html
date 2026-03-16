@@ -1,0 +1,10 @@
+<!doctype html>
+<html>
+<body>
+<div id="out">start</div>
+<script>
+Object.defineProperty(window, "Polymer", { value: 123, configurable: true, enumerable: true, writable: true });
+document.getElementById("out").textContent = String(window.Polymer);
+</script>
+</body>
+</html>

@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue table code</title></head>
+<body>
+<div id="results"></div>
+<div id="app">
+  <table>
+    <thead>
+      <tr><th>Order</th><th>Customer</th></tr>
+    </thead>
+    <tbody>
+      <tr v-for="order in orders">
+        <td>{{ order.id }}</td>
+        <td>{{ order.customer }}</td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+var r = document.getElementById("results");
+
+// Intercept Function to capture code
+var captured = "";
+var RealFunc = Function;
+Function = function() {
+  var args = [];
+  for (var i = 0; i < arguments.length; i++) args.push(arguments[i]);
+  var body = args[args.length - 1] || "";
+  if (typeof body === 'string' && body.indexOf('_Vue') >= 0) {
+    captured = body;
+  }
+  return RealFunc.apply(this, args);
+};
+Function.prototype = RealFunc.prototype;
+
+try {
+  Vue.createApp({
+    data: function() {
+      return {
+        orders: [
+          { id: 1, customer: "Alice" },
+          { id: 2, customer: "Bob" }
+        ]
+      };
+    }
+  }).mount("#app");
+  console.log("mount done");
+} catch(e) {
+  console.log("FAIL: " + e.message);
+}
+
+Function = RealFunc;
+
+// Log captured code in chunks
+if (captured) {
+  console.log("CODE_LEN=" + captured.length);
+  var lines = captured.split('\n');
+  for (var i = 0; i < lines.length; i++) {
+    console.log("L" + i + ": " + lines[i]);
+  }
+}
+
+console.log("TABLE: " + document.getElementById("app").innerHTML.substring(0, 500));
+console.log("DONE");
+</script>
+</body>
+</html>

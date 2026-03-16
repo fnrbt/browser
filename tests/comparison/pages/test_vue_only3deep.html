@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue 3-deep only</title></head>
+<body>
+<div id="app"></div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+console.error = function() { for (var i=0;i<arguments.length;i++) if(arguments[i]&&arguments[i].message) console.log("CE:"+arguments[i].message); };
+
+var OrigFunction = Function;
+var capturedCode = '';
+Function = function() {
+  var args = [];
+  for (var i = 0; i < arguments.length; i++) args.push(arguments[i]);
+  var body = args[args.length - 1];
+  if (body && body.indexOf && body.indexOf('_Vue') !== -1) capturedCode = body;
+  return OrigFunction.apply(this, args);
+};
+Function.prototype = OrigFunction.prototype;
+
+var tmpl = '<div class="d1"><div class="d2"><div class="d3"><table><tbody><tr v-for="o in items"><td><span>{{ o.status }}</span></td></tr></tbody></table></div></div></div>';
+Vue.compile(tmpl);
+console.log("RESULT: " + (capturedCode.indexOf('toDisplayString') !== -1));
+</script>
+</body>
+</html>

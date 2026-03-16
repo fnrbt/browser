@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue span in td minimal</title></head>
+<body>
+<div id="app">
+  <div class="d1">
+    <div class="d2">
+      <div class="d3">
+        <table>
+          <tbody>
+            <tr v-for="o in items"><td><span>{{ o.status }}</span></td></tr>
+          </tbody>
+        </table>
+        <div>AFTER</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+console.error = function() { for (var i=0;i<arguments.length;i++) if(arguments[i]&&arguments[i].message) console.log("CE:"+arguments[i].message); };
+Vue.createApp({
+  data: function() { return {
+    items: [{ status: "X" }]
+  }; }
+}).mount("#app");
+
+var t = document.getElementById("app").textContent.replace(/\s+/g, ' ');
+console.log("TEXT: " + t);
+</script>
+</body>
+</html>

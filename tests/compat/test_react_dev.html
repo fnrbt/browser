@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html>
+<head><title>React Dev</title></head>
+<body>
+<div id="root">Loading...</div>
+<div id="status"></div>
+<script src="https://unpkg.com/react@18/umd/react.development.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+<script>
+var status = document.getElementById("status");
+var msgs = [];
+function log(msg) { msgs.push(msg); status.textContent = msgs.join(" | "); }
+
+try {
+    log("v=" + React.version);
+    var rootEl = document.getElementById("root");
+    ReactDOM.render(React.createElement("span", null, "hi"), rootEl);
+    log("OK:" + rootEl.innerHTML);
+} catch(err) {
+    log("ERR:" + err.message);
+    log("stack:" + (err.stack ? err.stack.substring(0, 500) : "none"));
+}
+</script>
+</body>
+</html>

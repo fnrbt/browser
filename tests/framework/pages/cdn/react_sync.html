@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>React 18 UMD - Sync Render</title>
+<style>
+body { font-family: sans-serif; padding: 20px; background: #f5f5f5; }
+.status { font-weight: bold; padding: 10px; margin: 10px 0; border-radius: 4px; }
+.ok { background: #d4edda; color: #155724; }
+.fail { background: #f8d7da; color: #721c24; }
+</style>
+</head>
+<body>
+<h1>React 18 - Sync flushSync Test</h1>
+<div id="root"></div>
+<div id="status"></div>
+
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script>
+(function() {
+  var statusEl = document.getElementById('status');
+  try {
+    var e = React.createElement;
+    var app = e('div', null,
+      e('h2', null, 'Hello from React 18 (flushSync)'),
+      e('p', null, 'Rendered synchronously'),
+      e('ul', null,
+        e('li', null, 'Item 1'),
+        e('li', null, 'Item 2'),
+        e('li', null, 'Item 3')
+      )
+    );
+
+    var rootEl = document.getElementById('root');
+    var root = ReactDOM.createRoot(rootEl);
+
+    // Force synchronous rendering
+    ReactDOM.flushSync(function() {
+      root.render(app);
+    });
+
+    // Check immediately
+    var h2 = rootEl.querySelector('h2');
+    var pass = h2 && h2.textContent === 'Hello from React 18 (flushSync)';
+    statusEl.innerHTML = '<div class="status ' + (pass ? 'ok' : 'fail') + '">Status: ' + (pass ? 'PASS - React rendered synchronously' : 'FAIL - Content not found') + '</div>';
+  } catch (err) {
+    statusEl.innerHTML = '<div class="status fail">FAIL: ' + err.message + '</div>';
+  }
+})();
+</script>
+</body>
+</html>

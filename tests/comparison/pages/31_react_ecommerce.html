@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>React E-Commerce Product Page</title>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #f5f5f5; color: #333; }
+
+.navbar { background: #1a1a2e; color: white; padding: 12px 24px; display: flex; justify-content: space-between; align-items: center; }
+.navbar .logo { font-size: 20px; font-weight: bold; }
+.navbar .nav-links { display: flex; gap: 20px; }
+.navbar .nav-links a { color: #ccc; text-decoration: none; }
+.navbar .cart-btn { background: #e94560; color: white; border: none; padding: 8px 16px; border-radius: 20px; cursor: pointer; font-size: 14px; }
+
+.container { max-width: 1200px; margin: 0 auto; padding: 20px; }
+
+.breadcrumb { padding: 10px 0; color: #666; font-size: 13px; }
+.breadcrumb span { margin: 0 6px; }
+
+.product-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 20px; margin-top: 20px; }
+
+.product-card { background: white; border-radius: 12px; overflow: hidden; box-shadow: 0 2px 8px rgba(0,0,0,0.08); }
+.product-card .image-area { height: 200px; position: relative; overflow: hidden; }
+.product-card .badge { position: absolute; top: 10px; left: 10px; padding: 4px 10px; border-radius: 4px; font-size: 11px; font-weight: bold; color: white; }
+.badge-sale { background: #e94560; }
+.badge-new { background: #0f3460; }
+.badge-hot { background: #ff6b35; }
+.product-card .info { padding: 16px; }
+.product-card .category { font-size: 11px; color: #999; text-transform: uppercase; letter-spacing: 1px; }
+.product-card .name { font-size: 16px; font-weight: 600; margin: 6px 0; }
+.product-card .price-row { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
+.product-card .price { font-size: 18px; font-weight: bold; color: #e94560; }
+.product-card .old-price { font-size: 14px; color: #999; text-decoration: line-through; }
+.product-card .rating { display: flex; align-items: center; gap: 4px; margin: 6px 0; }
+.product-card .stars { color: #ffc107; font-size: 14px; }
+.product-card .review-count { font-size: 12px; color: #666; }
+.product-card .add-btn { width: 100%; padding: 10px; background: #16213e; color: white; border: none; border-radius: 6px; cursor: pointer; font-size: 14px; margin-top: 8px; }
+.product-card .add-btn:hover { background: #0f3460; }
+
+.sidebar { background: white; border-radius: 12px; padding: 20px; box-shadow: 0 2px 8px rgba(0,0,0,0.08); }
+.sidebar h3 { font-size: 16px; margin-bottom: 12px; color: #1a1a2e; }
+.filter-group { margin-bottom: 16px; }
+.filter-group label { display: block; padding: 4px 0; font-size: 14px; color: #555; cursor: pointer; }
+.filter-group input[type="checkbox"] { margin-right: 8px; }
+.price-range { display: flex; gap: 8px; align-items: center; }
+.price-range input { width: 80px; padding: 6px; border: 1px solid #ddd; border-radius: 4px; }
+
+.page-layout { display: grid; grid-template-columns: 250px 1fr; gap: 24px; margin-top: 20px; }
+
+.sort-bar { display: flex; justify-content: space-between; align-items: center; background: white; padding: 12px 16px; border-radius: 8px; margin-bottom: 16px; }
+.sort-bar select { padding: 6px 12px; border: 1px solid #ddd; border-radius: 4px; }
+.result-count { font-size: 14px; color: #666; }
+
+.cart-summary { position: fixed; bottom: 20px; right: 20px; background: #1a1a2e; color: white; padding: 16px 24px; border-radius: 12px; box-shadow: 0 4px 20px rgba(0,0,0,0.3); display: flex; align-items: center; gap: 16px; z-index: 100; }
+.cart-summary .cart-total { font-size: 18px; font-weight: bold; }
+.cart-summary .cart-count { background: #e94560; width: 24px; height: 24px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 12px; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script src="react.production.min.js"></script>
+<script src="react-dom.production.min.js"></script>
+<script>
+var e = React.createElement;
+var useState = React.useState;
+var useMemo = React.useMemo;
+
+var products = [
+  { id: 1, name: "Wireless Headphones Pro", category: "Electronics", price: 79.99, oldPrice: 129.99, rating: 4.5, reviews: 234, badge: "sale", color: "#4ecdc4" },
+  { id: 2, name: "Organic Cotton T-Shirt", category: "Clothing", price: 34.99, oldPrice: null, rating: 4.2, reviews: 89, badge: "new", color: "#ff6b6b" },
+  { id: 3, name: "Smart Watch Series 5", category: "Electronics", price: 199.99, oldPrice: 249.99, rating: 4.8, reviews: 567, badge: "hot", color: "#45b7d1" },
+  { id: 4, name: "Running Shoes Ultra", category: "Sports", price: 119.99, oldPrice: null, rating: 4.6, reviews: 312, badge: null, color: "#96ceb4" },
+  { id: 5, name: "Leather Messenger Bag", category: "Accessories", price: 89.99, oldPrice: 119.99, rating: 4.3, reviews: 156, badge: "sale", color: "#d4a574" },
+  { id: 6, name: "Yoga Mat Premium", category: "Sports", price: 49.99, oldPrice: null, rating: 4.7, reviews: 423, badge: null, color: "#a8e6cf" },
+  { id: 7, name: "Bluetooth Speaker Mini", category: "Electronics", price: 39.99, oldPrice: 59.99, rating: 4.1, reviews: 178, badge: "sale", color: "#dda0dd" },
+  { id: 8, name: "Stainless Steel Bottle", category: "Accessories", price: 24.99, oldPrice: null, rating: 4.4, reviews: 89, badge: "new", color: "#87ceeb" },
+  { id: 9, name: "Denim Jacket Classic", category: "Clothing", price: 69.99, oldPrice: 89.99, rating: 4.5, reviews: 201, badge: null, color: "#6c5ce7" },
+  { id: 10, name: "Fitness Tracker Band", category: "Electronics", price: 59.99, oldPrice: null, rating: 4.0, reviews: 145, badge: "new", color: "#fd79a8" },
+  { id: 11, name: "Canvas Backpack", category: "Accessories", price: 54.99, oldPrice: 74.99, rating: 4.6, reviews: 267, badge: "sale", color: "#2d3436" },
+  { id: 12, name: "Resistance Band Set", category: "Sports", price: 29.99, oldPrice: null, rating: 4.3, reviews: 98, badge: null, color: "#00b894" }
+];
+
+var categories = ["Electronics", "Clothing", "Sports", "Accessories"];
+
+function StarRating(props) {
+  var full = Math.floor(props.rating);
+  var half = props.rating % 1 >= 0.5;
+  var stars = "";
+  for (var i = 0; i < full; i++) stars += "\u2605";
+  if (half) stars += "\u2606";
+  return e("span", { className: "stars" }, stars);
+}
+
+function ProductCard(props) {
+  var p = props.product;
+  var badgeClass = p.badge === "sale" ? "badge-sale" : p.badge === "new" ? "badge-new" : "badge-hot";
+  return e("div", { className: "product-card" },
+    e("div", { className: "image-area", style: { background: "linear-gradient(135deg, " + p.color + ", " + p.color + "88)" } },
+      p.badge ? e("span", { className: "badge " + badgeClass }, p.badge.toUpperCase()) : null
+    ),
+    e("div", { className: "info" },
+      e("div", { className: "category" }, p.category),
+      e("div", { className: "name" }, p.name),
+      e("div", { className: "price-row" },
+        e("span", { className: "price" }, "$" + p.price.toFixed(2)),
+        p.oldPrice ? e("span", { className: "old-price" }, "$" + p.oldPrice.toFixed(2)) : null
+      ),
+      e("div", { className: "rating" },
+        e(StarRating, { rating: p.rating }),
+        e("span", { className: "review-count" }, "(" + p.reviews + ")")
+      ),
+      e("button", { className: "add-btn", onClick: function() { props.onAdd(p); } }, "Add to Cart")
+    )
+  );
+}
+
+function Sidebar(props) {
+  return e("div", { className: "sidebar" },
+    e("h3", null, "Categories"),
+    e("div", { className: "filter-group" },
+      categories.map(function(cat) {
+        return e("label", { key: cat },
+          e("input", {
+            type: "checkbox",
+            checked: props.selectedCats.indexOf(cat) >= 0,
+            onChange: function() { props.onToggleCat(cat); }
+          }),
+          cat
+        );
+      })
+    ),
+    e("h3", null, "Price Range"),
+    e("div", { className: "filter-group" },
+      e("div", { className: "price-range" },
+        e("input", { type: "text", placeholder: "Min", value: props.minPrice, onChange: function(ev) { props.onMinPrice(ev.target.value); } }),
+        e("span", null, "-"),
+        e("input", { type: "text", placeholder: "Max", value: props.maxPrice, onChange: function(ev) { props.onMaxPrice(ev.target.value); } })
+      )
+    ),
+    e("h3", null, "Rating"),
+    e("div", { className: "filter-group" },
+      [4, 3, 2, 1].map(function(r) {
+        return e("label", { key: r },
+          e("input", {
+            type: "checkbox",
+            checked: props.minRating === r,
+            onChange: function() { props.onMinRating(props.minRating === r ? 0 : r); }
+          }),
+          r + "+ stars"
+        );
+      })
+    )
+  );
+}
+
+function App() {
+  var cartState = useState([]);
+  var cart = cartState[0];
+  var setCart = cartState[1];
+
+  var catState = useState([]);
+  var selectedCats = catState[0];
+  var setSelectedCats = catState[1];
+
+  var sortState = useState("default");
+  var sortBy = sortState[0];
+  var setSortBy = sortState[1];
+
+  var minPriceState = useState("");
+  var minPrice = minPriceState[0];
+  var setMinPrice = minPriceState[1];
+
+  var maxPriceState = useState("");
+  var maxPrice = maxPriceState[0];
+  var setMaxPrice = maxPriceState[1];
+
+  var ratingState = useState(0);
+  var minRating = ratingState[0];
+  var setMinRating = ratingState[1];
+
+  var filtered = useMemo(function() {
+    var result = products.filter(function(p) {
+      if (selectedCats.length > 0 && selectedCats.indexOf(p.category) < 0) return false;
+      if (minPrice && p.price < parseFloat(minPrice)) return false;
+      if (maxPrice && p.price > parseFloat(maxPrice)) return false;
+      if (minRating > 0 && p.rating < minRating) return false;
+      return true;
+    });
+
+    if (sortBy === "price-asc") result.sort(function(a, b) { return a.price - b.price; });
+    else if (sortBy === "price-desc") result.sort(function(a, b) { return b.price - a.price; });
+    else if (sortBy === "rating") result.sort(function(a, b) { return b.rating - a.rating; });
+    else if (sortBy === "reviews") result.sort(function(a, b) { return b.reviews - a.reviews; });
+
+    return result;
+  }, [selectedCats, sortBy, minPrice, maxPrice, minRating]);
+
+  function toggleCat(cat) {
+    setSelectedCats(function(prev) {
+      var idx = prev.indexOf(cat);
+      if (idx >= 0) {
+        var next = prev.slice();
+        next.splice(idx, 1);
+        return next;
+      }
+      return prev.concat([cat]);
+    });
+  }
+
+  function addToCart(product) {
+    setCart(function(prev) {
+      for (var i = 0; i < prev.length; i++) {
+        if (prev[i].id === product.id) {
+          var next = prev.slice();
+          next[i] = { id: product.id, name: product.name, price: product.price, qty: prev[i].qty + 1 };
+          return next;
+        }
+      }
+      return prev.concat([{ id: product.id, name: product.name, price: product.price, qty: 1 }]);
+    });
+  }
+
+  var cartTotal = 0;
+  var cartCount = 0;
+  for (var i = 0; i < cart.length; i++) {
+    cartTotal += cart[i].price * cart[i].qty;
+    cartCount += cart[i].qty;
+  }
+
+  return e("div", null,
+    e("nav", { className: "navbar" },
+      e("div", { className: "logo" }, "ShopReact"),
+      e("div", { className: "nav-links" },
+        e("a", { href: "#" }, "Home"),
+        e("a", { href: "#" }, "Products"),
+        e("a", { href: "#" }, "Categories"),
+        e("a", { href: "#" }, "Deals")
+      ),
+      e("button", { className: "cart-btn" }, "Cart (" + cartCount + ")")
+    ),
+    e("div", { className: "container" },
+      e("div", { className: "breadcrumb" },
+        e("span", null, "Home"),
+        e("span", null, "/"),
+        e("span", null, "Products"),
+        e("span", null, "/"),
+        e("span", null, "All")
+      ),
+      e("div", { className: "page-layout" },
+        e(Sidebar, {
+          selectedCats: selectedCats,
+          onToggleCat: toggleCat,
+          minPrice: minPrice,
+          maxPrice: maxPrice,
+          onMinPrice: setMinPrice,
+          onMaxPrice: setMaxPrice,
+          minRating: minRating,
+          onMinRating: setMinRating
+        }),
+        e("div", null,
+          e("div", { className: "sort-bar" },
+            e("span", { className: "result-count" }, "Showing " + filtered.length + " of " + products.length + " products"),
+            e("select", { value: sortBy, onChange: function(ev) { setSortBy(ev.target.value); } },
+              e("option", { value: "default" }, "Default"),
+              e("option", { value: "price-asc" }, "Price: Low to High"),
+              e("option", { value: "price-desc" }, "Price: High to Low"),
+              e("option", { value: "rating" }, "Highest Rated"),
+              e("option", { value: "reviews" }, "Most Reviewed")
+            )
+          ),
+          e("div", { className: "product-grid" },
+            filtered.map(function(p) {
+              return e(ProductCard, { key: p.id, product: p, onAdd: addToCart });
+            })
+          )
+        )
+      )
+    ),
+    cartCount > 0 ? e("div", { className: "cart-summary" },
+      e("div", { className: "cart-count" }, cartCount),
+      e("div", { className: "cart-total" }, "$" + cartTotal.toFixed(2))
+    ) : null
+  );
+}
+
+ReactDOM.render(e(App), document.getElementById("root"));
+console.log("React E-Commerce mounted");
+</script>
+</body>
+</html>

@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html>
+<head><title>Unshift corruption test</title></head>
+<body>
+<script>
+// Test if unshift corrupts nearby objects
+var proto = { stateText: function() { return "ok"; }, other: function() { return 1; } };
+var obj = Object.create(proto);
+obj.x = 1;
+
+var arr = [];
+
+console.log("BEFORE: stateText=" + typeof obj.stateText);
+
+for (var i = 0; i < 20; i++) {
+  arr.unshift({ tag: "tag" + i, children: [] });
+  var st = typeof obj.stateText;
+  if (st !== "function") {
+    console.log("CORRUPT at unshift #" + (i+1) + ": stateText=" + st + " arrLen=" + arr.length);
+    break;
+  }
+}
+
+console.log("AFTER " + arr.length + " unshifts: stateText=" + typeof obj.stateText);
+
+// Test 2: with a class and more methods
+var obj2 = new class {
+  constructor() { this.state = 1; }
+  m1() { return 1; }
+  m2() { return 2; }
+  m3() { return 3; }
+  m4() { return 4; }
+  m5() { return 5; }
+}();
+
+var arr2 = [];
+for (var i = 0; i < 20; i++) {
+  arr2.unshift({ tag: "t" + i });
+  if (typeof obj2.m5 !== "function") {
+    console.log("T2 CORRUPT at unshift #" + (i+1));
+    break;
+  }
+}
+console.log("T2 OK: m5=" + typeof obj2.m5);
+</script>
+</body>
+</html>

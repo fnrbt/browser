@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html><body>
+<div id="status"></div>
+<script>
+var s = document.getElementById("status");
+var m = [];
+function l(msg) { m.push(msg); s.textContent = m.join(" | "); }
+
+// Wrap every script evaluation in error detection
+window.__lastError = null;
+window.onerror = function(msg, src, line, col) {
+    window.__lastError = msg + "@" + line;
+    l("ONERR:" + msg.substring(0, 80) + "@L" + line);
+    return true; // prevent default
+};
+</script>
+<script src="https://unpkg.com/react@17/umd/react.production.min.js"></script>
+<script>
+l("React=" + typeof React);
+if (window.__lastError) l("err1=" + window.__lastError);
+</script>
+<script>
+// Wrap react-dom loading in try/catch by loading its source via XHR
+// Actually, we can't do that easily. Let's try a different approach.
+// We'll check the state after react-dom loads.
+</script>
+<script src="https://unpkg.com/react-dom@17/umd/react-dom.production.min.js"></script>
+<script>
+l("RD=" + typeof ReactDOM);
+if (window.__lastError) l("err2=" + window.__lastError);
+
+// The react-dom script may have thrown during execution.
+// window.onerror catches uncaught errors. If ReactDOM is wrong,
+// the error was caught internally by React's try/catch.
+// Let's check what the last statement in react-dom sets:
+l("gT.RD=" + typeof globalThis.ReactDOM);
+
+// Check if React's __SECRET_INTERNALS exists
+l("RDSI=" + typeof globalThis.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED);
+
+// The react-dom UMD calls: (M = M || self, ha(M.ReactDOM = {}, M.React))
+// If the factory ha() throws, M.ReactDOM = {} would still be set (assignment happens before factory call)
+// UNLESS the assignment itself returns something unexpected.
+// Let's check: does assignment to globalThis property work?
+globalThis.__test = {};
+l("testAssign=" + typeof globalThis.__test);
+</script>
+</body></html>

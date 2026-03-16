@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html>
+<head><title>with + arrow function params</title></head>
+<body>
+<script>
+// Test: with statement + arrow function parameter access
+var ctx = { items: ["X", "Y", "Z"] };
+
+// Pattern 1: with + arrow function
+with (ctx) {
+  var result1 = items.map(function(item) { return "got:" + item; });
+  console.log("map result: " + result1.join(","));
+}
+
+// Pattern 2: with + arrow (ES6)
+with (ctx) {
+  var result2 = items.map((item) => { return "arrow:" + item; });
+  console.log("arrow result: " + result2.join(","));
+}
+
+// Pattern 3: Simulating renderList
+function renderList(source, cb) {
+  var ret = [];
+  for (var i = 0; i < source.length; i++) {
+    ret.push(cb(source[i], i));
+  }
+  return ret;
+}
+
+with (ctx) {
+  var result3 = renderList(items, (item) => {
+    console.log("  cb item=" + item + " typeof=" + typeof item);
+    return "rl:" + item;
+  });
+  console.log("renderList result: " + result3.join(","));
+}
+
+// Pattern 4: with + const destructuring + arrow (exact Vue pattern)
+var Vue = {
+  renderList: renderList,
+  toDisplayString: function(v) { return v == null ? "" : String(v); }
+};
+
+with (ctx) {
+  const { renderList: _renderList, toDisplayString: _toDisplayString } = Vue;
+  var result4 = _renderList(items, (item) => {
+    console.log("  exact: item=" + item + " tds=" + _toDisplayString(item));
+    return _toDisplayString(item);
+  });
+  console.log("exact pattern result: " + result4.join(","));
+}
+
+console.log("DONE");
+</script>
+</body>
+</html>

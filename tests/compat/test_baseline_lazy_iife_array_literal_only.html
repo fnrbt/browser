@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset="utf-8">
+<script>
+(function () {
+  console.log("pre-array-literal-only");
+  function inner() {
+    var arr = [1, 2, 3];
+    return 7;
+  }
+  console.log("array-literal-only=" + inner());
+  console.log("post-array-literal-only");
+})();
+</script>

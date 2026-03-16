@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html><head><title>React ESM Require Debug</title></head>
+<body>
+<div id="root"></div>
+<script type="module">
+try {
+  // First import react to populate esmCache
+  var reactMod = await import('https://esm.sh/react@18');
+  console.log('React module keys: ' + Object.keys(reactMod).join(','));
+  console.log('React.default type: ' + typeof reactMod.default);
+  console.log('React.default.version: ' + (reactMod.default ? reactMod.default.version : 'null'));
+  console.log('React.default.__SECRET_INTERNALS: ' + typeof (reactMod.default ? reactMod.default.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED : undefined));
+
+  // Now test require shim directly
+  // Simulate what react-dom does:
+  var __0$ = reactMod;
+  var e = function(m) { return typeof m.default < "u" ? m.default : m; };
+  var reactFromRequire = e(__0$);
+  console.log('require("react") type: ' + typeof reactFromRequire);
+  console.log('require("react").version: ' + (reactFromRequire ? reactFromRequire.version : 'null'));
+  console.log('require("react").createElement: ' + typeof (reactFromRequire ? reactFromRequire.createElement : undefined));
+  console.log('require("react").__SECRET_INTERNALS: ' + typeof (reactFromRequire ? reactFromRequire.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED : undefined));
+
+  // Check if SECRET_INTERNALS has required sub-properties
+  if (reactFromRequire && reactFromRequire.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED) {
+    var internals = reactFromRequire.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED;
+    console.log('internals keys: ' + Object.keys(internals).join(','));
+    console.log('ReactCurrentOwner: ' + typeof internals.ReactCurrentOwner);
+    console.log('ReactCurrentDispatcher: ' + typeof internals.ReactCurrentDispatcher);
+  } else {
+    console.log('NO SECRET INTERNALS!');
+  }
+} catch (e) {
+  console.log('ERROR: ' + e.message);
+}
+</script>
+</body></html>

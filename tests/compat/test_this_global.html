@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html><body>
+<div id="status"></div>
+<script>
+var s = document.getElementById("status");
+var m = [];
+function l(msg) { m.push(msg); s.textContent = m.join(" | "); }
+
+// Check 'this' at global scope
+l("this=" + typeof this);
+l("this===gT:" + (this === globalThis));
+l("this===w:" + (this === window));
+
+// Test IIFE with this
+(function(g) {
+    l("g=" + typeof g);
+    l("g===gT:" + (g === globalThis));
+    g.TestVal = 42;
+    l("gT.TV=" + globalThis.TestVal);
+})(this);
+
+// Test: create library via (M = M || self, factory(M.Lib = {}, M.React))
+(function(M, factory) {
+    l("M_type=" + typeof M);
+    l("M===gT:" + (M === globalThis));
+    M = M || self;
+    l("M_after=" + typeof M);
+    l("M===gT2:" + (M === globalThis));
+
+    // The critical pattern:
+    M.MyLib = {};
+    l("ML_created=" + typeof M.MyLib);
+    l("gT.ML=" + typeof globalThis.MyLib);
+
+    factory(M.MyLib, "arg2");
+})(this, function(exports, arg2) {
+    l("factory_exports=" + typeof exports);
+    exports.hello = "world";
+    l("factory_done");
+});
+
+l("MyLib=" + typeof MyLib);
+l("ML.hello=" + MyLib.hello);
+</script>
+</body></html>

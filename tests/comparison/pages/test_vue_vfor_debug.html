@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue v-for debug</title></head>
+<body>
+<div id="app1"></div>
+<div id="app2"></div>
+<div id="app3"></div>
+<div id="app4"></div>
+<div id="app5"></div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+console.log("Vue " + Vue.version);
+
+// Test 1: simple binding (no v-for)
+try {
+  Vue.createApp({
+    template: "<div>{{ msg }}</div>",
+    data: function() { return { msg: "hello" }; }
+  }).mount("#app1");
+  console.log("TEST1 OK: " + document.getElementById("app1").textContent);
+} catch(e) { console.log("TEST1 FAIL: " + e.message); }
+
+// Test 2: v-for with simple array
+try {
+  Vue.createApp({
+    template: "<div><span v-for='x in items'>{{ x }}</span></div>",
+    data: function() { return { items: ["a", "b", "c"] }; }
+  }).mount("#app2");
+  console.log("TEST2 OK: " + document.getElementById("app2").textContent);
+} catch(e) { console.log("TEST2 FAIL: " + e.message); }
+
+// Test 3: v-for with objects
+try {
+  Vue.createApp({
+    template: "<div><span v-for='item in items'>{{ item.name }}</span></div>",
+    data: function() { return { items: [{ name: "Alice" }] }; }
+  }).mount("#app3");
+  console.log("TEST3 OK: " + document.getElementById("app3").textContent);
+} catch(e) { console.log("TEST3 FAIL: " + e.message); }
+
+// Test 4: v-bind:class
+try {
+  Vue.createApp({
+    template: "<div v-bind:class=\"cls\">styled</div>",
+    data: function() { return { cls: "active" }; }
+  }).mount("#app4");
+  console.log("TEST4 OK: " + document.getElementById("app4").textContent);
+} catch(e) { console.log("TEST4 FAIL: " + e.message); }
+
+// Test 5: computed
+try {
+  Vue.createApp({
+    template: "<div>{{ doubled }}</div>",
+    data: function() { return { count: 5 }; },
+    computed: { doubled: function() { return this.count * 2; } }
+  }).mount("#app5");
+  console.log("TEST5 OK: " + document.getElementById("app5").textContent);
+} catch(e) { console.log("TEST5 FAIL: " + e.message); }
+
+console.log("DONE");
+</script>
+</body>
+</html>

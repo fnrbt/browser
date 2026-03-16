@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Vue Patch</title></head>
+<body>
+<div id="app"></div>
+<script>
+globalThis.__VUE_OPTIONS_API__ = false;
+globalThis.__VUE_PROD_DEVTOOLS__ = false;
+</script>
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3.5.30');
+  
+  // render(vnode, container) is the low-level renderer function
+  // Let's try patching just a plain element vnode into the DOM
+  var container = document.getElementById('app');
+  
+  // Test 1: patch a simple element
+  console.log("Test 1: simple element");
+  Vue.render(Vue.h('div', 'test1'), container);
+  console.log("Test 1 OK: " + container.textContent);
+  
+  // Clear
+  Vue.render(null, container);
+  console.log("Cleared");
+  
+  // Test 2: nested elements
+  console.log("Test 2: nested elements");
+  Vue.render(
+    Vue.h('div', [
+      Vue.h('span', 'child1'),
+      Vue.h('span', 'child2')
+    ]),
+    container
+  );
+  console.log("Test 2 OK: " + container.textContent);
+  
+  // Clear
+  Vue.render(null, container);
+  
+  // Test 3: element with props
+  console.log("Test 3: element with props");
+  Vue.render(
+    Vue.h('div', { class: 'test-class', id: 'test-id' }, 'styled'),
+    container
+  );
+  console.log("Test 3 OK: " + container.textContent);
+  
+  // Clear
+  Vue.render(null, container);
+  
+  // Test 4: component
+  console.log("Test 4: component");
+  var compDef = {
+    setup: function() {
+      return function() { return Vue.h('div', 'from setup'); };
+    }
+  };
+  Vue.render(Vue.createVNode(compDef), container);
+  console.log("Test 4 OK: " + container.textContent);
+  
+  console.log("PASS");
+} catch (e) {
+  console.log("ERROR: " + e.message);
+}
+</script>
+</body></html>

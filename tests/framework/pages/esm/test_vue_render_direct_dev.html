@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Vue Render Direct Dev</title></head>
+<body>
+<div id="app"></div>
+<div id="app2"></div>
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3.5.30?dev');
+
+  console.log("Test 1: render component vnode directly...");
+  var compDef = { render: function() { return Vue.h('div', 'test1'); } };
+  var vnode = Vue.createVNode(compDef);
+  console.log("vnode.appContext: " + (vnode.appContext ? "exists" : "null"));
+
+  try {
+    Vue.render(vnode, document.getElementById('app'));
+    console.log("Test 1: OK - " + document.getElementById('app').textContent);
+  } catch (e) {
+    console.log("Test 1 ERROR: " + e.message);
+  }
+
+  console.log("Test 2: createApp...");
+  var app = Vue.createApp(compDef);
+  console.log("app._context: " + typeof app._context);
+  console.log("app._context.app: " + typeof app._context.app);
+
+  try {
+    app.mount('#app2');
+    console.log("Test 2: OK - " + document.getElementById('app2').textContent);
+  } catch (e) {
+    console.log("Test 2 ERROR: " + e.message);
+  }
+} catch (e) {
+  console.log("OUTER ERROR: " + e.message);
+}
+</script>
+</body></html>

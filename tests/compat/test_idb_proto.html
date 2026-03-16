@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html>
+<head><title>IDB Prototype Test</title></head>
+<body>
+<div id="out"></div>
+<script>
+var out = document.getElementById("out");
+function log(msg) {
+  var p = document.createElement("p");
+  p.textContent = msg;
+  out.appendChild(p);
+}
+
+// Call $bc_idb_open directly to get the raw DB object
+var db = $bc_idb_open("proto_test", 1);
+log("db type=" + typeof db);
+log("db.__h type=" + typeof db.__h);
+log("db.__new=" + db.__new);
+log("db.close type=" + typeof db.close);
+log("db.transaction type=" + typeof db.transaction);
+log("db.createObjectStore type=" + typeof db.createObjectStore);
+
+// Try for-in to see all properties
+var props = "";
+for (var k in db) {
+  props = props + k + "=" + typeof db[k] + " ";
+}
+log("own props: " + props);
+</script>
+</body>
+</html>

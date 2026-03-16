@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Vue 3.4 ESM</title></head>
+<body>
+<div id="app"></div>
+<div id="status">PENDING</div>
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3.4.21');
+  console.log("Vue " + Vue.version + " imported");
+  
+  var app = Vue.createApp({
+    render: function() {
+      return Vue.h('div', 'Hello');
+    }
+  });
+  app.mount('#app');
+  console.log("mounted OK");
+  document.getElementById('status').textContent = 'PASS';
+} catch (e) {
+  console.log("ERROR: " + e.message);
+  document.getElementById('status').textContent = 'FAIL - ' + e.message;
+}
+</script>
+</body></html>

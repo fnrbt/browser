@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue inRCDATA debug</title></head>
+<body>
+<div id="app"></div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+console.error = function() { for (var i=0;i<arguments.length;i++) if(arguments[i]&&arguments[i].message) console.log("CE:"+arguments[i].message); };
+
+// Vue's tokenizer is inside the compile function. Let me access it via internal API
+// Look for the tokenizer/parser state during compilation
+
+// Actually, let me take a different approach. Let me use Vue's dev build or
+// add logging to the parser by patching Uint8Array.prototype
+
+// Patch the buffer (source string converted to charCodes) processing
+var origCharCodeAt = String.prototype.charCodeAt;
+var compiling = false;
+var charCodeCalls = [];
+String.prototype.charCodeAt = function(idx) {
+  var result = origCharCodeAt.call(this, idx);
+  if (compiling && this.length > 100 && this.length < 200) {
+    // This is likely the template buffer
+    if (result === 123) { // '{'
+      charCodeCalls.push({idx: idx, result: result, len: this.length});
+    }
+  }
+  return result;
+};
+
+var OrigFunction = Function;
+var capturedCode = '';
+Function = function() {
+  var args = [];
+  for (var i = 0; i < arguments.length; i++) args.push(arguments[i]);
+  var body = args[args.length - 1];
+  if (body && body.indexOf && body.indexOf('_Vue') !== -1) capturedCode = body;
+  return OrigFunction.apply(this, args);
+};
+Function.prototype = OrigFunction.prototype;
+
+var tmpl = '<div class="d1"><div class="d2"><div class="d3"><table><tbody><tr v-for="o in items"><td><span>{{ o.status }}</span></td></tr></tbody></table></div></div></div>';
+
+compiling = true;
+Vue.compile(tmpl);
+compiling = false;
+
+console.log("HAS_DISPLAY: " + (capturedCode.indexOf('toDisplayString') !== -1));
+console.log("BRACE_CALLS: " + charCodeCalls.length);
+for (var i = 0; i < charCodeCalls.length && i < 10; i++) {
+  console.log("CC" + i + ": idx=" + charCodeCalls[i].idx + " len=" + charCodeCalls[i].len);
+}
+</script>
+</body>
+</html>

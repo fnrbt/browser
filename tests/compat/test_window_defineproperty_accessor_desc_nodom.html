@@ -1,0 +1,24 @@
+<!doctype html>
+<html>
+<body>
+<script>
+var origPolymer = window["Polymer"];
+var origDescriptor = Object.getOwnPropertyDescriptor(window, "Polymer");
+Object.defineProperty(window, "Polymer", {
+  set: function(p) {
+    if (origDescriptor && origDescriptor.set && origDescriptor.get) {
+      origDescriptor.set(p);
+      origPolymer = origDescriptor.get();
+    } else {
+      origPolymer = p;
+    }
+  },
+  get: function() {
+    return origPolymer;
+  },
+  configurable: true,
+  enumerable: true
+});
+</script>
+</body>
+</html>

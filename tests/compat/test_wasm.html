@@ -1,0 +1,149 @@
+<!DOCTYPE html>
+<html>
+<head><title>WASM Test</title></head>
+<body>
+<h1>WebAssembly Integration Test</h1>
+<div id="results"></div>
+<script>
+var results = document.getElementById("results");
+var pass = 0;
+var fail = 0;
+
+function log(msg) {
+  var p = document.createElement("p");
+  p.textContent = msg;
+  results.appendChild(p);
+}
+
+function check(name, actual, expected) {
+  if (actual === expected) {
+    pass = pass + 1;
+    log("[PASS] " + name + ": " + actual);
+  } else {
+    fail = fail + 1;
+    log("[FAIL] " + name + ": got " + actual + ", expected " + expected);
+  }
+}
+
+// Build a WASM module that exports add(a,b) -> a+b
+// (module
+//   (func $add (param i32 i32) (result i32)
+//     local.get 0
+//     local.get 1
+//     i32.add)
+//   (export "add" (func $add)))
+var addWasm = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d,  // magic
+  0x01, 0x00, 0x00, 0x00,  // version
+  // Type section
+  0x01, 0x07, 0x01,        // section id=1, size=7, count=1
+  0x60, 0x02, 0x7f, 0x7f,  // func type: (i32, i32)
+  0x01, 0x7f,              // -> i32
+  // Function section
+  0x03, 0x02, 0x01, 0x00,  // section id=3, size=2, count=1, type[0]
+  // Export section
+  0x07, 0x07, 0x01,        // section id=7, size=7, count=1
+  0x03, 0x61, 0x64, 0x64,  // name "add"
+  0x00, 0x00,              // kind=func, index=0
+  // Code section
+  0x0a, 0x09, 0x01,        // section id=10, size=9, count=1
+  0x07, 0x00,              // body size=7, local count=0
+  0x20, 0x00,              // local.get 0
+  0x20, 0x01,              // local.get 1
+  0x6a,                    // i32.add
+  0x0b                     // end
+]);
+
+// Build a WASM module that exports const42() -> 42
+var constWasm = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d,
+  0x01, 0x00, 0x00, 0x00,
+  // Type: () -> i32
+  0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+  // Func
+  0x03, 0x02, 0x01, 0x00,
+  // Export "f"
+  0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x00,
+  // Code
+  0x0a, 0x06, 0x01,
+  0x04, 0x00,              // body size=4, 0 locals
+  0x41, 0x2a,              // i32.const 42
+  0x0b                     // end
+]);
+
+// Build a WASM module with multiply: mul(a,b) -> a*b
+var mulWasm = new Uint8Array([
+  0x00, 0x61, 0x73, 0x6d,
+  0x01, 0x00, 0x00, 0x00,
+  // Type: (i32, i32) -> i32
+  0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f,
+  // Func
+  0x03, 0x02, 0x01, 0x00,
+  // Export "mul"
+  0x07, 0x07, 0x01, 0x03, 0x6d, 0x75, 0x6c, 0x00, 0x00,
+  // Code
+  0x0a, 0x09, 0x01,
+  0x07, 0x00,              // body size=7, 0 locals
+  0x20, 0x00,              // local.get 0
+  0x20, 0x01,              // local.get 1
+  0x6c,                    // i32.mul
+  0x0b
+]);
+
+// Test 1: WebAssembly global exists
+check("WebAssembly exists", typeof WebAssembly, "object");
+
+// Test 2: WebAssembly.instantiate with const module
+try {
+  WebAssembly.instantiate(constWasm).then(function(result) {
+    check("const42()", result.instance.exports.f(), 42);
+  });
+} catch(e) {
+  fail = fail + 1;
+  log("[FAIL] const42: " + e.message);
+}
+
+// Test 3: WebAssembly.instantiate with add module
+try {
+  WebAssembly.instantiate(addWasm).then(function(result) {
+    check("add(3, 7)", result.instance.exports.add(3, 7), 10);
+    check("add(100, 200)", result.instance.exports.add(100, 200), 300);
+    check("add(0, 0)", result.instance.exports.add(0, 0), 0);
+    check("add(-1, 1)", result.instance.exports.add(-1, 1), 0);
+  });
+} catch(e) {
+  fail = fail + 1;
+  log("[FAIL] add: " + e.message);
+}
+
+// Test 4: WebAssembly.instantiate with multiply module
+try {
+  WebAssembly.instantiate(mulWasm).then(function(result) {
+    check("mul(6, 7)", result.instance.exports.mul(6, 7), 42);
+    check("mul(0, 100)", result.instance.exports.mul(0, 100), 0);
+  });
+} catch(e) {
+  fail = fail + 1;
+  log("[FAIL] mul: " + e.message);
+}
+
+// Test 5: new WebAssembly.Module + new WebAssembly.Instance
+try {
+  var mod = new WebAssembly.Module(addWasm);
+  var inst = new WebAssembly.Instance(mod);
+  check("Instance.exports.add(10, 20)", inst.exports.add(10, 20), 30);
+} catch(e) {
+  fail = fail + 1;
+  log("[FAIL] Module+Instance: " + e.message);
+}
+
+// Test 6: WebAssembly.validate
+check("validate", WebAssembly.validate(addWasm), true);
+
+// Summary
+log("");
+log("Total: " + (pass + fail) + " tests, " + pass + " passed, " + fail + " failed");
+document.title = pass + "/" + (pass + fail) + " WASM tests " + (fail === 0 ? "PASSED" : "FAILED");
+</script>
+</body>
+</html>

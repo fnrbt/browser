@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Vue Resolve Condition Probe</title></head>
+<body>
+<div id="app"></div>
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3.5.30');
+  var compDef = { render: function() { return Vue.h('div', 'probe'); } };
+  var app = Vue.createApp(compDef);
+  console.log('mixins.length=' + app._context.mixins.length);
+  console.log('component.mixins type=' + typeof app._component.mixins);
+  console.log('component.extends type=' + typeof app._component.extends);
+  console.log('fast path cond=' + (!app._context.mixins.length && !app._component.mixins && !app._component.extends));
+  document.getElementById('app').textContent = 'done';
+} catch (e) {
+  console.log('outer error: ' + e.message);
+}
+</script>
+</body></html>

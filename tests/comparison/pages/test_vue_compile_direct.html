@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue compile direct</title></head>
+<body>
+<div id="app"></div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+console.error = function() { for (var i=0;i<arguments.length;i++) if(arguments[i]&&arguments[i].message) console.log("CE:"+arguments[i].message); };
+
+// Test Vue's compile directly with a template string
+var tmpl_ok = '<table><tbody><tr v-for="o in items"><td><span>{{ o.status }}</span></td></tr></tbody></table>';
+var tmpl_broken = '<div class="d1"><div class="d2"><div class="d3"><table><tbody><tr v-for="o in items"><td><span>{{ o.status }}</span></td></tr></tbody></table></div></div></div>';
+
+// Vue.compile should be available in the full build
+if (Vue.compile) {
+  var r1 = Vue.compile(tmpl_ok);
+  var r2 = Vue.compile(tmpl_broken);
+  console.log("OK_CODE: " + r1.code);
+  console.log("BROKEN_CODE: " + r2.code);
+} else {
+  console.log("No Vue.compile available");
+  // Try internal API
+  if (Vue.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED) {
+    console.log("Has internals");
+  }
+}
+
+// Alternative: test via compileToFunction
+var compile = Vue.compile;
+if (!compile) {
+  // Try to access it through the app
+  var app = Vue.createApp({});
+  console.log("APP_CONFIG: " + Object.keys(app.config).join(','));
+  console.log("VUE_KEYS: " + Object.keys(Vue).join(','));
+}
+</script>
+</body>
+</html>

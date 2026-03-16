@@ -1,0 +1,17 @@
+<!doctype html>
+<meta charset="utf-8">
+<script>
+(function () {
+  console.log("pre-lazy");
+  function boom() {
+    throw Error("lazy-x");
+  }
+  try {
+    boom();
+    console.log("after-call");
+  } catch (e) {
+    console.log("caught-lazy=" + e);
+  }
+  console.log("post-lazy");
+})();
+</script>

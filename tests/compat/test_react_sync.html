@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html>
+<head><title>React Sync Render</title>
+<style>
+body { font-family: sans-serif; padding: 10px; }
+.item { padding: 4px; margin: 2px 0; background: #f0f0f0; }
+</style>
+</head>
+<body>
+<div id="root">Loading...</div>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script>
+var e = React.createElement;
+
+function App() {
+    return e("div", null,
+        e("h2", null, "React 18 Test"),
+        e("p", null, "React version: " + React.version),
+        e("div", null,
+            ["Apple", "Banana", "Cherry"].map(function(item, i) {
+                return e("div", { key: i, className: "item" }, (i+1) + ". " + item);
+            })
+        )
+    );
+}
+
+// Use legacy synchronous render API
+ReactDOM.render(e(App, null), document.getElementById("root"));
+</script>
+</body>
+</html>

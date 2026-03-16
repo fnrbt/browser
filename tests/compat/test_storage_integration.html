@@ -1,0 +1,63 @@
+<html>
+<body>
+<p id="result">not started</p>
+<script>
+var r = [];
+
+// --- localStorage ---
+var ls = window.localStorage;
+if (!ls) { r.push("FAIL: no localStorage"); }
+else {
+  // setItem + getItem
+  ls.setItem("k1", "v1");
+  ls.setItem("k2", "v2");
+  if (ls.getItem("k1") === "v1") r.push("ls.get:PASS");
+  else r.push("ls.get:FAIL=" + ls.getItem("k1"));
+
+  // overwrite
+  ls.setItem("k1", "v1-new");
+  if (ls.getItem("k1") === "v1-new") r.push("ls.overwrite:PASS");
+  else r.push("ls.overwrite:FAIL=" + ls.getItem("k1"));
+
+  // getItem missing key
+  if (ls.getItem("nokey") === null) r.push("ls.miss:PASS");
+  else r.push("ls.miss:FAIL=" + ls.getItem("nokey"));
+
+  // removeItem
+  ls.setItem("del", "bye");
+  ls.removeItem("del");
+  if (ls.getItem("del") === null) r.push("ls.remove:PASS");
+  else r.push("ls.remove:FAIL=" + ls.getItem("del"));
+
+  // clear
+  ls.clear();
+  if (ls.getItem("k1") === null && ls.getItem("k2") === null) r.push("ls.clear:PASS");
+  else r.push("ls.clear:FAIL");
+}
+
+// --- sessionStorage ---
+var ss = window.sessionStorage;
+if (!ss) { r.push("FAIL: no sessionStorage"); }
+else {
+  ss.setItem("sk1", "sv1");
+  if (ss.getItem("sk1") === "sv1") r.push("ss.get:PASS");
+  else r.push("ss.get:FAIL=" + ss.getItem("sk1"));
+
+  if (ss.getItem("nokey") === null) r.push("ss.miss:PASS");
+  else r.push("ss.miss:FAIL");
+
+  ss.removeItem("sk1");
+  if (ss.getItem("sk1") === null) r.push("ss.remove:PASS");
+  else r.push("ss.remove:FAIL");
+
+  ss.setItem("a", "1");
+  ss.setItem("b", "2");
+  ss.clear();
+  if (ss.getItem("a") === null && ss.getItem("b") === null) r.push("ss.clear:PASS");
+  else r.push("ss.clear:FAIL");
+}
+
+document.getElementById("result").textContent = r.join(", ");
+</script>
+</body>
+</html>

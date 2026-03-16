@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue vModel test</title></head>
+<body>
+<div id="app"></div>
+<script src="vue.global.prod.js"></script>
+<script>
+// Check if vModelText is exposed
+console.log("vModelText type: " + typeof Vue.vModelText);
+console.log("vModelSelect type: " + typeof Vue.vModelSelect);
+console.log("withDirectives type: " + typeof Vue.withDirectives);
+
+// Check what the template compiler resolves for v-model
+var tmpl = '<input v-model="val">';
+var compiled = Vue.compile(tmpl);
+console.log("compiled render: " + compiled.render.toString().substring(0, 200));
+
+// Try a simple v-model app
+var app = Vue.createApp({
+  data: function() { return { val: "hello" }; },
+  template: '<div><span>{{ val }}</span></div>'
+});
+app.mount("#app");
+console.log("mounted OK");
+</script>
+</body>
+</html>

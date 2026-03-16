@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html>
+<head><title>Typeof Test</title></head>
+<body>
+<div id="results"></div>
+<script>
+var results = document.getElementById("results");
+function log(msg) {
+  var p = document.createElement("p");
+  p.textContent = msg;
+  results.appendChild(p);
+}
+log("typeof document: " + (typeof document));
+document.title = "Typeof Done";
+</script>
+</body>
+</html>

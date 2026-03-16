@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Vue Effect Render</title></head>
+<body>
+<div id="app"></div>
+<script>
+globalThis.__VUE_OPTIONS_API__ = false;
+globalThis.__VUE_PROD_DEVTOOLS__ = false;
+</script>
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3.5.30');
+  var ssrUtils = Vue.ssrUtils;
+  
+  var compDef = { render: function() { return Vue.h('div', 'effect test'); } };
+  var vnode = Vue.createVNode(compDef);
+  var instance = ssrUtils.createComponentInstance(vnode, null, null);
+  ssrUtils.setupComponent(instance);
+  
+  console.log("instance.render: " + typeof instance.render);
+  
+  // Manually create a reactive effect like setupRenderEffect does
+  var ran = false;
+  var effect = new Vue.ReactiveEffect(function() {
+    ran = true;
+    console.log("effect running");
+    var vtree = ssrUtils.renderComponentRoot(instance);
+    console.log("vtree type: " + vtree.type + " children: " + vtree.children);
+    return vtree;
+  });
+  
+  console.log("effect created");
+  var result = effect.run();
+  console.log("effect ran: " + ran + " result type: " + typeof result);
+  
+  console.log("PASS");
+} catch (e) {
+  console.log("ERROR: " + e.message);
+}
+</script>
+</body></html>

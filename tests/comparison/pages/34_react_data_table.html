@@ -1,0 +1,217 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>React Data Table</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #f0f2f5; padding: 20px; }
+.container { max-width: 960px; margin: 0 auto; }
+h1 { font-size: 24px; margin-bottom: 16px; color: #1a1a2e; }
+.toolbar { display: flex; gap: 12px; margin-bottom: 16px; align-items: center; flex-wrap: wrap; }
+.search-input { padding: 8px 12px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 14px; width: 240px; }
+.btn { padding: 8px 16px; border: none; border-radius: 6px; cursor: pointer; font-size: 14px; font-weight: 500; }
+.btn-primary { background: #4f46e5; color: white; }
+.btn-danger { background: #ef4444; color: white; }
+.btn-sm { padding: 4px 10px; font-size: 12px; }
+.badge { display: inline-block; padding: 2px 8px; border-radius: 12px; font-size: 12px; font-weight: 600; }
+.badge-active { background: #d1fae5; color: #065f46; }
+.badge-inactive { background: #fee2e2; color: #991b1b; }
+.badge-pending { background: #fef3c7; color: #92400e; }
+table { width: 100%; border-collapse: collapse; background: white; border-radius: 8px; overflow: hidden; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }
+th { background: #f9fafb; padding: 12px 16px; text-align: left; font-size: 12px; text-transform: uppercase; color: #6b7280; border-bottom: 1px solid #e5e7eb; cursor: pointer; user-select: none; }
+th:hover { background: #f3f4f6; }
+td { padding: 12px 16px; border-bottom: 1px solid #f3f4f6; font-size: 14px; }
+tr:hover td { background: #f9fafb; }
+.sort-arrow { margin-left: 4px; color: #9ca3af; }
+.sort-active { color: #4f46e5; }
+.pagination { display: flex; justify-content: space-between; align-items: center; margin-top: 16px; font-size: 14px; color: #6b7280; }
+.page-btns { display: flex; gap: 4px; }
+.page-btn { padding: 6px 12px; border: 1px solid #d1d5db; background: white; border-radius: 4px; cursor: pointer; font-size: 13px; }
+.page-btn.active { background: #4f46e5; color: white; border-color: #4f46e5; }
+.stats { display: flex; gap: 24px; margin-bottom: 16px; }
+.stat-card { background: white; padding: 16px 20px; border-radius: 8px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); flex: 1; }
+.stat-label { font-size: 12px; color: #6b7280; text-transform: uppercase; }
+.stat-value { font-size: 28px; font-weight: 700; color: #1a1a2e; margin-top: 4px; }
+.checkbox { width: 16px; height: 16px; cursor: pointer; }
+.selected-bar { background: #eef2ff; padding: 8px 16px; border-radius: 6px; display: flex; align-items: center; gap: 12px; margin-bottom: 12px; font-size: 14px; color: #4f46e5; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script>
+var e = React.createElement;
+
+var USERS = [];
+var firstNames = ['Alice','Bob','Charlie','Diana','Eve','Frank','Grace','Henry','Ivy','Jack','Kate','Leo','Mia','Noah','Olivia','Pete','Quinn','Rose','Sam','Tina'];
+var lastNames = ['Smith','Johnson','Williams','Brown','Jones','Garcia','Miller','Davis','Rodriguez','Martinez'];
+var departments = ['Engineering','Marketing','Sales','Design','Support','Finance','HR','Legal'];
+var statuses = ['active','inactive','pending'];
+for (var i = 0; i < 50; i++) {
+    var fn = firstNames[i % firstNames.length];
+    var ln = lastNames[i % lastNames.length];
+    USERS.push({
+        id: i + 1,
+        name: fn + ' ' + ln,
+        email: fn.toLowerCase() + '.' + ln.toLowerCase() + '@company.com',
+        department: departments[i % departments.length],
+        role: i < 5 ? 'Admin' : i < 15 ? 'Manager' : 'Employee',
+        status: statuses[i % statuses.length],
+        salary: 50000 + (i * 1500) + Math.floor(Math.random() * 10000),
+        joinDate: '202' + (i % 4) + '-' + String(1 + (i % 12)).padStart(2,'0') + '-15'
+    });
+}
+
+function App() {
+    var searchState = React.useState('');
+    var search = searchState[0], setSearch = searchState[1];
+    var sortState = React.useState({ key: 'id', dir: 'asc' });
+    var sort = sortState[0], setSort = sortState[1];
+    var pageState = React.useState(1);
+    var page = pageState[0], setPage = pageState[1];
+    var selectedState = React.useState({});
+    var selected = selectedState[0], setSelected = selectedState[1];
+    var perPage = 10;
+
+    var filtered = React.useMemo(function() {
+        var s = search.toLowerCase();
+        return USERS.filter(function(u) {
+            return !s || u.name.toLowerCase().indexOf(s) >= 0 || u.email.toLowerCase().indexOf(s) >= 0 || u.department.toLowerCase().indexOf(s) >= 0;
+        });
+    }, [search]);
+
+    var sorted = React.useMemo(function() {
+        var arr = filtered.slice();
+        arr.sort(function(a, b) {
+            var va = a[sort.key], vb = b[sort.key];
+            if (typeof va === 'string') {
+                var cmp = va.localeCompare(vb);
+                return sort.dir === 'asc' ? cmp : -cmp;
+            }
+            return sort.dir === 'asc' ? va - vb : vb - va;
+        });
+        return arr;
+    }, [filtered, sort]);
+
+    var totalPages = Math.ceil(sorted.length / perPage);
+    var pageData = sorted.slice((page - 1) * perPage, page * perPage);
+
+    var selectedCount = Object.keys(selected).filter(function(k) { return selected[k]; }).length;
+    var activeCount = USERS.filter(function(u) { return u.status === 'active'; }).length;
+    var totalSalary = USERS.reduce(function(sum, u) { return sum + u.salary; }, 0);
+
+    function handleSort(key) {
+        setSort(function(prev) {
+            if (prev.key === key) return { key: key, dir: prev.dir === 'asc' ? 'desc' : 'asc' };
+            return { key: key, dir: 'asc' };
+        });
+        setPage(1);
+    }
+
+    function toggleSelect(id) {
+        setSelected(function(prev) {
+            var next = {};
+            var keys = Object.keys(prev);
+            for (var i = 0; i < keys.length; i++) next[keys[i]] = prev[keys[i]];
+            next[id] = !prev[id];
+            return next;
+        });
+    }
+
+    function toggleAll() {
+        var allSelected = pageData.every(function(u) { return selected[u.id]; });
+        setSelected(function(prev) {
+            var next = {};
+            var keys = Object.keys(prev);
+            for (var i = 0; i < keys.length; i++) next[keys[i]] = prev[keys[i]];
+            for (var j = 0; j < pageData.length; j++) {
+                next[pageData[j].id] = !allSelected;
+            }
+            return next;
+        });
+    }
+
+    function sortArrow(key) {
+        if (sort.key !== key) return e('span', { className: 'sort-arrow' }, '\u2195');
+        return e('span', { className: 'sort-arrow sort-active' }, sort.dir === 'asc' ? '\u2191' : '\u2193');
+    }
+
+    function statusBadge(status) {
+        var cls = 'badge badge-' + status;
+        return e('span', { className: cls }, status.charAt(0).toUpperCase() + status.slice(1));
+    }
+
+    return e('div', { className: 'container' },
+        e('h1', null, 'Team Directory'),
+        e('div', { className: 'stats' },
+            e('div', { className: 'stat-card' },
+                e('div', { className: 'stat-label' }, 'Total Members'),
+                e('div', { className: 'stat-value' }, USERS.length)
+            ),
+            e('div', { className: 'stat-card' },
+                e('div', { className: 'stat-label' }, 'Active'),
+                e('div', { className: 'stat-value' }, activeCount)
+            ),
+            e('div', { className: 'stat-card' },
+                e('div', { className: 'stat-label' }, 'Avg Salary'),
+                e('div', { className: 'stat-value' }, '$' + Math.round(totalSalary / USERS.length).toLocaleString())
+            )
+        ),
+        e('div', { className: 'toolbar' },
+            e('input', {
+                className: 'search-input',
+                placeholder: 'Search by name, email, dept...',
+                value: search,
+                onChange: function(ev) { setSearch(ev.target.value); setPage(1); }
+            })
+        ),
+        selectedCount > 0 ? e('div', { className: 'selected-bar' },
+            selectedCount + ' selected',
+            e('button', { className: 'btn btn-danger btn-sm' }, 'Delete Selected')
+        ) : null,
+        e('table', null,
+            e('thead', null,
+                e('tr', null,
+                    e('th', null, e('input', { type: 'checkbox', className: 'checkbox', onChange: toggleAll, checked: pageData.length > 0 && pageData.every(function(u) { return selected[u.id]; }) })),
+                    e('th', { onClick: function() { handleSort('id'); } }, 'ID', sortArrow('id')),
+                    e('th', { onClick: function() { handleSort('name'); } }, 'Name', sortArrow('name')),
+                    e('th', { onClick: function() { handleSort('email'); } }, 'Email', sortArrow('email')),
+                    e('th', { onClick: function() { handleSort('department'); } }, 'Department', sortArrow('department')),
+                    e('th', { onClick: function() { handleSort('status'); } }, 'Status', sortArrow('status')),
+                    e('th', { onClick: function() { handleSort('salary'); } }, 'Salary', sortArrow('salary'))
+                )
+            ),
+            e('tbody', null,
+                pageData.map(function(user) {
+                    return e('tr', { key: user.id },
+                        e('td', null, e('input', { type: 'checkbox', className: 'checkbox', checked: !!selected[user.id], onChange: function() { toggleSelect(user.id); } })),
+                        e('td', null, user.id),
+                        e('td', null, e('strong', null, user.name)),
+                        e('td', null, user.email),
+                        e('td', null, user.department),
+                        e('td', null, statusBadge(user.status)),
+                        e('td', null, '$' + user.salary.toLocaleString())
+                    );
+                })
+            )
+        ),
+        e('div', { className: 'pagination' },
+            e('span', null, 'Showing ' + ((page-1)*perPage+1) + '-' + Math.min(page*perPage, sorted.length) + ' of ' + sorted.length),
+            e('div', { className: 'page-btns' },
+                Array.from({ length: totalPages }, function(_, i) {
+                    return e('button', {
+                        key: i,
+                        className: 'page-btn' + (page === i+1 ? ' active' : ''),
+                        onClick: function() { setPage(i+1); }
+                    }, i + 1);
+                })
+            )
+        )
+    );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(e(App));
+</script>
+</body>
+</html>

@@ -1,0 +1,11 @@
+<!doctype html>
+<html>
+<body>
+<script>
+var outer = 1;
+var getter = function() { return outer; };
+$obj_set_prop(window, "Polymer", getter);
+$obj_set_prop(window, "__get_Polymer", getter);
+</script>
+</body>
+</html>

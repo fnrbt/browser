@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html><head><title>React ESM Narrow Debug</title></head>
+<body>
+<div id="root"></div>
+<script type="module">
+try {
+  var reactMod = await import('https://esm.sh/react@18');
+  var React = reactMod.default || reactMod;
+  console.log('step1: React loaded');
+
+  var rdMod = await import('https://esm.sh/react-dom@18/client');
+  console.log('step2: rdMod loaded');
+  console.log('step2a: rdMod.default type=' + typeof rdMod.default);
+  console.log('step2b: rdMod.default.createRoot type=' + typeof rdMod.default.createRoot);
+
+  var createRoot = rdMod.default.createRoot;
+  console.log('step3: createRoot extracted');
+
+  // Check React internals (used by react-dom internally)
+  var internals = React.__SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED;
+  console.log('step4: internals type=' + typeof internals);
+
+  // Try calling createRoot with real DOM
+  var rootEl = document.getElementById('root');
+  console.log('step5: rootEl type=' + typeof rootEl + ' nodeType=' + (rootEl ? rootEl.nodeType : 'null'));
+
+  try {
+    console.log('step6: calling createRoot...');
+    var root = createRoot(rootEl);
+    console.log('step7: createRoot returned ' + typeof root);
+    root.render(React.createElement('h1', null, 'Hello'));
+    console.log('PASS');
+  } catch(e) {
+    console.log('step6-err: ' + e.message);
+  }
+} catch (e) {
+  console.log('TOP ERROR: ' + e.message);
+}
+</script>
+</body></html>

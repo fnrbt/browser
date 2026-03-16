@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html>
+<head><title>React Debug 3</title></head>
+<body>
+<div id="root">Loading...</div>
+<div id="status"></div>
+<script>
+var status = document.getElementById("status");
+var msgs = [];
+function log(msg) { msgs.push(msg); status.textContent = msgs.join(" | "); }
+
+// Monkey-patch createElement to see what React does with elements
+var origCreate = document.createElement;
+document.createElement = function(tag) {
+    var el = origCreate.call(document, tag);
+    log("create:" + tag);
+    return el;
+};
+
+// Monkey-patch appendChild to trace DOM mutations
+var origAppend = Element.prototype.appendChild;
+</script>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script>
+try {
+    log("React=" + React.version);
+
+    // Step 1: Just try ReactDOM.render with simplest possible element
+    var rootEl = document.getElementById("root");
+
+    // Check document.createDocumentFragment
+    log("frag=" + typeof document.createDocumentFragment);
+    var f = document.createDocumentFragment();
+    log("fragType=" + typeof f);
+
+    // Check what happens with removeChild on text node
+    var fc = rootEl.firstChild;
+    log("fc=" + fc);
+    log("fcType=" + (fc ? fc.nodeType : "null"));
+
+    // Try remove all children first
+    while (rootEl.firstChild) {
+        rootEl.removeChild(rootEl.firstChild);
+    }
+    log("cleared");
+
+    // Now try the simplest render
+    ReactDOM.render(React.createElement("span", null, "hi"), rootEl);
+    log("OK:" + rootEl.innerHTML);
+} catch(err) {
+    log("ERR:" + err.message);
+    // Try manual DOM to compare
+    try {
+        var root2 = document.getElementById("root");
+        var span = document.createElement("span");
+        span.textContent = "manual";
+        root2.appendChild(span);
+        log("manual OK");
+    } catch(e2) {
+        log("manual ERR:" + e2.message);
+    }
+}
+</script>
+</body>
+</html>

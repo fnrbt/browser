@@ -1,0 +1,18 @@
+<!doctype html>
+<meta charset="utf-8">
+<script>
+(function () {
+  console.log("pre-lazy-typeerror");
+  function boom() {
+    var x = undefined;
+    return x.foo;
+  }
+  try {
+    boom();
+    console.log("after-lazy-typeerror");
+  } catch (e) {
+    console.log("caught-lazy-typeerror=" + e.name);
+  }
+  console.log("post-lazy-typeerror");
+})();
+</script>

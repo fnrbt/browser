@@ -1,0 +1,14 @@
+<!DOCTYPE html>
+<html><body>
+<div id="before">Before</div>
+<script src="http://localhost:9871/jquery.js"></script>
+<div id="after">After</div>
+<script>
+console.log('jQuery version: ' + $.fn.jquery);
+console.log('$("div").length: ' + $('div').length);
+console.log('$("#before").length: ' + $('#before').length);
+console.log('$("#before").text(): ' + $('#before').text());
+console.log('getElementById before: ' + document.getElementById('before'));
+console.log('DONE');
+</script>
+</body></html>

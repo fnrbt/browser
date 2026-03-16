@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Vue 3 ESM - Diagnostic 3</title>
+</head>
+<body>
+<div id="status">PENDING</div>
+<div id="app"></div>
+
+<script>
+globalThis.__VUE_OPTIONS_API__ = false;
+globalThis.__VUE_PROD_DEVTOOLS__ = false;
+</script>
+
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3');
+  console.log("D: imported vue " + Vue.version);
+
+  // Test 1: render a plain element vnode directly
+  console.log("D: test1 - render element");
+  var container1 = document.createElement('div');
+  document.body.appendChild(container1);
+  Vue.render(Vue.h('span', 'hello'), container1);
+  console.log("D: test1 PASS - element rendered");
+
+  // Test 2: render nested elements
+  console.log("D: test2 - render nested");
+  var container2 = document.createElement('div');
+  document.body.appendChild(container2);
+  Vue.render(Vue.h('div', [Vue.h('span', 'a'), Vue.h('span', 'b')]), container2);
+  console.log("D: test2 PASS - nested rendered");
+
+  // Test 3: render a component vnode (this is what mount() does)
+  console.log("D: test3 - render component");
+  var container3 = document.createElement('div');
+  document.body.appendChild(container3);
+  var MyComp = {
+    setup: function() {
+      return function() {
+        return Vue.h('div', 'from component');
+      };
+    }
+  };
+  Vue.render(Vue.h(MyComp), container3);
+  console.log("D: test3 PASS - component rendered");
+
+  document.getElementById('status').textContent = 'PASS';
+} catch (e) {
+  console.log("D ERROR: " + e.message);
+  document.getElementById('status').textContent = 'FAIL - ' + e.message;
+}
+</script>
+</body>
+</html>

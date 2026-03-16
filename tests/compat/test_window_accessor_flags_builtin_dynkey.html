@@ -1,0 +1,14 @@
+<!doctype html>
+<html>
+<body>
+<script>
+var key = "Polymer";
+var g = function() { return 1; };
+var s = function(v) { window.__poly = v; };
+$obj_set_prop(window, key, g);
+$obj_set_prop(window, "__get_" + key, g);
+$obj_set_prop(window, "__set_" + key, s);
+$obj_set_prop_flags(window, key, 26);
+</script>
+</body>
+</html>

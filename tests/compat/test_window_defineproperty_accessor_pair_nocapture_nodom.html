@@ -1,0 +1,17 @@
+<!doctype html>
+<html>
+<body>
+<script>
+Object.defineProperty(window, "Polymer", {
+  set: function(p) {
+    window.__poly = p;
+  },
+  get: function() {
+    return 1;
+  },
+  configurable: true,
+  enumerable: true
+});
+</script>
+</body>
+</html>

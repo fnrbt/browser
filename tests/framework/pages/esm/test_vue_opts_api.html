@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Vue Opts API</title></head>
+<body>
+<div id="app"></div>
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3.5.30');
+  var ssrUtils = Vue.ssrUtils;
+  
+  // Check __VUE_OPTIONS_API__ BEFORE createApp
+  console.log("before createApp: __VUE_OPTIONS_API__ = " + (typeof __VUE_OPTIONS_API__) + " / " + __VUE_OPTIONS_API__);
+  
+  var compDef = { render: function() { return Vue.h('div', 'test'); } };
+  
+  // Create instance WITHOUT createApp context
+  var vnode1 = Vue.createVNode(compDef);
+  var instance1 = ssrUtils.createComponentInstance(vnode1, null, null);
+  console.log("instance1 appContext: " + typeof instance1.appContext);
+  
+  try {
+    ssrUtils.setupComponent(instance1);
+    console.log("setupComponent WITHOUT createApp: OK");
+  } catch (e) {
+    console.log("setupComponent WITHOUT createApp: ERROR - " + e.message);
+  }
+  
+  // Now call createApp (which calls initFeatureFlags → sets __VUE_OPTIONS_API__ = true)
+  var app = Vue.createApp(compDef);
+  console.log("after createApp: __VUE_OPTIONS_API__ = " + (typeof __VUE_OPTIONS_API__) + " / " + __VUE_OPTIONS_API__);
+  
+  // Create instance WITH createApp context
+  var vnode2 = Vue.createVNode(compDef);
+  vnode2.appContext = app._context;
+  var instance2 = ssrUtils.createComponentInstance(vnode2, null, null);
+  
+  try {
+    ssrUtils.setupComponent(instance2);
+    console.log("setupComponent WITH createApp context: OK");
+  } catch (e) {
+    console.log("setupComponent WITH createApp context: ERROR - " + e.message);
+  }
+  
+  // Try setupComponent AGAIN without createApp context but after __VUE_OPTIONS_API__ is set
+  var vnode3 = Vue.createVNode(compDef);
+  var instance3 = ssrUtils.createComponentInstance(vnode3, null, null);
+  
+  try {
+    ssrUtils.setupComponent(instance3);
+    console.log("setupComponent after flag set, no ctx: OK");
+  } catch (e) {
+    console.log("setupComponent after flag set, no ctx: ERROR - " + e.message);
+  }
+  
+} catch (e) {
+  console.log("OUTER ERROR: " + e.message);
+}
+</script>
+</body></html>

@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Vue 3 ESM - Diagnostic 8</title>
+</head>
+<body>
+<div id="status">PENDING</div>
+<div id="app"></div>
+
+<script>
+globalThis.__VUE_OPTIONS_API__ = false;
+globalThis.__VUE_PROD_DEVTOOLS__ = false;
+</script>
+
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3');
+
+  // Access internal APIs
+  var ssrUtils = Vue.ssrUtils;
+  var createComponentInstance = ssrUtils.createComponentInstance;
+  var setupComponent = ssrUtils.setupComponent;
+  var renderComponentRoot = ssrUtils.renderComponentRoot;
+
+  // Create an app to get the context
+  var appRef = Vue.createApp({ render: function() { return null; } });
+  var appContext = appRef._context;
+
+  // Create the component
+  var MyComp = {
+    setup: function() {
+      return function() {
+        return Vue.h('div', 'hello');
+      };
+    }
+  };
+
+  // Create the vnode
+  var vnode = Vue.h(MyComp);
+
+  // Create instance manually
+  var instance = createComponentInstance(vnode, null, null);
+  instance.appContext = appContext;
+
+  // Setup component
+  setupComponent(instance);
+  console.log("D: render type=" + typeof instance.render);
+
+  // Now try to mimic setupRenderEffect manually
+  console.log("D: creating effect...");
+  var effectCalled = false;
+  var componentUpdateFn = function() {
+    console.log("D: componentUpdateFn called");
+    effectCalled = true;
+    if (!instance.isMounted) {
+      console.log("D: calling renderComponentRoot...");
+      var subTree = renderComponentRoot(instance);
+      console.log("D: render done, subTree type=" + typeof subTree);
+
+      // Patch the subTree to the container
+      var container = document.getElementById('app');
+      Vue.render(subTree, container);
+      console.log("D: patched to DOM");
+
+      instance.subTree = subTree;
+      instance.isMounted = true;
+    }
+  };
+
+  // Create the effect
+  var effect = new Vue.ReactiveEffect(componentUpdateFn);
+  instance.effect = effect;
+  instance.job = { flags: 0 };
+
+  console.log("D: running effect...");
+  effect.run();
+  console.log("D: effect run done, effectCalled=" + effectCalled);
+
+  // If we got here, the issue is NOT in ReactiveEffect or renderComponentRoot
+  // The issue must be in the internal renderer code (inside Eo)
+
+  // Now test: use Vue.render with a component vnode
+  // This goes through the full renderer including Eo's inner functions
+  console.log("D: full render test...");
+  var c2 = document.createElement('div');
+  document.body.appendChild(c2);
+  Vue.render(Vue.h(MyComp), c2);
+  console.log("D: full render PASS");
+
+  document.getElementById('status').textContent = 'PASS';
+} catch (e) {
+  console.log("D ERROR: " + e.message);
+  document.getElementById('status').textContent = 'FAIL - ' + e.message;
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html>
+<head><title>React 17</title></head>
+<body>
+<div id="root">Loading...</div>
+<div id="status"></div>
+<script src="https://unpkg.com/react@17/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@17/umd/react-dom.production.min.js"></script>
+<script>
+var s = document.getElementById("status");
+function l(msg) { s.textContent = (s.textContent || "") + msg + " | "; }
+try {
+    l("v=" + React.version);
+    var rootEl = document.getElementById("root");
+    ReactDOM.render(React.createElement("span", null, "Hello React 17!"), rootEl);
+    l("OK:" + rootEl.textContent);
+} catch(e) {
+    l("ERR:" + e.message);
+}
+</script>
+</body>
+</html>

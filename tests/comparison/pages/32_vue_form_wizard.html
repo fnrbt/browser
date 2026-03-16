@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>Vue Form Wizard</title>
+<style>
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #f0f2f5; color: #333; }
+
+.wizard-container { max-width: 800px; margin: 30px auto; padding: 0 20px; }
+
+.progress-bar { display: flex; margin-bottom: 30px; position: relative; }
+.progress-bar::before { content: ""; position: absolute; top: 18px; left: 40px; right: 40px; height: 3px; background: #ddd; }
+.step-indicator { flex: 1; text-align: center; position: relative; z-index: 1; }
+.step-circle { width: 36px; height: 36px; border-radius: 50%; background: #ddd; color: #666; display: inline-flex; align-items: center; justify-content: center; font-size: 14px; font-weight: bold; margin-bottom: 6px; }
+.step-circle.active { background: #4361ee; color: white; }
+.step-circle.done { background: #2ecc71; color: white; }
+.step-label { font-size: 12px; color: #666; }
+.step-label.active { color: #4361ee; font-weight: 600; }
+
+.form-card { background: white; border-radius: 12px; padding: 32px; box-shadow: 0 2px 12px rgba(0,0,0,0.08); }
+.form-card h2 { font-size: 22px; margin-bottom: 6px; color: #1a1a2e; }
+.form-card .subtitle { color: #666; margin-bottom: 24px; font-size: 14px; }
+
+.form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; margin-bottom: 16px; }
+.form-group { margin-bottom: 16px; }
+.form-group label { display: block; font-size: 13px; font-weight: 600; color: #555; margin-bottom: 6px; }
+.form-group input, .form-group select, .form-group textarea { width: 100%; padding: 10px 14px; border: 1px solid #ddd; border-radius: 8px; font-size: 14px; outline: none; }
+.form-group input:focus, .form-group select:focus, .form-group textarea:focus { border-color: #4361ee; }
+.form-group textarea { resize: vertical; min-height: 80px; }
+.form-group .error { color: #e74c3c; font-size: 12px; margin-top: 4px; }
+.form-group .hint { color: #999; font-size: 12px; margin-top: 4px; }
+
+.checkbox-group { display: flex; flex-wrap: wrap; gap: 12px; }
+.checkbox-item { display: flex; align-items: center; gap: 6px; padding: 8px 14px; border: 1px solid #ddd; border-radius: 8px; cursor: pointer; font-size: 13px; }
+.checkbox-item.selected { border-color: #4361ee; background: #f0f3ff; }
+
+.btn-row { display: flex; justify-content: space-between; margin-top: 24px; }
+.btn { padding: 12px 28px; border: none; border-radius: 8px; font-size: 15px; font-weight: 600; cursor: pointer; }
+.btn-primary { background: #4361ee; color: white; }
+.btn-secondary { background: #e8e8e8; color: #555; }
+.btn-success { background: #2ecc71; color: white; }
+.btn:hover { opacity: 0.9; }
+
+.review-section { margin-top: 16px; }
+.review-item { display: flex; justify-content: space-between; padding: 10px 0; border-bottom: 1px solid #eee; }
+.review-label { color: #666; font-size: 14px; }
+.review-value { font-weight: 600; font-size: 14px; }
+
+.success-card { text-align: center; padding: 40px; }
+.success-icon { font-size: 64px; margin-bottom: 16px; }
+.success-card h2 { color: #2ecc71; margin-bottom: 12px; }
+.success-card p { color: #666; margin-bottom: 24px; }
+.ref-number { font-size: 18px; font-weight: bold; color: #4361ee; background: #f0f3ff; padding: 12px 24px; border-radius: 8px; display: inline-block; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+var app = Vue.createApp({
+  data: function() {
+    return {
+      step: 1,
+      submitted: false,
+      form: {
+        firstName: "",
+        lastName: "",
+        email: "",
+        phone: "",
+        address: "",
+        city: "",
+        state: "",
+        zip: "",
+        plan: "basic",
+        interests: [],
+        notes: ""
+      },
+      errors: {}
+    };
+  },
+  computed: {
+    stepTitle: function() {
+      var titles = { 1: "Personal Info", 2: "Address", 3: "Preferences", 4: "Review" };
+      return titles[this.step] || "";
+    },
+    stepSubtitle: function() {
+      var subs = {
+        1: "Tell us about yourself",
+        2: "Where should we send things?",
+        3: "Customize your experience",
+        4: "Review and confirm your details"
+      };
+      return subs[this.step] || "";
+    },
+    planLabel: function() {
+      var labels = { basic: "Basic - Free", pro: "Pro - $9.99/mo", enterprise: "Enterprise - $29.99/mo" };
+      return labels[this.form.plan] || this.form.plan;
+    }
+  },
+  methods: {
+    validateStep: function() {
+      this.errors = {};
+      if (this.step === 1) {
+        if (!this.form.firstName.trim()) this.errors.firstName = "First name is required";
+        if (!this.form.lastName.trim()) this.errors.lastName = "Last name is required";
+        if (!this.form.email.trim()) this.errors.email = "Email is required";
+        else if (this.form.email.indexOf("@") < 0) this.errors.email = "Invalid email format";
+      } else if (this.step === 2) {
+        if (!this.form.address.trim()) this.errors.address = "Address is required";
+        if (!this.form.city.trim()) this.errors.city = "City is required";
+        if (!this.form.state.trim()) this.errors.state = "State is required";
+        if (!this.form.zip.trim()) this.errors.zip = "ZIP code is required";
+      }
+      return Object.keys(this.errors).length === 0;
+    },
+    nextStep: function() {
+      if (this.validateStep()) {
+        this.step++;
+      }
+    },
+    prevStep: function() {
+      if (this.step > 1) this.step--;
+    },
+    toggleInterest: function(interest) {
+      var idx = this.form.interests.indexOf(interest);
+      if (idx >= 0) {
+        this.form.interests.splice(idx, 1);
+      } else {
+        this.form.interests.push(interest);
+      }
+    },
+    submit: function() {
+      this.submitted = true;
+      console.log("Form submitted: " + JSON.stringify(this.form));
+    }
+  },
+  template: '<div class="wizard-container">' +
+    '<div class="progress-bar">' +
+      '<div class="step-indicator" v-for="s in 4" :key="s">' +
+        '<div :class="[\'step-circle\', step > s ? \'done\' : \'\', step === s ? \'active\' : \'\']">{{ step > s ? \'\\u2713\' : s }}</div>' +
+        '<div :class="[\'step-label\', step === s ? \'active\' : \'\']">{{ [\'Personal\',\'Address\',\'Preferences\',\'Review\'][s-1] }}</div>' +
+      '</div>' +
+    '</div>' +
+
+    '<div v-if="submitted" class="form-card success-card">' +
+      '<div class="success-icon">\\u2705</div>' +
+      '<h2>Registration Complete!</h2>' +
+      '<p>Thank you, {{ form.firstName }}. Your account has been created.</p>' +
+      '<div class="ref-number">REF-{{ Math.floor(Math.random() * 90000 + 10000) }}</div>' +
+    '</div>' +
+
+    '<div v-else class="form-card">' +
+      '<h2>{{ stepTitle }}</h2>' +
+      '<p class="subtitle">{{ stepSubtitle }}</p>' +
+
+      '<div v-if="step === 1">' +
+        '<div class="form-row">' +
+          '<div class="form-group">' +
+            '<label>First Name</label>' +
+            '<input v-model="form.firstName" placeholder="John">' +
+            '<div v-if="errors.firstName" class="error">{{ errors.firstName }}</div>' +
+          '</div>' +
+          '<div class="form-group">' +
+            '<label>Last Name</label>' +
+            '<input v-model="form.lastName" placeholder="Doe">' +
+            '<div v-if="errors.lastName" class="error">{{ errors.lastName }}</div>' +
+          '</div>' +
+        '</div>' +
+        '<div class="form-group">' +
+          '<label>Email</label>' +
+          '<input v-model="form.email" type="email" placeholder="john@example.com">' +
+          '<div v-if="errors.email" class="error">{{ errors.email }}</div>' +
+        '</div>' +
+        '<div class="form-group">' +
+          '<label>Phone (optional)</label>' +
+          '<input v-model="form.phone" placeholder="(555) 123-4567">' +
+          '<div class="hint">We will only use this for important account notifications</div>' +
+        '</div>' +
+      '</div>' +
+
+      '<div v-if="step === 2">' +
+        '<div class="form-group">' +
+          '<label>Street Address</label>' +
+          '<input v-model="form.address" placeholder="123 Main St">' +
+          '<div v-if="errors.address" class="error">{{ errors.address }}</div>' +
+        '</div>' +
+        '<div class="form-row">' +
+          '<div class="form-group">' +
+            '<label>City</label>' +
+            '<input v-model="form.city" placeholder="Springfield">' +
+            '<div v-if="errors.city" class="error">{{ errors.city }}</div>' +
+          '</div>' +
+          '<div class="form-group">' +
+            '<label>State</label>' +
+            '<select v-model="form.state">' +
+              '<option value="">Select...</option>' +
+              '<option value="CA">California</option>' +
+              '<option value="NY">New York</option>' +
+              '<option value="TX">Texas</option>' +
+              '<option value="FL">Florida</option>' +
+              '<option value="IL">Illinois</option>' +
+            '</select>' +
+            '<div v-if="errors.state" class="error">{{ errors.state }}</div>' +
+          '</div>' +
+        '</div>' +
+        '<div class="form-group">' +
+          '<label>ZIP Code</label>' +
+          '<input v-model="form.zip" placeholder="12345">' +
+          '<div v-if="errors.zip" class="error">{{ errors.zip }}</div>' +
+        '</div>' +
+      '</div>' +
+
+      '<div v-if="step === 3">' +
+        '<div class="form-group">' +
+          '<label>Select a Plan</label>' +
+          '<select v-model="form.plan">' +
+            '<option value="basic">Basic - Free</option>' +
+            '<option value="pro">Pro - $9.99/mo</option>' +
+            '<option value="enterprise">Enterprise - $29.99/mo</option>' +
+          '</select>' +
+        '</div>' +
+        '<div class="form-group">' +
+          '<label>Interests</label>' +
+          '<div class="checkbox-group">' +
+            '<div v-for="interest in [\'Technology\',\'Design\',\'Business\',\'Marketing\',\'Science\',\'Education\']" :key="interest" :class="[\'checkbox-item\', form.interests.indexOf(interest) >= 0 ? \'selected\' : \'\']" @click="toggleInterest(interest)">' +
+              '{{ interest }}' +
+            '</div>' +
+          '</div>' +
+        '</div>' +
+        '<div class="form-group">' +
+          '<label>Additional Notes</label>' +
+          '<textarea v-model="form.notes" placeholder="Anything else you would like us to know?"></textarea>' +
+        '</div>' +
+      '</div>' +
+
+      '<div v-if="step === 4">' +
+        '<div class="review-section">' +
+          '<div class="review-item"><span class="review-label">Name</span><span class="review-value">{{ form.firstName }} {{ form.lastName }}</span></div>' +
+          '<div class="review-item"><span class="review-label">Email</span><span class="review-value">{{ form.email }}</span></div>' +
+          '<div class="review-item"><span class="review-label">Phone</span><span class="review-value">{{ form.phone || "Not provided" }}</span></div>' +
+          '<div class="review-item"><span class="review-label">Address</span><span class="review-value">{{ form.address }}, {{ form.city }}, {{ form.state }} {{ form.zip }}</span></div>' +
+          '<div class="review-item"><span class="review-label">Plan</span><span class="review-value">{{ planLabel }}</span></div>' +
+          '<div class="review-item"><span class="review-label">Interests</span><span class="review-value">{{ form.interests.length > 0 ? form.interests.join(", ") : "None selected" }}</span></div>' +
+          '<div v-if="form.notes" class="review-item"><span class="review-label">Notes</span><span class="review-value">{{ form.notes }}</span></div>' +
+        '</div>' +
+      '</div>' +
+
+      '<div class="btn-row">' +
+        '<button v-if="step > 1" class="btn btn-secondary" @click="prevStep">Back</button>' +
+        '<div v-else></div>' +
+        '<button v-if="step < 4" class="btn btn-primary" @click="nextStep">Continue</button>' +
+        '<button v-else class="btn btn-success" @click="submit">Submit</button>' +
+      '</div>' +
+    '</div>' +
+  '</div>'
+});
+
+app.mount("#app");
+console.log("Vue Form Wizard mounted");
+</script>
+</body>
+</html>

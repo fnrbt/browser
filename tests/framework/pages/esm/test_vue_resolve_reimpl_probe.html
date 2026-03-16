@@ -1,0 +1,26 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Vue Resolve Reimpl Probe</title></head>
+<body>
+<div id="app"></div>
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3.5.30');
+  var compDef = { render: function() { return Vue.h('div', 'probe'); } };
+  var app = Vue.createApp(compDef);
+
+  function ie(t) { return typeof t === "object" && t !== null; }
+  function resolveLikeProd(e) {
+    let t = e.type, { mixins: n, extends: r } = t, { mixins: o, optionsCache: s, config: { optionMergeStrategies: i } } = e.appContext, l = s.get(t), u;
+    return l ? u = l : !o.length && !n && !r ? u = t : (u = {}, o.length && o.forEach(h => 0), u.x = 1), ie(t) && s.set(t, u), u;
+  }
+
+  var resolved = resolveLikeProd({ type: app._component, appContext: app._context });
+  console.log('reimpl resolved type=' + typeof resolved);
+  console.log('reimpl same=' + (resolved === app._component));
+  console.log('cache after reimpl type=' + typeof app._context.optionsCache.get(app._component));
+  document.getElementById('app').textContent = 'done';
+} catch (e) {
+  console.log('outer error: ' + e.message);
+}
+</script>
+</body></html>

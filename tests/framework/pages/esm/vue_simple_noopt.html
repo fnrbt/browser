@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Vue 3 ESM - Simple (no options API)</title>
+</head>
+<body>
+<div id="status" style="padding:12px;font-size:18px;font-weight:bold;color:white;border-radius:6px;margin-bottom:20px;background:#a3a3a3">PENDING</div>
+<div id="app"></div>
+<div id="error" style="display:none;background:#fef2f2;color:#991b1b;padding:16px;border-radius:8px;margin-top:12px;white-space:pre-wrap;font-family:monospace;font-size:13px"></div>
+
+<script>
+globalThis.__VUE_OPTIONS_API__ = false;
+globalThis.__VUE_PROD_DEVTOOLS__ = false;
+</script>
+
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3');
+  var createApp = Vue.createApp;
+  var ref = Vue.ref;
+  var h = Vue.h;
+
+  var app = createApp({
+    setup: function() {
+      var message = ref('Hello from Vue 3!');
+      return function() {
+        return h('div', [
+          h('h1', 'Vue 3 ESM Test (no Options API)'),
+          h('p', message.value)
+        ]);
+      };
+    }
+  });
+
+  app.mount('#app');
+
+  document.getElementById('status').textContent = 'PASS';
+  document.getElementById('status').style.background = '#22c55e';
+} catch (e) {
+  document.getElementById('status').textContent = 'FAIL - ' + e.message;
+  document.getElementById('status').style.background = '#ef4444';
+  var errEl = document.getElementById('error');
+  errEl.style.display = 'block';
+  errEl.textContent = e.stack || e.message;
+}
+</script>
+</body>
+</html>

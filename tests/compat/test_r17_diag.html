@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html><body>
+<div id="status"></div>
+<script>
+var s = document.getElementById("status");
+var m = [];
+function l(msg) { m.push(msg); s.textContent = m.join(" | "); }
+l("start");
+</script>
+<script src="https://unpkg.com/react@17/umd/react.production.min.js"></script>
+<script>
+l("React=" + typeof React);
+l("gT.React=" + typeof globalThis.React);
+</script>
+<script src="https://unpkg.com/react-dom@17/umd/react-dom.production.min.js"></script>
+<script>
+l("RD=" + typeof ReactDOM);
+l("gT.RD=" + typeof globalThis.ReactDOM);
+if (typeof ReactDOM === "object" && ReactDOM !== null) {
+    l("render=" + typeof ReactDOM.render);
+    l("ver=" + ReactDOM.version);
+    l("keys=" + Object.keys(ReactDOM).length);
+} else {
+    l("raw=" + String(ReactDOM));
+}
+</script>
+</body></html>

@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Vanilla Web Components</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: sans-serif; padding: 20px; background: #f5f5f5; }
+h1 { color: #333; margin-bottom: 10px; }
+h2 { color: #324fff; margin-bottom: 8px; }
+p { color: #555; margin-bottom: 8px; }
+.status { font-weight: bold; font-size: 18px; margin-top: 20px; padding: 10px; border-radius: 4px; }
+.ok { background: #d4edda; color: #155724; }
+.fail { background: #f8d7da; color: #721c24; }
+.error-box { background: #f8d7da; color: #721c24; padding: 10px; margin: 10px 0; border-radius: 4px; white-space: pre-wrap; }
+.section { background: white; padding: 12px; margin: 8px 0; border-radius: 4px; border: 1px solid #ddd; }
+</style>
+</head>
+<body>
+<h1>Vanilla Web Components Test</h1>
+
+<div class="section" id="basic-section">
+  <h2>Custom Element with Shadow DOM</h2>
+  <my-greeting name="World" data-testid="greeting-el"></my-greeting>
+</div>
+
+<div class="section" id="card-section">
+  <h2>Template with Slots</h2>
+  <my-card data-testid="card-el">
+    <span slot="title">Card Title</span>
+    <p>This is the default slot content for the card body.</p>
+    <span slot="footer">Footer text here</span>
+  </my-card>
+</div>
+
+<div class="section" id="counter-section">
+  <h2>Attribute Observation</h2>
+  <my-counter count="0" data-testid="counter-el"></my-counter>
+  <button id="inc-btn" data-testid="counter-inc">Increment via attribute</button>
+  <button id="dec-btn" data-testid="counter-dec">Decrement via attribute</button>
+  <button id="reset-btn" data-testid="counter-reset">Reset</button>
+</div>
+
+<div class="section" id="list-section">
+  <h2>Custom Element with Dynamic Content</h2>
+  <my-list data-testid="list-el"></my-list>
+  <button id="add-item-btn" data-testid="add-item">Add Item</button>
+</div>
+
+<div id="status"></div>
+
+<!-- Define templates -->
+<template id="card-template">
+  <style>
+    :host {
+      display: block;
+      border: 2px solid #324fff;
+      border-radius: 8px;
+      overflow: hidden;
+      margin: 8px 0;
+    }
+    .card-header {
+      background: #324fff;
+      color: white;
+      padding: 8px 12px;
+      font-weight: bold;
+    }
+    .card-body {
+      padding: 12px;
+    }
+    .card-footer {
+      background: #f0f0f0;
+      padding: 6px 12px;
+      font-size: 12px;
+      color: #666;
+    }
+  </style>
+  <div class="card-header">
+    <slot name="title">Default Title</slot>
+  </div>
+  <div class="card-body">
+    <slot>Default body content</slot>
+  </div>
+  <div class="card-footer">
+    <slot name="footer">Default footer</slot>
+  </div>
+</template>
+
+<script>
+(function() {
+  var checks = [];
+  var statusEl = document.getElementById('status');
+
+  function setStatus(ok, msg) {
+    statusEl.innerHTML = '<div class="status ' + (ok ? 'ok' : 'fail') + '">Status: ' + (ok ? 'OK' : 'FAIL') + ' - ' + msg + '</div>';
+  }
+
+  try {
+    // 1. my-greeting: Custom element with shadow DOM
+    var MyGreeting = (function() {
+      function MyGreetingClass() {
+        var el = Reflect.construct(HTMLElement, [], MyGreetingClass);
+        var shadow = el.attachShadow({ mode: 'open' });
+        var name = el.getAttribute('name') || 'Stranger';
+        shadow.innerHTML =
+          '<style>' +
+          ':host { display: block; padding: 12px; background: #f0f4ff; border-radius: 4px; margin: 4px 0; }' +
+          'h3 { color: #324fff; margin-bottom: 4px; }' +
+          'p { color: #555; }' +
+          '</style>' +
+          '<h3 data-testid="greeting-heading">Hello, ' + name + '!</h3>' +
+          '<p data-testid="greeting-text">This is a custom element with shadow DOM.</p>';
+        return el;
+      }
+      MyGreetingClass.prototype = Object.create(HTMLElement.prototype);
+      MyGreetingClass.prototype.constructor = MyGreetingClass;
+      return MyGreetingClass;
+    })();
+    customElements.define('my-greeting', MyGreeting);
+
+    checks.push({ name: 'customElements.define works', pass: customElements.get('my-greeting') === MyGreeting });
+
+    // 2. my-card: Uses template + slots
+    var MyCard = (function() {
+      function MyCardClass() {
+        var el = Reflect.construct(HTMLElement, [], MyCardClass);
+        var shadow = el.attachShadow({ mode: 'open' });
+        var template = document.getElementById('card-template');
+        shadow.appendChild(template.content.cloneNode(true));
+        return el;
+      }
+      MyCardClass.prototype = Object.create(HTMLElement.prototype);
+      MyCardClass.prototype.constructor = MyCardClass;
+      return MyCardClass;
+    })();
+    customElements.define('my-card', MyCard);
+
+    // 3. my-counter: Observed attributes
+    var MyCounter = (function() {
+      function MyCounterClass() {
+        var el = Reflect.construct(HTMLElement, [], MyCounterClass);
+        var shadow = el.attachShadow({ mode: 'open' });
+        shadow.innerHTML =
+          '<style>' +
+          ':host { display: block; padding: 12px; background: #fff3e0; border-radius: 4px; margin: 4px 0; }' +
+          '.count { font-size: 32px; font-weight: bold; color: #e65100; }' +
+          '</style>' +
+          '<div class="count" data-testid="counter-display">0</div>' +
+          '<p>Observed attribute: count</p>';
+        return el;
+      }
+      MyCounterClass.prototype = Object.create(HTMLElement.prototype);
+      MyCounterClass.prototype.constructor = MyCounterClass;
+
+      MyCounterClass.observedAttributes = ['count'];
+
+      MyCounterClass.prototype.attributeChangedCallback = function(name, oldValue, newValue) {
+        if (name === 'count' && this.shadowRoot) {
+          var display = this.shadowRoot.querySelector('[data-testid="counter-display"]');
+          if (display) {
+            display.textContent = newValue;
+          }
+        }
+      };
+
+      MyCounterClass.prototype.connectedCallback = function() {
+        var count = this.getAttribute('count') || '0';
+        var display = this.shadowRoot.querySelector('[data-testid="counter-display"]');
+        if (display) display.textContent = count;
+      };
+
+      return MyCounterClass;
+    })();
+    customElements.define('my-counter', MyCounter);
+
+    // 4. my-list: Dynamic content
+    var MyList = (function() {
+      function MyListClass() {
+        var el = Reflect.construct(HTMLElement, [], MyListClass);
+        var shadow = el.attachShadow({ mode: 'open' });
+        el._items = ['First', 'Second', 'Third'];
+        shadow.innerHTML =
+          '<style>' +
+          ':host { display: block; padding: 12px; background: #e8f5e9; border-radius: 4px; margin: 4px 0; }' +
+          'ul { margin-left: 16px; }' +
+          'li { margin: 2px 0; }' +
+          '.count { font-weight: bold; }' +
+          '</style>' +
+          '<ul data-testid="list-ul"></ul>' +
+          '<p class="count" data-testid="list-count"></p>';
+        return el;
+      }
+      MyListClass.prototype = Object.create(HTMLElement.prototype);
+      MyListClass.prototype.constructor = MyListClass;
+
+      MyListClass.prototype.connectedCallback = function() {
+        this._render();
+      };
+
+      MyListClass.prototype.addItem = function(text) {
+        this._items.push(text);
+        this._render();
+      };
+
+      MyListClass.prototype._render = function() {
+        var ul = this.shadowRoot.querySelector('[data-testid="list-ul"]');
+        var countEl = this.shadowRoot.querySelector('[data-testid="list-count"]');
+        if (ul) {
+          ul.innerHTML = this._items.map(function(item) {
+            return '<li>' + item + '</li>';
+          }).join('');
+        }
+        if (countEl) {
+          countEl.textContent = 'Total: ' + this._items.length;
+        }
+      };
+
+      return MyListClass;
+    })();
+    customElements.define('my-list', MyList);
+
+    // Wire up counter buttons
+    var counterEl = document.querySelector('[data-testid="counter-el"]');
+    document.getElementById('inc-btn').addEventListener('click', function() {
+      var current = parseInt(counterEl.getAttribute('count') || '0', 10);
+      counterEl.setAttribute('count', String(current + 1));
+    });
+    document.getElementById('dec-btn').addEventListener('click', function() {
+      var current = parseInt(counterEl.getAttribute('count') || '0', 10);
+      counterEl.setAttribute('count', String(current - 1));
+    });
+    document.getElementById('reset-btn').addEventListener('click', function() {
+      counterEl.setAttribute('count', '0');
+    });
+
+    // Wire up list button
+    var listEl = document.querySelector('[data-testid="list-el"]');
+    var listItemCount = 3;
+    document.getElementById('add-item-btn').addEventListener('click', function() {
+      listItemCount++;
+      listEl.addItem('Item #' + listItemCount);
+    });
+
+    // Verify after custom elements upgrade
+    setTimeout(function() {
+      try {
+        // Greeting
+        var greetingEl = document.querySelector('[data-testid="greeting-el"]');
+        checks.push({ name: 'Greeting element exists', pass: !!greetingEl });
+        checks.push({ name: 'Greeting has shadowRoot', pass: !!(greetingEl && greetingEl.shadowRoot) });
+        if (greetingEl && greetingEl.shadowRoot) {
+          var heading = greetingEl.shadowRoot.querySelector('[data-testid="greeting-heading"]');
+          checks.push({ name: 'Shadow heading rendered', pass: heading && heading.textContent === 'Hello, World!' });
+          var text = greetingEl.shadowRoot.querySelector('[data-testid="greeting-text"]');
+          checks.push({ name: 'Shadow text rendered', pass: !!text });
+        }
+
+        // Card with slots
+        var cardEl = document.querySelector('[data-testid="card-el"]');
+        checks.push({ name: 'Card element exists', pass: !!cardEl });
+        checks.push({ name: 'Card has shadowRoot', pass: !!(cardEl && cardEl.shadowRoot) });
+        if (cardEl && cardEl.shadowRoot) {
+          var cardHeader = cardEl.shadowRoot.querySelector('.card-header');
+          checks.push({ name: 'Card header exists', pass: !!cardHeader });
+          var cardBody = cardEl.shadowRoot.querySelector('.card-body');
+          checks.push({ name: 'Card body exists', pass: !!cardBody });
+          var cardFooter = cardEl.shadowRoot.querySelector('.card-footer');
+          checks.push({ name: 'Card footer exists', pass: !!cardFooter });
+        }
+
+        // Counter with observed attributes
+        checks.push({ name: 'Counter element exists', pass: !!counterEl });
+        checks.push({ name: 'Counter has shadowRoot', pass: !!(counterEl && counterEl.shadowRoot) });
+        if (counterEl && counterEl.shadowRoot) {
+          var counterDisplay = counterEl.shadowRoot.querySelector('[data-testid="counter-display"]');
+          checks.push({ name: 'Counter displays 0', pass: counterDisplay && counterDisplay.textContent === '0' });
+        }
+
+        // Test attribute observation
+        counterEl.setAttribute('count', '5');
+        setTimeout(function() {
+          try {
+            if (counterEl && counterEl.shadowRoot) {
+              var display = counterEl.shadowRoot.querySelector('[data-testid="counter-display"]');
+              checks.push({ name: 'Attribute change updates display', pass: display && display.textContent === '5' });
+            }
+
+            // List
+            checks.push({ name: 'List element exists', pass: !!listEl });
+            if (listEl && listEl.shadowRoot) {
+              var listItems = listEl.shadowRoot.querySelectorAll('li');
+              checks.push({ name: 'List has 3 items', pass: listItems.length === 3 });
+              var listCount = listEl.shadowRoot.querySelector('[data-testid="list-count"]');
+              checks.push({ name: 'List count text', pass: listCount && listCount.textContent === 'Total: 3' });
+            }
+
+            // Test addItem
+            listEl.addItem('Fourth');
+            setTimeout(function() {
+              try {
+                if (listEl && listEl.shadowRoot) {
+                  var items = listEl.shadowRoot.querySelectorAll('li');
+                  checks.push({ name: 'addItem works', pass: items.length === 4 });
+                }
+
+                var allPass = checks.every(function(c) { return c.pass; });
+                var failed = checks.filter(function(c) { return !c.pass; });
+                var summary = 'Passed ' + (checks.length - failed.length) + '/' + checks.length;
+                if (failed.length > 0) {
+                  summary += ' | Failed: ' + failed.map(function(c) { return c.name; }).join(', ');
+                }
+                setStatus(allPass, summary);
+              } catch (err) {
+                setStatus(false, 'List verify error: ' + err.message);
+              }
+            }, 50);
+
+          } catch (err) {
+            setStatus(false, 'Attr verify error: ' + err.message);
+          }
+        }, 50);
+
+      } catch (err) {
+        setStatus(false, 'Verification error: ' + err.message);
+      }
+    }, 200);
+
+  } catch (err) {
+    statusEl.innerHTML = '<div class="error-box">Error: ' + err.message + '\n' + (err.stack || '') + '</div>';
+    setStatus(false, 'Exception: ' + err.message);
+  }
+})();
+</script>
+</body>
+</html>

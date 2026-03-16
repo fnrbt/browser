@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html>
+<head><title>React Debug</title></head>
+<body>
+<div id="root">Loading...</div>
+<div id="status"></div>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script>
+var status = document.getElementById("status");
+function log(msg) {
+    status.textContent = (status.textContent || "") + msg + " | ";
+}
+
+try {
+    log("React=" + typeof React);
+    log("ReactDOM=" + typeof ReactDOM);
+    log("v=" + React.version);
+
+    var e = React.createElement;
+    log("createElement=" + typeof e);
+
+    // Test basic createElement
+    var el = e("div", null, "Hello");
+    log("el.type=" + el.type);
+    log("el.props.children=" + el.props.children);
+
+    // Test ReactDOM.render
+    log("render=" + typeof ReactDOM.render);
+    var rootEl = document.getElementById("root");
+    log("rootEl=" + (rootEl ? "found" : "missing"));
+
+    ReactDOM.render(e("p", null, "RENDERED!"), rootEl);
+    log("after render");
+    log("rootHTML=" + rootEl.innerHTML);
+} catch(err) {
+    log("ERROR: " + err.message);
+    log("stack: " + (err.stack || "none"));
+}
+</script>
+</body>
+</html>

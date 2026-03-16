@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html>
+<head><title>IDB E2E Test v2</title></head>
+<body>
+<div id="out"></div>
+<script>
+var out = document.getElementById("out");
+function log(msg) {
+  var p = document.createElement("p");
+  p.textContent = msg;
+  out.appendChild(p);
+}
+
+log("1: opening db");
+var req = indexedDB.open("e2e_fresh_" + Date.now(), 1);
+log("2: req type=" + typeof req);
+
+req.onupgradeneeded = function(e) {
+  log("UP: fired");
+  var db = e.target.result;
+  log("UP: db type=" + typeof db);
+  var store = db.createObjectStore("items", { keyPath: "id" });
+  log("UP: store type=" + typeof store);
+};
+
+req.onsuccess = function(e) {
+  log("OK: fired");
+  var db = e.target.result;
+  log("OK: db type=" + typeof db);
+  log("OK: db.transaction type=" + typeof db.transaction);
+
+  // Try calling transaction
+  try {
+    var tx = db.transaction("items", "readwrite");
+    log("OK: tx type=" + typeof tx);
+    if (tx) {
+      log("OK: tx.objectStore type=" + typeof tx.objectStore);
+      try {
+        var store = tx.objectStore("items");
+        log("OK: store type=" + typeof store);
+        if (store) {
+          // Put an item
+          try {
+            var putReq = store.put({ id: 1, name: "hello" });
+            log("OK: putReq type=" + typeof putReq);
+            if (putReq) {
+              putReq.onsuccess = function() {
+                log("PUT: succeeded");
+                try {
+                  var getReq = store.get(1);
+                  log("GET: req type=" + typeof getReq);
+                  getReq.onsuccess = function(ev) {
+                    var result = ev.target.result;
+                    log("GET: result type=" + typeof result);
+                    if (result) {
+                      log("GET: result.name=" + result.name);
+                    } else {
+                      log("GET: result is null/undefined");
+                    }
+                  };
+                } catch (e3) {
+                  log("GET-ERR: " + e3);
+                }
+              };
+            }
+          } catch (e2) {
+            log("PUT-ERR: " + e2);
+          }
+        }
+      } catch (e1) {
+        log("STORE-ERR: " + e1);
+      }
+    }
+  } catch (ex) {
+    log("TX-ERR: " + ex);
+  }
+};
+
+req.onerror = function(e) {
+  log("ERR: onerror fired");
+};
+
+log("END: script done");
+</script>
+</body>
+</html>

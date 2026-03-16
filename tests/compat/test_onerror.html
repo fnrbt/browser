@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html><body>
+<div id="status"></div>
+<script>
+var s = document.getElementById("status");
+var m = [];
+function l(msg) { m.push(msg); s.textContent = m.join(" | "); }
+
+window.onerror = function(msg, src, line, col) {
+    l("ONERR:" + msg);
+    return true;
+};
+l("start");
+</script>
+<script>
+// This should throw and be caught by onerror
+nonExistentVariable.something;
+</script>
+<script>
+l("after_error");
+l("onerror_worked=" + (m.length > 1));
+</script>
+</body></html>

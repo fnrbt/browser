@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue template intercept</title></head>
+<body>
+<div id="app">
+  <div class="d1">
+    <div class="d2">
+      <div class="d3">
+        <table>
+          <tbody>
+            <tr v-for="o in items"><td><span>{{ o.status }}</span></td></tr>
+          </tbody>
+        </table>
+        <div>AFTER</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+// First, check what innerHTML we see BEFORE Vue loads
+var ih = document.getElementById("app").innerHTML;
+console.log("PRE_IH: " + ih.replace(/\s+/g, ' ').trim());
+</script>
+<script src="vue.global.prod.js"></script>
+<script>
+// Intercept Function constructor to see what Vue compiles
+var OrigFunction = Function;
+Function = function() {
+  var args = [];
+  for (var i = 0; i < arguments.length; i++) args.push(arguments[i]);
+  var body = args[args.length - 1];
+  if (body && body.indexOf && body.indexOf('createElementVNode') !== -1) {
+    console.log("VUE_COMPILED: " + body.substring(0, 800));
+  }
+  return OrigFunction.apply(this, args);
+};
+Function.prototype = OrigFunction.prototype;
+
+console.error = function() { for (var i=0;i<arguments.length;i++) if(arguments[i]&&arguments[i].message) console.log("CE:"+arguments[i].message); };
+Vue.createApp({
+  data: function() { return {
+    items: [{ status: "X" }]
+  }; }
+}).mount("#app");
+
+var t = document.getElementById("app").textContent.replace(/\s+/g, ' ');
+console.log("TEXT: " + t);
+</script>
+</body>
+</html>

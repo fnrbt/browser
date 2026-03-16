@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Vue Min</title></head>
+<body>
+<div id="app"></div>
+<div id="status">PENDING</div>
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3');
+  
+  // Try the simplest possible render 
+  var app = Vue.createApp({
+    render: function() {
+      return null;
+    }
+  });
+  console.log("mounting...");
+  app.mount('#app');
+  console.log("mounted");
+  
+  document.getElementById('status').textContent = 'PASS';
+} catch (e) {
+  console.log("ERROR: " + e.message);
+  console.log("ERROR stack: " + (e.stack || 'no stack'));
+  document.getElementById('status').textContent = 'FAIL - ' + e.message;
+}
+</script>
+</body></html>

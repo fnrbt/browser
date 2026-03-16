@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue exact pattern</title></head>
+<body>
+<script src="vue.global.prod.js"></script>
+<script>
+console.log("Vue " + Vue.version);
+
+// Replicate exactly what Vue compile generates and dyn_compile does
+// Step 1: Manually create the function with the EXACT code Vue generates for a simple template
+var body1 = "const _Vue = Vue\n\nreturn function render(_ctx, _cache) {\n  with (_ctx) {\n    const { toDisplayString: _toDisplayString, openBlock: _openBlock, createElementBlock: _createElementBlock } = _Vue\n\n    return (_openBlock(), _createElementBlock(\"div\", null, _toDisplayString(msg), 1))\n  }\n}";
+console.log("body1 = " + body1.substring(0, 100));
+
+var fn1 = new Function(body1);
+console.log("fn1 type: " + typeof fn1);
+
+var render1 = fn1();
+console.log("render1 type: " + typeof render1);
+
+if (typeof render1 === 'function') {
+  console.log("render1.name = " + render1.name);
+}
+
+// Step 2: Test with v-for pattern
+var body2 = "const _Vue = Vue\n\nreturn function render(_ctx, _cache) {\n  with (_ctx) {\n    const { renderList: _renderList, Fragment: _Fragment, openBlock: _openBlock, createElementBlock: _createElementBlock, toDisplayString: _toDisplayString } = _Vue\n\n    return (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(items, (item) => {\n      return (_openBlock(), _createElementBlock(\"div\", null, _toDisplayString(item), 1))\n    }), 256))\n  }\n}";
+
+var fn2 = new Function(body2);
+console.log("fn2 type: " + typeof fn2);
+
+var render2 = fn2();
+console.log("render2 type: " + typeof render2);
+
+// Step 3: Now test what Vue.compile actually produces for its code
+// We need to intercept - but we saw the code starts with "const _Vue = Vue"
+// The dyn_compile log showed: (function() { const _Vue = Vue ... return function render ... })
+// But the Function constructor receives just the body: "const _Vue = Vue ... return function render..."
+// So the wrapping into (function() { ... }) happens in dyn_compile, which is correct.
+
+// BUT WAIT: Let me check if the issue is that the code has the _Vue reference BEFORE Function.prototype is set
+console.log("Function.prototype: " + typeof Function.prototype);
+
+// Step 4: Test actual Vue.compile
+try {
+  var result = Vue.compile("<div>{{ msg }}</div>");
+  console.log("Vue.compile result keys: " + Object.keys(result));
+  console.log("Vue.compile render: " + typeof result.render);
+} catch(e) {
+  console.log("Vue.compile ERROR: " + e.message);
+}
+
+console.log("DONE");
+</script>
+</body>
+</html>

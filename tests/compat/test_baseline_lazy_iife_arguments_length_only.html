@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8">
+<script>
+(function () {
+  console.log("pre-arguments-length-only");
+  function inner(a, b, c) {
+    return arguments.length;
+  }
+  console.log("arguments-length-only=" + inner(1, 2, 3));
+  console.log("post-arguments-length-only");
+})();
+</script>

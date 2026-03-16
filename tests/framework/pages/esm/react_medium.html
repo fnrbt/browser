@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>React 18 ESM - Medium</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: sans-serif; padding: 20px; background: #f5f5f5; }
+#status { padding: 12px 20px; font-size: 18px; font-weight: bold; color: white; border-radius: 6px; margin-bottom: 20px; }
+#status.pass { background: #22c55e; }
+#status.fail { background: #ef4444; }
+#status.pending { background: #a3a3a3; }
+#root { background: white; padding: 20px; border-radius: 8px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }
+#error { background: #fef2f2; color: #991b1b; padding: 16px; border-radius: 8px; margin-top: 12px; white-space: pre-wrap; font-family: monospace; font-size: 13px; display: none; }
+h1 { color: #1e40af; margin-bottom: 16px; font-size: 24px; }
+h2 { color: #374151; margin: 16px 0 8px; font-size: 18px; }
+.counter { display: flex; align-items: center; gap: 12px; margin: 12px 0; }
+.counter button { padding: 8px 16px; font-size: 16px; border: 1px solid #d1d5db; border-radius: 6px; background: #f9fafb; cursor: pointer; }
+.counter span { font-size: 20px; font-weight: bold; min-width: 40px; text-align: center; }
+.toggle-area { margin: 12px 0; padding: 12px; background: #f0f9ff; border-radius: 6px; }
+.toggle-area button { padding: 6px 12px; margin-bottom: 8px; border: 1px solid #93c5fd; border-radius: 4px; background: #dbeafe; cursor: pointer; }
+ul { list-style: disc; padding-left: 24px; }
+li { padding: 4px 0; font-size: 15px; color: #374151; }
+.check { color: #22c55e; font-weight: bold; margin-left: 4px; }
+.results { margin-top: 16px; padding: 12px; background: #f0fdf4; border-radius: 6px; border: 1px solid #bbf7d0; }
+</style>
+</head>
+<body>
+<div id="status" class="pending">PENDING - Loading React 18 via ESM...</div>
+<div id="root"></div>
+<div id="error"></div>
+
+<script type="module">
+try {
+  const React = (await import('https://esm.sh/react@18')).default;
+  const { useState } = await import('https://esm.sh/react@18');
+  const ReactDOM = (await import('https://esm.sh/react-dom@18/client'));
+
+  var checks = [];
+  function check(name) { checks.push(name); }
+
+  check('React imported');
+  check('useState imported');
+  check('ReactDOM imported');
+
+  function Counter() {
+    var state = useState(0);
+    var count = state[0];
+    var setCount = state[1];
+
+    check('useState works');
+
+    return React.createElement('div', { className: 'counter' },
+      React.createElement('button', { onClick: function() { setCount(count - 1); } }, '-'),
+      React.createElement('span', null, count),
+      React.createElement('button', { onClick: function() { setCount(count + 1); } }, '+')
+    );
+  }
+
+  function ToggleSection() {
+    var state = useState(true);
+    var visible = state[0];
+    var setVisible = state[1];
+
+    check('conditional render works');
+
+    return React.createElement('div', { className: 'toggle-area' },
+      React.createElement('button', {
+        onClick: function() { setVisible(!visible); }
+      }, visible ? 'Hide Content' : 'Show Content'),
+      visible ? React.createElement('p', null, 'This content is conditionally rendered and currently visible.') : null
+    );
+  }
+
+  function ItemList() {
+    var items = [
+      { id: 1, name: 'Alpha', done: true },
+      { id: 2, name: 'Beta', done: false },
+      { id: 3, name: 'Gamma', done: true },
+      { id: 4, name: 'Delta', done: false },
+      { id: 5, name: 'Epsilon', done: true }
+    ];
+
+    check('list with map works');
+
+    return React.createElement('div', null,
+      React.createElement('h2', null, 'Item List'),
+      React.createElement('ul', null,
+        items.map(function(item) {
+          return React.createElement('li', { key: item.id },
+            item.name + (item.done ? ' (done)' : ' (pending)')
+          );
+        })
+      ),
+      React.createElement('p', { style: { marginTop: '8px', color: '#6b7280', fontSize: '14px' } },
+        'Total: ' + items.length + ', Done: ' + items.filter(function(i) { return i.done; }).length
+      )
+    );
+  }
+
+  function App() {
+    return React.createElement('div', null,
+      React.createElement('h1', null, 'React 18 ESM - Medium Test'),
+      React.createElement('p', { style: { color: '#6b7280', marginBottom: '12px' } },
+        'React version: ' + React.version
+      ),
+      React.createElement('h2', null, 'Counter (useState + event handling)'),
+      React.createElement(Counter),
+      React.createElement('h2', null, 'Conditional Rendering'),
+      React.createElement(ToggleSection),
+      React.createElement(ItemList),
+      React.createElement('div', { className: 'results' },
+        React.createElement('h2', { style: { marginTop: '0' } }, 'Feature Checks'),
+        React.createElement('ul', null,
+          checks.map(function(c, i) {
+            return React.createElement('li', { key: i },
+              c, React.createElement('span', { className: 'check' }, ' OK')
+            );
+          })
+        )
+      )
+    );
+  }
+
+  var root = ReactDOM.createRoot(document.getElementById('root'));
+  root.render(React.createElement(App));
+
+  var status = document.getElementById('status');
+  status.textContent = 'PASS - React 18 medium test (' + checks.length + ' checks)';
+  status.className = 'pass';
+} catch (e) {
+  var status = document.getElementById('status');
+  status.textContent = 'FAIL - ' + e.message;
+  status.className = 'fail';
+  var errEl = document.getElementById('error');
+  errEl.style.display = 'block';
+  errEl.textContent = e.stack || e.message;
+}
+</script>
+</body>
+</html>

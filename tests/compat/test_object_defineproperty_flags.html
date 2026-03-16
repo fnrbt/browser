@@ -1,0 +1,12 @@
+<!doctype html>
+<html>
+<body>
+<div id="out">start</div>
+<script>
+Object.__d = Object.defineProperty;
+var a = $obj_get_prop_flags(Object, "defineProperty");
+var b = $obj_get_prop_flags(Object, "__d");
+document.getElementById("out").textContent = "" + a + "," + b;
+</script>
+</body>
+</html>

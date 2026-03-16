@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue patched debug</title></head>
+<body>
+<div id="app"></div>
+
+<script src="vue.global.prod.debug.js"></script>
+<script>
+console.error = function() { for (var i=0;i<arguments.length;i++) if(arguments[i]&&arguments[i].message) console.log("CE:"+arguments[i].message); };
+
+var OrigFunction = Function;
+var capturedCode = '';
+Function = function() {
+  var args = [];
+  for (var i = 0; i < arguments.length; i++) args.push(arguments[i]);
+  var body = args[args.length - 1];
+  if (body && body.indexOf && body.indexOf('_Vue') !== -1) capturedCode = body;
+  return OrigFunction.apply(this, args);
+};
+Function.prototype = OrigFunction.prototype;
+
+// First test the 2-deep template (should work)
+console.log("=== 2-DEEP ===");
+var tmpl2 = '<div class="d1"><div class="d2"><table><tbody><tr v-for="o in items"><td><span>{{ o.status }}</span></td></tr></tbody></table></div></div>';
+Vue.compile(tmpl2);
+console.log("2DEEP_OK: " + (capturedCode.indexOf('toDisplayString') !== -1));
+
+// Now test 3-deep template (should fail)
+console.log("=== 3-DEEP ===");
+capturedCode = '';
+var tmpl3 = '<div class="d1"><div class="d2"><div class="d3"><table><tbody><tr v-for="o in items"><td><span>{{ o.status }}</span></td></tr></tbody></table></div></div></div>';
+Vue.compile(tmpl3);
+console.log("3DEEP_OK: " + (capturedCode.indexOf('toDisplayString') !== -1));
+</script>
+</body>
+</html>

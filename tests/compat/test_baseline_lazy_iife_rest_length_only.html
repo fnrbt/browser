@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8">
+<script>
+(function () {
+  console.log("pre-rest-length-only");
+  function inner(...args) {
+    return args.length;
+  }
+  console.log("rest-length-only=" + inner(1, 2, 3));
+  console.log("post-rest-length-only");
+})();
+</script>

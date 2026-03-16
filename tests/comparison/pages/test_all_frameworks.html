@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html>
+<head><title>All Framework Tests</title></head>
+<body>
+<div id="results">Loading...</div>
+
+<!-- Vue -->
+<script src="vue.global.prod.js"></script>
+<!-- jQuery -->
+<script src="jquery.js"></script>
+
+<script>
+var r = document.getElementById("results");
+var log = [];
+var pass = 0, fail = 0;
+function test(name, fn) {
+  try {
+    fn();
+    pass++;
+    log.push("PASS: " + name);
+  } catch(e) {
+    fail++;
+    log.push("FAIL: " + name + " (" + e.message + ")");
+  }
+  r.textContent = log.join("\n");
+  console.log(log[log.length-1]);
+}
+
+// Vue tests
+test("Vue loads", function() { if (!Vue) throw new Error("Vue not defined"); });
+test("Vue.compile", function() { Vue.compile("<div>{{x}}</div>"); });
+test("Vue.ref", function() { var r = Vue.ref(0); r.value = 1; if (r.value !== 1) throw new Error("ref fail"); });
+test("Vue.createApp", function() {
+  var app = Vue.createApp({ template: "<div>ok</div>" });
+  var el = document.createElement("div");
+  document.body.appendChild(el);
+  app.mount(el);
+  if (el.textContent !== "ok") throw new Error("mount: " + el.textContent);
+});
+
+// jQuery tests
+test("jQuery loads", function() { if (!$) throw new Error("$ not defined"); });
+test("jQuery version", function() { if (!$.fn.jquery) throw new Error("no version"); });
+test("jQuery DOM", function() {
+  var el = document.createElement("div");
+  el.id = "jqtest";
+  el.textContent = "hello";
+  document.body.appendChild(el);
+  var text = $("#jqtest").text();
+  if (text !== "hello") throw new Error("text=" + text);
+});
+
+console.log("Final: " + pass + "/" + (pass+fail) + " passed");
+</script>
+</body>
+</html>

@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>React 18 UMD - Simple</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: sans-serif; padding: 20px; background: #f5f5f5; }
+h1 { color: #333; margin-bottom: 10px; }
+h2 { color: #61dafb; margin-bottom: 8px; }
+p { color: #555; margin-bottom: 8px; }
+ul { margin-left: 20px; margin-bottom: 12px; }
+li { margin-bottom: 4px; }
+.status { font-weight: bold; font-size: 18px; margin-top: 20px; padding: 10px; border-radius: 4px; }
+.ok { background: #d4edda; color: #155724; }
+.fail { background: #f8d7da; color: #721c24; }
+.error-box { background: #f8d7da; color: #721c24; padding: 10px; margin: 10px 0; border-radius: 4px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h1>React 18 UMD - Simple Test</h1>
+<div id="root"></div>
+<div id="status"></div>
+
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script>
+(function() {
+  var checks = [];
+  var statusEl = document.getElementById('status');
+
+  function setStatus(ok, msg) {
+    statusEl.innerHTML = '<div class="status ' + (ok ? 'ok' : 'fail') + '">Status: ' + (ok ? 'OK' : 'FAIL') + ' - ' + msg + '</div>';
+  }
+
+  try {
+    var e = React.createElement;
+
+    // Check React loaded
+    checks.push({ name: 'React loaded', pass: typeof React !== 'undefined' });
+    checks.push({ name: 'ReactDOM loaded', pass: typeof ReactDOM !== 'undefined' });
+
+    // Build a component tree with createElement
+    var heading = e('h2', null, 'Hello from React 18');
+    var paragraph = e('p', null, 'This page was rendered using React.createElement and ReactDOM.createRoot.');
+
+    var items = ['First item', 'Second item', 'Third item', 'Fourth item'];
+    var listItems = items.map(function(item, i) {
+      return e('li', { key: i }, item);
+    });
+    var list = e('ul', null, listItems);
+
+    var info = e('p', null, 'Total items: ' + items.length);
+
+    var app = e('div', null, heading, paragraph, list, info);
+
+    // Render
+    var rootEl = document.getElementById('root');
+    var root = ReactDOM.createRoot(rootEl);
+    root.render(app);
+
+    // Verify rendering
+    setTimeout(function() {
+      try {
+        var h2 = rootEl.querySelector('h2');
+        checks.push({ name: 'h2 rendered', pass: h2 && h2.textContent === 'Hello from React 18' });
+
+        var p = rootEl.querySelector('p');
+        checks.push({ name: 'paragraph rendered', pass: p && p.textContent.indexOf('React.createElement') !== -1 });
+
+        var lis = rootEl.querySelectorAll('li');
+        checks.push({ name: 'list has 4 items', pass: lis.length === 4 });
+        checks.push({ name: 'first item correct', pass: lis[0] && lis[0].textContent === 'First item' });
+        checks.push({ name: 'last item correct', pass: lis[3] && lis[3].textContent === 'Fourth item' });
+
+        var allPass = checks.every(function(c) { return c.pass; });
+        var summary = checks.map(function(c) { return (c.pass ? 'PASS' : 'FAIL') + ': ' + c.name; }).join(', ');
+        setStatus(allPass, summary);
+      } catch (err) {
+        setStatus(false, 'Verification error: ' + err.message);
+      }
+    }, 100);
+
+  } catch (err) {
+    statusEl.innerHTML = '<div class="error-box">Error: ' + err.message + '\n' + (err.stack || '') + '</div>';
+    setStatus(false, 'Exception: ' + err.message);
+  }
+})();
+</script>
+</body>
+</html>

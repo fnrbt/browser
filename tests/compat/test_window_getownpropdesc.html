@@ -1,0 +1,10 @@
+<!doctype html>
+<html>
+<body>
+<div id="out">start</div>
+<script>
+var d = Object.getOwnPropertyDescriptor(window, "Polymer");
+document.getElementById("out").textContent = String(!!d);
+</script>
+</body>
+</html>

@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>React 18 UMD - Complex</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: sans-serif; padding: 20px; background: #f5f5f5; }
+h1 { color: #333; margin-bottom: 10px; }
+h2 { color: #61dafb; margin-bottom: 8px; }
+h3 { color: #666; margin-bottom: 6px; }
+p { color: #555; margin-bottom: 8px; }
+button { padding: 6px 14px; margin: 4px; cursor: pointer; font-size: 14px; }
+.status { font-weight: bold; font-size: 18px; margin-top: 20px; padding: 10px; border-radius: 4px; }
+.ok { background: #d4edda; color: #155724; }
+.fail { background: #f8d7da; color: #721c24; }
+.error-box { background: #f8d7da; color: #721c24; padding: 10px; margin: 10px 0; border-radius: 4px; white-space: pre-wrap; }
+.section { background: white; padding: 12px; margin: 8px 0; border-radius: 4px; border: 1px solid #ddd; }
+.log { font-family: monospace; font-size: 12px; background: #f0f0f0; padding: 6px; margin: 4px 0; border-radius: 2px; }
+.nested { margin-left: 16px; padding: 8px; border-left: 3px solid #61dafb; }
+</style>
+</head>
+<body>
+<h1>React 18 UMD - Complex Test</h1>
+<div id="root"></div>
+<div id="status"></div>
+
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script>
+(function() {
+  var checks = [];
+  var statusEl = document.getElementById('status');
+  var effectLog = [];
+
+  function setStatus(ok, msg) {
+    statusEl.innerHTML = '<div class="status ' + (ok ? 'ok' : 'fail') + '">Status: ' + (ok ? 'OK' : 'FAIL') + ' - ' + msg + '</div>';
+  }
+
+  try {
+    var e = React.createElement;
+    var useState = React.useState;
+    var useEffect = React.useEffect;
+    var useRef = React.useRef;
+    var useReducer = React.useReducer;
+
+    // useEffect with cleanup
+    function EffectDemo() {
+      var state = useState(0);
+      var tick = state[0];
+      var setTick = state[1];
+
+      var mountedRef = useRef(false);
+
+      useEffect(function() {
+        effectLog.push('effect-mount');
+        mountedRef.current = true;
+        return function() {
+          effectLog.push('effect-cleanup');
+        };
+      }, []);
+
+      useEffect(function() {
+        effectLog.push('effect-tick-' + tick);
+      }, [tick]);
+
+      return e('div', { className: 'section', 'data-testid': 'effect-section' },
+        e('h2', null, 'useEffect + useRef'),
+        e('p', { 'data-testid': 'tick-display' }, 'Tick: ' + tick),
+        e('p', { 'data-testid': 'mounted-display' }, 'Mounted ref: ' + String(mountedRef.current)),
+        e('button', { onClick: function() { setTick(tick + 1); }, 'data-testid': 'tick-btn' }, 'Tick'),
+        e('div', { className: 'log', 'data-testid': 'effect-log' }, 'Effects: ' + effectLog.join(', '))
+      );
+    }
+
+    // useReducer
+    function reducer(state, action) {
+      switch (action.type) {
+        case 'increment': return { count: state.count + 1, history: state.history.concat(['inc']) };
+        case 'decrement': return { count: state.count - 1, history: state.history.concat(['dec']) };
+        case 'double': return { count: state.count * 2, history: state.history.concat(['dbl']) };
+        case 'reset': return { count: 0, history: [] };
+        default: return state;
+      }
+    }
+
+    function ReducerDemo() {
+      var result = useReducer(reducer, { count: 0, history: [] });
+      var state = result[0];
+      var dispatch = result[1];
+
+      return e('div', { className: 'section', 'data-testid': 'reducer-section' },
+        e('h2', null, 'useReducer'),
+        e('p', { 'data-testid': 'reducer-count' }, 'Count: ' + state.count),
+        e('p', { 'data-testid': 'reducer-history' }, 'History: [' + state.history.join(', ') + ']'),
+        e('button', { onClick: function() { dispatch({ type: 'increment' }); }, 'data-testid': 'r-inc' }, '+1'),
+        e('button', { onClick: function() { dispatch({ type: 'decrement' }); }, 'data-testid': 'r-dec' }, '-1'),
+        e('button', { onClick: function() { dispatch({ type: 'double' }); }, 'data-testid': 'r-dbl' }, 'x2'),
+        e('button', { onClick: function() { dispatch({ type: 'reset' }); }, 'data-testid': 'r-reset' }, 'Reset')
+      );
+    }
+
+    // Nested components
+    function GrandChild(props) {
+      return e('div', { className: 'nested', 'data-testid': 'grandchild' },
+        e('p', null, 'GrandChild: ' + props.value)
+      );
+    }
+
+    function Child(props) {
+      return e('div', { className: 'nested', 'data-testid': 'child-' + props.name },
+        e('h3', null, 'Child: ' + props.name),
+        e(GrandChild, { value: props.name + '-inner' })
+      );
+    }
+
+    function NestedDemo() {
+      return e('div', { className: 'section', 'data-testid': 'nested-section' },
+        e('h2', null, 'Nested Components'),
+        e(Child, { name: 'Alpha' }),
+        e(Child, { name: 'Beta' }),
+        e(Child, { name: 'Gamma' })
+      );
+    }
+
+    // Async state updates via setTimeout
+    function AsyncDemo() {
+      var state = useState('waiting');
+      var status = state[0];
+      var setStatus2 = state[1];
+
+      var stepsState = useState([]);
+      var steps = stepsState[0];
+      var setSteps = stepsState[1];
+
+      useEffect(function() {
+        setTimeout(function() {
+          setSteps(function(prev) { return prev.concat(['step-1']); });
+          setStatus2('step-1-done');
+        }, 50);
+
+        setTimeout(function() {
+          setSteps(function(prev) { return prev.concat(['step-2']); });
+          setStatus2('step-2-done');
+        }, 150);
+
+        setTimeout(function() {
+          setSteps(function(prev) { return prev.concat(['step-3']); });
+          setStatus2('complete');
+        }, 250);
+      }, []);
+
+      return e('div', { className: 'section', 'data-testid': 'async-section' },
+        e('h2', null, 'Async State Updates'),
+        e('p', { 'data-testid': 'async-status' }, 'Status: ' + status),
+        e('p', { 'data-testid': 'async-steps' }, 'Steps: [' + steps.join(', ') + ']')
+      );
+    }
+
+    // Error boundary (class component via createElement)
+    function ErrorBoundary(props) {
+      // Error boundaries require class components in React
+      // We'll simulate the concept with a wrapper
+      return e('div', { className: 'section', 'data-testid': 'error-section' },
+        e('h2', null, 'Error Boundary (concept)'),
+        e('p', { 'data-testid': 'error-status' }, 'Error boundaries require class components. Simulating with try/catch in render.'),
+        props.children
+      );
+    }
+
+    function SafeContent() {
+      return e('p', { 'data-testid': 'safe-content' }, 'This content rendered safely.');
+    }
+
+    // App combining all
+    function App() {
+      return e('div', null,
+        e(EffectDemo, null),
+        e(ReducerDemo, null),
+        e(NestedDemo, null),
+        e(AsyncDemo, null),
+        e(ErrorBoundary, null, e(SafeContent, null))
+      );
+    }
+
+    var rootEl = document.getElementById('root');
+    var root = ReactDOM.createRoot(rootEl);
+    root.render(e(App, null));
+
+    // Verify after async steps complete
+    setTimeout(function() {
+      try {
+        // Effect checks
+        checks.push({ name: 'Effect section rendered', pass: !!rootEl.querySelector('[data-testid="effect-section"]') });
+        checks.push({ name: 'Effect mount logged', pass: effectLog.indexOf('effect-mount') !== -1 });
+        checks.push({ name: 'Effect tick-0 logged', pass: effectLog.indexOf('effect-tick-0') !== -1 });
+        checks.push({ name: 'Mounted ref is true', pass: rootEl.querySelector('[data-testid="mounted-display"]').textContent === 'Mounted ref: true' });
+
+        // Reducer checks
+        checks.push({ name: 'Reducer section rendered', pass: !!rootEl.querySelector('[data-testid="reducer-section"]') });
+        checks.push({ name: 'Reducer count is 0', pass: rootEl.querySelector('[data-testid="reducer-count"]').textContent === 'Count: 0' });
+
+        // Nested checks
+        checks.push({ name: 'Nested section rendered', pass: !!rootEl.querySelector('[data-testid="nested-section"]') });
+        checks.push({ name: 'Child Alpha rendered', pass: !!rootEl.querySelector('[data-testid="child-Alpha"]') });
+        checks.push({ name: 'Child Beta rendered', pass: !!rootEl.querySelector('[data-testid="child-Beta"]') });
+        checks.push({ name: 'Child Gamma rendered', pass: !!rootEl.querySelector('[data-testid="child-Gamma"]') });
+        checks.push({ name: 'GrandChild rendered', pass: rootEl.querySelectorAll('[data-testid="grandchild"]').length === 3 });
+
+        // Async checks (after 400ms, all steps should be done)
+        checks.push({ name: 'Async section rendered', pass: !!rootEl.querySelector('[data-testid="async-section"]') });
+        var asyncStatus = rootEl.querySelector('[data-testid="async-status"]').textContent;
+        checks.push({ name: 'Async complete', pass: asyncStatus === 'Status: complete' });
+        var asyncSteps = rootEl.querySelector('[data-testid="async-steps"]').textContent;
+        checks.push({ name: 'All 3 steps done', pass: asyncSteps.indexOf('step-1') !== -1 && asyncSteps.indexOf('step-2') !== -1 && asyncSteps.indexOf('step-3') !== -1 });
+
+        // Error boundary checks
+        checks.push({ name: 'Error section rendered', pass: !!rootEl.querySelector('[data-testid="error-section"]') });
+        checks.push({ name: 'Safe content rendered', pass: !!rootEl.querySelector('[data-testid="safe-content"]') });
+
+        var allPass = checks.every(function(c) { return c.pass; });
+        var failed = checks.filter(function(c) { return !c.pass; });
+        var summary = 'Passed ' + (checks.length - failed.length) + '/' + checks.length;
+        if (failed.length > 0) {
+          summary += ' | Failed: ' + failed.map(function(c) { return c.name; }).join(', ');
+        }
+        setStatus(allPass, summary);
+      } catch (err) {
+        setStatus(false, 'Verification error: ' + err.message);
+      }
+    }, 500);
+
+  } catch (err) {
+    statusEl.innerHTML = '<div class="error-box">Error: ' + err.message + '\n' + (err.stack || '') + '</div>';
+    setStatus(false, 'Exception: ' + err.message);
+  }
+})();
+</script>
+</body>
+</html>

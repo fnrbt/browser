@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Vue NodeOps</title></head>
+<body>
+<div id="app"></div>
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3.5.30');
+  console.log("Vue " + Vue.version);
+  
+  // Test nodeOps (from runtime-dom)
+  var nodeOps = Vue.nodeOps;
+  console.log("nodeOps type: " + typeof nodeOps);
+  if (nodeOps) {
+    console.log("nodeOps.insert: " + typeof nodeOps.insert);
+    console.log("nodeOps.createElement: " + typeof nodeOps.createElement);
+    console.log("nodeOps.createText: " + typeof nodeOps.createText);
+    console.log("nodeOps.createComment: " + typeof nodeOps.createComment);
+    console.log("nodeOps.setText: " + typeof nodeOps.setText);
+    console.log("nodeOps.parentNode: " + typeof nodeOps.parentNode);
+    console.log("nodeOps.nextSibling: " + typeof nodeOps.nextSibling);
+    console.log("nodeOps.querySelector: " + typeof nodeOps.querySelector);
+    
+    // Test creating elements
+    var div = nodeOps.createElement('div');
+    console.log("created div: " + typeof div);
+    console.log("div tagName: " + div.tagName);
+    
+    var text = nodeOps.createText('hello');
+    console.log("created text: " + typeof text);
+    
+    var comment = nodeOps.createComment('test');
+    console.log("created comment: " + typeof comment);
+    
+    // Test insert
+    nodeOps.insert(text, div);
+    console.log("insert worked, div has children");
+  }
+  
+  // Test createRenderer  
+  console.log("createRenderer: " + typeof Vue.createRenderer);
+  
+  document.getElementById('app').textContent = 'PASS';
+} catch (e) {
+  console.log("ERROR: " + e.message);
+}
+</script>
+</body></html>

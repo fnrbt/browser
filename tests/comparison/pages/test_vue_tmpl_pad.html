@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue template pad test</title></head>
+<body>
+<div id="app">
+  <div class="aaaaaaaaaaaaaaaaaaa">
+    <div class="bbbbbbbbbbbbbbbbbbb">
+      <div class="ccccccccccccccccccc">
+        <table>
+          <tbody>
+            <tr v-for="o in items"><td><span>{{ o.status }}</span></td></tr>
+          </tbody>
+        </table>
+        <div>AFTER</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+var OrigFunction = Function;
+Function = function() {
+  var args = [];
+  for (var i = 0; i < arguments.length; i++) args.push(arguments[i]);
+  var body = args[args.length - 1];
+  if (body && body.indexOf && body.indexOf('createElementVNode') !== -1) {
+    // Just show hoisted and key lines
+    var lines = body.split('\n');
+    for (var j = 0; j < lines.length; j++) {
+      if (lines[j].indexOf('hoisted') !== -1 || lines[j].indexOf('toDisplayString') !== -1 || lines[j].indexOf('_hoisted_') !== -1) {
+        console.log("L" + j + ": " + lines[j]);
+      }
+    }
+  }
+  return OrigFunction.apply(this, args);
+};
+Function.prototype = OrigFunction.prototype;
+
+console.error = function() { for (var i=0;i<arguments.length;i++) if(arguments[i]&&arguments[i].message) console.log("CE:"+arguments[i].message); };
+Vue.createApp({
+  data: function() { return {
+    items: [{ status: "X" }]
+  }; }
+}).mount("#app");
+
+var t = document.getElementById("app").textContent.replace(/\s+/g, ' ');
+console.log("TEXT: [" + t + "]");
+</script>
+</body>
+</html>

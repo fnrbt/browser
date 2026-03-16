@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html><body>
+<div id="status"></div>
+<script>
+var s = document.getElementById("status");
+var m = [];
+function l(msg) { m.push(msg); s.textContent = m.join(" | "); }
+</script>
+<script>
+// Script 1: Set up a global like React
+var React = { version: "17", __SECRET_INTERNALS_DO_NOT_USE_OR_YOU_WILL_BE_FIRED: {} };
+l("React=" + typeof React);
+</script>
+<script>
+// Script 2: UMD pattern similar to react-dom
+(function(M, factory) {
+    factory(M.ReactDOM = {}, M.React);
+})(typeof globalThis !== "undefined" ? globalThis : typeof self !== "undefined" ? self : this,
+function(exports, React) {
+    exports.render = function(el, container) { return "rendered"; };
+    exports.version = "17.0.2";
+});
+</script>
+<script>
+// Script 3: Check result
+l("RD=" + typeof ReactDOM);
+if (typeof ReactDOM === "object" && ReactDOM !== null) {
+    l("render=" + typeof ReactDOM.render);
+    l("ver=" + ReactDOM.version);
+} else {
+    l("RD_raw=" + String(ReactDOM));
+}
+</script>
+</body></html>

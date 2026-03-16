@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Vue Manual Steps</title></head>
+<body>
+<div id="app"></div>
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3.5.30');
+  var ssrUtils = Vue.ssrUtils;
+  console.log("ssrUtils: " + typeof ssrUtils);
+  console.log("ssrUtils keys: " + Object.keys(ssrUtils).join(","));
+  
+  var createComponentInstance = ssrUtils.createComponentInstance;
+  var setupComponent = ssrUtils.setupComponent;
+  var renderComponentRoot = ssrUtils.renderComponentRoot;
+  
+  console.log("createComponentInstance: " + typeof createComponentInstance);
+  console.log("setupComponent: " + typeof setupComponent);
+  console.log("renderComponentRoot: " + typeof renderComponentRoot);
+  
+  // Create a component definition
+  var compDef = { 
+    render: function() { 
+      return Vue.h('div', 'manual render'); 
+    } 
+  };
+  
+  // Create a vnode
+  var vnode = Vue.createVNode(compDef);
+  console.log("vnode created");
+  
+  // Create a component instance
+  console.log("creating instance...");
+  var instance = createComponentInstance(vnode, null, null);
+  console.log("instance created: " + typeof instance);
+  console.log("instance.type: " + typeof instance.type);
+  console.log("instance.type.render: " + typeof instance.type.render);
+  console.log("instance.appContext: " + typeof instance.appContext);
+  console.log("instance.appContext.mixins: " + typeof instance.appContext.mixins);
+  console.log("instance.appContext.optionsCache: " + typeof instance.appContext.optionsCache);
+  console.log("instance.appContext.config: " + typeof instance.appContext.config);
+  
+  // Setup the component
+  console.log("setting up component...");
+  setupComponent(instance);
+  console.log("setup done");
+  
+  // Render it
+  console.log("rendering...");
+  var vtree = renderComponentRoot(instance);
+  console.log("render result: " + typeof vtree);
+  
+  console.log("PASS");
+} catch (e) {
+  console.log("ERROR: " + e.message);
+}
+</script>
+</body></html>

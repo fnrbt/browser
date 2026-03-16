@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Alpine.js 3 - Medium</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: sans-serif; padding: 20px; background: #f5f5f5; }
+h1 { color: #333; margin-bottom: 10px; }
+h2 { color: #77c1d2; margin-bottom: 8px; }
+p { color: #555; margin-bottom: 8px; }
+ul { margin-left: 20px; margin-bottom: 12px; }
+li { margin-bottom: 4px; }
+button { padding: 6px 14px; margin: 4px; cursor: pointer; font-size: 14px; }
+.status { font-weight: bold; font-size: 18px; margin-top: 20px; padding: 10px; border-radius: 4px; }
+.ok { background: #d4edda; color: #155724; }
+.fail { background: #f8d7da; color: #721c24; }
+.error-box { background: #f8d7da; color: #721c24; padding: 10px; margin: 10px 0; border-radius: 4px; white-space: pre-wrap; }
+.section { background: white; padding: 12px; margin: 8px 0; border-radius: 4px; border: 1px solid #ddd; }
+.counter-display { font-size: 24px; font-weight: bold; color: #77c1d2; margin: 8px 0; }
+.hidden-element { display: none; }
+.log { font-family: monospace; font-size: 12px; background: #f0f0f0; padding: 6px; margin: 4px 0; border-radius: 2px; }
+</style>
+</head>
+<body>
+<h1>Alpine.js 3 - Medium Test</h1>
+
+<!-- x-for list rendering -->
+<div class="section" x-data="{
+  fruits: [
+    { id: 1, name: 'Apple', color: 'red' },
+    { id: 2, name: 'Banana', color: 'yellow' },
+    { id: 3, name: 'Cherry', color: 'red' },
+    { id: 4, name: 'Date', color: 'brown' }
+  ],
+  nextId: 5
+}" data-testid="list-section">
+  <h2>x-for List</h2>
+  <ul data-testid="fruit-list">
+    <template x-for="fruit in fruits" :key="fruit.id">
+      <li data-testid="fruit-item">
+        <span x-text="fruit.name"></span> (<span x-text="fruit.color"></span>)
+      </li>
+    </template>
+  </ul>
+  <p data-testid="fruit-count">Count: <span x-text="fruits.length"></span></p>
+  <button x-on:click="fruits.push({ id: nextId++, name: 'Elderberry', color: 'purple' })" data-testid="add-fruit-btn">Add Fruit</button>
+  <button x-on:click="fruits.pop()" data-testid="remove-fruit-btn">Remove Last</button>
+</div>
+
+<!-- x-if conditional -->
+<div class="section" x-data="{ showContent: true, showAlternate: false }" data-testid="if-section">
+  <h2>x-if Conditional</h2>
+  <button x-on:click="showContent = !showContent" data-testid="toggle-if-btn">Toggle Content</button>
+  <button x-on:click="showAlternate = !showAlternate" data-testid="toggle-alt-btn">Toggle Alternate</button>
+  <template x-if="showContent">
+    <p data-testid="if-content">This is conditionally rendered (x-if)</p>
+  </template>
+  <template x-if="showAlternate">
+    <p data-testid="alt-content">Alternate content is shown</p>
+  </template>
+  <p data-testid="if-state">showContent: <span x-text="showContent"></span>, showAlternate: <span x-text="showAlternate"></span></p>
+</div>
+
+<!-- x-show toggle -->
+<div class="section" x-data="{ visible: true }" data-testid="show-section">
+  <h2>x-show Toggle</h2>
+  <button x-on:click="visible = !visible" data-testid="toggle-show-btn">Toggle Visibility</button>
+  <p x-show="visible" data-testid="show-content">This content uses x-show (CSS display toggle)</p>
+  <p data-testid="show-state">Visible: <span x-text="visible"></span></p>
+</div>
+
+<!-- x-on:click event handling + counter -->
+<div class="section" x-data="{ count: 0, lastAction: '(none)', log: [] }" data-testid="event-section">
+  <h2>Event Handling (x-on:click)</h2>
+  <div class="counter-display" data-testid="counter-display" x-text="count"></div>
+  <button x-on:click="count++; lastAction = 'increment'; log.push('inc')" data-testid="inc-btn">+1</button>
+  <button x-on:click="count--; lastAction = 'decrement'; log.push('dec')" data-testid="dec-btn">-1</button>
+  <button x-on:click="count = 0; lastAction = 'reset'; log.push('reset')" data-testid="reset-btn">Reset</button>
+  <p data-testid="last-action">Last: <span x-text="lastAction"></span></p>
+  <div class="log" data-testid="event-log">Log: [<span x-text="log.join(', ')"></span>]</div>
+</div>
+
+<!-- $watch + x-effect -->
+<div class="section" x-data="{
+  value: 0,
+  doubled: 0,
+  watchTriggered: false,
+  effectCount: 0,
+  init() {
+    this.$watch('value', (newVal) => {
+      this.watchTriggered = true;
+      this.doubled = newVal * 2;
+    });
+  }
+}" x-effect="effectCount++" data-testid="watch-section">
+  <h2>$watch + x-effect</h2>
+  <p data-testid="watch-value">Value: <span x-text="value"></span></p>
+  <p data-testid="watch-doubled">Doubled: <span x-text="doubled"></span></p>
+  <p data-testid="watch-triggered">Watch triggered: <span x-text="watchTriggered"></span></p>
+  <button x-on:click="value++" data-testid="watch-inc-btn">Increment Value</button>
+</div>
+
+<div id="status"></div>
+
+<script defer src="https://unpkg.com/alpinejs@3/dist/cdn.min.js"></script>
+<script>
+setTimeout(function() {
+  var checks = [];
+  var statusEl = document.getElementById('status');
+
+  function setStatus(ok, msg) {
+    statusEl.innerHTML = '<div class="status ' + (ok ? 'ok' : 'fail') + '">Status: ' + (ok ? 'OK' : 'FAIL') + ' - ' + msg + '</div>';
+  }
+
+  try {
+    checks.push({ name: 'Alpine loaded', pass: typeof Alpine !== 'undefined' || typeof window.Alpine !== 'undefined' });
+
+    // x-for list
+    var fruitItems = document.querySelectorAll('[data-testid="fruit-item"]');
+    checks.push({ name: 'x-for rendered 4 fruits', pass: fruitItems.length === 4 });
+
+    var fruitCount = document.querySelector('[data-testid="fruit-count"]');
+    checks.push({ name: 'Fruit count shows 4', pass: fruitCount && fruitCount.textContent.indexOf('4') !== -1 });
+
+    // Check first fruit content
+    if (fruitItems.length > 0) {
+      checks.push({ name: 'First fruit is Apple', pass: fruitItems[0].textContent.indexOf('Apple') !== -1 });
+    } else {
+      checks.push({ name: 'First fruit is Apple', pass: false });
+    }
+
+    // x-if
+    var ifContent = document.querySelector('[data-testid="if-content"]');
+    checks.push({ name: 'x-if content rendered', pass: !!ifContent });
+
+    var altContent = document.querySelector('[data-testid="alt-content"]');
+    checks.push({ name: 'x-if alternate not rendered', pass: !altContent });
+
+    var ifState = document.querySelector('[data-testid="if-state"]');
+    checks.push({ name: 'if state shows true/false', pass: ifState && ifState.textContent.indexOf('true') !== -1 && ifState.textContent.indexOf('false') !== -1 });
+
+    // x-show
+    var showContent = document.querySelector('[data-testid="show-content"]');
+    checks.push({ name: 'x-show content visible', pass: showContent && showContent.style.display !== 'none' });
+
+    var showState = document.querySelector('[data-testid="show-state"]');
+    checks.push({ name: 'Show state is true', pass: showState && showState.textContent.indexOf('true') !== -1 });
+
+    // Event handling
+    var counterDisplay = document.querySelector('[data-testid="counter-display"]');
+    checks.push({ name: 'Counter shows 0', pass: counterDisplay && counterDisplay.textContent.trim() === '0' });
+
+    var lastAction = document.querySelector('[data-testid="last-action"]');
+    checks.push({ name: 'Last action is (none)', pass: lastAction && lastAction.textContent.indexOf('(none)') !== -1 });
+
+    // $watch
+    var watchValue = document.querySelector('[data-testid="watch-value"]');
+    checks.push({ name: 'Watch value is 0', pass: watchValue && watchValue.textContent.indexOf('0') !== -1 });
+
+    var watchDoubled = document.querySelector('[data-testid="watch-doubled"]');
+    checks.push({ name: 'Watch doubled is 0', pass: watchDoubled && watchDoubled.textContent.indexOf('0') !== -1 });
+
+    var allPass = checks.every(function(c) { return c.pass; });
+    var failed = checks.filter(function(c) { return !c.pass; });
+    var summary = 'Passed ' + (checks.length - failed.length) + '/' + checks.length;
+    if (failed.length > 0) {
+      summary += ' | Failed: ' + failed.map(function(c) { return c.name; }).join(', ');
+    }
+    setStatus(allPass, summary);
+
+  } catch (err) {
+    statusEl.innerHTML = '<div class="error-box">Error: ' + err.message + '\n' + (err.stack || '') + '</div>';
+    setStatus(false, 'Exception: ' + err.message);
+  }
+}, 500);
+</script>
+</body>
+</html>

@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Vue No Options API</title></head>
+<body>
+<div id="app"></div>
+<script>
+globalThis.__VUE_OPTIONS_API__ = false;
+globalThis.__VUE_PROD_DEVTOOLS__ = false;
+globalThis.__VUE_PROD_HYDRATION_MISMATCH_DETAILS__ = false;
+</script>
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3.5.30');
+  console.log("Vue " + Vue.version);
+  
+  var app = Vue.createApp({
+    render: function() {
+      return Vue.h('div', [
+        Vue.h('h1', 'Hello from Vue 3!'),
+        Vue.h('p', 'Version: ' + Vue.version)
+      ]);
+    }
+  });
+  
+  app.mount('#app');
+  console.log("Mounted! Content: " + document.getElementById('app').textContent);
+  document.getElementById('app').textContent += ' PASS';
+} catch (e) {
+  console.log("ERROR: " + e.message);
+}
+</script>
+</body></html>

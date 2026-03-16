@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue compile direct 2</title></head>
+<body>
+<div id="app"></div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+console.error = function() { for (var i=0;i<arguments.length;i++) if(arguments[i]&&arguments[i].message) console.log("CE:"+arguments[i].message); };
+
+// Intercept new Function to capture the generated code
+var OrigFunction = Function;
+var capturedCodes = [];
+Function = function() {
+  var args = [];
+  for (var i = 0; i < arguments.length; i++) args.push(arguments[i]);
+  var body = args[args.length - 1];
+  if (body && body.indexOf && body.indexOf('_Vue') !== -1) {
+    capturedCodes.push(body);
+  }
+  return OrigFunction.apply(this, args);
+};
+Function.prototype = OrigFunction.prototype;
+
+var tmpl_ok = '<table><tbody><tr v-for="o in items"><td><span>{{ o.status }}</span></td></tr></tbody></table>';
+var tmpl_broken = '<div class="d1"><div class="d2"><div class="d3"><table><tbody><tr v-for="o in items"><td><span>{{ o.status }}</span></td></tr></tbody></table></div></div></div>';
+
+// Compile the OK template
+capturedCodes = [];
+var r1 = Vue.compile(tmpl_ok);
+if (capturedCodes.length > 0) {
+  console.log("OK_HAS_toDisplayString: " + (capturedCodes[0].indexOf('toDisplayString') !== -1));
+  console.log("OK_HAS_span_empty: " + (capturedCodes[0].indexOf('("span")') !== -1));
+  // Find the span line
+  var ok_lines = capturedCodes[0].split('\n');
+  for (var i = 0; i < ok_lines.length; i++) {
+    if (ok_lines[i].indexOf('span') !== -1 || ok_lines[i].indexOf('hoisted') !== -1) {
+      console.log("OK_L" + i + ": " + ok_lines[i].substring(0, 150));
+    }
+  }
+}
+
+// Compile the broken template
+capturedCodes = [];
+var r2 = Vue.compile(tmpl_broken);
+if (capturedCodes.length > 0) {
+  console.log("BR_HAS_toDisplayString: " + (capturedCodes[0].indexOf('toDisplayString') !== -1));
+  console.log("BR_HAS_span_empty: " + (capturedCodes[0].indexOf('("span")') !== -1));
+  var br_lines = capturedCodes[0].split('\n');
+  for (var i = 0; i < br_lines.length; i++) {
+    if (br_lines[i].indexOf('span') !== -1 || br_lines[i].indexOf('hoisted') !== -1) {
+      console.log("BR_L" + i + ": " + br_lines[i].substring(0, 150));
+    }
+  }
+}
+</script>
+</body>
+</html>

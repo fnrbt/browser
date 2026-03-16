@@ -1,0 +1,17 @@
+<!doctype html>
+<meta charset="utf-8">
+<script>
+(function () {
+  console.log("pre-new-array");
+  function N() {
+    this.v = 1;
+  }
+  function inner(a, b, c) {
+    var obj = new N();
+    var arr = Array(arguments.length + 2);
+    return obj.v + ":" + arr.length;
+  }
+  console.log("new-array=" + inner(1, 2, 3));
+  console.log("post-new-array");
+})();
+</script>

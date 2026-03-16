@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue span in td test 5 - no span</title></head>
+<body>
+<div id="app">
+  <div>Before</div>
+  <div v-for="stat in stats">{{ stat.label }}: {{ stat.value }}</div>
+  <div class="content-grid">
+    <div class="main-content">
+      <div>
+        <h2>Orders</h2>
+        <table>
+          <thead><tr><th>ID</th><th>Name</th><th>Status</th></tr></thead>
+          <tbody>
+            <tr v-for="o in items"><td>{{ o.id }}</td><td>{{ o.name }}</td><td>{{ o.status }}</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div>
+        <h2>Projects</h2>
+        <div v-for="p in projects">{{ p.name }}: {{ p.progress }}%</div>
+      </div>
+    </div>
+    <div class="sidebar">
+      <div>
+        <h2>Activity</h2>
+        <div v-for="a in activities">{{ a.text }}</div>
+      </div>
+      <div>
+        <h2>Quick Stats</h2>
+        <div v-for="qs in quickStats">{{ qs.label }}: {{ qs.value }}</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+console.error = function() { for (var i=0;i<arguments.length;i++) if(arguments[i]&&arguments[i].message) console.log("CE:"+arguments[i].message); };
+Vue.createApp({
+  data: function() { return {
+    stats: [{ label: "Rev", value: "$48K" }, { label: "Ord", value: "1K" }],
+    items: [
+      { id: 1, name: "Alice", status: "Done" },
+      { id: 2, name: "Bob", status: "Pending" },
+      { id: 3, name: "Carol", status: "Done" }
+    ],
+    projects: [{ name: "Web", progress: 75 }, { name: "App", progress: 45 }],
+    activities: [{ text: "Event1" }, { text: "Event2" }],
+    quickStats: [{ label: "Users", value: "2K" }, { label: "Up", value: "99%" }]
+  }; }
+}).mount("#app");
+
+var t = document.getElementById("app").textContent.replace(/\s+/g, ' ');
+console.log("TEXT: " + t);
+</script>
+</body>
+</html>

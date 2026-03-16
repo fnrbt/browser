@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html>
+<head><title>Class methods count test</title></head>
+<body>
+<script>
+class BigClass {
+  constructor() { this.x = 1; }
+  m01() { return 1; }
+  m02() { return 2; }
+  m03() { return 3; }
+  m04() { return 4; }
+  m05() { return 5; }
+  m06() { return 6; }
+  m07() { return 7; }
+  m08() { return 8; }
+  m09() { return 9; }
+  m10() { return 10; }
+  m11() { return 11; }
+  m12() { return 12; }
+  m13() { return 13; }
+  m14() { return 14; }
+  m15() { return 15; }
+  m16() { return 16; }
+  m17() { return 17; }
+  m18() { return 18; }
+  m19() { return 19; }
+  m20() { return 20; }
+  m21() { return 21; }
+  m22() { return 22; }
+  m23() { return 23; }
+  m24() { return 24; }
+  m25() { return 25; }
+  m26() { return 26; }
+  m27() { return 27; }
+  m28() { return 28; }
+  m29() { return 29; }
+  m30() { return 30; }
+  m31() { return 31; }
+  m32() { return 32; }
+  m33() { return 33; }
+  m34() { return 34; }
+  m35() { return 35; }
+  m36() { return 36; }
+  m37() { return 37; }
+  m38() { return 38; }
+  m39() { return 39; }
+  m40() { return 40; }
+  m41() { return 41; }
+  m42() { return 42; }
+  m43() { return 43; }
+  m44() { return 44; }
+  m45() { return 45; }
+}
+
+var obj = new BigClass();
+console.log("KEYS: " + Object.keys(Object.getPrototypeOf(obj)).length);
+console.log("OWN: " + Object.getOwnPropertyNames(Object.getPrototypeOf(obj)).length);
+console.log("m01: " + typeof obj.m01);
+console.log("m23: " + typeof obj.m23);
+console.log("m45: " + typeof obj.m45);
+console.log("m01(): " + obj.m01());
+console.log("m45(): " + obj.m45());
+
+// Test that all methods are accessible
+var allOk = true;
+for (var i = 1; i <= 45; i++) {
+  var name = "m" + (i < 10 ? "0" : "") + i;
+  if (typeof obj[name] !== "function") {
+    console.log("MISSING: " + name);
+    allOk = false;
+  }
+}
+console.log("ALL_OK: " + allOk);
+</script>
+</body>
+</html>

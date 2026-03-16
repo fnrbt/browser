@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html>
+<head><title>new Function scope</title></head>
+<body>
+<script>
+var globalVar = "GLOBAL";
+
+// new Function should access global scope
+var f1 = new Function("return typeof globalVar");
+console.log("f1(): " + f1()); // should be "string"
+
+var f2 = new Function("return globalVar");
+console.log("f2(): " + f2()); // should be "GLOBAL"
+
+// Test inside a closure
+(function() {
+  var localVar = "LOCAL";
+  var f3 = new Function("return typeof localVar");
+  console.log("f3(): " + f3()); // should be "undefined" (new Function doesn't capture closures)
+
+  var f4 = new Function("return typeof globalVar");
+  console.log("f4(): " + f4()); // should be "string"
+})();
+
+// Test with object destructuring from global
+var MyObj = { a: 1, b: 2 };
+var f5 = new Function("const {a, b} = MyObj; return a + b;");
+console.log("f5(): " + f5()); // should be 3
+
+console.log("DONE");
+</script>
+</body>
+</html>

@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue Dashboard Diag2</title></head>
+<body>
+<div id="app">
+  <div>Welcome, {{ user.name }}</div>
+</div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+console.log("Vue " + Vue.version);
+try {
+  var app = Vue.createApp({
+    data: function() {
+      return {
+        user: { name: "Admin" }
+      };
+    }
+  });
+  app.mount("#app");
+  var el = document.getElementById("app");
+  console.log("mount OK, innerHTML=" + (el.innerHTML || "EMPTY"));
+  console.log("textContent=" + (el.textContent || "EMPTY"));
+  console.log("childNodes=" + el.childNodes.length);
+  for (var i = 0; i < el.childNodes.length; i++) {
+    var c = el.childNodes[i];
+    console.log("  child[" + i + "] tag=" + (c.tagName || "text") + " text=" + (c.textContent || ""));
+  }
+} catch(e) {
+  console.log("FAIL: " + e.message);
+}
+console.log("DONE");
+</script>
+</body>
+</html>

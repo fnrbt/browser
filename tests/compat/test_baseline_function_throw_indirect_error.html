@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset="utf-8">
+<script>
+function boom() {
+  var E = Error;
+  throw E('x');
+}
+try {
+  boom();
+} catch (e) {
+  console.log('inderr=' + e);
+}
+</script>

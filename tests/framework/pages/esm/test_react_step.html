@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html><head><title>React ESM Step Debug</title></head>
+<body>
+<div id="root"></div>
+<script type="module">
+try {
+  var reactMod = await import('https://esm.sh/react@18');
+  var React = reactMod.default || reactMod;
+
+  var rdMod = await import('https://esm.sh/react-dom@18/client');
+
+  // Get ALL exports to check what's defined
+  var rdDefault = rdMod.default;
+  if (rdDefault) {
+    console.log('rdDefault.createRoot: ' + typeof rdDefault.createRoot);
+    console.log('rdDefault.hydrateRoot: ' + typeof rdDefault.hydrateRoot);
+  }
+
+  // Try createRoot steps one at a time
+  var createRoot = rdDefault ? rdDefault.createRoot : rdMod.createRoot;
+  console.log('createRoot fn: ' + typeof createRoot);
+
+  // First, try just calling createRoot and see what it returns
+  var rootEl = document.getElementById('root');
+  console.log('rootEl: ' + typeof rootEl);
+
+  // Try with a minimal fake container first
+  var fakeContainer = {nodeType: 1, ownerDocument: null};
+  console.log('testing with fake container...');
+  try {
+    var result = createRoot(fakeContainer);
+    console.log('fake container result: ' + typeof result);
+  } catch(e) {
+    console.log('fake container error: ' + e.message);
+  }
+
+  // Try with real DOM element
+  console.log('testing with real DOM element...');
+  try {
+    var root = createRoot(rootEl);
+    console.log('real DOM result: ' + typeof root);
+    // Try render
+    root.render(React.createElement('h1', null, 'Hello!'));
+    console.log('render done');
+  } catch(e) {
+    console.log('real DOM error: ' + e.message);
+  }
+
+} catch (e) {
+  console.log('TOP ERROR: ' + e.message);
+}
+</script>
+</body></html>

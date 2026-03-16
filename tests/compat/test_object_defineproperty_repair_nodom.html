@@ -1,0 +1,16 @@
+<!doctype html>
+<html>
+<body>
+<script>
+Object.__d = Object.defineProperty;
+$obj_set_prop_flags(Object, "defineProperty", 7);
+Object.defineProperty = Object.__d;
+Object.defineProperty(window, "Polymer", {
+  get: function() { return 1; },
+  set: function(v) { window.__poly = v; },
+  configurable: true,
+  enumerable: true
+});
+</script>
+</body>
+</html>

@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue renderList debug</title></head>
+<body>
+<div id="app"></div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+console.log("Vue " + Vue.version);
+
+// Test renderList directly
+console.log("renderList type: " + typeof Vue.renderList);
+if (Vue.renderList) {
+  var result = Vue.renderList(["a","b","c"], function(item, index) {
+    console.log("  renderList callback: item=" + item + " index=" + index);
+    return item;
+  });
+  console.log("renderList result: " + JSON.stringify(result));
+} else {
+  console.log("renderList not exported");
+}
+
+// Test openBlock + createElementBlock
+console.log("openBlock type: " + typeof Vue.openBlock);
+console.log("createElementBlock type: " + typeof Vue.createElementBlock);
+console.log("Fragment type: " + typeof Vue.Fragment);
+console.log("Fragment value: " + String(Vue.Fragment));
+
+// Manual render test
+try {
+  Vue.openBlock(true);
+  var children = Vue.renderList(["x","y"], function(item) {
+    Vue.openBlock();
+    return Vue.createElementBlock("div", null, String(item), 1);
+  });
+  console.log("children type: " + typeof children + " length: " + (children ? children.length : "null"));
+  if (children) {
+    for (var i = 0; i < children.length; i++) {
+      console.log("  child[" + i + "]: " + JSON.stringify(children[i]).substring(0, 100));
+    }
+  }
+  var block = Vue.createElementBlock(Vue.Fragment, null, children, 256);
+  console.log("block type: " + typeof block);
+  console.log("block: " + JSON.stringify(block).substring(0, 200));
+} catch(e) {
+  console.log("MANUAL RENDER FAIL: " + e.message);
+  console.log("stack: " + (e.stack || "").substring(0, 300));
+}
+
+console.log("DONE");
+</script>
+</body>
+</html>

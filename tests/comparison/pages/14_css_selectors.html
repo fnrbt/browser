@@ -1,0 +1,141 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>CSS Selectors Test</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: sans-serif; padding: 10px; background: #f5f5f5; }
+h2 { margin: 8px 0 4px; font-size: 14px; color: #333; }
+
+/* 1. Attribute selectors */
+.attr-test { background: #ddd; padding: 5px; margin-bottom: 10px; }
+.attr-test div { padding: 4px 8px; margin: 2px 0; font-size: 11px; }
+.attr-test [data-type="primary"] { background: #3498db; color: white; }
+.attr-test [data-type="danger"] { background: #e74c3c; color: white; }
+.attr-test [data-type="success"] { background: #2ecc71; color: white; }
+
+/* 2. Sibling selectors */
+.sibling-test { background: #ddd; padding: 5px; margin-bottom: 10px; }
+.sibling-test div { padding: 4px 8px; margin: 2px 0; font-size: 11px; background: #eee; }
+.sibling-test .trigger { background: #e74c3c; color: white; }
+.sibling-test .trigger + div { background: #f39c12; color: white; }
+.sibling-test .trigger ~ div { border-left: 3px solid #e74c3c; }
+
+/* 3. nth-child patterns */
+.nth-test { background: #ddd; padding: 5px; margin-bottom: 10px; }
+.nth-test div { padding: 4px 8px; margin: 2px 0; font-size: 11px; background: #eee; }
+.nth-test div:nth-child(3n) { background: #3498db; color: white; }
+.nth-test div:nth-child(3n+1) { background: #e74c3c; color: white; }
+
+/* 4. Nested class selectors */
+.nested { background: #ddd; padding: 5px; margin-bottom: 10px; }
+.nested .level1 { padding: 5px; background: #e8e8e8; margin: 3px; }
+.nested .level1 .level2 { padding: 5px; background: #d0d0d0; margin: 3px; }
+.nested .level1 .level2 .item { padding: 4px 8px; font-size: 11px; }
+.nested .level1.highlight .level2 .item { background: #e74c3c; color: white; }
+.nested .level1 .level2.special .item { background: #3498db; color: white; }
+.nested .level1 .level2 .item.active { background: #2ecc71; color: white; }
+
+/* 5. Multiple classes */
+.multi { background: #ddd; padding: 5px; margin-bottom: 10px; }
+.multi div { padding: 4px 8px; margin: 2px 0; font-size: 11px; background: #eee; }
+.multi .box { border: 1px solid #999; }
+.multi .box.red { background: #e74c3c; color: white; }
+.multi .box.blue { background: #3498db; color: white; }
+.multi .box.red.large { font-size: 16px; padding: 8px; }
+
+/* 6. Display types */
+.display-test { background: #ddd; padding: 5px; margin-bottom: 10px; }
+.display-test .inline { display: inline; background: #e74c3c; color: white; padding: 2px 6px; font-size: 11px; }
+.display-test .inline-block { display: inline-block; background: #3498db; color: white; padding: 6px 12px; font-size: 11px; margin: 2px; }
+.display-test .block { display: block; background: #2ecc71; color: white; padding: 4px 8px; font-size: 11px; margin: 3px 0; }
+
+/* 7. Specificity test */
+.spec-test { background: #ddd; padding: 5px; margin-bottom: 10px; }
+.spec-test div { padding: 4px 8px; margin: 2px 0; font-size: 11px; }
+div.spec-test div { background: #e74c3c; color: white; }
+.spec-test div.override { background: #3498db; color: white; }
+.spec-test .container .deep { background: #2ecc71; color: white; }
+</style>
+</head>
+<body>
+  <h2>1. Attribute Selectors</h2>
+  <div class="attr-test">
+    <div data-type="primary">Primary (blue)</div>
+    <div data-type="danger">Danger (red)</div>
+    <div data-type="success">Success (green)</div>
+    <div>No attribute (default)</div>
+  </div>
+
+  <h2>2. Sibling Selectors</h2>
+  <div class="sibling-test">
+    <div>Before trigger</div>
+    <div class="trigger">Trigger (red)</div>
+    <div>Adjacent sibling (+ orange)</div>
+    <div>General sibling (~ border)</div>
+    <div>General sibling (~ border)</div>
+  </div>
+
+  <h2>3. nth-child Patterns</h2>
+  <div class="nth-test">
+    <div>1 (3n+1 = red)</div>
+    <div>2 (default)</div>
+    <div>3 (3n = blue)</div>
+    <div>4 (3n+1 = red)</div>
+    <div>5 (default)</div>
+    <div>6 (3n = blue)</div>
+    <div>7 (3n+1 = red)</div>
+    <div>8 (default)</div>
+  </div>
+
+  <h2>4. Nested Class Selectors</h2>
+  <div class="nested">
+    <div class="level1 highlight">
+      <div class="level2">
+        <div class="item">highlight > level2 > item (red)</div>
+      </div>
+    </div>
+    <div class="level1">
+      <div class="level2 special">
+        <div class="item">level2.special > item (blue)</div>
+      </div>
+    </div>
+    <div class="level1">
+      <div class="level2">
+        <div class="item active">item.active (green)</div>
+      </div>
+    </div>
+  </div>
+
+  <h2>5. Multiple Classes</h2>
+  <div class="multi">
+    <div class="box">Box only (border)</div>
+    <div class="box red">Box + red</div>
+    <div class="box blue">Box + blue</div>
+    <div class="box red large">Box + red + large (16px)</div>
+  </div>
+
+  <h2>6. Display Types</h2>
+  <div class="display-test">
+    <span class="inline">Inline 1</span>
+    <span class="inline">Inline 2</span>
+    <span class="inline">Inline 3</span>
+    <br>
+    <span class="inline-block">IB 1</span>
+    <span class="inline-block">IB 2</span>
+    <span class="inline-block">IB 3</span>
+    <div class="block">Block 1</div>
+    <div class="block">Block 2</div>
+  </div>
+
+  <h2>7. Specificity</h2>
+  <div class="spec-test">
+    <div>Base rule (div.spec-test div = red)</div>
+    <div class="override">Class override (.override = blue)</div>
+    <div class="container">
+      <div class="deep">Deep selector (.container .deep = green)</div>
+    </div>
+  </div>
+</body>
+</html>

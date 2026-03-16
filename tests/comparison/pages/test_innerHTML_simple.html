@@ -1,0 +1,18 @@
+<!DOCTYPE html>
+<html>
+<head><title>innerHTML simple test</title></head>
+<body>
+<div id="t1">hello</div>
+<div id="t2"><span>world</span></div>
+
+<script>
+var e1 = document.getElementById("t1");
+var e2 = document.getElementById("t2");
+console.log("T1_IH: [" + e1.innerHTML + "]");
+console.log("T2_IH: [" + e2.innerHTML + "]");
+console.log("T1_TC: [" + e1.textContent + "]");
+console.log("T2_TC: [" + e2.textContent + "]");
+console.log("T1_TYPE: " + typeof e1.innerHTML);
+</script>
+</body>
+</html>

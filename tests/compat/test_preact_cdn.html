@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html><body>
+<div id="status"></div>
+<div id="app"></div>
+<script>
+var s = document.getElementById("status");
+var m = [];
+function l(msg) { m.push(msg); s.textContent = m.join(" | "); }
+l("start");
+</script>
+<script src="https://unpkg.com/preact@10/dist/preact.umd.js"></script>
+<script>
+l("preact=" + typeof preact);
+if (typeof preact === "object") {
+    l("h=" + typeof preact.h);
+    l("render=" + typeof preact.render);
+    l("ver=" + preact.version);
+    // Try basic render
+    try {
+        var h = preact.h;
+        var render = preact.render;
+        render(h("div", null, "Hello from Preact!"), document.getElementById("app"));
+        l("rendered=ok");
+    } catch(e) {
+        l("err=" + e.message);
+    }
+} else {
+    l("raw=" + String(preact));
+}
+</script>
+</body></html>

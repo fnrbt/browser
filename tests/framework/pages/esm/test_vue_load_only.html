@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Vue Load Only</title></head>
+<body>
+<div id="status">PENDING</div>
+<script type="module">
+console.log("before import");
+try {
+  var Vue = await import('https://esm.sh/vue@3.5.30');
+  console.log("after import, Vue type: " + typeof Vue);
+  console.log("Vue keys: " + Object.keys(Vue).join(","));
+  document.getElementById('status').textContent = 'PASS';
+} catch (e) {
+  console.log("IMPORT ERROR: " + e.message);
+  document.getElementById('status').textContent = 'FAIL - ' + e.message;
+}
+</script>
+</body></html>

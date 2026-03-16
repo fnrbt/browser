@@ -1,0 +1,18 @@
+<!doctype html>
+<meta charset="utf-8">
+<script>
+(function () {
+  console.log("pre-lazy-indirect");
+  function boom() {
+    var E = Error;
+    throw E("lazy-indirect-x");
+  }
+  try {
+    boom();
+    console.log("after-call-indirect");
+  } catch (e) {
+    console.log("caught-lazy-indirect=" + e);
+  }
+  console.log("post-lazy-indirect");
+})();
+</script>

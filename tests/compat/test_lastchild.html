@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html><body>
+<div id="root">Loading...</div>
+<div id="status"></div>
+<script>
+var s = document.getElementById("status");
+var m = [];
+function l(msg) { m.push(msg); s.textContent = m.join(" | "); }
+
+var root = document.getElementById("root");
+l("lc=" + root.lastChild);
+l("lcNT=" + (root.lastChild ? root.lastChild.nodeType : "null"));
+l("lcData=" + (root.lastChild ? root.lastChild.data : "null"));
+
+// Try React's container clear pattern
+var count = 0;
+var rootSibling;
+while (rootSibling = root.lastChild) {
+    root.removeChild(rootSibling);
+    count++;
+    if (count > 10) { l("LOOP"); break; }
+}
+l("cleared " + count + " children");
+l("post.tc=" + root.textContent);
+l("post.cN=" + root.childNodes.length);
+
+// Now add content
+var span = document.createElement("span");
+span.textContent = "React content";
+root.appendChild(span);
+l("final.tc=" + root.textContent);
+</script>
+</body></html>

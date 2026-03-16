@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue parse simulation</title></head>
+<body>
+<script>
+var s = '<div class="d1"><div class="d2"><div class="d3"><table><tbody><tr v-for="o in items"><td><span>{{ o.status }}</span></td></tr></tbody></table></div></div></div>';
+console.log("ORIG: [" + s + "]");
+console.log("LEN: " + s.length);
+
+// Simulate Vue's advanceBy: source = source.slice(n)
+function advanceBy(n) {
+  s = s.slice(n);
+}
+
+// <div class="d1"> = 16 chars
+console.log("STEP1_START: " + s.startsWith('<div class="d1">'));
+advanceBy(16);
+console.log("AFTER_D1: [" + s.substring(0, 30) + "] len=" + s.length);
+
+// <div class="d2"> = 16 chars
+console.log("STEP2_START: " + s.startsWith('<div class="d2">'));
+advanceBy(16);
+console.log("AFTER_D2: [" + s.substring(0, 30) + "] len=" + s.length);
+
+// <div class="d3"> = 16 chars
+console.log("STEP3_START: " + s.startsWith('<div class="d3">'));
+advanceBy(16);
+console.log("AFTER_D3: [" + s.substring(0, 30) + "] len=" + s.length);
+
+// <table> = 7 chars
+console.log("STEP4_START: " + s.startsWith('<table>'));
+advanceBy(7);
+console.log("AFTER_TABLE: [" + s.substring(0, 30) + "] len=" + s.length);
+
+// <tbody> = 7 chars
+console.log("STEP5_START: " + s.startsWith('<tbody>'));
+advanceBy(7);
+console.log("AFTER_TBODY: [" + s.substring(0, 50) + "] len=" + s.length);
+
+// <tr v-for="o in items"> = 23 chars
+console.log("STEP6_START: " + s.startsWith('<tr'));
+advanceBy(23);
+console.log("AFTER_TR: [" + s.substring(0, 30) + "] len=" + s.length);
+
+// <td> = 4 chars
+console.log("STEP7_START: " + s.startsWith('<td>'));
+advanceBy(4);
+console.log("AFTER_TD: [" + s.substring(0, 30) + "] len=" + s.length);
+
+// <span> = 6 chars
+console.log("STEP8_START: " + s.startsWith('<span>'));
+advanceBy(6);
+console.log("AFTER_SPAN: [" + s.substring(0, 30) + "] len=" + s.length);
+
+// Now we should be at: {{ o.status }}</span></td>...
+console.log("AT_BRACE: " + s.startsWith('{{'));
+console.log("FIRST_CHAR: " + s.charCodeAt(0) + " '" + s.charAt(0) + "'");
+console.log("SECOND_CHAR: " + s.charCodeAt(1) + " '" + s.charAt(1) + "'");
+
+// Check for }}
+var closeIdx = s.indexOf('}}');
+console.log("CLOSE_BRACE_AT: " + closeIdx);
+
+// Check isEnd conditions
+console.log("STARTS_CLOSE: " + s.startsWith('</'));
+console.log("IS_EMPTY: " + (s === ''));
+console.log("NOT_S: " + (!s));
+
+// Extract interpolation content
+if (s.startsWith('{{')) {
+  var content = s.slice(2, closeIdx);
+  console.log("INTERP_CONTENT: [" + content + "]");
+}
+</script>
+</body>
+</html>

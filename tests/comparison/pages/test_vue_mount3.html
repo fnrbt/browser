@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue Mount3</title></head>
+<body>
+<div id="results">Loading...</div>
+<script src="vue.global.prod.js"></script>
+<script>
+console.log("Vue " + Vue.version);
+
+// Test mount with createElement
+try {
+  var app = Vue.createApp({
+    template: "<div>{{ msg }}</div>",
+    data: function() { return { msg: "test123" }; }
+  });
+  var el = document.createElement("div");
+  document.body.appendChild(el);
+  console.log("el created, parent=" + (el.parentNode ? el.parentNode.tagName : "none"));
+  app.mount(el);
+  console.log("mount OK: text=" + el.textContent);
+} catch(e) {
+  console.log("mount FAIL: " + e.message);
+}
+
+console.log("DONE");
+</script>
+</body>
+</html>

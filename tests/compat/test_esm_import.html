@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html>
+<head><title>ES Module Import Test</title></head>
+<body>
+<div id="results"></div>
+<script type="module">
+import greet, { add, multiply, PI, Vector } from './utils.js';
+
+var passed = 0;
+var failed = 0;
+function test(name, fn) {
+  try {
+    var result = fn();
+    if (result === true) { passed++; }
+    else { console.log("FAIL: " + name + " => " + result); failed++; }
+  } catch(e) { console.log("ERROR: " + name + " => " + e.message); failed++; }
+}
+
+test("named import add", function() { return add(3, 4) === 7; });
+test("named import multiply", function() { return multiply(3, 4) === 12; });
+test("named import PI", function() { return PI > 3.14 && PI < 3.15; });
+test("default import greet", function() { return greet("World") === "Hello, World!"; });
+test("class import Vector", function() {
+  var v = new Vector(3, 4);
+  return v.magnitude() === 5;
+});
+test("Vector add", function() {
+  var v1 = new Vector(1, 2);
+  var v2 = new Vector(3, 4);
+  var v3 = v1.add(v2);
+  return v3.x === 4 && v3.y === 6;
+});
+
+document.getElementById("results").textContent =
+  "Results: " + passed + "/" + (passed + failed) + " passed" +
+  (failed > 0 ? " (" + failed + " FAILED)" : " ALL PASSED");
+console.log("Results: " + passed + "/" + (passed + failed) + " passed");
+if (failed > 0) console.log(failed + " FAILED");
+else console.log("ALL PASSED");
+</script>
+</body>
+</html>

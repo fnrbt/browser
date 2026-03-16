@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html>
+<head><title>Uint8Array test</title></head>
+<body>
+<script>
+var a = new Uint8Array([123, 123]);
+console.log("a[0]: " + a[0]);
+console.log("a[1]: " + a[1]);
+console.log("typeof a[0]: " + typeof a[0]);
+console.log("a[0] === 123: " + (a[0] === 123));
+console.log("123 === a[0]: " + (123 === a[0]));
+console.log("a.length: " + a.length);
+
+// Test comparison like Vue does
+var e = 123; // char code for '{'
+console.log("e === a[0]: " + (e === a[0]));
+console.log("e === a[1]: " + (e === a[1]));
+
+// Test with actual charCode
+var str = "{{ hello }}";
+var charCode = str.charCodeAt(0);
+console.log("charCode: " + charCode);
+console.log("charCode === a[0]: " + (charCode === a[0]));
+
+// Test Uint8Array iteration
+console.log("a[0] === a[1]: " + (a[0] === a[1]));
+
+// Test the delimiterIndex pattern
+var delimiterIndex = 0;
+console.log("a[delimiterIndex]: " + a[delimiterIndex]);
+console.log("e === a[delimiterIndex]: " + (e === a[delimiterIndex]));
+delimiterIndex = 1;
+console.log("a[delimiterIndex]: " + a[delimiterIndex]);
+console.log("e === a[delimiterIndex]: " + (e === a[delimiterIndex]));
+
+// Test length comparison
+console.log("delimiterIndex === a.length - 1: " + (delimiterIndex === a.length - 1));
+</script>
+</body>
+</html>

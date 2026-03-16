@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue codegen inspection</title></head>
+<body>
+<script src="vue.global.prod.js"></script>
+<script>
+// Intercept new Function to see what code Vue passes
+var OrigFunction = Function;
+var intercepted = null;
+
+// Monkey-patch Function constructor to capture the generated code
+Function = function() {
+  var args = [];
+  for (var i = 0; i < arguments.length; i++) args.push(arguments[i]);
+  var code = args[args.length - 1];
+  if (code && typeof code === 'string' && code.indexOf('_Vue') >= 0) {
+    intercepted = code;
+    console.log("INTERCEPTED code length=" + code.length);
+    console.log("INTERCEPTED first 300 chars: " + code.substring(0, 300));
+    console.log("INTERCEPTED last 100 chars: " + code.substring(code.length - 100));
+  }
+  return OrigFunction.apply(this, args);
+};
+Function.prototype = OrigFunction.prototype;
+
+// Now compile
+var result = Vue.compile("<div>{{ msg }}</div>");
+console.log("result keys: " + Object.keys(result).join(", "));
+console.log("render type: " + typeof result.render);
+
+// Also compile a v-for
+intercepted = null;
+var result2 = Vue.compile("<div v-for='item in items'>{{item}}</div>");
+console.log("v-for render type: " + typeof result2.render);
+
+// Restore
+Function = OrigFunction;
+console.log("DONE");
+</script>
+</body>
+</html>

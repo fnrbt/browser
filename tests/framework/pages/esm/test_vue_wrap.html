@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Vue Wrap</title></head>
+<body>
+<div id="app"></div>
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3.5.30');
+  console.log("Vue " + Vue.version);
+  
+  // Wrap createApp to intercept the component
+  var origCreateApp = Vue.createApp;
+  
+  // Try wrapping the render function from the renderer
+  var origRender = Vue.render;
+  Vue.render = function(vnode, container) {
+    console.log("render called, vnode type: " + typeof vnode.type);
+    console.log("render vnode.shapeFlag: " + vnode.shapeFlag);
+    
+    // Check if vnode.appContext exists
+    if (vnode.appContext) {
+      console.log("vnode.appContext: exists");
+      console.log("vnode.appContext.mixins: " + typeof vnode.appContext.mixins);
+      if (vnode.appContext.mixins) {
+        console.log("vnode.appContext.mixins.length: " + vnode.appContext.mixins.length);
+      }
+      console.log("vnode.appContext.optionsCache: " + typeof vnode.appContext.optionsCache);
+      console.log("vnode.appContext.config: " + typeof vnode.appContext.config);
+    } else {
+      console.log("vnode.appContext: NULL");
+    }
+    
+    try {
+      return origRender.call(this, vnode, container);
+    } catch (e) {
+      console.log("render inner error: " + e.message);
+      throw e;
+    }
+  };
+  
+  var app = Vue.createApp({
+    render: function() {
+      return Vue.h('div', 'Hello');
+    }
+  });
+  
+  console.log("mounting...");
+  app.mount('#app');
+  console.log("PASS");
+} catch (e) {
+  console.log("ERROR: " + e.message);
+}
+</script>
+</body></html>

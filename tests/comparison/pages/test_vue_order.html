@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue compile order test</title></head>
+<body>
+<div id="app"></div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+console.error = function() { for (var i=0;i<arguments.length;i++) if(arguments[i]&&arguments[i].message) console.log("CE:"+arguments[i].message); };
+
+var OrigFunction = Function;
+Function = function() {
+  var args = [];
+  for (var i = 0; i < arguments.length; i++) args.push(arguments[i]);
+  var body = args[args.length - 1];
+  if (body && body.indexOf && body.indexOf('_Vue') !== -1) {
+    console.log("HAS_toDisplayString: " + (body.indexOf('toDisplayString') !== -1));
+  }
+  return OrigFunction.apply(this, args);
+};
+Function.prototype = OrigFunction.prototype;
+
+// Try 3-deep FIRST
+console.log("=== 3-DEEP FIRST ===");
+var tmpl3 = '<div class="d1"><div class="d2"><div class="d3"><table><tbody><tr v-for="o in items"><td><span>{{ o.status }}</span></td></tr></tbody></table></div></div></div>';
+Vue.compile(tmpl3);
+
+// Then 2-deep
+console.log("=== 2-DEEP SECOND ===");
+var tmpl2 = '<div class="d1"><div class="d2"><table><tbody><tr v-for="o in items"><td><span>{{ o.status }}</span></td></tr></tbody></table></div></div>';
+Vue.compile(tmpl2);
+
+// Then 3-deep again
+console.log("=== 3-DEEP AGAIN ===");
+Vue.compile(tmpl3);
+</script>
+</body>
+</html>

@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Vue Options Cache Probe</title></head>
+<body>
+<div id="app"></div>
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3.5.30');
+  var compDef = { render: function() { return Vue.h('div', 'probe'); } };
+  var app = Vue.createApp(compDef);
+  var cache = app._context.optionsCache;
+  app._context.optionsCache.get = function(key) {
+    console.log('cache.get called, same key: ' + (key === app._component));
+    var v = WeakMap.prototype.get.call(cache, key);
+    console.log('cache.get result type: ' + typeof v);
+    return v;
+  };
+  app._context.optionsCache.set = function(key, value) {
+    console.log('cache.set called, same key: ' + (key === app._component) + ', value type: ' + typeof value);
+    return WeakMap.prototype.set.call(cache, key, value);
+  };
+  try {
+    app.mount('#app');
+    console.log('mount ok');
+  } catch (e) {
+    console.log('mount error: ' + e.message);
+  }
+} catch (e) {
+  console.log('outer error: ' + e.message);
+}
+</script>
+</body></html>

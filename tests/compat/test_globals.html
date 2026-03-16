@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html>
+<head><title>Globals Test</title></head>
+<body>
+<h1>Bridge Globals Test</h1>
+<div id="results"></div>
+<script>
+var results = document.getElementById("results");
+function log(msg) {
+  var p = document.createElement("p");
+  p.textContent = msg;
+  results.appendChild(p);
+}
+
+log("typeof document: " + (typeof document));
+log("typeof WebAssembly: " + (typeof WebAssembly));
+log("typeof Uint8Array: " + (typeof Uint8Array));
+
+document.title = "Globals Done";
+</script>
+</body>
+</html>

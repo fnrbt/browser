@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue dev compile test</title></head>
+<body>
+<div id="app"></div>
+
+<script src="vue.global.js"></script>
+<script>
+console.error = function() { for (var i=0;i<arguments.length;i++) if(arguments[i]&&arguments[i].message) console.log("CE:"+arguments[i].message); };
+
+var OrigFunction = Function;
+var capturedCode = '';
+Function = function() {
+  var args = [];
+  for (var i = 0; i < arguments.length; i++) args.push(arguments[i]);
+  var body = args[args.length - 1];
+  if (body && body.indexOf && body.indexOf('_Vue') !== -1) capturedCode = body;
+  return OrigFunction.apply(this, args);
+};
+Function.prototype = OrigFunction.prototype;
+
+var tmpl = '<div class="d1"><div class="d2"><div class="d3"><table><tbody><tr v-for="o in items"><td><span>{{ o.status }}</span></td></tr></tbody></table></div></div></div>';
+
+var result = Vue.compile(tmpl);
+console.log("HAS_DISPLAY: " + (capturedCode.indexOf('toDisplayString') !== -1));
+console.log("HAS_SPAN_EMPTY: " + (capturedCode.indexOf('("span")') !== -1));
+
+if (capturedCode) {
+  var lines = capturedCode.split('\n');
+  for (var i = 0; i < lines.length; i++) {
+    console.log("L" + i + ": " + lines[i].substring(0, 200));
+  }
+}
+</script>
+</body>
+</html>

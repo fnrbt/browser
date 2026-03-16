@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html>
+<head><title>IDB End-to-End Test</title></head>
+<body>
+<div id="out"></div>
+<script>
+var out = document.getElementById("out");
+function log(msg) {
+  var p = document.createElement("p");
+  p.textContent = msg;
+  out.appendChild(p);
+}
+
+log("1: opening db");
+var req = indexedDB.open("e2e_test", 1);
+log("2: req type=" + typeof req);
+log("3: readyState=" + req.readyState);
+
+req.onupgradeneeded = function(e) {
+  log("4: onupgradeneeded fired");
+  var db = e.target.result;
+  log("5: db type=" + typeof db);
+  var store = db.createObjectStore("items", { keyPath: "id" });
+  log("6: store created");
+};
+
+req.onsuccess = function(e) {
+  log("7: onsuccess fired");
+  var db = e.target.result;
+  log("8: db type=" + typeof db);
+
+  // Start a readwrite transaction
+  var tx = db.transaction(["items"], "readwrite");
+  log("9: tx type=" + typeof tx);
+
+  var store = tx.objectStore("items");
+  log("10: store type=" + typeof store);
+
+  // Put an item
+  var putReq = store.put({ id: 1, name: "hello" });
+  log("11: putReq type=" + typeof putReq);
+
+  putReq.onsuccess = function() {
+    log("12: put succeeded");
+
+    // Get the item back
+    var getReq = store.get(1);
+    log("13: getReq type=" + typeof getReq);
+
+    getReq.onsuccess = function(ev) {
+      var result = ev.target.result;
+      log("14: got result type=" + typeof result);
+      if (result) {
+        log("15: result.name=" + result.name);
+      } else {
+        log("15: result is null/undefined");
+      }
+    };
+  };
+};
+
+req.onerror = function(e) {
+  log("ERR: onerror fired");
+};
+
+log("16: script end (callbacks pending)");
+</script>
+</body>
+</html>

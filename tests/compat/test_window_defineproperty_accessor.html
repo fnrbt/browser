@@ -1,0 +1,17 @@
+<!doctype html>
+<html>
+<body>
+<div id="out">start</div>
+<script>
+var x = 1;
+Object.defineProperty(window, "Polymer", {
+  get: function() { return x; },
+  set: function(v) { x = v; },
+  configurable: true,
+  enumerable: true
+});
+window.Polymer = 7;
+document.getElementById("out").textContent = String(window.Polymer);
+</script>
+</body>
+</html>

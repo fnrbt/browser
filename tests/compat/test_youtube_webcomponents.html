@@ -1,0 +1,33 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>YouTube Webcomponents Probe</title>
+</head>
+<body>
+  <div id="out">loading</div>
+  <script>
+    (function() {
+      var out = document.getElementById('out');
+      function set(msg) {
+        out.textContent = msg;
+        console.log(msg);
+      }
+      window.addEventListener('error', function(e) {
+        set('error:' + (e && e.message ? e.message : e));
+      });
+      window.addEventListener('load', function() {
+        set('load:' +
+          ' Event=' + typeof Event +
+          ' MouseEvent=' + typeof MouseEvent +
+          ' CharacterData=' + typeof CharacterData +
+          ' HTMLUnknownElement=' + typeof HTMLUnknownElement +
+          ' Window=' + typeof Window +
+          ' ShadowRoot=' + typeof ShadowRoot +
+          ' CustomElementRegistry=' + typeof CustomElementRegistry);
+      });
+    })();
+  </script>
+  <script src="webcomponents-youtube.js"></script>
+</body>
+</html>

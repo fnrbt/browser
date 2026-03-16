@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html>
+<head><title>React Debug 6</title></head>
+<body>
+<div id="root">Loading...</div>
+<div id="status"></div>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script>
+var s = document.getElementById("status");
+var m = [];
+function l(msg) { m.push(msg); s.textContent = m.join(" | "); }
+
+// Narrow down: try to replicate what React does step by step
+var rootEl = document.getElementById("root");
+
+// React checks ownerDocument
+var doc = rootEl.ownerDocument;
+l("doc=" + typeof doc);
+
+// React gets defaultView (window) from ownerDocument
+var dv = doc.defaultView;
+l("dv=" + typeof dv);
+if (dv) l("dvWindow=" + (dv === window));
+
+// React reads nodeType of container
+l("nt=" + rootEl.nodeType);
+
+// React accesses container's _reactRootContainer
+l("rrc=" + rootEl._reactRootContainer);
+
+// React creates internal data structures and then accesses
+// the container's ownerDocument to create DOM nodes
+var newEl = doc.createElement("span");
+l("newEl=" + typeof newEl);
+l("newElNT=" + newEl.nodeType);
+
+// Check if new element has all needed props
+l("newElNS=" + newEl.namespaceURI);
+l("newElOD=" + (newEl.ownerDocument === doc));
+
+// React accesses style property
+l("newStyle=" + typeof newEl.style);
+
+// React does el.textContent assignment
+newEl.textContent = "test";
+l("newTC=" + newEl.textContent);
+
+// React does appendChild
+rootEl.appendChild(newEl);
+l("appended");
+
+// Check firstChild after append
+l("fc=" + rootEl.firstChild);
+l("fcNT=" + (rootEl.firstChild ? rootEl.firstChild.nodeType : "null"));
+
+// Try actual React render now
+try {
+    var root2 = document.createElement("div");
+    document.body.appendChild(root2);
+    ReactDOM.render(React.createElement("b", null, "hi"), root2);
+    l("RENDER OK");
+} catch(e) {
+    l("RENDER ERR:" + e.message);
+}
+</script>
+</body>
+</html>

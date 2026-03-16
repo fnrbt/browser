@@ -1,0 +1,27 @@
+<html>
+<body>
+<p id="result">not started</p>
+<script>
+try {
+  var r = "started";
+  // Try window.localStorage first (in case var localStorage not in scope)
+  var ls = (typeof window !== 'undefined' && window.localStorage) ? window.localStorage : (typeof localStorage !== 'undefined' ? localStorage : null);
+  if (ls) {
+    r = r + " | found localStorage";
+    try {
+      ls.setItem("test_k", "test_v");
+      var v = ls.getItem("test_k");
+      r = r + " | getItem=" + v;
+    } catch(e) {
+      r = r + " | setItem error: " + e;
+    }
+  } else {
+    r = r + " | no localStorage (typeof=" + (typeof localStorage) + ", window.localStorage=" + (typeof window !== 'undefined' ? typeof window.localStorage : 'no window') + ")";
+  }
+  document.getElementById("result").textContent = r;
+} catch(e2) {
+  document.getElementById("result").textContent = "error: " + e2;
+}
+</script>
+</body>
+</html>

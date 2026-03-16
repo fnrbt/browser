@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Vue Comp Render</title></head>
+<body>
+<div id="app"></div>
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3.5.30');
+  
+  // Direct element render works. Let's try a component render.
+  var container = document.getElementById('app');
+  
+  // Render a component vnode directly  
+  var compDef = { render: function() { return Vue.h('div', 'component render'); } };
+  var compVnode = Vue.createVNode(compDef);
+  console.log("comp vnode created, shapeFlag=" + compVnode.shapeFlag);
+  
+  Vue.render(compVnode, container);
+  console.log("comp render done: " + container.textContent);
+  
+  document.getElementById('app').textContent = 'PASS';
+} catch (e) {
+  console.log("ERROR at comp render: " + e.message);
+}
+</script>
+</body></html>

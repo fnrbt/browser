@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html>
+<head><title>React Debug 5</title></head>
+<body>
+<div id="root">Loading...</div>
+<div id="status"></div>
+<script>
+var status = document.getElementById("status");
+var msgs = [];
+function log(msg) { msgs.push(msg); status.textContent = msgs.join(" | "); }
+
+// Check properties React typically needs
+log("dView=" + typeof document.defaultView);
+log("dMode=" + document.compatMode);
+log("dType=" + document.doctype);
+log("dImpl=" + typeof document.implementation);
+log("dCreateNS=" + typeof document.createElementNS);
+log("window=" + typeof window);
+log("window.document=" + (window.document === document));
+log("MSApp=" + typeof window.MSApp);
+log("event=" + typeof window.event);
+
+// Check getComputedStyle
+log("gCS=" + typeof window.getComputedStyle);
+
+// Check performance
+log("perf=" + typeof performance);
+log("perfNow=" + typeof performance.now);
+</script>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script>
+try {
+    var rootEl = document.getElementById("root");
+    // Check if node.__reactFiber$ exists or similar
+    var keys = [];
+    for (var k in rootEl) { keys.push(k); }
+    log("rootKeys=" + keys.length);
+
+    // Check the important DOM properties on a fresh element
+    var fresh = document.createElement("div");
+    log("fresh.style=" + typeof fresh.style);
+    log("fresh.dataset=" + typeof fresh.dataset);
+
+    ReactDOM.render(React.createElement("span", null, "hi"), rootEl);
+    log("RENDERED!");
+} catch(err) {
+    log("ERR:" + err.message);
+}
+</script>
+</body>
+</html>

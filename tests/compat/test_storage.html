@@ -1,0 +1,53 @@
+<html>
+<body>
+<p id="result">Testing...</p>
+<script>
+var passed = 0;
+var failed = 0;
+function assert(condition, msg) {
+  if (condition) { passed++; }
+  else { failed++; console.log("FAIL: " + msg); }
+}
+
+// localStorage basic operations
+try {
+  localStorage.clear();
+  localStorage.setItem("key1", "value1");
+  assert(localStorage.getItem("key1") === "value1", "getItem returns stored value");
+  localStorage.setItem("key1", "updated");
+  assert(localStorage.getItem("key1") === "updated", "setItem overwrites existing");
+  assert(localStorage.getItem("nosuchkey") === null, "getItem returns null for missing");
+  localStorage.setItem("key2", "val2");
+  localStorage.removeItem("key2");
+  assert(localStorage.getItem("key2") === null, "removeItem removes key");
+  localStorage.clear();
+  localStorage.setItem("a", "1");
+  localStorage.setItem("b", "2");
+  localStorage.setItem("c", "3");
+  assert(localStorage.length === 3, "length reports correct count");
+  localStorage.clear();
+  assert(localStorage.length === 0, "clear empties storage");
+} catch(e) {
+  console.log("localStorage error: " + e);
+}
+
+// sessionStorage basic operations
+try {
+  sessionStorage.clear();
+  sessionStorage.setItem("sk1", "sv1");
+  assert(sessionStorage.getItem("sk1") === "sv1", "sessionStorage getItem");
+  sessionStorage.removeItem("sk1");
+  assert(sessionStorage.getItem("sk1") === null, "sessionStorage removeItem");
+  sessionStorage.setItem("x", "1");
+  sessionStorage.setItem("y", "2");
+  assert(sessionStorage.length === 2, "sessionStorage length");
+  sessionStorage.clear();
+  assert(sessionStorage.length === 0, "sessionStorage clear");
+} catch(e) {
+  console.log("sessionStorage error: " + e);
+}
+
+document.getElementById("result").textContent = passed + "/" + (passed + failed) + " passed";
+</script>
+</body>
+</html>

@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>React 18 UMD - Medium</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: sans-serif; padding: 20px; background: #f5f5f5; }
+h1 { color: #333; margin-bottom: 10px; }
+h2 { color: #61dafb; margin-bottom: 8px; }
+p { color: #555; margin-bottom: 8px; }
+ul { margin-left: 20px; margin-bottom: 12px; }
+li { margin-bottom: 4px; }
+button { padding: 6px 14px; margin: 4px; cursor: pointer; font-size: 14px; }
+.counter { font-size: 24px; font-weight: bold; color: #333; margin: 10px 0; }
+.status { font-weight: bold; font-size: 18px; margin-top: 20px; padding: 10px; border-radius: 4px; }
+.ok { background: #d4edda; color: #155724; }
+.fail { background: #f8d7da; color: #721c24; }
+.error-box { background: #f8d7da; color: #721c24; padding: 10px; margin: 10px 0; border-radius: 4px; white-space: pre-wrap; }
+.section { background: white; padding: 12px; margin: 8px 0; border-radius: 4px; border: 1px solid #ddd; }
+</style>
+</head>
+<body>
+<h1>React 18 UMD - Medium Test</h1>
+<div id="root"></div>
+<div id="status"></div>
+
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script>
+(function() {
+  var checks = [];
+  var statusEl = document.getElementById('status');
+
+  function setStatus(ok, msg) {
+    statusEl.innerHTML = '<div class="status ' + (ok ? 'ok' : 'fail') + '">Status: ' + (ok ? 'OK' : 'FAIL') + ' - ' + msg + '</div>';
+  }
+
+  try {
+    var e = React.createElement;
+    var useState = React.useState;
+
+    // Counter component with useState
+    function Counter() {
+      var state = useState(0);
+      var count = state[0];
+      var setCount = state[1];
+
+      return e('div', { className: 'section', 'data-testid': 'counter-section' },
+        e('h2', null, 'Counter'),
+        e('div', { className: 'counter', 'data-testid': 'count-display' }, 'Count: ' + count),
+        e('button', { onClick: function() { setCount(count + 1); }, 'data-testid': 'increment-btn' }, 'Increment'),
+        e('button', { onClick: function() { setCount(count - 1); }, 'data-testid': 'decrement-btn' }, 'Decrement'),
+        e('button', { onClick: function() { setCount(0); }, 'data-testid': 'reset-btn' }, 'Reset')
+      );
+    }
+
+    // Conditional rendering component
+    function Toggle() {
+      var state = useState(true);
+      var visible = state[0];
+      var setVisible = state[1];
+
+      return e('div', { className: 'section', 'data-testid': 'toggle-section' },
+        e('h2', null, 'Conditional Rendering'),
+        e('button', { onClick: function() { setVisible(!visible); }, 'data-testid': 'toggle-btn' }, visible ? 'Hide' : 'Show'),
+        visible ? e('p', { 'data-testid': 'toggle-content' }, 'This content is visible!') : null
+      );
+    }
+
+    // List with keys
+    function ItemList() {
+      var state = useState(['Apple', 'Banana', 'Cherry', 'Date']);
+      var items = state[0];
+      var setItems = state[1];
+
+      var nextId = useState(5);
+      var id = nextId[0];
+      var setId = nextId[1];
+
+      function addItem() {
+        var newItem = 'Item #' + id;
+        setItems(items.concat([newItem]));
+        setId(id + 1);
+      }
+
+      function removeFirst() {
+        if (items.length > 0) {
+          setItems(items.slice(1));
+        }
+      }
+
+      return e('div', { className: 'section', 'data-testid': 'list-section' },
+        e('h2', null, 'List with Keys'),
+        e('p', null, 'Items: ' + items.length),
+        e('ul', { 'data-testid': 'item-list' },
+          items.map(function(item, i) {
+            return e('li', { key: 'item-' + i }, item);
+          })
+        ),
+        e('button', { onClick: addItem, 'data-testid': 'add-btn' }, 'Add Item'),
+        e('button', { onClick: removeFirst, 'data-testid': 'remove-btn' }, 'Remove First')
+      );
+    }
+
+    // Event handler component
+    function EventDemo() {
+      var state = useState('(none)');
+      var lastEvent = state[0];
+      var setLastEvent = state[1];
+
+      return e('div', { className: 'section', 'data-testid': 'event-section' },
+        e('h2', null, 'Event Handling'),
+        e('p', { 'data-testid': 'event-display' }, 'Last event: ' + lastEvent),
+        e('button', {
+          onClick: function() { setLastEvent('click'); },
+          onMouseEnter: function() { setLastEvent('mouseenter'); },
+          'data-testid': 'event-btn'
+        }, 'Click or Hover Me')
+      );
+    }
+
+    // App
+    function App() {
+      return e('div', null,
+        e(Counter, null),
+        e(Toggle, null),
+        e(ItemList, null),
+        e(EventDemo, null)
+      );
+    }
+
+    var rootEl = document.getElementById('root');
+    var root = ReactDOM.createRoot(rootEl);
+    root.render(e(App, null));
+
+    // Verify rendering
+    setTimeout(function() {
+      try {
+        checks.push({ name: 'Counter section rendered', pass: !!rootEl.querySelector('[data-testid="counter-section"]') });
+        checks.push({ name: 'Count display shows 0', pass: rootEl.querySelector('[data-testid="count-display"]').textContent === 'Count: 0' });
+        checks.push({ name: 'Toggle section rendered', pass: !!rootEl.querySelector('[data-testid="toggle-section"]') });
+        checks.push({ name: 'Toggle content visible', pass: !!rootEl.querySelector('[data-testid="toggle-content"]') });
+        checks.push({ name: 'List section rendered', pass: !!rootEl.querySelector('[data-testid="list-section"]') });
+
+        var lis = rootEl.querySelector('[data-testid="item-list"]').querySelectorAll('li');
+        checks.push({ name: 'List has 4 items', pass: lis.length === 4 });
+        checks.push({ name: 'First item is Apple', pass: lis[0] && lis[0].textContent === 'Apple' });
+
+        checks.push({ name: 'Event section rendered', pass: !!rootEl.querySelector('[data-testid="event-section"]') });
+        checks.push({ name: 'Event display initial', pass: rootEl.querySelector('[data-testid="event-display"]').textContent === 'Last event: (none)' });
+
+        // Simulate a click on increment
+        var incBtn = rootEl.querySelector('[data-testid="increment-btn"]');
+        if (incBtn) incBtn.click();
+
+        setTimeout(function() {
+          try {
+            var countText = rootEl.querySelector('[data-testid="count-display"]').textContent;
+            checks.push({ name: 'Count incremented to 1', pass: countText === 'Count: 1' });
+
+            var allPass = checks.every(function(c) { return c.pass; });
+            var summary = checks.map(function(c) { return (c.pass ? 'PASS' : 'FAIL') + ': ' + c.name; }).join(', ');
+            setStatus(allPass, summary);
+          } catch (err) {
+            setStatus(false, 'Post-click verify error: ' + err.message);
+          }
+        }, 100);
+
+      } catch (err) {
+        setStatus(false, 'Verification error: ' + err.message);
+      }
+    }, 100);
+
+  } catch (err) {
+    statusEl.innerHTML = '<div class="error-box">Error: ' + err.message + '\n' + (err.stack || '') + '</div>';
+    setStatus(false, 'Exception: ' + err.message);
+  }
+})();
+</script>
+</body>
+</html>

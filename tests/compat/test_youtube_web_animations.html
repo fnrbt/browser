@@ -1,0 +1,29 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>YouTube Web Animations Probe</title>
+</head>
+<body>
+  <div id="out">loading</div>
+  <script>
+    (function() {
+      var out = document.getElementById('out');
+      function set(msg) {
+        out.textContent = msg;
+        console.log(msg);
+      }
+      window.addEventListener('error', function(e) {
+        set('error:' + (e && e.message ? e.message : e));
+      });
+      window.addEventListener('load', function() {
+        set('load:' +
+          ' Animation=' + typeof Animation +
+          ' KeyframeEffect=' + typeof KeyframeEffect +
+          ' Element.prototype.animate=' + typeof Element.prototype.animate);
+      });
+    })();
+  </script>
+  <script src="https://www.youtube.com/s/desktop/c9b3ffed/jsbin/web-animations-next-lite.min.vflset/web-animations-next-lite.min.js"></script>
+</body>
+</html>

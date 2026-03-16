@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue grid debug</title>
+<style>
+.content-grid { display: flex; gap: 20px; }
+.main-content { flex: 2; }
+.sidebar { flex: 1; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div class="content-grid">
+    <div class="main-content">
+      <div>Main: <span v-for="o in orders">{{ o.name }} </span></div>
+    </div>
+    <div class="sidebar">
+      <div>Side: <span v-for="a in activities">{{ a.text }} </span></div>
+    </div>
+  </div>
+</div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+console.error = function() {
+  for (var i = 0; i < arguments.length; i++) {
+    if (arguments[i] && arguments[i].message) console.log("CE: " + arguments[i].message);
+  }
+};
+
+Vue.createApp({
+  data: function() {
+    return {
+      orders: [{ name: "Alice" }, { name: "Bob" }],
+      activities: [{ text: "EventA" }, { text: "EventB" }]
+    };
+  }
+}).mount("#app");
+var el = document.getElementById("app");
+console.log("TEXT: " + el.textContent);
+console.log("HTML: " + el.innerHTML);
+console.log("children: " + el.childNodes.length);
+for (var i = 0; i < el.childNodes.length; i++) {
+  var c = el.childNodes[i];
+  console.log("  [" + i + "] tag=" + (c.tagName||'text') + " text=" + (c.textContent||'').substring(0, 50));
+}
+console.log("DONE");
+</script>
+</body>
+</html>

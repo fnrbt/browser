@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset="utf-8">
+<script>
+(function () {
+  console.log("pre-array-only");
+  function inner(a, b, c) {
+    var arr = Array(arguments.length + 2);
+    return arr.length;
+  }
+  console.log("array-only=" + inner(1, 2, 3));
+  console.log("post-array-only");
+})();
+</script>

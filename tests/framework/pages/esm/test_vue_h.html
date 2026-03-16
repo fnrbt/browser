@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Vue h Test</title></head>
+<body>
+<div id="app"></div>
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3.5.30');
+  
+  // Test h function directly
+  var vnode = Vue.h('div', 'hello');
+  console.log("vnode: " + typeof vnode);
+  console.log("vnode.type: " + vnode.type);
+  console.log("vnode.children: " + vnode.children);
+  console.log("vnode.shapeFlag: " + vnode.shapeFlag);
+  
+  // Test createVNode with component
+  var compDef = { render: function() { return Vue.h('div', 'hi'); } };
+  var compVnode = Vue.createVNode(compDef);
+  console.log("comp vnode type: " + typeof compVnode.type);
+  console.log("comp vnode shapeFlag: " + compVnode.shapeFlag);
+  
+  // Try to render just an element (not a component)
+  var container = document.getElementById('app');
+  Vue.render(Vue.h('div', 'direct render'), container);
+  console.log("direct render: " + container.textContent);
+  
+  document.getElementById('app').textContent = 'PASS';
+} catch (e) {
+  console.log("ERROR: " + e.message);
+}
+</script>
+</body></html>

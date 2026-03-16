@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Vue 3 ESM - Diagnostic</title>
+</head>
+<body>
+<div id="status">PENDING</div>
+<div id="app"></div>
+<div id="error"></div>
+
+<script type="module">
+try {
+  console.log("DIAG: starting import");
+  var Vue = await import('https://esm.sh/vue@3');
+  console.log("DIAG: import done, version=" + Vue.version);
+  console.log("DIAG: createApp type=" + typeof Vue.createApp);
+  console.log("DIAG: ref type=" + typeof Vue.ref);
+  console.log("DIAG: h type=" + typeof Vue.h);
+
+  // Test 1: simple h() rendering (no component, no options API)
+  console.log("DIAG: testing h()");
+  var vnode = Vue.h('div', 'hello');
+  console.log("DIAG: h() returned type=" + typeof vnode);
+
+  // Test 2: render to container (element only)
+  console.log("DIAG: testing render with element");
+  var container = document.getElementById('app');
+  // Skip render for now, go straight to createApp
+
+  // Test 3: createApp with minimal component
+  console.log("DIAG: creating app");
+  var app = Vue.createApp({
+    render: function() {
+      return Vue.h('div', 'Hello Vue');
+    }
+  });
+  console.log("DIAG: app created, type=" + typeof app);
+  console.log("DIAG: app.mount type=" + typeof app.mount);
+
+  // Test 4: mount
+  console.log("DIAG: mounting...");
+  app.mount('#app');
+  console.log("DIAG: mounted!");
+
+  document.getElementById('status').textContent = 'PASS';
+} catch (e) {
+  console.log("DIAG ERROR: " + e.message);
+  console.log("DIAG STACK: " + (e.stack || 'no stack'));
+  document.getElementById('status').textContent = 'FAIL - ' + e.message;
+  document.getElementById('error').textContent = e.stack || e.message;
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue v-for Diag</title></head>
+<body>
+<div id="app">
+  <div v-for="item in items">{{ item }}</div>
+</div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+console.log("Vue " + Vue.version);
+
+// First check what Vue.compile produces for v-for
+try {
+  var compiled = Vue.compile("<div v-for='item in items'>{{ item }}</div>");
+  console.log("compile OK, render type=" + typeof compiled.render);
+  console.log("render src=" + compiled.render.toString().substring(0, 500));
+} catch(e) {
+  console.log("compile FAIL: " + e.message);
+}
+
+// Intercept console.error for better stack traces
+var origError = console.error;
+console.error = function() {
+  origError.apply(console, arguments);
+  for (var i = 0; i < arguments.length; i++) {
+    if (arguments[i] && arguments[i].stack) {
+      console.log("ERROR_STACK: " + arguments[i].stack.substring(0, 500));
+    }
+    if (typeof arguments[i] === 'string') {
+      console.log("ERROR_STR: " + arguments[i]);
+    }
+  }
+};
+
+// Now test the actual mount
+try {
+  var app = Vue.createApp({
+    data: function() {
+      return {
+        items: ["a", "b", "c"]
+      };
+    }
+  });
+  app.mount("#app");
+  var el = document.getElementById("app");
+  console.log("textContent=" + JSON.stringify(el.textContent));
+} catch(e) {
+  console.log("MOUNT FAIL: " + e.message);
+  console.log("stack: " + (e.stack || "").substring(0, 500));
+}
+console.log("DONE");
+</script>
+</body>
+</html>

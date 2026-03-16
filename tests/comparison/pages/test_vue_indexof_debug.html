@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue indexOf debug</title></head>
+<body>
+<div id="app"></div>
+
+<script>
+// Instrument indexOf to find issues
+var origIndexOf = String.prototype.indexOf;
+var compiling = false;
+String.prototype.indexOf = function(searchStr, fromIndex) {
+  var result = origIndexOf.call(this, searchStr, fromIndex);
+  if (compiling && typeof searchStr === 'string') {
+    // Log calls looking for {{ or key template markers
+    if (searchStr === '{{' || searchStr === '}}') {
+      var ctx = this.length > 80 ? this.substring(0, 80) + '...' : this.toString();
+      console.log("IO[" + searchStr + "] from=" + (fromIndex||0) + " len=" + this.length + " => " + result + " str=[" + ctx + "]");
+    }
+    // Log calls looking for < when near span
+    if (searchStr === '<' && this.length < 200 && this.indexOf('span') !== -1) {
+      //console.log("IO[<] from=" + (fromIndex||0) + " len=" + this.length + " => " + result);
+    }
+  }
+  return result;
+};
+</script>
+<script src="vue.global.prod.js"></script>
+<script>
+console.error = function() { for (var i=0;i<arguments.length;i++) if(arguments[i]&&arguments[i].message) console.log("CE:"+arguments[i].message); };
+
+var tmpl = '<div class="d1"><div class="d2"><div class="d3"><table><tbody><tr v-for="o in items"><td><span>{{ o.status }}</span></td></tr></tbody></table></div></div></div>';
+
+var OrigFunction = Function;
+var capturedCode = '';
+Function = function() {
+  var args = [];
+  for (var i = 0; i < arguments.length; i++) args.push(arguments[i]);
+  var body = args[args.length - 1];
+  if (body && body.indexOf && body.indexOf('_Vue') !== -1) capturedCode = body;
+  return OrigFunction.apply(this, args);
+};
+Function.prototype = OrigFunction.prototype;
+
+compiling = true;
+Vue.compile(tmpl);
+compiling = false;
+console.log("HAS_toDisplayString: " + (capturedCode.indexOf('toDisplayString') !== -1));
+</script>
+</body>
+</html>

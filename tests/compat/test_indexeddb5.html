@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html>
+<head><title>IDB Test 5</title></head>
+<body>
+<div id="out"></div>
+<script>
+var out = document.getElementById("out");
+function log(msg) {
+  var p = document.createElement("p");
+  p.textContent = msg;
+  out.appendChild(p);
+}
+
+log("a");
+try {
+  var s = $bc_ls_getItem("test_key");
+  log("b: ls=" + s);
+} catch (e) {
+  log("b ERR: " + e);
+}
+log("c");
+</script>
+</body>
+</html>

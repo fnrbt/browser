@@ -1,0 +1,16 @@
+<!doctype html>
+<meta charset="utf-8">
+<script>
+(function () {
+  console.log("pre-new-only");
+  function N() {
+    this.v = 1;
+  }
+  function inner() {
+    var obj = new N();
+    return obj.v;
+  }
+  console.log("new-only=" + inner());
+  console.log("post-new-only");
+})();
+</script>

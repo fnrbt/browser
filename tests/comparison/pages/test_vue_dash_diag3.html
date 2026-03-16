@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue Dashboard Diag3</title></head>
+<body>
+<div id="app">
+  <div v-for="item in items">{{ item.name }}</div>
+</div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+console.log("Vue " + Vue.version);
+try {
+  var app = Vue.createApp({
+    data: function() {
+      return {
+        items: [
+          { name: "Alice" },
+          { name: "Bob" },
+          { name: "Carol" }
+        ]
+      };
+    }
+  });
+  app.mount("#app");
+  var el = document.getElementById("app");
+  console.log("textContent=" + JSON.stringify(el.textContent));
+  console.log("childNodes=" + el.childNodes.length);
+  for (var i = 0; i < el.childNodes.length; i++) {
+    var c = el.childNodes[i];
+    console.log("  child[" + i + "] tag=" + (c.tagName || "text") + " text=" + JSON.stringify(c.textContent));
+  }
+} catch(e) {
+  console.log("FAIL: " + e.message);
+}
+console.log("DONE");
+</script>
+</body>
+</html>

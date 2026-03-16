@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Vue Zn Trace</title></head>
+<body>
+<div id="app"></div>
+<script>
+// Set __VUE_OPTIONS_API__ before import so the flag is true from the start
+globalThis.__VUE_OPTIONS_API__ = true;
+globalThis.__VUE_PROD_DEVTOOLS__ = false;
+</script>
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3.5.30');
+  var ssrUtils = Vue.ssrUtils;
+  
+  var compDef = { render: function() { return Vue.h('div', 'test'); } };
+  
+  var vnode = Vue.createVNode(compDef);
+  var instance = ssrUtils.createComponentInstance(vnode, null, null);
+  
+  // Let me manually trace what Zn does with this instance
+  // Zn(e): let t = e.type, {mixins:n, extends:r} = t
+  console.log("instance.type: " + typeof instance.type);
+  console.log("instance.type === compDef: " + (instance.type === compDef));
+  
+  var t = instance.type;
+  console.log("t.mixins: " + t.mixins);
+  console.log("t.extends: " + t.extends);
+  
+  // {mixins:o, optionsCache:s, config:{optionMergeStrategies:i}} = e.appContext
+  var ac = instance.appContext;
+  console.log("appContext: " + typeof ac);
+  console.log("appContext.mixins: " + typeof ac.mixins);
+  console.log("appContext.mixins.length: " + ac.mixins.length);
+  console.log("appContext.optionsCache: " + typeof ac.optionsCache);
+  console.log("appContext.config: " + typeof ac.config);
+  console.log("appContext.config.optionMergeStrategies: " + typeof ac.config.optionMergeStrategies);
+  
+  var o = ac.mixins;
+  var s = ac.optionsCache;
+  
+  // s.get(t) — does the cache have anything?
+  console.log("optionsCache.get(t): " + s.get(t));
+  
+  // !o.length && !n && !r => should be true for our simple component
+  console.log("!o.length: " + !o.length);
+  console.log("condition: " + (!o.length && !t.mixins && !t.extends));
+  
+  // So u should be set to t (the component type)
+  // Then Zn returns u which is t which is compDef
+  // Then ti(e) does: t = Zn(e), t.beforeCreate && Or(...)
+  // t.beforeCreate would be undefined (compDef has no beforeCreate)
+  // So that should be fine!
+  
+  // Let me try calling setupComponent now
+  try {
+    ssrUtils.setupComponent(instance);
+    console.log("setupComponent: OK");
+  } catch (e) {
+    console.log("setupComponent: ERROR - " + e.message);
+  }
+  
+} catch (e) {
+  console.log("OUTER ERROR: " + e.message);
+}
+</script>
+</body></html>

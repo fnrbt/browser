@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue Fragment debug</title></head>
+<body>
+<div id="app"></div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+console.log("Vue " + Vue.version);
+
+// Check Fragment
+console.log("Fragment: " + String(Vue.Fragment));
+console.log("Fragment typeof: " + typeof Vue.Fragment);
+
+// Check if Fragment === Symbol(v-fgt)
+console.log("is Symbol: " + (typeof Vue.Fragment === 'symbol'));
+
+// Check VNode type comparisons
+var vnode = Vue.h(Vue.Fragment, null, [Vue.h("div", null, "test")]);
+console.log("vnode type: " + String(vnode.type));
+console.log("vnode type === Fragment: " + (vnode.type === Vue.Fragment));
+console.log("vnode children: " + JSON.stringify(vnode.children).substring(0, 100));
+
+// Check Text type
+console.log("Text: " + String(Vue.Text));
+console.log("Text typeof: " + typeof Vue.Text);
+
+// Check Comment
+console.log("Comment: " + String(Vue.Comment));
+
+// Check the switch/case in the patch function
+// Vue's patch does: switch(type) { case Text: ... case Comment: ... case Static: ... case Fragment: ... }
+// This requires Symbol identity comparison
+
+// Test rendering h() directly
+try {
+  Vue.createApp({
+    render: function() {
+      return Vue.h("div", null, [
+        Vue.h("span", null, "hello"),
+        Vue.h("span", null, "world")
+      ]);
+    }
+  }).mount("#app");
+  console.log("h() render: " + document.getElementById("app").textContent);
+} catch(e) {
+  console.log("h() FAIL: " + e.message);
+}
+
+console.log("DONE");
+</script>
+</body>
+</html>

@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Vue 3 Global - Simple</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: sans-serif; padding: 20px; background: #f5f5f5; }
+h1 { color: #333; margin-bottom: 10px; }
+h2 { color: #42b883; margin-bottom: 8px; }
+p { color: #555; margin-bottom: 8px; }
+.status { font-weight: bold; font-size: 18px; margin-top: 20px; padding: 10px; border-radius: 4px; }
+.ok { background: #d4edda; color: #155724; }
+.fail { background: #f8d7da; color: #721c24; }
+.error-box { background: #f8d7da; color: #721c24; padding: 10px; margin: 10px 0; border-radius: 4px; white-space: pre-wrap; }
+.section { background: white; padding: 12px; margin: 8px 0; border-radius: 4px; border: 1px solid #ddd; }
+.highlight { color: #42b883; font-weight: bold; }
+.bound-class { color: #e74c3c; font-style: italic; }
+</style>
+</head>
+<body>
+<h1>Vue 3 Global - Simple Test</h1>
+
+<div id="app">
+  <div class="section">
+    <h2>Template Rendering</h2>
+    <p data-testid="greeting">{{ greeting }}</p>
+    <p data-testid="message">{{ message }}</p>
+  </div>
+
+  <div class="section">
+    <h2>Interpolation</h2>
+    <p data-testid="computed-text">{{ firstName + ' ' + lastName }}</p>
+    <p data-testid="math-result">2 + 3 = {{ 2 + 3 }}</p>
+    <p data-testid="ternary">{{ isActive ? 'Active' : 'Inactive' }}</p>
+    <p data-testid="method-call">Reversed: {{ reverseString(greeting) }}</p>
+  </div>
+
+  <div class="section">
+    <h2>v-bind</h2>
+    <p v-bind:class="dynamicClass" data-testid="bound-class">This has a dynamic class</p>
+    <p v-bind:title="tooltipText" data-testid="bound-title">Hover for tooltip</p>
+    <a v-bind:href="linkUrl" data-testid="bound-href">Dynamic link</a>
+    <p v-bind:style="dynamicStyle" data-testid="bound-style">Styled text</p>
+  </div>
+</div>
+
+<div id="status"></div>
+
+<script src="https://unpkg.com/vue@3.4.21/dist/vue.global.prod.js"></script>
+<script>
+(function() {
+  var checks = [];
+  var statusEl = document.getElementById('status');
+
+  function setStatus(ok, msg) {
+    statusEl.innerHTML = '<div class="status ' + (ok ? 'ok' : 'fail') + '">Status: ' + (ok ? 'OK' : 'FAIL') + ' - ' + msg + '</div>';
+  }
+
+  try {
+    checks.push({ name: 'Vue loaded', pass: typeof Vue !== 'undefined' });
+
+    var app = Vue.createApp({
+      data: function() {
+        return {
+          greeting: 'Hello from Vue 3!',
+          message: 'This page uses Vue 3 global build.',
+          firstName: 'John',
+          lastName: 'Doe',
+          isActive: true,
+          dynamicClass: 'highlight',
+          tooltipText: 'This is a tooltip from v-bind',
+          linkUrl: 'https://vuejs.org',
+          dynamicStyle: { color: '#42b883', fontWeight: 'bold', fontSize: '16px' }
+        };
+      },
+      methods: {
+        reverseString: function(str) {
+          return str.split('').reverse().join('');
+        }
+      }
+    });
+
+    app.mount('#app');
+
+    // Verify rendering
+    setTimeout(function() {
+      try {
+        var appEl = document.getElementById('app');
+
+        var greetingEl = appEl.querySelector('[data-testid="greeting"]');
+        checks.push({ name: 'Greeting rendered', pass: greetingEl && greetingEl.textContent === 'Hello from Vue 3!' });
+
+        var messageEl = appEl.querySelector('[data-testid="message"]');
+        checks.push({ name: 'Message rendered', pass: messageEl && messageEl.textContent === 'This page uses Vue 3 global build.' });
+
+        var computedEl = appEl.querySelector('[data-testid="computed-text"]');
+        checks.push({ name: 'Interpolation concat', pass: computedEl && computedEl.textContent === 'John Doe' });
+
+        var mathEl = appEl.querySelector('[data-testid="math-result"]');
+        checks.push({ name: 'Math interpolation', pass: mathEl && mathEl.textContent === '2 + 3 = 5' });
+
+        var ternaryEl = appEl.querySelector('[data-testid="ternary"]');
+        checks.push({ name: 'Ternary interpolation', pass: ternaryEl && ternaryEl.textContent === 'Active' });
+
+        var reverseEl = appEl.querySelector('[data-testid="method-call"]');
+        checks.push({ name: 'Method call in template', pass: reverseEl && reverseEl.textContent === 'Reversed: !3 euV morf olleH' });
+
+        var boundClassEl = appEl.querySelector('[data-testid="bound-class"]');
+        checks.push({ name: 'v-bind:class applied', pass: boundClassEl && boundClassEl.className.indexOf('highlight') !== -1 });
+
+        var boundTitleEl = appEl.querySelector('[data-testid="bound-title"]');
+        checks.push({ name: 'v-bind:title applied', pass: boundTitleEl && boundTitleEl.getAttribute('title') === 'This is a tooltip from v-bind' });
+
+        var boundHrefEl = appEl.querySelector('[data-testid="bound-href"]');
+        checks.push({ name: 'v-bind:href applied', pass: boundHrefEl && boundHrefEl.getAttribute('href') === 'https://vuejs.org' });
+
+        var allPass = checks.every(function(c) { return c.pass; });
+        var failed = checks.filter(function(c) { return !c.pass; });
+        var summary = 'Passed ' + (checks.length - failed.length) + '/' + checks.length;
+        if (failed.length > 0) {
+          summary += ' | Failed: ' + failed.map(function(c) { return c.name; }).join(', ');
+        }
+        setStatus(allPass, summary);
+      } catch (err) {
+        setStatus(false, 'Verification error: ' + err.message);
+      }
+    }, 200);
+
+  } catch (err) {
+    statusEl.innerHTML = '<div class="error-box">Error: ' + err.message + '\n' + (err.stack || '') + '</div>';
+    setStatus(false, 'Exception: ' + err.message);
+  }
+})();
+</script>
+</body>
+</html>

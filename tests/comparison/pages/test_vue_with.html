@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue with statement</title></head>
+<body>
+<div id="app1"></div>
+<div id="app2"></div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+console.log("Vue " + Vue.version);
+
+console.error = function() {
+  for (var i = 0; i < arguments.length; i++) {
+    if (arguments[i] && arguments[i].message) console.log("CE: " + arguments[i].message);
+  }
+};
+
+// Test 1: Compiled render with `with` - simple binding (this works)
+try {
+  var render1 = new Function("Vue", "return function render(_ctx, _cache) { with (_ctx) { var _toDisplayString = Vue.toDisplayString; var _openBlock = Vue.openBlock; var _createElementBlock = Vue.createElementBlock; return (_openBlock(), _createElementBlock('div', null, _toDisplayString(msg), 1)) } }")(Vue);
+  Vue.createApp({
+    render: render1,
+    data: function() { return { msg: "hello" }; }
+  }).mount("#app1");
+  console.log("T1: " + document.getElementById("app1").textContent);
+} catch(e) { console.log("T1 FAIL: " + e.message); }
+
+// Test 2: Compiled render with `with` - v-for
+try {
+  var render2 = new Function("Vue", "return function render(_ctx, _cache) { with (_ctx) { var _renderList = Vue.renderList; var _Fragment = Vue.Fragment; var _openBlock = Vue.openBlock; var _createElementBlock = Vue.createElementBlock; var _toDisplayString = Vue.toDisplayString; return (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(items, function(item) { return (_openBlock(), _createElementBlock('div', null, _toDisplayString(item), 1)) }), 256)) } }")(Vue);
+  Vue.createApp({
+    render: render2,
+    data: function() { return { items: ["X","Y","Z"] }; }
+  }).mount("#app2");
+  console.log("T2: " + document.getElementById("app2").textContent);
+} catch(e) { console.log("T2 FAIL: " + e.message); }
+
+console.log("DONE");
+</script>
+</body>
+</html>

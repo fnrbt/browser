@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html><body>
+<div id="root">Loading...</div>
+<div id="status"></div>
+<script>
+var s = document.getElementById("status");
+var m = [];
+function l(msg) { m.push(msg); s.textContent = m.join(" | "); }
+
+// APIs React uses internally
+l("CC=" + typeof document.createComment);
+l("CDF=" + typeof document.createDocumentFragment);
+l("CTN=" + typeof document.createTextNode);
+l("CE=" + typeof document.createElement);
+
+// Try createComment
+try {
+    var comment = document.createComment("react-text");
+    l("comment=" + comment);
+    l("commentNT=" + (comment ? comment.nodeType : "null"));
+} catch(e) {
+    l("commentERR=" + e.message);
+}
+
+// Try createDocumentFragment
+try {
+    var frag = document.createDocumentFragment();
+    l("frag=" + frag);
+    l("fragNT=" + (frag ? frag.nodeType : "null"));
+} catch(e) {
+    l("fragERR=" + e.message);
+}
+
+// Check event listener support
+var root = document.getElementById("root");
+l("aEL=" + typeof root.addEventListener);
+
+// Check compareDocumentPosition (React uses this)
+l("cDP=" + typeof root.compareDocumentPosition);
+
+// Check contains
+l("contains=" + typeof root.contains);
+
+// Check parentNode
+l("pN=" + typeof root.parentNode);
+l("pN.nn=" + (root.parentNode ? root.parentNode.nodeName : "null"));
+
+// Check childNodes
+l("cN=" + typeof root.childNodes);
+try {
+    var cn = root.childNodes;
+    l("cN.length=" + cn.length);
+} catch(e) {
+    l("cNERR=" + e.message);
+}
+
+// Check hasOwnProperty behavior on DOM nodes (React checks this)
+l("hOP=" + typeof root.hasOwnProperty);
+</script>
+</body></html>

@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html>
+<head><title>IDB Test 6</title></head>
+<body>
+<div id="out"></div>
+<script>
+var out = document.getElementById("out");
+function log(msg) {
+  var p = document.createElement("p");
+  p.textContent = msg;
+  out.appendChild(p);
+}
+
+log("a");
+try {
+  // Call localStorage which works fine
+  $bc_ls_setItem("idb_test_key", "hello_from_idb");
+  var v = $bc_ls_getItem("idb_test_key");
+  log("b: ls=" + v);
+} catch (e) {
+  log("b ERR: " + e);
+}
+
+try {
+  log("c: calling open via wrapper");
+  var req = indexedDB.open("test6", 1);
+  log("d: req type=" + typeof req);
+  log("e: req.readyState=" + req.readyState);
+} catch (e) {
+  log("c ERR: " + e);
+}
+log("f: done");
+</script>
+</body>
+</html>

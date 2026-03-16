@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue compile diag</title></head>
+<body>
+<script src="vue.global.prod.js"></script>
+<script>
+console.log("Vue " + Vue.version);
+
+// Simulate what Vue.compile does internally
+// Vue.compile generates code then does: new Function(code)()
+// Let's see if we can manually do the same
+
+// Step 1: Get the code from compile
+var result = Vue.compile("<div>{{ msg }}</div>");
+console.log("compile result keys: " + Object.keys(result).join(", "));
+console.log("render type: " + typeof result.render);
+console.log("staticRenderFns: " + typeof result.staticRenderFns);
+
+// Step 2: Try a simple v-for compile
+var result2 = Vue.compile("<div v-for='x in xs'>{{x}}</div>");
+console.log("v-for compile keys: " + Object.keys(result2).join(", "));
+console.log("v-for render type: " + typeof result2.render);
+
+// Step 3: Test manually creating the generated function
+var code = "(function() { const _Vue = Vue; return function render(_ctx, _cache) { with (_ctx) { return 'hello' } } })";
+var fn = new Function(code);
+console.log("manual fn type: " + typeof fn);
+var fnResult = fn();
+console.log("manual fn() type: " + typeof fnResult);
+console.log("manual fn() value: " + fnResult);
+
+// The issue might be that fn() returns the IIFE (a function), not its result
+// because the body is (function(){...}) without the trailing ()
+// Let's test:
+var fn2 = new Function("return " + code + "()");
+console.log("manual fn2() type: " + typeof fn2());
+if (typeof fn2() === 'function') {
+  console.log("fn2()() = " + fn2()());
+}
+
+console.log("DONE");
+</script>
+</body>
+</html>

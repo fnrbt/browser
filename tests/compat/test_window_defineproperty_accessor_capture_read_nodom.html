@@ -1,0 +1,19 @@
+<!doctype html>
+<html>
+<body>
+<script>
+var origPolymer = window["Polymer"];
+Object.defineProperty(window, "Polymer", {
+  set: function(p) {
+    origPolymer = p;
+  },
+  get: function() {
+    return origPolymer;
+  },
+  configurable: true,
+  enumerable: true
+});
+var y = window.Polymer;
+</script>
+</body>
+</html>

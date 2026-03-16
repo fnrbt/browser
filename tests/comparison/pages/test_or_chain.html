@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html>
+<head><title>OR chain test</title></head>
+<body>
+<script>
+// Reproduce the exact pattern from stateText
+var obj = {
+  inVPre: false,
+  delimiterOpen: new Uint8Array([123, 123]),
+  state: 1,
+  delimiterIndex: -1,
+  index: 0
+};
+
+obj.stateInterpolationOpen = function(e) {
+  console.log("  interpOpen called with e=" + e);
+};
+
+obj.stateText = function(e) {
+  60===e
+    ? console.log("  lt branch")
+    : this.inVPre||e!==this.delimiterOpen[0]||(this.state=2,this.delimiterIndex=0,this.stateInterpolationOpen(e));
+};
+
+// Test 1: simple call
+console.log("TEST1:");
+obj.state = 1;
+obj.stateText(123);
+console.log("  state after: " + obj.state);
+
+// Test 2: call in a loop
+console.log("TEST2:");
+obj.state = 1;
+for (var i = 0; i < 5; i++) {
+  obj.stateText(123);
+  console.log("  loop " + i + " state: " + obj.state);
+  if (obj.state === 2) break;
+}
+
+// Test 3: call from a switch
+console.log("TEST3:");
+obj.state = 1;
+switch (obj.state) {
+  case 1: obj.stateText(123); break;
+}
+console.log("  state after switch: " + obj.state);
+
+// Test 4: simulate the parse loop more closely
+console.log("TEST4:");
+function Tokenizer() {
+  this.inVPre = false;
+  this.delimiterOpen = new Uint8Array([123, 123]);
+  this.state = 1;
+  this.delimiterIndex = -1;
+  this.index = 0;
+  this.buffer = "";
+}
+Tokenizer.prototype.stateInterpolationOpen = function(e) {};
+Tokenizer.prototype.stateText = function(e) {
+  60===e
+    ? (console.log("    lt"))
+    : this.inVPre||e!==this.delimiterOpen[0]||(this.state=2,this.delimiterIndex=0,this.stateInterpolationOpen(e));
+};
+
+var tok = new Tokenizer();
+tok.buffer = "x{";
+tok.index = 0;
+for (; tok.index < tok.buffer.length; ) {
+  var e = tok.buffer.charCodeAt(tok.index);
+  switch (tok.state) {
+    case 1: tok.stateText(e); break;
+  }
+  tok.index++;
+}
+console.log("  final state: " + tok.state);
+
+// Test 5: longer buffer simulating the actual template
+console.log("TEST5:");
+var tok2 = new Tokenizer();
+var tmpl = '<div class="d1"><div class="d2"><div class="d3"><table><tbody><tr><td><span>{{ test }}</span></td></tr></tbody></table></div></div></div>';
+tok2.buffer = tmpl;
+tok2.index = 0;
+for (; tok2.index < tok2.buffer.length; ) {
+  var e = tok2.buffer.charCodeAt(tok2.index);
+  if (123 === e) {
+    console.log("  { at " + tok2.index + " state=" + tok2.state);
+  }
+  switch (tok2.state) {
+    case 1: tok2.stateText(e); break;
+  }
+  if (123 === e) {
+    console.log("  after stateText state=" + tok2.state);
+  }
+  tok2.index++;
+}
+console.log("  final state: " + tok2.state);
+</script>
+</body>
+</html>

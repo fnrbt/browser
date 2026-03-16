@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html>
+<body>
+<pre id="out"></pre>
+<script>
+var out = document.getElementById("out");
+function log(msg) {
+  out.textContent += msg + "\n";
+  console.log("WAP:" + msg);
+}
+log("before typeof window=" + typeof window);
+log("before typeof document=" + typeof document);
+log("before typeof window.document=" + typeof window.document);
+log("before typeof window.querySelector=" + typeof window.querySelector);
+window.__new_prop_test = { ok: 1 };
+log("after typeof window=" + typeof window);
+log("after typeof document=" + typeof document);
+log("after typeof window.document=" + typeof window.document);
+log("after typeof window.__new_prop_test=" + typeof window.__new_prop_test);
+</script>
+</body>
+</html>

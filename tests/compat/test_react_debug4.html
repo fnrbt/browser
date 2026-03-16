@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html>
+<head><title>React Debug 4</title></head>
+<body>
+<div id="root">Loading...</div>
+<div id="status"></div>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script>
+var status = document.getElementById("status");
+var msgs = [];
+function log(msg) { msgs.push(msg); status.textContent = msgs.join(" | "); }
+
+// Intercept property access on rootEl to see what React reads
+var rootEl = document.getElementById("root");
+var accessLog = [];
+var origGet = {};
+
+// Track property reads on the root element
+var handler = {
+    get: function(target, prop) {
+        if (typeof prop === "string" && prop !== "__h" && prop !== "toString" && prop !== "valueOf" && prop !== "Symbol(Symbol.toPrimitive)") {
+            accessLog.push(prop);
+            if (accessLog.length > 100) accessLog.shift();
+        }
+        var val = target[prop];
+        if (typeof val === "function") {
+            return function() { return val.apply(target, arguments); };
+        }
+        return val;
+    },
+    set: function(target, prop, value) {
+        accessLog.push("SET:" + prop);
+        target[prop] = value;
+        return true;
+    }
+};
+
+var proxyRoot = new Proxy(rootEl, handler);
+
+try {
+    log("v=" + React.version);
+    ReactDOM.render(React.createElement("span", null, "hi"), proxyRoot);
+    log("OK");
+} catch(err) {
+    // Show last 30 property accesses before error
+    var last = accessLog.slice(-30).join(",");
+    log("ERR:" + err.message);
+    log("last30:" + last);
+}
+</script>
+</body>
+</html>

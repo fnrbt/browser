@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html>
+<head><title>Symbol computed property test</title></head>
+<body>
+<script>
+// Test 1: Symbol as computed property key in object literal
+var s1 = Symbol("key1");
+var s2 = Symbol("key2");
+var obj = { [s1]: "val1", [s2]: "val2" };
+console.log("T1: obj[s1]=" + obj[s1] + " obj[s2]=" + obj[s2]);
+
+// Test 2: More complex pattern matching Vue's usage
+var vu = Symbol("");
+var yu = Symbol("");
+var bu = Symbol("");
+var _u = Symbol("");
+var Eu = {[vu]:"vModelRadio",[yu]:"vModelCheckbox",[bu]:"vModelText",[_u]:"vModelSelect"};
+console.log("T2: Eu[bu]=" + Eu[bu] + " Eu[_u]=" + Eu[_u]);
+
+// Test 3: Check all keys
+var keys = Object.getOwnPropertySymbols ? Object.getOwnPropertySymbols(Eu) : [];
+console.log("T3: symbol keys=" + keys.length);
+
+// Test 4: Iterate
+for (var k in Eu) {
+  console.log("T4 for-in key: " + k + "=" + Eu[k]);
+}
+
+// Test 5: Check with typeof
+console.log("T5: typeof Eu[bu]=" + typeof Eu[bu]);
+console.log("T5: typeof bu=" + typeof bu);
+console.log("T5: bu.toString()=" + bu.toString());
+</script>
+</body>
+</html>

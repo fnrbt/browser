@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Preact 10 UMD - Simple</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: sans-serif; padding: 20px; background: #f5f5f5; }
+h1 { color: #333; margin-bottom: 10px; }
+h2 { color: #673ab8; margin-bottom: 8px; }
+p { color: #555; margin-bottom: 8px; }
+ul { margin-left: 20px; margin-bottom: 12px; }
+li { margin-bottom: 4px; }
+.status { font-weight: bold; font-size: 18px; margin-top: 20px; padding: 10px; border-radius: 4px; }
+.ok { background: #d4edda; color: #155724; }
+.fail { background: #f8d7da; color: #721c24; }
+.error-box { background: #f8d7da; color: #721c24; padding: 10px; margin: 10px 0; border-radius: 4px; white-space: pre-wrap; }
+.section { background: white; padding: 12px; margin: 8px 0; border-radius: 4px; border: 1px solid #ddd; }
+.card { border: 1px solid #673ab8; border-radius: 8px; padding: 12px; margin: 8px 0; }
+.card-title { color: #673ab8; font-weight: bold; margin-bottom: 4px; }
+</style>
+</head>
+<body>
+<h1>Preact 10 UMD - Simple Test</h1>
+<div id="root"></div>
+<div id="status"></div>
+
+<script src="https://unpkg.com/preact@10/dist/preact.umd.js"></script>
+<script>
+(function() {
+  var checks = [];
+  var statusEl = document.getElementById('status');
+
+  function setStatus(ok, msg) {
+    statusEl.innerHTML = '<div class="status ' + (ok ? 'ok' : 'fail') + '">Status: ' + (ok ? 'OK' : 'FAIL') + ' - ' + msg + '</div>';
+  }
+
+  try {
+    var h = preact.h;
+    var render = preact.render;
+
+    checks.push({ name: 'Preact loaded', pass: typeof preact !== 'undefined' });
+    checks.push({ name: 'preact.h exists', pass: typeof h === 'function' });
+    checks.push({ name: 'preact.render exists', pass: typeof render === 'function' });
+
+    // Basic component
+    function Greeting(props) {
+      return h('div', { 'data-testid': 'greeting' },
+        h('h2', null, 'Hello from Preact!'),
+        h('p', null, 'Welcome, ' + props.name + '!')
+      );
+    }
+
+    // Card component
+    function Card(props) {
+      return h('div', { class: 'card', 'data-testid': 'card-' + props.id },
+        h('div', { class: 'card-title' }, props.title),
+        h('p', null, props.description)
+      );
+    }
+
+    // List component
+    function ItemList(props) {
+      return h('div', { 'data-testid': 'item-list' },
+        h('h2', null, 'Item List'),
+        h('ul', null,
+          props.items.map(function(item, i) {
+            return h('li', { key: i, 'data-testid': 'list-item' }, item);
+          })
+        ),
+        h('p', null, 'Total: ' + props.items.length + ' items')
+      );
+    }
+
+    // App using h() composition
+    function App() {
+      return h('div', null,
+        h('div', { class: 'section' },
+          h(Greeting, { name: 'Developer' })
+        ),
+        h('div', { class: 'section' },
+          h('h2', null, 'Cards'),
+          h(Card, { id: '1', title: 'First Card', description: 'This is the first card component.' }),
+          h(Card, { id: '2', title: 'Second Card', description: 'This is the second card component.' }),
+          h(Card, { id: '3', title: 'Third Card', description: 'This is the third card component.' })
+        ),
+        h('div', { class: 'section' },
+          h(ItemList, { items: ['Alpha', 'Bravo', 'Charlie', 'Delta', 'Echo'] })
+        )
+      );
+    }
+
+    var rootEl = document.getElementById('root');
+    render(h(App, null), rootEl);
+
+    // Verify
+    setTimeout(function() {
+      try {
+        var greetingEl = rootEl.querySelector('[data-testid="greeting"]');
+        checks.push({ name: 'Greeting rendered', pass: !!greetingEl });
+        checks.push({ name: 'Greeting has h2', pass: greetingEl && greetingEl.querySelector('h2').textContent === 'Hello from Preact!' });
+        checks.push({ name: 'Greeting has name', pass: greetingEl && greetingEl.textContent.indexOf('Developer') !== -1 });
+
+        checks.push({ name: 'Card 1 rendered', pass: !!rootEl.querySelector('[data-testid="card-1"]') });
+        checks.push({ name: 'Card 2 rendered', pass: !!rootEl.querySelector('[data-testid="card-2"]') });
+        checks.push({ name: 'Card 3 rendered', pass: !!rootEl.querySelector('[data-testid="card-3"]') });
+
+        var card1 = rootEl.querySelector('[data-testid="card-1"]');
+        checks.push({ name: 'Card 1 title', pass: card1 && card1.textContent.indexOf('First Card') !== -1 });
+
+        var itemList = rootEl.querySelector('[data-testid="item-list"]');
+        checks.push({ name: 'Item list rendered', pass: !!itemList });
+        var listItems = rootEl.querySelectorAll('[data-testid="list-item"]');
+        checks.push({ name: 'List has 5 items', pass: listItems.length === 5 });
+        checks.push({ name: 'First item is Alpha', pass: listItems[0] && listItems[0].textContent === 'Alpha' });
+        checks.push({ name: 'Last item is Echo', pass: listItems[4] && listItems[4].textContent === 'Echo' });
+
+        var allPass = checks.every(function(c) { return c.pass; });
+        var failed = checks.filter(function(c) { return !c.pass; });
+        var summary = 'Passed ' + (checks.length - failed.length) + '/' + checks.length;
+        if (failed.length > 0) {
+          summary += ' | Failed: ' + failed.map(function(c) { return c.name; }).join(', ');
+        }
+        setStatus(allPass, summary);
+      } catch (err) {
+        setStatus(false, 'Verification error: ' + err.message);
+      }
+    }, 100);
+
+  } catch (err) {
+    statusEl.innerHTML = '<div class="error-box">Error: ' + err.message + '\n' + (err.stack || '') + '</div>';
+    setStatus(false, 'Exception: ' + err.message);
+  }
+})();
+</script>
+</body>
+</html>

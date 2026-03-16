@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html>
+<head><title>new Function return test</title></head>
+<body>
+<script>
+// Test 1: new Function that returns a value
+var f1 = new Function("return 42");
+console.log("test1: " + f1()); // should be 42
+
+// Test 2: new Function that returns a function
+var f2 = new Function("return function() { return 99; }");
+console.log("test2 type: " + typeof f2()); // should be "function"
+var inner = f2();
+console.log("test2 call: " + inner()); // should be 99
+
+// Test 3: IIFE pattern like Vue uses
+var f3 = new Function("return (function() { return function render() { return 'hello'; } })()");
+var r = f3();
+console.log("test3 type: " + typeof r); // should be "function"
+console.log("test3 call: " + (r ? r() : "UNDEFINED"));
+
+// Test 4: Vue-like pattern with const
+var f4 = new Function("Vue", "(function() { const _Vue = Vue; return function render() { return _Vue.version; } })()");
+// Note: Vue compile does new Function(code)() not new Function("Vue", code)
+
+// Test 5: Simple function returning a function (no IIFE)
+var f5 = new Function("return function inner() { return 123; }");
+console.log("test5 type: " + typeof f5()); // should be "function"
+console.log("test5 call: " + f5()());
+
+// Test 6: Comma expression (Vue pattern)
+var f6 = new Function("return (1, 2, 3)");
+console.log("test6: " + f6()); // should be 3
+
+console.log("DONE");
+</script>
+</body>
+</html>

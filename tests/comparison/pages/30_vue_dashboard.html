@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>Vue Dashboard</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: Arial, sans-serif; background: #f5f5f5; color: #333; }
+
+.header {
+  background: #2c3e50; color: white; padding: 12px 20px;
+  display: flex; justify-content: space-between; align-items: center;
+}
+.header h1 { font-size: 20px; }
+
+.container { max-width: 1200px; margin: 0 auto; padding: 20px; }
+
+.stats-row { display: flex; gap: 16px; margin-bottom: 20px; }
+.stat-card {
+  flex: 1; background: white; border-radius: 8px; padding: 16px;
+  box-shadow: 0 1px 3px rgba(0,0,0,0.12);
+}
+.stat-card .label { font-size: 12px; color: #666; text-transform: uppercase; }
+.stat-card .value { font-size: 28px; font-weight: bold; margin-top: 4px; }
+.change-up { font-size: 12px; margin-top: 4px; color: #27ae60; }
+.change-down { font-size: 12px; margin-top: 4px; color: #e74c3c; }
+
+.content-grid { display: flex; gap: 20px; }
+.main-content { flex: 2; }
+.sidebar { flex: 1; }
+
+.panel {
+  background: white; border-radius: 8px; padding: 16px;
+  box-shadow: 0 1px 3px rgba(0,0,0,0.12); margin-bottom: 20px;
+}
+.panel h2 { font-size: 16px; margin-bottom: 12px; border-bottom: 1px solid #eee; padding-bottom: 8px; }
+
+table { width: 100%; border-collapse: collapse; }
+th, td { text-align: left; padding: 8px 12px; border-bottom: 1px solid #eee; }
+th { background: #f8f9fa; font-size: 12px; text-transform: uppercase; color: #666; }
+td { font-size: 14px; }
+
+.badge-success { display: inline-block; padding: 2px 8px; border-radius: 12px; font-size: 11px; background: #d4edda; color: #155724; }
+.badge-warning { display: inline-block; padding: 2px 8px; border-radius: 12px; font-size: 11px; background: #fff3cd; color: #856404; }
+.badge-danger { display: inline-block; padding: 2px 8px; border-radius: 12px; font-size: 11px; background: #f8d7da; color: #721c24; }
+
+.progress-bar { height: 6px; background: #eee; border-radius: 3px; margin-top: 4px; }
+.progress-bar .fill { height: 100%; border-radius: 3px; }
+
+.activity-item { display: flex; align-items: center; padding: 8px 0; border-bottom: 1px solid #f0f0f0; }
+.activity-dot { width: 8px; height: 8px; border-radius: 50%; margin-right: 12px; }
+.activity-text { font-size: 13px; }
+.activity-time { font-size: 11px; color: #999; margin-left: auto; }
+</style>
+</head>
+<body>
+
+<div id="app">
+  <div class="header">
+    <h1>Dashboard</h1>
+    <span>Welcome, {{ user.name }}</span>
+  </div>
+
+  <div class="container">
+    <div class="stats-row">
+      <div class="stat-card" v-for="stat in stats">
+        <div class="label">{{ stat.label }}</div>
+        <div class="value">{{ stat.value }}</div>
+        <div v-bind:class="stat.trend > 0 ? 'change-up' : 'change-down'">
+          {{ stat.trend > 0 ? '+' : '' }}{{ stat.trend }}%
+        </div>
+      </div>
+    </div>
+
+    <div class="content-grid">
+      <div class="main-content">
+        <div class="panel">
+          <h2>Recent Orders</h2>
+          <table>
+            <thead>
+              <tr><th>Order</th><th>Customer</th><th>Amount</th><th>Status</th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="order in orders">
+                <td>#{{ order.id }}</td>
+                <td>{{ order.customer }}</td>
+                <td>${{ order.amount }}</td>
+                <td><span v-bind:class="'badge-' + order.statusClass">{{ order.status }}</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="panel">
+          <h2>Project Progress</h2>
+          <div v-for="project in projects" style="margin-bottom: 12px;">
+            <div style="display: flex; justify-content: space-between; font-size: 13px;">
+              <span>{{ project.name }}</span>
+              <span>{{ project.progress }}%</span>
+            </div>
+            <div class="progress-bar">
+              <div class="fill" v-bind:style="{ width: project.progress + '%', background: project.color }"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="sidebar">
+        <div class="panel">
+          <h2>Recent Activity</h2>
+          <div class="activity-item" v-for="item in activities">
+            <div class="activity-dot" v-bind:style="{ background: item.color }"></div>
+            <span class="activity-text">{{ item.text }}</span>
+            <span class="activity-time">{{ item.time }}</span>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h2>Quick Stats</h2>
+          <div v-for="qs in quickStats" style="display: flex; justify-content: space-between; padding: 6px 0; border-bottom: 1px solid #f0f0f0;">
+            <span style="font-size: 13px; color: #666;">{{ qs.label }}</span>
+            <span style="font-size: 13px; font-weight: bold;">{{ qs.value }}</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+Vue.createApp({
+  data: function() {
+    return {
+      user: { name: "Admin" },
+      stats: [
+        { label: "Revenue", value: "$48,250", trend: 12.5 },
+        { label: "Orders", value: "1,284", trend: 8.3 },
+        { label: "Customers", value: "856", trend: -2.1 },
+        { label: "Avg Order", value: "$37.58", trend: 5.7 }
+      ],
+      orders: [
+        { id: 1042, customer: "Alice Johnson", amount: "125.00", status: "Completed", statusClass: "success" },
+        { id: 1041, customer: "Bob Smith", amount: "89.50", status: "Pending", statusClass: "warning" },
+        { id: 1040, customer: "Carol White", amount: "245.00", status: "Completed", statusClass: "success" },
+        { id: 1039, customer: "David Brown", amount: "67.25", status: "Cancelled", statusClass: "danger" },
+        { id: 1038, customer: "Eve Davis", amount: "312.00", status: "Completed", statusClass: "success" },
+        { id: 1037, customer: "Frank Miller", amount: "178.50", status: "Pending", statusClass: "warning" }
+      ],
+      projects: [
+        { name: "Website Redesign", progress: 75, color: "#3498db" },
+        { name: "Mobile App", progress: 45, color: "#2ecc71" },
+        { name: "API Integration", progress: 90, color: "#e67e22" },
+        { name: "Database Migration", progress: 30, color: "#9b59b6" }
+      ],
+      activities: [
+        { text: "New order placed", color: "#3498db", time: "2m ago" },
+        { text: "Payment received", color: "#2ecc71", time: "15m ago" },
+        { text: "User registered", color: "#9b59b6", time: "1h ago" },
+        { text: "Server alert", color: "#e74c3c", time: "2h ago" },
+        { text: "Report generated", color: "#f39c12", time: "3h ago" }
+      ],
+      quickStats: [
+        { label: "Active Users", value: "2,451" },
+        { label: "Server Load", value: "67%" },
+        { label: "Uptime", value: "99.9%" },
+        { label: "Response Time", value: "124ms" },
+        { label: "Error Rate", value: "0.3%" }
+      ]
+    };
+  }
+}).mount("#app");
+console.log("Vue Dashboard mounted");
+</script>
+</body>
+</html>

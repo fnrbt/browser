@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>React Dashboard</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: sans-serif; background: #f0f2f5; color: #333; }
+
+.header {
+    background: #1a73e8;
+    color: white;
+    padding: 12px 24px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+}
+.header h1 { font-size: 20px; }
+.header .nav { display: flex; gap: 16px; }
+.header .nav a { color: rgba(255,255,255,0.8); text-decoration: none; font-size: 14px; }
+
+.container {
+    max-width: 1200px;
+    margin: 0 auto;
+    padding: 24px;
+}
+
+.stats-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 16px;
+    margin-bottom: 24px;
+}
+
+.stat-card {
+    background: white;
+    border-radius: 8px;
+    padding: 20px;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.1);
+}
+.stat-card .label { font-size: 12px; color: #666; text-transform: uppercase; letter-spacing: 1px; }
+.stat-card .value { font-size: 28px; font-weight: bold; margin: 8px 0 4px; }
+.stat-card .change { font-size: 13px; }
+.stat-card .change.up { color: #0d9f6e; }
+.stat-card .change.down { color: #e02424; }
+
+.main-grid {
+    display: grid;
+    grid-template-columns: 2fr 1fr;
+    gap: 24px;
+}
+
+.card {
+    background: white;
+    border-radius: 8px;
+    box-shadow: 0 1px 3px rgba(0,0,0,0.1);
+    overflow: hidden;
+}
+.card-header {
+    padding: 16px 20px;
+    border-bottom: 1px solid #e5e7eb;
+    font-weight: 600;
+    font-size: 16px;
+}
+.card-body { padding: 20px; }
+
+table { width: 100%; border-collapse: collapse; }
+th { text-align: left; padding: 10px 12px; font-size: 12px; color: #666; text-transform: uppercase;
+     border-bottom: 2px solid #e5e7eb; }
+td { padding: 10px 12px; border-bottom: 1px solid #f3f4f6; font-size: 14px; }
+tr:last-child td { border-bottom: none; }
+
+.badge {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 9999px;
+    font-size: 12px;
+    font-weight: 500;
+}
+.badge-green { background: #d1fae5; color: #065f46; }
+.badge-yellow { background: #fef3c7; color: #92400e; }
+.badge-red { background: #fee2e2; color: #991b1b; }
+
+.activity-list { list-style: none; }
+.activity-item {
+    display: flex;
+    gap: 12px;
+    padding: 12px 0;
+    border-bottom: 1px solid #f3f4f6;
+    font-size: 14px;
+}
+.activity-item:last-child { border-bottom: none; }
+.activity-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    margin-top: 6px;
+    flex-shrink: 0;
+}
+.dot-blue { background: #3b82f6; }
+.dot-green { background: #10b981; }
+.dot-orange { background: #f59e0b; }
+
+.progress-bar {
+    height: 8px;
+    background: #e5e7eb;
+    border-radius: 4px;
+    overflow: hidden;
+    margin-top: 8px;
+}
+.progress-fill {
+    height: 100%;
+    border-radius: 4px;
+    background: #3b82f6;
+}
+
+.flex { display: flex; }
+.justify-between { justify-content: space-between; }
+.items-center { align-items: center; }
+.mb-12 { margin-bottom: 12px; }
+.text-sm { font-size: 13px; }
+.text-gray { color: #6b7280; }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script>
+var e = React.createElement;
+
+function StatCard(props) {
+    return e("div", {className: "stat-card"},
+        e("div", {className: "label"}, props.label),
+        e("div", {className: "value"}, props.value),
+        e("div", {className: "change " + (props.up ? "up" : "down")},
+            (props.up ? "\u2191 " : "\u2193 ") + props.change)
+    );
+}
+
+function OrderRow(props) {
+    var o = props.order;
+    var badgeClass = "badge badge-" + (o.status === "Completed" ? "green" :
+                                        o.status === "Pending" ? "yellow" : "red");
+    return e("tr", null,
+        e("td", null, o.id),
+        e("td", null, o.customer),
+        e("td", null, "$" + o.amount),
+        e("td", null, e("span", {className: badgeClass}, o.status)),
+        e("td", null, o.date)
+    );
+}
+
+function ProgressItem(props) {
+    return e("div", {className: "mb-12"},
+        e("div", {className: "flex justify-between items-center"},
+            e("span", {className: "text-sm"}, props.label),
+            e("span", {className: "text-sm text-gray"}, props.pct + "%")
+        ),
+        e("div", {className: "progress-bar"},
+            e("div", {className: "progress-fill", style: {width: props.pct + "%"}})
+        )
+    );
+}
+
+function ActivityItem(props) {
+    return e("li", {className: "activity-item"},
+        e("div", {className: "activity-dot dot-" + props.color}),
+        e("div", null,
+            e("div", null, props.text),
+            e("div", {className: "text-sm text-gray"}, props.time)
+        )
+    );
+}
+
+function Dashboard() {
+    var stats = [
+        {label: "Revenue", value: "$45,231", change: "12.5%", up: true},
+        {label: "Orders", value: "1,205", change: "3.2%", up: true},
+        {label: "Customers", value: "8,942", change: "1.8%", up: true},
+        {label: "Refunds", value: "$1,024", change: "0.5%", up: false}
+    ];
+
+    var orders = [
+        {id: "#3210", customer: "Alice Johnson", amount: "125.00", status: "Completed", date: "Mar 10"},
+        {id: "#3209", customer: "Bob Smith", amount: "89.50", status: "Pending", date: "Mar 10"},
+        {id: "#3208", customer: "Carol White", amount: "245.00", status: "Completed", date: "Mar 9"},
+        {id: "#3207", customer: "David Brown", amount: "67.20", status: "Cancelled", date: "Mar 9"},
+        {id: "#3206", customer: "Eve Davis", amount: "312.00", status: "Completed", date: "Mar 8"},
+        {id: "#3205", customer: "Frank Miller", amount: "156.75", status: "Pending", date: "Mar 8"}
+    ];
+
+    var activities = [
+        {color: "blue", text: "New order #3210 placed", time: "2 minutes ago"},
+        {color: "green", text: "Payment received for #3208", time: "15 minutes ago"},
+        {color: "orange", text: "Refund requested for #3201", time: "1 hour ago"},
+        {color: "blue", text: "New customer registered", time: "2 hours ago"},
+        {color: "green", text: "Order #3205 shipped", time: "3 hours ago"}
+    ];
+
+    return e("div", null,
+        e("div", {className: "header"},
+            e("h1", null, "Dashboard"),
+            e("div", {className: "nav"},
+                e("a", {href: "#"}, "Overview"),
+                e("a", {href: "#"}, "Orders"),
+                e("a", {href: "#"}, "Products"),
+                e("a", {href: "#"}, "Customers")
+            )
+        ),
+        e("div", {className: "container"},
+            e("div", {className: "stats-grid"},
+                stats.map(function(s, i) {
+                    return e(StatCard, {key: i, label: s.label, value: s.value,
+                                        change: s.change, up: s.up});
+                })
+            ),
+            e("div", {className: "main-grid"},
+                e("div", {className: "card"},
+                    e("div", {className: "card-header"}, "Recent Orders"),
+                    e("div", {className: "card-body"},
+                        e("table", null,
+                            e("thead", null,
+                                e("tr", null,
+                                    e("th", null, "Order"),
+                                    e("th", null, "Customer"),
+                                    e("th", null, "Amount"),
+                                    e("th", null, "Status"),
+                                    e("th", null, "Date")
+                                )
+                            ),
+                            e("tbody", null,
+                                orders.map(function(o, i) {
+                                    return e(OrderRow, {key: i, order: o});
+                                })
+                            )
+                        )
+                    )
+                ),
+                e("div", null,
+                    e("div", {className: "card", style: {marginBottom: "24px"}},
+                        e("div", {className: "card-header"}, "Performance"),
+                        e("div", {className: "card-body"},
+                            e(ProgressItem, {label: "Sales Target", pct: 78}),
+                            e(ProgressItem, {label: "New Users", pct: 63}),
+                            e(ProgressItem, {label: "Retention", pct: 91}),
+                            e(ProgressItem, {label: "Support", pct: 45})
+                        )
+                    ),
+                    e("div", {className: "card"},
+                        e("div", {className: "card-header"}, "Recent Activity"),
+                        e("div", {className: "card-body"},
+                            e("ul", {className: "activity-list"},
+                                activities.map(function(a, i) {
+                                    return e(ActivityItem, {key: i, color: a.color,
+                                                            text: a.text, time: a.time});
+                                })
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    );
+}
+
+var root = ReactDOM.createRoot(document.getElementById("root"));
+root.render(e(Dashboard));
+</script>
+</body>
+</html>

@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Preact 10 UMD - Medium</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: sans-serif; padding: 20px; background: #f5f5f5; }
+h1 { color: #333; margin-bottom: 10px; }
+h2 { color: #673ab8; margin-bottom: 8px; }
+p { color: #555; margin-bottom: 8px; }
+ul { margin-left: 20px; margin-bottom: 12px; }
+li { margin-bottom: 4px; }
+button { padding: 6px 14px; margin: 4px; cursor: pointer; font-size: 14px; }
+.status { font-weight: bold; font-size: 18px; margin-top: 20px; padding: 10px; border-radius: 4px; }
+.ok { background: #d4edda; color: #155724; }
+.fail { background: #f8d7da; color: #721c24; }
+.error-box { background: #f8d7da; color: #721c24; padding: 10px; margin: 10px 0; border-radius: 4px; white-space: pre-wrap; }
+.section { background: white; padding: 12px; margin: 8px 0; border-radius: 4px; border: 1px solid #ddd; }
+.counter-display { font-size: 24px; font-weight: bold; color: #673ab8; margin: 8px 0; }
+.log { font-family: monospace; font-size: 12px; background: #f0f0f0; padding: 6px; margin: 4px 0; border-radius: 2px; }
+</style>
+</head>
+<body>
+<h1>Preact 10 UMD - Medium Test</h1>
+<div id="root"></div>
+<div id="status"></div>
+
+<script src="https://unpkg.com/preact@10/dist/preact.umd.js"></script>
+<script src="https://unpkg.com/preact@10/hooks/dist/hooks.umd.js"></script>
+<script>
+(function() {
+  var checks = [];
+  var statusEl = document.getElementById('status');
+  var effectLog = [];
+
+  function setStatus(ok, msg) {
+    statusEl.innerHTML = '<div class="status ' + (ok ? 'ok' : 'fail') + '">Status: ' + (ok ? 'OK' : 'FAIL') + ' - ' + msg + '</div>';
+  }
+
+  try {
+    var h = preact.h;
+    var render = preact.render;
+    var useState = preactHooks.useState;
+    var useEffect = preactHooks.useEffect;
+    var useRef = preactHooks.useRef;
+
+    checks.push({ name: 'preactHooks loaded', pass: typeof preactHooks !== 'undefined' });
+
+    // Counter with useState
+    function Counter() {
+      var state = useState(0);
+      var count = state[0];
+      var setCount = state[1];
+
+      return h('div', { class: 'section', 'data-testid': 'counter-section' },
+        h('h2', null, 'Counter (useState)'),
+        h('div', { class: 'counter-display', 'data-testid': 'count' }, String(count)),
+        h('button', { onClick: function() { setCount(count + 1); }, 'data-testid': 'inc-btn' }, '+1'),
+        h('button', { onClick: function() { setCount(count - 1); }, 'data-testid': 'dec-btn' }, '-1'),
+        h('button', { onClick: function() { setCount(0); }, 'data-testid': 'reset-btn' }, 'Reset')
+      );
+    }
+
+    // useEffect component
+    function EffectTracker() {
+      var state = useState(0);
+      var renders = state[0];
+      var setRenders = state[1];
+
+      var mountedRef = useRef(false);
+
+      useEffect(function() {
+        effectLog.push('mount');
+        mountedRef.current = true;
+        return function() {
+          effectLog.push('cleanup');
+        };
+      }, []);
+
+      useEffect(function() {
+        effectLog.push('render-' + renders);
+      }, [renders]);
+
+      return h('div', { class: 'section', 'data-testid': 'effect-section' },
+        h('h2', null, 'useEffect'),
+        h('p', { 'data-testid': 'render-count' }, 'Renders triggered: ' + renders),
+        h('p', { 'data-testid': 'mounted-ref' }, 'Mounted: ' + String(mountedRef.current)),
+        h('button', { onClick: function() { setRenders(renders + 1); }, 'data-testid': 'trigger-btn' }, 'Trigger Render'),
+        h('div', { class: 'log', 'data-testid': 'effect-log' }, 'Effects: [' + effectLog.join(', ') + ']')
+      );
+    }
+
+    // List rendering
+    function DynamicList() {
+      var state = useState(['React', 'Vue', 'Preact', 'Angular', 'Svelte']);
+      var items = state[0];
+      var setItems = state[1];
+
+      var filterState = useState('');
+      var filter = filterState[0];
+      var setFilter = filterState[1];
+
+      var filtered = items.filter(function(item) {
+        return item.toLowerCase().indexOf(filter.toLowerCase()) !== -1;
+      });
+
+      return h('div', { class: 'section', 'data-testid': 'list-section' },
+        h('h2', null, 'Dynamic List'),
+        h('p', null, 'Filter: "' + filter + '"'),
+        h('button', { onClick: function() { setFilter(''); }, 'data-testid': 'filter-all' }, 'All'),
+        h('button', { onClick: function() { setFilter('re'); }, 'data-testid': 'filter-re' }, 'Filter "re"'),
+        h('button', { onClick: function() { setFilter('a'); }, 'data-testid': 'filter-a' }, 'Filter "a"'),
+        h('ul', { 'data-testid': 'framework-list' },
+          filtered.map(function(item, i) {
+            return h('li', { key: item, 'data-testid': 'framework-item' }, item);
+          })
+        ),
+        h('p', { 'data-testid': 'showing-count' }, 'Showing ' + filtered.length + ' of ' + items.length),
+        h('button', { onClick: function() {
+          setItems(items.concat(['Solid']));
+        }, 'data-testid': 'add-btn' }, 'Add Solid')
+      );
+    }
+
+    // App
+    function App() {
+      return h('div', null,
+        h(Counter, null),
+        h(EffectTracker, null),
+        h(DynamicList, null)
+      );
+    }
+
+    var rootEl = document.getElementById('root');
+    render(h(App, null), rootEl);
+
+    // Verify
+    setTimeout(function() {
+      try {
+        // Counter
+        checks.push({ name: 'Counter section rendered', pass: !!rootEl.querySelector('[data-testid="counter-section"]') });
+        checks.push({ name: 'Count shows 0', pass: rootEl.querySelector('[data-testid="count"]').textContent === '0' });
+
+        // Effect
+        checks.push({ name: 'Effect section rendered', pass: !!rootEl.querySelector('[data-testid="effect-section"]') });
+        checks.push({ name: 'Mount effect ran', pass: effectLog.indexOf('mount') !== -1 });
+        checks.push({ name: 'Render-0 effect ran', pass: effectLog.indexOf('render-0') !== -1 });
+
+        // List
+        checks.push({ name: 'List section rendered', pass: !!rootEl.querySelector('[data-testid="list-section"]') });
+        var frameworkItems = rootEl.querySelectorAll('[data-testid="framework-item"]');
+        checks.push({ name: 'List has 5 items', pass: frameworkItems.length === 5 });
+        checks.push({ name: 'Showing count correct', pass: rootEl.querySelector('[data-testid="showing-count"]').textContent === 'Showing 5 of 5' });
+
+        // Simulate click on increment
+        var incBtn = rootEl.querySelector('[data-testid="inc-btn"]');
+        if (incBtn) incBtn.click();
+
+        setTimeout(function() {
+          try {
+            checks.push({ name: 'Count incremented', pass: rootEl.querySelector('[data-testid="count"]').textContent === '1' });
+
+            var allPass = checks.every(function(c) { return c.pass; });
+            var failed = checks.filter(function(c) { return !c.pass; });
+            var summary = 'Passed ' + (checks.length - failed.length) + '/' + checks.length;
+            if (failed.length > 0) {
+              summary += ' | Failed: ' + failed.map(function(c) { return c.name; }).join(', ');
+            }
+            setStatus(allPass, summary);
+          } catch (err) {
+            setStatus(false, 'Post-click error: ' + err.message);
+          }
+        }, 100);
+
+      } catch (err) {
+        setStatus(false, 'Verification error: ' + err.message);
+      }
+    }, 100);
+
+  } catch (err) {
+    statusEl.innerHTML = '<div class="error-box">Error: ' + err.message + '\n' + (err.stack || '') + '</div>';
+    setStatus(false, 'Exception: ' + err.message);
+  }
+})();
+</script>
+</body>
+</html>

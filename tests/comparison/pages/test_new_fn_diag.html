@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html>
+<head><title>new Function diag</title></head>
+<body>
+<script>
+// Test: new Function with const + return
+var f1 = new Function("const x = 42; return x;");
+console.log("test1 type: " + typeof f1);
+console.log("test1(): " + f1());
+
+// Test: new Function with const + return function
+var f2 = new Function("const x = 99; return function inner() { return x; };");
+console.log("test2 type: " + typeof f2);
+console.log("test2(): " + typeof f2());
+if (typeof f2() === 'function') {
+  console.log("test2()(): " + f2()());
+}
+
+// Test: new Function with destructuring + return function (Vue-like)
+var f3 = new Function("const a = 1; const b = 2; return function render() { return a + b; };");
+console.log("test3 type: " + typeof f3);
+console.log("test3(): " + typeof f3());
+if (typeof f3() === 'function') {
+  console.log("test3()(): " + f3()());
+}
+
+// Test: new Function accessing outer scope (Vue accesses global Vue)
+var MyLib = { version: "1.0" };
+var f4 = new Function("const lib = MyLib; return function render() { return lib.version; };");
+console.log("test4 type: " + typeof f4);
+try {
+  var r4 = f4();
+  console.log("test4(): " + typeof r4);
+  if (typeof r4 === 'function') console.log("test4()(): " + r4());
+} catch(e) {
+  console.log("test4 FAIL: " + e.message);
+}
+
+// Test: new Function with destructuring from global
+var f5 = new Function("const {version} = MyLib; return function render() { return version; };");
+console.log("test5 type: " + typeof f5);
+try {
+  var r5 = f5();
+  console.log("test5(): " + typeof r5);
+  if (typeof r5 === 'function') console.log("test5()(): " + r5());
+} catch(e) {
+  console.log("test5 FAIL: " + e.message);
+}
+
+console.log("DONE");
+</script>
+</body>
+</html>

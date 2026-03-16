@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html>
+<head><title>React Debug 2</title></head>
+<body>
+<div id="root">Loading...</div>
+<div id="status"></div>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script>
+var status = document.getElementById("status");
+function log(msg) {
+    status.textContent = (status.textContent || "") + msg + " | ";
+}
+
+try {
+    // Check what APIs are on rootEl
+    var rootEl = document.getElementById("root");
+    log("nodeType=" + rootEl.nodeType);
+    log("tagName=" + rootEl.tagName);
+    log("namespaceURI=" + rootEl.namespaceURI);
+    log("ownerDocument=" + typeof rootEl.ownerDocument);
+
+    // Check document properties React needs
+    log("doc.createElement=" + typeof document.createElement);
+    log("doc.createTextNode=" + typeof document.createTextNode);
+    log("doc.createComment=" + typeof document.createComment);
+
+    // Check rootEl.removeChild
+    log("removeChild=" + typeof rootEl.removeChild);
+    log("appendChild=" + typeof rootEl.appendChild);
+    log("insertBefore=" + typeof rootEl.insertBefore);
+
+    // Check if firstChild works
+    log("firstChild=" + rootEl.firstChild);
+    log("childNodes=" + typeof rootEl.childNodes);
+
+    // Try flushSync
+    log("flushSync=" + typeof ReactDOM.flushSync);
+
+    // Try rendering with flushSync
+    ReactDOM.flushSync(function() {
+        ReactDOM.render(React.createElement("p", null, "RENDERED!"), rootEl);
+    });
+    log("rendered!");
+} catch(err) {
+    log("ERROR: " + err.message);
+    // Try to get more detail
+    try {
+        var stack = err.stack || "";
+        // Just first 200 chars of stack
+        log("stack200: " + stack.substring(0, 200));
+    } catch(e2) {}
+}
+</script>
+</body>
+</html>

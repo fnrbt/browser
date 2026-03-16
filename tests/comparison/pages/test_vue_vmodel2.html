@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue vModel compile debug</title></head>
+<body>
+<div id="app"></div>
+<script src="vue.global.prod.js"></script>
+<script>
+// Intercept Function constructor to see compiled code
+var OrigFunction = Function;
+var capturedCode = '';
+Function = function() {
+  var args = [];
+  for (var i = 0; i < arguments.length; i++) args.push(arguments[i]);
+  var body = args[args.length - 1];
+  if (body && body.indexOf && body.indexOf('_Vue') !== -1) capturedCode = body;
+  return OrigFunction.apply(this, args);
+};
+Function.prototype = OrigFunction.prototype;
+
+var tmpl = '<div><input v-model="name"><span>{{ name }}</span></div>';
+var compiled = Vue.compile(tmpl);
+console.log("CODE: " + capturedCode.replace(/\n/g, '\\n').substring(0, 600));
+
+// Check if the code has "undefined" where it should have vModelText
+var hasUndefined = capturedCode.indexOf("undefined:") >= 0;
+var hasVModelText = capturedCode.indexOf("vModelText") >= 0;
+console.log("hasUndefined=" + hasUndefined + " hasVModelText=" + hasVModelText);
+</script>
+</body>
+</html>

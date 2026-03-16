@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html>
+<head>
+<title>Vue Kanban Board</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; background: #f1f5f9; min-height: 100vh; }
+.topbar { background: #1e293b; color: white; padding: 12px 24px; display: flex; justify-content: space-between; align-items: center; }
+.topbar h1 { font-size: 20px; font-weight: 600; }
+.topbar-right { display: flex; gap: 12px; align-items: center; }
+.add-btn { padding: 6px 14px; background: #6366f1; color: white; border: none; border-radius: 6px; cursor: pointer; font-size: 13px; }
+.board { display: flex; gap: 16px; padding: 20px; overflow-x: auto; align-items: flex-start; }
+.column { min-width: 280px; max-width: 280px; background: #e2e8f0; border-radius: 10px; padding: 12px; flex-shrink: 0; }
+.col-header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+.col-title-row { display: flex; align-items: center; gap: 8px; }
+.col-dot { width: 12px; height: 12px; border-radius: 50%; }
+.col-name { font-weight: 600; font-size: 14px; }
+.col-count { background: #cbd5e1; color: #475569; font-size: 11px; padding: 1px 6px; border-radius: 10px; }
+.task-card { background: white; border-radius: 8px; padding: 12px; margin-bottom: 8px; box-shadow: 0 1px 2px rgba(0,0,0,0.06); }
+.task-top { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 8px; }
+.task-title { font-size: 13px; font-weight: 500; }
+.task-desc { font-size: 12px; color: #64748b; margin-bottom: 10px; line-height: 1.4; }
+.tags { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 8px; }
+.tag { font-size: 10px; padding: 2px 6px; border-radius: 4px; background: #ede9fe; color: #7c3aed; }
+.task-bottom { display: flex; justify-content: space-between; align-items: center; }
+.move-btns { display: flex; gap: 4px; }
+.move-btn { padding: 2px 8px; font-size: 11px; border: 1px solid #d1d5db; background: white; border-radius: 4px; cursor: pointer; }
+.user-info { display: flex; align-items: center; gap: 6px; }
+.avatar { width: 24px; height: 24px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 10px; color: white; font-weight: 600; }
+.due-date { font-size: 11px; color: #94a3b8; }
+.empty-col { padding: 20px; text-align: center; color: #94a3b8; font-size: 13px; border: 2px dashed #cbd5e1; border-radius: 8px; }
+.priority-badge { font-size: 10px; padding: 2px 6px; border-radius: 4px; font-weight: 600; }
+.modal-overlay { position: fixed; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,0.5); display: flex; align-items: center; justify-content: center; z-index: 100; }
+.modal { background: white; border-radius: 12px; padding: 24px; width: 400px; max-width: 90%; }
+.form-group { margin-bottom: 12px; }
+.form-label { display: block; font-size: 13px; font-weight: 500; margin-bottom: 4px; }
+.form-input { width: 100%; padding: 8px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 14px; }
+.form-textarea { width: 100%; padding: 8px; border: 1px solid #d1d5db; border-radius: 6px; font-size: 14px; height: 60px; }
+.form-row { display: flex; gap: 12px; margin-bottom: 12px; }
+.form-half { flex: 1; }
+.btn-row { display: flex; gap: 8px; justify-content: flex-end; }
+.btn-cancel { padding: 8px 16px; border: 1px solid #d1d5db; background: white; border-radius: 6px; cursor: pointer; }
+.btn-submit { padding: 8px 16px; background: #6366f1; color: white; border: none; border-radius: 6px; cursor: pointer; }
+</style>
+</head>
+<body>
+<div id="app">
+<div class="topbar">
+    <h1>Project Board</h1>
+    <div class="topbar-right">
+        <span style="font-size:14px;color:#94a3b8">{{ totalTasks }} tasks</span>
+        <button @click="showAddModal = true" class="add-btn">+ Add Task</button>
+    </div>
+</div>
+
+<div class="board">
+    <div v-for="col in columns" :key="col.id" class="column">
+        <div class="col-header">
+            <div class="col-title-row">
+                <span class="col-dot" :style="'background:' + col.color"></span>
+                <span class="col-name">{{ col.title }}</span>
+                <span class="col-count">{{ getColumnTasks(col.id).length }}</span>
+            </div>
+        </div>
+        <div v-for="task in getColumnTasks(col.id)" :key="task.id" class="task-card">
+            <div class="task-top">
+                <span class="task-title">{{ task.title }}</span>
+                <span class="priority-badge" :style="priorityStyle(task.priority)">{{ task.priority }}</span>
+            </div>
+            <p v-if="task.description" class="task-desc">{{ task.description }}</p>
+            <div class="tags" v-if="task.tags.length > 0">
+                <span v-for="tag in task.tags" :key="tag" class="tag">{{ tag }}</span>
+            </div>
+            <div class="task-bottom">
+                <div class="move-btns">
+                    <button v-if="col.id !== 'backlog'" @click="moveTask(task.id, -1)" class="move-btn">&larr;</button>
+                    <button v-if="col.id !== 'done'" @click="moveTask(task.id, 1)" class="move-btn">&rarr;</button>
+                </div>
+                <div class="user-info">
+                    <div class="avatar" :style="'background:' + assigneeColor(task.assignee)">{{ initials(task.assignee) }}</div>
+                    <span class="due-date">{{ task.dueDate }}</span>
+                </div>
+            </div>
+        </div>
+        <div v-if="getColumnTasks(col.id).length === 0" class="empty-col">
+            No tasks
+        </div>
+    </div>
+</div>
+
+<div v-if="showAddModal" class="modal-overlay">
+    <div class="modal">
+        <h3 style="margin-bottom:16px">Add New Task</h3>
+        <div class="form-group">
+            <label class="form-label">Title</label>
+            <input v-model="newTask.title" class="form-input" placeholder="Task title...">
+        </div>
+        <div class="form-group">
+            <label class="form-label">Description</label>
+            <textarea v-model="newTask.description" class="form-textarea" placeholder="Description..."></textarea>
+        </div>
+        <div class="form-row">
+            <div class="form-half">
+                <label class="form-label">Priority</label>
+                <select v-model="newTask.priority" class="form-input">
+                    <option value="Low">Low</option>
+                    <option value="Medium">Medium</option>
+                    <option value="High">High</option>
+                    <option value="Urgent">Urgent</option>
+                </select>
+            </div>
+            <div class="form-half">
+                <label class="form-label">Assignee</label>
+                <select v-model="newTask.assignee" class="form-input">
+                    <option value="Alice">Alice</option>
+                    <option value="Bob">Bob</option>
+                    <option value="Carol">Carol</option>
+                    <option value="Dave">Dave</option>
+                </select>
+            </div>
+        </div>
+        <div class="btn-row">
+            <button @click="showAddModal = false" class="btn-cancel">Cancel</button>
+            <button @click="addTask()" class="btn-submit">Add Task</button>
+        </div>
+    </div>
+</div>
+</div>
+<script src="https://unpkg.com/vue@3.4.21/dist/vue.global.prod.js"></script>
+<script>
+var app = Vue.createApp({
+    data: function() {
+        return {
+            showAddModal: false,
+            newTask: { title: '', description: '', priority: 'Medium', assignee: 'Alice' },
+            columns: [
+                { id: 'backlog', title: 'Backlog', color: '#94a3b8' },
+                { id: 'todo', title: 'To Do', color: '#3b82f6' },
+                { id: 'progress', title: 'In Progress', color: '#f59e0b' },
+                { id: 'review', title: 'In Review', color: '#8b5cf6' },
+                { id: 'done', title: 'Done', color: '#22c55e' }
+            ],
+            colOrder: ['backlog','todo','progress','review','done'],
+            tasks: [
+                { id: 1, title: 'Design system tokens', description: 'Create color, spacing, and typography tokens', column: 'done', priority: 'High', assignee: 'Alice', tags: ['design','frontend'], dueDate: 'Mar 5' },
+                { id: 2, title: 'API rate limiting', description: 'Implement rate limiting middleware', column: 'review', priority: 'High', assignee: 'Bob', tags: ['backend','security'], dueDate: 'Mar 8' },
+                { id: 3, title: 'User onboarding flow', description: 'Multi-step wizard for new users', column: 'progress', priority: 'Medium', assignee: 'Carol', tags: ['frontend','ux'], dueDate: 'Mar 12' },
+                { id: 4, title: 'Database migration', description: 'Migrate to PostgreSQL 16', column: 'progress', priority: 'Urgent', assignee: 'Dave', tags: ['backend','devops'], dueDate: 'Mar 10' },
+                { id: 5, title: 'Mobile responsive fix', description: 'Fix layout issues on small screens', column: 'todo', priority: 'Medium', assignee: 'Alice', tags: ['frontend','bug'], dueDate: 'Mar 15' },
+                { id: 6, title: 'Search functionality', description: 'Full-text search with Elasticsearch', column: 'todo', priority: 'High', assignee: 'Bob', tags: ['backend','feature'], dueDate: 'Mar 18' },
+                { id: 7, title: 'CI/CD pipeline', description: 'Set up automated testing and deployment', column: 'backlog', priority: 'Medium', assignee: 'Dave', tags: ['devops'], dueDate: 'Mar 20' },
+                { id: 8, title: 'Analytics dashboard', description: '', column: 'backlog', priority: 'Low', assignee: 'Carol', tags: ['frontend','feature'], dueDate: 'Mar 25' },
+                { id: 9, title: 'Email notifications', description: 'Transactional emails via SendGrid', column: 'todo', priority: 'Medium', assignee: 'Bob', tags: ['backend'], dueDate: 'Mar 14' },
+                { id: 10, title: 'Performance audit', description: 'Lighthouse and bundle analysis', column: 'backlog', priority: 'Low', assignee: 'Alice', tags: ['frontend','perf'], dueDate: 'Apr 1' },
+                { id: 11, title: 'OAuth integration', description: 'Google and GitHub SSO', column: 'review', priority: 'High', assignee: 'Dave', tags: ['backend','auth'], dueDate: 'Mar 9' },
+                { id: 12, title: 'Accessibility audit', description: 'WCAG 2.1 AA compliance', column: 'done', priority: 'Medium', assignee: 'Carol', tags: ['frontend','a11y'], dueDate: 'Mar 3' }
+            ],
+            nextId: 13
+        };
+    },
+    computed: {
+        totalTasks: function() { return this.tasks.length; }
+    },
+    methods: {
+        getColumnTasks: function(colId) {
+            return this.tasks.filter(function(t) { return t.column === colId; });
+        },
+        priorityStyle: function(p) {
+            if (p === 'Urgent') return 'background:#fef2f2;color:#dc2626';
+            if (p === 'High') return 'background:#fff7ed;color:#ea580c';
+            if (p === 'Medium') return 'background:#fefce8;color:#ca8a04';
+            return 'background:#f0fdf4;color:#16a34a';
+        },
+        assigneeColor: function(name) {
+            var colors = { Alice: '#6366f1', Bob: '#06b6d4', Carol: '#f59e0b', Dave: '#22c55e' };
+            return colors[name] || '#94a3b8';
+        },
+        initials: function(name) {
+            return name ? name.charAt(0) : '?';
+        },
+        moveTask: function(taskId, direction) {
+            var self = this;
+            var task = this.tasks.find(function(t) { return t.id === taskId; });
+            if (!task) return;
+            var idx = this.colOrder.indexOf(task.column);
+            var newIdx = idx + direction;
+            if (newIdx >= 0 && newIdx < this.colOrder.length) {
+                task.column = this.colOrder[newIdx];
+            }
+        },
+        addTask: function() {
+            if (!this.newTask.title) return;
+            this.tasks.push({
+                id: this.nextId++,
+                title: this.newTask.title,
+                description: this.newTask.description,
+                column: 'backlog',
+                priority: this.newTask.priority,
+                assignee: this.newTask.assignee,
+                tags: [],
+                dueDate: 'TBD'
+            });
+            this.newTask = { title: '', description: '', priority: 'Medium', assignee: 'Alice' };
+            this.showAddModal = false;
+        }
+    }
+});
+app.mount('#app');
+</script>
+</body>
+</html>

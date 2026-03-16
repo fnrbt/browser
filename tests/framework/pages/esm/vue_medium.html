@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Vue 3 ESM - Medium</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+body { font-family: sans-serif; padding: 20px; background: #f5f5f5; }
+#status { padding: 12px 20px; font-size: 18px; font-weight: bold; color: white; border-radius: 6px; margin-bottom: 20px; }
+#status.pass { background: #22c55e; }
+#status.fail { background: #ef4444; }
+#status.pending { background: #a3a3a3; }
+#app { background: white; padding: 20px; border-radius: 8px; box-shadow: 0 1px 3px rgba(0,0,0,0.1); }
+#error { background: #fef2f2; color: #991b1b; padding: 16px; border-radius: 8px; margin-top: 12px; white-space: pre-wrap; font-family: monospace; font-size: 13px; display: none; }
+h1 { color: #059669; margin-bottom: 16px; font-size: 24px; }
+h2 { color: #374151; margin: 16px 0 8px; font-size: 18px; }
+.counter { display: flex; align-items: center; gap: 12px; margin: 12px 0; }
+.counter button { padding: 8px 16px; font-size: 16px; border: 1px solid #d1d5db; border-radius: 6px; background: #f9fafb; cursor: pointer; }
+.counter span { font-size: 20px; font-weight: bold; min-width: 40px; text-align: center; }
+.computed-box { margin: 12px 0; padding: 12px; background: #ecfdf5; border-radius: 6px; border: 1px solid #a7f3d0; }
+.list-section { margin: 12px 0; }
+ul { list-style: disc; padding-left: 24px; }
+li { padding: 4px 0; font-size: 15px; color: #374151; }
+.check { color: #22c55e; font-weight: bold; margin-left: 4px; }
+.results { margin-top: 16px; padding: 12px; background: #f0fdf4; border-radius: 6px; border: 1px solid #bbf7d0; }
+.info { color: #6b7280; font-size: 14px; }
+.watch-log { margin: 8px 0; padding: 8px 12px; background: #fef3c7; border-radius: 4px; font-size: 14px; color: #92400e; }
+</style>
+</head>
+<body>
+<div id="status" class="pending">PENDING - Loading Vue 3 via ESM...</div>
+<div id="app"></div>
+<div id="error"></div>
+
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3');
+  var createApp = Vue.createApp;
+  var ref = Vue.ref;
+  var reactive = Vue.reactive;
+  var computed = Vue.computed;
+  var watch = Vue.watch;
+  var h = Vue.h;
+
+  var checks = [];
+  function check(name) { checks.push(name); }
+
+  check('Vue 3 imported');
+  check('ref imported');
+  check('reactive imported');
+  check('computed imported');
+  check('watch imported');
+
+  // Child component using render functions
+  var TodoItem = {
+    props: ['todo'],
+    render: function() {
+      var todo = this.todo;
+      return h('li', {
+        style: { textDecoration: todo.done ? 'line-through' : 'none' }
+      }, todo.text + (todo.done ? ' (completed)' : ''));
+    }
+  };
+
+  check('child component defined');
+
+  var app = createApp({
+    components: { TodoItem: TodoItem },
+    setup: function() {
+      // ref
+      var count = ref(0);
+      check('ref works');
+
+      // reactive
+      var state = reactive({
+        todos: [
+          { id: 1, text: 'Learn Vue 3', done: true },
+          { id: 2, text: 'Try ES modules', done: true },
+          { id: 3, text: 'Use reactive', done: false },
+          { id: 4, text: 'Test computed', done: false },
+          { id: 5, text: 'Verify watch', done: false }
+        ]
+      });
+      check('reactive works');
+
+      // computed
+      var doneCount = computed(function() {
+        return state.todos.filter(function(t) { return t.done; }).length;
+      });
+      var pendingCount = computed(function() {
+        return state.todos.filter(function(t) { return !t.done; }).length;
+      });
+      var doubleCount = computed(function() {
+        return count.value * 2;
+      });
+      check('computed works');
+
+      // watch
+      var watchLog = ref('Watch not yet triggered');
+      watch(count, function(newVal, oldVal) {
+        watchLog.value = 'Watch fired: ' + oldVal + ' -> ' + newVal;
+      });
+      check('watch set up');
+
+      function increment() { count.value++; }
+      function decrement() { count.value--; }
+
+      return {
+        count: count,
+        state: state,
+        doneCount: doneCount,
+        pendingCount: pendingCount,
+        doubleCount: doubleCount,
+        watchLog: watchLog,
+        increment: increment,
+        decrement: decrement,
+        checks: checks
+      };
+    },
+    render: function() {
+      var self = this;
+      return h('div', [
+        h('h1', 'Vue 3 ESM - Medium Test'),
+        h('p', { class: 'info', style: { marginBottom: '12px' } }, 'Vue version: ' + Vue.version),
+
+        // Counter with watch
+        h('h2', 'Counter (ref + watch)'),
+        h('div', { class: 'counter' }, [
+          h('button', { onClick: self.decrement }, '-'),
+          h('span', String(self.count)),
+          h('button', { onClick: self.increment }, '+')
+        ]),
+        h('div', { class: 'watch-log' }, self.watchLog),
+
+        // Computed
+        h('h2', 'Computed Properties'),
+        h('div', { class: 'computed-box' }, [
+          h('p', 'Double count: ' + self.doubleCount),
+          h('p', 'Done todos: ' + self.doneCount + ' / ' + self.state.todos.length),
+          h('p', 'Pending todos: ' + self.pendingCount)
+        ]),
+
+        // List with child component
+        h('h2', 'Todo List (reactive + v-for + component)'),
+        h('div', { class: 'list-section' }, [
+          h('ul', self.state.todos.map(function(todo) {
+            return h(TodoItem, { key: todo.id, todo: todo });
+          }))
+        ]),
+
+        // Results
+        h('div', { class: 'results' }, [
+          h('h2', { style: { marginTop: '0' } }, 'Feature Checks'),
+          h('ul', self.checks.map(function(c, i) {
+            return h('li', { key: i }, [c, h('span', { class: 'check' }, ' OK')]);
+          }))
+        ])
+      ]);
+    }
+  });
+
+  app.mount('#app');
+
+  var status = document.getElementById('status');
+  status.textContent = 'PASS - Vue 3 medium test (' + checks.length + ' checks)';
+  status.className = 'pass';
+} catch (e) {
+  var status = document.getElementById('status');
+  status.textContent = 'FAIL - ' + e.message;
+  status.className = 'fail';
+  var errEl = document.getElementById('error');
+  errEl.style.display = 'block';
+  errEl.textContent = e.stack || e.message;
+}
+</script>
+</body>
+</html>

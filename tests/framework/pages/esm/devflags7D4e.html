@@ -1,0 +1,18 @@
+<!DOCTYPE html><html><body><div id='app'></div><div id='app2'></div>
+<script>
+globalThis.__VUE_OPTIONS_API__ = true;
+globalThis.__VUE_PROD_DEVTOOLS__ = false;
+globalThis.__VUE_PROD_HYDRATION_MISMATCH_DETAILS__ = false;
+</script>
+<script type='module'>
+try {
+  var Vue = await import('https://esm.sh/vue@3.5.30?dev');
+  var compDef = { render: function() { return Vue.h('div', 'test1'); } };
+  var vnode = Vue.createVNode(compDef);
+  try { Vue.render(vnode, document.getElementById('app')); console.log('T1 OK '+document.getElementById('app').textContent); }
+  catch (e) { console.log('T1 ERR '+e.message); }
+  var app = Vue.createApp(compDef);
+  try { app.mount('#app2'); console.log('T2 OK '+document.getElementById('app2').textContent); }
+  catch (e) { console.log('T2 ERR '+e.message); }
+} catch (e) { console.log('OUTER '+e.message); }
+</script></body></html>

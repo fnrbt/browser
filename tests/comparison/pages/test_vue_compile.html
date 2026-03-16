@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue Compile Test</title></head>
+<body>
+<div id="results">Loading...</div>
+<script src="vue.global.prod.js"></script>
+<script>
+var r = document.getElementById("results");
+var log = [];
+function addLog(msg) { log.push(msg); r.textContent = log.join("\n"); console.log(msg); }
+
+addLog("Vue " + Vue.version);
+
+// Test 1: simple text compile
+try {
+  var c1 = Vue.compile("hello");
+  addLog("T1 compile text: OK");
+} catch(e) { addLog("T1 FAIL: " + e.message); }
+
+// Test 2: element compile
+try {
+  var c2 = Vue.compile("<div>hello</div>");
+  addLog("T2 compile div: OK");
+} catch(e) { addLog("T2 FAIL: " + e.message); }
+
+// Test 3: createApp + mount with template
+try {
+  var app = Vue.createApp({
+    template: "<div>{{ msg }}</div>",
+    data: function() { return { msg: "Hello Vue!" }; }
+  });
+  var el = document.createElement("div");
+  document.body.appendChild(el);
+  app.mount(el);
+  addLog("T3 mount: text=" + el.textContent);
+} catch(e) { addLog("T3 FAIL: " + e.message); }
+
+// Test 4: reactive ref
+try {
+  var count = Vue.ref(0);
+  addLog("T4 ref: " + count.value);
+  count.value = 42;
+  addLog("T4 set: " + count.value);
+} catch(e) { addLog("T4 FAIL: " + e.message); }
+
+// Test 5: computed
+try {
+  var base = Vue.ref(10);
+  var doubled = Vue.computed(function() { return base.value * 2; });
+  addLog("T5 computed: " + doubled.value);
+} catch(e) { addLog("T5 FAIL: " + e.message); }
+
+addLog("DONE");
+</script>
+</body>
+</html>

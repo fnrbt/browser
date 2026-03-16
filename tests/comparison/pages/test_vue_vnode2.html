@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue VNode inspect 2</title></head>
+<body>
+<div id="app"></div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+console.log("Vue " + Vue.version);
+
+console.error = function() {
+  for (var i = 0; i < arguments.length; i++) {
+    if (arguments[i] && arguments[i].message) console.log("CE: " + arguments[i].message);
+  }
+};
+
+function vnodeInfo(v) {
+  if (!v) return "null";
+  return "type=" + String(v.type) + " sf=" + v.shapeFlag + " pf=" + v.patchFlag + " el=" + v.el +
+    " childType=" + (Array.isArray(v.children) ? "arr(" + v.children.length + ")" : typeof v.children);
+}
+
+var RealFunc = Function;
+Function = function() {
+  var args = [];
+  for (var i = 0; i < arguments.length; i++) args.push(arguments[i]);
+  var body = args[args.length - 1] || "";
+
+  if (typeof body === 'string' && body.indexOf('_Vue') >= 0) {
+    var fn = RealFunc.apply(this, args);
+    var wrappedFn = function() {
+      var result = fn.apply(this, arguments);
+      if (typeof result === 'function') {
+        var origRender = result;
+        var wrappedRender = function(_ctx, _cache) {
+          var vnode = origRender.apply(this, arguments);
+          console.log("ROOT: " + vnodeInfo(vnode));
+          if (Array.isArray(vnode.children)) {
+            for (var i = 0; i < vnode.children.length; i++) {
+              var c = vnode.children[i];
+              console.log("  C[" + i + "]: " + vnodeInfo(c));
+              if (c && Array.isArray(c.children)) {
+                for (var j = 0; j < c.children.length && j < 3; j++) {
+                  console.log("    CC[" + j + "]: " + vnodeInfo(c.children[j]));
+                }
+              } else if (c && typeof c.children === 'string') {
+                console.log("    text: '" + c.children + "'");
+              }
+            }
+          }
+          if (vnode.dynamicChildren) {
+            console.log("  dynChildren: " + vnode.dynamicChildren.length);
+            for (var k = 0; k < vnode.dynamicChildren.length && k < 5; k++) {
+              console.log("    D[" + k + "]: " + vnodeInfo(vnode.dynamicChildren[k]));
+            }
+          }
+          return vnode;
+        };
+        wrappedRender._rc = true;
+        return wrappedRender;
+      }
+      return result;
+    };
+    return wrappedFn;
+  }
+  return RealFunc.apply(this, args);
+};
+Function.prototype = RealFunc.prototype;
+
+Vue.createApp({
+  template: "<div><span v-for='item in items'>{{item}}</span></div>",
+  data: function() { return { items: ["A","B"] }; }
+}).mount("#app");
+
+console.log("RESULT: '" + document.getElementById("app").textContent + "'");
+Function = RealFunc;
+console.log("DONE");
+</script>
+</body>
+</html>

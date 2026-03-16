@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue v-for mount debug</title></head>
+<body>
+<div id="app"></div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+console.log("Vue " + Vue.version);
+
+// Detailed error interception
+var origWarn = console.warn;
+console.warn = function() {
+  var msg = "";
+  for (var i = 0; i < arguments.length; i++) msg += String(arguments[i]) + " ";
+  console.log("WARN: " + msg.substring(0, 200));
+};
+var origError = console.error;
+console.error = function() {
+  var msg = "";
+  for (var i = 0; i < arguments.length; i++) {
+    if (arguments[i] && arguments[i].stack) {
+      msg += arguments[i].message + " STACK:" + arguments[i].stack.substring(0, 500);
+    } else {
+      msg += String(arguments[i]);
+    }
+  }
+  console.log("ERROR: " + msg.substring(0, 500));
+};
+
+// Try minimal v-for with explicit error boundary
+try {
+  var app = Vue.createApp({
+    template: "<ul><li v-for='x in 3'>item{{ x }}</li></ul>",
+    data: function() { return {}; }
+  });
+
+  // Try to wrap the mount
+  app.config.errorHandler = function(err, vm, info) {
+    console.log("VUE_ERROR: " + err.message + " info=" + info);
+    if (err.stack) console.log("VUE_STACK: " + err.stack.substring(0, 500));
+  };
+
+  app.mount("#app");
+  console.log("mount result: " + document.getElementById("app").textContent);
+  console.log("innerHTML: " + document.getElementById("app").innerHTML);
+} catch(e) {
+  console.log("MOUNT EXCEPTION: " + e.message);
+}
+
+console.log("DONE");
+</script>
+</body>
+</html>

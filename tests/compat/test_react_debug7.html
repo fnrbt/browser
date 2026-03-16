@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html>
+<head><title>React Debug 7</title></head>
+<body>
+<div id="root">Loading...</div>
+<div id="status"></div>
+<script>
+var s = document.getElementById("status");
+var m = [];
+function l(msg) { m.push(msg); s.textContent = m.join(" | "); }
+
+// Intercept document.createElement to monitor created elements
+var _origCE = document.createElement;
+var ceCount = 0;
+document.createElement = function(tag) {
+    ceCount++;
+    return _origCE.call(document, tag);
+};
+
+// Intercept document.createTextNode
+var _origCTN = document.createTextNode;
+var ctnCount = 0;
+document.createTextNode = function(text) {
+    ctnCount++;
+    return _origCTN.call(document, text);
+};
+
+// Track where undefined property access happens
+var origError = Error;
+window.Error = function(msg) {
+    var e = new origError(msg);
+    if (msg && msg.indexOf && msg.indexOf("undefined") >= 0) {
+        l("ERR@ce=" + ceCount + ",ctn=" + ctnCount);
+    }
+    return e;
+};
+window.Error.prototype = origError.prototype;
+
+// Also try to catch via TypeError
+var origTypeError = TypeError;
+window.TypeError = function(msg) {
+    var e = new origTypeError(msg);
+    l("TE@ce=" + ceCount + ",ctn=" + ctnCount + ":" + (msg||"").substring(0,80));
+    return e;
+};
+window.TypeError.prototype = origTypeError.prototype;
+</script>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script>
+try {
+    var rootEl = document.getElementById("root");
+    l("v=" + React.version + " ce=" + ceCount);
+    ReactDOM.render(React.createElement("span", null, "hi"), rootEl);
+    l("OK ce=" + ceCount + " ctn=" + ctnCount);
+} catch(e) {
+    l("FAIL ce=" + ceCount + " ctn=" + ctnCount);
+    l("msg:" + e.message);
+}
+</script>
+</body>
+</html>

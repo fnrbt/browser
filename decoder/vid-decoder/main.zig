@@ -443,6 +443,126 @@ pub fn main() !void {
                 // No response needed for close
             },
 
+            c.VID_OP_DECODE_RAW => {
+                // Raw frame decode: param=data_len, path_len=codec_id (264=H.264, 86=VP8)
+                const data_len: usize = cmd.param;
+                const codec_id_hint: u32 = cmd.reserved2;
+
+                // Read frame data from socket (heap-allocated for large frames)
+                const max_frame = 512 * 1024;
+                const alloc_len = @min(data_len, max_frame);
+                const frame_buf = std.heap.c_allocator.alloc(u8, alloc_len) catch {
+                    sendError(sock_fd, "frame alloc failed");
+                    continue;
+                };
+                defer std.heap.c_allocator.free(frame_buf);
+                const read_len = alloc_len;
+                readExact(sock_fd, frame_buf) catch break;
+                // Discard excess if frame > buffer
+                if (data_len > max_frame) {
+                    var skip_buf: [4096]u8 = undefined;
+                    var remaining = data_len - max_frame;
+                    while (remaining > 0) {
+                        const chunk = @min(remaining, skip_buf.len);
+                        readExact(sock_fd, skip_buf[0..chunk]) catch break;
+                        remaining -= chunk;
+                    }
+                }
+
+                // Lazy-init raw codec context if needed
+                if (codec.codec_ctx == null) {
+                    const avcodec_id: c_uint = if (codec_id_hint == 264) c.AV_CODEC_ID_H264 else if (codec_id_hint == 86) c.AV_CODEC_ID_VP8 else c.AV_CODEC_ID_H264;
+                    const dec = c.avcodec_find_decoder(avcodec_id);
+                    if (dec == null) {
+                        sendError(sock_fd, "no decoder for raw codec");
+                        continue;
+                    }
+                    codec.codec_ctx = c.avcodec_alloc_context3(dec);
+                    if (codec.codec_ctx == null) {
+                        sendError(sock_fd, "failed to alloc raw codec ctx");
+                        continue;
+                    }
+                    codec.codec_ctx.?.*.thread_count = 2;
+                    if (c.avcodec_open2(codec.codec_ctx.?, dec, null) < 0) {
+                        c.avcodec_free_context(@ptrCast(&codec.codec_ctx));
+                        sendError(sock_fd, "failed to open raw codec");
+                        continue;
+                    }
+                    codec.frame = c.av_frame_alloc();
+                    codec.pkt = c.av_packet_alloc();
+                    stderr.print("[vid-decoder] raw codec opened (id={d})\n", .{avcodec_id}) catch {};
+                }
+
+                const cc = codec.codec_ctx.?;
+                const frame = codec.frame.?;
+                const pkt = codec.pkt.?;
+
+                // Feed data to decoder
+                pkt.*.data = frame_buf.ptr;
+                pkt.*.size = @intCast(read_len);
+                const send_ret = c.avcodec_send_packet(cc, pkt);
+                pkt.*.data = null;
+                pkt.*.size = 0;
+
+                if (send_ret < 0) {
+                    resp.resp = c.VID_RESP_ERROR;
+                    resp.err_len = 0;
+                    writeAll(sock_fd, std.mem.asBytes(&resp)) catch break;
+                    continue;
+                }
+
+                const recv_ret = c.avcodec_receive_frame(cc, frame);
+                if (recv_ret < 0) {
+                    // EAGAIN — need more data, not an error
+                    resp.resp = c.VID_RESP_ERROR;
+                    resp.err_len = 0;
+                    writeAll(sock_fd, std.mem.asBytes(&resp)) catch break;
+                    continue;
+                }
+                defer c.av_frame_unref(frame);
+
+                const fw: usize = @intCast(frame.*.width);
+                const fh: usize = @intCast(frame.*.height);
+
+                // Lazy-init sws context
+                if (codec.sws_ctx == null and fw > 0 and fh > 0) {
+                    codec.width = @intCast(fw);
+                    codec.height = @intCast(fh);
+                    codec.sws_ctx = c.sws_getContext(
+                        @intCast(fw), @intCast(fh), frame.*.format,
+                        @intCast(fw), @intCast(fh), c.AV_PIX_FMT_BGRA,
+                        c.SWS_BILINEAR, null, null, null,
+                    );
+                    stderr.print("[vid-decoder] raw: {d}x{d}\n", .{fw, fh}) catch {};
+                }
+
+                if (fw * fh * 4 + PIXEL_OFFSET > SLOT_SIZE or codec.sws_ctx == null) {
+                    resp.resp = c.VID_RESP_ERROR;
+                    resp.err_len = 0;
+                    writeAll(sock_fd, std.mem.asBytes(&resp)) catch break;
+                    continue;
+                }
+
+                // Convert to BGRA in slot
+                const dst_base = pool + @as(usize, cmd.slot) * SLOT_SIZE;
+                var dst_ptr: [*]u8 = dst_base + PIXEL_OFFSET;
+                var dst_linesize: c_int = @intCast(fw * 4);
+                _ = c.sws_scale(codec.sws_ctx.?, &frame.*.data, &frame.*.linesize, 0, frame.*.height, @ptrCast(&dst_ptr), &dst_linesize);
+
+                // Write slot header
+                const hdr: *align(1) c.vid_slot_header_t = @ptrCast(dst_base);
+                hdr.width = @intCast(fw);
+                hdr.height = @intCast(fh);
+                hdr.pts_us = if (frame.*.pts != c.AV_NOPTS_VALUE) frame.*.pts else 0;
+
+                resp.resp = c.VID_RESP_FRAME;
+                resp.slot = cmd.slot;
+                resp.width = @intCast(fw);
+                resp.height = @intCast(fh);
+                resp.pts_us = hdr.pts_us;
+                writeAll(sock_fd, std.mem.asBytes(&resp)) catch break;
+            },
+
             else => {},
         }
     }

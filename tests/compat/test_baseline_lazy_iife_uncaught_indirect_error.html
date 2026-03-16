@@ -1,0 +1,12 @@
+<!doctype html>
+<meta charset="utf-8">
+<script>
+(function () {
+  console.log("pre-lazy-uncaught");
+  function boom() {
+    var E = Error;
+    throw E("lazy-uncaught-x");
+  }
+  boom();
+})();
+</script>

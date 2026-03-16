@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue dash code2</title></head>
+<body>
+<div id="app">
+  <div>Header: {{ user.name }}</div>
+  <div class="content-grid">
+    <div class="main-content">
+      <h2>Orders</h2>
+      <table>
+        <thead><tr><th>ID</th><th>Name</th></tr></thead>
+        <tbody>
+          <tr v-for="o in orders"><td>{{ o.id }}</td><td>{{ o.name }}</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="sidebar">
+      <h2>Activity</h2>
+      <div v-for="a in acts">{{ a.text }}</div>
+    </div>
+  </div>
+</div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+// Capture the generated code
+var captured = "";
+var RealFunc = Function;
+Function = function() {
+  var args = [];
+  for (var i = 0; i < arguments.length; i++) args.push(arguments[i]);
+  var body = args[args.length - 1] || "";
+  if (typeof body === 'string' && body.indexOf('_Vue') >= 0) {
+    captured = body;
+  }
+  return RealFunc.apply(this, args);
+};
+Function.prototype = RealFunc.prototype;
+
+console.error = function() {
+  for (var i = 0; i < arguments.length; i++) {
+    if (arguments[i] && arguments[i].message) console.log("CE: " + arguments[i].message);
+  }
+};
+
+Vue.createApp({
+  data: function() {
+    return {
+      user: { name: "Admin" },
+      orders: [{ id: 1, name: "Alice" }],
+      acts: [{ text: "Event" }]
+    };
+  }
+}).mount("#app");
+
+Function = RealFunc;
+
+// Print code
+if (captured) {
+  var lines = captured.split('\n');
+  for (var i = 0; i < lines.length; i++) {
+    console.log("L" + i + ": " + lines[i]);
+  }
+}
+
+console.log("TEXT: " + document.getElementById("app").textContent.replace(/\s+/g, ' '));
+console.log("DONE");
+</script>
+</body>
+</html>

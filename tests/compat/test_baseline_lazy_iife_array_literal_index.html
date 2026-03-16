@@ -1,0 +1,13 @@
+<!doctype html>
+<meta charset="utf-8">
+<script>
+(function () {
+  console.log("pre-array-literal-index");
+  function inner() {
+    var arr = [1, 2, 3];
+    return arr[0];
+  }
+  console.log("array-literal-index=" + inner());
+  console.log("post-array-literal-index");
+})();
+</script>

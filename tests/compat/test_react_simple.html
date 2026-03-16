@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html>
+<head><title>React Simple</title></head>
+<body>
+<div id="root">Loading...</div>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script>
+// Simple check: did React load?
+var root = document.getElementById("root");
+if (typeof React !== "undefined") {
+    root.textContent = "React loaded: " + React.version;
+    // Try basic createElement
+    try {
+        var el = React.createElement("div", null, "Hello from React!");
+        root.textContent = "React " + React.version + " - createElement OK";
+        // Try render
+        var reactRoot = ReactDOM.createRoot(root);
+        reactRoot.render(el);
+    } catch(e) {
+        root.textContent = "React error: " + e.message;
+    }
+} else {
+    root.textContent = "React NOT loaded (typeof React = " + typeof React + ")";
+}
+</script>
+</body>
+</html>

@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html><head><meta charset="UTF-8"><title>Vue Full Manual</title></head>
+<body>
+<div id="app"></div>
+<script type="module">
+try {
+  var Vue = await import('https://esm.sh/vue@3.5.30');
+  var ssrUtils = Vue.ssrUtils;
+  
+  var compDef = { render: function() { return Vue.h('div', 'hello manual'); } };
+  
+  // Create app to get context
+  var app = Vue.createApp(compDef);
+  console.log("app created");
+  
+  // Get the app context
+  var ctx = app._context;
+  console.log("ctx: " + typeof ctx);
+  
+  // Create vnode with app context
+  var vnode = Vue.createVNode(compDef);
+  vnode.appContext = ctx;
+  console.log("vnode with appContext");
+  
+  // Create instance
+  var instance = ssrUtils.createComponentInstance(vnode, null, null);
+  console.log("instance created");
+  console.log("instance.appContext: " + typeof instance.appContext);
+  console.log("instance.appContext === ctx: " + (instance.appContext === ctx));
+  
+  // Setup
+  ssrUtils.setupComponent(instance);
+  console.log("setup done, instance.render: " + typeof instance.render);
+  
+  // Render
+  var vtree = ssrUtils.renderComponentRoot(instance);
+  console.log("render done: " + typeof vtree + " type=" + vtree.type + " children=" + vtree.children);
+  
+  // Now try to patch the rendered vnode into the DOM
+  // This is what the renderer does after setupRenderEffect
+  var container = document.getElementById('app');
+  
+  // Convert vnode to DOM element manually
+  var el = document.createElement(vtree.type);
+  el.textContent = vtree.children;
+  container.appendChild(el);
+  console.log("DOM: " + container.textContent);
+  console.log("PASS");
+  
+} catch (e) {
+  console.log("ERROR: " + e.message);
+}
+</script>
+</body></html>

@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html>
+<head><title>Vue exact code test</title></head>
+<body>
+<div id="app"></div>
+
+<script src="vue.global.prod.js"></script>
+<script>
+console.log("Vue " + Vue.version);
+
+console.error = function() {
+  for (var i = 0; i < arguments.length; i++) {
+    if (arguments[i] && arguments[i].message) console.log("CE: " + arguments[i].message);
+  }
+};
+
+// This is the EXACT code Vue generates for:
+// <div><span v-for="item in items">{{item}}</span></div>
+var code = "const _Vue = Vue\n\nreturn function render(_ctx, _cache) {\n  with (_ctx) {\n    const { renderList: _renderList, Fragment: _Fragment, openBlock: _openBlock, createElementBlock: _createElementBlock, toDisplayString: _toDisplayString } = _Vue\n\n    return (_openBlock(true), _createElementBlock(_Fragment, null, _renderList(items, (item) => {\n      return (_openBlock(), _createElementBlock(\"div\", null, _toDisplayString(item), 1))\n    }), 256))\n  }\n}";
+
+// Step 1: Create function, call it to get render
+var factory = new Function(code);
+console.log("factory type: " + typeof factory);
+
+var render = factory();
+console.log("render type: " + typeof render);
+
+if (typeof render === 'function') {
+  // Step 2: Use it as component render
+  try {
+    Vue.createApp({
+      render: render,
+      data: function() { return { items: ["A","B","C"] }; }
+    }).mount("#app");
+    console.log("RESULT: " + document.getElementById("app").textContent);
+  } catch(e) {
+    console.log("MOUNT FAIL: " + e.message);
+  }
+} else {
+  console.log("render is NOT a function, it is: " + render);
+}
+
+console.log("DONE");
+</script>
+</body>
+</html>
