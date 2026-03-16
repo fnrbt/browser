@@ -423,9 +423,9 @@ and private parseChildrenNs (ns: Namespace) state stopTag =
 
 /// Parse HTML/SVG document
 let parse html =
+    let tokens = tokenize html
+    let state = create tokens
     try
-        let tokens = tokenize html
-        let state = create tokens
         let rec parseAll acc =
             match peek state with
             | Some TEof -> List.rev acc
@@ -443,14 +443,19 @@ let parse html =
         | [single] -> single
         | multiple -> Element ("div", HTML, [], multiple)
     with ex ->
-        printfn "HTML parse error: %s" ex.Message
+        let currentTok =
+            match peek state with
+            | Some tok -> sprintf "%A" tok
+            | None -> "EOF"
+        printfn "HTML parse error at token %d/%d (%s): %s" state.Pos state.Tokens.Length currentTok ex.Message
+        eprintfn "%s" (ex.ToString())
         Element ("span", HTML, [], [])
 
 /// Parse an HTML fragment, returning a list of nodes (for innerHTML)
 let parseFragment html =
+    let tokens = tokenize html
+    let state = create tokens
     try
-        let tokens = tokenize html
-        let state = create tokens
         let rec parseAll acc =
             match peek state with
             | Some TEof -> List.rev acc
@@ -460,5 +465,10 @@ let parseFragment html =
             | _ -> parseAll (parseElementNs HTML state :: acc)
         parseAll []
     with ex ->
-        printfn "HTML parseFragment error: %s" ex.Message
+        let currentTok =
+            match peek state with
+            | Some tok -> sprintf "%A" tok
+            | None -> "EOF"
+        printfn "HTML parseFragment error at token %d/%d (%s): %s" state.Pos state.Tokens.Length currentTok ex.Message
+        eprintfn "%s" (ex.ToString())
         []

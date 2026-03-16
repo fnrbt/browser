@@ -8687,6 +8687,26 @@ var AbortController = window.AbortController;
 var AbortSignal = window.AbortSignal;
 var DOMParser = window.DOMParser;
 var XMLSerializer = window.XMLSerializer;
+var __ytcfgData = {{}};
+var ytcfg = {{
+  data_: __ytcfgData,
+  d: __ytcfgData,
+  get: function(key, defValue) {{
+    return Object.prototype.hasOwnProperty.call(__ytcfgData, key) ? __ytcfgData[key] : defValue;
+  }},
+  set: function(key, value) {{
+    if (arguments.length === 1 && key && typeof key === "object") {{
+      for (var k in key) {{
+        if (Object.prototype.hasOwnProperty.call(key, k)) {{
+          __ytcfgData[k] = key[k];
+        }}
+      }}
+      return;
+    }}
+    __ytcfgData[key] = value;
+  }}
+}};
+window.ytcfg = ytcfg;
 var console = (function() {{
   var _fmt = function(args) {{
     var s = "";
@@ -9633,11 +9653,31 @@ try {{
                     |> Array.toList
             Js.Program.runBridgePrelude bridgePreludeSections |> ignore
             Js.IR.LowCodeGen.resetTypeErrorDiagnostics()
+            let ytScriptAllowList =
+                match System.Environment.GetEnvironmentVariable("YT_SCRIPT_ALLOW") with
+                | null
+                | "" -> None
+                | raw ->
+                    raw.Split(',', StringSplitOptions.RemoveEmptyEntries)
+                    |> Array.choose (fun s ->
+                        match Int32.TryParse(s.Trim()) with
+                        | true, n -> Some n
+                        | _ -> None)
+                    |> Set.ofArray
+                    |> Some
             for i, (script, isModule, sourceUrl) in scripts |> List.indexed do
                 try
                     Js.IR.LowCodeGen.resetTypeErrorDiagnostics()
                     let isYoutubeWatch = sourceUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+                    let isYoutubeAsset = sourceUrl.Contains("youtube.com")
                     let isWebcomponentsProbe = sourceUrl.StartsWith("file://") && sourceUrl.Contains("test_youtube_webcomponents.html")
+                    let skipForAllowList =
+                        match ytScriptAllowList with
+                        | Some allowed when isYoutubeAsset -> not (Set.contains i allowed)
+                        | _ -> false
+                    if skipForAllowList then
+                        eprintfn "[run-script#%d] skipped by YT_SCRIPT_ALLOW" i
+                    else
                     if (isYoutubeWatch && Set.contains i (set [11; 12; 13; 17; 23; 24; 26; 27]))
                        || ((isYoutubeWatch || isWebcomponentsProbe) && Set.contains i (set [7; 8]))
                        || (isWebcomponentsProbe && Set.contains i (set [0; 1; 2])) then
@@ -9757,11 +9797,18 @@ try {
                             else describe probeVal
                         eprintfn "[pre-script#%d] js-probe=%s" i probeDesc
                     let result =
+                        let sourceKind =
+                            if isModule then "module" else "script"
+                        let sourceSummary =
+                            if String.IsNullOrEmpty sourceUrl then "<inline>"
+                            else sourceUrl
+                        eprintfn "[run-script#%d] start kind=%s url=%s len=%d" i sourceKind sourceSummary script.Length
                         if isModule then
                             let modules = Js.Compile.ModuleLoader.resolveModulesFromUrl sourceUrl script moduleFetcher
                             Js.Program.runModuleGraph modules
                         else
                             Js.Program.runPageScript script
+                    eprintfn "[run-script#%d] done" i
                     let diagCount = Js.IR.LowCodeGen.typeErrorDiagCount
                     let diagCountRaw = Js.IR.LowCodeGen.getTypeErrorDiagCountRaw()
                     let abortCount = Js.IR.LowCodeGen.typeErrorAbortCount

@@ -17,7 +17,6 @@ pub fn build(b: *std.Build) void {
 
     // ffmpeg system headers and libraries
     exe.addSystemIncludePath(.{ .cwd_relative = "/usr/include" });
-    exe.addSystemIncludePath(.{ .cwd_relative = "/usr/include/x86_64-linux-gnu" });
     exe.addLibraryPath(.{ .cwd_relative = "/usr/lib/x86_64-linux-gnu" });
     exe.linkSystemLibrary("avformat");
     exe.linkSystemLibrary("avcodec");
