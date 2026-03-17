@@ -2677,7 +2677,12 @@ let run (argv: string array) =
     // Check for --baseline flag (can be combined with any mode)
     if argv |> Array.exists (fun a -> a = "--baseline") then
         Js.Compile.Compile.useBaselineJIT <- true
-        eprintfn "[baseline] Baseline JIT enabled with tier-up threshold=%d" Js.Compile.BaselineJIT.tierUpThreshold
+        let tierUpState =
+            if System.Environment.GetEnvironmentVariable("BL_ENABLE_TIERUP") = "1" then
+                sprintf "enabled threshold=%d" Js.Compile.BaselineJIT.tierUpThreshold
+            else
+                "disabled"
+        eprintfn "[baseline] Baseline JIT enabled (tier-up %s)" tierUpState
     // Strip --baseline from argv for subsequent parsing
     let argv = argv |> Array.filter (fun a -> a <> "--baseline")
 

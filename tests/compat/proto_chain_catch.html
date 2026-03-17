@@ -1,0 +1,20 @@
+<!doctype html>
+<html>
+<body>
+<script>
+try {
+  class B extends HTMLElement {}
+  class C extends B {}
+  console.log('p1', Object.getPrototypeOf(C.prototype) === B.prototype);
+  console.log('p2', Object.getPrototypeOf(B.prototype) === HTMLElement.prototype);
+  console.log('p3', B.prototype instanceof HTMLElement);
+  console.log('p4', C.prototype instanceof B);
+  console.log('p5', C.prototype instanceof HTMLElement);
+} catch (e) {
+  console.log('err-name', e && e.name);
+  console.log('err-msg', e && e.message);
+  console.log('err-typeof', typeof e);
+}
+</script>
+</body>
+</html>

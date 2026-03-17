@@ -1,0 +1,23 @@
+<!doctype html>
+<html>
+<body>
+<script>
+var out = [];
+function rec(label, fn) {
+  try {
+    out.push(label + "=" + fn());
+  } catch (e) {
+    out.push(label + "!" + (e && e.name) + ":" + (e && e.message));
+  }
+}
+rec("tw", function() { return typeof window; });
+rec("tg", function() { return typeof globalThis; });
+rec("th", function() { return typeof HTMLElement; });
+rec("twh", function() { return typeof window.HTMLElement; });
+rec("tc", function() { return typeof console; });
+rec("tcl", function() { return typeof console.log; });
+document.body.textContent = out.join("|");
+console.log("probe", out.join("|"));
+</script>
+</body>
+</html>

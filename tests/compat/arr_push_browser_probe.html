@@ -1,0 +1,5 @@
+<!doctype html><html><body><script>
+var out = [];
+try { out.push("x"); document.body.textContent = out.length + "," + out[0]; console.log("arr", out.length, out[0]); }
+catch(e) { document.body.textContent = "ERR:" + e.name + ":" + e.message; console.log("arr-err", e && e.name, e && e.message); }
+</script></body></html>

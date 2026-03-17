@@ -4031,6 +4031,19 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
             let bridgePrelude = $"""
 var __bridgeEventTargetProto = {{}};
 var __bridgeEventProto = {{
+  initEvent: function(type, bubbles, cancelable) {{
+    this.type = type || "";
+    this.bubbles = !!bubbles;
+    this.cancelable = !!cancelable;
+    this.defaultPrevented = false;
+    this.target = null;
+    this.currentTarget = null;
+    this.eventPhase = 0;
+    this.__stopped = false;
+    this.__stopImmediate = false;
+    this.__inPassive = false;
+    this.__path = null;
+  }},
   preventDefault: function() {{
     if (this.cancelable && !this.__inPassive) this.defaultPrevented = true;
   }},
@@ -4079,6 +4092,7 @@ function Event(type, options) {{
   this.__path = null;
   // Some runtime paths do not reliably attach constructor prototypes;
   // install methods directly on each event instance for robustness.
+  this.initEvent = __bridgeEventProto.initEvent;
   this.preventDefault = __bridgeEventProto.preventDefault;
   this.stopPropagation = __bridgeEventProto.stopPropagation;
   this.stopImmediatePropagation = __bridgeEventProto.stopImmediatePropagation;
@@ -4102,9 +4116,14 @@ Event.BUBBLING_PHASE = 3;
 function CustomEvent(type, options) {{
   Event.call(this, type, options);
   this.detail = (options && options.detail !== undefined) ? options.detail : null;
+  this.initCustomEvent = CustomEvent.prototype.initCustomEvent;
 }}
 CustomEvent.prototype = {{}};
 CustomEvent.prototype.__proto__ = __bridgeEventProto;
+CustomEvent.prototype.initCustomEvent = function(type, bubbles, cancelable, detail) {{
+  this.initEvent(type, bubbles, cancelable);
+  this.detail = (detail !== undefined) ? detail : null;
+}};
 function KeyboardEvent(type, options) {{
   Event.call(this, type, options);
   this.key = (options && options.key !== undefined) ? ("" + options.key) : "";
@@ -4159,9 +4178,28 @@ function MouseEvent(type, options) {{
     if (key === "Meta") return this.metaKey;
     return false;
   }};
+  this.initMouseEvent = MouseEvent.prototype.initMouseEvent;
 }}
 MouseEvent.prototype = {{}};
 MouseEvent.prototype.__proto__ = __bridgeEventProto;
+MouseEvent.prototype.initMouseEvent = function(type, bubbles, cancelable, view, detail, screenX, screenY, clientX, clientY, ctrlKey, altKey, shiftKey, metaKey, button, relatedTarget) {{
+  this.initEvent(type, bubbles, cancelable);
+  this.view = view || window;
+  this.detail = detail | 0;
+  this.screenX = +screenX || 0;
+  this.screenY = +screenY || 0;
+  this.clientX = +clientX || 0;
+  this.clientY = +clientY || 0;
+  this.pageX = this.clientX;
+  this.pageY = this.clientY;
+  this.ctrlKey = !!ctrlKey;
+  this.altKey = !!altKey;
+  this.shiftKey = !!shiftKey;
+  this.metaKey = !!metaKey;
+  this.button = button | 0;
+  this.buttons = (this.type === "mouseup") ? 0 : 1;
+  this.relatedTarget = relatedTarget || null;
+}};
 function evNormalizeListenerOptions(opts) {{
   var capture = false;
   var once = false;
@@ -6785,6 +6823,19 @@ function bridgeCollectMatches(rootNode, selector, includeRoot) {{
   return bridgeWrapHandleArray(handles);
 }}
 
+function bridgeSetPrototype(obj, proto) {{
+  if (!obj || !proto) return obj;
+  try {{
+    if (typeof $bc_idb_set_proto === "function") $bc_idb_set_proto(obj, proto);
+  }} catch (_bridge_set_proto_native_err) {{}}
+  if (Object.setPrototypeOf) {{
+    Object.setPrototypeOf(obj, proto);
+  }} else {{
+    obj.__proto__ = proto;
+  }}
+  return obj;
+}}
+
 function bridgeFirstMatch(rootNode, selector, includeRoot) {{
   var arr = bridgeCollectMatches(rootNode, selector, includeRoot);
   return arr.length > 0 ? arr[0] : null;
@@ -6838,14 +6889,14 @@ function bridgeWrapNode(handle, protoObj) {{
   var key = "" + handle;
   var node = __bridgeNodeCache[key];
   if (!node) {{
-    node = {{ __h: handle }};
+    node = Object.create(protoObj || __bridgeElementProto);
+    node.__h = handle;
     node.addEventListener = bridgeBindAddEventListener(node);
     node.removeEventListener = bridgeBindRemoveEventListener(node);
     node.dispatchEvent = bridgeBindDispatchEvent(node);
-    node.__proto__ = protoObj || __bridgeElementProto;
     __bridgeNodeCache[key] = node;
-  }} else if (protoObj && node.__proto__ !== protoObj) {{
-    node.__proto__ = protoObj;
+  }} else if (protoObj) {{
+    bridgeSetPrototype(node, protoObj);
   }}
   if (!node.addEventListener) node.addEventListener = bridgeBindAddEventListener(node);
   if (!node.removeEventListener) node.removeEventListener = bridgeBindRemoveEventListener(node);
@@ -6940,6 +6991,9 @@ __bridgeDocumentProto.hasFocus = function() {{
   return !!__bridgeActiveElement;
 }};
 __bridgeDocumentProto.createEvent = function(type) {{
+  type = (type || "").toLowerCase();
+  if (type === "customevent") return new CustomEvent("", {{ bubbles: false, cancelable: false }});
+  if (type === "mouseevent" || type === "mouseevents") return new MouseEvent("", {{ bubbles: false, cancelable: false }});
   return new Event("", {{ bubbles: false, cancelable: false }});
 }};
 __bridgeDocumentProto.createRange = function() {{
@@ -7450,20 +7504,108 @@ var KeyboardEventCtor = function KeyboardEventCtor() {{}};
 KeyboardEventCtor.prototype = KeyboardEvent.prototype;
 var MouseEventCtor = function MouseEventCtor() {{}};
 MouseEventCtor.prototype = MouseEvent.prototype;
+[
+  [CustomEvent.prototype, __bridgeEventProto],
+  [KeyboardEvent.prototype, __bridgeEventProto],
+  [MouseEvent.prototype, __bridgeEventProto],
+  [__bridgeNodeProto, __bridgeEventTargetProto],
+  [__bridgeElementProto, __bridgeNodeProto],
+  [__bridgeHTMLElementProto, __bridgeElementProto],
+  [__bridgeHTMLDivElementProto, __bridgeHTMLElementProto],
+  [__bridgeHTMLSpanElementProto, __bridgeHTMLElementProto],
+  [__bridgeHTMLAnchorElementProto, __bridgeHTMLElementProto],
+  [__bridgeHTMLBodyElementProto, __bridgeHTMLElementProto],
+  [__bridgeHTMLInputElementProto, __bridgeHTMLElementProto],
+  [__bridgeHTMLCanvasElementProto, __bridgeHTMLElementProto],
+  [__bridgeHTMLImageElementProto, __bridgeHTMLElementProto],
+  [__bridgeHTMLButtonElementProto, __bridgeHTMLElementProto],
+  [__bridgeHTMLFormElementProto, __bridgeHTMLElementProto],
+  [__bridgeHTMLSelectElementProto, __bridgeHTMLElementProto],
+  [__bridgeHTMLOptionElementProto, __bridgeHTMLElementProto],
+  [__bridgeHTMLTextAreaElementProto, __bridgeHTMLElementProto],
+  [__bridgeHTMLTableElementProto, __bridgeHTMLElementProto],
+  [__bridgeHTMLTableRowElementProto, __bridgeHTMLElementProto],
+  [__bridgeHTMLTableCellElementProto, __bridgeHTMLElementProto],
+  [__bridgeHTMLLabelElementProto, __bridgeHTMLElementProto],
+  [__bridgeDocumentFragmentProto, __bridgeNodeProto],
+  [__bridgeShadowRootProto, __bridgeDocumentFragmentProto],
+  [__bridgeCharacterDataProto, __bridgeNodeProto],
+  [__bridgeTextProto, __bridgeCharacterDataProto],
+  [__bridgeCommentProto, __bridgeCharacterDataProto],
+  [__bridgeCDATASectionProto, __bridgeCharacterDataProto],
+  [__bridgeProcessingInstructionProto, __bridgeCharacterDataProto],
+  [__bridgeHTMLParagraphElementProto, __bridgeHTMLElementProto],
+  [__bridgeHTMLHeadingElementProto, __bridgeHTMLElementProto],
+  [__bridgeHTMLUListElementProto, __bridgeHTMLElementProto],
+  [__bridgeHTMLOListElementProto, __bridgeHTMLElementProto],
+  [__bridgeHTMLLIElementProto, __bridgeHTMLElementProto],
+  [__bridgeHTMLPreElementProto, __bridgeHTMLElementProto],
+  [__bridgeHTMLHRElementProto, __bridgeHTMLElementProto],
+  [__bridgeHTMLBRElementProto, __bridgeHTMLElementProto],
+  [__bridgeHTMLQuoteElementProto, __bridgeHTMLElementProto],
+  [__bridgeHTMLMediaElementProto, __bridgeHTMLElementProto],
+  [__bridgeHTMLVideoElementProto, __bridgeHTMLMediaElementProto],
+  [__bridgeHTMLAudioElementProto, __bridgeHTMLMediaElementProto],
+  [__bridgeHTMLSourceElementProto, __bridgeHTMLElementProto],
+  [__bridgeHTMLIFrameElementProto, __bridgeHTMLElementProto],
+  [__bridgeHTMLStyleElementProto, __bridgeHTMLElementProto],
+  [__bridgeHTMLScriptElementProto, __bridgeHTMLElementProto],
+  [__bridgeHTMLLinkElementProto, __bridgeHTMLElementProto],
+  [__bridgeHTMLMetaElementProto, __bridgeHTMLElementProto],
+  [__bridgeDocumentProto, __bridgeNodeProto],
+  [FocusEvent.prototype, __bridgeEventProto],
+  [UIEvent.prototype, __bridgeEventProto],
+  [InputEvent.prototype, __bridgeEventProto],
+  [WheelEvent.prototype, MouseEvent.prototype],
+  [PointerEvent.prototype, MouseEvent.prototype],
+  [TouchEvent.prototype, __bridgeEventProto],
+  [AnimationEvent.prototype, __bridgeEventProto],
+  [TransitionEvent.prototype, __bridgeEventProto],
+  [ClipboardEvent.prototype, __bridgeEventProto],
+  [DragEvent.prototype, MouseEvent.prototype],
+  [ErrorEvent.prototype, __bridgeEventProto],
+  [ProgressEvent.prototype, __bridgeEventProto],
+  [HashChangeEvent.prototype, __bridgeEventProto],
+  [PopStateEvent.prototype, __bridgeEventProto],
+  [SubmitEvent.prototype, __bridgeEventProto],
+  [PageTransitionEvent.prototype, __bridgeEventProto],
+  [MediaQueryListEvent.prototype, __bridgeEventProto],
+  [SVGElement.prototype, __bridgeElementProto],
+  [__bridgeHTMLTemplateElementProto, __bridgeHTMLElementProto]
+].forEach(function(pair) {{
+  bridgeSetPrototype(pair[0], pair[1]);
+}});
 //@@SECTION@@
 var __bridgeActiveElement = null;
 
-var document = {{}};
+var document = Object.create(__bridgeDocumentProto);
+Object.getOwnPropertyNames(__bridgeDocumentProto).forEach(function(name) {{
+  if (name === "__proto__") return;
+  if (Object.prototype.hasOwnProperty.call(document, name)) return;
+  try {{
+    Object.defineProperty(document, name, Object.getOwnPropertyDescriptor(__bridgeDocumentProto, name));
+  }} catch (_bridge_doc_copy_err) {{
+    try {{
+      var v = __bridgeDocumentProto[name];
+      if (v !== undefined) document[name] = v;
+    }} catch (_bridge_doc_copy_assign_err) {{}}
+  }}
+}});
 document.addEventListener = bridgeBindAddEventListener(document);
 document.removeEventListener = bridgeBindRemoveEventListener(document);
 document.dispatchEvent = bridgeBindDispatchEvent(document);
-document.__proto__ = __bridgeDocumentProto;
+document.__shady_native_addEventListener = document.addEventListener;
+document.__shady_native_removeEventListener = document.removeEventListener;
+document.__shady_native_dispatchEvent = document.dispatchEvent;
 
 var window = this;
 window.addEventListener = bridgeBindAddEventListener(window);
 window.removeEventListener = bridgeBindRemoveEventListener(window);
 window.dispatchEvent = bridgeBindDispatchEvent(window);
-window.__proto__ = __bridgeEventTargetProto;
+window.__shady_native_addEventListener = window.addEventListener;
+window.__shady_native_removeEventListener = window.removeEventListener;
+window.__shady_native_dispatchEvent = window.dispatchEvent;
+bridgeSetPrototype(window, __bridgeEventTargetProto);
 window.window = window;
 window.self = window;
 window.document = document;
@@ -7474,6 +7616,20 @@ window.Number = Number;
 window.Boolean = Boolean;
 window.String = String;
 window.Function = Function;
+window.__js_instanceof = __js_instanceof;
+if (typeof globalThis !== "undefined") {{
+  globalThis.window = window;
+  globalThis.self = window;
+  globalThis.document = document;
+  globalThis.Object = Object;
+  globalThis.Array = Array;
+  globalThis.Math = Math;
+  globalThis.Number = Number;
+  globalThis.Boolean = Boolean;
+  globalThis.String = String;
+  globalThis.Function = Function;
+  globalThis.__js_instanceof = __js_instanceof;
+}}
 var NodeFilter = {{
   FILTER_ACCEPT: 1,
   FILTER_REJECT: 2,
@@ -7611,8 +7767,9 @@ Object.defineProperty(__bridgeHTMLTemplateElementProto, "content", {{
     // In real DOM, <template>.content is a DocumentFragment holding the children
     var self = this;
     if (self.__contentFrag) return self.__contentFrag;
-    var frag = {{ __h: self.__h, nodeType: 11 }};
-    frag.__proto__ = __bridgeDocumentFragmentProto;
+    var frag = Object.create(__bridgeDocumentFragmentProto);
+    frag.__h = self.__h;
+    frag.nodeType = 11;
     frag.addEventListener = function() {{}};
     frag.removeEventListener = function() {{}};
     frag.dispatchEvent = function() {{}};
@@ -7982,12 +8139,16 @@ window.MutationObserver = MutationObserver;
 var __ceRegistry = {{}};
 var __ceWhenDef = {{}};
 function __ceUpgrade(el, name) {{
+  if (name === "x-test" || name === "ytd-app") try {{ console.log("__ceUpgrade:start", name, !!el, !!(el && el.__ceUp)); }} catch(_ce_dbg0) {{}}
   if (el.__ceUp) return;
   el.__ceUp = true;
   var entry = __ceRegistry[name];
+  if (name === "x-test" || name === "ytd-app") try {{ console.log("__ceUpgrade:entry", name, !!entry); }} catch(_ce_dbg1) {{}}
   if (!entry) return;
   var proto = entry.ctor.prototype;
+  if (name === "x-test" || name === "ytd-app") try {{ console.log("__ceUpgrade:proto", name, !!proto, proto && Object.getOwnPropertyNames(proto).join(",")); }} catch(_ce_dbg2) {{}}
   if (proto) {{
+    bridgeSetPrototype(el, proto);
     var keys = Object.getOwnPropertyNames(proto);
     for (var i = 0; i < keys.length; i++) {{
       if (keys[i] !== "constructor") {{
@@ -7996,9 +8157,29 @@ function __ceUpgrade(el, name) {{
       }}
     }}
   }}
-  try {{ entry.ctor.call(el); }} catch(_e) {{}}
-  if (el.parentNode && typeof el.connectedCallback === "function") {{
-    try {{ el.connectedCallback(); }} catch(_e2) {{}}
+  try {{ entry.ctor.call(el); }} catch(_e) {{
+    if (name === "x-test" || name === "ytd-app") try {{ console.log("__ceUpgrade:ctor-err", name, _e && _e.name, _e && (_e.message || ("" + _e))); }} catch(_ce_dbg3) {{}}
+  }}
+  if (typeof el.connectedCallback === "function") {{
+    try {{ el.connectedCallback(); }} catch(_e2) {{
+      if (name === "x-test" || name === "ytd-app") try {{ console.log("__ceUpgrade:connected-err", name, _e2 && _e2.name, _e2 && (_e2.message || ("" + _e2))); }} catch(_ce_dbg4) {{}}
+    }}
+  }}
+}}
+function __ceUpgradeTree(root, name) {{
+  if (!root) return;
+  var target = ("" + name).toLowerCase();
+  var stack = [root];
+  while (stack.length > 0) {{
+    var cur = stack.pop();
+    if (!cur) continue;
+    try {{
+      if (cur.nodeType === 1) {{
+        var curName = ((cur.localName || cur.tagName || "") + "").toLowerCase();
+        if (curName === target) __ceUpgrade(cur, target);
+      }}
+      for (var child = cur.lastChild; child; child = child.previousSibling) stack.push(child);
+    }} catch (_ce_walk_err) {{}}
   }}
 }}
 window.customElements = {{
@@ -8010,13 +8191,24 @@ window.customElements = {{
     var observed = [];
     try {{ observed = ctor.observedAttributes || []; }} catch(_e) {{}}
     __ceRegistry[name] = {{ctor: ctor, observedAttrs: observed}};
+    if (name === "x-test" || name === "ytd-app") try {{ console.log("__ceDefine", name); }} catch(_ce_dbgd0) {{}}
     if (__ceWhenDef[name]) {{
       var cbs = __ceWhenDef[name]; delete __ceWhenDef[name];
       for (var i = 0; i < cbs.length; i++) cbs[i](ctor);
     }}
     try {{
-      var els = document.querySelectorAll(name);
-      for (var i = 0; i < els.length; i++) __ceUpgrade(els[i], name);
+      var all = document.getElementsByTagName("*");
+      if (name === "x-test" || name === "ytd-app") try {{ console.log("__ceDefine:all", name, !!all, all && all.length); }} catch(_ce_dbgd1) {{}}
+      if (all && typeof all.length === "number" && all.length > 0) {{
+        for (var i = 0; i < all.length; i++) {{
+          var cur = all[i];
+          var curName = ((cur && (cur.localName || cur.tagName) || "") + "").toLowerCase();
+          if (curName === name) __ceUpgrade(cur, name);
+        }}
+      }} else {{
+        if (name === "x-test" || name === "ytd-app") try {{ console.log("__ceDefine:fallback", name); }} catch(_ce_dbgd2) {{}}
+        __ceUpgradeTree(document.body || document.documentElement || document, name);
+      }}
     }} catch(_e2) {{}}
   }},
   get: function(name) {{
@@ -8036,19 +8228,23 @@ var CustomElementRegistry = function CustomElementRegistry() {{}};
 CustomElementRegistry.prototype = {{}};
 CustomElementRegistry.prototype.constructor = CustomElementRegistry;
 window.CustomElementRegistry = CustomElementRegistry;
+globalThis.CustomElementRegistry = CustomElementRegistry;
 window.customElements.__proto__ = CustomElementRegistry.prototype;
 var Window = function Window() {{}};
 Window.prototype = __bridgeEventTargetProto;
 Window.prototype.constructor = Window;
 window.Window = Window;
+globalThis.Window = Window;
 var HTMLElement = function HTMLElement() {{}};
 HTMLElement.prototype = __bridgeElementProto;
 HTMLElement.prototype.constructor = HTMLElement;
 window.HTMLElement = HTMLElement;
+globalThis.HTMLElement = HTMLElement;
 var HTMLUnknownElement = function HTMLUnknownElement() {{}};
 HTMLUnknownElement.prototype = __bridgeHTMLElementProto;
 HTMLUnknownElement.prototype.constructor = HTMLUnknownElement;
 window.HTMLUnknownElement = HTMLUnknownElement;
+globalThis.HTMLUnknownElement = HTMLUnknownElement;
 window.ResizeObserver = function ResizeObserver(_callback) {{
   var cb = _callback;
   var targets = [];
@@ -8757,6 +8953,9 @@ var console = (function() {{
   }};
 }})();
 window.console = console;
+if (typeof globalThis !== "undefined") {{
+  globalThis.console = console;
+}}
 
 // Ring-based event dispatch helpers (called from __Tick)
 function __dispatchMouseFromRing() {{
@@ -9648,14 +9847,6 @@ var __dynamicImport = function(specifier) {{
 // Drain any pending IDB/postMessage work from prelude setup
 try {{ __Tick(); }} catch (_eTick) {{}}
 
-// Fire DOMContentLoaded on document
-try {{
-  bridgeDispatchEvent(document, new Event("DOMContentLoaded", {{ bubbles: true, cancelable: false }}));
-}} catch (_eDcl) {{}}
-// Fire load on window
-try {{
-  bridgeDispatchEvent(window, new Event("load", {{ bubbles: false, cancelable: false }}));
-}} catch (_eLoad) {{}}
 """
             // Make handle table available for builtins (e.g. $bc_computed_style)
             currentHandleTable <- Some handles
@@ -9846,6 +10037,21 @@ try {
                         | None when tePropHash = 0L -> "<unknown>"
                         | None -> sprintf "hash=0x%X" (uint64 tePropHash)
                     eprintfn "[post-script#%d] twu=%d twuVal=0x%X twuSite=%d teUndef=0x%X chain=0x%X abort=%d diagRaw=%d diagManaged=%d icAbort=%d prop='%s' propHash=0x%X" i twuCount (uint64 twuValue) twuSiteId (uint64 teUndefCtx) (uint64 twuChain) twuAbort diagCountRaw diagCount abortCount tePropName (uint64 tePropHash)
+                    if twuAbort <> 0L && twuValue = teUndefCtx then
+                        let teRetAddr = Js.IR.LowCodeGen.getTypeErrorRetAddr()
+                        eprintfn "[post-script#%d] twu-undef-ret=0x%X" i (uint64 teRetAddr)
+                        match Js.IR.LowCodeGen.findLabelForAddressHook with
+                        | Some hook ->
+                            match hook teRetAddr with
+                            | Some (label, _, _, delta) -> eprintfn "[post-script#%d] twu-undef-label='%s'+%d" i label delta
+                            | None -> eprintfn "[post-script#%d] twu-undef-label-miss" i
+                        | None -> ()
+                        match Js.IR.LowCodeGen.findFuncLabelForAddressHook with
+                        | Some hook ->
+                            match hook teRetAddr with
+                            | Some (func, _, _, _) -> eprintfn "[post-script#%d] twu-undef-func='%s'" i func
+                            | None -> eprintfn "[post-script#%d] twu-undef-func-miss" i
+                        | None -> ()
                     if i = 12 || i = 13 || i = 32 then
                         let describeBits (bits: int64) =
                             let v = Js.Value.Tagged.JsValue.FromBits(int32 bits)
@@ -9961,6 +10167,20 @@ try {
                             | Some name -> name
                             | None -> sprintf "hash=0x%X" (uint64 propHash)
                         eprintfn "[js-bridge] TypeError diag: retAddr=0x%X prop='%s' propHash=0x%X" retAddr propName (uint64 propHash)
+            let lifecycleDispatchScript = """
+try {
+  bridgeDispatchEvent(document, new Event("DOMContentLoaded", { bubbles: true, cancelable: false }));
+} catch (_eDcl) {}
+try {
+  bridgeDispatchEvent(window, new Event("load", { bubbles: false, cancelable: false }));
+} catch (_eLoad) {}
+"""
+            try
+                Js.Program.runPageScript lifecycleDispatchScript |> ignore
+                flushAndCollectConsole() |> ignore
+                Browser.NativeBridge.processMessages region handles |> ignore
+            with ex ->
+                eprintfn "[js-bridge] lifecycle dispatch error: %s" ex.Message
             Some { Region = region; Handles = handles }
         with ex ->
             clearDomBridgeHandlers ()

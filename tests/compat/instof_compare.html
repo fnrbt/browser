@@ -1,0 +1,15 @@
+<!doctype html>
+<html>
+<body>
+<script>
+class B extends HTMLElement {}
+class C extends B {}
+console.log("h1", __js_instanceof(B.prototype, HTMLElement));
+console.log("h2", __js_instanceof(C.prototype, B));
+console.log("h3", __js_instanceof(C.prototype, HTMLElement));
+console.log("p1", B.prototype instanceof HTMLElement);
+console.log("p2", C.prototype instanceof B);
+console.log("p3", C.prototype instanceof HTMLElement);
+</script>
+</body>
+</html>
