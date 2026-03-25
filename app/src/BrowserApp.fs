@@ -13,6 +13,8 @@ open Composit.Ui.Menu
 open App.Chrome
 open App.BrowserDomBridge
 
+let private asyncDebugEnabled = Environment.GetEnvironmentVariable("JS_ASYNC_DEBUG") = "1"
+
 // =============================================================================
 // Display server detection
 // =============================================================================
@@ -127,6 +129,73 @@ let private createTabState () : TabState = {
     HasStickyElements = false
     LastStickyScrollY = 0.0
 }
+
+let private summarizeDom (rootOpt: Browser.MutableDom.DomNode option) =
+    let tags = System.Collections.Generic.Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+    let mutable nodeCount = 0
+    let mutable elementCount = 0
+    let mutable textCount = 0
+    let mutable nonEmptyTextCount = 0
+    let mutable shadowHostCount = 0
+    let mutable ytdCount = 0
+    let rec walk (node: Browser.MutableDom.DomNode) =
+        nodeCount <- nodeCount + 1
+        match node.kind with
+        | Browser.MutableDom.TextNode text ->
+            textCount <- textCount + 1
+            if not (String.IsNullOrWhiteSpace(text)) then
+                nonEmptyTextCount <- nonEmptyTextCount + 1
+        | Browser.MutableDom.CommentNode _ -> ()
+        | Browser.MutableDom.ElementNode(tag, _, _, _) ->
+            elementCount <- elementCount + 1
+            tags.[tag] <- (match tags.TryGetValue(tag) with | true, n -> n | _ -> 0) + 1
+            if tag.StartsWith("ytd-", StringComparison.OrdinalIgnoreCase) then
+                ytdCount <- ytdCount + 1
+            if node.shadowRoot.IsSome then
+                shadowHostCount <- shadowHostCount + 1
+        for child in node.children do walk child
+        match node.shadowRoot with
+        | Some sr -> walk sr
+        | None -> ()
+    match rootOpt with
+    | None -> "dom=none"
+    | Some root ->
+        walk root
+        let countTag tag =
+            match tags.TryGetValue(tag) with
+            | true, n -> n
+            | _ -> 0
+        sprintf "nodes=%d elements=%d text=%d nonEmptyText=%d shadowHosts=%d ytd=%d html=%d body=%d ytd-app=%d ytd-rich-grid=%d ytd-watch-flexy=%d"
+            nodeCount
+            elementCount
+            textCount
+            nonEmptyTextCount
+            shadowHostCount
+            ytdCount
+            (countTag "html")
+            (countTag "body")
+            (countTag "ytd-app")
+            (countTag "ytd-rich-grid-renderer")
+            (countTag "ytd-watch-flexy")
+
+let private tryFindBodyProbe (rootOpt: Browser.MutableDom.DomNode option) =
+    let rec findBody (node: Browser.MutableDom.DomNode) : string option =
+        match node.kind with
+        | Browser.MutableDom.ElementNode(tag, attrs, _, _) when tag.Equals("body", StringComparison.OrdinalIgnoreCase) ->
+            Map.tryFind "data-yt-lifecycle-probe" attrs
+        | _ ->
+            let inChildren =
+                node.children
+                |> List.tryPick findBody
+            match inChildren with
+            | Some _ -> inChildren
+            | None ->
+                match node.shadowRoot with
+                | Some sr -> findBody sr
+                | None -> None
+    match rootOpt with
+    | Some root -> findBody root
+    | None -> None
 
 // =============================================================================
 // Context menu state
@@ -2833,6 +2902,104 @@ let run (argv: string array) =
                         | None -> ()
                         if tab.ContentDirty then updateContent state width height
                     Threading.Thread.Sleep(10)
+
+            if asyncDebugEnabled then
+                let jsAsyncProbe = """
+(() => {
+  try {
+    var fw = (typeof __fetchWaiting === "object" && __fetchWaiting) ? Object.keys(__fetchWaiting).length : -1;
+    var idb = (typeof __idbPendingLen === "undefined") ? -1 : __idbPendingLen;
+    var pm = (typeof __pmPendingLen === "undefined") ? -1 : __pmPendingLen;
+    var ce = (typeof customElements === "object" && customElements && customElements.ready) ? "ready" : "none";
+    var rs = (typeof document === "object" && document) ? document.readyState : "none";
+    return "__fetchWaiting=" + fw + " __idbPendingLen=" + idb + " __pmPendingLen=" + pm + " ce=" + ce + " readyState=" + rs;
+  } catch (e) {
+    return "ERR:" + (e && e.message ? e.message : e);
+  }
+})()
+"""
+                let jsAsyncDesc =
+                    try
+                        let probeVal = Js.Program.runPageScript jsAsyncProbe
+                        let v = probeVal
+                        if v.IsString then Js.Runtime.NetRuntime.valueToString v
+                        elif v.IsUndefined then "undefined"
+                        else sprintf "bits=0x%X" (uint64 v.Bits)
+                    with ex ->
+                        sprintf "ERR:%s" ex.Message
+                let microHead = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.MicrotaskQueueHead)
+                let microTail = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.MicrotaskQueueTail)
+                eprintfn "[browse-async] native=%s js=%s"
+                    (BrowserDomBridge.pendingWorkSummary())
+                    jsAsyncDesc
+                eprintfn "[browse-microtasks] head=0x%X tail=0x%X" microHead microTail
+                let tab = getActiveTab state
+                eprintfn "[browse-dom] %s" (summarizeDom tab.DomRoot)
+                eprintfn "[browse-dom-probe] %s"
+                    (match tryFindBodyProbe tab.DomRoot with | Some s -> s | None -> "<none>")
+                let jsStateProbe = """
+(() => {
+  try {
+    return "ceDefine=" + (typeof globalThis !== "undefined" ? globalThis.__ceDefineCount : "no-global") +
+           " ceUpgrade=" + (typeof globalThis !== "undefined" ? globalThis.__ceUpgradeCount : "no-global") +
+           " ceConnected=" + (typeof globalThis !== "undefined" ? globalThis.__ceConnectedCount : "no-global") +
+           " ytcfg=" + (typeof ytcfg) +
+           " yt=" + (typeof yt) +
+           " ytInitialData=" + (typeof ytInitialData) +
+           " ytInitialPlayerResponse=" + (typeof ytInitialPlayerResponse) +
+           " ytcsi=" + (typeof ytcsi) +
+           " customElements=" + (typeof customElements) +
+           " dk=" + (typeof default_kevlar_base) +
+           " wdk=" + (typeof window !== "undefined" ? typeof window.default_kevlar_base : "no-window") +
+           " gdk=" + (typeof globalThis !== "undefined" ? typeof globalThis.default_kevlar_base : "no-global") +
+           " tw=" + (typeof window) +
+           " twg=" + (typeof window !== "undefined" && typeof globalThis !== "undefined" ? String(window === globalThis) : "no-global");
+  } catch (e) {
+    return "ERR:" + (e && e.message ? e.message : e);
+  }
+})()
+"""
+                let runJsProbe (label: string) (src: string) =
+                    let desc =
+                        try
+                            let probeVal = Js.Program.runPageScript src
+                            let v = probeVal
+                            if v.IsString then Js.Runtime.NetRuntime.valueToString v
+                            elif v.IsUndefined then "undefined"
+                            else sprintf "bits=0x%X" (uint64 v.Bits)
+                        with ex ->
+                            sprintf "ERR:%s" ex.Message
+                    eprintfn "[%s] %s" label desc
+
+                runJsProbe "browse-js-state" jsStateProbe
+                runJsProbe "browse-js-k0" """(() => { try { return typeof window; } catch (e) { return "ERR:" + (e && e.message ? e.message : e); } })()"""
+                runJsProbe "browse-js-k1" """(() => { try { return typeof globalThis; } catch (e) { return "ERR:" + (e && e.message ? e.message : e); } })()"""
+                runJsProbe "browse-js-k2" """(() => { try { return typeof default_kevlar_base; } catch (e) { return "ERR:" + (e && e.message ? e.message : e); } })()"""
+                runJsProbe "browse-js-k3" """(() => { try { return typeof window.default_kevlar_base; } catch (e) { return "ERR:" + (e && e.message ? e.message : e); } })()"""
+                runJsProbe "browse-js-k4" """(() => { try { return typeof globalThis.default_kevlar_base; } catch (e) { return "ERR:" + (e && e.message ? e.message : e); } })()"""
+                runJsProbe "browse-js-k5" """(() => { try { return window === globalThis ? 1 : 0; } catch (e) { return "ERR:" + (e && e.message ? e.message : e); } })()"""
+                runJsProbe "browse-js-k6" """(() => { try { return window === window ? 1 : 0; } catch (e) { return "ERR:" + (e && e.message ? e.message : e); } })()"""
+                runJsProbe "browse-js-k7" """(() => { try { return globalThis === globalThis ? 1 : 0; } catch (e) { return "ERR:" + (e && e.message ? e.message : e); } })()"""
+                runJsProbe "browse-js-k8" """(() => { try { return typeof String; } catch (e) { return "ERR:" + (e && e.message ? e.message : e); } })()"""
+                let describeBits (bits: int64) =
+                    let v = Js.Value.Tagged.JsValue.FromBits(int32 bits)
+                    if v.IsUndefined then "undefined"
+                    elif v.IsNull then "null"
+                    elif v.IsFunction then "function"
+                    elif v.IsString then "string"
+                    elif v.IsArray then "array"
+                    elif v.IsObject then "object"
+                    elif v.IsDouble then "double"
+                    elif v.IsInt32 then "int32"
+                    else sprintf "bits=0x%X" (uint64 bits)
+                let describeOpt = function | Some bits -> describeBits bits | None -> "<none>"
+                eprintfn "[browse-native-globals] store.String=%s live.String=%s store.Object=%s live.Object=%s store.Function=%s live.Function=%s"
+                    (describeOpt (Js.Runtime.NetRuntime.tryGetGlobal "String"))
+                    (describeBits (Js.Runtime.NetRuntime.getGlobalProperty "String"))
+                    (describeOpt (Js.Runtime.NetRuntime.tryGetGlobal "Object"))
+                    (describeBits (Js.Runtime.NetRuntime.getGlobalProperty "Object"))
+                    (describeOpt (Js.Runtime.NetRuntime.tryGetGlobal "Function"))
+                    (describeBits (Js.Runtime.NetRuntime.getGlobalProperty "Function"))
 
             // Render (sync mode ensures images are loaded during paint)
             let _fb0 = renderFrame "initial"
