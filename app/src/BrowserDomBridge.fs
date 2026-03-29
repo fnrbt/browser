@@ -6897,87 +6897,13 @@ function bridgeSetPrototype(obj, proto) {{
 }}
 
 function bridgeCopyProtoSurface(target, source) {{
-  if (!target || !source) return target;
-  var names = [];
-  try {{
-    names = Object.getOwnPropertyNames(source);
-  }} catch (_bridge_copy_names_err) {{
-    return target;
-  }}
-  var i = 0;
-  while (i < names.length) {{
-    var name = names[i];
-    if (name !== "__proto__" && !Object.prototype.hasOwnProperty.call(target, name)) {{
-      try {{
-        Object.defineProperty(target, name, Object.getOwnPropertyDescriptor(source, name));
-      }} catch (_bridge_copy_desc_err) {{
-        try {{
-          var v = source[name];
-          if (v !== undefined) target[name] = v;
-        }} catch (_bridge_copy_assign_err) {{}}
-      }}
-    }}
-    i = i + 1;
-  }}
   return target;
 }}
 
 function bridgeApplyKnownSurface(node, protoObj) {{
   if (!node) return node;
   if (!protoObj) protoObj = __bridgeElementProto;
-  bridgeCopyProtoSurface(node, protoObj);
-  if (protoObj === __bridgeHTMLBodyElementProto ||
-      protoObj === __bridgeHTMLDivElementProto ||
-      protoObj === __bridgeHTMLSpanElementProto ||
-      protoObj === __bridgeHTMLAnchorElementProto ||
-      protoObj === __bridgeHTMLInputElementProto ||
-      protoObj === __bridgeHTMLCanvasElementProto ||
-      protoObj === __bridgeHTMLImageElementProto ||
-      protoObj === __bridgeHTMLButtonElementProto ||
-      protoObj === __bridgeHTMLFormElementProto ||
-      protoObj === __bridgeHTMLSelectElementProto ||
-      protoObj === __bridgeHTMLOptionElementProto ||
-      protoObj === __bridgeHTMLTextAreaElementProto ||
-      protoObj === __bridgeHTMLTableElementProto ||
-      protoObj === __bridgeHTMLTableRowElementProto ||
-      protoObj === __bridgeHTMLTableCellElementProto ||
-      protoObj === __bridgeHTMLLabelElementProto ||
-      protoObj === __bridgeHTMLParagraphElementProto ||
-      protoObj === __bridgeHTMLHeadingElementProto ||
-      protoObj === __bridgeHTMLUListElementProto ||
-      protoObj === __bridgeHTMLOListElementProto ||
-      protoObj === __bridgeHTMLLIElementProto ||
-      protoObj === __bridgeHTMLPreElementProto ||
-      protoObj === __bridgeHTMLHRElementProto ||
-      protoObj === __bridgeHTMLBRElementProto ||
-      protoObj === __bridgeHTMLQuoteElementProto ||
-      protoObj === __bridgeHTMLMediaElementProto ||
-      protoObj === __bridgeHTMLVideoElementProto ||
-      protoObj === __bridgeHTMLAudioElementProto ||
-      protoObj === __bridgeHTMLSourceElementProto ||
-      protoObj === __bridgeHTMLIFrameElementProto ||
-      protoObj === __bridgeHTMLStyleElementProto ||
-      protoObj === __bridgeHTMLScriptElementProto ||
-      protoObj === __bridgeHTMLLinkElementProto ||
-      protoObj === __bridgeHTMLMetaElementProto ||
-      protoObj === __bridgeHTMLTemplateElementProto) {{
-    bridgeCopyProtoSurface(node, __bridgeHTMLElementProto);
-    bridgeCopyProtoSurface(node, __bridgeElementProto);
-    bridgeCopyProtoSurface(node, __bridgeNodeProto);
-  }} else if (protoObj === __bridgeHTMLElementProto) {{
-    bridgeCopyProtoSurface(node, __bridgeElementProto);
-    bridgeCopyProtoSurface(node, __bridgeNodeProto);
-  }} else if (protoObj === __bridgeElementProto) {{
-    bridgeCopyProtoSurface(node, __bridgeNodeProto);
-  }} else if (protoObj === __bridgeShadowRootProto ||
-             protoObj === __bridgeDocumentFragmentProto ||
-             protoObj === __bridgeCharacterDataProto ||
-             protoObj === __bridgeTextProto ||
-             protoObj === __bridgeCommentProto ||
-             protoObj === __bridgeCDATASectionProto ||
-             protoObj === __bridgeProcessingInstructionProto) {{
-    bridgeCopyProtoSurface(node, __bridgeNodeProto);
-  }}
+  bridgeSetPrototype(node, protoObj);
   return node;
 }}
 
@@ -7948,6 +7874,18 @@ try {{
   }});
 }} catch (_bridge_doc_copy_outer_err) {{}}
 __bridge_doc_stage = "s10-after-copy";
+try {{
+  if (document.getElementById === undefined) document.getElementById = __bridgeDocumentProto.getElementById;
+  if (document.querySelector === undefined) document.querySelector = __bridgeDocumentProto.querySelector;
+  if (document.querySelectorAll === undefined) document.querySelectorAll = __bridgeDocumentProto.querySelectorAll;
+  if (document.getElementsByClassName === undefined) document.getElementsByClassName = __bridgeDocumentProto.getElementsByClassName;
+  if (document.getElementsByTagName === undefined) document.getElementsByTagName = __bridgeDocumentProto.getElementsByTagName;
+  if (document.createElement === undefined) document.createElement = __bridgeDocumentProto.createElement;
+  if (document.createElementNS === undefined) document.createElementNS = __bridgeDocumentProto.createElementNS;
+  if (document.createTextNode === undefined) document.createTextNode = __bridgeDocumentProto.createTextNode;
+  if (document.createComment === undefined) document.createComment = __bridgeDocumentProto.createComment;
+  if (document.createDocumentFragment === undefined) document.createDocumentFragment = __bridgeDocumentProto.createDocumentFragment;
+}} catch (_bridge_doc_surface_err) {{}}
 document.addEventListener = bridgeBindAddEventListener(document);
 document.removeEventListener = bridgeBindRemoveEventListener(document);
 document.dispatchEvent = bridgeBindDispatchEvent(document);
@@ -8186,6 +8124,13 @@ if (typeof globalThis !== "undefined") {{
   try {{ globalThis.window = window; }} catch (_e_gw) {{}}
   try {{ globalThis.self = window; }} catch (_e_gs) {{}}
   try {{ globalThis.document = document; }} catch (_e_gd) {{}}
+  try {{
+    if (typeof $bc_register_global === "function") {{
+      $bc_register_global("window", window);
+      $bc_register_global("self", window);
+      $bc_register_global("document", document);
+    }}
+  }} catch (_e_greg) {{}}
   bridgeDefineStableGlobal(globalThis, "Object", Object);
   bridgeDefineStableGlobal(globalThis, "Array", Array);
   bridgeDefineStableGlobal(globalThis, "Math", Math);
@@ -8197,6 +8142,129 @@ if (typeof globalThis !== "undefined") {{
   bridgeDefineStableGlobal(globalThis, "__js_instanceof", __js_instanceof);
   bridgeDefineStableGlobal(globalThis, "bridgeProtoForTag", bridgeProtoForTag);
   bridgeDefineStableGlobal(globalThis, "bridgeWrapNode", bridgeWrapNode);
+  try {{
+    if (typeof Function !== "undefined" && Function && Function.prototype) {{
+      if (typeof Function.prototype.apply !== "function") Function.prototype.apply = function(thisArg, argsArray) {{
+        var fn = this;
+        if (typeof fn !== "function") throw new TypeError('Function.prototype.apply called on non-callable');
+        if (argsArray === null || argsArray === undefined) return fn(thisArg);
+        var args = [];
+        if (Array.isArray(argsArray)) args = argsArray;
+        else if (typeof argsArray.length === "number") {{
+          for (var i = 0; i < argsArray.length; i++) args.push(argsArray[i]);
+        }} else {{
+          throw new TypeError('CreateListFromArrayLike called on non-object');
+        }}
+        return fn(thisArg, ...args);
+      }};
+      if (typeof Function.prototype.call !== "function") Function.prototype.call = function(thisArg) {{
+        var fn = this;
+        if (typeof fn !== "function") throw new TypeError('Function.prototype.call called on non-callable');
+        var args = [];
+        for (var i = 1; i < arguments.length; i++) args.push(arguments[i]);
+        return fn(thisArg, ...args);
+      }};
+      if (typeof Function.prototype.bind !== "function") Function.prototype.bind = function(thisArg) {{
+        var fn = this;
+        if (typeof fn !== "function") throw new TypeError('Function.prototype.bind called on non-callable');
+        var boundArgs = [];
+        for (var i = 1; i < arguments.length; i++) boundArgs.push(arguments[i]);
+        return function() {{
+          var callArgs = boundArgs.slice();
+          for (var j = 0; j < arguments.length; j++) callArgs.push(arguments[j]);
+          return fn(thisArg, ...callArgs);
+        }};
+      }};
+    }}
+  }} catch (_bridge_function_surface_err) {{}}
+  try {{
+    if (typeof Object !== "undefined" && Object) {{
+      var __bridgeObjectKeysBroken = true;
+      try {{
+        var __bridgeKeysProbe = Object.keys({{a:1,b:2}});
+        __bridgeObjectKeysBroken = !__bridgeKeysProbe || typeof __bridgeKeysProbe.length !== "number" || __bridgeKeysProbe.length !== 2 || __bridgeKeysProbe[0] !== "a";
+      }} catch (_bridge_keys_probe_err) {{}}
+      if (__bridgeObjectKeysBroken) Object.keys = function(obj) {{
+        if (obj === null || obj === undefined) throw new TypeError('Cannot convert undefined or null to object');
+        var src = Object(obj);
+        var out = [];
+        for (var key in src) if (Object.prototype.hasOwnProperty.call(src, key)) out.push(key);
+        return out;
+      }};
+      var __bridgeObjectValuesBroken = true;
+      try {{
+        var __bridgeValsProbe = Object.values({{a:1,b:2}});
+        __bridgeObjectValuesBroken = !__bridgeValsProbe || typeof __bridgeValsProbe.length !== "number" || __bridgeValsProbe.length !== 2 || __bridgeValsProbe[0] !== 1 || __bridgeValsProbe[1] !== 2;
+      }} catch (_bridge_vals_probe_err) {{}}
+      if (__bridgeObjectValuesBroken) Object.values = function(obj) {{
+        if (obj === null || obj === undefined) throw new TypeError('Cannot convert undefined or null to object');
+        var src = Object(obj);
+        var keys = Object.keys(src);
+        var out = [];
+        for (var i = 0; i < keys.length; i++) out.push(src[keys[i]]);
+        return out;
+      }};
+      var __bridgeObjectEntriesBroken = true;
+      try {{
+        var __bridgeEntriesProbe = Object.entries({{a:1,b:2}});
+        __bridgeObjectEntriesBroken = !__bridgeEntriesProbe || typeof __bridgeEntriesProbe.length !== "number" || __bridgeEntriesProbe.length !== 2 || !__bridgeEntriesProbe[0] || __bridgeEntriesProbe[0][0] !== "a" || __bridgeEntriesProbe[0][1] !== 1;
+      }} catch (_bridge_entries_probe_err) {{}}
+      if (__bridgeObjectEntriesBroken) Object.entries = function(obj) {{
+        if (obj === null || obj === undefined) throw new TypeError('Cannot convert undefined or null to object');
+        var src = Object(obj);
+        var keys = Object.keys(src);
+        var out = [];
+        for (var i = 0; i < keys.length; i++) out.push([keys[i], src[keys[i]]]);
+        return out;
+      }};
+    }}
+  }} catch (_bridge_object_surface_err) {{}}
+  try {{
+    if (typeof Array !== "undefined" && Array && Array.prototype) {{
+      if (typeof Array.prototype.forEach !== "function") Array.prototype.forEach = function(callback, thisArg) {{ var self = this; var len = self.length >>> 0; var useThis = arguments.length > 1; for (var i = 0; i < len; i++) {{ if (useThis) callback.call(thisArg, self[i], i, self); else callback(self[i], i, self); }} }};
+      if (typeof Array.prototype.map !== "function") Array.prototype.map = function(callback, thisArg) {{ var self = this; var len = self.length >>> 0; var result = new Array(len); var useThis = arguments.length > 1; for (var i = 0; i < len; i++) {{ result[i] = useThis ? callback.call(thisArg, self[i], i, self) : callback(self[i], i, self); }} return result; }};
+      if (typeof Array.prototype.filter !== "function") Array.prototype.filter = function(callback, thisArg) {{ var self = this; var len = self.length >>> 0; var result = []; var useThis = arguments.length > 1; for (var i = 0; i < len; i++) {{ var value = self[i]; if (useThis ? callback.call(thisArg, value, i, self) : callback(value, i, self)) result.push(value); }} return result; }};
+      if (typeof Array.prototype.reduce !== "function") Array.prototype.reduce = function(callback, initialValue) {{ var self = this; var len = self.length >>> 0; var i = 0; var acc; if (arguments.length > 1) acc = initialValue; else {{ while (i < len && !(i in self)) i++; if (i >= len) throw new TypeError('Reduce of empty array with no initial value'); acc = self[i++]; }} while (i < len) {{ if (i in self) acc = callback(acc, self[i], i, self); i++; }} return acc; }};
+      if (typeof Array.prototype.find !== "function") Array.prototype.find = function(callback, thisArg) {{ var self = this; var len = self.length >>> 0; var useThis = arguments.length > 1; for (var i = 0; i < len; i++) {{ var value = self[i]; if (useThis ? callback.call(thisArg, value, i, self) : callback(value, i, self)) return value; }} return undefined; }};
+      if (typeof Array.prototype.findIndex !== "function") Array.prototype.findIndex = function(callback, thisArg) {{ var self = this; var len = self.length >>> 0; var useThis = arguments.length > 1; for (var i = 0; i < len; i++) {{ if (useThis ? callback.call(thisArg, self[i], i, self) : callback(self[i], i, self)) return i; }} return -1; }};
+      if (typeof Array.prototype.indexOf !== "function") Array.prototype.indexOf = function(searchElement) {{ var len = this.length >>> 0; for (var i = 0; i < len; i++) {{ if (this[i] === searchElement) return i; }} return -1; }};
+      if (typeof Array.prototype.includes !== "function") Array.prototype.includes = function(searchElement) {{ return this.indexOf(searchElement) !== -1; }};
+      if (typeof Array.prototype.join !== "function") Array.prototype.join = function(separator) {{ if (separator === undefined) separator = ","; var len = this.length >>> 0; if (len === 0) return ""; var result = "" + this[0]; for (var i = 1; i < len; i++) result = result + separator + this[i]; return result; }};
+      if (typeof Array.prototype.slice !== "function") Array.prototype.slice = function(start, end) {{ var len = this.length >>> 0; if (start === undefined) start = 0; if (end === undefined) end = len; if (start < 0) start = len + start; if (end < 0) end = len + end; if (start < 0) start = 0; if (end > len) end = len; var result = []; for (var i = start; i < end; i++) result.push(this[i]); return result; }};
+      if (typeof Array.prototype.every !== "function") Array.prototype.every = function(callback, thisArg) {{ var self = this; var len = self.length >>> 0; var useThis = arguments.length > 1; for (var i = 0; i < len; i++) {{ if (!(useThis ? callback.call(thisArg, self[i], i, self) : callback(self[i], i, self))) return false; }} return true; }};
+      if (typeof Array.prototype.some !== "function") Array.prototype.some = function(callback, thisArg) {{ var self = this; var len = self.length >>> 0; var useThis = arguments.length > 1; for (var i = 0; i < len; i++) {{ if (useThis ? callback.call(thisArg, self[i], i, self) : callback(self[i], i, self)) return true; }} return false; }};
+      if (typeof Array.prototype.values !== "function") Array.prototype.values = function() {{ var self = this; var idx = 0; var iter = {{ next: function() {{ return idx < self.length ? {{ value: self[idx++], done: false }} : {{ value: undefined, done: true }}; }} }}; if (typeof Symbol !== "undefined" && Symbol.iterator) iter[Symbol.iterator] = function() {{ return iter; }}; return iter; }};
+      if (typeof Array.prototype.keys !== "function") Array.prototype.keys = function() {{ var self = this; var idx = 0; var iter = {{ next: function() {{ return idx < self.length ? {{ value: idx++, done: false }} : {{ value: undefined, done: true }}; }} }}; if (typeof Symbol !== "undefined" && Symbol.iterator) iter[Symbol.iterator] = function() {{ return iter; }}; return iter; }};
+      if (typeof Array.prototype.entries !== "function") Array.prototype.entries = function() {{ var self = this; var idx = 0; var iter = {{ next: function() {{ return idx < self.length ? {{ value: [idx, self[idx++]], done: false }} : {{ value: undefined, done: true }}; }} }}; if (typeof Symbol !== "undefined" && Symbol.iterator) iter[Symbol.iterator] = function() {{ return iter; }}; return iter; }};
+    }}
+  }} catch (_bridge_array_surface_err) {{}}
+  try {{
+    if (typeof String !== "undefined" && String && String.prototype) {{
+      if (typeof String.prototype.split !== "function") String.prototype.split = function(separator, limit) {{
+        var self = "" + this;
+        if (limit === 0) return [];
+        var hasLimit = limit !== undefined;
+        var max = hasLimit ? (limit >>> 0) : 4294967295;
+        if (max === 0) return [];
+        if (separator === undefined) return [self];
+        var sep = "" + separator;
+        var out = [];
+        if (sep === "") {{
+          for (var i = 0; i < self.length && out.length < max; i++) out.push(self.charAt(i));
+          return out;
+        }}
+        var start = 0;
+        while (out.length + 1 < max) {{
+          var idx = self.indexOf(sep, start);
+          if (idx === -1) break;
+          out.push(self.substring(start, idx));
+          start = idx + sep.length;
+        }}
+        if (out.length < max) out.push(self.substring(start));
+        return out;
+      }};
+    }}
+  }} catch (_bridge_string_surface_err) {{}}
   if (typeof globalThis.bridgeProtoForTag !== "function") {{
     globalThis.bridgeProtoForTag = window.bridgeProtoForTag;
   }}
@@ -10521,6 +10589,20 @@ try {
                     bridgePrelude.Split([|"//@@SECTION@@\n"|], System.StringSplitOptions.RemoveEmptyEntries)
                     |> Array.toList
             Js.Program.runBridgePrelude bridgePreludeSections |> ignore
+            try
+                let winBits = int64 (Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis))
+                let winVal = Js.Value.Tagged.JsValue.FromBits(int32 winBits)
+                if winVal.IsObject then
+                    let winPtr = winVal.ToPointer()
+                    let docBits = int64 (Js.Object.JsObject.getProperty winPtr "document").Bits
+                    Js.Runtime.NetRuntime.setGlobal "window" winBits
+                    Js.Runtime.NetRuntime.setGlobalProperty "window" winBits
+                    Js.Runtime.NetRuntime.setGlobal "self" winBits
+                    Js.Runtime.NetRuntime.setGlobalProperty "self" winBits
+                    if docBits <> int64 Js.Value.Tagged.Tag.Undefined then
+                        Js.Runtime.NetRuntime.setGlobal "document" docBits
+                        Js.Runtime.NetRuntime.setGlobalProperty "document" docBits
+            with _ -> ()
             let debugBrowser = browserDebugEnabled()
             if debugBrowser then
                 let postBridgeProbe =
@@ -10545,209 +10627,10 @@ try {
                     else sprintf "bits=0x%X" (uint64 postBridgeProbe.Bits)
                 eprintfn "[post-bridge] %s" postBridgeProbeDesc
             Js.IR.LowCodeGen.resetTypeErrorDiagnostics()
-            let ytScriptAllowList =
-                match System.Environment.GetEnvironmentVariable("YT_SCRIPT_ALLOW") with
-                | null
-                | "" -> None
-                | raw ->
-                    raw.Split(',', StringSplitOptions.RemoveEmptyEntries)
-                    |> Array.choose (fun s ->
-                        match Int32.TryParse(s.Trim()) with
-                        | true, n -> Some n
-                        | _ -> None)
-                    |> Set.ofArray
-                    |> Some
             for i, (script, isModule, sourceUrl) in scripts |> List.indexed do
                 try
                     Js.IR.LowCodeGen.resetTypeErrorDiagnostics()
-                    let isYoutubeWatch = sourceUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-                    let isYoutubeAsset = sourceUrl.Contains("youtube.com")
-                    let isWebcomponentsProbe = sourceUrl.StartsWith("file://") && sourceUrl.Contains("test_youtube_webcomponents.html")
-                    let skipForAllowList =
-                        match ytScriptAllowList with
-                        | Some allowed when isYoutubeAsset -> not (Set.contains i allowed)
-                        | _ -> false
-                    if skipForAllowList then
-                        eprintfn "[run-script#%d] skipped by YT_SCRIPT_ALLOW" i
-                    else
-                    if debugBrowser && ((isYoutubeWatch && Set.contains i (set [11; 12; 13; 17; 23; 24; 26; 27]))
-                       || ((isYoutubeWatch || isWebcomponentsProbe) && Set.contains i (set [7; 8]))
-                       || (isWebcomponentsProbe && Set.contains i (set [0; 1; 2]))) then
-                        let describe bits =
-                            let v = Js.Value.Tagged.JsValue.FromBits(int32 bits)
-                            if v.IsUndefined then "undefined"
-                            elif v.IsNull then "null"
-                            elif v.IsFunction then "function"
-                            elif v.IsString then "string"
-                            elif v.IsArray then "array"
-                            elif v.IsObject then "object"
-                            elif v.IsDouble then "double"
-                            elif v.IsInt32 then "int32"
-                            else sprintf "bits=0x%X" (uint64 bits)
-                        let gtYtcsi = Js.Runtime.NetRuntime.getGlobalProperty "ytcsi"
-                        let gtWindow = Js.Runtime.NetRuntime.getGlobalProperty "window"
-                        let gtDocument = Js.Runtime.NetRuntime.getGlobalProperty "document"
-                        let gtSlot = Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis)
-                        let gtShapeDesc =
-                            if gtSlot <> 0 then
-                                let gtPtr = nativeint (Js.Value.Tagged.heapAbsolute gtSlot)
-                                let header = System.Runtime.InteropServices.Marshal.ReadInt32(gtPtr)
-                                let headerTag = header &&& 0xFF
-                                let shapeId = Js.Object.JsObject.readShapeId gtPtr
-                                let tableBase = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeTableBase)
-                                let descAddr =
-                                    if tableBase <> 0L then
-                                        nativeint (tableBase + ((shapeId >>> 8) * int64 Js.Runtime.Context.ShapeDescriptorSize))
-                                    else 0n
-                                let propCount =
-                                    if descAddr <> 0n then System.Runtime.InteropServices.Marshal.ReadInt32(descAddr) else -1
-                                let shapeCount = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
-                                let shapeInfo =
-                                    match Js.Object.JsObject.lookupSlotNative gtPtr "window" with
-                                    | Some slot -> sprintf "hdr=0x%08X tag=%d shape=0x%X propCount=%d shapeCount=%d windowSlot=%d" header headerTag shapeId propCount shapeCount slot
-                                    | None -> sprintf "hdr=0x%08X tag=%d shape=0x%X propCount=%d shapeCount=%d windowSlot=<none>" header headerTag shapeId propCount shapeCount
-                                shapeInfo
-                            else "shape=<no-global>"
-                        let winYtcsi =
-                            let w = Js.Value.Tagged.JsValue.FromBits(int32 gtWindow)
-                            if w.IsObject then
-                                let objPtr = w.ToPointer()
-                                int64 (Js.Object.JsObject.getProperty objPtr "ytcsi").Bits
-                            else int64 Js.Value.Tagged.Tag.Undefined
-                        let docQuerySelector =
-                            let d = Js.Value.Tagged.JsValue.FromBits(int32 gtDocument)
-                            if d.IsObject then
-                                let objPtr = d.ToPointer()
-                                int64 (Js.Object.JsObject.getProperty objPtr "querySelector").Bits
-                            else int64 Js.Value.Tagged.Tag.Undefined
-                        eprintfn "[pre-script#%d] globalThisSlot=0x%X %s global.ytcsi=%s window=%s window.ytcsi=%s document=%s document.querySelector=%s" i gtSlot gtShapeDesc (describe gtYtcsi) (describe gtWindow) (describe winYtcsi) (describe gtDocument) (describe docQuerySelector)
-                        let probe =
-                            if (isYoutubeWatch && (i = 7 || i = 8)) || (isWebcomponentsProbe && Set.contains i (set [0; 1; 2])) then
-                                """
-try {
-  var g = (function(a){
-    var xs = [typeof globalThis === "object" && globalThis, a, typeof window === "object" && window, typeof self === "object" && self, typeof global === "object" && global];
-    for (var j = 0; j < xs.length; ++j) {
-      var c = xs[j];
-      if (c && c.Math === Math) return c;
-    }
-    return null;
-  })(this);
-  __yt_probe =
-    "tO=" + (typeof Object) +
-    " twO=" + (typeof window !== "undefined" ? typeof window.Object : "no-window") +
-    " tgO=" + (typeof globalThis !== "undefined" ? typeof globalThis.Object : "no-global") +
-    " td=" + (typeof document) +
-    " twD=" + (typeof window !== "undefined" ? typeof window.Document : "no-window") +
-    " tE=" + (typeof window !== "undefined" ? typeof window.Event : "no-window") +
-    " tCE=" + (typeof window !== "undefined" ? typeof window.CustomEvent : "no-window") +
-    " tME=" + (typeof window !== "undefined" ? typeof window.MouseEvent : "no-window") +
-    " tCD=" + (typeof window !== "undefined" ? typeof window.CharacterData : "no-window") +
-    " tEl=" + (typeof window !== "undefined" ? typeof window.Element : "no-window") +
-    " tHT=" + (typeof window !== "undefined" ? typeof window.HTMLElement : "no-window") +
-    " tSVG=" + (typeof window !== "undefined" ? typeof window.SVGElement : "no-window") +
-    " tDF=" + (typeof window !== "undefined" ? typeof window.DocumentFragment : "no-window") +
-    " tTpl=" + (typeof window !== "undefined" ? typeof window.HTMLTemplateElement : "no-window") +
-    " tWin=" + (typeof window !== "undefined" ? typeof window.Window : "no-window") +
-    " tSR=" + (typeof window !== "undefined" ? typeof window.ShadowRoot : "no-window") +
-    " tCER=" + (typeof window !== "undefined" ? typeof window.CustomElementRegistry : "no-window") +
-    " tHUE=" + (typeof window !== "undefined" ? typeof window.HTMLUnknownElement : "no-window") +
-    " pE=" + (typeof window !== "undefined" && window.Event ? typeof window.Event.prototype : "no-proto") +
-    " pME=" + (typeof window !== "undefined" && window.MouseEvent ? typeof window.MouseEvent.prototype : "no-proto") +
-    " pCD=" + (typeof window !== "undefined" && window.CharacterData ? typeof window.CharacterData.prototype : "no-proto") +
-    " pEl=" + (typeof window !== "undefined" && window.Element ? typeof window.Element.prototype : "no-proto") +
-    " pDF=" + (typeof window !== "undefined" && window.DocumentFragment ? typeof window.DocumentFragment.prototype : "no-proto") +
-    " gWin=" + (typeof Window) +
-    " gSR=" + (typeof ShadowRoot) +
-    " gCER=" + (typeof CustomElementRegistry) +
-    " gHUE=" + (typeof HTMLUnknownElement) +
-    " g=" + (g === window ? "window" : g === globalThis ? "globalThis" : g === self ? "self" : g === global ? "global" : (g ? "other" : "null")) +
-    " gO=" + (g ? typeof g.Object : "no-g");
-} catch (e) {
-  __yt_probe = "ERR:" + (e && e.message ? e.message : e);
-}
-"""
-                            else
-                                """
-try {
-  __yt_probe =
-    "tw=" + (typeof window) +
-    " tyd=" + (typeof window !== "undefined" ? typeof window.ytcsi : "no-window") +
-    " td=" + (typeof document) +
-    " tq=" + (typeof document !== "undefined" ? typeof document.querySelector : "no-document") +
-    " tp=" + (typeof window !== "undefined" ? typeof window.ytplayer : "no-window");
-} catch (e) {
-  __yt_probe = "ERR:" + (e && e.message ? e.message : e);
-}
-"""
-                        Js.Program.runPageScript probe |> ignore
-                        let probeVal = Js.Runtime.NetRuntime.getGlobalProperty "__yt_probe"
-                        let probeDesc =
-                            let v = Js.Value.Tagged.JsValue.FromBits(int32 probeVal)
-                            if v.IsUndefined then "undefined"
-                            elif v.IsString then Js.Runtime.NetRuntime.valueToString v
-                            else describe probeVal
-                        eprintfn "[pre-script#%d] js-probe=%s" i probeDesc
-                    if not isModule && not (String.IsNullOrEmpty sourceUrl) && sourceUrl.Contains("/scheduler.vflset/scheduler.js") then
-                        let schedulerBuiltinProbeVal =
-                            Js.Program.runWithBuiltinAccess """
-try {
-  var __sp_obj = {a:1,b:2,c:3};
-  "keys=" + Object.keys(__sp_obj).length +
-  " raw=" + $obj_keys_enum(__sp_obj).length +
-  " hop=" + __sp_obj.hasOwnProperty("a");
-} catch (e) {
-  "ERR:" + (e && e.message ? e.message : e);
-}
-"""
-                        let schedulerBuiltinProbeDesc =
-                            if schedulerBuiltinProbeVal.IsUndefined then "undefined"
-                            elif schedulerBuiltinProbeVal.IsString then Js.Runtime.NetRuntime.valueToString schedulerBuiltinProbeVal
-                            else sprintf "bits=0x%X" (uint64 schedulerBuiltinProbeVal.Bits)
-                        eprintfn "[sched-builtin-probe] %s" schedulerBuiltinProbeDesc
-                        let schedulerProbe = """
-try {
-  var __sp_obj = {a:1,b:2,c:3};
-  var __sp_keys = Object.keys(__sp_obj);
-  var __sp_vals = Object.values({a:1,b:2,c:3});
-  var __sp_max = Math.max.apply(Math, __sp_vals);
-  __sched_probe_result =
-    "keys=" + (__sp_keys && __sp_keys.length) +
-    " k0=" + __sp_keys[0] +
-    " hop=" + __sp_obj.hasOwnProperty("a") +
-    "vals=" + (__sp_vals && __sp_vals.length) +
-    " v0=" + __sp_vals[0] +
-    " v1=" + __sp_vals[1] +
-    " v2=" + __sp_vals[2] +
-    " max=" + __sp_max +
-    " tov=" + (typeof Object.values) +
-    " tav=" + (typeof Array.prototype.values) +
-    " tap=" + (typeof Function.prototype.apply) +
-    " tcl=" + (typeof Function.prototype.call);
-} catch (e) {
-  __sched_probe_result = "ERR:" + (e && e.message ? e.message : e);
-}
-"""
-                        Js.Program.runPageScript schedulerProbe |> ignore
-                        let schedProbeVal = Js.Runtime.NetRuntime.getGlobalProperty "__sched_probe_result"
-                        let schedProbeDesc =
-                            let v = Js.Value.Tagged.JsValue.FromBits(int32 schedProbeVal)
-                            if v.IsUndefined then "undefined"
-                            elif v.IsString then Js.Runtime.NetRuntime.valueToString v
-                            else sprintf "bits=0x%X" (uint64 schedProbeVal)
-                        eprintfn "[sched-probe] %s" schedProbeDesc
-                    let scriptToRun =
-                        if not isModule && not (String.IsNullOrEmpty sourceUrl) && sourceUrl.Contains("/scheduler.vflset/scheduler.js") then
-                            script
-                                .Replace("function v(a){", "function v(a){ globalThis.__schedV=(globalThis.__schedV||0)+1; if((globalThis.__schedV&1023)===0) console.log('[sched] v#'+globalThis.__schedV+' '+a);")
-                                .Replace("function w(a,b){", "function w(a,b){ globalThis.__schedW=(globalThis.__schedW||0)+1; if((globalThis.__schedW&255)===0) console.log('[sched] w#'+globalThis.__schedW+' '+a);")
-                                .Replace("var ca=ba(this);", "var ca=ba(this); console.log('[sched] phase ca');")
-                                .Replace("var t=this||self;", "var t=this||self; console.log('[sched] phase t');")
-                                .Replace("var x=Math.max", "console.log('[sched] phase max'); var x=Math.max")
-                                .Replace("g=L.prototype;", "console.log('[sched] phase proto'); g=L.prototype;")
-                                .Replace(";v(\"yt.scheduler.initialized\")||(", ";console.log('[sched] phase init-check');v(\"yt.scheduler.initialized\")||(")
-                        else
-                            script
+                    let scriptToRun = script
                     let result =
                         let sourceKind =
                             if isModule then "module" else "script"
@@ -10761,117 +10644,6 @@ try {
                         else
                             Js.Program.runPageScript scriptToRun
                     eprintfn "[run-script#%d] done" i
-                    if debugBrowser && sourceUrl = "https://www.youtube.com" then
-                        let ytStateProbe = """
-try {
-  "yt=" + (typeof yt) +
-  " ytcfg=" + (typeof ytcfg) +
-  " ytInitialData=" + (typeof ytInitialData) +
-  " ytcsi=" + (typeof ytcsi) +
-  " ytcfg.set=" + (typeof ytcfg !== "undefined" ? typeof ytcfg.set : "no-ytcfg") +
-  " ytcsi.tick=" + (typeof ytcsi !== "undefined" ? typeof ytcsi.tick : "no-ytcsi") +
-  " ytcsi.infoGel=" + (typeof ytcsi !== "undefined" ? typeof ytcsi.infoGel : "no-ytcsi") +
-  " customElements=" + (typeof customElements) +
-  " document=" + (typeof document) +
-  " window.document=" + (typeof window !== "undefined" ? typeof window.document : "no-window") +
-  " globalThis.document=" + (typeof globalThis !== "undefined" ? typeof globalThis.document : "no-global");
-} catch (e) {
-  "ERR:" + (e && e.message ? e.message : e);
-}
-"""
-                        let ytStateVal = Js.Program.runPageScript ytStateProbe
-                        let ytStateDesc =
-                            let v = ytStateVal
-                            if v.IsUndefined then "undefined"
-                            elif v.IsString then Js.Runtime.NetRuntime.valueToString v
-                            else sprintf "bits=0x%X" (uint64 v.Bits)
-                        eprintfn "[post-script#%d] yt-state %s" i ytStateDesc
-                        if i = 41 || i = 42 || i = 43 then
-                            let ytCallProbe = """
-try {
-  var a = (typeof window !== "undefined") ? window.ytcsi : undefined;
-  var b = (typeof window !== "undefined") ? window.ytcsi : undefined;
-  var tickResult;
-  try {
-    if (typeof window !== "undefined" && window.ytcsi) {
-      window.ytcsi.tick('gcc', null, '');
-      tickResult = "ok";
-    } else {
-      tickResult = "skip";
-    }
-  } catch (e) {
-    tickResult = "ERR:" + (e && e.message ? e.message : e);
-  }
-  var setResult;
-  try {
-    if (typeof ytcfg !== "undefined" && ytcfg && typeof ytcfg.set === "function") {
-      ytcfg.set({"CSI_SERVICE_NAME": 'youtube', "TIMING_INFO": {"GetHome_rid": 'probe'}});
-      setResult = "ok";
-    } else {
-      setResult = "skip";
-    }
-  } catch (e) {
-    setResult = "ERR:" + (e && e.message ? e.message : e);
-  }
-  var gelResult;
-  try {
-    if (typeof window !== "undefined" && window.ytcsi && typeof window.ytcsi.infoGel === "function") {
-      window.ytcsi.infoGel({serverTimeMs: 166.0}, '');
-      gelResult = "ok";
-    } else {
-      gelResult = "skip";
-    }
-  } catch (e) {
-    gelResult = "ERR:" + (e && e.message ? e.message : e);
-  }
-  var innerDesc;
-  try {
-    var gtFn = (typeof window !== "undefined" && window.ytcsi) ? window.ytcsi.gt : undefined;
-    var gtObj = (typeof gtFn === "function") ? gtFn.call(window.ytcsi, '') : undefined;
-    var gel = gtObj ? gtObj.gel : undefined;
-    var infos = gel ? gel.preLoggedGelInfos : undefined;
-    innerDesc =
-      "ytcsi.gt=" + (typeof gtFn) +
-      " gtObj=" + (typeof gtObj) +
-      " gel=" + (typeof gel) +
-      " infos=" + (typeof infos) +
-      " infos.push=" + (infos ? typeof infos.push : "no-infos") +
-      " arr.push=" + (typeof [].push) +
-      " Array.prototype.push=" + (typeof Array.prototype.push);
-  } catch (e) {
-    innerDesc = "ERR:" + (e && e.message ? e.message : e);
-  }
-  var arrPushResult;
-  try {
-    var arr = [];
-    arr.push(1);
-    arrPushResult = "ok:" + arr.length;
-  } catch (e) {
-    arrPushResult = "ERR:" + (e && e.message ? e.message : e);
-  }
-  "a=" + (typeof a) +
-  " b=" + (typeof b) +
-  " a.tick=" + (a ? typeof a.tick : "no-a") +
-  " b.tick=" + (b ? typeof b.tick : "no-b") +
-  " tickCall=" + tickResult +
-  " ytcfg.set.call=" + setResult +
-  " infoGel.call=" + gelResult +
-  " inner=" + innerDesc +
-  " arrPushCall=" + arrPushResult +
-  " arrCtorType=" + (typeof Array) +
-  " arrPushType=" + (function(){ try { return typeof [].push; } catch (e) { return "ERR:" + (e && e.message ? e.message : e); } })() +
-  " arrProtoPushType=" + (typeof Array !== "undefined" && Array && Array.prototype ? typeof Array.prototype.push : "no-Array");
-} catch (e) {
-  "ERR:" + (e && e.message ? e.message : e);
-}
-"""
-                            let ytCallVal = Js.Program.runPageScript ytCallProbe
-                            let ytCallDesc =
-                                let v = ytCallVal
-                                if v.IsUndefined then "undefined"
-                                elif v.IsString then Js.Runtime.NetRuntime.valueToString v
-                                else sprintf "bits=0x%X" (uint64 v.Bits)
-                            eprintfn "[post-script#%d] yt-call-probe %s" i ytCallDesc
                     let diagCount = if debugBrowser then Js.IR.LowCodeGen.typeErrorDiagCount else 0
                     let diagCountRaw = if debugBrowser then Js.IR.LowCodeGen.getTypeErrorDiagCountRaw() else 0L
                     let abortCount = if debugBrowser then Js.IR.LowCodeGen.typeErrorAbortCount else 0
@@ -10884,6 +10656,21 @@ try {
                     let tePropHash = if debugBrowser then Js.IR.LowCodeGen.getTypeErrorPropHash() else 0L
                     let teReason = if debugBrowser then Js.IR.LowCodeGen.getTypeErrorReason() else 0
                     let teAux = if debugBrowser then Js.IR.LowCodeGen.getTypeErrorAux() else 0L
+                    let preScriptDocumentHydrate = """
+try {
+  if (typeof document !== "undefined" && document && typeof __bridgeDocumentProto !== "undefined" && __bridgeDocumentProto) {
+    document.getElementById = __bridgeDocumentProto.getElementById;
+    document.querySelector = __bridgeDocumentProto.querySelector;
+    document.querySelectorAll = __bridgeDocumentProto.querySelectorAll;
+    if (!document.documentElement && document.querySelector) document.documentElement = document.querySelector("html");
+    if (!document.head && document.querySelector) document.head = document.querySelector("head");
+    if (!document.body && typeof $bridge_getBody === "function") document.body = bridgeWrapNode($bridge_getBody(), __bridgeHTMLBodyElementProto);
+  }
+  if (typeof window !== "undefined" && window && typeof document !== "undefined") window.document = document;
+  if (typeof globalThis !== "undefined" && globalThis && typeof document !== "undefined") globalThis.document = document;
+} catch (e) {}
+"""
+                    Js.Program.runPageScript preScriptDocumentHydrate |> ignore
                     if debugBrowser then
                         let tePropName =
                             match Js.Runtime.StructuredClone.tryGetPropertyName tePropHash with
@@ -10987,40 +10774,6 @@ try {
                             let gtDocument = Js.Runtime.NetRuntime.getGlobalProperty "document"
                             eprintfn "[post-script#%d] global hdr=0x%08X tag=%d shape=0x%X propCount=%d shapeCount=%d props=%s window=%s document=%s" i header headerTag shapeId propCount shapeCount props (describeBits gtWindow) (describeBits gtDocument)
                         eprintfn "[post-script#%d] src module=%b url=%s" i isModule sourceUrl
-                    if debugBrowser && ((((sourceUrl = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
-                         || sourceUrl = "https://www.youtube.com")
-                        && (i = 12 || i = 13 || i = 32))
-                       || (sourceUrl.Contains("ytmainappweb.kevlar") && i = 32))) then
-                        let probe = """
-try {
-  var w = typeof window !== "undefined" ? window : null;
-  var b = document && document.body;
-  (
-    "i=" + (typeof __script_idx !== "undefined" ? __script_idx : "?") +
-    "tw=" + (typeof window) +
-    "td=" + (typeof document) +
-    " tgd=" + (typeof globalThis !== "undefined" ? typeof globalThis.document : "no-global") +
-    " twg=" + (typeof window !== "undefined" && typeof globalThis !== "undefined" ? (window === globalThis) : "no-global") +
-    " tsg=" + (typeof self !== "undefined" && typeof globalThis !== "undefined" ? (self === globalThis) : "no-self") +
-    " tm=" + (typeof Math) +
-    " twm=" + (typeof window !== "undefined" ? typeof window.Math : "no-window") +
-    " tgm=" + (typeof globalThis !== "undefined" ? typeof globalThis.Math : "no-global") +
-    " wd=" + (w && w.document === document) +
-    " tb=" + (typeof b) +
-    " bh=" + (b && b.__h) +
-    " tcw=" + (b ? typeof b.clientWidth : "no-body") +
-    " bcw=" + (b ? String(b.clientWidth) : "no-body"));
-} catch (e) {
-  "ERR:" + (e && e.message ? e.message : e);
-}
-"""
-                        let probeVal = Js.Program.runPageScript probe
-                        let probeDesc =
-                            let v = probeVal
-                            if v.IsUndefined then "undefined"
-                            elif v.IsString then Js.Runtime.NetRuntime.valueToString v
-                            else sprintf "bits=0x%X" (uint64 v.Bits)
-                        eprintfn "[post-script#%d] js-probe32=%s" i probeDesc
                     // Look up the function/IC that caused the last TypeError
                     if debugBrowser && diagCountRaw > 0L then
                         let preview =
