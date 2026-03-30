@@ -2637,19 +2637,14 @@ let private parseStoreNames (storeNamesVal: int64) : string list =
 
 /// Helper: build a JS array on the heap from a list of int32 element bits
 let private buildJsArray (elements: int32 list) : int64 =
-    let heap = Js.Runtime.Heap.get()
     Js.Compile.BridgeClass.syncHeapFromContext()
-    let arrPtr = heap.AllocRaw(8 + elements.Length * 4)
-    // Array header: [tag:8|magic:8|length:16] at offset 0, companion at offset 4
-    // length = number of elements (GC adds +1 for companion slot separately)
-    let header = 4 ||| (0x42 <<< 8) ||| (elements.Length <<< 16)
-    System.Runtime.InteropServices.Marshal.WriteInt32(arrPtr, header)
-    System.Runtime.InteropServices.Marshal.WriteInt32(arrPtr + 4n, 0)  // no companion
-    for i in 0..elements.Length-1 do
-        System.Runtime.InteropServices.Marshal.WriteInt32(arrPtr + nativeint (8 + i * 4), elements.[i])
-    let arrBits = int32 (int64 arrPtr - int64 Js.Value.Tagged.heapBase)
+    let arrBits =
+        elements
+        |> List.map int64
+        |> List.toArray
+        |> Js.Runtime.ObjectDef.arrayValue
     Js.Compile.BridgeClass.syncAllocPtr()
-    int64 arrBits
+    arrBits
 
 /// Helper: parse optional key range argument
 let private parseOptionalRange (queryBits: int64) : Storage.StorageKey.KeyRange option =
@@ -3767,6 +3762,32 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
             | Some node -> Browser.Query.matches node selector
             | None -> false
 
+        let tryGetBoxShorthand (computed: Map<string, Browser.CssParser.Value>) (prefix: string) =
+            let read side =
+                Map.tryFind (prefix + "-" + side) computed
+                |> Option.map Browser.Cascade.valueToString
+                |> Option.defaultValue "0px"
+            let top = read "top"
+            let right = read "right"
+            let bottom = read "bottom"
+            let left = read "left"
+            if top = right && top = bottom && top = left then top
+            elif top = bottom && right = left then sprintf "%s %s" top right
+            elif right = left then sprintf "%s %s %s" top right bottom
+            else sprintf "%s %s %s %s" top right bottom left
+
+        let computedStyleHandle (handle: int) (property: string) : string option =
+            match handles.TryGetNode(handle) with
+            | Some node ->
+                if handle <> lastComputedHandle then
+                    lastComputedHandle <- handle
+                    lastComputedMap <- computeNodeStyle node
+                match property with
+                | "padding" -> Some (tryGetBoxShorthand lastComputedMap "padding")
+                | "margin" -> Some (tryGetBoxShorthand lastComputedMap "margin")
+                | _ -> Map.tryFind property lastComputedMap |> Option.map Browser.Cascade.valueToString
+            | None -> None
+
         let setAttrByIdViaBridge (idValue: string) (attrName: string) (attrValue: string) : bool =
             let handle = getHandleById idValue
             if handle <= 0 then false
@@ -3810,6 +3831,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
         Js.Compile.Compile.setDomQuerySelectorHandler (Some querySelectorHandle)
         Js.Compile.Compile.setDomQuerySelectorAllCountHandler (Some querySelectorAllCountHandle)
         Js.Compile.Compile.setDomMatchesHandler (Some matchesHandle)
+        Js.Compile.Compile.setDomComputedStyleHandler (Some computedStyleHandle)
         Js.Compile.Compile.setDomQuerySelectorAllNthHandler (Some querySelectorAllNthHandle)
         Js.Compile.Compile.setDomInsertAdjacentHtmlHandler (Some insertAdjacentHtmlByHandle)
         Js.Compile.Compile.setDomGetAttributeNamesHandler (Some getAttributeNamesByHandle)
@@ -9519,14 +9541,19 @@ window.getComputedStyle = function(el) {{
   if (!el || !el.__h) return {{ getPropertyValue: function(_n) {{ return ""; }}, length: 0, item: function(_i) {{ return ""; }} }};
   var h = el.__h;
   var _cssPropNames = [];
+  var _cssPropMap = {{}};
   var _ci2 = 0;
   while (_ci2 < __cssProps.length) {{
-    _cssPropNames[_cssPropNames.length] = __cssProps[_ci2][1];
+    var _cssName = __cssProps[_ci2][1];
+    _cssPropNames[_cssPropNames.length] = _cssName;
+    _cssPropMap[_cssName] = $bc_computed_style(h, _cssName) || "";
     _ci2 = _ci2 + 1;
   }}
   var csObj = {{
     getPropertyValue: function(name) {{
-      return $bc_computed_style(h, "" + name) || "";
+      var key = "" + name;
+      var value = _cssPropMap[key];
+      return value === undefined ? "" : value;
     }},
     length: _cssPropNames.length,
     item: function(i) {{ return (i >= 0 && i < _cssPropNames.length) ? _cssPropNames[i] : ""; }}
@@ -9535,10 +9562,9 @@ window.getComputedStyle = function(el) {{
   while (_ci < __cssProps.length) {{
     (function(camel, css) {{
       try {{
-        Object.defineProperty(csObj, camel, {{
-          get: function() {{ return csObj.getPropertyValue(css); }},
-          configurable: true
-        }});
+        var value = _cssPropMap[css];
+        csObj[css] = value;
+        csObj[camel] = value;
       }} catch (_cse) {{}}
     }})(__cssProps[_ci][0], __cssProps[_ci][1]);
     _ci = _ci + 1;
