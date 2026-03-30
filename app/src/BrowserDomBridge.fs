@@ -202,6 +202,7 @@ let clearDomBridgeHandlers () =
     Js.Compile.Compile.setDomSetTextContentHandler None
     Js.Compile.Compile.setDomSetInnerHtmlHandler None
     Js.Compile.Compile.setDomQuerySelectorHandler None
+    Js.Compile.Compile.setDomQuerySelectorAllCountHandler None
     Js.Compile.Compile.setDomMatchesHandler None
     Js.Compile.Compile.setDomQuerySelectorAllNthHandler None
     Js.Compile.Compile.setDomInsertAdjacentHtmlHandler None
@@ -3753,6 +3754,14 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                 else 0
             | None -> 0
 
+        let querySelectorAllCountHandle (rootHandle: int) (selector: string) : int =
+            let rootNodeOpt =
+                if rootHandle <= 0 then Some mutableRoot
+                else handles.TryGetNode(rootHandle)
+            match rootNodeOpt with
+            | Some rootNode -> Browser.Query.querySelectorAll rootNode selector |> List.length
+            | None -> 0
+
         let matchesHandle (handle: int) (selector: string) : bool =
             match handles.TryGetNode(handle) with
             | Some node -> Browser.Query.matches node selector
@@ -3799,6 +3808,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
         Js.Compile.Compile.setDomSetTextContentHandler (Some setTextContentByHandle)
         Js.Compile.Compile.setDomSetInnerHtmlHandler (Some setInnerHtmlByHandle)
         Js.Compile.Compile.setDomQuerySelectorHandler (Some querySelectorHandle)
+        Js.Compile.Compile.setDomQuerySelectorAllCountHandler (Some querySelectorAllCountHandle)
         Js.Compile.Compile.setDomMatchesHandler (Some matchesHandle)
         Js.Compile.Compile.setDomQuerySelectorAllNthHandler (Some querySelectorAllNthHandle)
         Js.Compile.Compile.setDomInsertAdjacentHtmlHandler (Some insertAdjacentHtmlByHandle)
