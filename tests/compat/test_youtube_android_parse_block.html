@@ -1,0 +1,35 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>YT Android Parse Block</title>
+<script>
+(function(){
+  var g = {};
+  g.$x = window;
+  g.bC = function(){ var Q = g.$x.navigator; return Q && (Q = Q.userAgent) ? Q : ""; };
+  g.FW = function(Q, c){ return Q.indexOf(c) >= 0; };
+  function LQ() {}
+  var eBm = {cupcake:1.5,donut:1.6,eclair:2,froyo:2.2,gingerbread:2.3,honeycomb:3,"ice cream sandwich":4,jellybean:4.1,kitkat:4.4,lollipop:5.1,marshmallow:6,nougat:7.1}, qC;
+  a:{
+    var ny = g.bC();
+    ny = ny.toLowerCase();
+    if(g.FW(ny,"android")) {
+      var Vy4 = ny.match(/android\s*(\d+(\.\d+)?)[^;|)]*[;)]/);
+      if(Vy4) {
+        var BD1 = parseFloat(Vy4[1]);
+        if(BD1 < 100) {
+          qC = BD1;
+          break a;
+        }
+      }
+      var xy0 = ny.match("(" + Object.keys(eBm).join("|") + ")");
+      qC = xy0 ? eBm[xy0[0]] : 0;
+    } else qC = void 0;
+  }
+  var br = qC, w4 = br >= 0;
+  var XG;
+  g.II = new LQ;
+  XG = 0;
+  window.__codexAndroidParse = { qC: qC, br: br, w4: w4, XG: XG };
+  console.log('android-parse', typeof qC, w4);
+})();
+</script>

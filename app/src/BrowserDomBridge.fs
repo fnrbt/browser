@@ -2,6 +2,8 @@ module App.BrowserDomBridge
 
 open System
 open System.Globalization
+open System.IO
+open System.Collections.Generic
 
 // Live JS bridge state for the current page.
 type PageJsBridge = {
@@ -48,6 +50,32 @@ let mutable getViewportHeightCallback : (unit -> int) option = None
 // Console output collection (for DevTools)
 // =============================================================================
 let mutable private collectedConsoleOutput = ResizeArray<string>()
+
+// Custom-element registry backing for the browser bridge.
+// This keeps the observable customElements surface clean while avoiding
+// user-visible sentinel properties for constructor storage.
+let mutable private ceRegistry = Dictionary<string, int64>(StringComparer.OrdinalIgnoreCase)
+let mutable private ceHistory = ResizeArray<string>()
+let mutable private ceNativeDefineBits = 0L
+let mutable private ceNativeBuiltinDefineBits = 0L
+let mutable private ceTraceDumpExceptionHookInstalled = false
+
+let private resetCustomElementState () =
+    ceRegistry.Clear()
+    ceHistory.Clear()
+    ceNativeDefineBits <- 0L
+    ceNativeBuiltinDefineBits <- 0L
+    ceTraceDumpExceptionHookInstalled <- false
+
+let private customElementTraceEnabled () =
+    match Environment.GetEnvironmentVariable("JS_TRACE_CE") with
+    | null
+    | ""
+    | "0"
+    | "false"
+    | "False"
+    | "FALSE" -> false
+    | _ -> true
 
 /// Flush the JIT console output buffer and collect the lines.
 let flushAndCollectConsole () : string list =
@@ -673,6 +701,7 @@ let mutable private timerEntries = System.Collections.Generic.Dictionary<int, Ti
 let timerEntryCount () = timerEntries.Count
 let mutable private fetchTasks = System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<int * string>>()
 let mutable private completedFetches = System.Collections.Generic.Queue<int * int * string>()
+let mutable private announcedFetchResponses = System.Collections.Generic.HashSet<int>()
 let mutable private totalTimersScheduled = 0
 let mutable private totalTimersFired = 0
 let mutable private totalFetchesStarted = 0
@@ -730,6 +759,7 @@ type BridgeTabState = {
     TimerEntries: System.Collections.Generic.Dictionary<int, TimerEntry>
     FetchTasks: System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<int * string>>
     CompletedFetches: System.Collections.Generic.Queue<int * int * string>
+    AnnouncedFetchResponses: System.Collections.Generic.HashSet<int>
     TotalTimersScheduled: int
     TotalTimersFired: int
     TotalFetchesStarted: int
@@ -755,6 +785,7 @@ let saveBridgeState () : BridgeTabState = {
     TimerEntries = timerEntries
     FetchTasks = fetchTasks
     CompletedFetches = completedFetches
+    AnnouncedFetchResponses = announcedFetchResponses
     TotalTimersScheduled = totalTimersScheduled
     TotalTimersFired = totalTimersFired
     TotalFetchesStarted = totalFetchesStarted
@@ -780,6 +811,7 @@ let restoreBridgeState (s: BridgeTabState) =
     timerEntries <- s.TimerEntries
     fetchTasks <- s.FetchTasks
     completedFetches <- s.CompletedFetches
+    announcedFetchResponses <- s.AnnouncedFetchResponses
     totalTimersScheduled <- s.TotalTimersScheduled
     totalTimersFired <- s.TotalTimersFired
     totalFetchesStarted <- s.TotalFetchesStarted
@@ -804,6 +836,7 @@ let freshBridgeState () : BridgeTabState = {
     TimerEntries = System.Collections.Generic.Dictionary<int, TimerEntry>()
     FetchTasks = System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<int * string>>()
     CompletedFetches = System.Collections.Generic.Queue<int * int * string>()
+    AnnouncedFetchResponses = System.Collections.Generic.HashSet<int>()
     TotalTimersScheduled = 0
     TotalTimersFired = 0
     TotalFetchesStarted = 0
@@ -1573,14 +1606,144 @@ let private registerDateTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
             with _ -> domString "Invalid Date"))
 
 // ============================================================================
+// Custom elements registry builtins
+// ============================================================================
+
+let mutable private ceBuiltinsRegistered = false
+
+let private registerCustomElementTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
+    if ceBuiltinsRegistered then ()
+    else
+    ceBuiltinsRegistered <- true
+    let domString = Js.Compile.Compile.domString
+    let domInt = Js.Compile.Compile.domInt
+    let domUndefined = Js.Compile.Compile.domUndefined
+    let domValueToString = Js.Compile.Compile.domValueToString
+    let isFunctionBits (bits: int64) =
+        try Js.Value.Tagged.JsValue.FromBits(int32 bits).IsFunction
+        with _ -> false
+    let ceDefineImpl nameBits ctorBits _optionsBits =
+        try
+            let name = (domValueToString nameBits).ToLowerInvariant()
+            if name.Contains("-") && isFunctionBits ctorBits && not (ceRegistry.ContainsKey(name)) then
+                ceRegistry.[name] <- int64 (int32 ctorBits)
+                ceHistory.Add(name)
+            domUndefined()
+        with _ ->
+            domUndefined()
+    Js.Runtime.NetRuntime.setCustomElementDefineHook ceDefineImpl
+
+    let ceDefineAddr =
+        Js.Compile.Compile.registerDomBuiltin3WithAddress jit "bc_ce_define"
+            (Js.Compile.Compile.DomTernaryDelegate ceDefineImpl)
+    ceNativeBuiltinDefineBits <- int64 (Js.Compile.BridgeClass.createFunction (Js.Compile.Compile.compileJsBuiltinAdapter3 jit ceDefineAddr))
+
+    ignore (Js.Compile.Compile.registerDomBuiltin1 jit "bc_ce_get"
+        (Js.Compile.Compile.DomUnaryDelegate(fun nameBits ->
+            try
+                let name = (domValueToString nameBits).ToLowerInvariant()
+                match ceRegistry.TryGetValue(name) with
+                | true, ctorBits -> ctorBits
+                | false, _ -> domUndefined()
+            with _ ->
+                domUndefined())))
+
+    ignore (Js.Compile.Compile.registerDomBuiltin0 jit "bc_ce_define_count"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+            try domInt ceRegistry.Count with _ -> domInt 0)))
+
+    ignore (Js.Compile.Compile.registerDomBuiltin0 jit "bc_ce_name_count"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+            try domInt ceHistory.Count with _ -> domInt 0)))
+
+    ignore (Js.Compile.Compile.registerDomBuiltin1 jit "bc_ce_name_at"
+        (Js.Compile.Compile.DomUnaryDelegate(fun indexBits ->
+            try
+                let jv = Js.Value.Tagged.JsValue.FromBits(int32 indexBits)
+                let idx = if jv.IsSmi then jv.ToSmi() else -1
+                if idx >= 0 && idx < ceHistory.Count then domString ceHistory.[idx] else domString ""
+            with _ ->
+                domString "")))
+
+let private installCustomElementNativeMethods (jit: Js.Asm.Jit.JitCompiler) : unit =
+    try
+        let ceObj0 = Js.Runtime.NetRuntime.getGlobalProperty "customElements"
+        let ceObj =
+            if ceObj0 <> int64 Js.Value.Tagged.Tag.Undefined then
+                ceObj0
+            else
+                let winBits = Js.Runtime.NetRuntime.getGlobalProperty "window"
+                let fromWindow =
+                    if winBits <> int64 Js.Value.Tagged.Tag.Undefined then
+                        try Js.Runtime.NetRuntime.getNamedProperty winBits "customElements"
+                        with _ -> int64 Js.Value.Tagged.Tag.Undefined
+                    else
+                        int64 Js.Value.Tagged.Tag.Undefined
+                if fromWindow <> int64 Js.Value.Tagged.Tag.Undefined then
+                    Js.Runtime.NetRuntime.setGlobal "customElements" fromWindow
+                    Js.Runtime.NetRuntime.setGlobalProperty "customElements" fromWindow
+                fromWindow
+        if customElementTraceEnabled() && ceNativeDefineBits <> 0L then
+            let existingDefine = Js.Runtime.NetRuntime.getNamedProperty ceObj "define"
+            if existingDefine <> ceNativeDefineBits then
+                eprintfn "[ce-native-install] replacing define old=%d native=%d count=%d" existingDefine ceNativeDefineBits ceRegistry.Count
+        let domUndefined = Js.Compile.Compile.domUndefined
+        let domString = Js.Compile.Compile.domString
+        let domValueToString = Js.Compile.Compile.domValueToString
+        let isFunctionBits bits =
+            try Js.Value.Tagged.JsValue.FromBits(int32 bits).IsFunction
+            with _ -> false
+        let defineFn =
+            Js.Runtime.ObjectDef.defineMethodValue jit "define" (fun _this args ->
+                try
+                    let name =
+                        if args.Length > 0 then (domValueToString args.[0]).ToLowerInvariant() else ""
+                    let ctorBits = if args.Length > 1 then int64 (int32 args.[1]) else domUndefined()
+                    let validName = name.Contains("-")
+                    let validCtor = isFunctionBits ctorBits
+                    let alreadyDefined = ceRegistry.ContainsKey(name)
+                    if customElementTraceEnabled()
+                       && (ceHistory.Count < 64 || name.StartsWith("yt") || name.StartsWith("ytd") || not validName || not validCtor) then
+                        eprintfn "[ce-native-define] name=%s validName=%b validCtor=%b already=%b ctorBits=%d count=%d"
+                            name validName validCtor alreadyDefined ctorBits ceRegistry.Count
+                    if validName && validCtor && not alreadyDefined then
+                        ceRegistry.[name] <- ctorBits
+                        ceHistory.Add(name)
+                    domUndefined()
+                with _ ->
+                    if customElementTraceEnabled() then
+                        eprintfn "[ce-native-define] threw"
+                    domUndefined())
+        let getFn =
+            Js.Runtime.ObjectDef.defineMethodValue jit "get" (fun _this args ->
+                try
+                    let name =
+                        if args.Length > 0 then (domValueToString args.[0]).ToLowerInvariant() else ""
+                    match ceRegistry.TryGetValue(name) with
+                    | true, ctorBits -> ctorBits
+                    | false, _ -> domUndefined()
+                with _ ->
+                    domUndefined())
+        Js.Runtime.ObjectDef.defineProperty ceObj { Name = "define"; Value = defineFn; Flags = Js.Runtime.ObjectDef.PropertyFlags.method_ }
+        Js.Runtime.ObjectDef.defineProperty ceObj { Name = "get"; Value = getFn; Flags = Js.Runtime.ObjectDef.PropertyFlags.method_ }
+        ceNativeDefineBits <- defineFn
+        if ceNativeBuiltinDefineBits <> 0L then
+            Js.Runtime.NetRuntime.setHiddenSlot ceObj Js.Runtime.NetRuntime.HiddenSlot.CustomElementsDefine ceNativeBuiltinDefineBits
+        Js.Compile.BridgeClass.syncAllocPtr()
+    with _ ->
+        ()
+
+// ============================================================================
 // Fetch async (fetch() with background HTTP)
 // ============================================================================
 
 let mutable private fetchBuiltinsRegistered = false
+let private fetchConcurrency = System.Threading.SemaphoreSlim(8)
 
 let resetFetches () =
     fetchTasks.Clear()
     completedFetches.Clear()
+    announcedFetchResponses.Clear()
     totalFetchesStarted <- 0
     totalFetchesCompleted <- 0
 
@@ -1618,8 +1781,9 @@ let sweepFetchesToRing () : bool =
         // The body stays in completedFetches for $bc_fetch_status/$bc_fetch_body builtins.
         let mutable wrote = false
         for (id, _, _) in completedFetches |> Seq.toList do
-            Browser.NativeBridge.sendFetchResponse region id |> ignore
-            wrote <- true
+            if announcedFetchResponses.Add(id) then
+                Browser.NativeBridge.sendFetchResponse region id |> ignore
+                wrote <- true
         wrote
 
 /// Sweep pending WS events into ring. Returns true if any written.
@@ -1692,15 +1856,23 @@ let private registerFetchTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
                             let hBlock = afterH.Substring(1, endBrace - 1)
                             let re = System.Text.RegularExpressions.Regex("\"([^\"]+)\"\\s*:\\s*\"([^\"]+)\"")
                             [ for m in re.Matches(hBlock) -> (m.Groups.[1].Value, m.Groups.[2].Value) ]
-            let task = System.Threading.Tasks.Task.Run(fun () ->
-                try
-                    if httpMethod.Equals("GET", StringComparison.OrdinalIgnoreCase) && List.isEmpty headers && body.IsNone then
-                        let content = Browser.HttpFetch.fetchString url
-                        (200, content)
-                    else
-                        Browser.HttpFetch.fetchWithOptions url httpMethod headers body
-                with ex ->
-                    (0, ex.Message))
+            let task =
+                let fetchWork = System.Func<System.Threading.Tasks.Task<int * string>>(fun () ->
+                    task {
+                        do! fetchConcurrency.WaitAsync()
+                        try
+                            try
+                                if httpMethod.Equals("GET", StringComparison.OrdinalIgnoreCase) && List.isEmpty headers && body.IsNone then
+                                    let content = Browser.HttpFetch.fetchString url
+                                    return (200, content)
+                                else
+                                    return Browser.HttpFetch.fetchWithOptions url httpMethod headers body
+                            with ex ->
+                                return (0, ex.Message)
+                        finally
+                            fetchConcurrency.Release() |> ignore
+                    })
+                System.Threading.Tasks.Task.Run<int * string>(fetchWork)
             fetchTasks.[id] <- task
             totalFetchesStarted <- totalFetchesStarted + 1
             domUndefined()))
@@ -1725,7 +1897,8 @@ let private registerFetchTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
     Js.Compile.Compile.registerDomBuiltin1 jit "bc_fetch_body"
         (Js.Compile.Compile.DomUnaryDelegate(fun _idBits ->
             if completedFetches.Count > 0 then
-                let (_, _, body) = completedFetches.Dequeue()
+                let (id, _, body) = completedFetches.Dequeue()
+                announcedFetchResponses.Remove(id) |> ignore
                 domString body
             else domString ""))
 
@@ -2114,6 +2287,15 @@ let private registerVideoTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
     let reg0 = Js.Compile.Compile.registerDomBuiltin0
     let reg1 = Js.Compile.Compile.registerDomBuiltin1
     let reg2 = Js.Compile.Compile.registerDomBuiltin2
+    let traceMse = System.Environment.GetEnvironmentVariable("JS_TRACE_MSE") = "1"
+    let inline mseLog fmt =
+        Printf.kprintf (fun s ->
+            if traceMse then
+                eprintfn "%s" s) fmt
+    let mutable mseOpenCalls = 0
+    let mutable mseBeginCalls = 0
+    let mutable mseFlushCalls = 0
+    let mutable vidPlayCalls = 0
 
     // $bc_vid_open(handle, path) — open video source, create session (idempotent per handle)
     reg2 jit "bc_vid_open" (Js.Compile.Compile.DomBinaryDelegate(fun handleBits pathBits ->
@@ -2188,6 +2370,8 @@ let private registerVideoTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
         try
             let jv = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
             let handle = if jv.IsSmi then jv.ToSmi() else 0
+            vidPlayCalls <- vidPlayCalls + 1
+            mseLog "[mse] bc_vid_play call=%d handle=%d" vidPlayCalls handle
             match videoSessionByHandle.TryGetValue(handle) with
             | true, sid -> Platform.VideoDecode.play sid
             | _ -> ()
@@ -2278,6 +2462,7 @@ let private registerVideoTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
             let handle = if jv.IsSmi then jv.ToSmi() else 0
             let mseId = nextMseId
             nextMseId <- nextMseId + 1
+            mseOpenCalls <- mseOpenCalls + 1
             let dataBuf = Platform.VideoDecode.createDataBuffer (256 * 1024 * 1024)
             mseBuffers.[mseId] <- dataBuf
             // Store handle for deferred open (done on first append when data is available)
@@ -2288,6 +2473,8 @@ let private registerVideoTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
                 // Don't open yet — openVideoStream blocks until ffmpeg can probe format.
                 // Store session with Loading state; first append triggers open on background thread.
                 Platform.VideoDecode.openVideoDeferred sessionId handle dataBuf
+            mseLog "[mse] open call=%d handle=%d mseId=%d hasSession=%b"
+                mseOpenCalls handle mseId (videoSessionByHandle.ContainsKey(handle))
             domInt mseId
         with _ -> domInt 0))
 
@@ -2321,6 +2508,9 @@ let private registerVideoTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
         let jv = Js.Value.Tagged.JsValue.FromBits(int32 mseIdBits)
         mseByteBufId <- if jv.IsSmi then jv.ToSmi() else 0
         mseByteBuf.Clear()
+        mseBeginCalls <- mseBeginCalls + 1
+        if traceMse && (mseBeginCalls <= 12 || mseBeginCalls % 100 = 0) then
+            eprintfn "[mse] begin call=%d mseId=%d" mseBeginCalls mseByteBufId
         domUndefined()))
 
     // $bc_mse_push(byteValue) → push one byte to buffer
@@ -2333,6 +2523,7 @@ let private registerVideoTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
     // $bc_mse_flush() → write accumulated bytes to DataBuffer
     reg0 jit "bc_mse_flush" (Js.Compile.Compile.DomNullaryDelegate(fun () ->
         try
+            let flushedBytes = mseByteBuf.Count
             match mseBuffers.TryGetValue(mseByteBufId) with
             | true, buf ->
                 let bytes = mseByteBuf.ToArray()
@@ -2346,6 +2537,9 @@ let private registerVideoTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
                         | _ -> ()
             | _ -> ()
             mseByteBuf.Clear()
+            mseFlushCalls <- mseFlushCalls + 1
+            if traceMse && (mseFlushCalls <= 20 || mseFlushCalls % 200 = 0) then
+                eprintfn "[mse] flush call=%d mseId=%d bytes=%d" mseFlushCalls mseByteBufId flushedBytes
             domUndefined()
         with _ -> domUndefined()))
 
@@ -3551,13 +3745,20 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
             | None -> None
 
         let setAttributeByHandle (handle: int) (attrName: string) (attrValue: string) : bool =
+            let updated =
+                match handles.TryGetNode(handle) with
+                | Some node ->
+                    Browser.MutableDom.setAttribute node attrName attrValue
+                    true
+                | None -> false
             let namePayload = writeString attrName
             let valuePayload = writeString attrValue
             let payload = Array.zeroCreate<byte> (4 + namePayload.Length + valuePayload.Length)
             System.BitConverter.GetBytes(handle).CopyTo(payload, 0)
             Array.Copy(namePayload, 0, payload, 4, namePayload.Length)
             Array.Copy(valuePayload, 0, payload, 4 + namePayload.Length, valuePayload.Length)
-            sendMutationMessage Browser.NativeBridge.MsgType.SetAttribute payload
+            sendMutationMessage Browser.NativeBridge.MsgType.SetAttribute payload |> ignore
+            updated
 
         let getAttributeByHandle (handle: int) (attrName: string) : string option =
             match handles.TryGetNode(handle) with
@@ -3869,6 +4070,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
         registerTextEncodingTrampolines jit
         registerUriTrampolines jit
         registerDateTrampolines jit
+        registerCustomElementTrampolines jit
         registerBulkQueryTrampolines jit
         registerRingEventBuiltins jit
         registerVideoTrampolines jit
@@ -3879,6 +4081,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
         resetFetches()
         resetWasmInstances()
         resetWebSockets()
+        resetCustomElementState()
         lastRectHandle <- -1
         lastRectBox <- None
         lastComputedHandle <- -1
@@ -4159,42 +4362,47 @@ Object.defineProperty(__bridgeEventProto, "srcElement", {{
   get: function() {{ return this.target || null; }}
 }});
 function Event(type, options) {{
-  this.type = type || "";
-  this.bubbles = !!(options && options.bubbles);
-  this.cancelable = !!(options && options.cancelable);
-  this.isTrusted = !!(options && options.isTrusted);
-  this.timeStamp = 0;
-  this.defaultPrevented = false;
-  this.target = null;
-  this.currentTarget = null;
-  this.eventPhase = 0;
-  this.__stopped = false;
-  this.__stopImmediate = false;
-  this.__inPassive = false;
-  this.__path = null;
+  var self = (this && typeof this === "object" && this !== window) ? this : Object.create(__bridgeEventProto);
+  self.type = type || "";
+  self.bubbles = !!(options && options.bubbles);
+  self.cancelable = !!(options && options.cancelable);
+  self.isTrusted = !!(options && options.isTrusted);
+  self.timeStamp = 0;
+  self.defaultPrevented = false;
+  self.target = null;
+  self.currentTarget = null;
+  self.eventPhase = 0;
+  self.__stopped = false;
+  self.__stopImmediate = false;
+  self.__inPassive = false;
+  self.__path = null;
   // Some runtime paths do not reliably attach constructor prototypes;
   // install methods directly on each event instance for robustness.
-  this.initEvent = __bridgeEventProto.initEvent;
-  this.preventDefault = __bridgeEventProto.preventDefault;
-  this.stopPropagation = __bridgeEventProto.stopPropagation;
-  this.stopImmediatePropagation = __bridgeEventProto.stopImmediatePropagation;
-  this.composedPath = __bridgeEventProto.composedPath;
+  self.initEvent = __bridgeEventProto.initEvent;
+  self.preventDefault = __bridgeEventProto.preventDefault;
+  self.stopPropagation = __bridgeEventProto.stopPropagation;
+  self.stopImmediatePropagation = __bridgeEventProto.stopImmediatePropagation;
+  self.composedPath = __bridgeEventProto.composedPath;
   try {{
-    Object.defineProperty(this, "cancelBubble", {{
+    Object.defineProperty(self, "cancelBubble", {{
       get: function() {{ return !!this.__stopped; }},
       set: function(v) {{ if (v) this.stopPropagation(); }}
     }});
-    Object.defineProperty(this, "returnValue", {{
+    Object.defineProperty(self, "returnValue", {{
       get: function() {{ return !this.defaultPrevented; }},
       set: function(v) {{ if (!v) this.preventDefault(); }}
     }});
   }} catch (_eventPropErr) {{}}
+  return self;
 }}
 Event.prototype = __bridgeEventProto;
 Event.NONE = 0;
 Event.CAPTURING_PHASE = 1;
 Event.AT_TARGET = 2;
 Event.BUBBLING_PHASE = 3;
+function __bridgeMakeEvent(type, options) {{
+  return Event(type, options);
+}}
 function CustomEvent(type, options) {{
   Event.call(this, type, options);
   this.detail = (options && options.detail !== undefined) ? options.detail : null;
@@ -4299,69 +4507,60 @@ function bridgeArrayPush(arr, value) {{
   arr[arr.length] = value;
 }}
 var __bridgeEventTargetId = 1;
-var __bridgeEventCallbackId = 1;
 var __bridgeHasEventListeners = false;
-function evCallbackId(listener) {{
-  if (!listener.__bridgeEventCallbackId) {{
-    listener.__bridgeEventCallbackId = __bridgeEventCallbackId;
-    __bridgeEventCallbackId = __bridgeEventCallbackId + 1;
+var __bridgeEventListenerMetaByTarget = {{}};
+function evTargetId(target) {{
+  if (!target) return 0;
+  if (!target.__bridgeEventTargetId) {{
+    target.__bridgeEventTargetId = __bridgeEventTargetId;
+    __bridgeEventTargetId = __bridgeEventTargetId + 1;
   }}
-  return listener.__bridgeEventCallbackId;
-}}
-function evCallbackLookup(target, callbackId) {{
-  var callbacks = target.__listenerCallbacks;
-  if (!callbacks) return null;
-  return callbacks["" + callbackId] || null;
+  return target.__bridgeEventTargetId;
 }}
 function evListenerList(target, create) {{
-  var list = target.__listenerMeta;
+  var targetId = evTargetId(target);
+  if (!targetId) return null;
+  var key = "" + targetId;
+  var list = __bridgeEventListenerMetaByTarget[key];
   if (!list && create) {{
     list = [];
-    target.__listenerMeta = list;
+    __bridgeEventListenerMetaByTarget[key] = list;
   }}
   return list || null;
 }}
-function evListenerCallbacks(target, create) {{
-  var callbacks = target.__listenerCallbacks;
-  if (!callbacks && create) {{
-    callbacks = {{}};
-    target.__listenerCallbacks = callbacks;
-  }}
-  return callbacks || null;
-}}
-function evListenerEqualsAt(list, index, type, callbackId, capture) {{
+function evListenerEqualsAt(list, index, type, listener, capture) {{
   return !!list &&
          list[index] === type &&
-         list[index + 1] === callbackId &&
+         list[index + 1] === listener &&
          !!list[index + 2] === !!capture;
 }}
 function evInvokeListener(currentTarget, listener, ev) {{
   if (!listener) return;
   if (typeof listener === "function") {{
-    currentTarget.__bridgeInvokeListener = listener;
-    currentTarget.__bridgeInvokeListener(ev);
-    currentTarget.__bridgeInvokeListener = null;
+    // Temporary baseline bring-up repair: invoke listeners directly instead of
+    // round-tripping the callback through a target property slot.
+    listener.call(currentTarget, ev);
     return;
   }}
-  if (listener.handleEvent) listener.handleEvent(ev);
+  if (listener.handleEvent) listener.handleEvent.call(listener, ev);
 }}
-function evListenerPresent(list, type, callbackId, capture) {{
+function evListenerPresent(list, type, listener, capture) {{
   if (!list) return false;
   var i = 0;
   while (i + 4 < list.length) {{
-    if (evListenerEqualsAt(list, i, type, callbackId, capture)) return true;
+    if (evListenerEqualsAt(list, i, type, listener, capture)) return true;
     i = i + 5;
   }}
   return false;
 }}
-function evRemoveListenerRecord(target, type, callbackId, capture) {{
+function evRemoveListenerRecord(target, type, listener, capture) {{
   var list = evListenerList(target, false);
   if (!list) return;
   var i = 0;
   while (i + 4 < list.length) {{
-    if (evListenerEqualsAt(list, i, type, callbackId, capture)) {{
+    if (evListenerEqualsAt(list, i, type, listener, capture)) {{
       list[i] = null;
-      list[i + 1] = 0;
+      list[i + 1] = null;
       list[i + 2] = false;
       list[i + 3] = false;
       list[i + 4] = false;
@@ -4394,18 +4593,17 @@ function evDispatchListenersForTarget(currentTarget, ev, capturePhase) {{
   while (i + 4 < snapshot.length) {{
     if (ev.__stopImmediate) return;
     var snapType = snapshot[i];
-    var snapCallbackId = snapshot[i + 1];
+    var snapListener = snapshot[i + 1];
     var snapCapture = !!snapshot[i + 2];
     var snapOnce = !!snapshot[i + 3];
     var snapPassive = !!snapshot[i + 4];
-    if (evListenerPresent(list, snapType, snapCallbackId, snapCapture)) {{
-      var snapListener = evCallbackLookup(currentTarget, snapCallbackId);
+    if (evListenerPresent(list, snapType, snapListener, snapCapture)) {{
       if (!snapListener) {{
         i = i + 5;
         continue;
       }}
       ev.__inPassive = snapPassive;
-      if (snapOnce) evRemoveListenerRecord(currentTarget, snapType, snapCallbackId, snapCapture);
+      if (snapOnce) evRemoveListenerRecord(currentTarget, snapType, snapListener, snapCapture);
       evInvokeListener(currentTarget, snapListener, ev);
       ev.__inPassive = false;
     }}
@@ -4431,17 +4629,14 @@ function bridgeAddEventListener(target, type, listener, options) {{
   __bridgeHasEventListeners = true;
   var opts = evNormalizeListenerOptions(options);
   var list = evListenerList(target, true);
-  var callbacks = evListenerCallbacks(target, true);
-  var callbackId = evCallbackId(listener);
-  callbacks["" + callbackId] = listener;
   var i = 0;
   var normalizedType = "" + type;
   while (i + 4 < list.length) {{
-    if (evListenerEqualsAt(list, i, normalizedType, callbackId, opts.capture)) return;
+    if (evListenerEqualsAt(list, i, normalizedType, listener, opts.capture)) return;
     i = i + 5;
   }}
   bridgeArrayPush(list, normalizedType);
-  bridgeArrayPush(list, callbackId);
+  bridgeArrayPush(list, listener);
   bridgeArrayPush(list, !!opts.capture);
   bridgeArrayPush(list, !!opts.once);
   bridgeArrayPush(list, !!opts.passive);
@@ -4451,14 +4646,12 @@ function bridgeRemoveEventListener(target, type, listener, options) {{
   var opts = evNormalizeListenerOptions(options);
   var list = evListenerList(target, false);
   if (!list) return;
-  var callbackId = listener.__bridgeEventCallbackId || 0;
-  if (!callbackId) return;
   var i = 0;
   var normalizedType = "" + type;
   while (i + 4 < list.length) {{
-    if (evListenerEqualsAt(list, i, normalizedType, callbackId, opts.capture)) {{
+    if (evListenerEqualsAt(list, i, normalizedType, listener, opts.capture)) {{
       list[i] = null;
-      list[i + 1] = 0;
+      list[i + 1] = null;
       list[i + 2] = false;
       list[i + 3] = false;
       list[i + 4] = false;
@@ -4530,19 +4723,111 @@ __bridgeEventTargetProto.dispatchEvent = function(ev) {{
   return bridgeDispatchEvent(this, ev);
 }};
 //@@SECTION@@
+function __bridgeHiddenKey(seed) {{
+  if (typeof Symbol === "function") return Symbol(seed);
+  return "__bridgeHidden_" + seed + "_" + (Math.random() + "").slice(2);
+}}
+var __bridgeSymScriptStarted = __bridgeHiddenKey("scriptStarted");
+var __bridgeSymCeUp = __bridgeHiddenKey("ceUp");
+var __bridgeSymHostHandle = __bridgeHiddenKey("hostHandle");
+var __bridgeSymAttrStore = __bridgeHiddenKey("attrStore");
+function bridgeHostHandle(node) {{
+  if (!node) return 0;
+  try {{
+    var h = node[__bridgeSymHostHandle];
+    if (h) return h;
+  }} catch (_bridge_host_handle_sym_err) {{}}
+  try {{ return node.__h || 0; }} catch (_bridge_host_handle_legacy_err) {{ return 0; }}
+}}
+function bridgeSetHostHandle(node, handle) {{
+  if (!node) return node;
+  try {{ node[__bridgeSymHostHandle] = handle; }} catch (_bridge_set_host_handle_sym_err) {{}}
+  return node;
+}}
+function __bridgeCanRunClassicScript(typeValue) {{
+  var t = (typeValue == null ? "" : ("" + typeValue)).toLowerCase();
+  return t === "" || t === "text/javascript" || t === "application/javascript" || t === "application/ecmascript";
+}}
+function __bridgeIsAttachedToDocument(node) {{
+  var cur = node;
+  while (cur) {{
+    if (cur === document || cur === document.documentElement) return true;
+    if (cur.getParentNode) cur = cur.getParentNode();
+    else if (cur.parentNode) cur = cur.parentNode;
+    else cur = null;
+  }}
+  return false;
+}}
+function __bridgeDispatchScriptEvent(el, kind, err) {{
+  try {{
+    if (kind === "load") {{
+      try {{ el.readyState = "complete"; }} catch (_e0) {{}}
+      if (typeof el.onload === "function") try {{ el.onload(__bridgeMakeEvent("load")); }} catch (_e1) {{}}
+      if (typeof el.onreadystatechange === "function") try {{ el.onreadystatechange(); }} catch (_e2) {{}}
+      try {{ el.dispatchEvent(__bridgeMakeEvent("load")); }} catch (_e3) {{}}
+    }} else {{
+      if (typeof el.onerror === "function") try {{ el.onerror(err || __bridgeMakeEvent("error")); }} catch (_e4) {{}}
+      try {{ el.dispatchEvent(__bridgeMakeEvent("error")); }} catch (_e5) {{}}
+    }}
+  }} catch (_e6) {{}}
+}}
+function __bridgeEvalClassicScript(code, sourceUrl) {{
+  var src = sourceUrl ? ("" + sourceUrl) : "";
+  var withSource = src !== "" ? (code + "\\n//# sourceURL=" + src) : code;
+  (0, eval)(withSource);
+}}
+function __bridgeMaybeRunScript(node) {{
+  if (!node || node[__bridgeSymScriptStarted]) return;
+  var tag = ((node.localName || node.tagName || "") + "").toLowerCase();
+  if (tag !== "script") return;
+  if (!__bridgeIsAttachedToDocument(node)) return;
+  if (!__bridgeCanRunClassicScript(node.type)) return;
+  node[__bridgeSymScriptStarted] = true;
+  var src = "";
+  try {{ src = node.src ? ("" + node.src) : ""; }} catch (_eSrc) {{ src = ""; }}
+  if (src !== "") {{
+    try {{ node.readyState = "loading"; }} catch (_eRs) {{}}
+    if (typeof fetch === "function") {{
+      fetch(src).then(function(resp) {{
+        return resp && typeof resp.text === "function" ? resp.text() : "";
+      }}).then(function(code) {{
+        try {{
+          __bridgeEvalClassicScript(code || "", src);
+          __bridgeDispatchScriptEvent(node, "load", null);
+        }} catch (e) {{
+          __bridgeDispatchScriptEvent(node, "error", e);
+        }}
+      }}).catch(function(e) {{
+        __bridgeDispatchScriptEvent(node, "error", e);
+      }});
+    }} else {{
+      __bridgeDispatchScriptEvent(node, "error", __bridgeMakeEvent("error"));
+    }}
+    return;
+  }}
+  var text = "";
+  try {{ text = node.text != null ? ("" + node.text) : ((node.textContent != null) ? ("" + node.textContent) : ""); }} catch (_eText) {{ text = ""; }}
+  try {{
+    if (text !== "") __bridgeEvalClassicScript(text, "");
+    __bridgeDispatchScriptEvent(node, "load", null);
+  }} catch (e) {{
+    __bridgeDispatchScriptEvent(node, "error", e);
+  }}
+}}
 var __bridgeNodeProto = {{
   appendChild: function(child) {{
     if (!child || !child.__h) return child;
     $bridge_appendChild(this.__h, child.__h);
     __mutNotify("childList", this, {{added: [child]}});
-    if (child.__ceUp && typeof child.connectedCallback === "function") try {{ child.connectedCallback(); }} catch(_e) {{}}
+    if (child[__bridgeSymCeUp] && typeof child.connectedCallback === "function") try {{ child.connectedCallback(); }} catch(_e) {{}}
+    __bridgeMaybeRunScript(child);
     return child;
   }},
   removeChild: function(child) {{
     if (!child || !child.__h) return child;
     $bridge_removeChild(this.__h, child.__h);
     __mutNotify("childList", this, {{removed: [child]}});
-    if (child.__ceUp && typeof child.disconnectedCallback === "function") try {{ child.disconnectedCallback(); }} catch(_e) {{}}
+    if (child[__bridgeSymCeUp] && typeof child.disconnectedCallback === "function") try {{ child.disconnectedCallback(); }} catch(_e) {{}}
     return child;
   }},
   insertBefore: function(newChild, refChild) {{
@@ -4553,15 +4838,17 @@ var __bridgeNodeProto = {{
       $bridge_insertBefore(this.__h, newChild.__h, refChild.__h);
     }}
     __mutNotify("childList", this, {{added: [newChild]}});
-    if (newChild.__ceUp && typeof newChild.connectedCallback === "function") try {{ newChild.connectedCallback(); }} catch(_e) {{}}
+    if (newChild[__bridgeSymCeUp] && typeof newChild.connectedCallback === "function") try {{ newChild.connectedCallback(); }} catch(_e) {{}}
+    __bridgeMaybeRunScript(newChild);
     return newChild;
   }},
   replaceChild: function(newChild, oldChild) {{
     if (!newChild || !newChild.__h || !oldChild || !oldChild.__h) return oldChild;
     $bridge_replaceChild(this.__h, newChild.__h, oldChild.__h);
     __mutNotify("childList", this, {{added: [newChild], removed: [oldChild]}});
-    if (oldChild.__ceUp && typeof oldChild.disconnectedCallback === "function") try {{ oldChild.disconnectedCallback(); }} catch(_e) {{}}
-    if (newChild.__ceUp && typeof newChild.connectedCallback === "function") try {{ newChild.connectedCallback(); }} catch(_e) {{}}
+    if (oldChild[__bridgeSymCeUp] && typeof oldChild.disconnectedCallback === "function") try {{ oldChild.disconnectedCallback(); }} catch(_e) {{}}
+    if (newChild[__bridgeSymCeUp] && typeof newChild.connectedCallback === "function") try {{ newChild.connectedCallback(); }} catch(_e) {{}}
+    __bridgeMaybeRunScript(newChild);
     return oldChild;
   }},
   contains: function(other) {{
@@ -4872,9 +5159,13 @@ var __bridgeElementProto = {{
     var oldVal = (__mutObservers.length > 0) ? $bridge_getAttribute(this.__h, name) : null;
     $bridge_setAttribute(this.__h, name, value);
     __mutNotify("attributes", this, {{attrName: name, oldVal: oldVal}});
-    if (this.__ceUp && typeof this.attributeChangedCallback === "function") {{
-      var entry = __ceRegistry && __ceRegistry[this.tagName ? this.tagName.toLowerCase() : ""];
-      if (entry && entry.observedAttrs && entry.observedAttrs.indexOf(name) >= 0)
+    if (this[__bridgeSymCeUp] && typeof this.attributeChangedCallback === "function") {{
+      var ctor = (typeof customElements !== "undefined" && customElements && typeof customElements.get === "function")
+        ? customElements.get(this.tagName ? this.tagName.toLowerCase() : "")
+        : null;
+      var observed = null;
+      try {{ observed = ctor && ctor.observedAttributes ? ctor.observedAttributes : null; }} catch (_obsErr1) {{ observed = null; }}
+      if (observed && observed.indexOf(name) >= 0)
         try {{ this.attributeChangedCallback(name, oldVal, "" + value); }} catch(_e) {{}}
     }}
   }},
@@ -4894,9 +5185,13 @@ var __bridgeElementProto = {{
     var oldVal = (__mutObservers.length > 0) ? $bridge_getAttribute(this.__h, name) : null;
     $bridge_removeAttribute(this.__h, name);
     __mutNotify("attributes", this, {{attrName: name, oldVal: oldVal}});
-    if (this.__ceUp && typeof this.attributeChangedCallback === "function") {{
-      var entry = __ceRegistry && __ceRegistry[this.tagName ? this.tagName.toLowerCase() : ""];
-      if (entry && entry.observedAttrs && entry.observedAttrs.indexOf(name) >= 0)
+    if (this[__bridgeSymCeUp] && typeof this.attributeChangedCallback === "function") {{
+      var ctor = (typeof customElements !== "undefined" && customElements && typeof customElements.get === "function")
+        ? customElements.get(this.tagName ? this.tagName.toLowerCase() : "")
+        : null;
+      var observed = null;
+      try {{ observed = ctor && ctor.observedAttributes ? ctor.observedAttributes : null; }} catch (_obsErr2) {{ observed = null; }}
+      if (observed && observed.indexOf(name) >= 0)
         try {{ this.attributeChangedCallback(name, oldVal, null); }} catch(_e) {{}}
     }}
   }},
@@ -4948,6 +5243,24 @@ var __bridgeElementProto = {{
   getTagName: function() {{
     var v = $bridge_getTagName(this.__h);
     return v === null ? "" : v;
+  }},
+  animate: function(_keyframes, _options) {{
+    var resolved =
+      (typeof Promise !== "undefined" && Promise && typeof Promise.resolve === "function")
+        ? Promise.resolve(undefined)
+        : {{ then: function(cb) {{ if (typeof cb === "function") cb(undefined); return this; }}, catch: function() {{ return this; }} }};
+    return {{
+      play: function() {{}},
+      pause: function() {{}},
+      cancel: function() {{}},
+      finish: function() {{}},
+      reverse: function() {{}},
+      commitStyles: function() {{}},
+      updatePlaybackRate: function(_rate) {{}},
+      finished: resolved,
+      ready: resolved,
+      playState: "finished"
+    }};
   }},
   getChildren: function() {{
     var arr = [];
@@ -5417,13 +5730,31 @@ Object.defineProperty(__bridgeElementProto, "style", {{
 //@@SECTION@@
 var __bridgeHTMLElementProto = {{}};
 __bridgeHTMLElementProto.__proto__ = __bridgeElementProto;
+__bridgeHTMLElementProto.animate = function(_keyframes, _options) {{
+  var resolved =
+    (typeof Promise !== "undefined" && Promise && typeof Promise.resolve === "function")
+      ? Promise.resolve(undefined)
+      : {{ then: function(cb) {{ if (typeof cb === "function") cb(undefined); return this; }}, catch: function() {{ return this; }} }};
+  return {{
+    play: function() {{}},
+    pause: function() {{}},
+    cancel: function() {{}},
+    finish: function() {{}},
+    reverse: function() {{}},
+    commitStyles: function() {{}},
+    updatePlaybackRate: function(_rate) {{}},
+    finished: resolved,
+    ready: resolved,
+    playState: "finished"
+  }};
+}};
 __bridgeHTMLElementProto.focus = function() {{
   __bridgeActiveElement = this;
-  return bridgeDispatchEvent(this, new Event("focus", {{ bubbles: false, cancelable: false, isTrusted: false }}));
+  return bridgeDispatchEvent(this, __bridgeMakeEvent("focus", {{ bubbles: false, cancelable: false, isTrusted: false }}));
 }};
 __bridgeHTMLElementProto.blur = function() {{
   if (__bridgeActiveElement && __bridgeActiveElement.__h === this.__h) __bridgeActiveElement = null;
-  return bridgeDispatchEvent(this, new Event("blur", {{ bubbles: false, cancelable: false, isTrusted: false }}));
+  return bridgeDispatchEvent(this, __bridgeMakeEvent("blur", {{ bubbles: false, cancelable: false, isTrusted: false }}));
 }};
 Object.defineProperty(__bridgeHTMLElementProto, "hidden", {{
   get: function() {{ return $bridge_hasAttribute(this.__h, "hidden"); }},
@@ -6000,12 +6331,12 @@ Object.defineProperty(__bridgeHTMLFormElementProto, "elements", {{
 }});
 __bridgeHTMLFormElementProto.submit = function() {{ if (this.__h) $bc_form_submit(this.__h); }};
 __bridgeHTMLFormElementProto.reset = function() {{
-  var ev = new Event("reset", {{ bubbles: true, cancelable: true }});
+  var ev = __bridgeMakeEvent("reset", {{ bubbles: true, cancelable: true }});
   var ok = bridgeDispatchEvent(this, ev);
   if (ok && this.__h) $bc_form_reset(this.__h);
 }};
 __bridgeHTMLFormElementProto.requestSubmit = function(_submitter) {{
-  var ev = new Event("submit", {{ bubbles: true, cancelable: true }});
+  var ev = __bridgeMakeEvent("submit", {{ bubbles: true, cancelable: true }});
   var ok = bridgeDispatchEvent(this, ev);
   if (ok) this.submit();
 }};
@@ -6603,6 +6934,23 @@ Object.defineProperty(__bridgeHTMLQuoteElementProto, "cite", {{
 
 var __bridgeHTMLMediaElementProto = {{}};
 __bridgeHTMLMediaElementProto.__proto__ = __bridgeHTMLElementProto;
+var bridgeMediaHost = {{
+  open: function(handle, src) {{ return $bc_vid_open(handle, src); }},
+  play: function(handle) {{ return $bc_vid_play(handle); }},
+  pause: function(handle) {{ return $bc_vid_pause(handle); }},
+  getCurrentTime: function(handle) {{ return $bc_vid_getCurrentTime(handle); }},
+  getDuration: function(handle) {{ return $bc_vid_getDuration(handle); }},
+  getReadyState: function(handle) {{ return $bc_vid_getReadyState(handle); }},
+  getPaused: function(handle) {{ return $bc_vid_getPaused(handle); }},
+  getVideoWidth: function(handle) {{ return $bc_vid_getVideoWidth(handle); }},
+  getVideoHeight: function(handle) {{ return $bc_vid_getVideoHeight(handle); }},
+  mseOpen: function(handle) {{ return $bc_mse_open(handle); }},
+  mseLoadUrl: function(mseId, url) {{ return $bc_mse_load_url(mseId, url); }},
+  mseEnd: function(mseId) {{ return $bc_mse_end(mseId); }},
+  mseBegin: function(mseId) {{ return $bc_mse_begin(mseId); }},
+  msePush: function(v) {{ return $bc_mse_push(v); }},
+  mseFlush: function() {{ return $bc_mse_flush(); }}
+}};
 Object.defineProperty(__bridgeHTMLMediaElementProto, "src", {{
   get: function() {{ var v = $bridge_getAttribute(this.__h, "src"); return v === null ? "" : ("" + v); }},
   set: function(value) {{
@@ -6611,7 +6959,7 @@ Object.defineProperty(__bridgeHTMLMediaElementProto, "src", {{
     if (s && s.substring(0, 5) === "blob:") {{
       var obj = typeof __blobUrls !== "undefined" ? __blobUrls[s] : undefined;
       if (obj && obj._isMSE) {{
-        var mseId = $bc_mse_open(this.__h);
+        var mseId = bridgeMediaHost.mseOpen(this.__h);
         obj._mseId = mseId;
         obj._videoEl = this;
         obj.readyState = "open";
@@ -6619,17 +6967,17 @@ Object.defineProperty(__bridgeHTMLMediaElementProto, "src", {{
         return;
       }}
     }}
-    if (s) $bc_vid_open(this.__h, s);
+    if (s) bridgeMediaHost.open(this.__h, s);
   }}
 }});
 Object.defineProperty(__bridgeHTMLMediaElementProto, "currentTime", {{
-  get: function() {{ return $bc_vid_getCurrentTime(this.__h); }}, set: function(_v) {{}}
+  get: function() {{ return bridgeMediaHost.getCurrentTime(this.__h); }}, set: function(_v) {{}}
 }});
 Object.defineProperty(__bridgeHTMLMediaElementProto, "duration", {{
-  get: function() {{ return $bc_vid_getDuration(this.__h); }}
+  get: function() {{ return bridgeMediaHost.getDuration(this.__h); }}
 }});
 Object.defineProperty(__bridgeHTMLMediaElementProto, "paused", {{
-  get: function() {{ return $bc_vid_getPaused(this.__h); }}
+  get: function() {{ return bridgeMediaHost.getPaused(this.__h); }}
 }});
 Object.defineProperty(__bridgeHTMLMediaElementProto, "ended", {{
   get: function() {{ return false; }}
@@ -6658,21 +7006,21 @@ Object.defineProperty(__bridgeHTMLMediaElementProto, "preload", {{
   set: function(value) {{ $bridge_setAttribute(this.__h, "preload", value == null ? "" : "" + value); }}
 }});
 Object.defineProperty(__bridgeHTMLMediaElementProto, "readyState", {{
-  get: function() {{ return $bc_vid_getReadyState(this.__h); }}
+  get: function() {{ return bridgeMediaHost.getReadyState(this.__h); }}
 }});
 Object.defineProperty(__bridgeHTMLMediaElementProto, "networkState", {{
   get: function() {{ return 0; }}
 }});
 __bridgeHTMLMediaElementProto.play = function() {{
   var s = $bridge_getAttribute(this.__h, "src");
-  if (s && s !== "" && !(s.substring(0, 5) === "blob:")) $bc_vid_open(this.__h, s);
-  $bc_vid_play(this.__h);
+  if (s && s !== "" && !(s.substring(0, 5) === "blob:")) bridgeMediaHost.open(this.__h, s);
+  bridgeMediaHost.play(this.__h);
   return Promise.resolve();
 }};
-__bridgeHTMLMediaElementProto.pause = function() {{ $bc_vid_pause(this.__h); }};
+__bridgeHTMLMediaElementProto.pause = function() {{ bridgeMediaHost.pause(this.__h); }};
 __bridgeHTMLMediaElementProto.load = function() {{
   var s = $bridge_getAttribute(this.__h, "src");
-  if (s && s !== "") $bc_vid_open(this.__h, s);
+  if (s && s !== "" && !(s.substring(0, 5) === "blob:")) bridgeMediaHost.open(this.__h, s);
 }};
 __bridgeHTMLMediaElementProto.canPlayType = function(type) {{
   if (type && (type.indexOf("mp4") >= 0 || type.indexOf("webm") >= 0 || type.indexOf("ogg") >= 0 || type.indexOf("mpegurl") >= 0 || type.indexOf("mp2t") >= 0)) return "maybe";
@@ -6689,8 +7037,8 @@ Object.defineProperty(__bridgeHTMLVideoElementProto, "height", {{
   get: function() {{ var v = $bridge_getAttribute(this.__h, "height"); return v === null ? 0 : (+v || 0); }},
   set: function(value) {{ $bridge_setAttribute(this.__h, "height", "" + (value | 0)); }}
 }});
-Object.defineProperty(__bridgeHTMLVideoElementProto, "videoWidth", {{ get: function() {{ return $bc_vid_getVideoWidth(this.__h); }} }});
-Object.defineProperty(__bridgeHTMLVideoElementProto, "videoHeight", {{ get: function() {{ return $bc_vid_getVideoHeight(this.__h); }} }});
+Object.defineProperty(__bridgeHTMLVideoElementProto, "videoWidth", {{ get: function() {{ return bridgeMediaHost.getVideoWidth(this.__h); }} }});
+Object.defineProperty(__bridgeHTMLVideoElementProto, "videoHeight", {{ get: function() {{ return bridgeMediaHost.getVideoHeight(this.__h); }} }});
 Object.defineProperty(__bridgeHTMLVideoElementProto, "poster", {{
   get: function() {{ var v = $bridge_getAttribute(this.__h, "poster"); return v === null ? "" : ("" + v); }},
   set: function(value) {{ $bridge_setAttribute(this.__h, "poster", value == null ? "" : "" + value); }}
@@ -6763,7 +7111,7 @@ var __bridgeHTMLScriptElementProto = {{}};
 __bridgeHTMLScriptElementProto.__proto__ = __bridgeHTMLElementProto;
 Object.defineProperty(__bridgeHTMLScriptElementProto, "src", {{
   get: function() {{ var v = $bridge_getAttribute(this.__h, "src"); return v === null ? "" : ("" + v); }},
-  set: function(value) {{ $bridge_setAttribute(this.__h, "src", value == null ? "" : "" + value); }}
+  set: function(value) {{ $bridge_setAttribute(this.__h, "src", value == null ? "" : "" + value); __bridgeMaybeRunScript(this); }}
 }});
 Object.defineProperty(__bridgeHTMLScriptElementProto, "type", {{
   get: function() {{ var v = $bridge_getAttribute(this.__h, "type"); return v === null ? "" : ("" + v); }},
@@ -6791,7 +7139,7 @@ Object.defineProperty(__bridgeHTMLScriptElementProto, "noModule", {{
 }});
 Object.defineProperty(__bridgeHTMLScriptElementProto, "text", {{
   get: function() {{ return this.textContent; }},
-  set: function(value) {{ this.textContent = value == null ? "" : "" + value; }}
+  set: function(value) {{ this.textContent = value == null ? "" : "" + value; __bridgeMaybeRunScript(this); }}
 }});
 
 var __bridgeHTMLLinkElementProto = {{}};
@@ -6842,7 +7190,6 @@ Object.defineProperty(__bridgeHTMLMetaElementProto, "charset", {{
 }});
 
 function bridgeProtoForTag(tag) {{
-  try {{ globalThis.__bridgeHelperMark = "proto-enter:" + (typeof tag); }} catch (_bridge_proto_mark_err) {{}}
   if (typeof tag !== "string") return __bridgeHTMLElementProto;
   var t = tag;
   if (t === "div") return __bridgeHTMLDivElementProto;
@@ -6879,13 +7226,12 @@ function bridgeProtoForTag(tag) {{
   if (t === "link") return __bridgeHTMLLinkElementProto;
   if (t === "meta") return __bridgeHTMLMetaElementProto;
   if (t === "template") return __bridgeHTMLTemplateElementProto;
-  try {{ globalThis.__bridgeHelperMark = "proto-exit:" + t; }} catch (_bridge_proto_mark2_err) {{}}
   return __bridgeHTMLElementProto;
 }}
 
 function bridgeNodeFromArg(arg) {{
   if (arg === null || arg === undefined) return null;
-  if (arg.__h) return arg;
+  if (bridgeHostHandle(arg)) return arg;
   if (typeof arg === "string") return bridgeWrapNode($bridge_createTextNode(arg), __bridgeTextProto);
   return bridgeWrapNode($bridge_createTextNode("" + arg), __bridgeTextProto);
 }}
@@ -6902,7 +7248,7 @@ function bridgeWrapHandleArray(handles) {{
 }}
 
 function bridgeCollectMatches(rootNode, selector, includeRoot) {{
-  var rootH = rootNode ? rootNode.__h : 0;
+  var rootH = bridgeHostHandle(rootNode);
   if (!rootH) return [];
   var handles = $bridge_queryAll(rootH, selector);
   return bridgeWrapHandleArray(handles);
@@ -6920,15 +7266,69 @@ function bridgeSetPrototype(obj, proto) {{
   try {{
     if (typeof $bc_idb_set_proto === "function") $bc_idb_set_proto(obj, proto);
   }} catch (_bridge_set_proto_native_err) {{}}
-  if (Object.setPrototypeOf) {{
+  if (typeof Object.setPrototypeOf === "function") {{
     Object.setPrototypeOf(obj, proto);
   }} else {{
-    obj.__proto__ = proto;
+    try {{ obj.__proto__ = proto; }} catch (_bridge_set_proto_fallback_err) {{}}
   }}
   return obj;
 }}
 
 function bridgeCopyProtoSurface(target, source) {{
+  if (!target || !source || typeof Object.getOwnPropertyNames !== "function") return target;
+  var p = source;
+  var guard = 0;
+  while (p && guard < 8) {{
+    guard = guard + 1;
+    var names = Object.getOwnPropertyNames(p);
+    for (var i = 0; i < names.length; i++) {{
+      var name = names[i];
+      if (name === "__proto__" || name === "constructor") continue;
+      try {{
+        if (target[name] !== undefined) continue;
+        var desc = Object.getOwnPropertyDescriptor ? Object.getOwnPropertyDescriptor(p, name) : null;
+        if (desc && typeof Object.defineProperty === "function") Object.defineProperty(target, name, desc);
+        else target[name] = p[name];
+      }} catch (_bridge_copy_surface_err) {{
+        try {{ target[name] = p[name]; }} catch (_bridge_copy_surface_assign_err) {{}}
+      }}
+    }}
+    try {{ p = p.__proto_shadow__ || p.__proto__; }} catch (_bridge_copy_surface_proto_err) {{ p = null; }}
+  }}
+  return target;
+}}
+
+function bridgeInstallKnownMethods(target, protoObj) {{
+  if (!target) return target;
+  function installFrom(source, names) {{
+    if (!source) return;
+    for (var i = 0; i < names.length; i++) {{
+      var name = names[i];
+      try {{
+        var value = source[name];
+        if (typeof value === "function") target[name] = value;
+      }} catch (_bridge_known_method_err) {{}}
+    }}
+  }}
+  installFrom(__bridgeEventTargetProto, ["addEventListener", "removeEventListener", "dispatchEvent"]);
+  installFrom(__bridgeNodeProto, [
+    "appendChild", "removeChild", "insertBefore", "replaceChild", "cloneNode",
+    "contains", "compareDocumentPosition", "getRootNode", "lookupPrefix",
+    "lookupNamespaceURI", "isDefaultNamespace"
+  ]);
+  installFrom(__bridgeElementProto, [
+    "getAttribute", "setAttribute", "removeAttribute", "hasAttribute",
+    "toggleAttribute", "getAttributeNames", "matches", "closest",
+    "querySelector", "querySelectorAll", "attachShadow", "animate",
+    "getBoundingClientRect", "scrollIntoView", "insertAdjacentHTML",
+    "insertAdjacentElement", "insertAdjacentText"
+  ]);
+  installFrom(__bridgeHTMLElementProto, ["animate", "focus", "blur", "click"]);
+  installFrom(protoObj, [
+    "getContext", "toDataURL", "toBlob", "play", "pause", "load",
+    "select", "setSelectionRange", "checkValidity", "reportValidity",
+    "setCustomValidity", "submit", "reset", "add", "remove", "show", "close"
+  ]);
   return target;
 }}
 
@@ -6936,6 +7336,9 @@ function bridgeApplyKnownSurface(node, protoObj) {{
   if (!node) return node;
   if (!protoObj) protoObj = __bridgeElementProto;
   bridgeSetPrototype(node, protoObj);
+  bridgeCopyProtoSurface(node, protoObj);
+  if (protoObj !== __bridgeNodeProto && protoObj !== __bridgeEventTargetProto) bridgeCopyProtoSurface(node, __bridgeNodeProto);
+  bridgeInstallKnownMethods(node, protoObj);
   return node;
 }}
 
@@ -6948,7 +7351,7 @@ function bridgeEventParent(node) {{
   if (!node) return null;
   if (node === window) return null;
   if (node === document) return window;
-  if (!node.__h) return null;
+  if (!bridgeHostHandle(node)) return null;
   var parent = node.parentNode;
   if (parent) return parent;
   if (bridgeIsConnected(node)) return document;
@@ -6958,17 +7361,18 @@ function bridgeEventParent(node) {{
 function bridgeIsConnected(node) {{
   if (!node) return false;
   if (node === document || node === window) return true;
-  if (!node.__h) return false;
+  var nodeHandle = bridgeHostHandle(node);
+  if (!nodeHandle) return false;
   var html = $bridge_querySelector("html");
   if (!html || html <= 0) return false;
-  if (node.__h === html) return true;
-  return $bridge_contains(html, node.__h);
+  if (nodeHandle === html) return true;
+  return $bridge_contains(html, nodeHandle);
 }}
 
 function bridgeDocumentRoot(docObj) {{
-  if (docObj && docObj.body && docObj.body.__h) return docObj.body;
+  if (docObj && docObj.body && bridgeHostHandle(docObj.body)) return docObj.body;
   var html = bridgeWrapNode($bridge_querySelector("html"), __bridgeElementProto);
-  if (html && html.__h) return html;
+  if (html && bridgeHostHandle(html)) return html;
   return null;
 }}
 
@@ -6977,11 +7381,10 @@ function bridgeDocumentRoot(docObj) {{
 // survive across repeated bridgeWrapNode(...) calls.
 var __bridgeNodeCache = {{}};
 
-function bridgeWrapNode(handle, protoObj) {{
-  try {{ globalThis.__bridgeHelperMark = "wrap-enter:" + (!handle || handle <= 0 ? "null" : "handle") + ":" + (protoObj ? "proto" : "nop"); }} catch (_bridge_wrap_mark_err) {{}}
+function bridgeWrapNode(handle, protoObj, preserveProto) {{
   if (!handle || handle <= 0) return null;
   // Auto-resolve prototype based on node type
-  if (protoObj === __bridgeNodeProto || protoObj === __bridgeElementProto || protoObj === __bridgeHTMLElementProto) {{
+  if (!preserveProto && (protoObj === __bridgeNodeProto || protoObj === __bridgeElementProto || protoObj === __bridgeHTMLElementProto)) {{
     var __nt = $bridge_getNodeType(handle);
     if (__nt === 3) protoObj = __bridgeTextProto;
     else if (__nt === 8) protoObj = __bridgeCommentProto;
@@ -6990,8 +7393,14 @@ function bridgeWrapNode(handle, protoObj) {{
       if (__tag) protoObj = bridgeProtoForTag(__tag);
     }}
   }}
-  var key = "" + handle;
-  var node = __bridgeNodeCache[key];
+  var key = handle;
+  var bridgeLocalAttrStore = {{}};
+  var bridgeLastAttrName = "";
+  var bridgeLastAttrValue = null;
+  // Temporary baseline runtime-exec repair: computed object reads against the
+  // wrapper cache can throw for numeric host handles. Skip the cache read on
+  // this path until computed-key object access is hardened.
+  var node = null;
   if (!node) {{
     node = {{}};
     try {{ node.__proto__ = (protoObj || __bridgeElementProto); }} catch (_bridge_wrap_proto_err) {{}}
@@ -6999,11 +7408,12 @@ function bridgeWrapNode(handle, protoObj) {{
       node["__proto_shadow__"] = (protoObj || __bridgeElementProto);
       if (typeof $obj_set_prop_flags === "function") $obj_set_prop_flags(node, "__proto_shadow__", 5);
     }} catch (_bridge_wrap_shadow_err) {{}}
-    node.__h = handle;
-    node.addEventListener = bridgeBindAddEventListener(node);
-    node.removeEventListener = bridgeBindRemoveEventListener(node);
-    node.dispatchEvent = bridgeBindDispatchEvent(node);
-    __bridgeNodeCache[key] = node;
+    bridgeSetHostHandle(node, handle);
+    try {{ node[__bridgeSymAttrStore] = {{}}; }} catch (_bridge_wrap_attr_store_err) {{}}
+    try {{ node.addEventListener = bridgeBindAddEventListener(node); }} catch (_bridge_wrap_init_add_evt_err) {{}}
+    try {{ node.removeEventListener = bridgeBindRemoveEventListener(node); }} catch (_bridge_wrap_init_rem_evt_err) {{}}
+    try {{ node.dispatchEvent = bridgeBindDispatchEvent(node); }} catch (_bridge_wrap_init_disp_evt_err) {{}}
+    try {{ __bridgeNodeCache[key] = node; }} catch (_bridge_wrap_cache_store_err) {{}}
   }} else if (protoObj) {{
     try {{ node.__proto__ = protoObj; }} catch (_bridge_wrap_reproto_err) {{}}
     try {{
@@ -7011,11 +7421,169 @@ function bridgeWrapNode(handle, protoObj) {{
       if (typeof $obj_set_prop_flags === "function") $obj_set_prop_flags(node, "__proto_shadow__", 5);
     }} catch (_bridge_wrap_reshadow_err) {{}}
   }}
-  bridgeApplyKnownSurface(node, protoObj);
-  if (!node.addEventListener) node.addEventListener = bridgeBindAddEventListener(node);
-  if (!node.removeEventListener) node.removeEventListener = bridgeBindRemoveEventListener(node);
-  if (!node.dispatchEvent) node.dispatchEvent = bridgeBindDispatchEvent(node);
-  try {{ globalThis.__bridgeHelperMark = "wrap-exit:" + (node && node.__h ? "handle" : typeof node); }} catch (_bridge_wrap_mark2_err) {{}}
+  try {{
+    bridgeApplyKnownSurface(node, protoObj);
+  }} catch (_bridge_apply_surface_err) {{
+  }}
+  try {{ if (!node.addEventListener) node.addEventListener = bridgeBindAddEventListener(node); }} catch (_bridge_wrap_add_evt_err) {{}}
+  try {{ if (!node.removeEventListener) node.removeEventListener = bridgeBindRemoveEventListener(node); }} catch (_bridge_wrap_rem_evt_err) {{}}
+  try {{ if (!node.dispatchEvent) node.dispatchEvent = bridgeBindDispatchEvent(node); }} catch (_bridge_wrap_disp_evt_err) {{}}
+  try {{
+    node.appendChild = function(child) {{
+      var childHandle = bridgeHostHandle(child);
+      if (!childHandle) return child;
+      $bridge_appendChild(handle, childHandle);
+      __mutNotify("childList", this, {{added: [child]}});
+      __bridgeMaybeRunScript(child);
+      return child;
+    }};
+  }} catch (_bridge_wrap_append_child_err) {{}}
+  try {{
+    node.removeChild = function(child) {{
+      var childHandle = bridgeHostHandle(child);
+      if (!childHandle) return child;
+      $bridge_removeChild(handle, childHandle);
+      __mutNotify("childList", this, {{removed: [child]}});
+      return child;
+    }};
+  }} catch (_bridge_wrap_remove_child_err) {{}}
+  try {{
+    node.insertBefore = function(newChild, refChild) {{
+      var newHandle = bridgeHostHandle(newChild);
+      var refHandle = bridgeHostHandle(refChild);
+      if (!newHandle) return newChild;
+      if (refHandle) $bridge_insertBefore(handle, newHandle, refHandle);
+      else $bridge_appendChild(handle, newHandle);
+      __mutNotify("childList", this, {{added: [newChild]}});
+      __bridgeMaybeRunScript(newChild);
+      return newChild;
+    }};
+  }} catch (_bridge_wrap_insert_before_err) {{}}
+  try {{
+    node.replaceChild = function(newChild, oldChild) {{
+      var newHandle = bridgeHostHandle(newChild);
+      var oldHandle = bridgeHostHandle(oldChild);
+      if (!newHandle || !oldHandle) return oldChild;
+      $bridge_replaceChild(handle, newHandle, oldHandle);
+      __mutNotify("childList", this, {{added: [newChild], removed: [oldChild]}});
+      __bridgeMaybeRunScript(newChild);
+      return oldChild;
+    }};
+  }} catch (_bridge_wrap_replace_child_err) {{}}
+  try {{ node.contains = function(other) {{ var otherHandle = bridgeHostHandle(other); return !!otherHandle && $bridge_contains(handle, otherHandle); }}; }} catch (_bridge_wrap_contains_err) {{}}
+  try {{
+    node.setAttribute = function(name, value) {{
+      var key = name == null ? "" : "" + name;
+      var val = value == null ? "" : "" + value;
+      bridgeLastAttrName = key;
+      bridgeLastAttrValue = val;
+      bridgeLocalAttrStore[key] = val;
+      try {{ if (!this[__bridgeSymAttrStore]) this[__bridgeSymAttrStore] = {{}}; this[__bridgeSymAttrStore][key] = val; }} catch (_bridge_set_attr_store_err) {{}}
+      $bridge_setAttribute(handle, key, val);
+    }};
+  }} catch (_bridge_wrap_set_attr_err) {{}}
+  try {{
+    node.getAttribute = function(name) {{
+      var key = name == null ? "" : "" + name;
+      if (bridgeLastAttrValue !== null && key === bridgeLastAttrName) return bridgeLastAttrValue;
+      if (Object.prototype.hasOwnProperty.call(bridgeLocalAttrStore, key)) return bridgeLocalAttrStore[key];
+      try {{
+        var store = this[__bridgeSymAttrStore];
+        if (store && Object.prototype.hasOwnProperty.call(store, key)) return store[key];
+      }} catch (_bridge_get_attr_store_err) {{}}
+      return $bridge_getAttribute(handle, key);
+    }};
+  }} catch (_bridge_wrap_get_attr_err) {{}}
+  try {{
+    node.removeAttribute = function(name) {{
+      var key = name == null ? "" : "" + name;
+      if (key === bridgeLastAttrName) {{ bridgeLastAttrName = ""; bridgeLastAttrValue = null; }}
+      try {{ delete bridgeLocalAttrStore[key]; }} catch (_bridge_rem_attr_local_err) {{}}
+      try {{ var store = this[__bridgeSymAttrStore]; if (store) delete store[key]; }} catch (_bridge_rem_attr_store_err) {{}}
+      return $bridge_removeAttribute(handle, key);
+    }};
+  }} catch (_bridge_wrap_rem_attr_err) {{}}
+  try {{ node.getTagName = function() {{ return $bridge_getTagName(handle); }}; }} catch (_bridge_wrap_get_tag_err) {{}}
+  try {{ Object.defineProperty(node, "nodeType", {{ configurable: true, get: function() {{ return $bridge_getNodeType(handle); }} }}); }} catch (_bridge_wrap_node_type_err) {{}}
+  try {{ Object.defineProperty(node, "parentNode", {{ configurable: true, get: function() {{ return bridgeWrapNode($bridge_parentNode(handle), __bridgeNodeProto); }} }}); }} catch (_bridge_wrap_parent_node_err) {{}}
+  try {{ Object.defineProperty(node, "parentElement", {{ configurable: true, get: function() {{ return bridgeWrapNode($bridge_parentNode(handle), __bridgeElementProto); }} }}); }} catch (_bridge_wrap_parent_el_err) {{}}
+  try {{ Object.defineProperty(node, "firstChild", {{ configurable: true, get: function() {{ return bridgeWrapNode($bridge_firstChild(handle), __bridgeNodeProto); }} }}); }} catch (_bridge_wrap_first_child_err) {{}}
+  try {{ Object.defineProperty(node, "lastChild", {{ configurable: true, get: function() {{ return bridgeWrapNode($bridge_lastChild(handle), __bridgeNodeProto); }} }}); }} catch (_bridge_wrap_last_child_err) {{}}
+  try {{ Object.defineProperty(node, "nextSibling", {{ configurable: true, get: function() {{ return bridgeWrapNode($bridge_nextSibling(handle), __bridgeNodeProto); }} }}); }} catch (_bridge_wrap_next_sib_err) {{}}
+  try {{ Object.defineProperty(node, "previousSibling", {{ configurable: true, get: function() {{ return bridgeWrapNode($bridge_previousSibling(handle), __bridgeNodeProto); }} }}); }} catch (_bridge_wrap_prev_sib_err) {{}}
+  try {{
+    Object.defineProperty(node, "childNodes", {{ configurable: true, get: function() {{
+      var arr = [];
+      var child = bridgeWrapNode($bridge_firstChild(handle), __bridgeNodeProto);
+      while (child) {{
+        bridgeArrayPush(arr, child);
+        child = bridgeWrapNode($bridge_nextSibling(bridgeHostHandle(child)), __bridgeNodeProto);
+      }}
+      return arr;
+    }} }});
+  }} catch (_bridge_wrap_child_nodes_err) {{}}
+  try {{
+    Object.defineProperty(node, "children", {{ configurable: true, get: function() {{
+      var arr = [];
+      var child = bridgeWrapNode($bridge_firstChild(handle), __bridgeNodeProto);
+      while (child) {{
+        var childHandle = bridgeHostHandle(child);
+        if ($bridge_isElement(childHandle)) bridgeArrayPush(arr, bridgeWrapNode(childHandle, __bridgeElementProto));
+        child = bridgeWrapNode($bridge_nextSibling(childHandle), __bridgeNodeProto);
+      }}
+      return arr;
+    }} }});
+  }} catch (_bridge_wrap_children_err) {{}}
+  try {{
+    Object.defineProperty(node, "textContent", {{
+      configurable: true,
+      get: function() {{ return $bridge_getTextContent(handle); }},
+      set: function(value) {{ $bridge_setTextContent(handle, value == null ? "" : "" + value); }}
+    }});
+  }} catch (_bridge_wrap_text_content_err) {{}}
+  try {{
+    Object.defineProperty(node, "innerHTML", {{
+      configurable: true,
+      get: function() {{ return $bridge_getTextContent(handle); }},
+      set: function(value) {{ $bridge_setInnerHTML(handle, value == null ? "" : "" + value); }}
+    }});
+  }} catch (_bridge_wrap_inner_html_err) {{}}
+  try {{ node.querySelector = function(selector) {{ return bridgeFirstMatch(this, selector, true); }}; }} catch (_bridge_wrap_qs_err) {{}}
+  try {{ node.querySelectorAll = function(selector) {{ return bridgeCollectMatches(this, selector, true); }}; }} catch (_bridge_wrap_qsa_err) {{}}
+  try {{ node.getElementsByClassName = function(className) {{ return bridgeWrapHandleArray($bridge_queryByClass(handle, className)); }}; }} catch (_bridge_wrap_qclass_err) {{}}
+  try {{ node.getElementsByTagName = function(tagName) {{ return bridgeWrapHandleArray($bridge_queryByTag(handle, tagName)); }}; }} catch (_bridge_wrap_qtag_err) {{}}
+  try {{ node.hasAttribute = function(name) {{ return $bridge_hasAttribute(handle, name); }}; }} catch (_bridge_wrap_has_attr_err) {{}}
+  try {{ node.addClass = function(name) {{ return $bridge_addClass(handle, name); }}; }} catch (_bridge_wrap_add_class_err) {{}}
+  try {{ node.hasClass = function(name) {{ return $bridge_hasClass(handle, name); }}; }} catch (_bridge_wrap_has_class_err) {{}}
+  try {{ node.removeClass = function(name) {{ return $bridge_removeClass(handle, name); }}; }} catch (_bridge_wrap_rem_class_err) {{}}
+  try {{ node.toggleClass = function(name) {{ return $bridge_toggleClass(handle, name); }}; }} catch (_bridge_wrap_toggle_class_err) {{}}
+  try {{ node.setStyle = function(name, value) {{ return $bridge_setStyle(handle, name, value); }}; }} catch (_bridge_wrap_set_style_err) {{}}
+  try {{
+    Object.defineProperty(node, "className", {{
+      configurable: true,
+      get: function() {{ return $bridge_getClassName(handle); }},
+      set: function(value) {{ $bridge_setClassName(handle, value == null ? "" : "" + value); }}
+    }});
+  }} catch (_bridge_wrap_class_name_err) {{}}
+  try {{
+    Object.defineProperty(node, "id", {{
+      configurable: true,
+      get: function() {{ var v = $bridge_getAttribute(handle, "id"); return v === null ? "" : ("" + v); }},
+      set: function(value) {{ $bridge_setAttribute(handle, "id", value == null ? "" : "" + value); }}
+    }});
+  }} catch (_bridge_wrap_id_err) {{}}
+  try {{
+    if (node.tagName === undefined && typeof Object.defineProperty === "function") {{
+      Object.defineProperty(node, "tagName", {{ configurable: true, get: function() {{ return this.getTagName(); }} }});
+    }}
+  }} catch (_bridge_wrap_tag_name_err) {{}}
+  try {{ if (node.tagName === undefined) node.tagName = $bridge_getTagName(handle); }} catch (_bridge_wrap_tag_name_assign_err) {{}}
+  try {{
+    if (node.nodeName === undefined && typeof Object.defineProperty === "function") {{
+      Object.defineProperty(node, "nodeName", {{ configurable: true, get: function() {{ return this.getTagName(); }} }});
+    }}
+  }} catch (_bridge_wrap_node_name_err) {{}}
+  try {{ if (node.nodeName === undefined) node.nodeName = $bridge_getTagName(handle); }} catch (_bridge_wrap_node_name_assign_err) {{}}
   return node;
 }}
 
@@ -7035,276 +7603,31 @@ try {{
   }}
 }} catch (_bridge_export_native_global_err) {{}}
 
-var __bridgeDocumentProto = {{
-  getElementById: function(id) {{
-    return bridgeWrapNode($bridge_getElementById(id), __bridgeElementProto);
-  }},
-  querySelector: function(selector) {{
-    return bridgeWrapNode($bridge_querySelector(selector), __bridgeElementProto);
-  }},
-  querySelectorAll: function(selector) {{
-    var root = bridgeDocumentRoot(this);
-    if (!root) return [];
-    return bridgeCollectMatches(root, selector, true);
-  }},
-  getElementsByClassName: function(className) {{
-    return bridgeWrapHandleArray($bridge_queryByClass(0, className));
-  }},
-  getElementsByTagName: function(tagName) {{
-    return bridgeWrapHandleArray($bridge_queryByTag(0, tagName));
-  }},
-  createElement: function(tag) {{
-    var tagName = tag == null ? "" : ("" + tag);
-    try {{ globalThis.__bridgeCreateStage = "start:" + typeof tag + ":" + tagName; }} catch(_ce_dbg) {{}}
-    var el = bridgeWrapNode($bridge_createElement(tagName), __bridgeElementProto);
-    var ceName = tagName.toLowerCase();
-    try {{ globalThis.__bridgeCreateStage = "post:" + (el && el.__h ? "handle" : typeof el) + ":" + ceName; }} catch(_ce_dbg2) {{}}
-    if (__ceRegistry[ceName]) __ceUpgrade(el, ceName);
-    return el;
-  }},
-  createElementNS: function(namespaceUri, qualifiedName) {{
-    var tagName = qualifiedName == null ? "" : ("" + qualifiedName);
-    return this.createElement(tagName);
-  }},
-  createTextNode: function(text) {{
-    return bridgeWrapNode($bridge_createTextNode(text), __bridgeTextProto);
-  }},
-  createComment: function(text) {{
-    return bridgeWrapNode($bridge_createComment(text), __bridgeCommentProto);
-  }},
-  createDocumentFragment: function() {{
-    return bridgeWrapNode($bridge_createDocumentFragment(), __bridgeDocumentFragmentProto);
-  }}
-}};
-__bridgeDocumentProto.__proto__ = __bridgeNodeProto;
-
-Object.defineProperty(__bridgeDocumentProto, "body", {{
-  get: function() {{
-    var n = bridgeWrapNode($bridge_getBody(), __bridgeHTMLBodyElementProto);
-    if (!n) return n;
-    n.__bodyGetterMark = 77;
-    if (n.querySelector === undefined) n.querySelector = __bridgeElementProto.querySelector;
-    if (n.querySelectorAll === undefined) n.querySelectorAll = __bridgeElementProto.querySelectorAll;
-    if (n.getTagName === undefined) n.getTagName = __bridgeElementProto.getTagName;
-    try {{
-      if (!Object.prototype.hasOwnProperty.call(n, "tagName")) {{
-        Object.defineProperty(n, "tagName", Object.getOwnPropertyDescriptor(__bridgeElementProto, "tagName"));
-      }}
-      if (!Object.prototype.hasOwnProperty.call(n, "nodeName")) {{
-        Object.defineProperty(n, "nodeName", Object.getOwnPropertyDescriptor(__bridgeElementProto, "nodeName"));
-      }}
-    }} catch (_bridge_body_shape_err) {{}}
-    return n;
-  }}
-}});
-Object.defineProperty(__bridgeDocumentProto, "documentElement", {{
-  get: function() {{ return bridgeWrapNode($bridge_querySelector("html"), __bridgeElementProto); }}
-}});
-Object.defineProperty(__bridgeDocumentProto, "head", {{
-  get: function() {{ return bridgeWrapNode($bridge_querySelector("head"), __bridgeElementProto); }}
-}});
-Object.defineProperty(__bridgeDocumentProto, "activeElement", {{
-  get: function() {{ return __bridgeActiveElement || this.body || null; }}
-}});
-Object.defineProperty(__bridgeDocumentProto, "defaultView", {{
-  get: function() {{ return window; }}
-}});
-Object.defineProperty(__bridgeDocumentProto, "readyState", {{
-  get: function() {{ return __bridgeDocumentReadyState; }}
-}});
-Object.defineProperty(__bridgeDocumentProto, "hidden", {{
-  get: function() {{ return false; }}
-}});
-Object.defineProperty(__bridgeDocumentProto, "visibilityState", {{
-  get: function() {{ return "visible"; }}
-}});
-Object.defineProperty(__bridgeDocumentProto, "scrollingElement", {{
-  get: function() {{ return this.documentElement || this.body || null; }}
-}});
-Object.defineProperty(__bridgeDocumentProto, "title", {{
-  get: function() {{
-    var t = bridgeWrapNode($bridge_querySelector("title"), __bridgeElementProto);
-    return t ? t.textContent : "";
-  }},
-  set: function(value) {{
-    var t = bridgeWrapNode($bridge_querySelector("title"), __bridgeElementProto);
-    if (!t) {{
-      var head = bridgeWrapNode($bridge_querySelector("head"), __bridgeElementProto);
-      if (!head) return;
-      t = bridgeWrapNode($bridge_createElement("title"), __bridgeElementProto);
-      if (!t) return;
-      head.appendChild(t);
-    }}
-    t.textContent = value == null ? "" : "" + value;
-  }}
-}});
-__bridgeDocumentProto.hasFocus = function() {{
-  return !!__bridgeActiveElement;
-}};
-__bridgeDocumentProto.createEvent = function(type) {{
-  type = (type || "").toLowerCase();
-  if (type === "customevent") return new CustomEvent("", {{ bubbles: false, cancelable: false }});
-  if (type === "mouseevent" || type === "mouseevents") return new MouseEvent("", {{ bubbles: false, cancelable: false }});
-  return new Event("", {{ bubbles: false, cancelable: false }});
-}};
-__bridgeDocumentProto.createRange = function() {{
-  return {{
-    setStart: function() {{}},
-    setEnd: function() {{}},
-    collapse: function() {{}},
-    cloneRange: function() {{ return this; }},
-    getBoundingClientRect: function() {{
-      return {{ top: 0, right: 0, bottom: 0, left: 0, width: 0, height: 0 }};
-    }},
-    getClientRects: function() {{ return []; }},
-    selectNode: function() {{}},
-    selectNodeContents: function() {{}},
-    deleteContents: function() {{}},
-    extractContents: function() {{ return document.createDocumentFragment(); }},
-    insertNode: function() {{}},
-    surroundContents: function() {{}},
-    toString: function() {{ return ""; }}
+function __bridgeCreateHTMLDocument(title) {{
+  var newBody = document.createElement("body");
+  var newHead = document.createElement("head");
+  var newHtml = document.createElement("html");
+  newHtml.appendChild(newHead);
+  newHtml.appendChild(newBody);
+  var newDoc = {{
+    body: newBody,
+    head: newHead,
+    documentElement: newHtml,
+    createElement: function(tag) {{ return document.createElement(tag); }},
+    createElementNS: function(ns, tag) {{ return document.createElement(tag); }},
+    createTextNode: function(t) {{ return document.createTextNode(t); }},
+    createComment: function(t) {{ return document.createComment(t); }},
+    createDocumentFragment: function() {{ return document.createDocumentFragment(); }},
+    getElementById: function(id) {{ return null; }},
+    querySelector: function(sel) {{ return null; }},
+    querySelectorAll: function(sel) {{ return []; }},
+    implementation: document.implementation
   }};
-}};
-Object.defineProperty(__bridgeDocumentProto, "cookie", {{
-  get: function() {{ return ""; }},
-  set: function(_v) {{}}
-}});
-Object.defineProperty(__bridgeDocumentProto, "characterSet", {{
-  get: function() {{ return "UTF-8"; }}
-}});
-Object.defineProperty(__bridgeDocumentProto, "contentType", {{
-  get: function() {{ return "text/html"; }}
-}});
-Object.defineProperty(__bridgeDocumentProto, "compatMode", {{
-  get: function() {{ return "CSS1Compat"; }}
-}});
-Object.defineProperty(__bridgeDocumentProto, "nodeType", {{
-  get: function() {{ return 9; }}
-}});
-Object.defineProperty(__bridgeDocumentProto, "nodeName", {{
-  get: function() {{ return "#document"; }}
-}});
-Object.defineProperty(__bridgeDocumentProto, "childNodes", {{
-  get: function() {{
-    var de = this.documentElement;
-    return de ? [de] : [];
-  }}
-}});
-Object.defineProperty(__bridgeDocumentProto, "children", {{
-  get: function() {{
-    var de = this.documentElement;
-    return de ? [de] : [];
-  }}
-}});
-Object.defineProperty(__bridgeDocumentProto, "firstChild", {{
-  get: function() {{ return this.documentElement || null; }}
-}});
-Object.defineProperty(__bridgeDocumentProto, "lastChild", {{
-  get: function() {{ return this.documentElement || null; }}
-}});
-Object.defineProperty(__bridgeDocumentProto, "firstElementChild", {{
-  get: function() {{ return this.documentElement || null; }}
-}});
-Object.defineProperty(__bridgeDocumentProto, "lastElementChild", {{
-  get: function() {{ return this.documentElement || null; }}
-}});
-Object.defineProperty(__bridgeDocumentProto, "childElementCount", {{
-  get: function() {{ return this.documentElement ? 1 : 0; }}
-}});
-Object.defineProperty(__bridgeDocumentProto, "ownerDocument", {{
-  get: function() {{ return null; }}
-}});
-__bridgeDocumentProto.contains = function(other) {{
-  if (!other) return false;
-  if (other === this) return true;
-  var de = this.documentElement;
-  if (!de) return false;
-  if (other === de) return true;
-  if (de.contains) return de.contains(other);
-  return false;
-}};
-__bridgeDocumentProto.implementation = {{
-  createHTMLDocument: function(title) {{
-    var newBody = document.createElement("body");
-    var newHead = document.createElement("head");
-    var newHtml = document.createElement("html");
-    newHtml.appendChild(newHead);
-    newHtml.appendChild(newBody);
-    var newDoc = {{
-      body: newBody,
-      head: newHead,
-      documentElement: newHtml,
-      createElement: function(tag) {{ return document.createElement(tag); }},
-      createElementNS: function(ns, tag) {{ return document.createElement(tag); }},
-      createTextNode: function(t) {{ return document.createTextNode(t); }},
-      createComment: function(t) {{ return document.createComment(t); }},
-      createDocumentFragment: function() {{ return document.createDocumentFragment(); }},
-      getElementById: function(id) {{ return null; }},
-      querySelector: function(sel) {{ return null; }},
-      querySelectorAll: function(sel) {{ return []; }},
-      implementation: document.implementation
-    }};
-    newDoc.defaultView = {{}};
-    return newDoc;
-  }}
-}};
-Object.defineProperty(__bridgeDocumentProto, "forms", {{
-  get: function() {{
-    var root = bridgeDocumentRoot(this);
-    return root ? bridgeCollectMatches(root, "form", true) : [];
-  }}
-}});
-Object.defineProperty(__bridgeDocumentProto, "images", {{
-  get: function() {{
-    var root = bridgeDocumentRoot(this);
-    return root ? bridgeCollectMatches(root, "img", true) : [];
-  }}
-}});
-Object.defineProperty(__bridgeDocumentProto, "links", {{
-  get: function() {{
-    var root = bridgeDocumentRoot(this);
-    return root ? bridgeCollectMatches(root, "a", true) : [];
-  }}
-}});
-Object.defineProperty(__bridgeDocumentProto, "scripts", {{
-  get: function() {{
-    var root = bridgeDocumentRoot(this);
-    return root ? bridgeCollectMatches(root, "script", true) : [];
-  }}
-}});
-Object.defineProperty(__bridgeDocumentProto, "anchors", {{
-  get: function() {{
-    var root = bridgeDocumentRoot(this);
-    return root ? bridgeCollectMatches(root, "a", true) : [];
-  }}
-}});
-Object.defineProperty(__bridgeDocumentProto, "URL", {{
-  get: function() {{ return (window.location && window.location.href) || ""; }}
-}});
-Object.defineProperty(__bridgeDocumentProto, "documentURI", {{
-  get: function() {{ return (window.location && window.location.href) || ""; }}
-}});
-Object.defineProperty(__bridgeDocumentProto, "domain", {{
-  get: function() {{ return (window.location && window.location.hostname) || ""; }},
-  set: function(_v) {{}}
-}});
-Object.defineProperty(__bridgeDocumentProto, "referrer", {{
-  get: function() {{ return ""; }}
-}});
-Object.defineProperty(__bridgeDocumentProto, "lastModified", {{
-  get: function() {{ return ""; }}
-}});
-Object.defineProperty(__bridgeDocumentProto, "location", {{
-  get: function() {{ return window.location; }},
-  set: function(v) {{ if (window.location) window.location.href = v; }}
-}});
-__bridgeDocumentProto.adoptNode = function(node) {{ return node; }};
-__bridgeDocumentProto.importNode = function(node, deep) {{
-  if (node && node.cloneNode) return node.cloneNode(!!deep);
-  return node;
-}};
-__bridgeDocumentProto.createTreeWalker = function(root, _whatToShow, _filter) {{
+  newDoc.defaultView = {{}};
+  return newDoc;
+}}
+
+function __bridgeCreateTreeWalker(root, _whatToShow, _filter) {{
   var whatToShow = (_whatToShow === undefined || _whatToShow === null) ? 0xFFFFFFFF : (_whatToShow >>> 0);
   var filter = _filter;
   function nodeMask(node) {{
@@ -7399,16 +7722,329 @@ __bridgeDocumentProto.createTreeWalker = function(root, _whatToShow, _filter) {{
     }}
   }};
   return walker;
-}};
-__bridgeDocumentProto.createNodeIterator = function(root, _whatToShow, _filter) {{
-  var tw = this.createTreeWalker(root, _whatToShow, _filter);
+}}
+
+function __bridgeCreateNodeIterator(root, _whatToShow, _filter) {{
+  var tw = __bridgeCreateTreeWalker(root, _whatToShow, _filter);
   return {{
     referenceNode: root,
     nextNode: function() {{ return tw.nextNode(); }},
     previousNode: function() {{ return null; }},
     detach: function() {{}}
   }};
+}}
+
+var __bridgeDocumentProto = {{
+  getElementById: function(id) {{
+    return bridgeWrapNode($bridge_getElementById(id), __bridgeElementProto);
+  }},
+  querySelector: function(selector) {{
+    return bridgeWrapNode($bridge_querySelector(selector), __bridgeElementProto);
+  }},
+  querySelectorAll: function(selector) {{
+    var root = bridgeDocumentRoot(this);
+    if (!root) return [];
+    return bridgeCollectMatches(root, selector, true);
+  }},
+  getElementsByClassName: function(className) {{
+    return bridgeWrapHandleArray($bridge_queryByClass(0, className));
+  }},
+  getElementsByTagName: function(tagName) {{
+    return bridgeWrapHandleArray($bridge_queryByTag(0, tagName));
+  }},
+  createElement: function(tag) {{
+    var tagName = tag == null ? "" : ("" + tag);
+    return bridgeWrapNode($bridge_createElement(tagName), bridgeProtoForTag(tagName));
+  }},
+  createElementNS: function(namespaceUri, qualifiedName) {{
+    var tagName = qualifiedName == null ? "" : ("" + qualifiedName);
+    return this.createElement(tagName);
+  }},
+  createTextNode: function(text) {{
+    return bridgeWrapNode($bridge_createTextNode(text), __bridgeTextProto);
+  }},
+  createComment: function(text) {{
+    return bridgeWrapNode($bridge_createComment(text), __bridgeCommentProto);
+  }},
+  createDocumentFragment: function() {{
+    return bridgeWrapNode($bridge_createDocumentFragment(), __bridgeDocumentFragmentProto);
+  }},
+  createEvent: __bridgeCreateLegacyEventShell,
+  createTreeWalker: __bridgeCreateTreeWalker,
+  createNodeIterator: __bridgeCreateNodeIterator,
+  implementation: {{
+    createHTMLDocument: __bridgeCreateHTMLDocument
+  }}
 }};
+__bridgeDocumentProto.__proto__ = __bridgeNodeProto;
+
+Object.defineProperty(__bridgeDocumentProto, "body", {{
+  configurable: true,
+  get: function() {{
+    var n = bridgeWrapNode($bridge_getBody(), __bridgeHTMLBodyElementProto);
+    if (!n) return n;
+    n.__bodyGetterMark = 77;
+    if (n.querySelector === undefined) n.querySelector = __bridgeElementProto.querySelector;
+    if (n.querySelectorAll === undefined) n.querySelectorAll = __bridgeElementProto.querySelectorAll;
+    if (n.getTagName === undefined) n.getTagName = __bridgeElementProto.getTagName;
+    try {{
+      if (!Object.prototype.hasOwnProperty.call(n, "tagName")) {{
+        Object.defineProperty(n, "tagName", Object.getOwnPropertyDescriptor(__bridgeElementProto, "tagName"));
+      }}
+      if (!Object.prototype.hasOwnProperty.call(n, "nodeName")) {{
+        Object.defineProperty(n, "nodeName", Object.getOwnPropertyDescriptor(__bridgeElementProto, "nodeName"));
+      }}
+    }} catch (_bridge_body_shape_err) {{}}
+    return n;
+  }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "documentElement", {{
+  get: function() {{ return bridgeWrapNode($bridge_querySelector("html"), __bridgeElementProto); }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "head", {{
+  get: function() {{ return bridgeWrapNode($bridge_querySelector("head"), __bridgeElementProto); }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "activeElement", {{
+  get: function() {{ return __bridgeActiveElement || this.body || null; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "defaultView", {{
+  get: function() {{ return window; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "readyState", {{
+  get: function() {{ return __bridgeDocumentReadyState; }}
+}});
+var __bridgeCurrentScriptNode = null;
+function __bridgeFindScriptBySrc(src) {{
+  if (!src) return null;
+  var target = "" + src;
+  var list = null;
+  try {{ list = document && document.scripts ? document.scripts : null; }} catch (_e0) {{ list = null; }}
+  if (!list || typeof list.length !== "number") return null;
+  for (var i = 0; i < list.length; i++) {{
+    var s = list[i];
+    if (!s) continue;
+    var cur = "";
+    try {{ cur = s.src ? ("" + s.src) : ""; }} catch (_e1) {{ cur = ""; }}
+    if (cur === target) return s;
+  }}
+  return null;
+}}
+function __bridgeSetCurrentScript(src) {{
+  if (!src) {{
+    __bridgeCurrentScriptNode = null;
+    return;
+  }}
+  __bridgeCurrentScriptNode = __bridgeFindScriptBySrc(src);
+}}
+Object.defineProperty(__bridgeDocumentProto, "currentScript", {{
+  get: function() {{ return __bridgeCurrentScriptNode; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "hidden", {{
+  get: function() {{ return false; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "visibilityState", {{
+  get: function() {{ return "visible"; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "scrollingElement", {{
+  get: function() {{ return this.documentElement || this.body || null; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "title", {{
+  get: function() {{
+    var t = bridgeWrapNode($bridge_querySelector("title"), __bridgeElementProto);
+    return t ? t.textContent : "";
+  }},
+  set: function(value) {{
+    var t = bridgeWrapNode($bridge_querySelector("title"), __bridgeElementProto);
+    if (!t) {{
+      var head = bridgeWrapNode($bridge_querySelector("head"), __bridgeElementProto);
+      if (!head) return;
+      t = bridgeWrapNode($bridge_createElement("title"), __bridgeElementProto);
+      if (!t) return;
+      head.appendChild(t);
+    }}
+    t.textContent = value == null ? "" : "" + value;
+  }}
+}});
+__bridgeDocumentProto.hasFocus = function() {{
+  return !!__bridgeActiveElement;
+}};
+function __bridgeCreateLegacyEventShell(kind) {{
+  var ev = null;
+  try {{
+    ev = bridgeWrapNode($bridge_createElement("span"), __bridgeElementProto);
+  }} catch (_bridge_legacy_event_wrap_err) {{}}
+  if (!ev) ev = {{}};
+  ev.type = "";
+  ev.bubbles = false;
+  ev.cancelable = false;
+  ev.defaultPrevented = false;
+  ev.detail = null;
+  ev.preventDefault = function() {{
+    if (this.cancelable) this.defaultPrevented = true;
+  }};
+  ev.stopPropagation = function() {{}};
+  ev.stopImmediatePropagation = function() {{}};
+  ev.initEvent = function(type, bubbles, cancelable) {{
+    this.type = type || "";
+    this.bubbles = !!bubbles;
+    this.cancelable = !!cancelable;
+    this.defaultPrevented = false;
+    return undefined;
+  }};
+  ev.initCustomEvent = function(type, bubbles, cancelable, detail) {{
+    this.initEvent(type, bubbles, cancelable);
+    this.detail = (detail !== undefined) ? detail : null;
+    return undefined;
+  }};
+  ev.initMouseEvent = function(type, bubbles, cancelable, view, detail, screenX, screenY, clientX, clientY, ctrlKey, altKey, shiftKey, metaKey, button, relatedTarget) {{
+    this.initEvent(type, bubbles, cancelable);
+    this.view = view || window;
+    this.detail = detail | 0;
+    this.button = button | 0;
+    this.relatedTarget = relatedTarget || null;
+    return undefined;
+  }};
+  if (kind === "customevent") ev.detail = null;
+  return ev;
+}}
+__bridgeDocumentProto.createEvent = __bridgeCreateLegacyEventShell;
+__bridgeDocumentProto.createRange = function() {{
+  return {{
+    setStart: function() {{}},
+    setEnd: function() {{}},
+    collapse: function() {{}},
+    cloneRange: function() {{ return this; }},
+    getBoundingClientRect: function() {{
+      return {{ top: 0, right: 0, bottom: 0, left: 0, width: 0, height: 0 }};
+    }},
+    getClientRects: function() {{ return []; }},
+    selectNode: function() {{}},
+    selectNodeContents: function() {{}},
+    deleteContents: function() {{}},
+    extractContents: function() {{ return document.createDocumentFragment(); }},
+    insertNode: function() {{}},
+    surroundContents: function() {{}},
+    toString: function() {{ return ""; }}
+  }};
+}};
+Object.defineProperty(__bridgeDocumentProto, "cookie", {{
+  get: function() {{ return ""; }},
+  set: function(_v) {{}}
+}});
+Object.defineProperty(__bridgeDocumentProto, "characterSet", {{
+  get: function() {{ return "UTF-8"; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "contentType", {{
+  get: function() {{ return "text/html"; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "compatMode", {{
+  get: function() {{ return "CSS1Compat"; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "nodeType", {{
+  get: function() {{ return 9; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "nodeName", {{
+  get: function() {{ return "#document"; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "childNodes", {{
+  get: function() {{
+    var de = this.documentElement;
+    return de ? [de] : [];
+  }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "children", {{
+  get: function() {{
+    var de = this.documentElement;
+    return de ? [de] : [];
+  }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "firstChild", {{
+  get: function() {{ return this.documentElement || null; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "lastChild", {{
+  get: function() {{ return this.documentElement || null; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "firstElementChild", {{
+  get: function() {{ return this.documentElement || null; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "lastElementChild", {{
+  get: function() {{ return this.documentElement || null; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "childElementCount", {{
+  get: function() {{ return this.documentElement ? 1 : 0; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "ownerDocument", {{
+  get: function() {{ return null; }}
+}});
+__bridgeDocumentProto.contains = function(other) {{
+  if (!other) return false;
+  if (other === this) return true;
+  var de = this.documentElement;
+  if (!de) return false;
+  if (other === de) return true;
+  if (de.contains) return de.contains(other);
+  return false;
+}};
+__bridgeDocumentProto.implementation = {{
+  createHTMLDocument: __bridgeCreateHTMLDocument
+}};
+Object.defineProperty(__bridgeDocumentProto, "forms", {{
+  get: function() {{
+    var root = bridgeDocumentRoot(this);
+    return root ? bridgeCollectMatches(root, "form", true) : [];
+  }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "images", {{
+  get: function() {{
+    var root = bridgeDocumentRoot(this);
+    return root ? bridgeCollectMatches(root, "img", true) : [];
+  }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "links", {{
+  get: function() {{
+    var root = bridgeDocumentRoot(this);
+    return root ? bridgeCollectMatches(root, "a", true) : [];
+  }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "scripts", {{
+  get: function() {{
+    var root = bridgeDocumentRoot(this);
+    return root ? bridgeCollectMatches(root, "script", true) : [];
+  }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "anchors", {{
+  get: function() {{
+    var root = bridgeDocumentRoot(this);
+    return root ? bridgeCollectMatches(root, "a", true) : [];
+  }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "URL", {{
+  get: function() {{ return (window.location && window.location.href) || ""; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "documentURI", {{
+  get: function() {{ return (window.location && window.location.href) || ""; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "domain", {{
+  get: function() {{ return (window.location && window.location.hostname) || ""; }},
+  set: function(_v) {{}}
+}});
+Object.defineProperty(__bridgeDocumentProto, "referrer", {{
+  get: function() {{ return ""; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "lastModified", {{
+  get: function() {{ return ""; }}
+}});
+Object.defineProperty(__bridgeDocumentProto, "location", {{
+  get: function() {{ return window.location; }},
+  set: function(v) {{ if (window.location) window.location.href = v; }}
+}});
+__bridgeDocumentProto.adoptNode = function(node) {{ return node; }};
+__bridgeDocumentProto.importNode = function(node, deep) {{
+  if (node && node.cloneNode) return node.cloneNode(!!deep);
+  return node;
+}};
+__bridgeDocumentProto.createTreeWalker = __bridgeCreateTreeWalker;
+__bridgeDocumentProto.createNodeIterator = __bridgeCreateNodeIterator;
 __bridgeDocumentProto.elementFromPoint = function(_x, _y) {{ return null; }};
 __bridgeDocumentProto.elementsFromPoint = function(_x, _y) {{ return []; }};
 __bridgeDocumentProto.getSelection = function() {{
@@ -7468,7 +8104,9 @@ HTMLCanvasElement.prototype = __bridgeHTMLCanvasElementProto;
 var HTMLImageElement = function HTMLImageElement() {{}};
 HTMLImageElement.prototype = __bridgeHTMLImageElementProto;
 var Image = function Image(width, height) {{
-  var img = bridgeWrapNode($bridge_createElement("img"), __bridgeHTMLImageElementProto);
+  var img = (document && typeof document.createElement === "function")
+    ? document.createElement("img")
+    : bridgeWrapNode($bridge_createElement("img"), __bridgeHTMLImageElementProto);
   if (width !== undefined) img.width = width;
   if (height !== undefined) img.height = height;
   return img;
@@ -7732,17 +8370,17 @@ if (typeof queueMicrotask === "undefined") {{
   var queueMicrotask = function(cb) {{
     if (typeof cb !== "function") return;
     try {{
-      if (typeof $microtask_enqueue === "function") {{
-        $microtask_enqueue(cb);
-        return;
-      }}
-    }} catch (_e_qm_builtin_early) {{}}
-    try {{
       if (typeof setTimeout === "function") {{
         setTimeout(cb, 0);
         return;
       }}
     }} catch (_e_qm_timeout_early) {{}}
+    try {{
+      if (typeof $microtask_enqueue === "function") {{
+        $microtask_enqueue(cb);
+        return;
+      }}
+    }} catch (_e_qm_builtin_early) {{}}
     try {{ cb(); }} catch (_e_qm_sync_early) {{}}
   }};
 }}
@@ -7894,6 +8532,7 @@ __bridge_doc_stage = "s10-after-create";
 try {{
   Object.getOwnPropertyNames(__bridgeDocumentProto).forEach(function(name) {{
     if (name === "__proto__") return;
+    if (name === "body") return;
     if (Object.prototype.hasOwnProperty.call(document, name)) return;
     try {{
       Object.defineProperty(document, name, Object.getOwnPropertyDescriptor(__bridgeDocumentProto, name));
@@ -7912,12 +8551,17 @@ try {{
   if (document.querySelectorAll === undefined) document.querySelectorAll = __bridgeDocumentProto.querySelectorAll;
   if (document.getElementsByClassName === undefined) document.getElementsByClassName = __bridgeDocumentProto.getElementsByClassName;
   if (document.getElementsByTagName === undefined) document.getElementsByTagName = __bridgeDocumentProto.getElementsByTagName;
-  if (document.createElement === undefined) document.createElement = __bridgeDocumentProto.createElement;
-  if (document.createElementNS === undefined) document.createElementNS = __bridgeDocumentProto.createElementNS;
+  document.createElement = __bridgeDocumentProto.createElement;
+  document.createElementNS = __bridgeDocumentProto.createElementNS;
+  if (document.createEvent === undefined) document.createEvent = __bridgeDocumentProto.createEvent;
   if (document.createTextNode === undefined) document.createTextNode = __bridgeDocumentProto.createTextNode;
   if (document.createComment === undefined) document.createComment = __bridgeDocumentProto.createComment;
   if (document.createDocumentFragment === undefined) document.createDocumentFragment = __bridgeDocumentProto.createDocumentFragment;
+  if (document.createRange === undefined) document.createRange = __bridgeDocumentProto.createRange;
 }} catch (_bridge_doc_surface_err) {{}}
+try {{
+  document.createEvent = __bridgeDocumentProto.createEvent;
+}} catch (_bridge_doc_create_event_force_err) {{}}
 document.addEventListener = bridgeBindAddEventListener(document);
 document.removeEventListener = bridgeBindRemoveEventListener(document);
 document.dispatchEvent = bridgeBindDispatchEvent(document);
@@ -7941,15 +8585,22 @@ window.__shady_native_dispatchEvent = window.dispatchEvent;
 bridgeSetPrototype(window, __bridgeEventTargetProto);
 function bridgeDefineStableGlobal(target, name, value) {{
   try {{
-    Object.defineProperty(target, name, {{
-      value: value,
-      writable: false,
-      configurable: false,
-      enumerable: true
-    }});
-  }} catch (_e) {{
     target[name] = value;
+  }} catch (_e) {{
+    try {{
+      Object.defineProperty(target, name, {{
+        value: value,
+        writable: true,
+        configurable: true,
+        enumerable: true
+      }});
+    }} catch (_e2) {{}}
   }}
+  try {{
+    if (typeof $bc_register_global === "function" && (target === window || (typeof globalThis !== "undefined" && target === globalThis))) {{
+      $bc_register_global(name, value);
+    }}
+  }} catch (_e3) {{}}
 }}
 window.window = window;
 window.self = window;
@@ -7964,17 +8615,17 @@ if (typeof queueMicrotask === "undefined") {{
   var queueMicrotask = function(cb) {{
     if (typeof cb !== "function") return;
     try {{
-      if (typeof $microtask_enqueue === "function") {{
-        $microtask_enqueue(cb);
-        return;
-      }}
-    }} catch (_e_qm_builtin) {{}}
-    try {{
       if (typeof setTimeout === "function") {{
         setTimeout(cb, 0);
         return;
       }}
     }} catch (_e_qm_timeout) {{}}
+    try {{
+      if (typeof $microtask_enqueue === "function") {{
+        $microtask_enqueue(cb);
+        return;
+      }}
+    }} catch (_e_qm_builtin) {{}}
     try {{ cb(); }} catch (_e_qm_sync) {{}}
   }};
 }}
@@ -8105,6 +8756,20 @@ bridgeDefineStableGlobal(window, "Boolean", Boolean);
 bridgeDefineStableGlobal(window, "String", String);
 bridgeDefineStableGlobal(window, "Function", Function);
 bridgeDefineStableGlobal(window, "Promise", Promise);
+bridgeDefineStableGlobal(window, "Event", Event);
+bridgeDefineStableGlobal(window, "CustomEvent", CustomEvent);
+bridgeDefineStableGlobal(window, "KeyboardEvent", KeyboardEvent);
+bridgeDefineStableGlobal(window, "MouseEvent", MouseEvent);
+bridgeDefineStableGlobal(window, "EventTarget", EventTarget);
+bridgeDefineStableGlobal(window, "__EventCtor", Event);
+bridgeDefineStableGlobal(window, "__CustomEventCtor", CustomEvent);
+bridgeDefineStableGlobal(window, "__KeyboardEventCtor", KeyboardEvent);
+bridgeDefineStableGlobal(window, "__MouseEventCtor", MouseEvent);
+bridgeDefineStableGlobal(window, "__EventTargetCtor", EventTarget);
+bridgeDefineStableGlobal(window, "Node", Node);
+bridgeDefineStableGlobal(window, "Element", Element);
+bridgeDefineStableGlobal(window, "HTMLElement", HTMLElement);
+bridgeDefineStableGlobal(window, "Document", Document);
 bridgeDefineStableGlobal(window, "__js_instanceof", __js_instanceof);
 bridgeDefineStableGlobal(window, "bridgeProtoForTag", bridgeProtoForTag);
 bridgeDefineStableGlobal(window, "bridgeWrapNode", bridgeWrapNode);
@@ -8161,6 +8826,33 @@ if (typeof globalThis !== "undefined") {{
       $bc_register_global("window", window);
       $bc_register_global("self", window);
       $bc_register_global("document", document);
+      $bc_register_global("Event", Event);
+      $bc_register_global("CustomEvent", CustomEvent);
+      $bc_register_global("KeyboardEvent", KeyboardEvent);
+      $bc_register_global("MouseEvent", MouseEvent);
+      $bc_register_global("EventTarget", EventTarget);
+      $bc_register_global("__EventCtor", Event);
+      $bc_register_global("__CustomEventCtor", CustomEvent);
+      $bc_register_global("__KeyboardEventCtor", KeyboardEvent);
+      $bc_register_global("__MouseEventCtor", MouseEvent);
+      $bc_register_global("__EventTargetCtor", EventTarget);
+      $bc_register_global("Node", Node);
+      $bc_register_global("Element", Element);
+      $bc_register_global("HTMLElement", HTMLElement);
+      if (typeof Window !== "undefined") $bc_register_global("Window", Window);
+      if (typeof HTMLImageElement !== "undefined") $bc_register_global("HTMLImageElement", HTMLImageElement);
+      if (typeof Image !== "undefined") $bc_register_global("Image", Image);
+      if (typeof HTMLUnknownElement !== "undefined") $bc_register_global("HTMLUnknownElement", HTMLUnknownElement);
+      if (typeof ShadowRoot !== "undefined") $bc_register_global("ShadowRoot", ShadowRoot);
+      if (typeof MutationObserver !== "undefined") $bc_register_global("MutationObserver", MutationObserver);
+      if (typeof CustomElementRegistry !== "undefined") $bc_register_global("CustomElementRegistry", CustomElementRegistry);
+      if (typeof window.ResizeObserver !== "undefined") $bc_register_global("ResizeObserver", window.ResizeObserver);
+      if (typeof window.IntersectionObserver !== "undefined") $bc_register_global("IntersectionObserver", window.IntersectionObserver);
+      $bc_register_global("Document", Document);
+      $bc_register_global("requestAnimationFrame", window.requestAnimationFrame);
+      $bc_register_global("cancelAnimationFrame", window.cancelAnimationFrame);
+      $bc_register_global("requestIdleCallback", window.requestIdleCallback);
+      $bc_register_global("cancelIdleCallback", window.cancelIdleCallback);
     }}
   }} catch (_e_greg) {{}}
   bridgeDefineStableGlobal(globalThis, "Object", Object);
@@ -8171,6 +8863,22 @@ if (typeof globalThis !== "undefined") {{
   bridgeDefineStableGlobal(globalThis, "String", String);
   bridgeDefineStableGlobal(globalThis, "Function", Function);
   bridgeDefineStableGlobal(globalThis, "Promise", Promise);
+  bridgeDefineStableGlobal(globalThis, "Event", Event);
+  bridgeDefineStableGlobal(globalThis, "CustomEvent", CustomEvent);
+  bridgeDefineStableGlobal(globalThis, "KeyboardEvent", KeyboardEvent);
+  bridgeDefineStableGlobal(globalThis, "MouseEvent", MouseEvent);
+  bridgeDefineStableGlobal(globalThis, "EventTarget", EventTarget);
+  bridgeDefineStableGlobal(globalThis, "__EventCtor", Event);
+  bridgeDefineStableGlobal(globalThis, "__CustomEventCtor", CustomEvent);
+  bridgeDefineStableGlobal(globalThis, "__KeyboardEventCtor", KeyboardEvent);
+  bridgeDefineStableGlobal(globalThis, "__MouseEventCtor", MouseEvent);
+  bridgeDefineStableGlobal(globalThis, "__EventTargetCtor", EventTarget);
+  bridgeDefineStableGlobal(globalThis, "Node", Node);
+  bridgeDefineStableGlobal(globalThis, "Element", Element);
+  bridgeDefineStableGlobal(globalThis, "HTMLElement", HTMLElement);
+  bridgeDefineStableGlobal(globalThis, "HTMLImageElement", HTMLImageElement);
+  bridgeDefineStableGlobal(globalThis, "Image", Image);
+  bridgeDefineStableGlobal(globalThis, "Document", Document);
   bridgeDefineStableGlobal(globalThis, "__js_instanceof", __js_instanceof);
   bridgeDefineStableGlobal(globalThis, "bridgeProtoForTag", bridgeProtoForTag);
   bridgeDefineStableGlobal(globalThis, "bridgeWrapNode", bridgeWrapNode);
@@ -8324,10 +9032,209 @@ window.Promise = Promise;
 window.Symbol = Symbol;
 window.RegExp = RegExp;
 window.JSON = JSON;
+{{
+  var Map = function Map(entries) {{
+    this.__keys = [];
+    this.__vals = [];
+    this.size = 0;
+    if (entries !== undefined && entries !== null) {{
+      for (var mi = 0; mi < entries.length; mi++) this.set(entries[mi][0], entries[mi][1]);
+    }}
+  }};
+  Map.prototype = {{}};
+  Map.prototype.set = function(key, value) {{
+    var i = 0;
+    while (i < this.__keys.length) {{
+      var k = this.__keys[i];
+      if (k === key || (k !== k && key !== key)) {{
+        this.__vals[i] = value;
+        return this;
+      }}
+      i = i + 1;
+    }}
+    this.__keys.push(key);
+    this.__vals.push(value);
+    this.size = this.__keys.length;
+    return this;
+  }};
+  Map.prototype.get = function(key) {{
+    var i = 0;
+    while (i < this.__keys.length) {{
+      var k = this.__keys[i];
+      if (k === key || (k !== k && key !== key)) return this.__vals[i];
+      i = i + 1;
+    }}
+    return undefined;
+  }};
+  Map.prototype.has = function(key) {{
+    return this.get(key) !== undefined;
+  }};
+  Map.prototype.delete = function(key) {{
+    var i = 0;
+    while (i < this.__keys.length) {{
+      var k = this.__keys[i];
+      if (k === key || (k !== k && key !== key)) {{
+        this.__keys.splice(i, 1);
+        this.__vals.splice(i, 1);
+        this.size = this.__keys.length;
+        return true;
+      }}
+      i = i + 1;
+    }}
+    return false;
+  }};
+  Map.prototype.clear = function() {{
+    this.__keys = [];
+    this.__vals = [];
+    this.size = 0;
+  }};
+}}
+{{
+  var Set = function Set(items) {{
+    this.__items = [];
+    this.size = 0;
+    if (items !== undefined && items !== null) {{
+      for (var si = 0; si < items.length; si++) this.add(items[si]);
+    }}
+  }};
+  Set.prototype = {{}};
+  Set.prototype.add = function(value) {{
+    var i = 0;
+    while (i < this.__items.length) {{
+      var item = this.__items[i];
+      if (item === value || (item !== item && value !== value)) return this;
+      i = i + 1;
+    }}
+    this.__items.push(value);
+    this.size = this.__items.length;
+    return this;
+  }};
+  Set.prototype.has = function(value) {{
+    var i = 0;
+    while (i < this.__items.length) {{
+      var item = this.__items[i];
+      if (item === value || (item !== item && value !== value)) return true;
+      i = i + 1;
+    }}
+    return false;
+  }};
+  Set.prototype.delete = function(value) {{
+    var i = 0;
+    while (i < this.__items.length) {{
+      var item = this.__items[i];
+      if (item === value || (item !== item && value !== value)) {{
+        this.__items.splice(i, 1);
+        this.size = this.__items.length;
+        return true;
+      }}
+      i = i + 1;
+    }}
+    return false;
+  }};
+  Set.prototype.clear = function() {{
+    this.__items = [];
+    this.size = 0;
+  }};
+}}
 window.Map = Map;
 window.Set = Set;
 window.WeakMap = WeakMap;
 window.WeakSet = WeakSet;
+try {{
+  if (typeof globalThis !== "undefined") {{
+    globalThis.Map = Map;
+    globalThis.Set = Set;
+    globalThis.WeakMap = WeakMap;
+    globalThis.WeakSet = WeakSet;
+  }}
+}} catch (_bridge_collections_global_err) {{}}
+try {{
+  if (typeof $bc_register_global === "function") {{
+    $bc_register_global("Map", Map);
+    $bc_register_global("Set", Set);
+    $bc_register_global("WeakMap", WeakMap);
+    $bc_register_global("WeakSet", WeakSet);
+  }}
+}} catch (_bridge_collections_register_err) {{}}
+if (typeof Error === "undefined") {{
+  var Error = function Error(msg) {{
+    var self = this instanceof Error ? this : Object.create(Error.prototype);
+    self.name = "Error";
+    self.message = msg !== undefined ? msg : "";
+    self.stack = "";
+    return self;
+  }};
+  Error.prototype.toString = function() {{
+    if (!this.message) return this.name || "Error";
+    return (this.name || "Error") + ": " + this.message;
+  }};
+}}
+if (typeof TypeError === "undefined") {{
+  var TypeError = function TypeError(msg) {{
+    var self = this instanceof TypeError ? this : Object.create(TypeError.prototype);
+    self.name = "TypeError";
+    self.message = msg !== undefined ? msg : "";
+    self.stack = "";
+    return self;
+  }};
+  TypeError.prototype = Object.create(Error.prototype);
+  TypeError.prototype.constructor = TypeError;
+}}
+if (typeof RangeError === "undefined") {{
+  var RangeError = function RangeError(msg) {{
+    var self = this instanceof RangeError ? this : Object.create(RangeError.prototype);
+    self.name = "RangeError";
+    self.message = msg !== undefined ? msg : "";
+    self.stack = "";
+    return self;
+  }};
+  RangeError.prototype = Object.create(Error.prototype);
+  RangeError.prototype.constructor = RangeError;
+}}
+if (typeof SyntaxError === "undefined") {{
+  var SyntaxError = function SyntaxError(msg) {{
+    var self = this instanceof SyntaxError ? this : Object.create(SyntaxError.prototype);
+    self.name = "SyntaxError";
+    self.message = msg !== undefined ? msg : "";
+    self.stack = "";
+    return self;
+  }};
+  SyntaxError.prototype = Object.create(Error.prototype);
+  SyntaxError.prototype.constructor = SyntaxError;
+}}
+if (typeof ReferenceError === "undefined") {{
+  var ReferenceError = function ReferenceError(msg) {{
+    var self = this instanceof ReferenceError ? this : Object.create(ReferenceError.prototype);
+    self.name = "ReferenceError";
+    self.message = msg !== undefined ? msg : "";
+    self.stack = "";
+    return self;
+  }};
+  ReferenceError.prototype = Object.create(Error.prototype);
+  ReferenceError.prototype.constructor = ReferenceError;
+}}
+if (typeof URIError === "undefined") {{
+  var URIError = function URIError(msg) {{
+    var self = this instanceof URIError ? this : Object.create(URIError.prototype);
+    self.name = "URIError";
+    self.message = msg !== undefined ? msg : "";
+    self.stack = "";
+    return self;
+  }};
+  URIError.prototype = Object.create(Error.prototype);
+  URIError.prototype.constructor = URIError;
+}}
+if (typeof EvalError === "undefined") {{
+  var EvalError = function EvalError(msg) {{
+    var self = this instanceof EvalError ? this : Object.create(EvalError.prototype);
+    self.name = "EvalError";
+    self.message = msg !== undefined ? msg : "";
+    self.stack = "";
+    return self;
+  }};
+  EvalError.prototype = Object.create(Error.prototype);
+  EvalError.prototype.constructor = EvalError;
+}}
 window.Error = Error;
 window.TypeError = TypeError;
 window.RangeError = RangeError;
@@ -8487,14 +9394,19 @@ window.PopStateEvent = PopStateEvent;
 window.SubmitEvent = SubmitEvent;
 window.PageTransitionEvent = PageTransitionEvent;
 window.MediaQueryListEvent = MediaQueryListEvent;
-Object.defineProperty(window, "innerWidth", {{ get: function() {{ return $bc_viewport_width(); }} }});
-Object.defineProperty(window, "innerHeight", {{ get: function() {{ return $bc_viewport_height(); }} }});
+try {{ Object.defineProperty(window, "innerWidth", {{ get: function() {{ return $bc_viewport_width(); }} }}); }} catch (_bridge_inner_width_err) {{ window.innerWidth = 1920; }}
+try {{ Object.defineProperty(window, "innerHeight", {{ get: function() {{ return $bc_viewport_height(); }} }}); }} catch (_bridge_inner_height_err) {{ window.innerHeight = 1080; }}
 window.navigator = {{
   userAgent: "BrowserBridge/0.1",
   platform: "BridgeOS",
   language: "en-US",
   languages: ["en-US", "en"]
 }};
+try {{
+  this.navigator = window.navigator;
+  if (typeof globalThis !== "undefined") globalThis.navigator = window.navigator;
+  if (typeof $bc_register_global === "function") $bc_register_global("navigator", window.navigator);
+}} catch (_bridge_navigator_global_err) {{}}
 //@@SECTION@@
 var __bridgeTimerDebug = {timerDebugJs};
 var __bridgeTickDebug = {tickDebugJs};
@@ -8544,6 +9456,23 @@ window.cancelAnimationFrame = function(id) {{
   delete __timerIsRaf[id];
   $bc_timer_clear(id);
 }};
+window.requestIdleCallback = function(callback) {{
+  if (typeof callback !== "function") return 0;
+  var id = __bridgeTimerId;
+  __bridgeTimerId = __bridgeTimerId + 1;
+  __timerCallbacks[id] = function() {{
+    callback.call(window, {{
+      didTimeout: false,
+      timeRemaining: function() {{ return 50; }}
+    }});
+  }};
+  $bc_timer_set(id, 0, 0);
+  return id;
+}};
+window.cancelIdleCallback = function(id) {{
+  delete __timerCallbacks[id];
+  $bc_timer_clear(id);
+}};
 function __timerFire(id) {{
   var cb = __timerCallbacks[id];
   if (__bridgeTimerDebug && (__bridgeTimerDebugCount < 200 || (__bridgeTimerDebugCount - ((Math.floor(__bridgeTimerDebugCount / 100)) * 100)) === 0)) {{
@@ -8554,7 +9483,7 @@ function __timerFire(id) {{
     if (!__timerIntervals[id]) delete __timerCallbacks[id];
     var isRaf = __timerIsRaf[id];
     if (isRaf) delete __timerIsRaf[id];
-    try {{ if (isRaf) cb($bc_perf_now()); else cb(); }} catch(e) {{}}
+    try {{ if (isRaf) cb.call(window, $bc_perf_now()); else cb.call(window); }} catch(e) {{}}
   }}
 }};
 window.location = {{
@@ -8656,17 +9585,43 @@ window.btoa = function(str) {{
 }};
 window.performance = {{
   now: function() {{ return $bc_perf_now(); }},
-  timing: {{ navigationStart: 0 }}
+  timing: {{ navigationStart: $bc_date_now_ms() }}
 }};
 window.ytcsi = window.ytcsi || {{
-  now: function() {{ return Date.now ? Date.now() : 0; }},
-  tick: function() {{}},
+  gt: function(n) {{
+    var key = ((n || "") + "data_");
+    if (!this[key]) this[key] = {{ tick: {{}}, info: {{}}, gel: {{ preLoggedGelInfos: [] }} }};
+    return this[key];
+  }},
+  now: function() {{
+    if (window.performance && window.performance.timing && window.performance.now && window.performance.timing.navigationStart) {{
+      return window.performance.timing.navigationStart + window.performance.now();
+    }}
+    return Date.now ? Date.now() : 0;
+  }},
+  tick: function(label, time, ns) {{
+    var ticks = this.gt(ns).tick;
+    var v = time || this.now();
+    if (ticks[label]) {{
+      ticks["_" + label] = ticks["_" + label] || [ticks[label]];
+      ticks["_" + label].push(v);
+    }}
+    ticks[label] = v;
+  }},
   mark: function() {{}},
-  setStartTime: function() {{}},
+  setStartTime: function(t, n) {{ this.tick("_start", t, n); }},
+  setStart: function(t, n) {{ this.tick("_start", t, n); }},
   getReportedTime: function() {{ return 0; }},
-  info: function() {{
-    if (!this._info) this._info = {{}};
-    return this._info;
+  info: function(k, v, n) {{
+    var info = this.gt(n).info;
+    if (arguments.length >= 2) {{
+      info[k] = v;
+      return;
+    }}
+    return info;
+  }},
+  infoGel: function(payload, n) {{
+    this.gt(n).gel.preLoggedGelInfos.push(payload);
   }}
 }};
 document.fonts = document.fonts || {{
@@ -8680,12 +9635,26 @@ document.fonts = document.fonts || {{
 }};
 window.crypto = {{
   getRandomValues: function(arr) {{
-    var csv = $bc_crypto_random(arr.length);
+    var count = (arr && typeof arr.length === "number") ? (arr.length >>> 0) : 0;
+    var csv = $bc_crypto_random(count);
+    var out = [];
     if (csv !== 0) {{
       var parts = ("" + csv).split(",");
       for (var ci = 0; ci < parts.length; ci++) {{
-        arr[ci] = parseInt(parts[ci]);
+        out.push(+parts[ci]);
       }}
+    }}
+    if (arr && arr.buffer && arr.buffer._bytes) {{
+      var bytes = arr.buffer._bytes;
+      for (var bi = 0; bi < out.length; bi++) {{
+        var bv = out[bi] & 255;
+        bytes[bi] = bv;
+        arr[bi] = bv;
+      }}
+      return arr;
+    }}
+    for (var ci2 = 0; ci2 < out.length; ci2++) {{
+      arr[ci2] = out[ci2];
     }}
     return arr;
   }},
@@ -8738,24 +9707,24 @@ function MutationObserver(callback) {{
   this._cb = callback;
   this._obs = [];
   this._recs = [];
+  this.observe = function(target, options) {{
+    if (!target || !target.__h) return;
+    for (var i = 0; i < this._obs.length; i++) {{
+      if (this._obs[i].target === target) {{ this._obs.splice(i, 1); break; }}
+    }}
+    this._obs.push({{target: target, options: options || {{}}}});
+    if (__mutObservers.indexOf(this) === -1) __mutObservers.push(this);
+  }};
+  this.disconnect = function() {{
+    this._obs = [];
+    this._recs = [];
+    var idx = __mutObservers.indexOf(this);
+    if (idx >= 0) __mutObservers.splice(idx, 1);
+  }};
+  this.takeRecords = function() {{
+    var r = this._recs; this._recs = []; return r;
+  }};
 }}
-MutationObserver.prototype.observe = function(target, options) {{
-  if (!target || !target.__h) return;
-  for (var i = 0; i < this._obs.length; i++) {{
-    if (this._obs[i].target === target) {{ this._obs.splice(i, 1); break; }}
-  }}
-  this._obs.push({{target: target, options: options || {{}}}});
-  if (__mutObservers.indexOf(this) === -1) __mutObservers.push(this);
-}};
-MutationObserver.prototype.disconnect = function() {{
-  this._obs = [];
-  this._recs = [];
-  var idx = __mutObservers.indexOf(this);
-  if (idx >= 0) __mutObservers.splice(idx, 1);
-}};
-MutationObserver.prototype.takeRecords = function() {{
-  var r = this._recs; this._recs = []; return r;
-}};
 function __mutRecord(type, target, opts) {{
   return {{
     type: type, target: target,
@@ -8806,127 +9775,193 @@ function __mutNotify(type, target, opts) {{
   }}
 }}
 window.MutationObserver = MutationObserver;
+try {{ bridgeDefineStableGlobal(window, "MutationObserver", MutationObserver); }} catch (_bridge_mo_window_err) {{}}
+try {{ if (typeof globalThis !== "undefined") bridgeDefineStableGlobal(globalThis, "MutationObserver", MutationObserver); }} catch (_bridge_mo_global_err) {{}}
 // --- Custom Elements ---
-var __ceRegistry = {{}};
-var __ceWhenDef = {{}};
-var __ceDefineCount = 0;
-var __ceUpgradeCount = 0;
-var __ceConnectedCount = 0;
-window.__ceDefineCount = 0;
-window.__ceUpgradeCount = 0;
-window.__ceConnectedCount = 0;
-globalThis.__ceDefineCount = 0;
-globalThis.__ceUpgradeCount = 0;
-globalThis.__ceConnectedCount = 0;
-function __ceUpgrade(el, name) {{
-  if (name === "x-test" || name === "ytd-app") try {{ console.log("__ceUpgrade:start", name, !!el, !!(el && el.__ceUp)); }} catch(_ce_dbg0) {{}}
-  if (el.__ceUp) return;
-  el.__ceUp = true;
-  __ceUpgradeCount = __ceUpgradeCount + 1;
-  window.__ceUpgradeCount = __ceUpgradeCount;
-  globalThis.__ceUpgradeCount = __ceUpgradeCount;
-  var entry = __ceRegistry[name];
-  if (name === "x-test" || name === "ytd-app") try {{ console.log("__ceUpgrade:entry", name, !!entry); }} catch(_ce_dbg1) {{}}
-  if (!entry) return;
-  var proto = entry.ctor.prototype;
-  if (name === "x-test" || name === "ytd-app") try {{ console.log("__ceUpgrade:proto", name, !!proto, proto && Object.getOwnPropertyNames(proto).join(",")); }} catch(_ce_dbg2) {{}}
-  if (proto) {{
-    try {{ el.__proto__ = proto; }} catch (_ce_proto_err) {{}}
-    try {{
-      el["__proto_shadow__"] = proto;
-      if (typeof $obj_set_prop_flags === "function") $obj_set_prop_flags(el, "__proto_shadow__", 5);
-    }} catch (_ce_shadow_err) {{}}
-    var keys = Object.getOwnPropertyNames(proto);
-    for (var i = 0; i < keys.length; i++) {{
-      if (keys[i] !== "constructor") {{
-        var d = Object.getOwnPropertyDescriptor(proto, keys[i]);
-        if (d) Object.defineProperty(el, keys[i], d);
-      }}
-    }}
-  }}
-  try {{ entry.ctor.call(el); }} catch(_e) {{
-    if (name === "x-test" || name === "ytd-app") try {{ console.log("__ceUpgrade:ctor-err", name, _e && _e.name, _e && (_e.message || ("" + _e))); }} catch(_ce_dbg3) {{}}
-  }}
-  if (typeof el.connectedCallback === "function") {{
-    try {{ el.connectedCallback(); }} catch(_e2) {{
-      if (name === "x-test" || name === "ytd-app") try {{ console.log("__ceUpgrade:connected-err", name, _e2 && _e2.name, _e2 && (_e2.message || ("" + _e2))); }} catch(_ce_dbg4) {{}}
-    }}
-    __ceConnectedCount = __ceConnectedCount + 1;
-    window.__ceConnectedCount = __ceConnectedCount;
-    globalThis.__ceConnectedCount = __ceConnectedCount;
-  }}
-}}
-function __ceUpgradeTree(root, name) {{
-  if (!root) return;
-  var target = ("" + name).toLowerCase();
-  var stack = [root];
-  while (stack.length > 0) {{
-    var cur = stack.pop();
-    if (!cur) continue;
-    try {{
-      if (cur.nodeType === 1) {{
-        var curName = ((cur.localName || cur.tagName || "") + "").toLowerCase();
-        if (curName === target) __ceUpgrade(cur, target);
-      }}
-      for (var child = cur.lastChild; child; child = child.previousSibling) stack.push(child);
-    }} catch (_ce_walk_err) {{}}
-  }}
-}}
 var __bridge_ce_stage = "ce-before-assign";
-window.customElements = {{
-  define: function(name, ctor, options) {{
-    if (typeof name !== "string" || name.indexOf("-") === -1)
+window.customElements = (function() {{
+  var state = {{
+    registry: {{}},
+    whenDef: {{}},
+    defineHistory: [],
+    defineCount: 0,
+    upgradeCount: 0,
+    connectedCount: 0,
+    flushWrap: null
+  }};
+  function ceEachRegistry(cb) {{
+    if (typeof cb !== "function") return;
+    try {{
+      var count = $bc_ce_name_count() | 0;
+      for (var i = 0; i < count; i++) {{
+        var nativeName = $bc_ce_name_at(i);
+        if (nativeName) {{
+          var nativeCtor = $bc_ce_get(nativeName);
+          if (typeof nativeCtor === "function") {{
+            try {{ cb(nativeName, {{ ctor: nativeCtor, observedAttrs: [], extendsTag: "" }}); }} catch (_ce_each_native_err) {{}}
+          }}
+        }}
+      }}
+      return;
+    }} catch (_ce_each_native_outer_err) {{}}
+    for (var key in state.registry) {{
+      if (!Object.prototype.hasOwnProperty.call(state.registry, key)) continue;
+      try {{ cb(key, state.registry[key]); }} catch (_ce_each_err) {{}}
+    }}
+  }}
+  function ceFlushNow(name) {{
+    var root = document.body || document.documentElement || document;
+    if (name) {{
+      ceUpgradeTree(root, ("" + name).toLowerCase());
+      return;
+    }}
+    ceEachRegistry(function(name) {{ ceUpgradeTree(root, name); }});
+  }}
+  function ceScheduleFlush(name) {{
+    if (typeof state.flushWrap === "function") {{
+      try {{
+        state.flushWrap(function() {{ ceFlushNow(name); }});
+        return;
+      }} catch (_ce_flush_wrap_err) {{}}
+    }}
+    ceFlushNow(name);
+  }}
+  function ceUpgrade(el, name) {{
+    if (el[__bridgeSymCeUp]) return;
+    el[__bridgeSymCeUp] = true;
+    state.upgradeCount = state.upgradeCount + 1;
+    var entry = state.registry[name];
+    if (!entry) {{
+      var nativeCtor = undefined;
+      try {{ nativeCtor = $bc_ce_get(name); }} catch (_ce_get_native_upgrade_err) {{}}
+      if (typeof nativeCtor === "function") entry = {{ ctor: nativeCtor, observedAttrs: [], extendsTag: "" }};
+    }}
+    if (!entry) return;
+    var proto = entry.ctor.prototype;
+    if (proto) {{
+      try {{ el.__proto__ = proto; }} catch (_ce_proto_err) {{}}
+      try {{
+        el["__proto_shadow__"] = proto;
+        if (typeof $obj_set_prop_flags === "function") $obj_set_prop_flags(el, "__proto_shadow__", 5);
+      }} catch (_ce_shadow_err) {{}}
+      var keys = Object.getOwnPropertyNames(proto);
+      for (var i = 0; i < keys.length; i++) {{
+        if (keys[i] !== "constructor") {{
+          var d = Object.getOwnPropertyDescriptor(proto, keys[i]);
+          if (d) Object.defineProperty(el, keys[i], d);
+        }}
+      }}
+    }}
+    try {{ entry.ctor.call(el); }} catch(_e) {{}}
+    if (typeof el.connectedCallback === "function") {{
+      try {{ el.connectedCallback(); }} catch(_e2) {{}}
+      state.connectedCount = state.connectedCount + 1;
+    }}
+  }}
+  function ceUpgradeTree(root, name) {{
+    if (!root) return;
+    var target = ("" + name).toLowerCase();
+    var stack = [root];
+    while (stack.length > 0) {{
+      var cur = stack.pop();
+      if (!cur) continue;
+      try {{
+        if (cur.nodeType === 1) {{
+          var curName = ((cur.localName || cur.tagName || "") + "").toLowerCase();
+          if (curName === target) ceUpgrade(cur, target);
+        }}
+        for (var child = cur.lastChild; child; child = child.previousSibling) stack.push(child);
+      }} catch (_ce_walk_err) {{}}
+    }}
+  }}
+  function ceDefinePublic(name, ctor, options) {{
+    var __ce_name_raw = name;
+    var __ce_ext_raw = (options && options.extends) ? ("" + options.extends) : "";
+    try {{
+      $bc_ce_define(name, ctor, options);
+      name = ("" + name).toLowerCase();
+      try {{ state.defineCount = $bc_ce_define_count() | 0; }} catch (_ce_define_count_native_err) {{ state.defineCount = state.defineCount + 1; }}
+      if (state.whenDef[name]) {{
+        var nativeCbs = state.whenDef[name]; delete state.whenDef[name];
+        for (var ni = 0; ni < nativeCbs.length; ni++) nativeCbs[ni](ctor);
+      }}
+      try {{ ceScheduleFlush(name); }} catch (_ce_native_flush_err) {{}}
+      return;
+    }} catch (_ce_define_native_err) {{}}
+    if (typeof ctor !== "function") {{
+      throw new TypeError("Custom element constructor must be a function");
+    }}
+    if (typeof name !== "string" || name.indexOf("-") === -1) {{
       throw new SyntaxError("Invalid custom element name");
+    }}
     name = name.toLowerCase();
-    if (__ceRegistry[name]) throw new Error("Already defined: " + name);
+    if (state.registry[name]) {{
+      throw new Error("Already defined: " + name);
+    }}
     var observed = [];
     try {{ observed = ctor.observedAttributes || []; }} catch(_e) {{}}
-    __ceRegistry[name] = {{ctor: ctor, observedAttrs: observed}};
-    __ceDefineCount = __ceDefineCount + 1;
-    window.__ceDefineCount = __ceDefineCount;
-    globalThis.__ceDefineCount = __ceDefineCount;
-    if (name === "x-test" || name === "ytd-app") try {{ console.log("__ceDefine", name); }} catch(_ce_dbgd0) {{}}
-    if (__ceWhenDef[name]) {{
-      var cbs = __ceWhenDef[name]; delete __ceWhenDef[name];
+    state.registry[name] = {{
+      ctor: ctor,
+      observedAttrs: observed,
+      extendsTag: options && options.extends ? ("" + options.extends).toLowerCase() : ""
+    }};
+    state.defineHistory.push(name);
+    state.defineCount = state.defineCount + 1;
+    if (state.whenDef[name]) {{
+      var cbs = state.whenDef[name]; delete state.whenDef[name];
       for (var i = 0; i < cbs.length; i++) cbs[i](ctor);
     }}
+    try {{ ceScheduleFlush(name); }} catch (_e2) {{}}
+  }}
+  function ceGetPublic(name) {{
+    var key = name ? name.toLowerCase() : "";
     try {{
-      var all = document.getElementsByTagName("*");
-      if (name === "x-test" || name === "ytd-app") try {{ console.log("__ceDefine:all", name, !!all, all && all.length); }} catch(_ce_dbgd1) {{}}
-      if (all && typeof all.length === "number" && all.length > 0) {{
-        for (var i = 0; i < all.length; i++) {{
-          var cur = all[i];
-          var curName = ((cur && (cur.localName || cur.tagName) || "") + "").toLowerCase();
-          if (curName === name) __ceUpgrade(cur, name);
-        }}
-      }} else {{
-        if (name === "x-test" || name === "ytd-app") try {{ console.log("__ceDefine:fallback", name); }} catch(_ce_dbgd2) {{}}
-        __ceUpgradeTree(document.body || document.documentElement || document, name);
-      }}
-    }} catch(_e2) {{}}
-  }},
-  get: function(name) {{
-    var e = __ceRegistry[name ? name.toLowerCase() : ""];
+      var nativeCtor = $bc_ce_get(key);
+      if (typeof nativeCtor === "function") return nativeCtor;
+    }} catch (_ce_get_native_err) {{}}
+    var e = state.registry[key];
     return e ? e.ctor : undefined;
-  }},
-  whenDefined: function(name) {{
+  }}
+  function ceUpgradePublic(root) {{
+    var target = root || document.body || document.documentElement || document;
+    ceEachRegistry(function(name) {{ ceUpgradeTree(target, name); }});
+  }}
+  function ceWhenDefinedPublic(name) {{
     name = name ? name.toLowerCase() : "";
-    if (__ceRegistry[name]) return Promise.resolve(__ceRegistry[name].ctor);
+    var nativeCtor = ceGetPublic(name);
+    if (typeof nativeCtor === "function") return Promise.resolve(nativeCtor);
+    if (state.registry[name]) return Promise.resolve(state.registry[name].ctor);
     return new Promise(function(res) {{
-      if (!__ceWhenDef[name]) __ceWhenDef[name] = [];
-      __ceWhenDef[name].push(res);
+      if (!state.whenDef[name]) state.whenDef[name] = [];
+      state.whenDef[name].push(res);
     }});
   }}
-}};
+  function cePolyfillWrapFlushCallbackPublic(cb) {{
+    state.flushWrap = (typeof cb === "function") ? cb : null;
+    try {{ ceScheduleFlush(); }} catch (_ce_polyfill_flush_err) {{}}
+  }}
+  function ceFlushPublic() {{
+    ceFlushNow();
+  }}
+  return {{
+    define: ceDefinePublic,
+    get: ceGetPublic,
+    upgrade: ceUpgradePublic,
+    whenDefined: ceWhenDefinedPublic,
+    polyfillWrapFlushCallback: cePolyfillWrapFlushCallbackPublic,
+    flush: ceFlushPublic
+  }};
+}})();
 __bridge_ce_stage = "ce-after-assign";
 try {{ window.customElements = window.customElements; }} catch (_e_cew) {{}}
 var CustomElementRegistry = function CustomElementRegistry() {{}};
-CustomElementRegistry.prototype = {{}};
-CustomElementRegistry.prototype.constructor = CustomElementRegistry;
 __bridge_ce_stage = "ce-after-ctor";
 window.CustomElementRegistry = CustomElementRegistry;
 globalThis.CustomElementRegistry = CustomElementRegistry;
+try {{ bridgeDefineStableGlobal(window, "CustomElementRegistry", CustomElementRegistry); }} catch (_bridge_cer_window_err) {{}}
+try {{ if (typeof globalThis !== "undefined") bridgeDefineStableGlobal(globalThis, "CustomElementRegistry", CustomElementRegistry); }} catch (_bridge_cer_global_err) {{}}
 try {{ if (typeof globalThis !== "undefined") globalThis.customElements = window.customElements; }} catch (_e_ceg) {{}}
+try {{ if (typeof $bc_register_global === "function") $bc_register_global("customElements", window.customElements); }} catch (_bridge_ce_register_err) {{}}
 try {{ window.customElements.__proto__ = CustomElementRegistry.prototype; }} catch (_e_ceproto) {{}}
 try {{
   window.customElements["__proto_shadow__"] = CustomElementRegistry.prototype;
@@ -8974,6 +10009,8 @@ window.ResizeObserver = function ResizeObserver(_callback) {{
   }};
   this.disconnect = function() {{ targets = []; cb = null; }};
 }};
+try {{ bridgeDefineStableGlobal(window, "ResizeObserver", window.ResizeObserver); }} catch (_bridge_ro_window_err) {{}}
+try {{ if (typeof globalThis !== "undefined") bridgeDefineStableGlobal(globalThis, "ResizeObserver", window.ResizeObserver); }} catch (_bridge_ro_global_err) {{}}
 window.IntersectionObserver = function IntersectionObserver(_callback, _options) {{
   var cb = _callback;
   var targets = [];
@@ -9019,6 +10056,19 @@ window.IntersectionObserver = function IntersectionObserver(_callback, _options)
   this.disconnect = function() {{ targets = []; cb = null; }};
   this.takeRecords = function() {{ return []; }};
 }};
+try {{ bridgeDefineStableGlobal(window, "IntersectionObserver", window.IntersectionObserver); }} catch (_bridge_io_window_err) {{}}
+try {{ if (typeof globalThis !== "undefined") bridgeDefineStableGlobal(globalThis, "IntersectionObserver", window.IntersectionObserver); }} catch (_bridge_io_global_err) {{}}
+try {{
+  if (typeof $bc_register_global === "function") {{
+    $bc_register_global("MutationObserver", MutationObserver);
+    $bc_register_global("CustomElementRegistry", CustomElementRegistry);
+    $bc_register_global("ResizeObserver", window.ResizeObserver);
+    $bc_register_global("IntersectionObserver", window.IntersectionObserver);
+    $bc_register_global("Window", Window);
+    $bc_register_global("HTMLUnknownElement", HTMLUnknownElement);
+    $bc_register_global("ShadowRoot", ShadowRoot);
+  }}
+}} catch (_bridge_observer_global_reg_err) {{}}
 Object.defineProperty(window, "outerWidth", {{ get: function() {{ return $bc_viewport_width(); }} }});
 Object.defineProperty(window, "outerHeight", {{ get: function() {{ return $bc_viewport_height(); }} }});
 window.structuredClone = function(value) {{
@@ -9588,7 +10638,14 @@ var MutationObserver = window.MutationObserver;
 var ResizeObserver = window.ResizeObserver;
 var IntersectionObserver = window.IntersectionObserver;
 var customElements = window.customElements;
-var HTMLElement = window.HTMLElement;
+var HTMLElement = (typeof HTMLElement === "function") ? HTMLElement : window.HTMLElement;
+try {{
+  if (typeof HTMLElement === "function") {{
+    window.HTMLElement = HTMLElement;
+    globalThis.HTMLElement = HTMLElement;
+    if (typeof $bc_register_global === "function") $bc_register_global("HTMLElement", HTMLElement);
+  }}
+}} catch (_bridge_html_ctor_alias_err) {{}}
 var performance = window.performance;
 var crypto = window.crypto;
 var structuredClone = window.structuredClone;
@@ -9737,12 +10794,12 @@ function __dispatchFocusFromRing() {{
   if (!target) return;
   if (type === "focus") {{
     __bridgeActiveElement = target;
-    bridgeDispatchEvent(target, new Event("focusin", {{ bubbles: true, cancelable: false, isTrusted: true }}));
+    bridgeDispatchEvent(target, __bridgeMakeEvent("focusin", {{ bubbles: true, cancelable: false, isTrusted: true }}));
   }} else if (type === "blur" && __bridgeActiveElement && __bridgeActiveElement.__h === targetH) {{
     __bridgeActiveElement = null;
-    bridgeDispatchEvent(target, new Event("focusout", {{ bubbles: true, cancelable: false, isTrusted: true }}));
+    bridgeDispatchEvent(target, __bridgeMakeEvent("focusout", {{ bubbles: true, cancelable: false, isTrusted: true }}));
   }}
-  var ev = new Event(type, {{ bubbles: false, cancelable: false, isTrusted: true }});
+  var ev = __bridgeMakeEvent(type, {{ bubbles: false, cancelable: false, isTrusted: true }});
   bridgeDispatchEvent(target, ev);
 }}
 
@@ -9799,7 +10856,7 @@ function __handleWsEvent(handle, subType) {{
     if (ws) {{
       ws.readyState = 1;
       ws.protocol = $bc_ws_protocol(ws.__handle);
-      var openEv = new Event("open", {{ bubbles: false, cancelable: false }});
+      var openEv = __bridgeMakeEvent("open", {{ bubbles: false, cancelable: false }});
       bridgeDispatchEvent(ws, openEv);
     }}
   }} else if (subType === 2) {{
@@ -9820,7 +10877,7 @@ function __handleWsEvent(handle, subType) {{
   }} else if (subType === 4) {{
     var errMsg = $bc_ws_event_data();
     if (ws) {{
-      var errEv = new Event("error", {{ bubbles: false, cancelable: false }});
+      var errEv = __bridgeMakeEvent("error", {{ bubbles: false, cancelable: false }});
       errEv.message = errMsg;
       bridgeDispatchEvent(ws, errEv);
     }}
@@ -9862,7 +10919,7 @@ function __Tick() {{
       }}
       var custTarget = bridgeWrapNode(custTargetH, proto);
       if (custTarget) {{
-        var custEv = new Event(custName, {{ bubbles: true, cancelable: true, isTrusted: true }});
+        var custEv = __bridgeMakeEvent(custName, {{ bubbles: true, cancelable: true, isTrusted: true }});
         var custResult = bridgeDispatchEvent(custTarget, custEv);
         if (!custResult) $bc_ev_set_cancelled();
       }}
@@ -10456,12 +11513,12 @@ MediaSource.prototype.removeSourceBuffer = function(sb) {{
   }}
 }};
 MediaSource.prototype.loadUrl = function(url) {{
-  $bc_mse_load_url(this._mseId, url);
+  bridgeMediaHost.mseLoadUrl(this._mseId, url);
 }};
 MediaSource.prototype.endOfStream = function(error) {{
-  if (this._mseId > 0) $bc_mse_end(this._mseId);
+  if (this._mseId > 0) bridgeMediaHost.mseEnd(this._mseId);
   this.readyState = "ended";
-  this.dispatchEvent(new Event("sourceended"));
+  this.dispatchEvent(__bridgeMakeEvent("sourceended"));
 }};
 window.MediaSource = MediaSource;
 
@@ -10480,17 +11537,26 @@ function __SourceBuffer(ms) {{
 __SourceBuffer.prototype.appendBuffer = function(data) {{
   if (this.updating) return;
   this.updating = true;
-  var d;
+  var d = null;
   if (data && data._data) d = data._data;
+  else if (typeof ArrayBuffer !== "undefined" && data instanceof ArrayBuffer) d = new Uint8Array(data);
+  else if (typeof ArrayBuffer !== "undefined" && typeof ArrayBuffer.isView === "function" && ArrayBuffer.isView(data))
+    d = new Uint8Array(data.buffer, data.byteOffset || 0, data.byteLength || 0);
+  else if (data && data.buffer && typeof data.byteLength === "number")
+    d = new Uint8Array(data.buffer, data.byteOffset || 0, data.byteLength || 0);
   else if (data && data.length !== undefined) d = data;
   else {{ this.updating = false; return; }}
-  $bc_mse_begin(this._ms._mseId);
-  for (var i = 0; i < d.length; i = i + 1) $bc_mse_push((d[i] || 0) & 255);
-  $bc_mse_flush();
+  bridgeMediaHost.mseBegin(this._ms._mseId);
+  if (typeof d === "string") {{
+    for (var i = 0; i < d.length; i = i + 1) bridgeMediaHost.msePush((d.charCodeAt(i) || 0) & 255);
+  }} else {{
+    for (var i = 0; i < d.length; i = i + 1) bridgeMediaHost.msePush((d[i] || 0) & 255);
+  }}
+  bridgeMediaHost.mseFlush();
   var self = this;
   setTimeout(function() {{
     self.updating = false;
-    self.dispatchEvent(new Event("updateend"));
+    self.dispatchEvent(__bridgeMakeEvent("updateend"));
   }}, 0);
 }};
 __SourceBuffer.prototype.remove = function(start, end) {{ }};
@@ -10625,12 +11691,963 @@ try {
                     bridgePrelude.Split([|"//@@SECTION@@\n"|], System.StringSplitOptions.RemoveEmptyEntries)
                     |> Array.toList
             Js.Program.runBridgePrelude bridgePreludeSections |> ignore
+            installCustomElementNativeMethods jit
+            let isDeadGlobalFunction (name: string) =
+                try
+                    let bits = Js.Runtime.NetRuntime.getGlobalProperty name
+                    let raw = int32 bits
+                    if Js.Value.Tagged.isHeap raw && int (Js.Value.Tagged.readHeapTagVal raw) = 3 then
+                        let mutable absPtr = nativeint (Js.Value.Tagged.heapAbsolute raw)
+                        let mutable headerTag = int64 (System.Runtime.InteropServices.Marshal.ReadInt32(absPtr)) &&& 0xFFL
+                        while headerTag = 7L do
+                            let forwarded = int64 (System.Runtime.InteropServices.Marshal.ReadInt32(absPtr + 4n))
+                            absPtr <- nativeint (Js.Value.Tagged.heapAbsolute (int32 forwarded))
+                            headerTag <- int64 (System.Runtime.InteropServices.Marshal.ReadInt32(absPtr)) &&& 0xFFL
+                        if System.Runtime.InteropServices.Marshal.ReadByte(absPtr) = byte Js.Value.Tagged.HeapTag.Function then
+                            let funcIdx = System.Runtime.InteropServices.Marshal.ReadInt32(absPtr + 4n) >>> 3
+                            Js.Runtime.FuncTable.lookup funcIdx = 0L
+                        else
+                            false
+                    else
+                        false
+                with _ ->
+                    false
+            let hasCallablePrototypeMethod (ctorName: string) (methodName: string) =
+                try
+                    let ctorBits = Js.Runtime.NetRuntime.getGlobalProperty ctorName
+                    if ctorBits = int64 Js.Value.Tagged.jsUndefined then
+                        false
+                    else
+                        let protoBits = Js.Runtime.NetRuntime.getNamedProperty ctorBits "prototype"
+                        if protoBits = int64 Js.Value.Tagged.jsUndefined then
+                            false
+                        else
+                            let methodBits = Js.Runtime.NetRuntime.getNamedProperty protoBits methodName
+                            let raw = int32 methodBits
+                            Js.Value.Tagged.isHeap raw
+                            && int (Js.Value.Tagged.readHeapTagVal raw) = int Js.Value.Tagged.HeapTag.Function
+                with _ ->
+                    false
+            let needsCollectionRepair (ctorName: string) (requiredMethods: string list) =
+                isDeadGlobalFunction ctorName
+                || requiredMethods |> List.exists (fun methodName -> not (hasCallablePrototypeMethod ctorName methodName))
+            let repairDeadCollections () =
+                // TODO(shared-runtime):
+                // Temporary semantic-equivalence repair only.
+                // Today the shared constructor/prototype persistence for
+                // collection constructors can leave a live constructor with an
+                // empty or dead prototype surface after reset/bootstrap. Fix
+                // that once in the shared object/prototype model and delete
+                // these repairs rather than extending more bridge-specific
+                // collection behavior here.
+                // Strategy note:
+                // baseline-v2 should consume more of the shared QuoteLang/runtime
+                // surface over time. Repairs like this are temporary pressure
+                // valves, not the direction of travel.
+                try
+                    let setRepairSource = """
+(function(){
+  var __setAdd = function(value) {
+    var i = 0;
+    while (i < this.__items.length) {
+      var item = this.__items[i];
+      if (item === value || (item !== item && value !== value)) return this;
+      i = i + 1;
+    }
+    this.__items.push(value);
+    this.size = this.__items.length;
+    return this;
+  };
+  var __setHas = function(value) {
+    var i = 0;
+    while (i < this.__items.length) {
+      var item = this.__items[i];
+      if (item === value || (item !== item && value !== value)) return true;
+      i = i + 1;
+    }
+    return false;
+  };
+  var __setDelete = function(value) {
+    var i = 0;
+    while (i < this.__items.length) {
+      var item = this.__items[i];
+      if (item === value || (item !== item && value !== value)) {
+        this.__items.splice(i, 1);
+        this.size = this.__items.length;
+        return true;
+      }
+      i = i + 1;
+    }
+    return false;
+  };
+  var __setClear = function() {
+    this.__items = [];
+    this.size = 0;
+  };
+  var __setValues = function() {
+    var items = this.__items;
+    var idx = 0;
+    var iter = {
+      next: function() {
+        if (idx < items.length) {
+          var v = items[idx];
+          idx = idx + 1;
+          return { value: v, done: false };
+        }
+        return { value: undefined, done: true };
+      }
+    };
+    iter[Symbol.iterator] = function() { return iter; };
+    return iter;
+  };
+  var __setEntries = function() {
+    var items = this.__items;
+    var idx = 0;
+    var iter = {
+      next: function() {
+        if (idx < items.length) {
+          var v = items[idx];
+          idx = idx + 1;
+          return { value: [v, v], done: false };
+        }
+        return { value: undefined, done: true };
+      }
+    };
+    iter[Symbol.iterator] = function() { return iter; };
+    return iter;
+  };
+  var __setKeys = function() {
+    return __setValues.call(this);
+  };
+  var __setForEach = function(fn, thisArg) {
+    var i = 0;
+    while (i < this.__items.length) {
+      fn.call(thisArg, this.__items[i], this.__items[i], this);
+      i = i + 1;
+    }
+  };
+  var Set = function Set(items) {
+    this.__items = [];
+    this.size = 0;
+    this.add = __setAdd;
+    this.has = __setHas;
+    this.delete = __setDelete;
+    this.clear = __setClear;
+    this.values = __setValues;
+    this.keys = __setKeys;
+    this.entries = __setEntries;
+    this.forEach = __setForEach;
+    if (items !== undefined && items !== null) {
+      for (var si = 0; si < items.length; si++) this.add(items[si]);
+    }
+  };
+  Set.prototype = {
+    add: __setAdd,
+    has: __setHas,
+    delete: __setDelete,
+    clear: __setClear,
+    values: __setValues,
+    keys: __setKeys,
+    entries: __setEntries,
+    forEach: __setForEach
+  };
+  Set.prototype[Symbol.iterator] = __setValues;
+  window.Set = Set;
+  if (typeof globalThis !== 'undefined') globalThis.Set = Set;
+  if (typeof $bc_register_global === 'function') $bc_register_global('Set', Set);
+  return 0;
+})()
+"""
+                    Js.Program.runPageScript setRepairSource |> ignore
+                with _ -> ()
+                try
+                    let mapRepairSource = """
+(function(){
+  var __mapSet = function(key, value) {
+    var i = 0;
+    while (i < this.__keys.length) {
+      var k = this.__keys[i];
+      if (k === key || (k !== k && key !== key)) {
+        this.__vals[i] = value;
+        return this;
+      }
+      i = i + 1;
+    }
+    this.__keys.push(key);
+    this.__vals.push(value);
+    this.size = this.__keys.length;
+    return this;
+  };
+  var __mapGet = function(key) {
+    var i = 0;
+    while (i < this.__keys.length) {
+      var k = this.__keys[i];
+      if (k === key || (k !== k && key !== key)) return this.__vals[i];
+      i = i + 1;
+    }
+    return undefined;
+  };
+  var __mapHas = function(key) {
+    var i = 0;
+    while (i < this.__keys.length) {
+      var k = this.__keys[i];
+      if (k === key || (k !== k && key !== key)) return true;
+      i = i + 1;
+    }
+    return false;
+  };
+  var __mapDelete = function(key) {
+    var i = 0;
+    while (i < this.__keys.length) {
+      var k = this.__keys[i];
+      if (k === key || (k !== k && key !== key)) {
+        this.__keys.splice(i, 1);
+        this.__vals.splice(i, 1);
+        this.size = this.__keys.length;
+        return true;
+      }
+      i = i + 1;
+    }
+    return false;
+  };
+  var __mapClear = function() {
+    this.__keys = [];
+    this.__vals = [];
+    this.size = 0;
+  };
+  var __mapEntries = function() {
+    var keys = this.__keys;
+    var vals = this.__vals;
+    var idx = 0;
+    var iter = {
+      next: function() {
+        if (idx < keys.length) {
+          var pair = [keys[idx], vals[idx]];
+          idx = idx + 1;
+          return { value: pair, done: false };
+        }
+        return { value: undefined, done: true };
+      }
+    };
+    iter[Symbol.iterator] = function() { return iter; };
+    return iter;
+  };
+  var __mapKeys = function() {
+    var keys = this.__keys;
+    var idx = 0;
+    var iter = {
+      next: function() {
+        if (idx < keys.length) {
+          var v = keys[idx];
+          idx = idx + 1;
+          return { value: v, done: false };
+        }
+        return { value: undefined, done: true };
+      }
+    };
+    iter[Symbol.iterator] = function() { return iter; };
+    return iter;
+  };
+  var __mapValues = function() {
+    var vals = this.__vals;
+    var idx = 0;
+    var iter = {
+      next: function() {
+        if (idx < vals.length) {
+          var v = vals[idx];
+          idx = idx + 1;
+          return { value: v, done: false };
+        }
+        return { value: undefined, done: true };
+      }
+    };
+    iter[Symbol.iterator] = function() { return iter; };
+    return iter;
+  };
+  var __mapForEach = function(fn, thisArg) {
+    var i = 0;
+    while (i < this.__keys.length) {
+      fn.call(thisArg, this.__vals[i], this.__keys[i], this);
+      i = i + 1;
+    }
+  };
+  var Map = function Map(entries) {
+    this.__keys = [];
+    this.__vals = [];
+    this.size = 0;
+    this.set = __mapSet;
+    this.get = __mapGet;
+    this.has = __mapHas;
+    this.delete = __mapDelete;
+    this.clear = __mapClear;
+    this.entries = __mapEntries;
+    this.keys = __mapKeys;
+    this.values = __mapValues;
+    this.forEach = __mapForEach;
+    if (entries !== undefined && entries !== null) {
+      for (var mi = 0; mi < entries.length; mi++) {
+        var entry = entries[mi];
+        this.set(entry[0], entry[1]);
+      }
+    }
+  };
+  Map.prototype = {
+    set: __mapSet,
+    get: __mapGet,
+    has: __mapHas,
+    delete: __mapDelete,
+    clear: __mapClear,
+    entries: __mapEntries,
+    keys: __mapKeys,
+    values: __mapValues,
+    forEach: __mapForEach
+  };
+  Map.prototype[Symbol.iterator] = __mapEntries;
+  window.Map = Map;
+  if (typeof globalThis !== 'undefined') globalThis.Map = Map;
+  if (typeof $bc_register_global === 'function') $bc_register_global('Map', Map);
+  return 0;
+})()
+"""
+                    Js.Program.runPageScript mapRepairSource |> ignore
+                with _ -> ()
+                try
+                    let weakMapRepairSource = """
+(function(){
+  var __wmSet = function(key, value) {
+    var i = 0;
+    while (i < this.__keys.length) {
+      if (this.__keys[i] === key) {
+        this.__vals[i] = value;
+        return this;
+      }
+      i = i + 1;
+    }
+    this.__keys.push(key);
+    this.__vals.push(value);
+    return this;
+  };
+  var __wmGet = function(key) {
+    var i = 0;
+    while (i < this.__keys.length) {
+      if (this.__keys[i] === key) return this.__vals[i];
+      i = i + 1;
+    }
+    return undefined;
+  };
+  var __wmHas = function(key) {
+    var i = 0;
+    while (i < this.__keys.length) {
+      if (this.__keys[i] === key) return true;
+      i = i + 1;
+    }
+    return false;
+  };
+  var __wmDelete = function(key) {
+    var i = 0;
+    while (i < this.__keys.length) {
+      if (this.__keys[i] === key) {
+        this.__keys.splice(i, 1);
+        this.__vals.splice(i, 1);
+        return true;
+      }
+      i = i + 1;
+    }
+    return false;
+  };
+  var WeakMap = function WeakMap(entries) {
+    this.__keys = [];
+    this.__vals = [];
+    this.set = __wmSet;
+    this.get = __wmGet;
+    this.has = __wmHas;
+    this.delete = __wmDelete;
+    if (entries !== undefined && entries !== null) {
+      for (var wi = 0; wi < entries.length; wi++) {
+        var entry = entries[wi];
+        this.set(entry[0], entry[1]);
+      }
+    }
+  };
+  WeakMap.prototype = {
+    set: __wmSet,
+    get: __wmGet,
+    has: __wmHas,
+    delete: __wmDelete
+  };
+  window.WeakMap = WeakMap;
+  if (typeof globalThis !== 'undefined') globalThis.WeakMap = WeakMap;
+  if (typeof $bc_register_global === 'function') $bc_register_global('WeakMap', WeakMap);
+  return 0;
+})()
+"""
+                    Js.Program.runPageScript weakMapRepairSource |> ignore
+                with _ -> ()
+                try
+                    let weakSetRepairSource = """
+(function(){
+  var __wsAdd = function(value) {
+    var i = 0;
+    while (i < this.__items.length) {
+      if (this.__items[i] === value) return this;
+      i = i + 1;
+    }
+    this.__items.push(value);
+    return this;
+  };
+  var __wsHas = function(value) {
+    var i = 0;
+    while (i < this.__items.length) {
+      if (this.__items[i] === value) return true;
+      i = i + 1;
+    }
+    return false;
+  };
+  var __wsDelete = function(value) {
+    var i = 0;
+    while (i < this.__items.length) {
+      if (this.__items[i] === value) {
+        this.__items.splice(i, 1);
+        return true;
+      }
+      i = i + 1;
+    }
+    return false;
+  };
+  var WeakSet = function WeakSet(items) {
+    this.__items = [];
+    this.add = __wsAdd;
+    this.has = __wsHas;
+    this.delete = __wsDelete;
+    if (items !== undefined && items !== null) {
+      for (var si = 0; si < items.length; si++) this.add(items[si]);
+    }
+  };
+  WeakSet.prototype = {
+    add: __wsAdd,
+    has: __wsHas,
+    delete: __wsDelete
+  };
+  window.WeakSet = WeakSet;
+  if (typeof globalThis !== 'undefined') globalThis.WeakSet = WeakSet;
+  if (typeof $bc_register_global === 'function') $bc_register_global('WeakSet', WeakSet);
+  return 0;
+})()
+"""
+                    Js.Program.runPageScript weakSetRepairSource |> ignore
+                with _ -> ()
+                try
+                    let arrayRepairSource = """
+(function(){
+  if (typeof Array !== 'function') return 0;
+  if (typeof Array.isArray === 'function') {
+    if (typeof $bc_register_global === 'function') $bc_register_global('Array', Array);
+    return 0;
+  }
+  Array.isArray = function(value) {
+    return !!value && typeof value === 'object' && typeof value.length === 'number' && typeof value.push === 'function';
+  };
+  if (typeof window !== 'undefined') window.Array = Array;
+  if (typeof globalThis !== 'undefined') globalThis.Array = Array;
+  if (typeof $bc_register_global === 'function') $bc_register_global('Array', Array);
+  return 0;
+})()
+"""
+                    Js.Program.runPageScript arrayRepairSource |> ignore
+                with _ -> ()
+                try
+                    let symbolBits = Js.Runtime.NetRuntime.getGlobalProperty "Symbol"
+                    let symbolRaw = int32 symbolBits
+                    let symbolForBits =
+                        if Js.Value.Tagged.isHeap symbolRaw
+                           && Js.Value.Tagged.readHeapTagVal symbolRaw = Js.Value.Tagged.HeapTag.Function then
+                            Js.Runtime.NetRuntime.getNamedProperty symbolBits "for"
+                        else
+                            int64 Js.Value.Tagged.Tag.Undefined
+                    let symbolForRaw = int32 symbolForBits
+                    let brokenSymbol =
+                        if not (Js.Value.Tagged.isHeap symbolRaw) then true
+                        else
+                            let headerTag = int (Js.Value.Tagged.readHeapTagVal symbolRaw)
+                            headerTag <> int Js.Value.Tagged.HeapTag.Function
+                            || not (Js.Value.Tagged.isHeap symbolForRaw
+                                    && Js.Value.Tagged.readHeapTagVal symbolForRaw = Js.Value.Tagged.HeapTag.Function)
+                    if brokenSymbol then
+                        ignore (Js.Runtime.ObjectDef.installSymbolRuntime jit)
+                with _ -> ()
+                try
+                    let arrayBits = Js.Runtime.NetRuntime.getGlobalProperty "Array"
+                    let isArrayBits =
+                        if arrayBits <> int64 Js.Value.Tagged.Tag.Undefined && arrayBits <> 0L then
+                            Js.Runtime.NetRuntime.getNamedProperty arrayBits "isArray"
+                        else
+                            int64 Js.Value.Tagged.Tag.Undefined
+                    let isArrayRaw = int32 isArrayBits
+                    let hasIsArray =
+                        Js.Value.Tagged.isHeap isArrayRaw
+                        && Js.Value.Tagged.readHeapTagVal isArrayRaw = Js.Value.Tagged.HeapTag.Function
+                    if not hasIsArray && arrayBits <> int64 Js.Value.Tagged.Tag.Undefined && arrayBits <> 0L then
+                        let isArrayFn =
+                            Js.Runtime.ObjectDef.defineMethodValueFromSource jit
+                                "(function(value) { return !!value && typeof value === 'object' && typeof value.length === 'number' && typeof value.push === 'function'; })"
+                        Js.Runtime.NetRuntime.setNamedProperty arrayBits "isArray" isArrayFn
+                with _ -> ()
+                try
+                    let dumpBits = Js.Runtime.NetRuntime.getGlobalProperty "_DumpException"
+                    if dumpBits = int64 Js.Value.Tagged.Tag.Undefined || dumpBits = 0L then
+                        let dumpFn =
+                            if customElementTraceEnabled() then
+                                Js.Runtime.ObjectDef.defineMethodValue jit "_DumpException" (fun _this args ->
+                                    let exBits =
+                                        if args.Length > 0 then args.[0] else int64 Js.Value.Tagged.Tag.Undefined
+                                    let nameBits =
+                                        try Js.Runtime.NetRuntime.getNamedProperty exBits "name"
+                                        with _ -> int64 Js.Value.Tagged.Tag.Undefined
+                                    let msgBits =
+                                        try Js.Runtime.NetRuntime.getNamedProperty exBits "message"
+                                        with _ -> int64 Js.Value.Tagged.Tag.Undefined
+                                    let str =
+                                        try Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 exBits))
+                                        with _ -> sprintf "<bits:%d>" exBits
+                                    let name =
+                                        if nameBits <> int64 Js.Value.Tagged.Tag.Undefined then
+                                            try Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 nameBits))
+                                            with _ -> "<name-error>"
+                                        else
+                                            "<no-name>"
+                                    let msg =
+                                        if msgBits <> int64 Js.Value.Tagged.Tag.Undefined then
+                                            try Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 msgBits))
+                                            with _ -> "<message-error>"
+                                        else
+                                            "<no-message>"
+                                    eprintfn "[yt-dump-exception-native] name=%s message=%s value=%s bits=%d" name msg str exBits
+                                    int64 Js.Value.Tagged.Tag.Undefined)
+                            else
+                                Js.Runtime.ObjectDef.defineMethodValueFromSource jit
+                                    "(function() { return undefined; })"
+                        Js.Runtime.ObjectDef.publishGlobal "_DumpException" dumpFn
+                with _ -> ()
+                try
+                    let promiseRepairSource = """
+(function(){
+  var __replacePromise = false;
+  try { __replacePromise = (typeof Promise !== 'function') || (typeof Promise.resolve !== 'function'); } catch (_e) { __replacePromise = true; }
+  if (!__replacePromise) {
+    if (typeof $bc_register_global === 'function') $bc_register_global('Promise', Promise);
+    return 0;
+  }
+  var Promise = function Promise(executor) {
+    var self = this instanceof Promise ? this : Object.create(Promise.prototype);
+    self.__state = 0;
+    self.__value = undefined;
+    self.__handlers = [];
+    function settle(state, value) {
+      if (self.__state !== 0) return;
+      self.__state = state;
+      self.__value = value;
+      var hs = self.__handlers;
+      self.__handlers = [];
+      for (var i = 0; i < hs.length; i++) hs[i]();
+    }
+    function resolve(value) { settle(1, value); }
+    function reject(reason) { settle(2, reason); }
+    if (typeof executor === 'function') {
+      try { executor(resolve, reject); } catch (e) { reject(e); }
+    }
+    return self;
+  };
+  Promise.prototype.then = function(onFulfilled, onRejected) {
+    var parent = this;
+    return new Promise(function(resolve, reject) {
+      function run() {
+        try {
+          if (parent.__state === 1) {
+            if (typeof onFulfilled === 'function') resolve(onFulfilled(parent.__value));
+            else resolve(parent.__value);
+          } else if (parent.__state === 2) {
+            if (typeof onRejected === 'function') resolve(onRejected(parent.__value));
+            else reject(parent.__value);
+          }
+        } catch (e) {
+          reject(e);
+        }
+      }
+      if (parent.__state === 0) parent.__handlers.push(run);
+      else run();
+    });
+  };
+  Promise.prototype.catch = function(onRejected) {
+    return this.then(undefined, onRejected);
+  };
+  Promise.prototype.finally = function(onFinally) {
+    return this.then(
+      function(value) {
+        if (typeof onFinally === 'function') onFinally();
+        return value;
+      },
+      function(reason) {
+        if (typeof onFinally === 'function') onFinally();
+        throw reason;
+      }
+    );
+  };
+  Promise.resolve = function(value) {
+    if (value && typeof value.then === 'function') return value;
+    return new Promise(function(resolve) { resolve(value); });
+  };
+  Promise.reject = function(reason) {
+    return new Promise(function(_resolve, reject) { reject(reason); });
+  };
+  Promise.all = function(values) {
+    return new Promise(function(resolve, reject) {
+      if (!values || typeof values.length !== 'number') { resolve([]); return; }
+      var remaining = values.length;
+      var out = [];
+      if (remaining === 0) { resolve(out); return; }
+      for (var i = 0; i < values.length; i++) (function(i) {
+        Promise.resolve(values[i]).then(function(v) {
+          out[i] = v;
+          remaining = remaining - 1;
+          if (remaining === 0) resolve(out);
+        }, reject);
+      })(i);
+    });
+  };
+  Promise.race = function(values) {
+    return new Promise(function(resolve, reject) {
+      if (!values || typeof values.length !== 'number') { resolve(undefined); return; }
+      for (var i = 0; i < values.length; i++) Promise.resolve(values[i]).then(resolve, reject);
+    });
+  };
+  Promise.allSettled = function(values) {
+    return Promise.all(values);
+  };
+  Promise.any = function(values) {
+    return Promise.race(values);
+  };
+  if (typeof $bc_register_global === 'function') $bc_register_global('Promise', Promise);
+  window.Promise = Promise;
+  if (typeof globalThis !== 'undefined') globalThis.Promise = Promise;
+  return 0;
+})()
+"""
+                    Js.Program.runPageScript promiseRepairSource |> ignore
+                with _ -> ()
+                try
+                    let typedArrayRepairSource = """
+(function(){
+  var broken = false;
+  try { broken = (typeof Uint8Array !== 'function'); } catch (_e) { broken = true; }
+  if (!broken) {
+    try {
+      var probe = new Uint8Array(1);
+      broken = !(probe && typeof probe.length === 'number' && typeof probe.slice === 'function');
+    } catch (_e2) { broken = true; }
+  }
+  if (!broken) {
+    if (typeof $bc_register_global === 'function') {
+      $bc_register_global('ArrayBuffer', ArrayBuffer);
+      $bc_register_global('Uint8Array', Uint8Array);
+      $bc_register_global('Int8Array', Int8Array);
+      $bc_register_global('Uint16Array', Uint16Array);
+      $bc_register_global('Int16Array', Int16Array);
+      $bc_register_global('Uint32Array', Uint32Array);
+      $bc_register_global('Int32Array', Int32Array);
+      $bc_register_global('Float32Array', Float32Array);
+      $bc_register_global('Float64Array', Float64Array);
+      $bc_register_global('Uint8ClampedArray', Uint8ClampedArray);
+    }
+    return 0;
+  }
+  if (typeof Array.prototype.set !== 'function') {
+    Array.prototype.set = function(arr, off) {
+      if (off === undefined) off = 0;
+      var i = 0;
+      while (arr && i < arr.length) {
+        this[off + i] = (arr[i] || 0) & 255;
+        i = i + 1;
+      }
+      return undefined;
+    };
+  }
+  if (typeof Array.prototype.subarray !== 'function') {
+    Array.prototype.subarray = function(start, end) { return this.slice(start, end); };
+  }
+  function ArrayBuffer(len) {
+    this.byteLength = len || 0;
+    // Shared-runtime robustness note:
+    // baseline-v2 and the optimizing path both consume this bridge-side
+    // ArrayBuffer shim. Do not eagerly materialize len zero-valued JS elements
+    // here; it causes avoidable heap blow-ups on large bundle bootstrap paths.
+    // A sparse backing store preserves observable length while keeping the two
+    // execution tiers on the same bridge/runtime surface.
+    this._bytes = [];
+    this._bytes.length = this.byteLength;
+  }
+  function __bridgeTypedArrayAt(target, idx) {
+    if (!target) return 0;
+    var own = target[idx];
+    if (own !== undefined) return own;
+    if (target.buffer && target.buffer._bytes) {
+      var bv = target.buffer._bytes[idx];
+      return bv === undefined ? 0 : bv;
+    }
+    return 0;
+  }
+  function __bridgeTypedArrayWrite(target, idx, value) {
+    var v = (value || 0) & 255;
+    if (target && target.buffer && target.buffer._bytes) target.buffer._bytes[idx] = v;
+    if (target) target[idx] = v;
+    return v;
+  }
+  function __TypedArray(source) {
+    var self = [];
+    self.__proto__ = __TypedArray.prototype;
+    self.set = function(arr, off) {
+      if (off === undefined) off = 0;
+      var i = 0;
+      while (arr && i < arr.length) {
+        __bridgeTypedArrayWrite(self, off + i, arr[i]);
+        i = i + 1;
+      }
+      return undefined;
+    };
+    self.slice = function(start, end) {
+      var len = self.length >>> 0;
+      if (start === undefined) start = 0;
+      if (end === undefined) end = len;
+      if (start < 0) start = len + start;
+      if (end < 0) end = len + end;
+      if (start < 0) start = 0;
+      if (end > len) end = len;
+      var out = new __TypedArray(end - start);
+      var i = start;
+      while (i < end) { __bridgeTypedArrayWrite(out, i - start, __bridgeTypedArrayAt(self, i)); i = i + 1; }
+      return out;
+    };
+    self.subarray = function(start, end) { return self.slice(start, end); };
+    self.constructor = __TypedArray;
+    self.buffer = source instanceof ArrayBuffer ? source : new ArrayBuffer(typeof source === 'number' ? source : ((source && source.length) || 0));
+    self.length = self.buffer.byteLength;
+    self.byteLength = self.length;
+    self.byteOffset = 0;
+    var i = 0;
+    if (typeof source === 'number') {
+      while (i < source) { __bridgeTypedArrayWrite(self, i, 0); i = i + 1; }
+    } else if (source && typeof source.length === 'number') {
+      while (i < source.length) { __bridgeTypedArrayWrite(self, i, source[i]); i = i + 1; }
+    }
+    return self;
+  }
+  __TypedArray.prototype.slice = function(start, end) {
+    var len = this.length >>> 0;
+    if (start === undefined) start = 0;
+    if (end === undefined) end = len;
+    if (start < 0) start = len + start;
+    if (end < 0) end = len + end;
+    if (start < 0) start = 0;
+    if (end > len) end = len;
+    var out = new __TypedArray(end - start);
+    var i = start;
+    while (i < end) { __bridgeTypedArrayWrite(out, i - start, __bridgeTypedArrayAt(this, i)); i = i + 1; }
+    return out;
+  };
+  __TypedArray.prototype.set = function(arr, off) {
+    if (off === undefined) off = 0;
+    var i = 0;
+    while (arr && i < arr.length) {
+      __bridgeTypedArrayWrite(this, off + i, arr[i]);
+      i = i + 1;
+    }
+    return undefined;
+  };
+  __TypedArray.prototype.subarray = function(start, end) { return this.slice(start, end); };
+  __TypedArray.from = function(arr) { return new __TypedArray(arr); };
+  var Uint8Array = __TypedArray;
+  var Int8Array = __TypedArray;
+  var Uint16Array = __TypedArray;
+  var Int16Array = __TypedArray;
+  var Uint32Array = __TypedArray;
+  var Int32Array = __TypedArray;
+  var Float32Array = __TypedArray;
+  var Float64Array = __TypedArray;
+  var Uint8ClampedArray = __TypedArray;
+  var __bridgeTypedArrayProto = __TypedArray.prototype;
+  var __bridgeArrayBufferProto = ArrayBuffer.prototype;
+  window.ArrayBuffer = ArrayBuffer;
+  window.Uint8Array = Uint8Array;
+  window.Int8Array = Int8Array;
+  window.Uint16Array = Uint16Array;
+  window.Int16Array = Int16Array;
+  window.Uint32Array = Uint32Array;
+  window.Int32Array = Int32Array;
+  window.Float32Array = Float32Array;
+  window.Float64Array = Float64Array;
+  window.Uint8ClampedArray = Uint8ClampedArray;
+  window.__bridgeTypedArrayProto = __bridgeTypedArrayProto;
+  window.__bridgeArrayBufferProto = __bridgeArrayBufferProto;
+  if (typeof globalThis !== 'undefined') {
+    globalThis.ArrayBuffer = ArrayBuffer;
+    globalThis.Uint8Array = Uint8Array;
+    globalThis.Int8Array = Int8Array;
+    globalThis.Uint16Array = Uint16Array;
+    globalThis.Int16Array = Int16Array;
+    globalThis.Uint32Array = Uint32Array;
+    globalThis.Int32Array = Int32Array;
+    globalThis.Float32Array = Float32Array;
+    globalThis.Float64Array = Float64Array;
+    globalThis.Uint8ClampedArray = Uint8ClampedArray;
+    globalThis.__bridgeTypedArrayProto = __bridgeTypedArrayProto;
+    globalThis.__bridgeArrayBufferProto = __bridgeArrayBufferProto;
+  }
+  if (typeof $bc_register_global === 'function') {
+    $bc_register_global('ArrayBuffer', ArrayBuffer);
+    $bc_register_global('Uint8Array', Uint8Array);
+    $bc_register_global('Int8Array', Int8Array);
+    $bc_register_global('Uint16Array', Uint16Array);
+    $bc_register_global('Int16Array', Int16Array);
+    $bc_register_global('Uint32Array', Uint32Array);
+    $bc_register_global('Int32Array', Int32Array);
+    $bc_register_global('Float32Array', Float32Array);
+    $bc_register_global('Float64Array', Float64Array);
+    $bc_register_global('Uint8ClampedArray', Uint8ClampedArray);
+    $bc_register_global('__bridgeTypedArrayProto', __bridgeTypedArrayProto);
+    $bc_register_global('__bridgeArrayBufferProto', __bridgeArrayBufferProto);
+  }
+  return 0;
+})()
+"""
+                    Js.Program.runPageScript typedArrayRepairSource |> ignore
+                with _ -> ()
+            repairDeadCollections ()
             try
                 let winBits = int64 (Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis))
                 let winVal = Js.Value.Tagged.JsValue.FromBits(int32 winBits)
                 if winVal.IsObject then
                     let winPtr = winVal.ToPointer()
                     let docBits = int64 (Js.Object.JsObject.getProperty winPtr "document").Bits
+                    let syncWindowProp (name: string) =
+                        let bits0 = int64 (Js.Object.JsObject.getProperty winPtr name).Bits
+                        let traceBridgeSync =
+                            System.Environment.GetEnvironmentVariable("JS_TRACE_BRIDGE_SYNC") = "1"
+                        let isFunctionBits (bits: int64) =
+                            let bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+                            let raw = int32 bits
+                            (Js.Value.Tagged.isHeap raw
+                             && Js.Value.Tagged.readHeapTagVal raw = Js.Value.Tagged.HeapTag.Function)
+                            || (try (Js.Value.Tagged.JsValue.FromBits(raw)).IsFunction with _ -> false)
+                        let hasLiveCallable bits =
+                            if isFunctionBits bits then
+                                let bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+                                let raw = int32 bits
+                                try
+                                    let absPtr = nativeint (Js.Value.Tagged.heapAbsolute raw)
+                                    let funcIdx = System.Runtime.InteropServices.Marshal.ReadInt32(absPtr + 4n) >>> 3
+                                    Js.Runtime.FuncTable.lookup funcIdx <> 0L
+                                with _ ->
+                                    true
+                            else
+                                false
+                        let synthesizeDomCtor (ctorName: string) (protoGlobalName: string) =
+                            let protoBits = Js.Runtime.NetRuntime.getGlobalProperty protoGlobalName
+                            let fnBits =
+                                Js.Runtime.ObjectDef.defineMethodValue jit ctorName (fun _this _args ->
+                                    int64 Js.Value.Tagged.Tag.Undefined)
+                            if protoBits <> int64 Js.Value.Tagged.Tag.Undefined then
+                                Js.Runtime.ObjectDef.defineProperty fnBits { Name = "prototype"; Value = protoBits; Flags = Js.Runtime.ObjectDef.PropertyFlags.method_ }
+                                Js.Runtime.ObjectDef.defineProperty protoBits { Name = "constructor"; Value = fnBits; Flags = Js.Runtime.ObjectDef.PropertyFlags.method_ }
+                            Js.Runtime.NetRuntime.setGlobal ctorName fnBits
+                            Js.Runtime.NetRuntime.setGlobalProperty ctorName fnBits
+                            Js.Compile.BridgeClass.syncAllocPtr()
+                            fnBits
+                        let bits =
+                            if name = "Symbol" then
+                                let liveBits = Js.Runtime.NetRuntime.getGlobalProperty "Symbol"
+                                let hasCallableFor bits =
+                                    if isFunctionBits bits then
+                                        let forBits = Js.Runtime.NetRuntime.getNamedProperty bits "for"
+                                        isFunctionBits forBits
+                                    else
+                                        false
+                                if hasCallableFor liveBits && not (hasCallableFor bits0) then
+                                    liveBits
+                                else
+                                    bits0
+                            elif name = "RegExp" then
+                                let liveBits = Js.Runtime.NetRuntime.getGlobalProperty "RegExp"
+                                if hasLiveCallable liveBits && not (hasLiveCallable bits0) then
+                                    liveBits
+                                else
+                                    bits0
+                            elif name = "Promise" then
+                                let liveBits = Js.Runtime.NetRuntime.getGlobalProperty "Promise"
+                                let hiddenBits = Js.Runtime.NetRuntime.getGlobalProperty "__PromiseCtor"
+                                let hasCallableResolve bits =
+                                    if isFunctionBits bits then
+                                        let resolveBits = Js.Runtime.NetRuntime.getNamedProperty bits "resolve"
+                                        isFunctionBits resolveBits
+                                    else
+                                        false
+                                if hasCallableResolve liveBits && not (hasCallableResolve bits0) then
+                                    liveBits
+                                elif hasCallableResolve hiddenBits && not (hasCallableResolve bits0) then
+                                    hiddenBits
+                                else
+                                    bits0
+                            elif name = "Event" || name = "CustomEvent" || name = "KeyboardEvent" || name = "MouseEvent" || name = "EventTarget" then
+                                let hiddenName =
+                                    match name with
+                                    | "Event" -> "__EventCtor"
+                                    | "CustomEvent" -> "__CustomEventCtor"
+                                    | "KeyboardEvent" -> "__KeyboardEventCtor"
+                                    | "MouseEvent" -> "__MouseEventCtor"
+                                    | _ -> "__EventTargetCtor"
+                                let hiddenBits = Js.Runtime.NetRuntime.getGlobalProperty hiddenName
+                                if hasLiveCallable hiddenBits && not (hasLiveCallable bits0) then
+                                    hiddenBits
+                                else
+                                    bits0
+                            elif name = "Node" || name = "Element" || name = "HTMLElement" || name = "HTMLUnknownElement"
+                                 || name = "Document" || name = "DocumentFragment" || name = "ShadowRoot" || name = "Window"
+                                 || name = "CustomElementRegistry" || name = "HTMLDivElement" || name = "HTMLSpanElement"
+                                 || name = "HTMLAnchorElement" || name = "HTMLBodyElement" || name = "HTMLInputElement"
+                                 || name = "HTMLCanvasElement" || name = "HTMLImageElement" || name = "Image"
+                                 || name = "HTMLButtonElement" || name = "HTMLFormElement" || name = "HTMLSelectElement"
+                                 || name = "HTMLOptionElement" || name = "HTMLTextAreaElement" || name = "HTMLTableElement"
+                                 || name = "HTMLTableRowElement" || name = "HTMLTableCellElement" || name = "HTMLLabelElement"
+                                 || name = "HTMLMediaElement" || name = "HTMLVideoElement" || name = "HTMLAudioElement"
+                                 || name = "HTMLSourceElement" || name = "HTMLIFrameElement" || name = "HTMLStyleElement"
+                                 || name = "HTMLScriptElement" || name = "HTMLLinkElement" || name = "HTMLMetaElement" then
+                                let storedBits =
+                                    match Js.Runtime.NetRuntime.tryGetGlobal name with
+                                    | Some stored -> stored
+                                    | None -> int64 Js.Value.Tagged.Tag.Undefined
+                                let liveBits = Js.Runtime.NetRuntime.getGlobalProperty name
+                                if traceBridgeSync && name = "HTMLElement" then
+                                    eprintfn "[bridge-sync] %s bits0=%d bits0Fn=%b stored=%d storedFn=%b live=%d liveFn=%b"
+                                        name bits0 (isFunctionBits bits0) storedBits (isFunctionBits storedBits) liveBits (isFunctionBits liveBits)
+                                if hasLiveCallable storedBits && not (isFunctionBits bits0) then
+                                    storedBits
+                                elif hasLiveCallable liveBits && not (isFunctionBits bits0) then
+                                    liveBits
+                                elif name = "HTMLElement" && not (isFunctionBits bits0) then
+                                    synthesizeDomCtor "HTMLElement" "__bridgeHTMLElementProto"
+                                else
+                                    bits0
+                            else
+                                bits0
+                        let raw = int32 bits
+                        let validBits =
+                            bits = int64 Js.Value.Tagged.Tag.Undefined
+                            || bits = int64 Js.Value.Tagged.Tag.Null
+                            || bits = int64 Js.Value.Tagged.Tag.True
+                            || bits = int64 Js.Value.Tagged.Tag.False
+                            || Js.Value.Tagged.isSmi raw
+                            || Js.Value.Tagged.isHeap raw
+                        if validBits && bits <> int64 Js.Value.Tagged.Tag.Undefined then
+                            Js.Runtime.NetRuntime.setGlobal name bits
+                            Js.Runtime.NetRuntime.setGlobalProperty name bits
                     Js.Runtime.NetRuntime.setGlobal "window" winBits
                     Js.Runtime.NetRuntime.setGlobalProperty "window" winBits
                     Js.Runtime.NetRuntime.setGlobal "self" winBits
@@ -10638,6 +12655,67 @@ try {
                     if docBits <> int64 Js.Value.Tagged.Tag.Undefined then
                         Js.Runtime.NetRuntime.setGlobal "document" docBits
                         Js.Runtime.NetRuntime.setGlobalProperty "document" docBits
+                    syncWindowProp "Event"
+                    syncWindowProp "CustomEvent"
+                    syncWindowProp "KeyboardEvent"
+                    syncWindowProp "MouseEvent"
+                    syncWindowProp "EventTarget"
+                    syncWindowProp "Node"
+                    syncWindowProp "Element"
+                    syncWindowProp "HTMLElement"
+                    syncWindowProp "HTMLUnknownElement"
+                    syncWindowProp "Document"
+                    syncWindowProp "DocumentFragment"
+                    syncWindowProp "ShadowRoot"
+                    syncWindowProp "Window"
+                    syncWindowProp "CustomElementRegistry"
+                    syncWindowProp "customElements"
+                    syncWindowProp "HTMLDivElement"
+                    syncWindowProp "HTMLSpanElement"
+                    syncWindowProp "HTMLAnchorElement"
+                    syncWindowProp "HTMLBodyElement"
+                    syncWindowProp "HTMLInputElement"
+                    syncWindowProp "HTMLCanvasElement"
+                    syncWindowProp "HTMLImageElement"
+                    syncWindowProp "Image"
+                    syncWindowProp "HTMLButtonElement"
+                    syncWindowProp "HTMLFormElement"
+                    syncWindowProp "HTMLSelectElement"
+                    syncWindowProp "HTMLOptionElement"
+                    syncWindowProp "HTMLTextAreaElement"
+                    syncWindowProp "HTMLTableElement"
+                    syncWindowProp "HTMLTableRowElement"
+                    syncWindowProp "HTMLTableCellElement"
+                    syncWindowProp "HTMLLabelElement"
+                    syncWindowProp "HTMLMediaElement"
+                    syncWindowProp "HTMLVideoElement"
+                    syncWindowProp "HTMLAudioElement"
+                    syncWindowProp "HTMLSourceElement"
+                    syncWindowProp "HTMLIFrameElement"
+                    syncWindowProp "HTMLStyleElement"
+                    syncWindowProp "HTMLScriptElement"
+                    syncWindowProp "HTMLLinkElement"
+                    syncWindowProp "HTMLMetaElement"
+                    syncWindowProp "Array"
+                    syncWindowProp "Map"
+                    syncWindowProp "Set"
+                    syncWindowProp "WeakMap"
+                    syncWindowProp "WeakSet"
+                    syncWindowProp "Symbol"
+                    syncWindowProp "Reflect"
+                    syncWindowProp "Promise"
+                    syncWindowProp "RegExp"
+                    syncWindowProp "ArrayBuffer"
+                    syncWindowProp "DataView"
+                    syncWindowProp "Uint8Array"
+                    syncWindowProp "Int8Array"
+                    syncWindowProp "Uint16Array"
+                    syncWindowProp "Int16Array"
+                    syncWindowProp "Uint32Array"
+                    syncWindowProp "Int32Array"
+                    syncWindowProp "Float32Array"
+                    syncWindowProp "Float64Array"
+                    syncWindowProp "Uint8ClampedArray"
             with _ -> ()
             let debugBrowser = browserDebugEnabled()
             if debugBrowser then
@@ -10663,10 +12741,77 @@ try {
                     else sprintf "bits=0x%X" (uint64 postBridgeProbe.Bits)
                 eprintfn "[post-bridge] %s" postBridgeProbeDesc
             Js.IR.LowCodeGen.resetTypeErrorDiagnostics()
+            let drainAsyncAfterEachScript =
+                System.Environment.GetEnvironmentVariable("JS_BRIDGE_DRAIN_AFTER_EACH_SCRIPT") = "1"
+            let scriptDumpDir =
+                match System.Environment.GetEnvironmentVariable("JS_BROWSER_DUMP_SCRIPTS") with
+                | null | "" -> None
+                | dir ->
+                    Directory.CreateDirectory(dir) |> ignore
+                    Some dir
             for i, (script, isModule, sourceUrl) in scripts |> List.indexed do
                 try
+                    let sourceUrlJson = System.Text.Json.JsonSerializer.Serialize(sourceUrl)
+                    Js.Program.runWithBuiltinAccess (sprintf "__bridgeSetCurrentScript(%s);" sourceUrlJson) |> ignore
                     Js.IR.LowCodeGen.resetTypeErrorDiagnostics()
                     let scriptToRun = script
+                    // Parser-blocking page scripts need the DOM globals hydrated before
+                    // execution; the post-script repair below is retained as a backstop.
+                    let preScriptDocumentHydrateEarly = """
+try {
+  if (typeof document !== "undefined" && document && typeof __bridgeDocumentProto !== "undefined" && __bridgeDocumentProto) {
+    if (typeof document.createElement !== "function") document.createElement = __bridgeDocumentProto.createElement;
+    if (typeof document.createElementNS !== "function") document.createElementNS = __bridgeDocumentProto.createElementNS;
+    if (!document.body && typeof document.querySelector === "function") {
+      var __body = document.querySelector("body");
+      if (__body !== null && __body !== undefined) {
+        try { delete document.body; } catch (_body_delete_err) {}
+        try { Object.defineProperty(document, "body", { value: __body, configurable: true, writable: true }); }
+        catch (_body_define_err) { try { document.body = __body; } catch (_body_assign_err) {} }
+      }
+    }
+  }
+  if (typeof window !== "undefined" && window) {
+    if (typeof window.navigator === "undefined") {
+      window.navigator = { userAgent: "BrowserBridge/0.1", platform: "BridgeOS", language: "en-US", languages: ["en-US", "en"] };
+    }
+    if (typeof globalThis !== "undefined" && typeof globalThis.navigator === "undefined") globalThis.navigator = window.navigator;
+    if (typeof $bc_register_global === "function" && typeof window.navigator !== "undefined") $bc_register_global("navigator", window.navigator);
+    if (typeof window.Image !== "function" && typeof document !== "undefined" && document && typeof document.createElement === "function") {
+      window.Image = function Image(width, height) {
+        var img = document.createElement("img");
+        if (width !== undefined) img.width = width;
+        if (height !== undefined) img.height = height;
+        return img;
+      };
+      if (typeof __bridgeHTMLImageElementProto !== "undefined") window.Image.prototype = __bridgeHTMLImageElementProto;
+    }
+    if (typeof globalThis !== "undefined" && typeof globalThis.Image !== "function" && typeof window.Image === "function") globalThis.Image = window.Image;
+    if (typeof $bc_register_global === "function" && typeof window.Image === "function") $bc_register_global("Image", window.Image);
+  }
+} catch (e) {}
+"""
+                    Js.Program.runPageScript preScriptDocumentHydrateEarly |> ignore
+                    installCustomElementNativeMethods jit
+                    if customElementTraceEnabled() && not ceTraceDumpExceptionHookInstalled then
+                        ceTraceDumpExceptionHookInstalled <- true
+                        let traceDumpExceptionHook = """
+try {
+  var w = (typeof window !== "undefined" && window) ? window : globalThis;
+  var oldDump = w._DumpException;
+  w._DumpException = function bridgeTraceDumpException(e) {
+    try {
+      var msg = e && e.message ? e.message : String(e);
+      var name = e && e.name ? e.name : typeof e;
+      var stack = e && e.stack ? e.stack : "";
+      console.error("[yt-dump-exception]", name, msg, stack);
+    } catch (_bridge_trace_dump_log_err) {}
+    if (typeof oldDump === "function") return oldDump.call(this, e);
+    throw e;
+  };
+} catch (_bridge_trace_dump_install_err) {}
+"""
+                        Js.Program.runPageScript traceDumpExceptionHook |> ignore
                     let result =
                         let sourceKind =
                             if isModule then "module" else "script"
@@ -10674,12 +12819,20 @@ try {
                             if String.IsNullOrEmpty sourceUrl then "<inline>"
                             else sourceUrl
                         eprintfn "[run-script#%d] start kind=%s url=%s len=%d" i sourceKind sourceSummary scriptToRun.Length
+                        match scriptDumpDir with
+                        | Some dir ->
+                            let ext = if isModule then ".mjs" else ".js"
+                            let path = Path.Combine(dir, sprintf "script-%02d%s" i ext)
+                            File.WriteAllText(path, scriptToRun)
+                            File.WriteAllText(Path.Combine(dir, sprintf "script-%02d.url" i), sourceSummary)
+                        | None -> ()
                         if isModule then
                             let modules = Js.Compile.ModuleLoader.resolveModulesFromUrl sourceUrl script moduleFetcher
                             Js.Program.runModuleGraph modules
                         else
                             Js.Program.runPageScript scriptToRun
                     eprintfn "[run-script#%d] done" i
+                    installCustomElementNativeMethods jit
                     let diagCount = if debugBrowser then Js.IR.LowCodeGen.typeErrorDiagCount else 0
                     let diagCountRaw = if debugBrowser then Js.IR.LowCodeGen.getTypeErrorDiagCountRaw() else 0L
                     let abortCount = if debugBrowser then Js.IR.LowCodeGen.typeErrorAbortCount else 0
@@ -10695,15 +12848,82 @@ try {
                     let preScriptDocumentHydrate = """
 try {
   if (typeof document !== "undefined" && document && typeof __bridgeDocumentProto !== "undefined" && __bridgeDocumentProto) {
-    document.getElementById = __bridgeDocumentProto.getElementById;
-    document.querySelector = __bridgeDocumentProto.querySelector;
-    document.querySelectorAll = __bridgeDocumentProto.querySelectorAll;
+    if (typeof document.getElementById !== "function") document.getElementById = __bridgeDocumentProto.getElementById;
+    if (typeof document.querySelector !== "function") document.querySelector = __bridgeDocumentProto.querySelector;
+    if (typeof document.querySelectorAll !== "function") document.querySelectorAll = __bridgeDocumentProto.querySelectorAll;
+    if (typeof document.createElement !== "function") document.createElement = __bridgeDocumentProto.createElement;
+    if (typeof document.createElementNS !== "function") document.createElementNS = __bridgeDocumentProto.createElementNS;
+    if (typeof document.createEvent !== "function") document.createEvent = __bridgeDocumentProto.createEvent;
+    if (typeof document.createTextNode !== "function") document.createTextNode = __bridgeDocumentProto.createTextNode;
+    if (typeof document.createComment !== "function") document.createComment = __bridgeDocumentProto.createComment;
+    if (typeof document.createDocumentFragment !== "function") document.createDocumentFragment = __bridgeDocumentProto.createDocumentFragment;
+    if (typeof document.createRange !== "function") document.createRange = __bridgeDocumentProto.createRange;
+    if (!document.implementation) document.implementation = {};
+    document.implementation.createHTMLDocument = function(title) {
+      var newBody = document.createElement("body");
+      var newHead = document.createElement("head");
+      var newHtml = document.createElement("html");
+      newHtml.appendChild(newHead);
+      newHtml.appendChild(newBody);
+      var newDoc = {
+        body: newBody,
+        head: newHead,
+        documentElement: newHtml,
+        createElement: function(tag) { return document.createElement(tag); },
+        createElementNS: function(ns, tag) { return document.createElement(tag); },
+        createTextNode: function(t) { return document.createTextNode(t); },
+        createComment: function(t) { return document.createComment(t); },
+        createDocumentFragment: function() { return document.createDocumentFragment(); },
+        getElementById: function(id) { return null; },
+        querySelector: function(sel) { return null; },
+        querySelectorAll: function(sel) { return []; },
+        implementation: document.implementation
+      };
+      newDoc.defaultView = {};
+      return newDoc;
+    };
     if (!document.documentElement && document.querySelector) document.documentElement = document.querySelector("html");
     if (!document.head && document.querySelector) document.head = document.querySelector("head");
-    if (!document.body && typeof $bridge_getBody === "function") document.body = bridgeWrapNode($bridge_getBody(), __bridgeHTMLBodyElementProto);
+    if (!document.body && typeof document.querySelector === "function") {
+      var __body = document.querySelector("body");
+      if (__body !== null && __body !== undefined) {
+        try { delete document.body; } catch (_body_delete_err) {}
+        try { Object.defineProperty(document, "body", { value: __body, configurable: true, writable: true }); }
+        catch (_body_define_err) { try { document.body = __body; } catch (_body_assign_err) {} }
+      }
+    }
+  }
+  if (typeof window !== "undefined" && window) {
+    if (typeof window.Image !== "function" && typeof document !== "undefined" && document && typeof document.createElement === "function") {
+      window.Image = function Image(width, height) {
+        var img = document.createElement("img");
+        if (width !== undefined) img.width = width;
+        if (height !== undefined) img.height = height;
+        return img;
+      };
+      if (typeof __bridgeHTMLImageElementProto !== "undefined") window.Image.prototype = __bridgeHTMLImageElementProto;
+    }
+    if (typeof $bc_register_global === "function" && typeof window.Image === "function") $bc_register_global("Image", window.Image);
+    if (typeof window.Event !== "function" && typeof __EventCtor === "function") window.Event = __EventCtor;
+    if (typeof window.CustomEvent !== "function" && typeof __CustomEventCtor === "function") window.CustomEvent = __CustomEventCtor;
+    if (typeof window.KeyboardEvent !== "function" && typeof __KeyboardEventCtor === "function") window.KeyboardEvent = __KeyboardEventCtor;
+    if (typeof window.MouseEvent !== "function" && typeof __MouseEventCtor === "function") window.MouseEvent = __MouseEventCtor;
+    if (typeof window.EventTarget !== "function" && typeof __EventTargetCtor === "function") window.EventTarget = __EventTargetCtor;
+    if (typeof __PromiseCtor === "function" && (typeof window.Promise !== "function" || typeof window.Promise.resolve !== "function")) window.Promise = __PromiseCtor;
   }
   if (typeof window !== "undefined" && window && typeof document !== "undefined") window.document = document;
-  if (typeof globalThis !== "undefined" && globalThis && typeof document !== "undefined") globalThis.document = document;
+  if (typeof globalThis !== "undefined" && globalThis) {
+    if (typeof document !== "undefined") globalThis.document = document;
+    if (typeof window !== "undefined" && window) {
+      if (typeof globalThis.Event !== "function" && typeof window.Event === "function") globalThis.Event = window.Event;
+      if (typeof globalThis.CustomEvent !== "function" && typeof window.CustomEvent === "function") globalThis.CustomEvent = window.CustomEvent;
+      if (typeof globalThis.KeyboardEvent !== "function" && typeof window.KeyboardEvent === "function") globalThis.KeyboardEvent = window.KeyboardEvent;
+      if (typeof globalThis.MouseEvent !== "function" && typeof window.MouseEvent === "function") globalThis.MouseEvent = window.MouseEvent;
+      if (typeof globalThis.EventTarget !== "function" && typeof window.EventTarget === "function") globalThis.EventTarget = window.EventTarget;
+      if (typeof globalThis.Image !== "function" && typeof window.Image === "function") globalThis.Image = window.Image;
+      if ((typeof globalThis.Promise !== "function" || typeof globalThis.Promise.resolve !== "function") && typeof window.Promise === "function") globalThis.Promise = window.Promise;
+    }
+  }
 } catch (e) {}
 """
                     Js.Program.runPageScript preScriptDocumentHydrate |> ignore
@@ -10727,12 +12947,6 @@ try {
                             elif v.IsString then Js.Runtime.NetRuntime.valueToString v
                             else sprintf "bits=0x%X" (uint64 stageBits)
                         eprintfn "[post-script#%d] bridgeCreateStage=%s" i stageDesc
-                        let helperBits = Js.Runtime.NetRuntime.getGlobalProperty "__bridgeHelperMark"
-                        let helperDesc =
-                            let v = Js.Value.Tagged.JsValue.FromBits(int32 helperBits)
-                            if v.IsUndefined then "undefined"
-                            elif v.IsString then Js.Runtime.NetRuntime.valueToString v
-                            else sprintf "bits=0x%X" (uint64 helperBits)
                         let describeGlobalBits (bits: int64) =
                             let v = Js.Value.Tagged.JsValue.FromBits(int32 bits)
                             if v.IsUndefined then "undefined"
@@ -10742,7 +12956,6 @@ try {
                             else sprintf "bits=0x%X" (uint64 bits)
                         let gtWrap = Js.Runtime.NetRuntime.getGlobalProperty "bridgeWrapNode"
                         let gtProto = Js.Runtime.NetRuntime.getGlobalProperty "bridgeProtoForTag"
-                        eprintfn "[post-script#%d] bridgeHelperMark=%s" i helperDesc
                         eprintfn "[post-script#%d] helperGlobals wrap=%s proto=%s" i (describeGlobalBits gtWrap) (describeGlobalBits gtProto)
                         eprintfn "[post-script#%d] ft1065-name1=%s ft1065-name2=%s" i (describeLiteralBits 1073756984L) (describeLiteralBits 1073757440L)
                         let helperCallProbe = """
@@ -10832,30 +13045,36 @@ try {
                         | None -> ()
                     flushAndCollectConsole() |> ignore
                     Browser.NativeBridge.processMessages region handles |> ignore
-                    // Sweep async completions + drain via __Tick(), loop until quiescent.
-                    try
-                        let mutable rounds = 0
-                        let mutable keepFiring = true
-                        while keepFiring && rounds < 20 do
-                            rounds <- rounds + 1
-                            sweepAsyncToRing() |> ignore
-                            runTick()
-                            Browser.NativeBridge.processMessages region handles |> ignore
-                            // Check quiescence: IDB/PM queues empty + no pending fetches/WS
-                            let idbPendingLen = Js.Runtime.NetRuntime.getGlobalProperty "__idbPendingLen"
-                            let idbPending = Js.Value.Tagged.JsValue.FromBits(int32 idbPendingLen)
-                            let pmPendingLen = Js.Runtime.NetRuntime.getGlobalProperty "__pmPendingLen"
-                            let pmPending = Js.Value.Tagged.JsValue.FromBits(int32 pmPendingLen)
-                            let idbDone = idbPending.IsSmi && idbPending.ToSmi() <= 0
-                            let pmDone = pmPending.IsSmi && pmPending.ToSmi() <= 0
-                            let fetchDone = not (hasPendingFetches())
-                            let wsDone = not (hasPendingWebSocketEvents())
-                            if idbDone && pmDone && fetchDone && wsDone then
-                                keepFiring <- false
-                    with _ -> ()
+                    // Macrotask completions (timers/fetch/ws) should not be delivered
+                    // between parser-blocking scripts. Keep the old eager drain behind
+                    // an env gate for diagnostics; normal page load drains after parser
+                    // completion/lifecycle dispatch below.
+                    if drainAsyncAfterEachScript then
+                        try
+                            let mutable rounds = 0
+                            let mutable keepFiring = true
+                            while keepFiring && rounds < 20 do
+                                rounds <- rounds + 1
+                                sweepAsyncToRing() |> ignore
+                                runTick()
+                                Browser.NativeBridge.processMessages region handles |> ignore
+                                // Check quiescence: IDB/PM queues empty + no pending fetches/WS
+                                let idbPendingLen = Js.Runtime.NetRuntime.getGlobalProperty "__idbPendingLen"
+                                let idbPending = Js.Value.Tagged.JsValue.FromBits(int32 idbPendingLen)
+                                let pmPendingLen = Js.Runtime.NetRuntime.getGlobalProperty "__pmPendingLen"
+                                let pmPending = Js.Value.Tagged.JsValue.FromBits(int32 pmPendingLen)
+                                let idbDone = idbPending.IsSmi && idbPending.ToSmi() <= 0
+                                let pmDone = pmPending.IsSmi && pmPending.ToSmi() <= 0
+                                let fetchDone = not (hasPendingFetches())
+                                let wsDone = not (hasPendingWebSocketEvents())
+                                if idbDone && pmDone && fetchDone && wsDone then
+                                    keepFiring <- false
+                        with _ -> ()
                     flushAndCollectConsole() |> ignore
                     Browser.NativeBridge.processMessages region handles |> ignore
+                    Js.Program.runWithBuiltinAccess "__bridgeSetCurrentScript(null);" |> ignore
                 with ex ->
+                    Js.Program.runWithBuiltinAccess "__bridgeSetCurrentScript(null);" |> ignore
                     let preview =
                         let oneLine = script.Replace("\r", " ").Replace("\n", " ")
                         if oneLine.Length <= 240 then oneLine else oneLine.Substring(0, 240)
@@ -10871,20 +13090,27 @@ try {
                         eprintfn "[js-bridge] TypeError diag: retAddr=0x%X prop='%s' propHash=0x%X" retAddr propName (uint64 propHash)
             let lifecycleDispatchScript = """
 try {
+  // Temporary YouTube bring-up repair: parser-executed external scripts do not
+  // yet model the delayed page-js loader signal that browsers/YouTube's script
+  // loader emit after the Kevlar bundle is available. Keep this as an event
+  // bridge only; the custom-element/runtime semantics remain shared below.
+  bridgeDispatchEvent(window, __bridgeMakeEvent("script-load-dpj", { bubbles: false, cancelable: false }));
+} catch (_eDpj) {}
+try {
   __bridgeDocumentReadyState = "interactive";
   try { document.readyState = __bridgeDocumentReadyState; } catch (_eRs1Set) {}
-  bridgeDispatchEvent(document, new Event("readystatechange", { bubbles: false, cancelable: false }));
+  bridgeDispatchEvent(document, __bridgeMakeEvent("readystatechange", { bubbles: false, cancelable: false }));
 } catch (_eRs1) {}
 try {
-  bridgeDispatchEvent(document, new Event("DOMContentLoaded", { bubbles: true, cancelable: false }));
+  bridgeDispatchEvent(document, __bridgeMakeEvent("DOMContentLoaded", { bubbles: true, cancelable: false }));
 } catch (_eDcl) {}
 try {
   __bridgeDocumentReadyState = "complete";
   try { document.readyState = __bridgeDocumentReadyState; } catch (_eRs2Set) {}
-  bridgeDispatchEvent(document, new Event("readystatechange", { bubbles: false, cancelable: false }));
+  bridgeDispatchEvent(document, __bridgeMakeEvent("readystatechange", { bubbles: false, cancelable: false }));
 } catch (_eRs2) {}
 try {
-  bridgeDispatchEvent(window, new Event("load", { bubbles: false, cancelable: false }));
+  bridgeDispatchEvent(window, __bridgeMakeEvent("load", { bubbles: false, cancelable: false }));
 } catch (_eLoad) {}
 try {
   if (document) {
@@ -10897,15 +13123,23 @@ try {
 } catch (_eDocHydrate) {}
 """
             try
+                let traceLifecycle = System.Environment.GetEnvironmentVariable("JS_TRACE_BRIDGE_LIFECYCLE") = "1"
+                if traceLifecycle then eprintfn "[bridge-lifecycle] dispatch start"
                 Js.Program.runPageScript lifecycleDispatchScript |> ignore
+                if traceLifecycle then eprintfn "[bridge-lifecycle] dispatch done"
                 flushAndCollectConsole() |> ignore
+                if traceLifecycle then eprintfn "[bridge-lifecycle] process messages start"
                 Browser.NativeBridge.processMessages region handles |> ignore
+                if traceLifecycle then eprintfn "[bridge-lifecycle] process messages done"
                 let mutable rounds = 0
                 let mutable keepFiring = true
                 while keepFiring && rounds < 20 do
                     rounds <- rounds + 1
+                    if traceLifecycle then eprintfn "[bridge-lifecycle] drain round %d start" rounds
                     sweepAsyncToRing() |> ignore
+                    if traceLifecycle then eprintfn "[bridge-lifecycle] drain round %d tick start" rounds
                     runTick()
+                    if traceLifecycle then eprintfn "[bridge-lifecycle] drain round %d process start" rounds
                     Browser.NativeBridge.processMessages region handles |> ignore
                     let idbPendingLen = Js.Runtime.NetRuntime.getGlobalProperty "__idbPendingLen"
                     let idbPending = Js.Value.Tagged.JsValue.FromBits(int32 idbPendingLen)
@@ -10915,10 +13149,14 @@ try {
                     let pmDone = pmPending.IsSmi && pmPending.ToSmi() <= 0
                     let fetchDone = not (hasPendingFetches())
                     let wsDone = not (hasPendingWebSocketEvents())
+                    if traceLifecycle then
+                        eprintfn "[bridge-lifecycle] drain round %d state idbDone=%b pmDone=%b fetchDone=%b wsDone=%b" rounds idbDone pmDone fetchDone wsDone
                     if idbDone && pmDone && fetchDone && wsDone then
                         keepFiring <- false
                 flushAndCollectConsole() |> ignore
+                if traceLifecycle then eprintfn "[bridge-lifecycle] final process start"
                 Browser.NativeBridge.processMessages region handles |> ignore
+                if traceLifecycle then eprintfn "[bridge-lifecycle] final process done"
                 if System.Environment.GetEnvironmentVariable("JS_ASYNC_DEBUG") = "1" then
                     let postBridgeConsoleProbe = """
 try {
@@ -10939,18 +13177,24 @@ try {
                     let lifecycleProbe = """
 try {
   var __probe_parts = [];
+  var __ce_obj = null;
+  try { __ce_obj = (typeof window !== "undefined" && window && window.customElements) ? window.customElements : ((typeof globalThis !== "undefined" && globalThis) ? globalThis.customElements : null); } catch (_ceObjErr) { __ce_obj = null; }
   try { __probe_parts.push("readyState=" + (document ? document.readyState : "no-document")); } catch (e0) { __probe_parts.push("readyState=ERR:" + (e0 && e0.message ? e0.message : e0)); }
-  try { __probe_parts.push("ce=" + (typeof customElements)); } catch (e1) { __probe_parts.push("ce=ERR:" + (e1 && e1.message ? e1.message : e1)); }
-  try { __probe_parts.push("ceHasGet=" + (typeof customElements !== "undefined" ? typeof customElements.get : "no-ce")); } catch (e2) { __probe_parts.push("ceHasGet=ERR:" + (e2 && e2.message ? e2.message : e2)); }
-  try { __probe_parts.push("ytdAppCtor=" + (typeof customElements !== "undefined" && customElements.get ? typeof customElements.get("ytd-app") : "no-ce")); } catch (e3) { __probe_parts.push("ytdAppCtor=ERR:" + (e3 && e3.message ? e3.message : e3)); }
-  try { __probe_parts.push("ytdGridCtor=" + (typeof customElements !== "undefined" && customElements.get ? typeof customElements.get("ytd-rich-grid-renderer") : "no-ce")); } catch (e4) { __probe_parts.push("ytdGridCtor=ERR:" + (e4 && e4.message ? e4.message : e4)); }
-  try { __probe_parts.push("ceDefine=" + (typeof globalThis !== "undefined" ? globalThis.__ceDefineCount : "no-global")); } catch (e5) { __probe_parts.push("ceDefine=ERR:" + (e5 && e5.message ? e5.message : e5)); }
-  try { __probe_parts.push("ceUpgrade=" + (typeof globalThis !== "undefined" ? globalThis.__ceUpgradeCount : "no-global")); } catch (e6) { __probe_parts.push("ceUpgrade=ERR:" + (e6 && e6.message ? e6.message : e6)); }
-  try { __probe_parts.push("ceConnected=" + (typeof globalThis !== "undefined" ? globalThis.__ceConnectedCount : "no-global")); } catch (e7) { __probe_parts.push("ceConnected=ERR:" + (e7 && e7.message ? e7.message : e7)); }
+  try { __probe_parts.push("ce=" + (typeof __ce_obj)); } catch (e1) { __probe_parts.push("ce=ERR:" + (e1 && e1.message ? e1.message : e1)); }
+  try { __probe_parts.push("ceHasGet=" + (__ce_obj ? typeof __ce_obj.get : "no-ce")); } catch (e2) { __probe_parts.push("ceHasGet=ERR:" + (e2 && e2.message ? e2.message : e2)); }
+  try { __probe_parts.push("bareCE=" + (typeof customElements)); } catch (e2e) { __probe_parts.push("bareCE=ERR:" + (e2e && e2e.message ? e2e.message : e2e)); }
+  try { __probe_parts.push("ceSame=" + ((typeof window !== "undefined" && window && typeof globalThis !== "undefined" && globalThis) ? String(window.customElements === globalThis.customElements) : "na")); } catch (e2d) { __probe_parts.push("ceSame=ERR:" + (e2d && e2d.message ? e2d.message : e2d)); }
+  try { __probe_parts.push("ceDefineFn=" + (__ce_obj ? typeof __ce_obj.define : "no-ce")); } catch (e2b) { __probe_parts.push("ceDefineFn=ERR:" + (e2b && e2b.message ? e2b.message : e2b)); }
+  try { __probe_parts.push("polymer=" + (typeof Polymer)); } catch (e2f) { __probe_parts.push("polymer=ERR:" + (e2f && e2f.message ? e2f.message : e2f)); }
+  try { __probe_parts.push("renderStatus=" + (typeof Polymer !== "undefined" && Polymer ? typeof Polymer.RenderStatus : "no-polymer")); } catch (e2g) { __probe_parts.push("renderStatus=ERR:" + (e2g && e2g.message ? e2g.message : e2g)); }
+  try { var __app = document && document.querySelector ? document.querySelector("ytd-app") : null; __probe_parts.push("appDisable=" + (__app && __app.getAttribute ? __app.getAttribute("disable-upgrade") : "no-app")); } catch (e2h) { __probe_parts.push("appDisable=ERR:" + (e2h && e2h.message ? e2h.message : e2h)); }
+  try { __probe_parts.push("ytdAppCtor=" + (__ce_obj && __ce_obj.get ? typeof __ce_obj.get("ytd-app") : "no-ce")); } catch (e3) { __probe_parts.push("ytdAppCtor=ERR:" + (e3 && e3.message ? e3.message : e3)); }
+  try { __probe_parts.push("ytdGridCtor=" + (__ce_obj && __ce_obj.get ? typeof __ce_obj.get("ytd-rich-grid-renderer") : "no-ce")); } catch (e4) { __probe_parts.push("ytdGridCtor=ERR:" + (e4 && e4.message ? e4.message : e4)); }
   var probe = __probe_parts.join(" ");
   if (document && document.body && document.body.setAttribute) {
     document.body.setAttribute("data-yt-lifecycle-probe", probe);
   }
+  try { console.log("[yt-ce-probe] " + probe); } catch (_probe_log_err) {}
 } catch (e) {
   try {
     if (document && document.body && document.body.setAttribute) {
@@ -10981,7 +13225,8 @@ try {
   console.log("[yt-probe-6] tdv=" + (typeof document.defaultView));
   console.log("[yt-probe-7] tb=" + (document.body ? typeof document.body : "no-body"));
   console.log("[yt-probe-8] tsa=" + (document.body && document.body.setAttribute ? typeof document.body.setAttribute : "no-body"));
-  console.log("[yt-probe-9] tce=" + (typeof customElements) +
+  var __ce_obj2 = (typeof window !== "undefined" && window && window.customElements) ? window.customElements : ((typeof globalThis !== "undefined" && globalThis) ? globalThis.customElements : undefined);
+  console.log("[yt-probe-9] tce=" + (typeof __ce_obj2) +
               " twce=" + (typeof window !== "undefined" ? typeof window.customElements : "no-window") +
               " tgce=" + (typeof globalThis !== "undefined" ? typeof globalThis.customElements : "no-global") +
               " tcestage=" + (typeof __bridge_ce_stage !== "undefined" ? __bridge_ce_stage : "no-ce-stage") +

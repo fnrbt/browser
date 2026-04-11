@@ -28,6 +28,221 @@
       });
     })();
   </script>
+  <script>
+    // Temporary baseline bring-up shim:
+    // declare legacy event constructors at top level so later scripts resolve
+    // bare globals like `Event` reliably on runtime-exec.
+    var Event = window.Event = globalThis.Event = function Event(type, init) {
+      init = init || {};
+      this.type = type || '';
+      this.bubbles = !!init.bubbles;
+      this.cancelable = !!init.cancelable;
+      this.defaultPrevented = false;
+      this.detail = init.detail === undefined ? null : init.detail;
+      this.preventDefault = function() {
+        if (this.cancelable) this.defaultPrevented = true;
+      };
+      this.stopPropagation = function() {};
+      this.stopImmediatePropagation = function() {};
+      return this;
+    };
+    var CustomEvent = window.CustomEvent = globalThis.CustomEvent = function CustomEvent(type, init) {
+      init = init || {};
+      Event.call(this, type, init);
+      this.detail = init.detail === undefined ? null : init.detail;
+      return this;
+    };
+    CustomEvent.prototype = Event.prototype;
+    var MouseEvent = window.MouseEvent = globalThis.MouseEvent = function MouseEvent(type, init) {
+      init = init || {};
+      Event.call(this, type, init);
+      this.view = init.view || window;
+      this.detail = init.detail || 0;
+      this.button = init.button || 0;
+      this.relatedTarget = init.relatedTarget || null;
+      return this;
+    };
+    MouseEvent.prototype = Event.prototype;
+    var KeyboardEvent = window.KeyboardEvent = globalThis.KeyboardEvent = function KeyboardEvent(type, init) {
+      init = init || {};
+      Event.call(this, type, init);
+      this.key = init.key || '';
+      this.code = init.code || '';
+      this.keyCode = init.keyCode || 0;
+      this.which = init.which || this.keyCode;
+      return this;
+    };
+    KeyboardEvent.prototype = Event.prototype;
+  </script>
+  <script>
+    var __wcCreateLegacyEvent = function(kind) {
+      return {
+        kind: kind || '',
+        type: '',
+        bubbles: false,
+        cancelable: false,
+        defaultPrevented: false,
+        detail: null,
+        preventDefault: function() {
+          if (this.cancelable) this.defaultPrevented = true;
+        },
+        stopPropagation: function() {},
+        stopImmediatePropagation: function() {},
+        initEvent: function(type, bubbles, cancelable) {
+          this.type = type || '';
+          this.bubbles = !!bubbles;
+          this.cancelable = !!cancelable;
+        },
+        initCustomEvent: function(type, bubbles, cancelable, detail) {
+          this.initEvent(type, bubbles, cancelable);
+          this.detail = detail === undefined ? null : detail;
+        },
+        initMouseEvent: function(type, bubbles, cancelable, view, detail, screenX, screenY, clientX, clientY, ctrlKey, altKey, shiftKey, metaKey, button, relatedTarget) {
+          this.initEvent(type, bubbles, cancelable);
+          this.detail = detail || 0;
+          this.view = view || window;
+          this.button = button || 0;
+          this.relatedTarget = relatedTarget || null;
+        }
+      };
+    };
+  </script>
+  <script>
+    (function() {
+      // Temporary baseline bring-up shim:
+      // bridge-prelude-defined observer/custom-element constructors are still
+      // surfacing as non-callable objects on the runtime-exec page path.
+      // Temporary baseline bring-up shim:
+      // force the page-visible legacy createEvent surface onto plain JS
+      // functions because the bridge-prelude path is still drifting on the
+      // runtime-exec page object during webcomponents bootstrap.
+      try {
+        Object.defineProperty(document, 'createEvent', {
+          value: __wcCreateLegacyEvent,
+          configurable: true,
+          writable: true
+        });
+      } catch (_wcCreateEventDefineErr) {
+        document.createEvent = __wcCreateLegacyEvent;
+      }
+      if (typeof Document === 'function' && Document.prototype) {
+        try {
+          Object.defineProperty(Document.prototype, 'createEvent', {
+            value: __wcCreateLegacyEvent,
+            configurable: true,
+            writable: true
+          });
+        } catch (_wcCreateEventProtoDefineErr) {
+          Document.prototype.createEvent = __wcCreateLegacyEvent;
+        }
+      }
+      if (typeof Event !== 'function') {
+        window.Event = globalThis.Event = function Event(type, init) {
+          init = init || {};
+          this.type = type || '';
+          this.bubbles = !!init.bubbles;
+          this.cancelable = !!init.cancelable;
+          this.defaultPrevented = false;
+          this.eventPhase = 0;
+          this.target = null;
+          this.currentTarget = null;
+          this.isTrusted = !!init.isTrusted;
+          this.preventDefault = function() {
+            if (this.cancelable) this.defaultPrevented = true;
+          };
+          this.stopPropagation = function() {};
+          this.stopImmediatePropagation = function() {};
+        };
+      }
+      if (typeof CustomEvent !== 'function') {
+        window.CustomEvent = globalThis.CustomEvent = function CustomEvent(type, init) {
+          init = init || {};
+          Event.call(this, type, init);
+          this.detail = init.detail === undefined ? null : init.detail;
+        };
+        window.CustomEvent.prototype = window.Event && window.Event.prototype || {};
+      }
+      if (typeof MouseEvent !== 'function') {
+        window.MouseEvent = globalThis.MouseEvent = function MouseEvent(type, init) {
+          init = init || {};
+          Event.call(this, type, init);
+          this.view = init.view || window;
+          this.detail = init.detail || 0;
+          this.screenX = init.screenX || 0;
+          this.screenY = init.screenY || 0;
+          this.clientX = init.clientX || 0;
+          this.clientY = init.clientY || 0;
+          this.ctrlKey = !!init.ctrlKey;
+          this.altKey = !!init.altKey;
+          this.shiftKey = !!init.shiftKey;
+          this.metaKey = !!init.metaKey;
+          this.button = init.button || 0;
+          this.relatedTarget = init.relatedTarget || null;
+        };
+      }
+      if (typeof KeyboardEvent !== 'function') {
+        window.KeyboardEvent = globalThis.KeyboardEvent = function KeyboardEvent(type, init) {
+          init = init || {};
+          Event.call(this, type, init);
+          this.key = init.key || '';
+          this.code = init.code || '';
+          this.keyCode = init.keyCode || 0;
+          this.which = init.which || this.keyCode;
+        };
+      }
+      if (typeof MutationObserver !== 'function') {
+        window.MutationObserver = globalThis.MutationObserver = function MutationObserver(callback) {
+          this._cb = callback;
+          this.observe = function() {};
+          this.disconnect = function() {};
+          this.takeRecords = function() { return []; };
+        };
+      }
+      if (typeof CustomElementRegistry !== 'function') {
+        window.CustomElementRegistry = globalThis.CustomElementRegistry = function CustomElementRegistry() {};
+      }
+      if (typeof ResizeObserver !== 'function') {
+        window.ResizeObserver = globalThis.ResizeObserver = function ResizeObserver(callback) {
+          this.observe = function() {};
+          this.unobserve = function() {};
+          this.disconnect = function() {};
+        };
+      }
+      if (typeof IntersectionObserver !== 'function') {
+        window.IntersectionObserver = globalThis.IntersectionObserver = function IntersectionObserver(callback, options) {
+          this.root = options && options.root || null;
+          this.rootMargin = options && options.rootMargin || '0px';
+          this.thresholds = options && options.threshold || [0];
+          this.observe = function() {};
+          this.unobserve = function() {};
+          this.disconnect = function() {};
+          this.takeRecords = function() { return []; };
+        };
+      }
+    })();
+  </script>
+  <script>
+    (function() {
+      try {
+        var direct = __wcCreateLegacyEvent('Event');
+        var sameFn = document.createEvent === __wcCreateLegacyEvent;
+        var probe = document.createEvent('Event');
+        console.log(
+          'wc-probe:createEvent:' +
+          typeof Event + ':' +
+          typeof window.Event + ':' +
+          typeof document.createEvent + ':' +
+          sameFn + ':' +
+          typeof direct + ':' +
+          (direct && typeof direct.initEvent) + ':' +
+          typeof probe + ':' +
+          (probe && typeof probe.initEvent)
+        );
+      } catch (e) {
+        console.log('wc-probe:createEvent:err:' + (e && e.message ? e.message : e));
+      }
+    })();
+  </script>
   <script src="webcomponents-youtube.js"></script>
 </body>
 </html>

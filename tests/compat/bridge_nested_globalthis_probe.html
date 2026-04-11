@@ -1,0 +1,17 @@
+<!doctype html>
+<html>
+  <body>
+    <script>
+      try {
+        console.log("probe:top", typeof globalThis.bridgeProtoForTag);
+        function callProto(tag) {
+          return globalThis.bridgeProtoForTag(tag);
+        }
+        var r = callProto("div");
+        console.log("probe:nested", typeof r, typeof (r && r.querySelector));
+      } catch (e) {
+        console.log("probe:err", e && e.name, e && (e.message || ("" + e)));
+      }
+    </script>
+  </body>
+</html>

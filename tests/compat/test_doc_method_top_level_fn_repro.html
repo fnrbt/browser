@@ -1,0 +1,29 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Document Method Top-Level Function Repro</title>
+</head>
+<body>
+  <script>
+    function mk(kind) {
+      return {
+        kind: kind || '',
+        initEvent: function() {}
+      };
+    }
+    document.createEvent = mk;
+  </script>
+  <script>
+    var direct = mk('Event');
+    var viaDoc = document.createEvent('Event');
+    throw new Error(
+      'same=' + (document.createEvent === mk) +
+      ',direct=' + typeof direct +
+      ',directInit=' + (direct && typeof direct.initEvent) +
+      ',via=' + typeof viaDoc +
+      ',viaInit=' + (viaDoc && typeof viaDoc.initEvent)
+    );
+  </script>
+</body>
+</html>

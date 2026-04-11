@@ -1,0 +1,30 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Document createEvent IIFE Repro</title>
+</head>
+<body>
+  <script>
+    (function() {
+      function createLegacyEvent(kind) {
+        return {
+          type: '',
+          initEvent: function() {},
+          kind: kind || ''
+        };
+      }
+      document.createEvent = createLegacyEvent;
+    })();
+  </script>
+  <script>
+    var ua = document.createEvent('Event');
+    throw new Error(
+      'ua=' + typeof ua +
+      ',init=' + (ua && typeof ua.initEvent) +
+      ',kind=' + (ua && ua.kind) +
+      ',ce=' + typeof document.createEvent
+    );
+  </script>
+</body>
+</html>

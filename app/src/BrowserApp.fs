@@ -2860,20 +2860,23 @@ let run (argv: string array) =
                     pendingNavigate <- None
                     performNavigate nextUrl
                 | None -> ()
-                // Sweep async completions into ring, run __tick() to dispatch
+                // Sweep async completions into ring and always tick JS async queues.
+                // Promise/microtask-driven bootstraps (e.g. YouTube) can progress even when
+                // no host async completions were swept this frame.
                 let mutable asyncChanged = false
                 if BrowserDomBridge.sweepAsyncToRing() then
                     asyncChanged <- true
+                BrowserDomBridge.runTick()
+                let tab = getActiveTab state
+                tab.ContentDirty <- true
+                match tab.PageJsBridge with
+                | Some bridge ->
+                    try Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore with _ -> ()
+                | None -> ()
+                syncDevTools state
+                if tab.ContentDirty then updateContent state width height
                 if asyncChanged then
-                    BrowserDomBridge.runTick()
                     BrowserDomBridge.flushAndCollectConsole() |> ignore
-                    let tab = getActiveTab state
-                    tab.ContentDirty <- true
-                    match tab.PageJsBridge with
-                    | Some bridge ->
-                        try Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore with _ -> ()
-                    | None -> ()
-                    syncDevTools state
                     if tab.ContentDirty then updateContent state width height
                 Threading.Thread.Sleep(10)
         else
@@ -2891,16 +2894,17 @@ let run (argv: string array) =
             if waitMs > 0 then
                 let sw = System.Diagnostics.Stopwatch.StartNew()
                 while sw.ElapsedMilliseconds < int64 waitMs do
+                    let tab = getActiveTab state
                     if BrowserDomBridge.sweepAsyncToRing() then
-                        BrowserDomBridge.runTick()
-                        BrowserDomBridge.flushAndCollectConsole() |> ignore
-                        let tab = getActiveTab state
                         tab.ContentDirty <- true
-                        match tab.PageJsBridge with
-                        | Some bridge ->
-                            try Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore with _ -> ()
-                        | None -> ()
-                        if tab.ContentDirty then updateContent state width height
+                    BrowserDomBridge.runTick()
+                    BrowserDomBridge.flushAndCollectConsole() |> ignore
+                    tab.ContentDirty <- true
+                    match tab.PageJsBridge with
+                    | Some bridge ->
+                        try Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore with _ -> ()
+                    | None -> ()
+                    if tab.ContentDirty then updateContent state width height
                     Threading.Thread.Sleep(10)
 
             if asyncDebugEnabled then

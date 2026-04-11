@@ -1,0 +1,26 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>Document createEvent Repro</title>
+</head>
+<body>
+  <script>
+    document.createEvent = function(kind) {
+      return {
+        kind: kind || '',
+        initEvent: function() {}
+      };
+    };
+  </script>
+  <script>
+    var ua = document.createEvent('Event');
+    throw new Error(
+      'ua=' + typeof ua +
+      ',init=' + (ua && typeof ua.initEvent) +
+      ',kind=' + (ua && ua.kind) +
+      ',ce=' + typeof document.createEvent
+    );
+  </script>
+</body>
+</html>

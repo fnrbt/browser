@@ -317,6 +317,11 @@ let mutable proxyConfig : (string * string * int) option = None
 
 let private createHttpClient () =
     let handler = new HttpClientHandler()
+    handler.MaxConnectionsPerServer <- 8
+    handler.AutomaticDecompression <-
+        Net.DecompressionMethods.GZip |||
+        Net.DecompressionMethods.Deflate |||
+        Net.DecompressionMethods.Brotli
     match proxyConfig with
     | Some (ptype, host, port) ->
         let proxyUrl = sprintf "%s://%s:%d" ptype host port

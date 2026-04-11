@@ -1,0 +1,44 @@
+<!doctype html>
+<html>
+  <body>
+    <script>
+      console.log("typeof-doc", typeof document);
+      console.log("typeof-doc-qs", typeof document.querySelector);
+      console.log("own-doc-qs", Object.prototype.hasOwnProperty.call(document, "querySelector"));
+      console.log("proto-doc", typeof Object.getPrototypeOf(document));
+      var proto = Object.getPrototypeOf(document);
+      var protoBodyDesc = proto ? Object.getOwnPropertyDescriptor(proto, "body") : null;
+      console.log("proto-qs", proto ? typeof proto.querySelector : "no-proto");
+      console.log("proto-name", proto && proto.constructor ? proto.constructor.name : "no-ctor");
+      console.log("proto-body-get", protoBodyDesc ? typeof protoBodyDesc.get : "none");
+      console.log("proto-body-val", protoBodyDesc ? typeof protoBodyDesc.value : "none");
+      console.log("body", document.body ? "yes" : "no");
+      var bodyDesc = Object.getOwnPropertyDescriptor(document, "body");
+      console.log("body-desc-get", bodyDesc ? typeof bodyDesc.get : "none");
+      console.log("body-desc-val", bodyDesc ? typeof bodyDesc.value : "none");
+      console.log("body-qs", document.body ? typeof document.body.querySelector : "none");
+      console.log("body-getTagName", document.body ? typeof document.body.getTagName : "none");
+      console.log("body-tagName", document.body ? document.body.tagName : "none");
+      console.log("body-nodeName", document.body ? document.body.nodeName : "none");
+      var b0 = document.body ? Object.getPrototypeOf(document.body) : null;
+      var b1 = b0 ? Object.getPrototypeOf(b0) : null;
+      var b2 = b1 ? Object.getPrototypeOf(b1) : null;
+      console.log("body-p0-qs", b0 ? typeof b0.querySelector : "none");
+      console.log("body-p1-qs", b1 ? typeof b1.querySelector : "none");
+      console.log("body-p2-qs", b2 ? typeof b2.querySelector : "none");
+      var b = document.body;
+      if (b) {
+        b.__probeOwn = 123;
+        console.log("body-own-set", b.__probeOwn);
+        console.log("body-stable", document.body === b);
+      console.log("body-own-reread", document.body.__probeOwn);
+      console.log("body-h", typeof b.__h, b.__h);
+      console.log("body-getter-mark", b.__bodyGetterMark);
+      console.log("HTMLBody-p-qs", typeof HTMLBodyElement.prototype.querySelector);
+      console.log("HTMLElement-p-qs", typeof HTMLElement.prototype.querySelector);
+      console.log("Element-p-qs", typeof Element.prototype.querySelector);
+      console.log("Node-p-nodeName", typeof Object.getOwnPropertyDescriptor(Node.prototype, "nodeName"));
+      }
+    </script>
+  </body>
+</html>
