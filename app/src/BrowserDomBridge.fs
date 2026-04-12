@@ -10524,7 +10524,29 @@ function __TypedArray(source) {{
   }};
   this.subarray = this.slice;
 }}
-__TypedArray.from = function(arr) {{ return new __TypedArray(arr); }};
+__TypedArray.from = function(arr) {{
+  // Temporary baseline bring-up robustness: materialize constructor/length
+  // reads into locals before branching so bridge typed-array copies do not
+  // re-enter the pathological property-read path on exotic array-likes.
+  var arrLenType = "undefined";
+  var arrLenValue = 0;
+  var arrCtorIsTyped = false;
+  if (arr !== null && arr !== undefined) try {{
+    arrLenValue = arr.length;
+    arrLenType = typeof arrLenValue;
+    arrCtorIsTyped = arr.constructor === __TypedArray;
+  }} catch (_e) {{}}
+  if (arrCtorIsTyped) {{
+    var copyLen = arrLenValue >>> 0;
+    var copyOut = new __TypedArray(copyLen);
+    for (var copyI = 0; copyI < copyLen; copyI++) __bridgeTypedArrayWrite(copyOut, copyI, __bridgeTypedArrayAt(arr, copyI));
+    return copyOut;
+  }}
+  var len = arrLenType === "number" ? arrLenValue >>> 0 : 0;
+  var out = new __TypedArray(len);
+  for (var i = 0; i < len; i++) __bridgeTypedArrayWrite(out, i, arr[i]);
+  return out;
+}};
 var Uint8Array = __TypedArray;
 var Int8Array = __TypedArray;
 var Uint16Array = __TypedArray;
@@ -12402,43 +12424,18 @@ try {
     return v;
   }
   function __TypedArray(source) {
-    var self = [];
-    self.__proto__ = __TypedArray.prototype;
-    self.set = function(arr, off) {
-      if (off === undefined) off = 0;
-      var i = 0;
-      while (arr && i < arr.length) {
-        __bridgeTypedArrayWrite(self, off + i, arr[i]);
-        i = i + 1;
-      }
-      return undefined;
-    };
-    self.slice = function(start, end) {
-      var len = self.length >>> 0;
-      if (start === undefined) start = 0;
-      if (end === undefined) end = len;
-      if (start < 0) start = len + start;
-      if (end < 0) end = len + end;
-      if (start < 0) start = 0;
-      if (end > len) end = len;
-      var out = new __TypedArray(end - start);
-      var i = start;
-      while (i < end) { __bridgeTypedArrayWrite(out, i - start, __bridgeTypedArrayAt(self, i)); i = i + 1; }
-      return out;
-    };
-    self.subarray = function(start, end) { return self.slice(start, end); };
-    self.constructor = __TypedArray;
-    self.buffer = source instanceof ArrayBuffer ? source : new ArrayBuffer(typeof source === 'number' ? source : ((source && source.length) || 0));
-    self.length = self.buffer.byteLength;
-    self.byteLength = self.length;
-    self.byteOffset = 0;
+    this.constructor = __TypedArray;
+    this.buffer = source instanceof ArrayBuffer ? source : new ArrayBuffer(typeof source === 'number' ? source : ((source && source.length) || 0));
+    this.length = this.buffer.byteLength;
+    this.byteLength = this.length;
+    this.byteOffset = 0;
     var i = 0;
     if (typeof source === 'number') {
-      while (i < source) { __bridgeTypedArrayWrite(self, i, 0); i = i + 1; }
+      while (i < source) { __bridgeTypedArrayWrite(this, i, 0); i = i + 1; }
     } else if (source && typeof source.length === 'number') {
-      while (i < source.length) { __bridgeTypedArrayWrite(self, i, source[i]); i = i + 1; }
+      while (i < source.length) { __bridgeTypedArrayWrite(this, i, source[i]); i = i + 1; }
     }
-    return self;
+    return this;
   }
   __TypedArray.prototype.slice = function(start, end) {
     var len = this.length >>> 0;
@@ -12463,7 +12460,20 @@ try {
     return undefined;
   };
   __TypedArray.prototype.subarray = function(start, end) { return this.slice(start, end); };
-  __TypedArray.from = function(arr) { return new __TypedArray(arr); };
+  function __bridgeTypedArrayFrom(arr) {
+    // Keep bridge typed-array construction on the simplest shared path.
+    // Avoid constructor/type probing here; direct baseline currently pays for
+    // those named reads on exotic array-likes and typed-array shims.
+    var len = 0;
+    if (arr !== null && arr !== undefined) {
+      var rawLen = arr.length;
+      if (typeof rawLen === 'number') len = rawLen >>> 0;
+    }
+    var out = new __TypedArray(len);
+    for (var i = 0; i < len; i++) __bridgeTypedArrayWrite(out, i, arr === null || arr === undefined ? 0 : arr[i]);
+    return out;
+  }
+  __TypedArray.from = __bridgeTypedArrayFrom;
   var Uint8Array = __TypedArray;
   var Int8Array = __TypedArray;
   var Uint16Array = __TypedArray;
@@ -12487,6 +12497,7 @@ try {
   window.Uint8ClampedArray = Uint8ClampedArray;
   window.__bridgeTypedArrayProto = __bridgeTypedArrayProto;
   window.__bridgeArrayBufferProto = __bridgeArrayBufferProto;
+  window.__bridgeTypedArrayFrom = __bridgeTypedArrayFrom;
   if (typeof globalThis !== 'undefined') {
     globalThis.ArrayBuffer = ArrayBuffer;
     globalThis.Uint8Array = Uint8Array;
@@ -12500,6 +12511,7 @@ try {
     globalThis.Uint8ClampedArray = Uint8ClampedArray;
     globalThis.__bridgeTypedArrayProto = __bridgeTypedArrayProto;
     globalThis.__bridgeArrayBufferProto = __bridgeArrayBufferProto;
+    globalThis.__bridgeTypedArrayFrom = __bridgeTypedArrayFrom;
   }
   if (typeof $bc_register_global === 'function') {
     $bc_register_global('ArrayBuffer', ArrayBuffer);
@@ -12514,6 +12526,7 @@ try {
     $bc_register_global('Uint8ClampedArray', Uint8ClampedArray);
     $bc_register_global('__bridgeTypedArrayProto', __bridgeTypedArrayProto);
     $bc_register_global('__bridgeArrayBufferProto', __bridgeArrayBufferProto);
+    $bc_register_global('__bridgeTypedArrayFrom', __bridgeTypedArrayFrom);
   }
   return 0;
 })()
