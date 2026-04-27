@@ -104,7 +104,7 @@ type TabState = {
 
 let private createTabState () : TabState = {
     DomRoot = None
-    Stylesheet = Browser.CssParser.parse ""
+    Stylesheet = Browser.StyleService.parseStylesheet ""
     LayoutRoot = None
     LayoutCache = Map.empty
     ContentCmds = []
@@ -484,36 +484,6 @@ let private animClock = System.Diagnostics.Stopwatch.StartNew()
 // Helpers
 // =============================================================================
 
-/// Resolve @import url("...") directives by fetching and inlining the imported CSS.
-/// Returns CSS with @import lines replaced by fetched content. Max 3 levels of nesting.
-/// Skips imports with media queries requiring dark mode or high contrast.
-let rec private resolveImports (cssText: string) (baseUrl: string) (depth: int) : string =
-    if depth > 3 then cssText
-    else
-        let importRe = System.Text.RegularExpressions.Regex("""@import\s+url\(["']?([^"')]+)["']?\)([^;]*);""")
-        let mutable result = cssText
-        let mutable m = importRe.Match(result)
-        while m.Success do
-            let url = m.Groups.[1].Value.Trim()
-            let mediaQuery = m.Groups.[2].Value.Trim().ToLower()
-            // Skip imports with dark-mode or high-contrast media queries
-            let shouldSkip =
-                mediaQuery.Contains("prefers-color-scheme: dark") ||
-                mediaQuery.Contains("prefers-contrast: more")
-            let imported =
-                if shouldSkip then ""
-                else
-                    let resolvedUrl =
-                        if Browser.UrlResolver.isAbsoluteUrl url then url
-                        else Browser.UrlResolver.resolve baseUrl url
-                    try
-                        let css = Browser.HttpFetch.fetchString resolvedUrl
-                        resolveImports css resolvedUrl (depth + 1)
-                    with _ -> ""
-            result <- result.Substring(0, m.Index) + imported + result.Substring(m.Index + m.Length)
-            m <- importRe.Match(result, m.Index + imported.Length)
-        result
-
 /// Extract <title> text from HTML string, fallback to URL
 let private pageTitle (html: string) (url: string) : string =
     let lower = html.AsSpan()
@@ -555,53 +525,14 @@ let private pageTitle (html: string) (url: string) : string =
 // Content pipeline (parse, layout, paint)
 // =============================================================================
 
-let private defaultCss = Browser.UserAgentCss.css
-
-/// Walk MutableDom tree rewriting relative URLs to absolute
-let resolveUrls (baseUrl: string) (node: Browser.MutableDom.DomNode) =
-    let rec walk (n: Browser.MutableDom.DomNode) =
-        match n.kind with
-        | Browser.MutableDom.ElementNode(tag, attrs, styles, listeners) ->
-            let mutable changed = false
-            let mutable newAttrs = attrs
-            if tag = "img" then
-                match Map.tryFind "src" attrs with
-                | Some src when not (Browser.UrlResolver.isAbsoluteUrl src) ->
-                    newAttrs <- Map.add "src" (Browser.UrlResolver.resolve baseUrl src) newAttrs
-                    changed <- true
-                | _ -> ()
-            if tag = "a" then
-                match Map.tryFind "href" attrs with
-                | Some href when not (Browser.UrlResolver.isAbsoluteUrl href) && not (href.StartsWith("#")) ->
-                    newAttrs <- Map.add "href" (Browser.UrlResolver.resolve baseUrl href) newAttrs
-                    changed <- true
-                | _ -> ()
-            if changed then
-                n.kind <- Browser.MutableDom.ElementNode(tag, newAttrs, styles, listeners)
-            for child in n.children do
-                walk child
-        | _ -> ()
-    walk node
-
-/// Resolve relative url() references in CSS text against a base URL
-let private resolveCssUrls (cssBaseUrl: string) (cssText: string) : string =
-    if cssBaseUrl = "" then cssText
-    else
-        let re = System.Text.RegularExpressions.Regex("""url\(\s*["']?([^"')]+)["']?\s*\)""")
-        re.Replace(cssText, fun m ->
-            let url = m.Groups.[1].Value.Trim()
-            if Browser.UrlResolver.isAbsoluteUrl url || url.StartsWith("data:") then
-                m.Value
-            else
-                let resolved = Browser.UrlResolver.resolve cssBaseUrl url
-                sprintf "url(\"%s\")" resolved)
+let private defaultCss = Browser.StyleService.userAgentCss
 
 /// Check whether a resource fetch should proceed (adblock filtering)
 let private shouldFetchResource (state: BrowserState) (url: string) (pageUrl: string) (tag: string) : bool =
     match state.Adblock with
     | Some ab when ab.Enabled ->
-        let rt = Browser.AdblockEngine.inferResourceType url tag
-        not (Browser.AdblockEngine.shouldBlock ab url pageUrl rt)
+        let rt = Browser.AdblockService.inferResourceType url tag
+        not (Browser.AdblockService.shouldBlock ab url pageUrl rt)
     | _ -> true
 
 /// Module-level adblock ref for ImageLoader access
@@ -627,62 +558,62 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                 | BrowserDomBridge.InlineModule code -> Some (code, true, baseUrl)
                 | BrowserDomBridge.ExternalScript url ->
                     let resolved =
-                        if Browser.UrlResolver.isAbsoluteUrl url then url
-                        else Browser.UrlResolver.resolve baseUrl url
+                        if Browser.UrlService.isAbsoluteUrl url then url
+                        else Browser.UrlService.resolve baseUrl url
                     if not (shouldFetchResource state resolved baseUrl "script") then
                         eprintfn "[adblock] Blocked script: %s" resolved
                         None
                     else
                     try
-                        Some (Browser.HttpFetch.fetchString resolved, false, resolved)
+                        Some (Browser.NetworkService.fetchString resolved, false, resolved)
                     with ex ->
                         eprintfn "[script] Failed to fetch %s: %s" resolved ex.Message
                         None
                 | BrowserDomBridge.ExternalModule url ->
                     let resolved =
-                        if Browser.UrlResolver.isAbsoluteUrl url then url
-                        else Browser.UrlResolver.resolve baseUrl url
+                        if Browser.UrlService.isAbsoluteUrl url then url
+                        else Browser.UrlService.resolve baseUrl url
                     if not (shouldFetchResource state resolved baseUrl "script") then
                         eprintfn "[adblock] Blocked module: %s" resolved
                         None
                     else
                     try
-                        Some (Browser.HttpFetch.fetchString resolved, true, resolved)
+                        Some (Browser.NetworkService.fetchString resolved, true, resolved)
                     with ex ->
                         eprintfn "[script] Failed to fetch module %s: %s" resolved ex.Message
                         None)
         if System.Environment.GetEnvironmentVariable("JS_BRIDGE_DEBUG") = "1" then
             eprintfn "[js-bridge] scripts found: %d (from %d entries)" scripts.Length scriptEntries.Length
-        let dom = Browser.HtmlParser.parse html
-        let factory = Browser.MutableDom.createFactory()
-        let mutableRoot = Browser.MutableDom.fromDomNode factory dom
+        let dom = Browser.DomService.parseHtml html
+        let factory = Browser.MutableDomService.createFactory()
+        let mutableRoot = Browser.MutableDomService.fromDomNode factory dom
 
         // Resolve relative URLs in the DOM
         if baseUrl <> "" then
-            resolveUrls baseUrl mutableRoot
+            Browser.PageResourceService.resolveDomUrls baseUrl mutableRoot
 
         // Inline CSS from <style> elements (resolve url() against page URL)
         let inlineCss =
-            Browser.IframeLoader.extractStyleText dom |> String.concat "\n"
-            |> resolveCssUrls baseUrl
+            Browser.ResourceDomService.extractStyleText dom |> String.concat "\n"
+            |> Browser.PageResourceService.resolveCssUrls baseUrl
 
         // External CSS from <link rel="stylesheet">
-        let linkedHrefs = Browser.IframeLoader.extractLinkedStylesheets dom
+        let linkedHrefs = Browser.ResourceDomService.extractLinkedStylesheets dom
         let externalCss =
             linkedHrefs
             |> List.map (fun href ->
                 let resolvedHref =
-                    if Browser.UrlResolver.isAbsoluteUrl href then href
-                    else Browser.UrlResolver.resolve baseUrl href
+                    if Browser.UrlService.isAbsoluteUrl href then href
+                    else Browser.UrlService.resolve baseUrl href
                 if not (shouldFetchResource state resolvedHref baseUrl "link") then
                     eprintfn "[adblock] Blocked stylesheet: %s" resolvedHref
                     ""
                 else
                 try
-                    let css = Browser.HttpFetch.fetchString resolvedHref
-                    let css = resolveImports css resolvedHref 0
+                    let css = Browser.NetworkService.fetchString resolvedHref
+                    let css = Browser.PageResourceService.inlineCssImports Browser.NetworkService.fetchString css resolvedHref
                     // Resolve relative url() in CSS against the stylesheet's URL
-                    resolveCssUrls resolvedHref css
+                    Browser.PageResourceService.resolveCssUrls resolvedHref css
                 with ex ->
                     eprintfn "[css] Failed to fetch stylesheet %s: %s" resolvedHref ex.Message
                     "")
@@ -693,7 +624,7 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
             match state.Adblock with
             | Some ab when ab.Enabled ->
                 let domain = try System.Uri(baseUrl).Host with _ -> ""
-                let cosmeticRules = Browser.AdblockEngine.cosmeticStylesheet ab domain
+                let cosmeticRules = Browser.AdblockService.cosmeticStylesheet ab domain
                 if cosmeticRules.IsEmpty then "" else
                     // cosmeticStylesheet returns parsed rules; extract as CSS text
                     ""  // Cosmetic rules are already parsed, will be merged below
@@ -702,22 +633,22 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
         // Cascade: default < external < inline
         let combinedCss = defaultCss + "\n" + externalCss + "\n" + inlineCss + "\n" + cosmeticCss
         tab.CurrentCss <- externalCss + "\n" + inlineCss
-        let stylesheet = Browser.CssParser.parse combinedCss
+        let stylesheet = Browser.StyleService.parseStylesheet combinedCss
 
         // Process @import rules: fetch external CSS and prepend to stylesheet
         let stylesheet =
-            let imports = Browser.Cascade.extractImports stylesheet
+            let imports = Browser.StyleService.extractImports stylesheet
             if imports.IsEmpty then stylesheet
             else
                 let importedRules =
                     imports |> List.collect (fun (url, _mediaQuery) ->
                         let resolved =
-                            if Browser.UrlResolver.isAbsoluteUrl url then url
-                            else Browser.UrlResolver.resolve baseUrl url
+                            if Browser.UrlService.isAbsoluteUrl url then url
+                            else Browser.UrlService.resolve baseUrl url
                         try
-                            let importedCss = Browser.HttpFetch.fetchString resolved
-                            let importedCss = resolveCssUrls resolved importedCss
-                            Browser.CssParser.parse importedCss
+                            let importedCss = Browser.NetworkService.fetchString resolved
+                            let importedCss = Browser.PageResourceService.resolveCssUrls resolved importedCss
+                            Browser.StyleService.parseStylesheet importedCss
                         with _ -> [])
                 // @import rules should come before other rules (per CSS spec)
                 let nonImportRules = stylesheet |> List.filter (function Browser.CssParser.ImportRule _ -> false | _ -> true)
@@ -728,31 +659,31 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
             match state.Adblock with
             | Some ab when ab.Enabled ->
                 let domain = try System.Uri(baseUrl).Host with _ -> ""
-                let cosmeticRules = Browser.AdblockEngine.cosmeticStylesheet ab domain
+                let cosmeticRules = Browser.AdblockService.cosmeticStylesheet ab domain
                 stylesheet @ cosmeticRules
             | _ -> stylesheet
 
         // Update adblock ref for image loader
         adblockRef <- state.Adblock
         currentPageUrl <- baseUrl
-        Browser.ImageLoader.imageFilter <-
+        Browser.ImageService.setImageFilter (
             match state.Adblock with
             | Some ab when ab.Enabled ->
                 Some (fun imgUrl ->
-                    let rt = Browser.AdblockEngine.inferResourceType imgUrl "img"
-                    not (Browser.AdblockEngine.shouldBlock ab imgUrl baseUrl rt))
-            | _ -> None
+                    let rt = Browser.AdblockService.inferResourceType imgUrl "img"
+                    not (Browser.AdblockService.shouldBlock ab imgUrl baseUrl rt))
+            | _ -> None)
 
         // Load @font-face web fonts
-        let fontFaces = Browser.Cascade.extractFontFaces stylesheet
+        let fontFaces = Browser.StyleService.extractFontFaces stylesheet
         for ff in fontFaces do
-            match Browser.Cascade.extractFontUrl ff.Src with
+            match Browser.StyleService.extractFontUrl ff.Src with
             | Some url ->
-                let resolved = if Browser.UrlResolver.isAbsoluteUrl url then url
-                               else Browser.UrlResolver.resolve baseUrl url
+                let resolved = if Browser.UrlService.isAbsoluteUrl url then url
+                               else Browser.UrlService.resolve baseUrl url
                 try
-                    let (bytes, _) = Browser.HttpFetch.fetchBytesWithContentType resolved
-                    Browser.FontCache.registerWebFont ff.Family ff.Weight (ff.Style = "italic") bytes
+                    let (bytes, _) = Browser.NetworkService.fetchBytesWithContentType resolved
+                    Browser.RenderService.registerWebFont ff.Family ff.Weight (ff.Style = "italic") bytes
                 with _ -> ()
             | None -> ()
 
@@ -761,15 +692,15 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
         BrowserDomBridge.setStyleContext stylesheet (Some mutableRoot)
 
         // Register nodes for hit testing
-        Browser.Interactive.clearRegistry()
-        Browser.Interactive.registerNode mutableRoot
+        Browser.InteractiveService.clearRegistry()
+        Browser.InteractiveService.registerNode mutableRoot
 
         if not scripts.IsEmpty then
             // Initialize storage engine lazily
             if state.Storage.IsNone then
                 state.Storage <- Some (Storage.StorageEngine.init())
                 // Wire cookie jar into HTTP layer
-                Browser.HttpFetch.cookieJar <- Some (Storage.StorageEngine.getCookieJar state.Storage.Value)
+                Browser.NetworkService.setCookieJar (Storage.StorageEngine.getCookieJar state.Storage.Value)
             // Extract origin from URL
             let pageOrigin =
                 try
@@ -801,8 +732,8 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
             // Wire history callbacks
             BrowserDomBridge.pushStateCallback <- Some (fun url ->
                 let resolved =
-                    if Browser.UrlResolver.isAbsoluteUrl url then url
-                    else Browser.UrlResolver.resolve baseUrl url
+                    if Browser.UrlService.isAbsoluteUrl url then url
+                    else Browser.UrlService.resolve baseUrl url
                 tab.History <- NavigationHistory.push resolved tab.History
                 state.Chrome.Url.Value <- resolved
                 state.Chrome.UrlInput.Value <- resolved
@@ -810,8 +741,8 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                 state.Chrome.CanGoForward.Value <- NavigationHistory.canGoForward tab.History)
             BrowserDomBridge.replaceStateCallback <- Some (fun url ->
                 let resolved =
-                    if Browser.UrlResolver.isAbsoluteUrl url then url
-                    else Browser.UrlResolver.resolve baseUrl url
+                    if Browser.UrlService.isAbsoluteUrl url then url
+                    else Browser.UrlService.resolve baseUrl url
                 tab.History <- { tab.History with Current = resolved }
                 state.Chrome.Url.Value <- resolved
                 state.Chrome.UrlInput.Value <- resolved
@@ -825,7 +756,20 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
             // Wire viewport size callbacks
             BrowserDomBridge.getViewportWidthCallback <- Some (fun () -> state.Width)
             BrowserDomBridge.getViewportHeightCallback <- Some (fun () -> state.Height - int Chrome.chromeHeight)
+            let debugBrowser =
+                match System.Environment.GetEnvironmentVariable("JS_BROWSER_DEBUG") with
+                | null
+                | ""
+                | "0"
+                | "false"
+                | "False"
+                | "FALSE" -> false
+                | _ -> true
+            if debugBrowser then
+                eprintfn "[browser-app] before-apply-inline-scripts scripts=%d" scripts.Length
             tab.PageJsBridge <- BrowserDomBridge.applyInlineScripts mutableRoot scripts (Some state.Storage.Value) (Some pageOrigin) (Some baseUrl)
+            if debugBrowser then
+                eprintfn "[browser-app] after-apply-inline-scripts hasBridge=%b" tab.PageJsBridge.IsSome
         tab.FormValues <- Map.empty
         tab.LayoutCache <- Map.empty
         tab.LayoutRoot <- None
@@ -839,9 +783,9 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
         tab.KeyframeMap <- Map.empty
         tab.LayoutBoxMap <- Map.empty
         tab.PendingTransitionSnapshot <- None
-        Browser.Paint.setStyleOverrides Map.empty
-        Browser.Selection.clearSelection ()
-        Browser.Selection.clearEditFocus ()
+        Browser.RenderService.setStyleOverrides Map.empty
+        Browser.SelectionService.clearSelection ()
+        Browser.SelectionService.clearEditFocus ()
     with ex ->
         BrowserDomBridge.clearDomBridgeHandlers ()
         tab.PageJsBridge <- None
@@ -932,7 +876,7 @@ let private scanAnimations
     (activeAnimations: ResizeArray<Browser.Transition.ActiveAnimation>)
     (keyframeMap: Map<string, (float * Browser.CssParser.Declaration list) list>)
     (now: float) =
-    let ctx = Browser.Units.Context.defaults
+    let ctx = Browser.StyleService.defaultsContext
     for kv in layoutBoxMap do
         let nodeId = kv.Key
         let box = kv.Value
@@ -947,7 +891,7 @@ let private scanAnimations
                         let resolved = frames |> List.map (fun (pct, decls) ->
                             let kfComputed = decls |> List.fold (fun acc d ->
                                 Map.add d.Property d.Value acc) Map.empty
-                            (pct, Browser.Cascade.valueToStyle ctx kfComputed))
+                            (pct, Browser.StyleService.valueToStyle ctx kfComputed))
                         activeAnimations.Add({
                             NodeId = nodeId; AnimationName = anim.Name
                             Keyframes = resolved; BaseStyle = box.style
@@ -999,18 +943,18 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
         // Clear dirty flag BEFORE rendering so events arriving during paint re-set it
         tab.ContentDirty <- false
         try
-            let ctx = Browser.Units.Context.defaults
-            let stats = Browser.IncrementalLayout.createStats()
+            let ctx = Browser.StyleService.defaultsContext
+            let stats = Browser.LayoutService.createStats()
             let layoutWidth = float width / state.ZoomLevel
             let now = animClock.Elapsed.TotalMilliseconds
 
             // Pre-layout: compute overrides from already-active animations/transitions
             // so that layout-affecting properties (width, height, margin, padding) take effect
-            let preOverrides = Browser.Transition.buildStyleOverrides tab.ActiveAnimations tab.ActiveTransitions now
-            Browser.IncrementalLayout.setAnimStyleOverrides preOverrides
+            let preOverrides = Browser.TransitionService.buildStyleOverrides tab.ActiveAnimations tab.ActiveTransitions now
+            Browser.LayoutService.setAnimStyleOverrides preOverrides
 
             let (layoutBox, newCache) =
-                Browser.IncrementalLayout.layoutRoot
+                Browser.LayoutService.layoutRoot
                     domRoot layoutWidth (float height) tab.Stylesheet ctx tab.LayoutCache stats
             tab.LayoutRoot <- Some layoutBox
             tab.LayoutCache <- newCache
@@ -1023,7 +967,7 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
 
             // Post-layout: detect new animations/transitions, recompute overrides for paint
             tab.LayoutBoxMap <- buildLayoutBoxMap layoutBox Map.empty
-            tab.KeyframeMap <- Browser.Cascade.extractKeyframes tab.Stylesheet
+            tab.KeyframeMap <- Browser.StyleService.extractKeyframes tab.Stylesheet
             // Detect transitions from pending snapshot (hover/DOM changes)
             match tab.PendingTransitionSnapshot with
             | Some prevStyles ->
@@ -1031,8 +975,8 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
                 tab.PendingTransitionSnapshot <- None
             | None -> ()
             scanAnimations tab.LayoutBoxMap tab.ActiveAnimations tab.KeyframeMap now
-            let overrides = Browser.Transition.buildStyleOverrides tab.ActiveAnimations tab.ActiveTransitions now
-            Browser.Paint.setStyleOverrides overrides
+            let overrides = Browser.TransitionService.buildStyleOverrides tab.ActiveAnimations tab.ActiveTransitions now
+            Browser.RenderService.setStyleOverrides overrides
 
             // Detect and apply sticky positioning fixup
             tab.HasStickyElements <- hasStickyDescendant layoutBox
@@ -1044,12 +988,12 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
                     applyStickyFixup scrollY viewportH layoutBox
                 else layoutBox
 
-            Browser.Selection.setDomRoot domRoot
-            Browser.Paint.setFormValues tab.FormValues
-            Browser.Paint.setCanvasFramebuffers (Some (App.BrowserDomBridge.getCanvasFramebuffers()))
-            Browser.Paint.setVideoFramebuffers (Platform.VideoDecode.getFramebuffers())
-            let ops = Browser.Paint.paint paintBox
-            tab.ContentCmds <- Browser.RendererBackend.translate ops
+            Browser.SelectionService.setDomRoot domRoot
+            Browser.RenderService.setFormValues tab.FormValues
+            Browser.RenderService.setCanvasFramebuffers (Some (App.BrowserDomBridge.getCanvasFramebuffers()))
+            Browser.RenderService.setVideoFramebuffers (Browser.VideoService.getFramebuffers())
+            let ops = Browser.RenderService.paint paintBox
+            tab.ContentCmds <- Browser.RenderService.translate ops
         with ex ->
             eprintfn "HTML render error: %s" ex.Message
             let font = font()
@@ -1058,18 +1002,18 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
 /// Render simple HTML content to DrawOps, then translate to Cmds (for --render)
 let private renderHtmlContent (html: string) (width: int) (height: int) : Cmd list =
     try
-        let dom = Browser.HtmlParser.parse html
-        let factory = Browser.MutableDom.createFactory()
-        let mutableRoot = Browser.MutableDom.fromDomNode factory dom
-        let styleCss = Browser.IframeLoader.extractStyleText dom |> String.concat "\n"
-        let stylesheet = Browser.CssParser.parse (defaultCss + "\n" + styleCss)
-        let ctx = Browser.Units.Context.defaults
-        let stats = Browser.IncrementalLayout.createStats()
+        let dom = Browser.DomService.parseHtml html
+        let factory = Browser.MutableDomService.createFactory()
+        let mutableRoot = Browser.MutableDomService.fromDomNode factory dom
+        let styleCss = Browser.ResourceDomService.extractStyleText dom |> String.concat "\n"
+        let stylesheet = Browser.StyleService.parseStylesheet (defaultCss + "\n" + styleCss)
+        let ctx = Browser.StyleService.defaultsContext
+        let stats = Browser.LayoutService.createStats()
         let (layoutBox, _) =
-            Browser.IncrementalLayout.layoutRoot
+            Browser.LayoutService.layoutRoot
                 mutableRoot (float width) (float height) stylesheet ctx Map.empty stats
-        let ops = Browser.Paint.paint layoutBox
-        Browser.RendererBackend.translate ops
+        let ops = Browser.RenderService.paint layoutBox
+        Browser.RenderService.translate ops
     with ex ->
         eprintfn "HTML render error: %s" ex.Message
         let font = font()
@@ -1093,16 +1037,16 @@ let private findLinkHrefInNode (node: Browser.MutableDom.DomNode) : string optio
     walk node
 
 let private findLinkHref (nodeId: Browser.MutableDom.NodeId) : string option =
-    match Browser.Interactive.getNodeById nodeId with
+    match Browser.InteractiveService.getNodeById nodeId with
     | Some node -> findLinkHrefInNode node
     | None -> None
 
 /// Fetch HTML content from a URL (HTTP) or file path (local)
 let private fetchPage (url: string) : string =
-    Browser.HttpFetch.fetchString url
+    Browser.NetworkService.fetchString url
 
 let private fetchBytesWithContentType (url: string) =
-    Browser.HttpFetch.fetchBytesWithContentType url
+    Browser.NetworkService.fetchBytesWithContentType url
 
 let private isPdfContent (url: string) (contentType: string option) (bytes: byte[]) =
     let ctIsPdf =
@@ -1122,8 +1066,8 @@ let private refreshInteractiveTree (state: BrowserState) =
     let tab = getActiveTab state
     match tab.DomRoot with
     | Some domRoot ->
-        Browser.Interactive.clearRegistry()
-        Browser.Interactive.registerNode domRoot
+        Browser.InteractiveService.clearRegistry()
+        Browser.InteractiveService.registerNode domRoot
     | None -> ()
 
 let private markBridgeMutation (state: BrowserState) =
@@ -1160,211 +1104,56 @@ let private dispatchSimpleEventToJs (state: BrowserState) (targetNode: Browser.M
             tab.LayoutCache <- Map.empty
             tab.ContentDirty <- true))
 
-let private isFocusableNode (node: Browser.MutableDom.DomNode) : bool =
-    match node.kind with
-    | Browser.MutableDom.ElementNode (tag, attrs, _, _) ->
-        tag.Equals("input", StringComparison.OrdinalIgnoreCase)
-        || tag.Equals("button", StringComparison.OrdinalIgnoreCase)
-        || tag.Equals("textarea", StringComparison.OrdinalIgnoreCase)
-        || tag.Equals("select", StringComparison.OrdinalIgnoreCase)
-        || attrs.ContainsKey("tabindex")
-    | _ -> false
-
-let private isTextInputNode (node: Browser.MutableDom.DomNode) : bool =
-    match node.kind with
-    | Browser.MutableDom.ElementNode (tag, attrs, _, _) when tag.Equals("input", StringComparison.OrdinalIgnoreCase) ->
-        let inputType = attrs.TryFind "type" |> Option.defaultValue "text" |> fun t -> t.ToLowerInvariant()
-        inputType = "text" || inputType = "password" || inputType = ""
-    | Browser.MutableDom.ElementNode (tag, _, _, _) when tag.Equals("textarea", StringComparison.OrdinalIgnoreCase) ->
-        true
-    | _ -> false
-
-let private isCheckboxNode (node: Browser.MutableDom.DomNode) : bool =
-    match node.kind with
-    | Browser.MutableDom.ElementNode (tag, attrs, _, _) when tag.Equals("input", StringComparison.OrdinalIgnoreCase) ->
-        let inputType = attrs.TryFind "type" |> Option.defaultValue "" |> fun t -> t.ToLowerInvariant()
-        inputType = "checkbox"
-    | _ -> false
-
-let private isRadioNode (node: Browser.MutableDom.DomNode) : bool =
-    match node.kind with
-    | Browser.MutableDom.ElementNode (tag, attrs, _, _) when tag.Equals("input", StringComparison.OrdinalIgnoreCase) ->
-        let inputType = attrs.TryFind "type" |> Option.defaultValue "" |> fun t -> t.ToLowerInvariant()
-        inputType = "radio"
-    | _ -> false
-
-let private isSubmitButtonNode (node: Browser.MutableDom.DomNode) : bool =
-    match node.kind with
-    | Browser.MutableDom.ElementNode (tag, attrs, _, _) when tag.Equals("input", StringComparison.OrdinalIgnoreCase) ->
-        let inputType = attrs.TryFind "type" |> Option.defaultValue "" |> fun t -> t.ToLowerInvariant()
-        inputType = "submit"
-    | Browser.MutableDom.ElementNode (tag, attrs, _, _) when tag.Equals("button", StringComparison.OrdinalIgnoreCase) ->
-        let btnType = attrs.TryFind "type" |> Option.defaultValue "submit" |> fun t -> t.ToLowerInvariant()
-        btnType = "submit" || btnType = ""
-    | _ -> false
-
-let private isSelectNode (node: Browser.MutableDom.DomNode) : bool =
-    match node.kind with
-    | Browser.MutableDom.ElementNode (tag, _, _, _) -> tag.Equals("select", StringComparison.OrdinalIgnoreCase)
-    | _ -> false
-
-let private isDisabledNode (node: Browser.MutableDom.DomNode) : bool =
-    Browser.MutableDom.getAttribute node "disabled" |> Option.isSome
-
-let private isReadonlyNode (node: Browser.MutableDom.DomNode) : bool =
-    Browser.MutableDom.getAttribute node "readonly" |> Option.isSome
-
 let private isTextInput (nodeId: Browser.MutableDom.NodeId) : bool =
-    match Browser.Interactive.getNodeById nodeId with
-    | Some node -> isTextInputNode node
+    match Browser.InteractiveService.getNodeById nodeId with
+    | Some node -> Browser.FormDomService.isTextInputNode node
     | None -> false
 
 let private collectFocusableNodes (state: BrowserState) : Browser.MutableDom.DomNode list =
     let tab = getActiveTab state
     match tab.DomRoot with
     | None -> []
-    | Some root ->
-        let results = ResizeArray<Browser.MutableDom.DomNode>()
-        let rec walk (node: Browser.MutableDom.DomNode) =
-            if isFocusableNode node && not (isDisabledNode node) then
-                results.Add(node)
-            for child in node.children do walk child
-        walk root
-        results |> Seq.toList
+    | Some root -> Browser.FormDomService.collectFocusableNodes root
 
 let private getFormValue (state: BrowserState) (nodeId: Browser.MutableDom.NodeId) : string =
     let tab = getActiveTab state
-    match Map.tryFind nodeId tab.FormValues with
-    | Some value -> value
-    | None ->
-        match Browser.Interactive.getNodeById nodeId with
-        | Some node -> Browser.MutableDom.getAttribute node "value" |> Option.defaultValue ""
-        | None -> ""
+    Browser.FormStateService.getFormValue tab.FormValues Browser.InteractiveService.getNodeById nodeId
 
 let private setFormValue (state: BrowserState) (nodeId: Browser.MutableDom.NodeId) (value: string) =
     let tab = getActiveTab state
-    tab.FormValues <- Map.add nodeId value tab.FormValues
-    match Browser.Interactive.getNodeById nodeId with
+    tab.FormValues <- Browser.FormStateService.setFormValue tab.FormValues nodeId value
+    match Browser.InteractiveService.getNodeById nodeId with
     | Some node ->
-        Browser.MutableDom.setAttribute node "value" value
+        Browser.MutableDomService.setAttribute node "value" value
         markBridgeMutation state
     | None -> ()
 
 let private setCheckboxValue (state: BrowserState) (node: Browser.MutableDom.DomNode) (checked': bool) =
     let tab = getActiveTab state
-    tab.FormValues <- Map.add node.id (if checked' then "true" else "false") tab.FormValues
+    tab.FormValues <- Browser.FormStateService.setCheckboxValue tab.FormValues node.id checked'
     if checked' then
-        Browser.MutableDom.setAttribute node "checked" ""
+        Browser.MutableDomService.setAttribute node "checked" ""
     else
-        Browser.MutableDom.removeAttribute node "checked"
+        Browser.MutableDomService.removeAttribute node "checked"
     markBridgeMutation state
 
 let private getCheckboxChecked (state: BrowserState) (node: Browser.MutableDom.DomNode) : bool =
     let tab = getActiveTab state
-    match Map.tryFind node.id tab.FormValues with
-    | Some v -> v = "true"
-    | None -> Browser.MutableDom.getAttribute node "checked" |> Option.isSome
+    Browser.FormStateService.getCheckboxChecked tab.FormValues node
 
 let private uncheckRadioGroup (state: BrowserState) (clickedNode: Browser.MutableDom.DomNode) =
-    let nameOpt =
-        match clickedNode.kind with
-        | Browser.MutableDom.ElementNode (_, attrs, _, _) -> attrs.TryFind "name"
-        | _ -> None
-    match nameOpt with
+    let tab = getActiveTab state
+    match tab.DomRoot with
     | None -> ()
-    | Some name ->
-        // Walk the DOM to find all radios with the same name
-        let tab = getActiveTab state
-        match tab.DomRoot with
-        | None -> ()
-        | Some root ->
-            let rec walk (node: Browser.MutableDom.DomNode) =
-                match node.kind with
-                | Browser.MutableDom.ElementNode (tag, attrs, _, _) when tag.Equals("input", StringComparison.OrdinalIgnoreCase) ->
-                    let tp = attrs.TryFind "type" |> Option.defaultValue "" |> fun t -> t.ToLowerInvariant()
-                    if tp = "radio" && attrs.TryFind "name" = Some name && node.id <> clickedNode.id then
-                        setCheckboxValue state node false
-                | _ -> ()
-                for child in node.children do walk child
-            walk root
-
-let rec private findParentForm (node: Browser.MutableDom.DomNode) : Browser.MutableDom.DomNode option =
-    match node.kind with
-    | Browser.MutableDom.ElementNode (tag, _, _, _) when tag.Equals("form", StringComparison.OrdinalIgnoreCase) ->
-        Some node
-    | _ ->
-        match node.parent with
-        | Some p -> findParentForm p
-        | None -> None
-
-/// Walk up ancestors looking for a <label> with a "for" attribute
-let rec private findLabelForAttr (node: Browser.MutableDom.DomNode) : string option =
-    match node.kind with
-    | Browser.MutableDom.ElementNode (tag, attrs, _, _) when tag.Equals("label", StringComparison.OrdinalIgnoreCase) ->
-        attrs.TryFind "for"
-    | _ ->
-        match node.parent with
-        | Some p -> findLabelForAttr p
-        | None -> None
+    | Some root ->
+        for peerId in Browser.FormDomService.collectRadioGroupPeerIds root clickedNode do
+            match Browser.InteractiveService.getNodeById peerId with
+            | Some peer -> setCheckboxValue state peer false
+            | None -> ()
 
 let private collectFormData (state: BrowserState) (formNode: Browser.MutableDom.DomNode) : (string * string) list =
     let tab = getActiveTab state
-    let results = ResizeArray<string * string>()
-    let rec walk (node: Browser.MutableDom.DomNode) =
-        match node.kind with
-        | Browser.MutableDom.ElementNode (tag, attrs, _, _) ->
-            let tagL = tag.ToLowerInvariant()
-            match attrs.TryFind "name" with
-            | Some name when name.Length > 0 ->
-                if tagL = "input" then
-                    let inputType = attrs.TryFind "type" |> Option.defaultValue "text" |> fun t -> t.ToLowerInvariant()
-                    if inputType = "checkbox" || inputType = "radio" then
-                        let isChecked =
-                            match Map.tryFind node.id tab.FormValues with
-                            | Some v -> v = "true"
-                            | None -> attrs.ContainsKey "checked"
-                        if isChecked then
-                            let value = attrs.TryFind "value" |> Option.defaultValue "on"
-                            results.Add(name, value)
-                    elif inputType = "hidden" || inputType = "text" || inputType = "password" || inputType = "" || inputType = "email" || inputType = "number" || inputType = "tel" || inputType = "url" || inputType = "search" then
-                        let value =
-                            match Map.tryFind node.id tab.FormValues with
-                            | Some v -> v
-                            | None -> attrs.TryFind "value" |> Option.defaultValue ""
-                        results.Add(name, value)
-                    elif inputType = "submit" || inputType = "button" || inputType = "reset" || inputType = "image" || inputType = "file" then
-                        () // Don't include these in form data
-                elif tagL = "textarea" then
-                    let value =
-                        match Map.tryFind node.id tab.FormValues with
-                        | Some v -> v
-                        | None -> attrs.TryFind "value" |> Option.defaultValue ""
-                    results.Add(name, value)
-                elif tagL = "select" then
-                    let value =
-                        match Map.tryFind node.id tab.FormValues with
-                        | Some v -> v
-                        | None -> attrs.TryFind "value" |> Option.defaultValue ""
-                    results.Add(name, value)
-            | _ -> ()
-            for child in node.children do walk child
-        | _ -> ()
-    walk formNode
-    results |> Seq.toList
-
-let private getSelectOptions (node: Browser.MutableDom.DomNode) : (string * string * bool) list =
-    let results = ResizeArray<string * string * bool>()
-    let rec walk (n: Browser.MutableDom.DomNode) =
-        match n.kind with
-        | Browser.MutableDom.ElementNode (tag, attrs, _, _) when tag.Equals("option", StringComparison.OrdinalIgnoreCase) ->
-            let value = attrs.TryFind "value" |> Option.defaultValue (Browser.MutableDom.getTextContent n)
-            let text = Browser.MutableDom.getTextContent n
-            let selected = attrs.ContainsKey "selected"
-            results.Add(value, text, selected)
-        | _ ->
-            for child in n.children do walk child
-    walk node
-    results |> Seq.toList
+    Browser.FormDomService.collectFormData tab.FormValues formNode
 
 let private tryFindLayoutBoxByNodeId (layoutRoot: Browser.IncrementalLayout.MLayoutBox) (nodeId: Browser.MutableDom.NodeId) =
     let rec walk (box: Browser.IncrementalLayout.MLayoutBox) =
@@ -1378,7 +1167,7 @@ let private setInputCaretFromClick (state: BrowserState) (nodeId: Browser.Mutabl
     | Some box ->
         let value = getFormValue state nodeId
         let displayText =
-            match Browser.Interactive.getNodeById nodeId with
+            match Browser.InteractiveService.getNodeById nodeId with
             | Some node ->
                 match node.kind with
                 | Browser.MutableDom.ElementNode (_, attrs, _, _) ->
@@ -1388,27 +1177,21 @@ let private setInputCaretFromClick (state: BrowserState) (nodeId: Browser.Mutabl
             | None -> value
         let textLeft = box.x + 4.0
         let relX = max 0.0 (contentX - textLeft)
-        let mutable best = 0
-        let mutable bestDist = System.Double.MaxValue
-        for i = 0 to displayText.Length do
-            let prefix = displayText.Substring(0, i)
-            let px = Browser.FontCache.measureTextForStyle box.style prefix
-            let dist = abs (px - relX)
-            if dist < bestDist then
-                best <- i
-                bestDist <- dist
-        Browser.Selection.startSelection { Browser.Selection.NodeId = nodeId; CharOffset = best }
+        let best =
+            Browser.InteractionService.nearestCaretIndex displayText relX (fun prefix ->
+                Browser.RenderService.measureTextForStyle box.style prefix)
+        Browser.SelectionUiService.startSelectionAt nodeId best
     | None ->
         let value = getFormValue state nodeId
-        Browser.Selection.startSelection { Browser.Selection.NodeId = nodeId; CharOffset = value.Length }
+        Browser.SelectionUiService.startSelectionAt nodeId value.Length
 
 let private dispatchInputEventToJs (state: BrowserState) (nodeId: Browser.MutableDom.NodeId) =
-    match Browser.Interactive.getNodeById nodeId with
+    match Browser.InteractiveService.getNodeById nodeId with
     | Some node -> dispatchSimpleEventToJs state node "input"
     | None -> ()
 
 let private dispatchChangeEventToJs (state: BrowserState) (nodeId: Browser.MutableDom.NodeId) =
-    match Browser.Interactive.getNodeById nodeId with
+    match Browser.InteractiveService.getNodeById nodeId with
     | Some node -> dispatchSimpleEventToJs state node "change"
     | None -> ()
 
@@ -1416,50 +1199,31 @@ let private dispatchChangeEventToJs (state: BrowserState) (nodeId: Browser.Mutab
 let mutable private trySubmitParentFormRef : (BrowserState -> Browser.MutableDom.NodeId -> unit) = fun _ _ -> ()
 
 let private applyTextInputEdit (state: BrowserState) (key: string) : bool =
-    match Browser.Selection.focusedEditableId with
+    match Browser.SelectionService.focusedEditableId () with
     | Some nodeId when isTextInput nodeId ->
         // Check disabled/readonly — allow cursor movement but block mutations
-        let nodeOpt = Browser.Interactive.getNodeById nodeId
-        let isRO = nodeOpt |> Option.map (fun n -> isReadonlyNode n || isDisabledNode n) |> Option.defaultValue false
+        let nodeOpt = Browser.InteractiveService.getNodeById nodeId
+        let isRO = nodeOpt |> Option.map (fun n -> Browser.FormDomService.isReadonlyNode n || Browser.FormDomService.isDisabledNode n) |> Option.defaultValue false
         let value = getFormValue state nodeId
         let caretPos =
-            match Browser.Selection.getCaretPosition() with
+            match Browser.SelectionService.getCaretPosition () with
             | Some pos -> min (max 0 pos.CharOffset) value.Length
             | None -> value.Length
-        match key with
-        | "Backspace" when caretPos > 0 && not isRO ->
-            let newValue = value.Substring(0, caretPos - 1) + value.Substring(caretPos)
-            setFormValue state nodeId newValue
-            Browser.Selection.startSelection { Browser.Selection.NodeId = nodeId; CharOffset = caretPos - 1 }
-            true
-        | "Delete" when caretPos < value.Length && not isRO ->
-            let newValue = value.Substring(0, caretPos) + value.Substring(caretPos + 1)
-            setFormValue state nodeId newValue
-            Browser.Selection.startSelection { Browser.Selection.NodeId = nodeId; CharOffset = caretPos }
-            true
-        | "ArrowLeft" ->
-            Browser.Selection.startSelection { Browser.Selection.NodeId = nodeId; CharOffset = max 0 (caretPos - 1) }
-            true
-        | "ArrowRight" ->
-            Browser.Selection.startSelection { Browser.Selection.NodeId = nodeId; CharOffset = min value.Length (caretPos + 1) }
-            true
-        | "Home" ->
-            Browser.Selection.startSelection { Browser.Selection.NodeId = nodeId; CharOffset = 0 }
-            true
-        | "End" ->
-            Browser.Selection.startSelection { Browser.Selection.NodeId = nodeId; CharOffset = value.Length }
-            true
-        | "Enter" when not isRO ->
+        match Browser.InteractionService.applyTextEdit key isRO value caretPos state.CtrlDown with
+        | Browser.InteractionService.Submit ->
             dispatchChangeEventToJs state nodeId
             trySubmitParentFormRef state nodeId
             true
-        | _ when key.Length = 1 && not state.CtrlDown && not isRO ->
-            let newValue = value.Substring(0, caretPos) + key + value.Substring(caretPos)
+        | Browser.InteractionService.ReplaceValue (newValue, newCaret) ->
             setFormValue state nodeId newValue
-            Browser.Selection.startSelection { Browser.Selection.NodeId = nodeId; CharOffset = caretPos + key.Length }
-            dispatchInputEventToJs state nodeId
+            Browser.SelectionUiService.startSelectionAt nodeId newCaret
+            if key <> "Backspace" && key <> "Delete" then
+                dispatchInputEventToJs state nodeId
             true
-        | _ -> false
+        | Browser.InteractionService.MoveCaret newCaret ->
+            Browser.SelectionUiService.startSelectionAt nodeId newCaret
+            true
+        | Browser.InteractionService.NoEdit -> false
     | _ -> false
 
 let private dispatchFocusChangeToJs (state: BrowserState) (nextFocus: Browser.MutableDom.DomNode option) =
@@ -1477,32 +1241,20 @@ let private pressKeyInPage (state: BrowserState) (key: string) : bool =
     // Tab key: cycle focus through focusable elements
     if key = "Tab" then
         let focusables = collectFocusableNodes state
-        if focusables.IsEmpty then false
-        else
-            let currentId = Browser.Selection.focusedEditableId
-            let currentIdx = currentId |> Option.bind (fun id ->
-                focusables |> List.tryFindIndex (fun n -> n.id = id))
-            let nextIdx =
-                if state.ShiftDown then
-                    match currentIdx with
-                    | Some i -> (i - 1 + focusables.Length) % focusables.Length
-                    | None -> focusables.Length - 1
-                else
-                    match currentIdx with
-                    | Some i -> (i + 1) % focusables.Length
-                    | None -> 0
-            let nextNode = focusables.[nextIdx]
+        match Browser.InteractionService.nextFocusTarget state.ShiftDown (Browser.SelectionService.focusedEditableId ()) focusables with
+        | Some nextNode ->
             dispatchFocusChangeToJs state (Some nextNode)
-            if isTextInputNode nextNode then
-                Browser.Selection.setEditFocus nextNode.id
+            if Browser.FormDomService.isTextInputNode nextNode then
+                Browser.SelectionService.setEditFocus nextNode.id
             else
-                Browser.Selection.clearEditFocus ()
+                Browser.SelectionService.clearEditFocus ()
             true
+        | None -> false
     else
     let keyDownAllowed = defaultArg (dispatchKeyToJs state "keydown" key state.CtrlDown state.ShiftDown) true
     let edited = if keyDownAllowed then applyTextInputEdit state key else false
     ignore (dispatchKeyToJs state "keyup" key state.CtrlDown state.ShiftDown)
-    keyDownAllowed || edited || tab.PageJsBridge.IsSome || Browser.Selection.hasEditFocus()
+    keyDownAllowed || edited || tab.PageJsBridge.IsSome || Browser.SelectionService.hasEditFocus ()
 
 /// Build tab list for chrome from current tabs map
 let private buildChromeTabList (state: BrowserState) : TabInfo list =
@@ -1681,9 +1433,9 @@ let private navigate (state: BrowserState) (url: string) =
     let tab = getActiveTab state
     // Resolve relative URL against current page
     let resolvedUrl =
-        if Browser.UrlResolver.isAbsoluteUrl url then url
+        if Browser.UrlService.isAbsoluteUrl url then url
         elif tab.History.Current <> "" then
-            Browser.UrlResolver.resolve tab.History.Current url
+            Browser.UrlService.resolve tab.History.Current url
         else url
     try
         state.Chrome.IsLoading.Value <- true
@@ -1703,48 +1455,30 @@ let private navigate (state: BrowserState) (url: string) =
 /// Submit a form: collect data, navigate with GET or POST
 let private submitForm (state: BrowserState) (formNode: Browser.MutableDom.DomNode) =
     let tab = getActiveTab state
-    let data = collectFormData state formNode
-    let action =
-        match Browser.MutableDom.getAttribute formNode "action" with
-        | Some a -> a
-        | None -> tab.History.Current
-    let httpMethod =
-        (Browser.MutableDom.getAttribute formNode "method" |> Option.defaultValue "GET").ToUpperInvariant()
-    let resolvedAction =
-        if Browser.UrlResolver.isAbsoluteUrl action then action
-        elif tab.History.Current <> "" then
-            Browser.UrlResolver.resolve tab.History.Current action
-        else action
-    let encoded =
-        data |> List.map (fun (k, v) ->
-            System.Uri.EscapeDataString(k) + "=" + System.Uri.EscapeDataString(v))
-        |> String.concat "&"
-    if httpMethod = "POST" then
+    let submission = Browser.FormStateService.buildSubmission tab.FormValues tab.History.Current formNode
+    if submission.Method = "POST" then
         try
             state.Chrome.IsLoading.Value <- true
             let (_status, html) =
-                Browser.HttpFetch.fetchWithOptions resolvedAction "POST"
-                    [("Content-Type", "application/x-www-form-urlencoded")] (Some encoded)
-            tab.History <- NavigationHistory.push resolvedAction tab.History
-            updateChromeState state resolvedAction html
-            loadContent state resolvedAction html
-            recordHistory state resolvedAction html
+                Browser.NetworkService.fetchWithOptions submission.ResolvedAction submission.Method submission.Headers submission.Body
+            tab.History <- NavigationHistory.push submission.ResolvedAction tab.History
+            updateChromeState state submission.ResolvedAction html
+            loadContent state submission.ResolvedAction html
+            recordHistory state submission.ResolvedAction html
             syncDevTools state
             syncIsBookmarked state
             state.Chrome.IsLoading.Value <- false
         with ex ->
             state.Chrome.IsLoading.Value <- false
-            eprintfn "Form POST failed: %s - %s" resolvedAction ex.Message
+            eprintfn "Form POST failed: %s - %s" submission.ResolvedAction ex.Message
     else
-        let sep = if resolvedAction.Contains("?") then "&" else "?"
-        let url = if encoded.Length > 0 then resolvedAction + sep + encoded else resolvedAction
-        navigate state url
+        navigate state (defaultArg submission.NavigateUrl submission.ResolvedAction)
 
 /// Try to submit the parent form of a given node
 let private trySubmitParentForm (state: BrowserState) (nodeId: Browser.MutableDom.NodeId) =
-    match Browser.Interactive.getNodeById nodeId with
+    match Browser.InteractiveService.getNodeById nodeId with
     | Some node ->
-        match findParentForm node with
+        match Browser.FormDomService.findParentForm node with
         | Some formNode -> submitForm state formNode
         | None -> ()
     | None -> ()
@@ -1752,16 +1486,7 @@ let private trySubmitParentForm (state: BrowserState) (nodeId: Browser.MutableDo
 /// Reset a form: clear all FormValues for controls inside the form
 let private resetForm (state: BrowserState) (formNode: Browser.MutableDom.DomNode) =
     let tab = getActiveTab state
-    let rec walk (node: Browser.MutableDom.DomNode) =
-        match node.kind with
-        | Browser.MutableDom.ElementNode (tag, _, _, _) ->
-            let tagL = tag.ToLowerInvariant()
-            if tagL = "input" || tagL = "textarea" || tagL = "select" then
-                tab.FormValues <- Map.remove node.id tab.FormValues
-            for child in node.children do walk child
-        | _ ->
-            for child in node.children do walk child
-    walk formNode
+    tab.FormValues <- Browser.FormStateService.resetFormValues tab.FormValues formNode
     markBridgeMutation state
 
 // Wire up the forward ref for Enter-to-submit
@@ -1777,27 +1502,27 @@ let private clickContentAt (state: BrowserState) (x: float) (y: float) : bool =
     match tab.LayoutRoot with
     | Some layoutRoot ->
         let contentY = y + scrollY
-        match Browser.Interactive.hitTest x contentY layoutRoot 0.0 0.0 with
+        match Browser.InteractiveService.hitTest x contentY layoutRoot 0.0 0.0 with
         | Some nodeId ->
-            match Browser.Interactive.getNodeById nodeId with
+            match Browser.InteractiveService.getNodeById nodeId with
             | Some targetNode ->
-                let isDisabled = isDisabledNode targetNode
+                let isDisabled = Browser.FormDomService.isDisabledNode targetNode
                 let focusTarget =
-                    if isFocusableNode targetNode && not isDisabled then Some targetNode else None
+                    if Browser.FormDomService.isFocusableNode targetNode && not isDisabled then Some targetNode else None
                 dispatchFocusChangeToJs state focusTarget
-                let isInput = isTextInputNode targetNode
-                let isCheckbox = isCheckboxNode targetNode
-                let isRadio = isRadioNode targetNode
-                let isSelect = isSelectNode targetNode
+                let isInput = Browser.FormDomService.isTextInputNode targetNode
+                let isCheckbox = Browser.FormDomService.isCheckboxNode targetNode
+                let isRadio = Browser.FormDomService.isRadioNode targetNode
+                let isSelect = Browser.FormDomService.isSelectNode targetNode
                 if isInput && not isDisabled then
-                    Browser.Selection.clearSelection ()
-                    Browser.Selection.setEditFocus targetNode.id
+                    Browser.SelectionService.clearSelection ()
+                    Browser.SelectionService.setEditFocus targetNode.id
                     setInputCaretFromClick state targetNode.id x
                 else
-                    Browser.Selection.clearSelection ()
-                    Browser.Selection.clearEditFocus ()
+                    Browser.SelectionService.clearSelection ()
+                    Browser.SelectionService.clearEditFocus ()
                 // Disabled form controls: skip click dispatch and all default actions
-                if isDisabled && (isInput || isCheckbox || isRadio || isSelect || isSubmitButtonNode targetNode) then
+                if isDisabled && (isInput || isCheckbox || isRadio || isSelect || Browser.FormDomService.isSubmitButtonNode targetNode) then
                     true
                 else
                 let defaultAllowed = defaultArg (dispatchClickToJs state targetNode x y) true
@@ -1815,48 +1540,41 @@ let private clickContentAt (state: BrowserState) (x: float) (y: float) : bool =
                     dispatchChangeEventToJs state targetNode.id
                 // Handle select click: cycle through options
                 elif defaultAllowed && isSelect then
-                    let options = getSelectOptions targetNode
-                    if not options.IsEmpty then
-                        let currentValue =
-                            match Map.tryFind targetNode.id tab.FormValues with
-                            | Some v -> v
-                            | None ->
-                                match Browser.MutableDom.getAttribute targetNode "value" with
-                                | Some v -> v
-                                | None ->
-                                    // Default to first option
-                                    let (v, _, _) = options.[0]
-                                    v
-                        let currentIdx = options |> List.tryFindIndex (fun (v, _, _) -> v = currentValue) |> Option.defaultValue -1
-                        let nextIdx = (currentIdx + 1) % options.Length
-                        let (nextValue, nextText, _) = options.[nextIdx]
+                    let options = Browser.FormDomService.getSelectOptions targetNode
+                    let currentValue =
+                        match Map.tryFind targetNode.id tab.FormValues with
+                        | Some v -> Some v
+                        | None -> Browser.MutableDomService.getAttribute targetNode "value"
+                    match Browser.InteractionService.nextSelectOption currentValue options with
+                    | Some (nextValue, nextText) ->
                         setFormValue state targetNode.id nextText
-                        Browser.MutableDom.setAttribute targetNode "value" nextValue
+                        Browser.MutableDomService.setAttribute targetNode "value" nextValue
                         dispatchInputEventToJs state targetNode.id
                         dispatchChangeEventToJs state targetNode.id
+                    | None -> ()
                 let href = findLinkHrefInNode targetNode
                 if defaultAllowed && not isInput && not isCheckbox && not isRadio && not isSelect then
                     // Check for submit button
-                    if isSubmitButtonNode targetNode then
-                        match findParentForm targetNode with
+                    if Browser.FormDomService.isSubmitButtonNode targetNode then
+                        match Browser.FormDomService.findParentForm targetNode with
                         | Some formNode -> submitForm state formNode
                         | None -> ()
                         true
                     else
                         // Label click forwarding: if inside <label for="id">, activate the target control
-                        match findLabelForAttr targetNode with
+                        match Browser.FormDomService.findLabelForAttr targetNode with
                         | Some forId ->
-                            match tab.DomRoot |> Option.bind (fun root -> Browser.MutableDom.getElementById root forId) with
-                            | Some targetControl when isFocusableNode targetControl && not (isDisabledNode targetControl) ->
+                            match tab.DomRoot |> Option.bind (fun root -> Browser.MutableDomService.getElementById root forId) with
+                            | Some targetControl when Browser.FormDomService.isFocusableNode targetControl && not (Browser.FormDomService.isDisabledNode targetControl) ->
                                 dispatchFocusChangeToJs state (Some targetControl)
-                                if isTextInputNode targetControl then
-                                    Browser.Selection.setEditFocus targetControl.id
-                                if isCheckboxNode targetControl then
+                                if Browser.FormDomService.isTextInputNode targetControl then
+                                    Browser.SelectionService.setEditFocus targetControl.id
+                                if Browser.FormDomService.isCheckboxNode targetControl then
                                     let current = getCheckboxChecked state targetControl
                                     setCheckboxValue state targetControl (not current)
                                     dispatchInputEventToJs state targetControl.id
                                     dispatchChangeEventToJs state targetControl.id
-                                elif isRadioNode targetControl then
+                                elif Browser.FormDomService.isRadioNode targetControl then
                                     uncheckRadioGroup state targetControl
                                     setCheckboxValue state targetControl true
                                     dispatchInputEventToJs state targetControl.id
@@ -2008,12 +1726,12 @@ let private applyProxySettings (state: BrowserState) =
             let host = settings.ProxyHost.Value
             let port = match System.Int32.TryParse(settings.ProxyPort.Value) with true, p -> p | _ -> 8080
             if host <> "" then
-                Browser.HttpFetch.proxyConfig <- Some (ptype, host, port)
+                Browser.NetworkService.setProxyConfig (Some (ptype, host, port))
             else
-                Browser.HttpFetch.proxyConfig <- None
+                Browser.NetworkService.setProxyConfig None
         else
-            Browser.HttpFetch.proxyConfig <- None
-        Browser.HttpFetch.resetHttpClient()
+            Browser.NetworkService.setProxyConfig None
+        Browser.NetworkService.resetHttpClient()
     | None -> ()
 
 /// Render the settings panel overlay
@@ -2162,7 +1880,7 @@ let private renderSettingsPanel (state: BrowserState) (settings: SettingsState) 
                     if enabled then
                         let thread = Threading.Thread(fun () ->
                             try
-                                let ab = Browser.AdblockEngine.loadDefault()
+                                let ab = Browser.AdblockService.loadDefault()
                                 state.Adblock <- Some ab
                             with _ -> ())
                         thread.IsBackground <- true
@@ -2201,10 +1919,10 @@ let private render (state: BrowserState) (width: int) (height: int) : Cmd list =
             | Some layoutBox ->
                 let viewportH = float (height - chromeH)
                 let paintBox = applyStickyFixup curScroll viewportH layoutBox
-                Browser.Paint.setFormValues tab.FormValues
-                Browser.Paint.setCanvasFramebuffers (Some (App.BrowserDomBridge.getCanvasFramebuffers()))
-                let ops = Browser.Paint.paint paintBox
-                tab.ContentCmds <- Browser.RendererBackend.translate ops
+                Browser.RenderService.setFormValues tab.FormValues
+                Browser.RenderService.setCanvasFramebuffers (Some (App.BrowserDomBridge.getCanvasFramebuffers()))
+                let ops = Browser.RenderService.paint paintBox
+                tab.ContentCmds <- Browser.RenderService.translate ops
             | None -> ()
 
     let zoom = state.ZoomLevel
@@ -2416,8 +2134,8 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
             if not uiHandled then
                 ignore (clickContentAt state x (y - chromeH))
         else
-            Browser.Selection.clearSelection()
-            Browser.Selection.clearEditFocus()
+            Browser.SelectionService.clearSelection()
+            Browser.SelectionService.clearEditFocus()
             dispatchFocusChangeToJs state None
         window.RequestRedraw()
 
@@ -2430,7 +2148,7 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
             let linkHref =
                 match tab.LayoutRoot with
                 | Some layoutRoot ->
-                    match Browser.Interactive.hitTest x contentY layoutRoot 0.0 0.0 with
+                    match Browser.InteractiveService.hitTest x contentY layoutRoot 0.0 0.0 with
                     | Some nodeId -> findLinkHref nodeId
                     | None -> None
                 | None -> None
@@ -2469,13 +2187,13 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
                 let contentX = x
                 let contentY = y - chromeH + scrollY
                 let prevStyles = snapshotTransitionStyles tab.LayoutBoxMap
-                let changed = Browser.Interactive.updateHoverState contentX contentY layoutRoot domRoot
+                let changed = Browser.InteractiveService.updateHoverState contentX contentY layoutRoot domRoot
                 if changed then
                     tab.LayoutCache <- Map.empty
                     tab.ContentDirty <- true
                     if not prevStyles.IsEmpty then
                         tab.PendingTransitionSnapshot <- Some prevStyles
-                match Browser.Interactive.hitTest contentX contentY layoutRoot 0.0 0.0 with
+                match Browser.InteractiveService.hitTest contentX contentY layoutRoot 0.0 0.0 with
                 | Some nodeId ->
                     match findLinkHref nodeId with
                     | Some href -> state.HoveredLink.Value <- href
@@ -2486,7 +2204,7 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
             match tab.LayoutRoot, tab.DomRoot with
             | Some layoutRoot, Some domRoot ->
                 let prevStyles = snapshotTransitionStyles tab.LayoutBoxMap
-                let changed = Browser.Interactive.updateHoverState -1.0 -1.0 layoutRoot domRoot
+                let changed = Browser.InteractiveService.updateHoverState -1.0 -1.0 layoutRoot domRoot
                 if changed then
                     tab.ContentDirty <- true
                     if not prevStyles.IsEmpty then
@@ -2503,7 +2221,7 @@ let private handleInput (state: BrowserState) (window: IWindow) (ev: InputEvent)
             let prevStyles = snapshotTransitionStyles tab.LayoutBoxMap
             match tab.LayoutRoot, tab.DomRoot with
             | Some layoutRoot, Some domRoot ->
-                let changed = Browser.Interactive.updateHoverState -1.0 -1.0 layoutRoot domRoot
+                let changed = Browser.InteractiveService.updateHoverState -1.0 -1.0 layoutRoot domRoot
                 if changed then
                     tab.ContentDirty <- true
                     if not prevStyles.IsEmpty then
@@ -2767,7 +2485,7 @@ let run (argv: string array) =
         let rawUrl = argv.[1]
         // Normalize relative file paths to file:// URLs so script src resolution works
         let url =
-            if Browser.UrlResolver.isAbsoluteUrl rawUrl then rawUrl
+            if Browser.UrlService.isAbsoluteUrl rawUrl then rawUrl
             elif IO.File.Exists(rawUrl) then
                 "file://" + IO.Path.GetFullPath(rawUrl)
             else rawUrl
@@ -2783,7 +2501,7 @@ let run (argv: string array) =
         // Init image decoder for browse mode (sync so images load before render)
         try Platform.ImageDecode.init ignore
         with ex -> eprintfn "[img-decoder] init failed: %s" ex.Message
-        Browser.ImageLoader.syncMode <- true
+        Browser.ImageService.setSyncMode true
 
         let state = createBrowserState width height
         state.Callbacks <- makeChromeCallbacks state
@@ -2944,10 +2662,7 @@ let run (argv: string array) =
                 let jsStateProbe = """
 (() => {
   try {
-    return "ceDefine=" + (typeof globalThis !== "undefined" ? globalThis.__ceDefineCount : "no-global") +
-           " ceUpgrade=" + (typeof globalThis !== "undefined" ? globalThis.__ceUpgradeCount : "no-global") +
-           " ceConnected=" + (typeof globalThis !== "undefined" ? globalThis.__ceConnectedCount : "no-global") +
-           " ytcfg=" + (typeof ytcfg) +
+    return "ytcfg=" + (typeof ytcfg) +
            " yt=" + (typeof yt) +
            " ytInitialData=" + (typeof ytInitialData) +
            " ytInitialPlayerResponse=" + (typeof ytInitialPlayerResponse) +
@@ -3071,11 +2786,11 @@ let run (argv: string array) =
         // Init image decoder for render mode (sync so images load before render)
         try Platform.ImageDecode.init ignore
         with ex -> eprintfn "[img-decoder] init failed: %s" ex.Message
-        Browser.ImageLoader.syncMode <- true
+        Browser.ImageService.setSyncMode true
 
         for i = 1 to argv.Length - 1 do
             let arg = argv.[i]
-            let isHttp = Browser.UrlResolver.isHttpUrl arg
+            let isHttp = Browser.UrlService.isHttpUrl arg
             let name =
                 if isHttp then
                     try System.Uri(arg).Host with _ -> "page"
@@ -3084,7 +2799,7 @@ let run (argv: string array) =
             try
                 let baseUrl, html =
                     if isHttp then
-                        arg, Browser.HttpFetch.fetchString arg
+                        arg, Browser.NetworkService.fetchString arg
                     else
                         let fullPath = System.IO.Path.GetFullPath(arg)
                         System.Uri(fullPath).AbsoluteUri, System.IO.File.ReadAllText(fullPath)
@@ -3154,7 +2869,7 @@ let run (argv: string array) =
     // Initialize storage early for preferences/bookmarks
     if state.Storage.IsNone then
         state.Storage <- Some (Storage.StorageEngine.init())
-        Browser.HttpFetch.cookieJar <- Some (Storage.StorageEngine.getCookieJar state.Storage.Value)
+        Browser.NetworkService.setCookieJar (Storage.StorageEngine.getCookieJar state.Storage.Value)
 
     // Load preferences
     match state.Storage with
@@ -3204,7 +2919,7 @@ let run (argv: string array) =
         if adblockEnabled then
             let thread = Threading.Thread(fun () ->
                 try
-                    let ab = Browser.AdblockEngine.loadDefault()
+                    let ab = Browser.AdblockService.loadDefault()
                     state.Adblock <- Some ab
                     eprintfn "[adblock] Loaded: %d rules" ab.FilterSet.NetworkFilters.Length
                 with ex ->
@@ -3285,7 +3000,7 @@ let run (argv: string array) =
         let keyDownAllowed = defaultArg (dispatchKeyToJs state "keydown" key state.CtrlDown state.ShiftDown) true
         let edited = if keyDownAllowed then applyTextInputEdit state key else false
         ignore (dispatchKeyToJs state "keyup" key state.CtrlDown state.ShiftDown)
-        let handled = keyDownAllowed || edited || tab.PageJsBridge.IsSome || Browser.Selection.hasEditFocus()
+        let handled = keyDownAllowed || edited || tab.PageJsBridge.IsSome || Browser.SelectionService.hasEditFocus ()
         if tab.ContentDirty then updateContent state state.Width contentH
         window.RequestRedraw()
         handled)

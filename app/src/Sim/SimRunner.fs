@@ -37,14 +37,14 @@ let private resolveUrls (baseUrl: string) (node: Browser.MutableDom.DomNode) =
             let mutable newAttrs = attrs
             if tag = "img" then
                 match Map.tryFind "src" attrs with
-                | Some src when not (Browser.UrlResolver.isAbsoluteUrl src) ->
-                    newAttrs <- Map.add "src" (Browser.UrlResolver.resolve baseUrl src) newAttrs
+                | Some src when not (Browser.UrlService.isAbsoluteUrl src) ->
+                    newAttrs <- Map.add "src" (Browser.UrlService.resolve baseUrl src) newAttrs
                     changed <- true
                 | _ -> ()
             if tag = "a" then
                 match Map.tryFind "href" attrs with
-                | Some href when not (Browser.UrlResolver.isAbsoluteUrl href) && not (href.StartsWith("#")) ->
-                    newAttrs <- Map.add "href" (Browser.UrlResolver.resolve baseUrl href) newAttrs
+                | Some href when not (Browser.UrlService.isAbsoluteUrl href) && not (href.StartsWith("#")) ->
+                    newAttrs <- Map.add "href" (Browser.UrlService.resolve baseUrl href) newAttrs
                     changed <- true
                 | _ -> ()
             if changed then
@@ -61,10 +61,10 @@ let private resolveCssUrls (cssBaseUrl: string) (cssText: string) : string =
         let re = System.Text.RegularExpressions.Regex("""url\(\s*["']?([^"')]+)["']?\s*\)""")
         re.Replace(cssText, fun m ->
             let url = m.Groups.[1].Value.Trim()
-            if Browser.UrlResolver.isAbsoluteUrl url || url.StartsWith("data:") then
+            if Browser.UrlService.isAbsoluteUrl url || url.StartsWith("data:") then
                 m.Value
             else
-                let resolved = Browser.UrlResolver.resolve cssBaseUrl url
+                let resolved = Browser.UrlService.resolve cssBaseUrl url
                 sprintf "url(\"%s\")" resolved)
 
 /// Convert a file:// URL to a local file path, stripping query strings
@@ -99,10 +99,10 @@ let rec private resolveImports (cssText: string) (baseUrl: string) (depth: int) 
                 if skip then ""
                 else
                     let resolvedUrl =
-                        if Browser.UrlResolver.isAbsoluteUrl url then url
-                        else Browser.UrlResolver.resolve baseUrl url
+                        if Browser.UrlService.isAbsoluteUrl url then url
+                        else Browser.UrlService.resolve baseUrl url
                     try
-                        let css = Browser.HttpFetch.fetchString resolvedUrl
+                        let css = Browser.NetworkService.fetchString resolvedUrl
                         resolveImports css resolvedUrl (depth + 1)
                     with _ -> ""
             result <- result.Substring(0, m.Index) + imported + result.Substring(m.Index + m.Length)
@@ -111,14 +111,14 @@ let rec private resolveImports (cssText: string) (baseUrl: string) (depth: int) 
 
 /// Load external stylesheets referenced by <link rel="stylesheet"> and resolve their URLs
 let private loadExternalCss (baseUrl: string) (dom: Browser.Dom.Node) : string =
-    let linkedHrefs = Browser.IframeLoader.extractLinkedStylesheets dom
+    let linkedHrefs = Browser.ResourceDomService.extractLinkedStylesheets dom
     linkedHrefs
     |> List.map (fun href ->
         let resolvedHref =
-            if Browser.UrlResolver.isAbsoluteUrl href then href
-            else Browser.UrlResolver.resolve baseUrl href
+            if Browser.UrlService.isAbsoluteUrl href then href
+            else Browser.UrlService.resolve baseUrl href
         try
-            let css = Browser.HttpFetch.fetchString resolvedHref
+            let css = Browser.NetworkService.fetchString resolvedHref
             let css = resolveImports css resolvedHref 0
             resolveCssUrls resolvedHref css
         with ex ->
@@ -143,9 +143,9 @@ let run (config: SimConfig) : SimResult =
     // Render the HTML content
     let contentCmds =
         try
-            let dom = Browser.HtmlParser.parse config.Html
-            let factory = Browser.MutableDom.createFactory()
-            let mutableRoot = Browser.MutableDom.fromDomNode factory dom
+            let dom = Browser.DomService.parseHtml config.Html
+            let factory = Browser.MutableDomService.createFactory()
+            let mutableRoot = Browser.MutableDomService.fromDomNode factory dom
 
             // Resolve relative URLs in DOM when a base URL is provided
             if baseUrl <> "" then
@@ -164,20 +164,20 @@ let run (config: SimConfig) : SimResult =
 
             // Inline CSS from <style> elements, with url() resolution
             let styleCss =
-                Browser.IframeLoader.extractStyleText dom |> String.concat "\n"
+                Browser.ResourceDomService.extractStyleText dom |> String.concat "\n"
                 |> resolveCssUrls baseUrl
 
-            let stylesheet = Browser.CssParser.parse (defaultCss + "\n" + externalCss + "\n" + styleCss)
+            let stylesheet = Browser.StyleService.parseStylesheet (defaultCss + "\n" + externalCss + "\n" + styleCss)
             eprintfn "[timing] CSS parse: %dms (%d rules)" sw.ElapsedMilliseconds stylesheet.Length; sw.Restart()
-            let ctx = Browser.Units.Context.defaults
-            let stats = Browser.IncrementalLayout.createStats()
+            let ctx = Browser.StyleService.defaultsContext
+            let stats = Browser.LayoutService.createStats()
             let (layoutBox, _) =
-                Browser.IncrementalLayout.layoutRoot
+                Browser.LayoutService.layoutRoot
                     mutableRoot (float config.Width) (float config.Height) stylesheet ctx Map.empty stats
             eprintfn "[timing] layout: %dms" sw.ElapsedMilliseconds; sw.Restart()
-            let ops = Browser.Paint.paint layoutBox
+            let ops = Browser.RenderService.paint layoutBox
             eprintfn "[timing] paint: %dms" sw.ElapsedMilliseconds; sw.Restart()
-            Browser.RendererBackend.translate ops
+            Browser.RenderService.translate ops
         with ex ->
             eprintfn "Sim render error: %s" ex.Message
             [ Clear Color.white ]

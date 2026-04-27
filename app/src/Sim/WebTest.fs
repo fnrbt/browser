@@ -19,14 +19,14 @@ let private resolveUrls (baseUrl: string) (node: Browser.MutableDom.DomNode) =
             let mutable newAttrs = attrs
             if tag = "img" then
                 match Map.tryFind "src" attrs with
-                | Some src when not (Browser.UrlResolver.isAbsoluteUrl src) ->
-                    newAttrs <- Map.add "src" (Browser.UrlResolver.resolve baseUrl src) newAttrs
+                | Some src when not (Browser.UrlService.isAbsoluteUrl src) ->
+                    newAttrs <- Map.add "src" (Browser.UrlService.resolve baseUrl src) newAttrs
                     changed <- true
                 | _ -> ()
             if tag = "a" then
                 match Map.tryFind "href" attrs with
-                | Some href when not (Browser.UrlResolver.isAbsoluteUrl href) && not (href.StartsWith("#")) ->
-                    newAttrs <- Map.add "href" (Browser.UrlResolver.resolve baseUrl href) newAttrs
+                | Some href when not (Browser.UrlService.isAbsoluteUrl href) && not (href.StartsWith("#")) ->
+                    newAttrs <- Map.add "href" (Browser.UrlService.resolve baseUrl href) newAttrs
                     changed <- true
                 | _ -> ()
             if changed then
@@ -38,44 +38,44 @@ let private resolveUrls (baseUrl: string) (node: Browser.MutableDom.DomNode) =
 
 /// Full pipeline: fetch page + external CSS, parse, layout, paint, rasterize
 let private renderUrl (url: string) (width: int) (height: int) : Framebuffer * string =
-    let html = Browser.HttpFetch.fetchString url
+    let html = Browser.NetworkService.fetchString url
 
-    let dom = Browser.HtmlParser.parse html
-    let factory = Browser.MutableDom.createFactory()
-    let mutableRoot = Browser.MutableDom.fromDomNode factory dom
+    let dom = Browser.DomService.parseHtml html
+    let factory = Browser.MutableDomService.createFactory()
+    let mutableRoot = Browser.MutableDomService.fromDomNode factory dom
 
     // Resolve relative URLs
     if url <> "" then
         resolveUrls url mutableRoot
 
     // Collect CSS
-    let inlineCss = Browser.IframeLoader.extractStyleText dom |> String.concat "\n"
-    let linkedHrefs = Browser.IframeLoader.extractLinkedStylesheets dom
+    let inlineCss = Browser.ResourceDomService.extractStyleText dom |> String.concat "\n"
+    let linkedHrefs = Browser.ResourceDomService.extractLinkedStylesheets dom
     let externalCss =
         linkedHrefs
         |> List.map (fun href ->
             let resolved =
-                if Browser.UrlResolver.isAbsoluteUrl href then href
-                else Browser.UrlResolver.resolve url href
-            try Browser.HttpFetch.fetchString resolved
+                if Browser.UrlService.isAbsoluteUrl href then href
+                else Browser.UrlService.resolve url href
+            try Browser.NetworkService.fetchString resolved
             with ex ->
                 eprintfn "  [css] Failed: %s (%s)" resolved ex.Message
                 "")
         |> String.concat "\n"
 
     let combinedCss = defaultCss + "\n" + externalCss + "\n" + inlineCss
-    let stylesheet = Browser.CssParser.parse combinedCss
+    let stylesheet = Browser.StyleService.parseStylesheet combinedCss
 
-    Browser.Interactive.clearRegistry()
-    Browser.Interactive.registerNode mutableRoot
+    Browser.InteractiveService.clearRegistry()
+    Browser.InteractiveService.registerNode mutableRoot
 
-    let ctx = Browser.Units.Context.defaults
-    let stats = Browser.IncrementalLayout.createStats()
+    let ctx = Browser.StyleService.defaultsContext
+    let stats = Browser.LayoutService.createStats()
     let (layoutBox, _) =
-        Browser.IncrementalLayout.layoutRoot
+        Browser.LayoutService.layoutRoot
             mutableRoot (float width) (float height) stylesheet ctx Map.empty stats
-    let ops = Browser.Paint.paint layoutBox
-    let cmds = Browser.RendererBackend.translate ops
+    let ops = Browser.RenderService.paint layoutBox
+    let cmds = Browser.RenderService.translate ops
 
     let window = SimWindow(width, height)
     let fb = window.RenderSingle(fun _w _h -> [ Clear Color.white ] @ cmds)
@@ -85,15 +85,15 @@ let private renderUrl (url: string) (width: int) (height: int) : Framebuffer * s
 let private renderWithInteraction (html: string) (css: string) (width: int) (height: int)
     (events: (int * InputEvent) list) (captureTimes: int list) : (int * Framebuffer) list =
 
-    let dom = Browser.HtmlParser.parse html
-    let factory = Browser.MutableDom.createFactory()
-    let mutableRoot = Browser.MutableDom.fromDomNode factory dom
-    let inlineCss = Browser.IframeLoader.extractStyleText dom |> String.concat "\n"
+    let dom = Browser.DomService.parseHtml html
+    let factory = Browser.MutableDomService.createFactory()
+    let mutableRoot = Browser.MutableDomService.fromDomNode factory dom
+    let inlineCss = Browser.ResourceDomService.extractStyleText dom |> String.concat "\n"
     let combinedCss = defaultCss + "\n" + css + "\n" + inlineCss
-    let stylesheet = Browser.CssParser.parse combinedCss
+    let stylesheet = Browser.StyleService.parseStylesheet combinedCss
 
-    Browser.Interactive.clearRegistry()
-    Browser.Interactive.registerNode mutableRoot
+    Browser.InteractiveService.clearRegistry()
+    Browser.InteractiveService.registerNode mutableRoot
 
     let mutable layoutCache : Browser.IncrementalLayout.LayoutCache = Map.empty
     let mutable layoutRoot : Browser.IncrementalLayout.MLayoutBox option = None
@@ -102,15 +102,15 @@ let private renderWithInteraction (html: string) (css: string) (width: int) (hei
     let mutable scrollY = 0.0
 
     let updateLayout () =
-        let ctx = Browser.Units.Context.defaults
-        let stats = Browser.IncrementalLayout.createStats()
+        let ctx = Browser.StyleService.defaultsContext
+        let stats = Browser.LayoutService.createStats()
         let (box, newCache) =
-            Browser.IncrementalLayout.layoutRoot
+            Browser.LayoutService.layoutRoot
                 mutableRoot (float width) (float height) stylesheet ctx layoutCache stats
         layoutRoot <- Some box
         layoutCache <- newCache
-        let ops = Browser.Paint.paint box
-        contentCmds <- Browser.RendererBackend.translate ops
+        let ops = Browser.RenderService.paint box
+        contentCmds <- Browser.RenderService.translate ops
         contentDirty <- false
 
     // Force initial layout before the event loop starts
@@ -129,7 +129,7 @@ let private renderWithInteraction (html: string) (css: string) (width: int) (hei
                 match layoutRoot with
                 | Some lr ->
                     let contentY = y + scrollY
-                    let changed = Browser.Interactive.updateHoverState x contentY lr mutableRoot
+                    let changed = Browser.InteractiveService.updateHoverState x contentY lr mutableRoot
                     if changed then
                         layoutCache <- Map.empty
                         contentDirty <- true

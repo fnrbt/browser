@@ -1,0 +1,46 @@
+<!doctype html>
+<html>
+<body>
+<pre id="out">start</pre>
+<script>
+function assert(cond, msg) {
+  if (!cond) throw new Error(msg);
+}
+var out = document.getElementById("out");
+
+assert(typeof Promise === "function", "Promise missing");
+assert(typeof Promise.resolve === "function", "Promise.resolve missing");
+assert(typeof Promise.reject === "function", "Promise.reject missing");
+assert(typeof Promise.prototype.then === "function", "Promise.then missing");
+assert(typeof Promise.prototype.catch === "function", "Promise.catch missing");
+assert(typeof Promise.prototype.finally === "function", "Promise.finally missing");
+
+var steps = [];
+Promise.resolve(3)
+  .then(function(v) {
+    steps.push("then1");
+    assert(v === 3, "resolve value");
+    return v + 4;
+  })
+  .then(function(v) {
+    steps.push("then2");
+    assert(v === 7, "then chain");
+    return Promise.reject("bad");
+  })
+  .catch(function(e) {
+    steps.push("catch");
+    assert(e === "bad", "catch value");
+    return 11;
+  })
+  .finally(function() {
+    steps.push("finally");
+  })
+  .then(function(v) {
+    steps.push("done");
+    assert(v === 11, "post-catch value");
+    assert(steps.join(",") === "then1,then2,catch,finally,done", "promise order:" + steps.join(","));
+    out.textContent = "ok";
+  });
+</script>
+</body>
+</html>

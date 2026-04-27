@@ -1,0 +1,36 @@
+<!doctype html>
+<html>
+<body>
+<pre id="out">start</pre>
+<script>
+function assert(cond, msg) {
+  if (!cond) throw new Error(msg);
+}
+
+var target = {};
+Object.defineProperties(target, {
+  a: { value: 1, enumerable: true, configurable: true, writable: true },
+  b: { value: 2, enumerable: true, configurable: true, writable: true }
+});
+
+var keys = Object.keys(target);
+var values = Object.values(target);
+var entries = Object.entries(target);
+assert(keys.length === 2 && keys[0] === "a" && keys[1] === "b", "Object.keys");
+assert(values.length === 2 && values[0] === 1 && values[1] === 2, "Object.values");
+assert(entries.length === 2 && entries[0][0] === "a" && entries[0][1] === 1, "Object.entries");
+
+var frozen = Object.freeze({ x: 1 });
+assert(Object.isFrozen(frozen) === true, "Object.isFrozen");
+var sealed = Object.seal({ y: 2 });
+assert(Object.isSealed(sealed) === true, "Object.isSealed");
+var locked = Object.preventExtensions({ z: 3 });
+assert(Object.isExtensible(locked) === false, "Object.isExtensible");
+
+var assigned = Object.assign({ q: 1 }, { w: 2 }, { e: 3 });
+assert(assigned.q === 1 && assigned.w === 2 && assigned.e === 3, "Object.assign");
+
+document.getElementById("out").textContent = "ok";
+</script>
+</body>
+</html>

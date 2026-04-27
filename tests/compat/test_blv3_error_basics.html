@@ -1,0 +1,31 @@
+<!doctype html>
+<html>
+<body>
+<pre id="out">start</pre>
+<script>
+function assert(cond, msg) {
+  if (!cond) throw new Error(msg);
+}
+
+var e = new Error("boom");
+assert(typeof Error === "function", "Error missing");
+assert(e.name === "Error", "Error.name");
+assert(e.message === "boom", "Error.message");
+assert(e.toString() === "Error: boom", "Error.toString");
+assert(Error.prototype.constructor === Error, "Error ctor/proto link");
+
+var te = new TypeError("nope");
+assert(te.name === "TypeError", "TypeError.name");
+assert(te.message === "nope", "TypeError.message");
+assert(te.toString() === "TypeError: nope", "TypeError.toString");
+assert(TypeError.prototype.constructor === TypeError, "TypeError ctor/proto link");
+assert(Object.getPrototypeOf(TypeError.prototype) === Error.prototype, "TypeError prototype parent");
+
+var se = new SyntaxError("bad");
+assert(se.name === "SyntaxError", "SyntaxError.name");
+assert(se.toString() === "SyntaxError: bad", "SyntaxError.toString");
+
+document.getElementById("out").textContent = "ok";
+</script>
+</body>
+</html>

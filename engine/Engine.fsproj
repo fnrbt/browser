@@ -50,6 +50,7 @@
     <Compile Include="IframeLoader.fs" />
     <Compile Include="Paint.fs" />
     <Compile Include="RendererBackend.fs" />
+    <Compile Include="BrowserServices.fs" />
     <Compile Include="WasmHost.fs" />
   </ItemGroup>
 

@@ -640,21 +640,22 @@ let private testSettingsPersistence () =
 let private testProxyConfig () =
     test "Proxy config applies to HttpFetch" (fun () ->
         // Save original state
-        let origProxy = Browser.HttpFetch.proxyConfig
+        let origProxy = Browser.NetworkService.getProxyConfig ()
 
         // Set proxy
-        Browser.HttpFetch.proxyConfig <- Some ("http", "proxy.example.com", 3128)
-        Browser.HttpFetch.resetHttpClient()
+        Browser.NetworkService.setProxyConfig (Some ("http", "proxy.example.com", 3128))
+        Browser.NetworkService.resetHttpClient()
 
-        let hasProxy = Browser.HttpFetch.proxyConfig.IsSome
+        let currentProxy = Browser.NetworkService.getProxyConfig ()
+        let hasProxy = currentProxy.IsSome
         let (ptype, host, port) =
-            match Browser.HttpFetch.proxyConfig with
+            match currentProxy with
             | Some (t, h, p) -> (t, h, p)
             | None -> ("", "", 0)
 
         // Reset
-        Browser.HttpFetch.proxyConfig <- origProxy
-        Browser.HttpFetch.resetHttpClient()
+        Browser.NetworkService.setProxyConfig origProxy
+        Browser.NetworkService.resetHttpClient()
 
         let passed = hasProxy && ptype = "http" && host = "proxy.example.com" && port = 3128
         passed, sprintf "proxy=%b type=%s host=%s port=%d" hasProxy ptype host port
@@ -689,10 +690,10 @@ let private testAdblockShouldFetchResource () =
     test "Adblock filter blocks matching resource" (fun () ->
         // We can't easily test the full adblock engine loading (needs network),
         // but we can test the inferResourceType function
-        let t1 = Browser.AdblockEngine.inferResourceType "https://ads.example.com/banner.js" "script"
-        let t2 = Browser.AdblockEngine.inferResourceType "https://example.com/style.css" "link"
-        let t3 = Browser.AdblockEngine.inferResourceType "https://example.com/image.png" "img"
-        let t4 = Browser.AdblockEngine.inferResourceType "https://example.com/page" ""
+        let t1 = Browser.AdblockService.inferResourceType "https://ads.example.com/banner.js" "script"
+        let t2 = Browser.AdblockService.inferResourceType "https://example.com/style.css" "link"
+        let t3 = Browser.AdblockService.inferResourceType "https://example.com/image.png" "img"
+        let t4 = Browser.AdblockService.inferResourceType "https://example.com/page" ""
 
         let passed =
             t1 = Browser.AdblockFilter.Script
@@ -705,12 +706,12 @@ let private testAdblockShouldFetchResource () =
 let private testAdblockParsesFilterString () =
     test "Adblock parses simple filter list" (fun () ->
         let filterText = "||ads.example.com^\n||tracking.example.com^\n@@||allowed.example.com^"
-        let ab = Browser.AdblockEngine.loadFromString filterText
+        let ab = Browser.AdblockService.loadFromString filterText
         let ruleCount = ab.FilterSet.NetworkFilters.Length
         let exceptionCount = ab.FilterSet.NetworkExceptions.Length
 
-        let blocked = Browser.AdblockEngine.shouldBlock ab "https://ads.example.com/banner.js" "https://page.com" Browser.AdblockFilter.Script
-        let allowed = Browser.AdblockEngine.shouldBlock ab "https://safe.example.com/content.js" "https://page.com" Browser.AdblockFilter.Script
+        let blocked = Browser.AdblockService.shouldBlock ab "https://ads.example.com/banner.js" "https://page.com" Browser.AdblockFilter.Script
+        let allowed = Browser.AdblockService.shouldBlock ab "https://safe.example.com/content.js" "https://page.com" Browser.AdblockFilter.Script
 
         let passed = ruleCount = 2 && exceptionCount = 1 && blocked && not allowed
         passed, sprintf "rules=%d exceptions=%d blocked=%b allowed=%b" ruleCount exceptionCount blocked allowed
