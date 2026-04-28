@@ -9361,7 +9361,6 @@ try {{ document.defaultView = window; }} catch (_bridge_doc_default_view_err) {{
 try {{ window.window = window; }} catch (_e_ww) {{}}
 try {{ window.self = window; }} catch (_e_ws) {{}}
 try {{ window.document = document; }} catch (_e_wd) {{}}
-}}
 try {{ Object.defineProperty(window, "innerWidth", {{ get: function() {{ return 1920; }} }}); }} catch (_bridge_inner_width_err) {{ window.innerWidth = 1920; }}
 try {{ Object.defineProperty(window, "innerHeight", {{ get: function() {{ return 1080; }} }}); }} catch (_bridge_inner_height_err) {{ window.innerHeight = 1080; }}
 //@@SECTION@@
