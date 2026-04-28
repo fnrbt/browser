@@ -11,12 +11,13 @@ Hard rule:
 - [x] Replace exercised property/call/literal helper path with direct builtin-address calls
 - [x] Remove managed function-object allocation from `BaselineJIT3.fs`
 - [x] Remove managed post-allocation function naming from `BaselineJIT3.fs`
+- [x] Remove pending-await managed delegate escape from `BaselineJIT3.fs`
 
 ## Required `BaselineJIT3` invariants
 
 - [ ] No `NetRuntime.*` calls on emitted execution paths
 - [ ] No `Heap.*` calls on emitted execution paths
-- [ ] No pinned delegates / `Marshal.GetFunctionPointerForDelegate`
+- [x] No pinned delegates / `Marshal.GetFunctionPointerForDelegate`
 - [ ] No managed trampoline calls for JS semantics
 - [ ] Function/closure creation goes through native closure builtins
 - [ ] Property access/mutation goes through native builtin addresses

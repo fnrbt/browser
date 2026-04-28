@@ -2439,6 +2439,8 @@ module TestHelpers =
             { new IWindow with
                 member _.Run(_, _) = ()
                 member _.RequestRedraw() = redrawRequested <- true
+                member _.SetTimeout(_, _) = 0
+                member _.ClearTimeout(_) = ()
                 member _.Close() = () }
         handleInput state mockWindow ev
         redrawRequested
