@@ -77,6 +77,12 @@ It should compile a wrapper function that takes a snapshot, restores locals, and
 - missing: compile CPS continuation and install
 - hit: call continuation
 
+Current scaffold:
+
+- `blv3_osr_enter_snapshot(snapshot)` is registered as a managed trampoline from `Compile.initBaselineV3OsrEnter`.
+- It decodes the snapshot point id and locals length for tracing, keeps a continuation cache placeholder, and returns the snapshot unchanged.
+- This overrides the quote-builtin placeholder of the same name after builtin initialization.
+
 ### 5. Later: hot-loop OSR
 
 Use the same snapshot/continuation protocol at loop backedges after a hot counter threshold.
