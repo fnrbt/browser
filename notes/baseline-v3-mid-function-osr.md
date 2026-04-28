@@ -82,8 +82,9 @@ Current scaffold:
 - `blv3_osr_enter_snapshot(snapshot)` is registered as a managed trampoline from `Compile.initBaselineV3OsrEnter`.
 - Await snapshots now include the current FuncTable index as slot 5, in addition to point id, awaited value, `this`, argc, and locals.
 - The hook decodes the snapshot point id, FuncTable index, and locals length for tracing.
-- `compileBaselineV3OsrContinuation` now caches by `(ftIdx, osrPointId)` and compiles the owning function through the existing HL/CPS/optimized path as a scaffold target.
-- This is not a real continuation yet: it proves metadata/cache/HL-CPS compilation plumbing, but does not build the logical continuation activation or invoke it from the snapshot.
+- `compileBaselineV3OsrContinuation` now caches by `(ftIdx, osrPointId)` and compiles a continuation-shaped HL/CPS entry named `__blv3_osr_cont_<ftIdx>_<point>`.
+- The scaffold entry accepts the snapshot as its logical activation and decodes point id, awaited value, `this`, argc, locals array, and function index into HL bindings.
+- This is not a real continuation yet: it proves metadata/cache/HL-CPS compilation and logical-frame decode plumbing, but does not bind individual user locals, jump to the post-await tail, or invoke the continuation from the B3 safepoint.
 - This overrides the quote-builtin placeholder of the same name after builtin initialization.
 
 ### 5. Later: hot-loop OSR
