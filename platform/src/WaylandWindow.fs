@@ -29,12 +29,15 @@ type WaylandWindow(title: string, initialWidth: int, initialHeight: int) =
     let mutable wlPointerId = 0u
     let mutable wlKeyboardId = 0u
     let mutable callbackId = 0u
+    let mutable textInputManagerId = 0u
+    let mutable textInputId = 0u
 
     // Global names from wl_registry
     let mutable compositorGlobalName = 0u
     let mutable shmGlobalName = 0u
     let mutable seatGlobalName = 0u
     let mutable xdgWmBaseGlobalName = 0u
+    let mutable textInputManagerGlobalName = 0u
 
     // Window state
     let mutable width = initialWidth
@@ -44,12 +47,24 @@ type WaylandWindow(title: string, initialWidth: int, initialHeight: int) =
     let mutable needsRedraw = true
     let mutable frameCallbackPending = false
     let wakeFd = WindowNative.createWakeFd()
+    let mutable nextTimeoutId = 1
+    let timeoutSources = System.Collections.Generic.Dictionary<int, Composit.EventLoop.EventSource>()
     let mutable pendingConfigure = false
     let mutable lastConfigureSerial = 0u
 
     // Mouse state
     let mutable mouseX = 0.0
     let mutable mouseY = 0.0
+
+    // Text input state (batched per Done event)
+    let mutable textInputEnabled = false
+    let mutable pendingPreeditText: string option = None
+    let mutable pendingPreeditCursorBegin = 0
+    let mutable pendingPreeditCursorEnd = 0
+    let mutable pendingCommitText: string option = None
+    let mutable pendingDeleteBefore = 0u
+    let mutable pendingDeleteAfter = 0u
+    let mutable textInputSerial = 0u
 
     // SHM pool (created after globals are bound)
     let mutable shmPool: ShmPool option = None
@@ -63,6 +78,33 @@ type WaylandWindow(title: string, initialWidth: int, initialHeight: int) =
 
     let emitInput ev =
         match onInput with Some f -> f ev | None -> ()
+
+    /// External handler for text events from the compositor.
+    /// Callback receives: (eventType: string, text: string, cursor: int)
+    /// eventType is "commit", "preedit", or "preedit_end"
+    member val OnTextEvent: (string -> string -> int -> unit) option = None with get, set
+
+    /// Enable text input (called when a TextInput widget gains focus)
+    member this.EnableTextInput(x: int, y: int, w: int, h: int) =
+        if textInputId <> 0u then
+            textInputEnabled <- true
+            this.Send(fun arr -> let buf = Span arr in encodeZwpTextInputV3Enable buf textInputId)
+            this.Send(fun arr -> let buf = Span arr in encodeZwpTextInputV3SetContentType buf textInputId 0u 0u)
+            this.Send(fun arr -> let buf = Span arr in encodeZwpTextInputV3SetCursorRectangle buf textInputId x y w h)
+            this.Send(fun arr -> let buf = Span arr in encodeZwpTextInputV3Commit buf textInputId)
+
+    /// Disable text input (called when TextInput loses focus)
+    member this.DisableTextInput() =
+        if textInputId <> 0u && textInputEnabled then
+            textInputEnabled <- false
+            this.Send(fun arr -> let buf = Span arr in encodeZwpTextInputV3Disable buf textInputId)
+            this.Send(fun arr -> let buf = Span arr in encodeZwpTextInputV3Commit buf textInputId)
+
+    /// Update cursor rectangle for IME candidate window positioning
+    member this.UpdateCursorRect(x: int, y: int, w: int, h: int) =
+        if textInputId <> 0u && textInputEnabled then
+            this.Send(fun arr -> let buf = Span arr in encodeZwpTextInputV3SetCursorRectangle buf textInputId x y w h)
+            this.Send(fun arr -> let buf = Span arr in encodeZwpTextInputV3Commit buf textInputId)
 
     /// Send a request using the generated encoder
     member private _.Send(encodeFn: byte[] -> int) =
@@ -94,6 +136,11 @@ type WaylandWindow(title: string, initialWidth: int, initialHeight: int) =
             xdgWmBaseId <- client.AllocId()
             client.RegisterObject(xdgWmBaseId, "xdg_wm_base")
             this.Send(fun arr -> let buf = Span arr in encodeWlRegistryBind buf registryId name "xdg_wm_base" (min version 2u) xdgWmBaseId)
+        | "zwp_text_input_manager_v3" ->
+            textInputManagerGlobalName <- name
+            textInputManagerId <- client.AllocId()
+            client.RegisterObject(textInputManagerId, "zwp_text_input_manager_v3")
+            this.Send(fun arr -> let buf = Span arr in encodeWlRegistryBind buf registryId name "zwp_text_input_manager_v3" (min version 1u) textInputManagerId)
         | _ -> ()
 
     /// Create surface and xdg shell objects once globals are bound
@@ -215,6 +262,12 @@ type WaylandWindow(title: string, initialWidth: int, initialHeight: int) =
             wlKeyboardId <- client.AllocId()
             client.RegisterObject(wlKeyboardId, "wl_keyboard")
             this.Send(fun arr -> let buf = Span arr in encodeWlSeatGetKeyboard buf seatId wlKeyboardId)
+
+        // Create text input object if manager is available
+        if textInputManagerId <> 0u && textInputId = 0u then
+            textInputId <- client.AllocId()
+            client.RegisterObject(textInputId, "zwp_text_input_v3")
+            this.Send(fun arr -> let buf = Span arr in encodeZwpTextInputManagerV3GetTextInput buf textInputManagerId textInputId seatId)
 
     /// Main event dispatcher
     member private this.HandleEvent(objectId: uint32, iface: string, opcode: int, payloadData: byte[] * int * int, _fds: int list) =
@@ -342,6 +395,44 @@ type WaylandWindow(title: string, initialWidth: int, initialHeight: int) =
             | Some (WlKeyboardEvent.Modifiers _) -> ()
             | _ -> ()
 
+        | "zwp_text_input_v3" ->
+            match decodeZwpTextInputV3Event payload opcode with
+            | Some (ZwpTextInputV3Event.Enter _surface) ->
+                eprintfn "[wayland] text-input enter"
+            | Some (ZwpTextInputV3Event.Leave _surface) ->
+                eprintfn "[wayland] text-input leave"
+            | Some (ZwpTextInputV3Event.PreeditString(text, cursorBegin, cursorEnd)) ->
+                pendingPreeditText <- text
+                pendingPreeditCursorBegin <- cursorBegin
+                pendingPreeditCursorEnd <- cursorEnd
+            | Some (ZwpTextInputV3Event.CommitString text) ->
+                pendingCommitText <- text
+            | Some (ZwpTextInputV3Event.DeleteSurroundingText(before, after)) ->
+                pendingDeleteBefore <- before
+                pendingDeleteAfter <- after
+            | Some (ZwpTextInputV3Event.Done serial) ->
+                textInputSerial <- serial
+                match this.OnTextEvent with
+                | Some handler ->
+                    match pendingCommitText with
+                    | Some text -> handler "commit" text 0
+                    | None -> ()
+                    match pendingPreeditText with
+                    | Some text when text.Length > 0 ->
+                        handler "preedit" text (max 0 pendingPreeditCursorBegin)
+                    | Some _ | None ->
+                        if pendingCommitText.IsSome then
+                            handler "preedit_end" "" 0
+                | None -> ()
+                pendingPreeditText <- None
+                pendingPreeditCursorBegin <- 0
+                pendingPreeditCursorEnd <- 0
+                pendingCommitText <- None
+                pendingDeleteBefore <- 0u
+                pendingDeleteAfter <- 0u
+                this.ScheduleRedraw()
+            | None -> ()
+
         | _ -> ()
 
     interface IWindow with
@@ -393,6 +484,20 @@ type WaylandWindow(title: string, initialWidth: int, initialHeight: int) =
 
         member this.RequestRedraw() =
             this.ScheduleRedraw()
+
+        member _.SetTimeout(delayMs, callback) =
+            let id = nextTimeoutId
+            nextTimeoutId <- nextTimeoutId + 1
+            let source = loop.AddTimer(delayMs, fun () -> callback(); false)
+            timeoutSources.[id] <- source
+            id
+
+        member _.ClearTimeout(id) =
+            match timeoutSources.TryGetValue(id) with
+            | true, source ->
+                loop.RemoveSource(source)
+                timeoutSources.Remove(id) |> ignore
+            | _ -> ()
 
         member _.Close() =
             running <- false

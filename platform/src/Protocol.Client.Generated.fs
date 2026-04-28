@@ -1517,3 +1517,135 @@ let decodeXdgPopupEvent (payload: ReadOnlySpan<byte>) opcode : XdgPopupEvent opt
         Some (XdgPopupEvent.Repositioned(token))
     | _ -> None
 
+// ============================================================================
+// zwp_text_input_v3 (text-input-unstable-v3)
+// ============================================================================
+
+type ZwpTextInputV3ChangeCause =
+    | InputMethod = 0u
+    | Other = 1u
+
+type ZwpTextInputV3ContentHint =
+    | None = 0u
+    | Completion = 1u
+    | Spellcheck = 2u
+    | AutoCapitalization = 4u
+    | Lowercase = 8u
+    | Uppercase = 16u
+    | Titlecase = 32u
+    | HiddenText = 64u
+    | SensitiveData = 128u
+    | Latin = 256u
+    | Multiline = 512u
+
+type ZwpTextInputV3ContentPurpose =
+    | Normal = 0u
+    | Alpha = 1u
+    | Digits = 2u
+    | Number = 3u
+    | Phone = 4u
+    | Url = 5u
+    | Email = 6u
+    | Name = 7u
+    | Password = 8u
+    | Pin = 9u
+    | Date = 10u
+    | Time = 11u
+    | Datetime = 12u
+    | Terminal = 13u
+
+type ZwpTextInputV3Event =
+    | Enter of surface: uint32
+    | Leave of surface: uint32
+    | PreeditString of text: string option * cursorBegin: int * cursorEnd: int
+    | CommitString of text: string option
+    | DeleteSurroundingText of beforeLength: uint32 * afterLength: uint32
+    | Done of serial: uint32
+
+// --- Request encoders ---
+
+let encodeZwpTextInputManagerV3GetTextInput (buf: Span<byte>) managerId newId seatId =
+    writeHeader buf { ObjectId = managerId; Size = 16us; Opcode = 0us }
+    let mutable off = 8
+    off <- writeUint buf off newId
+    off <- writeUint buf off seatId
+    16
+
+let encodeZwpTextInputV3Enable (buf: Span<byte>) textInputId =
+    writeHeader buf { ObjectId = textInputId; Size = 8us; Opcode = 0us }
+    8
+
+let encodeZwpTextInputV3Disable (buf: Span<byte>) textInputId =
+    writeHeader buf { ObjectId = textInputId; Size = 8us; Opcode = 1us }
+    8
+
+let encodeZwpTextInputV3SetSurroundingText (buf: Span<byte>) textInputId (text: string) cursor anchor =
+    writeHeader buf { ObjectId = textInputId; Size = 0us; Opcode = 2us }
+    let mutable off = 8
+    off <- writeString buf off text
+    off <- writeInt buf off cursor
+    off <- writeInt buf off anchor
+    writeHeader buf { ObjectId = textInputId; Size = uint16 off; Opcode = 2us }
+    off
+
+let encodeZwpTextInputV3SetTextChangeCause (buf: Span<byte>) textInputId cause =
+    writeHeader buf { ObjectId = textInputId; Size = 12us; Opcode = 3us }
+    let mutable off = 8
+    off <- writeUint buf off cause
+    12
+
+let encodeZwpTextInputV3SetContentType (buf: Span<byte>) textInputId hint purpose =
+    writeHeader buf { ObjectId = textInputId; Size = 16us; Opcode = 4us }
+    let mutable off = 8
+    off <- writeUint buf off hint
+    off <- writeUint buf off purpose
+    16
+
+let encodeZwpTextInputV3SetCursorRectangle (buf: Span<byte>) textInputId x y w h =
+    writeHeader buf { ObjectId = textInputId; Size = 24us; Opcode = 5us }
+    let mutable off = 8
+    off <- writeInt buf off x
+    off <- writeInt buf off y
+    off <- writeInt buf off w
+    off <- writeInt buf off h
+    24
+
+let encodeZwpTextInputV3Commit (buf: Span<byte>) textInputId =
+    writeHeader buf { ObjectId = textInputId; Size = 8us; Opcode = 6us }
+    8
+
+let encodeZwpTextInputManagerV3Destroy (buf: Span<byte>) managerId =
+    writeHeader buf { ObjectId = managerId; Size = 8us; Opcode = 1us }
+    8
+
+let encodeZwpTextInputV3Destroy (buf: Span<byte>) textInputId =
+    writeHeader buf { ObjectId = textInputId; Size = 8us; Opcode = 7us }
+    8
+
+// --- Event decoder ---
+
+let decodeZwpTextInputV3Event (payload: ReadOnlySpan<byte>) opcode : ZwpTextInputV3Event option =
+    match opcode with
+    | 0 -> // enter
+        let surface, _off = readObject payload 0
+        Some (ZwpTextInputV3Event.Enter(surface))
+    | 1 -> // leave
+        let surface, _off = readObject payload 0
+        Some (ZwpTextInputV3Event.Leave(surface))
+    | 2 -> // preedit_string
+        let text, off = readNullableString payload 0
+        let cursorBegin, off = readInt payload off
+        let cursorEnd, _off = readInt payload off
+        Some (ZwpTextInputV3Event.PreeditString(text, cursorBegin, cursorEnd))
+    | 3 -> // commit_string
+        let text, _off = readNullableString payload 0
+        Some (ZwpTextInputV3Event.CommitString(text))
+    | 4 -> // delete_surrounding_text
+        let beforeLength, off = readUint payload 0
+        let afterLength, _off = readUint payload off
+        Some (ZwpTextInputV3Event.DeleteSurroundingText(beforeLength, afterLength))
+    | 5 -> // done
+        let serial, _off = readUint payload 0
+        Some (ZwpTextInputV3Event.Done(serial))
+    | _ -> None
+

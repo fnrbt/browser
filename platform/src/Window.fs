@@ -54,5 +54,9 @@ type IWindow =
     abstract Run: onInput:(InputEvent -> unit) * onRender:(int -> int -> Cmd list) -> unit
     /// Request a redraw on the next frame
     abstract RequestRedraw: unit -> unit
+    /// Schedule a one-shot timer callback after delayMs milliseconds. Returns a timer ID.
+    abstract SetTimeout: delayMs: int * callback: (unit -> unit) -> int
+    /// Cancel a pending timeout by its ID
+    abstract ClearTimeout: id: int -> unit
     /// Close the window
     abstract Close: unit -> unit

@@ -197,6 +197,35 @@ module X11Req =
         X11.writeU32 buf (off+4) shmseg
         8
 
+    let getProperty (buf: byte[]) (off: int) (delete: bool) (window: uint32) (property: uint32)
+                    (typ: uint32) (longOffset: uint32) (longLength: uint32) : int =
+        buf.[off] <- 20uy  // GetProperty opcode
+        buf.[off+1] <- if delete then 1uy else 0uy
+        X11.writeU16 buf (off+2) 6us  // 24 bytes = 6 words
+        X11.writeU32 buf (off+4) window
+        X11.writeU32 buf (off+8) property
+        X11.writeU32 buf (off+12) typ
+        X11.writeU32 buf (off+16) longOffset
+        X11.writeU32 buf (off+20) longLength
+        24
+
+    let getSelectionOwner (buf: byte[]) (off: int) (selection: uint32) : int =
+        buf.[off] <- 23uy  // GetSelectionOwner opcode
+        buf.[off+1] <- 0uy
+        X11.writeU16 buf (off+2) 2us  // 8 bytes = 2 words
+        X11.writeU32 buf (off+4) selection
+        8
+
+    let sendEvent (buf: byte[]) (off: int) (propagate: bool) (destination: uint32)
+                  (eventMask: uint32) (event: byte[]) : int =
+        buf.[off] <- 25uy  // SendEvent opcode
+        buf.[off+1] <- if propagate then 1uy else 0uy
+        X11.writeU16 buf (off+2) 11us  // 44 bytes = 11 words
+        X11.writeU32 buf (off+4) destination
+        X11.writeU32 buf (off+8) eventMask
+        Array.Copy(event, 0, buf, off+12, 32)
+        44
+
 // ============================================================================
 // SHM buffer for X11
 // ============================================================================
@@ -223,6 +252,8 @@ type X11Window(title: string, initialWidth: int, initialHeight: int) =
     let mutable running = false
     let mutable needsRedraw = false
     let wakeFd = WindowNative.createWakeFd()
+    let mutable nextTimeoutId = 1
+    let timeoutSources = System.Collections.Generic.Dictionary<int, EventSource>()
 
     let mutable lastMouseX = -1s
     let mutable lastMouseY = -1s
@@ -278,6 +309,13 @@ type X11Window(title: string, initialWidth: int, initialHeight: int) =
         if not needsRedraw then
             needsRedraw <- true
             WindowNative.wake wakeFd
+
+    member _.WindowId = windowId
+    member _.Client = client
+    member _.Loop = loop
+
+    /// Optional external ClientMessage handler (for XIM)
+    member val OnClientMessage: (byte[] -> int -> bool) option = None with get, set
 
     member private this.HandleEvent(evType: byte, buf: byte[], offset: int) =
         match evType with
@@ -348,10 +386,15 @@ type X11Window(title: string, initialWidth: int, initialHeight: int) =
                 this.ScheduleRedraw()
 
         | t when t = X11.ClientMessage ->
-            let data0 = X11.readU32 buf (offset + 12)
-            if data0 = wmDeleteWindow then
-                emitInput InputEvent.Close
-                running <- false
+            let handled =
+                match this.OnClientMessage with
+                | Some handler -> handler buf offset
+                | None -> false
+            if not handled then
+                let data0 = X11.readU32 buf (offset + 12)
+                if data0 = wmDeleteWindow then
+                    emitInput InputEvent.Close
+                    running <- false
 
         | _ -> ()
 
@@ -490,6 +533,20 @@ type X11Window(title: string, initialWidth: int, initialHeight: int) =
 
         member this.RequestRedraw() =
             this.ScheduleRedraw()
+
+        member _.SetTimeout(delayMs, callback) =
+            let id = nextTimeoutId
+            nextTimeoutId <- nextTimeoutId + 1
+            let source = loop.AddTimer(delayMs, fun () -> callback(); false)
+            timeoutSources.[id] <- source
+            id
+
+        member _.ClearTimeout(id) =
+            match timeoutSources.TryGetValue(id) with
+            | true, source ->
+                loop.RemoveSource(source)
+                timeoutSources.Remove(id) |> ignore
+            | _ -> ()
 
         member _.Close() =
             running <- false

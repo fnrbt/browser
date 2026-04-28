@@ -12,6 +12,9 @@ type SimWindow(width: int, height: int) =
     let mutable running = false
     let mutable lastFramebuffer: Framebuffer option = None
     let mutable needsRedraw = true
+    let mutable nextTimeoutId = 1
+    let mutable currentTimeMs = 0
+    let timers = System.Collections.Generic.Dictionary<int, int * (unit -> unit)>()
 
     // Event injection queue
     let eventQueue = System.Collections.Generic.Queue<int * InputEvent>()  // (ms, event)
@@ -51,6 +54,7 @@ type SimWindow(width: int, height: int) =
             let mutable time = 0
 
             while running do
+                currentTimeMs <- time
                 // Process events up to current time
                 while eventQueue.Count > 0 && fst (eventQueue.Peek()) <= time do
                     let (_, ev) = eventQueue.Dequeue()
@@ -61,6 +65,15 @@ type SimWindow(width: int, height: int) =
                         currentWidth <- w
                         currentHeight <- h
                     | _ -> ()
+
+                // Process due timers
+                let due =
+                    timers
+                    |> Seq.choose (fun kv -> let dueTime, cb = kv.Value in if dueTime <= time then Some(kv.Key, cb) else None)
+                    |> Seq.toList
+                for id, cb in due do
+                    timers.Remove(id) |> ignore
+                    cb()
 
                 // Render if needed
                 if needsRedraw || captureTimes.Contains(time) then
@@ -83,4 +96,14 @@ type SimWindow(width: int, height: int) =
                     running <- false
 
         member _.RequestRedraw() = needsRedraw <- true
+
+        member _.SetTimeout(delayMs, callback) =
+            let id = nextTimeoutId
+            nextTimeoutId <- nextTimeoutId + 1
+            timers.[id] <- (currentTimeMs + delayMs, callback)
+            id
+
+        member _.ClearTimeout(id) =
+            timers.Remove(id) |> ignore
+
         member _.Close() = running <- false
