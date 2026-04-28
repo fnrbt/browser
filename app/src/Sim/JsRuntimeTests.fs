@@ -22,6 +22,23 @@ let private test (name: string) (code: string) (expected: string) =
         results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
         printfn "ERROR: %s" ex.Message
 
+let private testGlobalAfterRun (name: string) (code: string) (globalName: string) (expected: string) =
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        Js.Program.run code |> ignore
+        let result = Js.Runtime.NetRuntime.getGlobalProperty globalName
+        let resultStr = Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 result))
+        if resultStr = expected then
+            results <- results @ [{ Name = name; Passed = true; Message = "" }]
+            printfn "PASS"
+        else
+            results <- results @ [{ Name = name; Passed = false; Message = sprintf "expected %s, got %s" expected resultStr }]
+            printfn "FAIL: expected %s, got %s" expected resultStr
+    with ex ->
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
 let private testGlobalPromiseValueAfterRun (name: string) (code: string) (globalName: string) (expected: string) =
     printf "  %-50s " name
     System.Console.Out.Flush()
@@ -172,6 +189,22 @@ let runAll () =
             "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var x = 2; var y = await p; return x + y; } globalThis.__osr_async_promise = f(); resolveP(5);"
             "__osr_async_promise"
             "7"
+        testGlobalAfterRun "async await scaffold promise then observes value"
+            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var x = 2; var y = await p; return x + y; } f().then(function(v){ globalThis.__osr_async_then = v; }); resolveP(5);"
+            "__osr_async_then"
+            "7"
+        testGlobalAfterRun "async return await resumes through OSR"
+            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ return await p; } f().then(function(v){ globalThis.__osr_return_await = v; }); resolveP(9);"
+            "__osr_return_await"
+            "9"
+        testGlobalAfterRun "async await assigned value return"
+            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var y = await p; return y; } f().then(function(v){ globalThis.__osr_assign_return = v; }); resolveP(11);"
+            "__osr_assign_return"
+            "11"
+        testGlobalAfterRun "async await multiply local"
+            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var x = 3; let y = await p; return x * y; } f().then(function(v){ globalThis.__osr_mul = v; }); resolveP(4);"
+            "__osr_mul"
+            "12"
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length
