@@ -9369,24 +9369,12 @@ Object.defineProperty(window, "outerWidth", {{ get: function() {{ return 1920; }
 Object.defineProperty(window, "outerHeight", {{ get: function() {{ return 1080; }} }});
 //@@SECTION@@
 //@@SECTION@@
-var self = window;
-var globalThis = window;
-var MutationObserver = window.MutationObserver;
-var ResizeObserver = window.ResizeObserver;
-var IntersectionObserver = window.IntersectionObserver;
-var customElements = window.customElements;
-var HTMLElement = (typeof HTMLElement === "function") ? HTMLElement : window.HTMLElement;
+// Window/global aliases are synchronized by the host after the bridge
+// prelude. Loading many window properties from B3 here can observe host
+// function/trampoline values in the wrong representation during YouTube
+// bootstrap.
 //@@SECTION@@
-var queueMicrotask = window.queueMicrotask;
-var fetch = window.fetch;
-var URL = window.URL;
-var URLSearchParams = window.URLSearchParams;
-var TextEncoder = window.TextEncoder;
-var TextDecoder = window.TextDecoder;
-var AbortController = window.AbortController;
-var AbortSignal = window.AbortSignal;
-var DOMParser = window.DOMParser;
-var XMLSerializer = window.XMLSerializer;
+// Host-synchronized utility constructor aliases.
 //@@SECTION@@
 var ytcfgData = {{}};
 //@@SECTION@@
@@ -9405,144 +9393,12 @@ function ytcfgSet(key, value) {{
   ytcfgData[key] = value;
 }}
 //@@SECTION@@
-var ytcfg = ytcfgData;
-ytcfg.data_ = ytcfgData;
-ytcfg.d = ytcfgData;
-ytcfg.get = ytcfgGet;
-ytcfg.set = ytcfgSet;
-window.ytcfg = ytcfg;
-
+// ytcfg object wiring is installed by the host immediately after the
+// bridge prelude sections run. Keeping this section JS-empty avoids a B3
+// browser-context crash while preserving the global/window surface.
 //@@SECTION@@
-// ---- Date constructor (overrides core prelude stub) ----
-var DateProto = {{}};
-var getDateValue = function(obj) {{ return dateValueGet(obj); }};
-var setDateValue = function(obj, value) {{ return dateValueSet(obj, value); }};
-DateProto.getTime = function() {{ return getDateValue(this); }};
-DateProto.valueOf = function() {{ return getDateValue(this); }};
-DateProto.getFullYear = function() {{ return 1970; }};
-DateProto.getMonth = function() {{ return 0; }};
-DateProto.getDate = function() {{ return 1; }};
-DateProto.getHours = function() {{ return 0; }};
-DateProto.getMinutes = function() {{ return 0; }};
-DateProto.getSeconds = function() {{ return 0; }};
-DateProto.getMilliseconds = function() {{ return 0; }};
-DateProto.getDay = function() {{ return 4; }};
-DateProto.getTimezoneOffset = function() {{ return 0; }};
-DateProto.getUTCFullYear = function() {{ return 1970; }};
-DateProto.getUTCMonth = function() {{ return 0; }};
-DateProto.getUTCDate = function() {{ return 1; }};
-DateProto.getUTCHours = function() {{ return 0; }};
-DateProto.getUTCMinutes = function() {{ return 0; }};
-DateProto.getUTCSeconds = function() {{ return 0; }};
-DateProto.getUTCMilliseconds = function() {{ return 0; }};
-DateProto.getUTCDay = function() {{ return 4; }};
-DateProto.toISOString = function() {{ return "1970-01-01T00:00:00.000Z"; }};
-DateProto.toUTCString = function() {{ return "Thu, 01 Jan 1970 00:00:00 GMT"; }};
-DateProto.toGMTString = DateProto.toUTCString;
-DateProto.toString = function() {{ return "Thu Jan 01 1970 00:00:00 GMT+0000"; }};
-DateProto.toDateString = function() {{ var s = this.toString(); return s.slice(0, 15); }};
-DateProto.toTimeString = function() {{ var s = this.toString(); return s.slice(16); }};
-DateProto.toJSON = function() {{ return this.toISOString(); }};
-DateProto.toLocaleDateString = function() {{ return this.getFullYear() + "/" + (this.getMonth() + 1) + "/" + this.getDate(); }};
-DateProto.toLocaleTimeString = function() {{ return this.getHours() + ":" + (this.getMinutes() < 10 ? "0" : "") + this.getMinutes() + ":" + (this.getSeconds() < 10 ? "0" : "") + this.getSeconds(); }};
-DateProto.toLocaleString = function() {{ return this.toLocaleDateString() + " " + this.toLocaleTimeString(); }};
-DateProto.setTime = function(ms) {{ return setDateValue(this, ms); }};
-DateProto.setFullYear = function(y) {{ return getDateValue(this); }};
-DateProto.setMonth = function(m) {{ return getDateValue(this); }};
-DateProto.setDate = function(d) {{ return getDateValue(this); }};
-DateProto.setHours = function(h) {{ return getDateValue(this); }};
-DateProto.setMinutes = function(mi) {{ return getDateValue(this); }};
-DateProto.setSeconds = function(s) {{ return getDateValue(this); }};
-DateProto.setMilliseconds = function(ms) {{ return getDateValue(this); }};
-Date = function Date(a, b, c, d, e, f, g) {{
-  var obj = {{}};
-  bridgeSetPrototype(obj, DateProto);
-  if (a === undefined) {{
-    setDateValue(obj, 0);
-  }} else if (typeof a === "string" && b === undefined) {{
-    setDateValue(obj, 0);
-  }} else if (typeof a === "number" && b === undefined) {{
-    setDateValue(obj, a);
-  }} else {{
-    setDateValue(obj, 0);
-  }}
-  return obj;
-}};
-Date.now = function() {{ return 0; }};
-Date.parse = function(s) {{ return 0; }};
-Date.UTC = function(y, m, d, h, mi, s, ms) {{
-  var dt = Date(y, m !== undefined ? m : 0, d !== undefined ? d : 1, h !== undefined ? h : 0, mi !== undefined ? mi : 0, s !== undefined ? s : 0, ms !== undefined ? ms : 0);
-  var offset = dt.getTimezoneOffset();
-  return dt.getTime() + offset * 60000;
-}};
-window.Date = Date;
-
-window.MessageEvent = MessageEvent;
-
-// ---- MessageChannel (used by React 18 scheduler) ----
-function MessagePort() {{
-  this.onmessage = null;
-  this._other = null;
-}}
-MessagePort.prototype.postMessage = function(data) {{
-  var other = this._other;
-  if (other && other.onmessage) {{
-    var handler = other.onmessage;
-    setTimeout(function() {{
-      handler(new MessageEvent("message", {{ data: data }}));
-    }}, 0);
-  }}
-}};
-MessagePort.prototype.start = function() {{}};
-MessagePort.prototype.close = function() {{ this.onmessage = null; }};
-MessagePort.prototype.addEventListener = function(type, fn) {{
-  if (type === "message") this.onmessage = fn;
-}};
-MessagePort.prototype.removeEventListener = function() {{}};
-
-function MessageChannel() {{
-  this.port1 = new MessagePort();
-  this.port2 = new MessagePort();
-  this.port1._other = this.port2;
-  this.port2._other = this.port1;
-}}
-window.MessageChannel = MessageChannel;
-window.MessagePort = MessagePort;
-
-// ---- WebSocket ----
-function CloseEvent(type, init) {{
-  this.type = type;
-  this.code = init && init.code !== undefined ? init.code : 1000;
-  this.reason = init && init.reason !== undefined ? init.reason : "";
-  this.wasClean = !!(init && init.wasClean);
-  this.bubbles = false;
-  this.cancelable = false;
-  this.defaultPrevented = false;
-  this.timeStamp = 0;
-}}
-CloseEvent.prototype.preventDefault = function() {{ this.defaultPrevented = true; }};
-CloseEvent.prototype.stopPropagation = function() {{}};
-CloseEvent.prototype.stopImmediatePropagation = function() {{}};
-window.CloseEvent = CloseEvent;
-
-function WebSocket(url, protocols) {{
-  this.url = url;
-  this.readyState = 0;
-  this.protocol = "";
-  this.extensions = "";
-  this.bufferedAmount = 0;
-  this.binaryType = "blob";
-  this.onopen = null;
-  this.onmessage = null;
-  this.onclose = null;
-  this.onerror = null;
-}}
-WebSocket.prototype.CONNECTING = 0;
-WebSocket.prototype.OPEN = 1;
-WebSocket.prototype.CLOSING = 2;
-WebSocket.prototype.CLOSED = 3;
-window.WebSocket = WebSocket;
-
+// Date, MessageEvent/MessageChannel, and WebSocket stay on the runtime-installed
+// surface for B3. The bridge-local JS shims are intentionally not emitted here.
 
 // FormData runtime surface installed from F#
 
@@ -9590,6 +9446,57 @@ window.WebSocket = WebSocket;
             Js.Program.runBridgePrelude bridgePreludeSections |> ignore
             if browserDebugEnabled() then
                 eprintfn "[bridge-prelude-call] done"
+            let installYtcfgRuntimeObject () =
+                let dataBits =
+                    Js.Runtime.NetRuntime.getGlobalProperty "ytcfgData"
+                    |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                if dataBits <> int64 Js.Value.Tagged.jsUndefined
+                   && dataBits <> int64 Js.Value.Tagged.jsNull
+                   && dataBits <> 0L then
+                    let getBits =
+                        Js.Runtime.NetRuntime.getGlobalProperty "ytcfgGet"
+                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                    let setBits =
+                        Js.Runtime.NetRuntime.getGlobalProperty "ytcfgSet"
+                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe dataBits "data_" dataBits)
+                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe dataBits "d" dataBits)
+                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe dataBits "get" getBits)
+                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe dataBits "set" setBits)
+                    Js.Runtime.NetRuntime.setGlobal "ytcfg" dataBits
+                    Js.Runtime.NetRuntime.setGlobalProperty "ytcfg" dataBits
+                    let winBits =
+                        Js.Runtime.NetRuntime.getGlobalProperty "window"
+                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                    if winBits <> int64 Js.Value.Tagged.jsUndefined
+                       && winBits <> int64 Js.Value.Tagged.jsNull
+                       && winBits <> 0L then
+                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe winBits "ytcfg" dataBits)
+            installYtcfgRuntimeObject()
+            let installBridgeGlobalAliases () =
+                let winBits =
+                    Js.Runtime.NetRuntime.getGlobalProperty "window"
+                    |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                if winBits <> int64 Js.Value.Tagged.jsUndefined
+                   && winBits <> int64 Js.Value.Tagged.jsNull
+                   && winBits <> 0L then
+                    Js.Runtime.NetRuntime.setGlobal "self" winBits
+                    Js.Runtime.NetRuntime.setGlobalProperty "self" winBits
+                    Js.Runtime.NetRuntime.setGlobal "globalThis" winBits
+                    Js.Runtime.NetRuntime.setGlobalProperty "globalThis" winBits
+                    let syncFromWindow name =
+                        let bits =
+                            Js.Runtime.NetRuntime.getNamedProperty winBits name
+                            |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        if bits <> int64 Js.Value.Tagged.jsUndefined && bits <> 0L then
+                            Js.Runtime.NetRuntime.setGlobal name bits
+                            Js.Runtime.NetRuntime.setGlobalProperty name bits
+                    [
+                        "MutationObserver"; "ResizeObserver"; "IntersectionObserver"; "customElements"; "HTMLElement"
+                        "queueMicrotask"; "fetch"; "URL"; "URLSearchParams"; "TextEncoder"; "TextDecoder"
+                        "AbortController"; "AbortSignal"; "DOMParser"; "XMLSerializer"
+                    ] |> List.iter syncFromWindow
+            installBridgeGlobalAliases()
             let createLiveDomPrototypes () =
                 let tryGetGlobalBits (name: string) =
                     Js.Runtime.NetRuntime.getGlobalProperty name
@@ -14018,7 +13925,7 @@ try {
                     ignore (Js.Runtime.NetRuntime.setNamedPropertySafe winBits "navigator" navigatorBits)
             with _ -> ()
             let debugBrowser = browserDebugEnabled()
-            if debugBrowser then
+            if debugBrowser && not baselineV3 then
                 let postBridgeProbe =
                     Js.Program.runPageScript """
 try {
@@ -14050,13 +13957,16 @@ try {
                 let documentBits = Js.Runtime.NetRuntime.getGlobalProperty "document"
                 if documentBits <> int64 Js.Value.Tagged.jsUndefined && documentBits <> 0L then
                     let currentScriptBits =
-                        match sourceUrlOpt with
-                        | Some sourceUrl when not (String.IsNullOrEmpty sourceUrl) ->
-                            let sourceUrlJson = System.Text.Json.JsonSerializer.Serialize(sourceUrl)
-                            let probe =
-                                sprintf "try { (function() { var target = %s; var list = null; try { list = document && document.scripts ? document.scripts : null; } catch (_e0) { list = null; } if (!list || typeof list.length !== 'number') return null; for (var i = 0; i < list.length; i++) { var s = list[i]; if (!s) continue; var cur = ''; try { cur = s.src ? ('' + s.src) : ''; } catch (_e1) { cur = ''; } if (cur === target) return s; } return null; })(); } catch (_e) { null; }" sourceUrlJson
-                            int64 (Js.Program.runPageScript probe).Bits
-                        | _ -> int64 Js.Value.Tagged.jsNull
+                        if baselineV3 then
+                            int64 Js.Value.Tagged.jsNull
+                        else
+                            match sourceUrlOpt with
+                            | Some sourceUrl when not (String.IsNullOrEmpty sourceUrl) ->
+                                let sourceUrlJson = System.Text.Json.JsonSerializer.Serialize(sourceUrl)
+                                let probe =
+                                    sprintf "try { (function() { var target = %s; var list = null; try { list = document && document.scripts ? document.scripts : null; } catch (_e0) { list = null; } if (!list || typeof list.length !== 'number') return null; for (var i = 0; i < list.length; i++) { var s = list[i]; if (!s) continue; var cur = ''; try { cur = s.src ? ('' + s.src) : ''; } catch (_e1) { cur = ''; } if (cur === target) return s; } return null; })(); } catch (_e) { null; }" sourceUrlJson
+                                int64 (Js.Program.runPageScript probe).Bits
+                            | _ -> int64 Js.Value.Tagged.jsNull
                     Js.Runtime.NetRuntime.setHiddenSlot documentBits Js.Runtime.NetRuntime.HiddenSlot.DocumentCurrentScript currentScriptBits
             let setBridgeDocumentReadyState (state: string) =
                 let documentBits = Js.Runtime.NetRuntime.getGlobalProperty "document"
@@ -14065,7 +13975,7 @@ try {
                     Js.Runtime.NetRuntime.setHiddenSlot documentBits Js.Runtime.NetRuntime.HiddenSlot.DocumentReadyState stateBits
             let hydrateDocumentStructureSlots () =
                 let documentBits = Js.Runtime.NetRuntime.getGlobalProperty "document"
-                if documentBits <> int64 Js.Value.Tagged.jsUndefined && documentBits <> 0L then
+                if (not baselineV3) && documentBits <> int64 Js.Value.Tagged.jsUndefined && documentBits <> 0L then
                     let loadSlot slot probe =
                         let bits = int64 (Js.Program.runPageScript probe).Bits
                         let valueBits =
@@ -14089,7 +13999,7 @@ try {
                 try
                     setBridgeCurrentScript (Some sourceUrl)
                     Js.IR.LowCodeGen.resetTypeErrorDiagnostics()
-                    let scriptToRun = script
+                    let scriptToRun = if baselineV3 then script + "\n;undefined;" else script
                     if ceNativeDefineBits = 0L then
                         installCustomElementNativeMethods jit
                     hydrateDocumentStructureSlots()
