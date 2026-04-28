@@ -22,6 +22,34 @@ let private test (name: string) (code: string) (expected: string) =
         results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
         printfn "ERROR: %s" ex.Message
 
+let private testGlobalPromiseValueAfterRun (name: string) (code: string) (globalName: string) (expected: string) =
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        Js.Program.run code |> ignore
+        let promiseBits = Js.Runtime.NetRuntime.getGlobalProperty globalName |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+        let raw = int32 promiseBits
+        if raw <> 0 && Js.Value.Tagged.isHeap raw then
+            let ptr = nativeint (int64 Js.Value.Tagged.heapBase + int64 raw)
+            let marker = System.Runtime.InteropServices.Marshal.ReadInt32(ptr + 32n)
+            let valueBits = int64 (System.Runtime.InteropServices.Marshal.ReadInt32(ptr + 12n))
+            let resultStr =
+                if marker = Js.Runtime.Promise.PromiseMarkerVal then
+                    Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 valueBits))
+                else "<not-promise>"
+            if resultStr = expected then
+                results <- results @ [{ Name = name; Passed = true; Message = "" }]
+                printfn "PASS"
+            else
+                results <- results @ [{ Name = name; Passed = false; Message = sprintf "expected %s, got %s" expected resultStr }]
+                printfn "FAIL: expected %s, got %s" expected resultStr
+        else
+            results <- results @ [{ Name = name; Passed = false; Message = "global was not a promise" }]
+            printfn "FAIL: global was not a promise"
+    with ex ->
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
 let runAll () =
     results <- []
     printfn ""
@@ -135,6 +163,15 @@ let runAll () =
     test "var with init still works"
         "function f() { var x = 10; return x; } f()"
         "10"
+
+    if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_AWAIT_OSR_SCAFFOLD") = "1"
+       && System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_OSR_PROMISE_RESUME_SCAFFOLD") = "1" then
+        printfn ""
+        printfn "--- baseline-v3 await OSR scaffold ---"
+        testGlobalPromiseValueAfterRun "async await resolves scaffold promise"
+            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var x = 2; var y = await p; return x + y; } globalThis.__osr_async_promise = f(); resolveP(5);"
+            "__osr_async_promise"
+            "7"
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length
