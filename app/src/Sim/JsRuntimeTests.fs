@@ -205,6 +205,10 @@ let runAll () =
             "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var x = 3; let y = await p; return x * y; } f().then(function(v){ globalThis.__osr_mul = v; }); resolveP(4);"
             "__osr_mul"
             "12"
+        testGlobalAfterRun "async await rejection propagates"
+            "var rejectP; var p = new Promise(function(resolve, reject){ rejectP = reject; }); async function f(){ var y = await p; return y; } f().then(null, function(e){ globalThis.__osr_rejected = e; }); rejectP(13);"
+            "__osr_rejected"
+            "13"
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length
