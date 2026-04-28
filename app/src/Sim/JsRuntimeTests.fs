@@ -217,6 +217,14 @@ let runAll () =
             "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(a){ var y = await p; return a + y; } f(6).then(function(v){ globalThis.__osr_param = v; }); resolveP(7);"
             "__osr_param"
             "13"
+        testGlobalAfterRun "async expression await then return local"
+            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var x = 4; await p; return x + 3; } f().then(function(v){ globalThis.__osr_expr_await = v; }); resolveP(99);"
+            "__osr_expr_await"
+            "7"
+        testGlobalAfterRun "async expression await then throw local"
+            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var x = 21; await p; throw x; } f().then(null, function(e){ globalThis.__osr_expr_throw = e; }); resolveP(99);"
+            "__osr_expr_throw"
+            "21"
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length
