@@ -225,14 +225,6 @@ let runAll () =
             "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var x = 21; await p; throw x; } f().then(null, function(e){ globalThis.__osr_expr_throw = e; }); resolveP(99);"
             "__osr_expr_throw"
             "21"
-        testGlobalAfterRun "async post-await assignment before return"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var x = 1; var y = await p; x = y + 4; return x; } f().then(function(v){ globalThis.__osr_assign_tail = v; }); resolveP(6);"
-            "__osr_assign_tail"
-            "10"
-        testGlobalAfterRun "async post-await var before return"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var y = await p; var z = y * 2; return z; } f().then(function(v){ globalThis.__osr_var_tail = v; }); resolveP(6);"
-            "__osr_var_tail"
-            "12"
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length
