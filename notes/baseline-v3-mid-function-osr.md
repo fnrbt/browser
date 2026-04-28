@@ -1,0 +1,82 @@
+# Baseline v3 mid-function OSR plan
+
+Goal: let BaselineJIT3 stop at a source-level suspension/tier point and hand execution to the existing HL/CPS/optimizing pipeline without constructing an optimized machine frame.
+
+## First target
+
+Async/await correctness:
+
+1. B3 may enter an async function.
+2. At `await`, B3 evaluates the awaited expression.
+3. B3 materializes a heap/rooted activation snapshot.
+4. Runtime compiles/looks up a CPS resume continuation for `(ftIdx/function, osrPointId)`.
+5. CPS continuation performs await lowering/resume and owns the rest of the async function.
+
+This is intentionally `B3 frame -> snapshot -> CPS continuation`, not direct optimized-frame construction.
+
+## Metadata currently started
+
+`BaselineJIT3` now has an initial `OsrPointInfo` registry:
+
+- `Id`
+- `FunctionName`
+- `Kind` (`AwaitPoint`, `YieldPoint`, `HotLoopPoint`)
+- local names
+- captured names
+- B3 eval-stack depth
+- async flag
+
+`EAwait` currently registers an `AwaitPoint` before the existing defensive pending-await abort path. This is phase-1 metadata only; behavior is unchanged.
+
+Enable trace with:
+
+```bash
+JS_BASELINE_V3_TRACE_OSR=1
+```
+
+## Required next pieces
+
+### 1. Snapshot format
+
+A GC-safe heap/rooted object/array with at least:
+
+- function/tier id or FuncTable index
+- osr point id
+- `this`
+- arg count + args
+- local slot values
+- capture/env values or closure object
+- eval-stack values
+- pending await/yield value
+- active exception/control context
+
+### 2. B3 snapshot emitter
+
+At an OSR point:
+
+- spill TOS/NEXT/eval-stack homes
+- copy locals and captures according to `OsrPointInfo`
+- store pending await/yield value
+- call `osr_enter(ftIdx, osrPointId, snapshot)`
+- return result / propagate throw according to normal B3 conventions
+
+### 3. CPS continuation compiler
+
+Add compiler entry:
+
+```fsharp
+compileOsrContinuation : TierUpFunctionInfo -> osrPointId:int -> CompiledFunc
+```
+
+It should compile a wrapper function that takes a snapshot, restores locals, and jumps to the CPS continuation corresponding to the OSR point.
+
+### 4. Runtime cache
+
+`osr_enter` should cache by `(ftIdx, osrPointId)`:
+
+- missing: compile CPS continuation and install
+- hit: call continuation
+
+### 5. Later: hot-loop OSR
+
+Use the same snapshot/continuation protocol at loop backedges after a hot counter threshold.
