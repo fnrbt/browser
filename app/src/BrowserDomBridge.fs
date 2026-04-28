@@ -9376,6 +9376,7 @@ var ResizeObserver = window.ResizeObserver;
 var IntersectionObserver = window.IntersectionObserver;
 var customElements = window.customElements;
 var HTMLElement = (typeof HTMLElement === "function") ? HTMLElement : window.HTMLElement;
+//@@SECTION@@
 var queueMicrotask = window.queueMicrotask;
 var fetch = window.fetch;
 var URL = window.URL;
@@ -9386,25 +9387,29 @@ var AbortController = window.AbortController;
 var AbortSignal = window.AbortSignal;
 var DOMParser = window.DOMParser;
 var XMLSerializer = window.XMLSerializer;
+//@@SECTION@@
 var ytcfgData = {{}};
-var ytcfg = {{
-  data_: ytcfgData,
-  d: ytcfgData,
-  get: function(key, defValue) {{
-    return Object.prototype.hasOwnProperty.call(ytcfgData, key) ? ytcfgData[key] : defValue;
-  }},
-  set: function(key, value) {{
-    if (arguments.length === 1 && key && typeof key === "object") {{
-      for (var k in key) {{
-        if (Object.prototype.hasOwnProperty.call(key, k)) {{
-          ytcfgData[k] = key[k];
-        }}
+//@@SECTION@@
+function ytcfgGet(key, defValue) {{
+  return Object.prototype.hasOwnProperty.call(ytcfgData, key) ? ytcfgData[key] : defValue;
+}}
+function ytcfgSet(key, value) {{
+  if (arguments.length === 1 && key && typeof key === "object") {{
+    for (var k in key) {{
+      if (Object.prototype.hasOwnProperty.call(key, k)) {{
+        ytcfgData[k] = key[k];
       }}
-      return;
     }}
-    ytcfgData[key] = value;
+    return;
   }}
-}};
+  ytcfgData[key] = value;
+}}
+//@@SECTION@@
+var ytcfg = ytcfgData;
+ytcfg.data_ = ytcfgData;
+ytcfg.d = ytcfgData;
+ytcfg.get = ytcfgGet;
+ytcfg.set = ytcfgSet;
 window.ytcfg = ytcfg;
 
 //@@SECTION@@
@@ -10516,7 +10521,11 @@ try {
   }
 } catch (_bridge_doc_surface_err) {}
 """
-            Js.Program.runPageScript clearDocumentOwnSurface |> ignore
+            // B3 executes the bridge prelude directly; this legacy cleanup snippet
+            // uses callback-heavy Array.prototype.forEach/delete patterns that are
+            // not needed after the runtime-owned DOM surface is installed.
+            if System.Environment.GetEnvironmentVariable("JS_BRIDGE_LEGACY_CLEAR_DOC_SURFACE") = "1" then
+                Js.Program.runPageScript clearDocumentOwnSurface |> ignore
 
             let installNodeElementRuntimeAccessors () =
                 let permanentStringBits (s: string) =
@@ -14081,7 +14090,8 @@ try {
                     setBridgeCurrentScript (Some sourceUrl)
                     Js.IR.LowCodeGen.resetTypeErrorDiagnostics()
                     let scriptToRun = script
-                    installCustomElementNativeMethods jit
+                    if ceNativeDefineBits = 0L then
+                        installCustomElementNativeMethods jit
                     hydrateDocumentStructureSlots()
                     let result =
                         let sourceKind =
@@ -14103,7 +14113,8 @@ try {
                         else
                             Js.Program.runPageScript scriptToRun
                     eprintfn "[run-script#%d] done" i
-                    installCustomElementNativeMethods jit
+                    if ceNativeDefineBits = 0L then
+                        installCustomElementNativeMethods jit
                     hydrateDocumentStructureSlots()
                     let diagCount = if debugBrowser then Js.IR.LowCodeGen.typeErrorDiagCount else 0
                     let diagCountRaw = if debugBrowser then Js.IR.LowCodeGen.getTypeErrorDiagCountRaw() else 0L
