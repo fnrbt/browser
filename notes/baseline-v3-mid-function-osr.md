@@ -80,7 +80,7 @@ It should compile a wrapper function that takes a snapshot, restores locals, and
 Current scaffold:
 
 - `blv3_osr_enter_snapshot(snapshot)` is registered as a managed trampoline from `Compile.initBaselineV3OsrEnter`.
-- Await snapshots now include the current FuncTable index as slot 5, a parameter/argument-value array as slot 6, control-state array as slot 7, eval-stack array as slot 8, and capture/env array as slot 9, in addition to point id, awaited value, `this`, argc, and locals.
+- Await snapshots now include the current FuncTable index as slot 5, a parameter/argument-value array as slot 6, control-state array as slot 7, eval-stack array as slot 8, capture/env array as slot 9, and scaffold outer promise as slot 10, in addition to point id, awaited value, `this`, argc, and locals.
 - The hook decodes the snapshot point id, FuncTable index, and locals length for tracing.
 - `compileBaselineV3OsrContinuation` now caches by `(ftIdx, osrPointId)` and compiles a continuation-shaped HL/CPS entry named `__blv3_osr_cont_<ftIdx>_<point>`.
 - The scaffold entry accepts the snapshot as its logical activation and decodes point id, awaited value, `this`, argc, locals array, and function index into HL bindings.
@@ -88,7 +88,7 @@ Current scaffold:
 - The initial post-await tail planner recognizes top-level `await` expression/assignment/return shapes and records resume shape plus tail length in the scaffold frame.
 - For the narrow `var/let x = await p; return <simple expr>` and `return await p` shapes, the scaffold can lower the simple return expression and produce that value from the continuation entry.
 - `JS_BASELINE_V3_OSR_PROMISE_RESUME_SCAFFOLD=1` installs a native microtask closure as the awaited promise continuation. On settlement, the closure re-enters the managed OSR hook with the saved snapshot, which invokes the cached HL/CPS continuation. Managed Promise settlement also drains this native continuation slot.
-- This is not a real continuation yet: it proves metadata/cache/HL-CPS compilation, logical-frame decode plumbing, initial tail planning, narrow tail lowering, and Promise-settlement re-entry, but it does not yet resolve/reject the async function's outer promise with the continuation result.
+- This is not a real continuation yet: it proves metadata/cache/HL-CPS compilation, logical-frame decode plumbing, initial tail planning, narrow tail lowering, Promise-settlement re-entry, and raw scaffold outer-promise resolution. Pending B3 await now returns a scaffold outer promise under the resume flag, and settlement re-entry resolves it with the continuation result. It still does not fully implement spec-complete async promise chaining/rejection semantics.
 - `JS_BASELINE_V3_OSR_INVOKE_SCAFFOLD=1` enables an experimental smoke path: B3 skips the defensive await abort after `osr_enter`, and the managed OSR hook invokes the scaffold continuation with the snapshot. This is intentionally gated because it returns the scaffold frame rather than performing JS async resume semantics.
 - Under `JS_BASELINE_V3_AWAIT_OSR_SCAFFOLD=1`, B3 uses a managed promise-state probe for await OSR experiments so managed Promise objects with Smi-tagged state slots are decoded correctly. This avoids the old false-resolved path and lets pending awaits reach `osr_enter`.
 - This overrides the quote-builtin placeholder of the same name after builtin initialization.
