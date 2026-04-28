@@ -84,7 +84,8 @@ Current scaffold:
 - The hook decodes the snapshot point id, FuncTable index, and locals length for tracing.
 - `compileBaselineV3OsrContinuation` now caches by `(ftIdx, osrPointId)` and compiles a continuation-shaped HL/CPS entry named `__blv3_osr_cont_<ftIdx>_<point>`.
 - The scaffold entry accepts the snapshot as its logical activation and decodes point id, awaited value, `this`, argc, locals array, and function index into HL bindings.
-- This is not a real continuation yet: it proves metadata/cache/HL-CPS compilation and logical-frame decode plumbing, but does not bind individual user locals, jump to the post-await tail, or invoke the continuation from the B3 safepoint.
+- It now also binds each user local from the locals array and returns a materialized frame array containing the decoded activation fields plus user locals.
+- This is not a real continuation yet: it proves metadata/cache/HL-CPS compilation and logical-frame decode plumbing, but does not jump to the post-await tail or invoke the continuation from the B3 safepoint.
 - This overrides the quote-builtin placeholder of the same name after builtin initialization.
 
 ### 5. Later: hot-loop OSR
