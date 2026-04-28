@@ -213,6 +213,10 @@ let runAll () =
             "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var y = await p; throw y; } f().then(null, function(e){ globalThis.__osr_thrown = e; }); resolveP(17);"
             "__osr_thrown"
             "17"
+        testGlobalAfterRun "async await uses parameter after resume"
+            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(a){ var y = await p; return a + y; } f(6).then(function(v){ globalThis.__osr_param = v; }); resolveP(7);"
+            "__osr_param"
+            "13"
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length
