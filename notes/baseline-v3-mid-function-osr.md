@@ -80,7 +80,8 @@ It should compile a wrapper function that takes a snapshot, restores locals, and
 Current scaffold:
 
 - `blv3_osr_enter_snapshot(snapshot)` is registered as a managed trampoline from `Compile.initBaselineV3OsrEnter`.
-- It decodes the snapshot point id and locals length for tracing, keeps a continuation cache placeholder, and returns the snapshot unchanged.
+- Await snapshots now include the current FuncTable index as slot 5, in addition to point id, awaited value, `this`, argc, and locals.
+- The hook decodes the snapshot point id, FuncTable index, and locals length for tracing, keeps a continuation cache placeholder, and returns the snapshot unchanged.
 - This overrides the quote-builtin placeholder of the same name after builtin initialization.
 
 ### 5. Later: hot-loop OSR
