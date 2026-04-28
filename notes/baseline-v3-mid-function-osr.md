@@ -87,6 +87,7 @@ Current scaffold:
 - It now also binds each user local from the locals array and returns a materialized frame array containing the decoded activation fields plus user locals.
 - This is not a real continuation yet: it proves metadata/cache/HL-CPS compilation and logical-frame decode plumbing, but does not jump to the post-await tail by default.
 - `JS_BASELINE_V3_OSR_INVOKE_SCAFFOLD=1` enables an experimental smoke path: B3 skips the defensive await abort after `osr_enter`, and the managed OSR hook invokes the scaffold continuation with the snapshot. This is intentionally gated because it returns the scaffold frame rather than performing JS async resume semantics.
+- Under `JS_BASELINE_V3_AWAIT_OSR_SCAFFOLD=1`, B3 uses a managed promise-state probe for await OSR experiments so managed Promise objects with Smi-tagged state slots are decoded correctly. This avoids the old false-resolved path and lets pending awaits reach `osr_enter`.
 - This overrides the quote-builtin placeholder of the same name after builtin initialization.
 
 ### 5. Later: hot-loop OSR
