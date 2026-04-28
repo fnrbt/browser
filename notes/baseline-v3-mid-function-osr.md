@@ -84,8 +84,9 @@ Current scaffold:
 - The hook decodes the snapshot point id, FuncTable index, and locals length for tracing.
 - `compileBaselineV3OsrContinuation` now caches by `(ftIdx, osrPointId)` and compiles a continuation-shaped HL/CPS entry named `__blv3_osr_cont_<ftIdx>_<point>`.
 - The scaffold entry accepts the snapshot as its logical activation and decodes point id, awaited value, `this`, argc, locals array, and function index into HL bindings.
-- It now also binds each user local from the locals array and returns a materialized frame array containing the decoded activation fields, argument array, control/eval/capture arrays, and user locals.
-- This is not a real continuation yet: it proves metadata/cache/HL-CPS compilation and logical-frame decode plumbing, but does not jump to the post-await tail by default.
+- It now also binds each user local from the locals array and returns a materialized frame array containing the decoded activation fields, argument array, control/eval/capture arrays, simple resume-shape metadata, and user locals.
+- The initial post-await tail planner recognizes top-level `await` expression/assignment/return shapes and records resume shape plus tail length in the scaffold frame.
+- This is not a real continuation yet: it proves metadata/cache/HL-CPS compilation, logical-frame decode plumbing, and initial tail planning, but does not jump to the post-await tail by default.
 - `JS_BASELINE_V3_OSR_INVOKE_SCAFFOLD=1` enables an experimental smoke path: B3 skips the defensive await abort after `osr_enter`, and the managed OSR hook invokes the scaffold continuation with the snapshot. This is intentionally gated because it returns the scaffold frame rather than performing JS async resume semantics.
 - Under `JS_BASELINE_V3_AWAIT_OSR_SCAFFOLD=1`, B3 uses a managed promise-state probe for await OSR experiments so managed Promise objects with Smi-tagged state slots are decoded correctly. This avoids the old false-resolved path and lets pending awaits reach `osr_enter`.
 - This overrides the quote-builtin placeholder of the same name after builtin initialization.
