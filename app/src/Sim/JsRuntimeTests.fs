@@ -183,6 +183,10 @@ let runAll () =
 
     if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_AWAIT_OSR_SCAFFOLD") = "1"
        && System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_OSR_PROMISE_RESUME_SCAFFOLD") = "1" then
+        let prevBaseline = Js.Compile.Compile.useBaselineJIT
+        let prevBaselineV3 = System.Environment.GetEnvironmentVariable("JS_BASELINE_V3")
+        Js.Compile.Compile.useBaselineJIT <- true
+        System.Environment.SetEnvironmentVariable("JS_BASELINE_V3", "1")
         printfn ""
         printfn "--- baseline-v3 await OSR scaffold ---"
         testGlobalPromiseValueAfterRun "async await resolves scaffold promise"
@@ -309,6 +313,18 @@ let runAll () =
             "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { throw await p; } finally { globalThis.__osr_rejected_throw_finally_flag = 1; } } f().then(function(v){ globalThis.__osr_rejected_throw_finally = 1000 + v; }, function(e){ globalThis.__osr_rejected_throw_finally = e + globalThis.__osr_rejected_throw_finally_flag; }); rejectP(7);"
             "__osr_rejected_throw_finally"
             "8"
+        testGlobalAfterRun "async rejected return await runs finally"
+            "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { return await p; } finally { globalThis.__osr_rejected_return_finally_flag = 1; } } f().then(function(v){ globalThis.__osr_rejected_return_finally = 1000 + v; }, function(e){ globalThis.__osr_rejected_return_finally = e + globalThis.__osr_rejected_return_finally_flag; }); rejectP(7);"
+            "__osr_rejected_return_finally"
+            "8"
+        testGlobalAfterRun "async finally return overrides rejected return await"
+            "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { return await p; } finally { return 99; } } f().then(function(v){ globalThis.__osr_rejected_return_finally_return = v; }, function(e){ globalThis.__osr_rejected_return_finally_return = 1000 + e; }); rejectP(7);"
+            "__osr_rejected_return_finally_return"
+            "99"
+        testGlobalAfterRun "async finally throw overrides rejected return await"
+            "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { return await p; } finally { throw 99; } } f().then(function(v){ globalThis.__osr_rejected_return_finally_throw = 1000 + v; }, function(e){ globalThis.__osr_rejected_return_finally_throw = e; }); rejectP(7);"
+            "__osr_rejected_return_finally_throw"
+            "99"
         testGlobalAfterRun "async finally return overrides rejected throw await"
             "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { throw await p; } finally { return 99; } } f().then(function(v){ globalThis.__osr_rejected_throw_finally_return = v; }, function(e){ globalThis.__osr_rejected_throw_finally_return = 1000 + e; }); rejectP(7);"
             "__osr_rejected_throw_finally_return"
@@ -333,6 +349,8 @@ let runAll () =
             "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { try { throw await p; } finally { globalThis.__osr_rejected_nested_a = 1; } } finally { globalThis.__osr_rejected_nested_b = 2; } } f().then(function(v){ globalThis.__osr_rejected_nested_throw = 1000 + v; }, function(e){ globalThis.__osr_rejected_nested_throw = e + globalThis.__osr_rejected_nested_a + globalThis.__osr_rejected_nested_b; }); rejectP(7);"
             "__osr_rejected_nested_throw"
             "10"
+        Js.Compile.Compile.useBaselineJIT <- prevBaseline
+        System.Environment.SetEnvironmentVariable("JS_BASELINE_V3", prevBaselineV3)
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length
