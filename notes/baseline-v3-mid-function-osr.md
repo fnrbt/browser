@@ -36,9 +36,11 @@ JS_BASELINE_V3_TRACE_OSR=1
 
 ## Required next pieces
 
-### 1. Snapshot format
+### 1. Snapshot/frame-state format
 
-A GC-safe heap/rooted object/array with at least:
+A GC-safe heap/rooted object/array plus a frame-state descriptor. OSR points are stricter GC safepoints: all required JS values must be tagged/rootable and named by abstract frame slots.
+
+Minimum snapshot fields:
 
 - function/tier id or FuncTable index
 - osr point id
@@ -46,9 +48,11 @@ A GC-safe heap/rooted object/array with at least:
 - arg count + args
 - local slot values
 - capture/env values or closure object
-- eval-stack values
+- eval-stack values (`eval[i]` names unnamed expression intermediates by stack position)
+- active exception/control context (`control[i]`)
 - pending await/yield value
-- active exception/control context
+
+Descriptor slots are `this`, `arg[i]`, `local[i]`, `capture[i]`, `eval[i]`, `control[i]`, constants, and reconstructible continuation closures. Continuation captures should be numbered in closure order and mapped directly to these JSIR-defined canonical value points. See `baseline-v3-osr-frame-state.md`.
 
 ### 2. B3 snapshot emitter
 
@@ -84,7 +88,7 @@ Current scaffold:
 - The hook decodes the snapshot point id, FuncTable index, and locals length for tracing.
 - `compileBaselineV3OsrContinuation` now caches by `(ftIdx, osrPointId)` and compiles a continuation-shaped HL/CPS entry named `__blv3_osr_cont_<ftIdx>_<point>`.
 - The scaffold entry accepts the snapshot as its logical activation and decodes point id, awaited value, `this`, argc, locals array, and function index into HL bindings.
-- It now also binds each user local from the locals array and returns a materialized frame array containing the decoded activation fields, argument array, control/eval/capture arrays, simple resume-shape metadata, and user locals.
+- B3 now records an `OsrFrameSlot` list on each point (`this`, args, locals, captures, eval slots, control slots). The snapshot already carries arrays for these slot classes; the remaining migration is to carry the same frame-state origins through CPS/Linearity and into numbered continuation captures instead of relying on generated/source name matching.
 - The initial post-await tail planner recognizes top-level `await` expression/assignment/return shapes and records resume shape plus tail length in the scaffold frame.
 - For the narrow `var/let x = await p; return <simple expr>` and `return await p` shapes, the scaffold can lower the simple return expression and produce that value from the continuation entry.
 - `JS_BASELINE_V3_OSR_PROMISE_RESUME_SCAFFOLD=1` installs a native microtask closure as the awaited promise continuation. On settlement, the closure re-enters the managed OSR hook with the saved snapshot, which invokes the cached HL/CPS continuation. Managed Promise settlement also drains this native continuation slot.
