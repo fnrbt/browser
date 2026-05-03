@@ -301,6 +301,10 @@ The next step threads `outcomeTag` into the lifted await-resume continuation its
 
 The managed OSR entry now uses shared `AwaitOutcome`/plan predicates (`isPendingAwaitOutcome`, `isRejectedAwaitOutcome`, `canHandleRejectedAwaitOutcome`, `shouldSuppressRejectedAwaitOuterChildren`) instead of open-coded raw promise-state checks for invocation and rejected outer-child suppression. Promise state is still read at the boundary to construct the outcome and decide pending queueing, but downstream decisions are outcome-shaped.
 
+Direct promise field writes for rejected-resume child suppression and pending-state reset now live behind `BaselineV3OsrPromise` helpers, keeping `Compile.fs` focused on OSR orchestration rather than promise layout details.
+
+`Compile.fs` now constructs `AwaitOutcome` in a single boundary helper before planning/invocation; downstream OSR entry logic no longer carries a raw awaited-promise state variable.
+
 Desired model:
 
 ```text
