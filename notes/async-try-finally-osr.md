@@ -299,6 +299,8 @@ The wrapper ABI now passes `(continuationClosure, outcomeTag, outcomeValue)` to 
 
 The next step threads `outcomeTag` into the lifted await-resume continuation itself. Rejected non-completion await OSR plans with a recorded rejected handler now synthesize a continuation body that branches on `outcomeTag`: fulfilled/pending outcomes bind the resume value normally, while rejected outcomes enter the rejected-control-entry bridge. Broadening this to pending/fulfilled-compiled plans regressed descriptor-heavy rejected awaits and needs a more precise capture/descriptor treatment before re-enabling.
 
+The managed OSR entry now uses shared `AwaitOutcome`/plan predicates (`isPendingAwaitOutcome`, `isRejectedAwaitOutcome`, `canHandleRejectedAwaitOutcome`, `shouldSuppressRejectedAwaitOuterChildren`) instead of open-coded raw promise-state checks for invocation and rejected outer-child suppression. Promise state is still read at the boundary to construct the outcome and decide pending queueing, but downstream decisions are outcome-shaped.
+
 Desired model:
 
 ```text
