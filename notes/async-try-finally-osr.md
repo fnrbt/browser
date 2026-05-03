@@ -307,6 +307,8 @@ Direct promise field writes for rejected-resume child suppression and pending-st
 
 Outer-promise settlement from an OSR result is extracted behind `baselineV3SettleOuterPromiseFromOsrResult`, keeping `baselineV3OsrEnterCallback` focused on snapshot decoding, queueing, invocation, and tracing.
 
+The settlement helper now receives its promise-settle functions, promise-resume gate, and throw-completion marker through `BaselineV3OsrOuterSettleInput`, so it no longer depends directly on `Compile.fs` mutable promise callbacks.
+
 Desired model:
 
 ```text
