@@ -309,6 +309,8 @@ Outer-promise settlement from an OSR result is extracted behind `baselineV3Settl
 
 The settlement helper now receives its promise-settle functions, promise-resume gate, and throw-completion marker through `BaselineV3OsrOuterSettleInput`, so it no longer depends directly on `Compile.fs` mutable promise callbacks. It now lives in `BaselineV3OsrSettlement.fs`, and pending-await queueing plus continuation invocation are extracted behind small `Compile.fs` helpers so `baselineV3OsrEnterCallback` reads more like orchestration.
 
+When the direct invoke scaffold and promise-resume scaffold are both enabled, pending awaits must still follow promise-resume suspension semantics. Direct invocation is suppressed for pending outcomes in that combined mode; otherwise the same pending await is both queued and invoked immediately, corrupting later heap/property reads.
+
 Desired model:
 
 ```text
