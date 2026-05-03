@@ -305,6 +305,8 @@ Direct promise field writes for rejected-resume child suppression and pending-st
 
 `Compile.fs` now constructs `AwaitOutcome` in a single boundary helper before planning/invocation; downstream OSR entry logic no longer carries a raw awaited-promise state variable.
 
+Outer-promise settlement from an OSR result is extracted behind `baselineV3SettleOuterPromiseFromOsrResult`, keeping `baselineV3OsrEnterCallback` focused on snapshot decoding, queueing, invocation, and tracing.
+
 Desired model:
 
 ```text
