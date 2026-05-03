@@ -295,6 +295,8 @@ The first behavior-preserving step is in place at the managed OSR entry boundary
 
 The Linearity boundary now receives an explicit `AwaitResumeOsrInput` record rather than positional continuation/value/marker/rejected-continuation arguments. The record still carries the current bridge shape, but it gives the next ABI change one place to grow from instead of spreading outcome-related positional parameters across the shape builder.
 
+The wrapper ABI now has a behavior-preserving outcome scaffold: managed invoke passes `(continuationClosure, outcomeTag, outcomeValue)` to the real await wrapper, and the wrapper drops `outcomeTag` before calling the continuation with `outcomeValue`. This validates tag plumbing separately from the later semantic branch on fulfilled versus rejected outcome.
+
 Desired model:
 
 ```text
