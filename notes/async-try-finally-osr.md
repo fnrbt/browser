@@ -291,6 +291,10 @@ The synthesized rejected-control entry now enters the lowered local catch path i
 
 The long-term design should still converge on `AwaitOutcome`, not on additional runtime source-shape branches.
 
+The first behavior-preserving step is in place at the managed OSR entry boundary: `Compile.fs` now constructs an explicit `OsrAwaitPending(value)`, `OsrAwaitFulfilled(value)`, or `OsrAwaitRejected(reason)` and threads that outcome through `BaselineV3OsrContinuation.tryCompileRealAwaitContinuation`, continuation shape construction, and capture planning. The cache key and downstream planner still derive the existing fulfilled/rejected resume mode from the outcome, and the continuation ABI still receives the value/reason in the old shape. This centralizes outcome classification before the larger wrapper/Linearity change.
+
+The Linearity boundary now receives an explicit `AwaitResumeOsrInput` record rather than positional continuation/value/marker/rejected-continuation arguments. The record still carries the current bridge shape, but it gives the next ABI change one place to grow from instead of spreading outcome-related positional parameters across the shape builder.
+
 Desired model:
 
 ```text
