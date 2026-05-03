@@ -2,6 +2,9 @@
 /// These run actual JS code through the JIT and check results.
 module App.Sim.JsRuntimeTests
 
+module Id = Js.IR.Ident
+module Linearity = Js.IR.Linearity
+
 type TestResult = { Name: string; Passed: bool; Message: string }
 
 let mutable private results: TestResult list = []
@@ -63,6 +66,116 @@ let private testGlobalPromiseValueAfterRun (name: string) (code: string) (global
         else
             results <- results @ [{ Name = name; Passed = false; Message = "global was not a promise" }]
             printfn "FAIL: global was not a promise"
+    with ex ->
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
+let private testLinearityDropSubstitution () =
+    let name = "rejected OSR substitutes dropped cont param"
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        let target = Id.gen "osrTarget"
+        let rejected = Id.gen "osrRejected"
+        let exnParam = Id.gen "osrExn"
+        let droppedParam = Id.gen "osrDropped"
+        let awaitVar = Id.gen "osrAwait"
+        let asyncPromise = Id.gen "osrAsyncPromise"
+        let resumeCont = Id.gen "osrResumeCont"
+        let outcomeTag = Id.gen "osrOutcomeTag"
+        let resumeValue = Id.gen "osrResumeValue"
+        let targetBody =
+            Linearity.LLetCont(
+                rejected,
+                [exnParam; droppedParam],
+                Linearity.OneShot,
+                Linearity.LDrop(droppedParam, Linearity.LHalt(Linearity.LVar exnParam)),
+                Linearity.LLetAwait(awaitVar, Linearity.LConst 3L, asyncPromise, resumeCont, Linearity.LHalt(Linearity.LVar awaitVar)))
+        let prog = {
+            Linearity.Functions = []
+            Linearity.Main = Linearity.LLetCont(target, [], Linearity.AwaitResume, targetBody, Linearity.LHalt(Linearity.LConst 3L))
+        }
+        let rewritten =
+            Linearity.makeAwaitResumeOsrProgram {
+                ContName = target
+                OutcomeTagParam = outcomeTag
+                RejectedOutcomeTagBits = 5L
+                ResumeValueParam = resumeValue
+                ThrowMarkerBits = 7L
+                RejectedContName = Some rejected
+            } prog
+        let rec containsDrop id = function
+            | Linearity.LDrop(v, body) -> v = id || containsDrop id body
+            | Linearity.LLetVal(_, _, body)
+            | Linearity.LLetPrim(_, _, _, body)
+            | Linearity.LLetDup(_, _, _, body)
+            | Linearity.LLetLoad(_, _, _, body)
+            | Linearity.LStore(_, _, _, body)
+            | Linearity.LLetAllocBox(_, _, body)
+            | Linearity.LLetLoadBox(_, _, body)
+            | Linearity.LStoreBox(_, _, body)
+            | Linearity.LLetMakeClosure(_, _, _, body)
+            | Linearity.LLetEnvGet(_, _, _, body)
+            | Linearity.LLetJsPropGet(_, _, _, body)
+            | Linearity.LJsPropSet(_, _, _, body)
+            | Linearity.LLetJsPropGetDyn(_, _, _, body)
+            | Linearity.LJsPropSetDyn(_, _, _, body)
+            | Linearity.LLetJsArrayGet(_, _, _, body)
+            | Linearity.LJsArraySet(_, _, _, body)
+            | Linearity.LLetJsNewArray(_, _, body)
+            | Linearity.LLetJsNewObject(_, _, body)
+            | Linearity.LLetFuncAddr(_, _, body)
+            | Linearity.LLetICGet(_, _, _, _, body)
+            | Linearity.LLetAwait(_, _, _, _, body)
+            | Linearity.LCall(_, _, _, body)
+            | Linearity.LCallIndirect(_, _, _, body)
+            | Linearity.LClosureCall(_, _, _, body) -> containsDrop id body
+            | Linearity.LLetCont(_, _, _, contBody, body) -> containsDrop id contBody || containsDrop id body
+            | Linearity.LIf(_, thn, els) -> containsDrop id thn || containsDrop id els
+            | Linearity.LTry(body, catches, catchAll) ->
+                containsDrop id body
+                || (catches |> List.exists (fun (_, _, h) -> containsDrop id h))
+                || (catchAll |> Option.exists (containsDrop id))
+            | Linearity.LAppCont _ | Linearity.LThrow _ | Linearity.LRethrow _ | Linearity.LHalt _ -> false
+        let rec rejectedBranchHasStaleDrop = function
+            | Linearity.LIf(_, thn, els) -> containsDrop droppedParam thn || rejectedBranchHasStaleDrop els
+            | Linearity.LLetVal(_, _, body)
+            | Linearity.LLetPrim(_, _, _, body)
+            | Linearity.LLetDup(_, _, _, body)
+            | Linearity.LDrop(_, body)
+            | Linearity.LLetLoad(_, _, _, body)
+            | Linearity.LStore(_, _, _, body)
+            | Linearity.LLetAllocBox(_, _, body)
+            | Linearity.LLetLoadBox(_, _, body)
+            | Linearity.LStoreBox(_, _, body)
+            | Linearity.LLetMakeClosure(_, _, _, body)
+            | Linearity.LLetEnvGet(_, _, _, body)
+            | Linearity.LLetJsPropGet(_, _, _, body)
+            | Linearity.LJsPropSet(_, _, _, body)
+            | Linearity.LLetJsPropGetDyn(_, _, _, body)
+            | Linearity.LJsPropSetDyn(_, _, _, body)
+            | Linearity.LLetJsArrayGet(_, _, _, body)
+            | Linearity.LJsArraySet(_, _, _, body)
+            | Linearity.LLetJsNewArray(_, _, body)
+            | Linearity.LLetJsNewObject(_, _, body)
+            | Linearity.LLetFuncAddr(_, _, body)
+            | Linearity.LLetICGet(_, _, _, _, body)
+            | Linearity.LLetAwait(_, _, _, _, body)
+            | Linearity.LCall(_, _, _, body)
+            | Linearity.LCallIndirect(_, _, _, body)
+            | Linearity.LClosureCall(_, _, _, body) -> rejectedBranchHasStaleDrop body
+            | Linearity.LLetCont(_, _, _, contBody, body) -> rejectedBranchHasStaleDrop contBody || rejectedBranchHasStaleDrop body
+            | Linearity.LTry(body, catches, catchAll) ->
+                rejectedBranchHasStaleDrop body
+                || (catches |> List.exists (fun (_, _, h) -> rejectedBranchHasStaleDrop h))
+                || (catchAll |> Option.exists rejectedBranchHasStaleDrop)
+            | Linearity.LAppCont _ | Linearity.LThrow _ | Linearity.LRethrow _ | Linearity.LHalt _ -> false
+        if rejectedBranchHasStaleDrop rewritten.Main then
+            results <- results @ [{ Name = name; Passed = false; Message = "rejected branch still drops substituted continuation parameter" }]
+            printfn "FAIL: rejected branch still drops substituted continuation parameter"
+        else
+            results <- results @ [{ Name = name; Passed = true; Message = "" }]
+            printfn "PASS"
     with ex ->
         results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
         printfn "ERROR: %s" ex.Message
@@ -188,6 +301,10 @@ let runAll () =
     test "var with init still works"
         "function f() { var x = 10; return x; } f()"
         "10"
+
+    printfn ""
+    printfn "--- Baseline V3 OSR linearity ---"
+    testLinearityDropSubstitution ()
 
     if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_AWAIT_OSR_SCAFFOLD") = "1"
        && System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_OSR_PROMISE_RESUME_SCAFFOLD") = "1" then
