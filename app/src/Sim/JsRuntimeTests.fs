@@ -251,6 +251,52 @@ let private testLinearityPreservesMatchedCatchPop () =
         results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
         printfn "ERROR: %s" ex.Message
 
+let private testLinearityDropsStaleCatchPop () =
+    let name = "await OSR drops stale catch pop"
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        let target = Id.gen "osrTarget"
+        let awaitVar = Id.gen "osrAwait"
+        let asyncPromise = Id.gen "osrAsyncPromise"
+        let resumeCont = Id.gen "osrResumeCont"
+        let outcomeTag = Id.gen "osrOutcomeTag"
+        let resumeValue = Id.gen "osrResumeValue"
+        let popTmp = Id.gen "osrPopCatch"
+        let targetBody =
+            Linearity.LLetAwait(
+                awaitVar,
+                Linearity.LConst 3L,
+                asyncPromise,
+                resumeCont,
+                Linearity.LLetPrim(
+                    popTmp,
+                    Linearity.LBuiltin "pop_catch",
+                    [],
+                    Linearity.LDrop(popTmp, Linearity.LHalt(Linearity.LVar awaitVar))))
+        let prog = {
+            Linearity.Functions = []
+            Linearity.Main = Linearity.LLetCont(target, [], Linearity.AwaitResume, targetBody, Linearity.LHalt(Linearity.LConst 3L))
+        }
+        let rewritten =
+            Linearity.makeAwaitResumeOsrProgram {
+                ContName = target
+                OutcomeTagParam = outcomeTag
+                RejectedOutcomeTagBits = 5L
+                ResumeValueParam = resumeValue
+                ThrowMarkerBits = 7L
+                RejectedContName = None
+            } prog
+        if linearityContainsBuiltin "pop_catch" rewritten.Main then
+            results <- results @ [{ Name = name; Passed = false; Message = "stale catch pop was preserved" }]
+            printfn "FAIL: stale catch pop was preserved"
+        else
+            results <- results @ [{ Name = name; Passed = true; Message = "" }]
+            printfn "PASS"
+    with ex ->
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
 let runAll () =
     results <- []
     printfn ""
@@ -377,6 +423,7 @@ let runAll () =
     printfn "--- Baseline V3 OSR linearity ---"
     testLinearityDropSubstitution ()
     testLinearityPreservesMatchedCatchPop ()
+    testLinearityDropsStaleCatchPop ()
 
     if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_AWAIT_OSR_SCAFFOLD") = "1"
        && System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_OSR_PROMISE_RESUME_SCAFFOLD") = "1" then
