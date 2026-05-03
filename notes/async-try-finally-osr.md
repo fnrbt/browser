@@ -42,6 +42,43 @@ control=[completionKind[throw], completionValue[eval[0]]]
 
 means the await result is the value of a throw completion. B3 simply records snapshot slots; the real OSR compiler consumes descriptors and materializes the selected Linearity continuation.
 
+## Strategy pivot: `AwaitOutcome`, not syntax cases
+
+Do not continue growing OSR by source shape. If fixing a new test requires a branch for `return await`, `throw await`, statement `await`, `finally { return ... }`, or `catch`, the design is moving in the wrong direction.
+
+The tractable OSR boundary is:
+
+```text
+B3 snapshot + await outcome -> one CPS/Linearity resume continuation -> one boundary result
+```
+
+B3 remains a snapshot producer. It must not compile or classify async/finally/catch semantics. Managed OSR should invoke the same selected continuation for both fulfilled and rejected settlement, passing an explicit await outcome:
+
+```text
+AwaitOutcome = Fulfilled(value) | Rejected(reason)
+```
+
+The continuation then lowers that outcome mechanically:
+
+```text
+Fulfilled(v) -> bind the await result to v and continue
+Rejected(e)  -> enter the normal local throw/catch/finally path with e
+```
+
+Only after local catch/finally semantics have run should an uncaught throw be converted to the OSR boundary throw marker. Throw markers are a boundary encoding for returning from the microtask continuation without native unwinding; they are not the mechanism for local JS exception semantics.
+
+Target runtime settlement should become boring:
+
+```text
+result = invoke resume(snapshot, AwaitOutcome)
+Value(v)        -> resolve outer async promise
+ThrowMarker(e)  -> reject outer async promise
+Promise(p)      -> adopt/notify according to promise state
+outerPromise    -> notify already-settled children
+```
+
+The long-term goal is to delete runtime checks such as "is this a completion OSR point?" from semantic dispatch. Descriptors should map values and control state; they should not make managed code infer JS source syntax.
+
 ## Runtime shape
 
 At a pending await OSR point, the snapshot carries:
@@ -174,6 +211,8 @@ The real continuation result can be:
 
 Case #4 is important for finally-return overrides. Generated async code may settle the outer promise internally and return the same promise. Managed OSR must not ignore this just because `result == outerPromise`; it must notify pending children if the promise is already resolved/rejected.
 
+Rejected non-completion awaits suppress outer-promise child notification only when the compiled continuation plan exposes an explicit rejected-control entry. This keeps statement/expression-await `catch` and `finally { return ... }` behavior observable without inferring behavior from a generic non-empty control stack. It should still disappear when `AwaitOutcome` is represented in the continuation and boundary result directly.
+
 ## Currently covered cases
 
 Passing gated regressions include:
@@ -202,11 +241,19 @@ async function f(){
 Latest focused validation at time of writing:
 
 ```text
-Await OSR gated tests: 59/59 passed
-General B3 tests:     22/22 passed
+Await OSR gated tests: 76/76 passed
+General B3 tests:     24/24 passed
 ```
 
-## Current gap: rejected awaited promise
+Run the await OSR gate with the promise-resume scaffold, not the direct invoke scaffold:
+
+```text
+JS_BASELINE_V3=1 JS_BASELINE_V3_OSR_PROMISE_RESUME_SCAFFOLD=1 JS_BASELINE_V3_AWAIT_OSR_SCAFFOLD=1 dotnet run --project app/App.fsproj -- --test
+```
+
+Adding `JS_BASELINE_V3_OSR_INVOKE_SCAFFOLD=1` to that gate changes the mode and currently produces undefined-result failures for pending-resume cases; it is not the validation gate for this bridge.
+
+## Current state: rejected awaited promise
 
 A rejected awaited promise normally takes a managed shortcut:
 
@@ -214,36 +261,61 @@ A rejected awaited promise normally takes a managed shortcut:
 awaitedState == Rejected -> reject outer async promise
 ```
 
-That bypasses real continuation invocation. For OSR points whose canonical control state is already a throw completion (`throw await p`), the runtime now invokes the real continuation on rejected awaited state too, so `finally` side effects and single-level return/throw overrides are handled normally. Nested `finally` side effects also run for rejected `throw await`.
+That bypasses real continuation invocation. For OSR points whose canonical control state is already a completion (`return await p` or `throw await p`), the runtime now invokes the real continuation on rejected awaited state too, so `finally` side effects and single-level return/throw overrides are handled normally. Nested finally throw overrides are covered.
 
-Remaining gaps:
+For a non-completion await, the OSR compiler can synthesize a rejected-control entry when the selected await descriptor has a rejected handler and the safepoint is not already carrying an explicit completion kind. The rejected entry stores the rejection reason in the local exception slot, enters the recorded catch/finally control continuation, and still lets local completion overrides run before boundary settlement.
 
-1. Rejected await in a non-throw syntactic context, for example:
+Rejected-entry inlining can introduce free variables that were not needed by the original fulfilled resume body. The selected await-resume closure must extend its capture list and prepend matching environment loads only for the synthesized rejected body path; doing this broadly changes completion-style `return await` / `throw await` continuation environments and regresses finally completion tests.
+
+Expression awaits inside catch/finally paths can reach rejected handler continuations whose parameters are still live. In that case the rejected-entry rewrite substitutes the rejected reason for the handler's first parameter and substitutes `undefined` for the remaining phi parameters before entering the local handler path. This keeps expression shapes such as call arguments, array elements, and computed object keys on the same explicit rejected-control-entry bridge without adding source-shape branches.
+
+The current Linearity implementation keeps the rejected-resume mechanics factored into small helpers: use analysis, dead-parameter body lookup, continuation-parameter substitution, rejected body discovery, and rejected-entry construction. The refactor is intended to preserve behavior while making the temporary bridge easier to delete when explicit `AwaitOutcome` resume is introduced.
+
+Previously closed gaps:
+
+1. Rejected statement await with side-effect-only finally:
 
 ```js
-async function f(){
-  try { return await rejectedP; }
-  finally { flag = 1; }
-}
+async function f(){ try { await rejectedP; } finally { flag = 1; } }
 ```
 
-This still needs a rejected-await resume mode that injects a throw completion into the selected continuation rather than treating rejected awaited state as a managed shortcut.
+The synthesized rejected-control entry now runs the finally body and preserves the original rejected completion when the finally body does not override it.
+
+2. Rejected statement await entering catch:
+
+```js
+async function f(){ try { await rejectedP; return 1; } catch (e) { return e + 1; } }
+```
+
+The synthesized rejected-control entry now enters the lowered local catch path instead of calling the fulfilled continuation with the rejection reason.
+
+The long-term design should still converge on `AwaitOutcome`, not on additional runtime source-shape branches.
+
+Desired model:
 
 ```text
-fulfilled await: inject ResumeValue(value)
-rejected await:  inject throw completion with reason
+fulfilled await: AwaitOutcome.Fulfilled(value)
+rejected await:  AwaitOutcome.Rejected(reason)
 ```
 
-Then the same descriptor/control-stack machinery can drive finally execution and override behavior for all rejected-await contexts.
+Two rejected-resume experiments were rejected:
 
-2. Nested `finally { throw ... }` override over an inner finally throw marker is still incomplete. Direct-call helpers that always return a throw marker are propagated, but nested escaping-continuation/helper chains can still preserve the inner marker instead of the outer overriding marker. This needs marker propagation through reconstructed closure calls, not just direct calls.
+1. Replacing the selected `LLetAwait` with a raw `LThrow` was not sufficient. Global OSR throw-marker rewriting and local catch/finally lowering interact, and raw injection either bypasses local machinery or turns local exceptions into boundary markers too early.
+2. Passing a simple `outcomeTag + value` to the wrapper and branching every rejected await to local `LThrow` regressed existing rejected completion/finally cases. The test gate fell from `65/65` to `56/65`; failures included rejected `return await`/`throw await` through finally producing `NaN`, losing finally overrides, or preserving the original reason instead of the override.
+3. Narrowing `outcomeTag + value` to rejected non-completion await points preserved most completion cases but still regressed `try { await rejectedP; } finally { return 99; }` (`64/65`, expected `99`, got rejection reason `7`). The Linearity dump showed why: the selected `LLetAwait` resume body contains only the fulfilled post-await body. The rejected/catch/finally driver lives in surrounding lowered control flow (`push_catch`/handler continuations and completion boxes), so branching the selected resume body to `LThrow(reason)` still bypasses the finally-return override path and falls out as a boundary throw marker.
+
+The failure means `AwaitOutcome` cannot be bolted on after the current completion-state capture as a broad replacement for the selected `LLetAwait`. Rejected completion OSR points already encode an in-flight return/throw completion in descriptor control slots, and rejected statement awaits need to re-enter the surrounding catch/finally driver rather than the fulfilled resume body. The current bridge therefore represents selected statement awaits with two continuation entries: the fulfilled resume body and an explicit rejected handler/control entry. Only after that local driver runs should uncaught escapes become boundary throw markers.
+
+2. Nested `finally { throw ... }` override over an inner finally throw marker is handled by skipping direct throw-marker propagation when the call continuation resumes an outer closure continuation. The inner marker can then flow into the reconstructed outer continuation, whose own throwing finally helper is allowed to override it.
 
 ## Design invariants
 
 - B3 remains simple: record snapshots and descriptors; do not compile CPS/finally semantics in B3.
 - Names are opaque. Do not infer behavior from generated labels or source variable names.
 - Await is special only as a suspension boundary.
+- Await resume is by explicit `AwaitOutcome`, not by source syntax classification.
 - Completion state belongs in frame-state descriptors, not ad-hoc runtime guesses.
+- Local catch/finally semantics run before throw-marker boundary encoding.
 - Native `RSP` temp-root frames must not survive across await.
 - Unknown/unmapped captures fail closed.
 - Closure captures and boxes must be explicit and materialized deterministically.
