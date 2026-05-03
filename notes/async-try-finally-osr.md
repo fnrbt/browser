@@ -313,6 +313,8 @@ When the direct invoke scaffold and promise-resume scaffold are both enabled, pe
 
 Rejected-control-entry substitution now treats `LDrop` as a real consumption site for continuation parameters: dropped replacement constants disappear, while dropped replacement variables retarget to the replacement variable. This is intentionally scoped to `substituteContParams`; the broader stale-catch cleanup remains limited to the known unmatched `pop_catch` shape.
 
+The Linearity OSR regression coverage now also checks that matched post-resume `push_catch`/`pop_catch` pairs survive the stale-pop cleanup. This keeps the cleanup contract explicit: remove catch pops for frames from the abandoned activation, but preserve catch scopes introduced by the resumed continuation itself.
+
 Desired model:
 
 ```text

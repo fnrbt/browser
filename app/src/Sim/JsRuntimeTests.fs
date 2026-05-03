@@ -70,6 +70,49 @@ let private testGlobalPromiseValueAfterRun (name: string) (code: string) (global
         results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
         printfn "ERROR: %s" ex.Message
 
+let rec private linearityExprExists predicate expr =
+    predicate expr
+    ||
+    match expr with
+    | Linearity.LLetVal(_, _, body)
+    | Linearity.LLetPrim(_, _, _, body)
+    | Linearity.LLetDup(_, _, _, body)
+    | Linearity.LDrop(_, body)
+    | Linearity.LLetLoad(_, _, _, body)
+    | Linearity.LStore(_, _, _, body)
+    | Linearity.LLetAllocBox(_, _, body)
+    | Linearity.LLetLoadBox(_, _, body)
+    | Linearity.LStoreBox(_, _, body)
+    | Linearity.LLetMakeClosure(_, _, _, body)
+    | Linearity.LLetEnvGet(_, _, _, body)
+    | Linearity.LLetJsPropGet(_, _, _, body)
+    | Linearity.LJsPropSet(_, _, _, body)
+    | Linearity.LLetJsPropGetDyn(_, _, _, body)
+    | Linearity.LJsPropSetDyn(_, _, _, body)
+    | Linearity.LLetJsArrayGet(_, _, _, body)
+    | Linearity.LJsArraySet(_, _, _, body)
+    | Linearity.LLetJsNewArray(_, _, body)
+    | Linearity.LLetJsNewObject(_, _, body)
+    | Linearity.LLetFuncAddr(_, _, body)
+    | Linearity.LLetICGet(_, _, _, _, body)
+    | Linearity.LLetAwait(_, _, _, _, body)
+    | Linearity.LCall(_, _, _, body)
+    | Linearity.LCallIndirect(_, _, _, body)
+    | Linearity.LClosureCall(_, _, _, body) -> linearityExprExists predicate body
+    | Linearity.LLetCont(_, _, _, contBody, body) -> linearityExprExists predicate contBody || linearityExprExists predicate body
+    | Linearity.LIf(_, thn, els) -> linearityExprExists predicate thn || linearityExprExists predicate els
+    | Linearity.LTry(body, catches, catchAll) ->
+        linearityExprExists predicate body
+        || (catches |> List.exists (fun (_, _, h) -> linearityExprExists predicate h))
+        || (catchAll |> Option.exists (linearityExprExists predicate))
+    | Linearity.LAppCont _ | Linearity.LThrow _ | Linearity.LRethrow _ | Linearity.LHalt _ -> false
+
+let private linearityContainsDrop id expr =
+    linearityExprExists (function Linearity.LDrop(v, _) when v = id -> true | _ -> false) expr
+
+let private linearityContainsBuiltin name expr =
+    linearityExprExists (function Linearity.LLetPrim(_, Linearity.LBuiltin n, [], _) when n = name -> true | _ -> false) expr
+
 let private testLinearityDropSubstitution () =
     let name = "rejected OSR substitutes dropped cont param"
     printf "  %-50s " name
@@ -104,41 +147,8 @@ let private testLinearityDropSubstitution () =
                 ThrowMarkerBits = 7L
                 RejectedContName = Some rejected
             } prog
-        let rec containsDrop id = function
-            | Linearity.LDrop(v, body) -> v = id || containsDrop id body
-            | Linearity.LLetVal(_, _, body)
-            | Linearity.LLetPrim(_, _, _, body)
-            | Linearity.LLetDup(_, _, _, body)
-            | Linearity.LLetLoad(_, _, _, body)
-            | Linearity.LStore(_, _, _, body)
-            | Linearity.LLetAllocBox(_, _, body)
-            | Linearity.LLetLoadBox(_, _, body)
-            | Linearity.LStoreBox(_, _, body)
-            | Linearity.LLetMakeClosure(_, _, _, body)
-            | Linearity.LLetEnvGet(_, _, _, body)
-            | Linearity.LLetJsPropGet(_, _, _, body)
-            | Linearity.LJsPropSet(_, _, _, body)
-            | Linearity.LLetJsPropGetDyn(_, _, _, body)
-            | Linearity.LJsPropSetDyn(_, _, _, body)
-            | Linearity.LLetJsArrayGet(_, _, _, body)
-            | Linearity.LJsArraySet(_, _, _, body)
-            | Linearity.LLetJsNewArray(_, _, body)
-            | Linearity.LLetJsNewObject(_, _, body)
-            | Linearity.LLetFuncAddr(_, _, body)
-            | Linearity.LLetICGet(_, _, _, _, body)
-            | Linearity.LLetAwait(_, _, _, _, body)
-            | Linearity.LCall(_, _, _, body)
-            | Linearity.LCallIndirect(_, _, _, body)
-            | Linearity.LClosureCall(_, _, _, body) -> containsDrop id body
-            | Linearity.LLetCont(_, _, _, contBody, body) -> containsDrop id contBody || containsDrop id body
-            | Linearity.LIf(_, thn, els) -> containsDrop id thn || containsDrop id els
-            | Linearity.LTry(body, catches, catchAll) ->
-                containsDrop id body
-                || (catches |> List.exists (fun (_, _, h) -> containsDrop id h))
-                || (catchAll |> Option.exists (containsDrop id))
-            | Linearity.LAppCont _ | Linearity.LThrow _ | Linearity.LRethrow _ | Linearity.LHalt _ -> false
         let rec rejectedBranchHasStaleDrop = function
-            | Linearity.LIf(_, thn, els) -> containsDrop droppedParam thn || rejectedBranchHasStaleDrop els
+            | Linearity.LIf(_, thn, els) -> linearityContainsDrop droppedParam thn || rejectedBranchHasStaleDrop els
             | Linearity.LLetVal(_, _, body)
             | Linearity.LLetPrim(_, _, _, body)
             | Linearity.LLetDup(_, _, _, body)
@@ -176,6 +186,67 @@ let private testLinearityDropSubstitution () =
         else
             results <- results @ [{ Name = name; Passed = true; Message = "" }]
             printfn "PASS"
+    with ex ->
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
+let private testLinearityPreservesMatchedCatchPop () =
+    let name = "await OSR preserves matched catch pop"
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        let target = Id.gen "osrTarget"
+        let handler = Id.gen "osrHandler"
+        let awaitVar = Id.gen "osrAwait"
+        let asyncPromise = Id.gen "osrAsyncPromise"
+        let resumeCont = Id.gen "osrResumeCont"
+        let outcomeTag = Id.gen "osrOutcomeTag"
+        let resumeValue = Id.gen "osrResumeValue"
+        let pushTmp = Id.gen "osrPushCatch"
+        let popTmp = Id.gen "osrPopCatch"
+        let pushCatchName = "push_catch:" + Id.toLabel handler
+        let targetBody =
+            Linearity.LLetCont(
+                handler,
+                [],
+                Linearity.OneShot,
+                Linearity.LHalt(Linearity.LConst 3L),
+                Linearity.LLetAwait(
+                    awaitVar,
+                    Linearity.LConst 3L,
+                    asyncPromise,
+                    resumeCont,
+                    Linearity.LLetPrim(
+                        pushTmp,
+                        Linearity.LBuiltin pushCatchName,
+                        [],
+                        Linearity.LLetPrim(
+                            popTmp,
+                            Linearity.LBuiltin "pop_catch",
+                            [],
+                            Linearity.LDrop(popTmp, Linearity.LHalt(Linearity.LVar awaitVar))))))
+        let prog = {
+            Linearity.Functions = []
+            Linearity.Main = Linearity.LLetCont(target, [], Linearity.AwaitResume, targetBody, Linearity.LHalt(Linearity.LConst 3L))
+        }
+        let rewritten =
+            Linearity.makeAwaitResumeOsrProgram {
+                ContName = target
+                OutcomeTagParam = outcomeTag
+                RejectedOutcomeTagBits = 5L
+                ResumeValueParam = resumeValue
+                ThrowMarkerBits = 7L
+                RejectedContName = None
+            } prog
+        let hasPush = linearityContainsBuiltin pushCatchName rewritten.Main
+        let hasPop = linearityContainsBuiltin "pop_catch" rewritten.Main
+        if hasPush && hasPop then
+            results <- results @ [{ Name = name; Passed = true; Message = "" }]
+            printfn "PASS"
+        else
+            let message = sprintf "matched catch push/pop was not preserved: push=%b pop=%b" hasPush hasPop
+            results <- results @ [{ Name = name; Passed = false; Message = message }]
+            printfn "FAIL: %s" message
     with ex ->
         results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
         printfn "ERROR: %s" ex.Message
@@ -305,6 +376,7 @@ let runAll () =
     printfn ""
     printfn "--- Baseline V3 OSR linearity ---"
     testLinearityDropSubstitution ()
+    testLinearityPreservesMatchedCatchPop ()
 
     if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_AWAIT_OSR_SCAFFOLD") = "1"
        && System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_OSR_PROMISE_RESUME_SCAFFOLD") = "1" then
