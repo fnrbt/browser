@@ -311,6 +311,8 @@ The settlement helper now receives its promise-settle functions, promise-resume 
 
 When the direct invoke scaffold and promise-resume scaffold are both enabled, pending awaits must still follow promise-resume suspension semantics. Direct invocation is suppressed for pending outcomes in that combined mode; otherwise the same pending await is both queued and invoked immediately, corrupting later heap/property reads.
 
+Rejected-control-entry substitution now treats `LDrop` as a real consumption site for continuation parameters: dropped replacement constants disappear, while dropped replacement variables retarget to the replacement variable. This is intentionally scoped to `substituteContParams`; the broader stale-catch cleanup remains limited to the known unmatched `pop_catch` shape.
+
 Desired model:
 
 ```text
