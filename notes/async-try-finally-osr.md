@@ -241,8 +241,9 @@ async function f(){
 Latest focused validation at time of writing:
 
 ```text
-Await OSR gated tests: 76/76 passed
-General B3 tests:     24/24 passed
+Await OSR gated tests:            79/79 passed
+Combined invoke + promise resume: 79/79 passed
+General B3 tests:                27/27 passed
 ```
 
 Run the await OSR gate with the promise-resume scaffold, not the direct invoke scaffold:
@@ -251,7 +252,7 @@ Run the await OSR gate with the promise-resume scaffold, not the direct invoke s
 JS_BASELINE_V3=1 JS_BASELINE_V3_OSR_PROMISE_RESUME_SCAFFOLD=1 JS_BASELINE_V3_AWAIT_OSR_SCAFFOLD=1 dotnet run --project app/App.fsproj -- --test
 ```
 
-Adding `JS_BASELINE_V3_OSR_INVOKE_SCAFFOLD=1` to that gate changes the mode and currently produces undefined-result failures for pending-resume cases; it is not the validation gate for this bridge.
+Adding `JS_BASELINE_V3_OSR_INVOKE_SCAFFOLD=1` to that gate exercises the combined direct-invoke + promise-resume mode. Pending awaits still follow promise-resume suspension semantics in that mode; direct invocation is suppressed for pending outcomes.
 
 ## Current state: rejected awaited promise
 
@@ -311,6 +312,8 @@ The settlement helper now receives its promise-settle functions, promise-resume 
 
 When the direct invoke scaffold and promise-resume scaffold are both enabled, pending awaits must still follow promise-resume suspension semantics. Direct invocation is suppressed for pending outcomes in that combined mode; otherwise the same pending await is both queued and invoked immediately, corrupting later heap/property reads.
 
+The OSR entry now classifies that control flow once with `BaselineV3OsrResumeDecision` in `BaselineV3OsrTypes.fs`. The decision records whether the await should suspend as pending, whether the continuation should be invoked immediately, and whether rejected outer-promise children should be detached/restored around invocation. `Compile.fs` consumes that decision for queueing, invocation, rejected child suppression, and pending outer-promise return, instead of recomputing related booleans at each step. Settlement remains in `BaselineV3OsrSettlement.fs` and still handles the result independently.
+
 Rejected-control-entry substitution now treats `LDrop` as a real consumption site for continuation parameters: dropped replacement constants disappear, while dropped replacement variables retarget to the replacement variable. This is intentionally scoped to `substituteContParams`; the broader stale-catch cleanup remains limited to the known unmatched `pop_catch` shape.
 
 The Linearity OSR regression coverage now also checks that matched post-resume `push_catch`/`pop_catch` pairs survive the stale-pop cleanup. This keeps the cleanup contract explicit: remove catch pops for frames from the abandoned activation, but preserve catch scopes introduced by the resumed continuation itself.
@@ -361,4 +364,5 @@ The failure means `AwaitOutcome` cannot be bolted on after the current completio
 - `js/Compile/BaselineV3OsrContinuationShape.fs`
 - `js/Compile/BaselineV3OsrCompletion.fs`
 - `js/Compile/BaselineV3OsrContinuation.fs`
+- `js/Compile/BaselineV3OsrSettlement.fs`
 - `js/Compile/Compile.fs` still owns the OSR entry callback, continuation cache, and high-level invoke/settle orchestration. Heap materialization has been split to `BaselineV3OsrMaterialize.fs`; raw promise pointer/settle/notify helpers have been split to `BaselineV3OsrPromise.fs`; microtask closure snapshot decoding has started moving to `BaselineV3OsrRuntime.fs`.
