@@ -3076,11 +3076,17 @@ let layoutRoot
     (stats: LayoutStats) : MLayoutBox * LayoutCache =
 
     // First pass: normal flow layout (no optimization)
-    let (layoutBox, newCache) = layoutIncremental root viewportWidth Map.empty stylesheet ctx cache stats None None None [] []
+    let rootCtx =
+        { ctx with
+            ViewportWidth = viewportWidth
+            ViewportHeight = viewportHeight
+            ContainingHeight = Some viewportHeight }
+    let (layoutBox, newCache) = layoutIncremental root viewportWidth Map.empty stylesheet rootCtx cache stats None None None [] []
 
     // Second pass: position absolute/fixed elements
     let rootContainingBlock = ContainingBlock.viewport viewportWidth viewportHeight
     let finalBox = positionAbsoluteElements layoutBox rootContainingBlock 0.0 0.0 viewportWidth viewportHeight
+    let finalBox = { finalBox with height = max finalBox.height viewportHeight }
     animStyleOverrides <- Map.empty
 
     (finalBox, newCache)
@@ -3101,11 +3107,17 @@ let layoutRootOptimized
     let styleCache = Cascade.StyleCache()
 
     // First pass: normal flow layout with indexed matching and style caching
-    let (layoutBox, newLayoutCache) = layoutIncremental root viewportWidth Map.empty stylesheet ctx layoutCache stats None (Some indexed) (Some styleCache) [] []
+    let rootCtx =
+        { ctx with
+            ViewportWidth = viewportWidth
+            ViewportHeight = viewportHeight
+            ContainingHeight = Some viewportHeight }
+    let (layoutBox, newLayoutCache) = layoutIncremental root viewportWidth Map.empty stylesheet rootCtx layoutCache stats None (Some indexed) (Some styleCache) [] []
 
     // Second pass: position absolute/fixed elements
     let rootContainingBlock = ContainingBlock.viewport viewportWidth viewportHeight
     let finalBox = positionAbsoluteElements layoutBox rootContainingBlock 0.0 0.0 viewportWidth viewportHeight
+    let finalBox = { finalBox with height = max finalBox.height viewportHeight }
     animStyleOverrides <- Map.empty
 
     (finalBox, newLayoutCache, indexed, styleCache)
