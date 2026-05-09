@@ -25,6 +25,23 @@ let private test (name: string) (code: string) (expected: string) =
         results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
         printfn "ERROR: %s" ex.Message
 
+let private testPageScript (name: string) (code: string) (expected: string) =
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        let result = Js.Program.runPageScript code
+        let resultStr = Js.Runtime.NetRuntime.valueToString result
+        if resultStr = expected then
+            results <- results @ [{ Name = name; Passed = true; Message = "" }]
+            printfn "PASS"
+        else
+            results <- results @ [{ Name = name; Passed = false; Message = sprintf "expected %s, got %s" expected resultStr }]
+            printfn "FAIL: expected %s, got %s" expected resultStr
+    with ex ->
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
+
 let private testGlobalAfterRun (name: string) (code: string) (globalName: string) (expected: string) =
     printf "  %-50s " name
     System.Console.Out.Flush()
@@ -32,6 +49,120 @@ let private testGlobalAfterRun (name: string) (code: string) (globalName: string
         Js.Program.run code |> ignore
         let result = Js.Runtime.NetRuntime.getGlobalProperty globalName
         let resultStr = Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 result))
+        if resultStr = expected then
+            results <- results @ [{ Name = name; Passed = true; Message = "" }]
+            printfn "PASS"
+        else
+            results <- results @ [{ Name = name; Passed = false; Message = sprintf "expected %s, got %s" expected resultStr }]
+            printfn "FAIL: expected %s, got %s" expected resultStr
+    with ex ->
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
+let private testGlobalAfterPageScript (name: string) (code: string) (globalName: string) (expected: string) =
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        Js.Program.runPageScript code |> ignore
+        let result = Js.Runtime.NetRuntime.getGlobalProperty globalName
+        let resultStr = Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 result))
+        if resultStr = expected then
+            results <- results @ [{ Name = name; Passed = true; Message = "" }]
+            printfn "PASS"
+        else
+            results <- results @ [{ Name = name; Passed = false; Message = sprintf "expected %s, got %s" expected resultStr }]
+            printfn "FAIL: expected %s, got %s" expected resultStr
+    with ex ->
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
+let private testNativeObjectAfterPageScript (name: string) (code: string) (globalName: string) (expected: string) =
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        Js.Program.ensureJitInitialized() |> ignore
+        Js.Compile.BridgeClass.syncHeapFromContext()
+        let ptr = Js.Runtime.Heap.get().AllocObject(8)
+        Js.Compile.BridgeClass.syncAllocPtr()
+        let objBits = int64 (int32 (int64 ptr - int64 Js.Value.Tagged.heapBase))
+        Js.Runtime.NetRuntime.setNamedPropertySafe objBits "pre" (int64 (Js.Value.Tagged.mkSmi 11))
+        Js.Runtime.NetRuntime.setGlobalPropertySafe globalName objBits
+        Js.Program.runPageScript code |> ignore
+        let result = Js.Runtime.NetRuntime.getGlobalProperty "__native_shape_result"
+        let resultStr = Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 result))
+        if resultStr = expected then
+            results <- results @ [{ Name = name; Passed = true; Message = "" }]
+            printfn "PASS"
+        else
+            results <- results @ [{ Name = name; Passed = false; Message = sprintf "expected %s, got %s" expected resultStr }]
+            printfn "FAIL: expected %s, got %s" expected resultStr
+    with ex ->
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
+let private testHighOffsetAfterMinorGc () =
+    let name = "high-offset heap refs work after minor GC"
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        Js.Program.ensureJitInitialized() |> ignore
+        if int64 (Js.Runtime.Heap.get().FromSpaceBase() - Js.Value.Tagged.heapBase) >= 0x20000000L then
+            Js.Compile.Compile.forceMinorGcForTesting() |> ignore
+        Js.Program.runPageScript """
+            globalThis.__highObj = {
+                x: 41,
+                m: function(a) { return this.x + a; }
+            };
+            Object.defineProperty(globalThis.__highObj, 'z', {
+                get: function() { return this.x + 1; },
+                set: function(v) { this.x = v; }
+            });
+            globalThis.__highFn = function(a, b) { return a + b + globalThis.__highObj.x; };
+        """ |> ignore
+        Js.Compile.Compile.forceMinorGcForTesting() |> ignore
+        let objBits = Js.Runtime.NetRuntime.getGlobalProperty "__highObj" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+        let fnBits = Js.Runtime.NetRuntime.getGlobalProperty "__highFn" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+        let crossedOldGuard = objBits >= 0x20000000L && fnBits >= 0x20000000L
+        Js.Program.runPageScript """
+            globalThis.__highObj.z = 50;
+            globalThis.__highResult = String(globalThis.__highObj.z) + '|' +
+                String(globalThis.__highObj.m(2)) + '|' +
+                String(globalThis.__highFn.apply(null, [3, 4]));
+        """ |> ignore
+        let resultBits = Js.Runtime.NetRuntime.getGlobalProperty "__highResult"
+        let result = Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 resultBits))
+        if crossedOldGuard && result = "51|52|57" then
+            results <- results @ [{ Name = name; Passed = true; Message = "" }]
+            printfn "PASS"
+        else
+            let msg = sprintf "crossed=%b obj=0x%X fn=0x%X result=%s" crossedOldGuard (uint64 objBits) (uint64 fnBits) result
+            results <- results @ [{ Name = name; Passed = false; Message = msg }]
+            printfn "FAIL: %s" msg
+    with ex ->
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
+let private testPublishedRuntimeConstructor () =
+    let name = "published runtime constructor is ordinary JS"
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        let jit = Js.Program.ensureJitInitialized()
+        let objectProtoBits = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ObjectProtoAddr)
+        let runtimeClass =
+            Js.Runtime.ObjectDef.createRuntimeClass
+                jit
+                "__RuntimeCtorProbe"
+                (fun () -> objectProtoBits)
+                (Some 8)
+                []
+        ignore (Js.Runtime.ObjectDef.publishRuntimeClassConstructor jit "__RuntimeCtorProbe" runtimeClass (fun _thisBits args ->
+            let valueBits = if args.Length > 0 then args.[0] else int64 Js.Value.Tagged.jsUndefined
+            [ { Name = "value"; Value = valueBits; Flags = Js.Runtime.ObjectDef.PropertyFlags.data } ], []))
+        Js.Program.runPageScript "var x = new __RuntimeCtorProbe('ok'); globalThis.__runtimeCtorProbeResult = typeof __RuntimeCtorProbe + '|' + String(x.value) + '|' + String(x instanceof __RuntimeCtorProbe) + '|' + String(__RuntimeCtorProbe.prototype.constructor === __RuntimeCtorProbe);" |> ignore
+        let resultBits = Js.Runtime.NetRuntime.getGlobalProperty "__runtimeCtorProbeResult"
+        let resultStr = Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 resultBits))
+        let expected = "function|ok|true|true"
         if resultStr = expected then
             results <- results @ [{ Name = name; Passed = true; Message = "" }]
             printfn "PASS"
@@ -304,6 +435,11 @@ let runAll () =
     printfn "==========================="
 
     printfn ""
+    printfn "--- Runtime class publication ---"
+
+    testPublishedRuntimeConstructor()
+
+    printfn ""
     printfn "--- Array.unshift heap safety ---"
 
     // Regression: unshift used to write beyond array capacity, corrupting adjacent heap objects
@@ -357,6 +493,217 @@ let runAll () =
         "function BigClass() { this.x = 1; } for (var i = 0; i < 30; i++) { BigClass.prototype['m' + i] = (function(n) { return function() { return n; }; })(i); } var obj = new BigClass(); typeof obj.m0 + ',' + typeof obj.m15 + ',' + typeof obj.m29"
         "function,function,function"
 
+    test "function expression prototype methods"
+        "var C = function() { this.x = 1; }; C.prototype.m = function() { return this.x + 1; }; var obj = new C(); typeof obj.m + ',' + obj.m()"
+        "function,2"
+
+    test "member constructor prototype methods"
+        "var ns = {}; ns.C = function() { this.x = 1; }; ns.C.prototype.m = function() { return this.x + 2; }; var obj = new ns.C(); typeof obj.m + ',' + obj.m()"
+        "function,3"
+
+    testPageScript "Array length constructor and assignment"
+        "Array(576).length + ',' + (function(){var a=[]; a.length=576; return a.length})() + ',' + (function(){var a=[]; a[575]=1; return a.length})()"
+        "576,576,576"
+
+    testPageScript "Map constructor accepts array iterator"
+        "var k = {x: 1}; var m = new Map([[k, 'v']][Symbol.iterator]()); m.get(k) + ',' + m.size"
+        "v,1"
+
+    testPageScript "accessor setter assignment invokes setter"
+        "var hit = 'no'; var obj = {}; Object.defineProperty(obj, 'x', { get: function(){ return 'get'; }, set: function(v){ hit = 'set:' + v; } }); obj.x = 7; hit"
+        "set:7"
+
+    testPageScript "Function.apply throw reaches caller catch"
+        "function g(){ throw Error('x'); } var out; try { g.apply(null, []); out = 'after'; } catch(e) { out = 'caught:' + e.name; } out"
+        "caught:Error"
+
+    testPageScript "Function.call throw reaches caller catch"
+        "function g(){ throw Error('x'); } var out; try { g.call(null); out = 'after'; } catch(e) { out = 'caught:' + e.name; } out"
+        "caught:Error"
+
+    testPageScript "Function.apply with arguments throw reaches catch"
+        "function g(){ throw Error('x'); } function f(){ var out; try { g.apply(null, arguments); out = 'after'; } catch(e) { out = 'caught:' + e.name; } return out; } f('a')"
+        "caught:Error"
+
+    testPageScript "Function.apply return inside try catches throw"
+        "function g(){ throw Error('x'); } function f(){ try { return g.apply(null, []); } catch(e) { return 'caught:' + e.name; } } f()"
+        "caught:Error"
+
+    testPageScript "Function.apply return with arguments catches throw"
+        "function g(){ throw Error('x'); } function f(){ try { return g.apply(null, arguments); } catch(e) { return 'caught:' + e.name; } } f('a')"
+        "caught:Error"
+
+    testPageScript "returned closure direct global call catches throw"
+        "function yq(){ throw Error('boom'); } function fk(){ return function(){ try { return yq(); } catch(b) { } }; } var r = fk()(); 'after:' + r"
+        "after:undefined"
+
+    testPageScript "function expression direct global call catches throw"
+        "function yq(){ throw Error('boom'); } var f = function(){ try { return yq(); } catch(b) { } }; var r = f(); 'after:' + r"
+        "after:undefined"
+
+    testPageScript "function expression catch return catches throw"
+        "function yq(){ throw Error('boom'); } var f = function(){ try { return yq(); } catch(b) { return 'caught:' + b.name; } }; f()"
+        "caught:Error"
+
+    testPageScript "returned closure primitive throw catches throw"
+        "function yq(){ throw 'boom'; } function fk(){ return function(){ try { return yq(); } catch(b) { } }; } var r = fk()(); 'after:' + r"
+        "after:undefined"
+
+    testPageScript "local closure direct captured call catches throw"
+        "function yq(){ throw Error('boom'); } function fk(a){ function inner(){ try { return a(); } catch(b) { } } return inner(); } var r = fk(yq); 'after:' + r"
+        "after:undefined"
+
+    testPageScript "captured Function.apply catches throw"
+        "function yq(){ throw Error('boom'); } function fk(a){ return function(){ try { return a.apply(this, arguments); } catch(b) { } }; } var r = fk(yq)('mm_is'); 'after:' + r"
+        "after:undefined"
+
+    testPageScript "captured direct call catches throw"
+        "function yq(){ throw Error('boom'); } function fk(a){ return function(){ try { return a(); } catch(b) { } }; } var r = fk(yq)('mm_is'); 'after:' + r"
+        "after:undefined"
+
+    testPageScript "captured function value stays callable"
+        "function yq(){ return 7; } function fk(a){ return function(){ return typeof a + ':' + typeof a.apply + ':' + a(); }; } fk(yq)()"
+        "function:function:7"
+
+    testPageScript "function declaration typeof is function"
+        "function yq(){ return 7; } typeof yq + ':' + yq()"
+        "function:7"
+
+    testPageScript "function parameter typeof is function"
+        "function yq(){ return 7; } function fk(a){ return typeof a + ':' + a(); } fk(yq)"
+        "function:7"
+
+    testPageScript "swallowed apply throw continues caller"
+        "var yterr = true; function ek(e){} function fk(a){ return a && yterr ? function(){ try { return a.apply(this, arguments); } catch(b) { ek(b); } } : a; } function yq(){ throw Error('boom'); } function er(a,b,c){ return fk(yq)(a,b,c); } var r = er('mm_is'); 'after:' + r"
+        "after:undefined"
+
+    testPageScript "Number constructor does not recurse through unary plus"
+        "var f=function(){ for(var a=Number(this), b=[], c=a; c<arguments.length; c++) b[c-a]=arguments[c]; return b }; var r=f.apply(0, ['x','y']); Number(0) + ':' + r.length + ':' + r[0] + ':' + r[1]"
+        "0:2:x:y"
+
+    testPageScript "Array forEach callback returns after managed invocation"
+        "var out = ''; ['x'].forEach(function(v, i){ out += i + ':' + v; }); out"
+        "0:x"
+
+    testPageScript "missing global function call throws ReferenceError"
+        "(function(){ var out; try { missingGlobalFunction(); out = 'after'; } catch(e) { out = 'caught:' + e.name; } return out; })()"
+        "caught:ReferenceError"
+
+    testPageScript "closure env preserves more than six boxed captures"
+        "(function(_){ var a=1,b=2,c=3,d=4,e=5,f=6,g=7; function sum(){ return a+b+c+d+e+f+g; } _.fn=function(){ return typeof _.z + ':' + sum(); }; _.z = {}; return _.fn(); })({})"
+        "object:28"
+
+    printfn ""
+    printfn "--- Promise microtask ordering ---"
+
+    testGlobalAfterPageScript "pending promise then runs after resolver stack"
+        "var order = ''; var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); p.then(function(){ globalThis.__promise_order = order + 'then'; }); resolveP(); order = order + 'after';"
+        "__promise_order"
+        "afterthen"
+
+    testGlobalAfterPageScript "deferred wrapper callback is not overwritten by resolver stack"
+        "function Deferred(){ var self = this; this.promise = new Promise(function(resolve){ self.resolve = resolve; }); } var d = new Deferred(); d.promise.then(function(){ globalThis.__deferred_done = 'done'; }); d.resolve(); globalThis.__deferred_done = globalThis.__deferred_done || 'not-yet';"
+        "__deferred_done"
+        "done"
+
+    testGlobalAfterPageScript "late then on already-resolved promise runs"
+        "var resolveReady; var ready = new Promise(function(resolve){ resolveReady = resolve; }); resolveReady('ready'); ready.then(function(value){ globalThis.__late_then_ready = value; });"
+        "__late_then_ready"
+        "ready"
+
+    testGlobalAfterPageScript "promise then throw reaches rejection continuation"
+        "Promise.resolve().then(function(){ throw new Error('boom'); }).then(null, function(e){ globalThis.__promise_throw_rejected = e && e.name; });"
+        "__promise_throw_rejected"
+        "Error"
+
+    testGlobalAfterPageScript "promise catch handles rejected promise"
+        "Promise.reject('boom').catch(function(e){ globalThis.__promise_catch_rejected = e; });"
+        "__promise_catch_rejected"
+        "boom"
+
+    printfn ""
+    printfn "--- High-offset heap refs ---"
+
+    testHighOffsetAfterMinorGc()
+
+    printfn ""
+    printfn "--- Native object shape transitions ---"
+
+    testNativeObjectAfterPageScript "page script add preserves native-shaped properties"
+        "globalThis.__nativeShapeCarrier.added = 22; globalThis.__native_shape_result = String(globalThis.__nativeShapeCarrier.pre) + ',' + String(globalThis.__nativeShapeCarrier.added);"
+        "__nativeShapeCarrier"
+        "11,22"
+
+    printfn ""
+    printfn "--- Baseline V3 function escape analysis ---"
+
+    testPageScript "function declaration escapes through object property"
+        "function f(){ var x = 4; function g(){ return x + 1; } var o = {}; o.m = g; return o.m(); } f()"
+        "5"
+
+    testPageScript "function declaration escapes through array index"
+        "function f(){ var x = 6; function g(){ return x + 1; } var a = []; a[0] = g; return a[0](); } f()"
+        "7"
+
+    testPageScript "function declaration escapes through object literal"
+        "function f(){ var x = 8; function g(){ return x + 1; } var o = { m: g }; return o.m(); } f()"
+        "9"
+
+    testPageScript "function object property access preserves declaration"
+        "function f(){ function g(){ return 3; } g.extra = function(){ return g() + 4; }; return g.extra(); } f()"
+        "7"
+
+    testPageScript "escaped function declaration preserves rebinding box"
+        "function f(){ var x = 1; function g(){ return x; } var o = { m: g }; x = 5; return o.m(); } f()"
+        "5"
+
+    testPageScript "escaped function captures read-only parameter"
+        "function f(x){ function g(){ return x + 2; } var o = { m: g }; return o.m(); } f(5)"
+        "7"
+
+    testPageScript "multiple escaped closures share captured var box"
+        "function f(){ var x = 1; function inc(){ x = x + 1; return x; } function get(){ return x; } var o = { inc: inc, get: get }; return o.inc() + ',' + o.get(); } f()"
+        "2,2"
+
+    testPageScript "escaped nested function captures outer function declaration"
+        "function f(){ function base(){ return 3; } function g(){ return base() + 4; } var a = [g]; return a[0](); } f()"
+        "7"
+
+    testPageScript "captured parameter rebinding visible through escape"
+        "function f(x){ function g(){ return x; } var o = { m: g }; x = x + 4; return o.m(); } f(3)"
+        "7"
+
+    testPageScript "object literal escape preserves independent captured locals"
+        "function f(){ var x = 2; var y = 5; function a(){ return x; } function b(){ return y; } var o = { a: a, b: b }; x = 4; return o.a() + o.b(); } f()"
+        "9"
+
+    testPageScript "same-body property reference does not poison sibling function"
+        "function f(){ function g(){ return 2; } function h(){ return g.value + g(); } g.value = 4; return h(); } f()"
+        "6"
+
+    printfn ""
+    printfn "--- Baseline V3 control-flow semantics ---"
+
+    testPageScript "logical and preserves left call result before test"
+        "var x = 0; function f(){ x = x + 1; return x; } f() && f()"
+        "2"
+
+    testPageScript "logical or preserves left call result before test"
+        "var x = 0; function f(){ x = x + 1; return x; } f() || f()"
+        "1"
+
+    testPageScript "nullish coalesce preserves left call result before test"
+        "var x = 0; function f(){ x = x + 1; return x; } f() ?? f()"
+        "1"
+
+    testPageScript "labeled break exits nested loop only to label"
+        "var s = ''; outer: for (var i = 0; i < 3; i = i + 1) { for (var j = 0; j < 3; j = j + 1) { if (i === 1 && j === 1) break outer; s = s + i + j; } } s"
+        "00010210"
+
+    testPageScript "labeled continue resumes outer loop"
+        "var s = ''; outer: for (var i = 0; i < 3; i = i + 1) { for (var j = 0; j < 3; j = j + 1) { if (j === 1) continue outer; s = s + i + j; } } s"
+        "001020"
+
     test "Object.create preserves prototype chain"
         "var base = { a: function() { return 1; }, b: function() { return 2; } }; var child = Object.create(base); child.c = 3; child.a() + child.b() + child.c"
         "6"
@@ -387,6 +734,18 @@ let runAll () =
     test "symbol computed property in object literal"
         "var s = Symbol('k'); var obj = { [s]: 'val' }; obj[s]"
         "val"
+
+    testPageScript "typeof Symbol.iterator is symbol"
+        "typeof Symbol.iterator"
+        "symbol"
+
+    testPageScript "YouTube Symbol iterator guard skips delete"
+        "var before = typeof Array.prototype.entries; if ('undefined' == typeof Symbol || 'undefined' == typeof Symbol.iterator) { delete Array.prototype.entries; } before + ',' + typeof Array.prototype.entries"
+        "function,function"
+
+    testPageScript "delete Array.prototype.entries completes"
+        "var saved = Array.prototype.entries; var result = delete Array.prototype.entries; var after = typeof Array.prototype.entries; Array.prototype.entries = saved; String(result) + ',' + after + ',' + typeof Array.prototype.entries"
+        "true,undefined,function"
 
     printfn ""
     printfn "--- String.split with regex capture groups ---"
