@@ -230,9 +230,12 @@ let private findDecoder () =
         let baseDir = AppContext.BaseDirectory
         let candidates = [
             "./decoder/vid-decoder/vid-decoder"
+            "./decoder/vid-decoder/zig-out/bin/vid-decoder"
             IO.Path.Combine(baseDir, "vid-decoder")
+            IO.Path.GetFullPath(IO.Path.Combine(baseDir, "..", "..", "..", "..", "decoder", "vid-decoder", "zig-out", "bin", "vid-decoder"))
             IO.Path.GetFullPath(IO.Path.Combine(baseDir, "..", "..", "..", "..", "decoder", "vid-decoder", "vid-decoder"))
             "decoder/vid-decoder/vid-decoder"
+            "decoder/vid-decoder/zig-out/bin/vid-decoder"
         ]
         candidates |> List.tryFind IO.File.Exists |> Option.defaultValue "vid-decoder"
 
