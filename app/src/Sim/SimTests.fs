@@ -2979,6 +2979,31 @@ let private testAnimStyleOverridesAffectsLayout () =
         | _ -> false, "Could not find layout boxes"
     )
 
+let private testAbsoluteBodyPercentHeightUsesViewport () =
+    test "absolute body percentage height uses viewport" (fun () ->
+        let html = """<html><head><style>
+            html { overflow: hidden; height: 100%; }
+            body { margin: 0; position: absolute; width: 100%; height: 100%; overflow: hidden; background: black; }
+            #player { width: 100%; height: 100%; }
+        </style></head><body><div id="player"></div></body></html>"""
+        let dom = Browser.HtmlParser.parse html
+        let factory = Browser.MutableDom.createFactory()
+        let mutableRoot = Browser.MutableDom.fromDomNode factory dom
+        let styleCss = Browser.IframeLoader.extractStyleText dom |> String.concat "\n"
+        let stylesheet = Browser.CssParser.parse styleCss
+        let ctx = Browser.Units.Context.defaults
+        let stats = Browser.IncrementalLayout.createStats()
+        let (box, _) = Browser.IncrementalLayout.layoutRoot mutableRoot 640.0 360.0 stylesheet ctx Map.empty stats
+        let rec findPlayer (b: Browser.IncrementalLayout.MLayoutBox) =
+            if b.attrs.TryFind "id" = Some "player" then Some b
+            else b.children |> List.tryPick findPlayer
+        match findPlayer box with
+        | Some player ->
+            abs(player.width - 640.0) < 1.0 && abs(player.height - 360.0) < 1.0,
+            sprintf "root=%.0fx%.0f player=%.0fx%.0f" box.width box.height player.width player.height
+        | None -> false, "missing #player layout box"
+    )
+
 let private testInsertAdjacentHtmlParsesNodes () =
     test "insertAdjacentHTML: parse HTML into DOM nodes" (fun () ->
         // Test the HTML parsing + insertion logic directly (same approach as the bridge handler)
@@ -3067,6 +3092,36 @@ let private testDomParserParsesHtml () =
                 | _ -> None))
         bodyOpt.IsSome && pOpt.IsSome && pText = Some "Hello",
         sprintf "body=%b p=%b text=%A" bodyOpt.IsSome pOpt.IsSome pText
+    )
+
+let private testNoscriptFallbackNotParsedWithScriptingEnabled () =
+    test "noscript fallback is hidden when scripting enabled" (fun () ->
+        let html = """<html><body><div id="player"></div><noscript><div class="player-unavailable"><h1 class="message">An error occurred.</h1><div class="submessage">Unable to execute JavaScript.</div></div></noscript></body></html>"""
+        let parsed = Browser.HtmlParser.parse html
+        let rec containsText (needle: string) node =
+            match node with
+            | Browser.Dom.Text text -> text.Contains(needle)
+            | Browser.Dom.Element (_, _, _, children) -> children |> List.exists (containsText needle)
+        let rec containsClass (className: string) node =
+            match node with
+            | Browser.Dom.Element (_, _, attrs, children) ->
+                let hasClass =
+                    attrs
+                    |> List.tryFind (fun (name, _) -> name = "class")
+                    |> Option.exists (fun (_, value) -> value.Split(' ') |> Array.contains className)
+                hasClass || (children |> List.exists (containsClass className))
+            | _ -> false
+        let rec containsTag (tagName: string) node =
+            match node with
+            | Browser.Dom.Element (tag, _, _, children) ->
+                tag.Equals(tagName, System.StringComparison.OrdinalIgnoreCase)
+                || (children |> List.exists (containsTag tagName))
+            | _ -> false
+        let unavailableHidden = not (containsClass "player-unavailable" parsed)
+        let fallbackTextHidden = not (containsText "Unable to execute JavaScript" parsed)
+        let noscriptStillPresent = containsTag "noscript" parsed
+        unavailableHidden && fallbackTextHidden && noscriptStillPresent,
+        sprintf "unavailableHidden=%b fallbackTextHidden=%b noscriptStillPresent=%b" unavailableHidden fallbackTextHidden noscriptStillPresent
     )
 
 let private testDataAttributeCamelCase () =
@@ -3302,12 +3357,14 @@ let runAll () =
     testTickAnimationsKeepsActive()
     testInterpolateAtTimeMultiProperty()
     testAnimStyleOverridesAffectsLayout()
+    testAbsoluteBodyPercentHeightUsesViewport()
 
     printfn ""
     printfn "--- DOM Operations ---"
     testInsertAdjacentHtmlParsesNodes()
     testCloneNodeCopiesAllAttributes()
     testDomParserParsesHtml()
+    testNoscriptFallbackNotParsedWithScriptingEnabled()
     testDataAttributeCamelCase()
     testMatchMediaEvaluatesQuery()
 
