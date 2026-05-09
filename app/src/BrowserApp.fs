@@ -14,6 +14,7 @@ open App.Chrome
 open App.BrowserDomBridge
 
 let private asyncDebugEnabled = Environment.GetEnvironmentVariable("JS_ASYNC_DEBUG") = "1"
+let private managedBrowseDebugEnabled = Environment.GetEnvironmentVariable("BROWSER_MANAGED_DEBUG") = "1"
 
 // =============================================================================
 // Display server detection
@@ -132,6 +133,7 @@ let private createTabState () : TabState = {
 
 let private summarizeDom (rootOpt: Browser.MutableDom.DomNode option) =
     let tags = System.Collections.Generic.Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
+    let interesting = ResizeArray<string>()
     let mutable nodeCount = 0
     let mutable elementCount = 0
     let mutable textCount = 0
@@ -146,13 +148,34 @@ let private summarizeDom (rootOpt: Browser.MutableDom.DomNode option) =
             if not (String.IsNullOrWhiteSpace(text)) then
                 nonEmptyTextCount <- nonEmptyTextCount + 1
         | Browser.MutableDom.CommentNode _ -> ()
-        | Browser.MutableDom.ElementNode(tag, _, _, _) ->
+        | Browser.MutableDom.ElementNode(tag, attrs, _, _) ->
             elementCount <- elementCount + 1
             tags.[tag] <- (match tags.TryGetValue(tag) with | true, n -> n | _ -> 0) + 1
             if tag.StartsWith("ytd-", StringComparison.OrdinalIgnoreCase) then
                 ytdCount <- ytdCount + 1
             if node.shadowRoot.IsSome then
                 shadowHostCount <- shadowHostCount + 1
+            let id = attrs |> Map.tryFind "id" |> Option.defaultValue ""
+            let cls = attrs |> Map.tryFind "class" |> Option.defaultValue ""
+            if interesting.Count < 20 then
+                let tagInteresting =
+                    tag.Equals("video", StringComparison.OrdinalIgnoreCase)
+                    || tag.Equals("canvas", StringComparison.OrdinalIgnoreCase)
+                    || tag.Equals("iframe", StringComparison.OrdinalIgnoreCase)
+                    || tag.Equals("source", StringComparison.OrdinalIgnoreCase)
+                let attrInteresting =
+                    id.IndexOf("player", StringComparison.OrdinalIgnoreCase) >= 0
+                    || id.IndexOf("movie", StringComparison.OrdinalIgnoreCase) >= 0
+                    || cls.IndexOf("player", StringComparison.OrdinalIgnoreCase) >= 0
+                    || cls.IndexOf("html5-video", StringComparison.OrdinalIgnoreCase) >= 0
+                    || cls.IndexOf("unavailable", StringComparison.OrdinalIgnoreCase) >= 0
+                    || cls.IndexOf("error", StringComparison.OrdinalIgnoreCase) >= 0
+                if tagInteresting || attrInteresting then
+                    let label =
+                        tag
+                        + (if id = "" then "" else "#" + id)
+                        + (if cls = "" then "" else "." + cls.Replace(" ", "."))
+                    interesting.Add(label)
         for child in node.children do walk child
         match node.shadowRoot with
         | Some sr -> walk sr
@@ -165,7 +188,7 @@ let private summarizeDom (rootOpt: Browser.MutableDom.DomNode option) =
             match tags.TryGetValue(tag) with
             | true, n -> n
             | _ -> 0
-        sprintf "nodes=%d elements=%d text=%d nonEmptyText=%d shadowHosts=%d ytd=%d html=%d body=%d ytd-app=%d ytd-rich-grid=%d ytd-watch-flexy=%d"
+        sprintf "nodes=%d elements=%d text=%d nonEmptyText=%d shadowHosts=%d ytd=%d html=%d body=%d div=%d script=%d video=%d canvas=%d iframe=%d source=%d ytd-app=%d ytd-rich-grid=%d ytd-watch-flexy=%d interesting=%s"
             nodeCount
             elementCount
             textCount
@@ -174,9 +197,16 @@ let private summarizeDom (rootOpt: Browser.MutableDom.DomNode option) =
             ytdCount
             (countTag "html")
             (countTag "body")
+            (countTag "div")
+            (countTag "script")
+            (countTag "video")
+            (countTag "canvas")
+            (countTag "iframe")
+            (countTag "source")
             (countTag "ytd-app")
             (countTag "ytd-rich-grid-renderer")
             (countTag "ytd-watch-flexy")
+            (String.Join(",", interesting))
 
 let private tryFindBodyProbe (rootOpt: Browser.MutableDom.DomNode option) =
     let rec findBody (node: Browser.MutableDom.DomNode) : string option =
@@ -554,9 +584,9 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
         let scripts =
             scriptEntries |> List.choose (fun entry ->
                 match entry with
-                | BrowserDomBridge.InlineScript code -> Some (code, false, baseUrl)
-                | BrowserDomBridge.InlineModule code -> Some (code, true, baseUrl)
-                | BrowserDomBridge.ExternalScript url ->
+                | BrowserDomBridge.InlineScript (code, attrs) -> Some (code, false, baseUrl, attrs)
+                | BrowserDomBridge.InlineModule (code, attrs) -> Some (code, true, baseUrl, attrs)
+                | BrowserDomBridge.ExternalScript (url, attrs) ->
                     let resolved =
                         if Browser.UrlService.isAbsoluteUrl url then url
                         else Browser.UrlService.resolve baseUrl url
@@ -565,11 +595,11 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                         None
                     else
                     try
-                        Some (Browser.NetworkService.fetchString resolved, false, resolved)
+                        Some (Browser.NetworkService.fetchString resolved, false, resolved, attrs)
                     with ex ->
                         eprintfn "[script] Failed to fetch %s: %s" resolved ex.Message
                         None
-                | BrowserDomBridge.ExternalModule url ->
+                | BrowserDomBridge.ExternalModule (url, attrs) ->
                     let resolved =
                         if Browser.UrlService.isAbsoluteUrl url then url
                         else Browser.UrlService.resolve baseUrl url
@@ -578,7 +608,7 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                         None
                     else
                     try
-                        Some (Browser.NetworkService.fetchString resolved, true, resolved)
+                        Some (Browser.NetworkService.fetchString resolved, true, resolved, attrs)
                     with ex ->
                         eprintfn "[script] Failed to fetch module %s: %s" resolved ex.Message
                         None)
@@ -593,13 +623,14 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
             Browser.PageResourceService.resolveDomUrls baseUrl mutableRoot
 
         // Inline CSS from <style> elements (resolve url() against page URL)
-        let inlineCss =
-            Browser.ResourceDomService.extractStyleText dom |> String.concat "\n"
-            |> Browser.PageResourceService.resolveCssUrls baseUrl
+        let inlineCssTexts =
+            Browser.ResourceDomService.extractStyleText dom
+            |> List.map (Browser.PageResourceService.resolveCssUrls baseUrl)
+        let inlineCss = inlineCssTexts |> String.concat "\n"
 
         // External CSS from <link rel="stylesheet">
         let linkedHrefs = Browser.ResourceDomService.extractLinkedStylesheets dom
-        let externalCss =
+        let fetchExternalCssTexts () =
             linkedHrefs
             |> List.map (fun href ->
                 let resolvedHref =
@@ -617,7 +648,6 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                 with ex ->
                     eprintfn "[css] Failed to fetch stylesheet %s: %s" resolvedHref ex.Message
                     "")
-            |> String.concat "\n"
 
         // Cosmetic filtering (adblock element hiding CSS)
         let cosmeticCss =
@@ -630,10 +660,13 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                     ""  // Cosmetic rules are already parsed, will be merged below
             | _ -> ""
 
-        // Cascade: default < external < inline
-        let combinedCss = defaultCss + "\n" + externalCss + "\n" + inlineCss + "\n" + cosmeticCss
-        tab.CurrentCss <- externalCss + "\n" + inlineCss
-        let stylesheet = Browser.StyleService.parseStylesheet combinedCss
+        // Expose default and inline styles to scripts. External stylesheets are
+        // fetched after parser-blocking scripts so resource loading cannot
+        // perturb first-script execution.
+        tab.CurrentCss <- inlineCss
+        let stylesheet =
+            [ defaultCss ] @ inlineCssTexts @ [ cosmeticCss ]
+            |> List.collect Browser.StyleService.parseStylesheet
 
         // Process @import rules: fetch external CSS and prepend to stylesheet
         let stylesheet =
@@ -674,18 +707,18 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                     not (Browser.AdblockService.shouldBlock ab imgUrl baseUrl rt))
             | _ -> None)
 
-        // Load @font-face web fonts
-        let fontFaces = Browser.StyleService.extractFontFaces stylesheet
-        for ff in fontFaces do
-            match Browser.StyleService.extractFontUrl ff.Src with
-            | Some url ->
-                let resolved = if Browser.UrlService.isAbsoluteUrl url then url
-                               else Browser.UrlService.resolve baseUrl url
-                try
-                    let (bytes, _) = Browser.NetworkService.fetchBytesWithContentType resolved
-                    Browser.RenderService.registerWebFont ff.Family ff.Weight (ff.Style = "italic") bytes
-                with _ -> ()
-            | None -> ()
+        let loadFontFaces stylesheet =
+            let fontFaces = Browser.StyleService.extractFontFaces stylesheet
+            for ff in fontFaces do
+                match Browser.StyleService.extractFontUrl ff.Src with
+                | Some url ->
+                    let resolved = if Browser.UrlService.isAbsoluteUrl url then url
+                                   else Browser.UrlService.resolve baseUrl url
+                    try
+                        let (bytes, _) = Browser.NetworkService.fetchBytesWithContentType resolved
+                        Browser.RenderService.registerWebFont ff.Family ff.Weight (ff.Style = "italic") bytes
+                    with _ -> ()
+                | None -> ()
 
         tab.DomRoot <- Some mutableRoot
         tab.Stylesheet <- stylesheet
@@ -770,6 +803,39 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
             tab.PageJsBridge <- BrowserDomBridge.applyInlineScripts mutableRoot scripts (Some state.Storage.Value) (Some pageOrigin) (Some baseUrl)
             if debugBrowser then
                 eprintfn "[browser-app] after-apply-inline-scripts hasBridge=%b" tab.PageJsBridge.IsSome
+
+        let externalCssTexts = fetchExternalCssTexts()
+        let externalCss = externalCssTexts |> String.concat "\n"
+        tab.CurrentCss <- externalCss + "\n" + inlineCss
+        let fullStylesheet =
+            [ defaultCss ] @ externalCssTexts @ inlineCssTexts @ [ cosmeticCss ]
+            |> List.collect Browser.StyleService.parseStylesheet
+        let fullStylesheet =
+            let imports = Browser.StyleService.extractImports fullStylesheet
+            if imports.IsEmpty then fullStylesheet
+            else
+                let importedRules =
+                    imports |> List.collect (fun (url, _mediaQuery) ->
+                        let resolved =
+                            if Browser.UrlService.isAbsoluteUrl url then url
+                            else Browser.UrlService.resolve baseUrl url
+                        try
+                            let importedCss = Browser.NetworkService.fetchString resolved
+                            let importedCss = Browser.PageResourceService.resolveCssUrls resolved importedCss
+                            Browser.StyleService.parseStylesheet importedCss
+                        with _ -> [])
+                let nonImportRules = fullStylesheet |> List.filter (function Browser.CssParser.ImportRule _ -> false | _ -> true)
+                importedRules @ nonImportRules
+        let fullStylesheet =
+            match state.Adblock with
+            | Some ab when ab.Enabled ->
+                let domain = try System.Uri(baseUrl).Host with _ -> ""
+                fullStylesheet @ Browser.AdblockService.cosmeticStylesheet ab domain
+            | _ -> fullStylesheet
+        loadFontFaces fullStylesheet
+        tab.Stylesheet <- fullStylesheet
+        BrowserDomBridge.setStyleContext fullStylesheet (Some mutableRoot)
+
         tab.FormValues <- Map.empty
         tab.LayoutCache <- Map.empty
         tab.LayoutRoot <- None
@@ -943,6 +1009,12 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
         // Clear dirty flag BEFORE rendering so events arriving during paint re-set it
         tab.ContentDirty <- false
         try
+            let traceBrowseTiming = System.Environment.GetEnvironmentVariable("BROWSER_TRACE_BROWSE_TIMING") = "1"
+            let sw = if traceBrowseTiming then Some (System.Diagnostics.Stopwatch.StartNew()) else None
+            let logStage stage =
+                match sw with
+                | Some sw -> eprintfn "[browse-timing] updateContent.%s=%dms" stage sw.ElapsedMilliseconds
+                | None -> ()
             let ctx = Browser.StyleService.defaultsContext
             let stats = Browser.LayoutService.createStats()
             let layoutWidth = float width / state.ZoomLevel
@@ -956,6 +1028,7 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
             let (layoutBox, newCache) =
                 Browser.LayoutService.layoutRoot
                     domRoot layoutWidth (float height) tab.Stylesheet ctx tab.LayoutCache stats
+            logStage "layout"
             tab.LayoutRoot <- Some layoutBox
             tab.LayoutCache <- newCache
             tab.ContentHeight <- layoutBox.height
@@ -967,6 +1040,7 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
 
             // Post-layout: detect new animations/transitions, recompute overrides for paint
             tab.LayoutBoxMap <- buildLayoutBoxMap layoutBox Map.empty
+            logStage "layoutBoxMap"
             tab.KeyframeMap <- Browser.StyleService.extractKeyframes tab.Stylesheet
             // Detect transitions from pending snapshot (hover/DOM changes)
             match tab.PendingTransitionSnapshot with
@@ -975,6 +1049,7 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
                 tab.PendingTransitionSnapshot <- None
             | None -> ()
             scanAnimations tab.LayoutBoxMap tab.ActiveAnimations tab.KeyframeMap now
+            logStage "animations"
             let overrides = Browser.TransitionService.buildStyleOverrides tab.ActiveAnimations tab.ActiveTransitions now
             Browser.RenderService.setStyleOverrides overrides
 
@@ -993,7 +1068,9 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
             Browser.RenderService.setCanvasFramebuffers (Some (App.BrowserDomBridge.getCanvasFramebuffers()))
             Browser.RenderService.setVideoFramebuffers (Browser.VideoService.getFramebuffers())
             let ops = Browser.RenderService.paint paintBox
+            logStage "paint"
             tab.ContentCmds <- Browser.RenderService.translate ops
+            logStage "translate"
         with ex ->
             eprintfn "HTML render error: %s" ex.Message
             let font = font()
@@ -1665,6 +1742,13 @@ let private newTab (state: BrowserState) () =
 /// Close a tab
 let private closeTab (state: BrowserState) (tabId: int) =
     if Map.count state.Tabs > 1 then
+        match Map.tryFind tabId state.Tabs with
+        | Some tab when state.ActiveTabId = tabId ->
+            BrowserDomBridge.releaseCurrentManagedResponseBuffers()
+            BrowserDomBridge.disposeBridgeState tab.BridgeState
+        | Some tab ->
+            BrowserDomBridge.disposeBridgeState tab.BridgeState
+        | None -> ()
         state.Tabs <- Map.remove tabId state.Tabs
         if state.ActiveTabId = tabId then
             // Switch to an adjacent tab
@@ -2421,6 +2505,12 @@ module TestHelpers =
         loadContent state "" html
         state
 
+    let createTestBrowserWithUrl (width: int) (height: int) (url: string) (html: string) =
+        let state = createBrowserState width height
+        state.Callbacks <- makeChromeCallbacks state
+        loadContent state url html
+        state
+
     /// Render the full UI (chrome + content + devtools + status bar) and return Cmd list.
     let renderFull (state: BrowserState) =
         render state state.Width state.Height
@@ -2510,19 +2600,30 @@ let run (argv: string array) =
 
         let controlMode = argv |> Array.exists (fun a -> a = "--control")
         let window = App.Sim.SimWindow.SimWindow(width, height)
+        try Platform.VideoDecode.init (fun () ->
+                (getActiveTab state).ContentDirty <- true)
+        with ex -> eprintfn "[vid-decoder] init failed: %s (video decode disabled)" ex.Message
         let mutable pendingNavigate : string option = None
         let performNavigate (nextUrl: string) =
             navigate state nextUrl
             updateContent state width height
         let renderFrame label =
+            let traceBrowseTiming = System.Environment.GetEnvironmentVariable("BROWSER_TRACE_BROWSE_TIMING") = "1"
+            let sw = if traceBrowseTiming then Some (System.Diagnostics.Stopwatch.StartNew()) else None
+            let logStage stage =
+                match sw with
+                | Some sw -> eprintfn "[browse-timing] renderFrame.%s=%dms" stage sw.ElapsedMilliseconds
+                | None -> ()
             let tab = getActiveTab state
             let scrollY = tab.ContentScrollY.Peek()
             let zoom = state.ZoomLevel
             let fb = window.RenderSingle(fun w h ->
                 let m = Matrix3x2.multiply (Matrix3x2.scale zoom zoom) (Matrix3x2.translate 0.0 (-scrollY))
                 [ Clear Color.white; Group(m, 1.0, tab.ContentCmds) ])
+            logStage "renderSingle"
             let path = IO.Path.Combine(outDir, sprintf "browse-%s.png" label)
             App.Sim.ImageCompare.writePng path fb
+            logStage "writePng"
             printfn "Wrote %s (%dx%d, content height=%.0f)" path width height tab.ContentHeight
             fb
 
@@ -2600,7 +2701,14 @@ let run (argv: string array) =
                     if tab.ContentDirty then updateContent state width height
                 Threading.Thread.Sleep(10)
         else
+            let traceBrowseTiming = System.Environment.GetEnvironmentVariable("BROWSER_TRACE_BROWSE_TIMING") = "1"
+            let sw = if traceBrowseTiming then Some (System.Diagnostics.Stopwatch.StartNew()) else None
+            let logStage stage =
+                match sw with
+                | Some sw -> eprintfn "[browse-timing] browse.%s=%dms" stage sw.ElapsedMilliseconds
+                | None -> ()
             performNavigate url
+            logStage "performNavigate"
 
             // Optional wait for async events (setTimeout, etc.) before rendering
             // Default 50ms gives React scheduler etc. time to complete initial render
@@ -2626,6 +2734,7 @@ let run (argv: string array) =
                     | None -> ()
                     if tab.ContentDirty then updateContent state width height
                     Threading.Thread.Sleep(10)
+            logStage "wait"
 
             if asyncDebugEnabled then
                 let jsAsyncProbe = """
@@ -2668,8 +2777,14 @@ let run (argv: string array) =
            " yt=" + (typeof yt) +
            " ytInitialData=" + (typeof ytInitialData) +
            " ytInitialPlayerResponse=" + (typeof ytInitialPlayerResponse) +
-           " ytcsi=" + (typeof ytcsi) +
-           " customElements=" + (typeof customElements) +
+            " ytcsi=" + (typeof ytcsi) +
+            " writeEmbed=" + (typeof writeEmbed) +
+            " ytAtP=" + (typeof window !== "undefined" ? typeof window.ytAtP : "no-window") +
+            " ytAtN=" + (typeof window !== "undefined" ? typeof window.ytAtN : "no-window") +
+            " ytAtRC=" + (typeof window !== "undefined" ? typeof window.ytAtRC : "no-window") +
+             " default_base=" + (typeof default_base) +
+             " wdefault_base=" + (typeof window !== "undefined" ? typeof window.default_base : "no-window") +
+            " customElements=" + (typeof customElements) +
            " dk=" + (typeof default_kevlar_base) +
            " wdk=" + (typeof window !== "undefined" ? typeof window.default_kevlar_base : "no-window") +
            " gdk=" + (typeof globalThis !== "undefined" ? typeof globalThis.default_kevlar_base : "no-global") +
@@ -2702,6 +2817,7 @@ let run (argv: string array) =
                 runJsProbe "browse-js-k6" """(() => { try { return window === window ? 1 : 0; } catch (e) { return "ERR:" + (e && e.message ? e.message : e); } })()"""
                 runJsProbe "browse-js-k7" """(() => { try { return globalThis === globalThis ? 1 : 0; } catch (e) { return "ERR:" + (e && e.message ? e.message : e); } })()"""
                 runJsProbe "browse-js-k8" """(() => { try { return typeof String; } catch (e) { return "ERR:" + (e && e.message ? e.message : e); } })()"""
+                runJsProbe "browse-js-base" """(() => { try { var b = (typeof window !== "undefined") ? window.default_base : null; return "base=" + (b ? "object" : String(b)) + " Hba=" + (b && b.Hba ? typeof b.Hba : "none") + " Hba.then=" + (b && b.Hba ? typeof b.Hba.then : "none") + " hr=" + (b ? typeof b.hr : "none") + " ar=" + (b ? typeof b.ar : "none") + " mod=" + (b ? typeof b._ModuleManager_initialize : "none") + " brMark=" + (b && b.br ? typeof b.br.mark : "none") + " perfMark=" + (typeof performance !== "undefined" ? typeof performance.mark : "none") + " same=" + (typeof default_base !== "undefined" && b === default_base ? "1" : "0"); } catch (e) { return "ERR:" + (e && e.message ? e.message : e); } })()"""
                 let describeBits (bits: int64) =
                     let v = Js.Value.Tagged.JsValue.FromBits(int32 bits)
                     if v.IsUndefined then "undefined"
@@ -2722,8 +2838,20 @@ let run (argv: string array) =
                     (describeOpt (Js.Runtime.NetRuntime.tryGetGlobal "Function"))
                     (describeBits (Js.Runtime.NetRuntime.getGlobalProperty "Function"))
 
+            if managedBrowseDebugEnabled then
+                let tab = getActiveTab state
+                eprintfn "[browse-managed-dom] %s" (summarizeDom tab.DomRoot)
+                eprintfn "[browse-managed-body-probe] %s"
+                    (match tryFindBodyProbe tab.DomRoot with | Some s -> s | None -> "<none>")
+                let networkSummary =
+                    BrowserDomBridge.takeNetworkLog()
+                    |> List.map (fun n -> sprintf "%d:%d:%d:%s" n.Id n.Status n.BodySize n.Url)
+                    |> fun entries -> String.Join(" | ", entries)
+                eprintfn "[browse-managed-network] %s" networkSummary
+
             // Render (sync mode ensures images are loaded during paint)
             let _fb0 = renderFrame "initial"
+            logStage "renderFrameInitial"
 
             // Process optional scroll commands
             let mutable scrollSteps = 0
@@ -2833,7 +2961,7 @@ let run (argv: string array) =
 
     // Catch unrecognized flags starting with -- before treating as URL
     if argv.Length > 0 && argv.[0].StartsWith("--") then
-        let knownFlags = [| "--test"; "--webtest"; "--browse"; "--run"; "--baseline-run"; "--baseline"; "--level" |]
+        let knownFlags = [| "--test"; "--jsruntime-test"; "--jsruntime-reset-test"; "--sim-jsruntime-test"; "--chrome-jsruntime-test"; "--chrome-render-jsruntime-test"; "--dombridge-jsruntime-test"; "--dombridge-reset-jsruntime-test"; "--storage-jsruntime-test"; "--webtest"; "--browse"; "--run"; "--baseline-run"; "--baseline"; "--level" |]
         if not (knownFlags |> Array.exists (fun f -> argv.[0] = f)) then
             eprintfn "Error: Unknown flag '%s'" argv.[0]
             eprintfn "Known flags: %s" (String.concat ", " knownFlags)
