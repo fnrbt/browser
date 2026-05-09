@@ -266,7 +266,7 @@ let private parseText state =
     TText (decodeEntities text)
 
 /// Raw text elements whose content should not be parsed as HTML
-let private rawTextElements = Set.ofList ["script"; "style"]
+let private rawTextElements = Set.ofList ["script"; "style"; "noscript"]
 
 /// Read raw text content until a matching close tag, returning the text
 let private readRawUntilClose (state: LexerState) (tagName: string) : string =
@@ -310,9 +310,11 @@ let tokenize input =
                     if not (atEnd state) then
                         state.Pos <- state.Pos + 1 // skip '>'
             let acc = tok :: acc  // Add the open tag
-            // For <style>, preserve content as text node; for <script>, discard
+            // For <style>, preserve content as text node; for <script>/<noscript>, discard.
+            // The browser currently always runs with scripting enabled, so noscript fallback
+            // markup must not become renderable or script-visible DOM content.
             let acc =
-                if name.ToLowerInvariant() <> "script" && rawContent.Trim().Length > 0 then
+                if name.ToLowerInvariant() = "style" && rawContent.Trim().Length > 0 then
                     TText rawContent :: acc
                 else
                     acc
