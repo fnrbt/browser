@@ -3,6 +3,7 @@
 module Browser.SharedMemory
 
 open System
+open System.Collections.Concurrent
 open System.Threading
 open System.Runtime.InteropServices
 
@@ -348,3 +349,53 @@ let readBlobFromJs (region: SharedRegion) (offset: int) (len: int) : byte[] opti
         let data = blobReadAt region offset len
         writeInt64 span (headerOffset + 8) (tail + int64 len)
         Some data
+
+// ============================================================================
+// Refcounted immutable byte buffers. Handles live only in managed state; JS
+// objects must never store these ids directly.
+// ============================================================================
+
+type private ImmutableBufferEntry = {
+    Bytes: byte[]
+    mutable RefCount: int
+}
+
+let private immutableBuffers = ConcurrentDictionary<int, ImmutableBufferEntry>()
+let mutable private nextImmutableBufferId = 1
+
+let createImmutableBuffer (bytes: byte[]) : int =
+    let id = Interlocked.Increment(&nextImmutableBufferId)
+    let frozen = Array.copy bytes
+    immutableBuffers.[id] <- { Bytes = frozen; RefCount = 1 }
+    id
+
+let createOwnedImmutableBuffer (bytes: byte[]) : int =
+    let id = Interlocked.Increment(&nextImmutableBufferId)
+    immutableBuffers.[id] <- { Bytes = bytes; RefCount = 1 }
+    id
+
+let addImmutableBufferRef (id: int) : bool =
+    match immutableBuffers.TryGetValue(id) with
+    | true, entry ->
+        Interlocked.Increment(&entry.RefCount) |> ignore
+        true
+    | false, _ -> false
+
+let releaseImmutableBuffer (id: int) : bool =
+    match immutableBuffers.TryGetValue(id) with
+    | true, entry ->
+        if Interlocked.Decrement(&entry.RefCount) <= 0 then
+            let mutable removed = Unchecked.defaultof<ImmutableBufferEntry>
+            immutableBuffers.TryRemove(id, &removed) |> ignore
+        true
+    | false, _ -> false
+
+let immutableBufferLength (id: int) : int option =
+    match immutableBuffers.TryGetValue(id) with
+    | true, entry -> Some entry.Bytes.Length
+    | false, _ -> None
+
+let readImmutableBuffer (id: int) : byte[] option =
+    match immutableBuffers.TryGetValue(id) with
+    | true, entry -> Some (Array.copy entry.Bytes)
+    | false, _ -> None
