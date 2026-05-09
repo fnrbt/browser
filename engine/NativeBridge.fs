@@ -905,26 +905,33 @@ let sendIdbCallback
         writeIdbCallbackPayload (Span(payload)) requestHandle callbackType
         writeToJs region (buildEvent EventType.IdbCallback payload)
 
-/// Send a fetch response event to JS (just the fetchId, body accessed via existing builtins)
+/// Send a fetch response event to JS.
 let sendFetchResponse
     (region: SharedRegion)
     (fetchId: int)
+    (status: int)
+    (bufferId: int)
+    (contentType: string)
+    (error: string)
     : bool =
-    let payloadLen = 4
-    let totalLen = MSG_HEADER_SIZE + payloadLen
-    if not (canWriteToJs region totalLen) then false
-    else
-    let struct(wp, contig) = getWritePosition region
-    if totalLen <= contig then
-        let s = region.Memory.Span.Slice(region.BrowserToJsDataOffset + wp, totalLen)
-        writeEventHeader s EventType.FetchResponse payloadLen
-        writeInt32ToSpan (s.Slice(MSG_HEADER_SIZE)) fetchId
-        advanceWriteHead region totalLen
-        true
-    else
-        let payload = Array.zeroCreate<byte> payloadLen
-        writeInt32ToSpan (Span(payload)) fetchId
-        writeToJs region (buildEvent EventType.FetchResponse payload)
+    let contentTypeBytes = Text.Encoding.UTF8.GetBytes(contentType)
+    let errorBytes = Text.Encoding.UTF8.GetBytes(error)
+    let payloadLen = 16 + contentTypeBytes.Length + errorBytes.Length
+    let payload = Array.zeroCreate<byte> payloadLen
+    let p = Span(payload)
+    writeInt32ToSpan p fetchId
+    writeInt32ToSpan (p.Slice(4)) status
+    writeInt32ToSpan (p.Slice(8)) bufferId
+    let mutable contentTypeLen = uint16 contentTypeBytes.Length
+    MemoryMarshal.Write(p.Slice(12), &contentTypeLen)
+    for i = 0 to contentTypeBytes.Length - 1 do
+        p.[14 + i] <- contentTypeBytes.[i]
+    let errorOffset = 14 + contentTypeBytes.Length
+    let mutable errorLen = uint16 errorBytes.Length
+    MemoryMarshal.Write(p.Slice(errorOffset), &errorLen)
+    for i = 0 to errorBytes.Length - 1 do
+        p.[errorOffset + 2 + i] <- errorBytes.[i]
+    writeToJs region (buildEvent EventType.FetchResponse payload)
 
 /// Send a WebSocket event to JS (handle + subType, data accessed via existing builtins)
 let sendWsEvent
