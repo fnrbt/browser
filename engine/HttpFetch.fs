@@ -429,6 +429,27 @@ let private isHttpUrl (url: string) =
     url.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
     || url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
 
+let private readStreamSegments (stream: Stream) : byte[] list =
+    let segments = ResizeArray<byte[]>()
+    let bufferSize = 64 * 1024
+    let mutable doneReading = false
+    while not doneReading do
+        let buffer = Array.zeroCreate<byte> bufferSize
+        let read = stream.Read(buffer, 0, buffer.Length)
+        if read <= 0 then
+            doneReading <- true
+        elif read = buffer.Length then
+            segments.Add(buffer)
+        else
+            let exact = Array.zeroCreate<byte> read
+            Buffer.BlockCopy(buffer, 0, exact, 0, read)
+            segments.Add(exact)
+    segments |> Seq.toList
+
+let private readFileSegments path : byte[] list =
+    use stream = File.OpenRead(path)
+    readStreamSegments stream
+
 // =============================================================================
 // Core fetch logic (with caching for HTTP)
 // =============================================================================
@@ -594,8 +615,8 @@ let private httpFetch (url: string) : byte[] * string option =
 // =============================================================================
 
 /// Fetch URL with HTTP method, custom headers, and optional body.
-/// Returns (statusCode, responseBody). Does not use cache.
-let fetchWithOptions (url: string) (httpMethod: string) (headers: (string*string) list) (body: string option) : int * string =
+/// Returns (statusCode, responseBodyBytes, contentType). Does not use cache.
+let fetchBytesWithOptions (url: string) (httpMethod: string) (headers: (string*string) list) (body: string option) : int * byte[] * string option =
     let request = new HttpRequestMessage(new HttpMethod(httpMethod), url)
     addCookieHeader request url
     for (k, v) in headers do
@@ -609,7 +630,39 @@ let fetchWithOptions (url: string) (httpMethod: string) (headers: (string*string
     let response = getHttpClient().Send(request)
     processSetCookieHeaders response url
     let bytes = response.Content.ReadAsByteArrayAsync().Result
-    (int response.StatusCode, Encoding.UTF8.GetString(bytes))
+    let contentType =
+        if isNull response.Content.Headers.ContentType then None
+        else Some response.Content.Headers.ContentType.MediaType
+    (int response.StatusCode, bytes, contentType)
+
+let fetchByteSegmentsWithOptions (url: string) (httpMethod: string) (headers: (string*string) list) (body: string option) : int * byte[] list * string option =
+    if httpMethod.Equals("GET", StringComparison.OrdinalIgnoreCase) && List.isEmpty headers && body.IsNone && not (isHttpUrl url) then
+        let path = toLocalPath url
+        (200, readFileSegments path, None)
+    else
+        let request = new HttpRequestMessage(new HttpMethod(httpMethod), url)
+        addCookieHeader request url
+        for (k, v) in headers do
+            request.Headers.TryAddWithoutValidation(k, v) |> ignore
+        match body with
+        | Some b ->
+            let ct = headers |> List.tryFind (fun (k,_) -> k.Equals("Content-Type", StringComparison.OrdinalIgnoreCase))
+            let mediaType = ct |> Option.map snd |> Option.defaultValue "text/plain"
+            request.Content <- new StringContent(b, Encoding.UTF8, mediaType)
+        | None -> ()
+        let response = getHttpClient().Send(request, HttpCompletionOption.ResponseHeadersRead)
+        processSetCookieHeaders response url
+        let contentType =
+            if isNull response.Content.Headers.ContentType then None
+            else Some response.Content.Headers.ContentType.MediaType
+        use stream = response.Content.ReadAsStreamAsync().Result
+        (int response.StatusCode, readStreamSegments stream, contentType)
+
+/// Fetch URL with HTTP method, custom headers, and optional body.
+/// Returns (statusCode, responseBody). Does not use cache.
+let fetchWithOptions (url: string) (httpMethod: string) (headers: (string*string) list) (body: string option) : int * string =
+    let (status, bytes, _) = fetchBytesWithOptions url httpMethod headers body
+    (status, Encoding.UTF8.GetString(bytes))
 
 /// Fetch URL as string. Handles http(s), file://, bare file paths.
 /// HTTP responses are cached with RFC 9111 freshness semantics.
@@ -631,6 +684,23 @@ let fetchBytesWithContentType (url: string) : byte[] * string option =
         (File.ReadAllBytes(toLocalPath url), None)
     else
         (File.ReadAllBytes(toLocalPath url), None)
+
+let fetchByteSegmentsWithContentType (url: string) : byte[] list * string option =
+    if isHttpUrl url then
+        let hash = hashUrl url
+        let path = dataPath hash
+        match readMeta hash with
+        | Some entry when File.Exists(path) && isFresh entry ->
+            touchAccess hash entry
+            contentTypeCache.[url] <- entry.ContentType
+            (readFileSegments path, entry.ContentType)
+        | _ ->
+            let (bytes, contentType) = httpFetch url
+            ([ bytes ], contentType)
+    elif url.StartsWith("file://") then
+        (readFileSegments (toLocalPath url), None)
+    else
+        (readFileSegments (toLocalPath url), None)
 
 /// Fetch URL to a local file path (for image decoder).
 /// For HTTP: returns path to cached .data file. For local: returns path as-is.
