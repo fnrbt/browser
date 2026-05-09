@@ -8,5 +8,86 @@ let main argv =
         let storagePassed = Storage.StorageTests.runAll()
         let jsRtPassed = App.Sim.JsRuntimeTests.runAll()
         if simPassed && chromePassed && storagePassed && jsRtPassed then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--jsruntime-test" then
+        if App.Sim.JsRuntimeTests.runAll() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--jsruntime-new-world-test" then
+        Js.Program.ensureJitInitialized() |> ignore
+        Js.Program.newWorldFromRuntimeImage()
+        if App.Sim.JsRuntimeTests.runAll() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--sim-jsruntime-test" then
+        let simPassed = App.Sim.SimTests.runAll()
+        let jsRtPassed = App.Sim.JsRuntimeTests.runAll()
+        if simPassed && jsRtPassed then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--chrome-jsruntime-test" then
+        let chromePassed = App.Sim.ChromeTests.runAll()
+        let jsRtPassed = App.Sim.JsRuntimeTests.runAll()
+        if chromePassed && jsRtPassed then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--chrome-render-jsruntime-test" then
+        let chromePassed = App.Sim.ChromeTests.runChromeRenderSmokeOnly()
+        let jsRtPassed = App.Sim.JsRuntimeTests.runAll()
+        if chromePassed && jsRtPassed then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-jsruntime-test" then
+        let chromePassed = App.Sim.ChromeTests.runDomBridgeScriptSmokeOnly()
+        let jsRtPassed = App.Sim.JsRuntimeTests.runAll()
+        if chromePassed && jsRtPassed then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-created-test" then
+        if App.Sim.ChromeTests.runCreatedElementDomSurfaceOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-youtube-first-inline-test" then
+        if App.Sim.ChromeTests.runYoutubeFirstInlineGuardOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-timer-test" then
+        if App.Sim.ChromeTests.runTimerCallbackDomOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-event-gc-test" then
+        if App.Sim.ChromeTests.runLiveEventListenerGcOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-media-bootstrap-test" then
+        if App.Sim.ChromeTests.runMediaElementBootstrapSurfaceOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-youtube-bootstrap-api-test" then
+        if App.Sim.ChromeTests.runYoutubeBootstrapApiSurfaceOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-network-test" then
+        if App.Sim.ChromeTests.runNetworkRequestResponseSurfaceOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-promise-unhandled-test" then
+        if App.Sim.ChromeTests.runPromiseUnhandledRejectionSurfaceOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-promise-handled-test" then
+        if App.Sim.ChromeTests.runPromiseHandledRejectionSurfaceOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-promise-late-then-test" then
+        if App.Sim.ChromeTests.runPromiseLateThenParserSurfaceOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-lifecycle-test" then
+        if App.Sim.ChromeTests.runPageLifecycleSurfaceOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-lookup-test" then
+        if App.Sim.ChromeTests.runLookupWrapperDomSurfaceOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-dynamic-script-test" then
+        if App.Sim.ChromeTests.runDynamicScriptDomOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-parser-script-test" then
+        if App.Sim.ChromeTests.runParserExternalScriptDomOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-parser-then-dynamic-test" then
+        if App.Sim.ChromeTests.runParserThenDynamicScriptDomOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-dynamic-then-parser-test" then
+        if App.Sim.ChromeTests.runDynamicThenParserScriptDomOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-dynamic-then-fresh-engine-parser-test" then
+        if App.Sim.ChromeTests.runDynamicThenFreshEngineParserScriptDomOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-window-new-world-probe" then
+        if App.Sim.ChromeTests.runWindowPropertyResetProbeOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-dynamic-then-window-assign-probe" then
+        if App.Sim.ChromeTests.runDynamicThenWindowAssignProbeOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-dynamic-then-parser-step-probe" then
+        if App.Sim.ChromeTests.runDynamicThenParserStepProbeOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-dynamic-then-array-join-probe" then
+        if App.Sim.ChromeTests.runDynamicThenArrayJoinProbeOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-parser-then-array-push-probe" then
+        if App.Sim.ChromeTests.runParserThenArrayPushProbeOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-global-surface-test" then
+        if App.Sim.ChromeTests.runBrowserGlobalDomSurfaceOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-current-script-probe" then
+        if App.Sim.ChromeTests.runCurrentScriptIdentityProbeOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-surface-test" then
+        if App.Sim.ChromeTests.runDomBridgeSurfaceOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-new-world-jsruntime-test" then
+        let chromePassed = App.Sim.ChromeTests.runDomBridgeScriptSmokeOnly()
+        Js.Program.newWorldFromRuntimeImage()
+        let jsRtPassed = App.Sim.JsRuntimeTests.runAll()
+        if chromePassed && jsRtPassed then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--storage-jsruntime-test" then
+        let storagePassed = Storage.StorageTests.runAll()
+        let jsRtPassed = App.Sim.JsRuntimeTests.runAll()
+        if storagePassed && jsRtPassed then 0 else 1
     else
         App.BrowserApp.run argv
