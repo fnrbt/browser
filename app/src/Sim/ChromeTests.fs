@@ -409,6 +409,7 @@ let private testTimerCallbackAppendsDomOnly () =
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html
         let tab = TestHelpers.getActiveTab state
         let rootsBeforeSchedule = Js.Runtime.NetRuntime.getPersistentRootActiveCount()
+        let timerRootsBeforeSchedule = App.BrowserDomBridge.timerRootCount()
         Js.Program.runPageScript """
         setTimeout(function() {
             var child = document.createElement('div');
@@ -421,6 +422,7 @@ let private testTimerCallbackAppendsDomOnly () =
         setTimeout(function(obj) { window.__timerObjectArg = obj.marker; }, 0, { marker: 'alive' });
         """ |> ignore
         let rootsAfterSchedule = Js.Runtime.NetRuntime.getPersistentRootActiveCount()
+        let timerRootsAfterSchedule = App.BrowserDomBridge.timerRootCount()
         Js.Compile.Compile.forceMinorGcForTesting() |> ignore
         for _ in 1 .. 10 do
             App.BrowserDomBridge.sweepAsyncToRing() |> ignore
@@ -447,8 +449,17 @@ let private testTimerCallbackAppendsDomOnly () =
             | Browser.MutableDom.ElementNode(_, attrs, _, _) when attrs.TryFind "id" = Some "timer-child" -> true
             | _ -> node.children |> List.exists hasTimerChild
         let domHit = tab.DomRoot |> Option.exists hasTimerChild
-        timerValue = "done" && timerArgsValue = "arg:7" && timerObjectArgValue = "alive" && rootsAfterSchedule > rootsBeforeSchedule && rootsAfterFire = rootsBeforeSchedule && domHit,
-            sprintf "timer=%s args=%s object=%s roots=%d->%d->%d domHit=%b" timerValue timerArgsValue timerObjectArgValue rootsBeforeSchedule rootsAfterSchedule rootsAfterFire domHit
+        let timerRootsAfterFire = App.BrowserDomBridge.timerRootCount()
+        timerValue = "done"
+            && timerArgsValue = "arg:7"
+            && timerObjectArgValue = "alive"
+            && timerRootsAfterSchedule > timerRootsBeforeSchedule
+            && timerRootsAfterFire = timerRootsBeforeSchedule
+            && domHit,
+            sprintf "timer=%s args=%s object=%s roots=%d->%d->%d timerRoots=%d->%d->%d domHit=%b"
+                timerValue timerArgsValue timerObjectArgValue
+                rootsBeforeSchedule rootsAfterSchedule rootsAfterFire
+                timerRootsBeforeSchedule timerRootsAfterSchedule timerRootsAfterFire domHit
     )
 
 let private testParserPromiseCallbackAppendsDomOnly () =
