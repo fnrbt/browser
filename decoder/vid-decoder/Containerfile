@@ -1,31 +1,27 @@
-FROM alpine:3.21 AS builder
+FROM alpine:3.22 AS builder
 
-# Build tools + ffmpeg dev libraries
+# Build tools + ffmpeg dev libraries.  Static variants of ffmpeg/dav1d are
+# no longer published in Alpine, so we link dynamically and copy the
+# transitive .so closure into the final image alongside the binary.
 RUN apk add --no-cache \
     zig musl-dev gcc \
-    ffmpeg-dev ffmpeg-static \
-    dav1d-dev dav1d-static \
-    zlib-dev zlib-static \
-    bzip2-dev bzip2-static \
-    xz-dev xz-static
+    ffmpeg-dev dav1d-dev \
+    zlib-dev bzip2-dev xz-dev
 
 WORKDIR /src/vid-decoder
 COPY main.zig build.zig protocol.h ./
 
-# Build with Zig
-RUN zig build -Doptimize=ReleaseSafe
+# Build with Zig.  build.zig produces zig-out/bin/vid-decoder directly
+# (an exe, not a static lib — unlike img-decoder which builds a static
+# lib and re-links with gcc).
+RUN zig build -Doptimize=ReleaseSafe && \
+    cp zig-out/bin/vid-decoder /vid-decoder.elf && \
+    strip /vid-decoder.elf
 
-# Provide __zig_probe_stack no-op stub
-RUN printf '.globl __zig_probe_stack\n__zig_probe_stack:\n\tret\n' > stub.S && \
-    gcc -c stub.S
-
-# Final link with gcc -static
-RUN gcc -static -o vid-decoder \
-    zig-out/lib/libvid-decoder.a stub.o \
-    -lavformat -lavcodec -lswscale -lavutil -ldav1d \
-    -lz -lbz2 -llzma -lm -lpthread \
-    && strip vid-decoder
-
-# Output: bare binary
-FROM scratch
-COPY --from=builder /src/vid-decoder/vid-decoder /vid-decoder
+# Output stage: alpine + transitive .so closure for dynamic libs we link
+FROM alpine:3.22
+RUN apk add --no-cache \
+    ffmpeg-libavformat ffmpeg-libavcodec ffmpeg-libswscale ffmpeg-libavutil \
+    dav1d zlib bzip2 xz-libs
+COPY --from=builder /vid-decoder.elf /vid-decoder
+ENTRYPOINT ["/vid-decoder"]
