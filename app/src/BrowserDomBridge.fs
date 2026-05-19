@@ -718,13 +718,12 @@ let timerRootCount () = 0
 let mutable private fetchTasks = System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<FetchResult>>()
 let mutable private completedFetches = System.Collections.Generic.Queue<FetchResult>()
 let mutable private announcedFetchResponses = System.Collections.Generic.HashSet<int>()
-let mutable private pendingFetchBodies = System.Collections.Generic.Dictionary<int, PendingUtf8Buffer>()
 let mutable private pendingHostBufferBuilders = System.Collections.Generic.Dictionary<int, PendingUtf8Buffer>()
 let mutable private nextHostBufferBuilderId = 0
 let mutable private totalFetchesStarted = 0
 let mutable private totalFetchesCompleted = 0
 let private fetchConcurrency = new System.Threading.SemaphoreSlim(8)
-let private maxPendingFetchBodyBytes = 64 * 1024 * 1024
+let private maxPendingHostBufferBytes = 64 * 1024 * 1024
 let private hostWaitWake = new System.Threading.AutoResetEvent(false)
 let mutable private hostTimerBaseTimestamp = System.Diagnostics.Stopwatch.GetTimestamp()
 
@@ -869,23 +868,13 @@ let private fetchMessageChainFromPrimitives (id: int) (chainId: int) : int =
                 wakeHostWait()
             1
 
-let private fetchBodyBeginFromPrimitives (id: int) : int =
-    if id <= 0 then 0
-    else
-        pendingFetchBodies.[id] <- {
-            Bytes = ResizeArray<byte>()
-            Overflowed = false
-            PendingHighSurrogate = 0
-        }
-        1
-
 let private appendUtf8Scalar (pending: PendingUtf8Buffer) (scalar: int) : unit =
     let needed =
         if scalar <= 0x7F then 1
         elif scalar <= 0x7FF then 2
         elif scalar <= 0xFFFF then 3
         else 4
-    if pending.Bytes.Count + needed > maxPendingFetchBodyBytes then
+    if pending.Bytes.Count + needed > maxPendingHostBufferBytes then
         pending.Overflowed <- true
     elif scalar <= 0x7F then
         pending.Bytes.Add(byte scalar)
@@ -932,15 +921,6 @@ let private appendUtf8CodeUnit (pending: PendingUtf8Buffer) (codeUnit: int) : in
 
         if pending.Overflowed then 0 else 1
 
-let private appendFetchBodyCodeUnit (id: int) (codeUnit: int) : int =
-    match pendingFetchBodies.TryGetValue(id) with
-    | true, pending when codeUnit >= 0 && codeUnit <= 0xFFFF ->
-        appendUtf8CodeUnit pending codeUnit
-    | true, pending ->
-        pending.Overflowed <- true
-        0
-    | false, _ -> 0
-
 let private commitUtf8Buffer (pending: PendingUtf8Buffer) : int =
     if pending.PendingHighSurrogate <> 0 then
         pending.PendingHighSurrogate <- 0
@@ -949,13 +929,6 @@ let private commitUtf8Buffer (pending: PendingUtf8Buffer) : int =
     else
         let segmentId = Browser.SharedMemory.createOwnedImmutableBuffer(pending.Bytes.ToArray())
         Browser.SharedMemory.createImmutableBufferChain [ segmentId ]
-
-let private fetchBodyCommitFromPrimitives (id: int) : int =
-    match pendingFetchBodies.TryGetValue(id) with
-    | true, pending ->
-        pendingFetchBodies.Remove(id) |> ignore
-        commitUtf8Buffer pending
-    | false, _ -> 0
 
 let private bufferBuilderBeginFromPrimitives () : int =
     let id = System.Threading.Interlocked.Increment(&nextHostBufferBuilderId)
@@ -976,7 +949,7 @@ let private bufferBuilderAppendCodeUnitFromPrimitives (id: int) (codeUnit: int) 
 let private bufferBuilderAppendByteFromPrimitives (id: int) (value: int) : int =
     match pendingHostBufferBuilders.TryGetValue(id) with
     | true, pending ->
-        if pending.Bytes.Count + 1 > maxPendingFetchBodyBytes then
+        if pending.Bytes.Count + 1 > maxPendingHostBufferBytes then
             pending.Overflowed <- true
             0
         else
@@ -1502,7 +1475,6 @@ let restoreBridgeState (s: BridgeTabState) =
     fetchTasks <- s.FetchTasks
     completedFetches <- s.CompletedFetches
     announcedFetchResponses <- s.AnnouncedFetchResponses
-    pendingFetchBodies <- System.Collections.Generic.Dictionary<int, PendingUtf8Buffer>()
     pendingHostBufferBuilders <- System.Collections.Generic.Dictionary<int, PendingUtf8Buffer>()
     nextHostBufferBuilderId <- 0
     totalFetchesStarted <- s.TotalFetchesStarted
@@ -1548,7 +1520,6 @@ let releaseCurrentManagedResponseBuffers () : unit =
         releaseFetchResultBuffer result
     completedFetches.Clear()
     announcedFetchResponses.Clear()
-    pendingFetchBodies.Clear()
     pendingHostBufferBuilders.Clear()
     nextHostBufferBuilderId <- 0
 
@@ -2341,15 +2312,6 @@ let private installFetchAndXhrRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : uni
         Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_fetch_message_chain"
             (Js.Compile.Compile.DomBinaryDelegate(fun fetchId chainId ->
                 int64 (fetchMessageChainFromPrimitives (int fetchId) (int chainId))))
-        Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_fetch_body_begin"
-            (Js.Compile.Compile.DomUnaryDelegate(fun fetchId ->
-                int64 (fetchBodyBeginFromPrimitives (int fetchId))))
-        Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_fetch_body_code_unit"
-            (Js.Compile.Compile.DomBinaryDelegate(fun fetchId codeUnit ->
-                int64 (appendFetchBodyCodeUnit (int fetchId) (int codeUnit))))
-        Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_fetch_body_commit"
-            (Js.Compile.Compile.DomUnaryDelegate(fun fetchId ->
-                int64 (fetchBodyCommitFromPrimitives (int fetchId))))
         installCoreQuoteLangRuntimeGlobals jit
         installFetchQuoteLangRuntimeGlobals jit
     with ex ->
@@ -6315,7 +6277,6 @@ let resetFetches () =
     fetchTasks.Clear()
     completedFetches.Clear()
     announcedFetchResponses.Clear()
-    pendingFetchBodies.Clear()
     pendingHostBufferBuilders.Clear()
     nextHostBufferBuilderId <- 0
     totalFetchesStarted <- 0

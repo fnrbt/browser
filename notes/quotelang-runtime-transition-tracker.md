@@ -376,6 +376,9 @@ Strict-mode verification gates:
       message to immutable buffer-chain handles. `BRHTTP2` request envelopes
       carry `chain:<id>`, the managed HTTP layer streams those segments as
       scatter/gather request content, and ownership is released after send.
+- [x] Remove fetch-specific request-body writer primitives. QuoteLang now uses
+      the shared HostBuffer builder for request bodies, so fetch/XHR bodies and
+      envelopes share the same primitive buffer handoff path.
 - [x] Move fetch/XHR abstract HTTP request envelopes off fetch-specific
       per-code-unit managed buffering. QuoteLang now builds the envelope with
       the shared HostBuffer builder and transfers it as one immutable
