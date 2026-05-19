@@ -75,8 +75,8 @@ Strict-mode verification gates:
 - [x] Modern DOM core/network strict suites pass for the converted paths.
 - [x] `Array.isArray`, `Array.from`, `Array.of`, and `Array.prototype.push`
       pass strict probes.
-- [x] `Array.prototype.forEach/map/filter/flatMap/reduce/reduceRight/find/
-      findIndex/findLast/findLastIndex/every/some/sort/concat/indexOf/
+- [x] `Array.prototype.keys/values/entries/forEach/map/filter/flatMap/reduce/
+      reduceRight/find/findIndex/findLast/findLastIndex/every/some/sort/concat/indexOf/
       includes/join/fill/slice/reverse/flat/unshift/splice` are installed from
       GC-mode QuoteLang (`Js.QuoteLang.ArrayRuntime`) using opaque `JsHeap`
       calls; the raw `array_*` callback builtins and legacy callback prototype
@@ -159,8 +159,9 @@ Strict-mode verification gates:
       tag/layout manipulation.
 - [x] Move Array callback methods, sort, and concat to a piped
       `JsObjectDef` installation over `Array.prototype`.
-- [x] Move `Array.prototype.indexOf/includes/join/fill/slice/reverse/flat/
-      unshift/splice` into the same GC-mode QuoteLang installation.
+- [x] Move `Array.prototype.keys/values/entries/indexOf/includes/join/fill/
+      slice/reverse/flat/unshift/splice` into the same GC-mode QuoteLang
+      installation.
 - [x] Add a proper opaque `JsArgs`/rest-argument API so vararg-exact methods
       (`unshift`, `splice`, `concat`) do not have fixed compatibility arities.
 - [x] Move practical `String.prototype` methods into GC-mode QuoteLang over
