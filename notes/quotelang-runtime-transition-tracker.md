@@ -106,6 +106,11 @@ should shrink as call sites disappear.
       EventTarget, MediaSource, FormData, Date, and the legacy full-browser DOM
       bootstrap. These must move to QuoteLang classes backed by primitive host
       handles/buffers, with host queries exposed as primitive callbacks only.
+      The modern DOM surface now publishes Blob, File, and FileReader from
+      GC-mode QuoteLang; FileReader completion is queued as JIT microtasks, and
+      fixture coverage exercises Blob text, File metadata, FileReader
+      text/data URL/array-buffer reads, and abort without managed value
+      wrappers.
 - [ ] **Raw JS value conversion helpers.**
       `Compile.domValueTo*`, `domFloat`, `MethodFrame`, dynamic compile/import,
       Baseline V3 OSR callbacks, and trace callbacks are still instrumented as
@@ -121,6 +126,8 @@ Strict-mode verification gates:
 - [x] JSON parse/stringify modernized: no managed JSON semantics.
 - [x] Fetch/XHR/WebSocket network suite passes with `JS_MANAGED_BOUNDARY_STRICT=1`.
 - [x] Modern DOM core/network strict suites pass for the converted paths.
+- [x] Modern DOM fixture covers Blob/File/FileReader and promise-only
+      microtask draining through `__browserRuntimeRunFor`.
 - [x] `Array.isArray`, `Array.from`, `Array.of`, and `Array.prototype.push`
       pass strict probes; `Array.of` no longer has a managed bootstrap
       callback. The public `Array` constructor is overlaid from GC-mode
