@@ -41,10 +41,10 @@ should shrink as call sites disappear.
       x64 `leaRegSib` encoder so RBP/R13 SIB bases use the required disp0 form.
 - [ ] **`ObjectDef` managed method surface.**
       Remaining managed callbacks include primitive and legacy browser
-      helpers. Modern Promise construction,
-      reactions, handler throws, and unhandled-rejection dispatch are now
-      QuoteLang/JIT-owned; the old Promise implementation that remains in this
-      file is legacy/quarantine path only. Convert remaining surfaces to
+      helpers. Promise construction, reactions, handler throws, static
+      combinators, and unhandled-rejection dispatch are now QuoteLang/JIT-owned;
+      the old managed Promise scaffold has been removed from `ObjectDef`.
+      Convert remaining surfaces to
       QuoteLang/JIT builtins or JIT-owned queued jobs; do not replace one
       managed wrapper with another. The overwritten managed Map/Set/WeakMap/
       WeakSet bootstrap surface has been removed; collections are published by
@@ -83,7 +83,9 @@ should shrink as call sites disappear.
       QuoteLang Promise `then`/`catch` handler dispatch now queues and drains
       JIT-owned reactions through `fn_apply_protected`, so handler throws are
       captured on the JIT side and child promises are rejected without managed
-      re-entry. Remaining users include other host/bootstrap callbacks. Replace
+      re-entry. The legacy `ObjectDef` Promise implementation that used
+      managed `invokeMethod`/`invokeFnApplyManaged` has been deleted. Remaining
+      users include other host/bootstrap callbacks. Replace
       them with JIT calls through `fn_apply`/`fn_apply_protected` from JIT-owned
       runtime code or queued JIT jobs. Spread-call lowering no longer uses the
       old managed `fnApplyNative` trampoline, the non-standard helper global
