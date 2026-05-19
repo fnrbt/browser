@@ -110,6 +110,10 @@ Strict-mode verification gates:
 - [x] Error constructors (`Error`, `TypeError`, `RangeError`, `SyntaxError`,
       `ReferenceError`, `URIError`, `EvalError`) are installed from GC-mode
       QuoteLang with ordinary heap objects and prototypes.
+- [x] `Object.prototype.toString`, `Boolean.prototype.toString`, and
+      `Boolean.prototype.valueOf` are installed from GC-mode QuoteLang for the
+      strict modern path; the old source/managed fallback remains legacy
+      quarantine only.
 - [x] `String.prototype.at/charAt/charCodeAt/codePointAt/substring/slice/
       substr/indexOf/lastIndexOf/startsWith/endsWith/includes/toUpperCase/
       toLowerCase/trim/trimStart/trimEnd/concat/repeat/padStart/padEnd` are
