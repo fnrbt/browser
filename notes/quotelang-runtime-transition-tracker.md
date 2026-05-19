@@ -40,10 +40,10 @@ should shrink as call sites disappear.
       `Function.prototype.bind` probe both pass strict mode. Also fixed the
       x64 `leaRegSib` encoder so RBP/R13 SIB bases use the required disp0 form.
 - [ ] **`ObjectDef` managed method surface.**
-      Remaining managed callbacks include `Promise`, `WeakMap`, `WeakSet`,
-      console/performance/message channel, and several primitive/string/regex/
-      number helpers. Convert to QuoteLang/JIT builtins or JIT-owned queued
-      jobs; do not replace one managed wrapper with another.
+      Remaining managed callbacks include `Promise`, console/performance/
+      message channel, and several primitive/string/regex/number helpers.
+      Convert to QuoteLang/JIT builtins or JIT-owned queued jobs; do not
+      replace one managed wrapper with another.
 - [ ] **Managed-to-JIT re-entry.**
       `Compile.invokeFnApplyManaged` remains the banned dispatch mechanism.
       Current users include callback-heavy runtime behavior: Promise handlers,
@@ -88,6 +88,9 @@ Strict-mode verification gates:
 - [x] `Map` and `Set` are published from GC-mode QuoteLang
       (`Js.QuoteLang.CollectionRuntime`) with JIT-side callback invocation and
       iterator consumption.
+- [x] `WeakMap` and `WeakSet` are published from GC-mode QuoteLang
+      (`Js.QuoteLang.CollectionRuntime`) with object-key storage owned by the
+      JIT heap; the legacy managed WeakMap prototype relink is disabled.
 - [x] `String.prototype.at/charAt/charCodeAt/codePointAt/substring/slice/
       substr/indexOf/lastIndexOf/startsWith/endsWith/includes/toUpperCase/
       toLowerCase/trim/trimStart/trimEnd/concat/repeat/padStart/padEnd` are
@@ -172,6 +175,9 @@ Strict-mode verification gates:
 - [x] Publish `Map` and `Set` from GC-mode QuoteLang (`CollectionRuntime`)
       with ordinary heap storage, callback invocation through `JsHeap.call*`,
       and JIT-owned iterators.
+- [x] Publish `WeakMap` and `WeakSet` from GC-mode QuoteLang
+      (`CollectionRuntime`) so modern object-key operations no longer use
+      managed hidden slots or weak-map native stores.
 - [x] Add a proper opaque `JsArgs`/rest-argument API so vararg-exact methods
       (`unshift`, `splice`, `concat`) do not have fixed compatibility arities.
 - [x] Move practical `String.prototype` methods into GC-mode QuoteLang over
