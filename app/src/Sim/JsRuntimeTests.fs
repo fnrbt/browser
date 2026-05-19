@@ -1093,6 +1093,10 @@ let runAll () =
         "var target = { a: 1 }; var source1 = { b: 2 }; var source2 = { a: 3, c: 4 }; Reflect.defineProperty(source2, 'hidden', { value: 5, enumerable: false, writable: true, configurable: true }); var result = Object.assign(target, source1, source2, null, undefined); var keys = Object.keys(source2); var desc = Object.getOwnPropertyDescriptor(source2, 'hidden'); (result === target) + ':' + target.a + ':' + target.b + ':' + target.c + ':' + target.hidden + ':' + keys.length + ':' + keys[0] + ':' + keys[1] + ':' + desc.enumerable + ':' + desc.writable + ':' + desc.configurable"
         "true:3:2:4:undefined:2:a:c:false:true:true"
 
+    testStrictBaselineV4 "strict v4 Object create prototype statics stay jit-owned"
+        "var proto = { inherited: 11 }; var child = Object.create(proto, { own: { value: 7, enumerable: true } }); var nil = Object.create(null); (Object.getPrototypeOf(child) === proto) + ':' + child.inherited + ':' + child.own + ':' + Object.keys(child).join(',') + ':' + (Object.getPrototypeOf(nil) === null)"
+        "true:11:7:own:true"
+
     testStrictBaselineV4 "strict v4 array keys values entries"
         "var a = [10,20]; var k = a.keys(); var v = a.values(); var e = a.entries(); typeof Array.prototype.entries + ':' + k.length + ':' + k[0] + ':' + k[1] + ':' + v[0] + ':' + v[1] + ':' + e.length + ':' + e[0][0] + ':' + e[0][1] + ':' + e[1][0] + ':' + e[1][1]"
         "function:2:0:1:10:20:2:0:10:1:20"

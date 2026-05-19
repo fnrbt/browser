@@ -48,7 +48,10 @@ should shrink as call sites disappear.
       QuoteLang/JIT builtins or JIT-owned queued jobs; do not replace one
       managed wrapper with another. The overwritten managed Map/Set/WeakMap/
       WeakSet bootstrap surface has been removed; collections are published by
-      `Js.QuoteLang.CollectionRuntime`.
+      `Js.QuoteLang.CollectionRuntime`. `Object.getPrototypeOf` and
+      `Object.create` are now JIT builtin functions even during bootstrap, so
+      the later registered-prototype repair no longer has to overwrite managed
+      callbacks for those statics.
 - [ ] **Managed-to-JIT re-entry.**
       `Compile.invokeFnApplyManaged` remains the banned dispatch mechanism.
       QuoteLang Promise `then`/`catch` handler dispatch now queues and drains
@@ -167,6 +170,8 @@ Strict-mode verification gates:
       `Reflect.setPrototypeOf`, `Reflect.isExtensible`,
       `Reflect.preventExtensions`, and Object freeze/seal/extensibility
       statics use JIT builtins and pass a strict focused probe.
+- [x] `Object.getPrototypeOf` and `Object.create` bootstrap statics use
+      JIT-owned builtins and pass strict v4 coverage.
 - [ ] Full `ObjectDef` core prototype suite passes with strict mode.
 - [ ] Full DOM/browser bootstrap suite passes with strict mode.
 - [ ] Strict boundary mode can become default for runtime tests.
