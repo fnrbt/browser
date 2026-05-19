@@ -59,7 +59,10 @@ should shrink as call sites disappear.
       builtins now; the GC-mode `String`/`Number` constructors use
       `JsArgs.current()` so no-arg calls remain distinguishable from explicit
       `undefined`. `String.fromCharCode` is no longer a bootstrap managed
-      method and is installed from GC-mode QuoteLang.
+      method and is installed from GC-mode QuoteLang. The modern `Symbol`
+      surface is now overlaid from GC-mode QuoteLang as well: construction,
+      `Symbol.for`/`Symbol.keyFor`, well-known static values, and prototype
+      methods are JIT-owned, with only primitive context-slot publication.
 - [ ] **Managed-to-JIT re-entry.**
       `Compile.invokeFnApplyManaged` remains the banned dispatch mechanism.
       QuoteLang Promise `then`/`catch` handler dispatch now queues and drains
@@ -185,6 +188,10 @@ Strict-mode verification gates:
       pass strict v4 coverage.
 - [x] `String()` and `Boolean()` use JIT-owned constructor builtins and pass
       strict v4 coverage.
+- [x] `Symbol`, `Symbol.for`/`Symbol.keyFor`, well-known symbols, and
+      `Symbol.prototype.toString`/`valueOf` are installed from GC-mode
+      QuoteLang over opaque symbol allocation/context-publication helpers and
+      pass strict v4 coverage.
 - [ ] Full `ObjectDef` core prototype suite passes with strict mode.
 - [ ] Full DOM/browser bootstrap suite passes with strict mode.
 - [ ] Strict boundary mode can become default for runtime tests.
