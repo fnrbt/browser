@@ -417,8 +417,10 @@ Strict-mode verification gates:
 ## Managed Runtime Removal Lane
 
 - [ ] Audit `LegacyManagedRuntime` call sites by category.
-- [ ] Add a checked-in generated inventory for managed boundary violations so
-      this tracker can be updated mechanically.
+- [x] Add a checked-in generated inventory for managed boundary violations so
+      this tracker can be updated mechanically. Regenerate
+      `notes/managed-boundary-inventory.md` with
+      `scripts/generate_managed_boundary_inventory.sh`.
 - [ ] Replace property get/set/readback helpers with QuoteLang JS APIs.
 - [ ] Replace managed temporary roots used only for heap mutation.
 - [ ] Delete or shrink `ObjectDef` managed mutation helpers.
