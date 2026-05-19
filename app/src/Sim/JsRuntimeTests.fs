@@ -1101,6 +1101,10 @@ let runAll () =
         "var a = [10,20]; var k = a.keys(); var v = a.values(); var e = a.entries(); typeof Array.prototype.entries + ':' + k.length + ':' + k[0] + ':' + k[1] + ':' + v[0] + ':' + v[1] + ':' + e.length + ':' + e[0][0] + ':' + e[0][1] + ':' + e[1][0] + ':' + e[1][1]"
         "function:2:0:1:10:20:2:0:10:1:20"
 
+    testStrictBaselineV4 "strict v4 Array.of stays jit-owned"
+        "var of = Array.of(1, 'x', true); Array.isArray(of) + ':' + of.length + ':' + of[0] + ':' + of[1] + ':' + of[2]"
+        "true:3:1:x:true"
+
     testStrictBaselineV4 "strict v4 array symbol iterator"
         "var it = [10,20][Symbol.iterator](); var a = it.next(); var b = it.next(); var c = it.next(); a.value + ':' + a.done + ':' + b.value + ':' + b.done + ':' + c.value + ':' + c.done + ':' + (it[Symbol.iterator]() === it)"
         "10:false:20:false:undefined:true:true"

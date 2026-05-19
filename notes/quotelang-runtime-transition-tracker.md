@@ -51,7 +51,9 @@ should shrink as call sites disappear.
       `Js.QuoteLang.CollectionRuntime`. `Object.getPrototypeOf` and
       `Object.create` are now JIT builtin functions even during bootstrap, so
       the later registered-prototype repair no longer has to overwrite managed
-      callbacks for those statics.
+      callbacks for those statics. `Array.of` bootstrap now uses the same
+      JIT-owned varargs adapter as the registered-prototype path instead of a
+      managed argument-packaging callback.
 - [ ] **Managed-to-JIT re-entry.**
       `Compile.invokeFnApplyManaged` remains the banned dispatch mechanism.
       QuoteLang Promise `then`/`catch` handler dispatch now queues and drains
@@ -85,7 +87,8 @@ Strict-mode verification gates:
 - [x] Fetch/XHR/WebSocket network suite passes with `JS_MANAGED_BOUNDARY_STRICT=1`.
 - [x] Modern DOM core/network strict suites pass for the converted paths.
 - [x] `Array.isArray`, `Array.from`, `Array.of`, and `Array.prototype.push`
-      pass strict probes.
+      pass strict probes; `Array.of` no longer has a managed bootstrap
+      callback.
 - [x] `Array.prototype.keys/values/entries/forEach/map/filter/flatMap/reduce/
       reduceRight/find/findIndex/findLast/findLastIndex/every/some/sort/concat/indexOf/
       includes/join/fill/slice/reverse/flat/unshift/splice` are installed from
