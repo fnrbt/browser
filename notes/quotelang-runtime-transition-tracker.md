@@ -85,7 +85,10 @@ should shrink as call sites disappear.
       runtime code or queued JIT jobs. Spread-call lowering no longer uses the
       old managed `fnApplyNative` trampoline, the non-standard helper global
       has been removed, and lowered `for...of` materialization now uses a
-      GC-mode QuoteLang helper instead of managed iterator re-entry.
+      GC-mode QuoteLang helper instead of managed iterator re-entry. The dead
+      managed bound-function factory and its managed argument-array packaging
+      path have been deleted; live `Function.prototype.bind` uses the
+      JIT-owned `bound_call_invoker`.
 - [ ] **Browser DOM bridge legacy shims.**
       `BrowserDomBridge.fs` still installs managed methods for custom
       elements, IndexedDB, URLSearchParams, typed arrays/DataView, Blob/URL,
