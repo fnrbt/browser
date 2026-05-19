@@ -1114,6 +1114,16 @@ let runAll () =
         "__message_channel_result"
         "before:after:ping:true:true"
 
+    testStrictBaselineV4GlobalAfterRun "strict v4 Promise then callback dispatch"
+        "var order = 'start'; var resolveP; var p = new Promise(function(resolve) { resolveP = resolve; }); p.then(function(v) { globalThis.__strict_promise_then_result = order + ':' + v; }); resolveP('ok'); order = 'after';"
+        "__strict_promise_then_result"
+        "after:ok"
+
+    testStrictBaselineV4GlobalAfterRun "strict v4 Promise catch callback dispatch"
+        "Promise.reject('bad').catch(function(e) { globalThis.__strict_promise_catch_result = e; });"
+        "__strict_promise_catch_result"
+        "bad"
+
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length
     let failed = results |> List.filter (fun r -> not r.Passed) |> List.length

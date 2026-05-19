@@ -40,17 +40,20 @@ should shrink as call sites disappear.
       `Function.prototype.bind` probe both pass strict mode. Also fixed the
       x64 `leaRegSib` encoder so RBP/R13 SIB bases use the required disp0 form.
 - [ ] **`ObjectDef` managed method surface.**
-      Remaining managed callbacks include `Promise`, console/performance/
-      and several primitive/string/regex/number helpers. Convert to
-      QuoteLang/JIT builtins or JIT-owned queued jobs; do not replace one
-      managed wrapper with another.
+      Remaining managed callbacks include console/performance, legacy Promise
+      adjuncts such as unhandled-rejection dispatch, and several
+      primitive/string/regex/number helpers. Convert to QuoteLang/JIT builtins
+      or JIT-owned queued jobs; do not replace one managed wrapper with
+      another.
 - [ ] **Managed-to-JIT re-entry.**
       `Compile.invokeFnApplyManaged` remains the banned dispatch mechanism.
-      Current users include callback-heavy runtime behavior: Promise handlers
-      and Promise unhandled-rejection dispatch. Replace with JIT calls through
-      `fn_apply` from JIT-owned runtime code or queued JIT jobs. Spread-call
-      lowering no longer uses the old managed `fnApplyNative` trampoline, and
-      that non-standard helper global has been removed.
+      QuoteLang Promise `then`/`catch` handler dispatch now queues and drains
+      JIT-owned reactions through `fn_apply`. Remaining users include legacy
+      Promise unhandled-rejection dispatch and other host/bootstrap callbacks.
+      Replace them with JIT calls through `fn_apply` from JIT-owned runtime
+      code or queued JIT jobs. Spread-call lowering no longer uses the old
+      managed `fnApplyNative` trampoline, and that non-standard helper global
+      has been removed.
 - [ ] **Browser DOM bridge legacy shims.**
       `BrowserDomBridge.fs` still installs managed methods for custom
       elements, IndexedDB, URLSearchParams, typed arrays/DataView, Blob/URL,
@@ -93,6 +96,9 @@ Strict-mode verification gates:
 - [x] `MessageChannel`/port delivery is published from GC-mode QuoteLang
       (`Js.QuoteLang.BrowserMessageRuntime`) with queued message records and
       handler invocation on the JIT side.
+- [x] Core `Promise` construction, pending resolution, `then`, and `catch`
+      strict dispatch are installed from GC-mode QuoteLang
+      (`Js.QuoteLang.BrowserPromiseRuntime`) with JIT-owned reaction queues.
 - [x] `String.prototype.at/charAt/charCodeAt/codePointAt/substring/slice/
       substr/indexOf/lastIndexOf/startsWith/endsWith/includes/toUpperCase/
       toLowerCase/trim/trimStart/trimEnd/concat/repeat/padStart/padEnd` are
@@ -180,6 +186,9 @@ Strict-mode verification gates:
 - [x] Publish `WeakMap` and `WeakSet` from GC-mode QuoteLang
       (`CollectionRuntime`) so modern object-key operations no longer use
       managed hidden slots or weak-map native stores.
+- [x] Install the core `Promise` surface from GC-mode QuoteLang for the strict
+      runtime path; pending executor resolver callbacks use the QuoteLang JS-call
+      ABI and handler dispatch stays in the JIT microtask queue.
 - [x] Add a proper opaque `JsArgs`/rest-argument API so vararg-exact methods
       (`unshift`, `splice`, `concat`) do not have fixed compatibility arities.
 - [x] Move practical `String.prototype` methods into GC-mode QuoteLang over
