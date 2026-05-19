@@ -704,7 +704,7 @@ type private PendingFetchMessage = {
     mutable Overflowed: bool
 }
 
-type private PendingFetchBody = {
+type private PendingUtf8Buffer = {
     Bytes: ResizeArray<byte>
     mutable Overflowed: bool
     mutable PendingHighSurrogate: int
@@ -724,7 +724,9 @@ let mutable private fetchTasks = System.Collections.Generic.Dictionary<int, Syst
 let mutable private completedFetches = System.Collections.Generic.Queue<FetchResult>()
 let mutable private announcedFetchResponses = System.Collections.Generic.HashSet<int>()
 let mutable private pendingFetchMessages = System.Collections.Generic.Dictionary<int, PendingFetchMessage>()
-let mutable private pendingFetchBodies = System.Collections.Generic.Dictionary<int, PendingFetchBody>()
+let mutable private pendingFetchBodies = System.Collections.Generic.Dictionary<int, PendingUtf8Buffer>()
+let mutable private pendingHostBufferBuilders = System.Collections.Generic.Dictionary<int, PendingUtf8Buffer>()
+let mutable private nextHostBufferBuilderId = 0
 let mutable private totalFetchesStarted = 0
 let mutable private totalFetchesCompleted = 0
 let private fetchConcurrency = new System.Threading.SemaphoreSlim(8)
@@ -896,7 +898,7 @@ let private fetchBodyBeginFromPrimitives (id: int) : int =
         }
         1
 
-let private appendFetchBodyScalar (pending: PendingFetchBody) (scalar: int) : unit =
+let private appendUtf8Scalar (pending: PendingUtf8Buffer) (scalar: int) : unit =
     let needed =
         if scalar <= 0x7F then 1
         elif scalar <= 0x7FF then 2
@@ -919,50 +921,97 @@ let private appendFetchBodyScalar (pending: PendingFetchBody) (scalar: int) : un
         pending.Bytes.Add(byte (0x80 ||| ((scalar >>> 6) &&& 0x3F)))
         pending.Bytes.Add(byte (0x80 ||| (scalar &&& 0x3F)))
 
-let private appendFetchBodyReplacement (pending: PendingFetchBody) : unit =
-    appendFetchBodyScalar pending 0xFFFD
+let private appendUtf8Replacement (pending: PendingUtf8Buffer) : unit =
+    appendUtf8Scalar pending 0xFFFD
 
-let private appendFetchBodyCodeUnit (id: int) (codeUnit: int) : int =
-    match pendingFetchBodies.TryGetValue(id) with
-    | true, pending when codeUnit >= 0 && codeUnit <= 0xFFFF ->
+let private appendUtf8CodeUnit (pending: PendingUtf8Buffer) (codeUnit: int) : int =
+    if codeUnit < 0 || codeUnit > 0xFFFF then
+        pending.Overflowed <- true
+        0
+    else
         let appendCurrent () =
             if codeUnit >= 0xD800 && codeUnit <= 0xDBFF then
                 pending.PendingHighSurrogate <- codeUnit
             elif codeUnit >= 0xDC00 && codeUnit <= 0xDFFF then
-                appendFetchBodyReplacement pending
+                appendUtf8Replacement pending
             else
-                appendFetchBodyScalar pending codeUnit
+                appendUtf8Scalar pending codeUnit
 
         if pending.PendingHighSurrogate <> 0 then
             let high = pending.PendingHighSurrogate
             pending.PendingHighSurrogate <- 0
             if codeUnit >= 0xDC00 && codeUnit <= 0xDFFF then
                 let scalar = 0x10000 + ((high - 0xD800) <<< 10) + (codeUnit - 0xDC00)
-                appendFetchBodyScalar pending scalar
+                appendUtf8Scalar pending scalar
             else
-                appendFetchBodyReplacement pending
+                appendUtf8Replacement pending
                 appendCurrent()
         else
             appendCurrent()
 
         if pending.Overflowed then 0 else 1
+
+let private appendFetchBodyCodeUnit (id: int) (codeUnit: int) : int =
+    match pendingFetchBodies.TryGetValue(id) with
+    | true, pending when codeUnit >= 0 && codeUnit <= 0xFFFF ->
+        appendUtf8CodeUnit pending codeUnit
     | true, pending ->
         pending.Overflowed <- true
         0
     | false, _ -> 0
 
+let private commitUtf8Buffer (pending: PendingUtf8Buffer) : int =
+    if pending.PendingHighSurrogate <> 0 then
+        pending.PendingHighSurrogate <- 0
+        appendUtf8Replacement pending
+    if pending.Overflowed then 0
+    else
+        let segmentId = Browser.SharedMemory.createOwnedImmutableBuffer(pending.Bytes.ToArray())
+        Browser.SharedMemory.createImmutableBufferChain [ segmentId ]
+
 let private fetchBodyCommitFromPrimitives (id: int) : int =
     match pendingFetchBodies.TryGetValue(id) with
     | true, pending ->
         pendingFetchBodies.Remove(id) |> ignore
-        if pending.PendingHighSurrogate <> 0 then
-            pending.PendingHighSurrogate <- 0
-            appendFetchBodyReplacement pending
-        if pending.Overflowed then 0
-        else
-            let segmentId = Browser.SharedMemory.createOwnedImmutableBuffer(pending.Bytes.ToArray())
-            Browser.SharedMemory.createImmutableBufferChain [ segmentId ]
+        commitUtf8Buffer pending
     | false, _ -> 0
+
+let private bufferBuilderBeginFromPrimitives () : int =
+    let id = System.Threading.Interlocked.Increment(&nextHostBufferBuilderId)
+    if id <= 0 then 0
+    else
+        pendingHostBufferBuilders.[id] <- {
+            Bytes = ResizeArray<byte>()
+            Overflowed = false
+            PendingHighSurrogate = 0
+        }
+        id
+
+let private bufferBuilderAppendCodeUnitFromPrimitives (id: int) (codeUnit: int) : int =
+    match pendingHostBufferBuilders.TryGetValue(id) with
+    | true, pending -> appendUtf8CodeUnit pending codeUnit
+    | false, _ -> 0
+
+let private bufferBuilderAppendByteFromPrimitives (id: int) (value: int) : int =
+    match pendingHostBufferBuilders.TryGetValue(id) with
+    | true, pending ->
+        if pending.Bytes.Count + 1 > maxPendingFetchBodyBytes then
+            pending.Overflowed <- true
+            0
+        else
+            pending.Bytes.Add(byte (value &&& 0xFF))
+            1
+    | false, _ -> 0
+
+let private bufferBuilderCommitFromPrimitives (id: int) : int =
+    match pendingHostBufferBuilders.TryGetValue(id) with
+    | true, pending ->
+        pendingHostBufferBuilders.Remove(id) |> ignore
+        commitUtf8Buffer pending
+    | false, _ -> 0
+
+let private bufferBuilderAbortFromPrimitives (id: int) : int =
+    if pendingHostBufferBuilders.Remove(id) then 1 else 0
 
 let resetTestReports () : unit =
     browserTestReports.Clear()
@@ -986,6 +1035,21 @@ let private registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) 
     Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_buffer_release"
         (Js.Compile.Compile.DomUnaryDelegate(fun chainId ->
             if Browser.SharedMemory.releaseImmutableBufferChain (int chainId) then 1L else 0L))
+    Js.Compile.Compile.registerManagedPrimitiveSmiResultBuiltin0 jit "browser_buffer_builder_begin"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+            int64 (bufferBuilderBeginFromPrimitives())))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_buffer_builder_code_unit"
+        (Js.Compile.Compile.DomBinaryDelegate(fun builderId codeUnit ->
+            int64 (bufferBuilderAppendCodeUnitFromPrimitives (int builderId) (int codeUnit))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_buffer_builder_byte"
+        (Js.Compile.Compile.DomBinaryDelegate(fun builderId value ->
+            int64 (bufferBuilderAppendByteFromPrimitives (int builderId) (int value))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_buffer_builder_commit"
+        (Js.Compile.Compile.DomUnaryDelegate(fun builderId ->
+            int64 (bufferBuilderCommitFromPrimitives (int builderId))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_buffer_builder_abort"
+        (Js.Compile.Compile.DomUnaryDelegate(fun builderId ->
+            int64 (bufferBuilderAbortFromPrimitives (int builderId))))
 
 let private compilePrivilegedRuntimeSourceWithBuiltinAccess (jit: Js.Asm.Jit.JitCompiler) (source: string) =
     let prevB3 = System.Environment.GetEnvironmentVariable("JS_BASELINE_V3")
@@ -1201,26 +1265,21 @@ type private PendingWsConnect = {
     Protocols: System.Text.StringBuilder
 }
 
-type private PendingWsSend = {
-    Opcode: int
-    Payload: System.Text.StringBuilder
-    Bytes: ResizeArray<byte>
-}
-
 let mutable private wsConnections = System.Collections.Generic.Dictionary<int, WsConnection>()
 let mutable private wsEvents = System.Collections.Concurrent.ConcurrentQueue<int * WsEventKind>()
 let mutable private nextWsId = 1
 let mutable private pendingWsConnects = System.Collections.Generic.Dictionary<int, PendingWsConnect>()
-let mutable private pendingWsSends = System.Collections.Generic.Dictionary<int, PendingWsSend>()
 
 let private enqueueWsEvent id kind =
     wsEvents.Enqueue((id, kind))
     wakeHostWait()
 
-let private createWsChainFromString (value: string) : int =
-    let bytes = System.Text.Encoding.UTF8.GetBytes(if isNull value then "" else value)
+let private createWsChainFromBytes (bytes: byte[]) : int =
     let segmentId = Browser.SharedMemory.createOwnedImmutableBuffer bytes
     Browser.SharedMemory.createImmutableBufferChain [ segmentId ]
+
+let private createWsChainFromString (value: string) : int =
+    createWsChainFromBytes (System.Text.Encoding.UTF8.GetBytes(if isNull value then "" else value))
 
 let private releaseWsEventBuffers (kind: WsEventKind) : unit =
     let release id =
@@ -1346,49 +1405,33 @@ let private startWebSocketConnectionFromPrimitives (id: int) : int =
                 } |> ignore) |> ignore
             1
 
-let private wsSendBeginFromPrimitives (id: int) (opcode: int) : int =
-    if id <= 0 then 0
-    else
-        pendingWsSends.[id] <- {
-            Opcode = if opcode = 2 then 2 else 1
-            Payload = System.Text.StringBuilder()
-            Bytes = ResizeArray<byte>()
-        }
-        1
-
-let private appendWsSendCodeUnit (id: int) (codeUnit: int) : unit =
-    match pendingWsSends.TryGetValue(id) with
-    | true, pending when codeUnit >= 0 && codeUnit <= 0xFFFF ->
-        pending.Payload.Append(char codeUnit) |> ignore
-    | _ -> ()
-
-let private appendWsSendByte (id: int) (value: int) : unit =
-    match pendingWsSends.TryGetValue(id) with
-    | true, pending ->
-        pending.Bytes.Add(byte (value &&& 0xFF))
-    | _ -> ()
-
-let private wsSendCommitFromPrimitives (id: int) : int =
-    match pendingWsSends.TryGetValue(id), wsConnections.TryGetValue(id) with
-    | (true, pending), (true, conn) ->
-        pendingWsSends.Remove(id) |> ignore
-        let bytes =
-            if pending.Opcode = 2 then pending.Bytes.ToArray()
-            else System.Text.Encoding.UTF8.GetBytes(pending.Payload.ToString())
-        let segment = System.ArraySegment<byte>(bytes)
+let private sendWsChainFromPrimitives (id: int) (opcode: int) (chainId: int) : int =
+    match wsConnections.TryGetValue(id), Browser.SharedMemory.immutableBufferChainSegments chainId with
+    | (true, conn), Some segments when chainId > 0 ->
         let messageType =
-            if pending.Opcode = 2 then System.Net.WebSockets.WebSocketMessageType.Binary
+            if opcode = 2 then System.Net.WebSockets.WebSocketMessageType.Binary
             else System.Net.WebSockets.WebSocketMessageType.Text
+        let nonEmpty =
+            segments
+            |> List.filter (fun segment -> not (isNull segment.Array) && segment.Count > 0)
         System.Threading.Tasks.Task.Run(fun () ->
             task {
                 try
-                    do! conn.Socket.SendAsync(segment, messageType, true, conn.CancelSource.Token)
-                with _ -> ()
+                    try
+                        match nonEmpty with
+                        | [] ->
+                            do! conn.Socket.SendAsync(System.ArraySegment<byte>(Array.empty<byte>), messageType, true, conn.CancelSource.Token)
+                        | _ ->
+                            let last = nonEmpty.Length - 1
+                            for i in 0 .. last do
+                                let endOfMessage = (i = last)
+                                do! conn.Socket.SendAsync(nonEmpty.[i], messageType, endOfMessage, conn.CancelSource.Token)
+                    with _ -> ()
+                finally
+                    Browser.SharedMemory.releaseImmutableBufferChain chainId |> ignore
             } |> ignore) |> ignore
         1
-    | _ ->
-        pendingWsSends.Remove(id) |> ignore
-        0
+    | _ -> 0
 
 let private wsCloseFromPrimitives (id: int) (code: int) : int =
     match wsConnections.TryGetValue(id) with
@@ -1479,7 +1522,9 @@ let restoreBridgeState (s: BridgeTabState) =
     completedFetches <- s.CompletedFetches
     announcedFetchResponses <- s.AnnouncedFetchResponses
     pendingFetchMessages <- System.Collections.Generic.Dictionary<int, PendingFetchMessage>()
-    pendingFetchBodies <- System.Collections.Generic.Dictionary<int, PendingFetchBody>()
+    pendingFetchBodies <- System.Collections.Generic.Dictionary<int, PendingUtf8Buffer>()
+    pendingHostBufferBuilders <- System.Collections.Generic.Dictionary<int, PendingUtf8Buffer>()
+    nextHostBufferBuilderId <- 0
     totalFetchesStarted <- s.TotalFetchesStarted
     totalFetchesCompleted <- s.TotalFetchesCompleted
     wasmInstances <- s.WasmInstances
@@ -1525,6 +1570,8 @@ let releaseCurrentManagedResponseBuffers () : unit =
     announcedFetchResponses.Clear()
     pendingFetchMessages.Clear()
     pendingFetchBodies.Clear()
+    pendingHostBufferBuilders.Clear()
+    nextHostBufferBuilderId <- 0
 
 let private parseCanvasColor (s: string) : R.Color =
     match Browser.StyleService.parseColorValue s with
@@ -6244,20 +6291,9 @@ let private installWebSocketRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit 
         Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_ws_connect"
             (Js.Compile.Compile.DomUnaryDelegate(fun wsId ->
                 int64 (startWebSocketConnectionFromPrimitives (int wsId))))
-        Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_ws_send_begin"
-            (Js.Compile.Compile.DomBinaryDelegate(fun wsId opcode ->
-                int64 (wsSendBeginFromPrimitives (int wsId) (int opcode))))
-        Js.Compile.Compile.registerManagedPrimitiveSmiArgUnitBuiltin2 jit "browser_ws_send_code_unit"
-            (Js.Compile.Compile.DomBinaryDelegate(fun wsId codeUnit ->
-                appendWsSendCodeUnit (int wsId) (int codeUnit)
-                0L))
-        Js.Compile.Compile.registerManagedPrimitiveSmiArgUnitBuiltin2 jit "browser_ws_send_byte"
-            (Js.Compile.Compile.DomBinaryDelegate(fun wsId value ->
-                appendWsSendByte (int wsId) (int value)
-                0L))
-        Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_ws_send_commit"
-            (Js.Compile.Compile.DomUnaryDelegate(fun wsId ->
-                int64 (wsSendCommitFromPrimitives (int wsId))))
+        Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin3 jit "browser_ws_send_chain"
+            (Js.Compile.Compile.DomTernaryDelegate(fun wsId opcode chainId ->
+                int64 (sendWsChainFromPrimitives (int wsId) (int opcode) (int chainId))))
         Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_ws_close"
             (Js.Compile.Compile.DomBinaryDelegate(fun wsId code ->
                 int64 (wsCloseFromPrimitives (int wsId) (int code))))
@@ -6309,6 +6345,8 @@ let resetFetches () =
     announcedFetchResponses.Clear()
     pendingFetchMessages.Clear()
     pendingFetchBodies.Clear()
+    pendingHostBufferBuilders.Clear()
+    nextHostBufferBuilderId <- 0
     totalFetchesStarted <- 0
     totalFetchesCompleted <- 0
 
@@ -6423,7 +6461,6 @@ let resetWebSockets () =
     wsConnections.Clear()
     wsEvents <- System.Collections.Concurrent.ConcurrentQueue<int * WsEventKind>()
     pendingWsConnects.Clear()
-    pendingWsSends.Clear()
     nextWsId <- 1
 
 let hasPendingWebSocketEvents () = not wsEvents.IsEmpty

@@ -1827,6 +1827,81 @@ let private testWebSocketPrimitiveSurfaceOnly () =
         waitForTestReport tab 1105 20
     )
 
+let private testWebSocketEchoBufferSurface () =
+    test "DOM bridge WebSocket sends immutable-buffer payloads" (fun () ->
+        resetBrowserTestReports()
+        use server = new App.Sim.SimTests.TestHttpServer()
+        server.AddHandler("/socket", fun ctx ->
+            if not ctx.Request.IsWebSocketRequest then
+                ctx.Response.StatusCode <- 400
+                ctx.Response.Close()
+            else
+                let wsContext = ctx.AcceptWebSocketAsync(null).GetAwaiter().GetResult()
+                let ws = wsContext.WebSocket
+                System.Threading.Tasks.Task.Run(fun () ->
+                    task {
+                        let buffer = Array.zeroCreate<byte> 65536
+                        let mutable running = true
+                        while running && ws.State = System.Net.WebSockets.WebSocketState.Open do
+                            try
+                                let! result = ws.ReceiveAsync(System.ArraySegment<byte>(buffer), System.Threading.CancellationToken.None)
+                                if result.MessageType = System.Net.WebSockets.WebSocketMessageType.Close then
+                                    running <- false
+                                    do! ws.CloseAsync(System.Net.WebSockets.WebSocketCloseStatus.NormalClosure, "", System.Threading.CancellationToken.None)
+                                else
+                                    do! ws.SendAsync(System.ArraySegment<byte>(buffer, 0, result.Count), result.MessageType, result.EndOfMessage, System.Threading.CancellationToken.None)
+                            with _ ->
+                                running <- false
+                        try ws.Dispose() with _ -> ()
+                    } |> ignore) |> ignore)
+        server.Start()
+        let wsUrl = server.BaseUrl.Replace("http://", "ws://") + "/socket"
+        let html = ("""<html><body><script>
+        try {
+        var wsStep = 'start';
+        var textPayload = 'hello-' + String.fromCharCode(0x03c0) + '-' + String.fromCharCode(0xd83d, 0xde00);
+        var binaryPayload = { byteLength: 3 };
+        binaryPayload[0] = 65;
+        binaryPayload[1] = 66;
+        binaryPayload[2] = 255;
+        var gotText = false, gotBinary = false, reported = false;
+        function finish(ok, message) {
+          if (!reported) {
+            reported = true;
+            __browserTestReport(1106, ok, 'step=' + wsStep + ' ' + message);
+          }
+        }
+        var ws = new WebSocket('__WS_URL__');
+        ws.onopen = function() {
+          wsStep = 'open';
+          ws.send(textPayload);
+          ws.send(binaryPayload);
+        };
+        ws.onmessage = function(ev) {
+          wsStep = 'message';
+          if (typeof ev.data === 'string') {
+            gotText = ev.data === textPayload;
+          } else {
+            gotBinary = ev.data && ev.data.byteLength === 3 && ev.data[0] === 65 && ev.data[1] === 66 && ev.data[2] === 255;
+          }
+          if (gotText && gotBinary) {
+            ws.close(1000);
+            finish(true, 'text=' + gotText + ' binary=' + gotBinary);
+          }
+        };
+        ws.onerror = function(ev) { finish(false, 'error=' + (ev && ev.message)); };
+        ws.onclose = function(ev) {
+          if (!reported) finish(false, 'close=' + (ev && ev.code) + ' text=' + gotText + ' binary=' + gotBinary);
+        };
+        } catch (e) {
+          __browserTestReport(1106, false, 'step=' + wsStep + ' error=' + (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>""").Replace("__WS_URL__", wsUrl)
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/ws-echo" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1106 500
+    )
+
 // =============================================================================
 // Keyboard shortcuts
 // =============================================================================
@@ -2791,6 +2866,7 @@ let runNetworkRequestResponseSurfaceOnly () =
     testFetchRequestBodyChainSurface()
     testXhrAsyncSurface()
     testNetworkRequestResponseSurfaceOnly()
+    testWebSocketEchoBufferSurface()
     testWebSocketPrimitiveSurfaceOnly()
     results |> List.forall (fun r -> r.Passed)
 
@@ -3066,6 +3142,7 @@ let runDomBridgeSurfaceOnly () =
     testFetchRequestBodyChainSurface()
     testXhrAsyncSurface()
     testNetworkRequestResponseSurfaceOnly()
+    testWebSocketEchoBufferSurface()
     testPromiseUnhandledRejectionSurfaceOnly()
     testPromiseLateThenParserSurfaceOnly()
     results |> List.forall (fun r -> r.Passed)

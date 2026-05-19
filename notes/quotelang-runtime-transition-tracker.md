@@ -377,11 +377,16 @@ Strict-mode verification gates:
       scatter/gather request content, and ownership is released after send.
 - [x] WebSocket events deliver primitive socket/message handles only.
 - [x] WebSocket JS events/callbacks are constructed and dispatched in QuoteLang/JIT code.
+- [x] WebSocket outbound text/binary sends build immutable buffer-chain handles
+      from QuoteLang via the shared HostBuffer builder; managed sends the
+      segments asynchronously and releases ownership after send.
 - [x] Managed networking never receives JS closures, objects, or value bits.
 - [x] Strict network suite covers fetch, XHR, and WebSocket under
       `JS_MANAGED_BOUNDARY_STRICT=1`.
 - [x] Add strict fetch POST echo coverage for non-ASCII/surrogate-pair request
       bodies crossing as immutable buffer chains.
+- [x] Add strict WebSocket echo coverage for non-ASCII text and binary payloads
+      crossing as immutable buffer chains.
 
 ## DOM Lane
 
