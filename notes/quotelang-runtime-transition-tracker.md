@@ -58,7 +58,8 @@ should shrink as call sites disappear.
       value decoding. `String` and `Boolean` constructors are also JIT
       builtins now; the GC-mode `String`/`Number` constructors use
       `JsArgs.current()` so no-arg calls remain distinguishable from explicit
-      `undefined`.
+      `undefined`. `String.fromCharCode` is no longer a bootstrap managed
+      method and is installed from GC-mode QuoteLang.
 - [ ] **Managed-to-JIT re-entry.**
       `Compile.invokeFnApplyManaged` remains the banned dispatch mechanism.
       QuoteLang Promise `then`/`catch` handler dispatch now queues and drains
@@ -128,7 +129,7 @@ Strict-mode verification gates:
       `Boolean.prototype.valueOf` are installed from GC-mode QuoteLang for the
       strict modern path; the old source/managed fallback remains legacy
       quarantine only.
-- [x] `String.prototype.at/charAt/charCodeAt/codePointAt/substring/slice/
+- [x] `String.fromCharCode` and `String.prototype.at/charAt/charCodeAt/codePointAt/substring/slice/
       substr/indexOf/lastIndexOf/startsWith/endsWith/includes/toUpperCase/
       toLowerCase/trim/trimStart/trimEnd/replace/match/search/split/concat/
       repeat/padStart/padEnd` are installed from GC-mode QuoteLang
