@@ -1361,9 +1361,10 @@ let private testYoutubeAsyncOrderingBatteryOnly () =
     )
 
 let private testPromiseUnhandledRejectionSurfaceOnly () =
-    test "Promise unhandledrejection event is dispatched" (fun () ->
-        resetBrowserTestReports()
-        let html = """<html><body><script>
+    withFullQuoteLangDom (fun () ->
+        test "Promise unhandledrejection event is dispatched" (fun () ->
+            resetBrowserTestReports()
+            let html = """<html><body><script>
         window.addEventListener('unhandledrejection', function(ev) {
           var value = ev.type + ':' + String(ev.reason && ev.reason.message);
           ev.preventDefault();
@@ -1371,15 +1372,15 @@ let private testPromiseUnhandledRejectionSurfaceOnly () =
         });
         Promise.resolve().then(function(){ throw new Error('boom'); });
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/page" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1208 60
-    )
+            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/page" html
+            let tab = TestHelpers.getActiveTab state
+            waitForTestReport tab 1208 60))
 
 let private testPromiseHandledRejectionSurfaceOnly () =
-    test "Promise handled rejection does not dispatch unhandledrejection" (fun () ->
-        resetBrowserTestReports()
-        let html = """<html><body><script>
+    withFullQuoteLangDom (fun () ->
+        test "Promise handled rejection does not dispatch unhandledrejection" (fun () ->
+            resetBrowserTestReports()
+            let html = """<html><body><script>
         var __promiseHandled = 'clean';
         var __promiseHandledCatch = 'missing';
         window.addEventListener('unhandledrejection', function() { __promiseHandled = 'leaked'; });
@@ -1389,15 +1390,15 @@ let private testPromiseHandledRejectionSurfaceOnly () =
           __browserTestReport(1209, value === 'clean|caught', 'expected clean|caught, got ' + value);
         }, 0);
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/page" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1209 60
-    )
+            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/page" html
+            let tab = TestHelpers.getActiveTab state
+            waitForTestReport tab 1209 60))
 
 let private testPromiseLateThenParserSurfaceOnly () =
-    test "Parser script runs late then on already-resolved promise" (fun () ->
-        resetBrowserTestReports()
-        let html = """<html><body><script>
+    withFullQuoteLangDom (fun () ->
+        test "Parser script runs late then on already-resolved promise" (fun () ->
+            resetBrowserTestReports()
+            let html = """<html><body><script>
         var resolveReady;
         var ready = new Promise(function(resolve) { resolveReady = resolve; });
         resolveReady('ready');
@@ -1406,10 +1407,9 @@ let private testPromiseLateThenParserSurfaceOnly () =
           __browserTestReport(1210, actual === 'ready:loading', 'expected ready:loading, got ' + actual);
         });
         </script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/page" html
-        let tab = TestHelpers.getActiveTab state
-        waitForTestReport tab 1210 40
-    )
+            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/page" html
+            let tab = TestHelpers.getActiveTab state
+            waitForTestReport tab 1210 40))
 
 let private testModuleReadyDeferredParserSurfaceOnly () =
     test "Parser scripts run deferred module-ready callback" (fun () ->

@@ -1124,6 +1124,21 @@ let runAll () =
         "__strict_promise_catch_result"
         "bad"
 
+    testStrictBaselineV4GlobalAfterRun "strict v4 Promise handler throw rejects child"
+        "Promise.resolve('start').then(function() { throw new Error('boom'); }).catch(function(e) { globalThis.__strict_promise_throw_result = e && e.message; });"
+        "__strict_promise_throw_result"
+        "boom"
+
+    testStrictBaselineV4GlobalAfterRun "strict v4 Promise unhandled rejection dispatch"
+        "globalThis.__strict_promise_unhandled = 'none'; globalThis.dispatchEvent = function(ev) { globalThis.__strict_promise_unhandled = ev.type + ':' + (ev.reason && ev.reason.message || ev.reason) + ':' + ev.defaultPrevented; ev.preventDefault(); globalThis.__strict_promise_unhandled = globalThis.__strict_promise_unhandled + ':' + ev.defaultPrevented; }; Promise.reject(new Error('boom'));"
+        "__strict_promise_unhandled"
+        "unhandledrejection:boom:false:true"
+
+    testStrictBaselineV4GlobalAfterRun "strict v4 Promise handled rejection suppresses unhandled"
+        "globalThis.__strict_promise_handled = 'clean'; globalThis.dispatchEvent = function() { globalThis.__strict_promise_handled = 'leaked'; }; Promise.reject('handled').then(null, function(e) { globalThis.__strict_promise_handled = globalThis.__strict_promise_handled + ':' + e; });"
+        "__strict_promise_handled"
+        "clean:handled"
+
     testStrictBaselineV4GlobalAfterRun "strict v4 Promise static combinators"
         "var resolveLater; var later = new Promise(function(resolve) { resolveLater = resolve; }); function done() { if (globalThis.__strict_promise_all !== undefined && globalThis.__strict_promise_race !== undefined && globalThis.__strict_promise_allsettled !== undefined && globalThis.__strict_promise_any !== undefined && globalThis.__strict_promise_any_empty !== undefined) globalThis.__strict_promise_combined = globalThis.__strict_promise_all + '|' + globalThis.__strict_promise_race + '|' + globalThis.__strict_promise_allsettled + '|' + globalThis.__strict_promise_any + '|' + globalThis.__strict_promise_any_empty; } Promise.all([Promise.resolve(1), later, 3]).then(function(v) { globalThis.__strict_promise_all = v[0] + ':' + v[1] + ':' + v[2]; done(); }); Promise.race([later, Promise.resolve('fast')]).then(function(v) { globalThis.__strict_promise_race = v; done(); }); Promise.allSettled([Promise.resolve('a'), Promise.reject('b'), 'c']).then(function(v) { globalThis.__strict_promise_allsettled = v[0].status + ':' + v[0].value + ':' + v[1].status + ':' + v[1].reason + ':' + v[2].value; done(); }); Promise.any([Promise.reject('x'), Promise.resolve('y')]).then(function(v) { globalThis.__strict_promise_any = v; done(); }); Promise.any([]).catch(function(e) { globalThis.__strict_promise_any_empty = e.name + ':' + e.message; done(); }); resolveLater(2);"
         "__strict_promise_combined"
