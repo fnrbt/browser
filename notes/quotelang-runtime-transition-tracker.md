@@ -266,7 +266,7 @@ Strict-mode verification gates:
 - [ ] Define branded object/internal-slot handles.
 - [x] Define initial immutable linked-buffer QuoteLang access APIs.
 - [x] Define primitive-only host fetch request emission APIs.
-- [ ] Replace per-code-unit host fetch emission with ring-buffer records and shared request-body buffers.
+- [ ] Replace remaining per-code-unit host fetch envelope emission with ring-buffer records.
 - [ ] Define a source-snippet ban and CI/audit rule for runtime files.
 
 ## JSON Lane
@@ -371,12 +371,17 @@ Strict-mode verification gates:
 - [x] Add GC-mode QuoteLang `Response` materialization experiment over immutable buffer-chain handles.
 - [x] Add GC-mode lowering smoke for host fetch request primitives.
 - [x] Install QuoteLang `Response` construction on the fetch completion path.
-- [ ] Move fetch/XHR request bodies from per-code-unit callbacks to shared/linked buffers.
+- [x] Move fetch/XHR request bodies from embedded text in the abstract HTTP
+      message to immutable buffer-chain handles. `BRHTTP2` request envelopes
+      carry `chain:<id>`, the managed HTTP layer streams those segments as
+      scatter/gather request content, and ownership is released after send.
 - [x] WebSocket events deliver primitive socket/message handles only.
 - [x] WebSocket JS events/callbacks are constructed and dispatched in QuoteLang/JIT code.
 - [x] Managed networking never receives JS closures, objects, or value bits.
 - [x] Strict network suite covers fetch, XHR, and WebSocket under
       `JS_MANAGED_BOUNDARY_STRICT=1`.
+- [x] Add strict fetch POST echo coverage for non-ASCII/surrogate-pair request
+      bodies crossing as immutable buffer chains.
 
 ## DOM Lane
 

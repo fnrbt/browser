@@ -771,11 +771,15 @@ open System.Threading
 type TestHttpServer() =
     let listener = new HttpListener()
     let routes = System.Collections.Generic.Dictionary<string, string * string>()  // path -> (contentType, body)
+    let handlers = System.Collections.Generic.Dictionary<string, HttpListenerContext -> unit>()
     let mutable started = false
     let mutable port = 0
 
     member _.AddRoute(path: string, contentType: string, body: string) =
         routes.[path] <- (contentType, body)
+
+    member _.AddHandler(path: string, handler: HttpListenerContext -> unit) =
+        handlers.[path] <- handler
 
     member _.Start() =
         // Find an available port
@@ -794,16 +798,25 @@ type TestHttpServer() =
                 try
                     let! ctx = Async.FromBeginEnd(listener.BeginGetContext, listener.EndGetContext)
                     let path = ctx.Request.Url.AbsolutePath
-                    match routes.TryGetValue(path) with
-                    | true, (ct, body) ->
-                        ctx.Response.ContentType <- ct
-                        let bytes = System.Text.Encoding.UTF8.GetBytes(body)
-                        ctx.Response.ContentLength64 <- int64 bytes.Length
-                        ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
-                        ctx.Response.Close()
+                    match handlers.TryGetValue(path) with
+                    | true, handler ->
+                        try handler ctx
+                        with _ ->
+                            try
+                                ctx.Response.StatusCode <- 500
+                                ctx.Response.Close()
+                            with _ -> ()
                     | false, _ ->
-                        ctx.Response.StatusCode <- 404
-                        ctx.Response.Close()
+                        match routes.TryGetValue(path) with
+                        | true, (ct, body) ->
+                            ctx.Response.ContentType <- ct
+                            let bytes = System.Text.Encoding.UTF8.GetBytes(body)
+                            ctx.Response.ContentLength64 <- int64 bytes.Length
+                            ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
+                            ctx.Response.Close()
+                        | false, _ ->
+                            ctx.Response.StatusCode <- 404
+                            ctx.Response.Close()
                     do! loop()
                 with _ -> ()
             }

@@ -16,7 +16,7 @@ This is a broad burn-down index, not a proof that every hit is equally unsafe. A
 | legacy heap/property/global access | 1826 | 15 | Managed reads/writes of JS heap/global/value state. |
 | managed JS value decoding | 356 | 11 | Managed code interpreting tagged JS value bits. |
 | managed JS object allocation | 179 | 1 | Managed code allocating JS heap objects. |
-| managed callback registration | 199 | 4 | Managed callbacks exposed to JIT/runtime. |
+| managed callback registration | 202 | 4 | Managed callbacks exposed to JIT/runtime. |
 | legacy bc builtin references | 31 | 1 | Legacy browser-call helper names in runtime-visible source. |
 | managed microtask enqueue | 0 | 0 | Managed code pushing JS callbacks into the microtask queue. |
 
@@ -31,30 +31,30 @@ Top files:
 Examples:
 
 ```text
-app/src/BrowserDomBridge.fs:1984:                try ignore (Js.Runtime.ObjectDef.invokeMethod jit fnBits thisBits args) with _ -> ()
-app/src/BrowserDomBridge.fs:2027:                            Js.Runtime.ObjectDef.invokeMethod jit querySelectorAllBits rootBits [| int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(name).Bits) |]
-app/src/BrowserDomBridge.fs:2137:                    ignore (Js.Runtime.ObjectDef.invokeMethod jit wrapBits thisBits [| runBits |])
-app/src/BrowserDomBridge.fs:2139:                    ignore (Js.Runtime.ObjectDef.invokeMethod jit runBits thisBits [||])
-app/src/BrowserDomBridge.fs:2190:                Js.Runtime.ObjectDef.invokeMethod jit upgradeBits thisBits [| rootBits |] |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-app/src/BrowserDomBridge.fs:2205:                    Js.Runtime.ObjectDef.invokeMethod jit getBits thisBits [| if args.Length > 0 then args[0] else int64 Js.Value.Tagged.jsUndefined |]
-app/src/BrowserDomBridge.fs:2214:                Js.Runtime.ObjectDef.invokeMethod jit resolveBits promiseBits [| ctorBits |] |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-app/src/BrowserDomBridge.fs:2309:                Js.Runtime.ObjectDef.invokeMethod jit arrayCtorBits (int64 Js.Value.Tagged.jsUndefined) [||]
-app/src/BrowserDomBridge.fs:2493:                                        ignore (Js.Runtime.ObjectDef.invokeMethod jit onUpgradeBits reqBits [| eventBits |])
-app/src/BrowserDomBridge.fs:2509:                                        ignore (Js.Runtime.ObjectDef.invokeMethod jit onSuccessBits reqBits [| eventBits |])
-app/src/BrowserDomBridge.fs:2520:                                            ignore (Js.Runtime.ObjectDef.invokeMethod jit onSuccessBits reqBits [| eventBits |])
-app/src/BrowserDomBridge.fs:2529:                                            ignore (Js.Runtime.ObjectDef.invokeMethod jit onErrorBits reqBits [| eventBits |])
-app/src/BrowserDomBridge.fs:2918:                Js.Runtime.ObjectDef.invokeMethod jit arrayCtorBits (int64 Js.Value.Tagged.jsUndefined) [||] |> normalize
-app/src/BrowserDomBridge.fs:3072:                    ignore (Js.Runtime.ObjectDef.invokeMethod jit cbBits thisArgBits [| arrayGet pairBits 1; arrayGet pairBits 0; thisBits |])
-app/src/BrowserDomBridge.fs:3171:                    else Js.Runtime.ObjectDef.invokeMethod jit arrayBufferCtorBits (int64 Js.Value.Tagged.jsUndefined) [| int64 (Js.Value.Tagged.mkSmi lengthValue) |] |> normalize
-app/src/BrowserDomBridge.fs:3249:            let outBits = Js.Runtime.ObjectDef.invokeMethod jit typedArrayCtorBits (int64 Js.Value.Tagged.jsUndefined) [| int64 (Js.Value.Tagged.mkSmi (max 0 (finish - start))) |] |> normalize
-app/src/BrowserDomBridge.fs:3254:            Js.Runtime.ObjectDef.invokeMethod jit (Js.Runtime.LegacyManagedRuntime.getNamedProperty typedArrayProtoBits "slice" |> normalize) thisBits args |> normalize))
-app/src/BrowserDomBridge.fs:3313:                Js.Runtime.ObjectDef.invokeMethod jit (Js.Runtime.LegacyManagedRuntime.getNamedProperty dataViewProtoBits "getUint8" |> normalize) thisBits args |> normalize))
-app/src/BrowserDomBridge.fs:3378:                Js.Runtime.ObjectDef.invokeMethod jit resolveBits promiseBits [| valueBits |] |> normalize
-app/src/BrowserDomBridge.fs:3414:            let arrBits = Js.Runtime.ObjectDef.invokeMethod jit uint8CtorBits (int64 Js.Value.Tagged.jsUndefined) [| int64 (Js.Value.Tagged.mkSmi text.Length) |] |> normalize
-app/src/BrowserDomBridge.fs:3436:            Js.Runtime.ObjectDef.invokeMethod jit blobCtorBits (int64 Js.Value.Tagged.jsUndefined)
-app/src/BrowserDomBridge.fs:3562:                Js.Runtime.ObjectDef.invokeMethod jit arrayCtorBits (int64 Js.Value.Tagged.jsUndefined) [||] |> normalize
-app/src/BrowserDomBridge.fs:3569:                    Js.Runtime.ObjectDef.invokeMethod jit fnBits hostBits args |> normalize
-app/src/BrowserDomBridge.fs:3630:                        try ignore (Js.Runtime.ObjectDef.invokeMethod jit listenerBits thisBits [| evBits |]) with _ -> ()
+app/src/BrowserDomBridge.fs:2072:                try ignore (Js.Runtime.ObjectDef.invokeMethod jit fnBits thisBits args) with _ -> ()
+app/src/BrowserDomBridge.fs:2115:                            Js.Runtime.ObjectDef.invokeMethod jit querySelectorAllBits rootBits [| int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(name).Bits) |]
+app/src/BrowserDomBridge.fs:2225:                    ignore (Js.Runtime.ObjectDef.invokeMethod jit wrapBits thisBits [| runBits |])
+app/src/BrowserDomBridge.fs:2227:                    ignore (Js.Runtime.ObjectDef.invokeMethod jit runBits thisBits [||])
+app/src/BrowserDomBridge.fs:2278:                Js.Runtime.ObjectDef.invokeMethod jit upgradeBits thisBits [| rootBits |] |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+app/src/BrowserDomBridge.fs:2293:                    Js.Runtime.ObjectDef.invokeMethod jit getBits thisBits [| if args.Length > 0 then args[0] else int64 Js.Value.Tagged.jsUndefined |]
+app/src/BrowserDomBridge.fs:2302:                Js.Runtime.ObjectDef.invokeMethod jit resolveBits promiseBits [| ctorBits |] |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+app/src/BrowserDomBridge.fs:2406:                Js.Runtime.ObjectDef.invokeMethod jit arrayCtorBits (int64 Js.Value.Tagged.jsUndefined) [||]
+app/src/BrowserDomBridge.fs:2590:                                        ignore (Js.Runtime.ObjectDef.invokeMethod jit onUpgradeBits reqBits [| eventBits |])
+app/src/BrowserDomBridge.fs:2606:                                        ignore (Js.Runtime.ObjectDef.invokeMethod jit onSuccessBits reqBits [| eventBits |])
+app/src/BrowserDomBridge.fs:2617:                                            ignore (Js.Runtime.ObjectDef.invokeMethod jit onSuccessBits reqBits [| eventBits |])
+app/src/BrowserDomBridge.fs:2626:                                            ignore (Js.Runtime.ObjectDef.invokeMethod jit onErrorBits reqBits [| eventBits |])
+app/src/BrowserDomBridge.fs:3015:                Js.Runtime.ObjectDef.invokeMethod jit arrayCtorBits (int64 Js.Value.Tagged.jsUndefined) [||] |> normalize
+app/src/BrowserDomBridge.fs:3169:                    ignore (Js.Runtime.ObjectDef.invokeMethod jit cbBits thisArgBits [| arrayGet pairBits 1; arrayGet pairBits 0; thisBits |])
+app/src/BrowserDomBridge.fs:3268:                    else Js.Runtime.ObjectDef.invokeMethod jit arrayBufferCtorBits (int64 Js.Value.Tagged.jsUndefined) [| int64 (Js.Value.Tagged.mkSmi lengthValue) |] |> normalize
+app/src/BrowserDomBridge.fs:3346:            let outBits = Js.Runtime.ObjectDef.invokeMethod jit typedArrayCtorBits (int64 Js.Value.Tagged.jsUndefined) [| int64 (Js.Value.Tagged.mkSmi (max 0 (finish - start))) |] |> normalize
+app/src/BrowserDomBridge.fs:3351:            Js.Runtime.ObjectDef.invokeMethod jit (Js.Runtime.LegacyManagedRuntime.getNamedProperty typedArrayProtoBits "slice" |> normalize) thisBits args |> normalize))
+app/src/BrowserDomBridge.fs:3410:                Js.Runtime.ObjectDef.invokeMethod jit (Js.Runtime.LegacyManagedRuntime.getNamedProperty dataViewProtoBits "getUint8" |> normalize) thisBits args |> normalize))
+app/src/BrowserDomBridge.fs:3475:                Js.Runtime.ObjectDef.invokeMethod jit resolveBits promiseBits [| valueBits |] |> normalize
+app/src/BrowserDomBridge.fs:3511:            let arrBits = Js.Runtime.ObjectDef.invokeMethod jit uint8CtorBits (int64 Js.Value.Tagged.jsUndefined) [| int64 (Js.Value.Tagged.mkSmi text.Length) |] |> normalize
+app/src/BrowserDomBridge.fs:3533:            Js.Runtime.ObjectDef.invokeMethod jit blobCtorBits (int64 Js.Value.Tagged.jsUndefined)
+app/src/BrowserDomBridge.fs:3659:                Js.Runtime.ObjectDef.invokeMethod jit arrayCtorBits (int64 Js.Value.Tagged.jsUndefined) [||] |> normalize
+app/src/BrowserDomBridge.fs:3666:                    Js.Runtime.ObjectDef.invokeMethod jit fnBits hostBits args |> normalize
+app/src/BrowserDomBridge.fs:3727:                        try ignore (Js.Runtime.ObjectDef.invokeMethod jit listenerBits thisBits [| evBits |]) with _ -> ()
 ```
 
 ## low-level managed apply
@@ -156,13 +156,13 @@ js/Program.fs:818:            elif postProbe.IsString then Js.Runtime.LegacyMana
 js/Program.fs:834:            Some(Js.Runtime.LegacyManagedRuntime.valueToString v)
 js/Program.fs:4508:                let display = Js.Runtime.LegacyManagedRuntime.valueToString result
 js/JsTabContext.fs:60:        Js.Runtime.LegacyManagedRuntime.setGlobalStore globalStore
-app/src/BrowserApp.fs:2768:                        if v.IsString then Js.Runtime.LegacyManagedRuntime.valueToString v
-app/src/BrowserApp.fs:2813:                            if v.IsString then Js.Runtime.LegacyManagedRuntime.valueToString v
-app/src/BrowserApp.fs:2844:                    (describeOpt (Js.Runtime.LegacyManagedRuntime.tryGetGlobal "String"))
-app/src/BrowserApp.fs:2845:                    (describeBits (Js.Runtime.LegacyManagedRuntime.getGlobalProperty "String"))
-app/src/BrowserApp.fs:2846:                    (describeOpt (Js.Runtime.LegacyManagedRuntime.tryGetGlobal "Object"))
-app/src/BrowserApp.fs:2847:                    (describeBits (Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Object"))
-app/src/BrowserApp.fs:2848:                    (describeOpt (Js.Runtime.LegacyManagedRuntime.tryGetGlobal "Function"))
+app/src/Sim/ChromeTests.fs:202:        let resultStr = Js.Runtime.LegacyManagedRuntime.valueToString result
+app/src/Sim/ChromeTests.fs:205:            let bits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty name |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+app/src/Sim/ChromeTests.fs:209:                    let winBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+app/src/Sim/ChromeTests.fs:210:                    Js.Runtime.LegacyManagedRuntime.getNamedProperty winBits name |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+app/src/Sim/ChromeTests.fs:211:            bits |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits) |> Js.Runtime.LegacyManagedRuntime.valueToString
+app/src/Sim/ChromeTests.fs:282:            Js.Runtime.LegacyManagedRuntime.getGlobalProperty name
+app/src/Sim/ChromeTests.fs:284:            |> Js.Runtime.LegacyManagedRuntime.valueToString
 ```
 
 ## managed JS value decoding
@@ -208,8 +208,8 @@ js/Value/Tagged.fs:323:let inline True() = JsValue.FromBits(jsTrue)
 js/Value/Tagged.fs:326:let inline False() = JsValue.FromBits(jsFalse)
 js/Value/Tagged.fs:329:let inline ofBool (b: bool) = JsValue.FromBits(mkBool b)
 js/Value/Tagged.fs:345:    JsValue.FromBits(mkSmi funcId)
-js/Runtime/LegacyManagedRuntime.fs:1041:        let value = JsValue.FromBits(int32 protoBits)
-js/Runtime/LegacyManagedRuntime.fs:1328:    let idVal = JsValue.FromBits(int32 idBits)
+app/src/Sim/ChromeTests.fs:211:            bits |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits) |> Js.Runtime.LegacyManagedRuntime.valueToString
+app/src/Sim/ChromeTests.fs:283:            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
 ```
 
 ## managed JS object allocation
@@ -225,37 +225,37 @@ Examples:
 ```text
 app/src/BrowserDomBridge.fs:648:                    | None -> Js.Compile.BridgeClass.createObject 4
 app/src/BrowserDomBridge.fs:651:        let ctxBits = Js.Compile.BridgeClass.createObject 20
-app/src/BrowserDomBridge.fs:1783:                let objBits = Js.Compile.BridgeClass.createObject 4
-app/src/BrowserDomBridge.fs:1970:                let hiddenBits = int64 (Js.Compile.BridgeClass.createObject 8)
-app/src/BrowserDomBridge.fs:2050:                        let newProtoBits = int64 (Js.Compile.BridgeClass.createObject 8)
-app/src/BrowserDomBridge.fs:2056:                    let protoBits = int64 (Js.Compile.BridgeClass.createObject 8)
-app/src/BrowserDomBridge.fs:2070:                    let objBits = int64 (Js.Compile.BridgeClass.createObject 8)
-app/src/BrowserDomBridge.fs:2270:            let protoBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-app/src/BrowserDomBridge.fs:2275:            let descBits = int64 (Js.Compile.BridgeClass.createObject 4) |> normalize
-app/src/BrowserDomBridge.fs:2312:                int64 (Js.Compile.BridgeClass.createObject 4) |> normalize
-app/src/BrowserDomBridge.fs:2336:            let objBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-app/src/BrowserDomBridge.fs:2357:            let reqBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-app/src/BrowserDomBridge.fs:2374:                    let created = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-app/src/BrowserDomBridge.fs:2405:            let entryBits = int64 (Js.Compile.BridgeClass.createObject 4) |> normalize
-app/src/BrowserDomBridge.fs:2412:            let entryBits = int64 (Js.Compile.BridgeClass.createObject 4) |> normalize
-app/src/BrowserDomBridge.fs:2418:            let cursorBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-app/src/BrowserDomBridge.fs:2453:                let entryBits = int64 (Js.Compile.BridgeClass.createObject 4) |> normalize
-app/src/BrowserDomBridge.fs:2486:                                        let eventBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-app/src/BrowserDomBridge.fs:2504:                                        let eventBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-app/src/BrowserDomBridge.fs:2515:                                            let eventBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-app/src/BrowserDomBridge.fs:2524:                                            let eventBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-app/src/BrowserDomBridge.fs:2790:        let indexedDbBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-app/src/BrowserDomBridge.fs:2795:                let created = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-app/src/BrowserDomBridge.fs:2832:                let entryBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
+app/src/BrowserDomBridge.fs:1871:                let objBits = Js.Compile.BridgeClass.createObject 4
+app/src/BrowserDomBridge.fs:2058:                let hiddenBits = int64 (Js.Compile.BridgeClass.createObject 8)
+app/src/BrowserDomBridge.fs:2138:                        let newProtoBits = int64 (Js.Compile.BridgeClass.createObject 8)
+app/src/BrowserDomBridge.fs:2144:                    let protoBits = int64 (Js.Compile.BridgeClass.createObject 8)
+app/src/BrowserDomBridge.fs:2158:                    let objBits = int64 (Js.Compile.BridgeClass.createObject 8)
+app/src/BrowserDomBridge.fs:2367:            let protoBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
+app/src/BrowserDomBridge.fs:2372:            let descBits = int64 (Js.Compile.BridgeClass.createObject 4) |> normalize
+app/src/BrowserDomBridge.fs:2409:                int64 (Js.Compile.BridgeClass.createObject 4) |> normalize
+app/src/BrowserDomBridge.fs:2433:            let objBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
+app/src/BrowserDomBridge.fs:2454:            let reqBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
+app/src/BrowserDomBridge.fs:2471:                    let created = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
+app/src/BrowserDomBridge.fs:2502:            let entryBits = int64 (Js.Compile.BridgeClass.createObject 4) |> normalize
+app/src/BrowserDomBridge.fs:2509:            let entryBits = int64 (Js.Compile.BridgeClass.createObject 4) |> normalize
+app/src/BrowserDomBridge.fs:2515:            let cursorBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
+app/src/BrowserDomBridge.fs:2550:                let entryBits = int64 (Js.Compile.BridgeClass.createObject 4) |> normalize
+app/src/BrowserDomBridge.fs:2583:                                        let eventBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
+app/src/BrowserDomBridge.fs:2601:                                        let eventBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
+app/src/BrowserDomBridge.fs:2612:                                            let eventBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
+app/src/BrowserDomBridge.fs:2621:                                            let eventBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
+app/src/BrowserDomBridge.fs:2887:        let indexedDbBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
+app/src/BrowserDomBridge.fs:2892:                let created = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
+app/src/BrowserDomBridge.fs:2929:                let entryBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
 ```
 
 ## managed callback registration
 
-Matches: `199` across `4` files.
+Matches: `202` across `4` files.
 
 Top files:
 
-- `app/src/BrowserDomBridge.fs`: 126
+- `app/src/BrowserDomBridge.fs`: 129
 - `js/Compile/Compile.fs`: 69
 - `js/Runtime/ObjectDef.fs`: 2
 - `js/Program.fs`: 2
@@ -267,26 +267,26 @@ js/Program.fs:351:            Js.Compile.Compile.registerDomBuiltin1 jit "date_n
 js/Program.fs:358:            Js.Compile.Compile.registerDomBuiltin2 jit "unicode_normalize"
 js/Runtime/ObjectDef.fs:1709:    Compile.registerManagedPrimitiveSmiResultBuiltin0 jit "runtime_host_now_ms"
 js/Runtime/ObjectDef.fs:1724:    Compile.registerManagedPrimitiveBuiltin0 jit "runtime_host_date_now_ms"
-js/Compile/Compile.fs:4226:let private registerManagedCallbackBuiltin
-js/Compile/Compile.fs:4288:let registerManagedPrimitiveBuiltin (jit: JitCompiler) (name: string) (arity: int) (callbackPtr: nativeint) : int64 =
-js/Compile/Compile.fs:4289:    registerManagedCallbackBuiltin Js.Runtime.ManagedBoundary.PrimitiveCallback jit name arity callbackPtr
-js/Compile/Compile.fs:4313:let registerManagedPrimitiveSmiResultBuiltin0 (jit: JitCompiler) (name: string) (callback: DomNullaryDelegate) =
-js/Compile/Compile.fs:4336:let registerManagedPrimitiveSmiArgUnitBuiltin1 (jit: JitCompiler) (name: string) (callback: DomUnaryDelegate) =
-js/Compile/Compile.fs:4360:let registerManagedPrimitiveSmiArgUnitBuiltin2 (jit: JitCompiler) (name: string) (callback: DomBinaryDelegate) =
-js/Compile/Compile.fs:4385:let registerManagedPrimitiveSmiArgSmiResultBuiltin1 (jit: JitCompiler) (name: string) (callback: DomUnaryDelegate) =
-js/Compile/Compile.fs:4409:let registerManagedPrimitiveSmiArgSmiResultBuiltin2 (jit: JitCompiler) (name: string) (callback: DomBinaryDelegate) =
-js/Compile/Compile.fs:4435:let registerManagedPrimitiveSmiArgSmiResultBuiltin3 (jit: JitCompiler) (name: string) (callback: DomTernaryDelegate) =
-js/Compile/Compile.fs:4461:let registerManagedPrimitiveBuiltin0 (jit: JitCompiler) (name: string) (callback: DomNullaryDelegate) =
-js/Compile/Compile.fs:4463:    registerManagedPrimitiveBuiltin jit name 0 (Marshal.GetFunctionPointerForDelegate(callback)) |> ignore
-js/Compile/Compile.fs:4464:let registerManagedPrimitiveBuiltin1 (jit: JitCompiler) (name: string) (callback: DomUnaryDelegate) =
-js/Compile/Compile.fs:4466:    registerManagedPrimitiveBuiltin jit name 1 (Marshal.GetFunctionPointerForDelegate(callback)) |> ignore
-js/Compile/Compile.fs:4467:let registerManagedPrimitiveBuiltin2 (jit: JitCompiler) (name: string) (callback: DomBinaryDelegate) =
-js/Compile/Compile.fs:4469:    registerManagedPrimitiveBuiltin jit name 2 (Marshal.GetFunctionPointerForDelegate(callback)) |> ignore
-js/Compile/Compile.fs:4470:let registerManagedPrimitiveBuiltin3 (jit: JitCompiler) (name: string) (callback: DomTernaryDelegate) =
-js/Compile/Compile.fs:4472:    registerManagedPrimitiveBuiltin jit name 3 (Marshal.GetFunctionPointerForDelegate(callback)) |> ignore
-js/Compile/Compile.fs:4474:let registerDomBuiltin (jit: JitCompiler) (name: string) (arity: int) (callbackPtr: nativeint) : int64 =
-js/Compile/Compile.fs:4475:    registerManagedCallbackBuiltin Js.Runtime.ManagedBoundary.LegacyRawJsValueCompatibility jit name arity callbackPtr
-js/Compile/Compile.fs:4477:let registerDomBuiltin0 (jit: JitCompiler) (name: string) (callback: DomNullaryDelegate) =
+app/src/BrowserDomBridge.fs:493:    let reg1 = Js.Compile.Compile.registerDomBuiltin1
+app/src/BrowserDomBridge.fs:494:    let reg2 = Js.Compile.Compile.registerDomBuiltin2
+app/src/BrowserDomBridge.fs:495:    let reg3 = Js.Compile.Compile.registerDomBuiltin3
+app/src/BrowserDomBridge.fs:496:    let reg0 = Js.Compile.Compile.registerDomBuiltin0
+app/src/BrowserDomBridge.fs:977:    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_buffer_length"
+app/src/BrowserDomBridge.fs:980:    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_buffer_u8"
+app/src/BrowserDomBridge.fs:983:    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_buffer_retain"
+app/src/BrowserDomBridge.fs:986:    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_buffer_release"
+app/src/BrowserDomBridge.fs:1992:    let reg1 = Js.Compile.Compile.registerDomBuiltin1
+app/src/BrowserDomBridge.fs:2021:    let reg2 = Js.Compile.Compile.registerDomBuiltin2
+app/src/BrowserDomBridge.fs:2315:        Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_fetch_message_begin"
+app/src/BrowserDomBridge.fs:2318:        Js.Compile.Compile.registerManagedPrimitiveSmiArgUnitBuiltin2 jit "browser_fetch_message_code_unit"
+app/src/BrowserDomBridge.fs:2322:        Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_fetch_message_commit"
+app/src/BrowserDomBridge.fs:2325:        Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_fetch_body_begin"
+app/src/BrowserDomBridge.fs:2328:        Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_fetch_body_code_unit"
+app/src/BrowserDomBridge.fs:2331:        Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_fetch_body_commit"
+app/src/BrowserDomBridge.fs:4108:    Js.Compile.Compile.registerManagedPrimitiveSmiResultBuiltin0 jit "browser_host_now_ms"
+app/src/BrowserDomBridge.fs:4110:    Js.Compile.Compile.registerManagedPrimitiveSmiArgUnitBuiltin1 jit "browser_host_wait_ms"
+app/src/BrowserDomBridge.fs:4114:    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_host_timer_arm"
+app/src/BrowserDomBridge.fs:4117:    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_host_timer_clear"
 ```
 
 ## legacy bc builtin references
@@ -300,30 +300,30 @@ Top files:
 Examples:
 
 ```text
-app/src/BrowserDomBridge.fs:1923:// Computed style builtin ($bc_computed_style)
-app/src/BrowserDomBridge.fs:6542:// Video builtins ($bc_vid_*)
-app/src/BrowserDomBridge.fs:6611:    // $bc_vid_open(handle, path) — open video source, create session (idempotent per handle)
-app/src/BrowserDomBridge.fs:6679:    // $bc_vid_play(handle) — start playback
-app/src/BrowserDomBridge.fs:6692:    // $bc_vid_pause(handle) — pause
-app/src/BrowserDomBridge.fs:6703:    // $bc_vid_getCurrentTime(handle) → float seconds
-app/src/BrowserDomBridge.fs:6713:    // $bc_vid_getDuration(handle) → float seconds
-app/src/BrowserDomBridge.fs:6723:    // $bc_vid_getReadyState(handle) → int 0-4
-app/src/BrowserDomBridge.fs:6733:    // $bc_vid_getPaused(handle) → bool
-app/src/BrowserDomBridge.fs:6747:    // $bc_vid_getVideoWidth(handle) → int
-app/src/BrowserDomBridge.fs:6757:    // $bc_vid_getVideoHeight(handle) → int
-app/src/BrowserDomBridge.fs:6769:    // $bc_mse_open(handle) → MSE ID (creates data buffer, defers stream open to first append)
-app/src/BrowserDomBridge.fs:6792:    // $bc_mse_append(mseId, dataStr) → append bytes from string (fallback path)
-app/src/BrowserDomBridge.fs:6813:    // MSE byte buffer: accumulates bytes from $bc_mse_push_byte, flushed by $bc_mse_flush
-app/src/BrowserDomBridge.fs:6817:    // $bc_mse_begin(mseId) → start accumulating bytes for this session
-app/src/BrowserDomBridge.fs:6827:    // $bc_mse_push(byteValue) → push one byte to buffer
-app/src/BrowserDomBridge.fs:6834:    // $bc_mse_flush() → write accumulated bytes to DataBuffer
-app/src/BrowserDomBridge.fs:6857:    // $bc_mse_load_url(mseId, url) → download URL directly into data buffer (binary-safe)
-app/src/BrowserDomBridge.fs:6881:    // $bc_mse_end(mseId) → signal end of stream
-app/src/BrowserDomBridge.fs:11006:            // Make handle table available for builtins (e.g. $bc_computed_style)
-app/src/BrowserDomBridge.fs:11057:  document.getElementById = function(id) { return $bc_bridge_get_element_by_id_wrapped(id); };
-app/src/BrowserDomBridge.fs:11058:  document.querySelector = function(selector) { return $bc_bridge_query_selector_wrapped(0, selector); };
-app/src/BrowserDomBridge.fs:11059:  document.querySelectorAll = function(selector) { return $bc_bridge_query_all_wrapped(0, selector); };
-app/src/BrowserDomBridge.fs:11060:  document.getElementsByClassName = function(name) { return $bc_bridge_query_by_class_wrapped(0, name); };
+app/src/BrowserDomBridge.fs:2011:// Computed style builtin ($bc_computed_style)
+app/src/BrowserDomBridge.fs:6640:// Video builtins ($bc_vid_*)
+app/src/BrowserDomBridge.fs:6709:    // $bc_vid_open(handle, path) — open video source, create session (idempotent per handle)
+app/src/BrowserDomBridge.fs:6777:    // $bc_vid_play(handle) — start playback
+app/src/BrowserDomBridge.fs:6790:    // $bc_vid_pause(handle) — pause
+app/src/BrowserDomBridge.fs:6801:    // $bc_vid_getCurrentTime(handle) → float seconds
+app/src/BrowserDomBridge.fs:6811:    // $bc_vid_getDuration(handle) → float seconds
+app/src/BrowserDomBridge.fs:6821:    // $bc_vid_getReadyState(handle) → int 0-4
+app/src/BrowserDomBridge.fs:6831:    // $bc_vid_getPaused(handle) → bool
+app/src/BrowserDomBridge.fs:6845:    // $bc_vid_getVideoWidth(handle) → int
+app/src/BrowserDomBridge.fs:6855:    // $bc_vid_getVideoHeight(handle) → int
+app/src/BrowserDomBridge.fs:6867:    // $bc_mse_open(handle) → MSE ID (creates data buffer, defers stream open to first append)
+app/src/BrowserDomBridge.fs:6890:    // $bc_mse_append(mseId, dataStr) → append bytes from string (fallback path)
+app/src/BrowserDomBridge.fs:6911:    // MSE byte buffer: accumulates bytes from $bc_mse_push_byte, flushed by $bc_mse_flush
+app/src/BrowserDomBridge.fs:6915:    // $bc_mse_begin(mseId) → start accumulating bytes for this session
+app/src/BrowserDomBridge.fs:6925:    // $bc_mse_push(byteValue) → push one byte to buffer
+app/src/BrowserDomBridge.fs:6932:    // $bc_mse_flush() → write accumulated bytes to DataBuffer
+app/src/BrowserDomBridge.fs:6955:    // $bc_mse_load_url(mseId, url) → download URL directly into data buffer (binary-safe)
+app/src/BrowserDomBridge.fs:6979:    // $bc_mse_end(mseId) → signal end of stream
+app/src/BrowserDomBridge.fs:11104:            // Make handle table available for builtins (e.g. $bc_computed_style)
+app/src/BrowserDomBridge.fs:11155:  document.getElementById = function(id) { return $bc_bridge_get_element_by_id_wrapped(id); };
+app/src/BrowserDomBridge.fs:11156:  document.querySelector = function(selector) { return $bc_bridge_query_selector_wrapped(0, selector); };
+app/src/BrowserDomBridge.fs:11157:  document.querySelectorAll = function(selector) { return $bc_bridge_query_all_wrapped(0, selector); };
+app/src/BrowserDomBridge.fs:11158:  document.getElementsByClassName = function(name) { return $bc_bridge_query_by_class_wrapped(0, name); };
 ```
 
 ## managed microtask enqueue

@@ -5,16 +5,45 @@ module Browser.HttpFetch
 open System
 open System.Globalization
 open System.IO
+open System.Net
 open System.Net.Http
 open System.Security.Cryptography
 open System.Text
+
+type AbstractHttpRequestBody =
+    | AbstractTextBody of string
+    | AbstractBufferChainBody of int
 
 type AbstractHttpRequestMessage = {
     Url: string
     Method: string
     Headers: (string * string) list
-    Body: string option
+    Body: AbstractHttpRequestBody option
 }
+
+type private RequestBody =
+    | TextRequestBody of string
+    | SegmentedRequestBody of ArraySegment<byte> list
+
+type private SegmentedByteArrayContent(segments: ArraySegment<byte> list) =
+    inherit HttpContent()
+
+    override _.SerializeToStream(stream: Stream, _context: TransportContext, cancellationToken: System.Threading.CancellationToken) =
+        for segment in segments do
+            cancellationToken.ThrowIfCancellationRequested()
+            if not (isNull segment.Array) && segment.Count > 0 then
+                stream.Write(segment.Array, segment.Offset, segment.Count)
+
+    override _.SerializeToStreamAsync(stream: Stream, _context: TransportContext) =
+        (task {
+            for segment in segments do
+                if not (isNull segment.Array) && segment.Count > 0 then
+                    do! stream.WriteAsync(segment.Array.AsMemory(segment.Offset, segment.Count))
+        } :> System.Threading.Tasks.Task)
+
+    override _.TryComputeLength(length: byref<int64>) =
+        length <- segments |> List.sumBy (fun segment -> int64 segment.Count)
+        true
 
 let private maxAbstractHttpMessageChars = 64 * 1024 * 1024
 let private maxAbstractHttpHeaderCount = 4096
@@ -44,12 +73,20 @@ let private readMessageField (message: string) (index: byref<int>) : string opti
         | _ -> None
     | None -> None
 
+let private parsedRequest methodText url headers body =
+    Some {
+        Url = url
+        Method = if String.IsNullOrWhiteSpace methodText then "GET" else methodText
+        Headers = headers |> Seq.toList
+        Body = body
+    }
+
 let tryParseAbstractHttpRequestMessage (message: string) : AbstractHttpRequestMessage option =
     if isNull message || message.Length > maxAbstractHttpMessageChars then None
     else
         let mutable index = 0
         match readMessageLine message &index with
-        | Some "BRHTTP1" ->
+        | Some version when version = "BRHTTP1" || version = "BRHTTP2" ->
             match readMessageField message &index, readMessageField message &index, readMessageLine message &index with
             | Some methodText, Some url, Some headerCountLine ->
                 match tryParseIntInvariant headerCountLine with
@@ -65,21 +102,16 @@ let tryParseAbstractHttpRequestMessage (message: string) : AbstractHttpRequestMe
                     if ok then
                         match readMessageLine message &index with
                         | Some "-1" when index = message.Length ->
-                            Some {
-                                Url = url
-                                Method = if String.IsNullOrWhiteSpace methodText then "GET" else methodText
-                                Headers = headers |> Seq.toList
-                                Body = None
-                            }
+                            parsedRequest methodText url headers None
+                        | Some bodyChainLine when version = "BRHTTP2" && bodyChainLine.StartsWith("chain:", StringComparison.Ordinal) && index = message.Length ->
+                            match tryParseIntInvariant (bodyChainLine.Substring("chain:".Length)) with
+                            | Some chainId when chainId > 0 ->
+                                parsedRequest methodText url headers (Some (AbstractBufferChainBody chainId))
+                            | _ -> None
                         | Some bodyLengthLine ->
                             match tryParseIntInvariant bodyLengthLine with
                             | Some bodyLength when bodyLength >= 0 && index + bodyLength = message.Length ->
-                                Some {
-                                    Url = url
-                                    Method = if String.IsNullOrWhiteSpace methodText then "GET" else methodText
-                                    Headers = headers |> Seq.toList
-                                    Body = Some (message.Substring(index, bodyLength))
-                                }
+                                parsedRequest methodText url headers (Some (AbstractTextBody (message.Substring(index, bodyLength))))
                             | _ -> None
                         | None -> None
                     else None
@@ -689,20 +721,35 @@ let private httpFetch (url: string) : byte[] * string option =
 // Public API
 // =============================================================================
 
-/// Fetch URL with HTTP method, custom headers, and optional body.
-/// Returns (statusCode, responseBodyBytes, contentType). Does not use cache.
-let fetchBytesWithOptions (url: string) (httpMethod: string) (headers: (string*string) list) (body: string option) : int * byte[] * string option =
+let private requestContentType (headers: (string * string) list) =
+    headers
+    |> List.tryFind (fun (k, _) -> k.Equals("Content-Type", StringComparison.OrdinalIgnoreCase))
+    |> Option.map snd
+    |> Option.defaultValue "text/plain"
+
+let private attachRequestBody (request: HttpRequestMessage) (headers: (string * string) list) (body: RequestBody option) : unit =
+    match body with
+    | Some (TextRequestBody text) ->
+        request.Content <- new StringContent(text, Encoding.UTF8, requestContentType headers)
+    | Some (SegmentedRequestBody segments) ->
+        let content = new SegmentedByteArrayContent(segments)
+        let mediaType = requestContentType headers
+        if not (String.IsNullOrWhiteSpace mediaType) then
+            content.Headers.TryAddWithoutValidation("Content-Type", mediaType) |> ignore
+        request.Content <- content
+    | None -> ()
+
+let private createRequestWithBody (url: string) (httpMethod: string) (headers: (string * string) list) (body: RequestBody option) =
     let request = new HttpRequestMessage(new HttpMethod(httpMethod), url)
     addCookieHeader request url
     for (k, v) in headers do
         request.Headers.TryAddWithoutValidation(k, v) |> ignore
-    match body with
-    | Some b ->
-        let ct = headers |> List.tryFind (fun (k,_) -> k.Equals("Content-Type", StringComparison.OrdinalIgnoreCase))
-        let mediaType = ct |> Option.map snd |> Option.defaultValue "text/plain"
-        request.Content <- new StringContent(b, Encoding.UTF8, mediaType)
-    | None -> ()
-    let response = getHttpClient().Send(request)
+    attachRequestBody request headers body
+    request
+
+let private fetchBytesWithRequestBody (url: string) (httpMethod: string) (headers: (string*string) list) (body: RequestBody option) : int * byte[] * string option =
+    use request = createRequestWithBody url httpMethod headers body
+    use response = getHttpClient().Send(request)
     processSetCookieHeaders response url
     let bytes = response.Content.ReadAsByteArrayAsync().Result
     let contentType =
@@ -710,22 +757,13 @@ let fetchBytesWithOptions (url: string) (httpMethod: string) (headers: (string*s
         else Some response.Content.Headers.ContentType.MediaType
     (int response.StatusCode, bytes, contentType)
 
-let fetchByteSegmentsWithOptions (url: string) (httpMethod: string) (headers: (string*string) list) (body: string option) : int * ArraySegment<byte> list * string option =
+let private fetchByteSegmentsWithRequestBody (url: string) (httpMethod: string) (headers: (string*string) list) (body: RequestBody option) : int * ArraySegment<byte> list * string option =
     if httpMethod.Equals("GET", StringComparison.OrdinalIgnoreCase) && List.isEmpty headers && body.IsNone && not (isHttpUrl url) then
         let path = toLocalPath url
         (200, readFileSegments path, None)
     else
-        let request = new HttpRequestMessage(new HttpMethod(httpMethod), url)
-        addCookieHeader request url
-        for (k, v) in headers do
-            request.Headers.TryAddWithoutValidation(k, v) |> ignore
-        match body with
-        | Some b ->
-            let ct = headers |> List.tryFind (fun (k,_) -> k.Equals("Content-Type", StringComparison.OrdinalIgnoreCase))
-            let mediaType = ct |> Option.map snd |> Option.defaultValue "text/plain"
-            request.Content <- new StringContent(b, Encoding.UTF8, mediaType)
-        | None -> ()
-        let response = getHttpClient().Send(request, HttpCompletionOption.ResponseHeadersRead)
+        use request = createRequestWithBody url httpMethod headers body
+        use response = getHttpClient().Send(request, HttpCompletionOption.ResponseHeadersRead)
         processSetCookieHeaders response url
         let contentType =
             if isNull response.Content.Headers.ContentType then None
@@ -733,10 +771,30 @@ let fetchByteSegmentsWithOptions (url: string) (httpMethod: string) (headers: (s
         use stream = response.Content.ReadAsStreamAsync().Result
         (int response.StatusCode, readStreamSegments stream, contentType)
 
+/// Fetch URL with HTTP method, custom headers, and optional body.
+/// Returns (statusCode, responseBodyBytes, contentType). Does not use cache.
+let fetchBytesWithOptions (url: string) (httpMethod: string) (headers: (string*string) list) (body: string option) : int * byte[] * string option =
+    fetchBytesWithRequestBody url httpMethod headers (body |> Option.map TextRequestBody)
+
+let fetchByteSegmentsWithOptions (url: string) (httpMethod: string) (headers: (string*string) list) (body: string option) : int * ArraySegment<byte> list * string option =
+    fetchByteSegmentsWithRequestBody url httpMethod headers (body |> Option.map TextRequestBody)
+
 let fetchByteSegmentsWithAbstractMessage (message: string) : int * ArraySegment<byte> list * string option =
     match tryParseAbstractHttpRequestMessage message with
     | Some request when not (String.IsNullOrWhiteSpace request.Url) ->
-        fetchByteSegmentsWithOptions request.Url request.Method request.Headers request.Body
+        let body, releaseChainId =
+            match request.Body with
+            | None -> None, 0
+            | Some (AbstractTextBody text) -> Some (TextRequestBody text), 0
+            | Some (AbstractBufferChainBody chainId) ->
+                match Browser.SharedMemory.immutableBufferChainSegments chainId with
+                | Some segments -> Some (SegmentedRequestBody segments), chainId
+                | None -> invalidArg "message" "Invalid abstract HTTP request body buffer"
+        try
+            fetchByteSegmentsWithRequestBody request.Url request.Method request.Headers body
+        finally
+            if releaseChainId > 0 then
+                Browser.SharedMemory.releaseImmutableBufferChain releaseChainId |> ignore
     | _ ->
         invalidArg "message" "Invalid abstract HTTP request message"
 

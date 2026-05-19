@@ -428,6 +428,11 @@ let readImmutableBuffer (id: int) : byte[] option =
         Some output
     | false, _ -> None
 
+let immutableBufferSegment (id: int) : ArraySegment<byte> option =
+    match immutableBuffers.TryGetValue(id) with
+    | true, entry -> Some (ArraySegment<byte>(entry.Bytes, entry.Offset, entry.Length))
+    | false, _ -> None
+
 let createImmutableBufferChain (segments: int seq) : int =
     let segmentArray =
         segments
@@ -507,4 +512,18 @@ let readImmutableBufferChain (id: int) : byte[] option =
                 offset <- offset + bytes.Length
             | None -> ()
         Some output
+    | false, _ -> None
+
+let immutableBufferChainSegments (id: int) : ArraySegment<byte> list option =
+    match immutableBufferChains.TryGetValue(id) with
+    | true, entry ->
+        let segments = ResizeArray<ArraySegment<byte>>()
+        let mutable ok = true
+        let mutable index = 0
+        while index < entry.Segments.Length && ok do
+            match immutableBufferSegment entry.Segments.[index] with
+            | Some segment -> segments.Add(segment)
+            | None -> ok <- false
+            index <- index + 1
+        if ok then Some (segments |> Seq.toList) else None
     | false, _ -> None

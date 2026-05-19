@@ -1644,6 +1644,45 @@ let private testFetchAsyncBodySurface () =
         waitForTestReport tab 1102 200
     )
 
+let private testFetchRequestBodyChainSurface () =
+    test "DOM bridge fetch sends immutable-buffer request bodies" (fun () ->
+        resetBrowserTestReports()
+        use server = new App.Sim.SimTests.TestHttpServer()
+        server.AddHandler("/echo", fun ctx ->
+            use reader = new System.IO.StreamReader(ctx.Request.InputStream, ctx.Request.ContentEncoding)
+            let body = reader.ReadToEnd()
+            let contentType = if isNull ctx.Request.ContentType then "" else ctx.Request.ContentType
+            let responseText = ctx.Request.HttpMethod + "|" + body + "|" + contentType
+            let bytes = System.Text.Encoding.UTF8.GetBytes(responseText)
+            ctx.Response.ContentType <- "text/plain; charset=utf-8"
+            ctx.Response.ContentLength64 <- int64 bytes.Length
+            ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
+            ctx.Response.Close())
+        server.Start()
+        let echoUrl = server.BaseUrl + "/echo"
+        let html = ("""<html><body><script>
+        try {
+        var bodyStep = 'start';
+        var body = 'payload-' + String.fromCharCode(0x03c0) + '-' + String.fromCharCode(0xd83d, 0xde00);
+        bodyStep = 'before-fetch';
+        fetch('__ECHO_URL__', { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: body }).then(function(resp) {
+          bodyStep = 'response';
+          return resp.text();
+        }).then(function(text) {
+          var passed = text.indexOf('POST|' + body + '|') === 0 && text.indexOf('text/plain') >= 0;
+          __browserTestReport(1105, passed, 'step=' + bodyStep + ' text=' + text);
+        }, function(err) {
+          __browserTestReport(1105, false, 'step=' + bodyStep + ' error=' + err);
+        });
+        } catch (e) {
+          __browserTestReport(1105, false, 'step=' + bodyStep + ' error=' + (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>""").Replace("__ECHO_URL__", echoUrl)
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/fetch-post" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1105 200
+    )
+
 let private testXhrAsyncSurface () =
     test "DOM bridge XMLHttpRequest loads response text and events" (fun () ->
         resetBrowserTestReports()
@@ -2749,6 +2788,7 @@ let runNetworkRequestResponseSurfaceOnly () =
     printfn "================================"
     testResponseConsumptionAndCloneSurface()
     testFetchAsyncBodySurface()
+    testFetchRequestBodyChainSurface()
     testXhrAsyncSurface()
     testNetworkRequestResponseSurfaceOnly()
     testWebSocketPrimitiveSurfaceOnly()
@@ -3023,6 +3063,7 @@ let runDomBridgeSurfaceOnly () =
     testMediaSourceBlobVideoAttachOnly()
     testResponseConsumptionAndCloneSurface()
     testFetchAsyncBodySurface()
+    testFetchRequestBodyChainSurface()
     testXhrAsyncSurface()
     testNetworkRequestResponseSurfaceOnly()
     testPromiseUnhandledRejectionSurfaceOnly()
