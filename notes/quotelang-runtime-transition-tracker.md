@@ -46,7 +46,9 @@ should shrink as call sites disappear.
       QuoteLang/JIT-owned; the old Promise implementation that remains in this
       file is legacy/quarantine path only. Convert remaining surfaces to
       QuoteLang/JIT builtins or JIT-owned queued jobs; do not replace one
-      managed wrapper with another.
+      managed wrapper with another. The overwritten managed Map/Set/WeakMap/
+      WeakSet bootstrap surface has been removed; collections are published by
+      `Js.QuoteLang.CollectionRuntime`.
 - [ ] **Managed-to-JIT re-entry.**
       `Compile.invokeFnApplyManaged` remains the banned dispatch mechanism.
       QuoteLang Promise `then`/`catch` handler dispatch now queues and drains
