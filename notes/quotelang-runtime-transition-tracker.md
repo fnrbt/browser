@@ -40,8 +40,8 @@ should shrink as call sites disappear.
       `Function.prototype.bind` probe both pass strict mode. Also fixed the
       x64 `leaRegSib` encoder so RBP/R13 SIB bases use the required disp0 form.
 - [ ] **`ObjectDef` managed method surface.**
-      Remaining managed callbacks include console/performance and several
-      primitive/string/regex/number helpers. Modern Promise construction,
+      Remaining managed callbacks include console/performance plus primitive,
+      Date, Math, and legacy browser helpers. Modern Promise construction,
       reactions, handler throws, and unhandled-rejection dispatch are now
       QuoteLang/JIT-owned; the old Promise implementation that remains in this
       file is legacy/quarantine path only. Convert remaining surfaces to
@@ -126,6 +126,11 @@ Strict-mode verification gates:
       non-IC path, and default global binding reads use the same hash path, so
       managed name-table heap strings are not consulted for String runtime
       dispatch or ordinary global reads.
+- [x] `Number`, `Number.isNaN/isFinite/isInteger/isSafeInteger`,
+      `Number.prototype.toString/toLocaleString/toFixed/valueOf`, and global
+      `parseFloat`/`parseInt`/`isNaN`/`isFinite` are installed from GC-mode
+      QuoteLang (`Js.QuoteLang.NumberRuntime`) over opaque numeric helpers and
+      strict v4 coverage.
 - [x] Spread call/argument-array construction uses JIT-owned helpers:
       JsIR lowering builds the temporary array with internal builtins,
       `array_spread_append` is a QuoteLang/JIT builtin, and the old
@@ -230,6 +235,14 @@ Strict-mode verification gates:
 - [x] Move the reachable `RegExp` constructor/prototype surface into GC-mode
       QuoteLang, leaving only the raw regex VM builtins below the JS-visible
       boundary.
+- [x] Move the reachable `Number` constructor, Number static/prototype
+      methods, and global numeric parse/check helpers into GC-mode QuoteLang,
+      and route `JsHeap.numberFromFloat64Bits` through the JIT numeric
+      constructor so integer results stay as primitive SMIs instead of forced
+      heap-number allocations.
+- [ ] Fix the strict Baseline V4 heap-number stringification crash
+      (`'' + 3.5`); the modern Number migration avoids introducing managed
+      wrappers for it, but the JIT `num_to_str` path still needs hardening.
 - [x] Remove the opt-in `JS_OBJECTDEF_ERGONOMIC`/`JS_OBJECTDEF_NATIVE`
       prototype experiments that installed managed/raw test methods such as
       `pushNative2` and `pushNativeQ` onto Object/Array prototypes.
