@@ -18,7 +18,7 @@ This is a broad burn-down index, not a proof that every hit is equally unsafe. A
 | managed JS object allocation | 179 | 1 | Managed code allocating JS heap objects. |
 | managed callback registration | 199 | 4 | Managed callbacks exposed to JIT/runtime. |
 | legacy bc builtin references | 31 | 1 | Legacy browser-call helper names in runtime-visible source. |
-| managed microtask enqueue | 1 | 1 | Managed code pushing JS callbacks into the microtask queue. |
+| managed microtask enqueue | 0 | 0 | Managed code pushing JS callbacks into the microtask queue. |
 
 ## managed-to-JIT re-entry
 
@@ -91,14 +91,6 @@ Top files:
 Examples:
 
 ```text
-app/src/Sim/DomFixtureTests.fs:161:        Js.Program.runPageScriptForEffectsNoManagedRepair script
-app/src/Sim/ChromeTests.fs:664:            Js.Program.runPageScriptForEffectsNoManagedRepair """
-app/src/Sim/JsRuntimeTests.fs:32:        let result = Js.Program.runPageScript code
-app/src/Sim/JsRuntimeTests.fs:141:        Js.Program.runPageScript code |> ignore
-app/src/Sim/JsRuntimeTests.fs:165:        Js.Program.runPageScript code |> ignore
-app/src/Sim/JsRuntimeTests.fs:186:        Js.Program.runPageScript """
-app/src/Sim/JsRuntimeTests.fs:201:        Js.Program.runPageScript """
-app/src/Sim/JsRuntimeTests.fs:237:        Js.Program.runPageScript "var x = new __RuntimeCtorProbe('ok'); globalThis.__runtimeCtorProbeResult = typeof __RuntimeCtorProbe + '|' + String(x.value) + '|' + String(x instanceof __RuntimeCtorProbe) + '|' + String(__RuntimeCtorProbe.prototype.constructor === __RuntimeCtorProbe);" |> ignore
 js/Program.fs:612:let private runPageScriptCore (syncManagedCoreGlobals: bool) (code: string) : JsValue =
 js/Program.fs:619:        eprintfn "[runPageScript] compile-start len=%d" code.Length
 js/Program.fs:639:        eprintfn "[runPageScript] compile-done len=%d elapsed=%dms" code.Length ms
@@ -115,6 +107,14 @@ js/Program.fs:680:        eprintfn "[runPageScript/effects] exec-start len=%d el
 js/Program.fs:684:        eprintfn "[runPageScript/effects] exec-done len=%d elapsed=%dms" code.Length ms))
 js/Program.fs:689:let private runBridgePreludeCore (sections: string list) : JsValue =
 js/Program.fs:696:            runPageScript """
+js/Program.fs:806:            runPageScript """
+js/Program.fs:823:let runBridgePrelude (sections: string list) : JsValue =
+js/Program.fs:824:    withSerializedJsExecution (fun () -> runBridgePreludeCore sections)
+app/src/BrowserApp.fs:2766:                        let probeVal = Js.Program.runPageScript jsAsyncProbe
+app/src/BrowserApp.fs:2811:                            let probeVal = Js.Program.runPageScript src
+app/src/Sim/DomFixtureTests.fs:161:        Js.Program.runPageScriptForEffectsNoManagedRepair script
+js/Runtime/ObjectDef.fs:1278:let defineMethodValueFromSource (jit: Js.Asm.Jit.JitCompiler) (source: string) =
+js/Runtime/ObjectDef.fs:1314:let defineMethodPropertyFromSource
 ```
 
 ## legacy heap/property/global access
@@ -328,14 +328,14 @@ app/src/BrowserDomBridge.fs:11060:  document.getElementsByClassName = function(n
 
 ## managed microtask enqueue
 
-Matches: `1` across `1` files.
+Matches: `0` across `0` files.
 
 Top files:
 
-- `js/Runtime/ObjectDef.fs`: 1
+- none
 
 Examples:
 
 ```text
-js/Runtime/ObjectDef.fs:2339:let enqueueMicrotaskViaBuiltin (jit: Js.Asm.Jit.JitCompiler) (callbackBits: int64) : unit =
+(no matches)
 ```

@@ -80,7 +80,9 @@ should shrink as call sites disappear.
       scaffold. The old `defineMethodValueFromSource` adapter for the
       JavaScript-snippet Promise unhandled-rejection queue has also been
       deleted; unhandled rejection event delivery is owned by
-      `BrowserPromiseRuntime`.
+      `BrowserPromiseRuntime`. The dead managed `enqueueMicrotaskViaBuiltin`
+      helper has been removed after the last managed thenable wrapper user was
+      deleted.
 - [ ] **Managed-to-JIT re-entry.**
       `Compile.invokeFnApplyManaged` remains the banned dispatch mechanism.
       QuoteLang Promise `then`/`catch` handler dispatch now queues and drains
