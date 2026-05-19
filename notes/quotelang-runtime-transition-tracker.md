@@ -41,7 +41,7 @@ should shrink as call sites disappear.
       x64 `leaRegSib` encoder so RBP/R13 SIB bases use the required disp0 form.
 - [ ] **`ObjectDef` managed method surface.**
       Remaining managed callbacks include console/performance plus primitive,
-      Date, Math, and legacy browser helpers. Modern Promise construction,
+      Date, and legacy browser helpers. Modern Promise construction,
       reactions, handler throws, and unhandled-rejection dispatch are now
       QuoteLang/JIT-owned; the old Promise implementation that remains in this
       file is legacy/quarantine path only. Convert remaining surfaces to
@@ -131,6 +131,9 @@ Strict-mode verification gates:
       `parseFloat`/`parseInt`/`isNaN`/`isFinite` are installed from GC-mode
       QuoteLang (`Js.QuoteLang.NumberRuntime`) over opaque numeric helpers and
       strict v4 coverage.
+- [x] `Math` constants and methods are installed from GC-mode QuoteLang
+      (`Js.QuoteLang.MathRuntime`) over opaque numeric helpers/JIT intrinsics,
+      with no JS-visible managed callbacks and strict v4 coverage.
 - [x] Spread call/argument-array construction uses JIT-owned helpers:
       JsIR lowering builds the temporary array with internal builtins,
       `array_spread_append` is a QuoteLang/JIT builtin, and the old
@@ -240,9 +243,16 @@ Strict-mode verification gates:
       and route `JsHeap.numberFromFloat64Bits` through the JIT numeric
       constructor so integer results stay as primitive SMIs instead of forced
       heap-number allocations.
+- [x] Move the reachable `Math` object surface into GC-mode QuoteLang so
+      constants and method dispatch are ordinary JIT-owned heap properties,
+      while low-level numeric helpers stay behind opaque `JsHeap`/`Float`
+      markers.
 - [ ] Fix the strict Baseline V4 heap-number stringification crash
       (`'' + 3.5`); the modern Number migration avoids introducing managed
       wrappers for it, but the JIT `num_to_str` path still needs hardening.
+- [ ] Fix strict Baseline V4 heap-number relational comparison for fractional
+      values (`let r = Math.random(); r < 1` currently reports false even when
+      `Math.floor(r) === 0`).
 - [x] Remove the opt-in `JS_OBJECTDEF_ERGONOMIC`/`JS_OBJECTDEF_NATIVE`
       prototype experiments that installed managed/raw test methods such as
       `pushNative2` and `pushNativeQ` onto Object/Array prototypes.
