@@ -1214,15 +1214,9 @@ type WsConnection = {
     CancelSource: System.Threading.CancellationTokenSource
 }
 
-type private PendingWsConnect = {
-    Url: System.Text.StringBuilder
-    Protocols: System.Text.StringBuilder
-}
-
 let mutable private wsConnections = System.Collections.Generic.Dictionary<int, WsConnection>()
 let mutable private wsEvents = System.Collections.Concurrent.ConcurrentQueue<int * WsEventKind>()
 let mutable private nextWsId = 1
-let mutable private pendingWsConnects = System.Collections.Generic.Dictionary<int, PendingWsConnect>()
 
 let private enqueueWsEvent id kind =
     wsEvents.Enqueue((id, kind))
@@ -1249,60 +1243,34 @@ let private releaseWsEventBufferFromPayload (payload: byte[]) : unit =
         let chainId = System.Runtime.InteropServices.MemoryMarshal.Read<int>(System.ReadOnlySpan(payload, 16, 4))
         if chainId > 0 then Browser.SharedMemory.releaseImmutableBufferChain chainId |> ignore
 
-let private wsBeginFromPrimitives (id: int) : int =
-    if id <= 0 then 0
+let private tryReadUtf8Chain (chainId: int) : string option =
+    if chainId <= 0 then Some ""
     else
+        Browser.SharedMemory.readImmutableBufferChain chainId
+        |> Option.map System.Text.Encoding.UTF8.GetString
+
+let private releaseChainIfPresent (chainId: int) : unit =
+    if chainId > 0 then Browser.SharedMemory.releaseImmutableBufferChain chainId |> ignore
+
+let private startWebSocketConnectionFromChains (id: int) (urlChainId: int) (protocolsChainId: int) : int =
+    match tryReadUtf8Chain urlChainId, tryReadUtf8Chain protocolsChainId with
+    | Some url, Some protocols when id > 0 && urlChainId > 0 && not (System.String.IsNullOrWhiteSpace(url)) ->
+        releaseChainIfPresent urlChainId
+        releaseChainIfPresent protocolsChainId
         if id >= nextWsId then
             nextWsId <- id + 1
-        pendingWsConnects.[id] <- {
-            Url = System.Text.StringBuilder()
-            Protocols = System.Text.StringBuilder()
-        }
-        1
-
-let private ensureWsPendingConnect (id: int) : PendingWsConnect option =
-    if id <= 0 then None
-    else
-        match pendingWsConnects.TryGetValue(id) with
-        | true, pending -> Some pending
-        | false, _ ->
-            if id >= nextWsId then
-                nextWsId <- id + 1
-            let pending = {
-                Url = System.Text.StringBuilder()
-                Protocols = System.Text.StringBuilder()
-            }
-            pendingWsConnects.[id] <- pending
-            Some pending
-
-let private appendWsConnectCodeUnit (select: PendingWsConnect -> System.Text.StringBuilder) (id: int) (codeUnit: int) : unit =
-    if System.Environment.GetEnvironmentVariable("JS_TRACE_WS_PRIMITIVES") = "1" then
-        eprintfn "[ws-primitive] append id=%d codeUnit=%d" id codeUnit
-    match ensureWsPendingConnect id with
-    | Some pending when codeUnit >= 0 && codeUnit <= 0xFFFF ->
-        select pending |> fun builder -> builder.Append(char codeUnit) |> ignore
-    | _ -> ()
-
-let private startWebSocketConnectionFromPrimitives (id: int) : int =
-    match pendingWsConnects.TryGetValue(id) with
-    | false, _ -> 0
-    | true, pending ->
-        pendingWsConnects.Remove(id) |> ignore
-        let url = pending.Url.ToString()
-        let protocols = pending.Protocols.ToString()
         if System.Environment.GetEnvironmentVariable("JS_TRACE_WS_PRIMITIVES") = "1" then
             eprintfn "[ws-primitive] connect id=%d urlLen=%d protocols=%s url=%s" id url.Length protocols url
-        if id <= 0 || System.String.IsNullOrWhiteSpace(url) then 0
-        else
-            let cts = new System.Threading.CancellationTokenSource()
-            let ws = new System.Net.WebSockets.ClientWebSocket()
-            if protocols <> "" then
-                for p in protocols.Split(',') do
-                    let p = p.Trim()
-                    if p <> "" then ws.Options.AddSubProtocol(p)
-            let conn = { Socket = ws; Url = url; CancelSource = cts }
-            wsConnections.[id] <- conn
-            System.Threading.Tasks.Task.Run(fun () ->
+        let cts = new System.Threading.CancellationTokenSource()
+        let ws = new System.Net.WebSockets.ClientWebSocket()
+        if protocols <> "" then
+            for p in protocols.Split(',') do
+                let p = p.Trim()
+                if p <> "" then ws.Options.AddSubProtocol(p)
+        let conn = { Socket = ws; Url = url; CancelSource = cts }
+        wsConnections.[id] <- conn
+        let receiveWork =
+            System.Func<System.Threading.Tasks.Task<unit>>(fun () ->
                 task {
                     let enqueueErrorClose (message: string) =
                         enqueueWsEvent id (WsError(createWsChainFromString message))
@@ -1343,8 +1311,6 @@ let private startWebSocketConnectionFromPrimitives (id: int) : int =
                                 segments.Clear()
                                 enqueueErrorClose ex.Message
                                 running <- false
-                        wsConnections.Remove(id) |> ignore
-                        try ws.Dispose() with _ -> ()
                     with
                     | :? System.Threading.Tasks.TaskCanceledException ->
                         wsConnections.Remove(id) |> ignore
@@ -1356,8 +1322,12 @@ let private startWebSocketConnectionFromPrimitives (id: int) : int =
                         enqueueErrorClose ex.Message
                         wsConnections.Remove(id) |> ignore
                         try ws.Dispose() with _ -> ()
-                } |> ignore) |> ignore
-            1
+                    wsConnections.Remove(id) |> ignore
+                    try ws.Dispose() with _ -> ()
+                })
+        let _ = System.Threading.Tasks.Task.Run<unit>(receiveWork)
+        1
+    | _ -> 0
 
 let private sendWsChainFromPrimitives (id: int) (opcode: int) (chainId: int) : int =
     match wsConnections.TryGetValue(id), Browser.SharedMemory.immutableBufferChainSegments chainId with
@@ -6211,20 +6181,9 @@ let private installPageBootstrapApiSurfaces (jit: Js.Asm.Jit.JitCompiler) : unit
 let private installWebSocketRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
     try
         registerSharedBufferPrimitiveBuiltins jit
-        Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_ws_begin"
-            (Js.Compile.Compile.DomUnaryDelegate(fun wsId ->
-                int64 (wsBeginFromPrimitives (int wsId))))
-        Js.Compile.Compile.registerManagedPrimitiveSmiArgUnitBuiltin2 jit "browser_ws_url_code_unit"
-            (Js.Compile.Compile.DomBinaryDelegate(fun wsId codeUnit ->
-                appendWsConnectCodeUnit (fun pending -> pending.Url) (int wsId) (int codeUnit)
-                0L))
-        Js.Compile.Compile.registerManagedPrimitiveSmiArgUnitBuiltin2 jit "browser_ws_protocol_code_unit"
-            (Js.Compile.Compile.DomBinaryDelegate(fun wsId codeUnit ->
-                appendWsConnectCodeUnit (fun pending -> pending.Protocols) (int wsId) (int codeUnit)
-                0L))
-        Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_ws_connect"
-            (Js.Compile.Compile.DomUnaryDelegate(fun wsId ->
-                int64 (startWebSocketConnectionFromPrimitives (int wsId))))
+        Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin3 jit "browser_ws_connect_chains"
+            (Js.Compile.Compile.DomTernaryDelegate(fun wsId urlChainId protocolsChainId ->
+                int64 (startWebSocketConnectionFromChains (int wsId) (int urlChainId) (int protocolsChainId))))
         Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin3 jit "browser_ws_send_chain"
             (Js.Compile.Compile.DomTernaryDelegate(fun wsId opcode chainId ->
                 int64 (sendWsChainFromPrimitives (int wsId) (int opcode) (int chainId))))
@@ -6392,7 +6351,6 @@ let resetWebSockets () =
         releaseWsEventBuffers kind
     wsConnections.Clear()
     wsEvents <- System.Collections.Concurrent.ConcurrentQueue<int * WsEventKind>()
-    pendingWsConnects.Clear()
     nextWsId <- 1
 
 let hasPendingWebSocketEvents () = not wsEvents.IsEmpty

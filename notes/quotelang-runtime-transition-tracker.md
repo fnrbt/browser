@@ -385,6 +385,9 @@ Strict-mode verification gates:
       buffer-chain handle to the managed HTTP layer.
 - [x] WebSocket events deliver primitive socket/message handles only.
 - [x] WebSocket JS events/callbacks are constructed and dispatched in QuoteLang/JIT code.
+- [x] WebSocket connect URL/protocol text uses immutable buffer-chain handles
+      from the shared HostBuffer builder; the old WebSocket-specific
+      per-code-unit connect primitives are removed.
 - [x] WebSocket outbound text/binary sends build immutable buffer-chain handles
       from QuoteLang via the shared HostBuffer builder; managed sends the
       segments asynchronously and releases ownership after send.
