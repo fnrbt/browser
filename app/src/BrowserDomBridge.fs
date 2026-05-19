@@ -8381,32 +8381,20 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
         let mutable ensureWrappedElementAttributeMethodsForWrap : int64 -> int -> unit = fun _ _ -> ()
         let hostElementAccessorCache = System.Collections.Generic.Dictionary<string, int64>()
 
-        let makeResolvedThenable (jit: Js.Asm.Jit.JitCompiler) (valueBits: int64) =
+        let makeResolvedPromise (jit: Js.Asm.Jit.JitCompiler) (valueBits: int64) =
             let normalize bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
             let undefinedBits = int64 Js.Value.Tagged.jsUndefined
             let nullBits = int64 Js.Value.Tagged.jsNull
-            let isFunctionBits bits =
-                let bits = normalize bits
-                bits <> 0L
-                && bits <> undefinedBits
-                && bits <> nullBits
-                && (try Js.Value.Tagged.JsValue.FromBits(int32 bits).IsFunction with _ -> false)
-            let thenableBits = int64 (Js.Compile.BridgeClass.createObject 4) |> normalize
-            let thenBits =
-                Js.Runtime.ObjectDef.defineMethodValue jit "ResolvedThenable.then" (fun _ args ->
-                    let onFulfilledBits =
-                        if args.Length > 0 then normalize args[0]
-                        else undefinedBits
-                    if isFunctionBits onFulfilledBits then
-                        let jobBits =
-                            Js.Runtime.ObjectDef.defineMethodValue jit "ResolvedThenable.fulfilledJob" (fun _ _ ->
-                                ignore (Js.Runtime.ObjectDef.invokeMethod jit onFulfilledBits undefinedBits [| valueBits |])
-                                undefinedBits)
-                        Js.Runtime.ObjectDef.enqueueMicrotaskViaBuiltin jit jobBits
-                    thenableBits)
-                |> normalize
-            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thenableBits "then" thenBits)
-            thenableBits
+            let promiseBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Promise" |> normalize
+            if promiseBits = 0L || promiseBits = undefinedBits || promiseBits = nullBits then
+                undefinedBits
+            else
+                let resolveBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty promiseBits "resolve" |> normalize
+                if resolveBits = 0L || resolveBits = undefinedBits || resolveBits = nullBits then
+                    undefinedBits
+                else
+                    Js.Runtime.ObjectDef.invokeMethod jit resolveBits promiseBits [| valueBits |]
+                    |> normalize
 
         let ensureWrapperOwnDomMethods (objBits: int64) (handle: int) =
             match handles.TryGetNode(handle) with
@@ -8947,7 +8935,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                         let evBits = Js.Runtime.ObjectDef.invokeMethod jit eventCtorBits (int64 Js.Value.Tagged.jsUndefined) [| nameBits |] |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                         ignore (Js.Runtime.ObjectDef.invokeMethod jit dispatchBits thisBits [| evBits |])
                 ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bits "load" (Js.Runtime.ObjectDef.defineMethodValue jit "HTMLMediaElement.wrapper.load" (fun thisBits _ -> dispatchMediaEvent "loadstart" thisBits; int64 Js.Value.Tagged.jsUndefined)))
-                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bits "play" (Js.Runtime.ObjectDef.defineMethodValue jit "HTMLMediaElement.wrapper.play" (fun thisBits _ -> dispatchMediaEvent "play" thisBits; makeResolvedThenable jit (int64 Js.Value.Tagged.jsUndefined))))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bits "play" (Js.Runtime.ObjectDef.defineMethodValue jit "HTMLMediaElement.wrapper.play" (fun thisBits _ -> dispatchMediaEvent "play" thisBits; makeResolvedPromise jit (int64 Js.Value.Tagged.jsUndefined))))
                 ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bits "pause" (Js.Runtime.ObjectDef.defineMethodValue jit "HTMLMediaElement.wrapper.pause" (fun thisBits _ -> dispatchMediaEvent "pause" thisBits; int64 Js.Value.Tagged.jsUndefined)))
                 ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bits "canPlayType" (Js.Runtime.ObjectDef.defineMethodValue jit "HTMLMediaElement.wrapper.canPlayType" (fun _ args ->
                     let mediaType = if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0])) else ""
@@ -9440,7 +9428,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                         let evBits = Js.Runtime.ObjectDef.invokeMethod jit eventCtorBits (int64 Js.Value.Tagged.jsUndefined) [| nameBits |] |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                         ignore (Js.Runtime.ObjectDef.invokeMethod jit dispatchBits (int64 Js.Value.Tagged.jsUndefined) [| thisBits; evBits |])
                 ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bits "load" (Js.Runtime.ObjectDef.defineMethodValue jit "HTMLMediaElement.created.load" (fun thisBits _ -> dispatchMediaEvent "loadstart" thisBits; int64 Js.Value.Tagged.jsUndefined)))
-                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bits "play" (Js.Runtime.ObjectDef.defineMethodValue jit "HTMLMediaElement.created.play" (fun thisBits _ -> dispatchMediaEvent "play" thisBits; makeResolvedThenable jit (int64 Js.Value.Tagged.jsUndefined))))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bits "play" (Js.Runtime.ObjectDef.defineMethodValue jit "HTMLMediaElement.created.play" (fun thisBits _ -> dispatchMediaEvent "play" thisBits; makeResolvedPromise jit (int64 Js.Value.Tagged.jsUndefined))))
                 ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bits "pause" (Js.Runtime.ObjectDef.defineMethodValue jit "HTMLMediaElement.created.pause" (fun thisBits _ -> dispatchMediaEvent "pause" thisBits; int64 Js.Value.Tagged.jsUndefined)))
                 ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bits "canPlayType" (Js.Runtime.ObjectDef.defineMethodValue jit "HTMLMediaElement.created.canPlayType" (fun _ args ->
                     let mediaType = if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0])) else ""
@@ -15335,7 +15323,7 @@ try {
                             ignore (invokeMediaHost "open" [| int64 (Js.Value.Tagged.mkSmi handle); permanentStringBits src |])
                         ignore (invokeMediaHost "play" [| int64 (Js.Value.Tagged.mkSmi handle) |])
                         dispatchMediaEvent thisBits "play"
-                        makeResolvedThenable jit (int64 Js.Value.Tagged.jsUndefined))
+                        promiseResolveBits (int64 Js.Value.Tagged.jsUndefined))
                     installMethod "HTMLMediaElement" mediaProtoBits "pause" (fun thisBits _args ->
                         ignore (invokeMediaHost "pause" [| int64 (Js.Value.Tagged.mkSmi (nodeHandleOf thisBits)) |])
                         dispatchMediaEvent thisBits "pause"

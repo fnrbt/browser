@@ -424,3 +424,6 @@ Strict-mode verification gates:
 - [ ] Delete or shrink `ObjectDef` managed mutation helpers.
 - [ ] Remove source-method compilation from runtime bootstrapping.
 - [ ] Remove JS-value wrappers from managed callback surfaces.
+      Legacy media `play()` no longer fabricates a bespoke managed thenable;
+      it uses the real Promise surface while the remaining media
+      methods/accessors stay quarantined for the DOM media port.
