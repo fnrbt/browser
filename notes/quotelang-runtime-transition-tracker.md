@@ -74,7 +74,10 @@ should shrink as call sites disappear.
       GC-mode QuoteLang. Dead managed installer factories for
       `Object.setPrototypeOf`, `Object.create`, and `Object.defineProperties`
       have been removed; the legacy reference path keeps only the lower-level
-      helper functions it still calls.
+      helper functions it still calls. The unused `ObjectDef` wrapper DSL
+      (`JsVal`/`JsArgs`/`JsReceiver`/`JsArrayHandle` plus managed/source method
+      definer entry points) has been removed from the prototype registration
+      scaffold.
 - [ ] **Managed-to-JIT re-entry.**
       `Compile.invokeFnApplyManaged` remains the banned dispatch mechanism.
       QuoteLang Promise `then`/`catch` handler dispatch now queues and drains
