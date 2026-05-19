@@ -41,6 +41,43 @@ let private testPageScript (name: string) (code: string) (expected: string) =
         results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
         printfn "ERROR: %s" ex.Message
 
+let private testStrictBaselineV4 (name: string) (code: string) (expected: string) =
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    let keys =
+        [| "JS_MANAGED_BOUNDARY_STRICT"
+           "JS_BASELINE_V4"
+           "JS_BASELINE_USE_JSIR"
+           "JS_BASELINE_V4_FAIL_UNSUPPORTED"
+           "JS_BASELINE_V3" |]
+    let saved = keys |> Array.map (fun k -> k, System.Environment.GetEnvironmentVariable k)
+    let prevBaseline = Js.Compile.Compile.useBaselineJIT
+    try
+        try
+            System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_USE_JSIR", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V3", null)
+            Js.Compile.Compile.useBaselineJIT <- true
+            Js.Program.resetEngineForTesting()
+            let result = Js.Program.run code
+            let resultStr = Js.Runtime.LegacyManagedRuntime.valueToString result
+            if resultStr = expected then
+                results <- results @ [{ Name = name; Passed = true; Message = "" }]
+                printfn "PASS"
+            else
+                results <- results @ [{ Name = name; Passed = false; Message = sprintf "expected %s, got %s" expected resultStr }]
+                printfn "FAIL: expected %s, got %s" expected resultStr
+        with ex ->
+            results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+            printfn "ERROR: %s" ex.Message
+    finally
+        for (key, value) in saved do
+            System.Environment.SetEnvironmentVariable(key, value)
+        Js.Compile.Compile.useBaselineJIT <- prevBaseline
+        Js.Program.resetEngineForTesting()
+
 
 let private testGlobalAfterRun (name: string) (code: string) (globalName: string) (expected: string) =
     printf "  %-50s " name
@@ -1002,6 +1039,21 @@ let runAll () =
             "99"
         Js.Compile.Compile.useBaselineJIT <- prevBaseline
         System.Environment.SetEnvironmentVariable("JS_BASELINE_V3", prevBaselineV3)
+
+    printfn ""
+    printfn "--- Strict v4 object descriptor builtins ---"
+
+    testStrictBaselineV4 "strict v4 defineProperty data descriptors"
+        "var v = {}; Object.defineProperty(v, 'x', { value: 5 }); var dx = Object.getOwnPropertyDescriptor(v, 'x'); var o = { a: 1, b: 2 }; Object.defineProperty(o, 'hidden', { value: 5, enumerable: false, writable: true, configurable: true }); Object.defineProperty(o, 'a', { enumerable: false }); var keys = Object.keys(o); var dh = Object.getOwnPropertyDescriptor(o, 'hidden'); var da = Object.getOwnPropertyDescriptor(o, 'a'); v.x + ':' + Object.keys(v).length + ':' + dx.enumerable + ':' + dx.writable + ':' + dx.configurable + '|' + o.hidden + ':' + keys.length + ':' + keys[0] + ':' + dh.enumerable + ':' + dh.writable + ':' + dh.configurable + ':' + da.enumerable + ':' + da.writable + ':' + da.configurable + ':' + o.a + ':' + o.b"
+        "5:0:false:false:false|5:1:b:false:true:true:false:true:true:1:2"
+
+    testStrictBaselineV4 "strict v4 Reflect.defineProperty descriptors"
+        "var o = {}; var ok = Reflect.defineProperty(o, 'x', { value: 5 }); var d = Object.getOwnPropertyDescriptor(o, 'x'); ok + ':' + o.x + ':' + Object.keys(o).length + ':' + d.enumerable + ':' + d.writable + ':' + d.configurable"
+        "true:5:0:false:false:false"
+
+    testStrictBaselineV4 "strict v4 assign skips non-enumerables"
+        "var target = { a: 1 }; var source1 = { b: 2 }; var source2 = { a: 3, c: 4 }; Reflect.defineProperty(source2, 'hidden', { value: 5, enumerable: false, writable: true, configurable: true }); var result = Object.assign(target, source1, source2, null, undefined); var keys = Object.keys(source2); var desc = Object.getOwnPropertyDescriptor(source2, 'hidden'); (result === target) + ':' + target.a + ':' + target.b + ':' + target.c + ':' + target.hidden + ':' + keys.length + ':' + keys[0] + ':' + keys[1] + ':' + desc.enumerable + ':' + desc.writable + ':' + desc.configurable"
+        "true:3:2:4:undefined:2:a:c:false:true:true"
 
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length
