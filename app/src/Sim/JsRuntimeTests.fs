@@ -1109,6 +1109,10 @@ let runAll () =
         "var m = /(\\d+)-(\\d+)/.exec('2024-01'); var re = /a/g; var one = re.exec('ba'); var afterOne = re.lastIndex; var two = re.exec('ba'); m[2] + ':' + /a/i.test('A') + ':' + /a/i.source + ':' + /a/i.flags + ':' + /a/i.toString() + ':' + one[0] + ':' + afterOne + ':' + (two === null) + ':' + re.lastIndex"
         "01:true:a:i:/a/i:a:2:true:0"
 
+    testStrictBaselineV4 "strict v4 String regex methods stay jit-owned"
+        "var m = 'hello 123'.match(/(\\d+)/); var g = 'aaa'.match(/a/g); var s = 'hello world'.search(/world/); var r = 'hello world'.replace(/o/g, '0'); var c = 'abc123def'.replace(/(\\d+)/, function(x, y, i, whole) { return y + ':' + i + ':' + whole.length; }); var p = 'a1b2c'.split(/([0-9])/).join(','); m[1] + ':' + g.length + ':' + s + ':' + r + ':' + c + ':' + p"
+        "123:3:6:hell0 w0rld:abc123:3:9def:a,1,b,2,c"
+
     testStrictBaselineV4 "strict v4 core prototype methods"
         "Object.prototype.toString.call(undefined) + '|' + Object.prototype.toString.call(null) + '|' + Object.prototype.toString.call([1]) + '|' + Object.prototype.toString.call(function(){}) + '|' + Object.prototype.toString.call('x') + '|' + Object.prototype.toString.call(3) + '|' + Object.prototype.toString.call(true) + '|' + Object.prototype.toString.call({}) + '|' + Boolean.prototype.toString.call(false) + ':' + Boolean.prototype.valueOf.call(true)"
         "[object Undefined]|[object Null]|[object Array]|[object Function]|[object String]|[object Number]|[object Boolean]|[object Object]|false:true"

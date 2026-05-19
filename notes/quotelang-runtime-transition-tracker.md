@@ -119,12 +119,13 @@ Strict-mode verification gates:
       quarantine only.
 - [x] `String.prototype.at/charAt/charCodeAt/codePointAt/substring/slice/
       substr/indexOf/lastIndexOf/startsWith/endsWith/includes/toUpperCase/
-      toLowerCase/trim/trimStart/trimEnd/concat/repeat/padStart/padEnd` are
-      installed from GC-mode QuoteLang (`Js.QuoteLang.StringRuntime`) using
-      opaque `JsHeap` helpers. Baseline V4 direct named reads now use a
-      primitive property-hash lookup for the non-IC path, and default global
-      binding reads use the same hash path, so managed name-table heap strings
-      are not consulted for String runtime dispatch or ordinary global reads.
+      toLowerCase/trim/trimStart/trimEnd/replace/match/search/split/concat/
+      repeat/padStart/padEnd` are installed from GC-mode QuoteLang
+      (`Js.QuoteLang.StringRuntime`) using opaque `JsHeap` helpers. Baseline
+      V4 direct named reads now use a primitive property-hash lookup for the
+      non-IC path, and default global binding reads use the same hash path, so
+      managed name-table heap strings are not consulted for String runtime
+      dispatch or ordinary global reads.
 - [x] Spread call/argument-array construction uses JIT-owned helpers:
       JsIR lowering builds the temporary array with internal builtins,
       `array_spread_append` is a QuoteLang/JIT builtin, and the old
@@ -221,6 +222,9 @@ Strict-mode verification gates:
       opaque `JsHeap` string helpers, and fix Baseline V4 direct named reads so
       string literal method calls and default global binding reads do not depend
       on managed-owned name strings.
+- [x] Move `String.prototype.replace/match/search/split` into GC-mode
+      QuoteLang over the native regex VM builtins, including callback
+      replacement and regex capture split coverage in strict mode.
 - [x] Move the lowered `for...of` helper into GC-mode QuoteLang, so iterator
       calls and materialization happen on the JIT side.
 - [x] Move the reachable `RegExp` constructor/prototype surface into GC-mode
