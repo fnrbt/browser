@@ -1101,6 +1101,10 @@ let runAll () =
         "var a = Object(); a.x = 5; var b = { y: 7 }; var c = Object(b); var d = new Object(); d.z = 9; a.x + ':' + (c === b) + ':' + d.z"
         "5:true:9"
 
+    testStrictBaselineV4 "strict v4 String and Boolean constructors stay jit-owned"
+        "'[' + String() + ']:' + String(12) + ':' + String(false) + ':' + String(null) + '|' + Boolean() + ':' + Boolean(0) + ':' + Boolean(1) + ':' + Boolean(null) + ':' + Boolean(false) + ':' + Boolean(true) + ':' + Boolean(String()) + ':' + Boolean('x')"
+        "[]:12:false:null|false:false:true:false:false:true:false:true"
+
     testStrictBaselineV4 "strict v4 array keys values entries"
         "var a = [10,20]; var k = a.keys(); var v = a.values(); var e = a.entries(); typeof Array.prototype.entries + ':' + k.length + ':' + k[0] + ':' + k[1] + ':' + v[0] + ':' + v[1] + ':' + e.length + ':' + e[0][0] + ':' + e[0][1] + ':' + e[1][0] + ':' + e[1][1]"
         "function:2:0:1:10:20:2:0:10:1:20"

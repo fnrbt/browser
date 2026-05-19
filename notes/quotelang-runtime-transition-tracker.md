@@ -55,7 +55,8 @@ should shrink as call sites disappear.
       JIT-owned varargs adapter as the registered-prototype path instead of a
       managed argument-packaging callback. `Object` construction is now a JIT
       builtin as well, so `Object()`/`new Object()` no longer enter managed
-      value decoding.
+      value decoding. `String` and `Boolean` constructors are also JIT
+      builtins now.
 - [ ] **Managed-to-JIT re-entry.**
       `Compile.invokeFnApplyManaged` remains the banned dispatch mechanism.
       QuoteLang Promise `then`/`catch` handler dispatch now queues and drains
@@ -179,6 +180,8 @@ Strict-mode verification gates:
       JIT-owned builtins and pass strict v4 coverage.
 - [x] `Object()` and `new Object()` use a JIT-owned constructor builtin and
       pass strict v4 coverage.
+- [x] `String()` and `Boolean()` use JIT-owned constructor builtins and pass
+      strict v4 coverage.
 - [ ] Full `ObjectDef` core prototype suite passes with strict mode.
 - [ ] Full DOM/browser bootstrap suite passes with strict mode.
 - [ ] Strict boundary mode can become default for runtime tests.
