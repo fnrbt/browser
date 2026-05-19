@@ -40,7 +40,7 @@ should shrink as call sites disappear.
       `Function.prototype.bind` probe both pass strict mode. Also fixed the
       x64 `leaRegSib` encoder so RBP/R13 SIB bases use the required disp0 form.
 - [ ] **`ObjectDef` managed method surface.**
-      Remaining managed callbacks include primitive, Date, and legacy browser
+      Remaining managed callbacks include primitive and legacy browser
       helpers. Modern Promise construction,
       reactions, handler throws, and unhandled-rejection dispatch are now
       QuoteLang/JIT-owned; the old Promise implementation that remains in this
@@ -142,6 +142,10 @@ Strict-mode verification gates:
       QuoteLang (`Js.QuoteLang.PerformanceRuntime`) over a primitive monotonic
       host-clock callback; the legacy browser bridge no longer overwrites it
       with managed JS-visible methods.
+- [x] `Date`, `Date.prototype`, and the reachable Date statics are installed
+      from GC-mode QuoteLang (`Js.QuoteLang.DateRuntime`) over a primitive Unix
+      millisecond host-clock callback; the legacy browser bridge no longer
+      installs managed Date wrappers or source-snippet Date methods.
 - [x] Spread call/argument-array construction uses JIT-owned helpers:
       JsIR lowering builds the temporary array with internal builtins,
       `array_spread_append` is a QuoteLang/JIT builtin, and the old
@@ -262,6 +266,10 @@ Strict-mode verification gates:
       primitive host-clock marker, and remove the managed `performance.now`
       object/callback construction from `ObjectDef` and the legacy browser
       bridge.
+- [x] Move the core `Date` object into GC-mode QuoteLang over an opaque
+      primitive wall-clock marker, and remove the managed Date constructor,
+      prototype methods, static methods, hidden timestamp slot usage, and
+      browser-bridge Date override.
 - [ ] Fix the strict Baseline V4 heap-number stringification crash
       (`'' + 3.5`); the modern Number migration avoids introducing managed
       wrappers for it, but the JIT `num_to_str` path still needs hardening.

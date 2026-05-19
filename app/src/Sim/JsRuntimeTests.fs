@@ -1129,6 +1129,10 @@ let runAll () =
         "typeof performance.now + ':' + (performance.now() >= 0) + ':' + typeof performance.mark + ':' + performance.mark() + ':' + performance.getEntries().length + ':' + (performance.timing.navigationStart >= 0)"
         "function:true:function:undefined:0:true"
 
+    testStrictBaselineV4 "strict v4 Date object stays jit-owned"
+        "typeof Date + ':' + (Date.now() > 0) + ':' + (new Date(0).getUTCFullYear()) + ':' + (new Date(Date.UTC(2020,0,2,3,4,5,6)).toISOString()) + ':' + Date.parse('1970-01-02T00:00:00.000Z')"
+        "function:true:1970:2020-01-02T03:04:05.006Z:86400000"
+
     testStrictBaselineV4 "strict v4 core prototype methods"
         "Object.prototype.toString.call(undefined) + '|' + Object.prototype.toString.call(null) + '|' + Object.prototype.toString.call([1]) + '|' + Object.prototype.toString.call(function(){}) + '|' + Object.prototype.toString.call('x') + '|' + Object.prototype.toString.call(3) + '|' + Object.prototype.toString.call(true) + '|' + Object.prototype.toString.call({}) + '|' + Boolean.prototype.toString.call(false) + ':' + Boolean.prototype.valueOf.call(true)"
         "[object Undefined]|[object Null]|[object Array]|[object Function]|[object String]|[object Number]|[object Boolean]|[object Object]|false:true"
