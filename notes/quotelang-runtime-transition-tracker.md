@@ -57,8 +57,9 @@ should shrink as call sites disappear.
       re-entry. Remaining users include other host/bootstrap callbacks. Replace
       them with JIT calls through `fn_apply`/`fn_apply_protected` from JIT-owned
       runtime code or queued JIT jobs. Spread-call lowering no longer uses the
-      old managed `fnApplyNative` trampoline, and that non-standard helper
-      global has been removed.
+      old managed `fnApplyNative` trampoline, the non-standard helper global
+      has been removed, and lowered `for...of` materialization now uses a
+      GC-mode QuoteLang helper instead of managed iterator re-entry.
 - [ ] **Browser DOM bridge legacy shims.**
       `BrowserDomBridge.fs` still installs managed methods for custom
       elements, IndexedDB, URLSearchParams, typed arrays/DataView, Blob/URL,
@@ -130,6 +131,9 @@ Strict-mode verification gates:
       JS-visible `arraySpreadNative` managed helper is removed.
 - [x] `Function.prototype.call` and `Function.prototype.bind` pass strict
       adapter probes.
+- [x] Lowered `for...of` uses GC-mode QuoteLang `forOfIter`, including custom
+      iterator and string materialization strict probes, with no managed
+      iterator lookup or callback re-entry.
 - [x] `Reflect.ownKeys`, `Reflect.getPrototypeOf`, and `Reflect.get` pass
       strict probes.
 - [x] `Reflect.has`, `Reflect.set`, `Reflect.deleteProperty`,
@@ -212,6 +216,8 @@ Strict-mode verification gates:
       opaque `JsHeap` string helpers, and fix Baseline V4 direct named reads so
       string literal method calls and default global binding reads do not depend
       on managed-owned name strings.
+- [x] Move the lowered `for...of` helper into GC-mode QuoteLang, so iterator
+      calls and materialization happen on the JIT side.
 - [x] Remove the opt-in `JS_OBJECTDEF_ERGONOMIC`/`JS_OBJECTDEF_NATIVE`
       prototype experiments that installed managed/raw test methods such as
       `pushNative2` and `pushNativeQ` onto Object/Array prototypes.
