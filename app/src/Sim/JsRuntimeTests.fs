@@ -1113,6 +1113,10 @@ let runAll () =
         "var a = Symbol('a'); var b = Symbol.for('b'); var b2 = Symbol.for('b'); var u = Symbol(undefined); var n = Symbol(null); var obj = {}; obj[a] = 7; obj[Symbol.iterator] = 9; typeof a + ':' + a.toString() + ':' + a.description + ':' + Symbol.keyFor(b) + ':' + (b === b2) + ':' + (Symbol.keyFor(a) === undefined) + ':' + u.toString() + ':' + n.description + ':' + obj[a] + ':' + obj[Symbol.iterator] + ':' + Object.getOwnPropertySymbols(obj).length + ':' + Symbol.prototype[Symbol.toStringTag]"
         "symbol:Symbol(a):a:b:true:true:Symbol():null:7:9:2:Symbol"
 
+    testStrictBaselineV4 "strict v4 URI globals stay jit-owned"
+        "var e = String.fromCharCode(233); var encoded = encodeURIComponent('a b/?' + e); var decoded = decodeURIComponent('a%20b%2F%3F%C3%A9'); var uri = encodeURI('https://x.test/a b?x=1&y=' + e + '#z'); var duri = decodeURI('https://x.test/a%20b?x=1%26y=2#z'); encoded + '|' + decoded.slice(0, 5) + ':' + decoded.charCodeAt(5) + '|' + uri + '|' + duri + '|' + encodeURIComponent()"
+        "a%20b%2F%3F%C3%A9|a b/?:233|https://x.test/a%20b?x=1&y=%C3%A9#z|https://x.test/a b?x=1%26y=2#z|undefined"
+
     testStrictBaselineV4 "strict v4 array keys values entries"
         "var a = [10,20]; var k = a.keys(); var v = a.values(); var e = a.entries(); typeof Array.prototype.entries + ':' + k.length + ':' + k[0] + ':' + k[1] + ':' + v[0] + ':' + v[1] + ':' + e.length + ':' + e[0][0] + ':' + e[0][1] + ':' + e[1][0] + ':' + e[1][1]"
         "function:2:0:1:10:20:2:0:10:1:20"

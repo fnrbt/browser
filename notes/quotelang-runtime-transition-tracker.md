@@ -63,6 +63,9 @@ should shrink as call sites disappear.
       surface is now overlaid from GC-mode QuoteLang as well: construction,
       `Symbol.for`/`Symbol.keyFor`, well-known static values, and prototype
       methods are JIT-owned, with only primitive context-slot publication.
+      `encodeURI`/`encodeURIComponent`/`decodeURI`/`decodeURIComponent` are
+      now installed from GC-mode QuoteLang instead of managed identity stubs or
+      an inline JavaScript source snippet.
 - [ ] **Managed-to-JIT re-entry.**
       `Compile.invokeFnApplyManaged` remains the banned dispatch mechanism.
       QuoteLang Promise `then`/`catch` handler dispatch now queues and drains
@@ -192,6 +195,8 @@ Strict-mode verification gates:
       `Symbol.prototype.toString`/`valueOf` are installed from GC-mode
       QuoteLang over opaque symbol allocation/context-publication helpers and
       pass strict v4 coverage.
+- [x] URI globals are installed from GC-mode QuoteLang and pass strict v4
+      coverage without managed callbacks or runtime JavaScript source.
 - [ ] Full `ObjectDef` core prototype suite passes with strict mode.
 - [ ] Full DOM/browser bootstrap suite passes with strict mode.
 - [ ] Strict boundary mode can become default for runtime tests.
