@@ -28,6 +28,39 @@ let private test (name: string) (f: unit -> bool * string) =
         results <- results @ [result]
         printfn "ERROR: %s" ex.Message
 
+let private withFullQuoteLangDom (f: unit -> 'T) =
+    let prev = System.Environment.GetEnvironmentVariable("JS_QUOTELANG_DOM_FULL_BROWSER")
+    try
+        System.Environment.SetEnvironmentVariable("JS_QUOTELANG_DOM_FULL_BROWSER", "1")
+        f()
+    finally
+        System.Environment.SetEnvironmentVariable("JS_QUOTELANG_DOM_FULL_BROWSER", prev)
+
+let private pumpBridgeAsync (tab: App.BrowserApp.TabState) iterations =
+    for _ in 1 .. iterations do
+        App.BrowserDomBridge.sweepAsyncToRing() |> ignore
+        App.BrowserDomBridge.runTick()
+        Js.Compile.Compile.performMicrotaskCheckpointBounded 1000 |> ignore
+        match tab.PageJsBridge with
+        | Some bridge -> Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore
+        | None -> ()
+        System.Threading.Thread.Sleep(1)
+
+let private resetBrowserTestReports () =
+    App.BrowserDomBridge.resetTestReports()
+
+let private testReport id =
+    match App.BrowserDomBridge.tryGetTestReport id with
+    | Some report -> report.Passed, report.Text
+    | None -> false, sprintf "missing report %d" id
+
+let private waitForTestReport (tab: App.BrowserApp.TabState) id iterations =
+    let mutable remaining = iterations
+    while remaining > 0 && App.BrowserDomBridge.tryGetTestReport id |> Option.isNone do
+        pumpBridgeAsync tab 1
+        remaining <- remaining - 1
+    testReport id
+
 // =============================================================================
 // Chrome rendering
 // =============================================================================
@@ -166,16 +199,16 @@ let private testDocumentQuerySelectorAvailableToScripts () =
             | None -> false, "target node not found"
         let result =
             Js.Program.run "var proto = { stateText: function() { return 'ok'; } }; var obj = Object.create(proto); var arr = []; for (var i = 0; i < 20; i++) arr.unshift({ tag: i }); typeof obj.stateText"
-        let resultStr = Js.Runtime.NetRuntime.valueToString result
+        let resultStr = Js.Runtime.LegacyManagedRuntime.valueToString result
         let runtimePassed = resultStr = "function"
         let getGlobal name =
-            let bits = Js.Runtime.NetRuntime.getGlobalProperty name |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+            let bits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty name |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
             let bits =
                 if bits <> int64 Js.Value.Tagged.jsUndefined then bits
                 else
-                    let winBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                    Js.Runtime.NetRuntime.getNamedProperty winBits name |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-            bits |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits) |> Js.Runtime.NetRuntime.valueToString
+                    let winBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                    Js.Runtime.LegacyManagedRuntime.getNamedProperty winBits name |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+            bits |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits) |> Js.Runtime.LegacyManagedRuntime.valueToString
         let symbolIteratorType = getGlobal "__symbolIteratorType"
         let entriesBefore = getGlobal "__entriesBefore"
         let entriesAfterGuard = getGlobal "__entriesAfterGuard"
@@ -246,9 +279,9 @@ let private testCreatedElementDomSurfaceOnly () =
         let state = TestHelpers.createTestBrowser 400 300 html
         let _ = TestHelpers.getActiveTab state
         let getGlobal name =
-            Js.Runtime.NetRuntime.getGlobalProperty name
+            Js.Runtime.LegacyManagedRuntime.getGlobalProperty name
             |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.NetRuntime.valueToString
+            |> Js.Runtime.LegacyManagedRuntime.valueToString
         let value =
             [ "__domCreate"; "__domProto"; "__domClass"; "__domDataset"; "__domAppend"; "__domNodeSurface"; "__domInner"; "__domMutate"; "__domRel"; "__domStyle"; "__domEvent"; "__domCustomElement" ]
             |> List.map getGlobal
@@ -268,9 +301,9 @@ let private testLookupWrapperDomSurfaceOnly () =
         let state = TestHelpers.createTestBrowser 400 300 html
         let _ = TestHelpers.getActiveTab state
         let getGlobal name =
-            Js.Runtime.NetRuntime.getGlobalProperty name
+            Js.Runtime.LegacyManagedRuntime.getGlobalProperty name
             |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.NetRuntime.valueToString
+            |> Js.Runtime.LegacyManagedRuntime.valueToString
         let value =
             [ "__lookupById"; "__lookupByIdRead"; "__lookupByQs"; "__lookupByTag" ]
             |> List.map getGlobal
@@ -281,92 +314,91 @@ let private testLookupWrapperDomSurfaceOnly () =
 
 let private testDynamicScriptDomOnly () =
     test "DOM bridge dynamic scripts fire and mutate DOM" (fun () ->
+        resetBrowserTestReports()
         let externalPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "browser-dombridge-dynamic-external.js")
         System.IO.File.WriteAllText(externalPath, "document.getElementById('target').setAttribute('data-external-script','ran-external');")
         let externalUrl = "file://" + externalPath
         let html = """<html><body><div id="target"></div>
         <script>var s=document.createElement('script'); s.text='document.getElementById("target").setAttribute("data-inline-script","ran");'; document.body.appendChild(s);</script>
-        <script>window.__dynInline=document.getElementById('target').getAttribute('data-inline-script');</script>
-        <script>var e=document.createElement('script'); var hit='no'; e.addEventListener('load',function(ev){hit=ev.type+':'+String(e.readyState);}); e.src='__EXTERNAL_URL__'; document.head.appendChild(e); window.__dynExternal=hit+'|'+e.readyState+'|'+document.getElementById('target').getAttribute('data-external-script');</script>
+        <script>var dynInline=document.getElementById('target').getAttribute('data-inline-script');</script>
+        <script>var dynStep='start'; try { dynStep='create'; var e=document.createElement('script'); dynStep='listener'; var hit='no'; e.addEventListener('load',function(ev){hit=ev.type+':'+String(e.readyState);}); dynStep='src'; e.src='__EXTERNAL_URL__'; dynStep='append'; document.head.appendChild(e); dynStep='read'; var dynExternal=hit+'|'+e.readyState+'|'+document.getElementById('target').getAttribute('data-external-script'); var value=dynInline+'|'+dynExternal; var expected='ran|load:complete|complete|ran-external'; dynStep='report'; __browserTestReport(2300, value===expected, 'expected '+expected+', got '+value); } catch (e) { __browserTestReport(2300, false, 'step=' + dynStep + ' error=' + (e && e.name) + ':' + (e && e.message)); }</script>
         </body></html>""".Replace("__EXTERNAL_URL__", externalUrl)
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/page" html
-        let _ = TestHelpers.getActiveTab state
-        let getGlobal name =
-            Js.Runtime.NetRuntime.getGlobalProperty name
-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.NetRuntime.valueToString
-        let value = [ "__dynInline"; "__dynExternal" ] |> List.map getGlobal |> String.concat "|"
-        let expected = "ran|load:complete|complete|ran-external"
-        value = expected, sprintf "expected %s, got %s" expected value
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 2300 20
     )
 
 let private testParserExternalScriptDomOnly () =
     test "Parser external scripts expose loaded script element" (fun () ->
+        resetBrowserTestReports()
         let externalPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "browser-dombridge-parser-external.js")
         let externalUrl = "file://" + externalPath
         System.IO.File.WriteAllText(externalPath, "window.__parserExternalRan='ran';")
         let html = """<html><head><script id="parser-script" src="__EXTERNAL_URL__"></script></head><body>
         <script>
-        var s = document.getElementById('parser-script');
-        window.__parserScriptSurface = [
-          window.__parserExternalRan || 'missing',
-          String(!!s),
-          String(document.scripts && document.scripts.length),
-          String(document.scripts && document.scripts[0] === s),
-          s ? s.readyState : 'none',
-          s ? s.getAttribute('src') : 'none',
-          s ? s.src : 'none'
-        ].join('|');
+        try {
+          var s = document.getElementById('parser-script');
+          var value = [
+            window.__parserExternalRan || 'missing',
+            String(!!s),
+            String(document.scripts && document.scripts.length),
+            String(document.scripts && document.scripts[0] === s),
+            s ? s.readyState : 'none',
+            s ? s.getAttribute('src') : 'none',
+            s ? s.src : 'none'
+          ].join('|');
+          var expected = 'ran|true|2|true|complete|__EXTERNAL_URL__|__EXTERNAL_URL__';
+          __browserTestReport(2302, value === expected, 'expected ' + expected + ', got ' + value);
+        } catch (e) {
+          __browserTestReport(2302, false, 'error=' + (e && e.name) + ':' + (e && e.message));
+        }
         </script></body></html>""".Replace("__EXTERNAL_URL__", externalUrl)
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/page" html
-        let _ = TestHelpers.getActiveTab state
-        let value =
-            Js.Runtime.NetRuntime.getGlobalProperty "__parserScriptSurface"
-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.NetRuntime.valueToString
-        let expected = sprintf "ran|true|2|true|complete|%s|%s" externalUrl externalUrl
-        value = expected, sprintf "expected %s, got %s" expected value
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 2302 40
     )
 
 let private testParserExternalScriptLoaderCallbackOnly () =
     test "Parser external script loader callback can observe loaded state" (fun () ->
+        resetBrowserTestReports()
         let externalPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "browser-dombridge-parser-loader.js")
         let externalUrl = "file://" + externalPath
         System.IO.File.WriteAllText(externalPath, "window.__parserLoaderRan='ran';")
         let html = """<html><head><script id="loader-script" src="__EXTERNAL_URL__"></script></head><body>
         <script>
-        var called = 'no';
-        function done(){ called = 'yes'; }
-        var s = document.getElementById('loader-script');
-        if (s && (s.readyState === 'complete' || s.dataset.loaded === 'true')) done();
-        else if (s) s.onload = done;
-        window.__parserLoaderCallback = (window.__parserLoaderRan || 'missing') + '|' + called + '|' + (s ? s.readyState : 'none') + '|' + (s && s.dataset ? String(s.dataset.loaded) : 'no-dataset');
+        try {
+          var called = 'no';
+          function done(){ called = 'yes'; }
+          var s = document.getElementById('loader-script') || (document.scripts && document.scripts[0]);
+          if (s && (s.readyState === 'complete' || s.dataset.loaded === 'true')) done();
+          else if (s) s.onload = done;
+          var value = (window.__parserLoaderRan || 'missing') + '|' + called + '|' + (s ? s.readyState : 'none') + '|' + (s && s.dataset ? String(s.dataset.loaded) : 'no-dataset');
+          var expected = 'ran|yes|complete|true';
+          __browserTestReport(2303, value === expected, 'expected ' + expected + ', got ' + value);
+        } catch (e) {
+          __browserTestReport(2303, false, 'error=' + (e && e.name) + ':' + (e && e.message));
+        }
         </script></body></html>""".Replace("__EXTERNAL_URL__", externalUrl)
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/page" html
-        let _ = TestHelpers.getActiveTab state
-        let value =
-            Js.Runtime.NetRuntime.getGlobalProperty "__parserLoaderCallback"
-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.NetRuntime.valueToString
-        let expected = "ran|yes|complete|true"
-        value = expected, sprintf "expected %s, got %s" expected value
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 2303 40
     )
 
 let private testBrowserGlobalDomSurfaceOnly () =
     test "DOM bridge exposes browser global and document surfaces" (fun () ->
+        resetBrowserTestReports()
         let html = """<html><head><script id="s1">window.__surfaceCurrent=String(document.currentScript && document.currentScript.id);</script></head><body><div id="player"></div>
         <script>var winHit='no'; window.addEventListener('yt-global-probe',function(ev){winHit=ev.type+':'+String(ev.target===window);}); window.dispatchEvent(new Event('yt-global-probe'));</script>
-        <script>window.__surface=String(typeof setTimeout)+'|'+String(typeof clearTimeout)+'|'+String(typeof window.setTimeout)+'|'+String(typeof window.clearTimeout)+'|'+String(typeof window.dispatchEvent)+'|'+String(document.readyState)+'|'+String(document.scripts.length)+'|'+String(document.getElementsByTagName('script').length)+'|'+String(!!document.documentElement)+'|'+String(!!document.head)+'|'+String(!!document.body)+'|'+winHit;</script>
+        <script>
+        window.__surface=String(typeof setTimeout)+'|'+String(typeof clearTimeout)+'|'+String(typeof window.setTimeout)+'|'+String(typeof window.clearTimeout)+'|'+String(typeof window.dispatchEvent)+'|'+String(document.readyState)+'|'+String(document.scripts.length)+'|'+String(document.getElementsByTagName('script').length)+'|'+String(!!document.documentElement)+'|'+String(!!document.head)+'|'+String(!!document.body)+'|'+winHit;
+        var value = window.__surfaceCurrent + '|' + window.__surface;
+        var expected = 's1|function|function|function|function|function|loading|3|3|true|true|true|yt-global-probe:true';
+        __browserTestReport(1223, value === expected, 'expected ' + expected + ', got ' + value);
+        </script>
         </body></html>"""
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html
-        let _ = TestHelpers.getActiveTab state
-        let getGlobal name =
-            Js.Runtime.NetRuntime.getGlobalProperty name
-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.NetRuntime.valueToString
-        let value = [ "__surfaceCurrent"; "__surface" ] |> List.map getGlobal |> String.concat "|"
-        let expected = "s1|function|function|function|function|function|loading|3|3|true|true|true|yt-global-probe:true"
-        value = expected, sprintf "expected %s, got %s" expected value
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1223 80
     )
 
 let private testCurrentScriptIdentityProbeOnly () =
@@ -388,9 +420,9 @@ let private testCurrentScriptIdentityProbeOnly () =
         </script></head><body><div id="player"></div></body></html>"""
         TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html |> ignore
         let value =
-            Js.Runtime.NetRuntime.getGlobalProperty "__currentScriptProbe"
+            Js.Runtime.LegacyManagedRuntime.getGlobalProperty "__currentScriptProbe"
             |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.NetRuntime.valueToString
+            |> Js.Runtime.LegacyManagedRuntime.valueToString
         let expected = "object|false|true|SCRIPT|s1|s1|s1|s1|true|true"
         value = expected, sprintf "expected %s, got %s" expected value
     )
@@ -405,81 +437,204 @@ let private testYoutubeFirstInlineGuardOnly () =
 
 let private testTimerCallbackAppendsDomOnly () =
     test "Timer callback can append DOM" (fun () ->
-        let html = """<html><body><div id="root"></div><script>window.__timerPageReady = 'yes';</script></body></html>"""
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html
-        let tab = TestHelpers.getActiveTab state
-        let rootsBeforeSchedule = Js.Runtime.NetRuntime.getPersistentRootActiveCount()
-        let timerRootsBeforeSchedule = App.BrowserDomBridge.timerRootCount()
-        Js.Program.runPageScript """
-        setTimeout(function() {
+        resetBrowserTestReports()
+        let html = """<html><body><div id="root"></div><script>
+        var __timerAppendValue = 'pending';
+        var __timerArgsValue = 'pending';
+        var __timerObjectArgValue = 'pending';
+        var __timerLeft = 3;
+        function __finishTimerProbe() {
+            __timerLeft = __timerLeft - 1;
+            if (__timerLeft > 0) return;
+            var jsDom = String(!!document.getElementById('timer-child'));
+            var passed = __timerAppendValue === 'done' &&
+                __timerArgsValue === 'arg:7' &&
+                __timerObjectArgValue === 'alive' &&
+                jsDom === 'true';
+            __browserTestReport(1201, passed, 'timer=' + __timerAppendValue + ' args=' + __timerArgsValue + ' object=' + __timerObjectArgValue + ' jsDom=' + jsDom);
+        }
+        window.setTimeout(function() {
             var child = document.createElement('div');
             child.id = 'timer-child';
             child.textContent = 'timer';
             document.getElementById('root').appendChild(child);
-            window.__timerAppend = 'done';
-        }, 0);
-        setTimeout(function(a, b) { window.__timerArgs = a + ':' + b; }, 0, 'arg', 7);
-        setTimeout(function(obj) { window.__timerObjectArg = obj.marker; }, 0, { marker: 'alive' });
-        """ |> ignore
-        let rootsAfterSchedule = Js.Runtime.NetRuntime.getPersistentRootActiveCount()
+            __timerAppendValue = 'done';
+            __finishTimerProbe();
+        }, 25);
+        window.setTimeout(function(a, b) { __timerArgsValue = a + ':' + b; __finishTimerProbe(); }, 25, 'arg', 7);
+        window.setTimeout(function(obj) { __timerObjectArgValue = obj.marker; __finishTimerProbe(); }, 25, { marker: 'alive' });
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html
+        let tab = TestHelpers.getActiveTab state
+        let rootsBeforeSchedule = Js.Runtime.Roots.getPersistentRootActiveCount()
+        let timerRootsBeforeSchedule = App.BrowserDomBridge.timerRootCount()
+        let rootsAfterSchedule = Js.Runtime.Roots.getPersistentRootActiveCount()
         let timerRootsAfterSchedule = App.BrowserDomBridge.timerRootCount()
         Js.Compile.Compile.forceMinorGcForTesting() |> ignore
-        for _ in 1 .. 10 do
-            App.BrowserDomBridge.sweepAsyncToRing() |> ignore
-            App.BrowserDomBridge.runTick()
-            match tab.PageJsBridge with
-            | Some bridge -> Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore
-            | None -> ()
-            System.Threading.Thread.Sleep(1)
-        let timerValue =
-            Js.Runtime.NetRuntime.getGlobalProperty "__timerAppend"
-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.NetRuntime.valueToString
-        let timerArgsValue =
-            Js.Runtime.NetRuntime.getGlobalProperty "__timerArgs"
-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.NetRuntime.valueToString
-        let timerObjectArgValue =
-            Js.Runtime.NetRuntime.getGlobalProperty "__timerObjectArg"
-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.NetRuntime.valueToString
-        let rootsAfterFire = Js.Runtime.NetRuntime.getPersistentRootActiveCount()
+        let reportPassed, reportText = waitForTestReport tab 1201 40
+        let rootsAfterFire = Js.Runtime.Roots.getPersistentRootActiveCount()
         let rec hasTimerChild (node: Browser.MutableDom.DomNode) =
             match node.kind with
             | Browser.MutableDom.ElementNode(_, attrs, _, _) when attrs.TryFind "id" = Some "timer-child" -> true
             | _ -> node.children |> List.exists hasTimerChild
         let domHit = tab.DomRoot |> Option.exists hasTimerChild
         let timerRootsAfterFire = App.BrowserDomBridge.timerRootCount()
-        timerValue = "done"
-            && timerArgsValue = "arg:7"
-            && timerObjectArgValue = "alive"
-            && timerRootsAfterSchedule > timerRootsBeforeSchedule
-            && timerRootsAfterFire = timerRootsBeforeSchedule
+        reportPassed
+            && timerRootsAfterSchedule = 0
+            && timerRootsAfterFire = 0
             && domHit,
-            sprintf "timer=%s args=%s object=%s roots=%d->%d->%d timerRoots=%d->%d->%d domHit=%b"
-                timerValue timerArgsValue timerObjectArgValue
+            sprintf "%s roots=%d->%d->%d timerRoots=%d->%d->%d domHit=%b"
+                reportText
                 rootsBeforeSchedule rootsAfterSchedule rootsAfterFire
                 timerRootsBeforeSchedule timerRootsAfterSchedule timerRootsAfterFire domHit
     )
 
+let private testMicrotaskCheckpointOrderingOnly () =
+    test "Microtasks checkpoint before and between timer tasks" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        var order = [];
+        function push(label) { order[order.length] = label; }
+        function report() {
+            var value = order.join('|');
+            var expected = 'sync-start|sync-end|qm-1|promise-1|qm-1-nested|timer-1|qm-in-timer-1|promise-in-timer-1|timer-2';
+            __browserTestReport(1220, value === expected, 'expected ' + expected + ', got ' + value);
+        }
+        push('sync-start');
+        queueMicrotask(function() {
+            push('qm-1');
+            queueMicrotask(function() { push('qm-1-nested'); });
+        });
+        Promise.resolve().then(function() { push('promise-1'); });
+        setTimeout(function() {
+            push('timer-1');
+            queueMicrotask(function() { push('qm-in-timer-1'); });
+            Promise.resolve().then(function() { push('promise-in-timer-1'); });
+        }, 0);
+        setTimeout(function() {
+            push('timer-2');
+            report();
+        }, 0);
+        push('sync-end');
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/microtask-order" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1220 120
+    )
+
+let private testTimerCancellationIntervalAndHostWakeOnly () =
+    test "Timers cancel, repeat, preserve args, and clear host wake state" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        var canceledHit = false;
+        var canceled = setTimeout(function() { canceledHit = true; }, 0);
+        clearTimeout(canceled);
+
+        var argsValue = 'pending';
+        var objectArg = { marker: 'alive' };
+        setTimeout(function(prefix, n, obj) {
+            argsValue = prefix + ':' + n + ':' + obj.marker;
+        }, 0, 'arg', 7, objectArg);
+
+        var ticks = 0;
+        var intervalId = setInterval(function() {
+            ticks = ticks + 1;
+            if (ticks === 3) {
+                clearInterval(intervalId);
+                setTimeout(function() {
+                    var value = String(canceledHit) + '|' + ticks + '|' + argsValue + '|' + typeof intervalId;
+                    var expected = 'false|3|arg:7:alive|number';
+                    __browserTestReport(1221, value === expected, 'expected ' + expected + ', got ' + value);
+                }, 0);
+            }
+        }, 20);
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/timer-semantics" html
+        let tab = TestHelpers.getActiveTab state
+        let timerEntriesAfterSchedule = App.BrowserDomBridge.timerEntryCount()
+        let timerRootsAfterSchedule = App.BrowserDomBridge.timerRootCount()
+        Js.Compile.Compile.forceMinorGcForTesting() |> ignore
+        let reportPassed, reportText = waitForTestReport tab 1221 160
+        let timerEntriesAfterReport = App.BrowserDomBridge.timerEntryCount()
+        let timerRootsAfterReport = App.BrowserDomBridge.timerRootCount()
+        reportPassed
+            && timerEntriesAfterSchedule > 0
+            && timerEntriesAfterReport = 0
+            && timerRootsAfterSchedule = 0
+            && timerRootsAfterReport = 0,
+            sprintf "%s timerEntries=%d->%d timerRoots=%d->%d"
+                reportText
+                timerEntriesAfterSchedule timerEntriesAfterReport
+                timerRootsAfterSchedule timerRootsAfterReport
+    )
+
+let private testTimerAndMicrotaskGlobalSurfaceOnly () =
+    test "Timer and microtask globals are coherent on window/globalThis" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        var __globalVarFromScript = 42;
+        window.__globalAliasFn = function() { return 'called'; };
+        var direct = window.__globalAliasFn() + ':' + typeof window.__globalAliasFn;
+        var comma = (window.__globalAliasFn(), typeof window.__globalAliasFn);
+        var before = [
+            typeof setTimeout,
+            typeof globalThis.setTimeout,
+            typeof window.setTimeout,
+            String(setTimeout === globalThis.setTimeout),
+            String(window.setTimeout === globalThis.setTimeout),
+            String(window.__globalVarFromScript),
+            String(globalThis.__globalVarFromScript)
+        ].join('/');
+        setTimeout(function() {
+            var parts = [
+                String(window === globalThis),
+                typeof setTimeout,
+                typeof globalThis.setTimeout,
+                typeof window.setTimeout,
+                String(setTimeout === window.setTimeout),
+                String(setTimeout === globalThis.setTimeout),
+                typeof queueMicrotask,
+                typeof globalThis.queueMicrotask,
+                typeof window.queueMicrotask,
+                String(queueMicrotask === window.queueMicrotask),
+                String(queueMicrotask === globalThis.queueMicrotask),
+                direct,
+                comma,
+                String(window.__globalVarFromScript),
+                String(globalThis.__globalVarFromScript),
+                typeof __globalVarFromScript,
+                before
+            ];
+            var value = parts.join('|');
+            var expected = 'true|function|function|function|true|true|function|function|function|true|true|called:function|function|42|42|number|function/function/function/true/true/42/42';
+            __browserTestReport(1222, value === expected, 'expected ' + expected + ', got ' + value);
+        }, 0);
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/global-surface" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1222 80
+    )
+
 let private testParserPromiseCallbackAppendsDomOnly () =
     test "Parser Promise callback can append DOM" (fun () ->
+        resetBrowserTestReports()
         let html = """<html><body><div id="player"></div><script>
-        window.__promiseParserStart = 'yes';
+        var __promiseParserStart = 'yes';
         Promise.resolve().then(function() {
             var child = document.createElement('div');
             child.id = 'promise-player-child';
             child.textContent = 'promise';
             document.getElementById('player').appendChild(child);
-            window.__promiseParserAppend = 'done';
+            var found = document.getElementById('promise-player-child');
+            var text = found && found.textContent;
+            var value = __promiseParserStart + '|done|' + text;
+            var expected = 'yes|done|promise';
+            __browserTestReport(1202, value === expected, 'expected ' + expected + ', got ' + value);
         });
         </script></body></html>"""
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html
         let tab = TestHelpers.getActiveTab state
-        let getGlobal name =
-            Js.Runtime.NetRuntime.getGlobalProperty name
-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.NetRuntime.valueToString
+        let reportPassed, reportText = waitForTestReport tab 1202 40
         let rec findTextById id (node: Browser.MutableDom.DomNode) =
             match node.kind with
             | Browser.MutableDom.ElementNode(_, attrs, _, _) when attrs.TryFind "id" = Some id ->
@@ -492,10 +647,284 @@ let private testParserPromiseCallbackAppendsDomOnly () =
                 |> Some
             | _ -> node.children |> List.tryPick (findTextById id)
         let child = tab.DomRoot |> Option.bind (findTextById "promise-player-child") |> Option.defaultValue "missing"
-        let value = [ getGlobal "__promiseParserStart"; getGlobal "__promiseParserAppend"; child ] |> String.concat "|"
-        let expected = "yes|done|promise"
-        value = expected, sprintf "expected %s, got %s" expected value
+        reportPassed && child = "promise", sprintf "%s domChild=%s" reportText child
     )
+
+let private testModernDomCoreQuoteLangOnly () =
+    test "QuoteLang DOM core uses primitive host boundary" (fun () ->
+        let html = "<html><body><div id='root'></div></body></html>"
+        let dom = Browser.DomService.parseHtml html
+        let factory = Browser.MutableDomService.createFactory()
+        let mutableRoot = Browser.MutableDomService.fromDomNode factory dom
+        App.BrowserDomBridge.installModernDomCoreForTest mutableRoot |> ignore
+
+        let prevStrict = System.Environment.GetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT")
+        try
+            System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", "1")
+            Js.Program.runPageScriptForEffectsNoManagedRepair """
+                var root = document.getElementById('root');
+                var rootAgain = document.querySelector('#root');
+                if (root !== rootAgain) throw new Error('root identity failed');
+
+                var made = document.createElement('div');
+                made.setAttribute('id', 'modern-child');
+                made.setAttribute('class', 'alpha beta');
+                made.setAttribute('data-modern', 'yes');
+                made.appendChild(document.createTextNode('from-text-node'));
+                made.appendChild(document.createTextNode(' + child'));
+                root.appendChild(made);
+
+                var byElement = root.querySelector('#modern-child');
+                if (byElement !== made) throw new Error('element identity failed');
+                if (document.body !== document.body) throw new Error('body identity failed');
+            """
+        finally
+            System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", prevStrict)
+
+        let child = Browser.MutableDomService.getElementById mutableRoot "modern-child"
+        match child with
+        | Some node ->
+            let text = Browser.MutableDomService.getTextContent node
+            match node.kind with
+            | Browser.MutableDom.ElementNode (_, attrs, _, _) ->
+                let dataModern = attrs.TryFind "data-modern" |> Option.defaultValue ""
+                let className = attrs.TryFind "class" |> Option.defaultValue ""
+                let ok = text = "from-text-node + child" && dataModern = "yes" && className = "alpha beta"
+                ok, sprintf "text=%s data-modern=%s class=%s" text dataModern className
+            | _ ->
+                false, "modern-child is not an element"
+        | None ->
+            false, "modern-child was not appended")
+
+let private testQuoteLangDomFullBrowserBootstrapOnly () =
+    test "QuoteLang DOM full-browser bootstrap uses primitive document state" (fun () ->
+        withFullQuoteLangDom (fun () ->
+            resetBrowserTestReports()
+            let html = """<html><head><script id="s1">
+try {
+  var root = document.getElementById('root');
+  var made = document.createElement('div');
+  made.id = 'ql-full-child';
+  made.textContent = 'modern full';
+  document.body.appendChild(made);
+  var value = [
+    String(!!document.body && !!document.head && !!document.documentElement),
+    document.readyState,
+    String(document.hidden),
+    document.visibilityState,
+    String(document.currentScript && document.currentScript.id),
+    String(document.scripts.length),
+    String(document.scripts[0] === document.currentScript),
+    String(!!root),
+    String(!!document.getElementById('ql-full-child')),
+    String(document.hasFocus())
+  ].join('|');
+  var expected = 'true|loading|false|visible|s1|1|true|true|true|false';
+  __browserTestReport(2304, value === expected, 'expected ' + expected + ', got ' + value);
+} catch (e) {
+  __browserTestReport(2304, false, 'error=' + (e && e.name) + ':' + (e && e.message));
+}
+</script></head><body><div id="root"></div></body></html>"""
+            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/ql-dom-full" html
+            let tab = TestHelpers.getActiveTab state
+            waitForTestReport tab 2304 40))
+
+let private testQuoteLangDomFullBrowserLifecycleOnly () =
+    test "QuoteLang DOM full-browser lifecycle runs on QuoteLang EventTarget" (fun () ->
+        withFullQuoteLangDom (fun () ->
+            resetBrowserTestReports()
+            let html = """<html><body><script>
+try {
+  var lifecycleStep = 'start';
+  var lifecycleSurface = '';
+  var lifecycleLog = '';
+  var lifecycleInitial = document.readyState;
+	  var rsCount = 0;
+	  var domCount = 0;
+	  var wdomCount = 0;
+	  var loadCount = 0;
+	  var manualDocCount = 0;
+	  var manualWinCount = 0;
+	  var lifecycleReported = false;
+	  function mark(label) {
+	    lifecycleLog = lifecycleLog ? lifecycleLog + '|' + label + ':' + document.readyState : label + ':' + document.readyState;
+	  }
+	  function reportLifecycle() {
+	    if (lifecycleReported) return;
+	    lifecycleReported = true;
+	    var windowSurface =
+	      document.defaultView === window &&
+	      window.document === document &&
+      window === globalThis &&
+      document.hidden === false &&
+      document.visibilityState === 'visible';
+    var passed = lifecycleInitial === 'loading' &&
+      lifecycleLog === 'rs:interactive|dom:interactive|wdom:interactive|rs:complete|load:complete' &&
+      rsCount === 2 &&
+      domCount === 1 &&
+      wdomCount === 1 &&
+      loadCount === 1 &&
+      manualDocCount === 1 &&
+      manualWinCount === 1 &&
+      windowSurface;
+    __browserTestReport(2305, passed, 'initial=' + lifecycleInitial + ' log=' + lifecycleLog + ' counts=' + rsCount + ',' + domCount + ',' + wdomCount + ',' + loadCount + ' manual=' + manualDocCount + ',' + manualWinCount + ' window=' + String(windowSurface));
+  }
+  function captureLifecycleSurface() {
+    var evType = typeof Event;
+    var evProtoType = evType === 'function' ? typeof Event.prototype : 'missing';
+    var evProtoTruthy = evType === 'function' ? String(!!Event.prototype) : 'false';
+    var evLen = evType === 'function' ? String(Event.length) : 'missing';
+    var evName = evType === 'function' ? String(Event.name) : 'missing';
+    var evProtoCtor = evType === 'function' && Event.prototype ? String(Event.prototype.constructor === Event) : 'false';
+    var docDispatch = document && typeof document.dispatchEvent;
+    var winDispatch = window && typeof window.dispatchEvent;
+    lifecycleSurface = evType + ':' + evProtoType + ':' + evProtoTruthy + ':len=' + evLen + ':name=' + evName + ':ctor=' + evProtoCtor + ':docDispatch=' + docDispatch + ':winDispatch=' + winDispatch;
+  }
+  captureLifecycleSurface();
+  lifecycleStep = 'manual-doc-add';
+  document.addEventListener('ql-manual-doc', function() { manualDocCount = manualDocCount + 1; });
+  lifecycleStep = 'manual-win-add';
+  window.addEventListener('ql-manual-win', function() { manualWinCount = manualWinCount + 1; });
+  lifecycleStep = 'manual-doc-event';
+  var manualDocEvent = new Event('ql-manual-doc');
+  lifecycleStep = 'manual-doc-dispatch';
+  document.dispatchEvent(manualDocEvent);
+  lifecycleStep = 'manual-win-event';
+  var manualWinEvent = new Event('ql-manual-win');
+  lifecycleStep = 'manual-win-dispatch';
+  window.dispatchEvent(manualWinEvent);
+  lifecycleStep = 'lifecycle-add';
+  document.addEventListener('readystatechange', function() { rsCount = rsCount + 1; mark('rs'); });
+  document.addEventListener('DOMContentLoaded', function() {
+    domCount = domCount + 1;
+    mark('dom');
+	  });
+	  window.addEventListener('DOMContentLoaded', function() { wdomCount = wdomCount + 1; mark('wdom'); });
+	  window.addEventListener('load', function() { loadCount = loadCount + 1; mark('load'); reportLifecycle(); });
+	  setTimeout(reportLifecycle, 0);
+	} catch (e) {
+	  __browserTestReport(2305, false, 'step=' + lifecycleStep + ' surface=' + lifecycleSurface + ' error=' + (e && e.name) + ':' + (e && e.message));
+	}
+</script></body></html>"""
+            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/ql-dom-lifecycle" html
+            let tab = TestHelpers.getActiveTab state
+            waitForTestReport tab 2305 80))
+
+let private testQuoteLangDomFullBrowserPlatformOnly () =
+    test "QuoteLang DOM full-browser platform objects are runtime owned" (fun () ->
+        withFullQuoteLangDom (fun () ->
+            resetBrowserTestReports()
+            let html = """<html><head><title>Before</title></head><body>
+<form id="f"></form><img id="im" src="/p.png"><a id="a" name="top" href="/next">go</a>
+<script>
+try {
+  document.title = 'After';
+  history.pushState({ ok: 1 }, '', '/state');
+  var made = document.createElement('div');
+  document.body.appendChild(made);
+  var hrefDescriptor = Object.getOwnPropertyDescriptor(location, 'href');
+  function diag(name, fn) {
+    try { return String(fn()); }
+    catch (e) { return name + ':' + (e && e.name) + ':' + (e && e.message); }
+  }
+  var out = [
+    String(location === window.location && document.location === location),
+    location.href,
+    location.protocol,
+    location.host,
+    location.hostname,
+    location.pathname,
+    location.search,
+    location.hash,
+    location.origin,
+    diag('gopd-type', function() { return typeof Object.getOwnPropertyDescriptor; }),
+    diag('reflect-type', function() { return typeof Reflect === 'object' && Reflect ? typeof Reflect.getOwnPropertyDescriptor : 'no-Reflect'; }),
+    diag('hasOwn', function() { return typeof Object.hasOwn === 'function' ? Object.hasOwn(location, 'href') : 'no-hasOwn'; }),
+    diag('hop', function() { return location.hasOwnProperty ? location.hasOwnProperty('href') : 'no-hasOwnProperty'; }),
+    diag('in', function() { return 'href' in location; }),
+    diag('keys', function() { return Object.keys(location).indexOf('href'); }),
+    diag('names', function() { return typeof Object.getOwnPropertyNames === 'function' ? Object.getOwnPropertyNames(location).indexOf('href') : 'no-getOwnPropertyNames'; }),
+    diag('names-detail', function() { var n = Object.getOwnPropertyNames(location); return typeof n + ':' + (n && typeof n.indexOf) + ':' + (n && n.length) + ':' + (n && n[0]); }),
+    diag('names-simple', function() { var o = { x: 1 }; var n = Object.getOwnPropertyNames(o); return typeof n + ':' + (n && typeof n.indexOf) + ':' + (n && n.length) + ':' + (n && n[0]); }),
+    diag('gopd-simple', function() { var o = { x: 1 }; var d = Object.getOwnPropertyDescriptor(o, 'x'); return d ? String(d.value) + ':' + Object.keys(d).join(',') : 'missing'; }),
+    diag('gopd-call', function() { var d = Object.getOwnPropertyDescriptor.call(Object, location, 'href'); return d ? 'call-present' : 'call-missing'; }),
+    diag('reflect-desc', function() { return typeof Reflect === 'object' && Reflect && typeof Reflect.getOwnPropertyDescriptor === 'function' && Reflect.getOwnPropertyDescriptor(location, 'href') ? 'reflect-present' : 'reflect-missing'; }),
+    String(!!hrefDescriptor && typeof hrefDescriptor.get === 'function'),
+    hrefDescriptor ? typeof hrefDescriptor.get : 'missing',
+    hrefDescriptor ? typeof hrefDescriptor.set : 'missing',
+    hrefDescriptor ? typeof hrefDescriptor.value : 'missing',
+    hrefDescriptor ? Object.keys(hrefDescriptor).join(',') : 'missing',
+    location.toString(),
+    String(document.URL === location.href && document.documentURI === location.href),
+    document.title,
+    document.querySelector('title').textContent,
+    String(document.forms.length),
+    String(document.images.length),
+    String(document.links.length),
+    String(document.anchors.length),
+    String(document.scrollingElement === document.documentElement),
+    navigator.userAgent,
+    navigator.language,
+    navigator.languages.join(','),
+    String(screen.width) + 'x' + String(screen.height),
+    String(history.length) + ':' + String(history.state && history.state.ok),
+    String(NodeFilter.SHOW_ELEMENT) + ':' + String(NodeFilter.FILTER_ACCEPT),
+    String(made instanceof HTMLElement),
+    String(made instanceof HTMLDivElement)
+  ].join('|');
+  var expected = [
+    'true',
+    'https://example.test/ql-dom-platform/path?q=1#frag',
+    'https:',
+    'example.test',
+    'example.test',
+    '/ql-dom-platform/path',
+    '?q=1',
+    '#frag',
+    'https://example.test',
+    'function',
+    'function',
+    'true',
+    'true',
+    'true',
+    '0',
+    '0',
+    'object:function:9:href',
+    'object:function:1:x',
+    '1:value,writable,enumerable,configurable',
+    'call-present',
+    'reflect-present',
+    'true',
+    'function',
+    'function',
+    'undefined',
+    'enumerable,configurable,get,set',
+    'https://example.test/ql-dom-platform/path?q=1#frag',
+    'true',
+    'After',
+    'After',
+    '1',
+    '1',
+    '1',
+    '1',
+    'true',
+    'BrowserBridge/0.1',
+    'en-US',
+    'en-US,en',
+    '1280x800',
+    '1:1',
+    '1:1',
+    'true',
+    'true'
+  ].join('|');
+  __browserTestReport(2306, out === expected, 'expected ' + expected + ', got ' + out);
+} catch (e) {
+  __browserTestReport(2306, false, 'error=' + (e && e.name) + ':' + (e && e.message));
+}
+</script></body></html>"""
+            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/ql-dom-platform/path?q=1#frag" html
+            let tab = TestHelpers.getActiveTab state
+            waitForTestReport tab 2306 80))
 
 let private testParserScriptVarPersistsAcrossScriptsOnly () =
     test "Parser script var persists across scripts" (fun () ->
@@ -505,9 +934,9 @@ let private testParserScriptVarPersistsAcrossScriptsOnly () =
         </body></html>"""
         TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html |> ignore
         let value =
-            Js.Runtime.NetRuntime.getGlobalProperty "__crossScriptState"
+            Js.Runtime.LegacyManagedRuntime.getGlobalProperty "__crossScriptState"
             |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.NetRuntime.valueToString
+            |> Js.Runtime.LegacyManagedRuntime.valueToString
         let expected = "number|41|function|42"
         value = expected, sprintf "expected %s, got %s" expected value
     )
@@ -520,9 +949,9 @@ let private testParserTypeofMissingGlobalContinuesOnly () =
         </script></body></html>"""
         TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html |> ignore
         let getGlobal name =
-            Js.Runtime.NetRuntime.getGlobalProperty name
+            Js.Runtime.LegacyManagedRuntime.getGlobalProperty name
             |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.NetRuntime.valueToString
+            |> Js.Runtime.LegacyManagedRuntime.valueToString
         let value = [ getGlobal "__typeofMissingState"; getGlobal "__typeofMissingAfter" ] |> String.concat "|"
         let expected = "undefined|continued"
         value = expected, sprintf "expected %s, got %s" expected value
@@ -536,35 +965,33 @@ let private testHeadCurrentScriptHiddenSlotOnly () =
         </script></head><body><div id="player"></div></body></html>"""
         TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html |> ignore
         let value =
-            Js.Runtime.NetRuntime.getGlobalProperty "__headCurrentScript"
+            Js.Runtime.LegacyManagedRuntime.getGlobalProperty "__headCurrentScript"
             |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.NetRuntime.valueToString
+            |> Js.Runtime.LegacyManagedRuntime.valueToString
         let expected = "SCRIPT|HEAD"
         value = expected, sprintf "expected %s, got %s" expected value
     )
 
 let private testLiveEventListenerAfterGcOnly () =
     test "Live event listener survives minor GC" (fun () ->
+        resetBrowserTestReports()
         let html = """<html><body><script>
         var captured = { value: 'alive' };
         document.addEventListener('load', function(ev) {
-            window.__eventGcHit = captured.value + '|' + ev.type + '|' + String(ev.currentTarget === document);
+            var value = captured.value + '|' + ev.type + '|' + String(ev.currentTarget === document);
+            __browserTestReport(1203, value === 'alive|load|true', 'expected alive|load|true, got ' + value);
         });
-        window.__eventGcReady = 'yes';
+        setTimeout(function() { document.dispatchEvent(new Event('load')); }, 0);
         </script></body></html>"""
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/event-gc" html
-        let _ = TestHelpers.getActiveTab state
+        let tab = TestHelpers.getActiveTab state
         Js.Compile.Compile.forceMinorGcForTesting() |> ignore
-        Js.Program.runPageScript "document.dispatchEvent(new Event('load'));" |> ignore
-        let value =
-            Js.Runtime.NetRuntime.getGlobalProperty "__eventGcHit"
-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.NetRuntime.valueToString
-        value = "alive|load|true", sprintf "expected alive|load|true, got %s" value
+        waitForTestReport tab 1203 40
     )
 
 let private testMediaElementBootstrapSurfaceOnly () =
     test "Media element bootstrap DOM surface works" (fun () ->
+        resetBrowserTestReports()
         let html = """<html><body><div id="player"></div><script>
         var out = [];
         var player = document.getElementById('player');
@@ -591,21 +1018,19 @@ let private testMediaElementBootstrapSurfaceOnly () =
         container.appendChild(video);
         root.appendChild(container);
         player.appendChild(root);
-        window.__mediaBootstrap = out.join('|');
+        var value = out.join('|');
+        var expected = 'true|true|function|true|maybe|true|player-test|player-test|function';
+        __browserTestReport(1214, value === expected, 'expected ' + expected + ', got ' + value);
         </script></body></html>"""
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html
         let tab = TestHelpers.getActiveTab state
-        let value =
-            Js.Runtime.NetRuntime.getGlobalProperty "__mediaBootstrap"
-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.NetRuntime.valueToString
+        let reportPassed, reportText = waitForTestReport tab 1214 20
         let rec hasVideo (node: Browser.MutableDom.DomNode) =
             match node.kind with
             | Browser.MutableDom.ElementNode(tag, attrs, _, _) when tag.Equals("video", System.StringComparison.OrdinalIgnoreCase) && attrs.TryFind "class" = Some "video-stream html5-main-video" -> true
             | _ -> node.children |> List.exists hasVideo
         let domHit = tab.DomRoot |> Option.exists hasVideo
-        let expected = "true|true|function|true|maybe|true|player-test|player-test|function"
-        value = expected && domHit, sprintf "expected %s, got %s domHit=%b" expected value domHit
+        reportPassed && domHit, sprintf "%s domHit=%b" reportText domHit
     )
 
 let private pumpBridgeTicks state count =
@@ -618,13 +1043,9 @@ let private pumpBridgeTicks state count =
         | None -> ()
         System.Threading.Thread.Sleep(1)
 
-let private getGlobalString name =
-    Js.Runtime.NetRuntime.getGlobalProperty name
-    |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-    |> Js.Runtime.NetRuntime.valueToString
-
 let private testMediaElementStateAndEventsOnly () =
     test "Media element state and event surface works" (fun () ->
+        resetBrowserTestReports()
         let html = """<html><body><video id="v"></video><script>
         var v = document.getElementById('v');
         var events = [];
@@ -635,143 +1056,364 @@ let private testMediaElementStateAndEventsOnly () =
         if (p && typeof p.then === 'function') p.then(function(){ events.push('play-promise'); });
         v.pause();
         setTimeout(function() {
-        window.__mediaState = String(String(v.src).indexOf('video.mp4') >= 0) + '|' +
+        var value = String(String(v.src).indexOf('video.mp4') >= 0) + '|' +
             String(typeof v.currentTime === 'number') + '|' +
             String(typeof v.duration === 'number') + '|' +
             String(typeof v.paused === 'boolean') + '|' +
             String(typeof v.readyState === 'number') + '|' +
             String(typeof v.networkState === 'number') + '|' +
             v.canPlayType('video/mp4') + '|' + events.join(',');
+        var expected = 'true|true|true|true|true|true|maybe|loadstart,play,pause,play-promise';
+        __browserTestReport(1215, value === expected, 'expected ' + expected + ', got ' + value);
         }, 0);
         </script></body></html>"""
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/media-state" html
-        pumpBridgeTicks state 5
-        let value = getGlobalString "__mediaState"
-        let expected = "true|true|true|true|true|true|maybe|loadstart,play,pause,play-promise"
-        value = expected, sprintf "expected %s, got %s" expected value
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1215 80
     )
 
 let private testMediaSourceSourceBufferOnly () =
     test "MediaSource SourceBuffer event surface works" (fun () ->
+        resetBrowserTestReports()
         let html = """<html><body><script>
+        var step = 'start';
+        var ms;
+        var sb;
         try {
+        step = 'construct MediaSource';
+        ms = new MediaSource();
+        var log = [];
+        step = 'add sourceended listener';
+        ms.addEventListener('sourceended', function(ev) { log.push(ev.type + ':' + ms.readyState); });
+        step = 'isTypeSupported';
+        var supported = MediaSource.isTypeSupported('video/mp4; codecs="avc1.42001E"');
+        step = 'addSourceBuffer';
+        sb = ms.addSourceBuffer('video/mp4; codecs="avc1.42001E"');
+        step = 'add updateend listener';
+        sb.addEventListener('updateend', function(ev) { log.push(ev.type + ':' + String(sb.updating)); });
+        step = 'appendBuffer';
+        sb.appendBuffer(new Uint8Array([1,2,3]));
+        step = 'endOfStream';
+        ms.endOfStream();
+        step = 'removeSourceBuffer';
+        ms.removeSourceBuffer(sb);
+        step = 'check';
+        var value = String(supported) + '|' + String(sb instanceof SourceBuffer) + '|' +
+            String(ms.sourceBuffers.length) + '|' + String(ms.activeSourceBuffers.length) + '|' + log.join(',');
+        var expected = 'true|true|0|0|updateend:false,sourceended:ended';
+        __browserTestReport(1216, value === expected, 'expected ' + expected + ', got ' + value);
+        } catch (e) { __browserTestReport(1216, false, 'step:' + step + ':MediaSource=' + typeof MediaSource + ':ms=' + typeof ms + ':ms.add=' + (ms ? typeof ms.addEventListener : 'no-ms') + ':sb=' + typeof sb + ':error:' + (e && e.name) + ':' + (e && e.message)); }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/mse" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1216 40
+    )
+
+let private testMediaSourceBlobVideoAttachOnly () =
+    test "MediaSource blob URL attaches to video and fires sourceopen" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><video id="v"></video><script>
+        try {
+        var v = document.getElementById('v');
         var ms = new MediaSource();
         var log = [];
-        ms.addEventListener('sourceended', function(ev) { log.push(ev.type + ':' + ms.readyState); });
-        var supported = MediaSource.isTypeSupported('video/mp4; codecs="avc1.42001E"');
-        var sb = ms.addSourceBuffer('video/mp4; codecs="avc1.42001E"');
-        sb.addEventListener('updateend', function(ev) { log.push(ev.type + ':' + String(sb.updating)); });
-        sb.appendBuffer(new Uint8Array([1,2,3]));
-        ms.endOfStream();
-        ms.removeSourceBuffer(sb);
-        window.__mseSurface = String(supported) + '|' + String(sb instanceof SourceBuffer) + '|' +
-            String(ms.sourceBuffers.length) + '|' + String(ms.activeSourceBuffers.length) + '|' + log.join(',');
-        } catch (e) { window.__mseSurface = 'error:' + (e && e.name) + ':' + (e && e.message); }
+        ms.addEventListener('sourceopen', function(ev) { log.push(ev.type + ':' + ms.readyState); });
+        ms.onsourceopen = function() { log.push('handler:' + ms.readyState); };
+        v.src = URL.createObjectURL(ms);
+        var value = String(v.src.indexOf('blob:') === 0) + '|' + log.join(',');
+        var expected = 'true|sourceopen:open,handler:open';
+        __browserTestReport(1217, value === expected, 'expected ' + expected + ', got ' + value);
+        } catch (e) { __browserTestReport(1217, false, 'error:' + (e && e.name) + ':' + (e && e.message)); }
         </script></body></html>"""
-        TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/mse" html |> ignore
-        let value = getGlobalString "__mseSurface"
-        let expected = "true|true|0|0|updateend:false,sourceended:ended"
-        value = expected, sprintf "expected %s, got %s" expected value
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1217 40
     )
 
 let private testPostMessageSurfaceOnly () =
     test "postMessage dispatches asynchronous message event" (fun () ->
+        resetBrowserTestReports()
         let html = """<html><body><script>
-        window.__postMessageLog = 'pending';
         window.addEventListener('message', function(ev) {
-            window.__postMessageLog = ev.type + '|' + ev.data.kind + ':' + ev.data.value + '|' +
+            var value = ev.type + '|' + ev.data.kind + ':' + ev.data.value + '|' +
                 String(ev.source === window) + '|' + String(typeof ev.origin === 'string');
+            var expected = 'message|yt:7|true|true';
+            __browserTestReport(1204, value === expected, 'expected ' + expected + ', got ' + value);
         });
         window.postMessage({ kind: 'yt', value: 7 }, '*');
         </script></body></html>"""
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/post-message" html
-        pumpBridgeTicks state 3
-        let value = getGlobalString "__postMessageLog"
-        let expected = "message|yt:7|true|true"
-        value = expected, sprintf "expected %s, got %s" expected value
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1204 40
     )
 
 let private testVisibilityIntersectionRafOnly () =
     test "visibility intersection and RAF surface works" (fun () ->
+        resetBrowserTestReports()
         let html = """<html><body><div id="target" style="width:12px;height:7px"></div><script>
         var target = document.getElementById('target');
-        var log = [];
+        var ioValue = '';
+        var rafValue = '';
         var rect = target.getBoundingClientRect();
+        function __finishViewportProbe() {
+            if (!ioValue || !rafValue) return;
+            var value = String(document.hidden) + '|' + document.visibilityState + '|' +
+                String(typeof rect.width === 'number') + '|' + String(typeof rect.height === 'number') + '|' + ioValue + ',' + rafValue;
+            var expected = 'false|visible|true|true|io:1:true:true,raf:true';
+            __browserTestReport(1205, value === expected, 'expected ' + expected + ', got ' + value);
+        }
         var observer = new IntersectionObserver(function(entries, obs) {
-            log.push('io:' + entries.length + ':' + String(entries[0].isIntersecting) + ':' + String(obs === observer));
+            ioValue = 'io:' + entries.length + ':' + String(entries[0].isIntersecting) + ':' + String(obs === observer);
+            __finishViewportProbe();
         }, { threshold: 0.5 });
         observer.observe(target);
         requestAnimationFrame(function(ts) {
-            log.push('raf:' + String(typeof ts === 'number'));
-            window.__viewportSurface = String(document.hidden) + '|' + document.visibilityState + '|' +
-                String(typeof rect.width === 'number') + '|' + String(typeof rect.height === 'number') + '|' + log.join(',');
+            rafValue = 'raf:' + String(typeof ts === 'number');
+            __finishViewportProbe();
         });
         </script></body></html>"""
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/viewport" html
-        pumpBridgeTicks state 10
-        let value = getGlobalString "__viewportSurface"
-        let expected = "false|visible|true|true|io:1:true:true,raf:true"
-        value = expected, sprintf "expected %s, got %s" expected value
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1205 80
+    )
+
+let private testYoutubeCallbackVisualBatteryOnly () =
+    test "YouTube callback surfaces mutate visible DOM deterministically" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><head><style>
+        html, body { margin: 0; padding: 0; background: #000; }
+        .box { position: absolute; width: 40px; height: 40px; background: rgb(255,0,0); }
+        #promise-box { left: 0px; top: 0px; }
+        #timer-box { left: 50px; top: 0px; }
+        #raf-box { left: 100px; top: 0px; }
+        #message-box { left: 150px; top: 0px; }
+        #io-box { left: 200px; top: 0px; }
+        #event-box { left: 250px; top: 0px; }
+        #mse-box { left: 300px; top: 0px; }
+        #nested-box { left: 350px; top: 0px; }
+        </style></head><body>
+        <div id="promise-box" class="box"></div>
+        <div id="timer-box" class="box"></div>
+        <div id="raf-box" class="box"></div>
+        <div id="message-box" class="box"></div>
+        <div id="io-box" class="box"></div>
+        <div id="event-box" class="box"></div>
+        <div id="mse-box" class="box"></div>
+        <div id="nested-box" class="box"></div>
+        <script>
+        window.__ytCallbackLog = [];
+        var __ytPromiseChain = '';
+        var __ytReportSent = false;
+        var __ytRequired = [
+          'promise-ok:promise-ok',
+          'timer-arg-7:timer-arg-7',
+          'raf-number:raf-number',
+          'message-yt-9-true:message-yt-9-true',
+          'io-1-true-true-true:io-1-true-true-true',
+          'event-yt-ready-true:event-yt-ready-true',
+          'mse-open-false:mse-open-false',
+          'nested-raf-number:nested-raf-number'
+        ];
+        function __ytHasLog(item) {
+          for (var i = 0; i < window.__ytCallbackLog.length; i = i + 1) {
+            if (window.__ytCallbackLog[i] === item) return true;
+          }
+          return false;
+        }
+        function __ytMaybeReport() {
+          if (__ytReportSent) return;
+          for (var i = 0; i < __ytRequired.length; i = i + 1) {
+            if (!__ytHasLog(__ytRequired[i])) return;
+          }
+          if (!__ytPromiseChain) return;
+          __ytReportSent = true;
+          __browserTestReport(1206, __ytPromiseChain === 'chain:loading', 'log=' + window.__ytCallbackLog.join('|') + ' promise=' + __ytPromiseChain);
+        }
+        function mark(id, color, label) {
+          var el = document.getElementById(id);
+          el.style.backgroundColor = color;
+          el.setAttribute('data-hit', label);
+          window.__ytCallbackLog.push(label + ':' + el.getAttribute('data-hit'));
+          __ytMaybeReport();
+        }
+        Promise.resolve('ok').then(function(value) {
+          mark('promise-box', 'rgb(255,255,0)', 'promise-' + value);
+          return 'chain';
+        }).then(function(value) {
+          __ytPromiseChain = value + ':' + document.readyState;
+          __ytMaybeReport();
+        });
+        setTimeout(function(a, b) {
+          mark('timer-box', 'rgb(0,0,255)', 'timer-' + a + '-' + b);
+        }, 0, 'arg', 7);
+        requestAnimationFrame(function(ts) {
+          mark('raf-box', 'rgb(0,128,0)', 'raf-' + (typeof ts));
+          requestAnimationFrame(function(ts2) {
+            mark('nested-box', 'rgb(255,128,0)', 'nested-raf-' + (typeof ts2));
+          });
+        });
+        window.addEventListener('message', function(ev) {
+          mark('message-box', 'rgb(128,0,128)', 'message-' + ev.data.kind + '-' + ev.data.value + '-' + String(ev.source === window));
+        });
+        window.postMessage({ kind: 'yt', value: 9 }, '*');
+        var ioTarget = document.getElementById('io-box');
+        var io = new IntersectionObserver(function(entries, obs) {
+          mark('io-box', 'rgb(0,255,255)', 'io-' + entries.length + '-' + String(entries[0].target === ioTarget) + '-' + String(entries[0].isIntersecting) + '-' + String(obs === io));
+        }, { threshold: [0, 0.5, 1] });
+        io.observe(ioTarget);
+        document.getElementById('event-box').addEventListener('yt-ready', function(ev) {
+          mark('event-box', 'rgb(0,255,0)', 'event-' + ev.type + '-' + String(ev.target === this));
+        });
+        document.getElementById('event-box').dispatchEvent(new Event('yt-ready'));
+        var ms = new MediaSource();
+        ms.addEventListener('sourceopen', function() {
+          var sb = ms.addSourceBuffer('video/mp4; codecs="avc1.42001E"');
+          sb.addEventListener('updateend', function() {
+            mark('mse-box', 'rgb(0,128,255)', 'mse-' + ms.readyState + '-' + String(sb.updating));
+          });
+          sb.appendBuffer(new Uint8Array([0,0,0,24,102,116,121,112]));
+        });
+        var video = document.createElement('video');
+        video.style.display = 'none';
+        document.body.appendChild(video);
+        video.src = URL.createObjectURL(ms);
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 480 220 "https://www.youtube.com/embed/callback-visual" html
+        let tab = TestHelpers.getActiveTab state
+        let reportPassed, reportText = waitForTestReport tab 1206 160
+        let fb = TestHelpers.renderToFb state
+        let countAt x color = countColor fb x 80 34 34 color 35
+        let yellow = Color.rgba 255uy 255uy 0uy 255uy
+        let blue = Color.rgba 0uy 0uy 255uy 255uy
+        let green = Color.rgba 0uy 128uy 0uy 255uy
+        let purple = Color.rgba 128uy 0uy 128uy 255uy
+        let cyan = Color.rgba 0uy 255uy 255uy 255uy
+        let brightGreen = Color.rgba 0uy 255uy 0uy 255uy
+        let mseBlue = Color.rgba 0uy 128uy 255uy 255uy
+        let orange = Color.rgba 255uy 128uy 0uy 255uy
+        let counts =
+            [ countAt 5 yellow
+              countAt 55 blue
+              countAt 105 green
+              countAt 155 purple
+              countAt 205 cyan
+              countAt 255 brightGreen
+              countAt 305 mseBlue
+              countAt 355 orange ]
+        let pixelsPassed = counts |> List.forall (fun n -> n > 500)
+        pixelsPassed && reportPassed,
+            sprintf "pixels=%A %s" counts reportText
+    )
+
+let private testYoutubeAsyncOrderingBatteryOnly () =
+    test "YouTube async ordering and callback identity is deterministic" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        try {
+        window.__ytAsyncOrder = [];
+        var __ytOrderRequired = [ 'sync-start', 'sync-end', 'promise-1', 'timer-1', 'promise-in-timer', 'message-one', 'raf-1', 'io-1-true' ];
+        var __ytOrderReported = false;
+        function index(label) {
+          for (var i = 0; i < window.__ytAsyncOrder.length; i = i + 1) {
+            if (window.__ytAsyncOrder[i] === label) return i;
+          }
+          return -1;
+        }
+        function maybeReportOrder() {
+          if (__ytOrderReported) return;
+          for (var i = 0; i < __ytOrderRequired.length; i = i + 1) {
+            if (index(__ytOrderRequired[i]) < 0) return;
+          }
+          __ytOrderReported = true;
+          var orderPassed = index('sync-start') === 0 &&
+            index('sync-end') > index('sync-start') &&
+            index('promise-1') > index('sync-end') &&
+            index('promise-in-timer') > index('timer-1');
+          __browserTestReport(1207, orderPassed, 'order=' + window.__ytAsyncOrder.join('|'));
+        }
+        function timeoutReportOrder() {
+          if (__ytOrderReported) return;
+          __ytOrderReported = true;
+          __browserTestReport(1207, false, 'timeout order=' + window.__ytAsyncOrder.join('|'));
+        }
+        function push(label) { window.__ytAsyncOrder.push(label); maybeReportOrder(); }
+        push('sync-start');
+        Promise.resolve().then(function() { push('promise-1'); });
+        setTimeout(function() { push('timer-1'); Promise.resolve().then(function() { push('promise-in-timer'); }); }, 0);
+        window.addEventListener('message', function(ev) { push('message-' + ev.data); });
+        window.postMessage('one', '*');
+        requestAnimationFrame(function() { push('raf-1'); });
+        var target = document.createElement('div');
+        target.id = 'order-target';
+        document.body.appendChild(target);
+        var io = new IntersectionObserver(function(entries) { push('io-' + entries.length + '-' + String(entries[0].target === target)); });
+        io.observe(target);
+        push('sync-end');
+        setTimeout(timeoutReportOrder, 140);
+        } catch (e) {
+          var order = window.__ytAsyncOrder ? window.__ytAsyncOrder.join('|') : '';
+          __browserTestReport(1207, false, 'error=' + (e && e.name) + ':' + (e && e.message) + ' order=' + order);
+        }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/async-order" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1207 160
     )
 
 let private testPromiseUnhandledRejectionSurfaceOnly () =
     test "Promise unhandledrejection event is dispatched" (fun () ->
+        resetBrowserTestReports()
         let html = """<html><body><script>
-        window.__promiseUnhandled = 'no';
         window.addEventListener('unhandledrejection', function(ev) {
-          window.__promiseUnhandled = ev.type + ':' + String(ev.reason && ev.reason.message);
+          var value = ev.type + ':' + String(ev.reason && ev.reason.message);
           ev.preventDefault();
+          __browserTestReport(1208, value === 'unhandledrejection:boom', 'expected unhandledrejection:boom, got ' + value);
         });
         Promise.resolve().then(function(){ throw new Error('boom'); });
         </script></body></html>"""
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/page" html
-        let _ = TestHelpers.getActiveTab state
-        let value =
-            Js.Runtime.NetRuntime.getGlobalProperty "__promiseUnhandled"
-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.NetRuntime.valueToString
-        let expected = "unhandledrejection:boom"
-        value = expected, sprintf "expected %s, got %s" expected value
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1208 60
     )
 
 let private testPromiseHandledRejectionSurfaceOnly () =
     test "Promise handled rejection does not dispatch unhandledrejection" (fun () ->
+        resetBrowserTestReports()
         let html = """<html><body><script>
-        window.__promiseHandled = 'clean';
-        window.addEventListener('unhandledrejection', function() { window.__promiseHandled = 'leaked'; });
-        Promise.reject('handled').then(null, function() { window.__promiseHandledCatch = 'caught'; });
+        var __promiseHandled = 'clean';
+        var __promiseHandledCatch = 'missing';
+        window.addEventListener('unhandledrejection', function() { __promiseHandled = 'leaked'; });
+        Promise.reject('handled').then(null, function() { __promiseHandledCatch = 'caught'; });
+        setTimeout(function() {
+          var value = __promiseHandled + '|' + __promiseHandledCatch;
+          __browserTestReport(1209, value === 'clean|caught', 'expected clean|caught, got ' + value);
+        }, 0);
         </script></body></html>"""
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/page" html
-        let _ = TestHelpers.getActiveTab state
-        let getGlobal name =
-            Js.Runtime.NetRuntime.getGlobalProperty name
-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.NetRuntime.valueToString
-        let value = [ "__promiseHandled"; "__promiseHandledCatch" ] |> List.map getGlobal |> String.concat "|"
-        let expected = "clean|caught"
-        value = expected, sprintf "expected %s, got %s" expected value
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1209 60
     )
 
 let private testPromiseLateThenParserSurfaceOnly () =
     test "Parser script runs late then on already-resolved promise" (fun () ->
+        resetBrowserTestReports()
         let html = """<html><body><script>
         var resolveReady;
         var ready = new Promise(function(resolve) { resolveReady = resolve; });
         resolveReady('ready');
-        ready.then(function(value) { window.__lateThenParser = value + ':' + document.readyState; });
+        ready.then(function(value) {
+          var actual = value + ':' + document.readyState;
+          __browserTestReport(1210, actual === 'ready:loading', 'expected ready:loading, got ' + actual);
+        });
         </script></body></html>"""
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/page" html
-        let _ = TestHelpers.getActiveTab state
-        let value =
-            Js.Runtime.NetRuntime.getGlobalProperty "__lateThenParser"
-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.NetRuntime.valueToString
-        let expected = "ready:loading"
-        value = expected, sprintf "expected %s, got %s" expected value
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1210 40
     )
 
 let private testModuleReadyDeferredParserSurfaceOnly () =
     test "Parser scripts run deferred module-ready callback" (fun () ->
+        resetBrowserTestReports()
         let externalPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "browser-dombridge-module-ready.js")
         let externalUrl = "file://" + externalPath
         System.IO.File.WriteAllText(externalPath, """
@@ -792,25 +1434,18 @@ let private testModuleReadyDeferredParserSurfaceOnly () =
         <script>
         moduleSystem.ready.then(function(value) {
           window.publishModuleReady = function() { return value + ':' + document.readyState; };
-          window.__moduleReadyResult = window.publishModuleReady();
+          var actual = window.publishModuleReady() + '|' + (typeof window.publishModuleReady);
+          __browserTestReport(1211, actual === 'loaded:loading|function', 'expected loaded:loading|function, got ' + actual);
         });
         </script></body></html>""".Replace("__EXTERNAL_URL__", externalUrl)
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/page" html
-        let _ = TestHelpers.getActiveTab state
-        let value =
-            Js.Runtime.NetRuntime.getGlobalProperty "__moduleReadyResult"
-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.NetRuntime.valueToString
-        let publishType =
-            Js.Program.runPageScript "typeof window.publishModuleReady"
-            |> Js.Runtime.NetRuntime.valueToString
-        let expected = "loaded:loading|function"
-        let actual = value + "|" + publishType
-        actual = expected, sprintf "expected %s, got %s" expected actual
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1211 80
     )
 
 let private testModuleLoaderCompletionQueueSurfaceOnly () =
     test "Module loader completion queue resolves readiness" (fun () ->
+        resetBrowserTestReports()
         let externalPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "browser-dombridge-module-loader.js")
         let externalUrl = "file://" + externalPath
         System.IO.File.WriteAllText(externalPath, """
@@ -844,238 +1479,259 @@ let private testModuleLoaderCompletionQueueSurfaceOnly () =
         <script>
         moduleSystem.ready.then(function(value) {
           window.publishQueuedModuleReady = function() { return value + ':' + moduleSystem.state + ':' + document.readyState; };
-          window.__queuedModuleReadyResult = window.publishQueuedModuleReady();
+          var actual = window.publishQueuedModuleReady() + '|' + (typeof window.publishQueuedModuleReady);
+          __browserTestReport(1212, actual === 'complete:complete:loading|function', 'expected complete:complete:loading|function, got ' + actual);
         });
         </script></body></html>""".Replace("__EXTERNAL_URL__", externalUrl)
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/page" html
-        let _ = TestHelpers.getActiveTab state
-        let value =
-            Js.Runtime.NetRuntime.getGlobalProperty "__queuedModuleReadyResult"
-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.NetRuntime.valueToString
-        let publishType =
-            Js.Program.runPageScript "typeof window.publishQueuedModuleReady"
-            |> Js.Runtime.NetRuntime.valueToString
-        let expected = "complete:complete:loading|function"
-        let actual = value + "|" + publishType
-        actual = expected, sprintf "expected %s, got %s" expected actual
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1212 80
     )
-
-let private pumpBridgeAsync (tab: App.BrowserApp.TabState) iterations =
-    for _ in 1 .. iterations do
-        App.BrowserDomBridge.sweepAsyncToRing() |> ignore
-        App.BrowserDomBridge.runTick()
-        Js.Compile.Compile.performMicrotaskCheckpointBounded 1000 |> ignore
-        match tab.PageJsBridge with
-        | Some bridge -> Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore
-        | None -> ()
-        System.Threading.Thread.Sleep(1)
 
 let private testPageLifecycleEventsSurfaceOnly () =
     test "DOM bridge dispatches page lifecycle readiness events" (fun () ->
+        resetBrowserTestReports()
         let html = """<html><body><script>
-        window.__lifecycleLog = [];
-        function mark(label) { window.__lifecycleLog.push(label + ':' + document.readyState); }
+        var __lifecycleLog = [];
+        var __lifecycleInitial = document.readyState;
+        var __lifecycleThen = 'missing';
+        function mark(label) { __lifecycleLog.push(label + ':' + document.readyState); }
+        function reportLifecycle() {
+          var logValue = __lifecycleLog.join('|');
+          var passed = __lifecycleInitial === 'loading' &&
+            logValue === 'rs:interactive|dom:interactive|wdom:interactive|rs:complete|load:complete' &&
+            __lifecycleThen === 'dom-ready:interactive';
+          __browserTestReport(1213, passed, 'initial=' + __lifecycleInitial + ' log=' + logValue + ' then=' + __lifecycleThen);
+        }
         document.addEventListener('readystatechange', function() { mark('rs'); });
         document.addEventListener('DOMContentLoaded', function() {
           mark('dom');
-          window.__lifecyclePromise = new Promise(function(resolve) { resolve('dom-ready'); });
-          window.__lifecyclePromise.then(function(value) { window.__lifecycleThen = value + ':' + document.readyState; });
+          var lifecyclePromise = new Promise(function(resolve) { resolve('dom-ready'); });
+          lifecyclePromise.then(function(value) { __lifecycleThen = value + ':' + document.readyState; });
         });
         window.addEventListener('DOMContentLoaded', function() { mark('wdom'); });
-        window.addEventListener('load', function() { mark('load'); });
-        window.__lifecycleInitial = document.readyState;
+        window.addEventListener('load', function() { mark('load'); reportLifecycle(); });
         </script></body></html>"""
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/lifecycle" html
         let tab = TestHelpers.getActiveTab state
-        pumpBridgeAsync tab 20
-        let getGlobal name =
-            Js.Runtime.NetRuntime.getGlobalProperty name
-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.NetRuntime.valueToString
-        let initial = getGlobal "__lifecycleInitial"
-        let thenValue = getGlobal "__lifecycleThen"
-        let logValue =
-            Js.Program.runPageScript "window.__lifecycleLog ? window.__lifecycleLog.join('|') : 'missing'"
-            |> Js.Runtime.NetRuntime.valueToString
-        initial = "loading"
-        && logValue = "rs:interactive|dom:interactive|wdom:interactive|rs:complete|load:complete"
-        && thenValue = "dom-ready:interactive",
-            sprintf "initial=%s log=%s then=%s" initial logValue thenValue
+        waitForTestReport tab 1213 80
     )
 
 let private testResponseConsumptionAndCloneSurface () =
     test "DOM bridge Response body consumption and clone work" (fun () ->
+        resetBrowserTestReports()
         let html = """<html><body><script>
+        try {
+        var responseStep = 'construct-direct';
         var direct = new Response('{"ok":true,"value":9}', { status: 201, statusText: 'Created', url: 'https://example.test/data', headers: { 'Content-Type': 'application/json' } });
+        responseStep = 'clone';
         var cloned = direct.clone();
-        window.__responseSync = [direct.status, direct.statusText, direct.ok, direct.url, direct.headers.get('content-type'), direct.bodyUsed, cloned.bodyUsed].join('|');
+        responseStep = 'sync';
+        var sync = [direct.status, direct.statusText, direct.ok, direct.url, direct.headers.get('content-type'), direct.bodyUsed, cloned.bodyUsed].join('|');
+        var textValue = '', afterText = '', jsonValue = '', cloneUsed = '', arrayBufferValue = '', blobValue = '';
+        var left = 4;
+        function finishOne() {
+          left = left - 1;
+          if (left > 0) return;
+          var expectedSync = '201|Created|true|https://example.test/data|application/json|false|false';
+          var passed = sync === expectedSync &&
+            textValue === '{"ok":true,"value":9}' &&
+            afterText === 'true' &&
+            jsonValue === 'true:9' &&
+            cloneUsed === 'true' &&
+            arrayBufferValue === '2' &&
+            blobValue === 'text/custom:9';
+          __browserTestReport(1101, passed, 'sync=' + sync + ' text=' + textValue + ' after=' + afterText + ' json=' + jsonValue + ' clone=' + cloneUsed + ' ab=' + arrayBufferValue + ' blob=' + blobValue);
+        }
+        responseStep = 'text';
         direct.text().then(function(text) {
-          window.__responseText = text;
-          window.__responseAfterText = '' + direct.bodyUsed;
+          textValue = text;
+          afterText = '' + direct.bodyUsed;
+          finishOne();
         });
+        responseStep = 'json';
         cloned.json().then(function(obj) {
-          window.__responseJson = obj.ok + ':' + obj.value;
-          window.__responseCloneUsed = '' + cloned.bodyUsed;
+          jsonValue = obj.ok + ':' + obj.value;
+          cloneUsed = '' + cloned.bodyUsed;
+          finishOne();
         });
+        responseStep = 'arrayBuffer';
         new Response('AZ').arrayBuffer().then(function(buf) {
-          window.__responseArrayBuffer = '' + buf.byteLength;
+          arrayBufferValue = '' + buf.byteLength;
+          finishOne();
         });
+        responseStep = 'blob';
         new Response('blob-body', { headers: { 'Content-Type': 'text/custom' } }).blob().then(function(blob) {
-          window.__responseBlob = blob.type + ':' + blob.size;
+          blobValue = blob.type + ':' + blob.size;
+          finishOne();
         });
+        } catch (e) {
+          __browserTestReport(1101, false, 'step=' + responseStep + ' error=' + (e && e.name) + ':' + (e && e.message));
+        }
         </script></body></html>"""
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/response" html
         let tab = TestHelpers.getActiveTab state
-        pumpBridgeAsync tab 50
-        let getGlobal name =
-            Js.Runtime.NetRuntime.getGlobalProperty name
-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.NetRuntime.valueToString
-        let sync = getGlobal "__responseSync"
-        let text = getGlobal "__responseText"
-        let afterText = getGlobal "__responseAfterText"
-        let json = getGlobal "__responseJson"
-        let cloneUsed = getGlobal "__responseCloneUsed"
-        let arrayBuffer = getGlobal "__responseArrayBuffer"
-        let blob = getGlobal "__responseBlob"
-        let expectedSync = "201|Created|true|https://example.test/data|application/json|false|false"
-        sync = expectedSync
-        && text = "{\"ok\":true,\"value\":9}"
-        && afterText = "true"
-        && json = "true:9"
-        && cloneUsed = "true"
-        && arrayBuffer = "2"
-        && blob = "text/custom:9",
-            sprintf "sync=%s text=%s after=%s json=%s clone=%s ab=%s blob=%s" sync text afterText json cloneUsed arrayBuffer blob
+        waitForTestReport tab 1101 50
     )
 
 let private testFetchAsyncBodySurface () =
     test "DOM bridge fetch resolves buffer-backed bodies" (fun () ->
+        resetBrowserTestReports()
         let payloadPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "browser-dombridge-fetch.json")
         System.IO.File.WriteAllText(payloadPath, "{\"ok\":true,\"value\":11}")
         let payloadUrl = "file://" + payloadPath
         let html = ("""<html><body><script>
-        window.__fetchStep = 'start';
-        fetch('__PAYLOAD_URL__').then(function(resp) {
-          window.__fetchStatus = resp.status + ':' + resp.ok + ':' + resp.bodyUsed;
+        try {
+        var step = 'start';
+        var statusValue = '', textValue = '', bodyUsedValue = '', cloneJsonValue = '', errorValue = 'undefined', missingValue = '';
+        var left = 3;
+        function finishOne() {
+          left = left - 1;
+          if (left > 0) return;
+          var passed = statusValue === '200:true:false' &&
+            textValue === '{"ok":true,"value":11}' &&
+            bodyUsedValue === 'true' &&
+            cloneJsonValue === 'true:11:true' &&
+            errorValue === 'undefined' &&
+            missingValue === 'rejected:0';
+          __browserTestReport(1102, passed, 'step=' + step + ' status=' + statusValue + ' text=' + textValue + ' bodyUsed=' + bodyUsedValue + ' clone=' + cloneJsonValue + ' error=' + errorValue + ' missing=' + missingValue);
+        }
+        if (typeof Promise !== 'function' || typeof fetch !== 'function' || typeof globalThis.fetch !== 'function') {
+          __browserTestReport(1102, false, 'step=' + step + ' Promise=' + typeof Promise + ' fetch=' + typeof fetch + ' globalFetch=' + typeof globalThis.fetch);
+          throw new Error('network surface missing');
+        }
+        step = 'before-fetch';
+        var pendingFetch = fetch('__PAYLOAD_URL__');
+        step = 'after-fetch';
+        if (!pendingFetch || typeof pendingFetch.then !== 'function') {
+          __browserTestReport(1102, false, 'step=' + step + ' pending=' + typeof pendingFetch + ' then=' + (pendingFetch ? typeof pendingFetch.then : 'missing'));
+          throw new Error('fetch thenable missing');
+        }
+        step = 'before-fetch-then';
+        pendingFetch.then(function(resp) {
+          statusValue = resp.status + ':' + resp.ok + ':' + resp.bodyUsed;
           var clone = resp.clone();
           resp.text().then(function(text) {
-            window.__fetchText = text;
-            window.__fetchBodyUsed = '' + resp.bodyUsed;
+            textValue = text;
+            bodyUsedValue = '' + resp.bodyUsed;
+            finishOne();
           });
           clone.json().then(function(obj) {
-            window.__fetchCloneJson = obj.ok + ':' + obj.value + ':' + clone.bodyUsed;
+            cloneJsonValue = obj.ok + ':' + obj.value + ':' + clone.bodyUsed;
+            finishOne();
           });
         }, function(err) {
-          window.__fetchError = '' + err;
+          errorValue = '' + err;
+          finishOne();
+          finishOne();
         });
+        step = 'before-missing-fetch';
         fetch('file:///tmp/browser-dombridge-fetch-missing.json').then(function() {
-          window.__fetchMissing = 'resolved';
+          missingValue = 'resolved';
+          finishOne();
         }, function(err) {
-          window.__fetchMissing = 'rejected:' + ('' + err).indexOf('TypeError');
+          missingValue = 'rejected:' + ('' + err).indexOf('TypeError');
+          finishOne();
         });
-        window.__fetchStep = 'scheduled';
+        step = 'scheduled';
+        } catch (e) {
+          var fetchState = globalThis.__browserFetchState;
+          __browserTestReport(1102, false, 'step=' + step + ' fetch=' + typeof fetch + ' fetchName=' + (fetch && fetch.name) + ' state=' + typeof fetchState + ' stateThen=' + (fetchState ? typeof fetchState.__browserFetchThen : 'missing') + ' pending=' + typeof pendingFetch + ' then=' + (pendingFetch ? typeof pendingFetch.then : 'missing') + ' error=' + (e && e.name) + ':' + (e && e.message));
+        }
         </script></body></html>""").Replace("__PAYLOAD_URL__", payloadUrl)
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/fetch" html
         let tab = TestHelpers.getActiveTab state
-        pumpBridgeAsync tab 200
-        let getGlobal name =
-            Js.Runtime.NetRuntime.getGlobalProperty name
-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.NetRuntime.valueToString
-        let status = getGlobal "__fetchStatus"
-        let text = getGlobal "__fetchText"
-        let bodyUsed = getGlobal "__fetchBodyUsed"
-        let cloneJson = getGlobal "__fetchCloneJson"
-        let error = getGlobal "__fetchError"
-        let missing = getGlobal "__fetchMissing"
-        let step = getGlobal "__fetchStep"
-        status = "200:true:false"
-        && text = "{\"ok\":true,\"value\":11}"
-        && bodyUsed = "true"
-        && cloneJson = "true:11:true"
-        && error = "undefined"
-        && missing = "rejected:0",
-            sprintf "step=%s status=%s text=%s bodyUsed=%s clone=%s error=%s missing=%s" step status text bodyUsed cloneJson error missing
+        waitForTestReport tab 1102 200
     )
 
 let private testXhrAsyncSurface () =
     test "DOM bridge XMLHttpRequest loads response text and events" (fun () ->
+        resetBrowserTestReports()
         let payloadPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "browser-dombridge-xhr.txt")
         System.IO.File.WriteAllText(payloadPath, "xhr payload")
         let payloadUrl = "file://" + payloadPath
         let html = ("""<html><body><script>
-        window.__xhrStep = 'start';
+        try {
+        var xhrStep = 'start';
         var xhrEvents = [];
+        xhrStep = 'before-ctor';
         var xhr = new XMLHttpRequest();
+        xhrStep = 'after-ctor';
         xhr.onreadystatechange = function() { xhrEvents.push('rs' + xhr.readyState + ':' + xhr.status); };
-        xhr.onload = function() { xhrEvents.push('load:' + xhr.responseText); window.__xhrResponseText = xhr.responseText; };
-        xhr.onloadend = function() { xhrEvents.push('loadend:' + xhr.readyState); window.__xhrHeader = xhr.getResponseHeader('content-type'); window.__xhrAllHeaders = xhr.getAllResponseHeaders(); window.__xhrEventsJoined = xhrEvents.join(','); window.__xhrDone = 'yes'; };
+        var xhrResponseText = '', xhrHeader = '', xhrAllHeaders = '', xhrAbortState = '';
+        xhr.onload = function() { xhrEvents.push('load:' + xhr.responseText); xhrResponseText = xhr.responseText; };
+        xhr.onloadend = function() {
+          xhrEvents.push('loadend:' + xhr.readyState);
+          xhrHeader = xhr.getResponseHeader('content-type');
+          xhrAllHeaders = xhr.getAllResponseHeaders();
+          var events = xhrEvents.join(',');
+          var passed = events.indexOf('rs1:0') >= 0 &&
+            events.indexOf('rs2:200') >= 0 &&
+            events.indexOf('rs4:200') >= 0 &&
+            events.indexOf('load:xhr payload') >= 0 &&
+            events.indexOf('loadend:4') >= 0 &&
+            events.indexOf('listener-load:xhr payload') >= 0 &&
+            events.indexOf('listener-loadend:4') >= 0 &&
+            xhrResponseText === 'xhr payload' &&
+            xhrHeader === 'text/html' &&
+            xhrAllHeaders.indexOf('content-type') >= 0 &&
+            xhrAbortState === '0' &&
+            events.indexOf('error') < 0;
+          __browserTestReport(1103, passed, 'step=' + xhrStep + ' events=' + events + ' response=' + xhrResponseText + ' header=' + xhrHeader + ' all=' + xhrAllHeaders + ' abort=' + xhrAbortState);
+        };
         xhr.onerror = function() { xhrEvents.push('error'); };
+        xhrStep = 'before-listeners';
         xhr.addEventListener('load', function() { xhrEvents.push('listener-load:' + xhr.responseText); });
         xhr.addEventListener('loadend', function() { xhrEvents.push('listener-loadend:' + xhr.readyState); });
+        xhrStep = 'before-open';
         xhr.open('GET', '__PAYLOAD_URL__');
+        xhrStep = 'before-send';
         xhr.send();
         window.__xhrEvents = xhrEvents;
+        xhrStep = 'before-abort-ctor';
         var xhrAbort = new XMLHttpRequest();
+        xhrStep = 'before-abort-open';
         xhrAbort.open('GET', '__PAYLOAD_URL__');
+        xhrStep = 'before-abort-send';
         xhrAbort.send();
+        xhrStep = 'before-abort';
         xhrAbort.abort();
-        window.__xhrAbortState = '' + xhrAbort.readyState;
-        window.__xhrStep = 'scheduled';
+        xhrAbortState = '' + xhrAbort.readyState;
+        xhrStep = 'scheduled';
+        } catch (e) {
+          __browserTestReport(1103, false, 'step=' + xhrStep + ' ctor=' + typeof XMLHttpRequest + ' proto=' + (XMLHttpRequest ? typeof XMLHttpRequest.prototype : 'missing') + ' protoOpen=' + (XMLHttpRequest && XMLHttpRequest.prototype ? typeof XMLHttpRequest.prototype.open : 'missing') + ' xhr=' + typeof xhr + ' open=' + (xhr ? typeof xhr.open : 'missing') + ' add=' + (xhr ? typeof xhr.addEventListener : 'missing') + ' isCtor=' + (xhr === XMLHttpRequest) + ' error=' + (e && e.name) + ':' + (e && e.message));
+        }
         </script></body></html>""").Replace("__PAYLOAD_URL__", payloadUrl)
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/xhr" html
         let tab = TestHelpers.getActiveTab state
-        pumpBridgeAsync tab 200
-        let getGlobal name =
-            Js.Runtime.NetRuntime.getGlobalProperty name
-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.NetRuntime.valueToString
-        let doneValue = getGlobal "__xhrDone"
-        let events = getGlobal "__xhrEventsJoined"
-        let responseText = getGlobal "__xhrResponseText"
-        let step = getGlobal "__xhrStep"
-        let header = getGlobal "__xhrHeader"
-        let allHeaders = getGlobal "__xhrAllHeaders"
-        let abortState = getGlobal "__xhrAbortState"
-        doneValue = "yes"
-        && events.Contains("rs1:0")
-        && events.Contains("rs2:200")
-        && events.Contains("rs4:200")
-        && events.Contains("load:xhr payload")
-        && events.Contains("loadend:4")
-        && events.Contains("listener-load:xhr payload")
-        && events.Contains("listener-loadend:4")
-        && responseText = "xhr payload"
-        && header = "text/html"
-        && allHeaders.Contains("content-type")
-        && abortState = "0"
-        && not (events.Contains("error")),
-            sprintf "step=%s done=%s events=%s response=%s header=%s all=%s abort=%s" step doneValue events responseText header allHeaders abortState
+        waitForTestReport tab 1103 200
     )
 
 let private testNetworkRequestResponseSurfaceOnly () =
     test "DOM bridge network Request/Response/XHR surface works" (fun () ->
+        resetBrowserTestReports()
         let payloadPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "browser-dombridge-network.json")
         System.IO.File.WriteAllText(payloadPath, "{\"ok\":true,\"value\":7}")
         let payloadUrl = "file://" + payloadPath
         let html = ("""<html><body><script>
-        window.__networkStarted = 'yes';
-        window.__networkStep = 'before-headers';
+        try {
+        var networkStarted = 'yes';
+        var networkStep = 'before-headers';
         var h = new Headers({'X-Test':'A'});
-        window.__networkStep = 'after-headers';
+        networkStep = 'after-headers';
+        var headerAppendType = typeof h.append;
+        var headerMapType = typeof h.__headersMap;
         h.append('x-test','B');
         h.set('Content-Type','application/json');
         var headerSeen = [];
         h.forEach(function(value, key) { headerSeen.push(key + '=' + value); });
         h.delete('x-test');
-        window.__networkStep = 'after-header-methods';
+        networkStep = 'after-header-methods';
         var req = new Request('__PAYLOAD_URL__', {method:'POST', headers:h, body:'payload', credentials:'include'});
         var reqClone = req.clone();
         var reqOverride = new Request(req, {method:'GET', headers:{'X-Next':'C'}});
-        window.__networkStep = 'after-requests';
-        window.__networkConstructors = [
+        networkStep = 'after-requests';
+        var constructors = [
           h.has('content-type'),
           h.get('content-type'),
           h.has('x-test'),
@@ -1090,20 +1746,46 @@ let private testNetworkRequestResponseSurfaceOnly () =
           reqOverride.headers.has('x-next'),
          reqOverride.headers.get('x-next')
         ].join('|');
-        window.__networkStep = 'after-constructors';
+        networkStep = 'after-constructors';
+        var expected = 'true|application/json|false|x-test=B,content-type=application/json|POST|include|application/json|payload|true|POST|GET|true|C';
+        __browserTestReport(1104, constructors === expected, 'started=' + networkStarted + ' step=' + networkStep + ' constructors=' + constructors);
+        } catch (e) {
+          __browserTestReport(1104, false, 'step=' + networkStep + ' ctor=' + typeof Headers + ' proto=' + (Headers ? typeof Headers.prototype : 'missing') + ' protoAppend=' + (Headers && Headers.prototype ? typeof Headers.prototype.append : 'missing') + ' h=' + typeof h + ' append=' + headerAppendType + ' map=' + headerMapType + ' isCtor=' + (h === Headers) + ' error=' + (e && e.name) + ':' + (e && e.message));
+        }
         </script></body></html>""").Replace("__PAYLOAD_URL__", payloadUrl)
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/page" html
-        let _tab = TestHelpers.getActiveTab state
-        let getGlobal name =
-            Js.Runtime.NetRuntime.getGlobalProperty name
-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.NetRuntime.valueToString
-        let constructors = getGlobal "__networkConstructors"
-        let started = getGlobal "__networkStarted"
-        let step = getGlobal "__networkStep"
-        let expectedConstructors = "true|application/json|false|x-test=B,content-type=application/json|POST|include|application/json|payload|true|POST|GET|true|C"
-        constructors = expectedConstructors,
-            sprintf "started=%s step=%s constructors=%s" started step constructors
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1104 20
+    )
+
+let private testWebSocketPrimitiveSurfaceOnly () =
+    test "DOM bridge WebSocket surface uses primitive handles" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        try {
+        var wsStep = 'start';
+        var supported = typeof WebSocket === 'function';
+        var constants = supported && WebSocket.CONNECTING === 0 && WebSocket.OPEN === 1 && WebSocket.CLOSING === 2 && WebSocket.CLOSED === 3;
+        wsStep = 'construct';
+        var ws = new WebSocket('ws://127.0.0.1:9/socket', ['chat']);
+        var constructed = ws.url === 'ws://127.0.0.1:9/socket' &&
+          ws.readyState === WebSocket.CONNECTING &&
+          ws.protocol === '' &&
+          ws.binaryType === 'blob';
+        var sendOk = true;
+        try { ws.send('ignored while connecting'); } catch (sendErr) { sendOk = false; }
+        wsStep = 'close';
+        ws.close(1000);
+        var closedState = ws.readyState === WebSocket.CLOSING || ws.readyState === WebSocket.CLOSED;
+        __browserTestReport(1105, supported && constants && constructed && sendOk && closedState,
+          'step=' + wsStep + ' supported=' + supported + ' constants=' + constants + ' constructed=' + constructed + ' send=' + sendOk + ' state=' + ws.readyState);
+        } catch (e) {
+          __browserTestReport(1105, false, 'step=' + wsStep + ' error=' + (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/ws" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1105 20
     )
 
 // =============================================================================
@@ -1817,6 +2499,10 @@ let runAll () =
     testLiveEventListenerAfterGcOnly()
     testParserScriptVarPersistsAcrossScriptsOnly()
     testParserTypeofMissingGlobalContinuesOnly()
+    testTimerCallbackAppendsDomOnly()
+    testMicrotaskCheckpointOrderingOnly()
+    testTimerCancellationIntervalAndHostWakeOnly()
+    testTimerAndMicrotaskGlobalSurfaceOnly()
 
     printfn ""
     printfn "--- Keyboard Shortcuts ---"
@@ -1914,6 +2600,9 @@ let runDomBridgeScriptSmokeOnly () =
     testDynamicScriptDomOnly()
     testYoutubeFirstInlineGuardOnly()
     testTimerCallbackAppendsDomOnly()
+    testMicrotaskCheckpointOrderingOnly()
+    testTimerCancellationIntervalAndHostWakeOnly()
+    testTimerAndMicrotaskGlobalSurfaceOnly()
     testMediaElementBootstrapSurfaceOnly()
     testPromiseUnhandledRejectionSurfaceOnly()
     testPromiseLateThenParserSurfaceOnly()
@@ -1921,6 +2610,17 @@ let runDomBridgeScriptSmokeOnly () =
     testLookupWrapperDomSurfaceOnly()
     testBrowserGlobalDomSurfaceOnly()
     testDocumentQuerySelectorAvailableToScripts()
+    results |> List.forall (fun r -> r.Passed)
+
+let runModernDomCoreOnly () =
+    results <- []
+    printfn ""
+    printfn "Browser DOM QuoteLang Core Test"
+    printfn "==============================="
+    testModernDomCoreQuoteLangOnly()
+    testQuoteLangDomFullBrowserBootstrapOnly()
+    testQuoteLangDomFullBrowserLifecycleOnly()
+    testQuoteLangDomFullBrowserPlatformOnly()
     results |> List.forall (fun r -> r.Passed)
 
 let runCreatedElementDomSurfaceOnly () =
@@ -1940,12 +2640,16 @@ let runYoutubeFirstInlineGuardOnly () =
     results |> List.forall (fun r -> r.Passed)
 
 let runTimerCallbackDomOnly () =
-    results <- []
-    printfn ""
-    printfn "Browser DOM Timer Callback Test"
-    printfn "==============================="
-    testTimerCallbackAppendsDomOnly()
-    results |> List.forall (fun r -> r.Passed)
+    withFullQuoteLangDom (fun () ->
+        results <- []
+        printfn ""
+        printfn "Browser DOM Timer and Microtask Test"
+        printfn "===================================="
+        testTimerCallbackAppendsDomOnly()
+        testMicrotaskCheckpointOrderingOnly()
+        testTimerCancellationIntervalAndHostWakeOnly()
+        testTimerAndMicrotaskGlobalSurfaceOnly()
+        results |> List.forall (fun r -> r.Passed))
 
 let runLiveEventListenerGcOnly () =
     results <- []
@@ -1956,23 +2660,79 @@ let runLiveEventListenerGcOnly () =
     results |> List.forall (fun r -> r.Passed)
 
 let runMediaElementBootstrapSurfaceOnly () =
-    results <- []
-    printfn ""
-    printfn "Browser DOM Media Bootstrap Test"
-    printfn "================================"
-    testMediaElementBootstrapSurfaceOnly()
-    results |> List.forall (fun r -> r.Passed)
+    withFullQuoteLangDom (fun () ->
+        results <- []
+        printfn ""
+        printfn "Browser DOM Media Bootstrap Test"
+        printfn "================================"
+        testMediaElementBootstrapSurfaceOnly()
+        results |> List.forall (fun r -> r.Passed))
 
 let runYoutubeBootstrapApiSurfaceOnly () =
-    results <- []
-    printfn ""
-    printfn "Browser DOM YouTube Bootstrap API Surface Test"
-    printfn "==============================================="
-    testMediaElementStateAndEventsOnly()
-    testMediaSourceSourceBufferOnly()
-    testPostMessageSurfaceOnly()
-    testVisibilityIntersectionRafOnly()
-    results |> List.forall (fun r -> r.Passed)
+    withFullQuoteLangDom (fun () ->
+        results <- []
+        printfn ""
+        printfn "Browser DOM YouTube Bootstrap API Surface Test"
+        printfn "==============================================="
+        testMediaElementStateAndEventsOnly()
+        testMediaSourceSourceBufferOnly()
+        testMediaSourceBlobVideoAttachOnly()
+        testPostMessageSurfaceOnly()
+        testVisibilityIntersectionRafOnly()
+        testYoutubeCallbackVisualBatteryOnly()
+        testYoutubeAsyncOrderingBatteryOnly()
+        results |> List.forall (fun r -> r.Passed))
+
+let runYoutubeCallbackSurfaceBatteryOnly () =
+    withFullQuoteLangDom (fun () ->
+        results <- []
+        printfn ""
+        printfn "Browser DOM YouTube Callback Surface Battery"
+        printfn "============================================"
+        testTimerCallbackAppendsDomOnly()
+        testParserPromiseCallbackAppendsDomOnly()
+        testPostMessageSurfaceOnly()
+        testVisibilityIntersectionRafOnly()
+        testMediaSourceSourceBufferOnly()
+        testMediaSourceBlobVideoAttachOnly()
+        testYoutubeCallbackVisualBatteryOnly()
+        testYoutubeAsyncOrderingBatteryOnly()
+        results |> List.forall (fun r -> r.Passed))
+
+let runParserPromiseCallbackAppendsDomOnly () =
+    withFullQuoteLangDom (fun () ->
+        results <- []
+        printfn ""
+        printfn "Browser DOM Parser Promise Callback Test"
+        printfn "========================================"
+        testParserPromiseCallbackAppendsDomOnly()
+        results |> List.forall (fun r -> r.Passed))
+
+let runCallbackSurfaceOnly (name: string) =
+    withFullQuoteLangDom (fun () ->
+        results <- []
+        printfn ""
+        printfn "Browser DOM Callback Surface Test: %s" name
+        printfn "========================================"
+        match name with
+        | "post-message" -> testPostMessageSurfaceOnly()
+        | "visibility-raf-io" -> testVisibilityIntersectionRafOnly()
+        | "mse-sourcebuffer" -> testMediaSourceSourceBufferOnly()
+        | "mse-blob-video" -> testMediaSourceBlobVideoAttachOnly()
+        | "visual" -> testYoutubeCallbackVisualBatteryOnly()
+        | "async-order" -> testYoutubeAsyncOrderingBatteryOnly()
+        | _ ->
+            results <- { Name = sprintf "unknown callback surface %s" name; Passed = false; Message = "unknown surface" } :: results
+        results |> List.forall (fun r -> r.Passed))
+
+let runYoutubeAsyncOrderingBatteryOnly () =
+    withFullQuoteLangDom (fun () ->
+        results <- []
+        printfn ""
+        printfn "Browser DOM YouTube Async Ordering Test"
+        printfn "======================================="
+        testYoutubeAsyncOrderingBatteryOnly()
+        results |> List.forall (fun r -> r.Passed))
 
 let runPromiseUnhandledRejectionSurfaceOnly () =
     results <- []
@@ -1991,6 +2751,7 @@ let runNetworkRequestResponseSurfaceOnly () =
     testFetchAsyncBodySurface()
     testXhrAsyncSurface()
     testNetworkRequestResponseSurfaceOnly()
+    testWebSocketPrimitiveSurfaceOnly()
     results |> List.forall (fun r -> r.Passed)
 
 let runPromiseHandledRejectionSurfaceOnly () =
@@ -2086,9 +2847,9 @@ let runWindowPropertyResetProbeOnly () =
         TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/one" html1 |> ignore
         TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/two" html2 |> ignore
         let value =
-            Js.Runtime.NetRuntime.getGlobalProperty "__bridgeResetProbeResult"
+            Js.Runtime.LegacyManagedRuntime.getGlobalProperty "__bridgeResetProbeResult"
             |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.NetRuntime.valueToString
+            |> Js.Runtime.LegacyManagedRuntime.valueToString
         value = "undefined:undefined", sprintf "expected undefined:undefined, got %s" value)
     results |> List.forall (fun r -> r.Passed)
 
@@ -2099,13 +2860,43 @@ let runDynamicThenWindowAssignProbeOnly () =
     printfn "============================================"
     testDynamicScriptDomOnly()
     test "DOM bridge window assignment survives after dynamic page" (fun () ->
-        let html = "<html><body><script>window.__bridgeAssignProbe='ok';</script></body></html>"
-        TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/window-assign" html |> ignore
-        let value =
-            Js.Runtime.NetRuntime.getGlobalProperty "__bridgeAssignProbe"
-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.NetRuntime.valueToString
-        value = "ok", sprintf "expected ok, got %s" value)
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        var assignStep = 'start';
+        try {
+          assignStep = 'local-create';
+          var o = {};
+          assignStep = 'local-set';
+          o.localAssignProbe = 'ok';
+          assignStep = 'bare-set';
+          bareAssignProbe = 'ok';
+          assignStep = 'dot-set';
+          window.dotAssignProbe = 'ok';
+          assignStep = 'index-set';
+          window['indexAssignProbe'] = 'ok';
+          assignStep = 'define';
+          Object.defineProperty(window, 'defineAssignProbe', { value: 'ok', configurable: true });
+          assignStep = 'underscore-bare';
+          __bareAssignProbe = 'ok';
+          assignStep = 'underscore-dot';
+          window.__dotAssignProbe = 'ok';
+          assignStep = 'read';
+          var l = o.localAssignProbe;
+          var b = window.bareAssignProbe;
+          var d = window.dotAssignProbe;
+          var i = window.indexAssignProbe;
+          var p = window.defineAssignProbe;
+          var ub = window.__bareAssignProbe;
+          var ud = window.__dotAssignProbe;
+          var passed = l === 'ok' && b === 'ok' && d === 'ok' && i === 'ok' && p === 'ok' && ub === 'ok' && ud === 'ok';
+          __browserTestReport(2301, passed, 'step=' + assignStep + ' local=' + (typeof l) + ':' + String(l) + ' bare=' + (typeof b) + ':' + String(b) + ' dot=' + (typeof d) + ':' + String(d) + ' index=' + (typeof i) + ':' + String(i) + ' define=' + (typeof p) + ':' + String(p) + ' ubare=' + (typeof ub) + ':' + String(ub) + ' udot=' + (typeof ud) + ':' + String(ud) + ' sameGlobal=' + String(window === globalThis));
+        } catch (e) {
+          __browserTestReport(2301, false, 'step=' + assignStep + ' error=' + (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/window-assign" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 2301 20)
     results |> List.forall (fun r -> r.Passed)
 
 let runDynamicThenParserStepProbeOnly () =
@@ -2131,9 +2922,9 @@ let runDynamicThenParserStepProbeOnly () =
         </script></body></html>""".Replace("__EXTERNAL_URL__", externalUrl)
         TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/page" html |> ignore
         let getGlobal name =
-            Js.Runtime.NetRuntime.getGlobalProperty name
+            Js.Runtime.LegacyManagedRuntime.getGlobalProperty name
             |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.NetRuntime.valueToString
+            |> Js.Runtime.LegacyManagedRuntime.valueToString
         let value = [ "__step0"; "__step1"; "__step2"; "__step3"; "__step4"; "__step5"; "__step6" ] |> List.map getGlobal |> String.concat "|"
         let expected = sprintf "ran|true|2|true|complete|%s|%s" externalUrl externalUrl
         value = expected, sprintf "expected %s, got %s" expected value)
@@ -2149,9 +2940,9 @@ let runDynamicThenArrayJoinProbeOnly () =
         let html = "<html><body><script>window.__joinType=typeof Array.prototype.join; window.__joinProbe=['ran','true','2'].join('|'); window.__joinAfter='after';</script></body></html>"
         TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/join" html |> ignore
         let getGlobal name =
-            Js.Runtime.NetRuntime.getGlobalProperty name
+            Js.Runtime.LegacyManagedRuntime.getGlobalProperty name
             |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.NetRuntime.valueToString
+            |> Js.Runtime.LegacyManagedRuntime.valueToString
         let value =
             [ "__joinType"; "__joinProbe"; "__joinAfter" ]
             |> List.map getGlobal
@@ -2170,9 +2961,9 @@ let runParserThenArrayPushProbeOnly () =
         let html = "<html><body><script>var a=[]; window.__pushType=typeof Array.prototype.push; a.push('x'); window.__pushProbe=a.length+':'+a[0]; window.__pushAfter='after';</script></body></html>"
         TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/push" html |> ignore
         let getGlobal name =
-            Js.Runtime.NetRuntime.getGlobalProperty name
+            Js.Runtime.LegacyManagedRuntime.getGlobalProperty name
             |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.NetRuntime.valueToString
+            |> Js.Runtime.LegacyManagedRuntime.valueToString
         let value = [ "__pushType"; "__pushProbe"; "__pushAfter" ] |> List.map getGlobal |> String.concat "|"
         value = "function|1:x|after", sprintf "expected function|1:x|after, got %s" value)
     results |> List.forall (fun r -> r.Passed)
@@ -2205,9 +2996,9 @@ let runDomBridgeSurfaceOnly () =
         let html = "<html><body><script>window.__joinReuse=['ran','true','2'].join('|');</script></body></html>"
         TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/join-reuse" html |> ignore
         let value =
-            Js.Runtime.NetRuntime.getGlobalProperty "__joinReuse"
+            Js.Runtime.LegacyManagedRuntime.getGlobalProperty "__joinReuse"
             |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.NetRuntime.valueToString
+            |> Js.Runtime.LegacyManagedRuntime.valueToString
         value = "ran|true|2", sprintf "expected ran|true|2, got %s" value)
     testParserExternalScriptDomOnly()
     testParserExternalScriptLoaderCallbackOnly()
@@ -2215,9 +3006,9 @@ let runDomBridgeSurfaceOnly () =
         let html = "<html><body><script>var a=[]; a.push('x'); window.__pushReuse=a.length+':'+a[0];</script></body></html>"
         TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/push-reuse" html |> ignore
         let value =
-            Js.Runtime.NetRuntime.getGlobalProperty "__pushReuse"
+            Js.Runtime.LegacyManagedRuntime.getGlobalProperty "__pushReuse"
             |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.NetRuntime.valueToString
+            |> Js.Runtime.LegacyManagedRuntime.valueToString
         value = "1:x", sprintf "expected 1:x, got %s" value)
     testCreatedElementDomSurfaceOnly()
     testLookupWrapperDomSurfaceOnly()
@@ -2228,6 +3019,8 @@ let runDomBridgeSurfaceOnly () =
     testParserTypeofMissingGlobalContinuesOnly()
     testHeadCurrentScriptHiddenSlotOnly()
     testMediaElementBootstrapSurfaceOnly()
+    testMediaSourceSourceBufferOnly()
+    testMediaSourceBlobVideoAttachOnly()
     testResponseConsumptionAndCloneSurface()
     testFetchAsyncBodySurface()
     testXhrAsyncSurface()

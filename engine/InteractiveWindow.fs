@@ -1085,7 +1085,7 @@ type BrowserForm(html: string, css: string) as this =
                             | Some node ->
                                 let eid = allocEventId state
                                 dispatchDomEvent state node.id eventName eid (fun tH ctH ->
-                                    NativeBridge.sendCustomEvent state.SharedRegion.Value eid tH ctH eventName detail)
+                                    NativeBridge.sendCustomEvent state.SharedRegion.Value eid tH ctH true true eventName detail)
                                 |> ignore
                             | None -> ()
                         | _ ->
@@ -1158,7 +1158,7 @@ type BrowserForm(html: string, css: string) as this =
         for t in completedTransitions do
             let eid = allocEventId state
             dispatchDomEvent state t.NodeId "transitionend" eid (fun tH ctH ->
-                NativeBridge.sendCustomEvent state.SharedRegion.Value eid tH ctH "transitionend" "")
+                NativeBridge.sendCustomEvent state.SharedRegion.Value eid tH ctH true false "transitionend" "")
             |> ignore
         state.ActiveTransitions.RemoveAll(fun t ->
             completedTransitions |> List.exists (fun c -> c.NodeId = t.NodeId && c.StartTime = t.StartTime)) |> ignore
@@ -1176,7 +1176,7 @@ type BrowserForm(html: string, css: string) as this =
         for a in completedAnimations do
             let eid = allocEventId state
             dispatchDomEvent state a.NodeId "animationend" eid (fun tH ctH ->
-                NativeBridge.sendCustomEvent state.SharedRegion.Value eid tH ctH "animationend" "")
+                NativeBridge.sendCustomEvent state.SharedRegion.Value eid tH ctH true false "animationend" "")
             |> ignore
         state.ActiveAnimations.RemoveAll(fun a ->
             completedAnimations |> List.exists (fun c -> c.NodeId = a.NodeId && c.AnimationName = a.AnimationName && c.StartTime = a.StartTime)) |> ignore

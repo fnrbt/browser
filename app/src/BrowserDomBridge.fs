@@ -71,7 +71,7 @@ let mutable private ceNativeBuiltinDefineBits = 0L
 
 let private resetCustomElementState () =
     for kv in ceRegistry |> Seq.toList do
-        Js.Runtime.NetRuntime.releasePersistentRoot kv.Value
+        Js.Runtime.Roots.releasePersistentRoot kv.Value
     ceRegistry.Clear()
     ceHistory.Clear()
     ceNativeDefineBits <- 0L
@@ -611,6 +611,7 @@ type CanvasState = {
     mutable Font: string
     mutable FontSize: float
     mutable SaveStack: CanvasSavedState list
+    mutable PendingArgs: int64[]
     NodeId: int
 }
 
@@ -681,6 +682,7 @@ let private createCanvasContextForHandle (jit: Js.Asm.Jit.JitCompiler) (handles:
             Font = "10px sans-serif"
             FontSize = 10.0
             SaveStack = []
+            PendingArgs = Array.zeroCreate<int64> 8
             NodeId = nodeId
         }
         canvasByCtxBits.[int64 ctxBits] <- state
@@ -695,85 +697,113 @@ let private createCanvasContextForHandle (jit: Js.Asm.Jit.JitCompiler) (handles:
 // Per-tab bridge state save/restore (for tab switching)
 // ============================================================================
 
-type TimerEntry = { Expiry: DateTime; IsInterval: bool; DelayMs: int }
-type FetchResult = { Id: int; Status: int; BodySegments: int list; ContentType: string option; Error: string }
+type FetchResult = { Id: int; Status: int; BodyChainId: int; ContentType: string option; Error: string }
+type BrowserTestReport = { Passed: bool; Text: string }
+type private PendingFetchMessage = {
+    Message: System.Text.StringBuilder
+    mutable Overflowed: bool
+}
 
-// Mutable state for timers and fetches (referenced by BridgeTabState save/restore and later code)
-let mutable private timerEntries = System.Collections.Generic.Dictionary<int, TimerEntry>()
-let mutable private timerCallbacks = System.Collections.Generic.Dictionary<int, int>()
-let mutable private timerCallbackArgs = System.Collections.Generic.Dictionary<int, int array>()
-let mutable private timerRafIds = System.Collections.Generic.HashSet<int>()
-let mutable private timerIdleIds = System.Collections.Generic.HashSet<int>()
-let timerEntryCount () = timerEntries.Count
-let timerRootCount () =
-    timerCallbacks.Count
-    + (timerCallbackArgs.Values |> Seq.sumBy (fun roots -> roots.Length))
+// Timer callbacks and arguments live in the JIT heap. Managed only mirrors
+// primitive timer deadlines so the host pump can wake/redraw without knowing
+// anything about JS values.
+let private hostTimerLock = obj()
+let mutable private hostTimerDeadlines = System.Collections.Generic.Dictionary<int, int64>()
+let mutable private browserTestReports = System.Collections.Generic.Dictionary<int, BrowserTestReport>()
+let mutable private pendingBrowserTestReports = System.Collections.Generic.Dictionary<int, System.Text.StringBuilder>()
+let mutable private testReportRuntimeBuiltinsRegistered = false
+let timerEntryCount () = lock hostTimerLock (fun () -> hostTimerDeadlines.Count)
+let timerRootCount () = 0
 let mutable private fetchTasks = System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<FetchResult>>()
 let mutable private completedFetches = System.Collections.Generic.Queue<FetchResult>()
 let mutable private announcedFetchResponses = System.Collections.Generic.HashSet<int>()
-let mutable private responseBodyBuffers = System.Collections.Generic.Dictionary<int64, int list>()
-let mutable private totalTimersScheduled = 0
-let mutable private totalTimersFired = 0
+let mutable private pendingFetchMessages = System.Collections.Generic.Dictionary<int, PendingFetchMessage>()
 let mutable private totalFetchesStarted = 0
 let mutable private totalFetchesCompleted = 0
-let private fetchConcurrency = System.Threading.SemaphoreSlim(8)
+let private fetchConcurrency = new System.Threading.SemaphoreSlim(8)
+let private maxPendingFetchMessageChars = 64 * 1024 * 1024
+let private hostWaitWake = new System.Threading.AutoResetEvent(false)
+let mutable private hostTimerBaseTimestamp = System.Diagnostics.Stopwatch.GetTimestamp()
 
-let private responseObjectKey bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+let private hostNowMs () : int64 =
+    (System.Diagnostics.Stopwatch.GetTimestamp() - hostTimerBaseTimestamp) * 1000L
+    / System.Diagnostics.Stopwatch.Frequency
 
-let private releaseBodySegments (segments: int list) : unit =
-    for id in segments do
-        if id > 0 then Browser.SharedMemory.releaseImmutableBuffer id |> ignore
+let private wakeHostWait () : unit =
+    try hostWaitWake.Set() |> ignore
+    with _ -> ()
 
-let private addBodySegmentRefs (segments: int list) : bool =
-    let added = ResizeArray<int>()
-    let mutable ok = true
-    for id in segments do
-        if ok && id > 0 then
-            if Browser.SharedMemory.addImmutableBufferRef id then added.Add(id)
-            else ok <- false
-    if not ok then
-        for id in added do Browser.SharedMemory.releaseImmutableBuffer id |> ignore
-    ok
+let private waitHostOrTimeout (milliseconds: int64) : unit =
+    let timeout =
+        if milliseconds < 0L then System.Threading.Timeout.Infinite
+        elif milliseconds > int64 System.Int32.MaxValue then System.Int32.MaxValue
+        else int milliseconds
+    try hostWaitWake.WaitOne(timeout) |> ignore
+    with _ ->
+        if timeout = System.Threading.Timeout.Infinite then ()
+        elif timeout > 0 then System.Threading.Thread.Sleep(timeout)
 
-let private readBodySegments (segments: int list) : byte[] =
-    let arrays =
-        segments
-        |> List.choose (fun id -> if id > 0 then Browser.SharedMemory.readImmutableBuffer id else None)
-    let total = arrays |> List.sumBy (fun bytes -> bytes.Length)
-    let output = Array.zeroCreate<byte> total
-    let mutable offset = 0
-    for bytes in arrays do
-        Buffer.BlockCopy(bytes, 0, output, offset, bytes.Length)
-        offset <- offset + bytes.Length
-    output
+let private managedTimerWake =
+    new System.Threading.Timer(
+        System.Threading.TimerCallback(fun _ -> wakeHostWait()),
+        null,
+        System.Threading.Timeout.Infinite,
+        System.Threading.Timeout.Infinite)
 
-let private setResponseBodyBuffer (responseBits: int64) (segments: int list) : unit =
-    let key = responseObjectKey responseBits
-    match responseBodyBuffers.TryGetValue(key) with
-    | true, existing -> releaseBodySegments existing
-    | _ -> ()
-    let segments = segments |> List.filter (fun id -> id > 0)
-    if not (List.isEmpty segments) then responseBodyBuffers.[key] <- segments
-    else responseBodyBuffers.Remove(key) |> ignore
+let private armManagedTimerWake () : unit =
+    let due =
+        lock hostTimerLock (fun () ->
+            if hostTimerDeadlines.Count = 0 then
+                System.Threading.Timeout.Infinite
+            else
+                let now = hostNowMs()
+                hostTimerDeadlines.Values
+                |> Seq.map (fun deadline -> max 0L (deadline - now))
+                |> Seq.fold min System.Int64.MaxValue
+                |> fun ms ->
+                    if ms = System.Int64.MaxValue then System.Threading.Timeout.Infinite
+                    else min System.Int32.MaxValue (int ms))
+    try managedTimerWake.Change(due, System.Threading.Timeout.Infinite) |> ignore
+    with _ -> ()
 
-let private takeResponseBodyBuffer (responseBits: int64) : int list option =
-    let key = responseObjectKey responseBits
-    match responseBodyBuffers.TryGetValue(key) with
-    | true, segments ->
-        responseBodyBuffers.Remove(key) |> ignore
-        Some segments
-    | false, _ -> None
+let private armHostTimerFromJit (timerId: int64) (deadlineMs: int64) : int64 =
+    if timerId > 0L then
+        lock hostTimerLock (fun () ->
+            hostTimerDeadlines.[int timerId] <- deadlineMs)
+        armManagedTimerWake()
+        wakeHostWait()
+        1L
+    else
+        0L
 
-let private peekResponseBodyBuffer (responseBits: int64) : int list option =
-    let key = responseObjectKey responseBits
-    match responseBodyBuffers.TryGetValue(key) with
-    | true, segments -> Some segments
-    | false, _ -> None
+let private clearHostTimerFromJit (timerId: int64) : int64 =
+    if timerId > 0L then
+        lock hostTimerLock (fun () ->
+            hostTimerDeadlines.Remove(int timerId) |> ignore)
+        armManagedTimerWake()
+        wakeHostWait()
+        1L
+    else
+        0L
 
-let private releaseAllResponseBodyBuffers () : unit =
-    for kv in responseBodyBuffers do
-        releaseBodySegments kv.Value
-    responseBodyBuffers.Clear()
+let private releaseFetchResultBuffer (result: FetchResult) : unit =
+    if result.BodyChainId > 0 then
+        Browser.SharedMemory.releaseImmutableBufferChain result.BodyChainId |> ignore
+
+let private createFetchBodyChain (segments: System.ArraySegment<byte> list) : int =
+    if List.isEmpty segments then 0
+    else
+        let segmentIds = ResizeArray<int>()
+        try
+            for segment in segments do
+                if not (isNull segment.Array) && segment.Count > 0 then
+                    segmentIds.Add(Browser.SharedMemory.createOwnedImmutableBufferSlice segment.Array segment.Offset segment.Count)
+            if segmentIds.Count = 0 then 0
+            else Browser.SharedMemory.createImmutableBufferChain segmentIds
+        with _ ->
+            for segmentId in segmentIds do
+                Browser.SharedMemory.releaseImmutableBuffer segmentId |> ignore
+            reraise()
 
 // WASM instance state
 type WasmInstanceInfo = {
@@ -793,57 +823,199 @@ let mutable private wasmInstances = System.Collections.Generic.Dictionary<int, W
 let mutable private nextWasmInstanceId = 1
 let mutable private wasmByteBuffer = ResizeArray<byte>()
 
-let private startFetchRequest (id: int) (url: string) (optsJson: string) : unit =
-    let parseSimpleField (json: string) (field: string) =
-        let key = sprintf "\"%s\":" field
-        let altKey = sprintf "\"%s\" :" field
-        let idx = json.IndexOf(key)
-        let idx = if idx < 0 then json.IndexOf(altKey) else idx
-        if idx < 0 then None
-        else
-            let afterColon = json.Substring(idx + key.Length).TrimStart()
-            if afterColon.Length = 0 then None
-            elif afterColon.[0] = '"' then
-                let endQ = afterColon.IndexOf('"', 1)
-                if endQ > 0 then Some (afterColon.Substring(1, endQ - 1))
-                else None
-            elif afterColon.StartsWith("null") then None
-            else None
-    let httpMethod = parseSimpleField optsJson "method" |> Option.defaultValue "GET"
-    let body = parseSimpleField optsJson "body"
-    let headers =
-        let hIdx = optsJson.IndexOf("\"headers\":")
-        if hIdx < 0 then []
-        else
-            let afterH = optsJson.Substring(hIdx + 10).TrimStart()
-            if afterH.Length = 0 || afterH.[0] <> '{' then []
-            else
-                let endBrace = afterH.IndexOf('}')
-                if endBrace < 0 then []
-                else
-                    let hBlock = afterH.Substring(1, endBrace - 1)
-                    let re = System.Text.RegularExpressions.Regex("\"([^\"]+)\"\\s*:\\s*\"([^\"]+)\"")
-                    [ for m in re.Matches(hBlock) -> (m.Groups.[1].Value, m.Groups.[2].Value) ]
+let private startFetchRequestFromMessage (id: int) (message: string) : unit =
     let fetchWork = System.Func<System.Threading.Tasks.Task<FetchResult>>(fun () ->
         task {
             do! fetchConcurrency.WaitAsync()
             try
                 try
                     let (status, segments, contentType) =
-                        if httpMethod.Equals("GET", StringComparison.OrdinalIgnoreCase) && List.isEmpty headers && body.IsNone then
-                            let (segments, contentType) = Browser.NetworkService.fetchByteSegmentsWithContentType url
-                            (200, segments, contentType)
-                        else
-                            Browser.NetworkService.fetchByteSegmentsWithOptions url httpMethod headers body
-                    let segmentIds = segments |> List.map Browser.SharedMemory.createOwnedImmutableBuffer
-                    return { Id = id; Status = status; BodySegments = segmentIds; ContentType = contentType; Error = "" }
+                        Browser.NetworkService.fetchByteSegmentsWithAbstractMessage message
+                    let bodyChainId = createFetchBodyChain segments
+                    if System.Environment.GetEnvironmentVariable("JS_TRACE_FETCH_PRIMITIVES") = "1" then
+                        eprintfn "[fetch-primitive] complete id=%d status=%d chain=%d contentType=%A" id status bodyChainId contentType
+                    return { Id = id; Status = status; BodyChainId = bodyChainId; ContentType = contentType; Error = "" }
                 with ex ->
-                    return { Id = id; Status = 0; BodySegments = []; ContentType = None; Error = ex.Message }
+                    if System.Environment.GetEnvironmentVariable("JS_TRACE_FETCH_PRIMITIVES") = "1" then
+                        eprintfn "[fetch-primitive] error id=%d message=%s" id ex.Message
+                    return { Id = id; Status = 0; BodyChainId = 0; ContentType = None; Error = ex.Message }
             finally
                 fetchConcurrency.Release() |> ignore
         })
-    fetchTasks.[id] <- System.Threading.Tasks.Task.Run<FetchResult>(fetchWork)
+    let task = System.Threading.Tasks.Task.Run<FetchResult>(fetchWork)
+    fetchTasks.[id] <- task
+    task.ContinueWith(System.Action<System.Threading.Tasks.Task<FetchResult>>(fun _ -> wakeHostWait())) |> ignore
     totalFetchesStarted <- totalFetchesStarted + 1
+
+let private fetchMessageBeginFromPrimitives (id: int) : int =
+    if id <= 0 then 0
+    else
+        pendingFetchMessages.[id] <- {
+            Message = System.Text.StringBuilder()
+            Overflowed = false
+        }
+        1
+
+let private appendFetchMessageCodeUnit (id: int) (codeUnit: int) : unit =
+    match pendingFetchMessages.TryGetValue(id) with
+    | true, pending when codeUnit >= 0 && codeUnit <= 0xFFFF ->
+        if pending.Message.Length < maxPendingFetchMessageChars then
+            pending.Message.Append(char codeUnit) |> ignore
+        else
+            pending.Overflowed <- true
+    | _ -> ()
+
+let private fetchMessageCommitFromPrimitives (id: int) : int =
+    match pendingFetchMessages.TryGetValue(id) with
+    | true, pending ->
+        pendingFetchMessages.Remove(id) |> ignore
+        if pending.Overflowed then 0
+        else
+            let message = pending.Message.ToString()
+            if System.Environment.GetEnvironmentVariable("JS_TRACE_FETCH_PRIMITIVES") = "1" then
+                eprintfn "[fetch-primitive] commit id=%d chars=%d message=%s" id message.Length (message.Replace("\n", "\\n"))
+            startFetchRequestFromMessage id message
+            1
+    | false, _ -> 0
+
+let resetTestReports () : unit =
+    browserTestReports.Clear()
+    pendingBrowserTestReports.Clear()
+
+let tryGetTestReport (id: int) : BrowserTestReport option =
+    match browserTestReports.TryGetValue(id) with
+    | true, report -> Some report
+    | false, _ -> None
+
+let private registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_buffer_length"
+        (Js.Compile.Compile.DomUnaryDelegate(fun chainId ->
+            int64 (Browser.SharedMemory.immutableBufferChainLength (int chainId) |> Option.defaultValue 0)))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_buffer_u8"
+        (Js.Compile.Compile.DomBinaryDelegate(fun chainId offset ->
+            int64 (Browser.SharedMemory.immutableBufferChainByteAt (int chainId) (int offset) |> Option.defaultValue 0)))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_buffer_retain"
+        (Js.Compile.Compile.DomUnaryDelegate(fun chainId ->
+            if Browser.SharedMemory.addImmutableBufferChainRef (int chainId) then 1L else 0L))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_buffer_release"
+        (Js.Compile.Compile.DomUnaryDelegate(fun chainId ->
+            if Browser.SharedMemory.releaseImmutableBufferChain (int chainId) then 1L else 0L))
+
+let private compilePrivilegedRuntimeSourceWithBuiltinAccess (jit: Js.Asm.Jit.JitCompiler) (source: string) =
+    let prevB3 = System.Environment.GetEnvironmentVariable("JS_BASELINE_V3")
+    let prevBuiltin = System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_BUILTIN_ACCESS")
+    try
+        System.Environment.SetEnvironmentVariable("JS_BASELINE_V3", "1")
+        System.Environment.SetEnvironmentVariable("JS_BASELINE_V3_BUILTIN_ACCESS", "1")
+        Js.Compile.Compile.compileWithBuiltinAccess jit source
+    finally
+        System.Environment.SetEnvironmentVariable("JS_BASELINE_V3", prevB3)
+        System.Environment.SetEnvironmentVariable("JS_BASELINE_V3_BUILTIN_ACCESS", prevBuiltin)
+
+let private installCoreQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) : unit =
+    let quotation = Js.QuoteLang.BrowserCoreRuntime.coreGlobalsQuotation
+    let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
+    let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+    let addr = Js.Compile.Compile.compileIRToMachineCode backend jit hl
+    let func =
+        System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(nativeint addr)
+    Js.Compile.Compile.runWithHeapNamed "quotelang-core-install" func |> ignore
+    Js.Compile.BridgeClass.syncAllocPtr()
+
+let private installFetchQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) : unit =
+    let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+    let compileAndRun name (quotation: Microsoft.FSharp.Quotations.Expr<Js.QuoteLang.JsHeap.Value>) =
+        let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
+        let addr = Js.Compile.Compile.compileIRToMachineCode backend jit hl
+        let func =
+            System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(nativeint addr)
+        Js.Compile.Compile.runWithHeapNamed name func |> ignore
+        Js.Compile.BridgeClass.syncAllocPtr()
+    compileAndRun "quotelang-fetch-xhr-install" Js.QuoteLang.BrowserNetworkRuntime.fetchXhrGlobalsQuotation
+    compileAndRun "quotelang-fetch-transport-install" Js.QuoteLang.BrowserNetworkRuntime.fetchTransportGlobalsQuotation
+    Js.Compile.BridgeClass.syncAllocPtr()
+
+let private installWebSocketQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) : unit =
+    let quotation = Js.QuoteLang.BrowserNetworkRuntime.webSocketGlobalsQuotation
+    let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
+    let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+    let addr = Js.Compile.Compile.compileIRToMachineCode backend jit hl
+    let func =
+        System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(nativeint addr)
+    Js.Compile.Compile.runWithHeapNamed "quotelang-websocket-install" func |> ignore
+    Js.Compile.BridgeClass.syncAllocPtr()
+
+let private installTimerQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) : unit =
+    let quotation = Js.QuoteLang.BrowserTimerRuntime.timerGlobalsQuotation
+    let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
+    let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+    let addr = Js.Compile.Compile.compileIRToMachineCode backend jit hl
+    let func =
+        System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(nativeint addr)
+    Js.Compile.Compile.runWithHeapNamed "quotelang-timer-install" func |> ignore
+    Js.Compile.BridgeClass.syncAllocPtr()
+
+let private installPromiseQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) : unit =
+    let quotation = Js.QuoteLang.BrowserPromiseRuntime.promiseGlobalsQuotation
+    let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
+    let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+    let addr = Js.Compile.Compile.compileIRToMachineCode backend jit hl
+    let func =
+        System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(nativeint addr)
+    Js.Compile.Compile.runWithHeapNamed "quotelang-promise-install" func |> ignore
+    Js.Compile.BridgeClass.syncAllocPtr()
+
+let private installDomQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) : unit =
+    let quotation = Js.QuoteLang.BrowserDomRuntime.domGlobalsQuotation
+    let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
+    let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+    let addr = Js.Compile.Compile.compileIRToMachineCode backend jit hl
+    let func =
+        System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(nativeint addr)
+    Js.Compile.Compile.runWithHeapNamed "quotelang-dom-install" func |> ignore
+    Js.Compile.BridgeClass.syncAllocPtr()
+
+let private installTestReportQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) : unit =
+    let quotation = Js.QuoteLang.BrowserTestRuntime.testReportGlobalsQuotation
+    let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
+    let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+    let addr = Js.Compile.Compile.compileIRToMachineCode backend jit hl
+    let func =
+        System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(nativeint addr)
+    Js.Compile.Compile.runWithHeapNamed "quotelang-test-report-install" func |> ignore
+    Js.Compile.BridgeClass.syncAllocPtr()
+
+let private compileTimerQuoteLangTick (jit: Js.Asm.Jit.JitCompiler) =
+    let quotation = Js.QuoteLang.BrowserTimerRuntime.timerTickQuotation
+    let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
+    let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+    let addr = Js.Compile.Compile.compileIRToMachineCode backend jit hl
+    System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(nativeint addr)
+
+let private testReportBeginFromPrimitives (id: int) : int =
+    if id <= 0 then 0
+    else
+        pendingBrowserTestReports.[id] <- System.Text.StringBuilder()
+        browserTestReports.Remove(id) |> ignore
+        1
+
+let private appendTestReportCodeUnit (id: int) (codeUnit: int) : unit =
+    match pendingBrowserTestReports.TryGetValue(id) with
+    | true, builder when codeUnit >= 0 && codeUnit <= 0xFFFF ->
+        builder.Append(char codeUnit) |> ignore
+    | _ -> ()
+
+let private testReportCommitFromPrimitives (id: int) (passed: int) : int =
+    if id <= 0 then 0
+    else
+        let text =
+            match pendingBrowserTestReports.TryGetValue(id) with
+            | true, builder ->
+                pendingBrowserTestReports.Remove(id) |> ignore
+                builder.ToString()
+            | false, _ -> ""
+        browserTestReports.[id] <- { Passed = passed <> 0; Text = text }
+        1
 
 let private compileWasmFromBuffer (jit: Js.Asm.Jit.JitCompiler) : int =
     let wasmBytes = wasmByteBuffer.ToArray()
@@ -926,24 +1098,233 @@ let private wasmCallInstance (instanceId: int) : int64 =
     | false, _ -> Js.Compile.Compile.domInt 0
 
 // WebSocket state
-type WsEventKind = WsOpen | WsMessage of string | WsClose of int * string | WsError of string
+type WsEventKind =
+    | WsOpen of protocolChainId: int
+    | WsMessage of opcode: int * payloadChainId: int
+    | WsClose of code: int * reasonChainId: int
+    | WsError of messageChainId: int
 
 type WsConnection = {
     Socket: System.Net.WebSockets.ClientWebSocket
     Url: string
-    mutable Protocols: string
     CancelSource: System.Threading.CancellationTokenSource
+}
+
+type private PendingWsConnect = {
+    Url: System.Text.StringBuilder
+    Protocols: System.Text.StringBuilder
+}
+
+type private PendingWsSend = {
+    Opcode: int
+    Payload: System.Text.StringBuilder
+    Bytes: ResizeArray<byte>
 }
 
 let mutable private wsConnections = System.Collections.Generic.Dictionary<int, WsConnection>()
 let mutable private wsEvents = System.Collections.Concurrent.ConcurrentQueue<int * WsEventKind>()
 let mutable private nextWsId = 1
+let mutable private pendingWsConnects = System.Collections.Generic.Dictionary<int, PendingWsConnect>()
+let mutable private pendingWsSends = System.Collections.Generic.Dictionary<int, PendingWsSend>()
+
+let private enqueueWsEvent id kind =
+    wsEvents.Enqueue((id, kind))
+    wakeHostWait()
+
+let private createWsChainFromString (value: string) : int =
+    let bytes = System.Text.Encoding.UTF8.GetBytes(if isNull value then "" else value)
+    let segmentId = Browser.SharedMemory.createOwnedImmutableBuffer bytes
+    Browser.SharedMemory.createImmutableBufferChain [ segmentId ]
+
+let private releaseWsEventBuffers (kind: WsEventKind) : unit =
+    let release id =
+        if id > 0 then Browser.SharedMemory.releaseImmutableBufferChain id |> ignore
+    match kind with
+    | WsOpen protocolChainId -> release protocolChainId
+    | WsMessage (_, payloadChainId) -> release payloadChainId
+    | WsClose (_, reasonChainId) -> release reasonChainId
+    | WsError messageChainId -> release messageChainId
+
+let private releaseWsEventBufferFromPayload (payload: byte[]) : unit =
+    if payload.Length >= 20 then
+        let chainId = System.Runtime.InteropServices.MemoryMarshal.Read<int>(System.ReadOnlySpan(payload, 16, 4))
+        if chainId > 0 then Browser.SharedMemory.releaseImmutableBufferChain chainId |> ignore
+
+let private wsBeginFromPrimitives (id: int) : int =
+    if id <= 0 then 0
+    else
+        if id >= nextWsId then
+            nextWsId <- id + 1
+        pendingWsConnects.[id] <- {
+            Url = System.Text.StringBuilder()
+            Protocols = System.Text.StringBuilder()
+        }
+        1
+
+let private ensureWsPendingConnect (id: int) : PendingWsConnect option =
+    if id <= 0 then None
+    else
+        match pendingWsConnects.TryGetValue(id) with
+        | true, pending -> Some pending
+        | false, _ ->
+            if id >= nextWsId then
+                nextWsId <- id + 1
+            let pending = {
+                Url = System.Text.StringBuilder()
+                Protocols = System.Text.StringBuilder()
+            }
+            pendingWsConnects.[id] <- pending
+            Some pending
+
+let private appendWsConnectCodeUnit (select: PendingWsConnect -> System.Text.StringBuilder) (id: int) (codeUnit: int) : unit =
+    if System.Environment.GetEnvironmentVariable("JS_TRACE_WS_PRIMITIVES") = "1" then
+        eprintfn "[ws-primitive] append id=%d codeUnit=%d" id codeUnit
+    match ensureWsPendingConnect id with
+    | Some pending when codeUnit >= 0 && codeUnit <= 0xFFFF ->
+        select pending |> fun builder -> builder.Append(char codeUnit) |> ignore
+    | _ -> ()
+
+let private startWebSocketConnectionFromPrimitives (id: int) : int =
+    match pendingWsConnects.TryGetValue(id) with
+    | false, _ -> 0
+    | true, pending ->
+        pendingWsConnects.Remove(id) |> ignore
+        let url = pending.Url.ToString()
+        let protocols = pending.Protocols.ToString()
+        if System.Environment.GetEnvironmentVariable("JS_TRACE_WS_PRIMITIVES") = "1" then
+            eprintfn "[ws-primitive] connect id=%d urlLen=%d protocols=%s url=%s" id url.Length protocols url
+        if id <= 0 || System.String.IsNullOrWhiteSpace(url) then 0
+        else
+            let cts = new System.Threading.CancellationTokenSource()
+            let ws = new System.Net.WebSockets.ClientWebSocket()
+            if protocols <> "" then
+                for p in protocols.Split(',') do
+                    let p = p.Trim()
+                    if p <> "" then ws.Options.AddSubProtocol(p)
+            let conn = { Socket = ws; Url = url; CancelSource = cts }
+            wsConnections.[id] <- conn
+            System.Threading.Tasks.Task.Run(fun () ->
+                task {
+                    let enqueueErrorClose (message: string) =
+                        enqueueWsEvent id (WsError(createWsChainFromString message))
+                        enqueueWsEvent id (WsClose(1006, createWsChainFromString ""))
+                    try
+                        let uri = System.Uri(url)
+                        do! ws.ConnectAsync(uri, cts.Token)
+                        let protocol = if ws.SubProtocol <> null then ws.SubProtocol else ""
+                        enqueueWsEvent id (WsOpen(createWsChainFromString protocol))
+                        let segments = ResizeArray<int>()
+                        let mutable opcode = 1
+                        let mutable running = true
+                        while running && not cts.Token.IsCancellationRequested do
+                            let buffer = Array.zeroCreate<byte> 65536
+                            let segment = System.ArraySegment<byte>(buffer)
+                            try
+                                let! result = ws.ReceiveAsync(segment, cts.Token)
+                                if result.MessageType = System.Net.WebSockets.WebSocketMessageType.Close then
+                                    for segmentId in segments do Browser.SharedMemory.releaseImmutableBuffer segmentId |> ignore
+                                    segments.Clear()
+                                    let code = if ws.CloseStatus.HasValue then int ws.CloseStatus.Value else 1000
+                                    let reason = if ws.CloseStatusDescription <> null then ws.CloseStatusDescription else ""
+                                    enqueueWsEvent id (WsClose(code, createWsChainFromString reason))
+                                    running <- false
+                                else
+                                    opcode <- if result.MessageType = System.Net.WebSockets.WebSocketMessageType.Binary then 2 else 1
+                                    if result.Count > 0 then
+                                        segments.Add(Browser.SharedMemory.createOwnedImmutableBufferSlice buffer 0 result.Count)
+                                    if result.EndOfMessage then
+                                        let chainId = Browser.SharedMemory.createImmutableBufferChain segments
+                                        segments.Clear()
+                                        enqueueWsEvent id (WsMessage(opcode, chainId))
+                            with
+                            | :? System.Threading.Tasks.TaskCanceledException -> running <- false
+                            | :? System.OperationCanceledException -> running <- false
+                            | ex ->
+                                for segmentId in segments do Browser.SharedMemory.releaseImmutableBuffer segmentId |> ignore
+                                segments.Clear()
+                                enqueueErrorClose ex.Message
+                                running <- false
+                        wsConnections.Remove(id) |> ignore
+                        try ws.Dispose() with _ -> ()
+                    with
+                    | :? System.Threading.Tasks.TaskCanceledException ->
+                        wsConnections.Remove(id) |> ignore
+                        try ws.Dispose() with _ -> ()
+                    | :? System.OperationCanceledException ->
+                        wsConnections.Remove(id) |> ignore
+                        try ws.Dispose() with _ -> ()
+                    | ex ->
+                        enqueueErrorClose ex.Message
+                        wsConnections.Remove(id) |> ignore
+                        try ws.Dispose() with _ -> ()
+                } |> ignore) |> ignore
+            1
+
+let private wsSendBeginFromPrimitives (id: int) (opcode: int) : int =
+    if id <= 0 then 0
+    else
+        pendingWsSends.[id] <- {
+            Opcode = if opcode = 2 then 2 else 1
+            Payload = System.Text.StringBuilder()
+            Bytes = ResizeArray<byte>()
+        }
+        1
+
+let private appendWsSendCodeUnit (id: int) (codeUnit: int) : unit =
+    match pendingWsSends.TryGetValue(id) with
+    | true, pending when codeUnit >= 0 && codeUnit <= 0xFFFF ->
+        pending.Payload.Append(char codeUnit) |> ignore
+    | _ -> ()
+
+let private appendWsSendByte (id: int) (value: int) : unit =
+    match pendingWsSends.TryGetValue(id) with
+    | true, pending ->
+        pending.Bytes.Add(byte (value &&& 0xFF))
+    | _ -> ()
+
+let private wsSendCommitFromPrimitives (id: int) : int =
+    match pendingWsSends.TryGetValue(id), wsConnections.TryGetValue(id) with
+    | (true, pending), (true, conn) ->
+        pendingWsSends.Remove(id) |> ignore
+        let bytes =
+            if pending.Opcode = 2 then pending.Bytes.ToArray()
+            else System.Text.Encoding.UTF8.GetBytes(pending.Payload.ToString())
+        let segment = System.ArraySegment<byte>(bytes)
+        let messageType =
+            if pending.Opcode = 2 then System.Net.WebSockets.WebSocketMessageType.Binary
+            else System.Net.WebSockets.WebSocketMessageType.Text
+        System.Threading.Tasks.Task.Run(fun () ->
+            task {
+                try
+                    do! conn.Socket.SendAsync(segment, messageType, true, conn.CancelSource.Token)
+                with _ -> ()
+            } |> ignore) |> ignore
+        1
+    | _ ->
+        pendingWsSends.Remove(id) |> ignore
+        0
+
+let private wsCloseFromPrimitives (id: int) (code: int) : int =
+    match wsConnections.TryGetValue(id) with
+    | true, conn ->
+        System.Threading.Tasks.Task.Run(fun () ->
+            task {
+                try
+                    let statusCode = enum<System.Net.WebSockets.WebSocketCloseStatus>(if code > 0 then code else 1000)
+                    do! conn.Socket.CloseAsync(statusCode, "", conn.CancelSource.Token)
+                with _ -> ()
+            } |> ignore) |> ignore
+        1
+    | false, _ -> 0
 
 // Ring buffer event polling state
 let mutable private currentRegion : Browser.SharedMemory.SharedRegion option = None
 let mutable private currentPayload : byte[] = [||]
+let mutable private currentEventTypeForJs = 0
 let mutable private ringBuiltinsRegistered = false
 let mutable private drainBrowserEventsImpl : (unit -> unit) = fun () -> ()
+let mutable private dispatchPrimitiveRingEventImpl : (unit -> unit) = fun () -> ()
+let mutable private runRuntimeEventLoopImpl : (int -> unit) = fun _ -> ()
 /// Set to true by JS when an event's default is prevented (reset before each dispatch)
 let mutable private lastEventDefaultPrevented = false
 
@@ -958,17 +1339,10 @@ type BridgeTabState = {
     CanvasByCtxBits: System.Collections.Generic.Dictionary<int64, CanvasState>
     CanvasFBsByNodeId: System.Collections.Generic.Dictionary<int, R.Framebuffer>
     CachedCtx2dProtoBits: int32 option
-    TimerEntries: System.Collections.Generic.Dictionary<int, TimerEntry>
-    TimerCallbacks: System.Collections.Generic.Dictionary<int, int>
-    TimerCallbackArgs: System.Collections.Generic.Dictionary<int, int array>
-    TimerRafIds: System.Collections.Generic.HashSet<int>
-    TimerIdleIds: System.Collections.Generic.HashSet<int>
+    HostTimerDeadlines: System.Collections.Generic.Dictionary<int, int64>
     FetchTasks: System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<FetchResult>>
     CompletedFetches: System.Collections.Generic.Queue<FetchResult>
     AnnouncedFetchResponses: System.Collections.Generic.HashSet<int>
-    ResponseBodyBuffers: System.Collections.Generic.Dictionary<int64, int list>
-    TotalTimersScheduled: int
-    TotalTimersFired: int
     TotalFetchesStarted: int
     TotalFetchesCompleted: int
     WasmInstances: System.Collections.Generic.Dictionary<int, WasmInstanceInfo>
@@ -989,17 +1363,10 @@ let saveBridgeState () : BridgeTabState = {
     CanvasByCtxBits = canvasByCtxBits
     CanvasFBsByNodeId = canvasFBsByNodeId
     CachedCtx2dProtoBits = cachedCtx2dProtoBits
-    TimerEntries = timerEntries
-    TimerCallbacks = timerCallbacks
-    TimerCallbackArgs = timerCallbackArgs
-    TimerRafIds = timerRafIds
-    TimerIdleIds = timerIdleIds
+    HostTimerDeadlines = lock hostTimerLock (fun () -> System.Collections.Generic.Dictionary<int, int64>(hostTimerDeadlines))
     FetchTasks = fetchTasks
     CompletedFetches = completedFetches
     AnnouncedFetchResponses = announcedFetchResponses
-    ResponseBodyBuffers = responseBodyBuffers
-    TotalTimersScheduled = totalTimersScheduled
-    TotalTimersFired = totalTimersFired
     TotalFetchesStarted = totalFetchesStarted
     TotalFetchesCompleted = totalFetchesCompleted
     WasmInstances = wasmInstances
@@ -1020,17 +1387,12 @@ let restoreBridgeState (s: BridgeTabState) =
     canvasByCtxBits <- s.CanvasByCtxBits
     canvasFBsByNodeId <- s.CanvasFBsByNodeId
     cachedCtx2dProtoBits <- s.CachedCtx2dProtoBits
-    timerEntries <- s.TimerEntries
-    timerCallbacks <- s.TimerCallbacks
-    timerCallbackArgs <- s.TimerCallbackArgs
-    timerRafIds <- s.TimerRafIds
-    timerIdleIds <- s.TimerIdleIds
+    lock hostTimerLock (fun () -> hostTimerDeadlines <- s.HostTimerDeadlines)
+    armManagedTimerWake()
     fetchTasks <- s.FetchTasks
     completedFetches <- s.CompletedFetches
     announcedFetchResponses <- s.AnnouncedFetchResponses
-    responseBodyBuffers <- s.ResponseBodyBuffers
-    totalTimersScheduled <- s.TotalTimersScheduled
-    totalTimersFired <- s.TotalTimersFired
+    pendingFetchMessages <- System.Collections.Generic.Dictionary<int, PendingFetchMessage>()
     totalFetchesStarted <- s.TotalFetchesStarted
     totalFetchesCompleted <- s.TotalFetchesCompleted
     wasmInstances <- s.WasmInstances
@@ -1050,17 +1412,10 @@ let freshBridgeState () : BridgeTabState = {
     CanvasByCtxBits = System.Collections.Generic.Dictionary<int64, CanvasState>()
     CanvasFBsByNodeId = System.Collections.Generic.Dictionary<int, R.Framebuffer>()
     CachedCtx2dProtoBits = None
-    TimerEntries = System.Collections.Generic.Dictionary<int, TimerEntry>()
-    TimerCallbacks = System.Collections.Generic.Dictionary<int, int>()
-    TimerCallbackArgs = System.Collections.Generic.Dictionary<int, int array>()
-    TimerRafIds = System.Collections.Generic.HashSet<int>()
-    TimerIdleIds = System.Collections.Generic.HashSet<int>()
+    HostTimerDeadlines = System.Collections.Generic.Dictionary<int, int64>()
     FetchTasks = System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<FetchResult>>()
     CompletedFetches = System.Collections.Generic.Queue<FetchResult>()
     AnnouncedFetchResponses = System.Collections.Generic.HashSet<int>()
-    ResponseBodyBuffers = System.Collections.Generic.Dictionary<int64, int list>()
-    TotalTimersScheduled = 0
-    TotalTimersFired = 0
     TotalFetchesStarted = 0
     TotalFetchesCompleted = 0
     WasmInstances = System.Collections.Generic.Dictionary<int, WasmInstanceInfo>()
@@ -1072,19 +1427,16 @@ let freshBridgeState () : BridgeTabState = {
 
 let disposeBridgeState (s: BridgeTabState) : unit =
     for result in s.CompletedFetches do
-        releaseBodySegments result.BodySegments
+        releaseFetchResultBuffer result
     s.CompletedFetches.Clear()
     s.AnnouncedFetchResponses.Clear()
-    for kv in s.ResponseBodyBuffers do
-        releaseBodySegments kv.Value
-    s.ResponseBodyBuffers.Clear()
 
 let releaseCurrentManagedResponseBuffers () : unit =
     for result in completedFetches do
-        releaseBodySegments result.BodySegments
+        releaseFetchResultBuffer result
     completedFetches.Clear()
     announcedFetchResponses.Clear()
-    releaseAllResponseBodyBuffers ()
+    pendingFetchMessages.Clear()
 
 let private parseCanvasColor (s: string) : R.Color =
     match Browser.StyleService.parseColorValue s with
@@ -1102,7 +1454,7 @@ let private readCanvasStringProp (ctxBits: int64) (propName: string) : string op
     let v = Js.Object.JsObject.getProperty objPtr propName
     if v.IsUndefined then None
     else
-        try Some (Js.Runtime.NetRuntime.valueToString v) with _ -> None
+        try Some (Js.Runtime.LegacyManagedRuntime.valueToString v) with _ -> None
 
 /// Read a float property from a canvas JS heap object. Returns None if not found.
 let private readCanvasFloatProp (ctxBits: int64) (propName: string) : float option =
@@ -1598,54 +1950,54 @@ let private registerComputedStyleTrampoline (jit: Js.Asm.Jit.JitCompiler) : unit
         | None -> domString ""))
 
 // ============================================================================
-// Timer queue (setTimeout / setInterval / requestAnimationFrame)
+// Browser runtime surfaces
 // ============================================================================
 
 let private installCustomElementNativeMethods (jit: Js.Asm.Jit.JitCompiler) : unit =
     try
         let isUsableBits bits =
-            let bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+            let bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
             bits <> 0L
             && bits <> int64 Js.Value.Tagged.jsUndefined
             && bits <> int64 Js.Value.Tagged.jsNull
         let getHiddenObjectBitsLocal bits =
-            Js.Runtime.NetRuntime.tryGetHiddenSlot bits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject
-            |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+            Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot bits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject
+            |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
         let ensureHiddenObjectBitsLocal bits =
             let existing = getHiddenObjectBitsLocal bits
             if isUsableBits existing then existing
             else
                 let hiddenBits = int64 (Js.Compile.BridgeClass.createObject 8)
-                Js.Runtime.NetRuntime.setHiddenSlot bits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject hiddenBits
+                Js.Runtime.LegacyManagedRuntime.setHiddenSlot bits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject hiddenBits
                 hiddenBits
         let arrayLength bits =
-            let lenBits = Js.Runtime.NetRuntime.getNamedProperty bits "length" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+            let lenBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty bits "length" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
             if isUsableBits lenBits then
                 let jv = Js.Value.Tagged.JsValue.FromBits(int32 lenBits)
                 if jv.IsInt32 then max 0 (jv.ToInt32()) else 0
             else 0
         let getArrayItem bits idx =
             Js.Runtime.Builtins.obj_get_by_val bits (int64 (Js.Value.Tagged.mkSmi idx))
-            |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+            |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
         let invokeIfCallable thisBits fnBits args =
             if isUsableBits fnBits then
                 try ignore (Js.Runtime.ObjectDef.invokeMethod jit fnBits thisBits args) with _ -> ()
         let isCeUp bits =
             let hiddenBits = getHiddenObjectBitsLocal bits
             if isUsableBits hiddenBits then
-                Js.Runtime.NetRuntime.getNamedProperty hiddenBits "ceUp"
-                |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue = int64 Js.Value.Tagged.jsTrue
+                Js.Runtime.LegacyManagedRuntime.getNamedProperty hiddenBits "ceUp"
+                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue = int64 Js.Value.Tagged.jsTrue
             else false
         let setCeUp bits value =
             let hiddenBits = ensureHiddenObjectBitsLocal bits
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits "ceUp" (if value then int64 Js.Value.Tagged.jsTrue else int64 Js.Value.Tagged.jsFalse))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe hiddenBits "ceUp" (if value then int64 Js.Value.Tagged.jsTrue else int64 Js.Value.Tagged.jsFalse))
         let tryConnectedCallback elBits =
-            let cbBits = Js.Runtime.NetRuntime.getNamedProperty elBits "connectedCallback" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+            let cbBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty elBits "connectedCallback" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
             invokeIfCallable elBits cbBits [||]
         let tryCtorCall ctorBits elBits =
             invokeIfCallable elBits ctorBits [||]
         let trySetCtorPrototype ctorBits elBits =
-            let protoBits = Js.Runtime.NetRuntime.getNamedProperty ctorBits "prototype" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+            let protoBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty ctorBits "prototype" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
             if isUsableBits protoBits then
                 try ignore (Js.Compile.BridgeClass.setProto (int32 elBits) (int32 protoBits)) with _ -> ()
         let firstUsable bitsList =
@@ -1659,55 +2011,55 @@ let private installCustomElementNativeMethods (jit: Js.Asm.Jit.JitCompiler) : un
                         trySetCtorPrototype ctorBits elBits
                         tryCtorCall ctorBits elBits
                         tryConnectedCallback elBits
-                if Js.Runtime.NetRuntime.getNamedProperty rootBits "nodeType" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue = int64 (Js.Value.Tagged.mkSmi 1) then
+                if Js.Runtime.LegacyManagedRuntime.getNamedProperty rootBits "nodeType" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue = int64 (Js.Value.Tagged.mkSmi 1) then
                     let localNameBits =
                         firstUsable [|
-                            Js.Runtime.NetRuntime.getNamedProperty rootBits "localName" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                            Js.Runtime.NetRuntime.getNamedProperty rootBits "tagName" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                            Js.Runtime.LegacyManagedRuntime.getNamedProperty rootBits "localName" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                            Js.Runtime.LegacyManagedRuntime.getNamedProperty rootBits "tagName" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                         |]
                     if isUsableBits localNameBits then
-                        let localName = (Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 localNameBits))).ToLowerInvariant()
+                        let localName = (Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 localNameBits))).ToLowerInvariant()
                         if localName = name then upgradeOne rootBits
-                let querySelectorAllBits = Js.Runtime.NetRuntime.getNamedProperty rootBits "querySelectorAll" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                let querySelectorAllBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty rootBits "querySelectorAll" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                 if isUsableBits querySelectorAllBits then
                     try
                         let listBits =
                             Js.Runtime.ObjectDef.invokeMethod jit querySelectorAllBits rootBits [| int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(name).Bits) |]
-                            |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                            |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                         if isUsableBits listBits then
                             let len = arrayLength listBits
                             for i = 0 to len - 1 do
                                 upgradeOne (getArrayItem listBits i)
                     with _ -> ()
-        let winBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+        let winBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
         let fromWindow =
             if isUsableBits winBits then
-                try Js.Runtime.NetRuntime.getNamedProperty winBits "customElements" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                try Js.Runtime.LegacyManagedRuntime.getNamedProperty winBits "customElements" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                 with _ -> int64 Js.Value.Tagged.jsUndefined
             else
                 int64 Js.Value.Tagged.jsUndefined
-        let ceObj0 = Js.Runtime.NetRuntime.getGlobalProperty "customElements" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+        let ceObj0 = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "customElements" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
         let ensureRegistryCtorAndObject () =
-            let ctorBits0 = Js.Runtime.NetRuntime.getGlobalProperty "CustomElementRegistry" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+            let ctorBits0 = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "CustomElementRegistry" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
             let ctorBits, protoBits =
                 if isUsableBits ctorBits0 then
-                    let protoBits = Js.Runtime.NetRuntime.getNamedProperty ctorBits0 "prototype" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                    let protoBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty ctorBits0 "prototype" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     if isUsableBits protoBits then
                         ctorBits0, protoBits
                     else
                         let newProtoBits = int64 (Js.Compile.BridgeClass.createObject 8)
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe ctorBits0 "prototype" newProtoBits)
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe newProtoBits "constructor" ctorBits0)
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe ctorBits0 "prototype" newProtoBits)
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe newProtoBits "constructor" ctorBits0)
                         ctorBits0, newProtoBits
                 else
                     let ctorBits = Js.Runtime.ObjectDef.defineMethodValue jit "CustomElementRegistry" (fun _this _args -> int64 Js.Value.Tagged.jsUndefined)
                     let protoBits = int64 (Js.Compile.BridgeClass.createObject 8)
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe ctorBits "prototype" protoBits)
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe protoBits "constructor" ctorBits)
-                    Js.Runtime.NetRuntime.setGlobal "CustomElementRegistry" ctorBits
-                    Js.Runtime.NetRuntime.setGlobalProperty "CustomElementRegistry" ctorBits
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe ctorBits "prototype" protoBits)
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe protoBits "constructor" ctorBits)
+                    Js.Runtime.LegacyManagedRuntime.setGlobal "CustomElementRegistry" ctorBits
+                    Js.Runtime.LegacyManagedRuntime.setGlobalProperty "CustomElementRegistry" ctorBits
                     if isUsableBits winBits then
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe winBits "CustomElementRegistry" ctorBits)
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe winBits "CustomElementRegistry" ctorBits)
                     ctorBits, protoBits
             let ceObj =
                 if isUsableBits fromWindow then
@@ -1716,59 +2068,59 @@ let private installCustomElementNativeMethods (jit: Js.Asm.Jit.JitCompiler) : un
                     ceObj0
                 else
                     let objBits = int64 (Js.Compile.BridgeClass.createObject 8)
-                    Js.Runtime.NetRuntime.setGlobal "customElements" objBits
-                    Js.Runtime.NetRuntime.setGlobalProperty "customElements" objBits
+                    Js.Runtime.LegacyManagedRuntime.setGlobal "customElements" objBits
+                    Js.Runtime.LegacyManagedRuntime.setGlobalProperty "customElements" objBits
                     if isUsableBits winBits then
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe winBits "customElements" objBits)
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe winBits "customElements" objBits)
                     objBits
             Js.Compile.BridgeClass.setProto (int32 ceObj) (int32 protoBits)
             ctorBits, protoBits, ceObj
         let _ctorBits, ceProtoBits, ceObj = ensureRegistryCtorAndObject()
-        Js.Runtime.NetRuntime.setGlobal "customElements" ceObj
-        Js.Runtime.NetRuntime.setGlobalProperty "customElements" ceObj
+        Js.Runtime.LegacyManagedRuntime.setGlobal "customElements" ceObj
+        Js.Runtime.LegacyManagedRuntime.setGlobalProperty "customElements" ceObj
         if isUsableBits winBits then
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe winBits "customElements" ceObj)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe winBits "customElements" ceObj)
         if customElementTraceEnabled() && ceNativeDefineBits <> 0L then
-            let existingDefine = Js.Runtime.NetRuntime.getNamedProperty ceObj "define"
+            let existingDefine = Js.Runtime.LegacyManagedRuntime.getNamedProperty ceObj "define"
             if existingDefine <> ceNativeDefineBits then
                 eprintfn "[ce-native-install] replacing define old=%d native=%d count=%d" existingDefine ceNativeDefineBits ceRegistry.Count
         let tryGetCustomElementCtor name =
             match ceRegistry.TryGetValue(name) with
             | true, ctorRoot ->
-                let ctorBits = Js.Runtime.NetRuntime.readPersistentRoot ctorRoot
+                let ctorBits = Js.Runtime.Roots.readPersistentRoot ctorRoot
                 if isUsableBits ctorBits && Js.Value.Tagged.JsValue.FromBits(int32 ctorBits).IsFunction then Some ctorBits
                 else None
             | false, _ -> None
         let defineCustomElementCtor name ctorBits =
             match ceRegistry.TryGetValue(name) with
             | true, oldRoot ->
-                Js.Runtime.NetRuntime.releasePersistentRoot oldRoot
-                ceRegistry.[name] <- Js.Runtime.NetRuntime.allocPersistentRoot ctorBits
+                Js.Runtime.Roots.releasePersistentRoot oldRoot
+                ceRegistry.[name] <- Js.Runtime.Roots.allocPersistentRoot ctorBits
             | false, _ ->
-                ceRegistry.[name] <- Js.Runtime.NetRuntime.allocPersistentRoot ctorBits
+                ceRegistry.[name] <- Js.Runtime.Roots.allocPersistentRoot ctorBits
                 ceHistory.Add(name)
         let defineFn =
             ignore (Js.Runtime.ObjectDef.defineMethodProperty jit ceProtoBits "define" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits args ->
-                let ctorBits = if args.Length > 1 then args[1] |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue else int64 Js.Value.Tagged.jsUndefined
+                let ctorBits = if args.Length > 1 then args[1] |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue else int64 Js.Value.Tagged.jsUndefined
                 if not (isUsableBits ctorBits) || not (Js.Value.Tagged.JsValue.FromBits(int32 ctorBits).IsFunction) then
                     raise (Exception("Custom element constructor must be a function"))
                 let name =
                     if args.Length > 0 then
-                        let bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue args[0]
+                        let bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue args[0]
                         if bits = int64 Js.Value.Tagged.jsUndefined || bits = int64 Js.Value.Tagged.jsNull then ""
-                        else (Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 bits))).ToLowerInvariant()
+                        else (Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 bits))).ToLowerInvariant()
                     else ""
                 if not (name.Contains("-")) then
                     raise (Exception("Invalid custom element name"))
-                let defineBits = Js.Runtime.NetRuntime.getNamedProperty ceObj "define" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                let defineBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty ceObj "define" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                 ignore (invokeIfCallable ceObj ceNativeBuiltinDefineBits [| int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(name).Bits); ctorBits; if args.Length > 2 then args[2] else int64 Js.Value.Tagged.jsUndefined |])
                 defineCustomElementCtor name ctorBits
-                let documentBits = Js.Runtime.NetRuntime.getGlobalProperty "document" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                let documentBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "document" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                 let rootBits =
                     if isUsableBits documentBits then
                         firstUsable [|
-                            Js.Runtime.NetRuntime.getNamedProperty documentBits "body" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                            Js.Runtime.NetRuntime.getNamedProperty documentBits "documentElement" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                            Js.Runtime.LegacyManagedRuntime.getNamedProperty documentBits "body" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                            Js.Runtime.LegacyManagedRuntime.getNamedProperty documentBits "documentElement" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                             documentBits
                         |]
                     else int64 Js.Value.Tagged.jsUndefined
@@ -1779,41 +2131,41 @@ let private installCustomElementNativeMethods (jit: Js.Asm.Jit.JitCompiler) : un
                 let hiddenBits = getHiddenObjectBitsLocal thisBits
                 let wrapBits =
                     if isUsableBits hiddenBits then
-                        Js.Runtime.NetRuntime.getNamedProperty hiddenBits "ceFlushWrap" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        Js.Runtime.LegacyManagedRuntime.getNamedProperty hiddenBits "ceFlushWrap" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     else int64 Js.Value.Tagged.jsUndefined
                 if isUsableBits wrapBits && Js.Value.Tagged.JsValue.FromBits(int32 wrapBits).IsFunction then
                     ignore (Js.Runtime.ObjectDef.invokeMethod jit wrapBits thisBits [| runBits |])
                 else
                     ignore (Js.Runtime.ObjectDef.invokeMethod jit runBits thisBits [||])
                 int64 Js.Value.Tagged.jsUndefined))
-            Js.Runtime.NetRuntime.getNamedProperty ceProtoBits "define" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe ceObj "define" defineFn)
+            Js.Runtime.LegacyManagedRuntime.getNamedProperty ceProtoBits "define" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe ceObj "define" defineFn)
         let getFn =
             ignore (Js.Runtime.ObjectDef.defineMethodProperty jit ceProtoBits "get" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ args ->
             let name =
                 if args.Length > 0 then
-                    let bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue args[0]
+                    let bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue args[0]
                     if bits = int64 Js.Value.Tagged.jsUndefined || bits = int64 Js.Value.Tagged.jsNull then ""
-                    else (Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 bits))).ToLowerInvariant()
+                    else (Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 bits))).ToLowerInvariant()
                 else ""
             match tryGetCustomElementCtor name with
             | Some ctorBits -> ctorBits
             | None -> int64 Js.Value.Tagged.jsUndefined))
-            Js.Runtime.NetRuntime.getNamedProperty ceProtoBits "get" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe ceObj "get" getFn)
+            Js.Runtime.LegacyManagedRuntime.getNamedProperty ceProtoBits "get" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe ceObj "get" getFn)
         ignore (Js.Runtime.ObjectDef.defineMethodProperty jit ceProtoBits "upgrade" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ args ->
-            let documentBits = Js.Runtime.NetRuntime.getGlobalProperty "document" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+            let documentBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "document" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
             let targetBits =
                 if args.Length > 0 then
-                    let bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue args[0]
+                    let bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue args[0]
                     if isUsableBits bits then bits else int64 Js.Value.Tagged.jsUndefined
                 else int64 Js.Value.Tagged.jsUndefined
             let rootBits =
                 if isUsableBits targetBits then targetBits
                 elif isUsableBits documentBits then
                     firstUsable [|
-                        Js.Runtime.NetRuntime.getNamedProperty documentBits "body" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                        Js.Runtime.NetRuntime.getNamedProperty documentBits "documentElement" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        Js.Runtime.LegacyManagedRuntime.getNamedProperty documentBits "body" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                        Js.Runtime.LegacyManagedRuntime.getNamedProperty documentBits "documentElement" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                         documentBits
                     |]
                 else int64 Js.Value.Tagged.jsUndefined
@@ -1824,925 +2176,80 @@ let private installCustomElementNativeMethods (jit: Js.Asm.Jit.JitCompiler) : un
                 | None -> ()
             int64 Js.Value.Tagged.jsUndefined))
         ignore (Js.Runtime.ObjectDef.defineMethodProperty jit ceProtoBits "flush" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits _ ->
-            let documentBits = Js.Runtime.NetRuntime.getGlobalProperty "document" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+            let documentBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "document" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
             let rootBits =
                 if isUsableBits documentBits then
                     firstUsable [|
-                        Js.Runtime.NetRuntime.getNamedProperty documentBits "body" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                        Js.Runtime.NetRuntime.getNamedProperty documentBits "documentElement" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        Js.Runtime.LegacyManagedRuntime.getNamedProperty documentBits "body" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                        Js.Runtime.LegacyManagedRuntime.getNamedProperty documentBits "documentElement" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                         documentBits
                     |]
                 else int64 Js.Value.Tagged.jsUndefined
-            let upgradeBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "upgrade" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+            let upgradeBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "upgrade" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
             if isUsableBits upgradeBits && Js.Value.Tagged.JsValue.FromBits(int32 upgradeBits).IsFunction then
-                Js.Runtime.ObjectDef.invokeMethod jit upgradeBits thisBits [| rootBits |] |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                Js.Runtime.ObjectDef.invokeMethod jit upgradeBits thisBits [| rootBits |] |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
             else
                 int64 Js.Value.Tagged.jsUndefined))
         ignore (Js.Runtime.ObjectDef.defineMethodProperty jit ceProtoBits "polyfillWrapFlushCallback" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits args ->
             let hiddenBits = ensureHiddenObjectBitsLocal thisBits
-            let cbBits = if args.Length > 0 then args[0] |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue else int64 Js.Value.Tagged.jsUndefined
+            let cbBits = if args.Length > 0 then args[0] |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue else int64 Js.Value.Tagged.jsUndefined
             let nextBits =
                 if isUsableBits cbBits && Js.Value.Tagged.JsValue.FromBits(int32 cbBits).IsFunction then cbBits
                 else int64 Js.Value.Tagged.jsNull
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits "ceFlushWrap" nextBits)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe hiddenBits "ceFlushWrap" nextBits)
             int64 Js.Value.Tagged.jsUndefined))
         ignore (Js.Runtime.ObjectDef.defineMethodProperty jit ceProtoBits "whenDefined" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits args ->
-            let getBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "get" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+            let getBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "get" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
             let ctorBits =
                 if isUsableBits getBits && Js.Value.Tagged.JsValue.FromBits(int32 getBits).IsFunction then
                     Js.Runtime.ObjectDef.invokeMethod jit getBits thisBits [| if args.Length > 0 then args[0] else int64 Js.Value.Tagged.jsUndefined |]
-                    |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                    |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                 else int64 Js.Value.Tagged.jsUndefined
-            let promiseBits = Js.Runtime.NetRuntime.getGlobalProperty "Promise" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+            let promiseBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Promise" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
             let resolveBits =
                 if isUsableBits promiseBits then
-                    Js.Runtime.NetRuntime.getNamedProperty promiseBits "resolve" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                    Js.Runtime.LegacyManagedRuntime.getNamedProperty promiseBits "resolve" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                 else int64 Js.Value.Tagged.jsUndefined
             if isUsableBits resolveBits && Js.Value.Tagged.JsValue.FromBits(int32 resolveBits).IsFunction then
-                Js.Runtime.ObjectDef.invokeMethod jit resolveBits promiseBits [| ctorBits |] |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                Js.Runtime.ObjectDef.invokeMethod jit resolveBits promiseBits [| ctorBits |] |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
             else int64 Js.Value.Tagged.jsUndefined))
         ceNativeDefineBits <- defineFn
         if ceNativeBuiltinDefineBits <> 0L then
-            Js.Runtime.NetRuntime.setHiddenSlot ceObj Js.Runtime.NetRuntime.HiddenSlot.CustomElementsDefine ceNativeBuiltinDefineBits
+            Js.Runtime.LegacyManagedRuntime.setHiddenSlot ceObj Js.Runtime.LegacyManagedRuntime.HiddenSlot.CustomElementsDefine ceNativeBuiltinDefineBits
         Js.Compile.BridgeClass.syncAllocPtr()
-    with _ ->
-        ()
+    with ex ->
+        if System.Environment.GetEnvironmentVariable("JS_TRACE_TIMER_CALLBACK") = "1" then
+            eprintfn "[timer-install] error=%s" ex.Message
 
 let private installFetchAndXhrRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
     try
-        let normalize bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
-        let isUsable bits =
-            let bits = normalize bits
-            bits <> 0L
-            && bits <> int64 Js.Value.Tagged.jsUndefined
-            && bits <> int64 Js.Value.Tagged.jsNull
-        let winBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> normalize
-        let functionProtoBits =
-            Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.FunctionProtoAddr)
-            |> normalize
-        let setCtorPrototype ctorBits protoBits =
-            if isUsable ctorBits && isUsable protoBits then
-                if isUsable functionProtoBits then
-                    Js.Compile.BridgeClass.setProto (int32 ctorBits) (int32 functionProtoBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe ctorBits "prototype" protoBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe protoBits "constructor" ctorBits)
-                Js.Compile.BridgeClass.setProperty (int32 ctorBits) "prototype" (int32 protoBits)
-                Js.Compile.BridgeClass.setProperty (int32 protoBits) "constructor" (int32 ctorBits)
-        let publishGlobal name bits =
-            if isUsable bits then
-                Js.Runtime.NetRuntime.setGlobal name bits
-                Js.Runtime.NetRuntime.setGlobalProperty name bits
-                if isUsable winBits then
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe winBits name bits)
-        let defineCtorFromSource name source =
-            let ctorBits = Js.Runtime.ObjectDef.defineMethodValueFromSource jit source |> normalize
-            let protoBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-            setCtorPrototype ctorBits protoBits
-            publishGlobal name ctorBits
-            ctorBits, protoBits
-        let permanentStringBitsLocal (value: string) = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(value).Bits)
-        let ensureHiddenObjectBitsLocal targetBits =
-            let existing =
-                Js.Runtime.NetRuntime.tryGetHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject
-                |> normalize
-            if existing <> int64 Js.Value.Tagged.jsUndefined
-               && existing <> int64 Js.Value.Tagged.jsNull
-               && existing <> 0L then existing
-            else
-                let createdBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                Js.Runtime.NetRuntime.setHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject createdBits
-                Js.Compile.BridgeClass.syncAllocPtr()
-                createdBits
-        let getHiddenNamedPropertyLocal targetBits name =
-            let hiddenBits =
-                Js.Runtime.NetRuntime.tryGetHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject
-                |> normalize
-            if hiddenBits <> int64 Js.Value.Tagged.jsUndefined
-               && hiddenBits <> int64 Js.Value.Tagged.jsNull
-               && hiddenBits <> 0L then
-                Js.Runtime.NetRuntime.getNamedProperty hiddenBits name |> normalize
-            else
-                int64 Js.Value.Tagged.jsUndefined
-        let setHiddenNamedPropertyLocal targetBits name valueBits =
-            let hiddenBits = ensureHiddenObjectBitsLocal targetBits
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits name valueBits)
-        let valueToStringBitsLocal bits =
-            Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize bits)))
-        let isFunctionBitsLocal bits =
-            let bits = normalize bits
-            bits <> 0L
-            && bits <> int64 Js.Value.Tagged.jsUndefined
-            && bits <> int64 Js.Value.Tagged.jsNull
-            && (try Js.Value.Tagged.JsValue.FromBits(int32 bits).IsFunction with _ -> false)
-        let invokeMethodIfPresentLocal targetBits name (args: int64 array) =
-            let fnBits = Js.Runtime.NetRuntime.getNamedProperty targetBits name |> normalize
-            if isFunctionBitsLocal fnBits then
-                Some (Js.Runtime.ObjectDef.invokeMethod jit fnBits targetBits args |> normalize)
-            else
-                None
-        let getArrayElementBitsLocal arrayBits index =
-            let rawArrayBits = int32 (normalize arrayBits)
-            if Js.Value.Tagged.isHeap rawArrayBits
-               && Js.Value.Tagged.readHeapTagVal rawArrayBits = Js.Value.Tagged.HeapTag.Array then
-                let ptr = nativeint (Js.Value.Tagged.heapAbsolute rawArrayBits)
-                let arrLen = (System.Runtime.InteropServices.Marshal.ReadInt32(ptr) >>> 16) &&& 0xFFFF
-                if index >= 0 && index < arrLen then
-                    int64 (System.Runtime.InteropServices.Marshal.ReadInt32(ptr + nativeint (8 + index * 4))) |> normalize
-                else int64 Js.Value.Tagged.jsUndefined
-            else
-                Js.Runtime.NetRuntime.getNamedProperty arrayBits (string index) |> normalize
-        let getOwnKeysLocal targetBits =
-            let nativeKeys =
-                Js.Runtime.NetRuntime.enumerateEnumerableKeys (normalize targetBits)
-                |> Array.choose (fun keyBits ->
-                    let keyBits = normalize keyBits
-                    if keyBits <> int64 Js.Value.Tagged.jsUndefined && keyBits <> int64 Js.Value.Tagged.jsNull && keyBits <> 0L then
-                        Some (valueToStringBitsLocal keyBits)
-                    else None)
-                |> Array.toList
-            let objectKeys =
-                let objectBits = Js.Runtime.NetRuntime.getGlobalProperty "Object" |> normalize
-                match invokeMethodIfPresentLocal objectBits "keys" [| targetBits |] with
-                | Some keysArrayBits ->
-                    let lenBits = Js.Runtime.NetRuntime.getNamedProperty keysArrayBits "length" |> normalize
-                    let len =
-                        try
-                            let v = Js.Value.Tagged.JsValue.FromBits(int32 lenBits)
-                            if v.IsInt32 then max 0 (v.ToInt32()) else 0
-                        with _ -> 0
-                    [ for i in 0 .. len - 1 do
-                        let keyBits = getArrayElementBitsLocal keysArrayBits i
-                        if keyBits <> int64 Js.Value.Tagged.jsUndefined && keyBits <> int64 Js.Value.Tagged.jsNull && keyBits <> 0L then
-                            yield valueToStringBitsLocal keyBits ]
-                | None -> []
-            let seen = System.Collections.Generic.HashSet<string>(System.StringComparer.Ordinal)
-            [ for key in nativeKeys @ objectKeys do
-                if seen.Add key then yield key ]
-        let promiseResolveLocal valueBits =
-            let promiseCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "Promise" |> normalize
-            match invokeMethodIfPresentLocal promiseCtorBits "resolve" [| valueBits |] with
-            | Some promiseBits -> promiseBits
-            | None -> valueBits
-        let getHeadersMap thisBits =
-            let bits = getHiddenNamedPropertyLocal thisBits "headersMap"
-            if bits <> int64 Js.Value.Tagged.jsUndefined && bits <> int64 Js.Value.Tagged.jsNull && bits <> 0L then bits
-            else
-                let createdBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                setHiddenNamedPropertyLocal thisBits "headersMap" createdBits
-                createdBits
-        let headersCtorBits =
-            let headersInitBits =
-                Js.Runtime.ObjectDef.defineMethodValue jit "Headers.initNative" (fun _ args ->
-                    if args.Length >= 2 then
-                        let targetBits = normalize args.[0]
-                        let flatJson = valueToStringBitsLocal args.[1]
-                        let mapBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                        setHiddenNamedPropertyLocal targetBits "headersMap" mapBits
-                        try
-                            use doc = System.Text.Json.JsonDocument.Parse(flatJson)
-                            let arr = doc.RootElement
-                            let mutable i = 0
-                            while i + 1 < arr.GetArrayLength() do
-                                let key = arr.[i].GetString()
-                                let value = arr.[i + 1].GetString()
-                                if not (System.String.IsNullOrEmpty key) then
-                                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe mapBits key (permanentStringBitsLocal (if isNull value then "" else value)))
-                                i <- i + 2
-                        with _ -> ()
-                    int64 Js.Value.Tagged.jsUndefined)
-                |> normalize
-            let ctorBits =
-                Js.Runtime.ObjectDef.defineMethodValueFromSource jit """((function(initNative) { return function Headers(init) {
-                    var out = [];
-                    function add(name, value) { out[out.length] = ('' + name).toLowerCase(); out[out.length] = '' + value; }
-                    if (init !== undefined && init !== null) {
-                        if (typeof init.forEach === 'function') {
-                            init.forEach(function(value, key) { add(key, value); });
-                        } else if (typeof init.length === 'number') {
-                            for (var i = 0; i < init.length; i = i + 1) {
-                                var pair = init[i];
-                                if (pair && pair.length >= 2) add(pair[0], pair[1]);
-                            }
-                        } else {
-                            var keys = Object.keys(init);
-                            for (var j = 0; j < keys.length; j = j + 1) {
-                                var name = keys[j];
-                                add(name, init[name]);
-                            }
-                        }
-                    }
-                    initNative(this, JSON.stringify(out));
-                }; }))"""
-                |> normalize
-                |> fun factoryBits -> Js.Runtime.ObjectDef.invokeMethod jit factoryBits (int64 Js.Value.Tagged.jsUndefined) [| headersInitBits |] |> normalize
-            let headersProtoBits =
-                let bits = Js.Runtime.NetRuntime.getNamedProperty ctorBits "prototype" |> normalize
-                if bits <> int64 Js.Value.Tagged.jsUndefined && bits <> int64 Js.Value.Tagged.jsNull && bits <> 0L then bits
-                else int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-            let headersGetBits = Js.Runtime.ObjectDef.defineMethodProperty jit headersProtoBits "get" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits args ->
-                let key = if args.Length > 0 then valueToStringBitsLocal args.[0] |> fun s -> s.ToLowerInvariant() else ""
-                let valueBits = Js.Runtime.NetRuntime.getNamedProperty (getHeadersMap thisBits) key |> normalize
-                if valueBits <> int64 Js.Value.Tagged.jsUndefined && valueBits <> int64 Js.Value.Tagged.jsNull && valueBits <> 0L then valueBits
-                else int64 Js.Value.Tagged.jsNull)
-            let headersHasBits = Js.Runtime.ObjectDef.defineMethodProperty jit headersProtoBits "has" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits args ->
-                let key = if args.Length > 0 then valueToStringBitsLocal args.[0] |> fun s -> s.ToLowerInvariant() else ""
-                let valueBits = Js.Runtime.NetRuntime.getNamedProperty (getHeadersMap thisBits) key |> normalize
-                if valueBits <> int64 Js.Value.Tagged.jsUndefined && valueBits <> int64 Js.Value.Tagged.jsNull then int64 Js.Value.Tagged.jsTrue
-                else int64 Js.Value.Tagged.jsFalse)
-            let headersSetBits = Js.Runtime.ObjectDef.defineMethodProperty jit headersProtoBits "set" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits args ->
-                let key = if args.Length > 0 then valueToStringBitsLocal args.[0] |> fun s -> s.ToLowerInvariant() else ""
-                let value = if args.Length > 1 then valueToStringBitsLocal args.[1] else ""
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe (getHeadersMap thisBits) key (permanentStringBitsLocal value))
-                int64 Js.Value.Tagged.jsUndefined)
-            let headersAppendBits = Js.Runtime.ObjectDef.defineMethodProperty jit headersProtoBits "append" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits args ->
-                ignore (Js.Runtime.ObjectDef.invokeMethod jit headersSetBits thisBits args)
-                int64 Js.Value.Tagged.jsUndefined)
-            let headersDeleteBits = Js.Runtime.ObjectDef.defineMethodProperty jit headersProtoBits "delete" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits args ->
-                let key = if args.Length > 0 then valueToStringBitsLocal args.[0] |> fun s -> s.ToLowerInvariant() else ""
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe (getHeadersMap thisBits) key (int64 Js.Value.Tagged.jsUndefined))
-                int64 Js.Value.Tagged.jsUndefined)
-            let headersForEachBits = Js.Runtime.ObjectDef.defineMethodProperty jit headersProtoBits "forEach" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits args ->
-                let cbBits = if args.Length > 0 then normalize args.[0] else int64 Js.Value.Tagged.jsUndefined
-                let thisArgBits = if args.Length > 1 then normalize args.[1] else int64 Js.Value.Tagged.jsUndefined
-                if isFunctionBitsLocal cbBits then
-                    let mapBits = getHeadersMap thisBits
-                    for key in getOwnKeysLocal mapBits do
-                        let valueBits = Js.Runtime.NetRuntime.getNamedProperty mapBits key |> normalize
-                        if valueBits <> int64 Js.Value.Tagged.jsUndefined && valueBits <> int64 Js.Value.Tagged.jsNull then
-                            ignore (Js.Runtime.ObjectDef.invokeMethod jit cbBits thisArgBits [| valueBits; permanentStringBitsLocal key; thisBits |])
-                int64 Js.Value.Tagged.jsUndefined)
-            for name, bits in [ "get", headersGetBits; "has", headersHasBits; "set", headersSetBits; "append", headersAppendBits; "delete", headersDeleteBits; "forEach", headersForEachBits ] do
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe headersProtoBits name bits)
-                Js.Compile.BridgeClass.setProperty (int32 headersProtoBits) name (int32 bits)
-            ctorBits
-        publishGlobal "Headers" headersCtorBits
-        if isUsable winBits then
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe winBits "Headers" headersCtorBits)
-
-        let requestCtorBits =
-            Js.Runtime.ObjectDef.defineMethodValueFromSource jit """((function() {
-                function usable(value) { return value !== undefined && value !== null; }
-                function Request(input, init) {
-                    init = init || {};
-                    var source = (input && typeof input === 'object' && input.url !== undefined) ? input : null;
-                    this.url = source ? input.url : '' + input;
-                    this.method = usable(init.method) ? '' + init.method : (source && usable(input.method) ? input.method : 'GET');
-                    var headerInit = usable(init.headers) ? init.headers : (source ? input.headers : undefined);
-                    this.headers = (headerInit && typeof headerInit.get === 'function') ? headerInit : new Headers(headerInit);
-                    this.body = init.body !== undefined ? init.body : (source && input.body !== undefined ? input.body : null);
-                    this.credentials = usable(init.credentials) ? init.credentials : (source && usable(input.credentials) ? input.credentials : 'same-origin');
-                }
-                Request.prototype.clone = function() { return new Request(this); };
-                return Request;
-            })())"""
-            |> normalize
-        publishGlobal "Request" requestCtorBits
-        if isUsable winBits then
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe winBits "Request" requestCtorBits)
-
-        let mutable responseProtoBitsRef = int64 Js.Value.Tagged.jsUndefined
-        let mutable responseTextMethodBits = int64 Js.Value.Tagged.jsUndefined
-        let mutable responseJsonMethodBits = int64 Js.Value.Tagged.jsUndefined
-        let mutable responseArrayBufferMethodBits = int64 Js.Value.Tagged.jsUndefined
-        let mutable responseBlobMethodBits = int64 Js.Value.Tagged.jsUndefined
-        let mutable responseCloneMethodBits = int64 Js.Value.Tagged.jsUndefined
-        let responseCtorBits =
-            let responseInitBits =
-                Js.Runtime.ObjectDef.defineMethodValue jit "Response.initNative" (fun _ args ->
-                    if args.Length >= 5 then
-                        let bodyBits = normalize args.[0]
-                        let statusBits = normalize args.[1]
-                        let statusTextBits = normalize args.[2]
-                        let urlBits = normalize args.[3]
-                        let headersBits = normalize args.[4]
-                        let thisBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                        if isUsable responseProtoBitsRef then
-                            Js.Compile.BridgeClass.setProto (int32 thisBits) (int32 responseProtoBitsRef)
-                        let hiddenBits = ensureHiddenObjectBitsLocal thisBits
-                        let bodyString = if isUsable bodyBits then valueToStringBitsLocal bodyBits else ""
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits "responseBody" (permanentStringBitsLocal bodyString))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "status" statusBits)
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "statusText" statusTextBits)
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "url" urlBits)
-                        let statusValue =
-                            try
-                                let v = Js.Value.Tagged.JsValue.FromBits(int32 statusBits)
-                                if v.IsInt32 then v.ToInt32()
-                                elif v.IsSmi then v.ToSmi()
-                                else 200
-                            with _ -> 200
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "ok" (if statusValue >= 200 && statusValue < 300 then int64 Js.Value.Tagged.jsTrue else int64 Js.Value.Tagged.jsFalse))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "headers" headersBits)
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "bodyUsed" (int64 Js.Value.Tagged.jsFalse))
-                        if isUsable responseTextMethodBits then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "text" responseTextMethodBits)
-                        if isUsable responseJsonMethodBits then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "json" responseJsonMethodBits)
-                        if isUsable responseArrayBufferMethodBits then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "arrayBuffer" responseArrayBufferMethodBits)
-                        if isUsable responseBlobMethodBits then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "blob" responseBlobMethodBits)
-                        if isUsable responseCloneMethodBits then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "clone" responseCloneMethodBits)
-                        thisBits
-                    else int64 Js.Value.Tagged.jsUndefined)
-                |> normalize
-            Js.Runtime.ObjectDef.defineMethodValueFromSource jit """((function(initNative) { return function Response(body, init) {
-                init = init || {};
-                var status = init.status === undefined || init.status === null ? 200 : init.status;
-                var okText = status >= 200 && status < 300 ? 'OK' : 'Error';
-                return initNative(body, status, init.statusText === undefined || init.statusText === null ? okText : '' + init.statusText, init.url === undefined || init.url === null ? '' : '' + init.url, new Headers(init.headers));
-            }; }))"""
-            |> normalize
-            |> fun factoryBits -> Js.Runtime.ObjectDef.invokeMethod jit factoryBits (int64 Js.Value.Tagged.jsUndefined) [| responseInitBits |] |> normalize
-        let responseProtoBits =
-            let bits = Js.Runtime.NetRuntime.getNamedProperty responseCtorBits "prototype" |> normalize
-            if isUsable bits then bits else int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-        responseProtoBitsRef <- responseProtoBits
-        publishGlobal "Response" responseCtorBits
-        let consumeResponseBytes thisBits =
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "bodyUsed" (int64 Js.Value.Tagged.jsTrue))
-            match takeResponseBodyBuffer thisBits with
-            | Some segments when not (List.isEmpty segments) ->
-                let bytes = readBodySegments segments
-                releaseBodySegments segments
-                bytes
-            | _ ->
-                let bodyBits = getHiddenNamedPropertyLocal thisBits "responseBody"
-                let text = if isUsable bodyBits then valueToStringBitsLocal bodyBits else ""
-                System.Text.Encoding.UTF8.GetBytes(text)
-        let consumeResponseTextBits thisBits =
-            let bytes = consumeResponseBytes thisBits
-            permanentStringBitsLocal (System.Text.Encoding.UTF8.GetString(bytes))
-        responseTextMethodBits <- Js.Runtime.ObjectDef.defineMethodProperty jit responseProtoBits "text" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits _args ->
-            promiseResolveLocal (consumeResponseTextBits thisBits)) |> normalize
-        responseJsonMethodBits <- Js.Runtime.ObjectDef.defineMethodProperty jit responseProtoBits "json" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits _args ->
-            let textBits = consumeResponseTextBits thisBits
-            let jsonBits = Js.Runtime.NetRuntime.getGlobalProperty "JSON" |> normalize
-            let parsedBits =
-                match invokeMethodIfPresentLocal jsonBits "parse" [| textBits |] with
-                | Some bits -> bits
-                | None -> int64 Js.Value.Tagged.jsNull
-            promiseResolveLocal parsedBits) |> normalize
-        responseArrayBufferMethodBits <- Js.Runtime.ObjectDef.defineMethodProperty jit responseProtoBits "arrayBuffer" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits _args ->
-            let bytes = consumeResponseBytes thisBits
-            let bufferBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-            let arrayBufferCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "ArrayBuffer" |> normalize
-            let arrayBufferProtoBits = if isUsable arrayBufferCtorBits then Js.Runtime.NetRuntime.getNamedProperty arrayBufferCtorBits "prototype" |> normalize else int64 Js.Value.Tagged.jsUndefined
-            if isUsable arrayBufferProtoBits then Js.Compile.BridgeClass.setProto (int32 bufferBits) (int32 arrayBufferProtoBits)
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe bufferBits "byteLength" (int64 (Js.Value.Tagged.mkSmi bytes.Length)))
-            let bytesBits = Js.Runtime.ObjectDef.arrayValue (bytes |> Array.map (fun b -> int64 (Js.Value.Tagged.mkSmi (int b)))) |> normalize
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe bytesBits "length" (int64 (Js.Value.Tagged.mkSmi bytes.Length)))
-            setHiddenNamedPropertyLocal bufferBits "arrayBufferBytes" bytesBits
-            promiseResolveLocal bufferBits) |> normalize
-        responseBlobMethodBits <- Js.Runtime.ObjectDef.defineMethodProperty jit responseProtoBits "blob" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits _args ->
-            let bodyBits = consumeResponseTextBits thisBits
-            let contentTypeBits =
-                let headersBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "headers" |> normalize
-                match invokeMethodIfPresentLocal headersBits "get" [| permanentStringBitsLocal "content-type" |] with
-                | Some bits when isUsable bits -> bits
-                | _ -> permanentStringBitsLocal "text/plain"
-            let blobBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-            let blobCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "Blob" |> normalize
-            let blobProtoBits = if isUsable blobCtorBits then Js.Runtime.NetRuntime.getNamedProperty blobCtorBits "prototype" |> normalize else int64 Js.Value.Tagged.jsUndefined
-            if isUsable blobProtoBits then Js.Compile.BridgeClass.setProto (int32 blobBits) (int32 blobProtoBits)
-            let bodyText = if isUsable bodyBits then valueToStringBitsLocal bodyBits else ""
-            setHiddenNamedPropertyLocal blobBits "blobData" (permanentStringBitsLocal bodyText)
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe blobBits "size" (int64 (Js.Value.Tagged.mkSmi bodyText.Length)))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe blobBits "type" contentTypeBits)
-            promiseResolveLocal blobBits) |> normalize
-        responseCloneMethodBits <- Js.Runtime.ObjectDef.defineMethodProperty jit responseProtoBits "clone" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits _args ->
-            let bodyBits = getHiddenNamedPropertyLocal thisBits "responseBody"
-            let cloneBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-            if isUsable responseProtoBits then Js.Compile.BridgeClass.setProto (int32 cloneBits) (int32 responseProtoBits)
-            let cloneHiddenBits = ensureHiddenObjectBitsLocal cloneBits
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe cloneHiddenBits "responseBody" (if isUsable bodyBits then bodyBits else permanentStringBitsLocal ""))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe cloneBits "status" (Js.Runtime.NetRuntime.getNamedProperty thisBits "status" |> normalize))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe cloneBits "statusText" (Js.Runtime.NetRuntime.getNamedProperty thisBits "statusText" |> normalize))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe cloneBits "url" (Js.Runtime.NetRuntime.getNamedProperty thisBits "url" |> normalize))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe cloneBits "ok" (Js.Runtime.NetRuntime.getNamedProperty thisBits "ok" |> normalize))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe cloneBits "headers" (Js.Runtime.NetRuntime.getNamedProperty thisBits "headers" |> normalize))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe cloneBits "bodyUsed" (int64 Js.Value.Tagged.jsFalse))
-            match peekResponseBodyBuffer thisBits with
-            | Some segments when not (List.isEmpty segments) && addBodySegmentRefs segments ->
-                setResponseBodyBuffer cloneBits segments
-            | _ -> ()
-            if isUsable responseTextMethodBits then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe cloneBits "text" responseTextMethodBits)
-            if isUsable responseJsonMethodBits then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe cloneBits "json" responseJsonMethodBits)
-            if isUsable responseArrayBufferMethodBits then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe cloneBits "arrayBuffer" responseArrayBufferMethodBits)
-            if isUsable responseBlobMethodBits then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe cloneBits "blob" responseBlobMethodBits)
-            if isUsable responseCloneMethodBits then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe cloneBits "clone" responseCloneMethodBits)
-            cloneBits) |> normalize
-
-        let permanentStringBits (value: string) = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(value).Bits)
-        let isFunctionBits bits =
-            let bits = normalize bits
-            bits <> 0L
-            && bits <> int64 Js.Value.Tagged.jsUndefined
-            && bits <> int64 Js.Value.Tagged.jsNull
-            && (try Js.Value.Tagged.JsValue.FromBits(int32 bits).IsFunction with _ -> false)
-        let ensureHiddenObjectBits targetBits =
-            let existing =
-                Js.Runtime.NetRuntime.tryGetHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject
-                |> normalize
-            if existing <> int64 Js.Value.Tagged.jsUndefined
-               && existing <> int64 Js.Value.Tagged.jsNull
-               && existing <> 0L then existing
-            else
-                let createdBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                Js.Runtime.NetRuntime.setHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject createdBits
-                Js.Compile.BridgeClass.syncAllocPtr()
-                createdBits
-        let getHiddenNamedProperty targetBits name =
-            let hiddenBits =
-                Js.Runtime.NetRuntime.tryGetHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject
-                |> normalize
-            if hiddenBits <> int64 Js.Value.Tagged.jsUndefined
-               && hiddenBits <> int64 Js.Value.Tagged.jsNull
-               && hiddenBits <> 0L then
-                Js.Runtime.NetRuntime.getNamedProperty hiddenBits name |> normalize
-            else
-                int64 Js.Value.Tagged.jsUndefined
-        let setHiddenNamedProperty targetBits name valueBits =
-            let hiddenBits = ensureHiddenObjectBits targetBits
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits name valueBits)
-        let setPublicNamedProperty targetBits name valueBits =
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe targetBits name valueBits)
-        let invokeBitsIfFunction fnBits thisBits (args: int64 array) =
-            if isFunctionBits fnBits then
-                Js.Runtime.ObjectDef.invokeMethod jit fnBits thisBits args |> ignore
-        let getArrayLength arrayBits =
-            let lenBits = Js.Runtime.NetRuntime.getNamedProperty arrayBits "length" |> normalize
-            try
-                let v = Js.Value.Tagged.JsValue.FromBits(int32 lenBits)
-                if v.IsInt32 then max 0 (v.ToInt32()) else 0
-            with _ -> 0
-        let invokeXhrListeners selfBits eventName =
-            let listenersMapBits = getHiddenNamedProperty selfBits "xhrListeners"
-            if listenersMapBits <> int64 Js.Value.Tagged.jsUndefined
-               && listenersMapBits <> int64 Js.Value.Tagged.jsNull
-               && listenersMapBits <> 0L then
-                let arrBits = Js.Runtime.NetRuntime.getNamedProperty listenersMapBits eventName |> normalize
-                if arrBits <> int64 Js.Value.Tagged.jsUndefined
-                   && arrBits <> int64 Js.Value.Tagged.jsNull
-                   && arrBits <> 0L then
-                    let len = getArrayLength arrBits
-                    for i = 0 to len - 1 do
-                        let fnBits = Js.Runtime.NetRuntime.getNamedProperty arrBits (string i) |> normalize
-                        invokeBitsIfFunction fnBits selfBits [||]
-        let fireXhrReadyStateChange selfBits =
-            let hiddenBits = getHiddenNamedProperty selfBits "xhrOnReadyStateChange"
-            if isFunctionBits hiddenBits then invokeBitsIfFunction hiddenBits selfBits [||]
-            let publicBits = Js.Runtime.NetRuntime.getNamedProperty selfBits "onreadystatechange" |> normalize
-            if publicBits <> hiddenBits then invokeBitsIfFunction publicBits selfBits [||]
-            invokeXhrListeners selfBits "readystatechange"
-        let fireXhrEvent selfBits eventName hiddenCallbackName =
-            let hiddenBits = getHiddenNamedProperty selfBits hiddenCallbackName
-            if isFunctionBits hiddenBits then invokeBitsIfFunction hiddenBits selfBits [||]
-            let publicBits = Js.Runtime.NetRuntime.getNamedProperty selfBits ("on" + eventName) |> normalize
-            if publicBits <> hiddenBits then invokeBitsIfFunction publicBits selfBits [||]
-            invokeXhrListeners selfBits eventName
-        let getRequestSeq selfBits =
-            let seqBits = getHiddenNamedProperty selfBits "xhrRequestSeq"
-            try
-                let v = Js.Value.Tagged.JsValue.FromBits(int32 seqBits)
-                if v.IsInt32 then v.ToInt32() else 0
-            with _ -> 0
-        let isCurrentRequest selfBits expectedSeq =
-            let abortedBits = getHiddenNamedProperty selfBits "xhrAborted"
-            (abortedBits <> int64 Js.Value.Tagged.jsTrue) && getRequestSeq selfBits = expectedSeq
-        let invokeMethodIfPresent targetBits name (args: int64 array) =
-            let fnBits = Js.Runtime.NetRuntime.getNamedProperty targetBits name |> normalize
-            if isFunctionBits fnBits then
-                Some (Js.Runtime.ObjectDef.invokeMethod jit fnBits targetBits args |> normalize)
-            else
-                None
-        let valueToStringBits bits =
-            Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize bits)))
-        let getOwnKeys targetBits =
-            let objectBits = Js.Runtime.NetRuntime.getGlobalProperty "Object" |> normalize
-            match invokeMethodIfPresent objectBits "keys" [| targetBits |] with
-            | Some keysArrayBits ->
-                let len = getArrayLength keysArrayBits
-                [ for i in 0 .. len - 1 do
-                    let keyBits = Js.Runtime.NetRuntime.getNamedProperty keysArrayBits (string i) |> normalize
-                    if keyBits <> int64 Js.Value.Tagged.jsUndefined && keyBits <> int64 Js.Value.Tagged.jsNull && keyBits <> 0L then
-                        yield valueToStringBits keyBits ]
-            | None -> []
-        let createResponseBits bodyBits statusBits urlBits contentType =
-            let responseCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "Response" |> normalize
-            if isFunctionBits responseCtorBits then
-                let initBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe initBits "status" statusBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe initBits "url" urlBits)
-                match contentType with
-                | Some ct ->
-                    let headersBits = int64 (Js.Compile.BridgeClass.createObject 4) |> normalize
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe headersBits "content-type" (permanentStringBits ct))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe initBits "headers" headersBits)
-                | None -> ()
-                Js.Runtime.ObjectDef.invokeMethod jit responseCtorBits (int64 Js.Value.Tagged.jsUndefined) [| bodyBits; initBits |]
-                |> normalize
-            else
-                bodyBits
-        let promiseResolve valueBits =
-            let promiseCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "Promise" |> normalize
-            match invokeMethodIfPresent promiseCtorBits "resolve" [| valueBits |] with
-            | Some promiseBits -> promiseBits
-            | None -> valueBits
-        let promiseReject reasonBits =
-            let promiseCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "Promise" |> normalize
-            match invokeMethodIfPresent promiseCtorBits "reject" [| reasonBits |] with
-            | Some promiseBits -> promiseBits
-            | None -> reasonBits
-        let createTypeErrorBits messageBits =
-            let typeErrorCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "TypeError" |> normalize
-            if isFunctionBits typeErrorCtorBits then
-                Js.Runtime.ObjectDef.invokeMethod jit typeErrorCtorBits (int64 Js.Value.Tagged.jsUndefined) [| messageBits |]
-                |> normalize
-            else
-                messageBits
-        let fetchSerializedFnBits =
-            Js.Runtime.ObjectDef.defineMethodValue jit "fetchSerializedNative" (fun _ args ->
-                let urlBits = if args.Length > 0 then normalize args.[0] else permanentStringBits ""
-                let optsJsonBits = if args.Length > 1 then normalize args.[1] else permanentStringBits "{}"
-                let urlString = valueToStringBits urlBits
-                let optsJson = valueToStringBits optsJsonBits
-                let windowHiddenBits = ensureHiddenObjectBits winBits
-                let waitingBits =
-                    let bits = Js.Runtime.NetRuntime.getNamedProperty windowHiddenBits "fetchWaiting" |> normalize
-                    if bits <> int64 Js.Value.Tagged.jsUndefined && bits <> int64 Js.Value.Tagged.jsNull && bits <> 0L then bits
-                    else
-                        let createdBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe windowHiddenBits "fetchWaiting" createdBits)
-                        createdBits
-                let nextId =
-                    let bits = Js.Runtime.NetRuntime.getNamedProperty windowHiddenBits "fetchNextId" |> normalize
-                    try
-                        let v = Js.Value.Tagged.JsValue.FromBits(int32 bits)
-                        if v.IsSmi then max 1 (v.ToSmi()) else 1
-                    with _ -> 1
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe windowHiddenBits "fetchNextId" (int64 (Js.Value.Tagged.mkSmi (nextId + 1))))
-                let entryBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe entryBits "url" urlBits)
-                let executorBits =
-                    Js.Runtime.ObjectDef.defineMethodValue jit "fetch$executor" (fun _ executorArgs ->
-                        if executorArgs.Length > 0 then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe entryBits "resolve" (normalize executorArgs.[0]))
-                        if executorArgs.Length > 1 then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe entryBits "reject" (normalize executorArgs.[1]))
-                        int64 Js.Value.Tagged.jsUndefined)
-                let promiseCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "Promise" |> normalize
-                let promiseBits =
-                    if isFunctionBits promiseCtorBits then
-                        Js.Runtime.ObjectDef.invokeMethod jit promiseCtorBits (int64 Js.Value.Tagged.jsUndefined) [| executorBits |]
-                        |> normalize
-                    else
-                        int64 Js.Value.Tagged.jsUndefined
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe waitingBits (string nextId) entryBits)
-                startFetchRequest nextId urlString optsJson
-                promiseBits)
-            |> normalize
-        let fetchFactoryBits =
-            Js.Runtime.ObjectDef.defineMethodValueFromSource jit """((function(nativeFetch) { return function(input, init) {
-                var req = new Request(input, init);
-                var headers = {};
-                req.headers.forEach(function(value, key) { headers[key] = value; });
-                return nativeFetch(req.url, JSON.stringify({ method: req.method, headers: headers, body: req.body === null || req.body === undefined ? undefined : '' + req.body }));
-            }; }))"""
-            |> normalize
-        let fetchFnBits =
-            Js.Runtime.ObjectDef.invokeMethod jit fetchFactoryBits (int64 Js.Value.Tagged.jsUndefined) [| fetchSerializedFnBits |]
-            |> normalize
-        publishGlobal "fetch" fetchFnBits
-
-        let mutable xhrProtoBitsRef = int64 Js.Value.Tagged.jsUndefined
-        let mutable xhrOpenMethodBits = int64 Js.Value.Tagged.jsUndefined
-        let mutable xhrSetRequestHeaderMethodBits = int64 Js.Value.Tagged.jsUndefined
-        let mutable xhrGetResponseHeaderMethodBits = int64 Js.Value.Tagged.jsUndefined
-        let mutable xhrGetAllResponseHeadersMethodBits = int64 Js.Value.Tagged.jsUndefined
-        let mutable xhrOverrideMimeTypeMethodBits = int64 Js.Value.Tagged.jsUndefined
-        let mutable xhrAbortMethodBits = int64 Js.Value.Tagged.jsUndefined
-        let mutable xhrAddEventListenerMethodBits = int64 Js.Value.Tagged.jsUndefined
-        let mutable xhrRemoveEventListenerMethodBits = int64 Js.Value.Tagged.jsUndefined
-        let mutable xhrSendMethodBits = int64 Js.Value.Tagged.jsUndefined
-        let attachXhrMethods targetBits =
-            for name, bits in [
-                "open", xhrOpenMethodBits
-                "setRequestHeader", xhrSetRequestHeaderMethodBits
-                "getResponseHeader", xhrGetResponseHeaderMethodBits
-                "getAllResponseHeaders", xhrGetAllResponseHeadersMethodBits
-                "overrideMimeType", xhrOverrideMimeTypeMethodBits
-                "abort", xhrAbortMethodBits
-                "addEventListener", xhrAddEventListenerMethodBits
-                "removeEventListener", xhrRemoveEventListenerMethodBits
-                "send", xhrSendMethodBits
-            ] do
-                if isUsable bits then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe targetBits name bits)
-        let xhrInitBits =
-            Js.Runtime.ObjectDef.defineMethodValue jit "XMLHttpRequest.initNative" (fun _ args ->
-                let xhrBits =
-                    if args.Length > 0 && isUsable (normalize args.[0]) then normalize args.[0]
-                    else int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                if isUsable xhrProtoBitsRef then Js.Compile.BridgeClass.setProto (int32 xhrBits) (int32 xhrProtoBitsRef)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrBits "readyState" (int64 (Js.Value.Tagged.mkSmi 0)))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrBits "status" (int64 (Js.Value.Tagged.mkSmi 0)))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrBits "statusText" (permanentStringBitsLocal ""))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrBits "responseText" (permanentStringBitsLocal ""))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrBits "response" (permanentStringBitsLocal ""))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrBits "responseType" (permanentStringBitsLocal ""))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrBits "responseURL" (permanentStringBitsLocal ""))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrBits "timeout" (int64 (Js.Value.Tagged.mkSmi 0)))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrBits "withCredentials" (int64 Js.Value.Tagged.jsFalse))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrBits "onreadystatechange" (int64 Js.Value.Tagged.jsNull))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrBits "onload" (int64 Js.Value.Tagged.jsNull))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrBits "onerror" (int64 Js.Value.Tagged.jsNull))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrBits "onloadend" (int64 Js.Value.Tagged.jsNull))
-                let hiddenBits = ensureHiddenObjectBitsLocal xhrBits
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits "xhrMethod" (permanentStringBitsLocal "GET"))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits "xhrUrl" (permanentStringBitsLocal ""))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits "xhrAsync" (int64 Js.Value.Tagged.jsTrue))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits "xhrHeaders" (int64 (Js.Compile.BridgeClass.createObject 8) |> normalize))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits "xhrOnReadyStateChange" (int64 Js.Value.Tagged.jsNull))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits "xhrOnLoad" (int64 Js.Value.Tagged.jsNull))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits "xhrOnError" (int64 Js.Value.Tagged.jsNull))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits "xhrOnLoadEnd" (int64 Js.Value.Tagged.jsNull))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits "xhrOnProgress" (int64 Js.Value.Tagged.jsNull))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits "xhrOnTimeout" (int64 Js.Value.Tagged.jsNull))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits "xhrRequestSeq" (int64 (Js.Value.Tagged.mkSmi 0)))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits "xhrAborted" (int64 Js.Value.Tagged.jsFalse))
-                let uploadBits = int64 (Js.Compile.BridgeClass.createObject 4) |> normalize
-                let noopBits = Js.Runtime.ObjectDef.defineMethodValue jit "XMLHttpRequest.upload.addEventListener" (fun _ _ -> int64 Js.Value.Tagged.jsUndefined)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe uploadBits "addEventListener" noopBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrBits "upload" uploadBits)
-                attachXhrMethods xhrBits
-                xhrBits)
-            |> normalize
-        let xhrCtorBits =
-            Js.Runtime.ObjectDef.defineMethodValueFromSource jit """((function(initNative) { return function XMLHttpRequest() { initNative(this); }; }))"""
-            |> normalize
-            |> fun factoryBits -> Js.Runtime.ObjectDef.invokeMethod jit factoryBits (int64 Js.Value.Tagged.jsUndefined) [| xhrInitBits |] |> normalize
-        let xhrProtoBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-        xhrProtoBitsRef <- xhrProtoBits
-        setCtorPrototype xhrCtorBits xhrProtoBits
-        publishGlobal "XMLHttpRequest" xhrCtorBits
-        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrCtorBits "UNSENT" (int64 (Js.Value.Tagged.mkSmi 0)))
-        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrCtorBits "OPENED" (int64 (Js.Value.Tagged.mkSmi 1)))
-        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrCtorBits "HEADERS_RECEIVED" (int64 (Js.Value.Tagged.mkSmi 2)))
-        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrCtorBits "LOADING" (int64 (Js.Value.Tagged.mkSmi 3)))
-        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrCtorBits "DONE" (int64 (Js.Value.Tagged.mkSmi 4)))
-        xhrOpenMethodBits <- Js.Runtime.ObjectDef.defineMethodProperty jit xhrProtoBits "open" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits args ->
-            let methodBits =
-                if args.Length > 0 then
-                    let bits = normalize args.[0]
-                    if bits <> int64 Js.Value.Tagged.jsUndefined && bits <> int64 Js.Value.Tagged.jsNull then bits else permanentStringBits "GET"
-                else permanentStringBits "GET"
-            let urlBits =
-                if args.Length > 1 then
-                    let bits = normalize args.[1]
-                    if bits <> int64 Js.Value.Tagged.jsUndefined && bits <> int64 Js.Value.Tagged.jsNull then bits else permanentStringBits ""
-                else permanentStringBits ""
-            let asyncBits =
-                if args.Length > 2 && normalize args.[2] = int64 Js.Value.Tagged.jsFalse then int64 Js.Value.Tagged.jsFalse
-                else int64 Js.Value.Tagged.jsTrue
-            setHiddenNamedProperty thisBits "xhrMethod" methodBits
-            setHiddenNamedProperty thisBits "xhrUrl" urlBits
-            setHiddenNamedProperty thisBits "xhrAsync" asyncBits
-            setHiddenNamedProperty thisBits "xhrAborted" (int64 Js.Value.Tagged.jsFalse)
-            setPublicNamedProperty thisBits "readyState" (int64 (Js.Value.Tagged.mkSmi 1))
-            fireXhrReadyStateChange thisBits
-            int64 Js.Value.Tagged.jsUndefined) |> normalize
-        xhrSetRequestHeaderMethodBits <- Js.Runtime.ObjectDef.defineMethodProperty jit xhrProtoBits "setRequestHeader" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits args ->
-            let name = if args.Length > 0 then valueToStringBitsLocal args.[0] else ""
-            let value = if args.Length > 1 then valueToStringBitsLocal args.[1] else ""
-            let headersBits =
-                let bits = getHiddenNamedPropertyLocal thisBits "xhrHeaders"
-                if bits <> int64 Js.Value.Tagged.jsUndefined && bits <> int64 Js.Value.Tagged.jsNull && bits <> 0L then bits
-                else
-                    let createdBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                    setHiddenNamedPropertyLocal thisBits "xhrHeaders" createdBits
-                    createdBits
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe headersBits name (permanentStringBitsLocal value))
-            int64 Js.Value.Tagged.jsUndefined) |> normalize
-        xhrGetResponseHeaderMethodBits <- Js.Runtime.ObjectDef.defineMethodPropertyFromSource jit xhrProtoBits "getResponseHeader" Js.Runtime.ObjectDef.PropertyFlags.method_ "(function(name) { if (name && ('' + name).toLowerCase() === 'content-type') return 'text/html'; return null; })" |> normalize
-        xhrGetAllResponseHeadersMethodBits <- Js.Runtime.ObjectDef.defineMethodPropertyFromSource jit xhrProtoBits "getAllResponseHeaders" Js.Runtime.ObjectDef.PropertyFlags.method_ "(function() { return 'content-type: text/html\\r\\n'; })" |> normalize
-        xhrOverrideMimeTypeMethodBits <- Js.Runtime.ObjectDef.defineMethodPropertyFromSource jit xhrProtoBits "overrideMimeType" Js.Runtime.ObjectDef.PropertyFlags.method_ "(function(_mime) {})" |> normalize
-        xhrAbortMethodBits <- Js.Runtime.ObjectDef.defineMethodProperty jit xhrProtoBits "abort" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits _args ->
-            let nextSeq = getRequestSeq thisBits + 1
-            setHiddenNamedProperty thisBits "xhrRequestSeq" (int64 (Js.Value.Tagged.mkSmi nextSeq))
-            setHiddenNamedProperty thisBits "xhrAborted" (int64 Js.Value.Tagged.jsTrue)
-            setPublicNamedProperty thisBits "readyState" (int64 (Js.Value.Tagged.mkSmi 0))
-            int64 Js.Value.Tagged.jsUndefined) |> normalize
-        xhrAddEventListenerMethodBits <- Js.Runtime.ObjectDef.defineMethodProperty jit xhrProtoBits "addEventListener" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits args ->
-            let eventType = if args.Length > 0 then valueToStringBitsLocal args.[0] else ""
-            let fnBits = if args.Length > 1 then normalize args.[1] else int64 Js.Value.Tagged.jsUndefined
-            if eventType <> "" && fnBits <> int64 Js.Value.Tagged.jsUndefined && fnBits <> int64 Js.Value.Tagged.jsNull && fnBits <> 0L then
-                match eventType with
-                | "readystatechange" -> setHiddenNamedPropertyLocal thisBits "xhrOnReadyStateChange" fnBits
-                | "load" -> setHiddenNamedPropertyLocal thisBits "xhrOnLoad" fnBits
-                | "error" -> setHiddenNamedPropertyLocal thisBits "xhrOnError" fnBits
-                | "loadend" -> setHiddenNamedPropertyLocal thisBits "xhrOnLoadEnd" fnBits
-                | "progress" -> setHiddenNamedPropertyLocal thisBits "xhrOnProgress" fnBits
-                | "timeout" -> setHiddenNamedPropertyLocal thisBits "xhrOnTimeout" fnBits
-                | _ -> ()
-                let listenersBits =
-                    let hiddenBits = ensureHiddenObjectBitsLocal thisBits
-                    let mapBits = Js.Runtime.NetRuntime.getNamedProperty hiddenBits "xhrListeners" |> normalize
-                    if mapBits <> int64 Js.Value.Tagged.jsUndefined && mapBits <> int64 Js.Value.Tagged.jsNull && mapBits <> 0L then mapBits
-                    else
-                        let createdBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits "xhrListeners" createdBits)
-                        createdBits
-                let arrBits =
-                    let existing = Js.Runtime.NetRuntime.getNamedProperty listenersBits eventType |> normalize
-                    if existing <> int64 Js.Value.Tagged.jsUndefined && existing <> int64 Js.Value.Tagged.jsNull && existing <> 0L then existing
-                    else
-                        let createdBits = Js.Runtime.ObjectDef.arrayValue [||] |> normalize
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe listenersBits eventType createdBits)
-                        createdBits
-                let lenBits = Js.Runtime.NetRuntime.getNamedProperty arrBits "length" |> normalize
-                let len =
-                    try
-                        let v = Js.Value.Tagged.JsValue.FromBits(int32 lenBits)
-                        if v.IsInt32 then max 0 (v.ToInt32()) else 0
-                    with _ -> 0
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe arrBits (string len) fnBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe arrBits "length" (int64 (Js.Value.Tagged.mkSmi (len + 1))))
-            int64 Js.Value.Tagged.jsUndefined) |> normalize
-        xhrRemoveEventListenerMethodBits <- Js.Runtime.ObjectDef.defineMethodProperty jit xhrProtoBits "removeEventListener" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits args ->
-            let eventType = if args.Length > 0 then valueToStringBitsLocal args.[0] else ""
-            let fnBits = if args.Length > 1 then normalize args.[1] else int64 Js.Value.Tagged.jsUndefined
-            let listenersMapBits = getHiddenNamedPropertyLocal thisBits "xhrListeners"
-            if listenersMapBits <> int64 Js.Value.Tagged.jsUndefined && listenersMapBits <> int64 Js.Value.Tagged.jsNull && listenersMapBits <> 0L then
-                let arrBits = Js.Runtime.NetRuntime.getNamedProperty listenersMapBits eventType |> normalize
-                if arrBits <> int64 Js.Value.Tagged.jsUndefined && arrBits <> int64 Js.Value.Tagged.jsNull && arrBits <> 0L then
-                    let lenBits = Js.Runtime.NetRuntime.getNamedProperty arrBits "length" |> normalize
-                    let len =
-                        try
-                            let v = Js.Value.Tagged.JsValue.FromBits(int32 lenBits)
-                            if v.IsInt32 then max 0 (v.ToInt32()) else 0
-                        with _ -> 0
-                    let mutable found = -1
-                    for i in 0 .. len - 1 do
-                        if found < 0 then
-                            let curBits = Js.Runtime.NetRuntime.getNamedProperty arrBits (string i) |> normalize
-                            if curBits = fnBits then found <- i
-                    if found >= 0 then
-                        for i in found .. len - 2 do
-                            let nextBits = Js.Runtime.NetRuntime.getNamedProperty arrBits (string (i + 1)) |> normalize
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe arrBits (string i) nextBits)
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe arrBits (string (len - 1)) (int64 Js.Value.Tagged.jsUndefined))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe arrBits "length" (int64 (Js.Value.Tagged.mkSmi (len - 1))))
-            int64 Js.Value.Tagged.jsUndefined) |> normalize
-        xhrSendMethodBits <- Js.Runtime.ObjectDef.defineMethodProperty jit xhrProtoBits "send" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits args ->
-            let urlBits = getHiddenNamedProperty thisBits "xhrUrl"
-            let methodBits =
-                let bits = getHiddenNamedProperty thisBits "xhrMethod"
-                if bits <> int64 Js.Value.Tagged.jsUndefined && bits <> int64 Js.Value.Tagged.jsNull && bits <> 0L then bits else permanentStringBits "GET"
-            let headersBits =
-                let bits = getHiddenNamedProperty thisBits "xhrHeaders"
-                if bits <> int64 Js.Value.Tagged.jsUndefined && bits <> int64 Js.Value.Tagged.jsNull && bits <> 0L then bits
-                else
-                    let emptyBits = int64 (Js.Compile.BridgeClass.createObject 4) |> normalize
-                    setHiddenNamedProperty thisBits "xhrHeaders" emptyBits
-                    emptyBits
-            let bodyBits =
-                if args.Length > 0 then normalize args.[0]
-                else int64 Js.Value.Tagged.jsUndefined
-            let nextSeq = getRequestSeq thisBits + 1
-            setHiddenNamedProperty thisBits "xhrRequestSeq" (int64 (Js.Value.Tagged.mkSmi nextSeq))
-            setHiddenNamedProperty thisBits "xhrAborted" (int64 Js.Value.Tagged.jsFalse)
-            let optionsBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe optionsBits "method" methodBits)
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe optionsBits "headers" headersBits)
-            if bodyBits <> int64 Js.Value.Tagged.jsUndefined && bodyBits <> int64 Js.Value.Tagged.jsNull then
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe optionsBits "body" bodyBits)
-            let onRejectedBits =
-                Js.Runtime.ObjectDef.defineMethodValue jit "XMLHttpRequest.send$reject" (fun _ _ ->
-                    if isCurrentRequest thisBits nextSeq then
-                        setPublicNamedProperty thisBits "readyState" (int64 (Js.Value.Tagged.mkSmi 4))
-                        setPublicNamedProperty thisBits "status" (int64 (Js.Value.Tagged.mkSmi 0))
-                        fireXhrReadyStateChange thisBits
-                        fireXhrEvent thisBits "error" "xhrOnError"
-                        fireXhrEvent thisBits "loadend" "xhrOnLoadEnd"
-                    int64 Js.Value.Tagged.jsUndefined)
-            let onTextResolvedBits =
-                Js.Runtime.ObjectDef.defineMethodValue jit "XMLHttpRequest.send$text" (fun _ callbackArgs ->
-                    if isCurrentRequest thisBits nextSeq then
-                        let textBits =
-                            if callbackArgs.Length > 0 then
-                                let bits = normalize callbackArgs.[0]
-                                if bits <> int64 Js.Value.Tagged.jsUndefined && bits <> int64 Js.Value.Tagged.jsNull then bits else permanentStringBits ""
-                            else permanentStringBits ""
-                        setPublicNamedProperty thisBits "responseText" textBits
-                        setPublicNamedProperty thisBits "response" textBits
-                        setPublicNamedProperty thisBits "readyState" (int64 (Js.Value.Tagged.mkSmi 4))
-                        fireXhrReadyStateChange thisBits
-                        fireXhrEvent thisBits "load" "xhrOnLoad"
-                        fireXhrEvent thisBits "loadend" "xhrOnLoadEnd"
-                    int64 Js.Value.Tagged.jsUndefined)
-            let onResolvedBits =
-                Js.Runtime.ObjectDef.defineMethodValue jit "XMLHttpRequest.send$resolve" (fun _ callbackArgs ->
-                    if isCurrentRequest thisBits nextSeq then
-                        let respBits =
-                            if callbackArgs.Length > 0 then normalize callbackArgs.[0]
-                            else int64 Js.Value.Tagged.jsUndefined
-                        if respBits <> int64 Js.Value.Tagged.jsUndefined && respBits <> int64 Js.Value.Tagged.jsNull && respBits <> 0L then
-                            let statusBits = Js.Runtime.NetRuntime.getNamedProperty respBits "status" |> normalize
-                            let statusTextBits = Js.Runtime.NetRuntime.getNamedProperty respBits "statusText" |> normalize
-                            setPublicNamedProperty thisBits "status" statusBits
-                            setPublicNamedProperty thisBits "statusText" statusTextBits
-                            setPublicNamedProperty thisBits "responseURL" urlBits
-                            setPublicNamedProperty thisBits "readyState" (int64 (Js.Value.Tagged.mkSmi 2))
-                            fireXhrReadyStateChange thisBits
-                            match invokeMethodIfPresent respBits "text" [||] with
-                            | Some textPromiseBits ->
-                                match invokeMethodIfPresent textPromiseBits "then" [| onTextResolvedBits; onRejectedBits |] with
-                                | Some _ -> ()
-                                | None -> ignore (invokeMethodIfPresent textPromiseBits "catch" [| onRejectedBits |])
-                            | None -> ()
-                    int64 Js.Value.Tagged.jsUndefined)
-            let fetchResultBits =
-                Js.Runtime.ObjectDef.invokeMethod jit fetchFnBits (int64 Js.Value.Tagged.jsUndefined) [| urlBits; optionsBits |]
-                |> normalize
-            match invokeMethodIfPresent fetchResultBits "then" [| onResolvedBits; onRejectedBits |] with
-            | Some _ -> ()
-            | None -> ignore (invokeMethodIfPresent fetchResultBits "catch" [| onRejectedBits |])
-            int64 Js.Value.Tagged.jsUndefined) |> normalize
-        let defineXhrAccessor name field =
-            let getterBits =
-                Js.Runtime.ObjectDef.defineMethodValue jit ("XMLHttpRequest." + name + "$get") (fun thisBits _ ->
-                    let valueBits = getHiddenNamedPropertyLocal thisBits field
-                    if valueBits <> int64 Js.Value.Tagged.jsUndefined then valueBits else int64 Js.Value.Tagged.jsNull)
-            let setterBits =
-                Js.Runtime.ObjectDef.defineMethodValue jit ("XMLHttpRequest." + name + "$set") (fun thisBits args ->
-                    let valueBits = if args.Length > 0 then normalize args.[0] else int64 Js.Value.Tagged.jsUndefined
-                    setHiddenNamedPropertyLocal thisBits field valueBits
-                    valueBits)
-            let descBits = int64 (Js.Compile.BridgeClass.createObject 4)
-            Js.Runtime.ObjectDef.defineProperty descBits { Name = "get"; Value = getterBits; Flags = Js.Runtime.ObjectDef.PropertyFlags.data }
-            Js.Runtime.ObjectDef.defineProperty descBits { Name = "set"; Value = setterBits; Flags = Js.Runtime.ObjectDef.PropertyFlags.data }
-            Js.Runtime.ObjectDef.defineProperty descBits { Name = "configurable"; Value = int64 Js.Value.Tagged.jsTrue; Flags = Js.Runtime.ObjectDef.PropertyFlags.data }
-            ignore (Js.Runtime.ObjectDef.applyDefinePropertyDirect xhrProtoBits (int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(name).Bits)) descBits)
-        defineXhrAccessor "onreadystatechange" "xhrOnReadyStateChange"
-        defineXhrAccessor "onload" "xhrOnLoad"
-        defineXhrAccessor "onerror" "xhrOnError"
-        defineXhrAccessor "onloadend" "xhrOnLoadEnd"
-        defineXhrAccessor "onprogress" "xhrOnProgress"
-        defineXhrAccessor "ontimeout" "xhrOnTimeout"
-        xhrOpenMethodBits <- Js.Runtime.NetRuntime.getNamedProperty xhrProtoBits "open" |> normalize
-        xhrSetRequestHeaderMethodBits <- Js.Runtime.NetRuntime.getNamedProperty xhrProtoBits "setRequestHeader" |> normalize
-        xhrGetResponseHeaderMethodBits <- Js.Runtime.NetRuntime.getNamedProperty xhrProtoBits "getResponseHeader" |> normalize
-        xhrGetAllResponseHeadersMethodBits <- Js.Runtime.NetRuntime.getNamedProperty xhrProtoBits "getAllResponseHeaders" |> normalize
-        xhrOverrideMimeTypeMethodBits <- Js.Runtime.NetRuntime.getNamedProperty xhrProtoBits "overrideMimeType" |> normalize
-        xhrAbortMethodBits <- Js.Runtime.NetRuntime.getNamedProperty xhrProtoBits "abort" |> normalize
-        xhrAddEventListenerMethodBits <- Js.Runtime.NetRuntime.getNamedProperty xhrProtoBits "addEventListener" |> normalize
-        xhrRemoveEventListenerMethodBits <- Js.Runtime.NetRuntime.getNamedProperty xhrProtoBits "removeEventListener" |> normalize
-        xhrSendMethodBits <- Js.Runtime.NetRuntime.getNamedProperty xhrProtoBits "send" |> normalize
-        let xhrFactoryBits =
-            Js.Runtime.ObjectDef.defineMethodValueFromSource jit """((function(initNative, open, send, addEventListener) { return function XMLHttpRequest() { this.readyState = 0; this.status = 0; this.statusText = ''; this.responseText = ''; this.response = ''; this.onreadystatechange = null; this.onload = null; this.onerror = null; this.onloadend = null; this.open = open; this.send = send; this.addEventListener = addEventListener; initNative(this); }; }))"""
-            |> normalize
-        let xhrCtorFinalBits =
-            Js.Runtime.ObjectDef.invokeMethod jit xhrFactoryBits (int64 Js.Value.Tagged.jsUndefined)
-                [| xhrInitBits; xhrOpenMethodBits; xhrSendMethodBits; xhrAddEventListenerMethodBits |]
-            |> normalize
-        let xhrFinalProtoBits = Js.Runtime.NetRuntime.getNamedProperty xhrCtorFinalBits "prototype" |> normalize
-        if isUsable xhrFinalProtoBits then
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrFinalProtoBits "readyState" (int64 (Js.Value.Tagged.mkSmi 0)))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrFinalProtoBits "status" (int64 (Js.Value.Tagged.mkSmi 0)))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrFinalProtoBits "statusText" (permanentStringBitsLocal ""))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrFinalProtoBits "responseText" (permanentStringBitsLocal ""))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrFinalProtoBits "response" (permanentStringBitsLocal ""))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrFinalProtoBits "onreadystatechange" (int64 Js.Value.Tagged.jsNull))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrFinalProtoBits "onload" (int64 Js.Value.Tagged.jsNull))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrFinalProtoBits "onerror" (int64 Js.Value.Tagged.jsNull))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrFinalProtoBits "onloadend" (int64 Js.Value.Tagged.jsNull))
-            for name, bits in [
-                "open", xhrOpenMethodBits
-                "setRequestHeader", xhrSetRequestHeaderMethodBits
-                "getResponseHeader", xhrGetResponseHeaderMethodBits
-                "getAllResponseHeaders", xhrGetAllResponseHeadersMethodBits
-                "overrideMimeType", xhrOverrideMimeTypeMethodBits
-                "abort", xhrAbortMethodBits
-                "addEventListener", xhrAddEventListenerMethodBits
-                "removeEventListener", xhrRemoveEventListenerMethodBits
-                "send", xhrSendMethodBits
-            ] do
-                if isUsable bits then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrFinalProtoBits name bits)
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrFinalProtoBits "constructor" xhrCtorFinalBits)
-        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrCtorFinalBits "UNSENT" (int64 (Js.Value.Tagged.mkSmi 0)))
-        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrCtorFinalBits "OPENED" (int64 (Js.Value.Tagged.mkSmi 1)))
-        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrCtorFinalBits "HEADERS_RECEIVED" (int64 (Js.Value.Tagged.mkSmi 2)))
-        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrCtorFinalBits "LOADING" (int64 (Js.Value.Tagged.mkSmi 3)))
-        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe xhrCtorFinalBits "DONE" (int64 (Js.Value.Tagged.mkSmi 4)))
-        publishGlobal "XMLHttpRequest" xhrCtorFinalBits
-        Js.Compile.BridgeClass.syncAllocPtr()
-    with _ ->
-        ()
+        registerSharedBufferPrimitiveBuiltins jit
+        Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_fetch_message_begin"
+            (Js.Compile.Compile.DomUnaryDelegate(fun fetchId ->
+                int64 (fetchMessageBeginFromPrimitives (int fetchId))))
+        Js.Compile.Compile.registerManagedPrimitiveSmiArgUnitBuiltin2 jit "browser_fetch_message_code_unit"
+            (Js.Compile.Compile.DomBinaryDelegate(fun fetchId codeUnit ->
+                appendFetchMessageCodeUnit (int fetchId) (int codeUnit)
+                0L))
+        Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_fetch_message_commit"
+            (Js.Compile.Compile.DomUnaryDelegate(fun fetchId ->
+                int64 (fetchMessageCommitFromPrimitives (int fetchId))))
+        installCoreQuoteLangRuntimeGlobals jit
+        installFetchQuoteLangRuntimeGlobals jit
+    with ex ->
+        if System.Environment.GetEnvironmentVariable("JS_TRACE_BOOTSTRAP_API") = "1" then
+            eprintfn "[fetch-xhr-surface] install failed: %s" ex.Message
 
 let private installIndexedDbRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
     try
-        let normalize bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+        let normalize bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
         let isUsable bits =
             let bits = normalize bits
             bits <> 0L
             && bits <> int64 Js.Value.Tagged.jsUndefined
             && bits <> int64 Js.Value.Tagged.jsNull
         let undefBits = int64 Js.Value.Tagged.jsUndefined
-        let winBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> normalize
+        let winBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window" |> normalize
         let functionProtoBits =
             Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.FunctionProtoAddr)
             |> normalize
@@ -2750,14 +2257,14 @@ let private installIndexedDbRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit 
             if isUsable ctorBits && isUsable protoBits then
                 if isUsable functionProtoBits then
                     Js.Compile.BridgeClass.setProto (int32 ctorBits) (int32 functionProtoBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe ctorBits "prototype" protoBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe protoBits "constructor" ctorBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe ctorBits "prototype" protoBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe protoBits "constructor" ctorBits)
         let publishGlobal name bits =
             if isUsable bits then
-                Js.Runtime.NetRuntime.setGlobal name bits
-                Js.Runtime.NetRuntime.setGlobalProperty name bits
+                Js.Runtime.LegacyManagedRuntime.setGlobal name bits
+                Js.Runtime.LegacyManagedRuntime.setGlobalProperty name bits
                 if isUsable winBits then
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe winBits name bits)
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe winBits name bits)
         let defineCtorFromSource name source =
             let ctorBits = Js.Runtime.ObjectDef.defineMethodValueFromSource jit source |> normalize
             let protoBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
@@ -2771,10 +2278,10 @@ let private installIndexedDbRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit 
             ignore (Js.Runtime.ObjectDef.applyDefinePropertyDirect targetBits (int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(name).Bits)) descBits)
         let permanentStringBits (value: string) = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(value).Bits)
         let valueToString bits =
-            Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize bits)))
+            Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize bits)))
         let hostHandleOf targetBits =
             let handleBits =
-                Js.Runtime.NetRuntime.tryGetHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HostHandle
+                Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot targetBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HostHandle
                 |> normalize
             let value = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
             if value.IsSmi then value.ToSmi() else 0
@@ -2797,7 +2304,7 @@ let private installIndexedDbRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit 
             else
                 [ valueToString storeNamesVal ]
         let createEmptyArrayBits () =
-            let arrayCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "Array" |> normalize
+            let arrayCtorBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Array" |> normalize
             if isUsable arrayCtorBits then
                 Js.Runtime.ObjectDef.invokeMethod jit arrayCtorBits (int64 Js.Value.Tagged.jsUndefined) [||]
                 |> normalize
@@ -2829,54 +2336,54 @@ let private installIndexedDbRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit 
             let objBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
             if isUsable protoBits then
                 Js.Compile.BridgeClass.setProto (int32 objBits) (int32 protoBits)
-            Js.Runtime.NetRuntime.setHiddenSlot objBits Js.Runtime.NetRuntime.HiddenSlot.HostHandle (int64 (Js.Value.Tagged.mkSmi handle))
+            Js.Runtime.LegacyManagedRuntime.setHiddenSlot objBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HostHandle (int64 (Js.Value.Tagged.mkSmi handle))
             objBits
         let wrapStore handle name keyPathOpt autoIncrement =
             let objBits = wrapWithProto storeProtoBits handle
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe objBits "name" (permanentStringBits name))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe objBits "name" (permanentStringBits name))
             match keyPathOpt with
-            | Some keyPath -> ignore (Js.Runtime.NetRuntime.setNamedPropertySafe objBits "keyPath" keyPath)
+            | Some keyPath -> ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe objBits "keyPath" keyPath)
             | None -> ()
             if autoIncrement then
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe objBits "autoIncrement" (int64 Js.Value.Tagged.jsTrue))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe objBits "autoIncrement" (int64 Js.Value.Tagged.jsTrue))
             objBits
         let wrapTx handle mode =
             let objBits = wrapWithProto txProtoBits handle
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe objBits "mode" (permanentStringBits mode))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe objBits "mode" (permanentStringBits mode))
             objBits
         let wrapDb handle =
             wrapWithProto dbProtoBits handle
         let createRequest resultBits isError =
             let reqBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe reqBits "readyState" (permanentStringBits "done"))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe reqBits "readyState" (permanentStringBits "done"))
             if isError then
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe reqBits "result" undefBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe reqBits "error" resultBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe reqBits "result" undefBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe reqBits "error" resultBits)
             else
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe reqBits "result" resultBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe reqBits "error" undefBits)
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe reqBits "onsuccess" (int64 Js.Value.Tagged.jsNull))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe reqBits "onerror" (int64 Js.Value.Tagged.jsNull))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe reqBits "onupgradeneeded" (int64 Js.Value.Tagged.jsNull))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe reqBits "result" resultBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe reqBits "error" undefBits)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe reqBits "onsuccess" (int64 Js.Value.Tagged.jsNull))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe reqBits "onerror" (int64 Js.Value.Tagged.jsNull))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe reqBits "onupgradeneeded" (int64 Js.Value.Tagged.jsNull))
             reqBits
         let enqueuePending entryBits =
-            let hiddenBits = Js.Runtime.NetRuntime.tryGetHiddenSlot winBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject |> normalize
+            let hiddenBits = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot winBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject |> normalize
             let effectiveHiddenBits =
                 if isUsable hiddenBits then hiddenBits
                 else
                     let created = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                    Js.Runtime.NetRuntime.setHiddenSlot winBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject created
+                    Js.Runtime.LegacyManagedRuntime.setHiddenSlot winBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject created
                     created
             let pendingBits =
-                let bits = Js.Runtime.NetRuntime.getNamedProperty effectiveHiddenBits "idbPending" |> normalize
+                let bits = Js.Runtime.LegacyManagedRuntime.getNamedProperty effectiveHiddenBits "idbPending" |> normalize
                 if isUsable bits then bits else createEmptyArrayBits ()
-            if not (isUsable (Js.Runtime.NetRuntime.getNamedProperty effectiveHiddenBits "idbPending" |> normalize)) then
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe effectiveHiddenBits "idbPending" pendingBits)
-            let lenBits = Js.Runtime.NetRuntime.getNamedProperty pendingBits "length" |> normalize
+            if not (isUsable (Js.Runtime.LegacyManagedRuntime.getNamedProperty effectiveHiddenBits "idbPending" |> normalize)) then
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe effectiveHiddenBits "idbPending" pendingBits)
+            let lenBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty pendingBits "length" |> normalize
             let lenValue = Js.Value.Tagged.JsValue.FromBits(int32 lenBits)
             let len = if lenValue.IsSmi then max 0 (lenValue.ToSmi()) else 0
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe pendingBits (string len) entryBits)
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe pendingBits "length" (int64 (Js.Value.Tagged.mkSmi (len + 1))))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe pendingBits (string len) entryBits)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe pendingBits "length" (int64 (Js.Value.Tagged.mkSmi (len + 1))))
         let lookupStoreAndTxLocal storeHandle =
             match idbObjectStores.TryGetValue(storeHandle) with
             | true, (txHandle, storeName) ->
@@ -2896,23 +2403,23 @@ let private installIndexedDbRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit 
         let enqueueOkRequest resultBits =
             let reqBits = createRequest resultBits false
             let entryBits = int64 (Js.Compile.BridgeClass.createObject 4) |> normalize
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe entryBits "req" reqBits)
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe entryBits "ok" (int64 Js.Value.Tagged.jsTrue))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe entryBits "req" reqBits)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe entryBits "ok" (int64 Js.Value.Tagged.jsTrue))
             enqueuePending entryBits
             reqBits
         let enqueueErrorRequest errorBits =
             let reqBits = createRequest errorBits true
             let entryBits = int64 (Js.Compile.BridgeClass.createObject 4) |> normalize
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe entryBits "req" reqBits)
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe entryBits "ok" (int64 Js.Value.Tagged.jsFalse))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe entryBits "req" reqBits)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe entryBits "ok" (int64 Js.Value.Tagged.jsFalse))
             enqueuePending entryBits
             reqBits
         let createCursorBits cursorHandle keyBits valueBits =
             let cursorBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-            Js.Runtime.NetRuntime.setHiddenSlot cursorBits Js.Runtime.NetRuntime.HiddenSlot.HostHandle (int64 (Js.Value.Tagged.mkSmi cursorHandle))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe cursorBits "key" keyBits)
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe cursorBits "primaryKey" keyBits)
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe cursorBits "value" valueBits)
+            Js.Runtime.LegacyManagedRuntime.setHiddenSlot cursorBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HostHandle (int64 (Js.Value.Tagged.mkSmi cursorHandle))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe cursorBits "key" keyBits)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe cursorBits "primaryKey" keyBits)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe cursorBits "value" valueBits)
             ignore (Js.Runtime.ObjectDef.defineMethodProperty jit cursorBits "continue" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits _ ->
                 let handle = hostHandleOf thisBits
                 match idbCursors.TryGetValue(handle) with
@@ -2921,14 +2428,14 @@ let private installIndexedDbRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit 
                     | Ok (Some (key, sv)) ->
                         let keyBits = dbKeyToJit key
                         let valueBits = int64 (storedValueToJit sv)
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "key" keyBits)
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "primaryKey" keyBits)
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "value" valueBits)
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "key" keyBits)
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "primaryKey" keyBits)
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "value" valueBits)
                     | Ok None ->
                         idbCursors.Remove(handle) |> ignore
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "key" (int64 Js.Value.Tagged.jsNull))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "primaryKey" (int64 Js.Value.Tagged.jsNull))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "value" (int64 Js.Value.Tagged.jsNull))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "key" (int64 Js.Value.Tagged.jsNull))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "primaryKey" (int64 Js.Value.Tagged.jsNull))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "value" (int64 Js.Value.Tagged.jsNull))
                     | Error _ -> ()
                 | _ -> ()
                 int64 Js.Value.Tagged.jsUndefined))
@@ -2944,8 +2451,8 @@ let private installIndexedDbRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit 
                     else false
                 let reqBits = createRequest resultBits isError
                 let entryBits = int64 (Js.Compile.BridgeClass.createObject 4) |> normalize
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe entryBits "req" reqBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe entryBits "ok" (if isError then int64 Js.Value.Tagged.jsFalse else int64 Js.Value.Tagged.jsTrue))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe entryBits "req" reqBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe entryBits "ok" (if isError then int64 Js.Value.Tagged.jsFalse else int64 Js.Value.Tagged.jsTrue))
                 enqueuePending entryBits
                 reqBits)
             |> normalize
@@ -2954,71 +2461,71 @@ let private installIndexedDbRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit 
             Js.Runtime.ObjectDef.defineMethodValue jit "idbDrain" (fun _ _ ->
                 try
                     let hiddenBits =
-                        Js.Runtime.NetRuntime.tryGetHiddenSlot winBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject
+                        Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot winBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject
                         |> normalize
                     let pendingBits =
                         if isUsable hiddenBits then
-                            Js.Runtime.NetRuntime.getNamedProperty hiddenBits "idbPending" |> normalize
+                            Js.Runtime.LegacyManagedRuntime.getNamedProperty hiddenBits "idbPending" |> normalize
                         else undefBits
                     if isUsable pendingBits then
-                        let lenBits = Js.Runtime.NetRuntime.getNamedProperty pendingBits "length" |> normalize
+                        let lenBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty pendingBits "length" |> normalize
                         let lenValue = Js.Value.Tagged.JsValue.FromBits(int32 lenBits)
                         let pendingLen = if lenValue.IsSmi then max 0 (lenValue.ToSmi()) else 0
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits "idbPending" (createEmptyArrayBits ()))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe hiddenBits "idbPending" (createEmptyArrayBits ()))
                         for i = 0 to pendingLen - 1 do
-                            let entryBits = Js.Runtime.NetRuntime.getNamedProperty pendingBits (string i) |> normalize
+                            let entryBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty pendingBits (string i) |> normalize
                             if isUsable entryBits then
-                                let reqBits = Js.Runtime.NetRuntime.getNamedProperty entryBits "req" |> normalize
-                                let entryTypeBits = Js.Runtime.NetRuntime.getNamedProperty entryBits "type" |> normalize
+                                let reqBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty entryBits "req" |> normalize
+                                let entryTypeBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty entryBits "type" |> normalize
                                 let entryType =
                                     let v = Js.Value.Tagged.JsValue.FromBits(int32 entryTypeBits)
                                     if v.IsSmi then v.ToSmi() else 0
                                 if entryType = 99 then
-                                    let onUpgradeBits = Js.Runtime.NetRuntime.getNamedProperty reqBits "onupgradeneeded" |> normalize
+                                    let onUpgradeBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty reqBits "onupgradeneeded" |> normalize
                                     if isUsable onUpgradeBits && Js.Value.Tagged.JsValue.FromBits(int32 onUpgradeBits).IsFunction then
                                         let eventBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe eventBits "type" (permanentStringBits "upgradeneeded"))
-                                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe eventBits "target" reqBits)
-                                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe eventBits "bubbles" (int64 Js.Value.Tagged.jsFalse))
-                                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe eventBits "cancelable" (int64 Js.Value.Tagged.jsFalse))
-                                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe eventBits "oldVersion" (Js.Runtime.NetRuntime.getNamedProperty entryBits "ov" |> normalize))
-                                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe eventBits "newVersion" (Js.Runtime.NetRuntime.getNamedProperty entryBits "nv" |> normalize))
+                                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe eventBits "type" (permanentStringBits "upgradeneeded"))
+                                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe eventBits "target" reqBits)
+                                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe eventBits "bubbles" (int64 Js.Value.Tagged.jsFalse))
+                                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe eventBits "cancelable" (int64 Js.Value.Tagged.jsFalse))
+                                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe eventBits "oldVersion" (Js.Runtime.LegacyManagedRuntime.getNamedProperty entryBits "ov" |> normalize))
+                                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe eventBits "newVersion" (Js.Runtime.LegacyManagedRuntime.getNamedProperty entryBits "nv" |> normalize))
                                         ignore (Js.Runtime.ObjectDef.invokeMethod jit onUpgradeBits reqBits [| eventBits |])
                                     let txHandle =
-                                        let bits = Js.Runtime.NetRuntime.getNamedProperty entryBits "txh" |> normalize
+                                        let bits = Js.Runtime.LegacyManagedRuntime.getNamedProperty entryBits "txh" |> normalize
                                         let v = Js.Value.Tagged.JsValue.FromBits(int32 bits)
                                         if v.IsSmi then v.ToSmi() else 0
                                     if txHandle > 0 then
                                         match idbTransactions.TryGetValue(txHandle) with
                                         | true, tx -> Storage.IndexedDb.commit tx |> ignore
                                         | _ -> ()
-                                    let onSuccessBits = Js.Runtime.NetRuntime.getNamedProperty reqBits "onsuccess" |> normalize
+                                    let onSuccessBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty reqBits "onsuccess" |> normalize
                                     if isUsable onSuccessBits && Js.Value.Tagged.JsValue.FromBits(int32 onSuccessBits).IsFunction then
                                         let eventBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe eventBits "type" (permanentStringBits "success"))
-                                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe eventBits "target" reqBits)
-                                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe eventBits "bubbles" (int64 Js.Value.Tagged.jsFalse))
-                                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe eventBits "cancelable" (int64 Js.Value.Tagged.jsFalse))
+                                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe eventBits "type" (permanentStringBits "success"))
+                                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe eventBits "target" reqBits)
+                                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe eventBits "bubbles" (int64 Js.Value.Tagged.jsFalse))
+                                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe eventBits "cancelable" (int64 Js.Value.Tagged.jsFalse))
                                         ignore (Js.Runtime.ObjectDef.invokeMethod jit onSuccessBits reqBits [| eventBits |])
                                 else
-                                    let okBits = Js.Runtime.NetRuntime.getNamedProperty entryBits "ok" |> normalize
+                                    let okBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty entryBits "ok" |> normalize
                                     if okBits <> int64 Js.Value.Tagged.jsFalse then
-                                        let onSuccessBits = Js.Runtime.NetRuntime.getNamedProperty reqBits "onsuccess" |> normalize
+                                        let onSuccessBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty reqBits "onsuccess" |> normalize
                                         if isUsable onSuccessBits && Js.Value.Tagged.JsValue.FromBits(int32 onSuccessBits).IsFunction then
                                             let eventBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe eventBits "type" (permanentStringBits "success"))
-                                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe eventBits "target" reqBits)
-                                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe eventBits "bubbles" (int64 Js.Value.Tagged.jsFalse))
-                                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe eventBits "cancelable" (int64 Js.Value.Tagged.jsFalse))
+                                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe eventBits "type" (permanentStringBits "success"))
+                                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe eventBits "target" reqBits)
+                                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe eventBits "bubbles" (int64 Js.Value.Tagged.jsFalse))
+                                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe eventBits "cancelable" (int64 Js.Value.Tagged.jsFalse))
                                             ignore (Js.Runtime.ObjectDef.invokeMethod jit onSuccessBits reqBits [| eventBits |])
                                     else
-                                        let onErrorBits = Js.Runtime.NetRuntime.getNamedProperty reqBits "onerror" |> normalize
+                                        let onErrorBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty reqBits "onerror" |> normalize
                                         if isUsable onErrorBits && Js.Value.Tagged.JsValue.FromBits(int32 onErrorBits).IsFunction then
                                             let eventBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe eventBits "type" (permanentStringBits "error"))
-                                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe eventBits "target" reqBits)
-                                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe eventBits "bubbles" (int64 Js.Value.Tagged.jsTrue))
-                                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe eventBits "cancelable" (int64 Js.Value.Tagged.jsTrue))
+                                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe eventBits "type" (permanentStringBits "error"))
+                                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe eventBits "target" reqBits)
+                                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe eventBits "bubbles" (int64 Js.Value.Tagged.jsTrue))
+                                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe eventBits "cancelable" (int64 Js.Value.Tagged.jsTrue))
                                             ignore (Js.Runtime.ObjectDef.invokeMethod jit onErrorBits reqBits [| eventBits |])
                     int64 Js.Value.Tagged.jsUndefined
                 with _ ->
@@ -3221,12 +2728,12 @@ let private installIndexedDbRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit 
             let optsBits = if args.Length > 1 then normalize args.[1] else undefBits
             let keyPathBits =
                 if optsBits <> undefBits && optsBits <> int64 Js.Value.Tagged.jsNull && optsBits <> 0L then
-                    let bits = Js.Runtime.NetRuntime.getNamedProperty optsBits "keyPath" |> normalize
+                    let bits = Js.Runtime.LegacyManagedRuntime.getNamedProperty optsBits "keyPath" |> normalize
                     if bits <> int64 Js.Value.Tagged.jsUndefined && bits <> int64 Js.Value.Tagged.jsNull && bits <> 0L then Some bits else None
                 else None
             let autoIncrement =
                 if optsBits <> undefBits && optsBits <> int64 Js.Value.Tagged.jsNull && optsBits <> 0L then
-                    Js.Runtime.NetRuntime.getNamedProperty optsBits "autoIncrement" |> normalize = int64 Js.Value.Tagged.jsTrue
+                    Js.Runtime.LegacyManagedRuntime.getNamedProperty optsBits "autoIncrement" |> normalize = int64 Js.Value.Tagged.jsTrue
                 else false
             let txOpt =
                 idbTransactions
@@ -3282,13 +2789,13 @@ let private installIndexedDbRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit 
 
         let indexedDbBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
         let indexedDbHiddenBits =
-            let existing = Js.Runtime.NetRuntime.tryGetHiddenSlot indexedDbBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject |> normalize
+            let existing = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot indexedDbBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject |> normalize
             if isUsable existing then existing
             else
                 let created = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                Js.Runtime.NetRuntime.setHiddenSlot indexedDbBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject created
+                Js.Runtime.LegacyManagedRuntime.setHiddenSlot indexedDbBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject created
                 created
-        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe indexedDbHiddenBits "idbMakeRequest" idbMakeRequestBits)
+        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe indexedDbHiddenBits "idbMakeRequest" idbMakeRequestBits)
 
         ignore (Js.Runtime.ObjectDef.defineMethodProperty jit indexedDbBits "open" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ args ->
             let dbName = if args.Length > 0 then valueToString args.[0] else ""
@@ -3323,41 +2830,42 @@ let private installIndexedDbRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit 
                 let txHandle = allocIdbHandle()
                 idbTransactions.[txHandle] <- tx
                 let entryBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe entryBits "req" reqBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe entryBits "type" (int64 (Js.Value.Tagged.mkSmi 99)))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe entryBits "ov" (int64 (Js.Value.Tagged.mkSmi oldVersion)))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe entryBits "nv" (int64 (Js.Value.Tagged.mkSmi version)))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe entryBits "txh" (int64 (Js.Value.Tagged.mkSmi txHandle)))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe entryBits "req" reqBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe entryBits "type" (int64 (Js.Value.Tagged.mkSmi 99)))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe entryBits "ov" (int64 (Js.Value.Tagged.mkSmi oldVersion)))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe entryBits "nv" (int64 (Js.Value.Tagged.mkSmi version)))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe entryBits "txh" (int64 (Js.Value.Tagged.mkSmi txHandle)))
                 enqueuePending entryBits
             else
                 let entryBits = int64 (Js.Compile.BridgeClass.createObject 4) |> normalize
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe entryBits "req" reqBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe entryBits "ok" (int64 Js.Value.Tagged.jsTrue))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe entryBits "req" reqBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe entryBits "ok" (int64 Js.Value.Tagged.jsTrue))
                 enqueuePending entryBits
             reqBits))
         ignore (Js.Runtime.ObjectDef.defineMethodProperty jit indexedDbBits "deleteDatabase" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ _ ->
             let reqBits = createRequest undefBits false
             let entryBits = int64 (Js.Compile.BridgeClass.createObject 4) |> normalize
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe entryBits "req" reqBits)
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe entryBits "ok" (int64 Js.Value.Tagged.jsTrue))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe entryBits "req" reqBits)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe entryBits "ok" (int64 Js.Value.Tagged.jsTrue))
             enqueuePending entryBits
             reqBits))
         publishGlobal "indexedDB" indexedDbBits
 
         Js.Compile.BridgeClass.syncAllocPtr()
-    with _ ->
-        ()
+    with ex ->
+        if System.Environment.GetEnvironmentVariable("JS_TRACE_BOOTSTRAP_API") = "1" then
+            eprintfn "[websocket-surface] install failed: %s" ex.Message
 
 let private installUrlAndBinaryRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
     try
-        let normalize bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+        let normalize bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
         let permanentStringBitsLocal (value: string) = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(value).Bits)
         let isUsable bits =
             let bits = normalize bits
             bits <> 0L
             && bits <> int64 Js.Value.Tagged.jsUndefined
             && bits <> int64 Js.Value.Tagged.jsNull
-        let winBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> normalize
+        let winBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window" |> normalize
         let functionProtoBits =
             Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.FunctionProtoAddr)
             |> normalize
@@ -3365,14 +2873,14 @@ let private installUrlAndBinaryRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : un
             if isUsable ctorBits && isUsable protoBits then
                 if isUsable functionProtoBits then
                     Js.Compile.BridgeClass.setProto (int32 ctorBits) (int32 functionProtoBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe ctorBits "prototype" protoBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe protoBits "constructor" ctorBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe ctorBits "prototype" protoBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe protoBits "constructor" ctorBits)
         let publishGlobal name bits =
             if isUsable bits then
-                Js.Runtime.NetRuntime.setGlobal name bits
-                Js.Runtime.NetRuntime.setGlobalProperty name bits
+                Js.Runtime.LegacyManagedRuntime.setGlobal name bits
+                Js.Runtime.LegacyManagedRuntime.setGlobalProperty name bits
                 if isUsable winBits then
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe winBits name bits)
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe winBits name bits)
         let defineCtorFromSource name source =
             let ctorBits = Js.Runtime.ObjectDef.defineMethodValueFromSource jit source |> normalize
             let protoBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
@@ -3381,30 +2889,30 @@ let private installUrlAndBinaryRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : un
             ctorBits, protoBits
         let ensureHiddenObjectBitsLocal targetBits =
             let existing =
-                Js.Runtime.NetRuntime.tryGetHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject
+                Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot targetBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject
                 |> normalize
             if isUsable existing then existing
             else
                 let createdBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                Js.Runtime.NetRuntime.setHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject createdBits
+                Js.Runtime.LegacyManagedRuntime.setHiddenSlot targetBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject createdBits
                 Js.Compile.BridgeClass.syncAllocPtr()
                 createdBits
         let getHiddenNamedPropertyLocal targetBits name =
             let hiddenBits =
-                Js.Runtime.NetRuntime.tryGetHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject
+                Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot targetBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject
                 |> normalize
-            if isUsable hiddenBits then Js.Runtime.NetRuntime.getNamedProperty hiddenBits name |> normalize
+            if isUsable hiddenBits then Js.Runtime.LegacyManagedRuntime.getNamedProperty hiddenBits name |> normalize
             else int64 Js.Value.Tagged.jsUndefined
         let setHiddenNamedPropertyLocal targetBits name valueBits =
             let hiddenBits = ensureHiddenObjectBitsLocal targetBits
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits name valueBits)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe hiddenBits name valueBits)
         let getArrayLength arrayBits =
-            let lenBits = Js.Runtime.NetRuntime.getNamedProperty arrayBits "length" |> normalize
+            let lenBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty arrayBits "length" |> normalize
             try
                 let v = Js.Value.Tagged.JsValue.FromBits(int32 lenBits)
                 if v.IsInt32 then max 0 (v.ToInt32()) else 0
             with _ -> 0
-        let arrayCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "Array" |> normalize
+        let arrayCtorBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Array" |> normalize
         let createArrayBits () =
             if isUsable arrayCtorBits then
                 Js.Runtime.ObjectDef.invokeMethod jit arrayCtorBits (int64 Js.Value.Tagged.jsUndefined) [||] |> normalize
@@ -3414,8 +2922,8 @@ let private installUrlAndBinaryRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : un
             Js.Runtime.Builtins.obj_get_by_val arrBits (int64 (Js.Value.Tagged.mkSmi idx)) |> normalize
         let arrayPush arrBits valueBits =
             let len = getArrayLength arrBits
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe arrBits (string len) valueBits)
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe arrBits "length" (int64 (Js.Value.Tagged.mkSmi (len + 1))))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe arrBits (string len) valueBits)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe arrBits "length" (int64 (Js.Value.Tagged.mkSmi (len + 1))))
         let arrayClone arrBits =
             let clonedBits = createArrayBits ()
             let len = getArrayLength arrBits
@@ -3423,7 +2931,7 @@ let private installUrlAndBinaryRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : un
                 arrayPush clonedBits (arrayGet arrBits idx)
             clonedBits
         let valueToStringBitsLocal bits =
-            Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize bits)))
+            Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize bits)))
         let decodeQueryComponent (value: string) =
             try Uri.UnescapeDataString(value.Replace("+", " "))
             with _ -> value.Replace("+", " ")
@@ -3450,7 +2958,7 @@ let private installUrlAndBinaryRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : un
                                 let k = if eq >= 0 then pair.Substring(0, eq) else pair
                                 let v = if eq >= 0 then pair.Substring(eq + 1) else ""
                                 addEntry (decodeQueryComponent k) (decodeQueryComponent v)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "size" (int64 (Js.Value.Tagged.mkSmi (getArrayLength entriesBits))))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "size" (int64 (Js.Value.Tagged.mkSmi (getArrayLength entriesBits))))
                 int64 Js.Value.Tagged.jsUndefined)
             |> normalize
         let urlSearchParamsProtoBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
@@ -3459,7 +2967,7 @@ let private installUrlAndBinaryRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : un
         let setUrlSearchParamsSize thisBits =
             let entriesBits = getHiddenNamedPropertyLocal thisBits "urlSearchParamsEntries"
             let size = if isUsable entriesBits then getArrayLength entriesBits else 0
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "size" (int64 (Js.Value.Tagged.mkSmi size)))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "size" (int64 (Js.Value.Tagged.mkSmi size)))
         ignore (Js.Runtime.ObjectDef.defineMethodProperty jit urlSearchParamsProtoBits "get" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits args ->
             let name = if args.Length > 0 then valueToStringBitsLocal (normalize args.[0]) else ""
             let entriesBits = getHiddenNamedPropertyLocal thisBits "urlSearchParamsEntries"
@@ -3640,7 +3148,7 @@ let private installUrlAndBinaryRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : un
                 let lengthValue =
                     if isBuffer then
                         let total =
-                            let byteLengthBits = Js.Runtime.NetRuntime.getNamedProperty sourceBits "byteLength" |> normalize
+                            let byteLengthBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty sourceBits "byteLength" |> normalize
                             try let v = Js.Value.Tagged.JsValue.FromBits(int32 byteLengthBits) in if v.IsInt32 then max 0 (v.ToInt32() - byteOffset) else 0 with _ -> 0
                         defaultArg requestedLength total
                     else
@@ -3651,13 +3159,13 @@ let private installUrlAndBinaryRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : un
                                 let v = Js.Value.Tagged.JsValue.FromBits(int32 (normalize sourceBits))
                                 if v.IsInt32 then max 0 (v.ToInt32())
                                 else
-                                    let lenBits = if isUsable sourceBits then Js.Runtime.NetRuntime.getNamedProperty sourceBits "length" |> normalize else int64 Js.Value.Tagged.jsUndefined
+                                    let lenBits = if isUsable sourceBits then Js.Runtime.LegacyManagedRuntime.getNamedProperty sourceBits "length" |> normalize else int64 Js.Value.Tagged.jsUndefined
                                     let lv = Js.Value.Tagged.JsValue.FromBits(int32 lenBits)
                                     if lv.IsInt32 then max 0 (lv.ToInt32()) else 0
                             with _ ->
-                                let lenBits = if isUsable sourceBits then Js.Runtime.NetRuntime.getNamedProperty sourceBits "length" |> normalize else int64 Js.Value.Tagged.jsUndefined
+                                let lenBits = if isUsable sourceBits then Js.Runtime.LegacyManagedRuntime.getNamedProperty sourceBits "length" |> normalize else int64 Js.Value.Tagged.jsUndefined
                                 try let lv = Js.Value.Tagged.JsValue.FromBits(int32 lenBits) in if lv.IsInt32 then max 0 (lv.ToInt32()) else 0 with _ -> 0
-                let arrayBufferCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "ArrayBuffer" |> normalize
+                let arrayBufferCtorBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "ArrayBuffer" |> normalize
                 let bufferBits =
                     if isBuffer then sourceBits
                     else Js.Runtime.ObjectDef.invokeMethod jit arrayBufferCtorBits (int64 Js.Value.Tagged.jsUndefined) [| int64 (Js.Value.Tagged.mkSmi lengthValue) |] |> normalize
@@ -3673,12 +3181,12 @@ let private installUrlAndBinaryRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : un
                     if isUsable bytesBits then
                         Js.Runtime.Builtins.obj_set_by_val bytesBits (int64 (Js.Value.Tagged.mkSmi (byteOffset + idx))) (int64 (Js.Value.Tagged.mkSmi v)) |> ignore
                     Js.Runtime.Builtins.obj_set_by_val thisBits (int64 (Js.Value.Tagged.mkSmi idx)) (int64 (Js.Value.Tagged.mkSmi v)) |> ignore
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "byteOffset" (int64 (Js.Value.Tagged.mkSmi byteOffset)))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "buffer" bufferBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "length" (int64 (Js.Value.Tagged.mkSmi lengthValue)))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "byteLength" (int64 (Js.Value.Tagged.mkSmi lengthValue)))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "byteOffset" (int64 (Js.Value.Tagged.mkSmi byteOffset)))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "buffer" bufferBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "length" (int64 (Js.Value.Tagged.mkSmi lengthValue)))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "byteLength" (int64 (Js.Value.Tagged.mkSmi lengthValue)))
                 if not isBuffer && isUsable sourceBits then
-                    let lenBits = Js.Runtime.NetRuntime.getNamedProperty sourceBits "length" |> normalize
+                    let lenBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty sourceBits "length" |> normalize
                     let sourceLen =
                         try let lv = Js.Value.Tagged.JsValue.FromBits(int32 lenBits) in if lv.IsInt32 then max 0 (lv.ToInt32()) else 0 with _ -> 0
                     for idx = 0 to min (sourceLen - 1) (lengthValue - 1) do
@@ -3692,8 +3200,8 @@ let private installUrlAndBinaryRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : un
         setCtorPrototype typedArrayCtorBits typedArrayProtoBits
         publishGlobal "Uint8Array" typedArrayCtorBits
         let readTypedArrayByte targetBits idx =
-            let bufferBits = Js.Runtime.NetRuntime.getNamedProperty targetBits "buffer" |> normalize
-            let byteOffsetBits = Js.Runtime.NetRuntime.getNamedProperty targetBits "byteOffset" |> normalize
+            let bufferBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty targetBits "buffer" |> normalize
+            let byteOffsetBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty targetBits "byteOffset" |> normalize
             let byteOffset =
                 try let v = Js.Value.Tagged.JsValue.FromBits(int32 byteOffsetBits) in if v.IsInt32 then max 0 (v.ToInt32()) else 0 with _ -> 0
             let bytesBits = getHiddenNamedPropertyLocal bufferBits "arrayBufferBytes"
@@ -3702,8 +3210,8 @@ let private installUrlAndBinaryRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : un
                 try let v = Js.Value.Tagged.JsValue.FromBits(int32 valueBits) in if v.IsInt32 then v.ToInt32() &&& 255 else 0 with _ -> 0
             else 0
         let writeTypedArrayByte targetBits idx value =
-            let bufferBits = Js.Runtime.NetRuntime.getNamedProperty targetBits "buffer" |> normalize
-            let byteOffsetBits = Js.Runtime.NetRuntime.getNamedProperty targetBits "byteOffset" |> normalize
+            let bufferBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty targetBits "buffer" |> normalize
+            let byteOffsetBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty targetBits "byteOffset" |> normalize
             let byteOffset =
                 try let v = Js.Value.Tagged.JsValue.FromBits(int32 byteOffsetBits) in if v.IsInt32 then max 0 (v.ToInt32()) else 0 with _ -> 0
             let byteValue = value &&& 255
@@ -3718,7 +3226,7 @@ let private installUrlAndBinaryRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : un
                     try let v = Js.Value.Tagged.JsValue.FromBits(int32 (normalize args.[1])) in if v.IsInt32 then max 0 (v.ToInt32()) else 0 with _ -> 0
                 else 0
             if isUsable arrBits then
-                let lenBits = Js.Runtime.NetRuntime.getNamedProperty arrBits "length" |> normalize
+                let lenBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty arrBits "length" |> normalize
                 let len = try let v = Js.Value.Tagged.JsValue.FromBits(int32 lenBits) in if v.IsInt32 then max 0 (v.ToInt32()) else 0 with _ -> 0
                 for idx = 0 to len - 1 do
                     let valueBits = Js.Runtime.Builtins.obj_get_by_val arrBits (int64 (Js.Value.Tagged.mkSmi idx)) |> normalize
@@ -3726,7 +3234,7 @@ let private installUrlAndBinaryRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : un
                     writeTypedArrayByte thisBits (off + idx) valueInt
             int64 Js.Value.Tagged.jsUndefined))
         ignore (Js.Runtime.ObjectDef.defineMethodProperty jit typedArrayProtoBits "slice" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits args ->
-            let lenBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "length" |> normalize
+            let lenBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "length" |> normalize
             let len = try let v = Js.Value.Tagged.JsValue.FromBits(int32 lenBits) in if v.IsInt32 then max 0 (v.ToInt32()) else 0 with _ -> 0
             let parseIndex bits defaultValue =
                 if bits = int64 Js.Value.Tagged.jsUndefined || bits = int64 Js.Value.Tagged.jsNull then defaultValue
@@ -3743,7 +3251,7 @@ let private installUrlAndBinaryRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : un
                 writeTypedArrayByte outBits (idx - start) (readTypedArrayByte thisBits idx)
             outBits))
         ignore (Js.Runtime.ObjectDef.defineMethodProperty jit typedArrayProtoBits "subarray" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits args ->
-            Js.Runtime.ObjectDef.invokeMethod jit (Js.Runtime.NetRuntime.getNamedProperty typedArrayProtoBits "slice" |> normalize) thisBits args |> normalize))
+            Js.Runtime.ObjectDef.invokeMethod jit (Js.Runtime.LegacyManagedRuntime.getNamedProperty typedArrayProtoBits "slice" |> normalize) thisBits args |> normalize))
         ignore (Js.Runtime.ObjectDef.defineMethodPropertyFromSource jit typedArrayCtorBits "from" Js.Runtime.ObjectDef.PropertyFlags.method_ "(function(arr) { var len = 0; if (arr !== null && arr !== undefined) { var rawLen = arr.length; if (typeof rawLen === 'number') len = rawLen >>> 0; } var out = new Uint8Array(len); for (var i = 0; i < len; i = i + 1) out[i] = arr === null || arr === undefined ? 0 : ((arr[i] || 0) & 255); return out; })")
         publishGlobal "Int8Array" typedArrayCtorBits
         publishGlobal "Uint16Array" typedArrayCtorBits
@@ -3760,9 +3268,9 @@ let private installUrlAndBinaryRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : un
                     if args.Length > 0 then
                         try let v = Js.Value.Tagged.JsValue.FromBits(int32 (normalize args.[0])) in if v.IsInt32 then max 0 (v.ToInt32()) else 0 with _ -> 0
                     else 0
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "byteLength" (int64 (Js.Value.Tagged.mkSmi len)))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "byteLength" (int64 (Js.Value.Tagged.mkSmi len)))
                 let bytesBits = createArrayBits ()
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe bytesBits "length" (int64 (Js.Value.Tagged.mkSmi len)))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bytesBits "length" (int64 (Js.Value.Tagged.mkSmi len)))
                 for idx = 0 to len - 1 do
                     Js.Runtime.Builtins.obj_set_by_val bytesBits (int64 (Js.Value.Tagged.mkSmi idx)) (int64 (Js.Value.Tagged.mkSmi 0)) |> ignore
                 setHiddenNamedPropertyLocal thisBits "arrayBufferBytes" bytesBits
@@ -3776,14 +3284,14 @@ let private installUrlAndBinaryRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : un
         let dataViewCtorBits =
             Js.Runtime.ObjectDef.defineMethodValue jit "DataView" (fun thisBits args ->
                 let bufferBits = if args.Length > 0 then normalize args.[0] else int64 Js.Value.Tagged.jsUndefined
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "buffer" bufferBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "buffer" bufferBits)
                 int64 Js.Value.Tagged.jsUndefined)
             |> normalize
         let dataViewProtoBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
         setCtorPrototype dataViewCtorBits dataViewProtoBits
         publishGlobal "DataView" dataViewCtorBits
         let readDataViewByte thisBits offset =
-            let bufferBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "buffer" |> normalize
+            let bufferBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "buffer" |> normalize
             let bytesBits = getHiddenNamedPropertyLocal bufferBits "arrayBufferBytes"
             if isUsable bytesBits then
                 let valueBits = Js.Runtime.Builtins.obj_get_by_val bytesBits (int64 (Js.Value.Tagged.mkSmi offset)) |> normalize
@@ -3795,29 +3303,30 @@ let private installUrlAndBinaryRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : un
         ignore (Js.Runtime.ObjectDef.defineMethodProperty jit dataViewProtoBits "setUint8" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits args ->
             let offset = if args.Length > 0 then try let v = Js.Value.Tagged.JsValue.FromBits(int32 (normalize args.[0])) in if v.IsInt32 then max 0 (v.ToInt32()) else 0 with _ -> 0 else 0
             let value = if args.Length > 1 then try let v = Js.Value.Tagged.JsValue.FromBits(int32 (normalize args.[1])) in if v.IsInt32 then v.ToInt32() else 0 with _ -> 0 else 0
-            let bufferBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "buffer" |> normalize
+            let bufferBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "buffer" |> normalize
             let bytesBits = getHiddenNamedPropertyLocal bufferBits "arrayBufferBytes"
             if isUsable bytesBits then
                 Js.Runtime.Builtins.obj_set_by_val bytesBits (int64 (Js.Value.Tagged.mkSmi offset)) (int64 (Js.Value.Tagged.mkSmi (value &&& 255))) |> ignore
             int64 Js.Value.Tagged.jsUndefined))
         for name in [ "getUint16"; "getUint32"; "getFloat32"; "getFloat64" ] do
             ignore (Js.Runtime.ObjectDef.defineMethodProperty jit dataViewProtoBits name Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits args ->
-                Js.Runtime.ObjectDef.invokeMethod jit (Js.Runtime.NetRuntime.getNamedProperty dataViewProtoBits "getUint8" |> normalize) thisBits args |> normalize))
+                Js.Runtime.ObjectDef.invokeMethod jit (Js.Runtime.LegacyManagedRuntime.getNamedProperty dataViewProtoBits "getUint8" |> normalize) thisBits args |> normalize))
 
         Js.Compile.BridgeClass.syncAllocPtr()
-    with _ ->
-        ()
+    with ex ->
+        if System.Environment.GetEnvironmentVariable("JS_TRACE_BOOTSTRAP_API") = "1" then
+            eprintfn "[websocket-surface] install failed: %s" ex.Message
 
 let private installBlobAndFileRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
     try
-        let normalize bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+        let normalize bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
         let permanentStringBitsLocal (value: string) = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(value).Bits)
         let isUsable bits =
             let bits = normalize bits
             bits <> 0L
             && bits <> int64 Js.Value.Tagged.jsUndefined
             && bits <> int64 Js.Value.Tagged.jsNull
-        let winBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> normalize
+        let winBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window" |> normalize
         let functionProtoBits =
             Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.FunctionProtoAddr)
             |> normalize
@@ -3825,14 +3334,14 @@ let private installBlobAndFileRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : uni
             if isUsable ctorBits && isUsable protoBits then
                 if isUsable functionProtoBits then
                     Js.Compile.BridgeClass.setProto (int32 ctorBits) (int32 functionProtoBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe ctorBits "prototype" protoBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe protoBits "constructor" ctorBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe ctorBits "prototype" protoBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe protoBits "constructor" ctorBits)
         let publishGlobal name bits =
             if isUsable bits then
-                Js.Runtime.NetRuntime.setGlobal name bits
-                Js.Runtime.NetRuntime.setGlobalProperty name bits
+                Js.Runtime.LegacyManagedRuntime.setGlobal name bits
+                Js.Runtime.LegacyManagedRuntime.setGlobalProperty name bits
                 if isUsable winBits then
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe winBits name bits)
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe winBits name bits)
         let defineCtorFromSource name source =
             let ctorBits = Js.Runtime.ObjectDef.defineMethodValueFromSource jit source |> normalize
             let protoBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
@@ -3841,29 +3350,29 @@ let private installBlobAndFileRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : uni
             ctorBits, protoBits
         let ensureHiddenObjectBitsLocal targetBits =
             let existing =
-                Js.Runtime.NetRuntime.tryGetHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject
+                Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot targetBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject
                 |> normalize
             if isUsable existing then existing
             else
                 let createdBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                Js.Runtime.NetRuntime.setHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject createdBits
+                Js.Runtime.LegacyManagedRuntime.setHiddenSlot targetBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject createdBits
                 Js.Compile.BridgeClass.syncAllocPtr()
                 createdBits
         let getHiddenNamedPropertyLocal targetBits name =
             let hiddenBits =
-                Js.Runtime.NetRuntime.tryGetHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject
+                Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot targetBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject
                 |> normalize
-            if isUsable hiddenBits then Js.Runtime.NetRuntime.getNamedProperty hiddenBits name |> normalize
+            if isUsable hiddenBits then Js.Runtime.LegacyManagedRuntime.getNamedProperty hiddenBits name |> normalize
             else int64 Js.Value.Tagged.jsUndefined
         let setHiddenNamedPropertyLocal targetBits name valueBits =
             let hiddenBits = ensureHiddenObjectBitsLocal targetBits
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits name valueBits)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe hiddenBits name valueBits)
         let valueToStringBitsLocal bits =
-            Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize bits)))
+            Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize bits)))
         let promiseResolveLocal valueBits =
-            let promiseBits = Js.Runtime.NetRuntime.getGlobalProperty "Promise" |> normalize
+            let promiseBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Promise" |> normalize
             let resolveBits =
-                if isUsable promiseBits then Js.Runtime.NetRuntime.getNamedProperty promiseBits "resolve" |> normalize
+                if isUsable promiseBits then Js.Runtime.LegacyManagedRuntime.getNamedProperty promiseBits "resolve" |> normalize
                 else int64 Js.Value.Tagged.jsUndefined
             if isUsable resolveBits then
                 Js.Runtime.ObjectDef.invokeMethod jit resolveBits promiseBits [| valueBits |] |> normalize
@@ -3874,7 +3383,7 @@ let private installBlobAndFileRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : uni
                 let optionsBits = if args.Length > 1 then normalize args.[1] else int64 Js.Value.Tagged.jsUndefined
                 let mutable blobData = ""
                 if isUsable partsBits then
-                    let lenBits = Js.Runtime.NetRuntime.getNamedProperty partsBits "length" |> normalize
+                    let lenBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty partsBits "length" |> normalize
                     let len = try let v = Js.Value.Tagged.JsValue.FromBits(int32 lenBits) in if v.IsInt32 then max 0 (v.ToInt32()) else 0 with _ -> 0
                     for idx = 0 to len - 1 do
                         let partBits = Js.Runtime.Builtins.obj_get_by_val partsBits (int64 (Js.Value.Tagged.mkSmi idx)) |> normalize
@@ -3882,13 +3391,13 @@ let private installBlobAndFileRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : uni
                         if isUsable partBlobBits then blobData <- blobData + valueToStringBitsLocal partBlobBits
                         else blobData <- blobData + valueToStringBitsLocal partBits
                 setHiddenNamedPropertyLocal thisBits "blobData" (permanentStringBitsLocal blobData)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "size" (int64 (Js.Value.Tagged.mkSmi blobData.Length)))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "size" (int64 (Js.Value.Tagged.mkSmi blobData.Length)))
                 let typeBits =
                     if isUsable optionsBits then
-                        let bits = Js.Runtime.NetRuntime.getNamedProperty optionsBits "type" |> normalize
+                        let bits = Js.Runtime.LegacyManagedRuntime.getNamedProperty optionsBits "type" |> normalize
                         if isUsable bits then bits else permanentStringBitsLocal ""
                     else permanentStringBitsLocal ""
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "type" typeBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "type" typeBits)
                 int64 Js.Value.Tagged.jsUndefined)
             |> normalize
         let blobProtoBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
@@ -3901,9 +3410,9 @@ let private installBlobAndFileRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : uni
         ignore (Js.Runtime.ObjectDef.defineMethodProperty jit blobProtoBits "arrayBuffer" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits _args ->
             let dataBits = getHiddenNamedPropertyLocal thisBits "blobData"
             let text = if isUsable dataBits then valueToStringBitsLocal dataBits else ""
-            let uint8CtorBits = Js.Runtime.NetRuntime.getGlobalProperty "Uint8Array" |> normalize
+            let uint8CtorBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Uint8Array" |> normalize
             let arrBits = Js.Runtime.ObjectDef.invokeMethod jit uint8CtorBits (int64 Js.Value.Tagged.jsUndefined) [| int64 (Js.Value.Tagged.mkSmi text.Length) |] |> normalize
-            let bufferBits = Js.Runtime.NetRuntime.getNamedProperty arrBits "buffer" |> normalize
+            let bufferBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty arrBits "buffer" |> normalize
             let bytesBits = getHiddenNamedPropertyLocal bufferBits "arrayBufferBytes"
             if isUsable bytesBits then
                 for idx = 0 to text.Length - 1 do
@@ -3923,59 +3432,59 @@ let private installBlobAndFileRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : uni
             let sliceText = text.Substring(min start text.Length, max 0 (min finish text.Length - min start text.Length))
             let typeBits =
                 if args.Length > 2 then normalize args.[2]
-                else Js.Runtime.NetRuntime.getNamedProperty thisBits "type" |> normalize
+                else Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "type" |> normalize
             Js.Runtime.ObjectDef.invokeMethod jit blobCtorBits (int64 Js.Value.Tagged.jsUndefined)
                 [| let arrBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                   ignore (Js.Runtime.NetRuntime.setNamedPropertySafe arrBits "length" (int64 (Js.Value.Tagged.mkSmi 1)))
+                   ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe arrBits "length" (int64 (Js.Value.Tagged.mkSmi 1)))
                    Js.Runtime.Builtins.obj_set_by_val arrBits (int64 (Js.Value.Tagged.mkSmi 0)) (permanentStringBitsLocal sliceText) |> ignore
                    arrBits
                    let optsBits = int64 (Js.Compile.BridgeClass.createObject 4) |> normalize
-                   ignore (Js.Runtime.NetRuntime.setNamedPropertySafe optsBits "type" typeBits)
+                   ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe optsBits "type" typeBits)
                    optsBits |]
             |> normalize))
 
         let fileCtorBits, fileProtoBits =
             defineCtorFromSource "File" "(function(parts, name, options) { Blob.call(this, parts, options); this.name = name || ''; this.lastModified = Date.now(); })"
         Js.Compile.BridgeClass.setProto (int32 fileProtoBits) (int32 blobProtoBits)
-        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe fileProtoBits "constructor" fileCtorBits)
+        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe fileProtoBits "constructor" fileCtorBits)
 
         let fileReaderCtorBits, fileReaderProtoBits =
             defineCtorFromSource "FileReader" "(function() { this.readyState = 0; this.result = null; this.error = null; this.onload = null; this.onerror = null; this.onloadend = null; })"
-        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe fileReaderCtorBits "EMPTY" (int64 (Js.Value.Tagged.mkSmi 0)))
-        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe fileReaderCtorBits "LOADING" (int64 (Js.Value.Tagged.mkSmi 1)))
-        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe fileReaderCtorBits "DONE" (int64 (Js.Value.Tagged.mkSmi 2)))
+        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe fileReaderCtorBits "EMPTY" (int64 (Js.Value.Tagged.mkSmi 0)))
+        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe fileReaderCtorBits "LOADING" (int64 (Js.Value.Tagged.mkSmi 1)))
+        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe fileReaderCtorBits "DONE" (int64 (Js.Value.Tagged.mkSmi 2)))
         ignore (Js.Runtime.ObjectDef.defineMethodPropertyFromSource jit fileReaderProtoBits "readAsText" Js.Runtime.ObjectDef.PropertyFlags.method_ "(function(blob) { var self = this; self.readyState = 1; Promise.resolve(blob && typeof blob.text === 'function' ? blob.text() : '').then(function(text) { self.result = text || ''; self.readyState = 2; if (self.onload) self.onload({ target: self }); if (self.onloadend) self.onloadend({ target: self }); }); })")
         ignore (Js.Runtime.ObjectDef.defineMethodPropertyFromSource jit fileReaderProtoBits "readAsDataURL" Js.Runtime.ObjectDef.PropertyFlags.method_ "(function(blob) { var self = this; self.readyState = 1; Promise.resolve(blob && typeof blob.text === 'function' ? blob.text() : '').then(function(text) { self.result = 'data:' + ((blob && blob.type) || 'application/octet-stream') + ';base64,' + btoa(text || ''); self.readyState = 2; if (self.onload) self.onload({ target: self }); if (self.onloadend) self.onloadend({ target: self }); }); })")
         ignore (Js.Runtime.ObjectDef.defineMethodPropertyFromSource jit fileReaderProtoBits "readAsArrayBuffer" Js.Runtime.ObjectDef.PropertyFlags.method_ "(function(blob) { var self = this; self.readyState = 1; Promise.resolve(blob && typeof blob.arrayBuffer === 'function' ? blob.arrayBuffer() : new Uint8Array(0).buffer).then(function(buf) { self.result = buf; self.readyState = 2; if (self.onload) self.onload({ target: self }); if (self.onloadend) self.onloadend({ target: self }); }); })")
         ignore (Js.Runtime.ObjectDef.defineMethodPropertyFromSource jit fileReaderProtoBits "abort" Js.Runtime.ObjectDef.PropertyFlags.method_ "(function() { this.readyState = 2; })")
 
-        let urlBits0 = Js.Runtime.NetRuntime.getGlobalProperty "URL" |> normalize
+        let urlBits0 = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "URL" |> normalize
         let urlBits =
             if isUsable urlBits0 then urlBits0
             else
                 let objBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
                 publishGlobal "URL" objBits
                 objBits
-        let hiddenBits = Js.Runtime.NetRuntime.tryGetHiddenSlot urlBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject |> normalize
+        let hiddenBits = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot urlBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject |> normalize
         if not (isUsable hiddenBits) then
             let created = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-            Js.Runtime.NetRuntime.setHiddenSlot urlBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject created
+            Js.Runtime.LegacyManagedRuntime.setHiddenSlot urlBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject created
         ignore (Js.Runtime.ObjectDef.defineMethodProperty jit urlBits "createObjectURL" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _thisBits args ->
             let blobBits = if args.Length > 0 then normalize args.[0] else int64 Js.Value.Tagged.jsUndefined
             let hiddenBits = ensureHiddenObjectBitsLocal urlBits
             let blobUrlsBits =
-                let bits = Js.Runtime.NetRuntime.getNamedProperty hiddenBits "blobUrls" |> normalize
+                let bits = Js.Runtime.LegacyManagedRuntime.getNamedProperty hiddenBits "blobUrls" |> normalize
                 if isUsable bits then bits
                 else
                     let createdBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits "blobUrls" createdBits)
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe hiddenBits "blobUrls" createdBits)
                     createdBits
             let nextId =
-                let bits = Js.Runtime.NetRuntime.getNamedProperty hiddenBits "nextBlobId" |> normalize
+                let bits = Js.Runtime.LegacyManagedRuntime.getNamedProperty hiddenBits "nextBlobId" |> normalize
                 try let v = Js.Value.Tagged.JsValue.FromBits(int32 bits) in if v.IsInt32 then max 1 (v.ToInt32()) else 1 with _ -> 1
             let url = sprintf "blob:null/%d" nextId
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits "nextBlobId" (int64 (Js.Value.Tagged.mkSmi (nextId + 1))))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe blobUrlsBits url blobBits)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe hiddenBits "nextBlobId" (int64 (Js.Value.Tagged.mkSmi (nextId + 1))))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe blobUrlsBits url blobBits)
             permanentStringBitsLocal url))
         ignore (Js.Runtime.ObjectDef.defineMethodProperty jit urlBits "revokeObjectURL" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _thisBits args ->
             let url = if args.Length > 0 then valueToStringBitsLocal (normalize args.[0]) else ""
@@ -3983,7 +3492,7 @@ let private installBlobAndFileRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : uni
                 let hiddenBits = getHiddenNamedPropertyLocal urlBits "blobUrls"
                 if isUsable hiddenBits then hiddenBits else int64 Js.Value.Tagged.jsUndefined
             if isUsable blobUrlsBits then
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe blobUrlsBits url (int64 Js.Value.Tagged.jsUndefined))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe blobUrlsBits url (int64 Js.Value.Tagged.jsUndefined))
             int64 Js.Value.Tagged.jsUndefined))
         Js.Compile.BridgeClass.syncAllocPtr()
     with _ ->
@@ -3991,35 +3500,35 @@ let private installBlobAndFileRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : uni
 
 let private installMediaSourceRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
     try
-        let normalize bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+        let normalize bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
         let permanentStringBitsLocal (value: string) = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(value).Bits)
         let isUsable bits =
             let bits = normalize bits
             bits <> 0L
             && bits <> int64 Js.Value.Tagged.jsUndefined
             && bits <> int64 Js.Value.Tagged.jsNull
-        let winBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> normalize
+        let winBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window" |> normalize
         let functionProtoBits =
             Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.FunctionProtoAddr)
             |> normalize
         let eventTargetProtoBits =
-            let ctorBits = Js.Runtime.NetRuntime.getGlobalProperty "EventTarget" |> normalize
+            let ctorBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "EventTarget" |> normalize
             if isUsable ctorBits then
-                Js.Runtime.NetRuntime.getNamedProperty ctorBits "prototype" |> normalize
+                Js.Runtime.LegacyManagedRuntime.getNamedProperty ctorBits "prototype" |> normalize
             else
                 int64 Js.Value.Tagged.jsUndefined
         let setCtorPrototype ctorBits protoBits =
             if isUsable ctorBits && isUsable protoBits then
                 if isUsable functionProtoBits then
                     Js.Compile.BridgeClass.setProto (int32 ctorBits) (int32 functionProtoBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe ctorBits "prototype" protoBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe protoBits "constructor" ctorBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe ctorBits "prototype" protoBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe protoBits "constructor" ctorBits)
         let publishGlobal name bits =
             if isUsable bits then
-                Js.Runtime.NetRuntime.setGlobal name bits
-                Js.Runtime.NetRuntime.setGlobalProperty name bits
+                Js.Runtime.LegacyManagedRuntime.setGlobal name bits
+                Js.Runtime.LegacyManagedRuntime.setGlobalProperty name bits
                 if isUsable winBits then
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe winBits name bits)
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe winBits name bits)
         let defineCtorFromSource name source =
             let ctorBits = Js.Runtime.ObjectDef.defineMethodValueFromSource jit source |> normalize
             let protoBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
@@ -4030,89 +3539,96 @@ let private installMediaSourceRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : uni
             ctorBits, protoBits
         let ensureHiddenObjectBitsLocal targetBits =
             let existing =
-                Js.Runtime.NetRuntime.tryGetHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject
+                Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot targetBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject
                 |> normalize
             if isUsable existing then existing
             else
                 let createdBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                Js.Runtime.NetRuntime.setHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject createdBits
+                Js.Runtime.LegacyManagedRuntime.setHiddenSlot targetBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject createdBits
                 Js.Compile.BridgeClass.syncAllocPtr()
                 createdBits
         let getHiddenNamedPropertyLocal targetBits name =
             let hiddenBits =
-                Js.Runtime.NetRuntime.tryGetHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject
+                Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot targetBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject
                 |> normalize
-            if isUsable hiddenBits then Js.Runtime.NetRuntime.getNamedProperty hiddenBits name |> normalize
+            if isUsable hiddenBits then Js.Runtime.LegacyManagedRuntime.getNamedProperty hiddenBits name |> normalize
             else int64 Js.Value.Tagged.jsUndefined
         let setHiddenNamedPropertyLocal targetBits name valueBits =
             let hiddenBits = ensureHiddenObjectBitsLocal targetBits
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits name valueBits)
-        let arrayCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "Array" |> normalize
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe hiddenBits name valueBits)
+        let arrayCtorBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Array" |> normalize
         let createArrayBits () =
             if isUsable arrayCtorBits then
                 Js.Runtime.ObjectDef.invokeMethod jit arrayCtorBits (int64 Js.Value.Tagged.jsUndefined) [||] |> normalize
             else int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
         let invokeMediaHostMethod name args =
-            let hostBits = Js.Runtime.NetRuntime.getGlobalProperty "bridgeMediaHost" |> normalize
+            let hostBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "bridgeMediaHost" |> normalize
             if isUsable hostBits then
-                let fnBits = Js.Runtime.NetRuntime.getNamedProperty hostBits name |> normalize
+                let fnBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty hostBits name |> normalize
                 if isUsable fnBits then
                     Js.Runtime.ObjectDef.invokeMethod jit fnBits hostBits args |> normalize
                 else int64 Js.Value.Tagged.jsUndefined
             else int64 Js.Value.Tagged.jsUndefined
         let getArrayLength arrayBits =
-            let lenBits = Js.Runtime.NetRuntime.getNamedProperty arrayBits "length" |> normalize
+            let lenBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty arrayBits "length" |> normalize
             try let v = Js.Value.Tagged.JsValue.FromBits(int32 lenBits) in if v.IsInt32 then max 0 (v.ToInt32()) else 0 with _ -> 0
+        let smiOrIntDefault fallback bits =
+            try
+                let v = Js.Value.Tagged.JsValue.FromBits(int32 (normalize bits))
+                if v.IsSmi then v.ToSmi()
+                elif v.IsInt32 then v.ToInt32()
+                else fallback
+            with _ -> fallback
         let arrayPush arrBits valueBits =
             let len = getArrayLength arrBits
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe arrBits (string len) valueBits)
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe arrBits "length" (int64 (Js.Value.Tagged.mkSmi (len + 1))))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe arrBits (string len) valueBits)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe arrBits "length" (int64 (Js.Value.Tagged.mkSmi (len + 1))))
         let removeFromArray arrBits itemBits =
             let nextBits = createArrayBits ()
             let len = getArrayLength arrBits
             for idx = 0 to len - 1 do
-                let entryBits = Js.Runtime.NetRuntime.getNamedProperty arrBits (string idx) |> normalize
+                let entryBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty arrBits (string idx) |> normalize
                 if entryBits <> itemBits then arrayPush nextBits entryBits
             nextBits
         let installLocalEventTargetMethods protoBits =
             let listenerArrayBits thisBits eventType create =
                 let hiddenBits = ensureHiddenObjectBitsLocal thisBits
                 let listenerMapBits =
-                    let existing = Js.Runtime.NetRuntime.getNamedProperty hiddenBits "eventListeners" |> normalize
+                    let existing = Js.Runtime.LegacyManagedRuntime.getNamedProperty hiddenBits "eventListeners" |> normalize
                     if isUsable existing then existing
                     elif create then
                         let created = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits "eventListeners" created)
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe hiddenBits "eventListeners" created)
                         created
                     else int64 Js.Value.Tagged.jsUndefined
                 if isUsable listenerMapBits then
-                    let existing = Js.Runtime.NetRuntime.getNamedProperty listenerMapBits eventType |> normalize
+                    let existing = Js.Runtime.LegacyManagedRuntime.getNamedProperty listenerMapBits eventType |> normalize
                     if isUsable existing then existing
                     elif create then
                         let created = createArrayBits ()
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe listenerMapBits eventType created)
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe listenerMapBits eventType created)
                         created
                     else int64 Js.Value.Tagged.jsUndefined
                 else int64 Js.Value.Tagged.jsUndefined
             ignore (Js.Runtime.ObjectDef.defineMethodProperty jit protoBits "addEventListener" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits args ->
                 if args.Length >= 2 && isUsable args.[1] then
-                    let eventType = Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize args.[0])))
+                    let eventType = Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize args.[0])))
                     let arrBits = listenerArrayBits thisBits eventType true
                     if isUsable arrBits then arrayPush arrBits (normalize args.[1])
                 int64 Js.Value.Tagged.jsUndefined))
             ignore (Js.Runtime.ObjectDef.defineMethodProperty jit protoBits "dispatchEvent" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits args ->
                 if args.Length = 0 || not (isUsable args.[0]) then int64 Js.Value.Tagged.jsTrue else
                 let evBits = normalize args.[0]
-                let eventType = Js.Runtime.NetRuntime.getNamedProperty evBits "type" |> normalize |> fun bits -> Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 bits))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe evBits "target" (normalize thisBits))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe evBits "currentTarget" (normalize thisBits))
+                let eventType = Js.Runtime.LegacyManagedRuntime.getNamedProperty evBits "type" |> normalize |> fun bits -> Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 bits))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe evBits "target" (normalize thisBits))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe evBits "currentTarget" (normalize thisBits))
                 let arrBits = listenerArrayBits thisBits eventType false
                 let len = if isUsable arrBits then getArrayLength arrBits else 0
                 for idx = 0 to len - 1 do
-                    let listenerBits = Js.Runtime.NetRuntime.getNamedProperty arrBits (string idx) |> normalize
+                    let listenerBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty arrBits (string idx) |> normalize
                     if isUsable listenerBits then
                         try ignore (Js.Runtime.ObjectDef.invokeMethod jit listenerBits thisBits [| evBits |]) with _ -> ()
-                let handlerBits = Js.Runtime.NetRuntime.getNamedProperty thisBits ("on" + eventType) |> normalize
+                let handlerBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits ("on" + eventType) |> normalize
                 if isUsable handlerBits then
                     try ignore (Js.Runtime.ObjectDef.invokeMethod jit handlerBits thisBits [| evBits |]) with _ -> ()
                 int64 Js.Value.Tagged.jsTrue))
@@ -4120,14 +3636,15 @@ let private installMediaSourceRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : uni
                 int64 Js.Value.Tagged.jsUndefined))
         let mediaSourceCtorBits =
             Js.Runtime.ObjectDef.defineMethodValue jit "MediaSource" (fun thisBits _args ->
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "readyState" (permanentStringBitsLocal "closed"))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "duration" (Js.Compile.Compile.domFloat Double.NaN))
+                setHiddenNamedPropertyLocal thisBits "isMSE" (int64 Js.Value.Tagged.jsTrue)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "readyState" (permanentStringBitsLocal "closed"))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "duration" (Js.Compile.Compile.domFloat Double.NaN))
                 let sourceBuffersBits = createArrayBits ()
                 let activeSourceBuffersBits = createArrayBits ()
                 setHiddenNamedPropertyLocal thisBits "mediaSourceBuffers" sourceBuffersBits
                 setHiddenNamedPropertyLocal thisBits "mediaActiveSourceBuffers" activeSourceBuffersBits
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "sourceBuffers" sourceBuffersBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "activeSourceBuffers" activeSourceBuffersBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "sourceBuffers" sourceBuffersBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "activeSourceBuffers" activeSourceBuffersBits)
                 int64 Js.Value.Tagged.jsUndefined)
             |> normalize
         let mediaSourceProtoBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
@@ -4148,7 +3665,7 @@ let private installMediaSourceRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : uni
         ignore (Js.Runtime.ObjectDef.defineMethodProperty jit mediaSourceCtorBits "isTypeSupported" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ args ->
             let mimeType =
                 if args.Length > 0 then
-                    Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize args.[0])))
+                    Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize args.[0])))
                 else ""
             let m = mimeType.ToLowerInvariant()
             if m.Contains("video/mp4") || m.Contains("video/webm") || m.Contains("video/mp2t") || m.Contains("audio/") then
@@ -4175,62 +3692,70 @@ let private installMediaSourceRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : uni
         defineAccessorBits mediaSourceProtoBits "activeSourceBuffers" (fun thisBits _args ->
             let bits = getHiddenNamedPropertyLocal thisBits "mediaActiveSourceBuffers"
             if isUsable bits then bits else createArrayBits ())
-        ignore (Js.Runtime.ObjectDef.defineMethodProperty jit mediaSourceProtoBits "addSourceBuffer" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits _args ->
+        ignore (Js.Runtime.ObjectDef.defineMethodProperty jit mediaSourceProtoBits "addSourceBuffer" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits args ->
+            let mimeType =
+                if args.Length > 0 then
+                    Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize args.[0])))
+                else ""
+            let lowerMimeType = mimeType.ToLowerInvariant()
             let sbBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
             Js.Compile.BridgeClass.setProto (int32 sbBits) (int32 sourceBufferProtoBits)
             setHiddenNamedPropertyLocal sbBits "mediaSource" thisBits
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe sbBits "updating" (int64 Js.Value.Tagged.jsFalse))
+            setHiddenNamedPropertyLocal sbBits "mediaType" (permanentStringBitsLocal lowerMimeType)
+            setHiddenNamedPropertyLocal sbBits "appendToVideoDecoder" (if lowerMimeType.StartsWith("video/") then int64 Js.Value.Tagged.jsTrue else int64 Js.Value.Tagged.jsFalse)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe sbBits "updating" (int64 Js.Value.Tagged.jsFalse))
             let bufferedBits = int64 (Js.Compile.BridgeClass.createObject 4) |> normalize
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe bufferedBits "length" (int64 (Js.Value.Tagged.mkSmi 0)))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bufferedBits "length" (int64 (Js.Value.Tagged.mkSmi 0)))
             ignore (Js.Runtime.ObjectDef.defineMethodProperty jit bufferedBits "start" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ _ -> int64 (Js.Value.Tagged.mkSmi 0)))
             ignore (Js.Runtime.ObjectDef.defineMethodProperty jit bufferedBits "end" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ _ -> int64 (Js.Value.Tagged.mkSmi 0)))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe sbBits "buffered" bufferedBits)
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe sbBits "timestampOffset" (int64 (Js.Value.Tagged.mkSmi 0)))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe sbBits "appendWindowStart" (int64 (Js.Value.Tagged.mkSmi 0)))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe sbBits "appendWindowEnd" (Js.Compile.Compile.domFloat Double.PositiveInfinity))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe sbBits "mode" (permanentStringBitsLocal "segments"))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe sbBits "buffered" bufferedBits)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe sbBits "timestampOffset" (int64 (Js.Value.Tagged.mkSmi 0)))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe sbBits "appendWindowStart" (int64 (Js.Value.Tagged.mkSmi 0)))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe sbBits "appendWindowEnd" (Js.Compile.Compile.domFloat Double.PositiveInfinity))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe sbBits "mode" (permanentStringBitsLocal "segments"))
             let buffersBits =
                 let hidden = getHiddenNamedPropertyLocal thisBits "mediaSourceBuffers"
-                if isUsable hidden then hidden else Js.Runtime.NetRuntime.getNamedProperty thisBits "sourceBuffers" |> normalize
+                if isUsable hidden then hidden else Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "sourceBuffers" |> normalize
             let activeBits =
                 let hidden = getHiddenNamedPropertyLocal thisBits "mediaActiveSourceBuffers"
-                if isUsable hidden then hidden else Js.Runtime.NetRuntime.getNamedProperty thisBits "activeSourceBuffers" |> normalize
+                if isUsable hidden then hidden else Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "activeSourceBuffers" |> normalize
             if isUsable buffersBits then arrayPush buffersBits sbBits
             if isUsable activeBits then arrayPush activeBits sbBits
             sbBits))
         ignore (Js.Runtime.ObjectDef.defineMethodProperty jit mediaSourceProtoBits "removeSourceBuffer" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits args ->
             let sbBits = if args.Length > 0 then normalize args.[0] else int64 Js.Value.Tagged.jsUndefined
-            let buffersBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "sourceBuffers" |> normalize
-            let activeBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "activeSourceBuffers" |> normalize
-            if isUsable buffersBits then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "sourceBuffers" (removeFromArray buffersBits sbBits))
-            if isUsable activeBits then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "activeSourceBuffers" (removeFromArray activeBits sbBits))
+            let buffersBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "sourceBuffers" |> normalize
+            let activeBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "activeSourceBuffers" |> normalize
+            if isUsable buffersBits then ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "sourceBuffers" (removeFromArray buffersBits sbBits))
+            if isUsable activeBits then ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "activeSourceBuffers" (removeFromArray activeBits sbBits))
             int64 Js.Value.Tagged.jsUndefined))
         ignore (Js.Runtime.ObjectDef.defineMethodProperty jit mediaSourceProtoBits "loadUrl" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits args ->
             let urlBits = if args.Length > 0 then normalize args.[0] else permanentStringBitsLocal ""
             let mseIdBits = getHiddenNamedPropertyLocal thisBits "mseId"
-            let mseId = try let v = Js.Value.Tagged.JsValue.FromBits(int32 mseIdBits) in if v.IsInt32 then max 0 (v.ToInt32()) else 0 with _ -> 0
+            let mseId = max 0 (smiOrIntDefault 0 mseIdBits)
             ignore (invokeMediaHostMethod "mseLoadUrl" [| int64 (Js.Value.Tagged.mkSmi mseId); urlBits |])
             int64 Js.Value.Tagged.jsUndefined))
         ignore (Js.Runtime.ObjectDef.defineMethodProperty jit mediaSourceProtoBits "endOfStream" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits _args ->
             let mseIdBits = getHiddenNamedPropertyLocal thisBits "mseId"
-            let mseId = try let v = Js.Value.Tagged.JsValue.FromBits(int32 mseIdBits) in if v.IsInt32 then max 0 (v.ToInt32()) else 0 with _ -> 0
+            let mseId = max 0 (smiOrIntDefault 0 mseIdBits)
             if mseId > 0 then ignore (invokeMediaHostMethod "mseEnd" [| int64 (Js.Value.Tagged.mkSmi mseId) |])
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "readyState" (permanentStringBitsLocal "ended"))
-            let eventCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "Event" |> normalize
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "readyState" (permanentStringBitsLocal "ended"))
+            let eventCtorBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Event" |> normalize
             let evBits = Js.Runtime.ObjectDef.invokeMethod jit eventCtorBits (int64 Js.Value.Tagged.jsUndefined) [| permanentStringBitsLocal "sourceended" |] |> normalize
-            let dispatchBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "dispatchEvent" |> normalize
+            let dispatchBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "dispatchEvent" |> normalize
             if isUsable dispatchBits then ignore (Js.Runtime.ObjectDef.invokeMethod jit dispatchBits thisBits [| evBits |])
             int64 Js.Value.Tagged.jsUndefined))
 
         ignore (Js.Runtime.ObjectDef.defineMethodProperty jit sourceBufferProtoBits "appendBuffer" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits args ->
             let dataBits = if args.Length > 0 then normalize args.[0] else int64 Js.Value.Tagged.jsUndefined
-            let updatingBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "updating" |> normalize
+            let updatingBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "updating" |> normalize
             if updatingBits = int64 Js.Value.Tagged.jsTrue then int64 Js.Value.Tagged.jsUndefined
             else
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "updating" (int64 Js.Value.Tagged.jsTrue))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "updating" (int64 Js.Value.Tagged.jsTrue))
                 let sbHiddenMediaSource = getHiddenNamedPropertyLocal thisBits "mediaSource"
-                let msHiddenBits = if isUsable sbHiddenMediaSource then getHiddenNamedPropertyLocal sbHiddenMediaSource "mseId" else int64 (Js.Value.Tagged.mkSmi 0)
-                let mseId = try let v = Js.Value.Tagged.JsValue.FromBits(int32 msHiddenBits) in if v.IsInt32 then max 0 (v.ToInt32()) else 0 with _ -> 0
+                let appendToVideoDecoder = getHiddenNamedPropertyLocal thisBits "appendToVideoDecoder" = int64 Js.Value.Tagged.jsTrue
+                let msHiddenBits = if appendToVideoDecoder && isUsable sbHiddenMediaSource then getHiddenNamedPropertyLocal sbHiddenMediaSource "mseId" else int64 (Js.Value.Tagged.mkSmi 0)
+                let mseId = max 0 (smiOrIntDefault 0 msHiddenBits)
                 if mseId > 0 then
                     ignore (invokeMediaHostMethod "mseBegin" [| int64 (Js.Value.Tagged.mkSmi mseId) |])
                 let pushByte b =
@@ -4239,14 +3764,14 @@ let private installMediaSourceRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : uni
                 if mseId > 0 then
                     let blobDataBits = getHiddenNamedPropertyLocal dataBits "blobData"
                     if isUsable blobDataBits then
-                        let text = Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 blobDataBits))
+                        let text = Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 blobDataBits))
                         for idx = 0 to text.Length - 1 do pushByte (int text[idx])
                     else
-                        let bufferBits = Js.Runtime.NetRuntime.getNamedProperty dataBits "buffer" |> normalize
-                        let byteLengthBits = Js.Runtime.NetRuntime.getNamedProperty dataBits "byteLength" |> normalize
+                        let bufferBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty dataBits "buffer" |> normalize
+                        let byteLengthBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty dataBits "byteLength" |> normalize
                         let byteLength =
                             try let v = Js.Value.Tagged.JsValue.FromBits(int32 byteLengthBits) in if v.IsInt32 then max 0 (v.ToInt32()) else 0 with _ -> 0
-                        let byteOffsetBits = Js.Runtime.NetRuntime.getNamedProperty dataBits "byteOffset" |> normalize
+                        let byteOffsetBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty dataBits "byteOffset" |> normalize
                         let byteOffset =
                             try let v = Js.Value.Tagged.JsValue.FromBits(int32 byteOffsetBits) in if v.IsInt32 then max 0 (v.ToInt32()) else 0 with _ -> 0
                         let bytesBits =
@@ -4255,20 +3780,20 @@ let private installMediaSourceRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : uni
                         if isUsable bytesBits then
                             let maxLen = if byteLength > 0 then byteLength else getArrayLength bytesBits
                             for idx = 0 to maxLen - 1 do
-                                let valueBits = Js.Runtime.NetRuntime.getNamedProperty bytesBits (string (byteOffset + idx)) |> normalize
+                                let valueBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty bytesBits (string (byteOffset + idx)) |> normalize
                                 let value = try let v = Js.Value.Tagged.JsValue.FromBits(int32 valueBits) in if v.IsInt32 then v.ToInt32() else 0 with _ -> 0
                                 pushByte value
                 if mseId > 0 then
                     ignore (invokeMediaHostMethod "mseFlush" [||])
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "updating" (int64 Js.Value.Tagged.jsFalse))
-                let eventCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "Event" |> normalize
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "updating" (int64 Js.Value.Tagged.jsFalse))
+                let eventCtorBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Event" |> normalize
                 let evBits = Js.Runtime.ObjectDef.invokeMethod jit eventCtorBits (int64 Js.Value.Tagged.jsUndefined) [| permanentStringBitsLocal "updateend" |] |> normalize
-                let dispatchBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "dispatchEvent" |> normalize
+                let dispatchBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "dispatchEvent" |> normalize
                 if isUsable dispatchBits then ignore (Js.Runtime.ObjectDef.invokeMethod jit dispatchBits thisBits [| evBits |])
                 int64 Js.Value.Tagged.jsUndefined))
         ignore (Js.Runtime.ObjectDef.defineMethodProperty jit sourceBufferProtoBits "remove" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ _ -> int64 Js.Value.Tagged.jsUndefined))
         ignore (Js.Runtime.ObjectDef.defineMethodProperty jit sourceBufferProtoBits "abort" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits _ ->
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "updating" (int64 Js.Value.Tagged.jsFalse))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "updating" (int64 Js.Value.Tagged.jsFalse))
             int64 Js.Value.Tagged.jsUndefined))
         Js.Compile.BridgeClass.syncAllocPtr()
     with ex ->
@@ -4277,14 +3802,14 @@ let private installMediaSourceRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : uni
 
 let private installFormDataRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
     try
-        let normalize bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+        let normalize bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
         let permanentStringBitsLocal (value: string) = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(value).Bits)
         let isUsable bits =
             let bits = normalize bits
             bits <> 0L
             && bits <> int64 Js.Value.Tagged.jsUndefined
             && bits <> int64 Js.Value.Tagged.jsNull
-        let winBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> normalize
+        let winBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window" |> normalize
         let functionProtoBits =
             Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.FunctionProtoAddr)
             |> normalize
@@ -4292,42 +3817,42 @@ let private installFormDataRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
             if isUsable ctorBits && isUsable protoBits then
                 if isUsable functionProtoBits then
                     Js.Compile.BridgeClass.setProto (int32 ctorBits) (int32 functionProtoBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe ctorBits "prototype" protoBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe protoBits "constructor" ctorBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe ctorBits "prototype" protoBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe protoBits "constructor" ctorBits)
         let publishGlobal name bits =
             if isUsable bits then
-                Js.Runtime.NetRuntime.setGlobal name bits
-                Js.Runtime.NetRuntime.setGlobalProperty name bits
+                Js.Runtime.LegacyManagedRuntime.setGlobal name bits
+                Js.Runtime.LegacyManagedRuntime.setGlobalProperty name bits
                 if isUsable winBits then
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe winBits name bits)
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe winBits name bits)
         let ensureHiddenObjectBitsLocal targetBits =
-            let existing = Js.Runtime.NetRuntime.tryGetHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject |> normalize
+            let existing = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot targetBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject |> normalize
             if isUsable existing then existing
             else
                 let created = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                Js.Runtime.NetRuntime.setHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject created
+                Js.Runtime.LegacyManagedRuntime.setHiddenSlot targetBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject created
                 created
         let getHiddenNamedPropertyLocal targetBits name =
-            let hiddenBits = Js.Runtime.NetRuntime.tryGetHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject |> normalize
-            if isUsable hiddenBits then Js.Runtime.NetRuntime.getNamedProperty hiddenBits name |> normalize
+            let hiddenBits = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot targetBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject |> normalize
+            if isUsable hiddenBits then Js.Runtime.LegacyManagedRuntime.getNamedProperty hiddenBits name |> normalize
             else int64 Js.Value.Tagged.jsUndefined
         let setHiddenNamedPropertyLocal targetBits name valueBits =
             let hiddenBits = ensureHiddenObjectBitsLocal targetBits
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits name valueBits)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe hiddenBits name valueBits)
         let valueToStringBitsLocal bits =
-            Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize bits)))
-        let arrayCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "Array" |> normalize
+            Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize bits)))
+        let arrayCtorBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Array" |> normalize
         let createArrayBits () =
             if isUsable arrayCtorBits then
                 Js.Runtime.ObjectDef.invokeMethod jit arrayCtorBits (int64 Js.Value.Tagged.jsUndefined) [||] |> normalize
             else int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
         let arrayLength arrBits =
-            let lenBits = Js.Runtime.NetRuntime.getNamedProperty arrBits "length" |> normalize
+            let lenBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty arrBits "length" |> normalize
             try let v = Js.Value.Tagged.JsValue.FromBits(int32 lenBits) in if v.IsInt32 then max 0 (v.ToInt32()) else 0 with _ -> 0
         let arrayPush arrBits valueBits =
             let len = arrayLength arrBits
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe arrBits (string len) valueBits)
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe arrBits "length" (int64 (Js.Value.Tagged.mkSmi (len + 1))))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe arrBits (string len) valueBits)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe arrBits "length" (int64 (Js.Value.Tagged.mkSmi (len + 1))))
         let arrayClone arrBits =
             let clonedBits = createArrayBits ()
             let len = arrayLength arrBits
@@ -4347,26 +3872,26 @@ let private installFormDataRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
                 if args.Length > 0 then
                     let formBits = normalize args.[0]
                     if isUsable formBits then
-                        let elementsBits = Js.Runtime.NetRuntime.getNamedProperty formBits "elements" |> normalize
+                        let elementsBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty formBits "elements" |> normalize
                         if isUsable elementsBits then
                             let len = arrayLength elementsBits
                             for idx = 0 to len - 1 do
                                 let elBits = Js.Runtime.Builtins.obj_get_by_val elementsBits (int64 (Js.Value.Tagged.mkSmi idx)) |> normalize
                                 if isUsable elBits then
-                                    let nameBits = Js.Runtime.NetRuntime.getNamedProperty elBits "name" |> normalize
+                                    let nameBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty elBits "name" |> normalize
                                     let name = if isUsable nameBits then valueToStringBitsLocal nameBits else ""
                                     if name <> "" then
-                                        let tagBits = Js.Runtime.NetRuntime.getNamedProperty elBits "tagName" |> normalize
+                                        let tagBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty elBits "tagName" |> normalize
                                         let tag = if isUsable tagBits then valueToStringBitsLocal tagBits |> fun s -> s.ToLowerInvariant() else ""
-                                        let typeBits = Js.Runtime.NetRuntime.getNamedProperty elBits "type" |> normalize
+                                        let typeBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty elBits "type" |> normalize
                                         let inputType = if isUsable typeBits then valueToStringBitsLocal typeBits |> fun s -> s.ToLowerInvariant() else ""
                                         if tag = "input" && (inputType = "checkbox" || inputType = "radio") then
-                                            if Js.Runtime.NetRuntime.getNamedProperty elBits "checked" |> normalize = int64 Js.Value.Tagged.jsTrue then
-                                                let valueBits = Js.Runtime.NetRuntime.getNamedProperty elBits "value" |> normalize
+                                            if Js.Runtime.LegacyManagedRuntime.getNamedProperty elBits "checked" |> normalize = int64 Js.Value.Tagged.jsTrue then
+                                                let valueBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty elBits "value" |> normalize
                                                 let value = if isUsable valueBits then valueToStringBitsLocal valueBits else "on"
                                                 arrayPush entriesBits (pairBits name value)
                                         else
-                                            let valueBits = Js.Runtime.NetRuntime.getNamedProperty elBits "value" |> normalize
+                                            let valueBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty elBits "value" |> normalize
                                             let value = if isUsable valueBits then valueToStringBitsLocal valueBits else ""
                                             arrayPush entriesBits (pairBits name value)
                 int64 Js.Value.Tagged.jsUndefined)
@@ -4429,8 +3954,8 @@ let private installFormDataRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
                     idx <- idx + 1
             if found then int64 Js.Value.Tagged.jsTrue else int64 Js.Value.Tagged.jsFalse))
         ignore (Js.Runtime.ObjectDef.defineMethodProperty jit formDataProtoBits "set" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits args ->
-            ignore (Js.Runtime.ObjectDef.invokeMethod jit (Js.Runtime.NetRuntime.getNamedProperty formDataProtoBits "delete" |> normalize) thisBits [| if args.Length > 0 then normalize args.[0] else permanentStringBitsLocal "" |])
-            ignore (Js.Runtime.ObjectDef.invokeMethod jit (Js.Runtime.NetRuntime.getNamedProperty formDataProtoBits "append" |> normalize) thisBits args)
+            ignore (Js.Runtime.ObjectDef.invokeMethod jit (Js.Runtime.LegacyManagedRuntime.getNamedProperty formDataProtoBits "delete" |> normalize) thisBits [| if args.Length > 0 then normalize args.[0] else permanentStringBitsLocal "" |])
+            ignore (Js.Runtime.ObjectDef.invokeMethod jit (Js.Runtime.LegacyManagedRuntime.getNamedProperty formDataProtoBits "append" |> normalize) thisBits args)
             int64 Js.Value.Tagged.jsUndefined))
         ignore (Js.Runtime.ObjectDef.defineMethodProperty jit formDataProtoBits "entries" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits _args ->
             let entriesBits = getHiddenNamedPropertyLocal thisBits "formDataEntries"
@@ -4483,13 +4008,13 @@ let private installFormDataRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
 let private installDateAndPerformanceRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
     try
         let domFloat = Js.Compile.Compile.domFloat
-        let normalize bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+        let normalize bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
         let isUsable bits =
             let bits = normalize bits
             bits <> 0L
             && bits <> int64 Js.Value.Tagged.jsUndefined
             && bits <> int64 Js.Value.Tagged.jsNull
-        let winBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> normalize
+        let winBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window" |> normalize
         let functionProtoBits =
             Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.FunctionProtoAddr)
             |> normalize
@@ -4497,14 +4022,14 @@ let private installDateAndPerformanceRuntimeSurface (jit: Js.Asm.Jit.JitCompiler
             if isUsable ctorBits && isUsable protoBits then
                 if isUsable functionProtoBits then
                     Js.Compile.BridgeClass.setProto (int32 ctorBits) (int32 functionProtoBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe ctorBits "prototype" protoBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe protoBits "constructor" ctorBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe ctorBits "prototype" protoBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe protoBits "constructor" ctorBits)
         let publishGlobal name bits =
             if isUsable bits then
-                Js.Runtime.NetRuntime.setGlobal name bits
-                Js.Runtime.NetRuntime.setGlobalProperty name bits
+                Js.Runtime.LegacyManagedRuntime.setGlobal name bits
+                Js.Runtime.LegacyManagedRuntime.setGlobalProperty name bits
                 if isUsable winBits then
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe winBits name bits)
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe winBits name bits)
         let defineCtorFromSource name source =
             let ctorBits = Js.Runtime.ObjectDef.defineMethodValueFromSource jit source |> normalize
             let protoBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
@@ -4514,25 +4039,25 @@ let private installDateAndPerformanceRuntimeSurface (jit: Js.Asm.Jit.JitCompiler
         let permanentStringBits (value: string) = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(value).Bits)
         let ensureHiddenObjectBits targetBits =
             let existing =
-                Js.Runtime.NetRuntime.tryGetHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject
+                Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot targetBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject
                 |> normalize
             if isUsable existing then existing
             else
                 let createdBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                Js.Runtime.NetRuntime.setHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject createdBits
+                Js.Runtime.LegacyManagedRuntime.setHiddenSlot targetBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject createdBits
                 Js.Compile.BridgeClass.syncAllocPtr()
                 createdBits
         let getHiddenNamedProperty targetBits name =
             let hiddenBits =
-                Js.Runtime.NetRuntime.tryGetHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject
+                Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot targetBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject
                 |> normalize
             if isUsable hiddenBits then
-                Js.Runtime.NetRuntime.getNamedProperty hiddenBits name |> normalize
+                Js.Runtime.LegacyManagedRuntime.getNamedProperty hiddenBits name |> normalize
             else
                 int64 Js.Value.Tagged.jsUndefined
         let setHiddenNamedProperty targetBits name valueBits =
             let hiddenBits = ensureHiddenObjectBits targetBits
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits name valueBits)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe hiddenBits name valueBits)
         let getDateValue thisBits =
             let bits = getHiddenNamedProperty thisBits "dateMs"
             let jv = Js.Value.Tagged.JsValue.FromBits(int32 bits)
@@ -4568,7 +4093,7 @@ let private installDateAndPerformanceRuntimeSurface (jit: Js.Asm.Jit.JitCompiler
             let dt = System.DateTime(y, m + 1, d, h, mi, s, ms, System.DateTimeKind.Local)
             System.DateTimeOffset(dt).ToUnixTimeMilliseconds()
         let stringValue bits =
-            Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize bits)))
+            Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize bits)))
         let floatValue bits =
             let v = Js.Value.Tagged.JsValue.FromBits(int32 (normalize bits))
             if v.IsSmi then float (v.ToSmi())
@@ -4655,26 +4180,49 @@ let private installDateAndPerformanceRuntimeSurface (jit: Js.Asm.Jit.JitCompiler
             int64 Js.Value.Tagged.jsUndefined))
         ignore (Js.Runtime.ObjectDef.defineMethodProperty jit performanceBits "measure" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ _ ->
             int64 Js.Value.Tagged.jsUndefined))
-        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe timingBits "navigationStart" (domFloat (float navStart)))
-        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe performanceBits "timing" timingBits)
+        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe timingBits "navigationStart" (domFloat (float navStart)))
+        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe performanceBits "timing" timingBits)
         publishGlobal "performance" performanceBits
         Js.Compile.BridgeClass.syncAllocPtr()
     with _ ->
         ()
 
+let private installEventLoopQuoteLangRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
+    Js.Compile.Compile.initEventLoopBoundary jit
+    hostTimerBaseTimestamp <- System.Diagnostics.Stopwatch.GetTimestamp()
+    Js.Compile.Compile.registerManagedPrimitiveSmiResultBuiltin0 jit "browser_host_now_ms"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () -> hostNowMs()))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgUnitBuiltin1 jit "browser_host_wait_ms"
+        (Js.Compile.Compile.DomUnaryDelegate(fun ms ->
+            waitHostOrTimeout ms
+            0L))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_host_timer_arm"
+        (Js.Compile.Compile.DomBinaryDelegate(fun timerId deadlineMs ->
+            armHostTimerFromJit timerId deadlineMs))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_host_timer_clear"
+        (Js.Compile.Compile.DomUnaryDelegate(fun timerId ->
+            clearHostTimerFromJit timerId))
+    installTimerQuoteLangRuntimeGlobals jit
+    installPromiseQuoteLangRuntimeGlobals jit
+    Js.Compile.BaselineV4.invalidateAllICSlots()
+    let eventLoopDriver = compileTimerQuoteLangTick jit
+    runRuntimeEventLoopImpl <-
+        fun _maxMs ->
+            ignore (Js.Compile.Compile.runWithHeapNamed "browser-event-loop" eventLoopDriver)
+
 let private installWindowPlatformRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
     try
-        let normalize bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+        let normalize bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
         let isUsable bits =
             let bits = normalize bits
             bits <> 0L
             && bits <> int64 Js.Value.Tagged.jsUndefined
             && bits <> int64 Js.Value.Tagged.jsNull
         let permanentStringBits (value: string) = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(value).Bits)
-        let winBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> normalize
-        let getGlobalBits name = Js.Runtime.NetRuntime.getGlobalProperty name |> normalize
-        let getNamedProperty targetBits name = Js.Runtime.NetRuntime.getNamedProperty targetBits name |> normalize
-        let setNamedProperty targetBits name valueBits = ignore (Js.Runtime.NetRuntime.setNamedPropertySafe targetBits name valueBits)
+        let winBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window" |> normalize
+        let getGlobalBits name = Js.Runtime.LegacyManagedRuntime.getGlobalProperty name |> normalize
+        let getNamedProperty targetBits name = Js.Runtime.LegacyManagedRuntime.getNamedProperty targetBits name |> normalize
+        let setNamedProperty targetBits name valueBits = ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe targetBits name valueBits)
         let toIntOr defaultValue bits =
             let v = Js.Value.Tagged.JsValue.FromBits(int32 (normalize bits))
             if v.IsSmi then v.ToSmi()
@@ -4693,84 +4241,7 @@ let private installWindowPlatformRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : 
             Js.Runtime.ObjectDef.defineProperty descBits { Name = "get"; Value = getterBits; Flags = Js.Runtime.ObjectDef.PropertyFlags.data }
             Js.Runtime.ObjectDef.defineProperty descBits { Name = "configurable"; Value = int64 Js.Value.Tagged.jsTrue; Flags = Js.Runtime.ObjectDef.PropertyFlags.data }
             ignore (Js.Runtime.ObjectDef.applyDefinePropertyDirect targetBits (permanentStringBits name) descBits)
-        let releaseTimerRoots timerId =
-            match timerCallbacks.TryGetValue timerId with
-            | true, callbackRoot -> Js.Runtime.NetRuntime.releasePersistentRoot callbackRoot
-            | false, _ -> ()
-            match timerCallbackArgs.TryGetValue timerId with
-            | true, argRoots ->
-                for argRoot in argRoots do Js.Runtime.NetRuntime.releasePersistentRoot argRoot
-            | false, _ -> ()
-            timerCallbacks.Remove(timerId) |> ignore
-            timerCallbackArgs.Remove(timerId) |> ignore
-        let scheduleTimer callbackBits (callbackArgs: int64 array) delay isInterval isRaf isIdle =
-            if not (isFunctionBits callbackBits) then
-                int64 (Js.Value.Tagged.mkSmi 0)
-            else
-                let nextId =
-                    if timerEntries.Count = 0 && timerCallbacks.Count = 0 then 1
-                    else
-                        seq {
-                            for kv in timerEntries do yield kv.Key
-                            for kv in timerCallbacks do yield kv.Key
-                        }
-                        |> Seq.fold max 0
-                        |> fun v -> v + 1
-                timerCallbacks.[nextId] <- Js.Runtime.NetRuntime.allocPersistentRoot (normalize callbackBits)
-                if callbackArgs.Length > 0 then
-                    timerCallbackArgs.[nextId] <- callbackArgs |> Array.map Js.Runtime.NetRuntime.allocPersistentRoot
-                if isRaf then timerRafIds.Add(nextId) |> ignore else timerRafIds.Remove(nextId) |> ignore
-                if isIdle then timerIdleIds.Add(nextId) |> ignore else timerIdleIds.Remove(nextId) |> ignore
-                timerEntries.[nextId] <- { Expiry = System.DateTime.UtcNow.AddMilliseconds(delay); IsInterval = isInterval; DelayMs = int delay }
-                int64 (Js.Value.Tagged.mkSmi nextId)
-        let clearTimer id =
-            timerEntries.Remove(id) |> ignore
-            releaseTimerRoots id
-            timerRafIds.Remove(id) |> ignore
-            timerIdleIds.Remove(id) |> ignore
         if isUsable winBits then
-            let publishWindowFunction name bits =
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe winBits name bits)
-                Js.Runtime.NetRuntime.setGlobal name bits
-                Js.Runtime.NetRuntime.setGlobalProperty name bits
-            let setTimeoutBits = Js.Runtime.ObjectDef.defineMethodProperty jit winBits "setTimeout" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ args ->
-                let callbackBits = if args.Length > 0 then normalize args.[0] else int64 Js.Value.Tagged.jsUndefined
-                let delay = if args.Length > 1 then max 0.0 (toFloatOr 0.0 args.[1]) else 0.0
-                let callbackArgs = if args.Length > 2 then args.[2..] |> Array.map normalize else [||]
-                scheduleTimer callbackBits callbackArgs delay false false false)
-            publishWindowFunction "setTimeout" setTimeoutBits
-            let clearTimeoutBits = Js.Runtime.ObjectDef.defineMethodProperty jit winBits "clearTimeout" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ args ->
-                let id = if args.Length > 0 then toIntOr 0 args.[0] else 0
-                clearTimer id
-                int64 Js.Value.Tagged.jsUndefined)
-            publishWindowFunction "clearTimeout" clearTimeoutBits
-            let setIntervalBits = Js.Runtime.ObjectDef.defineMethodProperty jit winBits "setInterval" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ args ->
-                let callbackBits = if args.Length > 0 then normalize args.[0] else int64 Js.Value.Tagged.jsUndefined
-                let delay = if args.Length > 1 then max 0.0 (toFloatOr 0.0 args.[1]) else 0.0
-                let callbackArgs = if args.Length > 2 then args.[2..] |> Array.map normalize else [||]
-                scheduleTimer callbackBits callbackArgs delay true false false)
-            publishWindowFunction "setInterval" setIntervalBits
-            let clearIntervalBits = Js.Runtime.ObjectDef.defineMethodProperty jit winBits "clearInterval" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ args ->
-                let id = if args.Length > 0 then toIntOr 0 args.[0] else 0
-                clearTimer id
-                int64 Js.Value.Tagged.jsUndefined)
-            publishWindowFunction "clearInterval" clearIntervalBits
-            let requestAnimationFrameBits = Js.Runtime.ObjectDef.defineMethodProperty jit winBits "requestAnimationFrame" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ args ->
-                let callbackBits = if args.Length > 0 then normalize args.[0] else int64 Js.Value.Tagged.jsUndefined
-                scheduleTimer callbackBits [||] 0.0 false true false)
-            publishWindowFunction "requestAnimationFrame" requestAnimationFrameBits
-            let cancelAnimationFrameBits = Js.Runtime.ObjectDef.defineMethodProperty jit winBits "cancelAnimationFrame" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ args ->
-                let id = if args.Length > 0 then toIntOr 0 args.[0] else 0
-                clearTimer id
-                int64 Js.Value.Tagged.jsUndefined)
-            publishWindowFunction "cancelAnimationFrame" cancelAnimationFrameBits
-            ignore (Js.Runtime.ObjectDef.defineMethodProperty jit winBits "requestIdleCallback" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ args ->
-                let callbackBits = if args.Length > 0 then normalize args.[0] else int64 Js.Value.Tagged.jsUndefined
-                scheduleTimer callbackBits [||] 0.0 false false true))
-            ignore (Js.Runtime.ObjectDef.defineMethodProperty jit winBits "cancelIdleCallback" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ args ->
-                let id = if args.Length > 0 then toIntOr 0 args.[0] else 0
-                clearTimer id
-                int64 Js.Value.Tagged.jsUndefined))
             ignore (Js.Runtime.ObjectDef.defineMethodProperty jit winBits "scrollTo" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ args ->
                 let x, y =
                     if args.Length > 0 then
@@ -4825,13 +4296,13 @@ let private installWindowPlatformRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : 
                 ignore (Js.Runtime.ObjectDef.defineMethodProperty jit locationBits "assign" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ args ->
                     if args.Length > 0 then
                         match navigateCallback with
-                        | Some cb -> cb (Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize args.[0]))))
+                        | Some cb -> cb (Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize args.[0]))))
                         | None -> ()
                     int64 Js.Value.Tagged.jsUndefined))
                 ignore (Js.Runtime.ObjectDef.defineMethodProperty jit locationBits "replace" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ args ->
                     if args.Length > 0 then
                         match navigateCallback with
-                        | Some cb -> cb (Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize args.[0]))))
+                        | Some cb -> cb (Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize args.[0]))))
                         | None -> ()
                     int64 Js.Value.Tagged.jsUndefined))
                 ignore (Js.Runtime.ObjectDef.defineMethodProperty jit locationBits "reload" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ _ ->
@@ -4844,13 +4315,13 @@ let private installWindowPlatformRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : 
                 ignore (Js.Runtime.ObjectDef.defineMethodProperty jit historyBits "pushState" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ args ->
                     if args.Length > 2 then
                         match pushStateCallback with
-                        | Some cb -> cb (Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize args.[2]))))
+                        | Some cb -> cb (Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize args.[2]))))
                         | None -> ()
                     int64 Js.Value.Tagged.jsUndefined))
                 ignore (Js.Runtime.ObjectDef.defineMethodProperty jit historyBits "replaceState" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ args ->
                     if args.Length > 2 then
                         match replaceStateCallback with
-                        | Some cb -> cb (Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize args.[2]))))
+                        | Some cb -> cb (Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize args.[2]))))
                         | None -> ()
                     int64 Js.Value.Tagged.jsUndefined))
                 ignore (Js.Runtime.ObjectDef.defineMethodProperty jit historyBits "back" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ _ ->
@@ -4873,20 +4344,20 @@ let private installWindowPlatformRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : 
 
 let private installStorageRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) (storage: Storage.StorageEngine.StorageEngine) (origin: string) : unit =
     try
-        let normalize bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+        let normalize bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
         let isUsable bits =
             let bits = normalize bits
             bits <> 0L
             && bits <> int64 Js.Value.Tagged.jsUndefined
             && bits <> int64 Js.Value.Tagged.jsNull
         let permanentStringBits (value: string) = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(value).Bits)
-        let winBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> normalize
-        let docBits = Js.Runtime.NetRuntime.getGlobalProperty "document" |> normalize
-        let setNamed target name valueBits = ignore (Js.Runtime.NetRuntime.setNamedPropertySafe target name valueBits)
-        let getNamed target name = Js.Runtime.NetRuntime.getNamedProperty target name |> normalize
+        let winBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window" |> normalize
+        let docBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "document" |> normalize
+        let setNamed target name valueBits = ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe target name valueBits)
+        let getNamed target name = Js.Runtime.LegacyManagedRuntime.getNamedProperty target name |> normalize
         let publishWindowAndGlobal name bits =
-            Js.Runtime.NetRuntime.setGlobal name bits
-            Js.Runtime.NetRuntime.setGlobalProperty name bits
+            Js.Runtime.LegacyManagedRuntime.setGlobal name bits
+            Js.Runtime.LegacyManagedRuntime.setGlobalProperty name bits
             if isUsable winBits then setNamed winBits name bits
         let makeMethod name f = Js.Runtime.ObjectDef.defineMethodValue jit name f
         let defineAccessor targetBits name getterBits =
@@ -4896,7 +4367,7 @@ let private installStorageRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) (storage:
             ignore (Js.Runtime.ObjectDef.applyDefinePropertyDirect targetBits (permanentStringBits name) descBits)
         let argString (args: int64 array) index =
             if index < args.Length then
-                Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize args[index])))
+                Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize args[index])))
             else ""
         let argIndex (args: int64 array) index =
             if index < args.Length then
@@ -5011,24 +4482,24 @@ let private installStorageRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) (storage:
     with _ ->
         ()
 
-let private installUtilityRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
+let private installUtilityRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) (quoteLangFullBrowserDom: bool) : unit =
     try
-        let normalize bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+        let normalize bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
         let isUsable bits =
             let bits = normalize bits
             bits <> 0L
             && bits <> int64 Js.Value.Tagged.jsUndefined
             && bits <> int64 Js.Value.Tagged.jsNull
         let permanentStringBits (value: string) = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(value).Bits)
-        let winBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> normalize
-        let docBits = Js.Runtime.NetRuntime.getGlobalProperty "document" |> normalize
-        let getNamed target name = Js.Runtime.NetRuntime.getNamedProperty target name |> normalize
-        let setNamed target name valueBits = ignore (Js.Runtime.NetRuntime.setNamedPropertySafe target name valueBits)
+        let winBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window" |> normalize
+        let docBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "document" |> normalize
+        let getNamed target name = Js.Runtime.LegacyManagedRuntime.getNamedProperty target name |> normalize
+        let setNamed target name valueBits = ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe target name valueBits)
         let isFunctionBits bits =
             try Js.Value.Tagged.JsValue.FromBits(int32 (normalize bits)).IsFunction
             with _ -> false
         let invokeGlobal name args =
-            let fnBits = Js.Runtime.NetRuntime.getGlobalProperty name |> normalize
+            let fnBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty name |> normalize
             if isFunctionBits fnBits then
                 Js.Runtime.ObjectDef.invokeMethod jit fnBits (int64 Js.Value.Tagged.jsUndefined) args |> normalize
             else
@@ -5040,8 +4511,8 @@ let private installUtilityRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
                         jit
                         (Js.Runtime.BuiltinRegistry.getAddress builtinName)))
         let publishWindowAndGlobal name bits =
-            Js.Runtime.NetRuntime.setGlobal name bits
-            Js.Runtime.NetRuntime.setGlobalProperty name bits
+            Js.Runtime.LegacyManagedRuntime.setGlobal name bits
+            Js.Runtime.LegacyManagedRuntime.setGlobalProperty name bits
             if isUsable winBits then setNamed winBits name bits
         let createArrayBits () = Js.Runtime.ObjectDef.arrayValue [||] |> normalize
         let arrayPush arrBits valueBits =
@@ -5049,34 +4520,35 @@ let private installUtilityRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
             let len =
                 try let v = Js.Value.Tagged.JsValue.FromBits(int32 lenBits) in if v.IsSmi then v.ToSmi() elif v.IsInt32 then v.ToInt32() else 0
                 with _ -> 0
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe arrBits (string len) valueBits)
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe arrBits "length" (int64 (Js.Value.Tagged.mkSmi (len + 1))))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe arrBits (string len) valueBits)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe arrBits "length" (int64 (Js.Value.Tagged.mkSmi (len + 1))))
         let makeNoArgMethod name f =
             Js.Runtime.ObjectDef.defineMethodValue jit name (fun _ _ -> f())
         let makeMethod name f =
             Js.Runtime.ObjectDef.defineMethodValue jit name f
-        let bridgeMediaHostBits =
-            let objBits = int64 (Js.Compile.BridgeClass.createObject 16) |> normalize
-            let wrap0 g = makeMethod ("bridgeMediaHost." + g) (fun _ _ -> invokeGlobal ("$" + g) [||])
-            let wrap1 g = makeMethod ("bridgeMediaHost." + g) (fun _ args -> invokeGlobal ("$" + g) [| if args.Length > 0 then normalize args[0] else int64 Js.Value.Tagged.jsUndefined |])
-            let wrap2 g = makeMethod ("bridgeMediaHost." + g) (fun _ args -> invokeGlobal ("$" + g) [| if args.Length > 0 then normalize args[0] else int64 Js.Value.Tagged.jsUndefined; if args.Length > 1 then normalize args[1] else int64 Js.Value.Tagged.jsUndefined |])
-            setNamed objBits "open" (wrap2 "bc_vid_open")
-            setNamed objBits "play" (wrap1 "bc_vid_play")
-            setNamed objBits "pause" (wrap1 "bc_vid_pause")
-            setNamed objBits "getCurrentTime" (wrap1 "bc_vid_getCurrentTime")
-            setNamed objBits "getDuration" (wrap1 "bc_vid_getDuration")
-            setNamed objBits "getReadyState" (wrap1 "bc_vid_getReadyState")
-            setNamed objBits "getPaused" (wrap1 "bc_vid_getPaused")
-            setNamed objBits "getVideoWidth" (wrap1 "bc_vid_getVideoWidth")
-            setNamed objBits "getVideoHeight" (wrap1 "bc_vid_getVideoHeight")
-            setNamed objBits "mseOpen" (wrap1 "bc_mse_open")
-            setNamed objBits "mseLoadUrl" (wrap2 "bc_mse_load_url")
-            setNamed objBits "mseEnd" (wrap1 "bc_mse_end")
-            setNamed objBits "mseBegin" (wrap1 "bc_mse_begin")
-            setNamed objBits "msePush" (wrap1 "bc_mse_push")
-            setNamed objBits "mseFlush" (wrap0 "bc_mse_flush")
-            objBits
-        publishWindowAndGlobal "bridgeMediaHost" bridgeMediaHostBits
+        if not quoteLangFullBrowserDom then
+            let bridgeMediaHostBits =
+                let objBits = int64 (Js.Compile.BridgeClass.createObject 16) |> normalize
+                let wrap0 g = makeMethod ("bridgeMediaHost." + g) (fun _ _ -> invokeGlobal ("$" + g) [||])
+                let wrap1 g = makeMethod ("bridgeMediaHost." + g) (fun _ args -> invokeGlobal ("$" + g) [| if args.Length > 0 then normalize args[0] else int64 Js.Value.Tagged.jsUndefined |])
+                let wrap2 g = makeMethod ("bridgeMediaHost." + g) (fun _ args -> invokeGlobal ("$" + g) [| if args.Length > 0 then normalize args[0] else int64 Js.Value.Tagged.jsUndefined; if args.Length > 1 then normalize args[1] else int64 Js.Value.Tagged.jsUndefined |])
+                setNamed objBits "open" (wrap2 "bc_vid_open")
+                setNamed objBits "play" (wrap1 "bc_vid_play")
+                setNamed objBits "pause" (wrap1 "bc_vid_pause")
+                setNamed objBits "getCurrentTime" (wrap1 "bc_vid_getCurrentTime")
+                setNamed objBits "getDuration" (wrap1 "bc_vid_getDuration")
+                setNamed objBits "getReadyState" (wrap1 "bc_vid_getReadyState")
+                setNamed objBits "getPaused" (wrap1 "bc_vid_getPaused")
+                setNamed objBits "getVideoWidth" (wrap1 "bc_vid_getVideoWidth")
+                setNamed objBits "getVideoHeight" (wrap1 "bc_vid_getVideoHeight")
+                setNamed objBits "mseOpen" (wrap1 "bc_mse_open")
+                setNamed objBits "mseLoadUrl" (wrap2 "bc_mse_load_url")
+                setNamed objBits "mseEnd" (wrap1 "bc_mse_end")
+                setNamed objBits "mseBegin" (wrap1 "bc_mse_begin")
+                setNamed objBits "msePush" (wrap1 "bc_mse_push")
+                setNamed objBits "mseFlush" (wrap0 "bc_mse_flush")
+                objBits
+            publishWindowAndGlobal "bridgeMediaHost" bridgeMediaHostBits
         let alertBits = makeMethod "window.alert" (fun _ _ -> int64 Js.Value.Tagged.jsUndefined)
         let confirmBits = makeMethod "window.confirm" (fun _ _ -> int64 Js.Value.Tagged.jsTrue)
         let promptBits = makeMethod "window.prompt" (fun _ _ -> int64 Js.Value.Tagged.jsNull)
@@ -5107,7 +4579,7 @@ let private installUtilityRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
         let atobBits =
             makeMethod "window.atob" (fun _ args ->
                 let input =
-                    if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize args[0])))
+                    if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize args[0])))
                     else ""
                 try
                     let bytes = System.Convert.FromBase64String(input)
@@ -5116,7 +4588,7 @@ let private installUtilityRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
         let btoaBits =
             makeMethod "window.btoa" (fun _ args ->
                 let input =
-                    if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize args[0])))
+                    if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize args[0])))
                     else ""
                 try
                     permanentStringBits (System.Convert.ToBase64String(System.Text.Encoding.Latin1.GetBytes(input)))
@@ -5133,19 +4605,6 @@ let private installUtilityRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
                     int64 (storedValueToJit (jitToStoredValue (int32 bits))))
         setNamed winBits "structuredClone" structuredCloneBits
         publishWindowAndGlobal "structuredClone" structuredCloneBits
-        let microtaskEnqueueBits = directBuiltin1 "microtask_enqueue"
-        let queueMicrotaskBits =
-            makeMethod "window.queueMicrotask" (fun _ args ->
-                let cbBits = if args.Length > 0 then normalize args[0] else int64 Js.Value.Tagged.jsUndefined
-                if not (isFunctionBits cbBits) then int64 Js.Value.Tagged.jsUndefined
-                else
-                    if isFunctionBits microtaskEnqueueBits then
-                        ignore (Js.Runtime.ObjectDef.invokeMethod jit microtaskEnqueueBits (int64 Js.Value.Tagged.jsUndefined) [| cbBits |])
-                    else
-                        ignore (Js.Runtime.ObjectDef.invokeMethod jit cbBits (int64 Js.Value.Tagged.jsUndefined) [||])
-                    int64 Js.Value.Tagged.jsUndefined)
-        setNamed winBits "queueMicrotask" queueMicrotaskBits
-        publishWindowAndGlobal "queueMicrotask" queueMicrotaskBits
         let cssPropertyPairs =
             [|
                 "color", "color"
@@ -5189,7 +4648,7 @@ let private installUtilityRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
                     objBits
                 let handle =
                     if isUsable elBits then
-                        let hidden = Js.Runtime.NetRuntime.tryGetHiddenSlot elBits Js.Runtime.NetRuntime.HiddenSlot.HostHandle |> normalize
+                        let hidden = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot elBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HostHandle |> normalize
                         try
                             let v = Js.Value.Tagged.JsValue.FromBits(int32 hidden)
                             if v.IsSmi then v.ToSmi() elif v.IsInt32 then v.ToInt32() else 0
@@ -5216,7 +4675,7 @@ let private installUtilityRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
                             makeMethod "CSSStyleDeclaration.getPropertyValue" (fun _ getterArgs ->
                                 let name =
                                     if getterArgs.Length > 0 then
-                                        Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize getterArgs[0])))
+                                        Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize getterArgs[0])))
                                     else ""
                                 permanentStringBits (propMap |> Map.tryFind name |> Option.defaultValue ""))
                         let itemBits =
@@ -5255,7 +4714,7 @@ let private installUtilityRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
                 let byteOffset =
                     try let v = Js.Value.Tagged.JsValue.FromBits(int32 byteOffsetBits) in if v.IsSmi then max 0 (v.ToSmi()) elif v.IsInt32 then max 0 (v.ToInt32()) else 0
                     with _ -> 0
-                let hiddenBits = if isUsable bufferBits then Js.Runtime.NetRuntime.tryGetHiddenSlot bufferBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject else int64 Js.Value.Tagged.jsUndefined
+                let hiddenBits = if isUsable bufferBits then Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot bufferBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject else int64 Js.Value.Tagged.jsUndefined
                 let bytesBits = if isUsable hiddenBits then getNamed hiddenBits "arrayBufferBytes" else int64 Js.Value.Tagged.jsUndefined
                 for i = 0 to len - 1 do
                     let v = int buf[i]
@@ -5272,7 +4731,7 @@ let private installUtilityRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
         let matchMediaBits =
             makeMethod "window.matchMedia" (fun _ args ->
                 let q =
-                    if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize args[0])))
+                    if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize args[0])))
                     else ""
                 let mqlBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
                 let listenerBits = createArrayBits ()
@@ -5294,7 +4753,7 @@ let private installUtilityRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
                         for i = 0 to len - 1 do
                             let cur = Js.Runtime.Builtins.obj_get_by_val listenerBits (int64 (Js.Value.Tagged.mkSmi i)) |> normalize
                             if not found && cur = target then found <- true else arrayPush nextBits cur
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe mqlBits "listeners" nextBits)
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe mqlBits "listeners" nextBits)
                         int64 Js.Value.Tagged.jsUndefined)
                 setNamed mqlBits "listeners" listenerBits
                 setNamed mqlBits "addListener" addBits
@@ -5312,7 +4771,7 @@ let private installUtilityRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
                 mqlBits)
         setNamed winBits "matchMedia" matchMediaBits
         let fontsBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-        let promiseBits = Js.Runtime.NetRuntime.getGlobalProperty "Promise" |> normalize
+        let promiseBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Promise" |> normalize
         let readyBits =
             if isUsable promiseBits then
                 let resolveBits = getNamed promiseBits "resolve"
@@ -5359,12 +4818,12 @@ let private installUtilityRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
                         + (if relV.IsDouble then relV.AsDouble elif relV.IsInt32 then float (relV.ToInt32()) elif relV.IsSmi then float (relV.ToSmi()) else 0.0)
                     int64 (Js.Value.Tagged.ofDouble total).Bits
                 else int64 (Js.Value.Tagged.mkSmi 0))
-        setNamed ytcsiBits "gt" (makeMethod "ytcsi.gt" (fun _ a -> let ns = if a.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize a[0]))) else "" in ensureYtcsiNs ns))
+        setNamed ytcsiBits "gt" (makeMethod "ytcsi.gt" (fun _ a -> let ns = if a.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize a[0]))) else "" in ensureYtcsiNs ns))
         setNamed ytcsiBits "now" ytcsiNowBits
         setNamed ytcsiBits "tick" (makeMethod "ytcsi.tick" (fun _ a ->
-            let label = if a.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize a[0]))) else ""
+            let label = if a.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize a[0]))) else ""
             let timeBits = if a.Length > 1 then normalize a[1] else Js.Runtime.ObjectDef.invokeMethod jit ytcsiNowBits ytcsiBits [||] |> normalize
-            let ns = if a.Length > 2 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize a[2]))) else ""
+            let ns = if a.Length > 2 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize a[2]))) else ""
             let tickBits = getNamed (ensureYtcsiNs ns) "tick"
             setNamed tickBits label timeBits
             int64 Js.Value.Tagged.jsUndefined))
@@ -5373,8 +4832,8 @@ let private installUtilityRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
         setNamed ytcsiBits "setStart" (getNamed ytcsiBits "tick")
         setNamed ytcsiBits "getReportedTime" (makeNoArgMethod "ytcsi.getReportedTime" (fun () -> int64 (Js.Value.Tagged.mkSmi 0)))
         setNamed ytcsiBits "info" (makeMethod "ytcsi.info" (fun _ a ->
-            let key = if a.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize a[0]))) else ""
-            let ns = if a.Length > 2 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize a[2]))) else ""
+            let key = if a.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize a[0]))) else ""
+            let ns = if a.Length > 2 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize a[2]))) else ""
             let infoBits = getNamed (ensureYtcsiNs ns) "info"
             if a.Length > 1 then
                 setNamed infoBits key (normalize a[1])
@@ -5383,7 +4842,7 @@ let private installUtilityRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
                 getNamed infoBits key))
         setNamed ytcsiBits "infoGel" (makeMethod "ytcsi.infoGel" (fun _ a ->
             let payload = if a.Length > 0 then normalize a[0] else int64 Js.Value.Tagged.jsUndefined
-            let ns = if a.Length > 1 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize a[1]))) else ""
+            let ns = if a.Length > 1 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize a[1]))) else ""
             let gelBits = getNamed (ensureYtcsiNs ns) "gel"
             let arrBits = getNamed gelBits "preLoggedGelInfos"
             arrayPush arrBits payload
@@ -5397,7 +4856,7 @@ let private installUtilityRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
                     if v.IsNull then "null"
                     elif v.IsUndefined then "undefined"
                     else
-                        try Js.Runtime.NetRuntime.valueToString v
+                        try Js.Runtime.LegacyManagedRuntime.valueToString v
                         with _ -> string v.Bits)
             String.concat " " parts
         let consoleCall _builtinName args =
@@ -5440,17 +4899,17 @@ let private installUtilityRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
 
 let private installParserRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
     try
-        let normalize bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+        let normalize bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
         let isUsable bits =
             let bits = normalize bits
             bits <> 0L
             && bits <> int64 Js.Value.Tagged.jsUndefined
             && bits <> int64 Js.Value.Tagged.jsNull
         let permanentStringBits (value: string) = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(value).Bits)
-        let winBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> normalize
-        let docBits = Js.Runtime.NetRuntime.getGlobalProperty "document" |> normalize
-        let getNamed target name = Js.Runtime.NetRuntime.getNamedProperty target name |> normalize
-        let setNamed target name valueBits = ignore (Js.Runtime.NetRuntime.setNamedPropertySafe target name valueBits)
+        let winBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window" |> normalize
+        let docBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "document" |> normalize
+        let getNamed target name = Js.Runtime.LegacyManagedRuntime.getNamedProperty target name |> normalize
+        let setNamed target name valueBits = ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe target name valueBits)
         let isFunctionBits bits =
             try Js.Value.Tagged.JsValue.FromBits(int32 (normalize bits)).IsFunction
             with _ -> false
@@ -5462,10 +4921,10 @@ let private installParserRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
                     let v = Js.Value.Tagged.JsValue.FromBits(int32 lenBits)
                     if v.IsSmi then v.ToSmi() elif v.IsInt32 then v.ToInt32() else 0
                 with _ -> 0
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe arrBits (string len) valueBits)
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe arrBits "length" (int64 (Js.Value.Tagged.mkSmi (len + 1))))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe arrBits (string len) valueBits)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe arrBits "length" (int64 (Js.Value.Tagged.mkSmi (len + 1))))
         let wrapNodeBits handle =
-            let wrapBits = Js.Runtime.NetRuntime.getGlobalProperty "bridgeWrapNode" |> normalize
+            let wrapBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "bridgeWrapNode" |> normalize
             if isFunctionBits wrapBits then
                 Js.Runtime.ObjectDef.invokeMethod jit wrapBits 0L [| int64 (Js.Value.Tagged.mkSmi handle) |] |> normalize
             else
@@ -5475,11 +4934,11 @@ let private installParserRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
             if isFunctionBits fnBits then Js.Runtime.ObjectDef.invokeMethod jit fnBits target args |> normalize
             else int64 Js.Value.Tagged.jsUndefined
         let setCtorPrototype ctorBits protoBits =
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe ctorBits "prototype" protoBits)
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe protoBits "constructor" ctorBits)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe ctorBits "prototype" protoBits)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe protoBits "constructor" ctorBits)
         let publishWindow name bits =
-            Js.Runtime.NetRuntime.setGlobal name bits
-            Js.Runtime.NetRuntime.setGlobalProperty name bits
+            Js.Runtime.LegacyManagedRuntime.setGlobal name bits
+            Js.Runtime.LegacyManagedRuntime.setGlobalProperty name bits
             if isUsable winBits then setNamed winBits name bits
         let domParserProtoBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
         let domParserCtorBits = Js.Runtime.ObjectDef.defineMethodValue jit "DOMParser" (fun _ _ -> int64 Js.Value.Tagged.jsUndefined) |> normalize
@@ -5487,7 +4946,7 @@ let private installParserRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
         ignore (Js.Runtime.ObjectDef.defineMethodProperty jit domParserProtoBits "parseFromString" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ args ->
             let html =
                 if args.Length > 0 then
-                    Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize args[0])))
+                    Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize args[0])))
                 else ""
             let rootHBits = parseHtmlToWrappedRoot html |> normalize
             let rootHandle =
@@ -5500,7 +4959,7 @@ let private installParserRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
                 let rootNodeBits = wrapNodeBits rootHandle
                 let parsedDocBits = int64 (Js.Compile.BridgeClass.createObject 16) |> normalize
                 let docProtoBits =
-                    let ctorBits = Js.Runtime.NetRuntime.getGlobalProperty "Document" |> normalize
+                    let ctorBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Document" |> normalize
                     if isUsable ctorBits then getNamed ctorBits "prototype" else int64 Js.Value.Tagged.jsUndefined
                 if isUsable docProtoBits then
                     Js.Compile.BridgeClass.setProto (int32 parsedDocBits) (int32 docProtoBits)
@@ -5531,7 +4990,7 @@ let private installParserRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
                 setNamed parsedDocBits "getElementById"
                     (Js.Runtime.ObjectDef.defineMethodValue jit "DOMParser.parsedDoc.getElementById" (fun _ a ->
                         if isUsable rootNodeBits then
-                            let id = if a.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize a[0]))) else ""
+                            let id = if a.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize a[0]))) else ""
                             invokeMethodIfPresent rootNodeBits "querySelector" [| permanentStringBits ("#" + id) |]
                         else int64 Js.Value.Tagged.jsNull))
                 setNamed parsedDocBits "getElementsByTagName" (forward1 "getElementsByTagName")
@@ -5560,36 +5019,36 @@ let private installParserRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
 
 let private installWasmRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
     try
-        let normalize bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+        let normalize bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
         let isUsable bits =
             let bits = normalize bits
             bits <> 0L
             && bits <> int64 Js.Value.Tagged.jsUndefined
             && bits <> int64 Js.Value.Tagged.jsNull
         let permanentStringBits (value: string) = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(value).Bits)
-        let winBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> normalize
-        let getNamed target name = Js.Runtime.NetRuntime.getNamedProperty target name |> normalize
-        let setNamed target name valueBits = ignore (Js.Runtime.NetRuntime.setNamedPropertySafe target name valueBits)
+        let winBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window" |> normalize
+        let getNamed target name = Js.Runtime.LegacyManagedRuntime.getNamedProperty target name |> normalize
+        let setNamed target name valueBits = ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe target name valueBits)
         let isFunctionBits bits =
             try Js.Value.Tagged.JsValue.FromBits(int32 (normalize bits)).IsFunction
             with _ -> false
         let invokeGlobal name args =
-            let fnBits = Js.Runtime.NetRuntime.getGlobalProperty name |> normalize
+            let fnBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty name |> normalize
             if isFunctionBits fnBits then
                 Js.Runtime.ObjectDef.invokeMethod jit fnBits 0L args |> normalize
             else
                 int64 Js.Value.Tagged.jsUndefined
         let setHiddenNamed target name valueBits =
-            let hiddenBits = Js.Runtime.NetRuntime.tryGetHiddenSlot target Js.Runtime.NetRuntime.HiddenSlot.HiddenObject
+            let hiddenBits = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot target Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject
             let actualHidden =
                 if isUsable hiddenBits then hiddenBits
                 else
                     let created = int64 (Js.Compile.BridgeClass.createObject 4) |> normalize
-                    Js.Runtime.NetRuntime.setHiddenSlot target Js.Runtime.NetRuntime.HiddenSlot.HiddenObject created
+                    Js.Runtime.LegacyManagedRuntime.setHiddenSlot target Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject created
                     created
             setNamed actualHidden name valueBits
         let getHiddenNamed target name =
-            let hiddenBits = Js.Runtime.NetRuntime.tryGetHiddenSlot target Js.Runtime.NetRuntime.HiddenSlot.HiddenObject
+            let hiddenBits = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot target Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject
             if isUsable hiddenBits then getNamed hiddenBits name else int64 Js.Value.Tagged.jsUndefined
         let createArrayBits () = Js.Runtime.ObjectDef.arrayValue [||] |> normalize
         let arrayPush arrBits valueBits =
@@ -5602,14 +5061,14 @@ let private installWasmRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
             setNamed arrBits (string len) valueBits
             setNamed arrBits "length" (int64 (Js.Value.Tagged.mkSmi (len + 1)))
         let promiseResolveBits valueBits =
-            let promiseBits = Js.Runtime.NetRuntime.getGlobalProperty "Promise" |> normalize
+            let promiseBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Promise" |> normalize
             let resolveBits = if isUsable promiseBits then getNamed promiseBits "resolve" else int64 Js.Value.Tagged.jsUndefined
             if isFunctionBits resolveBits then
                 Js.Runtime.ObjectDef.invokeMethod jit resolveBits promiseBits [| valueBits |] |> normalize
             else
                 valueBits
         let promiseRejectBits valueBits =
-            let promiseBits = Js.Runtime.NetRuntime.getGlobalProperty "Promise" |> normalize
+            let promiseBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Promise" |> normalize
             let rejectBits = if isUsable promiseBits then getNamed promiseBits "reject" else int64 Js.Value.Tagged.jsUndefined
             if isFunctionBits rejectBits then
                 Js.Runtime.ObjectDef.invokeMethod jit rejectBits promiseBits [| valueBits |] |> normalize
@@ -5681,8 +5140,8 @@ let private installWasmRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
             setNamed ctorBits "prototype" protoBits
             setNamed protoBits "constructor" ctorBits
         let publishWindow name bits =
-            Js.Runtime.NetRuntime.setGlobal name bits
-            Js.Runtime.NetRuntime.setGlobalProperty name bits
+            Js.Runtime.LegacyManagedRuntime.setGlobal name bits
+            Js.Runtime.LegacyManagedRuntime.setGlobalProperty name bits
             if isUsable winBits then setNamed winBits name bits
 
         let webAssemblyBits = int64 (Js.Compile.BridgeClass.createObject 16) |> normalize
@@ -5813,7 +5272,7 @@ let private installWasmRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
                         else 1
                     with _ ->
                         1
-                let arrayBufferCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "ArrayBuffer" |> normalize
+                let arrayBufferCtorBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "ArrayBuffer" |> normalize
                 let bufferBits =
                     if isFunctionBits arrayBufferCtorBits then
                         Js.Runtime.ObjectDef.invokeMethod jit arrayBufferCtorBits 0L [| int64 (Js.Value.Tagged.mkSmi (initial * 65536)) |]
@@ -5895,7 +5354,7 @@ let private installWasmRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
                 let urlBits = invokeGlobal "fetchUrlGet" [| fetchPromiseBits |]
                 let url =
                     if isUsable urlBits then
-                        Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 urlBits))
+                        Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 urlBits))
                     else
                         ""
                 if System.String.IsNullOrEmpty url then
@@ -5939,7 +5398,7 @@ let private installWasmRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
                 let urlBits = invokeGlobal "fetchUrlGet" [| fetchPromiseBits |]
                 let url =
                     if isUsable urlBits then
-                        Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 urlBits))
+                        Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 urlBits))
                     else
                         ""
                 if System.String.IsNullOrEmpty url then
@@ -5973,7 +5432,7 @@ let private installWasmRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
 
 let private installEncodingAndAbortRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
     try
-        let normalize bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+        let normalize bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
         let isUsable bits =
             let bits = normalize bits
             bits <> 0L
@@ -5982,12 +5441,12 @@ let private installEncodingAndAbortRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) 
         let domString = Js.Compile.Compile.domString
         let domInt = Js.Compile.Compile.domInt
         let domValueToString = Js.Compile.Compile.domValueToString
-        let winBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> normalize
+        let winBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window" |> normalize
         let functionProtoBits =
             Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.FunctionProtoAddr)
             |> normalize
         let invokeMethodIfPresent targetBits name (args: int64 array) =
-            let fnBits = Js.Runtime.NetRuntime.getNamedProperty targetBits name |> normalize
+            let fnBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty targetBits name |> normalize
             if isUsable fnBits then
                 Some (Js.Runtime.ObjectDef.invokeMethod jit fnBits targetBits args |> normalize)
             else
@@ -6001,31 +5460,31 @@ let private installEncodingAndAbortRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) 
             Js.Compile.BridgeClass.syncAllocPtr()
             arrBits
         let toUint8ArrayBits (bytes: byte array) =
-            let uint8CtorBits = Js.Runtime.NetRuntime.getGlobalProperty "Uint8Array" |> normalize
+            let uint8CtorBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Uint8Array" |> normalize
             let sourceBits = jsArrayFromBytes bytes
             match invokeMethodIfPresent uint8CtorBits "from" [| sourceBits |] with
             | Some bits -> bits
             | None -> sourceBits
         let arrayBytesFromInputBits inputBits =
-            let lenBits = Js.Runtime.NetRuntime.getNamedProperty inputBits "length" |> normalize
+            let lenBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty inputBits "length" |> normalize
             let lenJv = Js.Value.Tagged.JsValue.FromBits(int32 lenBits)
             let len = if lenJv.IsSmi then max 0 (lenJv.ToSmi()) else 0
             Array.init len (fun i ->
-                let itemBits = Js.Runtime.NetRuntime.getNamedProperty inputBits (string i) |> normalize
+                let itemBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty inputBits (string i) |> normalize
                 let itemJv = Js.Value.Tagged.JsValue.FromBits(int32 itemBits)
                 byte (if itemJv.IsSmi then itemJv.ToSmi() &&& 255 else 0))
         let setCtorPrototype ctorBits protoBits =
             if isUsable ctorBits && isUsable protoBits then
                 if isUsable functionProtoBits then
                     Js.Compile.BridgeClass.setProto (int32 ctorBits) (int32 functionProtoBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe ctorBits "prototype" protoBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe protoBits "constructor" ctorBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe ctorBits "prototype" protoBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe protoBits "constructor" ctorBits)
         let publishGlobal name bits =
             if isUsable bits then
-                Js.Runtime.NetRuntime.setGlobal name bits
-                Js.Runtime.NetRuntime.setGlobalProperty name bits
+                Js.Runtime.LegacyManagedRuntime.setGlobal name bits
+                Js.Runtime.LegacyManagedRuntime.setGlobalProperty name bits
                 if isUsable winBits then
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe winBits name bits)
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe winBits name bits)
         let defineCtorFromSource name source =
             let ctorBits = Js.Runtime.ObjectDef.defineMethodValueFromSource jit source |> normalize
             let protoBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
@@ -6034,13 +5493,13 @@ let private installEncodingAndAbortRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) 
             ctorBits, protoBits
         let _textEncoderCtorBits, _textEncoderProtoBits =
             defineCtorFromSource "TextEncoder" "(function TextEncoder() { this.encoding = 'utf-8'; })"
-        ignore (Js.Runtime.ObjectDef.defineMethodProperty jit (Js.Runtime.NetRuntime.getNamedProperty (Js.Runtime.NetRuntime.getGlobalProperty "TextEncoder" |> normalize) "prototype" |> normalize) "encode" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _thisBits args ->
+        ignore (Js.Runtime.ObjectDef.defineMethodProperty jit (Js.Runtime.LegacyManagedRuntime.getNamedProperty (Js.Runtime.LegacyManagedRuntime.getGlobalProperty "TextEncoder" |> normalize) "prototype" |> normalize) "encode" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _thisBits args ->
             let s =
                 if args.Length > 0 then domValueToString args[0]
                 else ""
             let bytes = System.Text.Encoding.UTF8.GetBytes(s)
             toUint8ArrayBits bytes))
-        ignore (Js.Runtime.ObjectDef.defineMethodPropertyFromSource jit (Js.Runtime.NetRuntime.getNamedProperty (Js.Runtime.NetRuntime.getGlobalProperty "TextEncoder" |> normalize) "prototype" |> normalize) "encodeInto" Js.Runtime.ObjectDef.PropertyFlags.method_ "(function(str, dest) { var enc = this.encode(str); dest.set(enc); return { read: ('' + str).length, written: enc.length }; })")
+        ignore (Js.Runtime.ObjectDef.defineMethodPropertyFromSource jit (Js.Runtime.LegacyManagedRuntime.getNamedProperty (Js.Runtime.LegacyManagedRuntime.getGlobalProperty "TextEncoder" |> normalize) "prototype" |> normalize) "encodeInto" Js.Runtime.ObjectDef.PropertyFlags.method_ "(function(str, dest) { var enc = this.encode(str); dest.set(enc); return { read: ('' + str).length, written: enc.length }; })")
 
         let _textDecoderCtorBits, textDecoderProtoBits =
             defineCtorFromSource "TextDecoder" "(function TextDecoder(_label, _options) { this.encoding = 'utf-8'; this.fatal = false; this.ignoreBOM = false; })"
@@ -6101,14 +5560,14 @@ let private installEncodingAndAbortRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) 
 
 let private installObserverRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
     try
-        let normalize bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+        let normalize bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
         let permanentStringBitsLocal (value: string) = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(value).Bits)
         let isUsable bits =
             let bits = normalize bits
             bits <> 0L
             && bits <> int64 Js.Value.Tagged.jsUndefined
             && bits <> int64 Js.Value.Tagged.jsNull
-        let winBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> normalize
+        let winBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window" |> normalize
         let functionProtoBits =
             Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.FunctionProtoAddr)
             |> normalize
@@ -6116,14 +5575,14 @@ let private installObserverRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
             if isUsable ctorBits && isUsable protoBits then
                 if isUsable functionProtoBits then
                     Js.Compile.BridgeClass.setProto (int32 ctorBits) (int32 functionProtoBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe ctorBits "prototype" protoBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe protoBits "constructor" ctorBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe ctorBits "prototype" protoBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe protoBits "constructor" ctorBits)
         let publishGlobal name bits =
             if isUsable bits then
-                Js.Runtime.NetRuntime.setGlobal name bits
-                Js.Runtime.NetRuntime.setGlobalProperty name bits
+                Js.Runtime.LegacyManagedRuntime.setGlobal name bits
+                Js.Runtime.LegacyManagedRuntime.setGlobalProperty name bits
                 if isUsable winBits then
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe winBits name bits)
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe winBits name bits)
         let defineCtorFromSource name source =
             let ctorBits = Js.Runtime.ObjectDef.defineMethodValueFromSource jit source |> normalize
             let protoBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
@@ -6132,32 +5591,32 @@ let private installObserverRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
             ctorBits, protoBits
         let ensureHiddenObjectBitsLocal targetBits =
             let existing =
-                Js.Runtime.NetRuntime.tryGetHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject
+                Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot targetBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject
                 |> normalize
             if isUsable existing then existing
             else
                 let created = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                Js.Runtime.NetRuntime.setHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject created
+                Js.Runtime.LegacyManagedRuntime.setHiddenSlot targetBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject created
                 created
         let getHiddenNamedPropertyLocal targetBits name =
-            let hiddenBits = Js.Runtime.NetRuntime.tryGetHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject |> normalize
-            if isUsable hiddenBits then Js.Runtime.NetRuntime.getNamedProperty hiddenBits name |> normalize
+            let hiddenBits = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot targetBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject |> normalize
+            if isUsable hiddenBits then Js.Runtime.LegacyManagedRuntime.getNamedProperty hiddenBits name |> normalize
             else int64 Js.Value.Tagged.jsUndefined
         let setHiddenNamedPropertyLocal targetBits name valueBits =
             let hiddenBits = ensureHiddenObjectBitsLocal targetBits
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits name valueBits)
-        let arrayCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "Array" |> normalize
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe hiddenBits name valueBits)
+        let arrayCtorBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Array" |> normalize
         let createArrayBits () =
             if isUsable arrayCtorBits then
                 Js.Runtime.ObjectDef.invokeMethod jit arrayCtorBits (int64 Js.Value.Tagged.jsUndefined) [||] |> normalize
             else int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
         let arrayLength arrBits =
-            let lenBits = Js.Runtime.NetRuntime.getNamedProperty arrBits "length" |> normalize
+            let lenBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty arrBits "length" |> normalize
             try let v = Js.Value.Tagged.JsValue.FromBits(int32 lenBits) in if v.IsInt32 then max 0 (v.ToInt32()) else 0 with _ -> 0
         let arrayPush arrBits valueBits =
             let len = arrayLength arrBits
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe arrBits (string len) valueBits)
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe arrBits "length" (int64 (Js.Value.Tagged.mkSmi (len + 1))))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe arrBits (string len) valueBits)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe arrBits "length" (int64 (Js.Value.Tagged.mkSmi (len + 1))))
         let arrayClone arrBits =
             let clonedBits = createArrayBits ()
             let len = arrayLength arrBits
@@ -6166,22 +5625,22 @@ let private installObserverRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
                 arrayPush clonedBits valueBits
             clonedBits
         let boolProperty targetBits name =
-            let bits = Js.Runtime.NetRuntime.getNamedProperty targetBits name |> normalize
+            let bits = Js.Runtime.LegacyManagedRuntime.getNamedProperty targetBits name |> normalize
             bits = int64 Js.Value.Tagged.jsTrue
         let makeMutationRecord typeName targetBits optsBits =
             let recordBits = int64 (Js.Compile.BridgeClass.createObject 10) |> normalize
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe recordBits "type" (permanentStringBitsLocal typeName))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe recordBits "target" targetBits)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe recordBits "type" (permanentStringBitsLocal typeName))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe recordBits "target" targetBits)
             let getOpt name fallback =
-                let bits = Js.Runtime.NetRuntime.getNamedProperty optsBits name |> normalize
+                let bits = Js.Runtime.LegacyManagedRuntime.getNamedProperty optsBits name |> normalize
                 if isUsable bits then bits else fallback
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe recordBits "addedNodes" (getOpt "added" (createArrayBits ())))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe recordBits "removedNodes" (getOpt "removed" (createArrayBits ())))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe recordBits "previousSibling" (getOpt "prevSib" (int64 Js.Value.Tagged.jsNull)))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe recordBits "nextSibling" (getOpt "nextSib" (int64 Js.Value.Tagged.jsNull)))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe recordBits "attributeName" (getOpt "attrName" (int64 Js.Value.Tagged.jsNull)))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe recordBits "attributeNamespace" (int64 Js.Value.Tagged.jsNull))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe recordBits "oldValue" (getOpt "oldVal" (int64 Js.Value.Tagged.jsNull)))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe recordBits "addedNodes" (getOpt "added" (createArrayBits ())))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe recordBits "removedNodes" (getOpt "removed" (createArrayBits ())))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe recordBits "previousSibling" (getOpt "prevSib" (int64 Js.Value.Tagged.jsNull)))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe recordBits "nextSibling" (getOpt "nextSib" (int64 Js.Value.Tagged.jsNull)))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe recordBits "attributeName" (getOpt "attrName" (int64 Js.Value.Tagged.jsNull)))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe recordBits "attributeNamespace" (int64 Js.Value.Tagged.jsNull))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe recordBits "oldValue" (getOpt "oldVal" (int64 Js.Value.Tagged.jsNull)))
             recordBits
 
         let mutationObserverCtorBits =
@@ -6196,20 +5655,20 @@ let private installObserverRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
         setCtorPrototype mutationObserverCtorBits mutationObserverProtoBits
         publishGlobal "MutationObserver" mutationObserverCtorBits
         let mutationObserverHiddenBits =
-            let existing = Js.Runtime.NetRuntime.tryGetHiddenSlot mutationObserverCtorBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject |> normalize
+            let existing = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot mutationObserverCtorBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject |> normalize
             if isUsable existing then existing
             else
                 let created = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                Js.Runtime.NetRuntime.setHiddenSlot mutationObserverCtorBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject created
+                Js.Runtime.LegacyManagedRuntime.setHiddenSlot mutationObserverCtorBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject created
                 created
-        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe mutationObserverHiddenBits "observers" (Js.Runtime.ObjectDef.arrayValue [||]))
-        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe mutationObserverHiddenBits "pending" (int64 Js.Value.Tagged.jsFalse))
+        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe mutationObserverHiddenBits "observers" (Js.Runtime.ObjectDef.arrayValue [||]))
+        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe mutationObserverHiddenBits "pending" (int64 Js.Value.Tagged.jsFalse))
         let mutationNotifyBits =
             Js.Runtime.ObjectDef.defineMethodValue jit "mutationObserverNotify" (fun _thisBits args ->
-                let typeName = if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize args.[0]))) else ""
+                let typeName = if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize args.[0]))) else ""
                 let targetBits = if args.Length > 1 then normalize args.[1] else int64 Js.Value.Tagged.jsUndefined
                 let optsBits = if args.Length > 2 then normalize args.[2] else int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                let observersBits = Js.Runtime.NetRuntime.getNamedProperty mutationObserverHiddenBits "observers" |> normalize
+                let observersBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty mutationObserverHiddenBits "observers" |> normalize
                 let observerCount = if isUsable observersBits then arrayLength observersBits else 0
                 if observerCount > 0 then
                     for i = 0 to observerCount - 1 do
@@ -6220,31 +5679,31 @@ let private installObserverRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
                             let observedCount = if isUsable observedBits then arrayLength observedBits else 0
                             for j = 0 to observedCount - 1 do
                                 let entryBits = Js.Runtime.Builtins.obj_get_by_val observedBits (int64 (Js.Value.Tagged.mkSmi j)) |> normalize
-                                let entryTargetBits = Js.Runtime.NetRuntime.getNamedProperty entryBits "target" |> normalize
-                                let optionsBits = Js.Runtime.NetRuntime.getNamedProperty entryBits "options" |> normalize
+                                let entryTargetBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty entryBits "target" |> normalize
+                                let optionsBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty entryBits "options" |> normalize
                                 let mutable matches = entryTargetBits = targetBits
                                 if not matches && boolProperty optionsBits "subtree" then
-                                    let mutable p = Js.Runtime.NetRuntime.getNamedProperty targetBits "parentNode" |> normalize
+                                    let mutable p = Js.Runtime.LegacyManagedRuntime.getNamedProperty targetBits "parentNode" |> normalize
                                     let mutable depth = 0
                                     while not matches && isUsable p && depth < 2048 do
                                         depth <- depth + 1
                                         if p = entryTargetBits then matches <- true
-                                        else p <- Js.Runtime.NetRuntime.getNamedProperty p "parentNode" |> normalize
+                                        else p <- Js.Runtime.LegacyManagedRuntime.getNamedProperty p "parentNode" |> normalize
                                 if matches && isUsable recordsBits then
                                     let shouldAdd =
                                         if typeName = "childList" then boolProperty optionsBits "childList"
                                         elif typeName = "attributes" then
                                             if boolProperty optionsBits "attributes" then
-                                                let filterBits = Js.Runtime.NetRuntime.getNamedProperty optionsBits "attributeFilter" |> normalize
+                                                let filterBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty optionsBits "attributeFilter" |> normalize
                                                 if isUsable filterBits then
-                                                    let attrName = Js.Runtime.NetRuntime.getNamedProperty optsBits "attrName" |> normalize
+                                                    let attrName = Js.Runtime.LegacyManagedRuntime.getNamedProperty optsBits "attrName" |> normalize
                                                     let filterLen = arrayLength filterBits
-                                                    let attrText = if isUsable attrName then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 attrName)) else ""
+                                                    let attrText = if isUsable attrName then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 attrName)) else ""
                                                     let mutable found = false
                                                     let mutable idx = 0
                                                     while idx < filterLen && not found do
                                                         let fBits = Js.Runtime.Builtins.obj_get_by_val filterBits (int64 (Js.Value.Tagged.mkSmi idx)) |> normalize
-                                                        let name = if isUsable fBits then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 fBits)) else ""
+                                                        let name = if isUsable fBits then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 fBits)) else ""
                                                         if name = attrText then found <- true
                                                         idx <- idx + 1
                                                     found
@@ -6271,7 +5730,7 @@ let private installObserverRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
                                     with _ -> ()
                 int64 Js.Value.Tagged.jsUndefined)
             |> normalize
-        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe mutationObserverHiddenBits "notify" mutationNotifyBits)
+        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe mutationObserverHiddenBits "notify" mutationNotifyBits)
         ignore (Js.Runtime.ObjectDef.defineMethodProperty jit mutationObserverProtoBits "observe" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits args ->
             let targetBits = if args.Length > 0 then normalize args.[0] else int64 Js.Value.Tagged.jsUndefined
             let optionsBits = if args.Length > 1 then normalize args.[1] else int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
@@ -6282,14 +5741,14 @@ let private installObserverRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
                     let len = arrayLength observedBits
                     for idx = 0 to len - 1 do
                         let entryBits = Js.Runtime.Builtins.obj_get_by_val observedBits (int64 (Js.Value.Tagged.mkSmi idx)) |> normalize
-                        let entryTargetBits = Js.Runtime.NetRuntime.getNamedProperty entryBits "target" |> normalize
+                        let entryTargetBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty entryBits "target" |> normalize
                         if entryTargetBits <> targetBits then arrayPush nextBits entryBits
                 let entryBits = int64 (Js.Compile.BridgeClass.createObject 4) |> normalize
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe entryBits "target" targetBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe entryBits "options" optionsBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe entryBits "target" targetBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe entryBits "options" optionsBits)
                 arrayPush nextBits entryBits
                 setHiddenNamedPropertyLocal thisBits "mutationObserverObserved" nextBits
-                let observersBits = Js.Runtime.NetRuntime.getNamedProperty mutationObserverHiddenBits "observers" |> normalize
+                let observersBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty mutationObserverHiddenBits "observers" |> normalize
                 let len = if isUsable observersBits then arrayLength observersBits else 0
                 let mutable present = false
                 let mutable idx = 0
@@ -6301,14 +5760,14 @@ let private installObserverRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
         ignore (Js.Runtime.ObjectDef.defineMethodProperty jit mutationObserverProtoBits "disconnect" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits _args ->
             setHiddenNamedPropertyLocal thisBits "mutationObserverObserved" (createArrayBits ())
             setHiddenNamedPropertyLocal thisBits "mutationObserverRecords" (createArrayBits ())
-            let observersBits = Js.Runtime.NetRuntime.getNamedProperty mutationObserverHiddenBits "observers" |> normalize
+            let observersBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty mutationObserverHiddenBits "observers" |> normalize
             if isUsable observersBits then
                 let nextBits = createArrayBits ()
                 let len = arrayLength observersBits
                 for idx = 0 to len - 1 do
                     let obsBits = Js.Runtime.Builtins.obj_get_by_val observersBits (int64 (Js.Value.Tagged.mkSmi idx)) |> normalize
                     if obsBits <> thisBits then arrayPush nextBits obsBits
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe mutationObserverHiddenBits "observers" nextBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe mutationObserverHiddenBits "observers" nextBits)
             int64 Js.Value.Tagged.jsUndefined))
         ignore (Js.Runtime.ObjectDef.defineMethodProperty jit mutationObserverProtoBits "takeRecords" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits _args ->
             let recordsBits = getHiddenNamedPropertyLocal thisBits "mutationObserverRecords"
@@ -6325,21 +5784,21 @@ let private installObserverRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
                 let optsBits = if args.Length > 1 then normalize args.[1] else int64 Js.Value.Tagged.jsUndefined
                 setHiddenNamedPropertyLocal thisBits "intersectionObserverCallback" callbackBits
                 setHiddenNamedPropertyLocal thisBits "intersectionObserverTargets" (createArrayBits ())
-                let rootBits = if isUsable optsBits then Js.Runtime.NetRuntime.getNamedProperty optsBits "root" |> normalize else int64 Js.Value.Tagged.jsNull
+                let rootBits = if isUsable optsBits then Js.Runtime.LegacyManagedRuntime.getNamedProperty optsBits "root" |> normalize else int64 Js.Value.Tagged.jsNull
                 let rootMarginBits =
                     if isUsable optsBits then
-                        let bits = Js.Runtime.NetRuntime.getNamedProperty optsBits "rootMargin" |> normalize
+                        let bits = Js.Runtime.LegacyManagedRuntime.getNamedProperty optsBits "rootMargin" |> normalize
                         if isUsable bits then bits else permanentStringBitsLocal "0px"
                     else permanentStringBitsLocal "0px"
                 let thresholdsBits =
                     if isUsable optsBits then
-                        let thresholdBits = Js.Runtime.NetRuntime.getNamedProperty optsBits "threshold" |> normalize
+                        let thresholdBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty optsBits "threshold" |> normalize
                         if isUsable thresholdBits then Js.Runtime.ObjectDef.arrayValue [| thresholdBits |] |> normalize
                         else Js.Runtime.ObjectDef.arrayValue [| int64 (Js.Value.Tagged.mkSmi 0) |] |> normalize
                     else Js.Runtime.ObjectDef.arrayValue [| int64 (Js.Value.Tagged.mkSmi 0) |] |> normalize
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "root" (if isUsable rootBits then rootBits else int64 Js.Value.Tagged.jsNull))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "rootMargin" rootMarginBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "thresholds" thresholdsBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "root" (if isUsable rootBits then rootBits else int64 Js.Value.Tagged.jsNull))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "rootMargin" rootMarginBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "thresholds" thresholdsBits)
                 int64 Js.Value.Tagged.jsUndefined)
             |> normalize
         let intersectionObserverProtoBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
@@ -6351,7 +5810,7 @@ let private installObserverRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
                 let targetsBits = getHiddenNamedPropertyLocal thisBits "intersectionObserverTargets"
                 if isUsable targetsBits then arrayPush targetsBits targetBits
                 let rectBits =
-                    let getRectBits = Js.Runtime.NetRuntime.getNamedProperty targetBits "getBoundingClientRect" |> normalize
+                    let getRectBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty targetBits "getBoundingClientRect" |> normalize
                     if isUsable getRectBits then
                         try Js.Runtime.ObjectDef.invokeMethod jit getRectBits targetBits [||] |> normalize
                         with _ -> int64 Js.Value.Tagged.jsUndefined
@@ -6359,17 +5818,17 @@ let private installObserverRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
                 let fallbackRectBits =
                     let o = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
                     for name in [| "top"; "left"; "right"; "bottom"; "width"; "height" |] do
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe o name (int64 (Js.Value.Tagged.mkSmi 0)))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe o name (int64 (Js.Value.Tagged.mkSmi 0)))
                     o
                 let rectBits = if isUsable rectBits then rectBits else fallbackRectBits
                 let entryBits = int64 (Js.Compile.BridgeClass.createObject 10) |> normalize
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe entryBits "target" targetBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe entryBits "isIntersecting" (int64 Js.Value.Tagged.jsTrue))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe entryBits "intersectionRatio" (Js.Compile.Compile.domFloat 1.0))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe entryBits "boundingClientRect" rectBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe entryBits "intersectionRect" rectBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe entryBits "rootBounds" (int64 Js.Value.Tagged.jsNull))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe entryBits "time" (int64 (Js.Value.Tagged.mkSmi 0)))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe entryBits "target" targetBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe entryBits "isIntersecting" (int64 Js.Value.Tagged.jsTrue))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe entryBits "intersectionRatio" (Js.Compile.Compile.domFloat 1.0))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe entryBits "boundingClientRect" rectBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe entryBits "intersectionRect" rectBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe entryBits "rootBounds" (int64 Js.Value.Tagged.jsNull))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe entryBits "time" (int64 (Js.Value.Tagged.mkSmi 0)))
                 let callbackBits = getHiddenNamedPropertyLocal thisBits "intersectionObserverCallback"
                 if isUsable callbackBits then
                     let entriesBits = Js.Runtime.ObjectDef.arrayValue [| entryBits |] |> normalize
@@ -6390,14 +5849,14 @@ let private installObserverRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
 
 let private installMessagingRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
     try
-        let normalize bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+        let normalize bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
         let permanentStringBitsLocal (value: string) = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(value).Bits)
         let isUsable bits =
             let bits = normalize bits
             bits <> 0L
             && bits <> int64 Js.Value.Tagged.jsUndefined
             && bits <> int64 Js.Value.Tagged.jsNull
-        let winBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> normalize
+        let winBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window" |> normalize
         let functionProtoBits =
             Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.FunctionProtoAddr)
             |> normalize
@@ -6405,14 +5864,14 @@ let private installMessagingRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit 
             if isUsable ctorBits && isUsable protoBits then
                 if isUsable functionProtoBits then
                     Js.Compile.BridgeClass.setProto (int32 ctorBits) (int32 functionProtoBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe ctorBits "prototype" protoBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe protoBits "constructor" ctorBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe ctorBits "prototype" protoBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe protoBits "constructor" ctorBits)
         let publishGlobal name bits =
             if isUsable bits then
-                Js.Runtime.NetRuntime.setGlobal name bits
-                Js.Runtime.NetRuntime.setGlobalProperty name bits
+                Js.Runtime.LegacyManagedRuntime.setGlobal name bits
+                Js.Runtime.LegacyManagedRuntime.setGlobalProperty name bits
                 if isUsable winBits then
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe winBits name bits)
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe winBits name bits)
         let defineCtorFromSource name source =
             let ctorBits = Js.Runtime.ObjectDef.defineMethodValueFromSource jit source |> normalize
             let protoBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
@@ -6420,19 +5879,19 @@ let private installMessagingRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit 
             publishGlobal name ctorBits
             ctorBits, protoBits
         let ensureHiddenObjectBitsLocal targetBits =
-            let existing = Js.Runtime.NetRuntime.tryGetHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject |> normalize
+            let existing = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot targetBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject |> normalize
             if isUsable existing then existing
             else
                 let created = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                Js.Runtime.NetRuntime.setHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject created
+                Js.Runtime.LegacyManagedRuntime.setHiddenSlot targetBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject created
                 created
         let arrayLength arrBits =
-            let lenBits = Js.Runtime.NetRuntime.getNamedProperty arrBits "length" |> normalize
+            let lenBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty arrBits "length" |> normalize
             try let v = Js.Value.Tagged.JsValue.FromBits(int32 lenBits) in if v.IsInt32 then max 0 (v.ToInt32()) else 0 with _ -> 0
         let arrayPush arrBits valueBits =
             let len = arrayLength arrBits
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe arrBits (string len) valueBits)
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe arrBits "length" (int64 (Js.Value.Tagged.mkSmi (len + 1))))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe arrBits (string len) valueBits)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe arrBits "length" (int64 (Js.Value.Tagged.mkSmi (len + 1))))
         let createArrayBits () = Js.Runtime.ObjectDef.arrayValue [||] |> normalize
 
         let _messageEventCtorBits, _messageEventProtoBits =
@@ -6441,28 +5900,28 @@ let private installMessagingRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit 
         let postMessageBits =
             Js.Runtime.ObjectDef.defineMethodValue jit "postMessage" (fun _thisBits args ->
                 let messageBits = if args.Length > 0 then normalize args.[0] else int64 Js.Value.Tagged.jsUndefined
-                let messageEventCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "MessageEvent" |> normalize
+                let messageEventCtorBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "MessageEvent" |> normalize
                 let initBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe initBits "data" messageBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe initBits "data" messageBits)
                 let originBits =
-                    let locationBits = Js.Runtime.NetRuntime.getNamedProperty winBits "location" |> normalize
+                    let locationBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty winBits "location" |> normalize
                     if isUsable locationBits then
-                        let bits = Js.Runtime.NetRuntime.getNamedProperty locationBits "origin" |> normalize
+                        let bits = Js.Runtime.LegacyManagedRuntime.getNamedProperty locationBits "origin" |> normalize
                         if isUsable bits then bits else permanentStringBitsLocal ""
                     else permanentStringBitsLocal ""
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe initBits "origin" originBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe initBits "source" winBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe initBits "origin" originBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe initBits "source" winBits)
                 let evBits = Js.Runtime.ObjectDef.invokeMethod jit messageEventCtorBits (int64 Js.Value.Tagged.jsUndefined) [| permanentStringBitsLocal "message"; initBits |] |> normalize
                 let winHiddenBits = ensureHiddenObjectBitsLocal winBits
                 let pendingBits =
-                    let bits = Js.Runtime.NetRuntime.getNamedProperty winHiddenBits "pmPending" |> normalize
+                    let bits = Js.Runtime.LegacyManagedRuntime.getNamedProperty winHiddenBits "pmPending" |> normalize
                     if isUsable bits then bits
-                    else let arrBits = createArrayBits () in ignore (Js.Runtime.NetRuntime.setNamedPropertySafe winHiddenBits "pmPending" arrBits); arrBits
+                    else let arrBits = createArrayBits () in ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe winHiddenBits "pmPending" arrBits); arrBits
                 arrayPush pendingBits evBits
                 int64 Js.Value.Tagged.jsUndefined)
             |> normalize
         if isUsable winBits then
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe winBits "postMessage" postMessageBits)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe winBits "postMessage" postMessageBits)
         publishGlobal "postMessage" postMessageBits
 
         Js.Compile.BridgeClass.syncAllocPtr()
@@ -6471,14 +5930,14 @@ let private installMessagingRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit 
 
 let private installPageBootstrapApiSurfaces (jit: Js.Asm.Jit.JitCompiler) : unit =
     try
-        let normalize bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+        let normalize bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
         let permanentStringBitsLocal (value: string) = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(value).Bits)
         let isUsable bits =
             let bits = normalize bits
             bits <> 0L
             && bits <> int64 Js.Value.Tagged.jsUndefined
             && bits <> int64 Js.Value.Tagged.jsNull
-        let winBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> normalize
+        let winBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window" |> normalize
         let functionProtoBits =
             Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.FunctionProtoAddr)
             |> normalize
@@ -6486,52 +5945,52 @@ let private installPageBootstrapApiSurfaces (jit: Js.Asm.Jit.JitCompiler) : unit
             if isUsable ctorBits && isUsable protoBits then
                 if isUsable functionProtoBits then
                     Js.Compile.BridgeClass.setProto (int32 ctorBits) (int32 functionProtoBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe ctorBits "prototype" protoBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe protoBits "constructor" ctorBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe ctorBits "prototype" protoBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe protoBits "constructor" ctorBits)
         let publishGlobal name bits =
             if isUsable bits then
-                Js.Runtime.NetRuntime.setGlobal name bits
-                Js.Runtime.NetRuntime.setGlobalProperty name bits
+                Js.Runtime.LegacyManagedRuntime.setGlobal name bits
+                Js.Runtime.LegacyManagedRuntime.setGlobalProperty name bits
                 if isUsable winBits then
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe winBits name bits)
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe winBits name bits)
         let ensureHiddenObjectBits targetBits =
-            let existing = Js.Runtime.NetRuntime.tryGetHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject |> normalize
+            let existing = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot targetBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject |> normalize
             if isUsable existing then existing
             else
                 let created = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                Js.Runtime.NetRuntime.setHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject created
+                Js.Runtime.LegacyManagedRuntime.setHiddenSlot targetBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject created
                 created
         let getHiddenNamedProperty targetBits name =
-            let hiddenBits = Js.Runtime.NetRuntime.tryGetHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject |> normalize
-            if isUsable hiddenBits then Js.Runtime.NetRuntime.getNamedProperty hiddenBits name |> normalize
+            let hiddenBits = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot targetBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject |> normalize
+            if isUsable hiddenBits then Js.Runtime.LegacyManagedRuntime.getNamedProperty hiddenBits name |> normalize
             else int64 Js.Value.Tagged.jsUndefined
         let setHiddenNamedProperty targetBits name valueBits =
             let hiddenBits = ensureHiddenObjectBits targetBits
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits name valueBits)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe hiddenBits name valueBits)
         let createArrayBits () = Js.Runtime.ObjectDef.arrayValue [||] |> normalize
         let arrayLength arrayBits =
-            let lenBits = Js.Runtime.NetRuntime.getNamedProperty arrayBits "length" |> normalize
+            let lenBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty arrayBits "length" |> normalize
             try let v = Js.Value.Tagged.JsValue.FromBits(int32 lenBits) in if v.IsInt32 then max 0 (v.ToInt32()) else 0 with _ -> 0
         let arrayPush arrBits valueBits =
             let len = arrayLength arrBits
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe arrBits (string len) valueBits)
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe arrBits "length" (int64 (Js.Value.Tagged.mkSmi (len + 1))))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe arrBits (string len) valueBits)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe arrBits "length" (int64 (Js.Value.Tagged.mkSmi (len + 1))))
         let listenerArrayBits targetBits eventType create =
             let hiddenBits = ensureHiddenObjectBits targetBits
             let listenerMapBits =
-                let existing = Js.Runtime.NetRuntime.getNamedProperty hiddenBits "eventListeners" |> normalize
+                let existing = Js.Runtime.LegacyManagedRuntime.getNamedProperty hiddenBits "eventListeners" |> normalize
                 if isUsable existing then existing
                 elif create then
                     let created = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits "eventListeners" created)
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe hiddenBits "eventListeners" created)
                     created
                 else int64 Js.Value.Tagged.jsUndefined
             if isUsable listenerMapBits then
-                let existing = Js.Runtime.NetRuntime.getNamedProperty listenerMapBits eventType |> normalize
+                let existing = Js.Runtime.LegacyManagedRuntime.getNamedProperty listenerMapBits eventType |> normalize
                 if isUsable existing then existing
                 elif create then
                     let created = createArrayBits ()
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe listenerMapBits eventType created)
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe listenerMapBits eventType created)
                     created
                 else int64 Js.Value.Tagged.jsUndefined
             else int64 Js.Value.Tagged.jsUndefined
@@ -6539,7 +5998,7 @@ let private installPageBootstrapApiSurfaces (jit: Js.Asm.Jit.JitCompiler) : unit
             let addBits =
                 Js.Runtime.ObjectDef.defineMethodValue jit "BootstrapEventTarget.addEventListener" (fun thisBits args ->
                     if args.Length >= 2 && isUsable args.[1] then
-                        let eventType = Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize args.[0])))
+                        let eventType = Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize args.[0])))
                         let arrBits = listenerArrayBits thisBits eventType true
                         if isUsable arrBits then arrayPush arrBits (normalize args.[1])
                     int64 Js.Value.Tagged.jsUndefined)
@@ -6547,32 +6006,46 @@ let private installPageBootstrapApiSurfaces (jit: Js.Asm.Jit.JitCompiler) : unit
                 Js.Runtime.ObjectDef.defineMethodValue jit "BootstrapEventTarget.dispatchEvent" (fun thisBits args ->
                     if args.Length = 0 || not (isUsable args.[0]) then int64 Js.Value.Tagged.jsTrue else
                     let evBits = normalize args.[0]
-                    let eventType = Js.Runtime.NetRuntime.getNamedProperty evBits "type" |> normalize |> fun bits -> Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 bits))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe evBits "target" (normalize thisBits))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe evBits "currentTarget" (normalize thisBits))
+                    let eventType = Js.Runtime.LegacyManagedRuntime.getNamedProperty evBits "type" |> normalize |> fun bits -> Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 bits))
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe evBits "target" (normalize thisBits))
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe evBits "currentTarget" (normalize thisBits))
                     let arrBits = listenerArrayBits thisBits eventType false
                     let len = if isUsable arrBits then arrayLength arrBits else 0
                     for idx = 0 to len - 1 do
-                        let listenerBits = Js.Runtime.NetRuntime.getNamedProperty arrBits (string idx) |> normalize
+                        let listenerBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty arrBits (string idx) |> normalize
                         if isUsable listenerBits then
                             try ignore (Js.Runtime.ObjectDef.invokeMethod jit listenerBits thisBits [| evBits |]) with _ -> ()
-                    let handlerBits = Js.Runtime.NetRuntime.getNamedProperty thisBits ("on" + eventType) |> normalize
+                    let handlerBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits ("on" + eventType) |> normalize
                     if isUsable handlerBits then
                         try ignore (Js.Runtime.ObjectDef.invokeMethod jit handlerBits thisBits [| evBits |]) with _ -> ()
                     int64 Js.Value.Tagged.jsTrue)
             let removeBits =
                 Js.Runtime.ObjectDef.defineMethodValue jit "BootstrapEventTarget.removeEventListener" (fun _thisBits _args ->
                     int64 Js.Value.Tagged.jsUndefined)
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe targetBits "addEventListener" addBits)
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe targetBits "removeEventListener" removeBits)
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe targetBits "dispatchEvent" dispatchBits)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe targetBits "addEventListener" addBits)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe targetBits "removeEventListener" removeBits)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe targetBits "dispatchEvent" dispatchBits)
         let makeEventBits eventType =
             let evBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe evBits "type" (permanentStringBitsLocal eventType))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe evBits "bubbles" (int64 Js.Value.Tagged.jsFalse))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe evBits "cancelable" (int64 Js.Value.Tagged.jsFalse))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe evBits "defaultPrevented" (int64 Js.Value.Tagged.jsFalse))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe evBits "type" (permanentStringBitsLocal eventType))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe evBits "bubbles" (int64 Js.Value.Tagged.jsFalse))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe evBits "cancelable" (int64 Js.Value.Tagged.jsFalse))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe evBits "defaultPrevented" (int64 Js.Value.Tagged.jsFalse))
             evBits
+        let smiOrIntDefault fallback bits =
+            try
+                let v = Js.Value.Tagged.JsValue.FromBits(int32 (normalize bits))
+                if v.IsSmi then v.ToSmi()
+                elif v.IsInt32 then v.ToInt32()
+                else fallback
+            with _ -> fallback
+        let invokeMediaHostMethod name args =
+            let hostBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "bridgeMediaHost" |> normalize
+            if isUsable hostBits then
+                let fnBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty hostBits name |> normalize
+                if isUsable fnBits then Js.Runtime.ObjectDef.invokeMethod jit fnBits hostBits args |> normalize
+                else int64 Js.Value.Tagged.jsUndefined
+            else int64 Js.Value.Tagged.jsUndefined
 
         let messageEventCtorBits =
             Js.Runtime.ObjectDef.defineMethodValue jit "MessageEvent" (fun thisBits args ->
@@ -6580,16 +6053,16 @@ let private installPageBootstrapApiSurfaces (jit: Js.Asm.Jit.JitCompiler) : unit
                 let initBits = if args.Length > 1 then normalize args.[1] else int64 Js.Value.Tagged.jsUndefined
                 let getInit name fallback =
                     if isUsable initBits then
-                        let bits = Js.Runtime.NetRuntime.getNamedProperty initBits name |> normalize
+                        let bits = Js.Runtime.LegacyManagedRuntime.getNamedProperty initBits name |> normalize
                         if isUsable bits then bits else fallback
                     else fallback
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "type" typeBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "data" (getInit "data" (int64 Js.Value.Tagged.jsNull)))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "origin" (getInit "origin" (permanentStringBitsLocal "")))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "source" (getInit "source" (int64 Js.Value.Tagged.jsNull)))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "bubbles" (int64 Js.Value.Tagged.jsFalse))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "cancelable" (int64 Js.Value.Tagged.jsFalse))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "defaultPrevented" (int64 Js.Value.Tagged.jsFalse))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "type" typeBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "data" (getInit "data" (int64 Js.Value.Tagged.jsNull)))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "origin" (getInit "origin" (permanentStringBitsLocal "")))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "source" (getInit "source" (int64 Js.Value.Tagged.jsNull)))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "bubbles" (int64 Js.Value.Tagged.jsFalse))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "cancelable" (int64 Js.Value.Tagged.jsFalse))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "defaultPrevented" (int64 Js.Value.Tagged.jsFalse))
                 int64 Js.Value.Tagged.jsUndefined)
             |> normalize
         let messageEventProtoBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
@@ -6602,21 +6075,21 @@ let private installPageBootstrapApiSurfaces (jit: Js.Asm.Jit.JitCompiler) : unit
                     let evBits = makeEventBits "message"
                     let messageBits = if args.Length > 0 then normalize args.[0] else int64 Js.Value.Tagged.jsUndefined
                     let originBits =
-                        let locationBits = Js.Runtime.NetRuntime.getNamedProperty winBits "location" |> normalize
+                        let locationBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty winBits "location" |> normalize
                         if isUsable locationBits then
-                            let bits = Js.Runtime.NetRuntime.getNamedProperty locationBits "origin" |> normalize
+                            let bits = Js.Runtime.LegacyManagedRuntime.getNamedProperty locationBits "origin" |> normalize
                             if isUsable bits then bits else permanentStringBitsLocal ""
                         else permanentStringBitsLocal ""
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe evBits "data" messageBits)
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe evBits "origin" originBits)
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe evBits "source" winBits)
-                    let dispatchBits = Js.Runtime.NetRuntime.getNamedProperty winBits "dispatchEvent" |> normalize
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe evBits "data" messageBits)
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe evBits "origin" originBits)
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe evBits "source" winBits)
+                    let dispatchBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty winBits "dispatchEvent" |> normalize
                     if isUsable dispatchBits then
                         try ignore (Js.Runtime.ObjectDef.invokeMethod jit dispatchBits winBits [| evBits |]) with _ -> ()
                 int64 Js.Value.Tagged.jsUndefined)
             |> normalize
         if isUsable winBits then
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe winBits "postMessage" postMessageBits)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe winBits "postMessage" postMessageBits)
         publishGlobal "postMessage" postMessageBits
 
         let mutable mediaSourceAddSourceBufferBits = int64 Js.Value.Tagged.jsUndefined
@@ -6628,14 +6101,15 @@ let private installPageBootstrapApiSurfaces (jit: Js.Asm.Jit.JitCompiler) : unit
 
         let mediaSourceCtorBits =
             Js.Runtime.ObjectDef.defineMethodValue jit "MediaSource" (fun thisBits _args ->
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "readyState" (permanentStringBitsLocal "closed"))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "duration" (Js.Compile.Compile.domFloat Double.NaN))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "sourceBuffers" (createArrayBits ()))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "activeSourceBuffers" (createArrayBits ()))
+                setHiddenNamedProperty thisBits "isMSE" (int64 Js.Value.Tagged.jsTrue)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "readyState" (permanentStringBitsLocal "closed"))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "duration" (Js.Compile.Compile.domFloat Double.NaN))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "sourceBuffers" (createArrayBits ()))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "activeSourceBuffers" (createArrayBits ()))
                 installEventMethods thisBits
-                if isUsable mediaSourceAddSourceBufferBits then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "addSourceBuffer" mediaSourceAddSourceBufferBits)
-                if isUsable mediaSourceRemoveSourceBufferBits then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "removeSourceBuffer" mediaSourceRemoveSourceBufferBits)
-                if isUsable mediaSourceEndOfStreamBits then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "endOfStream" mediaSourceEndOfStreamBits)
+                if isUsable mediaSourceAddSourceBufferBits then ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "addSourceBuffer" mediaSourceAddSourceBufferBits)
+                if isUsable mediaSourceRemoveSourceBufferBits then ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "removeSourceBuffer" mediaSourceRemoveSourceBufferBits)
+                if isUsable mediaSourceEndOfStreamBits then ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "endOfStream" mediaSourceEndOfStreamBits)
                 int64 Js.Value.Tagged.jsUndefined)
             |> normalize
         let mediaSourceProtoBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
@@ -6644,7 +6118,7 @@ let private installPageBootstrapApiSurfaces (jit: Js.Asm.Jit.JitCompiler) : unit
         ignore (Js.Runtime.ObjectDef.defineMethodProperty jit mediaSourceCtorBits "isTypeSupported" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ args ->
             let mimeType =
                 if args.Length > 0 then
-                    Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize args.[0])))
+                    Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize args.[0])))
                 else ""
             let m = mimeType.ToLowerInvariant()
             if m.Contains("video/mp4") || m.Contains("video/webm") || m.Contains("video/mp2t") || m.Contains("audio/") then
@@ -6655,70 +6129,100 @@ let private installPageBootstrapApiSurfaces (jit: Js.Asm.Jit.JitCompiler) : unit
         let sourceBufferCtorBits =
             Js.Runtime.ObjectDef.defineMethodValue jit "SourceBuffer" (fun thisBits _args ->
                 installEventMethods thisBits
-                if isUsable sourceBufferAppendBufferBits then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "appendBuffer" sourceBufferAppendBufferBits)
-                if isUsable sourceBufferRemoveBits then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "remove" sourceBufferRemoveBits)
-                if isUsable sourceBufferAbortBits then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "abort" sourceBufferAbortBits)
+                if isUsable sourceBufferAppendBufferBits then ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "appendBuffer" sourceBufferAppendBufferBits)
+                if isUsable sourceBufferRemoveBits then ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "remove" sourceBufferRemoveBits)
+                if isUsable sourceBufferAbortBits then ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "abort" sourceBufferAbortBits)
                 int64 Js.Value.Tagged.jsUndefined)
             |> normalize
         let sourceBufferProtoBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
         setCtorPrototype sourceBufferCtorBits sourceBufferProtoBits
         publishGlobal "SourceBuffer" sourceBufferCtorBits
-        mediaSourceAddSourceBufferBits <- Js.Runtime.ObjectDef.defineMethodValue jit "MediaSource.addSourceBuffer" (fun thisBits _args ->
+        mediaSourceAddSourceBufferBits <- Js.Runtime.ObjectDef.defineMethodValue jit "MediaSource.addSourceBuffer" (fun thisBits args ->
+            let mimeType =
+                if args.Length > 0 then
+                    Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize args.[0])))
+                else ""
+            let lowerMimeType = mimeType.ToLowerInvariant()
             let sbBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
             Js.Compile.BridgeClass.setProto (int32 sbBits) (int32 sourceBufferProtoBits)
             installEventMethods sbBits
-            if isUsable sourceBufferAppendBufferBits then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe sbBits "appendBuffer" sourceBufferAppendBufferBits)
-            if isUsable sourceBufferRemoveBits then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe sbBits "remove" sourceBufferRemoveBits)
-            if isUsable sourceBufferAbortBits then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe sbBits "abort" sourceBufferAbortBits)
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe sbBits "updating" (int64 Js.Value.Tagged.jsFalse))
+            setHiddenNamedProperty sbBits "mediaSource" thisBits
+            setHiddenNamedProperty sbBits "mediaType" (permanentStringBitsLocal lowerMimeType)
+            setHiddenNamedProperty sbBits "appendToVideoDecoder" (if lowerMimeType.StartsWith("video/") then int64 Js.Value.Tagged.jsTrue else int64 Js.Value.Tagged.jsFalse)
+            if isUsable sourceBufferAppendBufferBits then ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe sbBits "appendBuffer" sourceBufferAppendBufferBits)
+            if isUsable sourceBufferRemoveBits then ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe sbBits "remove" sourceBufferRemoveBits)
+            if isUsable sourceBufferAbortBits then ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe sbBits "abort" sourceBufferAbortBits)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe sbBits "updating" (int64 Js.Value.Tagged.jsFalse))
             let bufferedBits = int64 (Js.Compile.BridgeClass.createObject 4) |> normalize
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe bufferedBits "length" (int64 (Js.Value.Tagged.mkSmi 0)))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bufferedBits "length" (int64 (Js.Value.Tagged.mkSmi 0)))
             ignore (Js.Runtime.ObjectDef.defineMethodPropertyFromSource jit bufferedBits "start" Js.Runtime.ObjectDef.PropertyFlags.method_ "(function() { return 0; })")
             ignore (Js.Runtime.ObjectDef.defineMethodPropertyFromSource jit bufferedBits "end" Js.Runtime.ObjectDef.PropertyFlags.method_ "(function() { return 0; })")
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe sbBits "buffered" bufferedBits)
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe sbBits "timestampOffset" (int64 (Js.Value.Tagged.mkSmi 0)))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe sbBits "appendWindowStart" (int64 (Js.Value.Tagged.mkSmi 0)))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe sbBits "appendWindowEnd" (Js.Compile.Compile.domFloat Double.PositiveInfinity))
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe sbBits "mode" (permanentStringBitsLocal "segments"))
-            let sourceBuffersBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "sourceBuffers" |> normalize
-            let activeSourceBuffersBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "activeSourceBuffers" |> normalize
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe sbBits "buffered" bufferedBits)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe sbBits "timestampOffset" (int64 (Js.Value.Tagged.mkSmi 0)))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe sbBits "appendWindowStart" (int64 (Js.Value.Tagged.mkSmi 0)))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe sbBits "appendWindowEnd" (Js.Compile.Compile.domFloat Double.PositiveInfinity))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe sbBits "mode" (permanentStringBitsLocal "segments"))
+            let sourceBuffersBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "sourceBuffers" |> normalize
+            let activeSourceBuffersBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "activeSourceBuffers" |> normalize
             if isUsable sourceBuffersBits then arrayPush sourceBuffersBits sbBits
             if isUsable activeSourceBuffersBits then arrayPush activeSourceBuffersBits sbBits
             sbBits)
-        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe mediaSourceProtoBits "addSourceBuffer" mediaSourceAddSourceBufferBits)
+        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe mediaSourceProtoBits "addSourceBuffer" mediaSourceAddSourceBufferBits)
         mediaSourceRemoveSourceBufferBits <- Js.Runtime.ObjectDef.defineMethodValue jit "MediaSource.removeSourceBuffer" (fun thisBits args ->
             let sbBits = if args.Length > 0 then normalize args.[0] else int64 Js.Value.Tagged.jsUndefined
             let removeFromArray arrBits =
                 let nextBits = createArrayBits ()
                 let len = arrayLength arrBits
                 for idx = 0 to len - 1 do
-                    let entryBits = Js.Runtime.NetRuntime.getNamedProperty arrBits (string idx) |> normalize
+                    let entryBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty arrBits (string idx) |> normalize
                     if entryBits <> sbBits then arrayPush nextBits entryBits
                 nextBits
-            let sourceBuffersBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "sourceBuffers" |> normalize
-            let activeSourceBuffersBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "activeSourceBuffers" |> normalize
-            if isUsable sourceBuffersBits then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "sourceBuffers" (removeFromArray sourceBuffersBits))
-            if isUsable activeSourceBuffersBits then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "activeSourceBuffers" (removeFromArray activeSourceBuffersBits))
+            let sourceBuffersBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "sourceBuffers" |> normalize
+            let activeSourceBuffersBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "activeSourceBuffers" |> normalize
+            if isUsable sourceBuffersBits then ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "sourceBuffers" (removeFromArray sourceBuffersBits))
+            if isUsable activeSourceBuffersBits then ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "activeSourceBuffers" (removeFromArray activeSourceBuffersBits))
             int64 Js.Value.Tagged.jsUndefined)
-        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe mediaSourceProtoBits "removeSourceBuffer" mediaSourceRemoveSourceBufferBits)
+        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe mediaSourceProtoBits "removeSourceBuffer" mediaSourceRemoveSourceBufferBits)
         mediaSourceEndOfStreamBits <- Js.Runtime.ObjectDef.defineMethodValue jit "MediaSource.endOfStream" (fun thisBits _args ->
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "readyState" (permanentStringBitsLocal "ended"))
+            let mseId = max 0 (smiOrIntDefault 0 (getHiddenNamedProperty thisBits "mseId"))
+            if mseId > 0 then ignore (invokeMediaHostMethod "mseEnd" [| int64 (Js.Value.Tagged.mkSmi mseId) |])
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "readyState" (permanentStringBitsLocal "ended"))
             let evBits = makeEventBits "sourceended"
-            let dispatchBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "dispatchEvent" |> normalize
+            let dispatchBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "dispatchEvent" |> normalize
             if isUsable dispatchBits then ignore (Js.Runtime.ObjectDef.invokeMethod jit dispatchBits thisBits [| evBits |])
             int64 Js.Value.Tagged.jsUndefined)
-        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe mediaSourceProtoBits "endOfStream" mediaSourceEndOfStreamBits)
-        sourceBufferAppendBufferBits <- Js.Runtime.ObjectDef.defineMethodValue jit "SourceBuffer.appendBuffer" (fun thisBits _args ->
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "updating" (int64 Js.Value.Tagged.jsFalse))
+        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe mediaSourceProtoBits "endOfStream" mediaSourceEndOfStreamBits)
+        sourceBufferAppendBufferBits <- Js.Runtime.ObjectDef.defineMethodValue jit "SourceBuffer.appendBuffer" (fun thisBits args ->
+            let msBits = getHiddenNamedProperty thisBits "mediaSource"
+            let appendToVideoDecoder = getHiddenNamedProperty thisBits "appendToVideoDecoder" = int64 Js.Value.Tagged.jsTrue
+            let mseId = if appendToVideoDecoder && isUsable msBits then max 0 (smiOrIntDefault 0 (getHiddenNamedProperty msBits "mseId")) else 0
+            if mseId > 0 then
+                ignore (invokeMediaHostMethod "mseBegin" [| int64 (Js.Value.Tagged.mkSmi mseId) |])
+                if args.Length > 0 then
+                    let dataBits = normalize args.[0]
+                    let bufferBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty dataBits "buffer" |> normalize
+                    let byteLength = smiOrIntDefault 0 (Js.Runtime.LegacyManagedRuntime.getNamedProperty dataBits "byteLength") |> max 0
+                    let byteOffset = smiOrIntDefault 0 (Js.Runtime.LegacyManagedRuntime.getNamedProperty dataBits "byteOffset") |> max 0
+                    let bytesBits =
+                        if isUsable bufferBits then getHiddenNamedProperty bufferBits "arrayBufferBytes"
+                        else getHiddenNamedProperty dataBits "arrayBufferBytes"
+                    if isUsable bytesBits then
+                        let maxLen = if byteLength > 0 then byteLength else arrayLength bytesBits
+                        for idx = 0 to maxLen - 1 do
+                            let valueBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty bytesBits (string (byteOffset + idx)) |> normalize
+                            let value = smiOrIntDefault 0 valueBits
+                            ignore (invokeMediaHostMethod "msePush" [| int64 (Js.Value.Tagged.mkSmi (value &&& 255)) |])
+                ignore (invokeMediaHostMethod "mseFlush" [||])
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "updating" (int64 Js.Value.Tagged.jsFalse))
             let evBits = makeEventBits "updateend"
-            let dispatchBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "dispatchEvent" |> normalize
+            let dispatchBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "dispatchEvent" |> normalize
             if isUsable dispatchBits then ignore (Js.Runtime.ObjectDef.invokeMethod jit dispatchBits thisBits [| evBits |])
             int64 Js.Value.Tagged.jsUndefined)
-        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe sourceBufferProtoBits "appendBuffer" sourceBufferAppendBufferBits)
+        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe sourceBufferProtoBits "appendBuffer" sourceBufferAppendBufferBits)
         sourceBufferRemoveBits <- Js.Runtime.ObjectDef.defineMethodValueFromSource jit "(function(_start, _end) {})" |> normalize
         sourceBufferAbortBits <- Js.Runtime.ObjectDef.defineMethodValueFromSource jit "(function() { this.updating = false; })" |> normalize
-        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe sourceBufferProtoBits "remove" sourceBufferRemoveBits)
-        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe sourceBufferProtoBits "abort" sourceBufferAbortBits)
+        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe sourceBufferProtoBits "remove" sourceBufferRemoveBits)
+        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe sourceBufferProtoBits "abort" sourceBufferAbortBits)
 
 
         let mutable intersectionObserverObserveBits = int64 Js.Value.Tagged.jsUndefined
@@ -6730,26 +6234,26 @@ let private installPageBootstrapApiSurfaces (jit: Js.Asm.Jit.JitCompiler) : unit
                 let callbackBits = if args.Length > 0 then normalize args.[0] else int64 Js.Value.Tagged.jsUndefined
                 let optsBits = if args.Length > 1 then normalize args.[1] else int64 Js.Value.Tagged.jsUndefined
                 setHiddenNamedProperty thisBits "intersectionObserverCallback" callbackBits
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "callback" callbackBits)
-                let rootBits = if isUsable optsBits then Js.Runtime.NetRuntime.getNamedProperty optsBits "root" |> normalize else int64 Js.Value.Tagged.jsNull
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "callback" callbackBits)
+                let rootBits = if isUsable optsBits then Js.Runtime.LegacyManagedRuntime.getNamedProperty optsBits "root" |> normalize else int64 Js.Value.Tagged.jsNull
                 let rootMarginBits =
                     if isUsable optsBits then
-                        let bits = Js.Runtime.NetRuntime.getNamedProperty optsBits "rootMargin" |> normalize
+                        let bits = Js.Runtime.LegacyManagedRuntime.getNamedProperty optsBits "rootMargin" |> normalize
                         if isUsable bits then bits else permanentStringBitsLocal "0px"
                     else permanentStringBitsLocal "0px"
                 let thresholdsBits =
                     if isUsable optsBits then
-                        let thresholdBits = Js.Runtime.NetRuntime.getNamedProperty optsBits "threshold" |> normalize
+                        let thresholdBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty optsBits "threshold" |> normalize
                         if isUsable thresholdBits then Js.Runtime.ObjectDef.arrayValue [| thresholdBits |] |> normalize
                         else Js.Runtime.ObjectDef.arrayValue [| int64 (Js.Value.Tagged.mkSmi 0) |] |> normalize
                     else Js.Runtime.ObjectDef.arrayValue [| int64 (Js.Value.Tagged.mkSmi 0) |] |> normalize
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "root" (if isUsable rootBits then rootBits else int64 Js.Value.Tagged.jsNull))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "rootMargin" rootMarginBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "thresholds" thresholdsBits)
-                if isUsable intersectionObserverObserveBits then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "observe" intersectionObserverObserveBits)
-                if isUsable intersectionObserverUnobserveBits then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "unobserve" intersectionObserverUnobserveBits)
-                if isUsable intersectionObserverDisconnectBits then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "disconnect" intersectionObserverDisconnectBits)
-                if isUsable intersectionObserverTakeRecordsBits then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "takeRecords" intersectionObserverTakeRecordsBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "root" (if isUsable rootBits then rootBits else int64 Js.Value.Tagged.jsNull))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "rootMargin" rootMarginBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "thresholds" thresholdsBits)
+                if isUsable intersectionObserverObserveBits then ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "observe" intersectionObserverObserveBits)
+                if isUsable intersectionObserverUnobserveBits then ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "unobserve" intersectionObserverUnobserveBits)
+                if isUsable intersectionObserverDisconnectBits then ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "disconnect" intersectionObserverDisconnectBits)
+                if isUsable intersectionObserverTakeRecordsBits then ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "takeRecords" intersectionObserverTakeRecordsBits)
                 int64 Js.Value.Tagged.jsUndefined)
             |> normalize
         let intersectionObserverProtoBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
@@ -6759,7 +6263,7 @@ let private installPageBootstrapApiSurfaces (jit: Js.Asm.Jit.JitCompiler) : unit
             if args.Length > 0 && isUsable args.[0] then
                 let targetBits = normalize args.[0]
                 let rectBits =
-                    let getRectBits = Js.Runtime.NetRuntime.getNamedProperty targetBits "getBoundingClientRect" |> normalize
+                    let getRectBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty targetBits "getBoundingClientRect" |> normalize
                     if isUsable getRectBits then
                         try Js.Runtime.ObjectDef.invokeMethod jit getRectBits targetBits [||] |> normalize
                         with _ -> int64 Js.Value.Tagged.jsUndefined
@@ -6768,20 +6272,20 @@ let private installPageBootstrapApiSurfaces (jit: Js.Asm.Jit.JitCompiler) : unit
                     if isUsable rectBits then rectBits else
                     let o = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
                     for name in [| "top"; "left"; "right"; "bottom"; "width"; "height" |] do
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe o name (int64 (Js.Value.Tagged.mkSmi 0)))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe o name (int64 (Js.Value.Tagged.mkSmi 0)))
                     o
                 let entryBits = int64 (Js.Compile.BridgeClass.createObject 10) |> normalize
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe entryBits "target" targetBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe entryBits "isIntersecting" (int64 Js.Value.Tagged.jsTrue))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe entryBits "intersectionRatio" (Js.Compile.Compile.domFloat 1.0))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe entryBits "boundingClientRect" rectBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe entryBits "intersectionRect" rectBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe entryBits "rootBounds" (int64 Js.Value.Tagged.jsNull))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe entryBits "time" (int64 (Js.Value.Tagged.mkSmi 0)))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe entryBits "target" targetBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe entryBits "isIntersecting" (int64 Js.Value.Tagged.jsTrue))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe entryBits "intersectionRatio" (Js.Compile.Compile.domFloat 1.0))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe entryBits "boundingClientRect" rectBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe entryBits "intersectionRect" rectBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe entryBits "rootBounds" (int64 Js.Value.Tagged.jsNull))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe entryBits "time" (int64 (Js.Value.Tagged.mkSmi 0)))
                 let callbackBits =
                     let hiddenCallbackBits = getHiddenNamedProperty thisBits "intersectionObserverCallback"
                     if isUsable hiddenCallbackBits then hiddenCallbackBits
-                    else Js.Runtime.NetRuntime.getNamedProperty thisBits "callback" |> normalize
+                    else Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "callback" |> normalize
                 if isUsable callbackBits then
                     let entriesBits = Js.Runtime.ObjectDef.arrayValue [| entryBits |] |> normalize
                     try ignore (Js.Runtime.ObjectDef.invokeMethod jit callbackBits (int64 Js.Value.Tagged.jsUndefined) [| entriesBits; thisBits |]) with _ -> ()
@@ -6789,7 +6293,7 @@ let private installPageBootstrapApiSurfaces (jit: Js.Asm.Jit.JitCompiler) : unit
         intersectionObserverUnobserveBits <- Js.Runtime.ObjectDef.defineMethodPropertyFromSource jit intersectionObserverProtoBits "unobserve" Js.Runtime.ObjectDef.PropertyFlags.method_ "(function(_target) {})"
         intersectionObserverDisconnectBits <- (Js.Runtime.ObjectDef.defineMethodProperty jit intersectionObserverProtoBits "disconnect" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits _args ->
             setHiddenNamedProperty thisBits "intersectionObserverCallback" (int64 Js.Value.Tagged.jsNull)
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "callback" (int64 Js.Value.Tagged.jsNull))
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "callback" (int64 Js.Value.Tagged.jsNull))
             int64 Js.Value.Tagged.jsUndefined))
         intersectionObserverTakeRecordsBits <- (Js.Runtime.ObjectDef.defineMethodProperty jit intersectionObserverProtoBits "takeRecords" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _thisBits _args -> createArrayBits ()))
 
@@ -6822,244 +6326,85 @@ let private installPageBootstrapApiSurfaces (jit: Js.Asm.Jit.JitCompiler) : unit
 
 let private installWebSocketRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
     try
-        let normalize bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
-        let isUsable bits =
-            let bits = normalize bits
-            bits <> 0L
-            && bits <> int64 Js.Value.Tagged.jsUndefined
-            && bits <> int64 Js.Value.Tagged.jsNull
-        let winBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> normalize
-        let functionProtoBits =
-            Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.FunctionProtoAddr)
-            |> normalize
-        let setCtorPrototype ctorBits protoBits =
-            if isUsable ctorBits && isUsable protoBits then
-                if isUsable functionProtoBits then
-                    Js.Compile.BridgeClass.setProto (int32 ctorBits) (int32 functionProtoBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe ctorBits "prototype" protoBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe protoBits "constructor" ctorBits)
-        let publishGlobal name bits =
-            if isUsable bits then
-                Js.Runtime.NetRuntime.setGlobal name bits
-                Js.Runtime.NetRuntime.setGlobalProperty name bits
-                if isUsable winBits then
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe winBits name bits)
-        let toSmiOrZero bits =
-            let value = Js.Value.Tagged.JsValue.FromBits(int32 (normalize bits))
-            if value.IsSmi then value.ToSmi() else 0
-        let getHiddenObjectBits targetBits =
-            Js.Runtime.NetRuntime.tryGetHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject
-            |> normalize
-        let ensureHiddenObjectBits targetBits =
-            let existing = getHiddenObjectBits targetBits
-            if isUsable existing then existing
-            else
-                let createdBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                Js.Runtime.NetRuntime.setHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject createdBits
-                Js.Compile.BridgeClass.syncAllocPtr()
-                createdBits
-        let getHiddenNamedProperty targetBits name =
-            let hiddenBits = getHiddenObjectBits targetBits
-            if isUsable hiddenBits then
-                Js.Runtime.NetRuntime.getNamedProperty hiddenBits name |> normalize
-            else
-                int64 Js.Value.Tagged.jsUndefined
-        let setHiddenNamedProperty targetBits name valueBits =
-            let hiddenBits = ensureHiddenObjectBits targetBits
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits name valueBits)
-        let setPublicNamedProperty targetBits name valueBits =
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe targetBits name valueBits)
-        let permanentStringBits (value: string) = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(value).Bits)
-        let valueToStringBits bits =
-            Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize bits)))
-        let openWebSocketConnection (url: string) (protocols: string) =
-            let id = nextWsId
-            nextWsId <- nextWsId + 1
-            let cts = new System.Threading.CancellationTokenSource()
-            let ws = new System.Net.WebSockets.ClientWebSocket()
-            if protocols <> "" then
-                for p in protocols.Split(',') do
-                    let p = p.Trim()
-                    if p <> "" then
-                        ws.Options.AddSubProtocol(p)
-            let conn = { Socket = ws; Url = url; Protocols = ""; CancelSource = cts }
-            wsConnections.[id] <- conn
-            let wsId = id
-            System.Threading.Tasks.Task.Run(fun () ->
-                task {
-                    try
-                        let uri = System.Uri(url)
-                        do! ws.ConnectAsync(uri, cts.Token)
-                        conn.Protocols <- if ws.SubProtocol <> null then ws.SubProtocol else ""
-                        wsEvents.Enqueue((wsId, WsOpen))
-                        let buf = Array.zeroCreate<byte> 65536
-                        let seg = System.ArraySegment<byte>(buf)
-                        let sb = System.Text.StringBuilder()
-                        let mutable running = true
-                        while running && not cts.Token.IsCancellationRequested do
-                            try
-                                let! result = ws.ReceiveAsync(seg, cts.Token)
-                                if result.MessageType = System.Net.WebSockets.WebSocketMessageType.Close then
-                                    let code = if ws.CloseStatus.HasValue then int ws.CloseStatus.Value else 1000
-                                    let reason = if ws.CloseStatusDescription <> null then ws.CloseStatusDescription else ""
-                                    wsEvents.Enqueue((wsId, WsClose(code, reason)))
-                                    running <- false
-                                elif result.MessageType = System.Net.WebSockets.WebSocketMessageType.Text then
-                                    let chunk = System.Text.Encoding.UTF8.GetString(buf, 0, result.Count)
-                                    if result.EndOfMessage then
-                                        if sb.Length > 0 then
-                                            sb.Append(chunk) |> ignore
-                                            wsEvents.Enqueue((wsId, WsMessage(sb.ToString())))
-                                            sb.Clear() |> ignore
-                                        else
-                                            wsEvents.Enqueue((wsId, WsMessage(chunk)))
-                                    else
-                                        sb.Append(chunk) |> ignore
-                                elif result.MessageType = System.Net.WebSockets.WebSocketMessageType.Binary then
-                                    ()
-                            with
-                            | :? System.Threading.Tasks.TaskCanceledException -> running <- false
-                            | :? System.OperationCanceledException -> running <- false
-                            | ex ->
-                                wsEvents.Enqueue((wsId, WsError(ex.Message)))
-                                wsEvents.Enqueue((wsId, WsClose(1006, "")))
-                                running <- false
-                    with
-                    | :? System.Threading.Tasks.TaskCanceledException -> ()
-                    | :? System.OperationCanceledException -> ()
-                    | ex ->
-                        wsEvents.Enqueue((wsId, WsError(ex.Message)))
-                        wsEvents.Enqueue((wsId, WsClose(1006, "")))
-                } |> ignore) |> ignore
-            id
-        let priorWebSocketCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "WebSocket" |> normalize
-        let webSocketProtoBits =
-            if isUsable priorWebSocketCtorBits then
-                Js.Runtime.NetRuntime.getNamedProperty priorWebSocketCtorBits "prototype" |> normalize
-            else
-                int64 Js.Value.Tagged.jsUndefined
-        let eventTargetCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "EventTarget" |> normalize
-        let eventTargetProtoBits =
-            if isUsable eventTargetCtorBits then
-                Js.Runtime.NetRuntime.getNamedProperty eventTargetCtorBits "prototype" |> normalize
-            else
-                int64 Js.Value.Tagged.jsUndefined
-        if isUsable webSocketProtoBits then
-            if isUsable eventTargetProtoBits then
-                Js.Compile.BridgeClass.setProto (int32 webSocketProtoBits) (int32 eventTargetProtoBits)
-            let webSocketCtorBits =
-                Js.Runtime.ObjectDef.defineMethodValue jit "WebSocket" (fun thisBits args ->
-                    let urlBits =
-                        if args.Length > 0 then normalize args.[0]
-                        else permanentStringBits ""
-                    let urlStr = valueToStringBits urlBits
-                    let protocolStr =
-                        if args.Length > 1 then
-                            let protocolsBits = normalize args.[1]
-                            if protocolsBits = int64 Js.Value.Tagged.jsUndefined
-                               || protocolsBits = int64 Js.Value.Tagged.jsNull
-                               || protocolsBits = 0L then
-                                ""
-                            else
-                                let lengthBits = Js.Runtime.NetRuntime.getNamedProperty protocolsBits "length" |> normalize
-                                let lengthValue = Js.Value.Tagged.JsValue.FromBits(int32 lengthBits)
-                                if lengthValue.IsSmi then
-                                    let count = max 0 (lengthValue.ToSmi())
-                                    let parts =
-                                        [ for i in 0 .. count - 1 do
-                                            let partBits = Js.Runtime.NetRuntime.getNamedProperty protocolsBits (string i) |> normalize
-                                            if partBits <> int64 Js.Value.Tagged.jsUndefined
-                                               && partBits <> int64 Js.Value.Tagged.jsNull
-                                               && partBits <> 0L then
-                                                yield valueToStringBits partBits ]
-                                    System.String.Join(",", parts)
-                                else
-                                    valueToStringBits protocolsBits
-                        else
-                            ""
-                    let handle = openWebSocketConnection urlStr protocolStr
-                    setHiddenNamedProperty thisBits "wsHandle" (int64 (Js.Value.Tagged.mkSmi handle))
-                    setPublicNamedProperty thisBits "url" urlBits
-                    setPublicNamedProperty thisBits "readyState" (int64 (Js.Value.Tagged.mkSmi 0))
-                    setPublicNamedProperty thisBits "protocol" (permanentStringBits "")
-                    setPublicNamedProperty thisBits "extensions" (permanentStringBits "")
-                    setPublicNamedProperty thisBits "bufferedAmount" (int64 (Js.Value.Tagged.mkSmi 0))
-                    setPublicNamedProperty thisBits "binaryType" (permanentStringBits "blob")
-                    setPublicNamedProperty thisBits "onopen" (int64 Js.Value.Tagged.jsNull)
-                    setPublicNamedProperty thisBits "onmessage" (int64 Js.Value.Tagged.jsNull)
-                    setPublicNamedProperty thisBits "onclose" (int64 Js.Value.Tagged.jsNull)
-                    setPublicNamedProperty thisBits "onerror" (int64 Js.Value.Tagged.jsNull)
-                    let currentCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "WebSocket" |> normalize
-                    let ctorHiddenBits = ensureHiddenObjectBits currentCtorBits
-                    let registryBits =
-                        let bits = Js.Runtime.NetRuntime.getNamedProperty ctorHiddenBits "wsRegistry" |> normalize
-                        if isUsable bits then bits
-                        else
-                            let createdBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe ctorHiddenBits "wsRegistry" createdBits)
-                            createdBits
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe registryBits (string handle) thisBits)
-                    int64 Js.Value.Tagged.jsUndefined)
-                |> normalize
-            setCtorPrototype webSocketCtorBits webSocketProtoBits
-            publishGlobal "WebSocket" webSocketCtorBits
-            ignore (Js.Runtime.ObjectDef.defineMethodProperty jit webSocketProtoBits "send" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits args ->
-                let readyState = toSmiOrZero (Js.Runtime.NetRuntime.getNamedProperty thisBits "readyState")
-                if readyState = 1 then
-                    let handle = toSmiOrZero (getHiddenNamedProperty thisBits "wsHandle")
-                    if handle > 0 then
-                        match wsConnections.TryGetValue(handle) with
-                        | true, conn ->
-                            try
-                                let data =
-                                    if args.Length > 0 then
-                                        Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
-                                    else ""
-                                let bytes = System.Text.Encoding.UTF8.GetBytes(data)
-                                let seg = System.ArraySegment<byte>(bytes)
-                                conn.Socket.SendAsync(seg, System.Net.WebSockets.WebSocketMessageType.Text, true, conn.CancelSource.Token)
-                                    .GetAwaiter().GetResult()
-                            with _ -> ()
-                        | _ -> ()
-                int64 Js.Value.Tagged.jsUndefined))
-            ignore (Js.Runtime.ObjectDef.defineMethodProperty jit webSocketProtoBits "close" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits args ->
-                let readyState = toSmiOrZero (Js.Runtime.NetRuntime.getNamedProperty thisBits "readyState")
-                if readyState <> 2 && readyState <> 3 then
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "readyState" (int64 (Js.Value.Tagged.mkSmi 2)))
-                    let handle = toSmiOrZero (getHiddenNamedProperty thisBits "wsHandle")
-                    if handle > 0 then
-                        match wsConnections.TryGetValue(handle) with
-                        | true, conn ->
-                            let code =
-                                if args.Length > 0 then
-                                    let v = Js.Value.Tagged.JsValue.FromBits(int32 (normalize args[0]))
-                                    if v.IsSmi then v.ToSmi() else 1000
-                                else 1000
-                            System.Threading.Tasks.Task.Run(fun () ->
-                                task {
-                                    try
-                                        let statusCode = enum<System.Net.WebSockets.WebSocketCloseStatus>(code)
-                                        do! conn.Socket.CloseAsync(statusCode, "", conn.CancelSource.Token)
-                                    with _ -> ()
-                                } |> ignore) |> ignore
-                        | _ -> ()
-                int64 Js.Value.Tagged.jsUndefined))
-            Js.Compile.BridgeClass.syncAllocPtr()
-    with _ ->
-        ()
+        registerSharedBufferPrimitiveBuiltins jit
+        Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_ws_begin"
+            (Js.Compile.Compile.DomUnaryDelegate(fun wsId ->
+                int64 (wsBeginFromPrimitives (int wsId))))
+        Js.Compile.Compile.registerManagedPrimitiveSmiArgUnitBuiltin2 jit "browser_ws_url_code_unit"
+            (Js.Compile.Compile.DomBinaryDelegate(fun wsId codeUnit ->
+                appendWsConnectCodeUnit (fun pending -> pending.Url) (int wsId) (int codeUnit)
+                0L))
+        Js.Compile.Compile.registerManagedPrimitiveSmiArgUnitBuiltin2 jit "browser_ws_protocol_code_unit"
+            (Js.Compile.Compile.DomBinaryDelegate(fun wsId codeUnit ->
+                appendWsConnectCodeUnit (fun pending -> pending.Protocols) (int wsId) (int codeUnit)
+                0L))
+        Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_ws_connect"
+            (Js.Compile.Compile.DomUnaryDelegate(fun wsId ->
+                int64 (startWebSocketConnectionFromPrimitives (int wsId))))
+        Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_ws_send_begin"
+            (Js.Compile.Compile.DomBinaryDelegate(fun wsId opcode ->
+                int64 (wsSendBeginFromPrimitives (int wsId) (int opcode))))
+        Js.Compile.Compile.registerManagedPrimitiveSmiArgUnitBuiltin2 jit "browser_ws_send_code_unit"
+            (Js.Compile.Compile.DomBinaryDelegate(fun wsId codeUnit ->
+                appendWsSendCodeUnit (int wsId) (int codeUnit)
+                0L))
+        Js.Compile.Compile.registerManagedPrimitiveSmiArgUnitBuiltin2 jit "browser_ws_send_byte"
+            (Js.Compile.Compile.DomBinaryDelegate(fun wsId value ->
+                appendWsSendByte (int wsId) (int value)
+                0L))
+        Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_ws_send_commit"
+            (Js.Compile.Compile.DomUnaryDelegate(fun wsId ->
+                int64 (wsSendCommitFromPrimitives (int wsId))))
+        Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_ws_close"
+            (Js.Compile.Compile.DomBinaryDelegate(fun wsId code ->
+                int64 (wsCloseFromPrimitives (int wsId) (int code))))
+        installCoreQuoteLangRuntimeGlobals jit
+        installWebSocketQuoteLangRuntimeGlobals jit
+    with ex ->
+        if System.Environment.GetEnvironmentVariable("JS_TRACE_BOOTSTRAP_API") = "1" then
+            eprintfn "[websocket-surface] install failed: %s" ex.Message
+
+let private reinstallBrowserNetworkQuoteLangGlobals (jit: Js.Asm.Jit.JitCompiler) : unit =
+    try
+        installCoreQuoteLangRuntimeGlobals jit
+        installFetchQuoteLangRuntimeGlobals jit
+        installWebSocketQuoteLangRuntimeGlobals jit
+        Js.Compile.BaselineV4.invalidateAllICSlots()
+    with ex ->
+        if System.Environment.GetEnvironmentVariable("JS_TRACE_BOOTSTRAP_API") = "1" then
+            eprintfn "[browser-network-quotelang] reinstall failed: %s" ex.Message
 
 // ============================================================================
 // Fetch async (fetch() with background HTTP)
 // ============================================================================
 
+let private installTestReportRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
+    try
+        if not testReportRuntimeBuiltinsRegistered then
+            Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_test_report_begin"
+                (Js.Compile.Compile.DomUnaryDelegate(fun id ->
+                    int64 (testReportBeginFromPrimitives (int id))))
+            Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_test_report_code_unit"
+                (Js.Compile.Compile.DomBinaryDelegate(fun id codeUnit ->
+                    appendTestReportCodeUnit (int id) (int codeUnit)
+                    1L))
+            Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_test_report_commit"
+                (Js.Compile.Compile.DomBinaryDelegate(fun id passed ->
+                    int64 (testReportCommitFromPrimitives (int id) (int passed))))
+            testReportRuntimeBuiltinsRegistered <- true
+        installTestReportQuoteLangRuntimeGlobals jit
+    with ex ->
+        if System.Environment.GetEnvironmentVariable("JS_TRACE_TEST_REPORT_SURFACE") = "1" then
+            eprintfn "[test-report-surface] install failed: %s" ex.Message
+
 
 let resetFetches () =
     for result in completedFetches do
-        releaseBodySegments result.BodySegments
-    releaseAllResponseBodyBuffers ()
+        releaseFetchResultBuffer result
     fetchTasks.Clear()
     completedFetches.Clear()
     announcedFetchResponses.Clear()
+    pendingFetchMessages.Clear()
     totalFetchesStarted <- 0
     totalFetchesCompleted <- 0
 
@@ -7076,7 +6421,7 @@ let checkCompletedFetches () : bool =
         fetchTasks.Remove(id) |> ignore
         if task.IsFaulted then
             let message = if isNull task.Exception.InnerException then task.Exception.Message else task.Exception.InnerException.Message
-            completedFetches.Enqueue({ Id = id; Status = 0; BodySegments = []; ContentType = None; Error = message })
+            completedFetches.Enqueue({ Id = id; Status = 0; BodyChainId = 0; ContentType = None; Error = message })
         else
             completedFetches.Enqueue(task.Result)
         totalFetchesCompleted <- totalFetchesCompleted + 1
@@ -7085,43 +6430,9 @@ let checkCompletedFetches () : bool =
 let hasPendingFetches () = fetchTasks.Count > 0 || completedFetches.Count > 0
 
 let resetTimers () =
-    for kv in timerCallbacks |> Seq.toList do
-        Js.Runtime.NetRuntime.releasePersistentRoot kv.Value
-    for kv in timerCallbackArgs |> Seq.toList do
-        for argRoot in kv.Value do Js.Runtime.NetRuntime.releasePersistentRoot argRoot
-    timerEntries.Clear()
-    timerCallbacks.Clear()
-    timerCallbackArgs.Clear()
-    timerRafIds.Clear()
-    timerIdleIds.Clear()
-    totalTimersScheduled <- 0
-    totalTimersFired <- 0
-
-/// Sweep ready timers into ring.
-let sweepTimersToRing () : bool =
-    match currentRegion with
-    | None -> false
-    | Some region ->
-        if timerEntries.Count = 0 then false
-        else
-            let now = System.DateTime.UtcNow
-            let ready =
-                timerEntries
-                |> Seq.choose (fun kv -> if kv.Value.Expiry <= now then Some (kv.Key, kv.Value) else None)
-                |> Seq.sortBy fst
-                |> Seq.toList
-            if List.isEmpty ready then false
-            else
-                let mutable wrote = false
-                for (timerId, entry) in ready do
-                    if Browser.NativeBridge.sendTimerFired region timerId (float (System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds())) then
-                        wrote <- true
-                        totalTimersFired <- totalTimersFired + 1
-                        if entry.IsInterval then
-                            timerEntries.[timerId] <- { entry with Expiry = now.AddMilliseconds(float entry.DelayMs) }
-                        else
-                            timerEntries.Remove(timerId) |> ignore
-                wrote
+    lock hostTimerLock (fun () -> hostTimerDeadlines.Clear())
+    armManagedTimerWake()
+    wakeHostWait()
 
 /// Sweep completed fetches into ring. Moves from tasks→completedFetches, then writes IDs to ring.
 let sweepFetchesToRing () : bool =
@@ -7132,43 +6443,58 @@ let sweepFetchesToRing () : bool =
     checkCompletedFetches () |> ignore
     if completedFetches.Count = 0 then false
     else
-        // Write one FetchResponse ring event per completed fetch.
-        // The body stays in completedFetches for $bc_fetch_status/$bc_fetch_body builtins.
+        // Write one FetchResponse ring event per completed fetch. Response body
+        // ownership is transferred as an immutable buffer-chain handle when the
+        // event is dispatched into the JIT runtime.
         let mutable wrote = false
         for result in completedFetches |> Seq.toList do
-            if announcedFetchResponses.Add(result.Id) then
-                Browser.NativeBridge.sendFetchResponse
-                    region
-                    result.Id
-                    result.Status
-                    0
-                    (result.ContentType |> Option.defaultValue "")
-                    result.Error
-                |> ignore
-                wrote <- true
+            if not (announcedFetchResponses.Contains(result.Id)) then
+                let sent =
+                    Browser.NativeBridge.sendFetchResponse
+                        region
+                        result.Id
+                        result.Status
+                        result.BodyChainId
+                        (result.ContentType |> Option.defaultValue "")
+                        result.Error
+                if sent then
+                    announcedFetchResponses.Add(result.Id) |> ignore
+                    wrote <- true
         wrote
 
 /// Sweep pending WS events into ring. Returns true if any written.
-/// Each ring message corresponds to one wsEvents queue entry, consumed in order by JS builtins.
+/// Each ring message owns the event metadata; payload buffers are released after JS dispatch.
 let sweepWsEventsToRing () : bool =
     match currentRegion with
     | None -> false
     | Some region ->
-    if wsEvents.IsEmpty then false
-    else
-        let mutable count = 0
-        // Write one ring event per queue entry. The data stays in wsEvents queue,
-        // consumed by $bc_ws_event_data() during runtime event draining.
-        for (handle, kind) in wsEvents.ToArray() do
-            let subType =
-                match kind with
-                | WsOpen -> 1uy
-                | WsMessage _ -> 2uy
-                | WsClose _ -> 3uy
-                | WsError _ -> 4uy
-            Browser.NativeBridge.sendWsEvent region handle subType |> ignore
-            count <- count + 1
-        count > 0
+        if wsEvents.IsEmpty then false
+        else
+            let mutable wrote = false
+            let mutable keepWriting = true
+            while keepWriting do
+                match wsEvents.TryPeek() with
+                | false, _ -> keepWriting <- false
+                | true, (handle, kind) ->
+                    let subType =
+                        match kind with
+                        | WsOpen _ -> 1uy
+                        | WsMessage _ -> 2uy
+                        | WsClose _ -> 3uy
+                        | WsError _ -> 4uy
+                    let opcode, code, chainId =
+                        match kind with
+                        | WsOpen protocolChainId -> 0, 0, protocolChainId
+                        | WsMessage (opcode, payloadChainId) -> opcode, 0, payloadChainId
+                        | WsClose (code, reasonChainId) -> 0, code, reasonChainId
+                        | WsError messageChainId -> 0, 0, messageChainId
+                    if Browser.NativeBridge.sendWsEvent region handle subType opcode code chainId then
+                        let mutable dequeued = Unchecked.defaultof<int * WsEventKind>
+                        wsEvents.TryDequeue(&dequeued) |> ignore
+                        wrote <- true
+                    else
+                        keepWriting <- false
+            wrote
 
 // ============================================================================
 // WebAssembly runtime state
@@ -7188,8 +6514,12 @@ let resetWebSockets () =
     for kv in wsConnections do
         try kv.Value.CancelSource.Cancel() with _ -> ()
         try kv.Value.Socket.Dispose() with _ -> ()
+    for _, kind in wsEvents.ToArray() do
+        releaseWsEventBuffers kind
     wsConnections.Clear()
     wsEvents <- System.Collections.Concurrent.ConcurrentQueue<int * WsEventKind>()
+    pendingWsConnects.Clear()
+    pendingWsSends.Clear()
     nextWsId <- 1
 
 let hasPendingWebSocketEvents () = not wsEvents.IsEmpty
@@ -7200,23 +6530,23 @@ let hasPendingWebSocketEvents () = not wsEvents.IsEmpty
 
 /// Sweep all async completions into the Browser→JS ring buffer.
 let sweepAsyncToRing () : bool =
-    let t = sweepTimersToRing ()
+    // Timers are owned by the JS runtime loop. The host only waits; it does not
+    // send timer-fired messages or invoke timer callbacks.
+    let t = false
     let f = sweepFetchesToRing ()
     let w = sweepWsEventsToRing ()
     t || f || w
 
 /// Check if there is any pending async work that might produce events.
 let hasPendingWork () : bool =
-    timerEntries.Count > 0
+    timerEntryCount() > 0
     || fetchTasks.Count > 0
     || completedFetches.Count > 0
     || not wsEvents.IsEmpty
 
 let pendingWorkSummary () : string =
-    sprintf "timers=%d/%d/%d fetch=%d/%d/%d/%d wsEvents=%b"
-        timerEntries.Count
-        totalTimersScheduled
-        totalTimersFired
+    sprintf "timers=%d fetch=%d/%d/%d/%d wsEvents=%b"
+        (timerEntryCount())
         fetchTasks.Count
         completedFetches.Count
         totalFetchesStarted
@@ -7243,7 +6573,7 @@ let private performBridgeMicrotaskCheckpoint maxIterations =
                 bridgeMicrotaskCheckpointRequested <- false
                 let drained = Js.Compile.Compile.performMicrotaskCheckpointBounded (maxIterations - total)
                 total <- total + drained
-                keepGoing <- bridgeMicrotaskCheckpointRequested && drained > 0
+                keepGoing <- drained > 0 || bridgeMicrotaskCheckpointRequested
         finally
             bridgeMicrotaskCheckpointActive <- false
             bridgeMicrotaskCheckpointRequested <- false
@@ -7252,106 +6582,22 @@ let private performBridgeMicrotaskCheckpoint maxIterations =
 let runTick () =
     try
         drainBrowserEventsImpl()
+        runRuntimeEventLoopImpl 5
         performBridgeMicrotaskCheckpoint 1000
-    with _ -> ()
+    with ex ->
+        if System.Environment.GetEnvironmentVariable("JS_BRIDGE_TRACE_TICK_ERRORS") = "1" then
+            eprintfn "[js-bridge] runTick error: %s" ex.Message
 
 let private hiddenArrayPendingCount (name: string) =
-    try
-        let normalize bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
-        let windowBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> normalize
-        if windowBits = int64 Js.Value.Tagged.jsUndefined || windowBits = int64 Js.Value.Tagged.jsNull || windowBits = 0L then
-            0
-        else
-            let hiddenBits = Js.Runtime.NetRuntime.tryGetHiddenSlot windowBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject |> normalize
-            if hiddenBits = int64 Js.Value.Tagged.jsUndefined || hiddenBits = int64 Js.Value.Tagged.jsNull || hiddenBits = 0L then
-                0
-            else
-                let pendingBits = Js.Runtime.NetRuntime.getNamedProperty hiddenBits name |> normalize
-                if pendingBits = int64 Js.Value.Tagged.jsUndefined || pendingBits = int64 Js.Value.Tagged.jsNull || pendingBits = 0L then
-                    0
-                else
-                    let lenBits = Js.Runtime.NetRuntime.getNamedProperty pendingBits "length" |> normalize
-                    let lenValue = Js.Value.Tagged.JsValue.FromBits(int32 lenBits)
-                    if lenValue.IsSmi then lenValue.ToSmi() else 0
-    with _ -> 0
+    // Event-loop quiescence checks must not inspect JS heap arrays or tagged
+    // values. IDB/postMessage delivery needs a JS-owned drain path before these
+    // queues can participate in host-side pending-work accounting again.
+    ignore name
+    0
 
 let private registerRingEventBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
     ringBuiltinsRegistered <- true
-    let undefBits = int64 Js.Value.Tagged.jsUndefined
-    let nullBits = int64 Js.Value.Tagged.jsNull
-    let trueBits = int64 Js.Value.Tagged.jsTrue
-    let falseBits = int64 Js.Value.Tagged.jsFalse
-    let normalize bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
-    let permanentStringBits (s: string) =
-        int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(s).Bits)
-    let boolBits value = if value then trueBits else falseBits
-    let isUsableBits bits =
-        let bits = normalize bits
-        bits <> 0L && bits <> undefBits && bits <> nullBits
-    let isObjectLikeBits bits =
-        let bits = normalize bits
-        if not (isUsableBits bits) then false
-        else
-            try
-                let value = Js.Value.Tagged.JsValue.FromBits(int32 bits)
-                value.IsObject || value.IsArray || value.IsFunction
-            with _ -> false
-    let toIntOrZero bits =
-        let value = Js.Value.Tagged.JsValue.FromBits(int32 (normalize bits))
-        if value.IsSmi then value.ToSmi()
-        elif value.IsInt32 then value.ToInt32()
-        elif value.IsNumber then int value.AsDouble
-        elif value.Bits = Js.Value.Tagged.jsTrue then 1
-        else 0
-    let toStringValue bits =
-        Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize bits)))
-    let setNamedBits targetBits name valueBits =
-        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe targetBits name valueBits)
-    let createInitBits capacity =
-        int64 (Js.Compile.BridgeClass.createObject capacity) |> normalize
-    let invokeGlobalFunction name thisBits args =
-        let fnBits = Js.Runtime.NetRuntime.getGlobalProperty name |> normalize
-        if isUsableBits fnBits then
-            try
-                let fnValue = Js.Value.Tagged.JsValue.FromBits(int32 fnBits)
-                if fnValue.IsFunction then
-                    Js.Runtime.ObjectDef.invokeMethod jit fnBits thisBits args |> normalize
-                else undefBits
-            with _ -> undefBits
-        else undefBits
-    let constructEventBits ctorName eventType initBits =
-        let ctorBits = Js.Runtime.NetRuntime.getGlobalProperty ctorName |> normalize
-        if isUsableBits ctorBits then
-            try
-                let ctorValue = Js.Value.Tagged.JsValue.FromBits(int32 ctorBits)
-                if ctorValue.IsFunction then
-                    let protoBits = Js.Runtime.NetRuntime.getNamedProperty ctorBits "prototype" |> normalize
-                    let thisBits =
-                        Js.Runtime.ObjectDef.defineObjectRaw {
-                            DebugName = Some ("RingEvent." + ctorName)
-                            Prototype = if isObjectLikeBits protoBits then Some protoBits else None
-                            SlotCapacity = Some 16
-                            Properties = []
-                        }
-                        |> normalize
-                    let resultBits =
-                        Js.Runtime.ObjectDef.invokeMethod jit ctorBits thisBits [| permanentStringBits eventType; initBits |]
-                        |> normalize
-                    if isObjectLikeBits resultBits then resultBits else thisBits
-                else undefBits
-            with _ -> undefBits
-        else undefBits
-    let dispatchBridgeEvent targetBits eventBits =
-        if isUsableBits targetBits && isUsableBits eventBits then
-            let resultBits = invokeGlobalFunction "bridgeDispatchEvent" undefBits [| targetBits; eventBits |]
-            if isUsableBits resultBits then resultBits else trueBits
-        else trueBits
-    let wrapNode targetHandle =
-        invokeGlobalFunction "bridgeWrapNode" undefBits [| int64 (Js.Value.Tagged.mkSmi targetHandle) |]
-    let boolToCancelled (resultBits: int64) =
-        let resultBits = normalize resultBits
-        let value = Js.Value.Tagged.JsValue.FromBits(int32 resultBits)
-        value.Bits = Js.Value.Tagged.jsFalse
+    registerSharedBufferPrimitiveBuiltins jit
     let readI32 (offset: int) =
         if offset >= 0 && offset + 4 <= currentPayload.Length then
             System.Runtime.InteropServices.MemoryMarshal.Read<int>(System.ReadOnlySpan(currentPayload, offset, 4))
@@ -7364,528 +6610,87 @@ let private registerRingEventBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
         if offset >= 0 && offset + 4 <= currentPayload.Length then
             float (System.Runtime.InteropServices.MemoryMarshal.Read<float32>(System.ReadOnlySpan(currentPayload, offset, 4)))
         else 0.0
-    let readEvString (offset: int) =
-        if offset >= 0 && offset + 2 <= currentPayload.Length then
-            let len = int (System.Runtime.InteropServices.MemoryMarshal.Read<uint16>(System.ReadOnlySpan(currentPayload, offset, 2)))
-            if offset + 2 + len <= currentPayload.Length then
-                System.Text.Encoding.UTF8.GetString(currentPayload, offset + 2, len)
-            else ""
-        else ""
-    let invokeRuntimeDispatch (fnBits: int64) (args: int64 array) =
-        let fnBits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue fnBits
-        let argsBits = Js.Runtime.ObjectDef.arrayValue args
-        let result =
-            Js.Compile.Compile.invokeFnApplyManaged jit fnBits undefBits argsBits
-            |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-        performBridgeMicrotaskCheckpoint 1000
-        result
-    let invokeRootedRuntimeDispatch (fnRoot: int) (args: int64 array) =
-        let fnBits = Js.Runtime.NetRuntime.readPersistentRoot fnRoot
-        invokeRuntimeDispatch fnBits args
-    let isFunctionBits bits =
-        let bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
-        bits <> 0L
-        && bits <> int64 Js.Value.Tagged.jsUndefined
-        && bits <> int64 Js.Value.Tagged.jsNull
-        && (try Js.Value.Tagged.JsValue.FromBits(int32 bits).IsFunction with _ -> false)
-    let invokeMethodIfPresent targetBits name (args: int64 array) =
-        let fnBits = Js.Runtime.NetRuntime.getNamedProperty targetBits name |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-        if isFunctionBits fnBits then
-            Some (Js.Runtime.ObjectDef.invokeMethod jit fnBits targetBits args |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue)
-        else
-            None
-    let getArrayLength arrayBits =
-        let lenBits = Js.Runtime.NetRuntime.getNamedProperty arrayBits "length" |> normalize
-        try
-            let v = Js.Value.Tagged.JsValue.FromBits(int32 lenBits)
-            if v.IsSmi then max 0 (v.ToSmi()) else 0
-        with _ -> 0
-    let mouseDispatchBits =
-        Js.Runtime.ObjectDef.defineMethodValue jit "mouseDispatch" (fun _ args ->
-            let subType = if args.Length > 0 then toIntOrZero args[0] else 0
-            let targetHandle = if args.Length > 1 then toIntOrZero args[1] else 0
-            let clientX = if args.Length > 2 then Js.Compile.Compile.domValueToFloat64 (normalize args[2]) else 0.0
-            let clientY = if args.Length > 3 then Js.Compile.Compile.domValueToFloat64 (normalize args[3]) else 0.0
-            let button = if args.Length > 4 then toIntOrZero args[4] else 0
-            let mods = if args.Length > 5 then toIntOrZero args[5] else 0
-            let eventType =
-                match subType with
-                | 1 -> "mousedown"
-                | 2 -> "mouseup"
-                | 3 -> "mousemove"
-                | 4 -> "click"
-                | 5 -> "dblclick"
-                | _ -> "click"
-            let targetBits = wrapNode targetHandle
-            if isUsableBits targetBits then
-                let initBits = createInitBits 16
-                setNamedBits initBits "bubbles" trueBits
-                setNamedBits initBits "cancelable" trueBits
-                setNamedBits initBits "isTrusted" trueBits
-                setNamedBits initBits "clientX" (Js.Compile.Compile.domFloat clientX)
-                setNamedBits initBits "clientY" (Js.Compile.Compile.domFloat clientY)
-                setNamedBits initBits "button" (int64 (Js.Value.Tagged.mkSmi button))
-                setNamedBits initBits "buttons" (int64 (Js.Value.Tagged.mkSmi (if eventType = "mouseup" then 0 else 1)))
-                setNamedBits initBits "ctrlKey" (boolBits ((mods &&& 1) <> 0))
-                setNamedBits initBits "shiftKey" (boolBits ((mods &&& 2) <> 0))
-                setNamedBits initBits "altKey" (boolBits ((mods &&& 4) <> 0))
-                setNamedBits initBits "metaKey" (boolBits ((mods &&& 8) <> 0))
-                dispatchBridgeEvent targetBits (constructEventBits "MouseEvent" eventType initBits)
-            else trueBits)
-    let keyDispatchBits =
-        Js.Runtime.ObjectDef.defineMethodValue jit "keyDispatch" (fun _ args ->
-            let subType = if args.Length > 0 then toIntOrZero args[0] else 0
-            let mods = if args.Length > 1 then toIntOrZero args[1] else 0
-            let keyText = if args.Length > 2 then toStringValue args[2] else ""
-            let eventType =
-                match subType with
-                | 1 -> "keydown"
-                | 2 -> "keyup"
-                | 3 -> "keypress"
-                | _ -> "keydown"
-            let documentBits = Js.Runtime.NetRuntime.getGlobalProperty "document" |> normalize
-            if isUsableBits documentBits then
-                let initBits = createInitBits 12
-                setNamedBits initBits "bubbles" trueBits
-                setNamedBits initBits "cancelable" trueBits
-                setNamedBits initBits "isTrusted" trueBits
-                setNamedBits initBits "key" (permanentStringBits keyText)
-                setNamedBits initBits "code" (permanentStringBits keyText)
-                setNamedBits initBits "ctrlKey" (boolBits ((mods &&& 1) <> 0))
-                setNamedBits initBits "shiftKey" (boolBits ((mods &&& 2) <> 0))
-                setNamedBits initBits "altKey" (boolBits ((mods &&& 4) <> 0))
-                setNamedBits initBits "metaKey" (boolBits ((mods &&& 8) <> 0))
-                dispatchBridgeEvent documentBits (constructEventBits "KeyboardEvent" eventType initBits)
-            else trueBits)
-    let focusDispatchBits =
-        Js.Runtime.ObjectDef.defineMethodValue jit "focusDispatch" (fun _ args ->
-            let subType =
-                if args.Length > 0 then
-                    let v = Js.Value.Tagged.JsValue.FromBits(int32 (Js.Runtime.NetRuntime.normalizeForwardedHeapValue args[0]))
-                    if v.IsInt32 then v.ToInt32() else 0
-                else 0
-            let targetH =
-                if args.Length > 1 then
-                    let v = Js.Value.Tagged.JsValue.FromBits(int32 (Js.Runtime.NetRuntime.normalizeForwardedHeapValue args[1]))
-                    if v.IsInt32 then v.ToInt32() else 0
-                else 0
-            let target = Js.Runtime.ObjectDef.invokeMethod jit (Js.Runtime.NetRuntime.getGlobalProperty "bridgeWrapNode" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue) 0L [| int64 (Js.Value.Tagged.mkSmi targetH) |] |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-            if target <> int64 Js.Value.Tagged.jsUndefined && target <> int64 Js.Value.Tagged.jsNull && target <> 0L then
-                let mkEvent eventType bubbles =
-                    let eventCtor = Js.Runtime.NetRuntime.getGlobalProperty "Event" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                    let initBits = int64 (Js.Compile.BridgeClass.createObject 8)
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe initBits "bubbles" (if bubbles then int64 Js.Value.Tagged.jsTrue else int64 Js.Value.Tagged.jsFalse))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe initBits "cancelable" (int64 Js.Value.Tagged.jsFalse))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe initBits "isTrusted" (int64 Js.Value.Tagged.jsTrue))
-                    Js.Runtime.ObjectDef.invokeMethod jit eventCtor 0L [| int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(eventType).Bits); initBits |] |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                let dispatchBits = Js.Runtime.NetRuntime.getGlobalProperty "bridgeDispatchEvent" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                if subType = 1 then
-                    ignore (Js.Runtime.ObjectDef.invokeMethod jit (Js.Runtime.NetRuntime.getGlobalProperty "documentActiveElementSet" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue) 0L [| target |])
-                    ignore (Js.Runtime.ObjectDef.invokeMethod jit dispatchBits 0L [| target; mkEvent "focusin" true |])
-                else
-                    let activeElement = Js.Runtime.ObjectDef.invokeMethod jit (Js.Runtime.NetRuntime.getGlobalProperty "documentActiveElementGet" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue) 0L [||] |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                    let hostHandleFn = Js.Runtime.NetRuntime.getGlobalProperty "hostHandleOf" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                    let activeHandle =
-                        if activeElement <> int64 Js.Value.Tagged.jsUndefined && activeElement <> int64 Js.Value.Tagged.jsNull && activeElement <> 0L then
-                            Js.Runtime.ObjectDef.invokeMethod jit hostHandleFn 0L [| activeElement |] |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                        else 0L
-                    if activeHandle = int64 (Js.Value.Tagged.mkSmi targetH) then
-                        ignore (Js.Runtime.ObjectDef.invokeMethod jit (Js.Runtime.NetRuntime.getGlobalProperty "documentActiveElementSet" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue) 0L [| int64 Js.Value.Tagged.jsNull |])
-                    ignore (Js.Runtime.ObjectDef.invokeMethod jit dispatchBits 0L [| target; mkEvent "focusout" true |])
-                ignore (Js.Runtime.ObjectDef.invokeMethod jit dispatchBits 0L [| target; mkEvent (if subType = 1 then "focus" else "blur") false |])
-            int64 Js.Value.Tagged.jsUndefined)
-    let dispatchTimerId timerId =
-            match timerCallbacks.TryGetValue timerId with
-            | false, _ ->
-                int64 Js.Value.Tagged.jsUndefined
-            | true, callbackRoot ->
-                let isRaf = timerRafIds.Contains timerId
-                let isIdle = timerIdleIds.Contains timerId
-                let thisBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                let callbackBits = Js.Runtime.NetRuntime.readPersistentRoot callbackRoot
-                let argRoots =
-                    match timerCallbackArgs.TryGetValue timerId with
-                    | true, roots -> roots
-                    | false, _ -> [||]
-                let releaseAfterInvoke = not (timerEntries.ContainsKey timerId)
-                let argArray =
-                    if isRaf then
-                        let perfBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "performance" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                        let nowBits =
-                            let nowFn = Js.Runtime.NetRuntime.getNamedProperty perfBits "now" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                            if nowFn <> int64 Js.Value.Tagged.jsUndefined && (try Js.Value.Tagged.JsValue.FromBits(int32 nowFn).IsFunction with _ -> false) then
-                                [| Js.Runtime.ObjectDef.invokeMethod jit nowFn perfBits [||] |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue |]
-                            else
-                                [| int64 (Js.Value.Tagged.mkSmi 0) |]
-                        nowBits
-                    elif isIdle then
-                        let idleBits = int64 (Js.Compile.BridgeClass.createObject 4) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe idleBits "didTimeout" (int64 Js.Value.Tagged.jsFalse))
-                        let timeRemainingBits =
-                            Js.Runtime.ObjectDef.defineMethodValue jit "IdleDeadline.timeRemaining" (fun _ _ -> int64 (Js.Value.Tagged.mkSmi 50))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe idleBits "timeRemaining" timeRemainingBits)
-                        [| idleBits |]
-                    else
-                        argRoots |> Array.map Js.Runtime.NetRuntime.readPersistentRoot
-                if callbackBits <> int64 Js.Value.Tagged.jsUndefined && callbackBits <> int64 Js.Value.Tagged.jsNull && callbackBits <> 0L then
-                    try
-                        ignore (Js.Runtime.ObjectDef.invokeMethod jit callbackBits thisBits argArray)
-                    with _ -> ()
-                if releaseAfterInvoke then
-                    Js.Runtime.NetRuntime.releasePersistentRoot callbackRoot
-                    for argRoot in argRoots do Js.Runtime.NetRuntime.releasePersistentRoot argRoot
-                    timerCallbacks.Remove(timerId) |> ignore
-                    timerCallbackArgs.Remove(timerId) |> ignore
-                    timerRafIds.Remove(timerId) |> ignore
-                    timerIdleIds.Remove(timerId) |> ignore
-                int64 Js.Value.Tagged.jsUndefined
-    let timerDispatchBits =
-        Js.Runtime.ObjectDef.defineMethodValue jit "timerDispatch" (fun _ args ->
-            let timerId =
-                if args.Length > 0 then
-                    let v = Js.Value.Tagged.JsValue.FromBits(int32 (Js.Runtime.NetRuntime.normalizeForwardedHeapValue args.[0]))
-                    if v.IsSmi then v.ToSmi() else 0
-                else 0
-            dispatchTimerId timerId)
-    let fetchDispatchBits =
-        Js.Runtime.ObjectDef.defineMethodValue jit "fetchReadyDispatch" (fun _ args ->
-            let fetchId =
-                if args.Length > 0 then
-                    let v = Js.Value.Tagged.JsValue.FromBits(int32 (Js.Runtime.NetRuntime.normalizeForwardedHeapValue args.[0]))
-                    if v.IsSmi then v.ToSmi() else 0
-                else 0
-            let windowBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-            let hiddenBits =
-                Js.Runtime.NetRuntime.tryGetHiddenSlot windowBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject
-                |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-            let waitingBits =
-                if hiddenBits <> int64 Js.Value.Tagged.jsUndefined && hiddenBits <> int64 Js.Value.Tagged.jsNull && hiddenBits <> 0L then
-                    Js.Runtime.NetRuntime.getNamedProperty hiddenBits "fetchWaiting" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                else int64 Js.Value.Tagged.jsUndefined
-            let entryBits =
-                if waitingBits <> int64 Js.Value.Tagged.jsUndefined && waitingBits <> int64 Js.Value.Tagged.jsNull && waitingBits <> 0L then
-                    Js.Runtime.NetRuntime.getNamedProperty waitingBits (string fetchId) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                else int64 Js.Value.Tagged.jsUndefined
-            if entryBits <> int64 Js.Value.Tagged.jsUndefined && entryBits <> int64 Js.Value.Tagged.jsNull && entryBits <> 0L then
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe waitingBits (string fetchId) (int64 Js.Value.Tagged.jsUndefined))
-                let completedResult =
-                    let status = readI32 4
-                    let contentTypeLen = readU16 12
-                    let contentType = readEvString 12
-                    let errorOffset = 14 + contentTypeLen
-                    let error = readEvString errorOffset
-                    let queued = if completedFetches.Count > 0 then Some (completedFetches.Dequeue()) else None
-                    announcedFetchResponses.Remove(fetchId) |> ignore
-                    let contentTypeOpt = if contentType.Length > 0 then Some contentType else None
-                    match queued with
-                    | Some result -> { result with Status = status; ContentType = contentTypeOpt; Error = error }
-                    | None -> { Id = fetchId; Status = status; BodySegments = []; ContentType = contentTypeOpt; Error = error }
-                let statusBits = int64 (Js.Value.Tagged.mkSmi completedResult.Status)
-                let bodyBits = permanentStringBits completedResult.Error
-                let urlBits = Js.Runtime.NetRuntime.getNamedProperty entryBits "url" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                let callbackArgBits =
-                    if statusBits > int64 (Js.Value.Tagged.mkSmi 0) then
-                        let responseCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "Response" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                        if isFunctionBits responseCtorBits then
-                            let initBits = int64 (Js.Compile.BridgeClass.createObject 4) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe initBits "status" statusBits)
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe initBits "url" urlBits)
-                            match completedResult.ContentType with
-                            | Some contentType when contentType.Length > 0 ->
-                                let headersBits = int64 (Js.Compile.BridgeClass.createObject 4) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe headersBits "content-type" (permanentStringBits contentType))
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe initBits "headers" headersBits)
-                            | _ -> ()
-                            let responseBits =
-                                Js.Runtime.ObjectDef.invokeMethod jit responseCtorBits undefBits [| undefBits; initBits |]
-                                |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                            if not (List.isEmpty completedResult.BodySegments) then
-                                setResponseBodyBuffer responseBits completedResult.BodySegments
-                            responseBits
-                        else
-                            releaseBodySegments completedResult.BodySegments
-                            bodyBits
-                    else
-                        let typeErrorCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "TypeError" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                        if isFunctionBits typeErrorCtorBits then
-                            Js.Runtime.ObjectDef.invokeMethod jit typeErrorCtorBits undefBits [| bodyBits |]
-                            |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                        else bodyBits
-                let callbackBits =
-                    if statusBits > int64 (Js.Value.Tagged.mkSmi 0) then
-                        Js.Runtime.NetRuntime.getNamedProperty entryBits "resolve" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                    else
-                        Js.Runtime.NetRuntime.getNamedProperty entryBits "reject" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                if isFunctionBits callbackBits then
-                    try
-                        Js.Runtime.ObjectDef.invokeMethod jit callbackBits undefBits [| callbackArgBits |] |> ignore
-                    with _ -> ()
-            undefBits)
-    let customDispatchBits =
-        Js.Runtime.ObjectDef.defineMethodValue jit "customDispatch" (fun _ args ->
-            let targetHandle = if args.Length > 0 then toIntOrZero args[0] else 0
-            let eventType = if args.Length > 1 then toStringValue args[1] else ""
-            let targetBits = wrapNode targetHandle
-            if isUsableBits targetBits then
-                let initBits = createInitBits 4
-                setNamedBits initBits "bubbles" trueBits
-                setNamedBits initBits "cancelable" trueBits
-                setNamedBits initBits "isTrusted" trueBits
-                dispatchBridgeEvent targetBits (constructEventBits "Event" eventType initBits)
-            else trueBits)
-    let wsDispatchBits =
-        Js.Runtime.ObjectDef.defineMethodValue jit "wsDispatch" (fun _ args ->
-            let toSmiOrZero bits =
-                let v = Js.Value.Tagged.JsValue.FromBits(int32 (Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits))
-                if v.IsSmi then v.ToSmi() else 0
-            let handle = if args.Length > 0 then toSmiOrZero args[0] else 0
-            let ctorBits = Js.Runtime.NetRuntime.getGlobalProperty "WebSocket" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-            let ctorHiddenBits =
-                if ctorBits <> undefBits && ctorBits <> 0L then
-                    Js.Runtime.NetRuntime.tryGetHiddenSlot ctorBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject
-                    |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                else undefBits
-            let registryBits =
-                if ctorHiddenBits <> undefBits && ctorHiddenBits <> int64 Js.Value.Tagged.jsNull && ctorHiddenBits <> 0L then
-                    Js.Runtime.NetRuntime.getNamedProperty ctorHiddenBits "wsRegistry"
-                    |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                else undefBits
-            let wsBits =
-                if registryBits <> undefBits && registryBits <> int64 Js.Value.Tagged.jsNull && registryBits <> 0L then
-                    Js.Runtime.NetRuntime.getNamedProperty registryBits (string handle)
-                    |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                else undefBits
-            let wsHiddenBits =
-                if wsBits <> undefBits && wsBits <> int64 Js.Value.Tagged.jsNull && wsBits <> 0L then
-                    Js.Runtime.NetRuntime.tryGetHiddenSlot wsBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject
-                    |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                else undefBits
-            let dispatchBits = Js.Runtime.NetRuntime.getGlobalProperty "bridgeDispatchEvent" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-            let invokeDispatch targetBits evBits =
-                if isFunctionBits dispatchBits && targetBits <> undefBits && targetBits <> int64 Js.Value.Tagged.jsNull && targetBits <> 0L then
-                    Js.Runtime.ObjectDef.invokeMethod jit dispatchBits undefBits [| targetBits; evBits |] |> ignore
-            let makeInitBits () =
-                let initBits = int64 (Js.Compile.BridgeClass.createObject 4) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe initBits "bubbles" (int64 Js.Value.Tagged.jsFalse))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe initBits "cancelable" (int64 Js.Value.Tagged.jsFalse))
-                initBits
-            let makeEventBits ctorName evType extra =
-                let ctorBits = Js.Runtime.NetRuntime.getGlobalProperty ctorName |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                if isFunctionBits ctorBits then
-                    let initBits = makeInitBits ()
-                    extra initBits
-                    Js.Runtime.ObjectDef.invokeMethod jit ctorBits undefBits [| permanentStringBits evType; initBits |]
-                    |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                else undefBits
-            match wsEvents.TryDequeue() with
-            | true, (queuedHandle, kind) ->
-                let effectiveHandle = if handle > 0 then handle else queuedHandle
-                let wsBits =
-                    if effectiveHandle = handle then wsBits
-                    elif registryBits <> undefBits && registryBits <> int64 Js.Value.Tagged.jsNull && registryBits <> 0L then
-                        Js.Runtime.NetRuntime.getNamedProperty registryBits (string effectiveHandle)
-                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                    else undefBits
-                let wsHiddenBits =
-                    if wsBits <> undefBits && wsBits <> int64 Js.Value.Tagged.jsNull && wsBits <> 0L then
-                        Js.Runtime.NetRuntime.tryGetHiddenSlot wsBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject
-                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                    else undefBits
-                match kind with
-                | WsOpen ->
-                    if wsBits <> undefBits && wsBits <> int64 Js.Value.Tagged.jsNull && wsBits <> 0L then
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe wsBits "readyState" (int64 (Js.Value.Tagged.mkSmi 1)))
-                        match wsConnections.TryGetValue(effectiveHandle) with
-                        | true, conn -> ignore (Js.Runtime.NetRuntime.setNamedPropertySafe wsBits "protocol" (permanentStringBits conn.Protocols))
-                        | _ -> ()
-                        let evBits = makeEventBits "Event" "open" ignore
-                        invokeDispatch wsBits evBits
-                | WsMessage msg ->
-                    if wsBits <> undefBits && wsBits <> int64 Js.Value.Tagged.jsNull && wsBits <> 0L then
-                        let evBits =
-                            makeEventBits "MessageEvent" "message" (fun initBits ->
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe initBits "data" (permanentStringBits msg))
-                                let originBits = Js.Runtime.NetRuntime.getNamedProperty wsBits "url" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe initBits "origin" originBits))
-                        invokeDispatch wsBits evBits
-                | WsClose (code, reason) ->
-                    if wsBits <> undefBits && wsBits <> int64 Js.Value.Tagged.jsNull && wsBits <> 0L then
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe wsBits "readyState" (int64 (Js.Value.Tagged.mkSmi 3)))
-                        let evBits =
-                            makeEventBits "CloseEvent" "close" (fun initBits ->
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe initBits "code" (int64 (Js.Value.Tagged.mkSmi code)))
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe initBits "reason" (permanentStringBits reason))
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe initBits "wasClean" (if code = 1000 then int64 Js.Value.Tagged.jsTrue else int64 Js.Value.Tagged.jsFalse)))
-                        invokeDispatch wsBits evBits
-                        if registryBits <> undefBits && registryBits <> int64 Js.Value.Tagged.jsNull && registryBits <> 0L then
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe registryBits (string effectiveHandle) undefBits)
-                        if wsHiddenBits <> undefBits && wsHiddenBits <> int64 Js.Value.Tagged.jsNull && wsHiddenBits <> 0L then
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe wsHiddenBits "wsHandle" (int64 (Js.Value.Tagged.mkSmi 0)))
-                | WsError msg ->
-                    if wsBits <> undefBits && wsBits <> int64 Js.Value.Tagged.jsNull && wsBits <> 0L then
-                        let evBits =
-                            makeEventBits "Event" "error" (fun initBits ->
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe initBits "message" (permanentStringBits msg)))
-                        invokeDispatch wsBits evBits
-            | _ -> ()
-            undefBits)
-    let idbDrainBits =
-        Js.Runtime.ObjectDef.defineMethodValue jit "idbDrain" (fun _thisBits _args ->
-            let windowBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> normalize
-            let hiddenBits =
-                let existing = Js.Runtime.NetRuntime.tryGetHiddenSlot windowBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject |> normalize
-                if existing <> int64 Js.Value.Tagged.jsUndefined && existing <> int64 Js.Value.Tagged.jsNull && existing <> 0L then existing
-                else
-                    let created = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                    Js.Runtime.NetRuntime.setHiddenSlot windowBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject created
-                    created
-            let pendingBits = Js.Runtime.NetRuntime.getNamedProperty hiddenBits "idbPending" |> normalize
-            let getLen arrBits =
-                let lenBits = Js.Runtime.NetRuntime.getNamedProperty arrBits "length" |> normalize
-                try let v = Js.Value.Tagged.JsValue.FromBits(int32 lenBits) in if v.IsInt32 then max 0 (v.ToInt32()) else 0 with _ -> 0
-            if pendingBits <> int64 Js.Value.Tagged.jsUndefined && pendingBits <> int64 Js.Value.Tagged.jsNull && pendingBits <> 0L then
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits "idbPending" (Js.Runtime.ObjectDef.arrayValue [||] |> normalize))
-                let pendingLen = getLen pendingBits
-                for i = 0 to pendingLen - 1 do
-                    let entryBits = Js.Runtime.Builtins.obj_get_by_val pendingBits (int64 (Js.Value.Tagged.mkSmi i)) |> normalize
-                    let reqBits = Js.Runtime.NetRuntime.getNamedProperty entryBits "req" |> normalize
-                    let entryTypeBits = Js.Runtime.NetRuntime.getNamedProperty entryBits "type" |> normalize
-                    let entryType = try let v = Js.Value.Tagged.JsValue.FromBits(int32 entryTypeBits) in if v.IsInt32 then v.ToInt32() else 0 with _ -> 0
-                    let fire name initBits =
-                        let fnBits = Js.Runtime.NetRuntime.getNamedProperty reqBits name |> normalize
-                        if fnBits <> int64 Js.Value.Tagged.jsUndefined && fnBits <> int64 Js.Value.Tagged.jsNull then
-                            try ignore (Js.Runtime.ObjectDef.invokeMethod jit fnBits reqBits [| initBits |]) with _ -> ()
-                    if entryType = 99 then
-                        let upgradeBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe upgradeBits "type" (int64 (Js.Runtime.Heap.get().AllocPermanentStringValue("upgradeneeded").Bits)))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe upgradeBits "target" reqBits)
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe upgradeBits "bubbles" (int64 Js.Value.Tagged.jsFalse))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe upgradeBits "cancelable" (int64 Js.Value.Tagged.jsFalse))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe upgradeBits "oldVersion" (Js.Runtime.NetRuntime.getNamedProperty entryBits "ov" |> normalize))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe upgradeBits "newVersion" (Js.Runtime.NetRuntime.getNamedProperty entryBits "nv" |> normalize))
-                        fire "onupgradeneeded" upgradeBits
-                        let txhBits = Js.Runtime.NetRuntime.getNamedProperty entryBits "txh" |> normalize
-                        if txhBits <> int64 Js.Value.Tagged.jsUndefined && txhBits <> int64 Js.Value.Tagged.jsNull then
-                            try
-                                let txh = let v = Js.Value.Tagged.JsValue.FromBits(int32 txhBits) in if v.IsInt32 then v.ToInt32() else 0
-                                match idbTransactions.TryGetValue(txh) with
-                                | true, tx -> Storage.IndexedDb.commit tx |> ignore
-                                | _ -> ()
-                            with _ -> ()
-                        let successBits = int64 (Js.Compile.BridgeClass.createObject 6) |> normalize
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe successBits "type" (int64 (Js.Runtime.Heap.get().AllocPermanentStringValue("success").Bits)))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe successBits "target" reqBits)
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe successBits "bubbles" (int64 Js.Value.Tagged.jsFalse))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe successBits "cancelable" (int64 Js.Value.Tagged.jsFalse))
-                        fire "onsuccess" successBits
-                    else
-                        let okBits = Js.Runtime.NetRuntime.getNamedProperty entryBits "ok" |> normalize
-                        let eventBits = int64 (Js.Compile.BridgeClass.createObject 6) |> normalize
-                        let isOk = okBits = int64 Js.Value.Tagged.jsTrue
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe eventBits "type" (int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(if isOk then "success" else "error").Bits)))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe eventBits "target" reqBits)
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe eventBits "bubbles" (if isOk then int64 Js.Value.Tagged.jsFalse else int64 Js.Value.Tagged.jsTrue))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe eventBits "cancelable" (if isOk then int64 Js.Value.Tagged.jsFalse else int64 Js.Value.Tagged.jsTrue))
-                        fire (if isOk then "onsuccess" else "onerror") eventBits
-            int64 Js.Value.Tagged.jsUndefined)
-    let postMessageDrainBits =
-        Js.Runtime.ObjectDef.defineMethodValue jit "postMessageDrain" (fun _thisBits _args ->
-            let windowBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> normalize
-            let hiddenBits =
-                let existing = Js.Runtime.NetRuntime.tryGetHiddenSlot windowBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject |> normalize
-                if existing <> int64 Js.Value.Tagged.jsUndefined && existing <> int64 Js.Value.Tagged.jsNull && existing <> 0L then existing
-                else
-                    let created = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-                    Js.Runtime.NetRuntime.setHiddenSlot windowBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject created
-                    created
-            let getLen arrBits =
-                let lenBits = Js.Runtime.NetRuntime.getNamedProperty arrBits "length" |> normalize
-                try let v = Js.Value.Tagged.JsValue.FromBits(int32 lenBits) in if v.IsInt32 then max 0 (v.ToInt32()) else 0 with _ -> 0
-            let mutable pendingBits = Js.Runtime.NetRuntime.getNamedProperty hiddenBits "pmPending" |> normalize
-            if pendingBits = int64 Js.Value.Tagged.jsUndefined || pendingBits = int64 Js.Value.Tagged.jsNull || pendingBits = 0L then
-                pendingBits <- Js.Runtime.ObjectDef.arrayValue [||] |> normalize
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits "pmPending" pendingBits)
-            let mutable keepDraining = true
-            while keepDraining do
-                let batchBits = pendingBits
-                let batchLen = getLen batchBits
-                if batchLen <= 0 then
-                    keepDraining <- false
-                else
-                    pendingBits <- Js.Runtime.ObjectDef.arrayValue [||] |> normalize
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits "pmPending" pendingBits)
-                    for idx = 0 to batchLen - 1 do
-                        let evBits = Js.Runtime.NetRuntime.getNamedProperty batchBits (string idx) |> normalize
-                        try
-                            let dispatchBits = Js.Runtime.NetRuntime.getGlobalProperty "bridgeDispatchEvent" |> normalize
-                            if dispatchBits <> int64 Js.Value.Tagged.jsUndefined && dispatchBits <> int64 Js.Value.Tagged.jsNull then
-                                ignore (Js.Runtime.ObjectDef.invokeMethod jit dispatchBits (int64 Js.Value.Tagged.jsUndefined) [| windowBits; evBits |])
-                        with _ -> ()
-            int64 Js.Value.Tagged.jsUndefined)
-
-    let mouseDispatchRoot = Js.Runtime.NetRuntime.allocPersistentRoot mouseDispatchBits
-    let keyDispatchRoot = Js.Runtime.NetRuntime.allocPersistentRoot keyDispatchBits
-    let focusDispatchRoot = Js.Runtime.NetRuntime.allocPersistentRoot focusDispatchBits
-    let timerDispatchRoot = Js.Runtime.NetRuntime.allocPersistentRoot timerDispatchBits
-    let fetchDispatchRoot = Js.Runtime.NetRuntime.allocPersistentRoot fetchDispatchBits
-    let customDispatchRoot = Js.Runtime.NetRuntime.allocPersistentRoot customDispatchBits
-    let wsDispatchRoot = Js.Runtime.NetRuntime.allocPersistentRoot wsDispatchBits
-    let idbDrainRoot = Js.Runtime.NetRuntime.allocPersistentRoot idbDrainBits
-    let postMessageDrainRoot = Js.Runtime.NetRuntime.allocPersistentRoot postMessageDrainBits
-
+    let readU8 (offset: int) =
+        if offset >= 0 && offset < currentPayload.Length then int currentPayload.[offset] else 0
+    Js.Compile.Compile.registerManagedPrimitiveSmiResultBuiltin0 jit "browser_event_current_type"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () -> int64 currentEventTypeForJs))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_event_i32"
+        (Js.Compile.Compile.DomUnaryDelegate(fun offset ->
+            int64 (readI32 (int offset))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_event_u16"
+        (Js.Compile.Compile.DomUnaryDelegate(fun offset -> int64 (readU16 (int offset))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_event_u8"
+        (Js.Compile.Compile.DomUnaryDelegate(fun offset -> int64 (readU8 (int offset))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_event_f32_i32"
+        (Js.Compile.Compile.DomUnaryDelegate(fun offset -> int64 (int (System.Math.Round(readF32 (int offset))))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgUnitBuiltin1 jit "browser_event_default_prevented"
+        (Js.Compile.Compile.DomUnaryDelegate(fun value ->
+            lastEventDefaultPrevented <- value <> 0L
+            0L))
+    let browserNetworkEventDriver =
+        let quotation = Js.QuoteLang.BrowserNetworkRuntime.ringEventDispatchQuotation
+        let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
+        let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
+        let addr = Js.Compile.Compile.compileIRToMachineCode backend jit hl
+        System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(nativeint addr)
+    let dispatchCurrentEventWithPrimitiveDriver () =
+        ignore (Js.Compile.Compile.runWithHeapNamed "browser-ring-event" browserNetworkEventDriver)
+    dispatchPrimitiveRingEventImpl <- dispatchCurrentEventWithPrimitiveDriver
+    let discardCompletedFetchForEvent fetchId =
+        let remaining = System.Collections.Generic.Queue<FetchResult>()
+        let mutable released = false
+        while completedFetches.Count > 0 do
+            let result = completedFetches.Dequeue()
+            if result.Id = fetchId && not released then
+                announcedFetchResponses.Remove(fetchId) |> ignore
+                released <- true
+            else
+                remaining.Enqueue(result)
+        completedFetches <- remaining
+        if not released then
+            announcedFetchResponses.Remove(fetchId) |> ignore
     let dispatchCurrentEventType (eventType: int) =
         lastEventDefaultPrevented <- false
         match eventType with
         | 16 ->
-            let resultBits =
-                invokeRootedRuntimeDispatch mouseDispatchRoot
-                    [|
-                        int64 (Js.Value.Tagged.mkSmi (readU16 0))
-                        int64 (Js.Value.Tagged.mkSmi (readI32 6))
-                        int64 ((Js.Value.Tagged.ofDouble (readF32 14)).Bits)
-                        int64 ((Js.Value.Tagged.ofDouble (readF32 18)).Bits)
-                        int64 (Js.Value.Tagged.mkSmi (readU16 22))
-                        int64 (Js.Value.Tagged.mkSmi (readU16 24))
-                    |]
-            if boolToCancelled resultBits then
-                lastEventDefaultPrevented <- true
+            currentEventTypeForJs <- eventType
+            dispatchCurrentEventWithPrimitiveDriver ()
         | 17 ->
-            let resultBits =
-                invokeRootedRuntimeDispatch keyDispatchRoot
-                    [|
-                        int64 (Js.Value.Tagged.mkSmi (readU16 0))
-                        int64 (Js.Value.Tagged.mkSmi (readU16 16))
-                        permanentStringBits (readEvString 18)
-                    |]
-            if boolToCancelled resultBits then
-                lastEventDefaultPrevented <- true
+            currentEventTypeForJs <- eventType
+            dispatchCurrentEventWithPrimitiveDriver ()
         | 18 ->
-            invokeRootedRuntimeDispatch focusDispatchRoot
-                [|
-                    int64 (Js.Value.Tagged.mkSmi (readU16 0))
-                    int64 (Js.Value.Tagged.mkSmi (readI32 6))
-                |]
-            |> ignore
+            currentEventTypeForJs <- eventType
+            dispatchCurrentEventWithPrimitiveDriver ()
+        | 19 ->
+            currentEventTypeForJs <- eventType
+            dispatchCurrentEventWithPrimitiveDriver ()
+        | 20 ->
+            currentEventTypeForJs <- eventType
+            dispatchCurrentEventWithPrimitiveDriver ()
+        | 21 ->
+            currentEventTypeForJs <- eventType
+            dispatchCurrentEventWithPrimitiveDriver ()
+        | 22 ->
+            currentEventTypeForJs <- eventType
+            dispatchCurrentEventWithPrimitiveDriver ()
         | 23 ->
-            dispatchTimerId (readI32 0) |> ignore
+            ()
         | 24 ->
-            let resultBits =
-                invokeRootedRuntimeDispatch customDispatchRoot
-                    [|
-                        int64 (Js.Value.Tagged.mkSmi (readI32 4))
-                        permanentStringBits (readEvString 12)
-                    |]
-            if boolToCancelled resultBits then
-                lastEventDefaultPrevented <- true
+            currentEventTypeForJs <- eventType
+            dispatchCurrentEventWithPrimitiveDriver ()
+        | 25 ->
+            currentEventTypeForJs <- eventType
+            dispatchCurrentEventWithPrimitiveDriver ()
         | 96 ->
-            invokeRootedRuntimeDispatch fetchDispatchRoot [| int64 (Js.Value.Tagged.mkSmi (readI32 0)) |] |> ignore
+            currentEventTypeForJs <- eventType
+            dispatchCurrentEventWithPrimitiveDriver ()
+            discardCompletedFetchForEvent (readI32 0)
         | 98 ->
-            invokeRootedRuntimeDispatch wsDispatchRoot
-                [|
-                    int64 (Js.Value.Tagged.mkSmi (readI32 0))
-                    int64 (Js.Value.Tagged.mkSmi (readI32 4))
-                |]
-            |> ignore
+            currentEventTypeForJs <- eventType
+            try
+                dispatchCurrentEventWithPrimitiveDriver ()
+            finally
+                releaseWsEventBufferFromPayload currentPayload
         | _ -> ()
     drainBrowserEventsImpl <-
         (fun () ->
@@ -7907,13 +6712,25 @@ let private registerRingEventBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
             while evType > 0 && rounds < 500 do
                 rounds <- rounds + 1
                 match evType with
-                | 16 | 17 | 18 | 23 | 24 | 96 | 98 -> dispatchCurrentEventType evType
+                | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24 | 25 | 96 | 98 -> dispatchCurrentEventType evType
                 | _ -> ()
                 evType <- nextEventType ()
-            if hiddenArrayPendingCount "idbPending" > 0 then
-                invokeRootedRuntimeDispatch idbDrainRoot [||] |> ignore
-            if hiddenArrayPendingCount "pmPending" > 0 then
-                invokeRootedRuntimeDispatch postMessageDrainRoot [||] |> ignore)
+        )
+
+let private dispatchLifecycleEventPrimitive (targetKind: int) (eventCode: int) (bubbles: bool) (cancelable: bool) : unit =
+    lastEventDefaultPrevented <- false
+    currentEventTypeForJs <- 25
+    let previousPayload = currentPayload
+    try
+        let payload = Array.zeroCreate<byte> 6
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(System.Span<byte>(payload, 0, 2), uint16 targetKind)
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(System.Span<byte>(payload, 2, 2), uint16 eventCode)
+        let flags = (if bubbles then 1us else 0us) ||| (if cancelable then 2us else 0us)
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(System.Span<byte>(payload, 4, 2), flags)
+        currentPayload <- payload
+        dispatchPrimitiveRingEventImpl()
+    finally
+        currentPayload <- previousPayload
 
 // ============================================================================
 // Video builtins ($bc_vid_*)
@@ -8341,6 +7158,963 @@ let setBulkQueryContext (ht: Browser.NativeBridge.HandleTable) (root: Browser.Mu
     bulkQueryHandles <- Some ht
     bulkQueryRoot <- Some root
 
+type private ModernDomContext = {
+    Region: Browser.SharedMemory.SharedRegion
+    Handles: Browser.NativeBridge.HandleTable
+    Root: Browser.MutableDom.DomNode
+    Location: ModernDomLocation
+}
+
+and ModernDomLocation = {
+    Href: string
+    Protocol: string
+    Host: string
+    Hostname: string
+    Port: string
+    Pathname: string
+    Search: string
+    Hash: string
+    Origin: string
+}
+
+let mutable private modernDomContext : ModernDomContext option = None
+let private modernDomTextSlots = Dictionary<int, System.Text.StringBuilder>()
+let mutable private modernDomCurrentScriptHandle = 0
+let mutable private modernDomReadyState = 0
+
+let private defaultModernDomLocation = {
+    Href = ""
+    Protocol = ""
+    Host = ""
+    Hostname = ""
+    Port = ""
+    Pathname = "/"
+    Search = ""
+    Hash = ""
+    Origin = ""
+}
+
+let private traceModernDom (message: string) =
+    if System.Environment.GetEnvironmentVariable("JS_TRACE_MODERN_DOM") = "1" then
+        eprintfn "[modern-dom] %s" message
+
+let private setModernDomContext (region: Browser.SharedMemory.SharedRegion) (handles: Browser.NativeBridge.HandleTable) (root: Browser.MutableDom.DomNode) (location: ModernDomLocation) =
+    modernDomContext <- Some { Region = region; Handles = handles; Root = root; Location = location }
+    modernDomCurrentScriptHandle <- 0
+    modernDomReadyState <- 0
+    setCurrentRegion region
+    setBulkQueryContext handles root
+
+let private modernDomTextBegin (slot: int) =
+    if slot < 0 then 0
+    else
+        modernDomTextSlots.[slot] <- System.Text.StringBuilder()
+        1
+
+let private modernDomTextCodeUnit (slot: int) (codeUnit: int) =
+    match modernDomTextSlots.TryGetValue(slot) with
+    | true, builder when codeUnit >= 0 && codeUnit <= 0xFFFF ->
+        builder.Append(char codeUnit) |> ignore
+        1
+    | true, _ -> 1
+    | false, _ -> 0
+
+let private modernDomText slot =
+    match modernDomTextSlots.TryGetValue(slot) with
+    | true, builder -> builder.ToString()
+    | false, _ -> ""
+
+let private findFirstElementByTag (tagName: string) (root: Browser.MutableDom.DomNode) =
+    let rec walk (node: Browser.MutableDom.DomNode) =
+        match node.kind with
+        | Browser.MutableDom.ElementNode (tag, _, _, _) when tag.Equals(tagName, StringComparison.OrdinalIgnoreCase) ->
+            Some node
+        | _ ->
+            node.children |> List.tryPick walk
+    walk root
+
+let private writeBridgeString (value: string) =
+    let bytes = System.Text.Encoding.UTF8.GetBytes(value)
+    if bytes.Length > int UInt16.MaxValue then
+        None
+    else
+        let payload = Array.zeroCreate<byte> (2 + bytes.Length)
+        let mutable len = uint16 bytes.Length
+        System.Runtime.InteropServices.MemoryMarshal.Write(Span(payload, 0, 2), &len)
+        Array.Copy(bytes, 0, payload, 2, bytes.Length)
+        Some payload
+
+let private modernDomStringChain (value: string) =
+    let bytes = System.Text.Encoding.UTF8.GetBytes(value)
+    let segmentId = Browser.SharedMemory.createOwnedImmutableBuffer bytes
+    Browser.SharedMemory.createImmutableBufferChain [ segmentId ]
+
+let private emitModernDomMutation (ctx: ModernDomContext) (msgType: uint16) (payload: byte[]) =
+    let msg = Array.zeroCreate<byte> (Browser.SharedMemory.MSG_HEADER_SIZE + payload.Length)
+    let mutable mutableMsgType = msgType
+    let mutable zero = 0us
+    let mutable plen = uint32 payload.Length
+    System.Runtime.InteropServices.MemoryMarshal.Write(Span(msg, 0, 2), &mutableMsgType)
+    System.Runtime.InteropServices.MemoryMarshal.Write(Span(msg, 2, 2), &zero)
+    System.Runtime.InteropServices.MemoryMarshal.Write(Span(msg, 4, 4), &plen)
+    Array.Copy(payload, 0, msg, Browser.SharedMemory.MSG_HEADER_SIZE, payload.Length)
+    let wrote =
+        Browser.SharedMemory.ringWrite
+            ctx.Region ctx.Region.JsToBrowserHeaderOffset ctx.Region.JsToBrowserDataOffset msg
+    traceModernDom (sprintf "emit type=0x%X payload=%d wrote=%b" msgType payload.Length wrote)
+    if wrote then
+        let processed = Browser.NativeBridge.processMessages ctx.Region ctx.Handles
+        traceModernDom (sprintf "processed=%d" processed)
+        1
+    else
+        0
+
+let private withModernDomContext fallback f =
+    match modernDomContext with
+    | Some ctx -> f ctx
+    | None -> fallback
+
+let private modernDomBodyHandle () =
+    withModernDomContext 0 (fun ctx ->
+        match findFirstElementByTag "body" ctx.Root with
+        | Some node ->
+            let handle = ctx.Handles.GetOrAllocate node
+            traceModernDom (sprintf "body handle=%d" handle)
+            handle
+        | None ->
+            let handle = ctx.Handles.GetOrAllocate ctx.Root
+            traceModernDom (sprintf "body fallback handle=%d" handle)
+            handle)
+
+let private modernDomHeadHandle () =
+    withModernDomContext 0 (fun ctx ->
+        match findFirstElementByTag "head" ctx.Root with
+        | Some node ->
+            let handle = ctx.Handles.GetOrAllocate node
+            traceModernDom (sprintf "head handle=%d" handle)
+            handle
+        | None -> 0)
+
+let private modernDomDocumentElementHandle () =
+    withModernDomContext 0 (fun ctx ->
+        match findFirstElementByTag "html" ctx.Root with
+        | Some node ->
+            let handle = ctx.Handles.GetOrAllocate node
+            traceModernDom (sprintf "documentElement handle=%d" handle)
+            handle
+        | None ->
+            let handle = ctx.Handles.GetOrAllocate ctx.Root
+            traceModernDom (sprintf "documentElement fallback handle=%d" handle)
+            handle)
+
+let private modernDomLocationComponentChain (part: int) =
+    withModernDomContext 0 (fun ctx ->
+        let value =
+            match part with
+            | 1 -> ctx.Location.Href
+            | 2 -> ctx.Location.Protocol
+            | 3 -> ctx.Location.Host
+            | 4 -> ctx.Location.Hostname
+            | 5 -> ctx.Location.Port
+            | 6 -> ctx.Location.Pathname
+            | 7 -> ctx.Location.Search
+            | 8 -> ctx.Location.Hash
+            | 9 -> ctx.Location.Origin
+            | _ -> ""
+        traceModernDom (sprintf "location part=%d value=%s" part value)
+        modernDomStringChain value)
+
+let private modernDomCreateElement (slot: int) =
+    withModernDomContext 0 (fun ctx ->
+        let tag = modernDomText slot
+        if String.IsNullOrWhiteSpace tag then 0
+        else
+            let node = Browser.MutableDomService.createElement ctx.Handles.Factory tag []
+            let handle = ctx.Handles.Allocate node
+            traceModernDom (sprintf "createElement tag=%s handle=%d" tag handle)
+            handle)
+
+let private modernDomCreateTextNode (slot: int) =
+    withModernDomContext 0 (fun ctx ->
+        let node = Browser.MutableDomService.createText ctx.Handles.Factory (modernDomText slot)
+        let handle = ctx.Handles.Allocate node
+        traceModernDom (sprintf "createText handle=%d text=%s" handle (modernDomText slot))
+        handle)
+
+let private modernDomCreateComment (slot: int) =
+    withModernDomContext 0 (fun ctx ->
+        let node = Browser.MutableDomService.createComment ctx.Handles.Factory (modernDomText slot)
+        let handle = ctx.Handles.Allocate node
+        traceModernDom (sprintf "createComment handle=%d text=%s" handle (modernDomText slot))
+        handle)
+
+let private modernDomCreateDocumentFragment () =
+    withModernDomContext 0 (fun ctx ->
+        let node = Browser.MutableDomService.createElement ctx.Handles.Factory "#fragment" []
+        let handle = ctx.Handles.Allocate node
+        traceModernDom (sprintf "createDocumentFragment handle=%d" handle)
+        handle)
+
+let private modernDomGetElementById (slot: int) =
+    withModernDomContext 0 (fun ctx ->
+        match Browser.MutableDomService.getElementById ctx.Root (modernDomText slot) with
+        | Some node ->
+            let handle = ctx.Handles.GetOrAllocate node
+            traceModernDom (sprintf "getElementById id=%s handle=%d" (modernDomText slot) handle)
+            handle
+        | None ->
+            traceModernDom (sprintf "getElementById id=%s miss" (modernDomText slot))
+            0)
+
+let private modernDomQuerySelector (rootHandle: int) (slot: int) =
+    withModernDomContext 0 (fun ctx ->
+        let rootNode =
+            if rootHandle > 0 then ctx.Handles.TryGetNode rootHandle
+            else Some ctx.Root
+        match rootNode |> Option.bind (fun root -> Browser.QueryService.querySelector root (modernDomText slot)) with
+        | Some node ->
+            let handle = ctx.Handles.GetOrAllocate node
+            traceModernDom (sprintf "querySelector root=%d selector=%s handle=%d" rootHandle (modernDomText slot) handle)
+            handle
+        | None ->
+            traceModernDom (sprintf "querySelector root=%d selector=%s miss" rootHandle (modernDomText slot))
+            0)
+
+let private modernDomRootNode (ctx: ModernDomContext) (rootHandle: int) =
+    if rootHandle > 0 then ctx.Handles.TryGetNode rootHandle
+    else Some ctx.Root
+
+let private modernDomQueryNodes (rootHandle: int) (slot: int) =
+    withModernDomContext [] (fun ctx ->
+        match modernDomRootNode ctx rootHandle with
+        | Some root -> Browser.QueryService.querySelectorAll root (modernDomText slot)
+        | None -> [])
+
+let private modernDomClassNodes (rootHandle: int) (slot: int) =
+    withModernDomContext [] (fun ctx ->
+        match modernDomRootNode ctx rootHandle with
+        | Some root -> Browser.QueryService.getElementsByClassName root (modernDomText slot)
+        | None -> [])
+
+let private modernDomTagNodes (rootHandle: int) (slot: int) =
+    withModernDomContext [] (fun ctx ->
+        match modernDomRootNode ctx rootHandle with
+        | Some root -> Browser.QueryService.getElementsByTagName root (modernDomText slot)
+        | None -> [])
+
+let private modernDomNodeListCount (nodes: Browser.MutableDom.DomNode list) = nodes.Length
+
+let private modernDomNodeListNth (nodes: Browser.MutableDom.DomNode list) (index: int) =
+    withModernDomContext 0 (fun ctx ->
+        if index < 0 || index >= nodes.Length then 0
+        else ctx.Handles.GetOrAllocate nodes.[index])
+
+let private modernDomQuerySelectorAllCount (rootHandle: int) (slot: int) =
+    modernDomQueryNodes rootHandle slot |> modernDomNodeListCount
+
+let private modernDomQuerySelectorAllNth (rootHandle: int) (slot: int) (index: int) =
+    modernDomNodeListNth (modernDomQueryNodes rootHandle slot) index
+
+let private modernDomGetElementsByClassNameCount (rootHandle: int) (slot: int) =
+    modernDomClassNodes rootHandle slot |> modernDomNodeListCount
+
+let private modernDomGetElementsByClassNameNth (rootHandle: int) (slot: int) (index: int) =
+    modernDomNodeListNth (modernDomClassNodes rootHandle slot) index
+
+let private modernDomGetElementsByTagNameCount (rootHandle: int) (slot: int) =
+    modernDomTagNodes rootHandle slot |> modernDomNodeListCount
+
+let private modernDomGetElementsByTagNameNth (rootHandle: int) (slot: int) (index: int) =
+    modernDomNodeListNth (modernDomTagNodes rootHandle slot) index
+
+let private modernDomChildNodes (nodeHandle: int) =
+    withModernDomContext [] (fun ctx ->
+        match ctx.Handles.TryGetNode nodeHandle with
+        | Some node -> node.children
+        | None -> [])
+
+let private modernDomElementChildren (nodeHandle: int) =
+    modernDomChildNodes nodeHandle
+    |> List.filter (fun node ->
+        match node.kind with
+        | Browser.MutableDom.ElementNode (tag, _, _, _) -> tag <> "#fragment"
+        | _ -> false)
+
+let private modernDomChildNodesCount (nodeHandle: int) =
+    modernDomChildNodes nodeHandle |> List.length
+
+let private modernDomChildNodesNth (nodeHandle: int) (index: int) =
+    modernDomNodeListNth (modernDomChildNodes nodeHandle) index
+
+let private modernDomChildrenCount (nodeHandle: int) =
+    modernDomElementChildren nodeHandle |> List.length
+
+let private modernDomChildrenNth (nodeHandle: int) (index: int) =
+    modernDomNodeListNth (modernDomElementChildren nodeHandle) index
+
+let private modernDomTagNameChain (nodeHandle: int) =
+    withModernDomContext 0 (fun ctx ->
+        match ctx.Handles.TryGetNode nodeHandle with
+        | Some { kind = Browser.MutableDom.ElementNode (tag, _, _, _) } when tag <> "#fragment" ->
+            modernDomStringChain (tag.ToUpperInvariant())
+        | _ -> 0)
+
+let private modernDomNodeNameChain (nodeHandle: int) =
+    withModernDomContext 0 (fun ctx ->
+        match ctx.Handles.TryGetNode nodeHandle with
+        | Some { kind = Browser.MutableDom.ElementNode (tag, _, _, _) } when tag = "#fragment" ->
+            modernDomStringChain "#document-fragment"
+        | Some { kind = Browser.MutableDom.ElementNode (tag, _, _, _) } ->
+            modernDomStringChain (tag.ToUpperInvariant())
+        | Some { kind = Browser.MutableDom.TextNode _ } ->
+            modernDomStringChain "#text"
+        | Some { kind = Browser.MutableDom.CommentNode _ } ->
+            modernDomStringChain "#comment"
+        | None -> 0)
+
+let private modernDomTextContentChain (nodeHandle: int) =
+    withModernDomContext 0 (fun ctx ->
+        match ctx.Handles.TryGetNode nodeHandle with
+        | Some node -> modernDomStringChain (Browser.MutableDomService.getTextContent node)
+        | None -> 0)
+
+let private modernDomGetAttributeChain (nodeHandle: int) (slot: int) =
+    withModernDomContext 0 (fun ctx ->
+        match ctx.Handles.TryGetNode nodeHandle with
+        | Some node ->
+            match Browser.MutableDomService.getAttribute node (modernDomText slot) with
+            | Some value -> modernDomStringChain value
+            | None -> 0
+        | None -> 0)
+
+let private modernDomHasAttribute (nodeHandle: int) (slot: int) =
+    withModernDomContext 0 (fun ctx ->
+        match ctx.Handles.TryGetNode nodeHandle with
+        | Some node ->
+            if Browser.MutableDomService.getAttribute node (modernDomText slot) |> Option.isSome then 1 else 0
+        | None -> 0)
+
+let private modernDomAttributeNames (nodeHandle: int) =
+    withModernDomContext [] (fun ctx ->
+        match ctx.Handles.TryGetNode nodeHandle with
+        | Some { kind = Browser.MutableDom.ElementNode (_, attrs, _, _) } ->
+            attrs |> Map.toList |> List.map fst
+        | _ -> [])
+
+let private modernDomAttributeCount (nodeHandle: int) =
+    modernDomAttributeNames nodeHandle |> List.length
+
+let private modernDomAttributeNameChain (nodeHandle: int) (index: int) =
+    let names = modernDomAttributeNames nodeHandle
+    if index < 0 || index >= names.Length then 0
+    else modernDomStringChain names.[index]
+
+let private modernDomInnerHtmlChain (nodeHandle: int) =
+    withModernDomContext 0 (fun ctx ->
+        match ctx.Handles.TryGetNode nodeHandle with
+        | Some node -> modernDomStringChain (Browser.MutableDom.serializeInnerHTML node)
+        | None -> 0)
+
+let private modernDomOuterHtmlChain (nodeHandle: int) =
+    withModernDomContext 0 (fun ctx ->
+        match ctx.Handles.TryGetNode nodeHandle with
+        | Some node -> modernDomStringChain (Browser.MutableDom.serializeOuterHTML node)
+        | None -> 0)
+
+let private modernDomInlineStyle (node: Browser.MutableDom.DomNode) =
+    Browser.MutableDomService.getAttribute node "style"
+    |> Option.defaultValue ""
+    |> fun text -> text.Split([| ';' |], StringSplitOptions.RemoveEmptyEntries)
+    |> Array.choose (fun decl ->
+        let idx = decl.IndexOf(':')
+        if idx <= 0 then None
+        else
+            let name = decl.Substring(0, idx).Trim().ToLowerInvariant()
+            let value = decl.Substring(idx + 1).Trim()
+            if name = "" then None else Some(name, value))
+    |> Map.ofArray
+
+let private modernDomGetStylePropertyChain (nodeHandle: int) (slot: int) =
+    withModernDomContext 0 (fun ctx ->
+        match ctx.Handles.TryGetNode nodeHandle with
+        | Some node ->
+            modernDomInlineStyle node
+            |> Map.tryFind ((modernDomText slot).Trim().ToLowerInvariant())
+            |> Option.map modernDomStringChain
+            |> Option.defaultValue 0
+        | None -> 0)
+
+let private modernDomHasClass (nodeHandle: int) (slot: int) =
+    withModernDomContext 0 (fun ctx ->
+        match ctx.Handles.TryGetNode nodeHandle with
+        | Some node when Browser.MutableDomService.hasClass node (modernDomText slot) -> 1
+        | _ -> 0)
+
+let private modernDomClassMutation (nodeHandle: int) (slot: int) (msgType: uint16) =
+    withModernDomContext 0 (fun ctx ->
+        match writeBridgeString (modernDomText slot) with
+        | Some classPayload ->
+            let payload = Array.zeroCreate<byte> (4 + classPayload.Length)
+            System.BitConverter.GetBytes(nodeHandle).CopyTo(payload, 0)
+            Array.Copy(classPayload, 0, payload, 4, classPayload.Length)
+            emitModernDomMutation ctx msgType payload
+        | None -> 0)
+
+let private modernDomAddClass (nodeHandle: int) (slot: int) =
+    modernDomClassMutation nodeHandle slot Browser.NativeBridge.MsgType.AddClass
+
+let private modernDomRemoveClass (nodeHandle: int) (slot: int) =
+    modernDomClassMutation nodeHandle slot Browser.NativeBridge.MsgType.RemoveClass
+
+let private modernDomToggleClass (nodeHandle: int) (slot: int) =
+    let willHaveClass = if modernDomHasClass nodeHandle slot = 0 then 1 else 0
+    modernDomClassMutation nodeHandle slot Browser.NativeBridge.MsgType.ToggleClass |> ignore
+    willHaveClass
+
+let private modernDomAppendChild (parentHandle: int) (childHandle: int) =
+    withModernDomContext 0 (fun ctx ->
+        traceModernDom (sprintf "append parent=%d child=%d" parentHandle childHandle)
+        let payload = Array.zeroCreate<byte> 8
+        System.BitConverter.GetBytes(parentHandle).CopyTo(payload, 0)
+        System.BitConverter.GetBytes(childHandle).CopyTo(payload, 4)
+        emitModernDomMutation ctx Browser.NativeBridge.MsgType.AppendChild payload)
+
+let private modernDomRemoveChild (parentHandle: int) (childHandle: int) =
+    withModernDomContext 0 (fun ctx ->
+        traceModernDom (sprintf "remove parent=%d child=%d" parentHandle childHandle)
+        let payload = Array.zeroCreate<byte> 8
+        System.BitConverter.GetBytes(parentHandle).CopyTo(payload, 0)
+        System.BitConverter.GetBytes(childHandle).CopyTo(payload, 4)
+        emitModernDomMutation ctx Browser.NativeBridge.MsgType.RemoveChild payload)
+
+let private modernDomInsertBefore (parentHandle: int) (newChildHandle: int) (refChildHandle: int) =
+    withModernDomContext 0 (fun ctx ->
+        traceModernDom (sprintf "insertBefore parent=%d new=%d ref=%d" parentHandle newChildHandle refChildHandle)
+        let payload = Array.zeroCreate<byte> 12
+        System.BitConverter.GetBytes(parentHandle).CopyTo(payload, 0)
+        System.BitConverter.GetBytes(newChildHandle).CopyTo(payload, 4)
+        System.BitConverter.GetBytes(refChildHandle).CopyTo(payload, 8)
+        emitModernDomMutation ctx Browser.NativeBridge.MsgType.InsertBefore payload)
+
+let private modernDomReplaceChild (parentHandle: int) (newChildHandle: int) (oldChildHandle: int) =
+    withModernDomContext 0 (fun ctx ->
+        traceModernDom (sprintf "replaceChild parent=%d new=%d old=%d" parentHandle newChildHandle oldChildHandle)
+        let payload = Array.zeroCreate<byte> 12
+        System.BitConverter.GetBytes(parentHandle).CopyTo(payload, 0)
+        System.BitConverter.GetBytes(newChildHandle).CopyTo(payload, 4)
+        System.BitConverter.GetBytes(oldChildHandle).CopyTo(payload, 8)
+        emitModernDomMutation ctx Browser.NativeBridge.MsgType.ReplaceChild payload)
+
+let private modernDomCloneNode (nodeHandle: int) (deep: int) =
+    withModernDomContext 0 (fun ctx ->
+        match ctx.Handles.TryGetNode nodeHandle with
+        | Some node ->
+            let clone = Browser.MutableDomService.cloneNode ctx.Handles.Factory node (deep <> 0)
+            ctx.Handles.AllocateTree clone
+            ctx.Handles.TryGetHandle clone |> Option.defaultValue 0
+        | None -> 0)
+
+let private modernDomContains (parentHandle: int) (childHandle: int) =
+    withModernDomContext 0 (fun ctx ->
+        match ctx.Handles.TryGetNode(parentHandle), ctx.Handles.TryGetNode(childHandle) with
+        | Some parent, Some child ->
+            if parent.id = child.id || Browser.MutableDomService.contains parent child then 1 else 0
+        | _ -> 0)
+
+let private modernDomRelatedHandle (handle: int) (related: Browser.MutableDom.DomNode -> Browser.MutableDom.DomNode option) =
+    withModernDomContext 0 (fun ctx ->
+        match ctx.Handles.TryGetNode handle |> Option.bind related with
+        | Some node -> ctx.Handles.GetOrAllocate node
+        | None -> 0)
+
+let private modernDomParentNode (handle: int) =
+    modernDomRelatedHandle handle (fun node -> node.parent)
+
+let private modernDomFirstChild (handle: int) =
+    modernDomRelatedHandle handle (fun node -> node.children |> List.tryHead)
+
+let private modernDomLastChild (handle: int) =
+    modernDomRelatedHandle handle (fun node -> node.children |> List.tryLast)
+
+let private modernDomNextSibling (handle: int) =
+    modernDomRelatedHandle handle Browser.MutableDomService.getNextSibling
+
+let private modernDomPreviousSibling (handle: int) =
+    modernDomRelatedHandle handle Browser.MutableDomService.getPreviousSibling
+
+let private modernDomNodeType (handle: int) =
+    withModernDomContext 0 (fun ctx ->
+        match ctx.Handles.TryGetNode handle with
+        | Some { kind = Browser.MutableDom.ElementNode (tag, _, _, _) } when tag = "#fragment" ->
+            traceModernDom (sprintf "nodeType handle=%d type=11" handle)
+            11
+        | Some { kind = Browser.MutableDom.ElementNode (tag, _, _, _) } ->
+            traceModernDom (sprintf "nodeType handle=%d tag=%s type=1" handle tag)
+            1
+        | Some { kind = Browser.MutableDom.TextNode _ } ->
+            traceModernDom (sprintf "nodeType handle=%d type=3" handle)
+            3
+        | Some { kind = Browser.MutableDom.CommentNode _ } ->
+            traceModernDom (sprintf "nodeType handle=%d type=8" handle)
+            8
+        | None ->
+            traceModernDom (sprintf "nodeType handle=%d miss" handle)
+            0)
+
+let private modernDomMatches (handle: int) (slot: int) =
+    withModernDomContext 0 (fun ctx ->
+        match ctx.Handles.TryGetNode handle with
+        | Some node when Browser.QueryService.matches node (modernDomText slot) -> 1
+        | _ -> 0)
+
+let private modernDomSetAttribute (nodeHandle: int) =
+    withModernDomContext 0 (fun ctx ->
+        match writeBridgeString (modernDomText 1), writeBridgeString (modernDomText 2) with
+        | Some namePayload, Some valuePayload ->
+            traceModernDom (sprintf "setAttribute node=%d name=%s value=%s" nodeHandle (modernDomText 1) (modernDomText 2))
+            let payload = Array.zeroCreate<byte> (4 + namePayload.Length + valuePayload.Length)
+            System.BitConverter.GetBytes(nodeHandle).CopyTo(payload, 0)
+            Array.Copy(namePayload, 0, payload, 4, namePayload.Length)
+            Array.Copy(valuePayload, 0, payload, 4 + namePayload.Length, valuePayload.Length)
+            emitModernDomMutation ctx Browser.NativeBridge.MsgType.SetAttribute payload
+        | _ -> 0)
+
+let private modernDomRemoveAttribute (nodeHandle: int) (slot: int) =
+    withModernDomContext 0 (fun ctx ->
+        match writeBridgeString (modernDomText slot) with
+        | Some namePayload ->
+            traceModernDom (sprintf "removeAttribute node=%d name=%s" nodeHandle (modernDomText slot))
+            let payload = Array.zeroCreate<byte> (4 + namePayload.Length)
+            System.BitConverter.GetBytes(nodeHandle).CopyTo(payload, 0)
+            Array.Copy(namePayload, 0, payload, 4, namePayload.Length)
+            emitModernDomMutation ctx Browser.NativeBridge.MsgType.RemoveAttribute payload
+        | None -> 0)
+
+let private modernDomSetTextContent (nodeHandle: int) (slot: int) =
+    withModernDomContext 0 (fun ctx ->
+        match writeBridgeString (modernDomText slot) with
+        | Some textPayload ->
+            let payload = Array.zeroCreate<byte> (4 + textPayload.Length)
+            System.BitConverter.GetBytes(nodeHandle).CopyTo(payload, 0)
+            Array.Copy(textPayload, 0, payload, 4, textPayload.Length)
+            emitModernDomMutation ctx Browser.NativeBridge.MsgType.SetTextContent payload
+        | None -> 0)
+
+let private modernDomSetInnerHtml (nodeHandle: int) (slot: int) =
+    withModernDomContext 0 (fun ctx ->
+        match writeBridgeString (modernDomText slot) with
+        | Some htmlPayload ->
+            let payload = Array.zeroCreate<byte> (4 + htmlPayload.Length)
+            System.BitConverter.GetBytes(nodeHandle).CopyTo(payload, 0)
+            Array.Copy(htmlPayload, 0, payload, 4, htmlPayload.Length)
+            emitModernDomMutation ctx Browser.NativeBridge.MsgType.SetInnerHTML payload
+        | None -> 0)
+
+let private modernDomInsertAdjacentHtml (nodeHandle: int) (positionSlot: int) (htmlSlot: int) =
+    withModernDomContext 0 (fun ctx ->
+        match writeBridgeString (modernDomText positionSlot), writeBridgeString (modernDomText htmlSlot) with
+        | Some positionPayload, Some htmlPayload ->
+            let payload = Array.zeroCreate<byte> (4 + positionPayload.Length + htmlPayload.Length)
+            System.BitConverter.GetBytes(nodeHandle).CopyTo(payload, 0)
+            Array.Copy(positionPayload, 0, payload, 4, positionPayload.Length)
+            Array.Copy(htmlPayload, 0, payload, 4 + positionPayload.Length, htmlPayload.Length)
+            emitModernDomMutation ctx Browser.NativeBridge.MsgType.InsertAdjacentHTML payload
+        | _ -> 0)
+
+let private modernDomParseHtml (slot: int) =
+    withModernDomContext 0 (fun ctx ->
+        try
+            let parsed = Browser.DomService.parseHtml (modernDomText slot)
+            let root = Browser.MutableDomService.fromDomNode ctx.Handles.Factory parsed
+            ctx.Handles.AllocateTree root
+            ctx.Handles.TryGetHandle root |> Option.defaultValue 0
+        with _ ->
+            0)
+
+let private modernDomSetStyle (nodeHandle: int) =
+    withModernDomContext 0 (fun ctx ->
+        match writeBridgeString (modernDomText 1), writeBridgeString (modernDomText 2) with
+        | Some namePayload, Some valuePayload ->
+            traceModernDom (sprintf "setStyle node=%d name=%s value=%s" nodeHandle (modernDomText 1) (modernDomText 2))
+            let payload = Array.zeroCreate<byte> (4 + namePayload.Length + valuePayload.Length)
+            System.BitConverter.GetBytes(nodeHandle).CopyTo(payload, 0)
+            Array.Copy(namePayload, 0, payload, 4, namePayload.Length)
+            Array.Copy(valuePayload, 0, payload, 4 + namePayload.Length, valuePayload.Length)
+            emitModernDomMutation ctx Browser.NativeBridge.MsgType.SetStyle payload
+        | _ -> 0)
+
+let private canvasDimensionAttr (node: Browser.MutableDom.DomNode) (name: string) (fallback: int) =
+    match Browser.MutableDomService.getAttribute node name with
+    | Some text ->
+        match System.Int32.TryParse(text) with
+        | true, value when value > 0 -> value
+        | _ -> fallback
+    | None -> fallback
+
+let private createModernCanvasContextForNode (node: Browser.MutableDom.DomNode) =
+    let ctxId = int64 node.id
+    match canvasByCtxBits.TryGetValue(ctxId) with
+    | true, _ -> ctxId
+    | false, _ ->
+        let w = canvasDimensionAttr node "width" 300
+        let h = canvasDimensionAttr node "height" 150
+        let fb = R.Framebuffer.create w h R.Color.white
+        let state = {
+            Framebuffer = fb
+            Width = w
+            Height = h
+            FillColor = R.Color.black
+            StrokeColor = R.Color.black
+            LineWidth = 1.0
+            GlobalAlpha = 1.0
+            Transform = System.Numerics.Matrix3x2.Identity
+            CurrentPath = []
+            Font = "10px sans-serif"
+            FontSize = 10.0
+            SaveStack = []
+            PendingArgs = Array.zeroCreate<int64> 8
+            NodeId = node.id
+        }
+        canvasByCtxBits.[ctxId] <- state
+        canvasFBsByNodeId.[node.id] <- fb
+        ctxId
+
+let private modernCanvasGetContext2d (nodeHandle: int64) =
+    withModernDomContext 0L (fun ctx ->
+        match ctx.Handles.TryGetNode(int nodeHandle) with
+        | Some ({ kind = Browser.MutableDom.ElementNode (tag, _, _, _) } as node)
+            when tag.Equals("canvas", StringComparison.OrdinalIgnoreCase) ->
+            createModernCanvasContextForNode node
+        | _ -> 0L)
+
+let private modernCanvasSetArgF64 (ctxId: int64) (index: int64) (bits: int64) =
+    match canvasByCtxBits.TryGetValue(ctxId) with
+    | true, state when index >= 0L && index < int64 state.PendingArgs.Length ->
+        state.PendingArgs.[int index] <- bits
+        1L
+    | _ -> 0L
+
+let private pendingCanvasDouble (state: CanvasState) (index: int) =
+    if index >= 0 && index < state.PendingArgs.Length then
+        System.BitConverter.Int64BitsToDouble(state.PendingArgs.[index])
+    else
+        0.0
+
+let private modernCanvasCommand (ctxId: int64) (op: int64) =
+    match canvasByCtxBits.TryGetValue(ctxId) with
+    | true, state ->
+        let d i = pendingCanvasDouble state i
+        match op with
+        | 1L ->
+            let c = R.Color.toPremul state.FillColor
+            renderCmd state (Renderer.Cmd.FillRect(R.rect (d 0) (d 1) (d 2) (d 3), c))
+        | 2L ->
+            let c = R.Color.toPremul state.StrokeColor
+            renderCmd state (Renderer.Cmd.StrokeRect(R.rect (d 0) (d 1) (d 2) (d 3), c, state.LineWidth * 1.0<R.px>))
+        | 3L ->
+            let fb = state.Framebuffer
+            let x = d 0
+            let y = d 1
+            let w = d 2
+            let h = d 3
+            let x0 = max 0 (int x)
+            let y0 = max 0 (int y)
+            let x1 = min fb.W (int (x + w))
+            let y1 = min fb.H (int (y + h))
+            let span = fb.Px.Span
+            for row in y0 .. y1 - 1 do
+                for col in x0 .. x1 - 1 do
+                    span.[row * fb.W + col] <- 0u
+        | 4L ->
+            state.CurrentPath <- []
+        | 5L ->
+            state.CurrentPath <- state.CurrentPath @ [R.MoveTo(R.vec2 (d 0) (d 1))]
+        | 6L ->
+            state.CurrentPath <- state.CurrentPath @ [R.LineTo(R.vec2 (d 0) (d 1))]
+        | 7L ->
+            state.CurrentPath <- state.CurrentPath @ [R.Close]
+        | 8L ->
+            if not state.CurrentPath.IsEmpty then
+                let paint = R.Solid (R.Color.toPremul state.FillColor)
+                renderCmd state (Renderer.Cmd.FillPath(state.CurrentPath, paint, R.NonZero))
+        | 9L ->
+            if not state.CurrentPath.IsEmpty then
+                let style : R.StrokeStyle = {
+                    Width = state.LineWidth * 1.0<R.px>
+                    Cap = R.Butt
+                    Join = R.Miter
+                    Paint = R.Solid (R.Color.toPremul state.StrokeColor)
+                    DashArray = []
+                    DashOffset = 0.0<R.px>
+                    MiterLimit = 10.0
+                }
+                renderCmd state (Renderer.Cmd.StrokePath(state.CurrentPath, style))
+        | 10L ->
+            let segs = arcToPathSegs (d 0) (d 1) (d 2) (d 3) (d 4) (d 5 <> 0.0)
+            state.CurrentPath <- state.CurrentPath @ segs
+        | 11L ->
+            let x = d 0
+            let y = d 1
+            let w = d 2
+            let h = d 3
+            state.CurrentPath <- state.CurrentPath @
+                [ R.MoveTo(R.vec2 x y); R.LineTo(R.vec2 (x + w) y); R.LineTo(R.vec2 (x + w) (y + h)); R.LineTo(R.vec2 x (y + h)); R.Close ]
+        | 12L ->
+            state.CurrentPath <- state.CurrentPath @ [R.QuadTo(R.vec2 (d 0) (d 1), R.vec2 (d 2) (d 3))]
+        | 13L ->
+            state.CurrentPath <- state.CurrentPath @ [R.CubicTo(R.vec2 (d 0) (d 1), R.vec2 (d 2) (d 3), R.vec2 (d 4) (d 5))]
+        | 14L ->
+            let saved = {
+                FillColor = state.FillColor
+                StrokeColor = state.StrokeColor
+                LineWidth = state.LineWidth
+                GlobalAlpha = state.GlobalAlpha
+                Transform = state.Transform
+                Font = state.Font
+                FontSize = state.FontSize
+            }
+            state.SaveStack <- saved :: state.SaveStack
+        | 15L ->
+            match state.SaveStack with
+            | saved :: rest ->
+                state.FillColor <- saved.FillColor
+                state.StrokeColor <- saved.StrokeColor
+                state.LineWidth <- saved.LineWidth
+                state.GlobalAlpha <- saved.GlobalAlpha
+                state.Transform <- saved.Transform
+                state.Font <- saved.Font
+                state.FontSize <- saved.FontSize
+                state.SaveStack <- rest
+            | [] -> ()
+        | 16L ->
+            state.Transform <-
+                System.Numerics.Matrix3x2.Multiply(
+                    System.Numerics.Matrix3x2.CreateTranslation(float32 (d 0), float32 (d 1)),
+                    state.Transform)
+        | 17L ->
+            state.Transform <-
+                System.Numerics.Matrix3x2.Multiply(
+                    System.Numerics.Matrix3x2.CreateRotation(float32 (d 0)),
+                    state.Transform)
+        | 18L ->
+            state.Transform <-
+                System.Numerics.Matrix3x2.Multiply(
+                    System.Numerics.Matrix3x2.CreateScale(float32 (d 0), float32 (d 1)),
+                    state.Transform)
+        | 19L ->
+            state.Transform <- System.Numerics.Matrix3x2(float32 (d 0), float32 (d 1), float32 (d 2), float32 (d 3), float32 (d 4), float32 (d 5))
+        | 20L ->
+            state.Transform <- System.Numerics.Matrix3x2.Identity
+        | _ -> ()
+        1L
+    | _ -> 0L
+
+let private modernCanvasSetStyleText (ctxId: int64) (style: int64) (slot: int64) =
+    match canvasByCtxBits.TryGetValue(ctxId) with
+    | true, state ->
+        let text = modernDomText (int slot)
+        match style with
+        | 1L -> state.FillColor <- parseCanvasColor text
+        | 2L -> state.StrokeColor <- parseCanvasColor text
+        | 5L ->
+            state.Font <- text
+            let parts = text.Split(' ')
+            if parts.Length > 0 then
+                let sizePart = parts.[0].TrimEnd('p', 'x')
+                match System.Double.TryParse(sizePart) with
+                | true, size when System.Double.IsFinite(size) && size > 0.0 -> state.FontSize <- size
+                | _ -> ()
+        | _ -> ()
+        1L
+    | _ -> 0L
+
+let private modernCanvasSetStyleF64 (ctxId: int64) (style: int64) (bits: int64) =
+    match canvasByCtxBits.TryGetValue(ctxId) with
+    | true, state ->
+        let value = System.BitConverter.Int64BitsToDouble(bits)
+        match style with
+        | 3L when System.Double.IsFinite(value) && value > 0.0 ->
+            state.LineWidth <- value
+        | 4L when System.Double.IsFinite(value) ->
+            state.GlobalAlpha <- max 0.0 (min 1.0 value)
+        | _ -> ()
+        1L
+    | _ -> 0L
+
+let private registerModernCanvasPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) =
+    Js.Compile.Compile.registerManagedPrimitiveBuiltin1 jit "browser_canvas_get_context_2d"
+        (Js.Compile.Compile.DomUnaryDelegate(fun node -> modernCanvasGetContext2d node))
+    Js.Compile.Compile.registerManagedPrimitiveBuiltin3 jit "browser_canvas_set_arg_f64"
+        (Js.Compile.Compile.DomTernaryDelegate(fun ctx index bits -> modernCanvasSetArgF64 ctx index bits))
+    Js.Compile.Compile.registerManagedPrimitiveBuiltin2 jit "browser_canvas_command"
+        (Js.Compile.Compile.DomBinaryDelegate(fun ctx op -> modernCanvasCommand ctx op))
+    Js.Compile.Compile.registerManagedPrimitiveBuiltin3 jit "browser_canvas_set_style_text"
+        (Js.Compile.Compile.DomTernaryDelegate(fun ctx style slot -> modernCanvasSetStyleText ctx style slot))
+    Js.Compile.Compile.registerManagedPrimitiveBuiltin3 jit "browser_canvas_set_style_f64"
+        (Js.Compile.Compile.DomTernaryDelegate(fun ctx style bits -> modernCanvasSetStyleF64 ctx style bits))
+
+let private registerModernDomPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) =
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_dom_text_begin"
+        (Js.Compile.Compile.DomUnaryDelegate(fun slot -> int64 (modernDomTextBegin (int slot))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_dom_text_code_unit"
+        (Js.Compile.Compile.DomBinaryDelegate(fun slot codeUnit -> int64 (modernDomTextCodeUnit (int slot) (int codeUnit))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiResultBuiltin0 jit "browser_dom_body_handle"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () -> int64 (modernDomBodyHandle())))
+    Js.Compile.Compile.registerManagedPrimitiveSmiResultBuiltin0 jit "browser_dom_head_handle"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () -> int64 (modernDomHeadHandle())))
+    Js.Compile.Compile.registerManagedPrimitiveSmiResultBuiltin0 jit "browser_dom_document_element_handle"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () -> int64 (modernDomDocumentElementHandle())))
+    Js.Compile.Compile.registerManagedPrimitiveSmiResultBuiltin0 jit "browser_dom_current_script_handle"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () -> int64 modernDomCurrentScriptHandle))
+    Js.Compile.Compile.registerManagedPrimitiveSmiResultBuiltin0 jit "browser_dom_ready_state"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () -> int64 modernDomReadyState))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_dom_location_component_chain"
+        (Js.Compile.Compile.DomUnaryDelegate(fun part -> int64 (modernDomLocationComponentChain (int part))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_dom_create_element"
+        (Js.Compile.Compile.DomUnaryDelegate(fun slot -> int64 (modernDomCreateElement (int slot))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_dom_create_text_node"
+        (Js.Compile.Compile.DomUnaryDelegate(fun slot -> int64 (modernDomCreateTextNode (int slot))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_dom_create_comment"
+        (Js.Compile.Compile.DomUnaryDelegate(fun slot -> int64 (modernDomCreateComment (int slot))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiResultBuiltin0 jit "browser_dom_create_document_fragment"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () -> int64 (modernDomCreateDocumentFragment())))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_dom_get_element_by_id"
+        (Js.Compile.Compile.DomUnaryDelegate(fun slot -> int64 (modernDomGetElementById (int slot))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_dom_query_selector"
+        (Js.Compile.Compile.DomBinaryDelegate(fun root slot -> int64 (modernDomQuerySelector (int root) (int slot))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_dom_query_selector_all_count"
+        (Js.Compile.Compile.DomBinaryDelegate(fun root slot -> int64 (modernDomQuerySelectorAllCount (int root) (int slot))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin3 jit "browser_dom_query_selector_all_nth"
+        (Js.Compile.Compile.DomTernaryDelegate(fun root slot index -> int64 (modernDomQuerySelectorAllNth (int root) (int slot) (int index))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_dom_get_elements_by_class_name_count"
+        (Js.Compile.Compile.DomBinaryDelegate(fun root slot -> int64 (modernDomGetElementsByClassNameCount (int root) (int slot))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin3 jit "browser_dom_get_elements_by_class_name_nth"
+        (Js.Compile.Compile.DomTernaryDelegate(fun root slot index -> int64 (modernDomGetElementsByClassNameNth (int root) (int slot) (int index))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_dom_get_elements_by_tag_name_count"
+        (Js.Compile.Compile.DomBinaryDelegate(fun root slot -> int64 (modernDomGetElementsByTagNameCount (int root) (int slot))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin3 jit "browser_dom_get_elements_by_tag_name_nth"
+        (Js.Compile.Compile.DomTernaryDelegate(fun root slot index -> int64 (modernDomGetElementsByTagNameNth (int root) (int slot) (int index))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_dom_child_nodes_count"
+        (Js.Compile.Compile.DomUnaryDelegate(fun node -> int64 (modernDomChildNodesCount (int node))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_dom_child_nodes_nth"
+        (Js.Compile.Compile.DomBinaryDelegate(fun node index -> int64 (modernDomChildNodesNth (int node) (int index))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_dom_children_count"
+        (Js.Compile.Compile.DomUnaryDelegate(fun node -> int64 (modernDomChildrenCount (int node))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_dom_children_nth"
+        (Js.Compile.Compile.DomBinaryDelegate(fun node index -> int64 (modernDomChildrenNth (int node) (int index))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_dom_tag_name_chain"
+        (Js.Compile.Compile.DomUnaryDelegate(fun node -> int64 (modernDomTagNameChain (int node))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_dom_node_name_chain"
+        (Js.Compile.Compile.DomUnaryDelegate(fun node -> int64 (modernDomNodeNameChain (int node))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_dom_text_content_chain"
+        (Js.Compile.Compile.DomUnaryDelegate(fun node -> int64 (modernDomTextContentChain (int node))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_dom_get_attribute_chain"
+        (Js.Compile.Compile.DomBinaryDelegate(fun node slot -> int64 (modernDomGetAttributeChain (int node) (int slot))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_dom_has_attribute"
+        (Js.Compile.Compile.DomBinaryDelegate(fun node slot -> int64 (modernDomHasAttribute (int node) (int slot))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_dom_attribute_count"
+        (Js.Compile.Compile.DomUnaryDelegate(fun node -> int64 (modernDomAttributeCount (int node))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_dom_attribute_name_chain"
+        (Js.Compile.Compile.DomBinaryDelegate(fun node index -> int64 (modernDomAttributeNameChain (int node) (int index))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_dom_inner_html_chain"
+        (Js.Compile.Compile.DomUnaryDelegate(fun node -> int64 (modernDomInnerHtmlChain (int node))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_dom_outer_html_chain"
+        (Js.Compile.Compile.DomUnaryDelegate(fun node -> int64 (modernDomOuterHtmlChain (int node))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_dom_get_style_property_chain"
+        (Js.Compile.Compile.DomBinaryDelegate(fun node slot -> int64 (modernDomGetStylePropertyChain (int node) (int slot))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_dom_has_class"
+        (Js.Compile.Compile.DomBinaryDelegate(fun node slot -> int64 (modernDomHasClass (int node) (int slot))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_dom_add_class"
+        (Js.Compile.Compile.DomBinaryDelegate(fun node slot -> int64 (modernDomAddClass (int node) (int slot))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_dom_remove_class"
+        (Js.Compile.Compile.DomBinaryDelegate(fun node slot -> int64 (modernDomRemoveClass (int node) (int slot))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_dom_toggle_class"
+        (Js.Compile.Compile.DomBinaryDelegate(fun node slot -> int64 (modernDomToggleClass (int node) (int slot))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_dom_append_child"
+        (Js.Compile.Compile.DomBinaryDelegate(fun parent child -> int64 (modernDomAppendChild (int parent) (int child))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_dom_remove_child"
+        (Js.Compile.Compile.DomBinaryDelegate(fun parent child -> int64 (modernDomRemoveChild (int parent) (int child))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin3 jit "browser_dom_insert_before"
+        (Js.Compile.Compile.DomTernaryDelegate(fun parent newChild refChild -> int64 (modernDomInsertBefore (int parent) (int newChild) (int refChild))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin3 jit "browser_dom_replace_child"
+        (Js.Compile.Compile.DomTernaryDelegate(fun parent newChild oldChild -> int64 (modernDomReplaceChild (int parent) (int newChild) (int oldChild))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_dom_clone_node"
+        (Js.Compile.Compile.DomBinaryDelegate(fun node deep -> int64 (modernDomCloneNode (int node) (int deep))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_dom_contains"
+        (Js.Compile.Compile.DomBinaryDelegate(fun parent child -> int64 (modernDomContains (int parent) (int child))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_dom_parent_node"
+        (Js.Compile.Compile.DomUnaryDelegate(fun node -> int64 (modernDomParentNode (int node))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_dom_first_child"
+        (Js.Compile.Compile.DomUnaryDelegate(fun node -> int64 (modernDomFirstChild (int node))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_dom_last_child"
+        (Js.Compile.Compile.DomUnaryDelegate(fun node -> int64 (modernDomLastChild (int node))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_dom_next_sibling"
+        (Js.Compile.Compile.DomUnaryDelegate(fun node -> int64 (modernDomNextSibling (int node))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_dom_previous_sibling"
+        (Js.Compile.Compile.DomUnaryDelegate(fun node -> int64 (modernDomPreviousSibling (int node))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_dom_node_type"
+        (Js.Compile.Compile.DomUnaryDelegate(fun node -> int64 (modernDomNodeType (int node))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_dom_matches"
+        (Js.Compile.Compile.DomBinaryDelegate(fun node slot -> int64 (modernDomMatches (int node) (int slot))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_dom_set_attribute"
+        (Js.Compile.Compile.DomUnaryDelegate(fun node -> int64 (modernDomSetAttribute (int node))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_dom_remove_attribute"
+        (Js.Compile.Compile.DomBinaryDelegate(fun node slot -> int64 (modernDomRemoveAttribute (int node) (int slot))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_dom_set_text_content"
+        (Js.Compile.Compile.DomBinaryDelegate(fun node slot -> int64 (modernDomSetTextContent (int node) (int slot))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_dom_set_inner_html"
+        (Js.Compile.Compile.DomBinaryDelegate(fun node slot -> int64 (modernDomSetInnerHtml (int node) (int slot))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin3 jit "browser_dom_insert_adjacent_html"
+        (Js.Compile.Compile.DomTernaryDelegate(fun node positionSlot htmlSlot -> int64 (modernDomInsertAdjacentHtml (int node) (int positionSlot) (int htmlSlot))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_dom_parse_html"
+        (Js.Compile.Compile.DomUnaryDelegate(fun slot -> int64 (modernDomParseHtml (int slot))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_dom_set_style"
+        (Js.Compile.Compile.DomUnaryDelegate(fun node -> int64 (modernDomSetStyle (int node))))
+
+let installModernDomCore (region: Browser.SharedMemory.SharedRegion) (handles: Browser.NativeBridge.HandleTable) (root: Browser.MutableDom.DomNode) (location: ModernDomLocation) =
+    setModernDomContext region handles root location
+    let jit = Js.Program.ensureJitInitialized()
+    registerSharedBufferPrimitiveBuiltins jit
+    registerModernDomPrimitiveBuiltins jit
+    registerModernCanvasPrimitiveBuiltins jit
+    installEventLoopQuoteLangRuntimeSurface jit
+    installDomQuoteLangRuntimeGlobals jit
+    registerRingEventBuiltins jit
+    installCoreQuoteLangRuntimeGlobals jit
+    Js.Compile.BaselineV4.invalidateAllICSlots()
+
+let installModernDomCoreForTest (root: Browser.MutableDom.DomNode) : PageJsBridge =
+    let region = Browser.SharedMemory.create Browser.SharedMemory.DEFAULT_RING_SIZE
+    let handles = Browser.NativeBridge.HandleTable()
+    handles.AllocateTree root
+    let rec maxNodeId (node: Browser.MutableDom.DomNode) =
+        node.children |> List.fold (fun acc child -> max acc (maxNodeId child)) node.id
+    let maxExistingId = maxNodeId root
+    if handles.Factory.nextId <= maxExistingId then
+        handles.Factory.nextId <- maxExistingId + 1
+    let parserExternalScriptUrls = HashSet<string>(StringComparer.Ordinal)
+    let id = nextPageContextId
+    nextPageContextId <- nextPageContextId + 1
+    let context = {
+        Id = id
+        Region = region
+        Handles = handles
+        WrappedNodeCache = Dictionary<int, int64>()
+        ParserExternalScriptUrls = parserExternalScriptUrls
+    }
+    let jit = Js.Program.ensureJitInitialized()
+    Js.Program.newWorldFromRuntimeImageNoManagedMirrors()
+    registerSharedBufferPrimitiveBuiltins jit
+    registerModernDomPrimitiveBuiltins jit
+    registerModernCanvasPrimitiveBuiltins jit
+    setModernDomContext region handles root defaultModernDomLocation
+    installEventLoopQuoteLangRuntimeSurface jit
+    installDomQuoteLangRuntimeGlobals jit
+    registerRingEventBuiltins jit
+    installCoreQuoteLangRuntimeGlobals jit
+    Js.Compile.BaselineV4.invalidateAllICSlots()
+    { Region = region; Handles = handles; Context = context }
+
 let private bulkQueryCollect (rootHandle: int) (nodes: Browser.MutableDom.DomNode list) : int64 =
     match bulkQueryHandles with
     | Some ht ->
@@ -8426,7 +8200,7 @@ let private registerBulkQueryTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
             buildJsArray []))
 
 /// Register canvas trampolines (JIT code, survives heap reset).
-/// Also registers the EBuiltinCall-convention getContext builtin.
+/// Also registers the canvas getContext bridge.
 let private registerCanvasTrampolines (jit: Js.Asm.Jit.JitCompiler) (handles: Browser.NativeBridge.HandleTable) : unit =
     if canvasBuiltinsRegistered then ()
     else
@@ -8436,7 +8210,7 @@ let private registerCanvasTrampolines (jit: Js.Asm.Jit.JitCompiler) (handles: Br
     let registered = Js.Compile.BridgeClass.registerClass jit classDef
     cachedCtx2dRegistered <- Some registered
 
-    // Register getContext builtin (EBuiltinCall convention — called from JS wrapper)
+    // Register getContext bridge callback used by the current canvas surface.
     // Arg: nodeHandle (int)
     Js.Compile.Compile.registerDomBuiltin1 jit "bc_cvs_getContext"
         (Js.Compile.Compile.DomUnaryDelegate(fun handleVal ->
@@ -8466,6 +8240,9 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
             | Some sw -> eprintfn "[browse-timing] applyInlineScripts.%s=%dms" stage sw.ElapsedMilliseconds
             | None -> ()
         let baselineV3 = (System.Environment.GetEnvironmentVariable("JS_BASELINE_V3") = "1")
+        let quoteLangFullBrowserDomEarly =
+            System.Environment.GetEnvironmentVariable("JS_QUOTELANG_DOM_FULL_BROWSER") = "1"
+            || Js.Runtime.ManagedBoundary.strictBoundaryEnabled()
         if browserDebugEnabled() then
             eprintfn "[apply-inline-scripts] enter scripts=%d" scripts.Length
             eprintfn "[apply-inline-scripts] baselineV3=%b raw=%A" baselineV3 (System.Environment.GetEnvironmentVariable("JS_BASELINE_V3"))
@@ -8700,25 +8477,25 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
             let ctorBits =
                 let globalThisBits =
                     int64 (Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis))
-                    |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                    |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                 let liveCtorBits =
                     if globalThisBits <> int64 Js.Value.Tagged.jsUndefined
                        && globalThisBits <> int64 Js.Value.Tagged.jsNull
                        && globalThisBits <> 0L then
-                        Js.Runtime.NetRuntime.getNamedProperty globalThisBits ctorName
-                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        Js.Runtime.LegacyManagedRuntime.getNamedProperty globalThisBits ctorName
+                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     else int64 Js.Value.Tagged.jsUndefined
                 if liveCtorBits <> int64 Js.Value.Tagged.jsUndefined
                    && liveCtorBits <> int64 Js.Value.Tagged.jsNull
                    && liveCtorBits <> 0L then liveCtorBits
                 else
-                    Js.Runtime.NetRuntime.getGlobalProperty ctorName
-                    |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                    Js.Runtime.LegacyManagedRuntime.getGlobalProperty ctorName
+                    |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
             if ctorBits <> int64 Js.Value.Tagged.jsUndefined
                && ctorBits <> int64 Js.Value.Tagged.jsNull
                && ctorBits <> 0L then
-                Js.Runtime.NetRuntime.getNamedProperty ctorBits "prototype"
-                |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                Js.Runtime.LegacyManagedRuntime.getNamedProperty ctorBits "prototype"
+                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
             else
                 int64 Js.Value.Tagged.jsUndefined
 
@@ -8786,7 +8563,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
             | None -> int64 Js.Value.Tagged.jsUndefined
 
         let redirectPrototypeBits (bits: int64) : int64 =
-            let normalized = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+            let normalized = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
             match livePrototypeRedirects.TryGetValue(normalized) with
             | true, redirectedBits when redirectedBits <> 0L -> redirectedBits
             | _ -> normalized
@@ -8799,7 +8576,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
         let hostElementAccessorCache = System.Collections.Generic.Dictionary<string, int64>()
 
         let makeResolvedThenable (jit: Js.Asm.Jit.JitCompiler) (valueBits: int64) =
-            let normalize bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+            let normalize bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
             let undefinedBits = int64 Js.Value.Tagged.jsUndefined
             let nullBits = int64 Js.Value.Tagged.jsNull
             let isFunctionBits bits =
@@ -8819,14 +8596,10 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                             Js.Runtime.ObjectDef.defineMethodValue jit "ResolvedThenable.fulfilledJob" (fun _ _ ->
                                 ignore (Js.Runtime.ObjectDef.invokeMethod jit onFulfilledBits undefinedBits [| valueBits |])
                                 undefinedBits)
-                        let queueBits = Js.Runtime.NetRuntime.getGlobalProperty "queueMicrotask" |> normalize
-                        if isFunctionBits queueBits then
-                            ignore (Js.Runtime.ObjectDef.invokeMethod jit queueBits undefinedBits [| jobBits |])
-                        else
-                            ignore (Js.Runtime.ObjectDef.invokeMethod jit jobBits undefinedBits [||])
+                        Js.Runtime.ObjectDef.enqueueMicrotaskViaBuiltin jit jobBits
                     thenableBits)
                 |> normalize
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thenableBits "then" thenBits)
+            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thenableBits "then" thenBits)
             thenableBits
 
         let ensureWrapperOwnDomMethods (objBits: int64) (handle: int) =
@@ -8839,7 +8612,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                     Js.Runtime.ObjectDef.defineProperty descBits { Name = "configurable"; Value = int64 Js.Value.Tagged.jsTrue; Flags = Js.Runtime.ObjectDef.PropertyFlags.data }
                     ignore (Js.Runtime.ObjectDef.applyDefinePropertyDirect objBits (permanentStringBits name) descBits)
                 let hostHandleOf bits =
-                    let hidden = Js.Runtime.NetRuntime.tryGetHiddenSlot bits Js.Runtime.NetRuntime.HiddenSlot.HostHandle |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                    let hidden = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot bits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HostHandle |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     let v = Js.Value.Tagged.JsValue.FromBits(int32 hidden)
                     if v.IsSmi then v.ToSmi() else 0
                 let syncReflectedAttrsFromWrapper bits handle =
@@ -8848,8 +8621,8 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                         | Some node ->
                             let copy propName attrName =
                                 let valueBits =
-                                    Js.Runtime.NetRuntime.getNamedProperty bits propName
-                                    |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                    Js.Runtime.LegacyManagedRuntime.getNamedProperty bits propName
+                                    |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                 if valueBits <> int64 Js.Value.Tagged.jsUndefined
                                    && valueBits <> int64 Js.Value.Tagged.jsNull
                                    && valueBits <> 0L
@@ -8858,7 +8631,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                                            Js.Value.Tagged.isHeap (int32 valueBits)
                                            && Js.Value.Tagged.readHeapTagVal (int32 valueBits) = Js.Value.Tagged.HeapTag.Function
                                        with _ -> false) then
-                                    let value = Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 valueBits))
+                                    let value = Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 valueBits))
                                     Browser.MutableDomService.setAttribute node attrName value
                             copy "id" "id"
                             copy "className" "class"
@@ -8915,7 +8688,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                                 Js.Runtime.ObjectDef.defineMethodValue (Js.Program.ensureJitInitialized()) ("HostElement." + cacheName) (fun thisBits args ->
                                     let h = hostHandleOf thisBits
                                     let valueBits = if args.Length > 0 then args[0] else int64 Js.Value.Tagged.jsUndefined
-                                    let value = Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 valueBits))
+                                    let value = Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 valueBits))
                                     if h > 0 then
                                         match handles.TryGetNode(h) with
                                         | Some node -> Browser.MutableDomService.setAttribute node attrName value
@@ -8979,19 +8752,19 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                         |> Map.tryFind (name.Trim().ToLowerInvariant())
                         |> Option.defaultValue ""
                     let styleBits = int64 (Js.Compile.BridgeClass.createObject 8)
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe styleBits "setProperty"
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe styleBits "setProperty"
                         (Js.Runtime.ObjectDef.defineMethodValue (Js.Program.ensureJitInitialized()) "HostElement.style.setProperty" (fun _ args ->
-                            let name = if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0])) else ""
-                            let value = if args.Length > 1 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[1])) else ""
+                            let name = if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0])) else ""
+                            let value = if args.Length > 1 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[1])) else ""
                             setDecl name value
                             int64 Js.Value.Tagged.jsUndefined)))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe styleBits "getPropertyValue"
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe styleBits "getPropertyValue"
                         (Js.Runtime.ObjectDef.defineMethodValue (Js.Program.ensureJitInitialized()) "HostElement.style.getPropertyValue" (fun _ args ->
-                            let name = if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0])) else ""
+                            let name = if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0])) else ""
                             permanentStringBits (getDecl name))))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe styleBits "removeProperty"
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe styleBits "removeProperty"
                         (Js.Runtime.ObjectDef.defineMethodValue (Js.Program.ensureJitInitialized()) "HostElement.style.removeProperty" (fun _ args ->
-                            let name = if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0])) else ""
+                            let name = if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0])) else ""
                             let oldValue = getDecl name
                             let decls = parseDecls (readStyleText()) |> Map.remove (name.Trim().ToLowerInvariant())
                             writeStyleText (renderDecls decls)
@@ -9002,7 +8775,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                         let setterBits =
                             Js.Runtime.ObjectDef.defineMethodValue (Js.Program.ensureJitInitialized()) ("HostElement.style." + propName + "$set") (fun _ args ->
                                 let valueBits = if args.Length > 0 then args[0] else int64 Js.Value.Tagged.jsUndefined
-                                let value = Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 valueBits))
+                                let value = Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 valueBits))
                                 setDecl cssName value
                                 valueBits)
                         let descBits = int64 (Js.Compile.BridgeClass.createObject 4)
@@ -9017,7 +8790,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                     let cssTextSetterBits =
                         Js.Runtime.ObjectDef.defineMethodValue (Js.Program.ensureJitInitialized()) "HostElement.style.cssText$set" (fun _ args ->
                             let valueBits = if args.Length > 0 then args[0] else int64 Js.Value.Tagged.jsUndefined
-                            writeStyleText (Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 valueBits)))
+                            writeStyleText (Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 valueBits)))
                             valueBits)
                     let cssTextDescBits = int64 (Js.Compile.BridgeClass.createObject 4)
                     Js.Runtime.ObjectDef.defineProperty cssTextDescBits { Name = "get"; Value = cssTextGetterBits; Flags = Js.Runtime.ObjectDef.PropertyFlags.data }
@@ -9027,19 +8800,19 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                     styleBits)
                 defineGetter "ownerDocument" (fun _ _ ->
                     let globalDocumentBits =
-                        match Js.Runtime.NetRuntime.tryGetGlobal "document" with
-                        | Some bits -> bits |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                        | None -> Js.Runtime.NetRuntime.getGlobalProperty "document" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        match Js.Runtime.LegacyManagedRuntime.tryGetGlobal "document" with
+                        | Some bits -> bits |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                        | None -> Js.Runtime.LegacyManagedRuntime.getGlobalProperty "document" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     if globalDocumentBits <> int64 Js.Value.Tagged.jsUndefined
                        && globalDocumentBits <> int64 Js.Value.Tagged.jsNull
                        && globalDocumentBits <> 0L then globalDocumentBits
                     else
-                    let winBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                    let winBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     let windowDocumentBits =
                         if winBits <> int64 Js.Value.Tagged.jsUndefined
                            && winBits <> int64 Js.Value.Tagged.jsNull
                            && winBits <> 0L then
-                            Js.Runtime.NetRuntime.getNamedProperty winBits "document" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                            Js.Runtime.LegacyManagedRuntime.getNamedProperty winBits "document" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                         else int64 Js.Value.Tagged.jsUndefined
                     if windowDocumentBits <> int64 Js.Value.Tagged.jsUndefined
                        && windowDocumentBits <> int64 Js.Value.Tagged.jsNull
@@ -9077,7 +8850,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                     Js.Runtime.ObjectDef.defineMethodValue (Js.Program.ensureJitInitialized()) "HostElement.textContent$set" (fun thisBits args ->
                         let h = hostHandleOf thisBits
                         let valueBits = if args.Length > 0 then args[0] else int64 Js.Value.Tagged.jsUndefined
-                        let value = Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 valueBits))
+                        let value = Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 valueBits))
                         if h > 0 then setTextContentForAccessors h value |> ignore
                         valueBits)
                 let textDescBits = int64 (Js.Compile.BridgeClass.createObject 4)
@@ -9092,7 +8865,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                     Js.Runtime.ObjectDef.defineMethodValue (Js.Program.ensureJitInitialized()) "HostElement.innerHTML$set" (fun thisBits args ->
                         let h = hostHandleOf thisBits
                         let valueBits = if args.Length > 0 then args[0] else int64 Js.Value.Tagged.jsUndefined
-                        let value = Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 valueBits))
+                        let value = Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 valueBits))
                         if h > 0 then setInnerHtmlForAccessors h value |> ignore
                         valueBits)
                 let innerDescBits = int64 (Js.Compile.BridgeClass.createObject 4)
@@ -9144,25 +8917,25 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                         Js.Runtime.ObjectDef.defineMethodValue (Js.Program.ensureJitInitialized()) "HostElement.classList.add" (fun _ args ->
                             let classes = System.Collections.Generic.List<string>(splitClasses())
                             for arg in args do
-                                let cls = Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 arg))
+                                let cls = Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 arg))
                                 if cls <> "" && not (classes.Contains(cls)) then classes.Add(cls)
                             setClasses (classes |> Seq.toList)
                             int64 Js.Value.Tagged.jsUndefined)
                     let removeBits =
                         Js.Runtime.ObjectDef.defineMethodValue (Js.Program.ensureJitInitialized()) "HostElement.classList.remove" (fun _ args ->
-                            let removeSet = args |> Array.map (fun arg -> Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 arg))) |> Set.ofArray
+                            let removeSet = args |> Array.map (fun arg -> Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 arg))) |> Set.ofArray
                             splitClasses() |> List.filter (fun cls -> not (removeSet.Contains cls)) |> setClasses
                             int64 Js.Value.Tagged.jsUndefined)
                     let containsBits =
                         Js.Runtime.ObjectDef.defineMethodValue (Js.Program.ensureJitInitialized()) "HostElement.classList.contains" (fun _ args ->
-                            let cls = if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0])) else ""
+                            let cls = if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0])) else ""
                             if splitClasses() |> List.exists ((=) cls) then int64 Js.Value.Tagged.jsTrue else int64 Js.Value.Tagged.jsFalse)
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe classListBits "add" addBits)
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe classListBits "remove" removeBits)
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe classListBits "contains" containsBits)
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe classListBits "add" addBits)
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe classListBits "remove" removeBits)
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe classListBits "contains" containsBits)
                     classListBits)
                 defineGetter "dataset" (fun thisBits _ ->
-                    let existing = Js.Runtime.NetRuntime.getNamedProperty thisBits "__datasetObj" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                    let existing = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "__datasetObj" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     if existing <> int64 Js.Value.Tagged.jsUndefined && existing <> int64 Js.Value.Tagged.jsNull && existing <> 0L then existing
                     else
                         let h = hostHandleOf thisBits
@@ -9187,7 +8960,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                             let setterBits =
                                 Js.Runtime.ObjectDef.defineMethodValue (Js.Program.ensureJitInitialized()) ("HostElement.dataset." + propName + "$set") (fun _ args ->
                                     let valueBits = if args.Length > 0 then args[0] else int64 Js.Value.Tagged.jsUndefined
-                                    let value = Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 valueBits))
+                                    let value = Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 valueBits))
                                     if h > 0 then
                                         match handles.TryGetNode(h) with
                                         | Some node -> Browser.MutableDomService.setAttribute node attrName value
@@ -9201,7 +8974,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                         installDataValue "bootPhase" "data-boot-phase"
                         installDataValue "loaded" "data-loaded"
                         installDataValue "failed" "data-failed"
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "__datasetObj" datasetBits)
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe thisBits "__datasetObj" datasetBits)
                         datasetBits)
                 let copyFrom protoName name =
                     let protoBits = tryGetPrototypeBits protoName
@@ -9209,12 +8982,12 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                        && protoBits <> int64 Js.Value.Tagged.jsNull
                        && protoBits <> 0L then
                         let methodBits =
-                            Js.Runtime.NetRuntime.getNamedProperty protoBits name
-                            |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                            Js.Runtime.LegacyManagedRuntime.getNamedProperty protoBits name
+                            |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                         if methodBits <> int64 Js.Value.Tagged.jsUndefined
                            && methodBits <> int64 Js.Value.Tagged.jsNull
                            && methodBits <> 0L then
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe objBits name methodBits)
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe objBits name methodBits)
                 for name in [| "setAttribute"; "getAttribute"; "hasAttribute"; "removeAttribute"; "querySelector"; "querySelectorAll" |] do
                     copyFrom "Element" name
                 for name in [| "appendChild"; "removeChild"; "insertBefore"; "replaceChild"; "contains"; "cloneNode" |] do
@@ -9229,7 +9002,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                             let bits = Js.Runtime.ObjectDef.defineMethodValueFromSource (Js.Program.ensureJitInitialized()) source
                             hostElementAccessorCache.[name] <- bits
                             bits
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe objBits name methodBits)
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe objBits name methodBits)
                 let defineHostMethod name impl =
                     let cacheName = "native:" + name
                     let ok, cachedBits = hostElementAccessorCache.TryGetValue(cacheName)
@@ -9239,16 +9012,16 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                             let bits = Js.Runtime.ObjectDef.defineMethodValue (Js.Program.ensureJitInitialized()) ("HostElement." + name) impl
                             hostElementAccessorCache.[cacheName] <- bits
                             bits
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe objBits name methodBits)
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe objBits name methodBits)
                 let invokeBridgeGlobal name (args: int64 array) =
                     let fnBits =
-                        Js.Runtime.NetRuntime.getGlobalProperty name
-                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        Js.Runtime.LegacyManagedRuntime.getGlobalProperty name
+                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     if fnBits <> int64 Js.Value.Tagged.jsUndefined
                        && fnBits <> int64 Js.Value.Tagged.jsNull
                        && fnBits <> 0L then
                         Js.Runtime.ObjectDef.invokeMethod (Js.Program.ensureJitInitialized()) fnBits (int64 Js.Value.Tagged.jsUndefined) args
-                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     elif name = "bridgeDispatchEvent" then int64 Js.Value.Tagged.jsTrue
                     else int64 Js.Value.Tagged.jsUndefined
                 let defineBridgeEventMethod name bridgeName =
@@ -9272,14 +9045,14 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                     if parentHandle > 0 then
                         syncReflectedAttrsFromWrapper thisBits parentHandle
                         for argBits in args do
-                            let childBits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue argBits
+                            let childBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue argBits
                             let childHandle = hostHandleOf childBits
                             if childHandle > 0 then
                                 syncReflectedAttrsFromWrapper childBits childHandle
                                 ignore (appendChildByHandle parentHandle childHandle)
                                 runScriptIfNeededForHostAppend childBits
                             else
-                                let text = Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 childBits))
+                                let text = Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 childBits))
                                 let textHandle = createTextNodeHandle text
                                 if textHandle > 0 then ignore (appendChildByHandle parentHandle textHandle)
                     int64 Js.Value.Tagged.jsUndefined)
@@ -9304,7 +9077,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                     childBits)
                 defineHostMethod "contains" (fun thisBits args ->
                     let thisHandle = hostHandleOf thisBits
-                    let otherBits = if args.Length > 0 then Js.Runtime.NetRuntime.normalizeForwardedHeapValue args[0] else int64 Js.Value.Tagged.jsNull
+                    let otherBits = if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue args[0] else int64 Js.Value.Tagged.jsNull
                     let otherHandle = hostHandleOf otherBits
                     if thisHandle > 0 && otherHandle > 0 && (thisHandle = otherHandle || containsByHandle thisHandle otherHandle) then int64 Js.Value.Tagged.jsTrue
                     else int64 Js.Value.Tagged.jsFalse)
@@ -9323,7 +9096,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                         | Some b -> b.x, b.y, b.width, b.height
                         | None -> 0.0, 0.0, 0.0, 0.0
                     let set name value =
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe rectBits name (int64 ((Js.Value.Tagged.ofDouble value).Bits)))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe rectBits name (int64 ((Js.Value.Tagged.ofDouble value).Bits)))
                     set "left" x
                     set "top" y
                     set "right" (x + w)
@@ -9334,7 +9107,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                     set "y" y
                     rectBits)
                 defineHostMethod "getClientRects" (fun thisBits _args ->
-                    let rectBits = Js.Runtime.ObjectDef.invokeMethod (Js.Program.ensureJitInitialized()) (Js.Runtime.NetRuntime.getNamedProperty thisBits "getBoundingClientRect") thisBits [||]
+                    let rectBits = Js.Runtime.ObjectDef.invokeMethod (Js.Program.ensureJitInitialized()) (Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "getBoundingClientRect") thisBits [||]
                     Js.Runtime.ObjectDef.arrayValue [| rectBits |])
                 defineBridgeEventMethod "addEventListener" "bridgeAddEventListener"
                 defineBridgeEventMethod "removeEventListener" "bridgeRemoveEventListener"
@@ -9354,24 +9127,24 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                 | None -> false
             if isMedia then
                 let jit = Js.Program.ensureJitInitialized()
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe bits "currentTime" (int64 (Js.Value.Tagged.mkSmi 0)))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe bits "duration" (int64 (Js.Value.Tagged.mkSmi 0)))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe bits "paused" (int64 Js.Value.Tagged.jsTrue))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe bits "ended" (int64 Js.Value.Tagged.jsFalse))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe bits "readyState" (int64 (Js.Value.Tagged.mkSmi 0)))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe bits "networkState" (int64 (Js.Value.Tagged.mkSmi 0)))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bits "currentTime" (int64 (Js.Value.Tagged.mkSmi 0)))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bits "duration" (int64 (Js.Value.Tagged.mkSmi 0)))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bits "paused" (int64 Js.Value.Tagged.jsTrue))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bits "ended" (int64 Js.Value.Tagged.jsFalse))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bits "readyState" (int64 (Js.Value.Tagged.mkSmi 0)))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bits "networkState" (int64 (Js.Value.Tagged.mkSmi 0)))
                 let dispatchMediaEvent eventName thisBits =
-                    let eventCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "Event" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                    let dispatchBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "dispatchEvent" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                    let eventCtorBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Event" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                    let dispatchBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "dispatchEvent" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     if eventCtorBits <> int64 Js.Value.Tagged.jsUndefined && dispatchBits <> int64 Js.Value.Tagged.jsUndefined then
                         let nameBits = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(eventName).Bits)
-                        let evBits = Js.Runtime.ObjectDef.invokeMethod jit eventCtorBits (int64 Js.Value.Tagged.jsUndefined) [| nameBits |] |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        let evBits = Js.Runtime.ObjectDef.invokeMethod jit eventCtorBits (int64 Js.Value.Tagged.jsUndefined) [| nameBits |] |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                         ignore (Js.Runtime.ObjectDef.invokeMethod jit dispatchBits thisBits [| evBits |])
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe bits "load" (Js.Runtime.ObjectDef.defineMethodValue jit "HTMLMediaElement.wrapper.load" (fun thisBits _ -> dispatchMediaEvent "loadstart" thisBits; int64 Js.Value.Tagged.jsUndefined)))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe bits "play" (Js.Runtime.ObjectDef.defineMethodValue jit "HTMLMediaElement.wrapper.play" (fun thisBits _ -> dispatchMediaEvent "play" thisBits; makeResolvedThenable jit (int64 Js.Value.Tagged.jsUndefined))))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe bits "pause" (Js.Runtime.ObjectDef.defineMethodValue jit "HTMLMediaElement.wrapper.pause" (fun thisBits _ -> dispatchMediaEvent "pause" thisBits; int64 Js.Value.Tagged.jsUndefined)))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe bits "canPlayType" (Js.Runtime.ObjectDef.defineMethodValue jit "HTMLMediaElement.wrapper.canPlayType" (fun _ args ->
-                    let mediaType = if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0])) else ""
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bits "load" (Js.Runtime.ObjectDef.defineMethodValue jit "HTMLMediaElement.wrapper.load" (fun thisBits _ -> dispatchMediaEvent "loadstart" thisBits; int64 Js.Value.Tagged.jsUndefined)))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bits "play" (Js.Runtime.ObjectDef.defineMethodValue jit "HTMLMediaElement.wrapper.play" (fun thisBits _ -> dispatchMediaEvent "play" thisBits; makeResolvedThenable jit (int64 Js.Value.Tagged.jsUndefined))))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bits "pause" (Js.Runtime.ObjectDef.defineMethodValue jit "HTMLMediaElement.wrapper.pause" (fun thisBits _ -> dispatchMediaEvent "pause" thisBits; int64 Js.Value.Tagged.jsUndefined)))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bits "canPlayType" (Js.Runtime.ObjectDef.defineMethodValue jit "HTMLMediaElement.wrapper.canPlayType" (fun _ args ->
+                    let mediaType = if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0])) else ""
                     let lowerType = mediaType.ToLowerInvariant()
                     let result = if lowerType.Contains("mp4") || lowerType.Contains("webm") || lowerType.Contains("ogg") || lowerType.Contains("mpegurl") || lowerType.Contains("mp2t") then "maybe" else ""
                     int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(result).Bits))))
@@ -9382,7 +9155,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
             else
                 match wrappedNodeCache.TryGetValue(handle) with
                 | true, cachedBits ->
-                    let liveBits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue cachedBits
+                    let liveBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue cachedBits
                     if liveBits <> int64 Js.Value.Tagged.jsUndefined
                        && liveBits <> int64 Js.Value.Tagged.jsNull
                        && liveBits <> 0L then
@@ -9390,12 +9163,12 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                         | Some protoBits when protoBits <> int64 Js.Value.Tagged.jsUndefined
                                               && protoBits <> int64 Js.Value.Tagged.jsNull
                                               && protoBits <> 0L ->
-                            let resolvedProtoBits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue protoBits
+                            let resolvedProtoBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue protoBits
                             if resolvedProtoBits <> int64 Js.Value.Tagged.jsUndefined
                                && resolvedProtoBits <> int64 Js.Value.Tagged.jsNull
                                && resolvedProtoBits <> 0L then
                                  Js.Compile.BridgeClass.setProto (int32 liveBits) (int32 resolvedProtoBits)
-                                 Js.Runtime.NetRuntime.setHiddenSlot liveBits Js.Runtime.NetRuntime.HiddenSlot.ProtoShadow resolvedProtoBits
+                                 Js.Runtime.LegacyManagedRuntime.setHiddenSlot liveBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.ProtoShadow resolvedProtoBits
                         | _ -> ()
                         ensureWrapperOwnDomMethods liveBits handle
                         ensureWrappedElementAttributeMethodsForWrap liveBits handle
@@ -9410,8 +9183,8 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                         match preferredProtoBits with
                         | Some bits when bits <> int64 Js.Value.Tagged.jsUndefined
                                           && bits <> int64 Js.Value.Tagged.jsNull
-                                          && bits <> 0L -> Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
-                        | _ -> tryGetWrapperPrototypeBits handle |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                          && bits <> 0L -> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
+                        | _ -> tryGetWrapperPrototypeBits handle |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     if protoBits = int64 Js.Value.Tagged.jsUndefined
                        || protoBits = int64 Js.Value.Tagged.jsNull
                        || protoBits = 0L then
@@ -9419,8 +9192,8 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                     else
                         let objBits = int64 (Js.Compile.BridgeClass.createObject 8)
                         Js.Compile.BridgeClass.setProto (int32 objBits) (int32 protoBits)
-                        Js.Runtime.NetRuntime.setHiddenSlot objBits Js.Runtime.NetRuntime.HiddenSlot.ProtoShadow protoBits
-                        Js.Runtime.NetRuntime.setHiddenSlot objBits Js.Runtime.NetRuntime.HiddenSlot.HostHandle (int64 (Js.Value.Tagged.mkSmi handle))
+                        Js.Runtime.LegacyManagedRuntime.setHiddenSlot objBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.ProtoShadow protoBits
+                        Js.Runtime.LegacyManagedRuntime.setHiddenSlot objBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HostHandle (int64 (Js.Value.Tagged.mkSmi handle))
                         ensureWrapperOwnDomMethods objBits handle
                         ensureWrappedElementAttributeMethodsForWrap objBits handle
                         ensureMediaElementWrapperSurface objBits handle
@@ -9474,20 +9247,20 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                 let setAttributeBits =
                     Js.Runtime.ObjectDef.defineMethodValue methodJit "Element.wrapped.setAttribute" (fun _thisBits args ->
                         let name =
-                            if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
+                            if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
                             else ""
                         let value =
                             if args.Length > 1 then
                                 let jsValue = Js.Value.Tagged.JsValue.FromBits(int32 args[1])
                                 if jsValue.IsNull || jsValue.IsUndefined then ""
-                                else Js.Runtime.NetRuntime.valueToString jsValue
+                                else Js.Runtime.LegacyManagedRuntime.valueToString jsValue
                             else ""
                         if handle > 0 then ignore (setAttributeByHandle handle name value)
                         int64 Js.Value.Tagged.jsUndefined)
                 let getAttributeBits =
                     Js.Runtime.ObjectDef.defineMethodValue methodJit "Element.wrapped.getAttribute" (fun _thisBits args ->
                         let name =
-                            if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
+                            if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
                             else ""
                         match if handle > 0 then getAttributeByHandle handle name else None with
                         | Some value -> int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(value).Bits)
@@ -9500,29 +9273,29 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                                     && (match getAttributeByHandle handle "src" with Some src -> parserExternalScriptUrls.Contains(src) | None -> false) ->
                             int64 (Js.Runtime.Heap.get().AllocPermanentStringValue("true").Bits)
                         | None when name.StartsWith("data-", StringComparison.OrdinalIgnoreCase) ->
-                            let datasetBits = Js.Runtime.NetRuntime.getNamedProperty objBits "__datasetObj" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                            let datasetBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty objBits "__datasetObj" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                             if datasetBits <> int64 Js.Value.Tagged.jsUndefined && datasetBits <> int64 Js.Value.Tagged.jsNull && datasetBits <> 0L then
                                 let raw = name.Substring(5)
                                 let parts = raw.Split([| '-' |], StringSplitOptions.RemoveEmptyEntries)
                                 let propName =
                                     if parts.Length = 0 then raw
                                     else parts.[0] + (parts |> Array.skip 1 |> Array.map (fun p -> if p = "" then "" else p.Substring(0, 1).ToUpperInvariant() + p.Substring(1)) |> String.concat "")
-                                let valueBits = Js.Runtime.NetRuntime.getNamedProperty datasetBits propName |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                let valueBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty datasetBits propName |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                 if valueBits <> int64 Js.Value.Tagged.jsUndefined && valueBits <> int64 Js.Value.Tagged.jsNull then valueBits
                                 else int64 Js.Value.Tagged.jsNull
                             else int64 Js.Value.Tagged.jsNull
                         | None -> int64 Js.Value.Tagged.jsNull)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe objBits "setAttribute" setAttributeBits)
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe objBits "getAttribute" getAttributeBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe objBits "setAttribute" setAttributeBits)
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe objBits "getAttribute" getAttributeBits)
                 if tag.Equals("video", StringComparison.OrdinalIgnoreCase)
                    || tag.Equals("audio", StringComparison.OrdinalIgnoreCase) then
                     let srcValue () = getAttributeByHandle handle "src" |> Option.defaultValue ""
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe objBits "src" (int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(srcValue()).Bits)))
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe objBits "src" (int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(srcValue()).Bits)))
                 if tag.Equals("script", StringComparison.OrdinalIgnoreCase) then
                     let src = getAttributeByHandle handle "src" |> Option.defaultValue ""
                     if parserExternalScriptUrls.Contains(src) then
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe objBits "src" (int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(src).Bits)))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe objBits "readyState" (int64 (Js.Runtime.Heap.get().AllocPermanentStringValue("complete").Bits)))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe objBits "src" (int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(src).Bits)))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe objBits "readyState" (int64 (Js.Runtime.Heap.get().AllocPermanentStringValue("complete").Bits)))
             | _ -> ()
         ensureWrappedElementAttributeMethodsForWrap <- ensureWrappedElementAttributeMethods
 
@@ -9775,7 +9548,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                 if handle > 0 then
                     let wrappedBits =
                         tryWrapHostNodeBits handle
-                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     if wrappedBits <> int64 Js.Value.Tagged.jsUndefined
                        && wrappedBits <> int64 Js.Value.Tagged.jsNull
                        && wrappedBits <> 0L then
@@ -9787,7 +9560,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
             | Some node ->
                 let handle = handles.GetOrAllocate(node)
                 if handle > 0 then
-                    tryWrapHostNodeBits handle |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                    tryWrapHostNodeBits handle |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                 else int64 Js.Value.Tagged.jsNull
             | None -> int64 Js.Value.Tagged.jsNull
 
@@ -9796,7 +9569,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
             | Some node ->
                 let handle = handles.GetOrAllocate(node)
                 if handle > 0 then
-                    let bits = wrappedNodeOption (Some node) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                    let bits = wrappedNodeOption (Some node) |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     bits
                 else int64 Js.Value.Tagged.jsNull
             | None -> int64 Js.Value.Tagged.jsNull
@@ -9834,7 +9607,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
             | None -> Js.Runtime.ObjectDef.arrayValue [||]
 
         let wrappedGetElementById (id: string) : int64 =
-            Browser.QueryService.querySelector mutableRoot ("#" + id) |> wrappedNodeOptionForPage
+            Browser.MutableDomService.getElementById mutableRoot id |> wrappedNodeOptionForPage
 
         let wrappedCreateElement (tagName: string) : int64 =
             let handle = createElementHandle tagName
@@ -9842,15 +9615,15 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
             let lower = tagName.ToLowerInvariant()
             if lower = "video" || lower = "audio" then
                 let jit = Js.Program.ensureJitInitialized()
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe bits "currentTime" (int64 (Js.Value.Tagged.mkSmi 0)))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe bits "duration" (int64 ((Js.Value.Tagged.ofDouble Double.NaN).Bits)))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe bits "paused" (int64 Js.Value.Tagged.jsTrue))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe bits "ended" (int64 Js.Value.Tagged.jsFalse))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe bits "readyState" (int64 (Js.Value.Tagged.mkSmi 0)))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe bits "networkState" (int64 (Js.Value.Tagged.mkSmi 0)))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bits "currentTime" (int64 (Js.Value.Tagged.mkSmi 0)))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bits "duration" (int64 ((Js.Value.Tagged.ofDouble Double.NaN).Bits)))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bits "paused" (int64 Js.Value.Tagged.jsTrue))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bits "ended" (int64 Js.Value.Tagged.jsFalse))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bits "readyState" (int64 (Js.Value.Tagged.mkSmi 0)))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bits "networkState" (int64 (Js.Value.Tagged.mkSmi 0)))
                 let dispatchMediaEvent eventName thisBits =
-                    let eventCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "Event" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                    let dispatchBits = Js.Runtime.NetRuntime.getGlobalProperty "bridgeDispatchEvent" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                    let eventCtorBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Event" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                    let dispatchBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "bridgeDispatchEvent" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     if eventCtorBits <> int64 Js.Value.Tagged.jsUndefined
                        && eventCtorBits <> int64 Js.Value.Tagged.jsNull
                        && eventCtorBits <> 0L
@@ -9858,13 +9631,13 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                        && dispatchBits <> int64 Js.Value.Tagged.jsNull
                        && dispatchBits <> 0L then
                         let nameBits = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(eventName).Bits)
-                        let evBits = Js.Runtime.ObjectDef.invokeMethod jit eventCtorBits (int64 Js.Value.Tagged.jsUndefined) [| nameBits |] |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        let evBits = Js.Runtime.ObjectDef.invokeMethod jit eventCtorBits (int64 Js.Value.Tagged.jsUndefined) [| nameBits |] |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                         ignore (Js.Runtime.ObjectDef.invokeMethod jit dispatchBits (int64 Js.Value.Tagged.jsUndefined) [| thisBits; evBits |])
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe bits "load" (Js.Runtime.ObjectDef.defineMethodValue jit "HTMLMediaElement.created.load" (fun thisBits _ -> dispatchMediaEvent "loadstart" thisBits; int64 Js.Value.Tagged.jsUndefined)))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe bits "play" (Js.Runtime.ObjectDef.defineMethodValue jit "HTMLMediaElement.created.play" (fun thisBits _ -> dispatchMediaEvent "play" thisBits; makeResolvedThenable jit (int64 Js.Value.Tagged.jsUndefined))))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe bits "pause" (Js.Runtime.ObjectDef.defineMethodValue jit "HTMLMediaElement.created.pause" (fun thisBits _ -> dispatchMediaEvent "pause" thisBits; int64 Js.Value.Tagged.jsUndefined)))
-                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe bits "canPlayType" (Js.Runtime.ObjectDef.defineMethodValue jit "HTMLMediaElement.created.canPlayType" (fun _ args ->
-                    let mediaType = if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0])) else ""
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bits "load" (Js.Runtime.ObjectDef.defineMethodValue jit "HTMLMediaElement.created.load" (fun thisBits _ -> dispatchMediaEvent "loadstart" thisBits; int64 Js.Value.Tagged.jsUndefined)))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bits "play" (Js.Runtime.ObjectDef.defineMethodValue jit "HTMLMediaElement.created.play" (fun thisBits _ -> dispatchMediaEvent "play" thisBits; makeResolvedThenable jit (int64 Js.Value.Tagged.jsUndefined))))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bits "pause" (Js.Runtime.ObjectDef.defineMethodValue jit "HTMLMediaElement.created.pause" (fun thisBits _ -> dispatchMediaEvent "pause" thisBits; int64 Js.Value.Tagged.jsUndefined)))
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bits "canPlayType" (Js.Runtime.ObjectDef.defineMethodValue jit "HTMLMediaElement.created.canPlayType" (fun _ args ->
+                    let mediaType = if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0])) else ""
                     let lowerType = mediaType.ToLowerInvariant()
                     let result = if lowerType.Contains("mp4") || lowerType.Contains("webm") || lowerType.Contains("ogg") || lowerType.Contains("mpegurl") || lowerType.Contains("mp2t") then "maybe" else ""
                     int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(result).Bits))))
@@ -9885,8 +9658,8 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
         let prewarmWrapperOwnDomMethods () =
             let handle = createElementHandle "div"
             let installOnPrototype ctorName =
-                let rawProtoBits = tryGetPrototypeBits ctorName |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                for protoBits in [ rawProtoBits; redirectPrototypeBits rawProtoBits |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue ] |> List.distinct do
+                let rawProtoBits = tryGetPrototypeBits ctorName |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                for protoBits in [ rawProtoBits; redirectPrototypeBits rawProtoBits |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue ] |> List.distinct do
                     if protoBits <> int64 Js.Value.Tagged.jsUndefined
                        && protoBits <> int64 Js.Value.Tagged.jsNull
                        && protoBits <> 0L then
@@ -10036,7 +9809,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
             else setAttributeByHandle handle attrName attrValue
 
         eprintfn "[apply-inline-scripts] before-dom-handlers"
-        if not baselineV3 then
+        if not baselineV3 && not quoteLangFullBrowserDomEarly then
             Js.Compile.Compile.setDomSetAttrByIdHandler (Some setAttrByIdViaBridge)
             Js.Compile.Compile.setDomGetElementByIdHandler (Some getHandleById)
             Js.Compile.Compile.setDomGetBodyHandler (Some getBodyHandle)
@@ -10083,7 +9856,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
         eprintfn "[apply-inline-scripts] before-storage-cookie"
         match baselineV3, storage, origin with
         | true, _, _ -> ()
-        | false, Some st, Some orig ->
+        | false, Some st, Some orig when not quoteLangFullBrowserDomEarly ->
             let jit = Js.Program.ensureJitInitialized()
             registerStorageTrampolines jit st orig
         | _ -> ()
@@ -10093,7 +9866,8 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
         let jit = Js.Program.ensureJitInitialized()
         eprintfn "[apply-inline-scripts] after-ensure-jit"
         eprintfn "[apply-inline-scripts] before-canvas"
-        registerCanvasTrampolines jit handles
+        if not quoteLangFullBrowserDomEarly then
+            registerCanvasTrampolines jit handles
         eprintfn "[apply-inline-scripts] after-canvas-register"
         resetCanvasHandles()
         eprintfn "[apply-inline-scripts] after-canvas"
@@ -10102,16 +9876,20 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
         eprintfn "[apply-inline-scripts] after-idb"
         // Register rect, timer, fetch, and computed style trampolines
         eprintfn "[apply-inline-scripts] before-trampolines-a"
-        registerRectTrampolines jit
+        if not quoteLangFullBrowserDomEarly then
+            registerRectTrampolines jit
         eprintfn "[apply-inline-scripts] after-trampolines-a"
         eprintfn "[apply-inline-scripts] before-trampolines-b"
-        registerComputedStyleTrampoline jit
-        registerBulkQueryTrampolines jit
+        if not quoteLangFullBrowserDomEarly then
+            registerComputedStyleTrampoline jit
+            registerBulkQueryTrampolines jit
         registerRingEventBuiltins jit
-        registerVideoTrampolines jit
+        if not quoteLangFullBrowserDomEarly then
+            registerVideoTrampolines jit
         eprintfn "[apply-inline-scripts] after-trampolines-b"
         eprintfn "[apply-inline-scripts] before-reset-block"
-        resetVideoState()
+        if not quoteLangFullBrowserDomEarly then
+            resetVideoState()
         setBulkQueryContext handles mutableRoot
         setCurrentRegion region
         resetTimers()
@@ -10124,30 +9902,38 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
         lastComputedHandle <- -1
         lastComputedMap <- Map.empty
         eprintfn "[apply-inline-scripts] after-reset-block"
-        // Debug: register $debug_log builtin for inspecting JS values
+        // Debug-only legacy helper. It decodes JS values in managed code, so
+        // keep it out of the full QuoteLang browser runtime.
         eprintfn "[apply-inline-scripts] before-dom-builtins-a"
-        Js.Compile.Compile.registerDomBuiltin1 jit "debug_log"
-            (Js.Compile.Compile.DomUnaryDelegate(fun value ->
-                try
-                    let str = Js.Compile.Compile.domValueToString value
-                    eprintfn "[debug_log] %s" str
-                with _ ->
-                    eprintfn "[debug_log] value=%d (0x%X)" value value
-                int64 Js.Value.Tagged.jsUndefined))
-        let normalizeBits bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+        if not quoteLangFullBrowserDomEarly then
+            Js.Compile.Compile.registerDomBuiltin1 jit "debug_log"
+                (Js.Compile.Compile.DomUnaryDelegate(fun value ->
+                    try
+                        let str = Js.Compile.Compile.domValueToString value
+                        eprintfn "[debug_log] %s" str
+                    with _ ->
+                        eprintfn "[debug_log] value=%d (0x%X)" value value
+                    int64 Js.Value.Tagged.jsUndefined))
+        let normalizeBits bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
         let isUsableBits bits =
             let bits = normalizeBits bits
             bits <> 0L
             && bits <> int64 Js.Value.Tagged.jsUndefined
             && bits <> int64 Js.Value.Tagged.jsNull
-        let bridgeWindowBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> normalizeBits
+        let legacyBridgeMethod name impl =
+            if quoteLangFullBrowserDomEarly then int64 Js.Value.Tagged.jsUndefined
+            else Js.Runtime.ObjectDef.defineMethodValue jit name impl
+        let bridgeWindowBits =
+            if quoteLangFullBrowserDomEarly then int64 Js.Value.Tagged.jsUndefined
+            else Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window" |> normalizeBits
         let publishBridgeGlobal name bits =
-            let bits = normalizeBits bits
-            if isUsableBits bits then
-                Js.Runtime.NetRuntime.setGlobal name bits
-                Js.Runtime.NetRuntime.setGlobalProperty name bits
-                if isUsableBits bridgeWindowBits then
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe bridgeWindowBits name bits)
+            if not quoteLangFullBrowserDomEarly then
+                let bits = normalizeBits bits
+                if isUsableBits bits then
+                    Js.Runtime.LegacyManagedRuntime.setGlobal name bits
+                    Js.Runtime.LegacyManagedRuntime.setGlobalProperty name bits
+                    if isUsableBits bridgeWindowBits then
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bridgeWindowBits name bits)
         let permanentStringBitsLocal (value: string) = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(value).Bits)
         let camelCaseCssName (name: string) =
             let parts = name.Split('-')
@@ -10164,129 +9950,132 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                             else string head + part.Substring(1))
                 String.Concat(Array.append [| parts[0] |] tail)
         let cssPropsBits =
-            [|
-                "color"
-                "background-color"
-                "font-size"
-                "font-family"
-                "font-weight"
-                "font-style"
-                "display"
-                "width"
-                "height"
-                "position"
-                "overflow-x"
-                "overflow-y"
-                "opacity"
-                "margin-top"
-                "margin-right"
-                "margin-bottom"
-                "margin-left"
-                "padding-top"
-                "padding-right"
-                "padding-bottom"
-                "padding-left"
-                "z-index"
-                "visibility"
-                "line-height"
-                "text-align"
-            |]
-            |> Array.map (fun cssName ->
-                Js.Runtime.ObjectDef.arrayValue
-                    [|
-                        permanentStringBitsLocal (camelCaseCssName cssName)
-                        permanentStringBitsLocal cssName
-                    |]
-                |> normalizeBits)
-            |> Js.Runtime.ObjectDef.arrayValue
-            |> normalizeBits
+            if quoteLangFullBrowserDomEarly then
+                int64 Js.Value.Tagged.jsUndefined
+            else
+                [|
+                    "color"
+                    "background-color"
+                    "font-size"
+                    "font-family"
+                    "font-weight"
+                    "font-style"
+                    "display"
+                    "width"
+                    "height"
+                    "position"
+                    "overflow-x"
+                    "overflow-y"
+                    "opacity"
+                    "margin-top"
+                    "margin-right"
+                    "margin-bottom"
+                    "margin-left"
+                    "padding-top"
+                    "padding-right"
+                    "padding-bottom"
+                    "padding-left"
+                    "z-index"
+                    "visibility"
+                    "line-height"
+                    "text-align"
+                |]
+                |> Array.map (fun cssName ->
+                    Js.Runtime.ObjectDef.arrayValue
+                        [|
+                            permanentStringBitsLocal (camelCaseCssName cssName)
+                            permanentStringBitsLocal cssName
+                        |]
+                    |> normalizeBits)
+                |> Js.Runtime.ObjectDef.arrayValue
+                |> normalizeBits
         publishBridgeGlobal "cssPropsData" cssPropsBits
         let argBits (args: int64 array) index =
             if index < args.Length then normalizeBits args[index] else int64 Js.Value.Tagged.jsUndefined
         let hostHandleBits =
-            Js.Runtime.ObjectDef.defineMethodValue jit "bridgeHostHandle" (fun _ args ->
+            legacyBridgeMethod "bridgeHostHandle" (fun _ args ->
                 try
                     let bits = argBits args 0
                     if not (isUsableBits bits) then 0L
                     else
-                        let hidden = Js.Runtime.NetRuntime.tryGetHiddenSlot bits Js.Runtime.NetRuntime.HiddenSlot.HostHandle |> normalizeBits
+                        let hidden = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot bits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HostHandle |> normalizeBits
                         if hidden <> int64 Js.Value.Tagged.jsUndefined && hidden <> 0L then hidden else 0L
                 with _ -> 0L)
         publishBridgeGlobal "bridgeHostHandle" hostHandleBits
         publishBridgeGlobal "hostHandleOf" hostHandleBits
         let setHostHandleBits =
-            Js.Runtime.ObjectDef.defineMethodValue jit "bridgeSetHostHandle" (fun _ args ->
+            legacyBridgeMethod "bridgeSetHostHandle" (fun _ args ->
                 try
                     let bits = argBits args 0
                     let handle = argBits args 1
                     if isUsableBits bits then
-                        Js.Runtime.NetRuntime.setHiddenSlot bits Js.Runtime.NetRuntime.HiddenSlot.HostHandle handle
+                        Js.Runtime.LegacyManagedRuntime.setHiddenSlot bits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HostHandle handle
                     bits
                 with _ -> int64 Js.Value.Tagged.jsUndefined)
         publishBridgeGlobal "bridgeSetHostHandle" setHostHandleBits
         let hasHostHandleBits =
-            Js.Runtime.ObjectDef.defineMethodValue jit "bridgeHasHostHandle" (fun _ args ->
+            legacyBridgeMethod "bridgeHasHostHandle" (fun _ args ->
                 try
                     let bits = argBits args 0
                     if not (isUsableBits bits) then int64 Js.Value.Tagged.jsFalse
                     else
-                        let hidden = Js.Runtime.NetRuntime.tryGetHiddenSlot bits Js.Runtime.NetRuntime.HiddenSlot.HostHandle |> normalizeBits
+                        let hidden = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot bits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HostHandle |> normalizeBits
                         if hidden <> int64 Js.Value.Tagged.jsUndefined && hidden <> 0L then int64 Js.Value.Tagged.jsTrue
                         else int64 Js.Value.Tagged.jsFalse
                 with _ -> int64 Js.Value.Tagged.jsFalse)
         publishBridgeGlobal "bridgeHasHostHandle" hasHostHandleBits
         let getHiddenObjectBits =
-            Js.Runtime.ObjectDef.defineMethodValue jit "bridgeGetHiddenObject" (fun _ args ->
+            legacyBridgeMethod "bridgeGetHiddenObject" (fun _ args ->
                 try
                     let bits = argBits args 0
                     if not (isUsableBits bits) then int64 Js.Value.Tagged.jsNull
                     else
-                        let hidden = Js.Runtime.NetRuntime.tryGetHiddenSlot bits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject |> normalizeBits
+                        let hidden = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot bits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject |> normalizeBits
                         if hidden <> int64 Js.Value.Tagged.jsUndefined then hidden else int64 Js.Value.Tagged.jsNull
                 with _ -> int64 Js.Value.Tagged.jsNull)
         publishBridgeGlobal "bridgeGetHiddenObject" getHiddenObjectBits
         let ensureHiddenObjectBitsGlobal =
-            Js.Runtime.ObjectDef.defineMethodValue jit "bridgeEnsureHiddenObject" (fun _ args ->
+            legacyBridgeMethod "bridgeEnsureHiddenObject" (fun _ args ->
                 try
                     let bits = argBits args 0
                     if not (isUsableBits bits) then int64 Js.Value.Tagged.jsNull
                     else
-                        let hidden = Js.Runtime.NetRuntime.tryGetHiddenSlot bits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject |> normalizeBits
+                        let hidden = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot bits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject |> normalizeBits
                         if hidden <> int64 Js.Value.Tagged.jsUndefined then hidden
                         else
                             let hiddenObj = int64 (Js.Compile.BridgeClass.createObject 8) |> normalizeBits
-                            Js.Runtime.NetRuntime.setHiddenSlot bits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject hiddenObj
+                            Js.Runtime.LegacyManagedRuntime.setHiddenSlot bits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject hiddenObj
                             Js.Compile.BridgeClass.syncAllocPtr()
                             hiddenObj
                 with _ -> int64 Js.Value.Tagged.jsNull)
         publishBridgeGlobal "bridgeEnsureHiddenObject" ensureHiddenObjectBitsGlobal
         let getProtoShadowBits =
-            Js.Runtime.ObjectDef.defineMethodValue jit "bridgeGetProtoShadow" (fun _ args ->
+            legacyBridgeMethod "bridgeGetProtoShadow" (fun _ args ->
                 try
                     let bits = argBits args 0
                     if not (isUsableBits bits) then int64 Js.Value.Tagged.jsNull
                     else
-                        let hidden = Js.Runtime.NetRuntime.tryGetHiddenSlot bits Js.Runtime.NetRuntime.HiddenSlot.ProtoShadow |> normalizeBits
+                        let hidden = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot bits Js.Runtime.LegacyManagedRuntime.HiddenSlot.ProtoShadow |> normalizeBits
                         if hidden <> int64 Js.Value.Tagged.jsUndefined then hidden else int64 Js.Value.Tagged.jsNull
                 with _ -> int64 Js.Value.Tagged.jsNull)
         publishBridgeGlobal "bridgeGetProtoShadow" getProtoShadowBits
         let setProtoShadowBits =
-            Js.Runtime.ObjectDef.defineMethodValue jit "bridgeSetProtoShadow" (fun _ args ->
+            legacyBridgeMethod "bridgeSetProtoShadow" (fun _ args ->
                 try
                     let bits = argBits args 0
                     let proto = argBits args 1
                     if isUsableBits bits then
-                        Js.Runtime.NetRuntime.setHiddenSlot bits Js.Runtime.NetRuntime.HiddenSlot.ProtoShadow proto
+                        Js.Runtime.LegacyManagedRuntime.setHiddenSlot bits Js.Runtime.LegacyManagedRuntime.HiddenSlot.ProtoShadow proto
                     bits
                 with _ -> int64 Js.Value.Tagged.jsUndefined)
         publishBridgeGlobal "bridgeSetProtoShadow" setProtoShadowBits
         let objectGetPrototypeOfBits =
-            Js.Runtime.ObjectDef.defineMethodValue jit "Object.getPrototypeOf.bridge" (fun _ args ->
-                let bits = argBits args 0 |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                Js.Runtime.NetRuntime.tryGetDirectPrototypeBits bits
+            legacyBridgeMethod "Object.getPrototypeOf.bridge" (fun _ args ->
+                let bits = argBits args 0 |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                Js.Runtime.LegacyManagedRuntime.tryGetDirectPrototypeBits bits
                 |> Option.defaultValue (int64 Js.Value.Tagged.jsNull))
         let installObjectGetPrototypeOf objectCtorBits =
-            let objectCtorBits = objectCtorBits |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+            let objectCtorBits = objectCtorBits |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
             if objectCtorBits <> int64 Js.Value.Tagged.jsUndefined
                && objectCtorBits <> int64 Js.Value.Tagged.jsNull
                && objectCtorBits <> 0L then
@@ -10295,16 +10084,18 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                     Value = objectGetPrototypeOfBits
                     Flags = Js.Runtime.ObjectDef.PropertyFlags.method_
                 }
-        installObjectGetPrototypeOf (Js.Runtime.NetRuntime.getGlobalProperty "Object")
-        let globalThisBits =
-            int64 (Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis))
-            |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-        if globalThisBits <> int64 Js.Value.Tagged.jsUndefined
-           && globalThisBits <> int64 Js.Value.Tagged.jsNull
-           && globalThisBits <> 0L then
-            installObjectGetPrototypeOf (Js.Runtime.NetRuntime.getNamedProperty globalThisBits "Object")
+        if not quoteLangFullBrowserDomEarly then
+            installObjectGetPrototypeOf (Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Object")
+        if not quoteLangFullBrowserDomEarly then
+            let globalThisBits =
+                int64 (Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis))
+                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+            if globalThisBits <> int64 Js.Value.Tagged.jsUndefined
+               && globalThisBits <> int64 Js.Value.Tagged.jsNull
+               && globalThisBits <> 0L then
+                installObjectGetPrototypeOf (Js.Runtime.LegacyManagedRuntime.getNamedProperty globalThisBits "Object")
         let wrapNodeBits =
-            Js.Runtime.ObjectDef.defineMethodValue jit "bridgeWrapNode" (fun _ args ->
+            legacyBridgeMethod "bridgeWrapNode" (fun _ args ->
                 try
                     let handleValue = Js.Value.Tagged.JsValue.FromBits(int32 (argBits args 0))
                     let handle = if handleValue.IsSmi then handleValue.ToSmi() else 0
@@ -10314,7 +10105,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
         let createArrayBits () =
             Js.Runtime.ObjectDef.arrayValue [||] |> normalizeBits
         let bridgeArrayPushBits =
-            Js.Runtime.ObjectDef.defineMethodValue jit "bridgeArrayPushNative" (fun _ args ->
+            legacyBridgeMethod "bridgeArrayPushNative" (fun _ args ->
                 try
                     if args.Length >= 2 && isUsableBits args.[0] then
                         Js.Runtime.ObjectDef.arrayPushValue (normalizeBits args.[0]) (normalizeBits args.[1])
@@ -10325,7 +10116,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
         publishBridgeGlobal "bridgeArrayPushNative" bridgeArrayPushBits
         publishBridgeGlobal "bridgeArrayPush" bridgeArrayPushBits
         let evGetInternalBits =
-            Js.Runtime.ObjectDef.defineMethodValue jit "evGetInternal" (fun _ args ->
+            legacyBridgeMethod "evGetInternal" (fun _ args ->
                 try
                     let bits = argBits args 0
                     let create = argBits args 1 = int64 Js.Value.Tagged.jsTrue
@@ -10336,21 +10127,21 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                             else getHiddenObjectBits |> fun fn -> Js.Runtime.ObjectDef.invokeMethod jit fn (int64 Js.Value.Tagged.jsUndefined) [| bits |] |> normalizeBits
                         if not (isUsableBits hidden) then int64 Js.Value.Tagged.jsNull
                         else
-                            let meta = Js.Runtime.NetRuntime.getNamedProperty hidden "eventInternal" |> normalizeBits
+                            let meta = Js.Runtime.LegacyManagedRuntime.getNamedProperty hidden "eventInternal" |> normalizeBits
                             if isUsableBits meta then meta
                             elif create then
                                 let metaBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalizeBits
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe metaBits "stopped" (int64 Js.Value.Tagged.jsFalse))
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe metaBits "stopImmediate" (int64 Js.Value.Tagged.jsFalse))
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe metaBits "inPassive" (int64 Js.Value.Tagged.jsFalse))
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe metaBits "path" (int64 Js.Value.Tagged.jsNull))
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hidden "eventInternal" metaBits)
+                                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe metaBits "stopped" (int64 Js.Value.Tagged.jsFalse))
+                                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe metaBits "stopImmediate" (int64 Js.Value.Tagged.jsFalse))
+                                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe metaBits "inPassive" (int64 Js.Value.Tagged.jsFalse))
+                                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe metaBits "path" (int64 Js.Value.Tagged.jsNull))
+                                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe hidden "eventInternal" metaBits)
                                 metaBits
                             else int64 Js.Value.Tagged.jsNull
                 with _ -> int64 Js.Value.Tagged.jsNull)
         publishBridgeGlobal "evGetInternal" evGetInternalBits
         let evGetListenerListBits =
-            Js.Runtime.ObjectDef.defineMethodValue jit "evGetListenerList" (fun _ args ->
+            legacyBridgeMethod "evGetListenerList" (fun _ args ->
                 try
                     let bits = argBits args 0
                     let create = argBits args 1 = int64 Js.Value.Tagged.jsTrue
@@ -10361,11 +10152,11 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                             else getHiddenObjectBits |> fun fn -> Js.Runtime.ObjectDef.invokeMethod jit fn (int64 Js.Value.Tagged.jsUndefined) [| bits |] |> normalizeBits
                         if not (isUsableBits hidden) then int64 Js.Value.Tagged.jsNull
                         else
-                            let listBits = Js.Runtime.NetRuntime.getNamedProperty hidden "eventListeners" |> normalizeBits
+                            let listBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty hidden "eventListeners" |> normalizeBits
                             if isUsableBits listBits then listBits
                             elif create then
                                 let arrBits = createArrayBits ()
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hidden "eventListeners" arrBits)
+                                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe hidden "eventListeners" arrBits)
                                 arrBits
                             else int64 Js.Value.Tagged.jsNull
                 with _ -> int64 Js.Value.Tagged.jsNull)
@@ -10374,7 +10165,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
             let targetBits = normalizeBits targetBits
             if isUsableBits targetBits then
                 let arrayLength arrBits =
-                    let lenBits = Js.Runtime.NetRuntime.getNamedProperty arrBits "length" |> normalizeBits
+                    let lenBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty arrBits "length" |> normalizeBits
                     let lenValue = Js.Value.Tagged.JsValue.FromBits(int32 lenBits)
                     if lenValue.IsSmi then max 0 (lenValue.ToSmi())
                     elif lenValue.IsInt32 then max 0 (lenValue.ToInt32())
@@ -10387,7 +10178,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                 let addImpl (_thisBits: int64) (args: int64 array) =
                     try
                         if args.Length >= 2 && isUsableBits args[0] && isUsableBits args[1] then
-                            let eventType = Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalizeBits args[0])))
+                            let eventType = Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalizeBits args[0])))
                             let listBits = listenerList true
                             if isUsableBits listBits then
                                 arrayPush listBits (permanentStringBitsLocal eventType)
@@ -10402,11 +10193,11 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                         if args.Length > 0 && isUsableBits args[0] then
                             let evBits = normalizeBits args[0]
                             let eventType =
-                                Js.Runtime.NetRuntime.getNamedProperty evBits "type"
+                                Js.Runtime.LegacyManagedRuntime.getNamedProperty evBits "type"
                                 |> normalizeBits
-                                |> fun bits -> Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 bits))
-                            Js.Runtime.NetRuntime.setNamedPropertySafe evBits "target" targetBits
-                            Js.Runtime.NetRuntime.setNamedPropertySafe evBits "currentTarget" targetBits
+                                |> fun bits -> Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 bits))
+                            Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe evBits "target" targetBits
+                            Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe evBits "currentTarget" targetBits
                             let listBits = listenerList false
                             if isUsableBits listBits then
                                 let len = arrayLength listBits
@@ -10417,7 +10208,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                                     let captureBits = Js.Runtime.Builtins.obj_get_by_val listBits (int64 (Js.Value.Tagged.mkSmi (i + 2))) |> normalizeBits
                                     if captureBits <> int64 Js.Value.Tagged.jsTrue
                                        && isUsableBits listenerBits
-                                       && Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 typeBits)) = eventType then
+                                       && Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 typeBits)) = eventType then
                                         try
                                             Js.Runtime.ObjectDef.invokeMethod jit listenerBits targetBits [| evBits |] |> ignore
                                         with _ -> ()
@@ -10428,61 +10219,61 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                 let addBits = Js.Runtime.ObjectDef.defineMethodValue jit (targetName + ".addEventListener") addImpl
                 let removeBits = Js.Runtime.ObjectDef.defineMethodValue jit (targetName + ".removeEventListener") removeImpl
                 let dispatchBits = Js.Runtime.ObjectDef.defineMethodValue jit (targetName + ".dispatchEvent") dispatchImpl
-                Js.Runtime.NetRuntime.setNamedPropertySafe targetBits "addEventListener" addBits
-                Js.Runtime.NetRuntime.setNamedPropertySafe targetBits "removeEventListener" removeBits
-                Js.Runtime.NetRuntime.setNamedPropertySafe targetBits "dispatchEvent" dispatchBits
+                Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe targetBits "addEventListener" addBits
+                Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe targetBits "removeEventListener" removeBits
+                Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe targetBits "dispatchEvent" dispatchBits
         let ceIsUpBits =
-            Js.Runtime.ObjectDef.defineMethodValue jit "ceIsUp" (fun _ args ->
+            legacyBridgeMethod "ceIsUp" (fun _ args ->
                 try
                     let bits = argBits args 0
                     if not (isUsableBits bits) then int64 Js.Value.Tagged.jsFalse
                     else
                         let hidden = getHiddenObjectBits |> fun fn -> Js.Runtime.ObjectDef.invokeMethod jit fn (int64 Js.Value.Tagged.jsUndefined) [| bits |] |> normalizeBits
-                        if isUsableBits hidden && (Js.Runtime.NetRuntime.getNamedProperty hidden "ceUp" |> normalizeBits) = int64 Js.Value.Tagged.jsTrue
+                        if isUsableBits hidden && (Js.Runtime.LegacyManagedRuntime.getNamedProperty hidden "ceUp" |> normalizeBits) = int64 Js.Value.Tagged.jsTrue
                         then int64 Js.Value.Tagged.jsTrue
                         else int64 Js.Value.Tagged.jsFalse
                 with _ -> int64 Js.Value.Tagged.jsFalse)
         publishBridgeGlobal "ceIsUp" ceIsUpBits
         let ceSetUpBits =
-            Js.Runtime.ObjectDef.defineMethodValue jit "ceSetUp" (fun _ args ->
+            legacyBridgeMethod "ceSetUp" (fun _ args ->
                 try
                     let bits = argBits args 0
                     let value = argBits args 1 = int64 Js.Value.Tagged.jsTrue
                     if isUsableBits bits then
                         let hidden = ensureHiddenObjectBitsGlobal |> fun fn -> Js.Runtime.ObjectDef.invokeMethod jit fn (int64 Js.Value.Tagged.jsUndefined) [| bits |] |> normalizeBits
                         if isUsableBits hidden then
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hidden "ceUp" (if value then int64 Js.Value.Tagged.jsTrue else int64 Js.Value.Tagged.jsFalse))
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe hidden "ceUp" (if value then int64 Js.Value.Tagged.jsTrue else int64 Js.Value.Tagged.jsFalse))
                     int64 Js.Value.Tagged.jsUndefined
                 with _ -> int64 Js.Value.Tagged.jsUndefined)
         publishBridgeGlobal "ceSetUp" ceSetUpBits
         let documentActiveElementGetBits =
-            Js.Runtime.ObjectDef.defineMethodValue jit "documentActiveElementGet" (fun _ _ ->
+            legacyBridgeMethod "documentActiveElementGet" (fun _ _ ->
                 try
-                    let docBits = Js.Runtime.NetRuntime.getGlobalProperty "document" |> normalizeBits
+                    let docBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "document" |> normalizeBits
                     if not (isUsableBits docBits) then int64 Js.Value.Tagged.jsNull
                     else
                         let hidden = getHiddenObjectBits |> fun fn -> Js.Runtime.ObjectDef.invokeMethod jit fn (int64 Js.Value.Tagged.jsUndefined) [| docBits |] |> normalizeBits
                         if not (isUsableBits hidden) then int64 Js.Value.Tagged.jsNull
                         else
-                            let activeBits = Js.Runtime.NetRuntime.getNamedProperty hidden "documentActiveElement" |> normalizeBits
+                            let activeBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty hidden "documentActiveElement" |> normalizeBits
                             if activeBits = int64 Js.Value.Tagged.jsUndefined then int64 Js.Value.Tagged.jsNull else activeBits
                 with _ -> int64 Js.Value.Tagged.jsNull)
         publishBridgeGlobal "documentActiveElementGet" documentActiveElementGetBits
         let documentActiveElementSetBits =
-            Js.Runtime.ObjectDef.defineMethodValue jit "documentActiveElementSet" (fun _ args ->
+            legacyBridgeMethod "documentActiveElementSet" (fun _ args ->
                 try
-                    let docBits = Js.Runtime.NetRuntime.getGlobalProperty "document" |> normalizeBits
+                    let docBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "document" |> normalizeBits
                     let nodeBits = argBits args 0
                     if isUsableBits docBits then
                         let hidden = ensureHiddenObjectBitsGlobal |> fun fn -> Js.Runtime.ObjectDef.invokeMethod jit fn (int64 Js.Value.Tagged.jsUndefined) [| docBits |] |> normalizeBits
                         if isUsableBits hidden then
                             let valueBits = if nodeBits = int64 Js.Value.Tagged.jsUndefined then int64 Js.Value.Tagged.jsNull else nodeBits
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hidden "documentActiveElement" valueBits)
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe hidden "documentActiveElement" valueBits)
                     int64 Js.Value.Tagged.jsUndefined
                 with _ -> int64 Js.Value.Tagged.jsUndefined)
         publishBridgeGlobal "documentActiveElementSet" documentActiveElementSetBits
         let arrayBufferBytesGetBits =
-            Js.Runtime.ObjectDef.defineMethodValue jit "arrayBufferBytesGet" (fun _ args ->
+            legacyBridgeMethod "arrayBufferBytesGet" (fun _ args ->
                 try
                     let bits = argBits args 0
                     if not (isUsableBits bits) then int64 Js.Value.Tagged.jsNull
@@ -10490,12 +10281,12 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                         let hidden = getHiddenObjectBits |> fun fn -> Js.Runtime.ObjectDef.invokeMethod jit fn (int64 Js.Value.Tagged.jsUndefined) [| bits |] |> normalizeBits
                         if not (isUsableBits hidden) then int64 Js.Value.Tagged.jsNull
                         else
-                            let bytes = Js.Runtime.NetRuntime.getNamedProperty hidden "arrayBufferBytes" |> normalizeBits
+                            let bytes = Js.Runtime.LegacyManagedRuntime.getNamedProperty hidden "arrayBufferBytes" |> normalizeBits
                             if isUsableBits bytes then bytes else int64 Js.Value.Tagged.jsNull
                 with _ -> int64 Js.Value.Tagged.jsNull)
         publishBridgeGlobal "arrayBufferBytesGet" arrayBufferBytesGetBits
         let fetchUrlGetBits =
-            Js.Runtime.ObjectDef.defineMethodValue jit "fetchUrlGet" (fun _ args ->
+            legacyBridgeMethod "fetchUrlGet" (fun _ args ->
                 try
                     let bits = argBits args 0
                     if not (isUsableBits bits) then int64 Js.Value.Tagged.jsNull
@@ -10503,12 +10294,12 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                         let hidden = getHiddenObjectBits |> fun fn -> Js.Runtime.ObjectDef.invokeMethod jit fn (int64 Js.Value.Tagged.jsUndefined) [| bits |] |> normalizeBits
                         if not (isUsableBits hidden) then int64 Js.Value.Tagged.jsNull
                         else
-                            let urlBits = Js.Runtime.NetRuntime.getNamedProperty hidden "fetchUrl" |> normalizeBits
+                            let urlBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty hidden "fetchUrl" |> normalizeBits
                             if isUsableBits urlBits then urlBits else int64 Js.Value.Tagged.jsNull
                 with _ -> int64 Js.Value.Tagged.jsNull)
         publishBridgeGlobal "fetchUrlGet" fetchUrlGetBits
         let wasmBytesGetBits =
-            Js.Runtime.ObjectDef.defineMethodValue jit "wasmBytesGet" (fun _ args ->
+            legacyBridgeMethod "wasmBytesGet" (fun _ args ->
                 try
                     let bits = argBits args 0
                     if not (isUsableBits bits) then int64 Js.Value.Tagged.jsNull
@@ -10516,23 +10307,23 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                         let hidden = getHiddenObjectBits |> fun fn -> Js.Runtime.ObjectDef.invokeMethod jit fn (int64 Js.Value.Tagged.jsUndefined) [| bits |] |> normalizeBits
                         if not (isUsableBits hidden) then int64 Js.Value.Tagged.jsNull
                         else
-                            let bytes = Js.Runtime.NetRuntime.getNamedProperty hidden "wasmBytes" |> normalizeBits
+                            let bytes = Js.Runtime.LegacyManagedRuntime.getNamedProperty hidden "wasmBytes" |> normalizeBits
                             if isUsableBits bytes then bytes else int64 Js.Value.Tagged.jsNull
                 with _ -> int64 Js.Value.Tagged.jsNull)
         publishBridgeGlobal "wasmBytesGet" wasmBytesGetBits
         let wasmBytesSetBits =
-            Js.Runtime.ObjectDef.defineMethodValue jit "wasmBytesSet" (fun _ args ->
+            legacyBridgeMethod "wasmBytesSet" (fun _ args ->
                 try
                     let bits = argBits args 0
                     let valueBits = argBits args 1
                     if isUsableBits bits then
                         let hidden = ensureHiddenObjectBitsGlobal |> fun fn -> Js.Runtime.ObjectDef.invokeMethod jit fn (int64 Js.Value.Tagged.jsUndefined) [| bits |] |> normalizeBits
-                        if isUsableBits hidden then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hidden "wasmBytes" valueBits)
+                        if isUsableBits hidden then ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe hidden "wasmBytes" valueBits)
                     int64 Js.Value.Tagged.jsUndefined
                 with _ -> int64 Js.Value.Tagged.jsUndefined)
         publishBridgeGlobal "wasmBytesSet" wasmBytesSetBits
         let dateValueGetBits =
-            Js.Runtime.ObjectDef.defineMethodValue jit "dateValueGet" (fun _ args ->
+            legacyBridgeMethod "dateValueGet" (fun _ args ->
                 try
                     let bits = argBits args 0
                     if not (isUsableBits bits) then Js.Compile.Compile.domFloat 0.0
@@ -10540,31 +10331,31 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                         let hidden = getHiddenObjectBits |> fun fn -> Js.Runtime.ObjectDef.invokeMethod jit fn (int64 Js.Value.Tagged.jsUndefined) [| bits |] |> normalizeBits
                         if not (isUsableBits hidden) then Js.Compile.Compile.domFloat 0.0
                         else
-                            let msBits = Js.Runtime.NetRuntime.getNamedProperty hidden "dateMs" |> normalizeBits
+                            let msBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty hidden "dateMs" |> normalizeBits
                             if msBits = int64 Js.Value.Tagged.jsUndefined then Js.Compile.Compile.domFloat 0.0 else msBits
                 with _ -> Js.Compile.Compile.domFloat 0.0)
         publishBridgeGlobal "dateValueGet" dateValueGetBits
         let dateValueSetBits =
-            Js.Runtime.ObjectDef.defineMethodValue jit "dateValueSet" (fun _ args ->
+            legacyBridgeMethod "dateValueSet" (fun _ args ->
                 try
                     let bits = argBits args 0
                     let valueBits = argBits args 1
                     let value =
                         if valueBits = int64 Js.Value.Tagged.jsUndefined || valueBits = int64 Js.Value.Tagged.jsNull then 0.0
                         else
-                            let s = Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 valueBits))
+                            let s = Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 valueBits))
                             match Double.TryParse(s, Globalization.NumberStyles.Float, Globalization.CultureInfo.InvariantCulture) with
                             | true, v -> v
                             | _ -> 0.0
                     let valueBitsNorm = Js.Compile.Compile.domFloat value
                     if isUsableBits bits then
                         let hidden = ensureHiddenObjectBitsGlobal |> fun fn -> Js.Runtime.ObjectDef.invokeMethod jit fn (int64 Js.Value.Tagged.jsUndefined) [| bits |] |> normalizeBits
-                        if isUsableBits hidden then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hidden "dateMs" valueBitsNorm)
+                        if isUsableBits hidden then ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe hidden "dateMs" valueBitsNorm)
                     valueBitsNorm
                 with _ -> Js.Compile.Compile.domFloat 0.0)
         publishBridgeGlobal "dateValueSet" dateValueSetBits
         let elementDatasetStateBits =
-            Js.Runtime.ObjectDef.defineMethodValue jit "elementDatasetState" (fun _ args ->
+            legacyBridgeMethod "elementDatasetState" (fun _ args ->
                 try
                     let bits = argBits args 0
                     if not (isUsableBits bits) then int64 Js.Value.Tagged.jsNull
@@ -10573,71 +10364,75 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                         if isUsableBits hidden then hidden else int64 Js.Value.Tagged.jsNull
                 with _ -> int64 Js.Value.Tagged.jsNull)
         publishBridgeGlobal "elementDatasetState" elementDatasetStateBits
-        Js.Compile.Compile.registerDomBuiltin1 jit "bc_bridge_get_element_by_id_wrapped"
-            (Js.Compile.Compile.DomUnaryDelegate(fun idBits ->
-                try
-                    let id = Js.Compile.Compile.domValueToString idBits
-                    wrappedGetElementById id
-                with _ -> int64 Js.Value.Tagged.jsNull))
-        Js.Compile.Compile.registerDomBuiltin2 jit "bc_bridge_query_selector_wrapped"
-            (Js.Compile.Compile.DomBinaryDelegate(fun rootHandleBits selectorBits ->
-                try
-                    let rootHandleValue = Js.Value.Tagged.JsValue.FromBits(int32 rootHandleBits)
-                    let rootHandle = if rootHandleValue.IsSmi then rootHandleValue.ToSmi() else 0
-                    let selector = Js.Compile.Compile.domValueToString selectorBits
-                    wrappedQuerySelector rootHandle selector
-                with _ -> int64 Js.Value.Tagged.jsNull))
-        Js.Compile.Compile.registerDomBuiltin2 jit "bc_bridge_query_all_wrapped"
-            (Js.Compile.Compile.DomBinaryDelegate(fun rootHandleBits selectorBits ->
-                try
-                    let rootHandleValue = Js.Value.Tagged.JsValue.FromBits(int32 rootHandleBits)
-                    let rootHandle = if rootHandleValue.IsSmi then rootHandleValue.ToSmi() else 0
-                    let selector = Js.Compile.Compile.domValueToString selectorBits
-                    wrappedQueryAllArray rootHandle selector
-                with _ -> Js.Runtime.ObjectDef.arrayValue [||]))
-        Js.Compile.Compile.registerDomBuiltin2 jit "bc_bridge_query_by_class_wrapped"
-            (Js.Compile.Compile.DomBinaryDelegate(fun rootHandleBits classBits ->
-                try
-                    let rootHandleValue = Js.Value.Tagged.JsValue.FromBits(int32 rootHandleBits)
-                    let rootHandle = if rootHandleValue.IsSmi then rootHandleValue.ToSmi() else 0
-                    let className = Js.Compile.Compile.domValueToString classBits
-                    wrappedQueryByClassArray rootHandle className
-                with _ -> Js.Runtime.ObjectDef.arrayValue [||]))
-        Js.Compile.Compile.registerDomBuiltin2 jit "bc_bridge_query_by_tag_wrapped"
-            (Js.Compile.Compile.DomBinaryDelegate(fun rootHandleBits tagBits ->
-                try
-                    let rootHandleValue = Js.Value.Tagged.JsValue.FromBits(int32 rootHandleBits)
-                    let rootHandle = if rootHandleValue.IsSmi then rootHandleValue.ToSmi() else 0
-                    let tagName = Js.Compile.Compile.domValueToString tagBits
-                    wrappedQueryByTagArray rootHandle tagName
-                with _ -> Js.Runtime.ObjectDef.arrayValue [||]))
-        Js.Compile.Compile.registerDomBuiltin1 jit "bc_bridge_create_element_wrapped"
-            (Js.Compile.Compile.DomUnaryDelegate(fun tagBits ->
-                try
-                    let tagName = Js.Compile.Compile.domValueToString tagBits
-                    wrappedCreateElement tagName
-                with _ -> int64 Js.Value.Tagged.jsNull))
-        Js.Compile.Compile.registerDomBuiltin1 jit "bc_bridge_create_text_wrapped"
-            (Js.Compile.Compile.DomUnaryDelegate(fun textBits ->
-                try
-                    let text = Js.Compile.Compile.domValueToString textBits
-                    wrappedCreateTextNode text
-                with _ -> int64 Js.Value.Tagged.jsNull))
-        Js.Compile.Compile.registerDomBuiltin1 jit "bc_bridge_create_comment_wrapped"
-            (Js.Compile.Compile.DomUnaryDelegate(fun textBits ->
-                try
-                    let text = Js.Compile.Compile.domValueToString textBits
-                    wrappedCreateComment text
-                with _ -> int64 Js.Value.Tagged.jsNull))
-        Js.Compile.Compile.registerDomBuiltin0 jit "bc_bridge_create_document_fragment_wrapped"
-            (Js.Compile.Compile.DomNullaryDelegate(fun () ->
-                try
-                    wrappedCreateDocumentFragment ()
-                with _ -> int64 Js.Value.Tagged.jsNull))
-        let bridgeDocumentHostBits = int64 (Js.Compile.BridgeClass.createObject 16) |> normalizeBits
+        if not quoteLangFullBrowserDomEarly then
+            Js.Compile.Compile.registerDomBuiltin1 jit "bc_bridge_get_element_by_id_wrapped"
+                (Js.Compile.Compile.DomUnaryDelegate(fun idBits ->
+                    try
+                        let id = Js.Compile.Compile.domValueToString idBits
+                        wrappedGetElementById id
+                    with _ -> int64 Js.Value.Tagged.jsNull))
+            Js.Compile.Compile.registerDomBuiltin2 jit "bc_bridge_query_selector_wrapped"
+                (Js.Compile.Compile.DomBinaryDelegate(fun rootHandleBits selectorBits ->
+                    try
+                        let rootHandleValue = Js.Value.Tagged.JsValue.FromBits(int32 rootHandleBits)
+                        let rootHandle = if rootHandleValue.IsSmi then rootHandleValue.ToSmi() else 0
+                        let selector = Js.Compile.Compile.domValueToString selectorBits
+                        wrappedQuerySelector rootHandle selector
+                    with _ -> int64 Js.Value.Tagged.jsNull))
+            Js.Compile.Compile.registerDomBuiltin2 jit "bc_bridge_query_all_wrapped"
+                (Js.Compile.Compile.DomBinaryDelegate(fun rootHandleBits selectorBits ->
+                    try
+                        let rootHandleValue = Js.Value.Tagged.JsValue.FromBits(int32 rootHandleBits)
+                        let rootHandle = if rootHandleValue.IsSmi then rootHandleValue.ToSmi() else 0
+                        let selector = Js.Compile.Compile.domValueToString selectorBits
+                        wrappedQueryAllArray rootHandle selector
+                    with _ -> Js.Runtime.ObjectDef.arrayValue [||]))
+            Js.Compile.Compile.registerDomBuiltin2 jit "bc_bridge_query_by_class_wrapped"
+                (Js.Compile.Compile.DomBinaryDelegate(fun rootHandleBits classBits ->
+                    try
+                        let rootHandleValue = Js.Value.Tagged.JsValue.FromBits(int32 rootHandleBits)
+                        let rootHandle = if rootHandleValue.IsSmi then rootHandleValue.ToSmi() else 0
+                        let className = Js.Compile.Compile.domValueToString classBits
+                        wrappedQueryByClassArray rootHandle className
+                    with _ -> Js.Runtime.ObjectDef.arrayValue [||]))
+            Js.Compile.Compile.registerDomBuiltin2 jit "bc_bridge_query_by_tag_wrapped"
+                (Js.Compile.Compile.DomBinaryDelegate(fun rootHandleBits tagBits ->
+                    try
+                        let rootHandleValue = Js.Value.Tagged.JsValue.FromBits(int32 rootHandleBits)
+                        let rootHandle = if rootHandleValue.IsSmi then rootHandleValue.ToSmi() else 0
+                        let tagName = Js.Compile.Compile.domValueToString tagBits
+                        wrappedQueryByTagArray rootHandle tagName
+                    with _ -> Js.Runtime.ObjectDef.arrayValue [||]))
+            Js.Compile.Compile.registerDomBuiltin1 jit "bc_bridge_create_element_wrapped"
+                (Js.Compile.Compile.DomUnaryDelegate(fun tagBits ->
+                    try
+                        let tagName = Js.Compile.Compile.domValueToString tagBits
+                        wrappedCreateElement tagName
+                    with _ -> int64 Js.Value.Tagged.jsNull))
+            Js.Compile.Compile.registerDomBuiltin1 jit "bc_bridge_create_text_wrapped"
+                (Js.Compile.Compile.DomUnaryDelegate(fun textBits ->
+                    try
+                        let text = Js.Compile.Compile.domValueToString textBits
+                        wrappedCreateTextNode text
+                    with _ -> int64 Js.Value.Tagged.jsNull))
+            Js.Compile.Compile.registerDomBuiltin1 jit "bc_bridge_create_comment_wrapped"
+                (Js.Compile.Compile.DomUnaryDelegate(fun textBits ->
+                    try
+                        let text = Js.Compile.Compile.domValueToString textBits
+                        wrappedCreateComment text
+                    with _ -> int64 Js.Value.Tagged.jsNull))
+            Js.Compile.Compile.registerDomBuiltin0 jit "bc_bridge_create_document_fragment_wrapped"
+                (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+                    try
+                        wrappedCreateDocumentFragment ()
+                    with _ -> int64 Js.Value.Tagged.jsNull))
+        let bridgeDocumentHostBits =
+            if quoteLangFullBrowserDomEarly then int64 Js.Value.Tagged.jsUndefined
+            else int64 (Js.Compile.BridgeClass.createObject 16) |> normalizeBits
         let setDocumentHostMethod name impl =
-            let bits = Js.Runtime.ObjectDef.defineMethodValue jit ("bridgeDocumentHost." + name) impl
-            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe bridgeDocumentHostBits name bits)
+            if not quoteLangFullBrowserDomEarly then
+                let bits = Js.Runtime.ObjectDef.defineMethodValue jit ("bridgeDocumentHost." + name) impl
+                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe bridgeDocumentHostBits name bits)
         setDocumentHostMethod "getElementById" (fun _ args ->
             try wrappedGetElementById (if args.Length > 0 then Js.Compile.Compile.domValueToString args.[0] else "")
             with _ -> int64 Js.Value.Tagged.jsNull)
@@ -10667,8 +10462,9 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
             with _ -> int64 Js.Value.Tagged.jsNull)
         publishBridgeGlobal "bridgeDocumentHost" bridgeDocumentHostBits
         let publishDocumentBridgeFunction name impl =
-            let bits = Js.Runtime.ObjectDef.defineMethodValue jit name impl
-            publishBridgeGlobal name bits
+            if not quoteLangFullBrowserDomEarly then
+                let bits = Js.Runtime.ObjectDef.defineMethodValue jit name impl
+                publishBridgeGlobal name bits
         publishDocumentBridgeFunction "bridgeDocumentGetElementById" (fun _ args ->
             try wrappedGetElementById (if args.Length > 0 then Js.Compile.Compile.domValueToString args.[0] else "")
             with _ -> int64 Js.Value.Tagged.jsNull)
@@ -10696,87 +10492,94 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
         publishDocumentBridgeFunction "bridgeDocumentCreateDocumentFragment" (fun _ _ ->
             try wrappedCreateDocumentFragment ()
             with _ -> int64 Js.Value.Tagged.jsNull)
-        Js.Compile.Compile.registerDomBuiltin1 jit "bc_bridge_parent_node_wrapped"
-            (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
-                try
-                    let handleValue = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
-                    let handle = if handleValue.IsSmi then handleValue.ToSmi() else 0
-                    wrappedRelatedNode handle (parentNodeHandle handle)
-                with _ -> int64 Js.Value.Tagged.jsNull))
-        Js.Compile.Compile.registerDomBuiltin1 jit "bc_bridge_first_child_wrapped"
-            (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
-                try
-                    let handleValue = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
-                    let handle = if handleValue.IsSmi then handleValue.ToSmi() else 0
-                    wrappedRelatedNode handle (firstChildHandle handle)
-                with _ -> int64 Js.Value.Tagged.jsNull))
-        Js.Compile.Compile.registerDomBuiltin1 jit "bc_bridge_last_child_wrapped"
-            (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
-                try
-                    let handleValue = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
-                    let handle = if handleValue.IsSmi then handleValue.ToSmi() else 0
-                    wrappedRelatedNode handle (lastChildHandle handle)
-                with _ -> int64 Js.Value.Tagged.jsNull))
-        Js.Compile.Compile.registerDomBuiltin1 jit "bc_bridge_next_sibling_wrapped"
-            (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
-                try
-                    let handleValue = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
-                    let handle = if handleValue.IsSmi then handleValue.ToSmi() else 0
-                    wrappedRelatedNode handle (nextSiblingHandle handle)
-                with _ -> int64 Js.Value.Tagged.jsNull))
-        Js.Compile.Compile.registerDomBuiltin1 jit "bc_bridge_previous_sibling_wrapped"
-            (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
-                try
-                    let handleValue = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
-                    let handle = if handleValue.IsSmi then handleValue.ToSmi() else 0
-                    wrappedRelatedNode handle (previousSiblingHandle handle)
-                with _ -> int64 Js.Value.Tagged.jsNull))
-        Js.Compile.Compile.registerDomBuiltin1 jit "bc_bridge_child_nodes_wrapped"
-            (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
-                try
-                    let handleValue = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
-                    let handle = if handleValue.IsSmi then handleValue.ToSmi() else 0
-                    wrappedChildNodesArray handle
-                with _ -> Js.Runtime.ObjectDef.arrayValue [||]))
-        Js.Compile.Compile.registerDomBuiltin1 jit "bc_bridge_children_wrapped"
-            (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
-                try
-                    let handleValue = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
-                    let handle = if handleValue.IsSmi then handleValue.ToSmi() else 0
-                    wrappedElementChildrenArray handle
-                with _ -> Js.Runtime.ObjectDef.arrayValue [||]))
-        Js.Compile.Compile.registerDomBuiltin1 jit "bc_bridge_first_element_child_wrapped"
-            (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
-                try
-                    let handleValue = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
-                    let handle = if handleValue.IsSmi then handleValue.ToSmi() else 0
-                    wrappedRelatedNode handle (tryGetFirstElementChildHandle handle)
-                with _ -> int64 Js.Value.Tagged.jsNull))
-        Js.Compile.Compile.registerDomBuiltin1 jit "bc_bridge_last_element_child_wrapped"
-            (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
-                try
-                    let handleValue = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
-                    let handle = if handleValue.IsSmi then handleValue.ToSmi() else 0
-                    wrappedRelatedNode handle (tryGetLastElementChildHandle handle)
-                with _ -> int64 Js.Value.Tagged.jsNull))
-        Js.Compile.Compile.registerDomBuiltin1 jit "bc_bridge_next_element_sibling_wrapped"
-            (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
-                try
-                    let handleValue = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
-                    let handle = if handleValue.IsSmi then handleValue.ToSmi() else 0
-                    wrappedRelatedNode handle (tryGetNextElementSiblingHandle handle)
-                with _ -> int64 Js.Value.Tagged.jsNull))
-        Js.Compile.Compile.registerDomBuiltin1 jit "bc_bridge_previous_element_sibling_wrapped"
-            (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
-                try
-                    let handleValue = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
-                    let handle = if handleValue.IsSmi then handleValue.ToSmi() else 0
-                    wrappedRelatedNode handle (tryGetPreviousElementSiblingHandle handle)
-                with _ -> int64 Js.Value.Tagged.jsNull))
+        if not quoteLangFullBrowserDomEarly then
+            Js.Compile.Compile.registerDomBuiltin1 jit "bc_bridge_parent_node_wrapped"
+                (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
+                    try
+                        let handleValue = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
+                        let handle = if handleValue.IsSmi then handleValue.ToSmi() else 0
+                        wrappedRelatedNode handle (parentNodeHandle handle)
+                    with _ -> int64 Js.Value.Tagged.jsNull))
+            Js.Compile.Compile.registerDomBuiltin1 jit "bc_bridge_first_child_wrapped"
+                (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
+                    try
+                        let handleValue = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
+                        let handle = if handleValue.IsSmi then handleValue.ToSmi() else 0
+                        wrappedRelatedNode handle (firstChildHandle handle)
+                    with _ -> int64 Js.Value.Tagged.jsNull))
+            Js.Compile.Compile.registerDomBuiltin1 jit "bc_bridge_last_child_wrapped"
+                (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
+                    try
+                        let handleValue = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
+                        let handle = if handleValue.IsSmi then handleValue.ToSmi() else 0
+                        wrappedRelatedNode handle (lastChildHandle handle)
+                    with _ -> int64 Js.Value.Tagged.jsNull))
+            Js.Compile.Compile.registerDomBuiltin1 jit "bc_bridge_next_sibling_wrapped"
+                (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
+                    try
+                        let handleValue = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
+                        let handle = if handleValue.IsSmi then handleValue.ToSmi() else 0
+                        wrappedRelatedNode handle (nextSiblingHandle handle)
+                    with _ -> int64 Js.Value.Tagged.jsNull))
+            Js.Compile.Compile.registerDomBuiltin1 jit "bc_bridge_previous_sibling_wrapped"
+                (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
+                    try
+                        let handleValue = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
+                        let handle = if handleValue.IsSmi then handleValue.ToSmi() else 0
+                        wrappedRelatedNode handle (previousSiblingHandle handle)
+                    with _ -> int64 Js.Value.Tagged.jsNull))
+            Js.Compile.Compile.registerDomBuiltin1 jit "bc_bridge_child_nodes_wrapped"
+                (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
+                    try
+                        let handleValue = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
+                        let handle = if handleValue.IsSmi then handleValue.ToSmi() else 0
+                        wrappedChildNodesArray handle
+                    with _ -> Js.Runtime.ObjectDef.arrayValue [||]))
+            Js.Compile.Compile.registerDomBuiltin1 jit "bc_bridge_children_wrapped"
+                (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
+                    try
+                        let handleValue = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
+                        let handle = if handleValue.IsSmi then handleValue.ToSmi() else 0
+                        wrappedElementChildrenArray handle
+                    with _ -> Js.Runtime.ObjectDef.arrayValue [||]))
+            Js.Compile.Compile.registerDomBuiltin1 jit "bc_bridge_first_element_child_wrapped"
+                (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
+                    try
+                        let handleValue = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
+                        let handle = if handleValue.IsSmi then handleValue.ToSmi() else 0
+                        wrappedRelatedNode handle (tryGetFirstElementChildHandle handle)
+                    with _ -> int64 Js.Value.Tagged.jsNull))
+            Js.Compile.Compile.registerDomBuiltin1 jit "bc_bridge_last_element_child_wrapped"
+                (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
+                    try
+                        let handleValue = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
+                        let handle = if handleValue.IsSmi then handleValue.ToSmi() else 0
+                        wrappedRelatedNode handle (tryGetLastElementChildHandle handle)
+                    with _ -> int64 Js.Value.Tagged.jsNull))
+            Js.Compile.Compile.registerDomBuiltin1 jit "bc_bridge_next_element_sibling_wrapped"
+                (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
+                    try
+                        let handleValue = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
+                        let handle = if handleValue.IsSmi then handleValue.ToSmi() else 0
+                        wrappedRelatedNode handle (tryGetNextElementSiblingHandle handle)
+                    with _ -> int64 Js.Value.Tagged.jsNull))
+            Js.Compile.Compile.registerDomBuiltin1 jit "bc_bridge_previous_element_sibling_wrapped"
+                (Js.Compile.Compile.DomUnaryDelegate(fun handleBits ->
+                    try
+                        let handleValue = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
+                        let handle = if handleValue.IsSmi then handleValue.ToSmi() else 0
+                        wrappedRelatedNode handle (tryGetPreviousElementSiblingHandle handle)
+                    with _ -> int64 Js.Value.Tagged.jsNull))
         eprintfn "[apply-inline-scripts] after-dom-builtins-a"
         eprintfn "[apply-inline-scripts] before-dom-builtins-b"
+        let registerLegacyDomBuiltin0 name (callback: Js.Compile.Compile.DomNullaryDelegate) =
+            if not quoteLangFullBrowserDomEarly then
+                Js.Compile.Compile.registerDomBuiltin0 jit name callback
+        let registerLegacyDomBuiltin1 name (callback: Js.Compile.Compile.DomUnaryDelegate) =
+            if not quoteLangFullBrowserDomEarly then
+                Js.Compile.Compile.registerDomBuiltin1 jit name callback
         // Register history builtins
-        Js.Compile.Compile.registerDomBuiltin1 jit "bc_push_state"
+        registerLegacyDomBuiltin1 "bc_push_state"
             (Js.Compile.Compile.DomUnaryDelegate(fun urlBits ->
                 try
                     let url = Js.Compile.Compile.domValueToString urlBits
@@ -10785,7 +10588,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                     | None -> ()
                 with _ -> ()
                 int64 Js.Value.Tagged.jsUndefined))
-        Js.Compile.Compile.registerDomBuiltin1 jit "bc_replace_state"
+        registerLegacyDomBuiltin1 "bc_replace_state"
             (Js.Compile.Compile.DomUnaryDelegate(fun urlBits ->
                 try
                     let url = Js.Compile.Compile.domValueToString urlBits
@@ -10795,7 +10598,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                 with _ -> ()
                 int64 Js.Value.Tagged.jsUndefined))
         // Register navigation builtins
-        Js.Compile.Compile.registerDomBuiltin1 jit "bc_navigate"
+        registerLegacyDomBuiltin1 "bc_navigate"
             (Js.Compile.Compile.DomUnaryDelegate(fun urlBits ->
                 try
                     let url = Js.Compile.Compile.domValueToString urlBits
@@ -10804,19 +10607,19 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                     | None -> ()
                 with _ -> ()
                 int64 Js.Value.Tagged.jsUndefined))
-        Js.Compile.Compile.registerDomBuiltin0 jit "bc_reload"
+        registerLegacyDomBuiltin0 "bc_reload"
             (Js.Compile.Compile.DomNullaryDelegate(fun () ->
                 match reloadCallback with
                 | Some cb -> cb ()
                 | None -> ()
                 int64 Js.Value.Tagged.jsUndefined))
-        Js.Compile.Compile.registerDomBuiltin0 jit "bc_go_back"
+        registerLegacyDomBuiltin0 "bc_go_back"
             (Js.Compile.Compile.DomNullaryDelegate(fun () ->
                 match goBackCallback with
                 | Some cb -> cb ()
                 | None -> ()
                 int64 Js.Value.Tagged.jsUndefined))
-        Js.Compile.Compile.registerDomBuiltin0 jit "bc_go_forward"
+        registerLegacyDomBuiltin0 "bc_go_forward"
             (Js.Compile.Compile.DomNullaryDelegate(fun () ->
                 match goForwardCallback with
                 | Some cb -> cb ()
@@ -10825,18 +10628,18 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
         eprintfn "[apply-inline-scripts] after-dom-builtins-b"
         // Register viewport size builtins
         eprintfn "[apply-inline-scripts] before-dom-builtins-c"
-        Js.Compile.Compile.registerDomBuiltin0 jit "bc_viewport_width"
+        registerLegacyDomBuiltin0 "bc_viewport_width"
             (Js.Compile.Compile.DomNullaryDelegate(fun () ->
                 match getViewportWidthCallback with
                 | Some cb -> int64 (Js.Value.Tagged.mkSmi (cb()))
                 | None -> int64 (Js.Value.Tagged.mkSmi 1280)))
-        Js.Compile.Compile.registerDomBuiltin0 jit "bc_viewport_height"
+        registerLegacyDomBuiltin0 "bc_viewport_height"
             (Js.Compile.Compile.DomNullaryDelegate(fun () ->
                 match getViewportHeightCallback with
                 | Some cb -> int64 (Js.Value.Tagged.mkSmi (cb()))
                 | None -> int64 (Js.Value.Tagged.mkSmi 800)))
         // DOMParser: parse HTML string and return handle to root element
-        Js.Compile.Compile.registerDomBuiltin1 jit "bc_dom_parse_html"
+        registerLegacyDomBuiltin1 "bc_dom_parse_html"
             (Js.Compile.Compile.DomUnaryDelegate(fun htmlBits ->
                 try
                     let html = Js.Compile.Compile.domValueToString htmlBits
@@ -10847,7 +10650,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                     int64 (Js.Value.Tagged.mkSmi handle)
                 with _ -> int64 Js.Value.Tagged.jsNull))
         // matchMedia: evaluate media query string against viewport
-        Js.Compile.Compile.registerDomBuiltin1 jit "bc_match_media"
+        registerLegacyDomBuiltin1 "bc_match_media"
             (Js.Compile.Compile.DomUnaryDelegate(fun queryBits ->
                 try
                     let query = Js.Compile.Compile.domValueToString queryBits
@@ -10864,21 +10667,21 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                     else int64 Js.Value.Tagged.jsFalse
                 with _ -> int64 Js.Value.Tagged.jsFalse))
         // console.log/warn/error: output to stdout
-        Js.Compile.Compile.registerDomBuiltin1 jit "bc_console_log"
+        registerLegacyDomBuiltin1 "bc_console_log"
             (Js.Compile.Compile.DomUnaryDelegate(fun msgBits ->
                 try
                     let msg = Js.Compile.Compile.domValueToString msgBits
                     printfn "[console.log] %s" msg
                 with _ -> ()
                 int64 Js.Value.Tagged.jsUndefined))
-        Js.Compile.Compile.registerDomBuiltin1 jit "bc_console_warn"
+        registerLegacyDomBuiltin1 "bc_console_warn"
             (Js.Compile.Compile.DomUnaryDelegate(fun msgBits ->
                 try
                     let msg = Js.Compile.Compile.domValueToString msgBits
                     eprintfn "[console.warn] %s" msg
                 with _ -> ()
                 int64 Js.Value.Tagged.jsUndefined))
-        Js.Compile.Compile.registerDomBuiltin1 jit "bc_console_error"
+        registerLegacyDomBuiltin1 "bc_console_error"
             (Js.Compile.Compile.DomUnaryDelegate(fun msgBits ->
                 try
                     let msg = Js.Compile.Compile.domValueToString msgBits
@@ -10887,8 +10690,15 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                 int64 Js.Value.Tagged.jsUndefined))
         eprintfn "[apply-inline-scripts] after-dom-builtins-c"
         // Parse page URL for window.location fields
-        let locHref, locProtocol, locHost, locHostname, locPort, locPathname, locSearch, locHash, locOrigin =
+        let effectivePageUrl =
             match pageUrl with
+            | Some url when url.Length > 0 -> Some url
+            | _ ->
+                scripts
+                |> List.tryPick (fun (_, _, sourceUrl, _) ->
+                    if String.IsNullOrWhiteSpace sourceUrl then None else Some sourceUrl)
+        let locHref, locProtocol, locHost, locHostname, locPort, locPathname, locSearch, locHash, locOrigin =
+            match effectivePageUrl with
             | Some url when url.Length > 0 ->
                 try
                     let uri = System.Uri(url)
@@ -11410,9 +11220,13 @@ function ytcfgSet(key, value) {{
             if browserDebugEnabled() then
                 eprintfn "[bridge-prelude-setup] before-new-world"
             let syncSharedRuntimeConstructors () =
-                Js.Program.syncCoreRuntimeGlobalsToGlobalThis()
-                Js.Runtime.ObjectDef.relinkCoreConstructorsToIntrinsicPrototypes()
-            Js.Program.newWorldFromRuntimeImage()
+                if not quoteLangFullBrowserDomEarly then
+                    Js.Program.syncCoreRuntimeGlobalsToGlobalThis()
+                    Js.Runtime.ObjectDef.relinkCoreConstructorsToIntrinsicPrototypes()
+            if quoteLangFullBrowserDomEarly then
+                Js.Program.newWorldFromRuntimeImageNoManagedMirrors()
+            else
+                Js.Program.newWorldFromRuntimeImage()
             syncSharedRuntimeConstructors()
             if browserDebugEnabled() then
                 eprintfn "[bridge-prelude-setup] after-new-world"
@@ -11422,10 +11236,14 @@ function ytcfgSet(key, value) {{
             Browser.SharedMemory.drainBrowserToJs region
             if browserDebugEnabled() then
                 eprintfn "[bridge-prelude-setup] after-drain"
+            let quoteLangFullBrowserDom = quoteLangFullBrowserDomEarly
+            installEventLoopQuoteLangRuntimeSurface jit
             let bridgePreludeSections =
                 if browserDebugEnabled() then
                     eprintfn "[bridge-prelude-setup] before-sections"
-                if System.Environment.GetEnvironmentVariable("NO_SECTION") <> null then
+                if quoteLangFullBrowserDom then
+                    []
+                elif System.Environment.GetEnvironmentVariable("NO_SECTION") <> null then
                     [bridgePrelude.Replace("//@@SECTION@@\n", "")]
                 else
                     bridgePrelude.Split([|"//@@SECTION@@\n"|], System.StringSplitOptions.RemoveEmptyEntries)
@@ -11434,34 +11252,63 @@ function ytcfgSet(key, value) {{
                 eprintfn "[bridge-prelude-setup] after-sections count=%d" bridgePreludeSections.Length
             if browserDebugEnabled() then
                 eprintfn "[bridge-prelude-call] start sections=%d" bridgePreludeSections.Length
-            Js.Program.runBridgePrelude bridgePreludeSections |> ignore
+            if not (List.isEmpty bridgePreludeSections) then
+                Js.Program.runBridgePrelude bridgePreludeSections |> ignore
             if browserDebugEnabled() then
                 eprintfn "[bridge-prelude-call] done"
+            let installDocumentSurfaceFromJit () =
+                let source = """
+(function() {
+  if (typeof document !== "object" || !document) return;
+  document.getElementById = function(id) { return $bc_bridge_get_element_by_id_wrapped(id); };
+  document.querySelector = function(selector) { return $bc_bridge_query_selector_wrapped(0, selector); };
+  document.querySelectorAll = function(selector) { return $bc_bridge_query_all_wrapped(0, selector); };
+  document.getElementsByClassName = function(name) { return $bc_bridge_query_by_class_wrapped(0, name); };
+  document.getElementsByTagName = function(name) { return $bc_bridge_query_by_tag_wrapped(0, name); };
+  document.createElement = function(name) { return $bc_bridge_create_element_wrapped(name); };
+  document.createElementNS = function(_ns, name) { return $bc_bridge_create_element_wrapped(name); };
+  document.createTextNode = function(text) { return $bc_bridge_create_text_wrapped(text); };
+  document.createComment = function(text) { return $bc_bridge_create_comment_wrapped(text); };
+  document.createDocumentFragment = function() { return $bc_bridge_create_document_fragment_wrapped(); };
+})();
+"""
+                let prevB3 = System.Environment.GetEnvironmentVariable("JS_BASELINE_V3")
+                let prevBuiltin = System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_BUILTIN_ACCESS")
+                try
+                    System.Environment.SetEnvironmentVariable("JS_BASELINE_V3", "1")
+                    System.Environment.SetEnvironmentVariable("JS_BASELINE_V3_BUILTIN_ACCESS", "1")
+                    let compiled = Js.Compile.Compile.compileWithBuiltinAccess jit source
+                    Js.Compile.Compile.runWithHeapNamed "jit-document-surface-install" compiled |> ignore
+                finally
+                    System.Environment.SetEnvironmentVariable("JS_BASELINE_V3", prevB3)
+                    System.Environment.SetEnvironmentVariable("JS_BASELINE_V3_BUILTIN_ACCESS", prevBuiltin)
+            if not quoteLangFullBrowserDom then
+                installDocumentSurfaceFromJit ()
             let publishBridgeGlobalsToLiveWindow () =
                 let winBits =
-                    Js.Runtime.NetRuntime.getGlobalProperty "window"
-                    |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                    Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window"
+                    |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                 let publish name bits =
-                    let bits = bits |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                    let bits = bits |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     if bits <> int64 Js.Value.Tagged.jsUndefined
                        && bits <> int64 Js.Value.Tagged.jsNull
                        && bits <> 0L then
-                        Js.Runtime.NetRuntime.setGlobal name bits
-                        Js.Runtime.NetRuntime.setGlobalProperty name bits
+                        Js.Runtime.LegacyManagedRuntime.setGlobal name bits
+                        Js.Runtime.LegacyManagedRuntime.setGlobalProperty name bits
                         if winBits <> int64 Js.Value.Tagged.jsUndefined
                            && winBits <> int64 Js.Value.Tagged.jsNull
                            && winBits <> 0L then
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe winBits name bits)
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe winBits name bits)
                 publish "bridgeDocumentHost" bridgeDocumentHostBits
-                publish "bridgeDocumentGetElementById" (Js.Runtime.NetRuntime.getGlobalProperty "bridgeDocumentGetElementById")
-                publish "bridgeDocumentQuerySelector" (Js.Runtime.NetRuntime.getGlobalProperty "bridgeDocumentQuerySelector")
-                publish "bridgeDocumentQuerySelectorAll" (Js.Runtime.NetRuntime.getGlobalProperty "bridgeDocumentQuerySelectorAll")
-                publish "bridgeDocumentGetElementsByClassName" (Js.Runtime.NetRuntime.getGlobalProperty "bridgeDocumentGetElementsByClassName")
-                publish "bridgeDocumentGetElementsByTagName" (Js.Runtime.NetRuntime.getGlobalProperty "bridgeDocumentGetElementsByTagName")
-                publish "bridgeDocumentCreateElement" (Js.Runtime.NetRuntime.getGlobalProperty "bridgeDocumentCreateElement")
-                publish "bridgeDocumentCreateTextNode" (Js.Runtime.NetRuntime.getGlobalProperty "bridgeDocumentCreateTextNode")
-                publish "bridgeDocumentCreateComment" (Js.Runtime.NetRuntime.getGlobalProperty "bridgeDocumentCreateComment")
-                publish "bridgeDocumentCreateDocumentFragment" (Js.Runtime.NetRuntime.getGlobalProperty "bridgeDocumentCreateDocumentFragment")
+                publish "bridgeDocumentGetElementById" (Js.Runtime.LegacyManagedRuntime.getGlobalProperty "bridgeDocumentGetElementById")
+                publish "bridgeDocumentQuerySelector" (Js.Runtime.LegacyManagedRuntime.getGlobalProperty "bridgeDocumentQuerySelector")
+                publish "bridgeDocumentQuerySelectorAll" (Js.Runtime.LegacyManagedRuntime.getGlobalProperty "bridgeDocumentQuerySelectorAll")
+                publish "bridgeDocumentGetElementsByClassName" (Js.Runtime.LegacyManagedRuntime.getGlobalProperty "bridgeDocumentGetElementsByClassName")
+                publish "bridgeDocumentGetElementsByTagName" (Js.Runtime.LegacyManagedRuntime.getGlobalProperty "bridgeDocumentGetElementsByTagName")
+                publish "bridgeDocumentCreateElement" (Js.Runtime.LegacyManagedRuntime.getGlobalProperty "bridgeDocumentCreateElement")
+                publish "bridgeDocumentCreateTextNode" (Js.Runtime.LegacyManagedRuntime.getGlobalProperty "bridgeDocumentCreateTextNode")
+                publish "bridgeDocumentCreateComment" (Js.Runtime.LegacyManagedRuntime.getGlobalProperty "bridgeDocumentCreateComment")
+                publish "bridgeDocumentCreateDocumentFragment" (Js.Runtime.LegacyManagedRuntime.getGlobalProperty "bridgeDocumentCreateDocumentFragment")
                 for name, bits in [
                     "cssPropsData", cssPropsBits
                     "bridgeHostHandle", hostHandleBits
@@ -11486,16 +11333,16 @@ function ytcfgSet(key, value) {{
                     "dateValueGet", dateValueGetBits
                     "dateValueSet", dateValueSetBits
                     "elementDatasetState", elementDatasetStateBits
-                    "referenceErrorObj", Js.Runtime.NetRuntime.getGlobalProperty "referenceErrorObj"
+                    "referenceErrorObj", Js.Runtime.LegacyManagedRuntime.getGlobalProperty "referenceErrorObj"
                 ] do
                     publish name bits
-                publish "bridgeGetProtoShadow" (Js.Runtime.NetRuntime.getGlobalProperty "bridgeGetProtoShadow")
-                publish "bridgeSetProtoShadow" (Js.Runtime.NetRuntime.getGlobalProperty "bridgeSetProtoShadow")
+                publish "bridgeGetProtoShadow" (Js.Runtime.LegacyManagedRuntime.getGlobalProperty "bridgeGetProtoShadow")
+                publish "bridgeSetProtoShadow" (Js.Runtime.LegacyManagedRuntime.getGlobalProperty "bridgeSetProtoShadow")
                 if winBits <> int64 Js.Value.Tagged.jsUndefined
                    && winBits <> int64 Js.Value.Tagged.jsNull
                    && winBits <> 0L then
                     for name in [| "bridgeGetProtoShadow"; "bridgeSetProtoShadow" |] do
-                        let bits = Js.Runtime.NetRuntime.getGlobalProperty name |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        let bits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty name |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                         if bits <> int64 Js.Value.Tagged.jsUndefined
                            && bits <> int64 Js.Value.Tagged.jsNull
                            && bits <> 0L then
@@ -11504,55 +11351,59 @@ function ytcfgSet(key, value) {{
                                 Value = bits
                                 Flags = Js.Runtime.ObjectDef.PropertyFlags.method_
                             }
-            publishBridgeGlobalsToLiveWindow()
+            if not quoteLangFullBrowserDom then
+                publishBridgeGlobalsToLiveWindow()
             syncSharedRuntimeConstructors()
-            installNativeRootEventTargetMethods "document" (Js.Runtime.NetRuntime.getGlobalProperty "document")
-            installNativeRootEventTargetMethods "window" (Js.Runtime.NetRuntime.getGlobalProperty "window")
+            if not quoteLangFullBrowserDom then
+                installNativeRootEventTargetMethods "document" (Js.Runtime.LegacyManagedRuntime.getGlobalProperty "document")
+                installNativeRootEventTargetMethods "window" (Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window")
             let installYtcfgRuntimeObject () =
                 let dataBits =
-                    Js.Runtime.NetRuntime.getGlobalProperty "ytcfgData"
-                    |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                    Js.Runtime.LegacyManagedRuntime.getGlobalProperty "ytcfgData"
+                    |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                 if dataBits <> int64 Js.Value.Tagged.jsUndefined
                    && dataBits <> int64 Js.Value.Tagged.jsNull
                    && dataBits <> 0L then
                     let getBits =
-                        Js.Runtime.NetRuntime.getGlobalProperty "ytcfgGet"
-                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        Js.Runtime.LegacyManagedRuntime.getGlobalProperty "ytcfgGet"
+                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     let setBits =
-                        Js.Runtime.NetRuntime.getGlobalProperty "ytcfgSet"
-                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe dataBits "data_" dataBits)
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe dataBits "d" dataBits)
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe dataBits "get" getBits)
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe dataBits "set" setBits)
-                    Js.Runtime.NetRuntime.setGlobal "ytcfg" dataBits
-                    Js.Runtime.NetRuntime.setGlobalProperty "ytcfg" dataBits
+                        Js.Runtime.LegacyManagedRuntime.getGlobalProperty "ytcfgSet"
+                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe dataBits "data_" dataBits)
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe dataBits "d" dataBits)
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe dataBits "get" getBits)
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe dataBits "set" setBits)
+                    Js.Runtime.LegacyManagedRuntime.setGlobal "ytcfg" dataBits
+                    Js.Runtime.LegacyManagedRuntime.setGlobalProperty "ytcfg" dataBits
                     let winBits =
-                        Js.Runtime.NetRuntime.getGlobalProperty "window"
-                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window"
+                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     if winBits <> int64 Js.Value.Tagged.jsUndefined
                        && winBits <> int64 Js.Value.Tagged.jsNull
                        && winBits <> 0L then
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe winBits "ytcfg" dataBits)
-            installYtcfgRuntimeObject()
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe winBits "ytcfg" dataBits)
+            if not quoteLangFullBrowserDom then
+                installYtcfgRuntimeObject()
             let installBridgeGlobalAliases () =
                 let winBits =
-                    Js.Runtime.NetRuntime.getGlobalProperty "window"
-                    |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                    Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window"
+                    |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                 if winBits <> int64 Js.Value.Tagged.jsUndefined
                    && winBits <> int64 Js.Value.Tagged.jsNull
                    && winBits <> 0L then
-                    Js.Runtime.NetRuntime.setGlobal "self" winBits
-                    Js.Runtime.NetRuntime.setGlobalProperty "self" winBits
-                    Js.Runtime.NetRuntime.setGlobal "globalThis" winBits
-                    Js.Runtime.NetRuntime.setGlobalProperty "globalThis" winBits
+                    Js.Runtime.Context.writeCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis) (int32 winBits)
+                    Js.Runtime.LegacyManagedRuntime.setGlobal "self" winBits
+                    Js.Runtime.LegacyManagedRuntime.setGlobalProperty "self" winBits
+                    Js.Runtime.LegacyManagedRuntime.setGlobal "globalThis" winBits
+                    Js.Runtime.LegacyManagedRuntime.setGlobalProperty "globalThis" winBits
                     let syncFromWindow name =
                         let bits =
-                            Js.Runtime.NetRuntime.getNamedProperty winBits name
-                            |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                            Js.Runtime.LegacyManagedRuntime.getNamedProperty winBits name
+                            |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                         if bits <> int64 Js.Value.Tagged.jsUndefined && bits <> 0L then
-                            Js.Runtime.NetRuntime.setGlobal name bits
-                            Js.Runtime.NetRuntime.setGlobalProperty name bits
+                            Js.Runtime.LegacyManagedRuntime.setGlobal name bits
+                            Js.Runtime.LegacyManagedRuntime.setGlobalProperty name bits
                     [
                         "MutationObserver"; "ResizeObserver"; "IntersectionObserver"; "customElements"
                         "EventTarget"; "Node"; "Element"; "HTMLElement"; "HTMLUnknownElement"
@@ -11567,22 +11418,24 @@ function ytcfgSet(key, value) {{
                         "HTMLVideoElement"; "HTMLAudioElement"; "HTMLSourceElement"; "HTMLIFrameElement"
                         "HTMLStyleElement"; "HTMLScriptElement"; "HTMLLinkElement"; "HTMLMetaElement"
                         "HTMLTemplateElement"; "SVGElement"
-                        "queueMicrotask"; "fetch"; "URL"; "URLSearchParams"; "TextEncoder"; "TextDecoder"
+                        "URL"; "URLSearchParams"; "TextEncoder"; "TextDecoder"
                         "AbortController"; "AbortSignal"; "DOMParser"; "XMLSerializer"
                     ] |> List.iter syncFromWindow
-            installBridgeGlobalAliases()
+            if not quoteLangFullBrowserDom then
+                installBridgeGlobalAliases()
+            syncSharedRuntimeConstructors()
             let createLiveDomPrototypes () =
                 let tryGetGlobalBits (name: string) =
-                    Js.Runtime.NetRuntime.getGlobalProperty name
-                    |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                    Js.Runtime.LegacyManagedRuntime.getGlobalProperty name
+                    |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                 let tryGetNamedBits targetBits name =
                     if targetBits = int64 Js.Value.Tagged.jsUndefined
                        || targetBits = int64 Js.Value.Tagged.jsNull
                        || targetBits = 0L then
                         int64 Js.Value.Tagged.jsUndefined
                     else
-                        Js.Runtime.NetRuntime.getNamedProperty targetBits name
-                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        Js.Runtime.LegacyManagedRuntime.getNamedProperty targetBits name
+                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                 let promoteCtorPrototype (ctorName: string) =
                     let ctorBits = tryGetGlobalBits ctorName
                     let oldProtoBits = tryGetNamedBits ctorBits "prototype"
@@ -11592,7 +11445,7 @@ function ytcfgSet(key, value) {{
                        && oldProtoBits <> int64 Js.Value.Tagged.jsUndefined
                        && oldProtoBits <> int64 Js.Value.Tagged.jsNull
                        && oldProtoBits <> 0L then
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe oldProtoBits "constructor" ctorBits)
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe oldProtoBits "constructor" ctorBits)
                         livePrototypeRedirects.[oldProtoBits] <- oldProtoBits
                 [
                     "Node"; "Element"; "HTMLElement"; "Document"
@@ -11622,13 +11475,13 @@ function ytcfgSet(key, value) {{
                        && parentProtoBits <> 0L then
                         Js.Compile.BridgeClass.setProto (int32 childProtoBits) (int32 parentProtoBits)
                         let liveChildProtoBits =
-                            Js.Runtime.NetRuntime.normalizeForwardedHeapValue childProtoBits
+                            Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue childProtoBits
                         let childCtorBits = tryGetGlobalBits childCtor
                         if childCtorBits <> int64 Js.Value.Tagged.jsUndefined
                            && childCtorBits <> int64 Js.Value.Tagged.jsNull
                            && childCtorBits <> 0L
                            && liveChildProtoBits <> childProtoBits then
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe childCtorBits "prototype" liveChildProtoBits)
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe childCtorBits "prototype" liveChildProtoBits)
                             livePrototypeRedirects.[childProtoBits] <- liveChildProtoBits
                 setProtoChain "Element" "Node"
                 setProtoChain "HTMLElement" "Element"
@@ -11666,17 +11519,18 @@ function ytcfgSet(key, value) {{
                    && documentProtoBits <> int64 Js.Value.Tagged.jsNull
                    && documentProtoBits <> 0L then
                     Js.Compile.BridgeClass.setProto (int32 documentBits) (int32 documentProtoBits)
-            createLiveDomPrototypes()
-            installCustomElementNativeMethods jit
+            if not quoteLangFullBrowserDom then
+                createLiveDomPrototypes()
+                installCustomElementNativeMethods jit
             let installDocumentRuntimeAccessors () =
-                let documentCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "Document"
+                let documentCtorBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Document"
                 if documentCtorBits <> int64 Js.Value.Tagged.jsUndefined && documentCtorBits <> 0L then
                     let documentBits =
-                        Js.Runtime.NetRuntime.getGlobalProperty "document"
-                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        Js.Runtime.LegacyManagedRuntime.getGlobalProperty "document"
+                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     let documentProtoBits =
-                        Js.Runtime.NetRuntime.getNamedProperty documentCtorBits "prototype"
-                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        Js.Runtime.LegacyManagedRuntime.getNamedProperty documentCtorBits "prototype"
+                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     if documentProtoBits <> int64 Js.Value.Tagged.jsUndefined
                        && documentProtoBits <> int64 Js.Value.Tagged.jsNull
                        && documentProtoBits <> 0L then
@@ -11705,7 +11559,7 @@ function ytcfgSet(key, value) {{
                             ignore (Js.Runtime.ObjectDef.applyDefinePropertyDirect documentProtoBits keyBits descBits)
                         let hiddenSlotOrNullGetter name slot =
                             makeGetter name (fun thisBits _args ->
-                                let value = Js.Runtime.NetRuntime.tryGetHiddenSlot thisBits slot
+                                let value = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot thisBits slot
                                 if value <> int64 Js.Value.Tagged.jsUndefined then value else int64 Js.Value.Tagged.jsNull)
                         let constantStringGetter name value =
                             makeGetter name (fun _thisBits _args -> permanentStringBits value)
@@ -11716,35 +11570,35 @@ function ytcfgSet(key, value) {{
                                 if args.Length > 0 then args[0]
                                 else int64 Js.Value.Tagged.jsUndefined)
                         let currentScriptGetterBits =
-                            hiddenSlotOrNullGetter "currentScript" Js.Runtime.NetRuntime.HiddenSlot.DocumentCurrentScript
+                            hiddenSlotOrNullGetter "currentScript" Js.Runtime.LegacyManagedRuntime.HiddenSlot.DocumentCurrentScript
                         let readyStateGetterBits =
                             makeGetter "readyState" (fun thisBits _args ->
-                                let value = Js.Runtime.NetRuntime.tryGetHiddenSlot thisBits Js.Runtime.NetRuntime.HiddenSlot.DocumentReadyState
+                                let value = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot thisBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.DocumentReadyState
                                 if value <> int64 Js.Value.Tagged.jsUndefined then value
                                 else permanentStringBits "loading")
                         let activeElementGetterBits =
                             makeGetter "activeElement" (fun thisBits _args ->
-                                let value = Js.Runtime.NetRuntime.tryGetHiddenSlot thisBits Js.Runtime.NetRuntime.HiddenSlot.DocumentActiveElement
+                                let value = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot thisBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.DocumentActiveElement
                                 if value <> int64 Js.Value.Tagged.jsUndefined && value <> int64 Js.Value.Tagged.jsNull then value
                                 else
-                                    let hiddenBits = Js.Runtime.NetRuntime.tryGetHiddenSlot thisBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject
+                                    let hiddenBits = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot thisBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject
                                     let hiddenValue =
                                         if hiddenBits <> int64 Js.Value.Tagged.jsUndefined && hiddenBits <> int64 Js.Value.Tagged.jsNull then
-                                            Js.Runtime.NetRuntime.getNamedProperty hiddenBits "documentActiveElement"
-                                            |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                            Js.Runtime.LegacyManagedRuntime.getNamedProperty hiddenBits "documentActiveElement"
+                                            |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                         else int64 Js.Value.Tagged.jsUndefined
                                     if hiddenValue <> int64 Js.Value.Tagged.jsUndefined && hiddenValue <> int64 Js.Value.Tagged.jsNull then hiddenValue
                                     else
                                         let bodyBits =
-                                            Js.Runtime.NetRuntime.getNamedProperty thisBits "body"
-                                            |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                            Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "body"
+                                            |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                         if bodyBits <> int64 Js.Value.Tagged.jsUndefined then bodyBits else int64 Js.Value.Tagged.jsNull)
                         let documentElementGetterBits =
-                            hiddenSlotOrNullGetter "documentElement" Js.Runtime.NetRuntime.HiddenSlot.DocumentElementNode
+                            hiddenSlotOrNullGetter "documentElement" Js.Runtime.LegacyManagedRuntime.HiddenSlot.DocumentElementNode
                         let singleDocumentElementArray thisBits =
                             let documentElementBits =
-                                Js.Runtime.NetRuntime.tryGetHiddenSlot thisBits Js.Runtime.NetRuntime.HiddenSlot.DocumentElementNode
-                                |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot thisBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.DocumentElementNode
+                                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                             if documentElementBits <> int64 Js.Value.Tagged.jsUndefined
                                && documentElementBits <> int64 Js.Value.Tagged.jsNull
                                && documentElementBits <> 0L then
@@ -11752,9 +11606,9 @@ function ytcfgSet(key, value) {{
                             else
                                 Js.Runtime.ObjectDef.arrayValue [||]
                         let headGetterBits =
-                            hiddenSlotOrNullGetter "head" Js.Runtime.NetRuntime.HiddenSlot.DocumentHeadNode
+                            hiddenSlotOrNullGetter "head" Js.Runtime.LegacyManagedRuntime.HiddenSlot.DocumentHeadNode
                         let bodyGetterBits =
-                            hiddenSlotOrNullGetter "body" Js.Runtime.NetRuntime.HiddenSlot.DocumentBodyNode
+                            hiddenSlotOrNullGetter "body" Js.Runtime.LegacyManagedRuntime.HiddenSlot.DocumentBodyNode
                         let nodeTypeGetterBits =
                             constantBitsGetter "nodeType" (int64 (Js.Value.Tagged.mkSmi 9))
                         let nodeNameGetterBits =
@@ -11766,16 +11620,16 @@ function ytcfgSet(key, value) {{
                             makeGetter "children" (fun thisBits _args ->
                                 singleDocumentElementArray thisBits)
                         let firstChildGetterBits =
-                            hiddenSlotOrNullGetter "firstChild" Js.Runtime.NetRuntime.HiddenSlot.DocumentElementNode
+                            hiddenSlotOrNullGetter "firstChild" Js.Runtime.LegacyManagedRuntime.HiddenSlot.DocumentElementNode
                         let lastChildGetterBits =
-                            hiddenSlotOrNullGetter "lastChild" Js.Runtime.NetRuntime.HiddenSlot.DocumentElementNode
+                            hiddenSlotOrNullGetter "lastChild" Js.Runtime.LegacyManagedRuntime.HiddenSlot.DocumentElementNode
                         let firstElementChildGetterBits =
-                            hiddenSlotOrNullGetter "firstElementChild" Js.Runtime.NetRuntime.HiddenSlot.DocumentElementNode
+                            hiddenSlotOrNullGetter "firstElementChild" Js.Runtime.LegacyManagedRuntime.HiddenSlot.DocumentElementNode
                         let lastElementChildGetterBits =
-                            hiddenSlotOrNullGetter "lastElementChild" Js.Runtime.NetRuntime.HiddenSlot.DocumentElementNode
+                            hiddenSlotOrNullGetter "lastElementChild" Js.Runtime.LegacyManagedRuntime.HiddenSlot.DocumentElementNode
                         let childElementCountGetterBits =
                             makeGetter "childElementCount" (fun thisBits _args ->
-                                let value = Js.Runtime.NetRuntime.tryGetHiddenSlot thisBits Js.Runtime.NetRuntime.HiddenSlot.DocumentElementNode
+                                let value = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot thisBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.DocumentElementNode
                                 if value <> int64 Js.Value.Tagged.jsUndefined
                                    && value <> int64 Js.Value.Tagged.jsNull
                                    && value <> 0L then int64 (Js.Value.Tagged.mkSmi 1)
@@ -11797,7 +11651,7 @@ function ytcfgSet(key, value) {{
                                 let text =
                                     let value = Js.Value.Tagged.JsValue.FromBits(int32 nextBits)
                                     if value.IsNull || value.IsUndefined then ""
-                                    else Js.Runtime.NetRuntime.valueToString value
+                                    else Js.Runtime.LegacyManagedRuntime.valueToString value
                                 let titleHandle =
                                     let existing = querySelectorHandle "title"
                                     if existing > 0 then existing
@@ -11822,14 +11676,14 @@ function ytcfgSet(key, value) {{
                         let domainGetterBits =
                             makeGetter "domain" (fun _thisBits _args ->
                                 let locationBits =
-                                    Js.Runtime.NetRuntime.getGlobalProperty "location"
-                                    |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                    Js.Runtime.LegacyManagedRuntime.getGlobalProperty "location"
+                                    |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                 if locationBits <> int64 Js.Value.Tagged.jsUndefined
                                    && locationBits <> int64 Js.Value.Tagged.jsNull
                                    && locationBits <> 0L then
                                     let hostBits =
-                                        Js.Runtime.NetRuntime.getNamedProperty locationBits "hostname"
-                                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                        Js.Runtime.LegacyManagedRuntime.getNamedProperty locationBits "hostname"
+                                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                     if hostBits <> int64 Js.Value.Tagged.jsUndefined then hostBits
                                     else permanentStringBits ""
                                 else
@@ -11839,64 +11693,64 @@ function ytcfgSet(key, value) {{
                         let lastModifiedGetterBits = constantStringGetter "lastModified" ""
                         let defaultViewGetterBits =
                             makeGetter "defaultView" (fun _thisBits _args ->
-                                Js.Runtime.NetRuntime.getGlobalProperty "window"
-                                |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue)
+                                Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window"
+                                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue)
                         let urlGetterBits =
                             makeGetter "URL" (fun _thisBits _args ->
                                 let locationBits =
-                                    Js.Runtime.NetRuntime.getGlobalProperty "location"
-                                    |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                    Js.Runtime.LegacyManagedRuntime.getGlobalProperty "location"
+                                    |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                 if locationBits <> int64 Js.Value.Tagged.jsUndefined
                                    && locationBits <> int64 Js.Value.Tagged.jsNull
                                    && locationBits <> 0L then
                                     let hrefBits =
-                                        Js.Runtime.NetRuntime.getNamedProperty locationBits "href"
-                                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                        Js.Runtime.LegacyManagedRuntime.getNamedProperty locationBits "href"
+                                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                     if hrefBits <> int64 Js.Value.Tagged.jsUndefined then hrefBits
                                     else permanentStringBits ""
                                 else
                                     permanentStringBits "")
                         let locationGetterBits =
                             makeGetter "location" (fun _thisBits _args ->
-                                Js.Runtime.NetRuntime.getGlobalProperty "location"
-                                |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue)
+                                Js.Runtime.LegacyManagedRuntime.getGlobalProperty "location"
+                                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue)
                         let locationSetterBits =
                             makeSetter "location" (fun _thisBits args ->
                                 let nextBits =
                                     if args.Length > 0 then args[0]
                                     else int64 Js.Value.Tagged.jsUndefined
                                 let locationBits =
-                                    Js.Runtime.NetRuntime.getGlobalProperty "location"
-                                    |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                    Js.Runtime.LegacyManagedRuntime.getGlobalProperty "location"
+                                    |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                 if locationBits <> int64 Js.Value.Tagged.jsUndefined
                                    && locationBits <> int64 Js.Value.Tagged.jsNull
                                    && locationBits <> 0L then
-                                    ignore (Js.Runtime.NetRuntime.setNamedProperty locationBits "href" nextBits)
+                                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedProperty locationBits "href" nextBits)
                                 nextBits)
                         let hiddenGetterBits = constantBitsGetter "hidden" (int64 Js.Value.Tagged.jsFalse)
                         let visibilityStateGetterBits = constantStringGetter "visibilityState" "visible"
                         let scrollingElementGetterBits =
                             makeGetter "scrollingElement" (fun thisBits _args ->
                                 let documentElementBits =
-                                    Js.Runtime.NetRuntime.getNamedProperty thisBits "documentElement"
-                                    |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                    Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "documentElement"
+                                    |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                 if documentElementBits <> int64 Js.Value.Tagged.jsUndefined && documentElementBits <> int64 Js.Value.Tagged.jsNull then
                                     documentElementBits
                                 else
                                     let bodyBits =
-                                        Js.Runtime.NetRuntime.getNamedProperty thisBits "body"
-                                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                        Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "body"
+                                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                     if bodyBits <> int64 Js.Value.Tagged.jsUndefined then bodyBits else int64 Js.Value.Tagged.jsNull)
                         let mutable implementationBits = 0L
                         let createHtmlDocumentBits () =
                             let invokeMethod (targetBits: int64) (methodName: string) (args: int64[]) =
-                                let fnBits = Js.Runtime.NetRuntime.getNamedProperty targetBits methodName |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                                Js.Runtime.ObjectDef.invokeMethod jit fnBits targetBits args |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                let fnBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty targetBits methodName |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                                Js.Runtime.ObjectDef.invokeMethod jit fnBits targetBits args |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                             let argString (args: int64[]) idx fallback =
                                 if idx < args.Length then
                                     let jsValue = Js.Value.Tagged.JsValue.FromBits(int32 args[idx])
                                     if jsValue.IsNull || jsValue.IsUndefined then fallback
-                                    else Js.Runtime.NetRuntime.valueToString jsValue
+                                    else Js.Runtime.LegacyManagedRuntime.valueToString jsValue
                                 else fallback
                             let newBody = wrappedCreateElement "body"
                             let newHead = wrappedCreateElement "head"
@@ -11904,38 +11758,38 @@ function ytcfgSet(key, value) {{
                             ignore (invokeMethod newHtml "appendChild" [| newHead |])
                             ignore (invokeMethod newHtml "appendChild" [| newBody |])
                             let newDoc = int64 (Js.Compile.BridgeClass.createObject 8)
-                            let docCtor = Js.Runtime.NetRuntime.getGlobalProperty "Document" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                            let docProto = Js.Runtime.NetRuntime.getNamedProperty docCtor "prototype" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                            let docCtor = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Document" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                            let docProto = Js.Runtime.LegacyManagedRuntime.getNamedProperty docCtor "prototype" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                             if docProto <> int64 Js.Value.Tagged.jsUndefined && docProto <> int64 Js.Value.Tagged.jsNull && docProto <> 0L then
                                 Js.Compile.BridgeClass.setProto (int32 newDoc) (int32 docProto)
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe newDoc "body" newBody)
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe newDoc "head" newHead)
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe newDoc "documentElement" newHtml)
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe newDoc "defaultView" (int64 (Js.Compile.BridgeClass.createObject 4)))
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe newDoc "createElement"
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe newDoc "body" newBody)
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe newDoc "head" newHead)
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe newDoc "documentElement" newHtml)
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe newDoc "defaultView" (int64 (Js.Compile.BridgeClass.createObject 4)))
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe newDoc "createElement"
                                 (Js.Runtime.ObjectDef.defineMethodValue jit "DocumentImplementation.createHTMLDocument.createElement" (fun _ args ->
                                     let tagName = argString args 0 ""
                                     wrappedCreateElement tagName)))
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe newDoc "createElementNS"
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe newDoc "createElementNS"
                                 (Js.Runtime.ObjectDef.defineMethodValue jit "DocumentImplementation.createHTMLDocument.createElementNS" (fun _ args ->
                                     let tagName = if args.Length > 1 then argString args 1 "" else argString args 0 ""
                                     wrappedCreateElement tagName)))
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe newDoc "createTextNode"
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe newDoc "createTextNode"
                                 (Js.Runtime.ObjectDef.defineMethodValue jit "DocumentImplementation.createHTMLDocument.createTextNode" (fun _ args ->
                                     wrappedCreateTextNode (argString args 0 ""))))
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe newDoc "createComment"
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe newDoc "createComment"
                                 (Js.Runtime.ObjectDef.defineMethodValue jit "DocumentImplementation.createHTMLDocument.createComment" (fun _ args ->
                                     wrappedCreateComment (argString args 0 ""))))
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe newDoc "createDocumentFragment"
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe newDoc "createDocumentFragment"
                                 (Js.Runtime.ObjectDef.defineMethodValue jit "DocumentImplementation.createHTMLDocument.createDocumentFragment" (fun _ _ ->
                                     wrappedCreateDocumentFragment ())))
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe newDoc "getElementById"
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe newDoc "getElementById"
                                 (Js.Runtime.ObjectDef.defineMethodValue jit "DocumentImplementation.createHTMLDocument.getElementById" (fun _ _ ->
                                     int64 Js.Value.Tagged.jsNull)))
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe newDoc "querySelector"
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe newDoc "querySelector"
                                 (Js.Runtime.ObjectDef.defineMethodValue jit "DocumentImplementation.createHTMLDocument.querySelector" (fun _ _ ->
                                     int64 Js.Value.Tagged.jsNull)))
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe newDoc "querySelectorAll"
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe newDoc "querySelectorAll"
                                 (Js.Runtime.ObjectDef.defineMethodValue jit "DocumentImplementation.createHTMLDocument.querySelectorAll" (fun _ _ ->
                                     createArrayBits ())))
                             newDoc
@@ -11946,13 +11800,13 @@ function ytcfgSet(key, value) {{
                                 else
                                     try Js.Value.Tagged.smiValue (int32 normalized)
                                     with _ ->
-                                        try int (Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 normalized)))
+                                        try int (Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 normalized)))
                                         with _ -> 0
                             let normalizeNode bits =
                                 let normalized = bits |> normalizeBits
                                 if normalized = int64 Js.Value.Tagged.jsUndefined then int64 Js.Value.Tagged.jsNull else normalized
                             let nodeMask bits =
-                                let nodeTypeBits = Js.Runtime.NetRuntime.getNamedProperty bits "nodeType" |> normalizeBits
+                                let nodeTypeBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty bits "nodeType" |> normalizeBits
                                 let nodeType = if nodeTypeBits <> int64 Js.Value.Tagged.jsNull && nodeTypeBits <> int64 Js.Value.Tagged.jsUndefined then bitsToInt nodeTypeBits else 0
                                 match nodeType with
                                 | 1 -> 0x1u
@@ -11977,7 +11831,7 @@ function ytcfgSet(key, value) {{
                                 elif whatToShow <> 0xFFFFFFFFu && (nodeMask nodeBits &&& whatToShow) = 0u then false
                                 elif filterFnBits = int64 Js.Value.Tagged.jsUndefined || filterFnBits = int64 Js.Value.Tagged.jsNull || filterFnBits = 0L then true
                                 else
-                                    let acceptMethod = Js.Runtime.NetRuntime.getNamedProperty filterFnBits "acceptNode" |> normalizeBits
+                                    let acceptMethod = Js.Runtime.LegacyManagedRuntime.getNamedProperty filterFnBits "acceptNode" |> normalizeBits
                                     let resultBits =
                                         if acceptMethod <> int64 Js.Value.Tagged.jsUndefined && acceptMethod <> int64 Js.Value.Tagged.jsNull && acceptMethod <> 0L then
                                             Js.Runtime.ObjectDef.invokeMethod jit acceptMethod filterFnBits [| nodeBits |] |> normalizeBits
@@ -11988,7 +11842,7 @@ function ytcfgSet(key, value) {{
                                 let normalized = normalizeNode nodeBits
                                 if normalized = int64 Js.Value.Tagged.jsNull then int64 Js.Value.Tagged.jsNull
                                 else
-                                    let childBits = Js.Runtime.NetRuntime.getNamedProperty normalized "firstChild" |> normalizeBits
+                                    let childBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty normalized "firstChild" |> normalizeBits
                                     if childBits <> int64 Js.Value.Tagged.jsNull && childBits <> int64 Js.Value.Tagged.jsUndefined && childBits <> normalized then childBits
                                     else
                                         let mutable scanBits = normalized
@@ -12000,22 +11854,22 @@ function ytcfgSet(key, value) {{
                                               && scanBits <> stayWithinBits
                                               && depth < 2048 do
                                             depth <- depth + 1
-                                            let siblingBits = Js.Runtime.NetRuntime.getNamedProperty scanBits "nextSibling" |> normalizeBits
+                                            let siblingBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty scanBits "nextSibling" |> normalizeBits
                                             if siblingBits <> int64 Js.Value.Tagged.jsNull && siblingBits <> int64 Js.Value.Tagged.jsUndefined && siblingBits <> scanBits then
                                                 found <- siblingBits
                                             else
-                                                scanBits <- Js.Runtime.NetRuntime.getNamedProperty scanBits "parentNode" |> normalizeBits
+                                                scanBits <- Js.Runtime.LegacyManagedRuntime.getNamedProperty scanBits "parentNode" |> normalizeBits
                                         found
                             let walkerBits = int64 (Js.Compile.BridgeClass.createObject 8)
                             let currentNode = ref (normalizeNode rootBits)
                             let setCurrent bits =
                                 currentNode := normalizeNode bits
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe walkerBits "currentNode" !currentNode)
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe walkerBits "root" (normalizeNode rootBits))
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe walkerBits "whatToShow" (int64 (Js.Value.Tagged.mkSmi (int whatToShow))))
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe walkerBits "filter" filterFnBits)
+                                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe walkerBits "currentNode" !currentNode)
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe walkerBits "root" (normalizeNode rootBits))
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe walkerBits "whatToShow" (int64 (Js.Value.Tagged.mkSmi (int whatToShow))))
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe walkerBits "filter" filterFnBits)
                             setCurrent rootBits
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe walkerBits "nextNode"
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe walkerBits "nextNode"
                                 (Js.Runtime.ObjectDef.defineMethodValue jit "Document.createTreeWalker.nextNode" (fun _ _ ->
                                     let mutable n = nextInDocumentOrder !currentNode (normalizeNode rootBits)
                                     let mutable found = int64 Js.Value.Tagged.jsNull
@@ -12028,11 +11882,11 @@ function ytcfgSet(key, value) {{
                                             n <- nextInDocumentOrder n (normalizeNode rootBits)
                                     if found <> int64 Js.Value.Tagged.jsNull then setCurrent found
                                     found)))
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe walkerBits "previousNode"
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe walkerBits "previousNode"
                                 (Js.Runtime.ObjectDef.defineMethodValue jit "Document.createTreeWalker.previousNode" (fun _ _ -> int64 Js.Value.Tagged.jsNull)))
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe walkerBits "firstChild"
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe walkerBits "firstChild"
                                 (Js.Runtime.ObjectDef.defineMethodValue jit "Document.createTreeWalker.firstChild" (fun _ _ ->
-                                    let mutable n = Js.Runtime.NetRuntime.getNamedProperty !currentNode "firstChild" |> normalizeBits
+                                    let mutable n = Js.Runtime.LegacyManagedRuntime.getNamedProperty !currentNode "firstChild" |> normalizeBits
                                     let mutable found = int64 Js.Value.Tagged.jsNull
                                     let mutable steps = 0
                                     while found = int64 Js.Value.Tagged.jsNull && n <> int64 Js.Value.Tagged.jsNull && n <> int64 Js.Value.Tagged.jsUndefined && n <> !currentNode && steps < 4096 do
@@ -12041,31 +11895,31 @@ function ytcfgSet(key, value) {{
                                         else n <- nextInDocumentOrder n !currentNode
                                     if found <> int64 Js.Value.Tagged.jsNull then setCurrent found
                                     found)))
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe walkerBits "lastChild"
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe walkerBits "lastChild"
                                 (Js.Runtime.ObjectDef.defineMethodValue jit "Document.createTreeWalker.lastChild" (fun _ _ -> int64 Js.Value.Tagged.jsNull)))
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe walkerBits "nextSibling"
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe walkerBits "nextSibling"
                                 (Js.Runtime.ObjectDef.defineMethodValue jit "Document.createTreeWalker.nextSibling" (fun _ _ ->
-                                    let mutable n = Js.Runtime.NetRuntime.getNamedProperty !currentNode "nextSibling" |> normalizeBits
+                                    let mutable n = Js.Runtime.LegacyManagedRuntime.getNamedProperty !currentNode "nextSibling" |> normalizeBits
                                     let mutable found = int64 Js.Value.Tagged.jsNull
                                     let mutable steps = 0
                                     while found = int64 Js.Value.Tagged.jsNull && n <> int64 Js.Value.Tagged.jsNull && n <> int64 Js.Value.Tagged.jsUndefined && n <> !currentNode && steps < 4096 do
                                         steps <- steps + 1
                                         if acceptNode n then found <- n
-                                        else n <- Js.Runtime.NetRuntime.getNamedProperty n "nextSibling" |> normalizeBits
+                                        else n <- Js.Runtime.LegacyManagedRuntime.getNamedProperty n "nextSibling" |> normalizeBits
                                     if found <> int64 Js.Value.Tagged.jsNull then setCurrent found
                                     found)))
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe walkerBits "previousSibling"
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe walkerBits "previousSibling"
                                 (Js.Runtime.ObjectDef.defineMethodValue jit "Document.createTreeWalker.previousSibling" (fun _ _ -> int64 Js.Value.Tagged.jsNull)))
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe walkerBits "parentNode"
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe walkerBits "parentNode"
                                 (Js.Runtime.ObjectDef.defineMethodValue jit "Document.createTreeWalker.parentNode" (fun _ _ ->
-                                    let mutable n = Js.Runtime.NetRuntime.getNamedProperty !currentNode "parentNode" |> normalizeBits
+                                    let mutable n = Js.Runtime.LegacyManagedRuntime.getNamedProperty !currentNode "parentNode" |> normalizeBits
                                     let rootNorm = normalizeNode rootBits
                                     let mutable found = int64 Js.Value.Tagged.jsNull
                                     let mutable depth = 0
                                     while found = int64 Js.Value.Tagged.jsNull && n <> int64 Js.Value.Tagged.jsNull && n <> int64 Js.Value.Tagged.jsUndefined && n <> rootNorm && n <> !currentNode && depth < 2048 do
                                         depth <- depth + 1
                                         if acceptNode n then found <- n
-                                        else n <- Js.Runtime.NetRuntime.getNamedProperty n "parentNode" |> normalizeBits
+                                        else n <- Js.Runtime.LegacyManagedRuntime.getNamedProperty n "parentNode" |> normalizeBits
                                     if found <> int64 Js.Value.Tagged.jsNull then setCurrent found
                                     found)))
                             walkerBits
@@ -12073,15 +11927,15 @@ function ytcfgSet(key, value) {{
                             let rootNorm = rootBits |> normalizeBits
                             let twBits = createTreeWalkerBits rootNorm whatToShowBits filterBits
                             let iterBits = int64 (Js.Compile.BridgeClass.createObject 8)
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe iterBits "referenceNode" rootNorm)
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe iterBits "nextNode"
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe iterBits "referenceNode" rootNorm)
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe iterBits "nextNode"
                                 (Js.Runtime.ObjectDef.defineMethodValue jit "Document.createNodeIterator.nextNode" (fun _ _ ->
-                                    let nextFn = Js.Runtime.NetRuntime.getNamedProperty twBits "nextNode" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                                    Js.Runtime.ObjectDef.invokeMethod jit nextFn twBits [||] |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue)))
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe iterBits "previousNode"
+                                    let nextFn = Js.Runtime.LegacyManagedRuntime.getNamedProperty twBits "nextNode" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                                    Js.Runtime.ObjectDef.invokeMethod jit nextFn twBits [||] |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue)))
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe iterBits "previousNode"
                                 (Js.Runtime.ObjectDef.defineMethodValue jit "Document.createNodeIterator.previousNode" (fun _ _ ->
                                     int64 Js.Value.Tagged.jsNull)))
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe iterBits "detach"
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe iterBits "detach"
                                 (Js.Runtime.ObjectDef.defineMethodValue jit "Document.createNodeIterator.detach" (fun _ _ ->
                                     int64 Js.Value.Tagged.jsUndefined)))
                             iterBits
@@ -12097,8 +11951,8 @@ function ytcfgSet(key, value) {{
                                             let titleValue =
                                                 let jsValue = Js.Value.Tagged.JsValue.FromBits(int32 args[0])
                                                 if jsValue.IsNull || jsValue.IsUndefined then ""
-                                                else Js.Runtime.NetRuntime.valueToString jsValue
-                                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe newDoc "title" (permanentStringBits titleValue))
+                                                else Js.Runtime.LegacyManagedRuntime.valueToString jsValue
+                                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe newDoc "title" (permanentStringBits titleValue))
                                         newDoc)
                                 defineDataProperty implBits "createHTMLDocument" createHtmlDocumentBits
                                 implementationBits <- implBits
@@ -12109,14 +11963,14 @@ function ytcfgSet(key, value) {{
                         let queryTagCollectionGetter name tagName =
                             makeGetter name (fun thisBits _args ->
                                 let documentElementBits =
-                                    Js.Runtime.NetRuntime.tryGetHiddenSlot thisBits Js.Runtime.NetRuntime.HiddenSlot.DocumentElementNode
-                                    |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                    Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot thisBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.DocumentElementNode
+                                    |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                 let rootHandleBits =
                                     if documentElementBits <> int64 Js.Value.Tagged.jsUndefined
                                        && documentElementBits <> int64 Js.Value.Tagged.jsNull
                                        && documentElementBits <> 0L then
-                                        Js.Runtime.NetRuntime.tryGetHiddenSlot documentElementBits Js.Runtime.NetRuntime.HiddenSlot.HostHandle
-                                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                        Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot documentElementBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HostHandle
+                                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                     else
                                         int64 Js.Value.Tagged.jsUndefined
                                 let rootHandle =
@@ -12177,23 +12031,21 @@ function ytcfgSet(key, value) {{
                         for name, getterBits, setterBits in readWriteAccessors do
                             defineAccessorWithSetter name getterBits setterBits
                         let installDocumentMethod name impl =
-                            let methodBits = Js.Runtime.ObjectDef.defineMethodProperty jit documentProtoBits name Js.Runtime.ObjectDef.PropertyFlags.method_ impl
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe documentBits name methodBits)
+                            ignore (Js.Runtime.ObjectDef.defineMethodProperty jit documentProtoBits name Js.Runtime.ObjectDef.PropertyFlags.method_ impl)
                         let installDocumentMethodSource name source =
-                            let methodBits = Js.Runtime.ObjectDef.defineMethodPropertyFromSource jit documentProtoBits name Js.Runtime.ObjectDef.PropertyFlags.method_ source
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe documentBits name methodBits)
+                            ignore (Js.Runtime.ObjectDef.defineMethodPropertyFromSource jit documentProtoBits name Js.Runtime.ObjectDef.PropertyFlags.method_ source)
                         let documentEventListenersBits =
-                            match Js.Runtime.NetRuntime.tryGetGlobal "__documentEventListeners" with
+                            match Js.Runtime.LegacyManagedRuntime.tryGetGlobal "__documentEventListeners" with
                             | Some existing ->
-                                let existing = Js.Runtime.NetRuntime.normalizeForwardedHeapValue existing
+                                let existing = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue existing
                                 if existing <> int64 Js.Value.Tagged.jsUndefined && existing <> int64 Js.Value.Tagged.jsNull && existing <> 0L then existing
                                 else int64 (Js.Compile.BridgeClass.createObject 8)
                             | None ->
-                                let existing = Js.Runtime.NetRuntime.getGlobalProperty "__documentEventListeners" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                let existing = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "__documentEventListeners" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                 if existing <> int64 Js.Value.Tagged.jsUndefined && existing <> int64 Js.Value.Tagged.jsNull && existing <> 0L then existing
                                 else int64 (Js.Compile.BridgeClass.createObject 8)
-                        Js.Runtime.NetRuntime.setGlobal "__documentEventListeners" documentEventListenersBits
-                        Js.Runtime.NetRuntime.setGlobalPropertySafe "__documentEventListeners" documentEventListenersBits
+                        Js.Runtime.LegacyManagedRuntime.setGlobal "__documentEventListeners" documentEventListenersBits
+                        Js.Runtime.LegacyManagedRuntime.setGlobalPropertySafe "__documentEventListeners" documentEventListenersBits
                         installDocumentMethodSource "addEventListener" "(function(type, listener) { if (!listener) return; var k = '' + type; var m = globalThis.__documentEventListeners || (globalThis.__documentEventListeners = {}); var a = m[k] || (m[k] = []); a.push(listener); })"
                         installDocumentMethodSource "removeEventListener" "(function(type, listener) { var m = globalThis.__documentEventListeners; var a = m && m['' + type]; if (!a) return; for (var i = 0; i < a.length; i = i + 1) if (a[i] === listener) a[i] = null; })"
                         installDocumentMethodSource "dispatchEvent" "(function(ev) { if (!ev) return true; ev.target = this; ev.currentTarget = this; var a = globalThis.__documentEventListeners && globalThis.__documentEventListeners['' + ev.type]; if (a) for (var i = 0; i < a.length; i = i + 1) if (typeof a[i] === 'function') a[i](ev); var h = this['on' + ev.type]; if (typeof h === 'function') h(ev); return !ev.defaultPrevented; })"
@@ -12207,10 +12059,10 @@ function ytcfgSet(key, value) {{
                             let preventDefaultBits =
                                 Js.Runtime.ObjectDef.defineMethodValue jit "Document.createEvent$preventDefault" (fun thisBits _args ->
                                     let cancelableBits =
-                                        Js.Runtime.NetRuntime.getNamedProperty thisBits "cancelable"
-                                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                        Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "cancelable"
+                                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                     if cancelableBits = int64 Js.Value.Tagged.jsTrue then
-                                        ignore (Js.Runtime.NetRuntime.setNamedProperty thisBits "defaultPrevented" (int64 Js.Value.Tagged.jsTrue))
+                                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedProperty thisBits "defaultPrevented" (int64 Js.Value.Tagged.jsTrue))
                                     int64 Js.Value.Tagged.jsUndefined)
                             let stopPropagationBits =
                                 Js.Runtime.ObjectDef.defineMethodValue jit "Document.createEvent$stopPropagation" (fun _thisBits _args ->
@@ -12223,10 +12075,10 @@ function ytcfgSet(key, value) {{
                                     let typeBits = if args.Length > 0 then args[0] else permanentStringBits ""
                                     let bubblesBits = if args.Length > 1 && args[1] <> int64 Js.Value.Tagged.jsFalse && args[1] <> int64 Js.Value.Tagged.jsUndefined && args[1] <> int64 Js.Value.Tagged.jsNull then int64 Js.Value.Tagged.jsTrue else int64 Js.Value.Tagged.jsFalse
                                     let cancelableBits = if args.Length > 2 && args[2] <> int64 Js.Value.Tagged.jsFalse && args[2] <> int64 Js.Value.Tagged.jsUndefined && args[2] <> int64 Js.Value.Tagged.jsNull then int64 Js.Value.Tagged.jsTrue else int64 Js.Value.Tagged.jsFalse
-                                    ignore (Js.Runtime.NetRuntime.setNamedProperty thisBits "type" typeBits)
-                                    ignore (Js.Runtime.NetRuntime.setNamedProperty thisBits "bubbles" bubblesBits)
-                                    ignore (Js.Runtime.NetRuntime.setNamedProperty thisBits "cancelable" cancelableBits)
-                                    ignore (Js.Runtime.NetRuntime.setNamedProperty thisBits "defaultPrevented" (int64 Js.Value.Tagged.jsFalse))
+                                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedProperty thisBits "type" typeBits)
+                                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedProperty thisBits "bubbles" bubblesBits)
+                                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedProperty thisBits "cancelable" cancelableBits)
+                                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedProperty thisBits "defaultPrevented" (int64 Js.Value.Tagged.jsFalse))
                                     int64 Js.Value.Tagged.jsUndefined)
                             let initCustomEventBits =
                                 Js.Runtime.ObjectDef.defineMethodValue jit "Document.createEvent$initCustomEvent" (fun thisBits args ->
@@ -12234,11 +12086,11 @@ function ytcfgSet(key, value) {{
                                     let bubblesBits = if args.Length > 1 && args[1] <> int64 Js.Value.Tagged.jsFalse && args[1] <> int64 Js.Value.Tagged.jsUndefined && args[1] <> int64 Js.Value.Tagged.jsNull then int64 Js.Value.Tagged.jsTrue else int64 Js.Value.Tagged.jsFalse
                                     let cancelableBits = if args.Length > 2 && args[2] <> int64 Js.Value.Tagged.jsFalse && args[2] <> int64 Js.Value.Tagged.jsUndefined && args[2] <> int64 Js.Value.Tagged.jsNull then int64 Js.Value.Tagged.jsTrue else int64 Js.Value.Tagged.jsFalse
                                     let detailBits = if args.Length > 3 then args[3] else int64 Js.Value.Tagged.jsNull
-                                    ignore (Js.Runtime.NetRuntime.setNamedProperty thisBits "type" typeBits)
-                                    ignore (Js.Runtime.NetRuntime.setNamedProperty thisBits "bubbles" bubblesBits)
-                                    ignore (Js.Runtime.NetRuntime.setNamedProperty thisBits "cancelable" cancelableBits)
-                                    ignore (Js.Runtime.NetRuntime.setNamedProperty thisBits "detail" detailBits)
-                                    ignore (Js.Runtime.NetRuntime.setNamedProperty thisBits "defaultPrevented" (int64 Js.Value.Tagged.jsFalse))
+                                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedProperty thisBits "type" typeBits)
+                                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedProperty thisBits "bubbles" bubblesBits)
+                                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedProperty thisBits "cancelable" cancelableBits)
+                                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedProperty thisBits "detail" detailBits)
+                                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedProperty thisBits "defaultPrevented" (int64 Js.Value.Tagged.jsFalse))
                                     int64 Js.Value.Tagged.jsUndefined)
                             let initMouseEventBits =
                                 Js.Runtime.ObjectDef.defineMethodValue jit "Document.createEvent$initMouseEvent" (fun thisBits args ->
@@ -12248,19 +12100,19 @@ function ytcfgSet(key, value) {{
                                     let viewBits =
                                         if args.Length > 3 then args[3]
                                         else
-                                            Js.Runtime.NetRuntime.getGlobalProperty "window"
-                                            |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                            Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window"
+                                            |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                     let detailBits = if args.Length > 4 then args[4] else int64 (Js.Value.Tagged.mkSmi 0)
                                     let buttonBits = if args.Length > 13 then args[13] else int64 (Js.Value.Tagged.mkSmi 0)
                                     let relatedTargetBits = if args.Length > 14 then args[14] else int64 Js.Value.Tagged.jsNull
-                                    ignore (Js.Runtime.NetRuntime.setNamedProperty thisBits "type" typeBits)
-                                    ignore (Js.Runtime.NetRuntime.setNamedProperty thisBits "bubbles" bubblesBits)
-                                    ignore (Js.Runtime.NetRuntime.setNamedProperty thisBits "cancelable" cancelableBits)
-                                    ignore (Js.Runtime.NetRuntime.setNamedProperty thisBits "view" viewBits)
-                                    ignore (Js.Runtime.NetRuntime.setNamedProperty thisBits "detail" detailBits)
-                                    ignore (Js.Runtime.NetRuntime.setNamedProperty thisBits "button" buttonBits)
-                                    ignore (Js.Runtime.NetRuntime.setNamedProperty thisBits "relatedTarget" relatedTargetBits)
-                                    ignore (Js.Runtime.NetRuntime.setNamedProperty thisBits "defaultPrevented" (int64 Js.Value.Tagged.jsFalse))
+                                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedProperty thisBits "type" typeBits)
+                                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedProperty thisBits "bubbles" bubblesBits)
+                                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedProperty thisBits "cancelable" cancelableBits)
+                                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedProperty thisBits "view" viewBits)
+                                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedProperty thisBits "detail" detailBits)
+                                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedProperty thisBits "button" buttonBits)
+                                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedProperty thisBits "relatedTarget" relatedTargetBits)
+                                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedProperty thisBits "defaultPrevented" (int64 Js.Value.Tagged.jsFalse))
                                     int64 Js.Value.Tagged.jsUndefined)
                             defineDataProperty eventBits "preventDefault" preventDefaultBits
                             defineDataProperty eventBits "stopPropagation" stopPropagationBits
@@ -12270,8 +12122,8 @@ function ytcfgSet(key, value) {{
                             defineDataProperty eventBits "initMouseEvent" initMouseEventBits
                             if kindBits <> int64 Js.Value.Tagged.jsUndefined
                                && kindBits <> int64 Js.Value.Tagged.jsNull
-                               && (Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 kindBits))).ToLowerInvariant() = "customevent" then
-                                ignore (Js.Runtime.NetRuntime.setNamedProperty eventBits "detail" (int64 Js.Value.Tagged.jsNull))
+                               && (Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 kindBits))).ToLowerInvariant() = "customevent" then
+                                ignore (Js.Runtime.LegacyManagedRuntime.setNamedProperty eventBits "detail" (int64 Js.Value.Tagged.jsNull))
                             eventBits
                         let makeLegacyRangeShell () =
                             let rangeBits = int64 (Js.Compile.BridgeClass.createObject 8)
@@ -12344,7 +12196,7 @@ function ytcfgSet(key, value) {{
                             selectionBits
                         installDocumentMethod "contains" (fun thisBits args ->
                             let otherBits =
-                                if args.Length > 0 then args[0] |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                if args.Length > 0 then args[0] |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                 else int64 Js.Value.Tagged.jsUndefined
                             if otherBits = int64 Js.Value.Tagged.jsUndefined || otherBits = int64 Js.Value.Tagged.jsNull || otherBits = 0L then
                                 int64 Js.Value.Tagged.jsFalse
@@ -12352,8 +12204,8 @@ function ytcfgSet(key, value) {{
                                 int64 Js.Value.Tagged.jsTrue
                             else
                                 let documentElementBits =
-                                    Js.Runtime.NetRuntime.tryGetHiddenSlot thisBits Js.Runtime.NetRuntime.HiddenSlot.DocumentElementNode
-                                    |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                    Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot thisBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.DocumentElementNode
+                                    |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                 if documentElementBits = int64 Js.Value.Tagged.jsUndefined
                                    || documentElementBits = int64 Js.Value.Tagged.jsNull
                                    || documentElementBits = 0L then
@@ -12362,11 +12214,11 @@ function ytcfgSet(key, value) {{
                                     int64 Js.Value.Tagged.jsTrue
                                 else
                                     let thisHandleBits =
-                                        Js.Runtime.NetRuntime.tryGetHiddenSlot documentElementBits Js.Runtime.NetRuntime.HiddenSlot.HostHandle
-                                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                        Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot documentElementBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HostHandle
+                                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                     let otherHandleBits =
-                                        Js.Runtime.NetRuntime.tryGetHiddenSlot otherBits Js.Runtime.NetRuntime.HiddenSlot.HostHandle
-                                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                        Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot otherBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HostHandle
+                                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                     let thisHandle =
                                         if thisHandleBits <> int64 Js.Value.Tagged.jsUndefined && thisHandleBits <> 0L
                                         then Js.Value.Tagged.smiValue (int32 thisHandleBits)
@@ -12382,31 +12234,31 @@ function ytcfgSet(key, value) {{
                         installDocumentMethod "getElementById" (fun _thisBits args ->
                             let id =
                                 if args.Length > 0 then
-                                    Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
+                                    Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
                                 else ""
                             wrappedGetElementById id)
                         installDocumentMethod "querySelector" (fun _thisBits args ->
                             let selector =
                                 if args.Length > 0 then
-                                    Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
+                                    Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
                                 else ""
                             wrappedQuerySelector 0 selector)
                         installDocumentMethod "querySelectorAll" (fun _thisBits args ->
                             let selector =
                                 if args.Length > 0 then
-                                    Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
+                                    Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
                                 else ""
                             wrappedQueryAllArray 0 selector)
                         installDocumentMethod "getElementsByClassName" (fun _thisBits args ->
                             let className =
                                 if args.Length > 0 then
-                                    Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
+                                    Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
                                 else ""
                             wrappedQueryByClassArray 0 className)
                         installDocumentMethod "getElementsByTagName" (fun _thisBits args ->
                             let tagName =
                                 if args.Length > 0 then
-                                    Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
+                                    Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
                                 else ""
                             wrappedQueryByTagArray 0 tagName)
                         installDocumentMethod "adoptNode" (fun _thisBits args ->
@@ -12414,33 +12266,33 @@ function ytcfgSet(key, value) {{
                             else int64 Js.Value.Tagged.jsUndefined)
                         installDocumentMethod "createEvent" (fun _thisBits args ->
                             let kindBits =
-                                if args.Length > 0 then args[0] |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                if args.Length > 0 then args[0] |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                 else int64 Js.Value.Tagged.jsUndefined
                             makeLegacyEventShell kindBits)
                         installDocumentMethod "createElement" (fun thisBits args ->
                             let tagName =
                                 if args.Length > 0 then
-                                    Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
+                                    Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
                                 else ""
                             wrappedCreateElement tagName)
                         installDocumentMethod "createElementNS" (fun thisBits args ->
                             let tagName =
                                 if args.Length > 1 then
-                                    Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[1]))
+                                    Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[1]))
                                 elif args.Length > 0 then
-                                    Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
+                                    Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
                                 else ""
                             wrappedCreateElement tagName)
                         installDocumentMethod "createTextNode" (fun _thisBits args ->
                             let text =
                                 if args.Length > 0 then
-                                    Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
+                                    Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
                                 else ""
                             wrappedCreateTextNode text)
                         installDocumentMethod "createComment" (fun _thisBits args ->
                             let text =
                                 if args.Length > 0 then
-                                    Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
+                                    Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
                                 else ""
                             wrappedCreateComment text)
                         installDocumentMethod "createDocumentFragment" (fun _thisBits _args ->
@@ -12471,50 +12323,62 @@ function ytcfgSet(key, value) {{
                         installDocumentMethod "queryCommandSupported" (fun _thisBits _args ->
                             int64 Js.Value.Tagged.jsFalse)
                         installDocumentMethod "hasFocus" (fun thisBits _args ->
-                            let value = Js.Runtime.NetRuntime.tryGetHiddenSlot thisBits Js.Runtime.NetRuntime.HiddenSlot.DocumentActiveElement
+                            let value = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot thisBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.DocumentActiveElement
                             if value <> int64 Js.Value.Tagged.jsUndefined && value <> int64 Js.Value.Tagged.jsNull then int64 Js.Value.Tagged.jsTrue
                             else
-                                let hiddenBits = Js.Runtime.NetRuntime.tryGetHiddenSlot thisBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject
+                                let hiddenBits = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot thisBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject
                                 let hiddenValue =
                                     if hiddenBits <> int64 Js.Value.Tagged.jsUndefined && hiddenBits <> int64 Js.Value.Tagged.jsNull then
-                                        Js.Runtime.NetRuntime.getNamedProperty hiddenBits "documentActiveElement"
-                                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                        Js.Runtime.LegacyManagedRuntime.getNamedProperty hiddenBits "documentActiveElement"
+                                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                     else int64 Js.Value.Tagged.jsUndefined
                                 if hiddenValue <> int64 Js.Value.Tagged.jsUndefined && hiddenValue <> int64 Js.Value.Tagged.jsNull then int64 Js.Value.Tagged.jsTrue
                                 else int64 Js.Value.Tagged.jsFalse)
                         Js.Compile.BridgeClass.syncAllocPtr()
-            installDocumentRuntimeAccessors()
-            installFetchAndXhrRuntimeSurface jit
-            match storage, origin with
-            | Some st, Some orig ->
-                idbStorageContext <- Some st
-                idbOriginContext <- orig
-            | _ -> ()
-            installIndexedDbRuntimeSurface jit
-            installUrlAndBinaryRuntimeSurface jit
-            installBlobAndFileRuntimeSurface jit
-            installMediaSourceRuntimeSurface jit
-            installFormDataRuntimeSurface jit
-            installDateAndPerformanceRuntimeSurface jit
+            if not quoteLangFullBrowserDom then
+                installDocumentRuntimeAccessors()
+            installTestReportRuntimeSurface jit
+            if not quoteLangFullBrowserDom then
+                match storage, origin with
+                | Some st, Some orig ->
+                    idbStorageContext <- Some st
+                    idbOriginContext <- orig
+                | _ -> ()
+                installIndexedDbRuntimeSurface jit
+                installUrlAndBinaryRuntimeSurface jit
+                installBlobAndFileRuntimeSurface jit
+                installMediaSourceRuntimeSurface jit
+                installFormDataRuntimeSurface jit
+                installDateAndPerformanceRuntimeSurface jit
             let installWindowBootstrapObjects () =
-                let normalize bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+                let normalize bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
                 let permanentStringBits (value: string) = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(value).Bits)
-                let setNamed target name valueBits = ignore (Js.Runtime.NetRuntime.setNamedPropertySafe target name valueBits)
+                let setNamed target name valueBits = ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe target name valueBits)
                 let isUsable bits =
                     let bits = normalize bits
                     bits <> 0L
                     && bits <> int64 Js.Value.Tagged.jsUndefined
                     && bits <> int64 Js.Value.Tagged.jsNull
-                let winBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> normalize
+                let winBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window" |> normalize
                 if isUsable winBits then
+                    setNamed winBits "window" winBits
+                    setNamed winBits "self" winBits
+                    setNamed winBits "globalThis" winBits
+                    Js.Runtime.LegacyManagedRuntime.setGlobal "window" winBits
+                    Js.Runtime.LegacyManagedRuntime.setGlobalProperty "window" winBits
+                    Js.Runtime.LegacyManagedRuntime.setGlobal "self" winBits
+                    Js.Runtime.LegacyManagedRuntime.setGlobalProperty "self" winBits
+                    Js.Runtime.LegacyManagedRuntime.setGlobal "globalThis" winBits
+                    Js.Runtime.LegacyManagedRuntime.setGlobalProperty "globalThis" winBits
+                    Js.Runtime.Context.writeCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis) (int32 winBits)
                     let ensureNamedObject name size =
-                        let existing = Js.Runtime.NetRuntime.getNamedProperty winBits name |> normalize
+                        let existing = Js.Runtime.LegacyManagedRuntime.getNamedProperty winBits name |> normalize
                         if isUsable existing then existing
                         else
                             let created = int64 (Js.Compile.BridgeClass.createObject size) |> normalize
                             setNamed winBits name created
-                            Js.Runtime.NetRuntime.setGlobal name created
-                            Js.Runtime.NetRuntime.setGlobalProperty name created
+                            Js.Runtime.LegacyManagedRuntime.setGlobal name created
+                            Js.Runtime.LegacyManagedRuntime.setGlobalProperty name created
                             created
                     let locationBits = ensureNamedObject "location" 16
                     setNamed locationBits "href" (permanentStringBits locHref)
@@ -12541,18 +12405,24 @@ function ytcfgSet(key, value) {{
                     setNamed winBits "scrollY" (int64 (Js.Value.Tagged.mkSmi 0))
                     setNamed winBits "pageXOffset" (int64 (Js.Value.Tagged.mkSmi 0))
                     setNamed winBits "pageYOffset" (int64 (Js.Value.Tagged.mkSmi 0))
-            installWindowBootstrapObjects()
-            installWindowPlatformRuntimeSurface jit
-            match storage, origin with
-            | Some st, Some orig -> installStorageRuntimeSurface jit st orig
-            | _ -> ()
-            installUtilityRuntimeSurface jit
-            installParserRuntimeSurface jit
-            installWasmRuntimeSurface jit
-            installEncodingAndAbortRuntimeSurface jit
-            installObserverRuntimeSurface jit
-            installMessagingRuntimeSurface jit
-            installWebSocketRuntimeSurface jit
+            if not quoteLangFullBrowserDom then
+                installWindowBootstrapObjects()
+            if not quoteLangFullBrowserDom then
+                installWindowPlatformRuntimeSurface jit
+            if not quoteLangFullBrowserDom then
+                match storage, origin with
+                | Some st, Some orig -> installStorageRuntimeSurface jit st orig
+                | _ -> ()
+                installUtilityRuntimeSurface jit quoteLangFullBrowserDom
+            if not quoteLangFullBrowserDom then
+                installParserRuntimeSurface jit
+            if not quoteLangFullBrowserDom then
+                installWasmRuntimeSurface jit
+                installEncodingAndAbortRuntimeSurface jit
+            if not quoteLangFullBrowserDom then
+                installObserverRuntimeSurface jit
+            if not quoteLangFullBrowserDom then
+                installMessagingRuntimeSurface jit
             let clearDocumentOwnSurface = """
 try {
   if (typeof document !== "undefined" && document) {
@@ -12614,7 +12484,7 @@ try {
                         defineAccessorWithSetter targetBits name getterBits setterBits
                     | None ->
                         defineAccessor targetBits name getterBits
-                let normalizeBits bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+                let normalizeBits bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
                 let isFunctionBits (bits: int64) =
                     let bits = normalizeBits bits
                     let raw = int32 bits
@@ -12623,27 +12493,27 @@ try {
                 let setHiddenNamedProperty targetBits name valueBits =
                     let hiddenBits =
                         let existing =
-                            Js.Runtime.NetRuntime.tryGetHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject
+                            Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot targetBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject
                             |> normalizeBits
                         if existing <> int64 Js.Value.Tagged.jsUndefined && existing <> 0L then existing
                         else
                             let createdBits = int64 (Js.Compile.BridgeClass.createObject 4)
-                            Js.Runtime.NetRuntime.setHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject createdBits
+                            Js.Runtime.LegacyManagedRuntime.setHiddenSlot targetBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject createdBits
                             Js.Compile.BridgeClass.syncAllocPtr()
                             createdBits
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits name valueBits)
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe hiddenBits name valueBits)
                 let getHiddenNamedProperty targetBits name =
                     let hiddenBits =
-                        Js.Runtime.NetRuntime.tryGetHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject
+                        Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot targetBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject
                         |> normalizeBits
                     if hiddenBits <> int64 Js.Value.Tagged.jsUndefined
                        && hiddenBits <> int64 Js.Value.Tagged.jsNull
                        && hiddenBits <> 0L then
-                        Js.Runtime.NetRuntime.getNamedProperty hiddenBits name |> normalizeBits
+                        Js.Runtime.LegacyManagedRuntime.getNamedProperty hiddenBits name |> normalizeBits
                     else
                         int64 Js.Value.Tagged.jsUndefined
                 let invokeIfFunction targetBits name (args: int64 array) =
-                    let fnBits = Js.Runtime.NetRuntime.getNamedProperty targetBits name |> normalizeBits
+                    let fnBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty targetBits name |> normalizeBits
                     if fnBits <> int64 Js.Value.Tagged.jsUndefined
                        && fnBits <> int64 Js.Value.Tagged.jsNull
                        && fnBits <> 0L
@@ -12670,7 +12540,7 @@ try {
                     && bits <> int64 Js.Value.Tagged.jsUndefined
                     && bits <> int64 Js.Value.Tagged.jsNull
                 let valueStringLocal bits =
-                    Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalizeBits bits)))
+                    Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalizeBits bits)))
                 let argLocal (args: int64 array) (index: int) =
                     if args.Length > index then normalizeBits args.[index]
                     else int64 Js.Value.Tagged.jsUndefined
@@ -12694,11 +12564,11 @@ try {
                         if System.Double.IsNaN n || System.Double.IsInfinity n then 0.0 else n
                     else 0.0
                 let getBoolPropertyLocal targetBits name =
-                    Js.Runtime.NetRuntime.getNamedProperty targetBits name |> normalizeBits |> isTruthyLocal
+                    Js.Runtime.LegacyManagedRuntime.getNamedProperty targetBits name |> normalizeBits |> isTruthyLocal
                 let setNamedLocal targetBits name valueBits =
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe targetBits name valueBits)
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe targetBits name valueBits)
                 let invokeGlobalFunctionLocal name (args: int64 array) =
-                    let fnBits = Js.Runtime.NetRuntime.getGlobalProperty name |> normalizeBits
+                    let fnBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty name |> normalizeBits
                     if isUsableLocal fnBits && isFunctionBits fnBits then
                         Js.Runtime.ObjectDef.invokeMethod jit fnBits (int64 Js.Value.Tagged.jsUndefined) args
                         |> normalizeBits
@@ -12729,31 +12599,31 @@ try {
                     let nodeBits = normalizeBits nodeBits
                     if not (isUsableLocal nodeBits) then int64 Js.Value.Tagged.jsNull
                     else
-                        let windowBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> normalizeBits
-                        let documentBits = Js.Runtime.NetRuntime.getGlobalProperty "document" |> normalizeBits
+                        let windowBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window" |> normalizeBits
+                        let documentBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "document" |> normalizeBits
                         if nodeBits = windowBits then int64 Js.Value.Tagged.jsNull
                         elif nodeBits = documentBits then windowBits
                         else
-                            let parentBits = Js.Runtime.NetRuntime.getNamedProperty nodeBits "parentNode" |> normalizeBits
+                            let parentBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty nodeBits "parentNode" |> normalizeBits
                             if isUsableLocal parentBits then parentBits
                             else
                                 let handleBits = invokeGlobalFunctionLocal "hostHandleOf" [| nodeBits |]
                                 if isTruthyLocal handleBits then documentBits else int64 Js.Value.Tagged.jsNull
                 let dispatchNodeEvent nodeBits kind extra =
                     let evBits = int64 (Js.Compile.BridgeClass.createObject 4)
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe evBits "type" (permanentStringBits kind))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe evBits "target" nodeBits)
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe evBits "currentTarget" nodeBits)
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe evBits "type" (permanentStringBits kind))
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe evBits "target" nodeBits)
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe evBits "currentTarget" nodeBits)
                     extra evBits
                     if kind = "load" then
                         invokeIfFunction nodeBits "onload" [| evBits |]
                         invokeIfFunction nodeBits "onreadystatechange" [||]
                     elif kind = "error" then
                         invokeIfFunction nodeBits "onerror" [| evBits |]
-                    let dispatchBits = Js.Runtime.NetRuntime.getNamedProperty nodeBits "dispatchEvent" |> normalizeBits
+                    let dispatchBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty nodeBits "dispatchEvent" |> normalizeBits
                     invokeBitsIfFunction dispatchBits nodeBits [| evBits |]
                 let notifyMutation kind targetBits (addedBits: int64 list) (removedBits: int64 list) extraProps =
-                    let moCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "MutationObserver" |> normalizeBits
+                    let moCtorBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "MutationObserver" |> normalizeBits
                     if moCtorBits <> int64 Js.Value.Tagged.jsUndefined
                        && moCtorBits <> int64 Js.Value.Tagged.jsNull
                        && moCtorBits <> 0L then
@@ -12799,7 +12669,7 @@ try {
                     | _ -> src
                 let runScriptIfNeeded (nodeBits: int64) =
                     let handleBits =
-                        Js.Runtime.NetRuntime.tryGetHiddenSlot nodeBits Js.Runtime.NetRuntime.HiddenSlot.HostHandle
+                        Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot nodeBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HostHandle
                         |> normalizeBits
                     let handle =
                         let v = Js.Value.Tagged.JsValue.FromBits(int32 handleBits)
@@ -12824,66 +12694,66 @@ try {
                                         || typ = "application/ecmascript"
                                     if isClassic then
                                         setHiddenNamedProperty nodeBits "scriptStarted" (int64 Js.Value.Tagged.jsTrue)
-                                        let rootStart = Js.Runtime.NetRuntime.pushTemporaryRoots [| nodeBits |]
-                                        let liveScriptBits () = (Js.Runtime.NetRuntime.readTemporaryRoots rootStart 1).[0]
+                                        let rootStart = Js.Runtime.Roots.pushTemporaryRoots [| nodeBits |]
+                                        let liveScriptBits () = (Js.Runtime.Roots.readTemporaryRoots rootStart 1).[0]
                                         try
                                             try
                                                 let src =
                                                     let attrSrc = attrs |> Map.tryFind "src" |> Option.defaultValue "" |> fun s -> s.Trim()
                                                     if not (String.IsNullOrEmpty attrSrc) then attrSrc
                                                     else
-                                                        let srcBits = Js.Runtime.NetRuntime.getNamedProperty (liveScriptBits()) "src" |> normalizeBits
+                                                        let srcBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty (liveScriptBits()) "src" |> normalizeBits
                                                         if srcBits <> int64 Js.Value.Tagged.jsUndefined && srcBits <> int64 Js.Value.Tagged.jsNull && srcBits <> 0L && not (isFunctionBits srcBits) then
-                                                            (Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 srcBits))).Trim()
+                                                            (Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 srcBits))).Trim()
                                                         else ""
-                                                let documentBits = Js.Runtime.NetRuntime.getGlobalProperty "document" |> normalizeBits
+                                                let documentBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "document" |> normalizeBits
                                                 if documentBits <> int64 Js.Value.Tagged.jsUndefined
                                                    && documentBits <> int64 Js.Value.Tagged.jsNull
                                                    && documentBits <> 0L then
-                                                    Js.Runtime.NetRuntime.setHiddenSlot documentBits Js.Runtime.NetRuntime.HiddenSlot.DocumentCurrentScript (liveScriptBits())
+                                                    Js.Runtime.LegacyManagedRuntime.setHiddenSlot documentBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.DocumentCurrentScript (liveScriptBits())
                                                 if not (String.IsNullOrEmpty src) then
                                                     let resolvedSrc = tryResolveScriptUrl src
                                                     let externalCode = moduleFetcher resolvedSrc
                                                     if not (String.IsNullOrEmpty externalCode) then
                                                         Js.Program.runPageScript externalCode |> ignore
-                                                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe (liveScriptBits()) "readyState" (permanentStringBits "complete"))
+                                                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe (liveScriptBits()) "readyState" (permanentStringBits "complete"))
                                                 else
                                                     let code =
                                                         let hostText = getTextContentByHandle handle
                                                         if not (String.IsNullOrEmpty hostText) then hostText
                                                         else
-                                                            let textBits = Js.Runtime.NetRuntime.getNamedProperty (liveScriptBits()) "text" |> normalizeBits
+                                                            let textBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty (liveScriptBits()) "text" |> normalizeBits
                                                             if textBits <> int64 Js.Value.Tagged.jsUndefined && textBits <> int64 Js.Value.Tagged.jsNull && textBits <> 0L && not (isFunctionBits textBits) then
-                                                                Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 textBits))
+                                                                Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 textBits))
                                                             else
-                                                                let textContentBits = Js.Runtime.NetRuntime.getNamedProperty (liveScriptBits()) "textContent" |> normalizeBits
+                                                                let textContentBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty (liveScriptBits()) "textContent" |> normalizeBits
                                                                 if textContentBits <> int64 Js.Value.Tagged.jsUndefined && textContentBits <> int64 Js.Value.Tagged.jsNull && textContentBits <> 0L && not (isFunctionBits textContentBits) then
-                                                                    Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 textContentBits))
+                                                                    Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 textContentBits))
                                                                 else ""
                                                     if not (String.IsNullOrEmpty code) then
                                                         Js.Program.runPageScript code |> ignore
                                                 let liveNodeBits = liveScriptBits()
-                                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe liveNodeBits "readyState" (permanentStringBits "complete"))
+                                                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe liveNodeBits "readyState" (permanentStringBits "complete"))
                                                 dispatchNodeEvent liveNodeBits "load" ignore
                                             with ex ->
                                                 let errorMessageBits = permanentStringBits (if isNull ex then "script error" else ex.Message)
                                                 dispatchNodeEvent (liveScriptBits()) "error" (fun evBits ->
                                                     if evBits <> int64 Js.Value.Tagged.jsNull && evBits <> int64 Js.Value.Tagged.jsUndefined then
-                                                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe evBits "message" errorMessageBits))
+                                                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe evBits "message" errorMessageBits))
                                         finally
-                                            Js.Runtime.NetRuntime.popTemporaryRoots rootStart
-                                            let documentBits = Js.Runtime.NetRuntime.getGlobalProperty "document" |> normalizeBits
+                                            Js.Runtime.Roots.popTemporaryRoots rootStart
+                                            let documentBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "document" |> normalizeBits
                                             if documentBits <> int64 Js.Value.Tagged.jsUndefined
                                                && documentBits <> int64 Js.Value.Tagged.jsNull
                                                && documentBits <> 0L then
-                                                Js.Runtime.NetRuntime.setHiddenSlot documentBits Js.Runtime.NetRuntime.HiddenSlot.DocumentCurrentScript (int64 Js.Value.Tagged.jsNull)
+                                                Js.Runtime.LegacyManagedRuntime.setHiddenSlot documentBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.DocumentCurrentScript (int64 Js.Value.Tagged.jsNull)
                             | _ -> ()
                         | None -> ()
                 runScriptIfNeededForHostAppend <- runScriptIfNeeded
                 let ensureCtorBitsByName ctorName =
                     let existingBits =
-                        Js.Runtime.NetRuntime.getGlobalProperty ctorName
-                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        Js.Runtime.LegacyManagedRuntime.getGlobalProperty ctorName
+                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     if existingBits <> int64 Js.Value.Tagged.jsUndefined
                        && existingBits <> int64 Js.Value.Tagged.jsNull
                        && existingBits <> 0L then
@@ -12891,11 +12761,11 @@ try {
                     else
                         let protoBits =
                             int64 (Js.Compile.BridgeClass.createObject 8)
-                            |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                            |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                         let fnBits =
                             Js.Runtime.ObjectDef.defineMethodValue jit ctorName (fun _this _args ->
                                 int64 Js.Value.Tagged.jsUndefined)
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe fnBits "prototype" protoBits)
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe fnBits "prototype" protoBits)
                         Js.Runtime.ObjectDef.defineProperty fnBits {
                             Name = "prototype"
                             Value = protoBits
@@ -12906,8 +12776,8 @@ try {
                             Value = fnBits
                             Flags = Js.Runtime.ObjectDef.PropertyFlags.method_
                         }
-                        Js.Runtime.NetRuntime.setGlobal ctorName fnBits
-                        Js.Runtime.NetRuntime.setGlobalProperty ctorName fnBits
+                        Js.Runtime.LegacyManagedRuntime.setGlobal ctorName fnBits
+                        Js.Runtime.LegacyManagedRuntime.setGlobalProperty ctorName fnBits
                         Js.Compile.BridgeClass.syncAllocPtr()
                         fnBits
                 let ctorProtoBitsByName ctorName =
@@ -12915,12 +12785,12 @@ try {
                     if ctorBits <> int64 Js.Value.Tagged.jsUndefined
                        && ctorBits <> int64 Js.Value.Tagged.jsNull
                        && ctorBits <> 0L then
-                        Js.Runtime.NetRuntime.getNamedProperty ctorBits "prototype"
-                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        Js.Runtime.LegacyManagedRuntime.getNamedProperty ctorBits "prototype"
+                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     else int64 Js.Value.Tagged.jsUndefined
-                let nodeCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "Node" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                let elementCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "Element" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                let htmlElementCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "HTMLElement" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                let nodeCtorBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Node" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                let elementCtorBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Element" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                let htmlElementCtorBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "HTMLElement" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                 let eventTargetProtoBits = ctorProtoBitsByName "EventTarget"
                 let eventProtoBits = ctorProtoBitsByName "Event"
                 let validityStateBits =
@@ -12947,15 +12817,15 @@ try {
                     Js.Runtime.ObjectDef.defineMethodValue jit (scopeName + "." + localName + "$get") (fun _thisBits _args -> valueBits)
                 let nodeProtoBits =
                     if nodeCtorBits <> int64 Js.Value.Tagged.jsUndefined && nodeCtorBits <> 0L then
-                        Js.Runtime.NetRuntime.getNamedProperty nodeCtorBits "prototype" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        Js.Runtime.LegacyManagedRuntime.getNamedProperty nodeCtorBits "prototype" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     else int64 Js.Value.Tagged.jsUndefined
                 let elementProtoBits =
                     if elementCtorBits <> int64 Js.Value.Tagged.jsUndefined && elementCtorBits <> 0L then
-                        Js.Runtime.NetRuntime.getNamedProperty elementCtorBits "prototype" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        Js.Runtime.LegacyManagedRuntime.getNamedProperty elementCtorBits "prototype" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     else int64 Js.Value.Tagged.jsUndefined
                 let htmlElementProtoBits =
                     if htmlElementCtorBits <> int64 Js.Value.Tagged.jsUndefined && htmlElementCtorBits <> 0L then
-                        Js.Runtime.NetRuntime.getNamedProperty htmlElementCtorBits "prototype" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        Js.Runtime.LegacyManagedRuntime.getNamedProperty htmlElementCtorBits "prototype" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     else int64 Js.Value.Tagged.jsUndefined
                 if eventTargetProtoBits <> int64 Js.Value.Tagged.jsUndefined
                    && eventTargetProtoBits <> int64 Js.Value.Tagged.jsNull
@@ -12976,7 +12846,7 @@ try {
                         int64 Js.Value.Tagged.jsUndefined)
                     installMethod "Event" eventProtoBits "composedPath" (fun thisBits _ ->
                         let outBits = createArrayLocal ()
-                        let mutable nodeBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "target" |> normalizeBits
+                        let mutable nodeBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "target" |> normalizeBits
                         let mutable guard = 0
                         while isUsableLocal nodeBits && guard < 128 do
                             guard <- guard + 1
@@ -12990,13 +12860,13 @@ try {
                         int64 Js.Value.Tagged.jsUndefined)
                     defineAccessorWithSetter eventProtoBits "cancelBubble" cancelBubbleGetter cancelBubbleSetter
                     let returnValueGetter = makeGetter "Event" "returnValue" (fun thisBits _ ->
-                        Js.Runtime.NetRuntime.getNamedProperty thisBits "defaultPrevented" |> isTruthyLocal |> not |> jsBoolLocal)
+                        Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "defaultPrevented" |> isTruthyLocal |> not |> jsBoolLocal)
                     let returnValueSetter = makeGetter "Event" "returnValue$set" (fun thisBits args ->
                         if not (argBoolLocal args 0) then preventDefaultLocal thisBits |> ignore
                         int64 Js.Value.Tagged.jsUndefined)
                     defineAccessorWithSetter eventProtoBits "returnValue" returnValueGetter returnValueSetter
                     let srcElementGetter = makeGetter "Event" "srcElement" (fun thisBits _ ->
-                        let targetBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "target" |> normalizeBits
+                        let targetBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "target" |> normalizeBits
                         if isUsableLocal targetBits then targetBits else int64 Js.Value.Tagged.jsNull)
                     defineAccessor eventProtoBits "srcElement" srcElementGetter
                 let customEventProtoBits = ctorProtoBitsByName "CustomEvent"
@@ -13035,7 +12905,7 @@ try {
                     installMethod "MouseEvent" mouseEventProtoBits "initMouseEvent" (fun thisBits args ->
                         initEventLocal thisBits [| argLocal args 0; argLocal args 1; argLocal args 2 |] |> ignore
                         let viewBits = argLocal args 3
-                        setNamedLocal thisBits "view" (if isUsableLocal viewBits then viewBits else (Js.Runtime.NetRuntime.getGlobalProperty "window" |> normalizeBits))
+                        setNamedLocal thisBits "view" (if isUsableLocal viewBits then viewBits else (Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window" |> normalizeBits))
                         setNamedLocal thisBits "detail" (int64 (Js.Value.Tagged.mkSmi (argIntLocal args 4)))
                         let screenX = argNumberLocal args 5
                         let screenY = argNumberLocal args 6
@@ -13052,23 +12922,23 @@ try {
                         setNamedLocal thisBits "shiftKey" (jsBoolLocal (argBoolLocal args 11))
                         setNamedLocal thisBits "metaKey" (jsBoolLocal (argBoolLocal args 12))
                         setNamedLocal thisBits "button" (int64 (Js.Value.Tagged.mkSmi (argIntLocal args 13)))
-                        let eventType = Js.Runtime.NetRuntime.getNamedProperty thisBits "type" |> valueStringLocal
+                        let eventType = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "type" |> valueStringLocal
                         setNamedLocal thisBits "buttons" (int64 (Js.Value.Tagged.mkSmi (if eventType = "mouseup" then 0 else 1)))
                         let relatedTargetBits = argLocal args 14
                         setNamedLocal thisBits "relatedTarget" (if isUsableLocal relatedTargetBits then relatedTargetBits else int64 Js.Value.Tagged.jsNull)
                         int64 Js.Value.Tagged.jsUndefined)
                 let nodeHandleOf bits =
                     let handleBits =
-                        Js.Runtime.NetRuntime.tryGetHiddenSlot bits Js.Runtime.NetRuntime.HiddenSlot.HostHandle
-                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot bits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HostHandle
+                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     if handleBits <> int64 Js.Value.Tagged.jsUndefined && handleBits <> 0L
                     then Js.Value.Tagged.smiValue (int32 handleBits)
                     else 0
                 let wrapMaybeHandle handle =
                     if handle > 0 then tryWrapHostNodeBits handle else int64 Js.Value.Tagged.jsNull
                 let getHiddenObjectBitsLocal bits =
-                    Js.Runtime.NetRuntime.tryGetHiddenSlot bits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject
-                    |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                    Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot bits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject
+                    |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                 let ensureHiddenObjectBitsLocal bits =
                     let existing = getHiddenObjectBitsLocal bits
                     if existing <> int64 Js.Value.Tagged.jsUndefined
@@ -13076,10 +12946,10 @@ try {
                        && existing <> 0L then existing
                     else
                         let hiddenBits = int64 (Js.Compile.BridgeClass.createObject 8)
-                        Js.Runtime.NetRuntime.setHiddenSlot bits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject hiddenBits
+                        Js.Runtime.LegacyManagedRuntime.setHiddenSlot bits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject hiddenBits
                         hiddenBits
                 let bitsToIntOrZero bits =
-                    let normalized = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+                    let normalized = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
                     if normalized = int64 Js.Value.Tagged.jsUndefined || normalized = int64 Js.Value.Tagged.jsNull || normalized = 0L then 0
                     else
                         let jsValue = Js.Value.Tagged.JsValue.FromBits(int32 normalized)
@@ -13095,31 +12965,31 @@ try {
                         | None -> int64 Js.Value.Tagged.jsNull
                 let getArrayLengthBits arrayBits =
                     let lenBits =
-                        Js.Runtime.NetRuntime.getNamedProperty arrayBits "length"
-                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        Js.Runtime.LegacyManagedRuntime.getNamedProperty arrayBits "length"
+                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     if lenBits <> int64 Js.Value.Tagged.jsUndefined && lenBits <> int64 Js.Value.Tagged.jsNull && lenBits <> 0L then
                         Js.Value.Tagged.smiValue (int32 lenBits)
                     else 0
                 let invokeGlobalFunction name args =
                     let fnBits =
-                        Js.Runtime.NetRuntime.getGlobalProperty name
-                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        Js.Runtime.LegacyManagedRuntime.getGlobalProperty name
+                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     if fnBits <> int64 Js.Value.Tagged.jsUndefined
                        && fnBits <> int64 Js.Value.Tagged.jsNull
                        && fnBits <> 0L then
                         Js.Runtime.ObjectDef.invokeMethod jit fnBits (int64 Js.Value.Tagged.jsUndefined) args
-                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     else int64 Js.Value.Tagged.jsUndefined
                 let createArrayBits () =
                     Js.Runtime.ObjectDef.arrayValue [||]
-                    |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                    |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                 let arrayPushBits arrBits valueBits =
                     let len = getArrayLengthBits arrBits
                     ignore (Js.Runtime.Builtins.obj_set_by_val arrBits (int64 (Js.Value.Tagged.mkSmi len)) valueBits)
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe arrBits "length" (int64 (Js.Value.Tagged.mkSmi (len + 1))))
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe arrBits "length" (int64 (Js.Value.Tagged.mkSmi (len + 1))))
                 let arrayItemBits arrBits index =
                     Js.Runtime.Builtins.obj_get_by_val arrBits (int64 (Js.Value.Tagged.mkSmi index))
-                    |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                    |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                 let jsBoolBits value =
                     if value then int64 Js.Value.Tagged.jsTrue
                     else int64 Js.Value.Tagged.jsFalse
@@ -13133,7 +13003,7 @@ try {
                     let normalized = normalizeBits bits
                     if normalized = int64 Js.Value.Tagged.jsUndefined
                        || normalized = int64 Js.Value.Tagged.jsNull then fallback
-                    else Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 normalized))
+                    else Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 normalized))
                 let argStringOrDefault (args: int64 array) index fallback =
                     if args.Length > index then stringBitsOrDefault args[index] fallback else fallback
                 let argIntOrDefault (args: int64 array) index fallback =
@@ -13185,8 +13055,8 @@ try {
                     resultBits
                 let makeEventInitBits bubbles cancelable =
                     let initBits = int64 (Js.Compile.BridgeClass.createObject 4)
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe initBits "bubbles" (jsBoolBits bubbles))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe initBits "cancelable" (jsBoolBits cancelable))
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe initBits "bubbles" (jsBoolBits bubbles))
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe initBits "cancelable" (jsBoolBits cancelable))
                     initBits
                 let dispatchSimpleEvent thisBits eventType bubbles cancelable =
                     let evBits = invokeGlobalFunction "Event" [| permanentStringBits eventType; makeEventInitBits bubbles cancelable |]
@@ -13213,7 +13083,7 @@ try {
                         | None -> ()
                 let invokeMethodOn targetBits methodName args =
                     let fnBits =
-                        Js.Runtime.NetRuntime.getNamedProperty targetBits methodName
+                        Js.Runtime.LegacyManagedRuntime.getNamedProperty targetBits methodName
                         |> normalizeBits
                     if fnBits <> int64 Js.Value.Tagged.jsUndefined
                        && fnBits <> int64 Js.Value.Tagged.jsNull
@@ -13268,8 +13138,8 @@ try {
                         |> Option.defaultValue (if optionHandle > 0 then getTextContentByHandle optionHandle else "")
                 let notifyAttributeMutation thisBits name oldValue =
                     let mutationCtorBits =
-                        Js.Runtime.NetRuntime.getGlobalProperty "MutationObserver"
-                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        Js.Runtime.LegacyManagedRuntime.getGlobalProperty "MutationObserver"
+                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     if mutationCtorBits <> int64 Js.Value.Tagged.jsUndefined
                        && mutationCtorBits <> int64 Js.Value.Tagged.jsNull
                        && mutationCtorBits <> 0L then
@@ -13278,59 +13148,59 @@ try {
                            && hiddenBits <> int64 Js.Value.Tagged.jsNull
                            && hiddenBits <> 0L then
                             let observersBits =
-                                Js.Runtime.NetRuntime.getNamedProperty hiddenBits "observers"
-                                |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                Js.Runtime.LegacyManagedRuntime.getNamedProperty hiddenBits "observers"
+                                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                             if observersBits <> int64 Js.Value.Tagged.jsUndefined
                                && observersBits <> int64 Js.Value.Tagged.jsNull
                                && observersBits <> 0L
                                && getArrayLengthBits observersBits > 0 then
                                 let notifyBits =
-                                    Js.Runtime.NetRuntime.getNamedProperty hiddenBits "notify"
-                                    |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                    Js.Runtime.LegacyManagedRuntime.getNamedProperty hiddenBits "notify"
+                                    |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                 if notifyBits <> int64 Js.Value.Tagged.jsUndefined
                                    && notifyBits <> int64 Js.Value.Tagged.jsNull
                                    && notifyBits <> 0L then
                                     let optsBits = int64 (Js.Compile.BridgeClass.createObject 4)
-                                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe optsBits "attrName" (permanentStringBits name))
-                                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe optsBits "oldVal" (match oldValue with Some v -> permanentStringBits v | None -> int64 Js.Value.Tagged.jsNull))
+                                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe optsBits "attrName" (permanentStringBits name))
+                                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe optsBits "oldVal" (match oldValue with Some v -> permanentStringBits v | None -> int64 Js.Value.Tagged.jsNull))
                                     ignore (Js.Runtime.ObjectDef.invokeMethod jit notifyBits mutationCtorBits [| permanentStringBits "attributes"; thisBits; optsBits |])
                 let maybeRunAttributeChangedCallback thisBits name oldValue newValue =
                     let ceUpBits = getHiddenNamedProperty thisBits "ceUp"
                     if ceUpBits = int64 Js.Value.Tagged.jsTrue then
                         let callbackBits =
-                            Js.Runtime.NetRuntime.getNamedProperty thisBits "attributeChangedCallback"
-                            |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                            Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "attributeChangedCallback"
+                            |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                         if callbackBits <> int64 Js.Value.Tagged.jsUndefined
                            && callbackBits <> int64 Js.Value.Tagged.jsNull
                            && callbackBits <> 0L then
                             let customElementsBits =
-                                Js.Runtime.NetRuntime.getGlobalProperty "customElements"
-                                |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                Js.Runtime.LegacyManagedRuntime.getGlobalProperty "customElements"
+                                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                             let observedMatches =
                                 if customElementsBits <> int64 Js.Value.Tagged.jsUndefined
                                    && customElementsBits <> int64 Js.Value.Tagged.jsNull
                                    && customElementsBits <> 0L then
                                     let getBits =
-                                        Js.Runtime.NetRuntime.getNamedProperty customElementsBits "get"
-                                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                        Js.Runtime.LegacyManagedRuntime.getNamedProperty customElementsBits "get"
+                                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                     if getBits <> int64 Js.Value.Tagged.jsUndefined
                                        && getBits <> int64 Js.Value.Tagged.jsNull
                                        && getBits <> 0L then
                                         let tagNameBits =
-                                            Js.Runtime.NetRuntime.getNamedProperty thisBits "tagName"
-                                            |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                            Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "tagName"
+                                            |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                         let ctorBits =
                                             Js.Runtime.ObjectDef.invokeMethod jit getBits customElementsBits
                                                 [| if tagNameBits <> int64 Js.Value.Tagged.jsUndefined && tagNameBits <> int64 Js.Value.Tagged.jsNull
-                                                   then permanentStringBits ((Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 tagNameBits))).ToLowerInvariant())
+                                                   then permanentStringBits ((Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 tagNameBits))).ToLowerInvariant())
                                                    else permanentStringBits "" |]
-                                            |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                            |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                         if ctorBits <> int64 Js.Value.Tagged.jsUndefined
                                            && ctorBits <> int64 Js.Value.Tagged.jsNull
                                            && ctorBits <> 0L then
                                             let observedBits =
-                                                Js.Runtime.NetRuntime.getNamedProperty ctorBits "observedAttributes"
-                                                |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                                Js.Runtime.LegacyManagedRuntime.getNamedProperty ctorBits "observedAttributes"
+                                                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                             if observedBits <> int64 Js.Value.Tagged.jsUndefined
                                                && observedBits <> int64 Js.Value.Tagged.jsNull
                                                && observedBits <> 0L then
@@ -13340,9 +13210,9 @@ try {
                                                 while i < len && not found do
                                                     let itemBits =
                                                         Js.Runtime.Builtins.obj_get_by_val observedBits (int64 (Js.Value.Tagged.mkSmi i))
-                                                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                                     if itemBits <> int64 Js.Value.Tagged.jsUndefined && itemBits <> int64 Js.Value.Tagged.jsNull then
-                                                        let item = Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 itemBits))
+                                                        let item = Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 itemBits))
                                                         if item = name then found <- true
                                                     i <- i + 1
                                                 found
@@ -13408,7 +13278,7 @@ try {
                             let value =
                                 let jsValue = Js.Value.Tagged.JsValue.FromBits(int32 nextBits)
                                 if jsValue.IsNull || jsValue.IsUndefined then ""
-                                else Js.Runtime.NetRuntime.valueToString jsValue
+                                else Js.Runtime.LegacyManagedRuntime.valueToString jsValue
                             if handle > 0 then ignore (setTextContentByHandle handle value)
                             nextBits)
                     let innerHtmlGetterBits =
@@ -13427,7 +13297,7 @@ try {
                             let value =
                                 let jsValue = Js.Value.Tagged.JsValue.FromBits(int32 nextBits)
                                 if jsValue.IsNull || jsValue.IsUndefined then ""
-                                else Js.Runtime.NetRuntime.valueToString jsValue
+                                else Js.Runtime.LegacyManagedRuntime.valueToString jsValue
                             if handle > 0 then ignore (setInnerHtmlByHandle handle value)
                             nextBits)
                     let nodeTypeGetterBits =
@@ -13444,19 +13314,19 @@ try {
                     let ownerDocumentGetterBits =
                         makeGetter "Node" "ownerDocument" (fun _thisBits _args ->
                             let globalDocumentBits =
-                                match Js.Runtime.NetRuntime.tryGetGlobal "document" with
-                                | Some bits -> bits |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                                | None -> Js.Runtime.NetRuntime.getGlobalProperty "document" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                match Js.Runtime.LegacyManagedRuntime.tryGetGlobal "document" with
+                                | Some bits -> bits |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                                | None -> Js.Runtime.LegacyManagedRuntime.getGlobalProperty "document" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                             if globalDocumentBits <> int64 Js.Value.Tagged.jsUndefined
                                && globalDocumentBits <> int64 Js.Value.Tagged.jsNull
                                && globalDocumentBits <> 0L then globalDocumentBits
                             else
-                            let winBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                            let winBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                             let windowDocumentBits =
                                 if winBits <> int64 Js.Value.Tagged.jsUndefined
                                    && winBits <> int64 Js.Value.Tagged.jsNull
                                    && winBits <> 0L then
-                                    Js.Runtime.NetRuntime.getNamedProperty winBits "document" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                    Js.Runtime.LegacyManagedRuntime.getNamedProperty winBits "document" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                 else int64 Js.Value.Tagged.jsUndefined
                             if windowDocumentBits <> int64 Js.Value.Tagged.jsUndefined
                                && windowDocumentBits <> int64 Js.Value.Tagged.jsNull
@@ -13492,7 +13362,7 @@ try {
                             let value =
                                 let jsValue = Js.Value.Tagged.JsValue.FromBits(int32 nextBits)
                                 if jsValue.IsNull || jsValue.IsUndefined then ""
-                                else Js.Runtime.NetRuntime.valueToString jsValue
+                                else Js.Runtime.LegacyManagedRuntime.valueToString jsValue
                             match if handle > 0 then nodeTypeHandle handle else 0 with
                             | 3
                             | 8 -> ignore (setTextContentByHandle handle value)
@@ -13501,14 +13371,14 @@ try {
                     let baseUriGetterBits =
                         makeGetter "Node" "baseURI" (fun _thisBits _args ->
                             let locationBits =
-                                Js.Runtime.NetRuntime.getGlobalProperty "location"
-                                |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                Js.Runtime.LegacyManagedRuntime.getGlobalProperty "location"
+                                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                             if locationBits <> int64 Js.Value.Tagged.jsUndefined
                                && locationBits <> int64 Js.Value.Tagged.jsNull
                                && locationBits <> 0L then
                                 let hrefBits =
-                                    Js.Runtime.NetRuntime.getNamedProperty locationBits "href"
-                                    |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                    Js.Runtime.LegacyManagedRuntime.getNamedProperty locationBits "href"
+                                    |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                 if hrefBits <> int64 Js.Value.Tagged.jsUndefined then hrefBits
                                 else permanentStringBits ""
                             else permanentStringBits "")
@@ -13603,11 +13473,11 @@ try {
                                 let normalized = normalizeBits curBits
                                 if normalized = int64 Js.Value.Tagged.jsNull || normalized = int64 Js.Value.Tagged.jsUndefined then false
                                 elif normalized = thisBits then true
-                                else loop (Js.Runtime.NetRuntime.getNamedProperty normalized "parentNode" |> normalizeBits)
-                            jsBoolBits (loop (Js.Runtime.NetRuntime.getNamedProperty otherBits "parentNode" |> normalizeBits)))
+                                else loop (Js.Runtime.LegacyManagedRuntime.getNamedProperty normalized "parentNode" |> normalizeBits)
+                            jsBoolBits (loop (Js.Runtime.LegacyManagedRuntime.getNamedProperty otherBits "parentNode" |> normalizeBits)))
                     installMethod "Node" nodeProtoBits "getRootNode" (fun thisBits _args ->
                         let rec loop curBits =
-                            let parentBits = Js.Runtime.NetRuntime.getNamedProperty curBits "parentNode" |> normalizeBits
+                            let parentBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty curBits "parentNode" |> normalizeBits
                             if parentBits = int64 Js.Value.Tagged.jsNull || parentBits = int64 Js.Value.Tagged.jsUndefined then curBits
                             else loop parentBits
                         loop thisBits)
@@ -13615,7 +13485,7 @@ try {
                     installMethod "Node" nodeProtoBits "lookupNamespaceURI" (fun _thisBits _args -> int64 Js.Value.Tagged.jsNull)
                     installMethod "Node" nodeProtoBits "isDefaultNamespace" (fun _thisBits _args -> int64 Js.Value.Tagged.jsTrue)
                     installMethod "Node" nodeProtoBits "remove" (fun thisBits _args ->
-                        let parentBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "parentNode" |> normalizeBits
+                        let parentBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "parentNode" |> normalizeBits
                         if parentBits <> int64 Js.Value.Tagged.jsNull && parentBits <> int64 Js.Value.Tagged.jsUndefined then
                             ignore (invokeMethodOn parentBits "removeChild" [| thisBits |])
                         int64 Js.Value.Tagged.jsUndefined)
@@ -13626,7 +13496,7 @@ try {
                                 ignore (invokeMethodOn thisBits "appendChild" [| nodeBits |])
                         int64 Js.Value.Tagged.jsUndefined)
                     installMethod "Node" nodeProtoBits "prepend" (fun thisBits args ->
-                        let firstBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "firstChild" |> normalizeBits
+                        let firstBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "firstChild" |> normalizeBits
                         for idx = args.Length - 1 downto 0 do
                             let nodeBits = nodeFromArgBits args[idx]
                             if nodeHandleOf nodeBits > 0 then
@@ -13636,7 +13506,7 @@ try {
                                     ignore (invokeMethodOn thisBits "appendChild" [| nodeBits |])
                         int64 Js.Value.Tagged.jsUndefined)
                     installMethod "Node" nodeProtoBits "before" (fun thisBits args ->
-                        let parentBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "parentNode" |> normalizeBits
+                        let parentBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "parentNode" |> normalizeBits
                         if parentBits <> int64 Js.Value.Tagged.jsNull && parentBits <> int64 Js.Value.Tagged.jsUndefined then
                             for arg in args do
                                 let nodeBits = nodeFromArgBits arg
@@ -13644,9 +13514,9 @@ try {
                                     ignore (invokeMethodOn parentBits "insertBefore" [| nodeBits; thisBits |])
                         int64 Js.Value.Tagged.jsUndefined)
                     installMethod "Node" nodeProtoBits "after" (fun thisBits args ->
-                        let parentBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "parentNode" |> normalizeBits
+                        let parentBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "parentNode" |> normalizeBits
                         if parentBits <> int64 Js.Value.Tagged.jsNull && parentBits <> int64 Js.Value.Tagged.jsUndefined then
-                            let refBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "nextSibling" |> normalizeBits
+                            let refBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "nextSibling" |> normalizeBits
                             for arg in args do
                                 let nodeBits = nodeFromArgBits arg
                                 if nodeHandleOf nodeBits > 0 then
@@ -13656,9 +13526,9 @@ try {
                                         ignore (invokeMethodOn parentBits "appendChild" [| nodeBits |])
                         int64 Js.Value.Tagged.jsUndefined)
                     installMethod "Node" nodeProtoBits "replaceWith" (fun thisBits args ->
-                        let parentBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "parentNode" |> normalizeBits
+                        let parentBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "parentNode" |> normalizeBits
                         if parentBits <> int64 Js.Value.Tagged.jsNull && parentBits <> int64 Js.Value.Tagged.jsUndefined then
-                            let refBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "nextSibling" |> normalizeBits
+                            let refBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "nextSibling" |> normalizeBits
                             ignore (invokeMethodOn parentBits "removeChild" [| thisBits |])
                             for arg in args do
                                 let nodeBits = nodeFromArgBits arg
@@ -13669,9 +13539,9 @@ try {
                                         ignore (invokeMethodOn parentBits "appendChild" [| nodeBits |])
                         int64 Js.Value.Tagged.jsUndefined)
                     installMethod "Node" nodeProtoBits "replaceChildren" (fun thisBits args ->
-                        let mutable childBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "firstChild" |> normalizeBits
+                        let mutable childBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "firstChild" |> normalizeBits
                         while childBits <> int64 Js.Value.Tagged.jsNull && childBits <> int64 Js.Value.Tagged.jsUndefined do
-                            let nextBits = Js.Runtime.NetRuntime.getNamedProperty childBits "nextSibling" |> normalizeBits
+                            let nextBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty childBits "nextSibling" |> normalizeBits
                             ignore (invokeMethodOn thisBits "removeChild" [| childBits |])
                             childBits <- nextBits
                         for arg in args do
@@ -13696,8 +13566,8 @@ try {
                     let childElementCountGetterBits =
                         makeGetter "Element" "childElementCount" (fun thisBits _args ->
                             let arrBits = nodeHandleOf thisBits |> wrappedElementChildrenArray
-                            Js.Runtime.NetRuntime.getNamedProperty arrBits "length"
-                            |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue)
+                            Js.Runtime.LegacyManagedRuntime.getNamedProperty arrBits "length"
+                            |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue)
                     let firstElementChildGetterBits =
                         makeGetter "Element" "firstElementChild" (fun thisBits _args ->
                             nodeHandleOf thisBits |> tryGetFirstElementChildHandle |> wrapMaybeHandle)
@@ -13713,14 +13583,14 @@ try {
                     let shadowRootGetterBits =
                         makeGetter "Element" "shadowRoot" (fun thisBits _args ->
                             let hiddenBits =
-                                Js.Runtime.NetRuntime.tryGetHiddenSlot thisBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject
-                                |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot thisBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject
+                                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                             if hiddenBits <> int64 Js.Value.Tagged.jsUndefined
                                && hiddenBits <> int64 Js.Value.Tagged.jsNull
                                && hiddenBits <> 0L then
                                 let value =
-                                    Js.Runtime.NetRuntime.getNamedProperty hiddenBits "shadowRoot"
-                                    |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                    Js.Runtime.LegacyManagedRuntime.getNamedProperty hiddenBits "shadowRoot"
+                                    |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                 if value <> int64 Js.Value.Tagged.jsUndefined then value else int64 Js.Value.Tagged.jsNull
                             else int64 Js.Value.Tagged.jsNull)
                     let idGetterBits =
@@ -13734,7 +13604,7 @@ try {
                             let value =
                                 let jsValue = Js.Value.Tagged.JsValue.FromBits(int32 nextBits)
                                 if jsValue.IsNull || jsValue.IsUndefined then ""
-                                else Js.Runtime.NetRuntime.valueToString jsValue
+                                else Js.Runtime.LegacyManagedRuntime.valueToString jsValue
                             if handle > 0 then ignore (setAttributeByHandle handle "id" value)
                             nextBits)
                     let classNameGetterBits =
@@ -13748,7 +13618,7 @@ try {
                             let value =
                                 let jsValue = Js.Value.Tagged.JsValue.FromBits(int32 nextBits)
                                 if jsValue.IsNull || jsValue.IsUndefined then ""
-                                else Js.Runtime.NetRuntime.valueToString jsValue
+                                else Js.Runtime.LegacyManagedRuntime.valueToString jsValue
                             if handle > 0 then ignore (setClassNameByHandle handle value)
                             nextBits)
                     let tagNameGetterBits =
@@ -13774,7 +13644,7 @@ try {
                             let value =
                                 let jsValue = Js.Value.Tagged.JsValue.FromBits(int32 nextBits)
                                 if jsValue.IsNull || jsValue.IsUndefined then ""
-                                else Js.Runtime.NetRuntime.valueToString jsValue
+                                else Js.Runtime.LegacyManagedRuntime.valueToString jsValue
                             if handle > 0 then ignore (setTextContentByHandle handle value)
                             nextBits)
                     let slotGetterBits =
@@ -13788,7 +13658,7 @@ try {
                             let value =
                                 let jsValue = Js.Value.Tagged.JsValue.FromBits(int32 nextBits)
                                 if jsValue.IsNull || jsValue.IsUndefined then ""
-                                else Js.Runtime.NetRuntime.valueToString jsValue
+                                else Js.Runtime.LegacyManagedRuntime.valueToString jsValue
                             if handle > 0 then ignore (setAttributeByHandle handle "slot" value)
                             nextBits)
                     let assignedSlotGetterBits =
@@ -13796,14 +13666,14 @@ try {
                             int64 Js.Value.Tagged.jsNull)
                     let createArrayBits () =
                         Js.Runtime.ObjectDef.arrayValue [||]
-                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     let arrayPushBits arrBits valueBits =
                         let len = getArrayLengthBits arrBits
                         ignore (Js.Runtime.Builtins.obj_set_by_val arrBits (int64 (Js.Value.Tagged.mkSmi len)) valueBits)
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe arrBits "length" (int64 (Js.Value.Tagged.mkSmi (len + 1))))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe arrBits "length" (int64 (Js.Value.Tagged.mkSmi (len + 1))))
                     let arrayItemBits arrBits index =
                         Js.Runtime.Builtins.obj_get_by_val arrBits (int64 (Js.Value.Tagged.mkSmi index))
-                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     let splitNonEmptySpaces (text: string) =
                         if String.IsNullOrEmpty text then [||]
                         else text.Split([|' '|], StringSplitOptions.RemoveEmptyEntries)
@@ -13820,7 +13690,7 @@ try {
                         let normalized = normalizeBits bits
                         if normalized = int64 Js.Value.Tagged.jsUndefined
                            || normalized = int64 Js.Value.Tagged.jsNull then fallback
-                        else Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 normalized))
+                        else Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 normalized))
                     let argStringOrDefault (args: int64 array) index fallback =
                         if args.Length > index then stringBitsOrDefault args[index] fallback else fallback
                     let argIntOrDefault (args: int64 array) index fallback =
@@ -13878,8 +13748,8 @@ try {
                         resultBits
                     let makeEventInitBits bubbles cancelable =
                         let initBits = int64 (Js.Compile.BridgeClass.createObject 4)
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe initBits "bubbles" (jsBoolBits bubbles))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe initBits "cancelable" (jsBoolBits cancelable))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe initBits "bubbles" (jsBoolBits bubbles))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe initBits "cancelable" (jsBoolBits cancelable))
                         initBits
                     let dispatchSimpleEvent thisBits eventType bubbles cancelable =
                         let evBits = invokeGlobalFunction "Event" [| permanentStringBits eventType; makeEventInitBits bubbles cancelable |]
@@ -13906,7 +13776,7 @@ try {
                             | None -> ()
                     let invokeMethodOn targetBits methodName args =
                         let fnBits =
-                            Js.Runtime.NetRuntime.getNamedProperty targetBits methodName
+                            Js.Runtime.LegacyManagedRuntime.getNamedProperty targetBits methodName
                             |> normalizeBits
                         if fnBits <> int64 Js.Value.Tagged.jsUndefined
                            && fnBits <> int64 Js.Value.Tagged.jsNull
@@ -13965,8 +13835,8 @@ try {
                         makeGetter "Element" "classList" (fun thisBits _args ->
                             let hiddenBits = ensureHiddenObjectBitsLocal thisBits
                             let existing =
-                                Js.Runtime.NetRuntime.getNamedProperty hiddenBits "classList"
-                                |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                Js.Runtime.LegacyManagedRuntime.getNamedProperty hiddenBits "classList"
+                                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                             if existing <> int64 Js.Value.Tagged.jsUndefined
                                && existing <> int64 Js.Value.Tagged.jsNull
                                && existing <> 0L then existing
@@ -13980,22 +13850,22 @@ try {
                                 let toggleClass value = thisHandle > 0 && toggleClassByHandle thisHandle value
                                 let clBits = int64 (Js.Compile.BridgeClass.createObject 8)
                                 let getParts () = splitNonEmptySpaces (getClassName ())
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe clBits "add"
+                                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe clBits "add"
                                     (Js.Runtime.ObjectDef.defineMethodValue jit "DOMTokenList.add" (fun _ args ->
                                         for arg in args do
-                                            let token = Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 arg))
+                                            let token = Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 arg))
                                             addClass token
                                         int64 Js.Value.Tagged.jsUndefined)))
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe clBits "remove"
+                                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe clBits "remove"
                                     (Js.Runtime.ObjectDef.defineMethodValue jit "DOMTokenList.remove" (fun _ args ->
                                         for arg in args do
-                                            let token = Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 arg))
+                                            let token = Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 arg))
                                             removeClass token
                                         int64 Js.Value.Tagged.jsUndefined)))
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe clBits "toggle"
+                                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe clBits "toggle"
                                     (Js.Runtime.ObjectDef.defineMethodValue jit "DOMTokenList.toggle" (fun _ args ->
                                         let token =
-                                            if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
+                                            if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
                                             else ""
                                         let forceBits = if args.Length > 1 then args[1] else int64 Js.Value.Tagged.jsUndefined
                                         if forceBits = int64 Js.Value.Tagged.jsTrue then
@@ -14005,32 +13875,32 @@ try {
                                             removeClass token
                                             int64 Js.Value.Tagged.jsFalse
                                         else if toggleClass token then int64 Js.Value.Tagged.jsTrue else int64 Js.Value.Tagged.jsFalse)))
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe clBits "contains"
+                                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe clBits "contains"
                                     (Js.Runtime.ObjectDef.defineMethodValue jit "DOMTokenList.contains" (fun _ args ->
                                         let token =
-                                            if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
+                                            if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
                                             else ""
                                         if hasClass token then int64 Js.Value.Tagged.jsTrue else int64 Js.Value.Tagged.jsFalse)))
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe clBits "replace"
+                                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe clBits "replace"
                                     (Js.Runtime.ObjectDef.defineMethodValue jit "DOMTokenList.replace" (fun _ args ->
                                         let oldToken =
-                                            if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
+                                            if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
                                             else ""
                                         let newToken =
-                                            if args.Length > 1 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[1]))
+                                            if args.Length > 1 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[1]))
                                             else ""
                                         if hasClass oldToken then
                                             removeClass oldToken
                                             addClass newToken
                                             int64 Js.Value.Tagged.jsTrue
                                         else int64 Js.Value.Tagged.jsFalse)))
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe clBits "item"
+                                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe clBits "item"
                                     (Js.Runtime.ObjectDef.defineMethodValue jit "DOMTokenList.item" (fun _ args ->
                                         let idx = if args.Length > 0 then bitsToIntOrZero args[0] else 0
                                         let parts = getParts ()
                                         if idx >= 0 && idx < parts.Length then permanentStringBits parts[idx]
                                         else int64 Js.Value.Tagged.jsNull)))
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe clBits "forEach"
+                                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe clBits "forEach"
                                     (Js.Runtime.ObjectDef.defineMethodValue jit "DOMTokenList.forEach" (fun _ args ->
                                         let cbBits = if args.Length > 0 then args[0] else int64 Js.Value.Tagged.jsUndefined
                                         let thisArgBits = if args.Length > 1 then args[1] else int64 Js.Value.Tagged.jsUndefined
@@ -14039,7 +13909,7 @@ try {
                                             for idx = 0 to parts.Length - 1 do
                                                 ignore (Js.Runtime.ObjectDef.invokeMethod jit cbBits thisArgBits [| permanentStringBits parts[idx]; int64 (Js.Value.Tagged.mkSmi idx); clBits |])
                                         int64 Js.Value.Tagged.jsUndefined)))
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe clBits "entries"
+                                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe clBits "entries"
                                     (Js.Runtime.ObjectDef.defineMethodValue jit "DOMTokenList.entries" (fun _ _ ->
                                         let resultBits = createArrayBits ()
                                         let parts = getParts ()
@@ -14049,20 +13919,20 @@ try {
                                             arrayPushBits pairBits (permanentStringBits parts[idx])
                                             arrayPushBits resultBits pairBits
                                         resultBits)))
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe clBits "keys"
+                                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe clBits "keys"
                                     (Js.Runtime.ObjectDef.defineMethodValue jit "DOMTokenList.keys" (fun _ _ ->
                                         let resultBits = createArrayBits ()
                                         let parts = getParts ()
                                         for idx = 0 to parts.Length - 1 do
                                             arrayPushBits resultBits (int64 (Js.Value.Tagged.mkSmi idx))
                                         resultBits)))
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe clBits "values"
+                                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe clBits "values"
                                     (Js.Runtime.ObjectDef.defineMethodValue jit "DOMTokenList.values" (fun _ _ ->
                                         let resultBits = createArrayBits ()
                                         let parts = getParts ()
                                         for part in parts do arrayPushBits resultBits (permanentStringBits part)
                                         resultBits)))
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe clBits "toString"
+                                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe clBits "toString"
                                     (Js.Runtime.ObjectDef.defineMethodValue jit "DOMTokenList.toString" (fun _ _ -> permanentStringBits (getClassName ()))))
                                 defineAccessorWithSetter clBits "value"
                                     (makeGetter "DOMTokenList" "value" (fun _ _ -> permanentStringBits (getClassName ())))
@@ -14071,12 +13941,12 @@ try {
                                         let value =
                                             let jsValue = Js.Value.Tagged.JsValue.FromBits(int32 nextBits)
                                             if jsValue.IsNull || jsValue.IsUndefined then ""
-                                            else Js.Runtime.NetRuntime.valueToString jsValue
+                                            else Js.Runtime.LegacyManagedRuntime.valueToString jsValue
                                         setClassName value
                                         nextBits))
                                 defineAccessor clBits "length"
                                     (makeGetter "DOMTokenList" "length" (fun _ _ -> int64 (Js.Value.Tagged.mkSmi ((getParts ()).Length))))
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits "classList" clBits)
+                                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe hiddenBits "classList" clBits)
                                 clBits)
                     let datasetGetterBits =
                         makeGetter "Element" "dataset" (fun thisBits _args ->
@@ -14137,14 +14007,14 @@ try {
                             for name in namesList do
                                 let value = getAttributeByHandle handle name |> Option.defaultValue ""
                                 let attrBits = int64 (Js.Compile.BridgeClass.createObject 8)
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe attrBits "name" (permanentStringBits name))
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe attrBits "value" (permanentStringBits value))
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe attrBits "localName" (permanentStringBits name))
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe attrBits "specified" (int64 Js.Value.Tagged.jsTrue))
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe attrBits "nodeName" (permanentStringBits name))
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe attrBits "nodeValue" (permanentStringBits value))
+                                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe attrBits "name" (permanentStringBits name))
+                                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe attrBits "value" (permanentStringBits value))
+                                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe attrBits "localName" (permanentStringBits name))
+                                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe attrBits "specified" (int64 Js.Value.Tagged.jsTrue))
+                                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe attrBits "nodeName" (permanentStringBits name))
+                                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe attrBits "nodeValue" (permanentStringBits value))
                                 arrayPushBits attrsBits attrBits
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe attrsBits "getNamedItem"
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe attrsBits "getNamedItem"
                                 (Js.Runtime.ObjectDef.defineMethodValue jit "NamedNodeMap.getNamedItem" (fun _ args ->
                                     let needle = argStringOrDefault args 0 ""
                                     let len = getArrayLengthBits attrsBits
@@ -14152,16 +14022,16 @@ try {
                                     let mutable i = 0
                                     while i < len && result = int64 Js.Value.Tagged.jsNull do
                                         let attrBits = arrayItemBits attrsBits i
-                                        let nameBits = Js.Runtime.NetRuntime.getNamedProperty attrBits "name" |> normalizeBits
-                                        let curName = Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 nameBits))
+                                        let nameBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty attrBits "name" |> normalizeBits
+                                        let curName = Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 nameBits))
                                         if curName = needle then result <- attrBits
                                         i <- i + 1
                                     result)))
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe attrsBits "setNamedItem"
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe attrsBits "setNamedItem"
                                 (Js.Runtime.ObjectDef.defineMethodValue jit "NamedNodeMap.setNamedItem" (fun _ _ -> int64 Js.Value.Tagged.jsUndefined)))
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe attrsBits "removeNamedItem"
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe attrsBits "removeNamedItem"
                                 (Js.Runtime.ObjectDef.defineMethodValue jit "NamedNodeMap.removeNamedItem" (fun _ _ -> int64 Js.Value.Tagged.jsUndefined)))
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe attrsBits "item"
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe attrsBits "item"
                                 (Js.Runtime.ObjectDef.defineMethodValue jit "NamedNodeMap.item" (fun _ args ->
                                     let idx = argIntOrDefault args 0 -1
                                     if idx >= 0 && idx < getArrayLengthBits attrsBits then arrayItemBits attrsBits idx
@@ -14171,8 +14041,8 @@ try {
                         makeGetter "Element" "style" (fun thisBits _args ->
                             let hiddenBits = ensureHiddenObjectBitsLocal thisBits
                             let existing =
-                                Js.Runtime.NetRuntime.getNamedProperty hiddenBits "elementStyleObject"
-                                |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                Js.Runtime.LegacyManagedRuntime.getNamedProperty hiddenBits "elementStyleObject"
+                                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                             if existing <> int64 Js.Value.Tagged.jsUndefined
                                && existing <> int64 Js.Value.Tagged.jsNull
                                && existing <> 0L then existing
@@ -14197,24 +14067,24 @@ try {
                                 let setProperty name value =
                                     if thisHandle > 0 then ignore (setStyleByHandle thisHandle name value)
                                 let styleBits = int64 (Js.Compile.BridgeClass.createObject 8)
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe styleBits "setProperty"
+                                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe styleBits "setProperty"
                                     (Js.Runtime.ObjectDef.defineMethodValue jit "CSSStyleDeclaration.setProperty" (fun _ args ->
-                                        let name = if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0])) else ""
+                                        let name = if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0])) else ""
                                         let value =
                                             if args.Length > 1 then
                                                 let jsValue = Js.Value.Tagged.JsValue.FromBits(int32 args[1])
                                                 if jsValue.IsNull || jsValue.IsUndefined then ""
-                                                else Js.Runtime.NetRuntime.valueToString jsValue
+                                                else Js.Runtime.LegacyManagedRuntime.valueToString jsValue
                                             else ""
                                         setProperty name value
                                         int64 Js.Value.Tagged.jsUndefined)))
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe styleBits "getPropertyValue"
+                                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe styleBits "getPropertyValue"
                                     (Js.Runtime.ObjectDef.defineMethodValue jit "CSSStyleDeclaration.getPropertyValue" (fun _ args ->
-                                        let name = if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0])) else ""
+                                        let name = if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0])) else ""
                                         permanentStringBits (getPropertyValue name))))
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe styleBits "removeProperty"
+                                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe styleBits "removeProperty"
                                     (Js.Runtime.ObjectDef.defineMethodValue jit "CSSStyleDeclaration.removeProperty" (fun _ args ->
-                                        let name = if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0])) else ""
+                                        let name = if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0])) else ""
                                         let prev = getPropertyValue name
                                         setProperty name ""
                                         permanentStringBits prev)))
@@ -14225,12 +14095,12 @@ try {
                                         let value =
                                             let jsValue = Js.Value.Tagged.JsValue.FromBits(int32 nextBits)
                                             if jsValue.IsNull || jsValue.IsUndefined then ""
-                                            else Js.Runtime.NetRuntime.valueToString jsValue
+                                            else Js.Runtime.LegacyManagedRuntime.valueToString jsValue
                                         if thisHandle > 0 then ignore (setAttributeByHandle thisHandle "style" value)
                                         nextBits))
                                 let cssPropsBits =
-                                    Js.Runtime.NetRuntime.getGlobalProperty "cssPropsData"
-                                    |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                    Js.Runtime.LegacyManagedRuntime.getGlobalProperty "cssPropsData"
+                                    |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                 if cssPropsBits <> int64 Js.Value.Tagged.jsUndefined
                                    && cssPropsBits <> int64 Js.Value.Tagged.jsNull
                                    && cssPropsBits <> 0L then
@@ -14238,15 +14108,15 @@ try {
                                     for idx = 0 to len - 1 do
                                         let pairBits =
                                             Js.Runtime.Builtins.obj_get_by_val cssPropsBits (int64 (Js.Value.Tagged.mkSmi idx))
-                                            |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                            |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                         let camel =
                                             Js.Runtime.Builtins.obj_get_by_val pairBits (int64 (Js.Value.Tagged.mkSmi 0))
-                                            |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                                            |> fun bits -> Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 bits))
+                                            |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                                            |> fun bits -> Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 bits))
                                         let css =
                                             Js.Runtime.Builtins.obj_get_by_val pairBits (int64 (Js.Value.Tagged.mkSmi 1))
-                                            |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                                            |> fun bits -> Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 bits))
+                                            |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                                            |> fun bits -> Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 bits))
                                         defineAccessorWithSetter styleBits camel
                                             (makeGetter "CSSStyleDeclaration" camel (fun _ _ -> permanentStringBits (getPropertyValue css)))
                                             (Js.Runtime.ObjectDef.defineMethodValue jit ("CSSStyleDeclaration." + camel + "$set") (fun _ args ->
@@ -14254,10 +14124,10 @@ try {
                                                 let value =
                                                     let jsValue = Js.Value.Tagged.JsValue.FromBits(int32 nextBits)
                                                     if jsValue.IsNull || jsValue.IsUndefined then ""
-                                                    else Js.Runtime.NetRuntime.valueToString jsValue
+                                                    else Js.Runtime.LegacyManagedRuntime.valueToString jsValue
                                                 setProperty css value
                                                 nextBits))
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits "elementStyleObject" styleBits)
+                                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe hiddenBits "elementStyleObject" styleBits)
                                 styleBits)
                     let elementAccessors =
                         [
@@ -14285,13 +14155,13 @@ try {
                     defineAccessorWithSetter elementProtoBits "slot" slotGetterBits slotSetterBits
                     installMethod "Element" elementProtoBits "setAttribute" (fun thisBits args ->
                         let name =
-                            if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
+                            if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
                             else ""
                         let value =
                             if args.Length > 1 then
                                 let jsValue = Js.Value.Tagged.JsValue.FromBits(int32 args[1])
                                 if jsValue.IsNull || jsValue.IsUndefined then ""
-                                else Js.Runtime.NetRuntime.valueToString jsValue
+                                else Js.Runtime.LegacyManagedRuntime.valueToString jsValue
                             else ""
                         let handle = nodeHandleOf thisBits
                         let oldVal =
@@ -14303,7 +14173,7 @@ try {
                         int64 Js.Value.Tagged.jsUndefined)
                     installMethod "Element" elementProtoBits "getAttribute" (fun thisBits args ->
                         let name =
-                            if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
+                            if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
                             else ""
                         let handle = nodeHandleOf thisBits
                         match if handle > 0 then getAttributeByHandle handle name else None with
@@ -14311,12 +14181,12 @@ try {
                         | None -> int64 Js.Value.Tagged.jsNull)
                     installMethod "Element" elementProtoBits "hasAttribute" (fun thisBits args ->
                         let name =
-                            if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
+                            if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
                             else ""
                         jsBoolBits (attrBool (nodeHandleOf thisBits) name))
                     installMethod "Element" elementProtoBits "removeAttribute" (fun thisBits args ->
                         let name =
-                            if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
+                            if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
                             else ""
                         let handle = nodeHandleOf thisBits
                         let oldVal =
@@ -14336,7 +14206,7 @@ try {
                         resultBits)
                     installMethod "Element" elementProtoBits "toggleAttribute" (fun thisBits args ->
                         let name =
-                            if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
+                            if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
                             else ""
                         if args.Length > 1 then
                             let enabled = isTruthyBits args[1]
@@ -14350,16 +14220,16 @@ try {
                     installMethod "Element" elementProtoBits "matches" (fun thisBits args ->
                         let handle = nodeHandleOf thisBits
                         let selector =
-                            if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
+                            if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
                             else ""
                         if handle > 0 && matchesHandle handle selector then int64 Js.Value.Tagged.jsTrue
                         else int64 Js.Value.Tagged.jsFalse)
                     installMethod "Element" elementProtoBits "closest" (fun thisBits args ->
                         let selector =
-                            if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
+                            if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
                             else ""
                         let rec loop bits =
-                            let normalized = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+                            let normalized = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
                             if normalized = int64 Js.Value.Tagged.jsUndefined
                                || normalized = int64 Js.Value.Tagged.jsNull
                                || normalized = 0L then
@@ -14375,25 +14245,25 @@ try {
                     installMethod "Element" elementProtoBits "querySelector" (fun thisBits args ->
                         let handle = nodeHandleOf thisBits
                         let selector =
-                            if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
+                            if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
                             else ""
                         wrappedQuerySelector handle selector)
                     installMethod "Element" elementProtoBits "querySelectorAll" (fun thisBits args ->
                         let handle = nodeHandleOf thisBits
                         let selector =
-                            if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
+                            if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
                             else ""
                         wrappedQueryAllArray handle selector)
                     installMethod "Element" elementProtoBits "getElementsByClassName" (fun thisBits args ->
                         let handle = nodeHandleOf thisBits
                         let className =
-                            if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
+                            if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
                             else ""
                         wrappedQueryByClassArray handle className)
                     installMethod "Element" elementProtoBits "getElementsByTagName" (fun thisBits args ->
                         let handle = nodeHandleOf thisBits
                         let tagName =
-                            if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
+                            if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
                             else ""
                         wrappedQueryByTagArray handle tagName)
                     installMethod "Element" elementProtoBits "insertAdjacentElement" (fun thisBits args ->
@@ -14429,10 +14299,10 @@ try {
                         int64 Js.Value.Tagged.jsUndefined)
                     installMethod "Element" elementProtoBits "click" (fun thisBits _args ->
                         let initBits = int64 (Js.Compile.BridgeClass.createObject 8)
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe initBits "bubbles" (int64 Js.Value.Tagged.jsTrue))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe initBits "cancelable" (int64 Js.Value.Tagged.jsTrue))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe initBits "button" (int64 (Js.Value.Tagged.mkSmi 0)))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe initBits "buttons" (int64 (Js.Value.Tagged.mkSmi 1)))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe initBits "bubbles" (int64 Js.Value.Tagged.jsTrue))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe initBits "cancelable" (int64 Js.Value.Tagged.jsTrue))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe initBits "button" (int64 (Js.Value.Tagged.mkSmi 0)))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe initBits "buttons" (int64 (Js.Value.Tagged.mkSmi 1)))
                         let evBits = invokeGlobalFunction "MouseEvent" [| permanentStringBits "click"; initBits |]
                         invokeGlobalFunction "bridgeDispatchEvent" [| thisBits; evBits |])
                     installMethod "Element" elementProtoBits "scrollIntoView" (fun thisBits _args ->
@@ -14451,7 +14321,7 @@ try {
                             | Some b -> b.x, b.y, b.width, b.height
                             | None -> 0.0, 0.0, 0.0, 0.0
                         let set name value =
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe rectBits name (int64 ((Js.Value.Tagged.ofDouble value).Bits)))
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe rectBits name (int64 ((Js.Value.Tagged.ofDouble value).Bits)))
                         set "left" x
                         set "top" y
                         set "right" (x + w)
@@ -14471,24 +14341,24 @@ try {
                             if args.Length > 0 && args[0] <> int64 Js.Value.Tagged.jsUndefined && args[0] <> int64 Js.Value.Tagged.jsNull then
                                 let initBits = args[0]
                                 let modeBits =
-                                    Js.Runtime.NetRuntime.getNamedProperty initBits "mode"
-                                    |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                    Js.Runtime.LegacyManagedRuntime.getNamedProperty initBits "mode"
+                                    |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                 if modeBits <> int64 Js.Value.Tagged.jsUndefined && modeBits <> int64 Js.Value.Tagged.jsNull then
-                                    Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 modeBits))
+                                    Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 modeBits))
                                 else "open"
                             else "open"
                         let hostHandle = nodeHandleOf thisBits
                         let shadowHandle = if hostHandle > 0 then createShadowRootHandle hostHandle mode else 0
                         if shadowHandle <= 0 then
                             let fallbackBits = int64 (Js.Compile.BridgeClass.createObject 8)
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe fallbackBits "host" thisBits)
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe fallbackBits "mode" (permanentStringBits mode))
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe fallbackBits "innerHTML" (permanentStringBits ""))
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe fallbackBits "host" thisBits)
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe fallbackBits "mode" (permanentStringBits mode))
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe fallbackBits "innerHTML" (permanentStringBits ""))
                             fallbackBits
                         else
                             let shadowBits = wrapMaybeHandle shadowHandle
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe shadowBits "host" thisBits)
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe shadowBits "mode" (permanentStringBits mode))
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe shadowBits "host" thisBits)
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe shadowBits "mode" (permanentStringBits mode))
                             if mode = "open" then setHiddenNamedProperty thisBits "shadowRoot" shadowBits
                             shadowBits)
                 if htmlElementProtoBits <> int64 Js.Value.Tagged.jsUndefined
@@ -14522,7 +14392,7 @@ try {
                             let value =
                                 let jsValue = Js.Value.Tagged.JsValue.FromBits(int32 nextBits)
                                 if jsValue.IsNull || jsValue.IsUndefined then ""
-                                else Js.Runtime.NetRuntime.valueToString jsValue
+                                else Js.Runtime.LegacyManagedRuntime.valueToString jsValue
                             if handle > 0 then ignore (setAttributeByHandle handle name value)
                             nextBits)
                     let tabIndexGetterBits =
@@ -14540,7 +14410,7 @@ try {
                                 let jsValue = Js.Value.Tagged.JsValue.FromBits(int32 nextBits)
                                 if jsValue.IsNull || jsValue.IsUndefined then "-1"
                                 else
-                                    try string (int (float (Js.Runtime.NetRuntime.valueToString jsValue)))
+                                    try string (int (float (Js.Runtime.LegacyManagedRuntime.valueToString jsValue)))
                                     with _ -> "-1"
                             if handle > 0 then ignore (setAttributeByHandle handle "tabindex" value)
                             nextBits)
@@ -14590,33 +14460,33 @@ try {
                         let noopBits methodName =
                             Js.Runtime.ObjectDef.defineMethodValue jit methodName (fun _thisBits _args -> int64 Js.Value.Tagged.jsUndefined)
                         let resolvedBits =
-                            let promiseBits = Js.Runtime.NetRuntime.getGlobalProperty "Promise" |> normalizeBits
+                            let promiseBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Promise" |> normalizeBits
                             if promiseBits = int64 Js.Value.Tagged.jsUndefined || promiseBits = int64 Js.Value.Tagged.jsNull || promiseBits = 0L then
                                 int64 Js.Value.Tagged.jsUndefined
                             else
-                                let resolveBits = Js.Runtime.NetRuntime.getNamedProperty promiseBits "resolve" |> normalizeBits
+                                let resolveBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty promiseBits "resolve" |> normalizeBits
                                 if resolveBits = int64 Js.Value.Tagged.jsUndefined || resolveBits = int64 Js.Value.Tagged.jsNull || resolveBits = 0L then
                                     int64 Js.Value.Tagged.jsUndefined
                                 else
                                     Js.Runtime.ObjectDef.invokeMethod jit resolveBits promiseBits [| int64 Js.Value.Tagged.jsUndefined |]
                                     |> normalizeBits
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe animationBits "play" (noopBits "HTMLElement.animate$play"))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe animationBits "pause" (noopBits "HTMLElement.animate$pause"))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe animationBits "cancel" (noopBits "HTMLElement.animate$cancel"))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe animationBits "finish" (noopBits "HTMLElement.animate$finish"))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe animationBits "reverse" (noopBits "HTMLElement.animate$reverse"))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe animationBits "commitStyles" (noopBits "HTMLElement.animate$commitStyles"))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe animationBits "updatePlaybackRate" (noopBits "HTMLElement.animate$updatePlaybackRate"))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe animationBits "finished" resolvedBits)
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe animationBits "ready" resolvedBits)
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe animationBits "playState" (permanentStringBits "finished"))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe animationBits "play" (noopBits "HTMLElement.animate$play"))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe animationBits "pause" (noopBits "HTMLElement.animate$pause"))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe animationBits "cancel" (noopBits "HTMLElement.animate$cancel"))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe animationBits "finish" (noopBits "HTMLElement.animate$finish"))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe animationBits "reverse" (noopBits "HTMLElement.animate$reverse"))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe animationBits "commitStyles" (noopBits "HTMLElement.animate$commitStyles"))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe animationBits "updatePlaybackRate" (noopBits "HTMLElement.animate$updatePlaybackRate"))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe animationBits "finished" resolvedBits)
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe animationBits "ready" resolvedBits)
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe animationBits "playState" (permanentStringBits "finished"))
                         animationBits)
                     installMethod "HTMLElement" htmlElementProtoBits "focus" (fun thisBits _args ->
                         ignore (invokeGlobalFunction "documentActiveElementSet" [| thisBits |])
                         let initBits = int64 (Js.Compile.BridgeClass.createObject 4)
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe initBits "bubbles" (int64 Js.Value.Tagged.jsFalse))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe initBits "cancelable" (int64 Js.Value.Tagged.jsFalse))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe initBits "isTrusted" (int64 Js.Value.Tagged.jsFalse))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe initBits "bubbles" (int64 Js.Value.Tagged.jsFalse))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe initBits "cancelable" (int64 Js.Value.Tagged.jsFalse))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe initBits "isTrusted" (int64 Js.Value.Tagged.jsFalse))
                         let evBits = invokeGlobalFunction "Event" [| permanentStringBits "focus"; initBits |]
                         invokeGlobalFunction "bridgeDispatchEvent" [| thisBits; evBits |])
                     installMethod "HTMLElement" htmlElementProtoBits "blur" (fun thisBits _args ->
@@ -14626,9 +14496,9 @@ try {
                            && nodeHandleOf activeElement = nodeHandleOf thisBits then
                             ignore (invokeGlobalFunction "documentActiveElementSet" [| int64 Js.Value.Tagged.jsNull |])
                         let initBits = int64 (Js.Compile.BridgeClass.createObject 4)
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe initBits "bubbles" (int64 Js.Value.Tagged.jsFalse))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe initBits "cancelable" (int64 Js.Value.Tagged.jsFalse))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe initBits "isTrusted" (int64 Js.Value.Tagged.jsFalse))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe initBits "bubbles" (int64 Js.Value.Tagged.jsFalse))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe initBits "cancelable" (int64 Js.Value.Tagged.jsFalse))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe initBits "isTrusted" (int64 Js.Value.Tagged.jsFalse))
                         let evBits = invokeGlobalFunction "Event" [| permanentStringBits "blur"; initBits |]
                         invokeGlobalFunction "bridgeDispatchEvent" [| thisBits; evBits |])
                 let anchorProtoBits = ctorProtoBitsByName "HTMLAnchorElement"
@@ -15050,7 +14920,7 @@ try {
                             if args.Length > 0 then args[0] else int64 Js.Value.Tagged.jsUndefined))
                     defineAccessor optionProtoBits "index" (makeGetter "HTMLOptionElement" "index$get" (fun thisBits _args ->
                         let parentBits =
-                            Js.Runtime.NetRuntime.getNamedProperty thisBits "parentNode"
+                            Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "parentNode"
                             |> normalizeBits
                         if parentBits = int64 Js.Value.Tagged.jsNull || parentBits = int64 Js.Value.Tagged.jsUndefined then
                             int64 (Js.Value.Tagged.mkSmi 0)
@@ -15192,7 +15062,7 @@ try {
                         if existing <> int64 Js.Value.Tagged.jsNull then existing
                         else
                             let theadBits = invokeGlobalFunction "document.createElement" [| permanentStringBits "thead" |]
-                            let firstBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "firstChild" |> normalizeBits
+                            let firstBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "firstChild" |> normalizeBits
                             if firstBits <> int64 Js.Value.Tagged.jsNull && firstBits <> int64 Js.Value.Tagged.jsUndefined then
                                 ignore (invokeMethodOn thisBits "insertBefore" [| theadBits; firstBits |])
                             else
@@ -15214,7 +15084,7 @@ try {
                         if existing <> int64 Js.Value.Tagged.jsNull then existing
                         else
                             let captionBits = invokeGlobalFunction "document.createElement" [| permanentStringBits "caption" |]
-                            let firstBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "firstChild" |> normalizeBits
+                            let firstBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "firstChild" |> normalizeBits
                             if firstBits <> int64 Js.Value.Tagged.jsNull && firstBits <> int64 Js.Value.Tagged.jsUndefined then
                                 ignore (invokeMethodOn thisBits "insertBefore" [| captionBits; firstBits |])
                             else
@@ -15235,7 +15105,7 @@ try {
                             ignore (invokeMethodOn tbodyBits "appendChild" [| rowBits |])
                         else
                             let refBits = arrayItemBits rowsBits index
-                            let parentBits = Js.Runtime.NetRuntime.getNamedProperty refBits "parentNode" |> normalizeBits
+                            let parentBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty refBits "parentNode" |> normalizeBits
                             if parentBits <> int64 Js.Value.Tagged.jsNull && parentBits <> int64 Js.Value.Tagged.jsUndefined then
                                 ignore (invokeMethodOn parentBits "insertBefore" [| rowBits; refBits |])
                             else
@@ -15247,7 +15117,7 @@ try {
                         let rowsLen = getArrayLengthBits rowsBits
                         if index >= 0 && index < rowsLen then
                             let rowBits = arrayItemBits rowsBits index
-                            let parentBits = Js.Runtime.NetRuntime.getNamedProperty rowBits "parentNode" |> normalizeBits
+                            let parentBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty rowBits "parentNode" |> normalizeBits
                             if parentBits <> int64 Js.Value.Tagged.jsNull && parentBits <> int64 Js.Value.Tagged.jsUndefined then
                                 ignore (invokeMethodOn parentBits "removeChild" [| rowBits |])
                         int64 Js.Value.Tagged.jsUndefined)
@@ -15287,7 +15157,7 @@ try {
                     defineAccessor tableRowProtoBits "rowIndex"
                         (makeGetter "HTMLTableRowElement" "rowIndex$get" (fun thisBits _args ->
                             let parentBits =
-                                Js.Runtime.NetRuntime.getNamedProperty thisBits "parentNode"
+                                Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "parentNode"
                                 |> normalizeBits
                             if parentBits = int64 Js.Value.Tagged.jsNull || parentBits = int64 Js.Value.Tagged.jsUndefined then
                                 int64 (Js.Value.Tagged.mkSmi -1)
@@ -15295,7 +15165,7 @@ try {
                                 let tableBits =
                                     let parentTag = elementTagLower (nodeHandleOf parentBits)
                                     if parentTag = "thead" || parentTag = "tbody" || parentTag = "tfoot" then
-                                        Js.Runtime.NetRuntime.getNamedProperty parentBits "parentNode" |> normalizeBits
+                                        Js.Runtime.LegacyManagedRuntime.getNamedProperty parentBits "parentNode" |> normalizeBits
                                     else parentBits
                                 if tableBits = int64 Js.Value.Tagged.jsNull || tableBits = int64 Js.Value.Tagged.jsUndefined then
                                     int64 (Js.Value.Tagged.mkSmi -1)
@@ -15303,7 +15173,7 @@ try {
                     defineAccessor tableRowProtoBits "sectionRowIndex"
                         (makeGetter "HTMLTableRowElement" "sectionRowIndex$get" (fun thisBits _args ->
                             let sectionBits =
-                                Js.Runtime.NetRuntime.getNamedProperty thisBits "parentNode"
+                                Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "parentNode"
                                 |> normalizeBits
                             if sectionBits = int64 Js.Value.Tagged.jsNull || sectionBits = int64 Js.Value.Tagged.jsUndefined then
                                 int64 (Js.Value.Tagged.mkSmi -1)
@@ -15362,7 +15232,7 @@ try {
                     defineAccessor tableCellProtoBits "cellIndex"
                         (makeGetter "HTMLTableCellElement" "cellIndex$get" (fun thisBits _args ->
                             let rowBits =
-                                Js.Runtime.NetRuntime.getNamedProperty thisBits "parentNode"
+                                Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "parentNode"
                                 |> normalizeBits
                             if rowBits = int64 Js.Value.Tagged.jsNull || rowBits = int64 Js.Value.Tagged.jsUndefined then
                                 int64 (Js.Value.Tagged.mkSmi -1)
@@ -15424,20 +15294,20 @@ try {
                    && canvasProtoBits <> 0L then
                     installMethod "HTMLCanvasElement" canvasProtoBits "getContext" (fun thisBits args ->
                         let kind =
-                            if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
+                            if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
                             else ""
                         if kind = "2d" then
                             let hiddenBits = ensureHiddenObjectBitsLocal thisBits
                             let existing =
-                                Js.Runtime.NetRuntime.getNamedProperty hiddenBits "canvasCtx"
-                                |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                Js.Runtime.LegacyManagedRuntime.getNamedProperty hiddenBits "canvasCtx"
+                                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                             if existing <> int64 Js.Value.Tagged.jsUndefined && existing <> int64 Js.Value.Tagged.jsNull && existing <> 0L then existing
                             else
                                 let ctxBits =
                                     match currentHandleTable with
                                     | Some handles -> createCanvasContextForHandle jit handles (nodeHandleOf thisBits)
                                     | None -> int64 Js.Value.Tagged.jsNull
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe hiddenBits "canvasCtx" ctxBits)
+                                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe hiddenBits "canvasCtx" ctxBits)
                                 ctxBits
                         else int64 Js.Value.Tagged.jsNull)
                     installMethod "HTMLCanvasElement" canvasProtoBits "toDataURL" (fun _thisBits _args ->
@@ -15521,7 +15391,7 @@ try {
                    && mediaProtoBits <> int64 Js.Value.Tagged.jsNull
                    && mediaProtoBits <> 0L then
                     let mediaHostBits =
-                        Js.Runtime.NetRuntime.getGlobalProperty "bridgeMediaHost"
+                        Js.Runtime.LegacyManagedRuntime.getGlobalProperty "bridgeMediaHost"
                         |> normalizeBits
                     let invokeMediaHost methodName args =
                         if mediaHostBits = int64 Js.Value.Tagged.jsUndefined || mediaHostBits = int64 Js.Value.Tagged.jsNull || mediaHostBits = 0L then
@@ -15529,18 +15399,18 @@ try {
                         else
                             invokeMethodOn mediaHostBits methodName args
                     let promiseResolveBits valueBits =
-                        let promiseBits = Js.Runtime.NetRuntime.getGlobalProperty "Promise" |> normalizeBits
+                        let promiseBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Promise" |> normalizeBits
                         if promiseBits = int64 Js.Value.Tagged.jsUndefined || promiseBits = int64 Js.Value.Tagged.jsNull || promiseBits = 0L then
                             int64 Js.Value.Tagged.jsUndefined
                         else
-                            let resolveBits = Js.Runtime.NetRuntime.getNamedProperty promiseBits "resolve" |> normalizeBits
+                            let resolveBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty promiseBits "resolve" |> normalizeBits
                             if resolveBits = int64 Js.Value.Tagged.jsUndefined || resolveBits = int64 Js.Value.Tagged.jsNull || resolveBits = 0L then
                                 int64 Js.Value.Tagged.jsUndefined
                             else
                                 Js.Runtime.ObjectDef.invokeMethod jit resolveBits promiseBits [| valueBits |] |> normalizeBits
                     let dispatchMediaEvent thisBits eventName =
-                        let eventCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "Event" |> normalizeBits
-                        let dispatchBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "dispatchEvent" |> normalizeBits
+                        let eventCtorBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Event" |> normalizeBits
+                        let dispatchBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "dispatchEvent" |> normalizeBits
                         if eventCtorBits <> int64 Js.Value.Tagged.jsUndefined
                            && eventCtorBits <> int64 Js.Value.Tagged.jsNull
                            && eventCtorBits <> 0L
@@ -15558,36 +15428,47 @@ try {
                             let s =
                                 let jsValue = Js.Value.Tagged.JsValue.FromBits(int32 nextBits)
                                 if jsValue.IsNull || jsValue.IsUndefined then ""
-                                else Js.Runtime.NetRuntime.valueToString jsValue
+                                else Js.Runtime.LegacyManagedRuntime.valueToString jsValue
                             let handle = nodeHandleOf thisBits
                             if handle > 0 then ignore (setAttributeByHandle handle "src" s)
                             if s.StartsWith("blob:") then
                                 let urlObjBits =
-                                    let bits = Js.Runtime.NetRuntime.getGlobalProperty "URL" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                    let bits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "URL" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                     if bits <> int64 Js.Value.Tagged.jsUndefined && bits <> int64 Js.Value.Tagged.jsNull && bits <> 0L then bits
                                     else
-                                        let winBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                                        Js.Runtime.NetRuntime.getNamedProperty winBits "URL" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                        let winBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                                        Js.Runtime.LegacyManagedRuntime.getNamedProperty winBits "URL" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                 let urlHidden = getHiddenObjectBitsLocal urlObjBits
                                 let blobUrlsBits =
                                     if urlHidden <> int64 Js.Value.Tagged.jsUndefined && urlHidden <> int64 Js.Value.Tagged.jsNull && urlHidden <> 0L then
-                                        Js.Runtime.NetRuntime.getNamedProperty urlHidden "blobUrls" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                        Js.Runtime.LegacyManagedRuntime.getNamedProperty urlHidden "blobUrls" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                     else int64 Js.Value.Tagged.jsUndefined
                                 let objBits =
                                     if blobUrlsBits <> int64 Js.Value.Tagged.jsUndefined && blobUrlsBits <> int64 Js.Value.Tagged.jsNull && blobUrlsBits <> 0L then
-                                        Js.Runtime.NetRuntime.getNamedProperty blobUrlsBits s |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                        Js.Runtime.LegacyManagedRuntime.getNamedProperty blobUrlsBits s |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                     else int64 Js.Value.Tagged.jsUndefined
                                 let objHidden = getHiddenObjectBitsLocal objBits
                                 let isMse =
                                     if objHidden <> int64 Js.Value.Tagged.jsUndefined && objHidden <> int64 Js.Value.Tagged.jsNull && objHidden <> 0L then
-                                        Js.Runtime.NetRuntime.getNamedProperty objHidden "isMSE" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue = int64 Js.Value.Tagged.jsTrue
+                                        Js.Runtime.LegacyManagedRuntime.getNamedProperty objHidden "isMSE" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue = int64 Js.Value.Tagged.jsTrue
                                     else false
                                 if isMse then
                                     let mseIdBits = invokeMediaHost "mseOpen" [| int64 (Js.Value.Tagged.mkSmi handle) |]
-                                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe objHidden "mseId" mseIdBits)
-                                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe objHidden "mediaVideoEl" thisBits)
-                                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe objBits "readyState" (permanentStringBits "open"))
-                                    let onsourceopenBits = Js.Runtime.NetRuntime.getNamedProperty objHidden "onsourceopen" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe objHidden "mseId" mseIdBits)
+                                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe objHidden "mediaVideoEl" thisBits)
+                                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe objBits "readyState" (permanentStringBits "open"))
+                                    let sourceOpenBits = permanentStringBits "sourceopen"
+                                    let eventCtorBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Event" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                                    let dispatchBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty objBits "dispatchEvent" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                                    if eventCtorBits <> int64 Js.Value.Tagged.jsUndefined
+                                       && eventCtorBits <> int64 Js.Value.Tagged.jsNull
+                                       && eventCtorBits <> 0L
+                                       && dispatchBits <> int64 Js.Value.Tagged.jsUndefined
+                                       && dispatchBits <> int64 Js.Value.Tagged.jsNull
+                                       && dispatchBits <> 0L then
+                                        let evBits = Js.Runtime.ObjectDef.invokeMethod jit eventCtorBits (int64 Js.Value.Tagged.jsUndefined) [| sourceOpenBits |] |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                                        try ignore (Js.Runtime.ObjectDef.invokeMethod jit dispatchBits objBits [| evBits |]) with _ -> ()
+                                    let onsourceopenBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty objBits "onsourceopen" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                     if onsourceopenBits <> int64 Js.Value.Tagged.jsUndefined && onsourceopenBits <> int64 Js.Value.Tagged.jsNull && onsourceopenBits <> 0L then
                                         try ignore (Js.Runtime.ObjectDef.invokeMethod jit onsourceopenBits objBits [||]) with _ -> ()
                                 elif s <> "" then
@@ -15676,7 +15557,7 @@ try {
                        && mediaProtoBits <> 0L then
                         Js.Compile.BridgeClass.setProto (int32 videoProtoBits) (int32 mediaProtoBits)
                     let mediaHostBitsForVideo =
-                        Js.Runtime.NetRuntime.getGlobalProperty "bridgeMediaHost"
+                        Js.Runtime.LegacyManagedRuntime.getGlobalProperty "bridgeMediaHost"
                         |> normalizeBits
                     let invokeMediaHostForVideo methodName args =
                         if mediaHostBitsForVideo = int64 Js.Value.Tagged.jsUndefined || mediaHostBitsForVideo = int64 Js.Value.Tagged.jsNull || mediaHostBitsForVideo = 0L then
@@ -15684,19 +15565,19 @@ try {
                         else
                             invokeMethodOn mediaHostBitsForVideo methodName args
                     let resolveUndefinedForVideo () =
-                        let promiseBits = Js.Runtime.NetRuntime.getGlobalProperty "Promise" |> normalizeBits
+                        let promiseBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Promise" |> normalizeBits
                         if promiseBits = int64 Js.Value.Tagged.jsUndefined || promiseBits = int64 Js.Value.Tagged.jsNull || promiseBits = 0L then
                             int64 Js.Value.Tagged.jsUndefined
                         else
-                            let resolveBits = Js.Runtime.NetRuntime.getNamedProperty promiseBits "resolve" |> normalizeBits
+                            let resolveBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty promiseBits "resolve" |> normalizeBits
                             if resolveBits = int64 Js.Value.Tagged.jsUndefined || resolveBits = int64 Js.Value.Tagged.jsNull || resolveBits = 0L then
                                 int64 Js.Value.Tagged.jsUndefined
                             else
                                 Js.Runtime.ObjectDef.invokeMethod jit resolveBits promiseBits [| int64 Js.Value.Tagged.jsUndefined |]
                                 |> normalizeBits
                     let dispatchVideoEvent thisBits eventName =
-                        let eventCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "Event" |> normalizeBits
-                        let dispatchBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "dispatchEvent" |> normalizeBits
+                        let eventCtorBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Event" |> normalizeBits
+                        let dispatchBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "dispatchEvent" |> normalizeBits
                         if eventCtorBits <> int64 Js.Value.Tagged.jsUndefined
                            && eventCtorBits <> int64 Js.Value.Tagged.jsNull
                            && eventCtorBits <> 0L
@@ -15713,19 +15594,58 @@ try {
                             let handle = nodeHandleOf thisBits
                             let value = argStringOrDefault args 0 ""
                             setStringAttr thisBits "src" value
-                            if value <> "" && not (value.StartsWith("blob:", StringComparison.OrdinalIgnoreCase)) then
+                            if value.StartsWith("blob:", StringComparison.OrdinalIgnoreCase) then
+                                let urlObjBits =
+                                    let bits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "URL" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                                    if bits <> int64 Js.Value.Tagged.jsUndefined && bits <> int64 Js.Value.Tagged.jsNull && bits <> 0L then bits
+                                    else
+                                        let winBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                                        Js.Runtime.LegacyManagedRuntime.getNamedProperty winBits "URL" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                                let urlHidden = getHiddenObjectBitsLocal urlObjBits
+                                let blobUrlsBits =
+                                    if urlHidden <> int64 Js.Value.Tagged.jsUndefined && urlHidden <> int64 Js.Value.Tagged.jsNull && urlHidden <> 0L then
+                                        Js.Runtime.LegacyManagedRuntime.getNamedProperty urlHidden "blobUrls" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                                    else int64 Js.Value.Tagged.jsUndefined
+                                let objBits =
+                                    if blobUrlsBits <> int64 Js.Value.Tagged.jsUndefined && blobUrlsBits <> int64 Js.Value.Tagged.jsNull && blobUrlsBits <> 0L then
+                                        Js.Runtime.LegacyManagedRuntime.getNamedProperty blobUrlsBits value |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                                    else int64 Js.Value.Tagged.jsUndefined
+                                let objHidden = getHiddenObjectBitsLocal objBits
+                                let isMse =
+                                    if objHidden <> int64 Js.Value.Tagged.jsUndefined && objHidden <> int64 Js.Value.Tagged.jsNull && objHidden <> 0L then
+                                        Js.Runtime.LegacyManagedRuntime.getNamedProperty objHidden "isMSE" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue = int64 Js.Value.Tagged.jsTrue
+                                    else false
+                                if isMse then
+                                    let mseIdBits = invokeMediaHostForVideo "mseOpen" [| int64 (Js.Value.Tagged.mkSmi handle) |]
+                                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe objHidden "mseId" mseIdBits)
+                                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe objHidden "mediaVideoEl" thisBits)
+                                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe objBits "readyState" (permanentStringBits "open"))
+                                    let eventCtorBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Event" |> normalizeBits
+                                    let dispatchBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty objBits "dispatchEvent" |> normalizeBits
+                                    if eventCtorBits <> int64 Js.Value.Tagged.jsUndefined && eventCtorBits <> int64 Js.Value.Tagged.jsNull && eventCtorBits <> 0L
+                                       && dispatchBits <> int64 Js.Value.Tagged.jsUndefined && dispatchBits <> int64 Js.Value.Tagged.jsNull && dispatchBits <> 0L then
+                                        let evBits = Js.Runtime.ObjectDef.invokeMethod jit eventCtorBits (int64 Js.Value.Tagged.jsUndefined) [| permanentStringBits "sourceopen" |] |> normalizeBits
+                                        try ignore (Js.Runtime.ObjectDef.invokeMethod jit dispatchBits objBits [| evBits |]) with _ -> ()
+                                    let onsourceopenBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty objBits "onsourceopen" |> normalizeBits
+                                    if onsourceopenBits <> int64 Js.Value.Tagged.jsUndefined && onsourceopenBits <> int64 Js.Value.Tagged.jsNull && onsourceopenBits <> 0L then
+                                        try ignore (Js.Runtime.ObjectDef.invokeMethod jit onsourceopenBits objBits [||]) with _ -> ()
+                            elif value <> "" then
                                 ignore (invokeMediaHostForVideo "open" [| int64 (Js.Value.Tagged.mkSmi handle); permanentStringBits value |])
                             if value <> "" then dispatchVideoEvent thisBits "loadstart"
                             nextBits))
                     defineAccessorWithSetter videoProtoBits "currentTime"
-                        (makeGetter "HTMLVideoElement" "currentTime$get" (fun _thisBits _args -> int64 (Js.Value.Tagged.mkSmi 0)))
+                        (makeGetter "HTMLVideoElement" "currentTime$get" (fun thisBits _args ->
+                            invokeMediaHostForVideo "getCurrentTime" [| int64 (Js.Value.Tagged.mkSmi (nodeHandleOf thisBits)) |]))
                         (Js.Runtime.ObjectDef.defineMethodValue jit "HTMLVideoElement.currentTime$set" (fun _thisBits args -> if args.Length > 0 then args[0] else int64 Js.Value.Tagged.jsUndefined))
                     defineAccessor videoProtoBits "duration"
-                        (makeGetter "HTMLVideoElement" "duration$get" (fun _thisBits _args -> int64 ((Js.Value.Tagged.ofDouble Double.NaN).Bits)))
+                        (makeGetter "HTMLVideoElement" "duration$get" (fun thisBits _args ->
+                            invokeMediaHostForVideo "getDuration" [| int64 (Js.Value.Tagged.mkSmi (nodeHandleOf thisBits)) |]))
                     defineAccessor videoProtoBits "paused"
-                        (makeGetter "HTMLVideoElement" "paused$get" (fun _thisBits _args -> int64 Js.Value.Tagged.jsTrue))
+                        (makeGetter "HTMLVideoElement" "paused$get" (fun thisBits _args ->
+                            invokeMediaHostForVideo "getPaused" [| int64 (Js.Value.Tagged.mkSmi (nodeHandleOf thisBits)) |]))
                     defineAccessor videoProtoBits "readyState"
-                        (makeGetter "HTMLVideoElement" "readyState$get" (fun _thisBits _args -> int64 (Js.Value.Tagged.mkSmi 0)))
+                        (makeGetter "HTMLVideoElement" "readyState$get" (fun thisBits _args ->
+                            invokeMediaHostForVideo "getReadyState" [| int64 (Js.Value.Tagged.mkSmi (nodeHandleOf thisBits)) |]))
                     defineAccessor videoProtoBits "networkState"
                         (makeGetter "HTMLVideoElement" "networkState$get" (fun _thisBits _args -> int64 (Js.Value.Tagged.mkSmi 0)))
                     installMethod "HTMLVideoElement" videoProtoBits "play" (fun thisBits _args ->
@@ -15863,7 +15783,7 @@ try {
                             let value =
                                 let jsValue = Js.Value.Tagged.JsValue.FromBits(int32 nextBits)
                                 if jsValue.IsNull || jsValue.IsUndefined then ""
-                                else Js.Runtime.NetRuntime.valueToString jsValue
+                                else Js.Runtime.LegacyManagedRuntime.valueToString jsValue
                             let handle = nodeHandleOf thisBits
                             if handle > 0 then
                                 ignore (setAttributeByHandle handle "src" value)
@@ -15910,7 +15830,7 @@ try {
                             let value =
                                 let jsValue = Js.Value.Tagged.JsValue.FromBits(int32 nextBits)
                                 if jsValue.IsNull || jsValue.IsUndefined then ""
-                                else Js.Runtime.NetRuntime.valueToString jsValue
+                                else Js.Runtime.LegacyManagedRuntime.valueToString jsValue
                             let handle = nodeHandleOf thisBits
                             if handle > 0 then
                                 ignore (setTextContentByHandle handle value)
@@ -16013,28 +15933,29 @@ try {
                             let docFragProtoBits = ctorProtoBitsByName "DocumentFragment"
                             if docFragProtoBits <> int64 Js.Value.Tagged.jsUndefined && docFragProtoBits <> int64 Js.Value.Tagged.jsNull && docFragProtoBits <> 0L then
                                 Js.Compile.BridgeClass.setProto (int32 fragBits) (int32 docFragProtoBits)
-                            Js.Runtime.NetRuntime.setHiddenSlot fragBits Js.Runtime.NetRuntime.HiddenSlot.HostHandle (int64 (Js.Value.Tagged.mkSmi (nodeHandleOf thisBits)))
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe fragBits "nodeType" (int64 (Js.Value.Tagged.mkSmi 11)))
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe fragBits "addEventListener" (Js.Runtime.ObjectDef.defineMethodValueFromSource jit "(function(){})"))
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe fragBits "removeEventListener" (Js.Runtime.ObjectDef.defineMethodValueFromSource jit "(function(){})"))
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe fragBits "dispatchEvent" (Js.Runtime.ObjectDef.defineMethodValueFromSource jit "(function(){})"))
+                            Js.Runtime.LegacyManagedRuntime.setHiddenSlot fragBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HostHandle (int64 (Js.Value.Tagged.mkSmi (nodeHandleOf thisBits)))
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe fragBits "nodeType" (int64 (Js.Value.Tagged.mkSmi 11)))
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe fragBits "addEventListener" (Js.Runtime.ObjectDef.defineMethodValueFromSource jit "(function(){})"))
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe fragBits "removeEventListener" (Js.Runtime.ObjectDef.defineMethodValueFromSource jit "(function(){})"))
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe fragBits "dispatchEvent" (Js.Runtime.ObjectDef.defineMethodValueFromSource jit "(function(){})"))
                             let defineForwardingGetter name getter =
                                 let getterBits = Js.Runtime.ObjectDef.defineMethodValue jit ("HTMLTemplateElement.content." + name) (fun _ _ -> getter thisBits)
                                 defineAccessor fragBits name getterBits
-                            defineForwardingGetter "firstChild" (fun selfBits -> Js.Runtime.NetRuntime.getNamedProperty selfBits "firstChild" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue)
-                            defineForwardingGetter "lastChild" (fun selfBits -> Js.Runtime.NetRuntime.getNamedProperty selfBits "lastChild" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue)
-                            defineForwardingGetter "childNodes" (fun selfBits -> Js.Runtime.NetRuntime.getNamedProperty selfBits "childNodes" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue)
-                            defineForwardingGetter "children" (fun selfBits -> Js.Runtime.NetRuntime.getNamedProperty selfBits "children" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue)
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe fragBits "appendChild" (Js.Runtime.NetRuntime.getNamedProperty thisBits "appendChild" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue))
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe fragBits "removeChild" (Js.Runtime.NetRuntime.getNamedProperty thisBits "removeChild" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue))
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe fragBits "insertBefore" (Js.Runtime.NetRuntime.getNamedProperty thisBits "insertBefore" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue))
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe fragBits "replaceChild" (Js.Runtime.NetRuntime.getNamedProperty thisBits "replaceChild" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue))
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe fragBits "cloneNode" (Js.Runtime.NetRuntime.getNamedProperty thisBits "cloneNode" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue))
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe fragBits "querySelectorAll" (Js.Runtime.NetRuntime.getNamedProperty thisBits "querySelectorAll" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue))
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe fragBits "querySelector" (Js.Runtime.NetRuntime.getNamedProperty thisBits "querySelector" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue))
+                            defineForwardingGetter "firstChild" (fun selfBits -> Js.Runtime.LegacyManagedRuntime.getNamedProperty selfBits "firstChild" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue)
+                            defineForwardingGetter "lastChild" (fun selfBits -> Js.Runtime.LegacyManagedRuntime.getNamedProperty selfBits "lastChild" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue)
+                            defineForwardingGetter "childNodes" (fun selfBits -> Js.Runtime.LegacyManagedRuntime.getNamedProperty selfBits "childNodes" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue)
+                            defineForwardingGetter "children" (fun selfBits -> Js.Runtime.LegacyManagedRuntime.getNamedProperty selfBits "children" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue)
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe fragBits "appendChild" (Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "appendChild" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue))
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe fragBits "removeChild" (Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "removeChild" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue))
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe fragBits "insertBefore" (Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "insertBefore" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue))
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe fragBits "replaceChild" (Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "replaceChild" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue))
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe fragBits "cloneNode" (Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "cloneNode" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue))
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe fragBits "querySelectorAll" (Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "querySelectorAll" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue))
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe fragBits "querySelector" (Js.Runtime.LegacyManagedRuntime.getNamedProperty thisBits "querySelector" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue))
                             setHiddenNamedProperty thisBits "contentFrag" fragBits
                             fragBits))
-            installNodeElementRuntimeAccessors()
+            if not quoteLangFullBrowserDom then
+                installNodeElementRuntimeAccessors()
             let installDomPrototypeInheritance () =
                 let setProto child parent =
                     let childBits = tryGetPrototypeBits child
@@ -16046,14 +15967,14 @@ try {
                        && parentBits <> int64 Js.Value.Tagged.jsNull
                        && parentBits <> 0L then
                         Js.Compile.BridgeClass.setProto (int32 childBits) (int32 parentBits)
-                        let liveChildBits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue childBits
+                        let liveChildBits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue childBits
                         let childCtorBits =
-                            Js.Runtime.NetRuntime.getGlobalProperty child
-                            |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                            Js.Runtime.LegacyManagedRuntime.getGlobalProperty child
+                            |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                         if childCtorBits <> int64 Js.Value.Tagged.jsUndefined
                            && childCtorBits <> int64 Js.Value.Tagged.jsNull
                            && childCtorBits <> 0L then
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe childCtorBits "prototype" liveChildBits)
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe childCtorBits "prototype" liveChildBits)
                 setProto "Element" "Node"
                 setProto "HTMLElement" "Element"
                 setProto "Document" "Node"
@@ -16071,7 +15992,8 @@ try {
                     "HTMLUnknownElement"; "Image"
                 |]
                 |> Array.iter (fun ctor -> setProto ctor "HTMLElement")
-            installDomPrototypeInheritance()
+            if not quoteLangFullBrowserDom then
+                installDomPrototypeInheritance()
             let stripLegacyBridgeProtoSurface = """
 try {
   var deleteOwn = function(obj, names) {
@@ -16085,21 +16007,22 @@ try {
   };
 } catch (_bridge_proto_strip_err) {}
 """
-            Js.Program.runPageScript stripLegacyBridgeProtoSurface |> ignore
+            if not quoteLangFullBrowserDom then
+                Js.Program.runPageScript stripLegacyBridgeProtoSurface |> ignore
             let repairRuntimeSurface () =
                 try
-                    let symbolBits = Js.Runtime.NetRuntime.getGlobalProperty "Symbol"
+                    let symbolBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Symbol"
                     let symbolRaw = int32 symbolBits
                     let symbolForBits =
                         if Js.Value.Tagged.isHeap symbolRaw
                            && Js.Value.Tagged.readHeapTagVal symbolRaw = Js.Value.Tagged.HeapTag.Function then
-                            Js.Runtime.NetRuntime.getNamedProperty symbolBits "for"
+                            Js.Runtime.LegacyManagedRuntime.getNamedProperty symbolBits "for"
                         else
                             int64 Js.Value.Tagged.Tag.Undefined
                     let symbolIteratorBits =
                         if Js.Value.Tagged.isHeap symbolRaw
                            && Js.Value.Tagged.readHeapTagVal symbolRaw = Js.Value.Tagged.HeapTag.Function then
-                            Js.Runtime.NetRuntime.getNamedProperty symbolBits "iterator"
+                            Js.Runtime.LegacyManagedRuntime.getNamedProperty symbolBits "iterator"
                         else
                             int64 Js.Value.Tagged.Tag.Undefined
                     let symbolForRaw = int32 symbolForBits
@@ -16116,10 +16039,10 @@ try {
                         ignore (Js.Runtime.ObjectDef.installSymbolRuntime jit)
                 with _ -> ()
                 try
-                    let arrayBits = Js.Runtime.NetRuntime.getGlobalProperty "Array"
+                    let arrayBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Array"
                     let isArrayBits =
                         if arrayBits <> int64 Js.Value.Tagged.Tag.Undefined && arrayBits <> 0L then
-                            Js.Runtime.NetRuntime.getNamedProperty arrayBits "isArray"
+                            Js.Runtime.LegacyManagedRuntime.getNamedProperty arrayBits "isArray"
                         else
                             int64 Js.Value.Tagged.Tag.Undefined
                     let isArrayRaw = int32 isArrayBits
@@ -16130,115 +16053,23 @@ try {
                         let isArrayFn =
                             Js.Runtime.ObjectDef.defineMethodValueFromSource jit
                                 "(function(value) { return !!value && typeof value === 'object' && typeof value.length === 'number' && typeof value.push === 'function'; })"
-                        Js.Runtime.NetRuntime.setNamedProperty arrayBits "isArray" isArrayFn
+                        Js.Runtime.LegacyManagedRuntime.setNamedProperty arrayBits "isArray" isArrayFn
                 with _ -> ()
-            repairRuntimeSurface ()
-            let liveEventListeners = Dictionary<int64, ResizeArray<string * int * bool * bool * bool>>()
-            let normalizeLive bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
-            let usableLive bits =
-                let bits = normalizeLive bits
-                bits <> 0L && bits <> int64 Js.Value.Tagged.Tag.Undefined && bits <> int64 Js.Value.Tagged.Tag.Null
-            let boolLive bits = normalizeLive bits = int64 Js.Value.Tagged.Tag.True
-            let liveListenerList targetBits create =
-                let key = normalizeLive targetBits
-                match liveEventListeners.TryGetValue key with
-                | true, list -> Some list
-                | false, _ when create ->
-                    let list = ResizeArray<string * int * bool * bool * bool>()
-                    liveEventListeners[key] <- list
-                    Some list
-                | _ ->
-                    let moved =
-                        liveEventListeners
-                        |> Seq.tryFind (fun kv -> normalizeLive kv.Key = key)
-                    match moved with
-                    | Some kv ->
-                        liveEventListeners.Remove kv.Key |> ignore
-                        liveEventListeners[key] <- kv.Value
-                        Some kv.Value
-                    | None -> None
-            let liveEventAddBits =
-                Js.Runtime.ObjectDef.defineMethodValue jit "EventTarget.live.addEventListener" (fun thisBits args ->
-                    if args.Length >= 2 then
-                        let eventType = Js.Compile.Compile.domValueToString (normalizeLive args[0])
-                        let listenerBits = normalizeLive args[1]
-                        if (eventType = "readystatechange" || eventType = "DOMContentLoaded" || eventType = "load" || eventType = "script-load-dpj" || eventType = "message") && usableLive listenerBits then
-                            let capture, once, passive =
-                                if args.Length >= 3 && usableLive args[2] then
-                                    (Js.Runtime.NetRuntime.getNamedProperty args[2] "capture" |> boolLive,
-                                     Js.Runtime.NetRuntime.getNamedProperty args[2] "once" |> boolLive,
-                                     Js.Runtime.NetRuntime.getNamedProperty args[2] "passive" |> boolLive)
-                                else false, false, false
-                            match liveListenerList thisBits true with
-                            | Some list ->
-                                if not (list |> Seq.exists (fun (t, root, c, _, _) -> t = eventType && normalizeLive (Js.Runtime.NetRuntime.readPersistentRoot root) = listenerBits && c = capture)) then
-                                    let listenerRoot = Js.Runtime.NetRuntime.allocPersistentRoot listenerBits
-                                    list.Add((eventType, listenerRoot, capture, once, passive))
-                            | None -> ()
-                    int64 Js.Value.Tagged.Tag.Undefined)
-            let liveEventRemoveBits =
-                Js.Runtime.ObjectDef.defineMethodValue jit "EventTarget.live.removeEventListener" (fun thisBits args ->
-                    if args.Length >= 2 then
-                        let eventType = Js.Compile.Compile.domValueToString (normalizeLive args[0])
-                        let listenerBits = normalizeLive args[1]
-                        if eventType = "readystatechange" || eventType = "DOMContentLoaded" || eventType = "load" || eventType = "script-load-dpj" || eventType = "message" then
-                            let capture = if args.Length >= 3 && usableLive args[2] then Js.Runtime.NetRuntime.getNamedProperty args[2] "capture" |> boolLive else false
-                            match liveListenerList thisBits false with
-                            | Some list ->
-                                for i = list.Count - 1 downto 0 do
-                                    let t, root, c, _, _ = list[i]
-                                    if t = eventType && normalizeLive (Js.Runtime.NetRuntime.readPersistentRoot root) = listenerBits && c = capture then
-                                        Js.Runtime.NetRuntime.releasePersistentRoot root
-                                        list.RemoveAt i
-                            | None -> ()
-                    int64 Js.Value.Tagged.Tag.Undefined)
-            let liveEventDispatchBits =
-                Js.Runtime.ObjectDef.defineMethodValue jit "EventTarget.live.dispatchEvent" (fun thisBits args ->
-                    if args.Length = 0 || not (usableLive args[0]) then int64 Js.Value.Tagged.Tag.True else
-                    let evBits = normalizeLive args[0]
-                    let eventType = Js.Runtime.NetRuntime.getNamedProperty evBits "type" |> normalizeLive |> Js.Compile.Compile.domValueToString
-                    let dispatchTo targetBits phase =
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe evBits "currentTarget" (normalizeLive targetBits))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe evBits "eventPhase" (int64 (Js.Value.Tagged.mkSmi phase)))
-                        match liveListenerList targetBits false with
-                        | Some list ->
-                            let snapshot = list |> Seq.toArray
-                            for eventName, listenerRoot, _capture, once, _passive in snapshot do
-                                if eventName = eventType then
-                                    let listenerBits = normalizeLive (Js.Runtime.NetRuntime.readPersistentRoot listenerRoot)
-                                    if usableLive listenerBits then
-                                        try ignore (Js.Runtime.ObjectDef.invokeMethod jit listenerBits (normalizeLive targetBits) [| evBits |]) with _ -> ()
-                                    if once then
-                                        for i = list.Count - 1 downto 0 do
-                                            let t, root, _, _, _ = list[i]
-                                            if t = eventName && root = listenerRoot then
-                                                Js.Runtime.NetRuntime.releasePersistentRoot root
-                                                list.RemoveAt i
-                        | None -> ()
-                        let handlerBits = Js.Runtime.NetRuntime.getNamedProperty (normalizeLive targetBits) ("on" + eventType) |> normalizeLive
-                        if usableLive handlerBits then
-                            try ignore (Js.Runtime.ObjectDef.invokeMethod jit handlerBits (normalizeLive targetBits) [| evBits |]) with _ -> ()
-                    let targetBits = normalizeLive thisBits
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe evBits "target" targetBits)
-                    dispatchTo targetBits 2
-                    let bubbles = Js.Runtime.NetRuntime.getNamedProperty evBits "bubbles" |> boolLive
-                    let documentBits = Js.Runtime.NetRuntime.getGlobalProperty "document" |> normalizeLive
-                    if bubbles && targetBits = documentBits then
-                        let windowBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> normalizeLive
-                        if usableLive windowBits then dispatchTo windowBits 3
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe evBits "eventPhase" (int64 (Js.Value.Tagged.mkSmi 0)))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe evBits "currentTarget" (int64 Js.Value.Tagged.Tag.Null))
-                    if Js.Runtime.NetRuntime.getNamedProperty evBits "defaultPrevented" |> boolLive then int64 Js.Value.Tagged.Tag.False else int64 Js.Value.Tagged.Tag.True)
+            if not quoteLangFullBrowserDom then
+                repairRuntimeSurface ()
             try
                 let winBits =
-                    int64 (Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis))
-                    |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                    if quoteLangFullBrowserDom then
+                        int64 Js.Value.Tagged.Tag.Undefined
+                    else
+                        int64 (Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis))
+                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                 if winBits <> int64 Js.Value.Tagged.Tag.Undefined
                    && winBits <> int64 Js.Value.Tagged.Tag.Null
                    && winBits <> 0L then
                     let getWindowProperty name =
-                        Js.Runtime.NetRuntime.getNamedProperty winBits name
-                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        Js.Runtime.LegacyManagedRuntime.getNamedProperty winBits name
+                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     let docBits =
                         let windowDocBits =
                             getWindowProperty "document"
@@ -16246,20 +16077,20 @@ try {
                            && windowDocBits <> int64 Js.Value.Tagged.Tag.Null
                            && windowDocBits <> 0L then windowDocBits
                         else
-                            Js.Runtime.NetRuntime.getGlobalProperty "document" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                            Js.Runtime.LegacyManagedRuntime.getGlobalProperty "document" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     let syncWindowProp (name: string) =
                         let bits0 = getWindowProperty name
                         let traceBridgeSync =
                             System.Environment.GetEnvironmentVariable("JS_TRACE_BRIDGE_SYNC") = "1"
                         let isFunctionBits (bits: int64) =
-                            let bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+                            let bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
                             let raw = int32 bits
                             (Js.Value.Tagged.isHeap raw
                              && Js.Value.Tagged.readHeapTagVal raw = Js.Value.Tagged.HeapTag.Function)
                             || (try (Js.Value.Tagged.JsValue.FromBits(raw)).IsFunction with _ -> false)
                         let hasLiveCallable bits =
                             if isFunctionBits bits then
-                                let bits = Js.Runtime.NetRuntime.normalizeForwardedHeapValue bits
+                                let bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
                                 let raw = int32 bits
                                 try
                                     let absPtr = nativeint (Js.Value.Tagged.heapAbsolute raw)
@@ -16273,20 +16104,20 @@ try {
                             let fnBits =
                                 if ctorName = "Image" then
                                     Js.Runtime.ObjectDef.defineMethodValue jit ctorName (fun _this args ->
-                                        let docBits = Js.Runtime.NetRuntime.getGlobalProperty "document" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                                        let createElBits = Js.Runtime.NetRuntime.getNamedProperty docBits "createElement" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                        let docBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "document" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                                        let createElBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty docBits "createElement" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                         let imgBits =
                                             if isFunctionBits createElBits then
                                                 Js.Runtime.ObjectDef.invokeMethod jit createElBits docBits [| int64 (Js.Runtime.Heap.get().AllocPermanentStringValue("img").Bits) |]
-                                                |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                                |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                             else
                                                 int64 (Js.Compile.BridgeClass.createObject 4)
-                                        let widthBits = if args.Length > 0 then Js.Runtime.NetRuntime.normalizeForwardedHeapValue args.[0] else int64 Js.Value.Tagged.Tag.Undefined
-                                        let heightBits = if args.Length > 1 then Js.Runtime.NetRuntime.normalizeForwardedHeapValue args.[1] else int64 Js.Value.Tagged.Tag.Undefined
+                                        let widthBits = if args.Length > 0 then Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue args.[0] else int64 Js.Value.Tagged.Tag.Undefined
+                                        let heightBits = if args.Length > 1 then Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue args.[1] else int64 Js.Value.Tagged.Tag.Undefined
                                         if widthBits <> int64 Js.Value.Tagged.Tag.Undefined then
-                                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe imgBits "width" widthBits)
+                                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe imgBits "width" widthBits)
                                         if heightBits <> int64 Js.Value.Tagged.Tag.Undefined then
-                                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe imgBits "height" heightBits)
+                                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe imgBits "height" heightBits)
                                         imgBits)
                                 else
                                     Js.Runtime.ObjectDef.defineMethodValue jit ctorName (fun _this _args ->
@@ -16294,22 +16125,22 @@ try {
                             if protoBits <> int64 Js.Value.Tagged.Tag.Undefined then
                                 Js.Runtime.ObjectDef.defineProperty fnBits { Name = "prototype"; Value = protoBits; Flags = Js.Runtime.ObjectDef.PropertyFlags.method_ }
                                 Js.Runtime.ObjectDef.defineProperty protoBits { Name = "constructor"; Value = fnBits; Flags = Js.Runtime.ObjectDef.PropertyFlags.method_ }
-                            Js.Runtime.NetRuntime.setGlobal ctorName fnBits
-                            Js.Runtime.NetRuntime.setGlobalProperty ctorName fnBits
+                            Js.Runtime.LegacyManagedRuntime.setGlobal ctorName fnBits
+                            Js.Runtime.LegacyManagedRuntime.setGlobalProperty ctorName fnBits
                             Js.Compile.BridgeClass.syncAllocPtr()
                             fnBits
                         let bits =
                             if name = "Symbol" then
-                                let liveBits = Js.Runtime.NetRuntime.getGlobalProperty "Symbol"
+                                let liveBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Symbol"
                                 let hasCallableFor bits =
                                     if isFunctionBits bits then
-                                        let forBits = Js.Runtime.NetRuntime.getNamedProperty bits "for"
+                                        let forBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty bits "for"
                                         isFunctionBits forBits
                                     else
                                         false
                                 let hasIterator bits =
                                     if isFunctionBits bits then
-                                        let iteratorBits = Js.Runtime.NetRuntime.getNamedProperty bits "iterator" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                        let iteratorBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty bits "iterator" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                                         iteratorBits <> int64 Js.Value.Tagged.Tag.Undefined
                                         && iteratorBits <> int64 Js.Value.Tagged.Tag.Null
                                         && iteratorBits <> 0L
@@ -16322,16 +16153,16 @@ try {
                                 else
                                     bits0
                             elif name = "RegExp" then
-                                let liveBits = Js.Runtime.NetRuntime.getGlobalProperty "RegExp"
+                                let liveBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "RegExp"
                                 if hasLiveCallable liveBits && not (hasLiveCallable bits0) then
                                     liveBits
                                 else
                                     bits0
                             elif name = "Promise" then
-                                let liveBits = Js.Runtime.NetRuntime.getGlobalProperty "Promise"
+                                let liveBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Promise"
                                 let hasCallableResolve bits =
                                     if isFunctionBits bits then
-                                        let resolveBits = Js.Runtime.NetRuntime.getNamedProperty bits "resolve"
+                                        let resolveBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty bits "resolve"
                                         isFunctionBits resolveBits
                                     else
                                         false
@@ -16355,10 +16186,10 @@ try {
                                  || name = "HTMLSourceElement" || name = "HTMLIFrameElement" || name = "HTMLStyleElement"
                                  || name = "HTMLScriptElement" || name = "HTMLLinkElement" || name = "HTMLMetaElement" then
                                 let storedBits =
-                                    match Js.Runtime.NetRuntime.tryGetGlobal name with
+                                    match Js.Runtime.LegacyManagedRuntime.tryGetGlobal name with
                                     | Some stored -> stored
                                     | None -> int64 Js.Value.Tagged.Tag.Undefined
-                                let liveBits = Js.Runtime.NetRuntime.getGlobalProperty name
+                                let liveBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty name
                                 if traceBridgeSync && name = "HTMLElement" then
                                     eprintfn "[bridge-sync] %s bits0=%d bits0Fn=%b stored=%d storedFn=%b live=%d liveFn=%b"
                                         name bits0 (isFunctionBits bits0) storedBits (isFunctionBits storedBits) liveBits (isFunctionBits liveBits)
@@ -16381,47 +16212,19 @@ try {
                             || Js.Value.Tagged.isSmi raw
                             || Js.Value.Tagged.isHeap raw
                         if validBits && bits <> int64 Js.Value.Tagged.Tag.Undefined then
-                            Js.Runtime.NetRuntime.setGlobal name bits
-                            Js.Runtime.NetRuntime.setGlobalProperty name bits
-                    Js.Runtime.NetRuntime.setGlobal "window" winBits
-                    Js.Runtime.NetRuntime.setGlobalProperty "window" winBits
-                    Js.Runtime.NetRuntime.setGlobal "self" winBits
-                    Js.Runtime.NetRuntime.setGlobalProperty "self" winBits
+                            Js.Runtime.LegacyManagedRuntime.setGlobal name bits
+                            Js.Runtime.LegacyManagedRuntime.setGlobalProperty name bits
+                    Js.Runtime.LegacyManagedRuntime.setGlobal "window" winBits
+                    Js.Runtime.LegacyManagedRuntime.setGlobalProperty "window" winBits
+                    Js.Runtime.LegacyManagedRuntime.setGlobal "self" winBits
+                    Js.Runtime.LegacyManagedRuntime.setGlobalProperty "self" winBits
+                    Js.Runtime.Context.writeCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis) (int32 winBits)
+                    Js.Runtime.LegacyManagedRuntime.setGlobal "globalThis" winBits
+                    Js.Runtime.LegacyManagedRuntime.setGlobalProperty "globalThis" winBits
                     installWindowPlatformRuntimeSurface jit
                     if docBits <> int64 Js.Value.Tagged.Tag.Undefined then
-                        Js.Runtime.NetRuntime.setGlobal "document" docBits
-                        Js.Runtime.NetRuntime.setGlobalProperty "document" docBits
-                        let documentCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "Document" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                        let documentProtoBits =
-                            if documentCtorBits <> int64 Js.Value.Tagged.Tag.Undefined
-                               && documentCtorBits <> int64 Js.Value.Tagged.Tag.Null
-                               && documentCtorBits <> 0L then
-                                Js.Runtime.NetRuntime.getNamedProperty documentCtorBits "prototype" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                            else int64 Js.Value.Tagged.Tag.Undefined
-                        if documentProtoBits <> int64 Js.Value.Tagged.Tag.Undefined
-                           && documentProtoBits <> int64 Js.Value.Tagged.Tag.Null
-                           && documentProtoBits <> 0L then
-                            for name in [| "getElementById"; "querySelector"; "querySelectorAll"; "getElementsByClassName"; "getElementsByTagName"; "createElement"; "createElementNS"; "createTextNode"; "createComment"; "createDocumentFragment" |] do
-                                let methodBits = Js.Runtime.NetRuntime.getNamedProperty documentProtoBits name |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                                if methodBits <> int64 Js.Value.Tagged.Tag.Undefined then
-                                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe docBits name methodBits)
-                        // Reattach the source EventTarget methods to the restored host
-                        // document object. The prelude installs these on its temporary
-                        // document before the host document is synchronized back in.
-                        let eventTargetCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "EventTarget" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                        let eventTargetProtoBits =
-                            if eventTargetCtorBits <> int64 Js.Value.Tagged.Tag.Undefined
-                               && eventTargetCtorBits <> int64 Js.Value.Tagged.Tag.Null
-                               && eventTargetCtorBits <> 0L then
-                                Js.Runtime.NetRuntime.getNamedProperty eventTargetCtorBits "prototype" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                            else int64 Js.Value.Tagged.Tag.Undefined
-                        if eventTargetProtoBits <> int64 Js.Value.Tagged.Tag.Undefined
-                           && eventTargetProtoBits <> int64 Js.Value.Tagged.Tag.Null
-                           && eventTargetProtoBits <> 0L then
-                            for name in [| "addEventListener"; "removeEventListener"; "dispatchEvent" |] do
-                                let methodBits = Js.Runtime.NetRuntime.getNamedProperty eventTargetProtoBits name |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                                if methodBits <> int64 Js.Value.Tagged.Tag.Undefined then
-                                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe docBits name methodBits)
+                        Js.Runtime.LegacyManagedRuntime.setGlobal "document" docBits
+                        Js.Runtime.LegacyManagedRuntime.setGlobalProperty "document" docBits
                     syncWindowProp "Event"
                     syncWindowProp "CustomEvent"
                     syncWindowProp "FocusEvent"
@@ -16445,16 +16248,16 @@ try {
                     syncWindowProp "MediaQueryListEvent"
                     syncWindowProp "EventTarget"
                     syncWindowProp "Node"
-                    let nodeCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "Node"
+                    let nodeCtorBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Node"
                     let nodeCtorIsFunction =
                         try Js.Value.Tagged.JsValue.FromBits(int32 nodeCtorBits).IsFunction
                         with _ -> false
                     if nodeCtorIsFunction then
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe nodeCtorBits "ELEMENT_NODE" (int64 (Js.Value.Tagged.mkSmi 1)))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe nodeCtorBits "TEXT_NODE" (int64 (Js.Value.Tagged.mkSmi 3)))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe nodeCtorBits "COMMENT_NODE" (int64 (Js.Value.Tagged.mkSmi 8)))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe nodeCtorBits "DOCUMENT_NODE" (int64 (Js.Value.Tagged.mkSmi 9)))
-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe nodeCtorBits "DOCUMENT_FRAGMENT_NODE" (int64 (Js.Value.Tagged.mkSmi 11)))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe nodeCtorBits "ELEMENT_NODE" (int64 (Js.Value.Tagged.mkSmi 1)))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe nodeCtorBits "TEXT_NODE" (int64 (Js.Value.Tagged.mkSmi 3)))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe nodeCtorBits "COMMENT_NODE" (int64 (Js.Value.Tagged.mkSmi 8)))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe nodeCtorBits "DOCUMENT_NODE" (int64 (Js.Value.Tagged.mkSmi 9)))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe nodeCtorBits "DOCUMENT_FRAGMENT_NODE" (int64 (Js.Value.Tagged.mkSmi 11)))
                     syncWindowProp "Element"
                     syncWindowProp "HTMLElement"
                     syncWindowProp "HTMLUnknownElement"
@@ -16520,112 +16323,120 @@ try {
                     syncWindowProp "Float32Array"
                     syncWindowProp "Float64Array"
                     syncWindowProp "Uint8ClampedArray"
-                    let smi v = int64 (Js.Value.Tagged.mkSmi v)
-                    let nodeFilterBits = int64 (Js.Compile.BridgeClass.createObject 16)
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe nodeFilterBits "FILTER_ACCEPT" (smi 1))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe nodeFilterBits "FILTER_REJECT" (smi 2))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe nodeFilterBits "FILTER_SKIP" (smi 3))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe nodeFilterBits "SHOW_ALL" (smi -1))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe nodeFilterBits "SHOW_ELEMENT" (smi 0x1))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe nodeFilterBits "SHOW_ATTRIBUTE" (smi 0x2))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe nodeFilterBits "SHOW_TEXT" (smi 0x4))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe nodeFilterBits "SHOW_CDATA_SECTION" (smi 0x8))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe nodeFilterBits "SHOW_ENTITY_REFERENCE" (smi 0x10))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe nodeFilterBits "SHOW_ENTITY" (smi 0x20))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe nodeFilterBits "SHOW_PROCESSING_INSTRUCTION" (smi 0x40))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe nodeFilterBits "SHOW_COMMENT" (smi 0x80))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe nodeFilterBits "SHOW_DOCUMENT" (smi 0x100))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe nodeFilterBits "SHOW_DOCUMENT_TYPE" (smi 0x200))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe nodeFilterBits "SHOW_DOCUMENT_FRAGMENT" (smi 0x400))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe nodeFilterBits "SHOW_NOTATION" (smi 0x800))
-                    Js.Runtime.NetRuntime.setGlobal "NodeFilter" nodeFilterBits
-                    Js.Runtime.NetRuntime.setGlobalProperty "NodeFilter" nodeFilterBits
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe winBits "NodeFilter" nodeFilterBits)
-                    let navigatorBits = int64 (Js.Compile.BridgeClass.createObject 8)
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe navigatorBits "userAgent" (int64 (Js.Runtime.Heap.get().AllocPermanentStringValue("BrowserBridge/0.1").Bits)))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe navigatorBits "platform" (int64 (Js.Runtime.Heap.get().AllocPermanentStringValue("BridgeOS").Bits)))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe navigatorBits "language" (int64 (Js.Runtime.Heap.get().AllocPermanentStringValue("en-US").Bits)))
-                    let langsBits = Js.Runtime.ObjectDef.arrayValue [||] |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe langsBits "0" (int64 (Js.Runtime.Heap.get().AllocPermanentStringValue("en-US").Bits)))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe langsBits "1" (int64 (Js.Runtime.Heap.get().AllocPermanentStringValue("en").Bits)))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe langsBits "length" (smi 2))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe navigatorBits "languages" langsBits)
-                    Js.Runtime.NetRuntime.setGlobal "navigator" navigatorBits
-                    Js.Runtime.NetRuntime.setGlobalProperty "navigator" navigatorBits
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe winBits "navigator" navigatorBits)
+                    if not quoteLangFullBrowserDom then
+                        let smi v = int64 (Js.Value.Tagged.mkSmi v)
+                        let nodeFilterBits = int64 (Js.Compile.BridgeClass.createObject 16)
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe nodeFilterBits "FILTER_ACCEPT" (smi 1))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe nodeFilterBits "FILTER_REJECT" (smi 2))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe nodeFilterBits "FILTER_SKIP" (smi 3))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe nodeFilterBits "SHOW_ALL" (smi -1))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe nodeFilterBits "SHOW_ELEMENT" (smi 0x1))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe nodeFilterBits "SHOW_ATTRIBUTE" (smi 0x2))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe nodeFilterBits "SHOW_TEXT" (smi 0x4))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe nodeFilterBits "SHOW_CDATA_SECTION" (smi 0x8))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe nodeFilterBits "SHOW_ENTITY_REFERENCE" (smi 0x10))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe nodeFilterBits "SHOW_ENTITY" (smi 0x20))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe nodeFilterBits "SHOW_PROCESSING_INSTRUCTION" (smi 0x40))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe nodeFilterBits "SHOW_COMMENT" (smi 0x80))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe nodeFilterBits "SHOW_DOCUMENT" (smi 0x100))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe nodeFilterBits "SHOW_DOCUMENT_TYPE" (smi 0x200))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe nodeFilterBits "SHOW_DOCUMENT_FRAGMENT" (smi 0x400))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe nodeFilterBits "SHOW_NOTATION" (smi 0x800))
+                        Js.Runtime.LegacyManagedRuntime.setGlobal "NodeFilter" nodeFilterBits
+                        Js.Runtime.LegacyManagedRuntime.setGlobalProperty "NodeFilter" nodeFilterBits
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe winBits "NodeFilter" nodeFilterBits)
+                        let navigatorBits = int64 (Js.Compile.BridgeClass.createObject 8)
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe navigatorBits "userAgent" (int64 (Js.Runtime.Heap.get().AllocPermanentStringValue("BrowserBridge/0.1").Bits)))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe navigatorBits "platform" (int64 (Js.Runtime.Heap.get().AllocPermanentStringValue("BridgeOS").Bits)))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe navigatorBits "language" (int64 (Js.Runtime.Heap.get().AllocPermanentStringValue("en-US").Bits)))
+                        let langsBits = Js.Runtime.ObjectDef.arrayValue [||] |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe langsBits "0" (int64 (Js.Runtime.Heap.get().AllocPermanentStringValue("en-US").Bits)))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe langsBits "1" (int64 (Js.Runtime.Heap.get().AllocPermanentStringValue("en").Bits)))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe langsBits "length" (smi 2))
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe navigatorBits "languages" langsBits)
+                        Js.Runtime.LegacyManagedRuntime.setGlobal "navigator" navigatorBits
+                        Js.Runtime.LegacyManagedRuntime.setGlobalProperty "navigator" navigatorBits
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe winBits "navigator" navigatorBits)
             with _ -> ()
-            installNodeElementRuntimeAccessors()
-            installDomPrototypeInheritance()
+            if not quoteLangFullBrowserDom then
+                installNodeElementRuntimeAccessors()
+                installDomPrototypeInheritance()
             let syncWindowBrowserSurface () =
-                let winBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                let winBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                 if winBits <> int64 Js.Value.Tagged.jsUndefined
                    && winBits <> int64 Js.Value.Tagged.jsNull
                    && winBits <> 0L then
                     let copyFromWindow name =
-                        let bits = Js.Runtime.NetRuntime.getNamedProperty winBits name |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        let bits = Js.Runtime.LegacyManagedRuntime.getNamedProperty winBits name |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                         if bits <> int64 Js.Value.Tagged.jsUndefined
                            && bits <> int64 Js.Value.Tagged.jsNull
                            && bits <> 0L then
-                            Js.Runtime.NetRuntime.setGlobal name bits
-                            Js.Runtime.NetRuntime.setGlobalProperty name bits
-                    for name in [| "setTimeout"; "clearTimeout"; "setInterval"; "clearInterval"; "requestAnimationFrame"; "cancelAnimationFrame" |] do
-                        copyFromWindow name
+                            Js.Runtime.LegacyManagedRuntime.setGlobal name bits
+                            Js.Runtime.LegacyManagedRuntime.setGlobalProperty name bits
                     // Keep EventTarget methods on the JS/source implementation so
                     // lifecycle dispatch does not re-enter JIT through managed code.
-                    let eventTargetCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "EventTarget" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                    let eventTargetCtorBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "EventTarget" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     let eventTargetProtoBits =
                         if eventTargetCtorBits <> int64 Js.Value.Tagged.Tag.Undefined
                            && eventTargetCtorBits <> int64 Js.Value.Tagged.Tag.Null
                            && eventTargetCtorBits <> 0L then
-                            Js.Runtime.NetRuntime.getNamedProperty eventTargetCtorBits "prototype" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                            Js.Runtime.LegacyManagedRuntime.getNamedProperty eventTargetCtorBits "prototype" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                         else int64 Js.Value.Tagged.Tag.Undefined
                     if eventTargetProtoBits <> int64 Js.Value.Tagged.Tag.Undefined
                        && eventTargetProtoBits <> int64 Js.Value.Tagged.Tag.Null
                        && eventTargetProtoBits <> 0L then
                         for name in [| "addEventListener"; "removeEventListener"; "dispatchEvent" |] do
-                            let methodBits = Js.Runtime.NetRuntime.getNamedProperty eventTargetProtoBits name |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                            let methodBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty eventTargetProtoBits name |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                             if methodBits <> int64 Js.Value.Tagged.Tag.Undefined then
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe winBits name methodBits)
-                    for name in [| "setTimeout"; "clearTimeout"; "setInterval"; "clearInterval"; "requestAnimationFrame"; "cancelAnimationFrame"; "addEventListener"; "removeEventListener"; "dispatchEvent" |] do
+                                ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe winBits name methodBits)
+                    for name in [| "addEventListener"; "removeEventListener"; "dispatchEvent" |] do
                         copyFromWindow name
-                    Js.Program.runPageScript "var setTimeout = window.setTimeout; var clearTimeout = window.clearTimeout; var setInterval = window.setInterval; var clearInterval = window.clearInterval; var requestAnimationFrame = window.requestAnimationFrame; var cancelAnimationFrame = window.cancelAnimationFrame;" |> ignore
-            syncWindowBrowserSurface()
-            installObjectGetPrototypeOf (Js.Runtime.NetRuntime.getGlobalProperty "Object")
-            let liveGlobalThisBits =
-                int64 (Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis))
-                |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-            if liveGlobalThisBits <> int64 Js.Value.Tagged.jsUndefined
-               && liveGlobalThisBits <> int64 Js.Value.Tagged.jsNull
-               && liveGlobalThisBits <> 0L then
-                installObjectGetPrototypeOf (Js.Runtime.NetRuntime.getNamedProperty liveGlobalThisBits "Object")
-            installPageBootstrapApiSurfaces jit
-            if System.Environment.GetEnvironmentVariable("JS_TRACE_MSE") = "1" then
-                let winBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                let msBits = Js.Runtime.NetRuntime.getGlobalProperty "MediaSource" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+            if not quoteLangFullBrowserDom then
+                syncWindowBrowserSurface()
+            installTestReportRuntimeSurface jit
+            if not quoteLangFullBrowserDom then
+                installObjectGetPrototypeOf (Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Object")
+                let liveGlobalThisBits =
+                    int64 (Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis))
+                    |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                if liveGlobalThisBits <> int64 Js.Value.Tagged.jsUndefined
+                   && liveGlobalThisBits <> int64 Js.Value.Tagged.jsNull
+                   && liveGlobalThisBits <> 0L then
+                    installObjectGetPrototypeOf (Js.Runtime.LegacyManagedRuntime.getNamedProperty liveGlobalThisBits "Object")
+            // These surfaces are JIT-owned JS objects backed only by primitive
+            // builtins and shared-buffer handles.
+            installFetchAndXhrRuntimeSurface jit
+            installWebSocketRuntimeSurface jit
+            if not quoteLangFullBrowserDom then
+                installPageBootstrapApiSurfaces jit
+            if not quoteLangFullBrowserDom && System.Environment.GetEnvironmentVariable("JS_TRACE_MSE") = "1" then
+                let winBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                let msBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "MediaSource" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                 let winMsBits =
                     if winBits <> int64 Js.Value.Tagged.jsUndefined && winBits <> int64 Js.Value.Tagged.jsNull && winBits <> 0L then
-                        Js.Runtime.NetRuntime.getNamedProperty winBits "MediaSource" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        Js.Runtime.LegacyManagedRuntime.getNamedProperty winBits "MediaSource" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     else int64 Js.Value.Tagged.jsUndefined
-                let itsBits = Js.Runtime.NetRuntime.getNamedProperty msBits "isTypeSupported" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                let itsBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty msBits "isTypeSupported" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                 eprintfn "[mse-surface] after page install global=0x%X window=0x%X its=0x%X" (uint64 msBits) (uint64 winMsBits) (uint64 itsBits)
-            Js.Program.runPageScript "var MediaSource = window.MediaSource; var SourceBuffer = window.SourceBuffer;" |> ignore
-            if System.Environment.GetEnvironmentVariable("JS_TRACE_MSE") = "1" then
-                let msBits = Js.Runtime.NetRuntime.getGlobalProperty "MediaSource" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                let itsBits = Js.Runtime.NetRuntime.getNamedProperty msBits "isTypeSupported" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+            if not quoteLangFullBrowserDom then
+                Js.Program.runPageScript "var MediaSource = window.MediaSource; var SourceBuffer = window.SourceBuffer;" |> ignore
+            if not quoteLangFullBrowserDom && System.Environment.GetEnvironmentVariable("JS_TRACE_MSE") = "1" then
+                let msBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "MediaSource" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                let itsBits = Js.Runtime.LegacyManagedRuntime.getNamedProperty msBits "isTypeSupported" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                 let nameSymbol = Js.Runtime.NameSymbols.internName "isTypeSupported"
                 let nameBits = int64 (Js.Runtime.NameSymbols.stringBits nameSymbol)
                 let savedSymbol =
                     Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.CurrentNameSymbol)
                 Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.CurrentNameSymbol) (int64 nameSymbol)
                 let builtinItsBits =
-                    try Js.Compile.Compile.invokeObjGetByNameManaged jit msBits nameBits |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                    try Js.Compile.Compile.invokeObjGetByNameManaged jit msBits nameBits |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     finally Js.Runtime.Context.writeCtx64 (int Js.Runtime.Context.ContextOffsets.CurrentNameSymbol) savedSymbol
                 let companionBits =
                     let raw = int32 msBits
                     if Js.Value.Tagged.isHeap raw then
                         let ptr = nativeint (Js.Value.Tagged.heapAbsolute raw)
                         int64 (System.Runtime.InteropServices.Marshal.ReadInt32(ptr + 8n))
-                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     else int64 Js.Value.Tagged.jsUndefined
                 let companionShape =
                     let raw = int32 companionBits
@@ -16657,12 +16468,13 @@ try {
                             let compPtr = nativeint (Js.Value.Tagged.heapAbsolute rawCompanion)
                             System.Runtime.InteropServices.Marshal.ReadInt32(compPtr + nativeint (8 + slotIdx * 4))
                         eprintfn "[mse-surface] comp-desc[%d] hash=0x%X slot=0x%X nameStr=0x%X sym=%d value=0x%X" i (uint64 h) slot nameStrBits sym valueBits
-            installNativeRootEventTargetMethods "document" (Js.Runtime.NetRuntime.getGlobalProperty "document")
-            installNativeRootEventTargetMethods "window" (Js.Runtime.NetRuntime.getGlobalProperty "window")
-            let debugBrowser = browserDebugEnabled()
+            if not quoteLangFullBrowserDom then
+                installNativeRootEventTargetMethods "document" (Js.Runtime.LegacyManagedRuntime.getGlobalProperty "document")
+                installNativeRootEventTargetMethods "window" (Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window")
+            let debugBrowser = browserDebugEnabled() && not quoteLangFullBrowserDom
             if debugBrowser && not baselineV3 then
                 let postBridgeProbe =
-                    Js.Program.runPageScript """
+                    Js.Program.runPageScriptNoCoreGlobalSync """
 try {
   var w = typeof window !== "undefined" ? window : null;
   var d = typeof document !== "undefined" ? document : null;
@@ -16677,15 +16489,15 @@ try {
 """
                 let postBridgeProbeDesc =
                     if postBridgeProbe.IsUndefined then "undefined"
-                    elif postBridgeProbe.IsString then Js.Runtime.NetRuntime.valueToString postBridgeProbe
+                    elif postBridgeProbe.IsString then Js.Runtime.LegacyManagedRuntime.valueToString postBridgeProbe
                     else sprintf "bits=0x%X" (uint64 postBridgeProbe.Bits)
                 eprintfn "[post-bridge] %s" postBridgeProbeDesc
             let ensureHiddenObjectBits (targetBits: int64) =
-                let hiddenBits = Js.Runtime.NetRuntime.tryGetHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject
+                let hiddenBits = Js.Runtime.LegacyManagedRuntime.tryGetHiddenSlot targetBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject
                 if hiddenBits <> int64 Js.Value.Tagged.jsUndefined && hiddenBits <> 0L then hiddenBits
                 else
                     let createdBits = int64 (Js.Compile.BridgeClass.createObject 4)
-                    Js.Runtime.NetRuntime.setHiddenSlot targetBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject createdBits
+                    Js.Runtime.LegacyManagedRuntime.setHiddenSlot targetBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.HiddenObject createdBits
                     Js.Compile.BridgeClass.syncAllocPtr()
                     createdBits
             let parserScriptHandles =
@@ -16701,45 +16513,56 @@ try {
                 walk mutableRoot
                 acc.ToArray()
             let setBridgeCurrentScript (scriptRefOpt: (int * string * string) option) =
-                let scriptBits =
+                let currentScriptHandle =
                     match scriptRefOpt with
                     | Some (scriptIndex, scriptText, _scriptAttrs) when scriptIndex >= 0 && scriptIndex < parserScriptHandles.Length ->
-                        let handle =
-                            parserScriptHandles
-                            |> Array.tryFind (fun handle -> getTextContentByHandle handle = scriptText)
-                            |> Option.defaultValue parserScriptHandles[scriptIndex]
-                        tryWrapHostNodeBits handle
-                    | _ -> int64 Js.Value.Tagged.jsNull
-                let globalDocumentBits =
-                    Js.Runtime.NetRuntime.getGlobalProperty "document"
-                    |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                let storedDocumentBits =
-                    match Js.Runtime.NetRuntime.tryGetGlobal "document" with
-                    | Some bits -> bits |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                    | None -> int64 Js.Value.Tagged.jsUndefined
-                [ globalDocumentBits; storedDocumentBits ]
-                |> List.distinct
-                |> List.filter (fun bits ->
-                    bits <> int64 Js.Value.Tagged.jsUndefined
-                    && bits <> int64 Js.Value.Tagged.jsNull
-                    && bits <> 0L)
-                |> List.iter (fun documentBits ->
-                    Js.Runtime.NetRuntime.setHiddenSlot documentBits Js.Runtime.NetRuntime.HiddenSlot.DocumentCurrentScript scriptBits
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe documentBits "currentScript" scriptBits))
+                        parserScriptHandles
+                        |> Array.tryFind (fun handle -> getTextContentByHandle handle = scriptText)
+                        |> Option.defaultValue parserScriptHandles[scriptIndex]
+                    | _ -> 0
+                modernDomCurrentScriptHandle <- currentScriptHandle
+                let scriptBits =
+                    if quoteLangFullBrowserDom then int64 Js.Value.Tagged.jsNull
+                    elif currentScriptHandle > 0 then tryWrapHostNodeBits currentScriptHandle
+                    else int64 Js.Value.Tagged.jsNull
+                if not quoteLangFullBrowserDom then
+                    let globalDocumentBits =
+                        Js.Runtime.LegacyManagedRuntime.getGlobalProperty "document"
+                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                    let storedDocumentBits =
+                        match Js.Runtime.LegacyManagedRuntime.tryGetGlobal "document" with
+                        | Some bits -> bits |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                        | None -> int64 Js.Value.Tagged.jsUndefined
+                    [ globalDocumentBits; storedDocumentBits ]
+                    |> List.distinct
+                    |> List.filter (fun bits ->
+                        bits <> int64 Js.Value.Tagged.jsUndefined
+                        && bits <> int64 Js.Value.Tagged.jsNull
+                        && bits <> 0L)
+                    |> List.iter (fun documentBits ->
+                        Js.Runtime.LegacyManagedRuntime.setHiddenSlot documentBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.DocumentCurrentScript scriptBits
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe documentBits "currentScript" scriptBits))
             let setBridgeDocumentReadyState (state: string) =
-                let documentBits = Js.Runtime.NetRuntime.getGlobalProperty "document"
-                if documentBits <> int64 Js.Value.Tagged.jsUndefined && documentBits <> 0L then
-                    let stateBits = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(state).Bits)
-                    Js.Runtime.NetRuntime.setHiddenSlot documentBits Js.Runtime.NetRuntime.HiddenSlot.DocumentReadyState stateBits
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe documentBits "readyState" stateBits)
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe documentBits "scripts" (wrappedQueryByTagArray 0 "script"))
+                modernDomReadyState <-
+                    match state with
+                    | "loading" -> 0
+                    | "interactive" -> 1
+                    | "complete" -> 2
+                    | _ -> 0
+                if not quoteLangFullBrowserDom then
+                    let documentBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "document"
+                    if documentBits <> int64 Js.Value.Tagged.jsUndefined && documentBits <> 0L then
+                        let stateBits = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(state).Bits)
+                        Js.Runtime.LegacyManagedRuntime.setHiddenSlot documentBits Js.Runtime.LegacyManagedRuntime.HiddenSlot.DocumentReadyState stateBits
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe documentBits "readyState" stateBits)
+                        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe documentBits "scripts" (wrappedQueryByTagArray 0 "script"))
             let hydrateDocumentStructureSlots () =
                 let globalDocumentBits =
-                    Js.Runtime.NetRuntime.getGlobalProperty "document"
-                    |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                    Js.Runtime.LegacyManagedRuntime.getGlobalProperty "document"
+                    |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                 let storedDocumentBits =
-                    match Js.Runtime.NetRuntime.tryGetGlobal "document" with
-                    | Some bits -> bits |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                    match Js.Runtime.LegacyManagedRuntime.tryGetGlobal "document" with
+                    | Some bits -> bits |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     | None -> int64 Js.Value.Tagged.jsUndefined
                 let documentTargets =
                     [ globalDocumentBits; storedDocumentBits ]
@@ -16748,13 +16571,13 @@ try {
                         bits <> int64 Js.Value.Tagged.jsUndefined
                         && bits <> int64 Js.Value.Tagged.jsNull
                         && bits <> 0L)
-                let winBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                let winBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                 let windowDocumentBits =
                     if winBits <> int64 Js.Value.Tagged.jsUndefined
                        && winBits <> int64 Js.Value.Tagged.jsNull
                        && winBits <> 0L then
-                        Js.Runtime.NetRuntime.getNamedProperty winBits "document"
-                        |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                        Js.Runtime.LegacyManagedRuntime.getNamedProperty winBits "document"
+                        |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                     else int64 Js.Value.Tagged.jsUndefined
                 if globalDocumentBits <> int64 Js.Value.Tagged.jsUndefined
                    && globalDocumentBits <> int64 Js.Value.Tagged.jsNull
@@ -16762,9 +16585,9 @@ try {
                    && winBits <> int64 Js.Value.Tagged.jsUndefined
                    && winBits <> int64 Js.Value.Tagged.jsNull
                     && winBits <> 0L then
-                    Js.Runtime.NetRuntime.setGlobal "document" globalDocumentBits
-                    Js.Runtime.NetRuntime.setGlobalProperty "document" globalDocumentBits
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe winBits "document" globalDocumentBits)
+                    Js.Runtime.LegacyManagedRuntime.setGlobal "document" globalDocumentBits
+                    Js.Runtime.LegacyManagedRuntime.setGlobalProperty "document" globalDocumentBits
+                    ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe winBits "document" globalDocumentBits)
                 let documentTargets =
                     globalDocumentBits :: storedDocumentBits :: windowDocumentBits :: []
                     |> List.distinct
@@ -16790,55 +16613,14 @@ try {
                         let valueBits =
                             nodeOpt
                             |> wrappedNodeOption
-                            |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                        Js.Runtime.NetRuntime.setHiddenSlot documentBits slot valueBits
+                            |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+                        Js.Runtime.LegacyManagedRuntime.setHiddenSlot documentBits slot valueBits
                         if valueBits <> int64 Js.Value.Tagged.jsUndefined then
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe documentBits propName valueBits)
-                    loadSlot Js.Runtime.NetRuntime.HiddenSlot.DocumentElementNode "documentElement" "html"
-                    loadSlot Js.Runtime.NetRuntime.HiddenSlot.DocumentHeadNode "head" "head"
-                    loadSlot Js.Runtime.NetRuntime.HiddenSlot.DocumentBodyNode "body" "body"
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe documentBits "getElementById"
-                        (Js.Runtime.ObjectDef.defineMethodValue jit "Document.own.getElementById" (fun _ args ->
-                            let id = if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0])) else ""
-                            wrappedGetElementById id)))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe documentBits "querySelector"
-                        (Js.Runtime.ObjectDef.defineMethodValue jit "Document.own.querySelector" (fun _ args ->
-                            let selector = if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0])) else ""
-                            wrappedQuerySelector 0 selector)))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe documentBits "querySelectorAll"
-                        (Js.Runtime.ObjectDef.defineMethodValue jit "Document.own.querySelectorAll" (fun _ args ->
-                            let selector = if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0])) else ""
-                            wrappedQueryAllArray 0 selector)))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe documentBits "getElementsByClassName"
-                        (Js.Runtime.ObjectDef.defineMethodValue jit "Document.own.getElementsByClassName" (fun _ args ->
-                            let className = if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0])) else ""
-                            wrappedQueryByClassArray 0 className)))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe documentBits "getElementsByTagName"
-                        (Js.Runtime.ObjectDef.defineMethodValue jit "Document.own.getElementsByTagName" (fun _ args ->
-                            let tagName = if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0])) else ""
-                            wrappedQueryByTagArray 0 tagName)))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe documentBits "createElement"
-                        (Js.Runtime.ObjectDef.defineMethodValue jit "Document.own.createElement" (fun thisBits args ->
-                            let tagName = if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0])) else "div"
-                            wrappedCreateElement tagName)))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe documentBits "createElementNS"
-                        (Js.Runtime.ObjectDef.defineMethodValue jit "Document.own.createElementNS" (fun thisBits args ->
-                            let tagName =
-                                if args.Length > 1 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[1]))
-                                elif args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0]))
-                                else "div"
-                            wrappedCreateElement tagName)))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe documentBits "createTextNode"
-                        (Js.Runtime.ObjectDef.defineMethodValue jit "Document.own.createTextNode" (fun _ args ->
-                            let text = if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0])) else ""
-                            wrappedCreateTextNode text)))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe documentBits "createComment"
-                        (Js.Runtime.ObjectDef.defineMethodValue jit "Document.own.createComment" (fun _ args ->
-                            let text = if args.Length > 0 then Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 args[0])) else ""
-                            wrappedCreateComment text)))
-                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe documentBits "createDocumentFragment"
-                        (Js.Runtime.ObjectDef.defineMethodValue jit "Document.own.createDocumentFragment" (fun _ _ ->
-                            wrappedCreateDocumentFragment ())))
+                            ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe documentBits propName valueBits)
+                    loadSlot Js.Runtime.LegacyManagedRuntime.HiddenSlot.DocumentElementNode "documentElement" "html"
+                    loadSlot Js.Runtime.LegacyManagedRuntime.HiddenSlot.DocumentHeadNode "head" "head"
+                    loadSlot Js.Runtime.LegacyManagedRuntime.HiddenSlot.DocumentBodyNode "body" "body"
+                    ()
             setBridgeDocumentReadyState "loading"
             Js.IR.LowCodeGen.resetTypeErrorDiagnostics()
             let drainAsyncAfterEachScript =
@@ -16849,86 +16631,35 @@ try {
                 | dir ->
                     Directory.CreateDirectory(dir) |> ignore
                     Some dir
-            let traceScriptState = System.Environment.GetEnvironmentVariable("JS_BRIDGE_TRACE_SCRIPT_STATE") = "1"
-            let traceScriptStateIndex =
-                match System.Environment.GetEnvironmentVariable("JS_BRIDGE_TRACE_SCRIPT_STATE_INDEX") with
-                | null | "" -> None
-                | value ->
-                    match Int32.TryParse value with
-                    | true, parsed -> Some parsed
-                    | _ -> None
-            let ensureDocumentOwnMethods () =
-                let documentBits = Js.Runtime.NetRuntime.getGlobalProperty "document" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                let documentCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "Document" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                let winBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                let windowDocumentBits =
-                    if winBits <> int64 Js.Value.Tagged.Tag.Undefined
-                       && winBits <> int64 Js.Value.Tagged.Tag.Null
-                       && winBits <> 0L then
-                        Js.Runtime.NetRuntime.getNamedProperty winBits "document" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                    else int64 Js.Value.Tagged.Tag.Undefined
-                if documentBits <> int64 Js.Value.Tagged.Tag.Undefined
-                   && documentBits <> int64 Js.Value.Tagged.Tag.Null
-                   && documentBits <> 0L
-                   && documentCtorBits <> int64 Js.Value.Tagged.Tag.Undefined
-                   && documentCtorBits <> int64 Js.Value.Tagged.Tag.Null
-                   && documentCtorBits <> 0L then
-                    let documentProtoBits = Js.Runtime.NetRuntime.getNamedProperty documentCtorBits "prototype" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                    if documentProtoBits <> int64 Js.Value.Tagged.Tag.Undefined
-                       && documentProtoBits <> int64 Js.Value.Tagged.Tag.Null
-                       && documentProtoBits <> 0L then
-                        let targets =
-                            [ documentBits; windowDocumentBits ]
-                            |> List.distinct
-                            |> List.filter (fun bits ->
-                                bits <> int64 Js.Value.Tagged.Tag.Undefined
-                                && bits <> int64 Js.Value.Tagged.Tag.Null
-                                && bits <> 0L)
-                        for targetDocumentBits in targets do
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe targetDocumentBits "hidden" (int64 Js.Value.Tagged.jsFalse))
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe targetDocumentBits "visibilityState" (int64 (Js.Runtime.Heap.get().AllocPermanentStringValue("visible").Bits)))
-                            for name in [| "getElementById"; "querySelector"; "querySelectorAll"; "getElementsByClassName"; "getElementsByTagName"; "createElement"; "createElementNS"; "createTextNode"; "createComment"; "createDocumentFragment" |] do
-                                let methodBits = Js.Runtime.NetRuntime.getNamedProperty documentProtoBits name |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                                if methodBits <> int64 Js.Value.Tagged.Tag.Undefined then
-                                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe targetDocumentBits name methodBits)
-                            for name in [| "getElementById"; "querySelector"; "querySelectorAll"; "getElementsByClassName"; "getElementsByTagName"; "createElement"; "createTextNode"; "createComment"; "createDocumentFragment" |] do
-                                let methodBits = Js.Runtime.NetRuntime.getNamedProperty bridgeDocumentHostBits name |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                                if methodBits <> int64 Js.Value.Tagged.Tag.Undefined then
-                                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe targetDocumentBits name methodBits)
-                        if winBits <> int64 Js.Value.Tagged.Tag.Undefined
-                           && winBits <> int64 Js.Value.Tagged.Tag.Null
-                           && winBits <> 0L then
-                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe winBits "document" documentBits)
-                            let descBits = int64 (Js.Compile.BridgeClass.createObject 4)
-                            Js.Runtime.ObjectDef.defineProperty descBits { Name = "value"; Value = documentBits; Flags = Js.Runtime.ObjectDef.PropertyFlags.data }
-                            Js.Runtime.ObjectDef.defineProperty descBits { Name = "writable"; Value = int64 Js.Value.Tagged.jsTrue; Flags = Js.Runtime.ObjectDef.PropertyFlags.data }
-                            Js.Runtime.ObjectDef.defineProperty descBits { Name = "configurable"; Value = int64 Js.Value.Tagged.jsTrue; Flags = Js.Runtime.ObjectDef.PropertyFlags.data }
-                            let keyBits = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue("document").Bits)
-                            ignore (Js.Runtime.ObjectDef.applyDefinePropertyDirect winBits keyBits descBits)
-            hydrateDocumentStructureSlots()
-            ensureDocumentOwnMethods()
-            prewarmWrapperOwnDomMethods()
-            let installWindowEventFallback () =
-                try
-                    if pageUrl |> Option.exists (fun u -> not (String.IsNullOrEmpty u)) then
-                        let winBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                        if winBits <> int64 Js.Value.Tagged.jsUndefined
-                           && winBits <> int64 Js.Value.Tagged.jsNull
-                           && winBits <> 0L then
-                            let currentBits = Js.Runtime.NetRuntime.getNamedProperty winBits "addEventListener" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                            if currentBits = int64 Js.Value.Tagged.jsUndefined then
-                                let addBits = Js.Runtime.ObjectDef.defineMethodValueFromSource jit "(function(){})"
-                                ignore (Js.Runtime.NetRuntime.setNamedPropertySafe winBits "addEventListener" addBits)
-                with _ -> ()
+            if quoteLangFullBrowserDom then
+                let modernLocation = {
+                    Href = locHref
+                    Protocol = locProtocol
+                    Host = locHost
+                    Hostname = locHostname
+                    Port = locPort
+                    Pathname = locPathname
+                    Search = locSearch
+                    Hash = locHash
+                    Origin = locOrigin
+                }
+                installModernDomCore region handles mutableRoot modernLocation
+            else
+                hydrateDocumentStructureSlots()
+                installDocumentSurfaceFromJit()
+                prewarmWrapperOwnDomMethods()
+            reinstallBrowserNetworkQuoteLangGlobals jit
             for i, (script, isModule, sourceUrl, scriptAttrs) in scripts |> List.indexed do
                 try
                     setBridgeCurrentScript (Some (i, script, scriptAttrs))
                     Js.IR.LowCodeGen.resetTypeErrorDiagnostics()
                     let scriptToRun = script
-                    if ceNativeDefineBits = 0L then
+                    if not quoteLangFullBrowserDom && ceNativeDefineBits = 0L then
                         installCustomElementNativeMethods jit
-                    hydrateDocumentStructureSlots()
-                    ensureDocumentOwnMethods()
+                    if not quoteLangFullBrowserDom then
+                        hydrateDocumentStructureSlots()
+                        installDocumentSurfaceFromJit()
+                    reinstallBrowserNetworkQuoteLangGlobals jit
                     let result =
                         let sourceKind =
                             if isModule then "module" else "script"
@@ -16944,57 +16675,27 @@ try {
                             File.WriteAllText(Path.Combine(dir, sprintf "script-%02d.url" i), sourceSummary)
                         | None -> ()
                         let scriptRunStart = if traceBrowseTiming then System.Diagnostics.Stopwatch.GetTimestamp() else 0L
-                        let result =
+                        if quoteLangFullBrowserDom then
                             if isModule then
                                 let modules = Js.Compile.ModuleLoader.resolveModulesFromUrl sourceUrl script moduleFetcher
-                                Js.Program.runModuleGraph modules
+                                Js.Program.runModuleGraphForEffectsNoManagedRepair modules
                             else
-                                Js.Program.runPageScript scriptToRun
+                                Js.Program.runPageScriptForEffectsNoManagedRepair scriptToRun
+                        else
+                            if isModule then
+                                let modules = Js.Compile.ModuleLoader.resolveModulesFromUrl sourceUrl script moduleFetcher
+                                Js.Program.runModuleGraphNoCoreGlobalSync modules |> ignore
+                            else
+                                Js.Program.runPageScriptNoCoreGlobalSync scriptToRun |> ignore
                         if traceBrowseTiming then
                             let elapsedMs = (System.Diagnostics.Stopwatch.GetTimestamp() - scriptRunStart) * 1000L / System.Diagnostics.Stopwatch.Frequency
                             eprintfn "[browse-timing] applyInlineScripts.script#%d.run kind=%s elapsed=%dms" i sourceKind elapsedMs
-                        result
                     eprintfn "[run-script#%d] done" i
-                    if traceScriptState || traceScriptStateIndex = Some i then
-                        try
-                            let stateProbe = Js.Program.runPageScript """
-(function() {
-    __probeReached = "start";
-    __probeTypeDocument = typeof document;
-    __probeTypeWindow = typeof window;
-    __probeTypeYt = typeof yt;
-    __probeTypeWindowYt = typeof window.yt;
-    __probeTypeYtcfg = typeof ytcfg;
-    __probeTypeWindowYtcfg = typeof window.ytcfg;
-    __probeTypeWriteEmbed = typeof writeEmbed;
-    __probeTypeWindowWriteEmbed = typeof window.writeEmbed;
-    __probeTypeGetElementById = typeof document.getElementById;
-    var player = typeof document.getElementById === "function" ? document.getElementById("player") : null;
-    __probePlayer = player ? "yes" : "no";
-    __probePlayerChildren = player && player.childNodes ? "" + player.childNodes.length : "none";
-    __probeTypeGetElementsByTagName = typeof document.getElementsByTagName;
-    var videos = typeof document.getElementsByTagName === "function" ? document.getElementsByTagName("video") : [];
-    __probeVideos = videos && videos.length !== undefined ? "" + videos.length : "no-list";
-    __probeReady = document.readyState;
-    __probeReached = "done";
-    return 0;
-})()
-"""
-                            let readGlobal name =
-                                let bits =
-                                    Js.Runtime.NetRuntime.getGlobalProperty name
-                                    |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-                                sprintf "%s=%s" name (Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 bits)))
-                            let stateText =
-                                [ "__probeReached"; "__probeTypeDocument"; "__probeTypeWindow"; "__probeTypeYt"; "__probeTypeWindowYt"; "__probeTypeYtcfg"; "__probeTypeWindowYtcfg"; "__probeTypeWriteEmbed"; "__probeTypeWindowWriteEmbed"; "__probeTypeGetElementById"; "__probeTypeGetElementsByTagName"; "__probePlayer"; "__probePlayerChildren"; "__probeVideos"; "__probeReady" ]
-                                |> List.map readGlobal
-                                |> String.concat " "
-                            eprintfn "[script-state#%d] %s" i stateText
-                        with ex ->
-                            eprintfn "[script-state#%d] ERR:%s" i ex.Message
-                    if ceNativeDefineBits = 0L then
+                    if not quoteLangFullBrowserDom && ceNativeDefineBits = 0L then
                         installCustomElementNativeMethods jit
-                    hydrateDocumentStructureSlots()
+                    if not quoteLangFullBrowserDom then
+                        hydrateDocumentStructureSlots()
+                        installDocumentSurfaceFromJit()
                     let diagCount = if debugBrowser then Js.IR.LowCodeGen.typeErrorDiagCount else 0
                     let diagCountRaw = if debugBrowser then Js.IR.LowCodeGen.getTypeErrorDiagCountRaw() else 0L
                     let abortCount = if debugBrowser then Js.IR.LowCodeGen.typeErrorAbortCount else 0
@@ -17060,8 +16761,8 @@ try {
                                 |> List.truncate 20
                                 |> List.map fst
                                 |> String.concat ","
-                            let gtWindow = Js.Runtime.NetRuntime.getGlobalProperty "window"
-                            let gtDocument = Js.Runtime.NetRuntime.getGlobalProperty "document"
+                            let gtWindow = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window"
+                            let gtDocument = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "document"
                             eprintfn "[post-script#%d] global hdr=0x%08X tag=%d shape=0x%X propCount=%d shapeCount=%d props=%s window=%s document=%s" i header headerTag shapeId propCount shapeCount props (describeBits gtWindow) (describeBits gtDocument)
                         eprintfn "[post-script#%d] src module=%b url=%s" i isModule sourceUrl
                     // Look up the function/IC that caused the last TypeError
@@ -17140,21 +16841,29 @@ try {
                     let dispatchLifecycleScript targetExpr eventName bubbles cancelable =
                         let bubblesText = if bubbles then "true" else "false"
                         let cancelableText = if cancelable then "true" else "false"
-                        Js.Program.runPageScript (sprintf "%s.dispatchEvent(new Event('%s', { bubbles: %s, cancelable: %s }));" targetExpr eventName bubblesText cancelableText)
+                        Js.Program.runPageScriptNoCoreGlobalSync (sprintf "%s.dispatchEvent(new Event('%s', { bubbles: %s, cancelable: %s }));" targetExpr eventName bubblesText cancelableText)
                         |> ignore
                         performBridgeMicrotaskCheckpoint 1000
+                    let dispatchLifecyclePrimitive targetKind eventCode bubbles cancelable =
+                        dispatchLifecycleEventPrimitive targetKind eventCode bubbles cancelable
+                        performBridgeMicrotaskCheckpoint 1000
+                    let dispatchLifecycleEvent targetExpr targetKind eventName eventCode bubbles cancelable =
+                        if quoteLangFullBrowserDom then
+                            dispatchLifecyclePrimitive targetKind eventCode bubbles cancelable
+                        else
+                            dispatchLifecycleScript targetExpr eventName bubbles cancelable
                     let runLifecycleStep (label: string) (dispatch: unit -> unit) =
                         if traceLifecycle || baselineV3 then eprintfn "[bridge-lifecycle] step %s start" label
                         dispatch()
                         if traceLifecycle || baselineV3 then eprintfn "[bridge-lifecycle] step %s done" label
                     if traceLifecycle then eprintfn "[bridge-lifecycle] dispatch start"
-                    runLifecycleStep "script-load-dpj" (fun () -> dispatchLifecycleScript "window" "script-load-dpj" false false)
+                    runLifecycleStep "script-load-dpj" (fun () -> dispatchLifecycleEvent "window" 2 "script-load-dpj" 1 false false)
                     setBridgeDocumentReadyState "interactive"
-                    runLifecycleStep "interactive-ready" (fun () -> dispatchLifecycleScript "document" "readystatechange" false false)
-                    runLifecycleStep "domcontentloaded" (fun () -> dispatchLifecycleScript "document" "DOMContentLoaded" true false)
+                    runLifecycleStep "interactive-ready" (fun () -> dispatchLifecycleEvent "document" 1 "readystatechange" 2 false false)
+                    runLifecycleStep "domcontentloaded" (fun () -> dispatchLifecycleEvent "document" 1 "DOMContentLoaded" 3 true false)
                     setBridgeDocumentReadyState "complete"
-                    runLifecycleStep "complete-ready" (fun () -> dispatchLifecycleScript "document" "readystatechange" false false)
-                    runLifecycleStep "window-load" (fun () -> dispatchLifecycleScript "window" "load" false false)
+                    runLifecycleStep "complete-ready" (fun () -> dispatchLifecycleEvent "document" 1 "readystatechange" 2 false false)
+                    runLifecycleStep "window-load" (fun () -> dispatchLifecycleEvent "window" 2 "load" 4 false false)
                     if traceLifecycle then eprintfn "[bridge-lifecycle] dispatch done"
                 else
                     setBridgeDocumentReadyState "interactive"
@@ -17293,7 +17002,7 @@ let dispatchHostEventToJs
     let handle = bridge.Handles.GetOrAllocate(targetNode)
     try
         lastEventDefaultPrevented <- false
-        Browser.NativeBridge.sendCustomEvent bridge.Region 0 handle handle eventType "" |> ignore
+        Browser.NativeBridge.sendCustomEvent bridge.Region 0 handle handle bubbles cancelable eventType "" |> ignore
         runTick()
         Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore
         onMutated ()

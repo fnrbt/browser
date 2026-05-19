@@ -3,10 +3,89 @@
 module Browser.HttpFetch
 
 open System
+open System.Globalization
 open System.IO
 open System.Net.Http
 open System.Security.Cryptography
 open System.Text
+
+type AbstractHttpRequestMessage = {
+    Url: string
+    Method: string
+    Headers: (string * string) list
+    Body: string option
+}
+
+let private maxAbstractHttpMessageChars = 64 * 1024 * 1024
+let private maxAbstractHttpHeaderCount = 4096
+
+let private tryParseIntInvariant (text: string) : int option =
+    let mutable value = 0
+    if Int32.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, &value) then Some value else None
+
+let private readMessageLine (message: string) (index: byref<int>) : string option =
+    if index < 0 || index > message.Length then None
+    else
+        let newline = message.IndexOf('\n', index)
+        if newline < 0 then None
+        else
+            let line = message.Substring(index, newline - index)
+            index <- newline + 1
+            Some line
+
+let private readMessageField (message: string) (index: byref<int>) : string option =
+    match readMessageLine message &index with
+    | Some line ->
+        match tryParseIntInvariant line with
+        | Some length when length >= 0 && index + length <= message.Length ->
+            let value = message.Substring(index, length)
+            index <- index + length
+            Some value
+        | _ -> None
+    | None -> None
+
+let tryParseAbstractHttpRequestMessage (message: string) : AbstractHttpRequestMessage option =
+    if isNull message || message.Length > maxAbstractHttpMessageChars then None
+    else
+        let mutable index = 0
+        match readMessageLine message &index with
+        | Some "BRHTTP1" ->
+            match readMessageField message &index, readMessageField message &index, readMessageLine message &index with
+            | Some methodText, Some url, Some headerCountLine ->
+                match tryParseIntInvariant headerCountLine with
+                | Some headerCount when headerCount >= 0 && headerCount <= maxAbstractHttpHeaderCount ->
+                    let headers = ResizeArray<string * string>()
+                    let mutable ok = true
+                    for _ in 1 .. headerCount do
+                        if ok then
+                            match readMessageField message &index, readMessageField message &index with
+                            | Some name, Some value when not (String.IsNullOrWhiteSpace name) ->
+                                headers.Add(name, value)
+                            | _ -> ok <- false
+                    if ok then
+                        match readMessageLine message &index with
+                        | Some "-1" when index = message.Length ->
+                            Some {
+                                Url = url
+                                Method = if String.IsNullOrWhiteSpace methodText then "GET" else methodText
+                                Headers = headers |> Seq.toList
+                                Body = None
+                            }
+                        | Some bodyLengthLine ->
+                            match tryParseIntInvariant bodyLengthLine with
+                            | Some bodyLength when bodyLength >= 0 && index + bodyLength = message.Length ->
+                                Some {
+                                    Url = url
+                                    Method = if String.IsNullOrWhiteSpace methodText then "GET" else methodText
+                                    Headers = headers |> Seq.toList
+                                    Body = Some (message.Substring(index, bodyLength))
+                                }
+                            | _ -> None
+                        | None -> None
+                    else None
+                | _ -> None
+            | _ -> None
+        | _ -> None
 
 // =============================================================================
 // Cache entry metadata
@@ -429,8 +508,8 @@ let private isHttpUrl (url: string) =
     url.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
     || url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
 
-let private readStreamSegments (stream: Stream) : byte[] list =
-    let segments = ResizeArray<byte[]>()
+let private readStreamSegments (stream: Stream) : ArraySegment<byte> list =
+    let segments = ResizeArray<ArraySegment<byte>>()
     let bufferSize = 64 * 1024
     let mutable doneReading = false
     while not doneReading do
@@ -438,15 +517,11 @@ let private readStreamSegments (stream: Stream) : byte[] list =
         let read = stream.Read(buffer, 0, buffer.Length)
         if read <= 0 then
             doneReading <- true
-        elif read = buffer.Length then
-            segments.Add(buffer)
         else
-            let exact = Array.zeroCreate<byte> read
-            Buffer.BlockCopy(buffer, 0, exact, 0, read)
-            segments.Add(exact)
+            segments.Add(ArraySegment<byte>(buffer, 0, read))
     segments |> Seq.toList
 
-let private readFileSegments path : byte[] list =
+let private readFileSegments path : ArraySegment<byte> list =
     use stream = File.OpenRead(path)
     readStreamSegments stream
 
@@ -635,7 +710,7 @@ let fetchBytesWithOptions (url: string) (httpMethod: string) (headers: (string*s
         else Some response.Content.Headers.ContentType.MediaType
     (int response.StatusCode, bytes, contentType)
 
-let fetchByteSegmentsWithOptions (url: string) (httpMethod: string) (headers: (string*string) list) (body: string option) : int * byte[] list * string option =
+let fetchByteSegmentsWithOptions (url: string) (httpMethod: string) (headers: (string*string) list) (body: string option) : int * ArraySegment<byte> list * string option =
     if httpMethod.Equals("GET", StringComparison.OrdinalIgnoreCase) && List.isEmpty headers && body.IsNone && not (isHttpUrl url) then
         let path = toLocalPath url
         (200, readFileSegments path, None)
@@ -657,6 +732,13 @@ let fetchByteSegmentsWithOptions (url: string) (httpMethod: string) (headers: (s
             else Some response.Content.Headers.ContentType.MediaType
         use stream = response.Content.ReadAsStreamAsync().Result
         (int response.StatusCode, readStreamSegments stream, contentType)
+
+let fetchByteSegmentsWithAbstractMessage (message: string) : int * ArraySegment<byte> list * string option =
+    match tryParseAbstractHttpRequestMessage message with
+    | Some request when not (String.IsNullOrWhiteSpace request.Url) ->
+        fetchByteSegmentsWithOptions request.Url request.Method request.Headers request.Body
+    | _ ->
+        invalidArg "message" "Invalid abstract HTTP request message"
 
 /// Fetch URL with HTTP method, custom headers, and optional body.
 /// Returns (statusCode, responseBody). Does not use cache.
@@ -685,7 +767,7 @@ let fetchBytesWithContentType (url: string) : byte[] * string option =
     else
         (File.ReadAllBytes(toLocalPath url), None)
 
-let fetchByteSegmentsWithContentType (url: string) : byte[] list * string option =
+let fetchByteSegmentsWithContentType (url: string) : ArraySegment<byte> list * string option =
     if isHttpUrl url then
         let hash = hashUrl url
         let path = dataPath hash
@@ -696,7 +778,7 @@ let fetchByteSegmentsWithContentType (url: string) : byte[] list * string option
             (readFileSegments path, entry.ContentType)
         | _ ->
             let (bytes, contentType) = httpFetch url
-            ([ bytes ], contentType)
+            ([ ArraySegment<byte>(bytes) ], contentType)
     elif url.StartsWith("file://") then
         (readFileSegments (toLocalPath url), None)
     else

@@ -1,0 +1,251 @@
+# QuoteLang Runtime Transition Tracker
+
+## Invariants
+
+- [ ] Managed code never reads JIT heap memory.
+- [ ] Managed code never writes JIT heap memory.
+- [ ] Managed code never branches on JS value representation.
+- [ ] Managed code never implements JS runtime semantics.
+- [ ] Managed/JIT crossings use only primitives, handles, callbacks, ring-buffer messages, and immutable buffers.
+- [ ] Runtime implementation contains no JavaScript source snippets.
+- [ ] New QuoteLang code uses `gc` mode by default.
+- [ ] Raw pointer arithmetic/load/store is quarantined to `legacy-raw` migration code.
+
+## Live Boundary Burn-Down
+
+Use this section as the concrete work queue for removing managed boundary
+violations. The invariant is stricter than "strict tests pass": managed code
+must not inspect tagged values, JIT heap layout, object shapes, JS strings, or
+closure/function representation. Host/browser code may only cross through
+primitive values, opaque handles, ring-buffer messages, managed callbacks that
+do not receive JS values, and immutable/refcounted buffers.
+
+Audit commands:
+
+```sh
+rg -n "invokeFnApplyManaged|recordLegacyRawJsValueUse|recordLegacyManagedToJitUse|registerManagedCallbackSurface|LegacyRawJsValueCompatibility|LegacyManagedToJitCompatibility|defineMethodProperty jit|MethodV\\(" js app compiler engine -g'*.fs'
+rg -n "LegacyManagedRuntime\\.|JsValue\\.FromBits|Tagged\\.isHeap|Tagged\\.isSmi|objectPtrFromVal|heapAbsolute|Marshal\\.(Read|Write)" js app compiler engine -g'*.fs'
+```
+
+Current high-level counts from the audit are dominated by
+`app/src/BrowserDomBridge.fs` and `js/Runtime/ObjectDef.fs`. Treat those as the
+primary burn-down files; `Compile.fs` owns the compatibility machinery and
+should shrink as call sites disappear.
+
+- [x] **Adapter correctness blocker.**
+      Generic function/method adapters now use the strict raw-call pattern
+      without restoring `RSP` from the JIT-owned `R15`, and the hand-written
+      Object/Function/Array adapters have strict arity smoke coverage. The
+      `Reflect.get -> obj_get_by_val` conversion and bound-argument
+      `Function.prototype.bind` probe both pass strict mode. Also fixed the
+      x64 `leaRegSib` encoder so RBP/R13 SIB bases use the required disp0 form.
+- [ ] **`ObjectDef` managed method surface.**
+      Remaining managed callbacks include `Promise`, `Map`, `Set`, `WeakMap`, `WeakSet`,
+      console/performance/message channel, and several primitive/string/regex/
+      number helpers. Convert to QuoteLang/JIT builtins or JIT-owned queued
+      jobs; do not replace one managed wrapper with another.
+- [ ] **Managed-to-JIT re-entry.**
+      `Compile.invokeFnApplyManaged` remains the banned dispatch mechanism.
+      Current users include callback-heavy runtime behavior: Promise handlers,
+      Map/Set `forEach`, iterator fallbacks, MessageChannel dispatch, and
+      Promise unhandled-rejection dispatch. Replace with JIT calls through
+      `fn_apply` from JIT-owned runtime code or queued JIT jobs. Spread-call
+      lowering no longer uses the old managed `fnApplyNative` trampoline, and
+      that non-standard helper global has been removed.
+- [ ] **Browser DOM bridge legacy shims.**
+      `BrowserDomBridge.fs` still installs managed methods for custom
+      elements, IndexedDB, URLSearchParams, typed arrays/DataView, Blob/URL,
+      EventTarget, MediaSource, FormData, Date, and the legacy full-browser DOM
+      bootstrap. These must move to QuoteLang classes backed by primitive host
+      handles/buffers, with host queries exposed as primitive callbacks only.
+- [ ] **Raw JS value conversion helpers.**
+      `Compile.domValueTo*`, `domFloat`, `MethodFrame`, dynamic compile/import,
+      Baseline V3 OSR callbacks, and trace callbacks are still instrumented as
+      legacy raw crossings. Keep them failing under
+      `JS_MANAGED_BOUNDARY_STRICT=1`; shrink their reachable use.
+- [ ] **Legacy/reference quarantine.**
+      `js/Compile/reference/baseline-legacy/*`, baseline compatibility probes,
+      and tests may still decode tagged values. Mark as non-modern runtime or
+      remove from the product path before enforcing the invariant globally.
+
+Strict-mode verification gates:
+
+- [x] JSON parse/stringify modernized: no managed JSON semantics.
+- [x] Fetch/XHR/WebSocket network suite passes with `JS_MANAGED_BOUNDARY_STRICT=1`.
+- [x] Modern DOM core/network strict suites pass for the converted paths.
+- [x] `Array.isArray`, `Array.from`, `Array.of`, and `Array.prototype.push`
+      pass strict probes.
+- [x] `Array.prototype.forEach/map/filter/flatMap/reduce/reduceRight/find/
+      findIndex/findLast/findLastIndex/every/some/sort/concat/indexOf/
+      includes/join/fill/slice/reverse/flat/unshift/splice` are installed from
+      GC-mode QuoteLang (`Js.QuoteLang.ArrayRuntime`) using opaque `JsHeap`
+      calls; the raw `array_*` callback builtins and legacy callback prototype
+      registrations were removed. `unshift`, `splice`, and `concat` now read
+      the actual current call arguments through opaque `JsArgs` lowering
+      instead of fixed compatibility arities.
+- [x] `String.prototype.at/charAt/charCodeAt/codePointAt/substring/slice/
+      substr/indexOf/lastIndexOf/startsWith/endsWith/includes/toUpperCase/
+      toLowerCase/trim/trimStart/trimEnd/concat/repeat/padStart/padEnd` are
+      installed from GC-mode QuoteLang (`Js.QuoteLang.StringRuntime`) using
+      opaque `JsHeap` helpers. Baseline V4 direct named reads now use a
+      primitive property-hash lookup for the non-IC path, and default global
+      binding reads use the same hash path, so managed name-table heap strings
+      are not consulted for String runtime dispatch or ordinary global reads.
+- [x] Spread call/argument-array construction uses JIT-owned helpers:
+      JsIR lowering builds the temporary array with internal builtins,
+      `array_spread_append` is a QuoteLang/JIT builtin, and the old
+      JS-visible `arraySpreadNative` managed helper is removed.
+- [x] `Function.prototype.call` and `Function.prototype.bind` pass strict
+      adapter probes.
+- [x] `Reflect.ownKeys`, `Reflect.getPrototypeOf`, and `Reflect.get` pass
+      strict probes.
+- [x] `Reflect.has`, `Reflect.set`, `Reflect.deleteProperty`,
+      `Reflect.apply`, `Reflect.construct`, `Reflect.defineProperty`,
+      `Reflect.setPrototypeOf`, `Reflect.isExtensible`,
+      `Reflect.preventExtensions`, and Object freeze/seal/extensibility
+      statics use JIT builtins and pass a strict focused probe.
+- [ ] Full `ObjectDef` core prototype suite passes with strict mode.
+- [ ] Full DOM/browser bootstrap suite passes with strict mode.
+- [ ] Strict boundary mode can become default for runtime tests.
+
+## Design Work
+
+- [x] Record the separation rule and ownership model.
+- [x] Keep the existing class/prototype descriptor shape as a scaffold.
+- [x] Define the safe direction for class/prototype realization.
+- [x] Restore the Baseline V4 GC frame contract: explicit tagged local roots,
+      raw/intermediate slots not walked.
+- [x] Align native IC arena GC invalidation with the allocator slot stride.
+- [x] Add explicit QuoteLang builtin mode annotations: `RuntimeGc` and
+      `LowLevelNoGc`.
+- [x] Make CPS registered-builtin call safepoints annotation-driven:
+      `RuntimeGc`/legacy calls publish roots, `LowLevelNoGc` calls do not.
+- [ ] Convert legacy raw builtins onto one of the two annotated modes.
+- [x] Pick JSON as the first GC QuoteLang experiment.
+- [x] Add initial opaque `JsHeap.Value`/`Name`, `JsObjectDef`, and `JsClass` handles.
+- [x] Add an opaque current-call `JsArgs` API for QuoteLang stdlib methods
+      that need exact rest-argument behavior without managed wrappers.
+- [x] Add QuoteLang shape-aware property/global publication helpers using `Name` handles.
+- [x] Add JIT-owned default object allocation and own-data property materialization primitives for QuoteLang/JSON.
+- [x] Add opaque QuoteLang heap helpers for value kind, string access, array access, enumerable keys, and own-key value lookup.
+- [ ] Define the final opaque `Js.Val`/`Js.Args`/`Js.Class` QuoteLang API.
+- [ ] Define branded object/internal-slot handles.
+- [x] Define initial immutable linked-buffer QuoteLang access APIs.
+- [x] Define primitive-only host fetch request emission APIs.
+- [ ] Replace per-code-unit host fetch emission with ring-buffer records and shared request-body buffers.
+- [ ] Define a source-snippet ban and CI/audit rule for runtime files.
+
+## JSON Lane
+
+- [x] Add a QuoteLang-owned JSON AST experiment.
+- [x] Add GC-mode lowering probes for JSON DUs/records.
+- [x] Model JSON input as primitive buffer handles plus byte access markers.
+- [ ] Implement shared-buffer byte/slice builtins on the JIT side.
+- [ ] Add recursive JSON scanner/parser in QuoteLang GC mode.
+- [ ] Preserve JSON strings/numbers as immutable-buffer slices.
+- [ ] Add QuoteLang materializer from JSON AST to opaque JS values.
+- [x] Replace managed `JSON.parse` in `ObjectDef`.
+- [x] Replace managed `JSON.stringify` in `ObjectDef`.
+- [x] Move `JSON.stringify` off inline tag/shape/array/string decoding and onto JIT-side semantic helpers.
+- [x] Remove managed FuncTable-index handoff from JSON object installation;
+      JSON methods are QuoteLang-created function objects.
+- [x] Remove the QuoteLang `functionFromIndex` marker from the runtime DSL.
+- [x] Delete `System.Text.Json` runtime dependency from JS runtime.
+
+## Stdlib Lane
+
+- [x] Establish GC-mode QuoteLang as the stdlib authoring layer: runtime code
+      should look like JS semantics written in F# over `JsHeap.Value`, not raw
+      tag/layout manipulation.
+- [x] Move Array callback methods, sort, and concat to a piped
+      `JsObjectDef` installation over `Array.prototype`.
+- [x] Move `Array.prototype.indexOf/includes/join/fill/slice/reverse/flat/
+      unshift/splice` into the same GC-mode QuoteLang installation.
+- [x] Add a proper opaque `JsArgs`/rest-argument API so vararg-exact methods
+      (`unshift`, `splice`, `concat`) do not have fixed compatibility arities.
+- [x] Move practical `String.prototype` methods into GC-mode QuoteLang over
+      opaque `JsHeap` string helpers, and fix Baseline V4 direct named reads so
+      string literal method calls and default global binding reads do not depend
+      on managed-owned name strings.
+- [x] Remove the opt-in `JS_OBJECTDEF_ERGONOMIC`/`JS_OBJECTDEF_NATIVE`
+      prototype experiments that installed managed/raw test methods such as
+      `pushNative2` and `pushNativeQ` onto Object/Array prototypes.
+- [ ] Decide whether public `push/pop/shift` stay raw low-level array
+      primitives or get QuoteLang stdlib wrappers over lower-level intrinsics.
+- [ ] Extract common QuoteLang stdlib helpers for truthiness, length coercion,
+      callback invocation, and array-like iteration.
+
+## Network Lane
+
+- [x] Fetch completion delivers primitive status/header/body handles only.
+- [x] Response construction and promise settlement happen in QuoteLang/JIT code.
+- [x] Response body reads consume immutable linked buffers without managed JS value access.
+- [x] Add GC-mode QuoteLang `Response` materialization experiment over immutable buffer-chain handles.
+- [x] Add GC-mode lowering smoke for host fetch request primitives.
+- [x] Install QuoteLang `Response` construction on the fetch completion path.
+- [ ] Move fetch/XHR request bodies from per-code-unit callbacks to shared/linked buffers.
+- [x] WebSocket events deliver primitive socket/message handles only.
+- [x] WebSocket JS events/callbacks are constructed and dispatched in QuoteLang/JIT code.
+- [x] Managed networking never receives JS closures, objects, or value bits.
+- [x] Strict network suite covers fetch, XHR, and WebSocket under
+      `JS_MANAGED_BOUNDARY_STRICT=1`.
+
+## DOM Lane
+
+- [x] Add GC-mode QuoteLang DOM object/event surface backed by primitive host node handles.
+- [x] Keep DOM mutation/query IPC on primitive handles, text slots, ring-buffer messages, and immutable buffer-chain handles.
+- [x] Add headless DOM fixture coverage for mutation, queries, host-dispatched events, and pixel output.
+- [x] Dispatch host mouse/input/wheel/scroll/resize/focus/custom events through the QuoteLang ring event driver.
+- [x] Remove legacy wrapper fallback from the modern ring event driver.
+- [x] Preserve custom-event `bubbles`/`cancelable` flags in the ring payload.
+- [x] Update modern focus/blur dispatch to maintain `document.activeElement` on the JIT-owned document object.
+- [x] Move `document.head`, `document.currentScript`, `document.readyState`,
+      `document.scripts`, and `document.hasFocus()` onto primitive HostDom
+      state consumed by the QuoteLang DOM surface.
+- [x] Add an opt-in full-browser QuoteLang DOM bootstrap smoke
+      (`JS_QUOTELANG_DOM_FULL_BROWSER=1`) that exercises parser
+      `currentScript`, document readiness, script lists, lookup, and mutation
+      through the primitive test-report channel.
+- [x] Suppress legacy host-element accessor/prototype installation and native
+      root event method patching in the opt-in full-browser QuoteLang DOM path.
+- [x] Cover opt-in full-browser lifecycle dispatch through the QuoteLang
+      `EventTarget` surface, including `document.hidden`,
+      `document.visibilityState`, `window.document`, `globalThis`, and
+      `document.defaultView`.
+- [x] Fix the QuoteLang `EventTarget` parent path so `document` bubbles to
+      `window` instead of self-cycling through host-node fallback.
+- [x] Move opt-in full-browser lifecycle dispatch (`readystatechange`,
+      `DOMContentLoaded`, `load`, `script-load-dpj`) onto the primitive
+      ring-event driver instead of compiling managed JS source snippets.
+- [x] Move opt-in full-browser `location`, `history`, `screen`, `navigator`,
+      `NodeFilter`, document URL/title, and document collection surfaces into
+      QuoteLang, with page URL text crossing as immutable buffer-chain handles.
+- [x] Stop running the legacy managed window bootstrap object installer in the
+      opt-in full-browser QuoteLang DOM path.
+- [ ] Replace the full browser legacy DOM bootstrap and element-specific accessors with the QuoteLang DOM surface.
+- [ ] Move layout/query callbacks that still need host render state behind primitive managed callbacks only.
+- [ ] Quarantine or delete legacy `bridgeWrapNode`/`hostHandleOf`/document-active-element helpers after full-browser migration.
+
+## Class/Prototype Lane
+
+- [ ] Split descriptor metadata from managed realization.
+- [x] Add no-managed class/prototype DSL lowering for values, methods, constructor links, and instance creation.
+- [x] Add no-managed object/prototype definition lowering for data, method, frozen, and accessor descriptors.
+- [x] Add no-managed shape-aware assignment and `globalThis` publication helpers.
+- [ ] Add safe QuoteLang getter/setter/constructor descriptors.
+- [ ] Quarantine `RuntimeMethod`, `ManagedServiceMethod`, and `SourceMethod`.
+- [ ] Move class/prototype realization into JIT-owned runtime APIs.
+- [ ] Port `Response` as the first declarative runtime class.
+- [ ] Port `WebSocket` after `Response`.
+- [ ] Audit DOM classes/prototypes for managed wrappers and source snippets.
+
+## Managed Runtime Removal Lane
+
+- [ ] Audit `LegacyManagedRuntime` call sites by category.
+- [ ] Add a checked-in generated inventory for managed boundary violations so
+      this tracker can be updated mechanically.
+- [ ] Replace property get/set/readback helpers with QuoteLang JS APIs.
+- [ ] Replace managed temporary roots used only for heap mutation.
+- [ ] Delete or shrink `ObjectDef` managed mutation helpers.
+- [ ] Remove source-method compilation from runtime bootstrapping.
+- [ ] Remove JS-value wrappers from managed callback surfaces.

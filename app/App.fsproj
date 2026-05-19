@@ -28,6 +28,8 @@
     <Compile Include="src/BrowserDomBridge.fs" />
     <!-- Main browser application -->
     <Compile Include="src/BrowserApp.fs" />
+    <!-- DOM fixture tests (needs BrowserApp helpers) -->
+    <Compile Include="src/Sim/DomFixtureTests.fs" />
     <!-- Chrome feature tests (needs BrowserApp types) -->
     <Compile Include="src/Sim/ChromeTests.fs" />
     <!-- JS runtime regression tests -->

@@ -2521,6 +2521,16 @@ module TestHelpers =
         let cmds = render state state.Width state.Height
         window.RenderSingle(fun _ _ -> cmds)
 
+    /// Render only the page content viewport to a framebuffer, without browser chrome.
+    let renderContentToFb (state: BrowserState) =
+        let chromeH = int Chrome.chromeHeight
+        let contentH = max 1 (state.Height - chromeH)
+        let tab = getActiveTab state
+        if tab.ContentDirty then
+            updateContent state state.Width contentH
+        let window = App.Sim.SimWindow.SimWindow(state.Width, contentH)
+        window.RenderSingle(fun _ _ -> [ Clear Color.white ] @ tab.ContentCmds)
+
     /// Send an input event to the browser state (needs a mock window).
     let sendInput (state: BrowserState) (ev: InputEvent) =
         // Create a minimal mock window that just tracks redraw requests
@@ -2755,7 +2765,7 @@ let run (argv: string array) =
                     try
                         let probeVal = Js.Program.runPageScript jsAsyncProbe
                         let v = probeVal
-                        if v.IsString then Js.Runtime.NetRuntime.valueToString v
+                        if v.IsString then Js.Runtime.LegacyManagedRuntime.valueToString v
                         elif v.IsUndefined then "undefined"
                         else sprintf "bits=0x%X" (uint64 v.Bits)
                     with ex ->
@@ -2800,7 +2810,7 @@ let run (argv: string array) =
                         try
                             let probeVal = Js.Program.runPageScript src
                             let v = probeVal
-                            if v.IsString then Js.Runtime.NetRuntime.valueToString v
+                            if v.IsString then Js.Runtime.LegacyManagedRuntime.valueToString v
                             elif v.IsUndefined then "undefined"
                             else sprintf "bits=0x%X" (uint64 v.Bits)
                         with ex ->
@@ -2831,12 +2841,12 @@ let run (argv: string array) =
                     else sprintf "bits=0x%X" (uint64 bits)
                 let describeOpt = function | Some bits -> describeBits bits | None -> "<none>"
                 eprintfn "[browse-native-globals] store.String=%s live.String=%s store.Object=%s live.Object=%s store.Function=%s live.Function=%s"
-                    (describeOpt (Js.Runtime.NetRuntime.tryGetGlobal "String"))
-                    (describeBits (Js.Runtime.NetRuntime.getGlobalProperty "String"))
-                    (describeOpt (Js.Runtime.NetRuntime.tryGetGlobal "Object"))
-                    (describeBits (Js.Runtime.NetRuntime.getGlobalProperty "Object"))
-                    (describeOpt (Js.Runtime.NetRuntime.tryGetGlobal "Function"))
-                    (describeBits (Js.Runtime.NetRuntime.getGlobalProperty "Function"))
+                    (describeOpt (Js.Runtime.LegacyManagedRuntime.tryGetGlobal "String"))
+                    (describeBits (Js.Runtime.LegacyManagedRuntime.getGlobalProperty "String"))
+                    (describeOpt (Js.Runtime.LegacyManagedRuntime.tryGetGlobal "Object"))
+                    (describeBits (Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Object"))
+                    (describeOpt (Js.Runtime.LegacyManagedRuntime.tryGetGlobal "Function"))
+                    (describeBits (Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Function"))
 
             if managedBrowseDebugEnabled then
                 let tab = getActiveTab state

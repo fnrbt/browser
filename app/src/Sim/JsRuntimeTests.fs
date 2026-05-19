@@ -14,7 +14,7 @@ let private test (name: string) (code: string) (expected: string) =
     System.Console.Out.Flush()
     try
         let result = Js.Program.run code
-        let resultStr = Js.Runtime.NetRuntime.valueToString result
+        let resultStr = Js.Runtime.LegacyManagedRuntime.valueToString result
         if resultStr = expected then
             results <- results @ [{ Name = name; Passed = true; Message = "" }]
             printfn "PASS"
@@ -30,7 +30,7 @@ let private testPageScript (name: string) (code: string) (expected: string) =
     System.Console.Out.Flush()
     try
         let result = Js.Program.runPageScript code
-        let resultStr = Js.Runtime.NetRuntime.valueToString result
+        let resultStr = Js.Runtime.LegacyManagedRuntime.valueToString result
         if resultStr = expected then
             results <- results @ [{ Name = name; Passed = true; Message = "" }]
             printfn "PASS"
@@ -47,8 +47,8 @@ let private testGlobalAfterRun (name: string) (code: string) (globalName: string
     System.Console.Out.Flush()
     try
         Js.Program.run code |> ignore
-        let result = Js.Runtime.NetRuntime.getGlobalProperty globalName
-        let resultStr = Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 result))
+        let result = Js.Runtime.LegacyManagedRuntime.getGlobalProperty globalName
+        let resultStr = Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 result))
         if resultStr = expected then
             results <- results @ [{ Name = name; Passed = true; Message = "" }]
             printfn "PASS"
@@ -64,8 +64,8 @@ let private testGlobalAfterPageScript (name: string) (code: string) (globalName:
     System.Console.Out.Flush()
     try
         Js.Program.runPageScript code |> ignore
-        let result = Js.Runtime.NetRuntime.getGlobalProperty globalName
-        let resultStr = Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 result))
+        let result = Js.Runtime.LegacyManagedRuntime.getGlobalProperty globalName
+        let resultStr = Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 result))
         if resultStr = expected then
             results <- results @ [{ Name = name; Passed = true; Message = "" }]
             printfn "PASS"
@@ -85,11 +85,11 @@ let private testNativeObjectAfterPageScript (name: string) (code: string) (globa
         let ptr = Js.Runtime.Heap.get().AllocObject(8)
         Js.Compile.BridgeClass.syncAllocPtr()
         let objBits = int64 (int32 (int64 ptr - int64 Js.Value.Tagged.heapBase))
-        Js.Runtime.NetRuntime.setNamedPropertySafe objBits "pre" (int64 (Js.Value.Tagged.mkSmi 11))
-        Js.Runtime.NetRuntime.setGlobalPropertySafe globalName objBits
+        Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe objBits "pre" (int64 (Js.Value.Tagged.mkSmi 11))
+        Js.Runtime.LegacyManagedRuntime.setGlobalPropertySafe globalName objBits
         Js.Program.runPageScript code |> ignore
-        let result = Js.Runtime.NetRuntime.getGlobalProperty "__native_shape_result"
-        let resultStr = Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 result))
+        let result = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "__native_shape_result"
+        let resultStr = Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 result))
         if resultStr = expected then
             results <- results @ [{ Name = name; Passed = true; Message = "" }]
             printfn "PASS"
@@ -120,8 +120,8 @@ let private testHighOffsetAfterMinorGc () =
             globalThis.__highFn = function(a, b) { return a + b + globalThis.__highObj.x; };
         """ |> ignore
         Js.Compile.Compile.forceMinorGcForTesting() |> ignore
-        let objBits = Js.Runtime.NetRuntime.getGlobalProperty "__highObj" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
-        let fnBits = Js.Runtime.NetRuntime.getGlobalProperty "__highFn" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+        let objBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "__highObj" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
+        let fnBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "__highFn" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
         let crossedOldGuard = objBits >= 0x20000000L && fnBits >= 0x20000000L
         Js.Program.runPageScript """
             globalThis.__highObj.z = 50;
@@ -129,8 +129,8 @@ let private testHighOffsetAfterMinorGc () =
                 String(globalThis.__highObj.m(2)) + '|' +
                 String(globalThis.__highFn.apply(null, [3, 4]));
         """ |> ignore
-        let resultBits = Js.Runtime.NetRuntime.getGlobalProperty "__highResult"
-        let result = Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 resultBits))
+        let resultBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "__highResult"
+        let result = Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 resultBits))
         if crossedOldGuard && result = "51|52|57" then
             results <- results @ [{ Name = name; Passed = true; Message = "" }]
             printfn "PASS"
@@ -160,8 +160,8 @@ let private testPublishedRuntimeConstructor () =
             let valueBits = if args.Length > 0 then args.[0] else int64 Js.Value.Tagged.jsUndefined
             [ { Name = "value"; Value = valueBits; Flags = Js.Runtime.ObjectDef.PropertyFlags.data } ], []))
         Js.Program.runPageScript "var x = new __RuntimeCtorProbe('ok'); globalThis.__runtimeCtorProbeResult = typeof __RuntimeCtorProbe + '|' + String(x.value) + '|' + String(x instanceof __RuntimeCtorProbe) + '|' + String(__RuntimeCtorProbe.prototype.constructor === __RuntimeCtorProbe);" |> ignore
-        let resultBits = Js.Runtime.NetRuntime.getGlobalProperty "__runtimeCtorProbeResult"
-        let resultStr = Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 resultBits))
+        let resultBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "__runtimeCtorProbeResult"
+        let resultStr = Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 resultBits))
         let expected = "function|ok|true|true"
         if resultStr = expected then
             results <- results @ [{ Name = name; Passed = true; Message = "" }]
@@ -178,7 +178,7 @@ let private testGlobalPromiseValueAfterRun (name: string) (code: string) (global
     System.Console.Out.Flush()
     try
         Js.Program.run code |> ignore
-        let promiseBits = Js.Runtime.NetRuntime.getGlobalProperty globalName |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+        let promiseBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty globalName |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
         let raw = int32 promiseBits
         if raw <> 0 && Js.Value.Tagged.isHeap raw then
             let ptr = nativeint (int64 Js.Value.Tagged.heapBase + int64 raw)
@@ -186,7 +186,7 @@ let private testGlobalPromiseValueAfterRun (name: string) (code: string) (global
             let valueBits = int64 (System.Runtime.InteropServices.Marshal.ReadInt32(ptr + 12n))
             let resultStr =
                 if marker = Js.Runtime.Promise.PromiseMarkerVal then
-                    Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 valueBits))
+                    Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 valueBits))
                 else "<not-promise>"
             if resultStr = expected then
                 results <- results @ [{ Name = name; Passed = true; Message = "" }]

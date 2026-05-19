@@ -1,7 +1,11 @@
 const std = @import("std");
 
 pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{});
+    const target = b.resolveTargetQuery(.{
+        .cpu_arch = .x86_64,
+        .os_tag = .linux,
+        .abi = .musl,
+    });
     const optimize = b.standardOptimizeOption(.{});
 
     const exe = b.addExecutable(.{
@@ -15,17 +19,19 @@ pub fn build(b: *std.Build) void {
     // protocol.h lives in current directory
     exe.addIncludePath(b.path("."));
 
-    // ffmpeg system headers and libraries.  In Alpine (the build env),
-    // libs live in /usr/lib; on Debian/Ubuntu they're under
-    // /usr/lib/x86_64-linux-gnu.  Try both — Zig silently skips
-    // non-existent paths.
+    // Static FFmpeg built by Containerfile.
     exe.addSystemIncludePath(.{ .cwd_relative = "/usr/include" });
+    exe.addSystemIncludePath(.{ .cwd_relative = "/opt/ffmpeg/include" });
+    exe.addLibraryPath(.{ .cwd_relative = "/opt/ffmpeg/lib" });
     exe.addLibraryPath(.{ .cwd_relative = "/usr/lib" });
-    exe.addLibraryPath(.{ .cwd_relative = "/usr/lib/x86_64-linux-gnu" });
     exe.linkSystemLibrary("avformat");
     exe.linkSystemLibrary("avcodec");
     exe.linkSystemLibrary("swscale");
+    exe.linkSystemLibrary("swresample");
     exe.linkSystemLibrary("avutil");
+    exe.linkSystemLibrary("z");
+    exe.linkSystemLibrary("m");
+    exe.linkSystemLibrary("pthread");
 
     b.installArtifact(exe);
 }

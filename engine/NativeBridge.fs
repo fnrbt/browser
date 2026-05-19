@@ -52,6 +52,8 @@ module MsgType =
     [<Literal>]
     let SetScrollPosition = 0x0Cus
     [<Literal>]
+    let InsertAdjacentHTML = 0x10us
+    [<Literal>]
     let ReleaseHandle = 0x0Fus
     [<Literal>]
     let CancelDefault = 0x0Dus
@@ -148,11 +150,11 @@ module EventType =
 
     // Fetch events (0x60-0x6F)
     [<Literal>]
-    let FetchResponse = 0x60us  // requestId: i32
+    let FetchResponse = 0x60us  // requestId:i32, status:i32, bodyChainId:i32, contentType:string, error:string
     [<Literal>]
     let FetchError = 0x61us     // requestId: i32, error: string
     [<Literal>]
-    let WsEvent = 0x62us        // wsHandle: i32, subType: u8 (1=open, 2=message, 3=close, 4=error)
+    let WsEvent = 0x62us        // wsHandle:i32, subType:i32, opcode:i32, code:i32, bufferChainId:i32
 
     // IndexedDB callback events (0x80-0x8F)
     [<Literal>]
@@ -200,34 +202,83 @@ module FocusSubType =
     [<Literal>]
     let Blur = 2us
 
-/// Node handle mapping
+/// Node handle mapping.
+///
+/// Handles are generation-checked primitive ids. A released handle cannot
+/// resolve after its slot is reused, which keeps JS-side references from
+/// accidentally targeting a different managed node.
 type HandleTable() =
-    let mutable nextHandle = 1
-    let handleToNode = Dictionary<int, MutableDom.DomNode>()
+    let slotBits = 18
+    let slotMask = (1 <<< slotBits) - 1
+    let maxGeneration = 1023
+    let mutable nextSlot = 1
+    let slots = Dictionary<int, struct (MutableDom.DomNode option * int * int)>()
+    let freeSlots = Stack<int>()
     let nodeToHandle = Dictionary<int, int>()
     let factory = MutableDom.createFactory ()
+
+    let encodeHandle slot generation =
+        (generation <<< slotBits) ||| slot
+
+    let decodeHandle handle =
+        if handle <= 0 then struct (0, 0)
+        else struct (handle &&& slotMask, handle >>> slotBits)
+
+    let nextGeneration generation =
+        if generation >= maxGeneration then 1 else generation + 1
+
+    let tryGetLiveSlot (handle: int) : (int * MutableDom.DomNode * int * int) option =
+        let struct (slot, generation) = decodeHandle handle
+        match slots.TryGetValue(slot) with
+        | true, struct (Some node, slotGeneration, refs) when slotGeneration = generation && refs > 0 ->
+            Some(slot, node, slotGeneration, refs)
+        | _ -> None
+
+    let clearSlot (slot: int) (node: MutableDom.DomNode) (generation: int) =
+        nodeToHandle.Remove(node.id) |> ignore
+        slots.[slot] <- struct (None, nextGeneration generation, 0)
+        freeSlots.Push(slot)
+
+    let allocateFreshSlot () =
+        if freeSlots.Count > 0 then
+            freeSlots.Pop()
+        else
+            if nextSlot > slotMask then failwith "NativeBridge handle table exhausted"
+            let slot = nextSlot
+            nextSlot <- nextSlot + 1
+            slots.[slot] <- struct (None, 1, 0)
+            slot
 
     /// Get the node factory for creating new nodes
     member _.Factory = factory
 
     /// Allocate a new handle for a node
-    member _.Allocate(node: MutableDom.DomNode) : int =
-        let handle = nextHandle
-        nextHandle <- nextHandle + 1
-        handleToNode.[handle] <- node
-        nodeToHandle.[node.id] <- handle
-        handle
+    member this.Allocate(node: MutableDom.DomNode) : int =
+        match this.TryGetHandle(node) with
+        | Some existing -> existing
+        | None ->
+            let slot = allocateFreshSlot ()
+            let struct (_, generation, _) = slots.[slot]
+            let handle = encodeHandle slot generation
+            slots.[slot] <- struct (Some node, generation, 1)
+            nodeToHandle.[node.id] <- handle
+            handle
 
     /// Get node by handle
     member _.TryGetNode(handle: int) : MutableDom.DomNode option =
-        match handleToNode.TryGetValue(handle) with
-        | true, node -> Some node
-        | false, _ -> None
+        match tryGetLiveSlot handle with
+        | Some(_, node, _, _) -> Some node
+        | None -> None
 
     /// Get handle by node
     member _.TryGetHandle(node: MutableDom.DomNode) : int option =
         match nodeToHandle.TryGetValue(node.id) with
-        | true, handle -> Some handle
+        | true, handle ->
+            match tryGetLiveSlot handle with
+            | Some _ -> Some handle
+            | None ->
+                nodeToHandle.Remove(node.id) |> ignore
+                None
         | false, _ -> None
 
     /// Get or allocate a handle for a node
@@ -235,6 +286,25 @@ type HandleTable() =
         match this.TryGetHandle(node) with
         | Some h -> h
         | None -> this.Allocate(node)
+
+    /// Retain a handle when ownership is shared across async boundaries.
+    member _.AddRef(handle: int) : bool =
+        match tryGetLiveSlot handle with
+        | Some(slot, node, generation, refs) ->
+            slots.[slot] <- struct (Some node, generation, refs + 1)
+            true
+        | None -> false
+
+    /// Release a handle. The slot is invalidated when the refcount reaches zero.
+    member _.Release(handle: int) : bool =
+        match tryGetLiveSlot handle with
+        | Some(slot, node, generation, refs) ->
+            if refs <= 1 then
+                clearSlot slot node generation
+            else
+                slots.[slot] <- struct (Some node, generation, refs - 1)
+            true
+        | None -> false
 
     /// Allocate handles for an entire subtree
     member this.AllocateTree(node: MutableDom.DomNode) : unit =
@@ -244,11 +314,9 @@ type HandleTable() =
 
     /// Invalidate handle (node removed)
     member _.Invalidate(handle: int) =
-        match handleToNode.TryGetValue(handle) with
-        | true, node ->
-            nodeToHandle.Remove(node.id) |> ignore
-            handleToNode.Remove(handle) |> ignore
-        | false, _ -> ()
+        match tryGetLiveSlot handle with
+        | Some(slot, node, generation, _) -> clearSlot slot node generation
+        | None -> ()
 
 /// Read a length-prefixed UTF-8 string from payload
 let readString (data: byte[]) (offset: int) : string * int =
@@ -348,15 +416,19 @@ let inline writeInputPayload (p: Span<byte>) eventId targetHandle currentTargetH
     for i = 0 to dataUtf8.Length - 1 do
         p.[14 + i] <- dataUtf8.[i]
 
-let inline writeCustomEventPayload (p: Span<byte>) eventId targetHandle currentTargetHandle (nameUtf8: byte[]) (detailUtf8: byte[]) =
+let inline writeCustomEventPayload (p: Span<byte>) eventId targetHandle currentTargetHandle bubbles cancelable (nameUtf8: byte[]) (detailUtf8: byte[]) =
     writeInt32ToSpan p eventId
     writeInt32ToSpan (p.Slice(4)) targetHandle
     writeInt32ToSpan (p.Slice(8)) currentTargetHandle
+    let mutable flags =
+        (if bubbles then 1us else 0us)
+        ||| (if cancelable then 2us else 0us)
+    MemoryMarshal.Write(p.Slice(12), &flags)
     let mutable nameLen = uint16 nameUtf8.Length
-    MemoryMarshal.Write(p.Slice(12), &nameLen)
+    MemoryMarshal.Write(p.Slice(14), &nameLen)
     for i = 0 to nameUtf8.Length - 1 do
-        p.[14 + i] <- nameUtf8.[i]
-    let detailOffset = 14 + nameUtf8.Length
+        p.[16 + i] <- nameUtf8.[i]
+    let detailOffset = 16 + nameUtf8.Length
     let mutable detailLen = uint16 detailUtf8.Length
     MemoryMarshal.Write(p.Slice(detailOffset), &detailLen)
     for i = 0 to detailUtf8.Length - 1 do
@@ -478,6 +550,51 @@ let processMessage
             for child in newChildren do
                 handles.AllocateTree(child)
                 Interactive.registerNode child
+        | None -> ()
+
+    | MsgType.InsertAdjacentHTML ->
+        // Payload: [node:i32][position:string][html:string]
+        let nodeHandle = MemoryMarshal.Read<int>(ReadOnlySpan(payload, 0, 4))
+        let position, offset1 = readString payload 4
+        let html, _ = readString payload offset1
+        match handles.TryGetNode(nodeHandle) with
+        | Some node ->
+            let newNodes =
+                HtmlParser.parseFragment html
+                |> List.map (fun c -> MutableDom.fromDomNode handles.Factory c)
+            let register (child: MutableDom.DomNode) =
+                handles.AllocateTree(child)
+                Interactive.registerNode child
+            match position.Trim().ToLowerInvariant() with
+            | "beforeend" ->
+                for child in newNodes do
+                    MutableDom.appendChild node child
+                    register child
+            | "afterbegin" ->
+                let firstChild = node.children |> List.tryHead
+                for child in newNodes do
+                    match firstChild with
+                    | Some refChild -> MutableDom.insertBefore node child refChild
+                    | None -> MutableDom.appendChild node child
+                    register child
+            | "beforebegin" ->
+                match node.parent with
+                | Some parent ->
+                    for child in newNodes do
+                        MutableDom.insertBefore parent child node
+                        register child
+                | None -> ()
+            | "afterend" ->
+                match node.parent with
+                | Some parent ->
+                    let nextSibling = MutableDom.getNextSibling node
+                    for child in newNodes do
+                        match nextSibling with
+                        | Some refChild -> MutableDom.insertBefore parent child refChild
+                        | None -> MutableDom.appendChild parent child
+                        register child
+                | None -> ()
+            | _ -> ()
         | None -> ()
 
     | MsgType.SetAttribute ->
@@ -850,18 +967,20 @@ let sendTimerFired
         writeToJs region (buildEvent EventType.TimerFired payload)
 
 /// Send a custom event to JS (zero-copy for common case)
-/// Payload: [eventId:i32][targetHandle:i32][currentTargetHandle:i32][eventName:string][detail:string]
+/// Payload: [eventId:i32][targetHandle:i32][currentTargetHandle:i32][flags:u16][eventName:string][detail:string]
 let sendCustomEvent
     (region: SharedRegion)
     (eventId: int)
     (targetHandle: int)
     (currentTargetHandle: int)
+    (bubbles: bool)
+    (cancelable: bool)
     (eventName: string)
     (detail: string)
     : bool =
     let nameUtf8 = Text.Encoding.UTF8.GetBytes(eventName)
     let detailUtf8 = Text.Encoding.UTF8.GetBytes(detail)
-    let payloadLen = 12 + 2 + nameUtf8.Length + 2 + detailUtf8.Length
+    let payloadLen = 14 + 2 + nameUtf8.Length + 2 + detailUtf8.Length
     let totalLen = MSG_HEADER_SIZE + payloadLen
     if not (canWriteToJs region totalLen) then false
     else
@@ -869,12 +988,12 @@ let sendCustomEvent
     if totalLen <= contig then
         let s = region.Memory.Span.Slice(region.BrowserToJsDataOffset + wp, totalLen)
         writeEventHeader s EventType.CustomEvent payloadLen
-        writeCustomEventPayload (s.Slice(MSG_HEADER_SIZE)) eventId targetHandle currentTargetHandle nameUtf8 detailUtf8
+        writeCustomEventPayload (s.Slice(MSG_HEADER_SIZE)) eventId targetHandle currentTargetHandle bubbles cancelable nameUtf8 detailUtf8
         advanceWriteHead region totalLen
         true
     else
         let payload = Array.zeroCreate<byte> payloadLen
-        writeCustomEventPayload (Span(payload)) eventId targetHandle currentTargetHandle nameUtf8 detailUtf8
+        writeCustomEventPayload (Span(payload)) eventId targetHandle currentTargetHandle bubbles cancelable nameUtf8 detailUtf8
         writeToJs region (buildEvent EventType.CustomEvent payload)
 
 /// Write IDB callback payload (5 bytes) to a span
@@ -906,11 +1025,12 @@ let sendIdbCallback
         writeToJs region (buildEvent EventType.IdbCallback payload)
 
 /// Send a fetch response event to JS.
+/// Payload: [requestId:i32][status:i32][bodyChainId:i32][contentTypeLen:u16][contentType:utf8][errorLen:u16][error:utf8]
 let sendFetchResponse
     (region: SharedRegion)
     (fetchId: int)
     (status: int)
-    (bufferId: int)
+    (bodyChainId: int)
     (contentType: string)
     (error: string)
     : bool =
@@ -921,7 +1041,7 @@ let sendFetchResponse
     let p = Span(payload)
     writeInt32ToSpan p fetchId
     writeInt32ToSpan (p.Slice(4)) status
-    writeInt32ToSpan (p.Slice(8)) bufferId
+    writeInt32ToSpan (p.Slice(8)) bodyChainId
     let mutable contentTypeLen = uint16 contentTypeBytes.Length
     MemoryMarshal.Write(p.Slice(12), &contentTypeLen)
     for i = 0 to contentTypeBytes.Length - 1 do
@@ -933,13 +1053,17 @@ let sendFetchResponse
         p.[errorOffset + 2 + i] <- errorBytes.[i]
     writeToJs region (buildEvent EventType.FetchResponse payload)
 
-/// Send a WebSocket event to JS (handle + subType, data accessed via existing builtins)
+/// Send a WebSocket event to JS.
+/// Payload: [wsHandle:i32][subType:i32][opcode:i32][code:i32][bufferChainId:i32]
 let sendWsEvent
     (region: SharedRegion)
     (wsHandle: int)
     (subType: byte)
+    (opcode: int)
+    (code: int)
+    (bufferChainId: int)
     : bool =
-    let payloadLen = 8  // [wsHandle:i32][subType:i32]
+    let payloadLen = 20
     let totalLen = MSG_HEADER_SIZE + payloadLen
     if not (canWriteToJs region totalLen) then false
     else
@@ -949,12 +1073,19 @@ let sendWsEvent
         writeEventHeader s EventType.WsEvent payloadLen
         writeInt32ToSpan (s.Slice(MSG_HEADER_SIZE)) wsHandle
         writeInt32ToSpan (s.Slice(MSG_HEADER_SIZE + 4)) (int subType)
+        writeInt32ToSpan (s.Slice(MSG_HEADER_SIZE + 8)) opcode
+        writeInt32ToSpan (s.Slice(MSG_HEADER_SIZE + 12)) code
+        writeInt32ToSpan (s.Slice(MSG_HEADER_SIZE + 16)) bufferChainId
         advanceWriteHead region totalLen
         true
     else
         let payload = Array.zeroCreate<byte> payloadLen
-        writeInt32ToSpan (Span(payload)) wsHandle
-        writeInt32ToSpan (Span(payload).Slice(4)) (int subType)
+        let p = Span(payload)
+        writeInt32ToSpan p wsHandle
+        writeInt32ToSpan (p.Slice(4)) (int subType)
+        writeInt32ToSpan (p.Slice(8)) opcode
+        writeInt32ToSpan (p.Slice(12)) code
+        writeInt32ToSpan (p.Slice(16)) bufferChainId
         writeToJs region (buildEvent EventType.WsEvent payload)
 
 /// Read next event from Browser→JS ring. Returns (eventType, payload) or None.

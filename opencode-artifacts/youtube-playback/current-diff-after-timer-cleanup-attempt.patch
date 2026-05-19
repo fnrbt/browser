@@ -1,0 +1,1009 @@
+diff --git a/app/src/BrowserDomBridge.fs b/app/src/BrowserDomBridge.fs
+index ff26112..d1991ce 100644
+--- a/app/src/BrowserDomBridge.fs
++++ b/app/src/BrowserDomBridge.fs
+@@ -702,6 +702,8 @@ type FetchResult = { Id: int; Status: int; BodySegments: int list; ContentType:
+ let mutable private timerEntries = System.Collections.Generic.Dictionary<int, TimerEntry>()
+ let mutable private timerCallbacks = System.Collections.Generic.Dictionary<int, int>()
+ let mutable private timerCallbackArgs = System.Collections.Generic.Dictionary<int, int array>()
++let mutable private runtimeTimerCallbacks = System.Collections.Generic.Dictionary<int, int>()
++let mutable private runtimeTimerArgs = System.Collections.Generic.Dictionary<int, int>()
+ let mutable private timerRafIds = System.Collections.Generic.HashSet<int>()
+ let mutable private timerIdleIds = System.Collections.Generic.HashSet<int>()
+ let timerEntryCount () = timerEntries.Count
+@@ -944,6 +946,7 @@ let mutable private currentRegion : Browser.SharedMemory.SharedRegion option = N
+ let mutable private currentPayload : byte[] = [||]
+ let mutable private ringBuiltinsRegistered = false
+ let mutable private drainBrowserEventsImpl : (unit -> unit) = fun () -> ()
++let mutable private runRuntimeEventLoopImpl : (int -> unit) = fun _ -> ()
+ /// Set to true by JS when an event's default is prevented (reset before each dispatch)
+ let mutable private lastEventDefaultPrevented = false
+ 
+@@ -1865,8 +1868,9 @@ let private installCustomElementNativeMethods (jit: Js.Asm.Jit.JitCompiler) : un
+         if ceNativeBuiltinDefineBits <> 0L then
+             Js.Runtime.NetRuntime.setHiddenSlot ceObj Js.Runtime.NetRuntime.HiddenSlot.CustomElementsDefine ceNativeBuiltinDefineBits
+         Js.Compile.BridgeClass.syncAllocPtr()
+-    with _ ->
+-        ()
++    with ex ->
++        if System.Environment.GetEnvironmentVariable("JS_TRACE_TIMER_CALLBACK") = "1" then
++            eprintfn "[timer-install] error=%s" ex.Message
+ 
+ let private installFetchAndXhrRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
+     try
+@@ -4063,6 +4067,13 @@ let private installMediaSourceRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : uni
+         let getArrayLength arrayBits =
+             let lenBits = Js.Runtime.NetRuntime.getNamedProperty arrayBits "length" |> normalize
+             try let v = Js.Value.Tagged.JsValue.FromBits(int32 lenBits) in if v.IsInt32 then max 0 (v.ToInt32()) else 0 with _ -> 0
++        let smiOrIntDefault fallback bits =
++            try
++                let v = Js.Value.Tagged.JsValue.FromBits(int32 (normalize bits))
++                if v.IsSmi then v.ToSmi()
++                elif v.IsInt32 then v.ToInt32()
++                else fallback
++            with _ -> fallback
+         let arrayPush arrBits valueBits =
+             let len = getArrayLength arrBits
+             ignore (Js.Runtime.NetRuntime.setNamedPropertySafe arrBits (string len) valueBits)
+@@ -4120,6 +4131,7 @@ let private installMediaSourceRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : uni
+                 int64 Js.Value.Tagged.jsUndefined))
+         let mediaSourceCtorBits =
+             Js.Runtime.ObjectDef.defineMethodValue jit "MediaSource" (fun thisBits _args ->
++                setHiddenNamedPropertyLocal thisBits "isMSE" (int64 Js.Value.Tagged.jsTrue)
+                 ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "readyState" (permanentStringBitsLocal "closed"))
+                 ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "duration" (Js.Compile.Compile.domFloat Double.NaN))
+                 let sourceBuffersBits = createArrayBits ()
+@@ -4175,10 +4187,17 @@ let private installMediaSourceRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : uni
+         defineAccessorBits mediaSourceProtoBits "activeSourceBuffers" (fun thisBits _args ->
+             let bits = getHiddenNamedPropertyLocal thisBits "mediaActiveSourceBuffers"
+             if isUsable bits then bits else createArrayBits ())
+-        ignore (Js.Runtime.ObjectDef.defineMethodProperty jit mediaSourceProtoBits "addSourceBuffer" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits _args ->
++        ignore (Js.Runtime.ObjectDef.defineMethodProperty jit mediaSourceProtoBits "addSourceBuffer" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits args ->
++            let mimeType =
++                if args.Length > 0 then
++                    Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize args.[0])))
++                else ""
++            let lowerMimeType = mimeType.ToLowerInvariant()
+             let sbBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
+             Js.Compile.BridgeClass.setProto (int32 sbBits) (int32 sourceBufferProtoBits)
+             setHiddenNamedPropertyLocal sbBits "mediaSource" thisBits
++            setHiddenNamedPropertyLocal sbBits "mediaType" (permanentStringBitsLocal lowerMimeType)
++            setHiddenNamedPropertyLocal sbBits "appendToVideoDecoder" (if lowerMimeType.StartsWith("video/") then int64 Js.Value.Tagged.jsTrue else int64 Js.Value.Tagged.jsFalse)
+             ignore (Js.Runtime.NetRuntime.setNamedPropertySafe sbBits "updating" (int64 Js.Value.Tagged.jsFalse))
+             let bufferedBits = int64 (Js.Compile.BridgeClass.createObject 4) |> normalize
+             ignore (Js.Runtime.NetRuntime.setNamedPropertySafe bufferedBits "length" (int64 (Js.Value.Tagged.mkSmi 0)))
+@@ -4208,12 +4227,12 @@ let private installMediaSourceRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : uni
+         ignore (Js.Runtime.ObjectDef.defineMethodProperty jit mediaSourceProtoBits "loadUrl" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits args ->
+             let urlBits = if args.Length > 0 then normalize args.[0] else permanentStringBitsLocal ""
+             let mseIdBits = getHiddenNamedPropertyLocal thisBits "mseId"
+-            let mseId = try let v = Js.Value.Tagged.JsValue.FromBits(int32 mseIdBits) in if v.IsInt32 then max 0 (v.ToInt32()) else 0 with _ -> 0
++            let mseId = max 0 (smiOrIntDefault 0 mseIdBits)
+             ignore (invokeMediaHostMethod "mseLoadUrl" [| int64 (Js.Value.Tagged.mkSmi mseId); urlBits |])
+             int64 Js.Value.Tagged.jsUndefined))
+         ignore (Js.Runtime.ObjectDef.defineMethodProperty jit mediaSourceProtoBits "endOfStream" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun thisBits _args ->
+             let mseIdBits = getHiddenNamedPropertyLocal thisBits "mseId"
+-            let mseId = try let v = Js.Value.Tagged.JsValue.FromBits(int32 mseIdBits) in if v.IsInt32 then max 0 (v.ToInt32()) else 0 with _ -> 0
++            let mseId = max 0 (smiOrIntDefault 0 mseIdBits)
+             if mseId > 0 then ignore (invokeMediaHostMethod "mseEnd" [| int64 (Js.Value.Tagged.mkSmi mseId) |])
+             ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "readyState" (permanentStringBitsLocal "ended"))
+             let eventCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "Event" |> normalize
+@@ -4229,8 +4248,9 @@ let private installMediaSourceRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : uni
+             else
+                 ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "updating" (int64 Js.Value.Tagged.jsTrue))
+                 let sbHiddenMediaSource = getHiddenNamedPropertyLocal thisBits "mediaSource"
+-                let msHiddenBits = if isUsable sbHiddenMediaSource then getHiddenNamedPropertyLocal sbHiddenMediaSource "mseId" else int64 (Js.Value.Tagged.mkSmi 0)
+-                let mseId = try let v = Js.Value.Tagged.JsValue.FromBits(int32 msHiddenBits) in if v.IsInt32 then max 0 (v.ToInt32()) else 0 with _ -> 0
++                let appendToVideoDecoder = getHiddenNamedPropertyLocal thisBits "appendToVideoDecoder" = int64 Js.Value.Tagged.jsTrue
++                let msHiddenBits = if appendToVideoDecoder && isUsable sbHiddenMediaSource then getHiddenNamedPropertyLocal sbHiddenMediaSource "mseId" else int64 (Js.Value.Tagged.mkSmi 0)
++                let mseId = max 0 (smiOrIntDefault 0 msHiddenBits)
+                 if mseId > 0 then
+                     ignore (invokeMediaHostMethod "mseBegin" [| int64 (Js.Value.Tagged.mkSmi mseId) |])
+                 let pushByte b =
+@@ -4703,74 +4723,247 @@ let private installWindowPlatformRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) :
+             | false, _ -> ()
+             timerCallbacks.Remove(timerId) |> ignore
+             timerCallbackArgs.Remove(timerId) |> ignore
+-        let scheduleTimer callbackBits (callbackArgs: int64 array) delay isInterval isRaf isIdle =
+-            if not (isFunctionBits callbackBits) then
+-                int64 (Js.Value.Tagged.mkSmi 0)
++        let releaseRuntimeTimerRoots timerId =
++            match runtimeTimerCallbacks.TryGetValue timerId with
++            | true, callbackRoot -> Js.Runtime.NetRuntime.releasePersistentRoot callbackRoot
++            | false, _ -> ()
++            match runtimeTimerArgs.TryGetValue timerId with
++            | true, argsRoot -> Js.Runtime.NetRuntime.releasePersistentRoot argsRoot
++            | false, _ -> ()
++            runtimeTimerCallbacks.Remove(timerId) |> ignore
++            runtimeTimerArgs.Remove(timerId) |> ignore
++        let nextTimerId () =
++            if timerEntries.Count = 0 && timerCallbacks.Count = 0 then 1
+             else
+-                let nextId =
+-                    if timerEntries.Count = 0 && timerCallbacks.Count = 0 then 1
+-                    else
+-                        seq {
+-                            for kv in timerEntries do yield kv.Key
+-                            for kv in timerCallbacks do yield kv.Key
+-                        }
+-                        |> Seq.fold max 0
+-                        |> fun v -> v + 1
+-                timerCallbacks.[nextId] <- Js.Runtime.NetRuntime.allocPersistentRoot (normalize callbackBits)
+-                if callbackArgs.Length > 0 then
+-                    timerCallbackArgs.[nextId] <- callbackArgs |> Array.map Js.Runtime.NetRuntime.allocPersistentRoot
+-                if isRaf then timerRafIds.Add(nextId) |> ignore else timerRafIds.Remove(nextId) |> ignore
+-                if isIdle then timerIdleIds.Add(nextId) |> ignore else timerIdleIds.Remove(nextId) |> ignore
+-                timerEntries.[nextId] <- { Expiry = System.DateTime.UtcNow.AddMilliseconds(delay); IsInterval = isInterval; DelayMs = int delay }
+-                int64 (Js.Value.Tagged.mkSmi nextId)
++                seq {
++                    for kv in timerEntries do yield kv.Key
++                    for kv in timerCallbacks do yield kv.Key
++                }
++                |> Seq.fold max 0
++                |> fun v -> v + 1
++        let scheduleHostTimer delay isInterval isRaf isIdle =
++            let traceTimer = System.Environment.GetEnvironmentVariable("JS_TRACE_TIMER_CALLBACK") = "1"
++            if traceTimer then
++                eprintfn "[timer-schedule] delay=%.0f interval=%b raf=%b idle=%b" delay isInterval isRaf isIdle
++            let id = nextTimerId ()
++            if isRaf then timerRafIds.Add(id) |> ignore else timerRafIds.Remove(id) |> ignore
++            if isIdle then timerIdleIds.Add(id) |> ignore else timerIdleIds.Remove(id) |> ignore
++            timerEntries.[id] <- { Expiry = System.DateTime.UtcNow.AddMilliseconds(delay); IsInterval = isInterval; DelayMs = int delay }
++            totalTimersScheduled <- totalTimersScheduled + 1
++            if traceTimer then
++                eprintfn "[timer-schedule] id=%d entries=%d roots=%d" id timerEntries.Count (timerRootCount())
++            int64 (Js.Value.Tagged.mkSmi id)
+         let clearTimer id =
+             timerEntries.Remove(id) |> ignore
+             releaseTimerRoots id
++            releaseRuntimeTimerRoots id
+             timerRafIds.Remove(id) |> ignore
+             timerIdleIds.Remove(id) |> ignore
++        let takeDueTimers () =
++            let now = System.DateTime.UtcNow
++            let ready =
++                timerEntries
++                |> Seq.choose (fun kv -> if kv.Value.Expiry <= now then Some (kv.Key, kv.Value) else None)
++                |> Seq.sortBy fst
++                |> Seq.toArray
++            for (timerId, entry) in ready do
++                totalTimersFired <- totalTimersFired + 1
++                if entry.IsInterval then
++                    timerEntries.[timerId] <- { entry with Expiry = now.AddMilliseconds(float entry.DelayMs) }
++                else
++                    timerEntries.Remove(timerId) |> ignore
++            if System.Environment.GetEnvironmentVariable("JS_TRACE_TIMER_CALLBACK") = "1" then
++                eprintfn "[timer-take-due] ready=%d entries=%d" ready.Length timerEntries.Count
++            ready |> Array.map fst
++        let nextTimerDelayMs () =
++            if timerEntries.Count = 0 then -1
++            else
++                let now = System.DateTime.UtcNow
++                timerEntries.Values
++                |> Seq.map (fun entry -> max 0.0 (entry.Expiry - now).TotalMilliseconds)
++                |> Seq.fold min Double.PositiveInfinity
++                |> fun ms -> if Double.IsInfinity ms then -1 else int (Math.Ceiling ms)
+         if isUsable winBits then
+             let publishWindowFunction name bits =
+                 ignore (Js.Runtime.NetRuntime.setNamedPropertySafe winBits name bits)
+                 Js.Runtime.NetRuntime.setGlobal name bits
+                 Js.Runtime.NetRuntime.setGlobalProperty name bits
+-            let setTimeoutBits = Js.Runtime.ObjectDef.defineMethodProperty jit winBits "setTimeout" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ args ->
++                if System.Environment.GetEnvironmentVariable("JS_TRACE_TIMER_CALLBACK") = "1" && name = "setTimeout" then
++                    eprintfn "[timer-install] %s=0x%X win=0x%X" name (uint64 bits) (uint64 winBits)
++            let hiddenBits =
++                let existing = Js.Runtime.NetRuntime.tryGetHiddenSlot winBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject |> normalize
++                if isUsable existing then existing
++                else
++                    let created = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
++                    Js.Runtime.NetRuntime.setHiddenSlot winBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject created
++                    created
++            let scheduleWindowTimer isInterval isRaf isIdle (args: int64 array) =
+                 let callbackBits = if args.Length > 0 then normalize args.[0] else int64 Js.Value.Tagged.jsUndefined
+-                let delay = if args.Length > 1 then max 0.0 (toFloatOr 0.0 args.[1]) else 0.0
+-                let callbackArgs = if args.Length > 2 then args.[2..] |> Array.map normalize else [||]
+-                scheduleTimer callbackBits callbackArgs delay false false false)
+-            publishWindowFunction "setTimeout" setTimeoutBits
+-            let clearTimeoutBits = Js.Runtime.ObjectDef.defineMethodProperty jit winBits "clearTimeout" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ args ->
++                if not (isFunctionBits callbackBits) then int64 (Js.Value.Tagged.mkSmi 0)
++                else
++                    let delay = if args.Length > 1 then max 0.0 (toFloatOr 0.0 args.[1]) else 0.0
++                    let ms = if isRaf || isIdle then 0.0 else delay
++                    let idBits = scheduleHostTimer ms isInterval isRaf isIdle
++                    let id = toIntOr 0 idBits
++                    if id > 0 then
++                        let rawCallbackArgs =
++                            if isRaf || isIdle || args.Length <= 2 then [||]
++                            else [| for i in 2 .. args.Length - 1 -> normalize args.[i] |]
++                        let tempRootValues = Array.append [| callbackBits |] rawCallbackArgs
++                        let tempRootStart = Js.Runtime.NetRuntime.pushTemporaryRoots tempRootValues
++                        try
++                            let rootedValues = Js.Runtime.NetRuntime.readTemporaryRoots tempRootStart tempRootValues.Length
++                            let rootedCallbackBits = rootedValues.[0] |> normalize
++                            let rootedCallbackArgs = rootedValues |> Array.skip 1 |> Array.map normalize
++                            let callbackArgsBits = Js.Runtime.ObjectDef.arrayValue rootedCallbackArgs |> normalize
++                            runtimeTimerCallbacks.[id] <- Js.Runtime.NetRuntime.allocPersistentRoot rootedCallbackBits
++                            runtimeTimerArgs.[id] <- Js.Runtime.NetRuntime.allocPersistentRoot callbackArgsBits
++                        finally
++                            Js.Runtime.NetRuntime.popTemporaryRoots tempRootStart
++                    idBits
++            let setTimeoutBits = Js.Runtime.ObjectDef.defineMethodValue jit "window.setTimeout" (fun _ args -> scheduleWindowTimer false false false args)
++            let setIntervalBits = Js.Runtime.ObjectDef.defineMethodValue jit "window.setInterval" (fun _ args -> scheduleWindowTimer true false false args)
++            let requestAnimationFrameBits = Js.Runtime.ObjectDef.defineMethodValue jit "window.requestAnimationFrame" (fun _ args -> scheduleWindowTimer false true false args)
++            let requestIdleCallbackBits = Js.Runtime.ObjectDef.defineMethodValue jit "window.requestIdleCallback" (fun _ args -> scheduleWindowTimer false false true args)
++            let clearTimerBits = Js.Runtime.ObjectDef.defineMethodValue jit "window.clearTimer" (fun _ args ->
+                 let id = if args.Length > 0 then toIntOr 0 args.[0] else 0
+                 clearTimer id
+                 int64 Js.Value.Tagged.jsUndefined)
+-            publishWindowFunction "clearTimeout" clearTimeoutBits
+-            let setIntervalBits = Js.Runtime.ObjectDef.defineMethodProperty jit winBits "setInterval" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ args ->
+-                let callbackBits = if args.Length > 0 then normalize args.[0] else int64 Js.Value.Tagged.jsUndefined
+-                let delay = if args.Length > 1 then max 0.0 (toFloatOr 0.0 args.[1]) else 0.0
+-                let callbackArgs = if args.Length > 2 then args.[2..] |> Array.map normalize else [||]
+-                scheduleTimer callbackBits callbackArgs delay true false false)
++            publishWindowFunction "setTimeout" setTimeoutBits
++            publishWindowFunction "clearTimeout" clearTimerBits
+             publishWindowFunction "setInterval" setIntervalBits
+-            let clearIntervalBits = Js.Runtime.ObjectDef.defineMethodProperty jit winBits "clearInterval" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ args ->
+-                let id = if args.Length > 0 then toIntOr 0 args.[0] else 0
+-                clearTimer id
+-                int64 Js.Value.Tagged.jsUndefined)
+-            publishWindowFunction "clearInterval" clearIntervalBits
+-            let requestAnimationFrameBits = Js.Runtime.ObjectDef.defineMethodProperty jit winBits "requestAnimationFrame" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ args ->
+-                let callbackBits = if args.Length > 0 then normalize args.[0] else int64 Js.Value.Tagged.jsUndefined
+-                scheduleTimer callbackBits [||] 0.0 false true false)
++            publishWindowFunction "clearInterval" clearTimerBits
+             publishWindowFunction "requestAnimationFrame" requestAnimationFrameBits
+-            let cancelAnimationFrameBits = Js.Runtime.ObjectDef.defineMethodProperty jit winBits "cancelAnimationFrame" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ args ->
+-                let id = if args.Length > 0 then toIntOr 0 args.[0] else 0
+-                clearTimer id
+-                int64 Js.Value.Tagged.jsUndefined)
+-            publishWindowFunction "cancelAnimationFrame" cancelAnimationFrameBits
+-            ignore (Js.Runtime.ObjectDef.defineMethodProperty jit winBits "requestIdleCallback" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ args ->
+-                let callbackBits = if args.Length > 0 then normalize args.[0] else int64 Js.Value.Tagged.jsUndefined
+-                scheduleTimer callbackBits [||] 0.0 false false true))
+-            ignore (Js.Runtime.ObjectDef.defineMethodProperty jit winBits "cancelIdleCallback" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ args ->
+-                let id = if args.Length > 0 then toIntOr 0 args.[0] else 0
+-                clearTimer id
+-                int64 Js.Value.Tagged.jsUndefined))
++            publishWindowFunction "cancelAnimationFrame" clearTimerBits
++            publishWindowFunction "requestIdleCallback" requestIdleCallbackBits
++            publishWindowFunction "cancelIdleCallback" clearTimerBits
++            ignore (Js.Program.runPageScript """(function() {
++                window[Symbol.for('browser.rt.nativeSetTimeout')] = window.setTimeout;
++                window[Symbol.for('browser.rt.nativeClearTimeout')] = window.clearTimeout;
++                window[Symbol.for('browser.rt.nativeSetInterval')] = window.setInterval;
++                window[Symbol.for('browser.rt.nativeRequestAnimationFrame')] = window.requestAnimationFrame;
++                window[Symbol.for('browser.rt.nativeRequestIdleCallback')] = window.requestIdleCallback;
++                delete window.setTimeout;
++                delete window.clearTimeout;
++                delete window.setInterval;
++                delete window.clearInterval;
++                delete window.requestAnimationFrame;
++                delete window.cancelAnimationFrame;
++                delete window.requestIdleCallback;
++                delete window.cancelIdleCallback;
++                var records = {};
++                function schedule(symbolName, cb, delay, kind, args) {
++                    if (typeof cb !== 'function') return 0;
++                    var nativeSchedule = window[Symbol.for(symbolName)];
++                    var id = nativeSchedule(cb, delay || 0) | 0;
++                    if (id > 0) records[id] = { cb: cb, args: args || [], kind: kind };
++                    return id;
++                }
++                window.setTimeout = function(cb, delay) {
++                    var args = [];
++                    for (var i = 2; i < arguments.length; i = i + 1) args[args.length] = arguments[i];
++                    return schedule('browser.rt.nativeSetTimeout', cb, delay, 'timer', args);
++                };
++                window.clearTimeout = function(id) { delete records[id | 0]; return window[Symbol.for('browser.rt.nativeClearTimeout')](id); };
++                window.setInterval = function(cb, delay) {
++                    var args = [];
++                    for (var i = 2; i < arguments.length; i = i + 1) args[args.length] = arguments[i];
++                    return schedule('browser.rt.nativeSetInterval', cb, delay, 'interval', args);
++                };
++                window.clearInterval = window.clearTimeout;
++                window.requestAnimationFrame = function(cb) { return schedule('browser.rt.nativeRequestAnimationFrame', cb, 0, 'raf', []); };
++                window.cancelAnimationFrame = window.clearTimeout;
++                window.requestIdleCallback = function(cb) { return schedule('browser.rt.nativeRequestIdleCallback', cb, 0, 'idle', []); };
++                window.cancelIdleCallback = window.clearTimeout;
++                window[Symbol.for('browser.rt.timerPump')] = function(id, timestamp) {
++                    id = id | 0;
++                    var record = records[id];
++                    if (!record) return;
++                    if (record.kind !== 'interval') delete records[id];
++                    if (record.kind === 'raf') return record.cb(timestamp || 0);
++                    if (record.kind === 'idle') return record.cb({ didTimeout: false, timeRemaining: function() { return 50; } });
++                    var args = record.args || [];
++                    var len = args.length || 0;
++                    if (len === 0) return record.cb();
++                    if (len === 1) return record.cb(args[0]);
++                    if (len === 2) return record.cb(args[0], args[1]);
++                    if (len === 3) return record.cb(args[0], args[1], args[2]);
++                    if (len === 4) return record.cb(args[0], args[1], args[2], args[3]);
++                    return record.cb(args[0], args[1], args[2], args[3], args[4]);
++                };
++                var setTimeout = window.setTimeout;
++                var clearTimeout = window.clearTimeout;
++                var setInterval = window.setInterval;
++                var clearInterval = window.clearInterval;
++                var requestAnimationFrame = window.requestAnimationFrame;
++                var cancelAnimationFrame = window.cancelAnimationFrame;
++                var requestIdleCallback = window.requestIdleCallback;
++                var cancelIdleCallback = window.cancelIdleCallback;
++            })();""")
++            for name in [| "setTimeout"; "clearTimeout"; "setInterval"; "clearInterval"; "requestAnimationFrame"; "cancelAnimationFrame"; "requestIdleCallback"; "cancelIdleCallback" |] do
++                let bits = Js.Runtime.NetRuntime.getNamedProperty winBits name |> normalize
++                if isUsable bits then
++                    Js.Runtime.NetRuntime.setGlobal name bits
++                    Js.Runtime.NetRuntime.setGlobalProperty name bits
++            if System.Environment.GetEnvironmentVariable("JS_TRACE_TIMER_CALLBACK") = "1" then
++                eprintfn "[timer-install-page] setTimeout=0x%X" (uint64 (Js.Runtime.NetRuntime.getNamedProperty winBits "setTimeout" |> normalize))
++            let invokeTimerCallback timerId timestampBits =
++                match runtimeTimerCallbacks.TryGetValue timerId with
++                | true, callbackRoot ->
++                    let callbackBits = Js.Runtime.NetRuntime.readPersistentRoot callbackRoot |> normalize
++                    let callArgs =
++                        match runtimeTimerArgs.TryGetValue timerId with
++                        | true, argsRoot ->
++                            let argsBits = Js.Runtime.NetRuntime.readPersistentRoot argsRoot |> normalize
++                            let len = Js.Runtime.NetRuntime.getNamedProperty argsBits "length" |> normalize |> toIntOr 0
++                            [| for i in 0 .. max 0 (len - 1) -> Js.Runtime.NetRuntime.getNamedProperty argsBits (string i) |> normalize |]
++                        | false, _ -> [||]
++                    let callArgs =
++                        if timerRafIds.Contains timerId then [| timestampBits |]
++                        elif timerIdleIds.Contains timerId then
++                            let idleBits = int64 (Js.Compile.BridgeClass.createObject 4) |> normalize
++                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe idleBits "didTimeout" (int64 Js.Value.Tagged.jsFalse))
++                            let timeRemainingBits = Js.Runtime.ObjectDef.defineMethodValue jit "IdleDeadline.timeRemaining" (fun _ _ -> int64 (Js.Value.Tagged.mkSmi 50))
++                            ignore (Js.Runtime.NetRuntime.setNamedPropertySafe idleBits "timeRemaining" timeRemainingBits)
++                            [| idleBits |]
++                        else callArgs
++                    if isFunctionBits callbackBits then
++                        match callArgs.Length with
++                        | 0 -> ignore (Js.Compile.Compile.invokeClosureCallManaged0 jit callbackBits winBits)
++                        | 1 -> ignore (Js.Compile.Compile.invokeClosureCallManaged1 jit callbackBits winBits callArgs.[0])
++                        | 2 -> ignore (Js.Compile.Compile.invokeClosureCallManaged2 jit callbackBits winBits callArgs.[0] callArgs.[1])
++                        | _ -> ignore (Js.Runtime.ObjectDef.invokeMethod jit callbackBits winBits callArgs)
++                    if not (timerEntries.ContainsKey timerId) then
++                        releaseRuntimeTimerRoots timerId
++                        timerRafIds.Remove(timerId) |> ignore
++                        timerIdleIds.Remove(timerId) |> ignore
++                | false, _ -> ()
++            runRuntimeEventLoopImpl <-
++                fun maxMs ->
++                    let start = System.DateTime.UtcNow
++                    let mutable keepRunning = true
++                    while keepRunning do
++                        let due = takeDueTimers()
++                        if due.Length > 0 then
++                            for timerId in due do
++                                let timestamp = System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
++                                ignore (Js.Program.runPageScript (sprintf "window[Symbol.for('browser.rt.timerPump')](%d, %d);" timerId timestamp))
++                                if not (timerEntries.ContainsKey timerId) then
++                                    releaseRuntimeTimerRoots timerId
++                                    timerRafIds.Remove(timerId) |> ignore
++                                    timerIdleIds.Remove(timerId) |> ignore
++                                Js.Compile.Compile.performMicrotaskCheckpointBounded 1000 |> ignore
++                        else
++                            let elapsed = (System.DateTime.UtcNow - start).TotalMilliseconds
++                            if elapsed >= float maxMs then keepRunning <- false
++                            else
++                                let waitMs = nextTimerDelayMs()
++                                if waitMs < 0 then keepRunning <- false
++                                else
++                                    let remaining = int (Math.Ceiling(float maxMs - elapsed))
++                                    let sleepMs = min waitMs remaining
++                                    if sleepMs > 0 then System.Threading.Thread.Sleep(sleepMs)
++                                    else keepRunning <- false
+             ignore (Js.Runtime.ObjectDef.defineMethodProperty jit winBits "scrollTo" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ args ->
+                 let x, y =
+                     if args.Length > 0 then
+@@ -6573,6 +6766,20 @@ let private installPageBootstrapApiSurfaces (jit: Js.Asm.Jit.JitCompiler) : unit
+             ignore (Js.Runtime.NetRuntime.setNamedPropertySafe evBits "cancelable" (int64 Js.Value.Tagged.jsFalse))
+             ignore (Js.Runtime.NetRuntime.setNamedPropertySafe evBits "defaultPrevented" (int64 Js.Value.Tagged.jsFalse))
+             evBits
++        let smiOrIntDefault fallback bits =
++            try
++                let v = Js.Value.Tagged.JsValue.FromBits(int32 (normalize bits))
++                if v.IsSmi then v.ToSmi()
++                elif v.IsInt32 then v.ToInt32()
++                else fallback
++            with _ -> fallback
++        let invokeMediaHostMethod name args =
++            let hostBits = Js.Runtime.NetRuntime.getGlobalProperty "bridgeMediaHost" |> normalize
++            if isUsable hostBits then
++                let fnBits = Js.Runtime.NetRuntime.getNamedProperty hostBits name |> normalize
++                if isUsable fnBits then Js.Runtime.ObjectDef.invokeMethod jit fnBits hostBits args |> normalize
++                else int64 Js.Value.Tagged.jsUndefined
++            else int64 Js.Value.Tagged.jsUndefined
+ 
+         let messageEventCtorBits =
+             Js.Runtime.ObjectDef.defineMethodValue jit "MessageEvent" (fun thisBits args ->
+@@ -6628,6 +6835,7 @@ let private installPageBootstrapApiSurfaces (jit: Js.Asm.Jit.JitCompiler) : unit
+ 
+         let mediaSourceCtorBits =
+             Js.Runtime.ObjectDef.defineMethodValue jit "MediaSource" (fun thisBits _args ->
++                setHiddenNamedProperty thisBits "isMSE" (int64 Js.Value.Tagged.jsTrue)
+                 ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "readyState" (permanentStringBitsLocal "closed"))
+                 ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "duration" (Js.Compile.Compile.domFloat Double.NaN))
+                 ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "sourceBuffers" (createArrayBits ()))
+@@ -6663,10 +6871,18 @@ let private installPageBootstrapApiSurfaces (jit: Js.Asm.Jit.JitCompiler) : unit
+         let sourceBufferProtoBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
+         setCtorPrototype sourceBufferCtorBits sourceBufferProtoBits
+         publishGlobal "SourceBuffer" sourceBufferCtorBits
+-        mediaSourceAddSourceBufferBits <- Js.Runtime.ObjectDef.defineMethodValue jit "MediaSource.addSourceBuffer" (fun thisBits _args ->
++        mediaSourceAddSourceBufferBits <- Js.Runtime.ObjectDef.defineMethodValue jit "MediaSource.addSourceBuffer" (fun thisBits args ->
++            let mimeType =
++                if args.Length > 0 then
++                    Js.Runtime.NetRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize args.[0])))
++                else ""
++            let lowerMimeType = mimeType.ToLowerInvariant()
+             let sbBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
+             Js.Compile.BridgeClass.setProto (int32 sbBits) (int32 sourceBufferProtoBits)
+             installEventMethods sbBits
++            setHiddenNamedProperty sbBits "mediaSource" thisBits
++            setHiddenNamedProperty sbBits "mediaType" (permanentStringBitsLocal lowerMimeType)
++            setHiddenNamedProperty sbBits "appendToVideoDecoder" (if lowerMimeType.StartsWith("video/") then int64 Js.Value.Tagged.jsTrue else int64 Js.Value.Tagged.jsFalse)
+             if isUsable sourceBufferAppendBufferBits then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe sbBits "appendBuffer" sourceBufferAppendBufferBits)
+             if isUsable sourceBufferRemoveBits then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe sbBits "remove" sourceBufferRemoveBits)
+             if isUsable sourceBufferAbortBits then ignore (Js.Runtime.NetRuntime.setNamedPropertySafe sbBits "abort" sourceBufferAbortBits)
+@@ -6702,13 +6918,35 @@ let private installPageBootstrapApiSurfaces (jit: Js.Asm.Jit.JitCompiler) : unit
+             int64 Js.Value.Tagged.jsUndefined)
+         ignore (Js.Runtime.NetRuntime.setNamedPropertySafe mediaSourceProtoBits "removeSourceBuffer" mediaSourceRemoveSourceBufferBits)
+         mediaSourceEndOfStreamBits <- Js.Runtime.ObjectDef.defineMethodValue jit "MediaSource.endOfStream" (fun thisBits _args ->
++            let mseId = max 0 (smiOrIntDefault 0 (getHiddenNamedProperty thisBits "mseId"))
++            if mseId > 0 then ignore (invokeMediaHostMethod "mseEnd" [| int64 (Js.Value.Tagged.mkSmi mseId) |])
+             ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "readyState" (permanentStringBitsLocal "ended"))
+             let evBits = makeEventBits "sourceended"
+             let dispatchBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "dispatchEvent" |> normalize
+             if isUsable dispatchBits then ignore (Js.Runtime.ObjectDef.invokeMethod jit dispatchBits thisBits [| evBits |])
+             int64 Js.Value.Tagged.jsUndefined)
+         ignore (Js.Runtime.NetRuntime.setNamedPropertySafe mediaSourceProtoBits "endOfStream" mediaSourceEndOfStreamBits)
+-        sourceBufferAppendBufferBits <- Js.Runtime.ObjectDef.defineMethodValue jit "SourceBuffer.appendBuffer" (fun thisBits _args ->
++        sourceBufferAppendBufferBits <- Js.Runtime.ObjectDef.defineMethodValue jit "SourceBuffer.appendBuffer" (fun thisBits args ->
++            let msBits = getHiddenNamedProperty thisBits "mediaSource"
++            let appendToVideoDecoder = getHiddenNamedProperty thisBits "appendToVideoDecoder" = int64 Js.Value.Tagged.jsTrue
++            let mseId = if appendToVideoDecoder && isUsable msBits then max 0 (smiOrIntDefault 0 (getHiddenNamedProperty msBits "mseId")) else 0
++            if mseId > 0 then
++                ignore (invokeMediaHostMethod "mseBegin" [| int64 (Js.Value.Tagged.mkSmi mseId) |])
++                if args.Length > 0 then
++                    let dataBits = normalize args.[0]
++                    let bufferBits = Js.Runtime.NetRuntime.getNamedProperty dataBits "buffer" |> normalize
++                    let byteLength = smiOrIntDefault 0 (Js.Runtime.NetRuntime.getNamedProperty dataBits "byteLength") |> max 0
++                    let byteOffset = smiOrIntDefault 0 (Js.Runtime.NetRuntime.getNamedProperty dataBits "byteOffset") |> max 0
++                    let bytesBits =
++                        if isUsable bufferBits then getHiddenNamedProperty bufferBits "arrayBufferBytes"
++                        else getHiddenNamedProperty dataBits "arrayBufferBytes"
++                    if isUsable bytesBits then
++                        let maxLen = if byteLength > 0 then byteLength else arrayLength bytesBits
++                        for idx = 0 to maxLen - 1 do
++                            let valueBits = Js.Runtime.NetRuntime.getNamedProperty bytesBits (string (byteOffset + idx)) |> normalize
++                            let value = smiOrIntDefault 0 valueBits
++                            ignore (invokeMediaHostMethod "msePush" [| int64 (Js.Value.Tagged.mkSmi (value &&& 255)) |])
++                ignore (invokeMediaHostMethod "mseFlush" [||])
+             ignore (Js.Runtime.NetRuntime.setNamedPropertySafe thisBits "updating" (int64 Js.Value.Tagged.jsFalse))
+             let evBits = makeEventBits "updateend"
+             let dispatchBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "dispatchEvent" |> normalize
+@@ -7200,7 +7438,9 @@ let hasPendingWebSocketEvents () = not wsEvents.IsEmpty
+ 
+ /// Sweep all async completions into the Browser→JS ring buffer.
+ let sweepAsyncToRing () : bool =
+-    let t = sweepTimersToRing ()
++    // Timers are owned by the JS runtime loop. The host only waits; it does not
++    // send timer-fired messages or invoke timer callbacks.
++    let t = false
+     let f = sweepFetchesToRing ()
+     let w = sweepWsEventsToRing ()
+     t || f || w
+@@ -7252,6 +7492,7 @@ let private performBridgeMicrotaskCheckpoint maxIterations =
+ let runTick () =
+     try
+         drainBrowserEventsImpl()
++        runRuntimeEventLoopImpl 5
+         performBridgeMicrotaskCheckpoint 1000
+     with _ -> ()
+ 
+@@ -7495,50 +7736,34 @@ let private registerRingEventBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
+                 ignore (Js.Runtime.ObjectDef.invokeMethod jit dispatchBits 0L [| target; mkEvent (if subType = 1 then "focus" else "blur") false |])
+             int64 Js.Value.Tagged.jsUndefined)
+     let dispatchTimerId timerId =
+-            match timerCallbacks.TryGetValue timerId with
+-            | false, _ ->
+-                int64 Js.Value.Tagged.jsUndefined
+-            | true, callbackRoot ->
+-                let isRaf = timerRafIds.Contains timerId
+-                let isIdle = timerIdleIds.Contains timerId
+-                let thisBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+-                let callbackBits = Js.Runtime.NetRuntime.readPersistentRoot callbackRoot
+-                let argRoots =
+-                    match timerCallbackArgs.TryGetValue timerId with
+-                    | true, roots -> roots
+-                    | false, _ -> [||]
+-                let releaseAfterInvoke = not (timerEntries.ContainsKey timerId)
+-                let argArray =
+-                    if isRaf then
+-                        let perfBits = Js.Runtime.NetRuntime.getNamedProperty thisBits "performance" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+-                        let nowBits =
+-                            let nowFn = Js.Runtime.NetRuntime.getNamedProperty perfBits "now" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+-                            if nowFn <> int64 Js.Value.Tagged.jsUndefined && (try Js.Value.Tagged.JsValue.FromBits(int32 nowFn).IsFunction with _ -> false) then
+-                                [| Js.Runtime.ObjectDef.invokeMethod jit nowFn perfBits [||] |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue |]
+-                            else
+-                                [| int64 (Js.Value.Tagged.mkSmi 0) |]
+-                        nowBits
+-                    elif isIdle then
+-                        let idleBits = int64 (Js.Compile.BridgeClass.createObject 4) |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe idleBits "didTimeout" (int64 Js.Value.Tagged.jsFalse))
+-                        let timeRemainingBits =
+-                            Js.Runtime.ObjectDef.defineMethodValue jit "IdleDeadline.timeRemaining" (fun _ _ -> int64 (Js.Value.Tagged.mkSmi 50))
+-                        ignore (Js.Runtime.NetRuntime.setNamedPropertySafe idleBits "timeRemaining" timeRemainingBits)
+-                        [| idleBits |]
+-                    else
+-                        argRoots |> Array.map Js.Runtime.NetRuntime.readPersistentRoot
+-                if callbackBits <> int64 Js.Value.Tagged.jsUndefined && callbackBits <> int64 Js.Value.Tagged.jsNull && callbackBits <> 0L then
+-                    try
+-                        ignore (Js.Runtime.ObjectDef.invokeMethod jit callbackBits thisBits argArray)
+-                    with _ -> ()
+-                if releaseAfterInvoke then
+-                    Js.Runtime.NetRuntime.releasePersistentRoot callbackRoot
+-                    for argRoot in argRoots do Js.Runtime.NetRuntime.releasePersistentRoot argRoot
+-                    timerCallbacks.Remove(timerId) |> ignore
+-                    timerCallbackArgs.Remove(timerId) |> ignore
+-                    timerRafIds.Remove(timerId) |> ignore
+-                    timerIdleIds.Remove(timerId) |> ignore
+-                int64 Js.Value.Tagged.jsUndefined
++        let windowBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
++        let hiddenBits =
++            if isUsableBits windowBits then
++                Js.Runtime.NetRuntime.tryGetHiddenSlot windowBits Js.Runtime.NetRuntime.HiddenSlot.HiddenObject
++                |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
++            else undefBits
++        let timerApiBits =
++            if isUsableBits hiddenBits then
++                Js.Runtime.NetRuntime.getNamedProperty hiddenBits "timerApi"
++                |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
++            else undefBits
++        let pumpBits =
++            if isUsableBits timerApiBits then
++                Js.Runtime.NetRuntime.getNamedProperty timerApiBits "pump"
++                |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
++            else undefBits
++        if isFunctionBits pumpBits then
++            try
++                if System.Environment.GetEnvironmentVariable("JS_TRACE_TIMER_CALLBACK") = "1" then
++                    eprintfn "[timer-dispatch] id=%d pump=0x%X" timerId (uint64 pumpBits)
++                ignore (Js.Runtime.ObjectDef.invokeMethod jit pumpBits undefBits [| int64 (Js.Value.Tagged.mkSmi timerId); int64 (Js.Value.Tagged.mkSmi 0) |])
++            with ex ->
++                if System.Environment.GetEnvironmentVariable("JS_TRACE_TIMER_CALLBACK") = "1" then
++                    eprintfn "[timer-callback] id=%d error=%s" timerId ex.Message
++        if not (timerEntries.ContainsKey timerId) then
++            timerRafIds.Remove(timerId) |> ignore
++            timerIdleIds.Remove(timerId) |> ignore
++        int64 Js.Value.Tagged.jsUndefined
+     let timerDispatchBits =
+         Js.Runtime.ObjectDef.defineMethodValue jit "timerDispatch" (fun _ args ->
+             let timerId =
+@@ -11542,6 +11767,7 @@ function ytcfgSet(key, value) {{
+                 if winBits <> int64 Js.Value.Tagged.jsUndefined
+                    && winBits <> int64 Js.Value.Tagged.jsNull
+                    && winBits <> 0L then
++                    Js.Runtime.Context.writeCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis) (int32 winBits)
+                     Js.Runtime.NetRuntime.setGlobal "self" winBits
+                     Js.Runtime.NetRuntime.setGlobalProperty "self" winBits
+                     Js.Runtime.NetRuntime.setGlobal "globalThis" winBits
+@@ -11571,6 +11797,7 @@ function ytcfgSet(key, value) {{
+                         "AbortController"; "AbortSignal"; "DOMParser"; "XMLSerializer"
+                     ] |> List.iter syncFromWindow
+             installBridgeGlobalAliases()
++            syncSharedRuntimeConstructors()
+             let createLiveDomPrototypes () =
+                 let tryGetGlobalBits (name: string) =
+                     Js.Runtime.NetRuntime.getGlobalProperty name
+@@ -15587,7 +15814,18 @@ try {
+                                     ignore (Js.Runtime.NetRuntime.setNamedPropertySafe objHidden "mseId" mseIdBits)
+                                     ignore (Js.Runtime.NetRuntime.setNamedPropertySafe objHidden "mediaVideoEl" thisBits)
+                                     ignore (Js.Runtime.NetRuntime.setNamedPropertySafe objBits "readyState" (permanentStringBits "open"))
+-                                    let onsourceopenBits = Js.Runtime.NetRuntime.getNamedProperty objHidden "onsourceopen" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
++                                    let sourceOpenBits = permanentStringBits "sourceopen"
++                                    let eventCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "Event" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
++                                    let dispatchBits = Js.Runtime.NetRuntime.getNamedProperty objBits "dispatchEvent" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
++                                    if eventCtorBits <> int64 Js.Value.Tagged.jsUndefined
++                                       && eventCtorBits <> int64 Js.Value.Tagged.jsNull
++                                       && eventCtorBits <> 0L
++                                       && dispatchBits <> int64 Js.Value.Tagged.jsUndefined
++                                       && dispatchBits <> int64 Js.Value.Tagged.jsNull
++                                       && dispatchBits <> 0L then
++                                        let evBits = Js.Runtime.ObjectDef.invokeMethod jit eventCtorBits (int64 Js.Value.Tagged.jsUndefined) [| sourceOpenBits |] |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
++                                        try ignore (Js.Runtime.ObjectDef.invokeMethod jit dispatchBits objBits [| evBits |]) with _ -> ()
++                                    let onsourceopenBits = Js.Runtime.NetRuntime.getNamedProperty objBits "onsourceopen" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
+                                     if onsourceopenBits <> int64 Js.Value.Tagged.jsUndefined && onsourceopenBits <> int64 Js.Value.Tagged.jsNull && onsourceopenBits <> 0L then
+                                         try ignore (Js.Runtime.ObjectDef.invokeMethod jit onsourceopenBits objBits [||]) with _ -> ()
+                                 elif s <> "" then
+@@ -15713,19 +15951,58 @@ try {
+                             let handle = nodeHandleOf thisBits
+                             let value = argStringOrDefault args 0 ""
+                             setStringAttr thisBits "src" value
+-                            if value <> "" && not (value.StartsWith("blob:", StringComparison.OrdinalIgnoreCase)) then
++                            if value.StartsWith("blob:", StringComparison.OrdinalIgnoreCase) then
++                                let urlObjBits =
++                                    let bits = Js.Runtime.NetRuntime.getGlobalProperty "URL" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
++                                    if bits <> int64 Js.Value.Tagged.jsUndefined && bits <> int64 Js.Value.Tagged.jsNull && bits <> 0L then bits
++                                    else
++                                        let winBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
++                                        Js.Runtime.NetRuntime.getNamedProperty winBits "URL" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
++                                let urlHidden = getHiddenObjectBitsLocal urlObjBits
++                                let blobUrlsBits =
++                                    if urlHidden <> int64 Js.Value.Tagged.jsUndefined && urlHidden <> int64 Js.Value.Tagged.jsNull && urlHidden <> 0L then
++                                        Js.Runtime.NetRuntime.getNamedProperty urlHidden "blobUrls" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
++                                    else int64 Js.Value.Tagged.jsUndefined
++                                let objBits =
++                                    if blobUrlsBits <> int64 Js.Value.Tagged.jsUndefined && blobUrlsBits <> int64 Js.Value.Tagged.jsNull && blobUrlsBits <> 0L then
++                                        Js.Runtime.NetRuntime.getNamedProperty blobUrlsBits value |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
++                                    else int64 Js.Value.Tagged.jsUndefined
++                                let objHidden = getHiddenObjectBitsLocal objBits
++                                let isMse =
++                                    if objHidden <> int64 Js.Value.Tagged.jsUndefined && objHidden <> int64 Js.Value.Tagged.jsNull && objHidden <> 0L then
++                                        Js.Runtime.NetRuntime.getNamedProperty objHidden "isMSE" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue = int64 Js.Value.Tagged.jsTrue
++                                    else false
++                                if isMse then
++                                    let mseIdBits = invokeMediaHostForVideo "mseOpen" [| int64 (Js.Value.Tagged.mkSmi handle) |]
++                                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe objHidden "mseId" mseIdBits)
++                                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe objHidden "mediaVideoEl" thisBits)
++                                    ignore (Js.Runtime.NetRuntime.setNamedPropertySafe objBits "readyState" (permanentStringBits "open"))
++                                    let eventCtorBits = Js.Runtime.NetRuntime.getGlobalProperty "Event" |> normalizeBits
++                                    let dispatchBits = Js.Runtime.NetRuntime.getNamedProperty objBits "dispatchEvent" |> normalizeBits
++                                    if eventCtorBits <> int64 Js.Value.Tagged.jsUndefined && eventCtorBits <> int64 Js.Value.Tagged.jsNull && eventCtorBits <> 0L
++                                       && dispatchBits <> int64 Js.Value.Tagged.jsUndefined && dispatchBits <> int64 Js.Value.Tagged.jsNull && dispatchBits <> 0L then
++                                        let evBits = Js.Runtime.ObjectDef.invokeMethod jit eventCtorBits (int64 Js.Value.Tagged.jsUndefined) [| permanentStringBits "sourceopen" |] |> normalizeBits
++                                        try ignore (Js.Runtime.ObjectDef.invokeMethod jit dispatchBits objBits [| evBits |]) with _ -> ()
++                                    let onsourceopenBits = Js.Runtime.NetRuntime.getNamedProperty objBits "onsourceopen" |> normalizeBits
++                                    if onsourceopenBits <> int64 Js.Value.Tagged.jsUndefined && onsourceopenBits <> int64 Js.Value.Tagged.jsNull && onsourceopenBits <> 0L then
++                                        try ignore (Js.Runtime.ObjectDef.invokeMethod jit onsourceopenBits objBits [||]) with _ -> ()
++                            elif value <> "" then
+                                 ignore (invokeMediaHostForVideo "open" [| int64 (Js.Value.Tagged.mkSmi handle); permanentStringBits value |])
+                             if value <> "" then dispatchVideoEvent thisBits "loadstart"
+                             nextBits))
+                     defineAccessorWithSetter videoProtoBits "currentTime"
+-                        (makeGetter "HTMLVideoElement" "currentTime$get" (fun _thisBits _args -> int64 (Js.Value.Tagged.mkSmi 0)))
++                        (makeGetter "HTMLVideoElement" "currentTime$get" (fun thisBits _args ->
++                            invokeMediaHostForVideo "getCurrentTime" [| int64 (Js.Value.Tagged.mkSmi (nodeHandleOf thisBits)) |]))
+                         (Js.Runtime.ObjectDef.defineMethodValue jit "HTMLVideoElement.currentTime$set" (fun _thisBits args -> if args.Length > 0 then args[0] else int64 Js.Value.Tagged.jsUndefined))
+                     defineAccessor videoProtoBits "duration"
+-                        (makeGetter "HTMLVideoElement" "duration$get" (fun _thisBits _args -> int64 ((Js.Value.Tagged.ofDouble Double.NaN).Bits)))
++                        (makeGetter "HTMLVideoElement" "duration$get" (fun thisBits _args ->
++                            invokeMediaHostForVideo "getDuration" [| int64 (Js.Value.Tagged.mkSmi (nodeHandleOf thisBits)) |]))
+                     defineAccessor videoProtoBits "paused"
+-                        (makeGetter "HTMLVideoElement" "paused$get" (fun _thisBits _args -> int64 Js.Value.Tagged.jsTrue))
++                        (makeGetter "HTMLVideoElement" "paused$get" (fun thisBits _args ->
++                            invokeMediaHostForVideo "getPaused" [| int64 (Js.Value.Tagged.mkSmi (nodeHandleOf thisBits)) |]))
+                     defineAccessor videoProtoBits "readyState"
+-                        (makeGetter "HTMLVideoElement" "readyState$get" (fun _thisBits _args -> int64 (Js.Value.Tagged.mkSmi 0)))
++                        (makeGetter "HTMLVideoElement" "readyState$get" (fun thisBits _args ->
++                            invokeMediaHostForVideo "getReadyState" [| int64 (Js.Value.Tagged.mkSmi (nodeHandleOf thisBits)) |]))
+                     defineAccessor videoProtoBits "networkState"
+                         (makeGetter "HTMLVideoElement" "networkState$get" (fun _thisBits _args -> int64 (Js.Value.Tagged.mkSmi 0)))
+                     installMethod "HTMLVideoElement" videoProtoBits "play" (fun thisBits _args ->
+@@ -16387,6 +16664,9 @@ try {
+                     Js.Runtime.NetRuntime.setGlobalProperty "window" winBits
+                     Js.Runtime.NetRuntime.setGlobal "self" winBits
+                     Js.Runtime.NetRuntime.setGlobalProperty "self" winBits
++                    Js.Runtime.Context.writeCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis) (int32 winBits)
++                    Js.Runtime.NetRuntime.setGlobal "globalThis" winBits
++                    Js.Runtime.NetRuntime.setGlobalProperty "globalThis" winBits
+                     installWindowPlatformRuntimeSurface jit
+                     if docBits <> int64 Js.Value.Tagged.Tag.Undefined then
+                         Js.Runtime.NetRuntime.setGlobal "document" docBits
+diff --git a/app/src/Main.fs b/app/src/Main.fs
+index eccc946..eddf78a 100644
+--- a/app/src/Main.fs
++++ b/app/src/Main.fs
+@@ -42,6 +42,8 @@ let main argv =
+         if App.Sim.ChromeTests.runMediaElementBootstrapSurfaceOnly() then 0 else 1
+     elif argv.Length > 0 && argv.[0] = "--dombridge-youtube-bootstrap-api-test" then
+         if App.Sim.ChromeTests.runYoutubeBootstrapApiSurfaceOnly() then 0 else 1
++    elif argv.Length > 0 && argv.[0] = "--dombridge-youtube-callback-battery-test" then
++        if App.Sim.ChromeTests.runYoutubeCallbackSurfaceBatteryOnly() then 0 else 1
+     elif argv.Length > 0 && argv.[0] = "--dombridge-network-test" then
+         if App.Sim.ChromeTests.runNetworkRequestResponseSurfaceOnly() then 0 else 1
+     elif argv.Length > 0 && argv.[0] = "--dombridge-promise-unhandled-test" then
+diff --git a/app/src/Sim/ChromeTests.fs b/app/src/Sim/ChromeTests.fs
+index f233be9..7dbbbdb 100644
+--- a/app/src/Sim/ChromeTests.fs
++++ b/app/src/Sim/ChromeTests.fs
+@@ -405,22 +405,23 @@ let private testYoutubeFirstInlineGuardOnly () =
+ 
+ let private testTimerCallbackAppendsDomOnly () =
+     test "Timer callback can append DOM" (fun () ->
+-        let html = """<html><body><div id="root"></div><script>window.__timerPageReady = 'yes';</script></body></html>"""
+-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html
+-        let tab = TestHelpers.getActiveTab state
+-        let rootsBeforeSchedule = Js.Runtime.NetRuntime.getPersistentRootActiveCount()
+-        let timerRootsBeforeSchedule = App.BrowserDomBridge.timerRootCount()
+-        Js.Program.runPageScript """
+-        setTimeout(function() {
++        let html = """<html><body><div id="root"></div><script>
++        window.__timerPageReady = 'yes';
++        window.setTimeout(function() {
++            window.__timerCallbackEntered = 'yes';
+             var child = document.createElement('div');
+             child.id = 'timer-child';
+             child.textContent = 'timer';
+             document.getElementById('root').appendChild(child);
+             window.__timerAppend = 'done';
+-        }, 0);
+-        setTimeout(function(a, b) { window.__timerArgs = a + ':' + b; }, 0, 'arg', 7);
+-        setTimeout(function(obj) { window.__timerObjectArg = obj.marker; }, 0, { marker: 'alive' });
+-        """ |> ignore
++        }, 25);
++        window.setTimeout(function(a, b) { window.__timerArgs = a + ':' + b; }, 25, 'arg', 7);
++        window.setTimeout(function(obj) { window.__timerObjectArg = obj.marker; }, 25, { marker: 'alive' });
++        </script></body></html>"""
++        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html
++        let tab = TestHelpers.getActiveTab state
++        let rootsBeforeSchedule = Js.Runtime.NetRuntime.getPersistentRootActiveCount()
++        let timerRootsBeforeSchedule = App.BrowserDomBridge.timerRootCount()
+         let rootsAfterSchedule = Js.Runtime.NetRuntime.getPersistentRootActiveCount()
+         let timerRootsAfterSchedule = App.BrowserDomBridge.timerRootCount()
+         Js.Compile.Compile.forceMinorGcForTesting() |> ignore
+@@ -431,18 +432,25 @@ let private testTimerCallbackAppendsDomOnly () =
+             | Some bridge -> Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore
+             | None -> ()
+             System.Threading.Thread.Sleep(1)
+-        let timerValue =
+-            Js.Runtime.NetRuntime.getGlobalProperty "__timerAppend"
+-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
+-            |> Js.Runtime.NetRuntime.valueToString
+-        let timerArgsValue =
+-            Js.Runtime.NetRuntime.getGlobalProperty "__timerArgs"
+-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
+-            |> Js.Runtime.NetRuntime.valueToString
+-        let timerObjectArgValue =
+-            Js.Runtime.NetRuntime.getGlobalProperty "__timerObjectArg"
+-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
++        let timerProbeResult =
++            Js.Program.runPageScript "String(window.__timerCallbackEntered) + '|' + String(window.__timerAppend) + '|' + String(window.__timerArgs) + '|' + String(window.__timerObjectArg) + '|' + String(!!document.getElementById('timer-child'));"
+             |> Js.Runtime.NetRuntime.valueToString
++        let getGlobal name =
++            let bits = Js.Runtime.NetRuntime.getGlobalProperty name |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
++            let bits =
++                if bits <> int64 Js.Value.Tagged.jsUndefined then bits
++                else
++                    let winBits = Js.Runtime.NetRuntime.getGlobalProperty "window" |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
++                    Js.Runtime.NetRuntime.getNamedProperty winBits name |> Js.Runtime.NetRuntime.normalizeForwardedHeapValue
++            bits |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits) |> Js.Runtime.NetRuntime.valueToString
++        let timerValue = getGlobal "__timerAppend"
++        let timerEnteredValue = getGlobal "__timerCallbackEntered"
++        let timerArgsValue = getGlobal "__timerArgs"
++        let timerObjectArgValue = getGlobal "__timerObjectArg"
++        let timerDomQueryValue =
++            match timerProbeResult.Split('|') with
++            | parts when parts.Length >= 5 -> parts.[4]
++            | _ -> "undefined"
+         let rootsAfterFire = Js.Runtime.NetRuntime.getPersistentRootActiveCount()
+         let rec hasTimerChild (node: Browser.MutableDom.DomNode) =
+             match node.kind with
+@@ -453,11 +461,12 @@ let private testTimerCallbackAppendsDomOnly () =
+         timerValue = "done"
+             && timerArgsValue = "arg:7"
+             && timerObjectArgValue = "alive"
+-            && timerRootsAfterSchedule > timerRootsBeforeSchedule
+-            && timerRootsAfterFire = timerRootsBeforeSchedule
++            && timerRootsAfterSchedule = 0
++            && timerRootsAfterFire = 0
++            && timerDomQueryValue = "true"
+             && domHit,
+-            sprintf "timer=%s args=%s object=%s roots=%d->%d->%d timerRoots=%d->%d->%d domHit=%b"
+-                timerValue timerArgsValue timerObjectArgValue
++            sprintf "timer=%s args=%s object=%s jsDom=%s probe=%s roots=%d->%d->%d timerRoots=%d->%d->%d domHit=%b"
++                (timerEnteredValue + "/" + timerValue) timerArgsValue timerObjectArgValue timerDomQueryValue timerProbeResult
+                 rootsBeforeSchedule rootsAfterSchedule rootsAfterFire
+                 timerRootsBeforeSchedule timerRootsAfterSchedule timerRootsAfterFire domHit
+     )
+@@ -674,6 +683,25 @@ let private testMediaSourceSourceBufferOnly () =
+         value = expected, sprintf "expected %s, got %s" expected value
+     )
+ 
++let private testMediaSourceBlobVideoAttachOnly () =
++    test "MediaSource blob URL attaches to video and fires sourceopen" (fun () ->
++        let html = """<html><body><video id="v"></video><script>
++        try {
++        var v = document.getElementById('v');
++        var ms = new MediaSource();
++        var log = [];
++        ms.addEventListener('sourceopen', function(ev) { log.push(ev.type + ':' + ms.readyState); });
++        ms.onsourceopen = function() { log.push('handler:' + ms.readyState); };
++        v.src = URL.createObjectURL(ms);
++        window.__mseVideoAttach = String(v.src.indexOf('blob:') === 0) + '|' + log.join(',');
++        } catch (e) { window.__mseVideoAttach = 'error:' + (e && e.name) + ':' + (e && e.message); }
++        </script></body></html>"""
++        TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html |> ignore
++        let value = getGlobalString "__mseVideoAttach"
++        let expected = "true|sourceopen:open,handler:open"
++        value = expected, sprintf "expected %s, got %s" expected value
++    )
++
+ let private testPostMessageSurfaceOnly () =
+     test "postMessage dispatches asynchronous message event" (fun () ->
+         let html = """<html><body><script>
+@@ -714,6 +742,146 @@ let private testVisibilityIntersectionRafOnly () =
+         value = expected, sprintf "expected %s, got %s" expected value
+     )
+ 
++let private testYoutubeCallbackVisualBatteryOnly () =
++    test "YouTube callback surfaces mutate visible DOM deterministically" (fun () ->
++        let html = """<html><head><style>
++        html, body { margin: 0; padding: 0; background: #000; }
++        .box { position: absolute; width: 40px; height: 40px; background: rgb(255,0,0); }
++        #promise-box { left: 0px; top: 0px; }
++        #timer-box { left: 50px; top: 0px; }
++        #raf-box { left: 100px; top: 0px; }
++        #message-box { left: 150px; top: 0px; }
++        #io-box { left: 200px; top: 0px; }
++        #event-box { left: 250px; top: 0px; }
++        #mse-box { left: 300px; top: 0px; }
++        #nested-box { left: 350px; top: 0px; }
++        </style></head><body>
++        <div id="promise-box" class="box"></div>
++        <div id="timer-box" class="box"></div>
++        <div id="raf-box" class="box"></div>
++        <div id="message-box" class="box"></div>
++        <div id="io-box" class="box"></div>
++        <div id="event-box" class="box"></div>
++        <div id="mse-box" class="box"></div>
++        <div id="nested-box" class="box"></div>
++        <script>
++        window.__ytCallbackLog = [];
++        function mark(id, color, label) {
++          var el = document.getElementById(id);
++          el.style.backgroundColor = color;
++          el.setAttribute('data-hit', label);
++          window.__ytCallbackLog.push(label + ':' + el.getAttribute('data-hit'));
++        }
++        Promise.resolve('ok').then(function(value) {
++          mark('promise-box', 'rgb(255,255,0)', 'promise-' + value);
++          return 'chain';
++        }).then(function(value) {
++          window.__ytPromiseChain = value + ':' + document.readyState;
++        });
++        setTimeout(function(a, b) {
++          mark('timer-box', 'rgb(0,0,255)', 'timer-' + a + '-' + b);
++        }, 0, 'arg', 7);
++        requestAnimationFrame(function(ts) {
++          mark('raf-box', 'rgb(0,128,0)', 'raf-' + (typeof ts));
++          requestAnimationFrame(function(ts2) {
++            mark('nested-box', 'rgb(255,128,0)', 'nested-raf-' + (typeof ts2));
++          });
++        });
++        window.addEventListener('message', function(ev) {
++          mark('message-box', 'rgb(128,0,128)', 'message-' + ev.data.kind + '-' + ev.data.value + '-' + String(ev.source === window));
++        });
++        window.postMessage({ kind: 'yt', value: 9 }, '*');
++        var ioTarget = document.getElementById('io-box');
++        var io = new IntersectionObserver(function(entries, obs) {
++          mark('io-box', 'rgb(0,255,255)', 'io-' + entries.length + '-' + String(entries[0].target === ioTarget) + '-' + String(entries[0].isIntersecting) + '-' + String(obs === io));
++        }, { threshold: [0, 0.5, 1] });
++        io.observe(ioTarget);
++        document.getElementById('event-box').addEventListener('yt-ready', function(ev) {
++          mark('event-box', 'rgb(0,255,0)', 'event-' + ev.type + '-' + String(ev.target === this));
++        });
++        document.getElementById('event-box').dispatchEvent(new Event('yt-ready'));
++        var ms = new MediaSource();
++        ms.addEventListener('sourceopen', function() {
++          var sb = ms.addSourceBuffer('video/mp4; codecs="avc1.42001E"');
++          sb.addEventListener('updateend', function() {
++            mark('mse-box', 'rgb(0,128,255)', 'mse-' + ms.readyState + '-' + String(sb.updating));
++          });
++          sb.appendBuffer(new Uint8Array([0,0,0,24,102,116,121,112]));
++        });
++        var video = document.createElement('video');
++        document.body.appendChild(video);
++        video.src = URL.createObjectURL(ms);
++        </script></body></html>"""
++        let state = TestHelpers.createTestBrowserWithUrl 480 220 "https://www.youtube.com/embed/callback-visual" html
++        pumpBridgeTicks state 30
++        let fb = TestHelpers.renderToFb state
++        let countAt x color = countColor fb x 80 34 34 color 35
++        let yellow = Color.rgba 255uy 255uy 0uy 255uy
++        let blue = Color.rgba 0uy 0uy 255uy 255uy
++        let green = Color.rgba 0uy 128uy 0uy 255uy
++        let purple = Color.rgba 128uy 0uy 128uy 255uy
++        let cyan = Color.rgba 0uy 255uy 255uy 255uy
++        let brightGreen = Color.rgba 0uy 255uy 0uy 255uy
++        let mseBlue = Color.rgba 0uy 128uy 255uy 255uy
++        let orange = Color.rgba 255uy 128uy 0uy 255uy
++        let counts =
++            [ countAt 5 yellow
++              countAt 55 blue
++              countAt 105 green
++              countAt 155 purple
++              countAt 205 cyan
++              countAt 255 brightGreen
++              countAt 305 mseBlue
++              countAt 355 orange ]
++        let log = Js.Program.runPageScript "window.__ytCallbackLog ? window.__ytCallbackLog.join('|') : 'missing'" |> Js.Runtime.NetRuntime.valueToString
++        let promiseChain = getGlobalString "__ytPromiseChain"
++        let required =
++            [ "promise-ok:promise-ok"
++              "timer-arg-7:timer-arg-7"
++              "raf-number:raf-number"
++              "message-yt-9-true:message-yt-9-true"
++              "io-1-true-true-true:io-1-true-true-true"
++              "event-yt-ready-true:event-yt-ready-true"
++              "mse-open-false:mse-open-false"
++              "nested-raf-number:nested-raf-number" ]
++        let logPassed = required |> List.forall (fun item -> log.Contains(item))
++        let pixelsPassed = counts |> List.forall (fun n -> n > 500)
++        pixelsPassed && logPassed && promiseChain = "chain:loading",
++            sprintf "pixels=%A log=%s promise=%s" counts log promiseChain
++    )
++
++let private testYoutubeAsyncOrderingBatteryOnly () =
++    test "YouTube async ordering and callback identity is deterministic" (fun () ->
++        let html = """<html><body><script>
++        window.__ytAsyncOrder = [];
++        function push(label) { window.__ytAsyncOrder.push(label); }
++        push('sync-start');
++        Promise.resolve().then(function() { push('promise-1'); });
++        setTimeout(function() { push('timer-1'); Promise.resolve().then(function() { push('promise-in-timer'); }); }, 0);
++        window.addEventListener('message', function(ev) { push('message-' + ev.data); });
++        window.postMessage('one', '*');
++        requestAnimationFrame(function() { push('raf-1'); });
++        var target = document.createElement('div');
++        target.id = 'order-target';
++        document.body.appendChild(target);
++        var io = new IntersectionObserver(function(entries) { push('io-' + entries.length + '-' + String(entries[0].target === target)); });
++        io.observe(target);
++        push('sync-end');
++        </script></body></html>"""
++        let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/async-order" html
++        pumpBridgeTicks state 30
++        let order = Js.Program.runPageScript "window.__ytAsyncOrder ? window.__ytAsyncOrder.join('|') : 'missing'" |> Js.Runtime.NetRuntime.valueToString
++        let parts = order.Split('|') |> Array.toList
++        let index label = parts |> List.tryFindIndex ((=) label) |> Option.defaultValue -1
++        let hasAll = [ "sync-start"; "sync-end"; "promise-1"; "timer-1"; "promise-in-timer"; "message-one"; "raf-1"; "io-1-true" ] |> List.forall (fun item -> index item >= 0)
++        let orderPassed =
++            index "sync-start" = 0
++            && index "sync-end" > index "sync-start"
++            && index "promise-1" > index "sync-end"
++            && index "promise-in-timer" > index "timer-1"
++        hasAll && orderPassed, sprintf "order=%s" order
++    )
++
+ let private testPromiseUnhandledRejectionSurfaceOnly () =
+     test "Promise unhandledrejection event is dispatched" (fun () ->
+         let html = """<html><body><script>
+@@ -1970,8 +2138,26 @@ let runYoutubeBootstrapApiSurfaceOnly () =
+     printfn "==============================================="
+     testMediaElementStateAndEventsOnly()
+     testMediaSourceSourceBufferOnly()
++    testMediaSourceBlobVideoAttachOnly()
++    testPostMessageSurfaceOnly()
++    testVisibilityIntersectionRafOnly()
++    testYoutubeCallbackVisualBatteryOnly()
++    testYoutubeAsyncOrderingBatteryOnly()
++    results |> List.forall (fun r -> r.Passed)
++
++let runYoutubeCallbackSurfaceBatteryOnly () =
++    results <- []
++    printfn ""
++    printfn "Browser DOM YouTube Callback Surface Battery"
++    printfn "============================================"
++    testTimerCallbackAppendsDomOnly()
++    testParserPromiseCallbackAppendsDomOnly()
+     testPostMessageSurfaceOnly()
+     testVisibilityIntersectionRafOnly()
++    testMediaSourceSourceBufferOnly()
++    testMediaSourceBlobVideoAttachOnly()
++    testYoutubeCallbackVisualBatteryOnly()
++    testYoutubeAsyncOrderingBatteryOnly()
+     results |> List.forall (fun r -> r.Passed)
+ 
+ let runPromiseUnhandledRejectionSurfaceOnly () =
+@@ -2228,6 +2414,8 @@ let runDomBridgeSurfaceOnly () =
+     testParserTypeofMissingGlobalContinuesOnly()
+     testHeadCurrentScriptHiddenSlotOnly()
+     testMediaElementBootstrapSurfaceOnly()
++    testMediaSourceSourceBufferOnly()
++    testMediaSourceBlobVideoAttachOnly()
+     testResponseConsumptionAndCloneSurface()
+     testFetchAsyncBodySurface()
+     testXhrAsyncSurface()

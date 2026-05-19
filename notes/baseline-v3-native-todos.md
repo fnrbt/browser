@@ -15,7 +15,7 @@ Hard rule:
 
 ## Required `BaselineJIT3` invariants
 
-- [ ] No `NetRuntime.*` calls on emitted execution paths
+- [ ] No `LegacyManagedRuntime.*` calls on emitted execution paths
 - [ ] No `Heap.*` calls on emitted execution paths
 - [x] No pinned delegates / `Marshal.GetFunctionPointerForDelegate`
 - [ ] No managed trampoline calls for JS semantics
@@ -38,5 +38,5 @@ Hard rule:
 
 ## Audit checks
 
-- [ ] `rg "NetRuntime|Heap\\.|GetFunctionPointerForDelegate|Delegate|invoke.*Managed"` over `js/Compile/BaselineJIT3.fs` should be empty or explicitly justified
+- [ ] `rg "LegacyManagedRuntime|Heap\\.|GetFunctionPointerForDelegate|Delegate|invoke.*Managed"` over `js/Compile/BaselineJIT3.fs` should be empty or explicitly justified
 - [ ] Document the explicit host/service ABI exceptions in the v3 roadmap

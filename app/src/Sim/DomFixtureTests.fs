@@ -1,0 +1,1155 @@
+/// Table-driven DOM fixtures that combine script execution, DOM queries, and
+/// post-mutation pixel checks.
+module App.Sim.DomFixtureTests
+
+open Renderer
+open App.Sim.ImageCompare
+
+type FixtureMode =
+    | FullBrowser
+    | ModernQuoteDomCore of script: string
+    | ModernQuoteDomCoreWithHostActions of script: string * action: (App.BrowserDomBridge.PageJsBridge -> Browser.MutableDom.DomNode -> unit)
+    | HostDomActions of action: (Browser.MutableDom.NodeFactory -> Browser.MutableDom.DomNode -> unit)
+
+type DomQueryExpectation = {
+    Name: string
+    Selector: string
+    Count: int option
+    Text: string option
+    Attributes: (string * string) list
+    TagName: string option
+}
+
+type PixelExpectation = {
+    Name: string
+    X: int
+    Y: int
+    Width: int
+    Height: int
+    Color: Color
+    Tolerance: int
+    MinCount: int
+}
+
+type ReportExpectation = {
+    Name: string
+    Id: int
+}
+
+type DomFixture = {
+    Name: string
+    Html: string
+    Url: string
+    Width: int
+    Height: int
+    Mode: FixtureMode
+    PumpIterations: int
+    Queries: DomQueryExpectation list
+    Pixels: PixelExpectation list
+    Reports: ReportExpectation list
+}
+
+type private FixtureArtifacts = {
+    Root: Browser.MutableDom.DomNode
+    Framebuffer: Framebuffer
+}
+
+type private TestResult = { Name: string; Passed: bool; Message: string }
+
+let mutable private results: TestResult list = []
+
+let private test (name: string) (f: unit -> bool * string) =
+    printf "  %-50s " name
+    try
+        let passed, msg = f()
+        results <- results @ [{ Name = name; Passed = passed; Message = msg }]
+        if passed then printfn "PASS"
+        else printfn "FAIL: %s" msg
+    with ex ->
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
+let private query selector =
+    { Name = selector
+      Selector = selector
+      Count = None
+      Text = None
+      Attributes = []
+      TagName = None }
+
+let private withCount count q = { q with Count = Some count }
+let private withText text q = { q with Text = Some text }
+let private withAttr name value q = { q with Attributes = q.Attributes @ [ name, value ] }
+let private withTag tag q = { q with TagName = Some tag }
+
+let private pixel name x y w h color tolerance minCount =
+    { Name = name
+      X = x
+      Y = y
+      Width = w
+      Height = h
+      Color = color
+      Tolerance = tolerance
+      MinCount = minCount }
+
+let private report name id = { Name = name; Id = id }
+
+let private textOf (node: Browser.MutableDom.DomNode) =
+    Browser.MutableDomService.getTextContent node
+
+let private tagAndAttrs (node: Browser.MutableDom.DomNode) =
+    match node.kind with
+    | Browser.MutableDom.ElementNode(tag, attrs, _, _) -> Some(tag, attrs)
+    | _ -> None
+
+let private renderMutableRoot html width height (root: Browser.MutableDom.DomNode) =
+    let parsed = Browser.DomService.parseHtml html
+    let styleCss = Browser.ResourceDomService.extractStyleText parsed |> String.concat "\n"
+    let stylesheet = Browser.StyleService.parseStylesheet (Browser.UserAgentCss.css + "\n" + styleCss)
+    let ctx = Browser.StyleService.defaultsContext
+    let stats = Browser.LayoutService.createStats()
+    let layoutBox, _ =
+        Browser.LayoutService.layoutRoot root (float width) (float height) stylesheet ctx Map.empty stats
+    let ops =
+        Browser.RenderService.setCanvasFramebuffers (Some (App.BrowserDomBridge.getCanvasFramebuffers()))
+        try
+            Browser.RenderService.paint layoutBox
+        finally
+            Browser.RenderService.setCanvasFramebuffers None
+    let cmds = Browser.RenderService.translate ops
+    let window = App.Sim.SimWindow.SimWindow(width, height)
+    window.RenderSingle(fun _ _ -> [ Clear Color.white ] @ cmds)
+
+let private pumpBrowserAsync (state: App.BrowserApp.BrowserState) iterations =
+    let tab = App.BrowserApp.TestHelpers.getActiveTab state
+    for _ in 1 .. iterations do
+        if App.BrowserDomBridge.sweepAsyncToRing() then
+            tab.ContentDirty <- true
+        App.BrowserDomBridge.runTick()
+        Js.Compile.Compile.performMicrotaskCheckpointBounded 1000 |> ignore
+        match tab.PageJsBridge with
+        | Some bridge -> Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore
+        | None -> ()
+        System.Threading.Thread.Sleep(1)
+
+let private runFullBrowserFixture fixture =
+    App.BrowserDomBridge.resetTestReports()
+    let chromeH = int App.Chrome.chromeHeight
+    let state =
+        App.BrowserApp.TestHelpers.createTestBrowserWithUrl
+            fixture.Width
+            (fixture.Height + chromeH)
+            fixture.Url
+            fixture.Html
+    if fixture.PumpIterations > 0 then
+        pumpBrowserAsync state fixture.PumpIterations
+    let fb = App.BrowserApp.TestHelpers.renderContentToFb state
+    let root =
+        App.BrowserApp.TestHelpers.getActiveTab state
+        |> fun tab -> tab.DomRoot |> Option.defaultWith (fun () -> failwith "fixture did not produce a DOM root")
+    { Root = root; Framebuffer = fb }
+
+let private runModernQuoteDomFixture fixture script hostAction =
+    let parsed = Browser.DomService.parseHtml fixture.Html
+    let factory = Browser.MutableDomService.createFactory()
+    let root = Browser.MutableDomService.fromDomNode factory parsed
+    let bridge = App.BrowserDomBridge.installModernDomCoreForTest root
+
+    let prevStrict = System.Environment.GetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT")
+    try
+        System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", "1")
+        Js.Program.runPageScriptForEffectsNoManagedRepair script
+        match hostAction with
+        | Some action -> action bridge root
+        | None -> ()
+    finally
+        System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", prevStrict)
+
+    let fb = renderMutableRoot fixture.Html fixture.Width fixture.Height root
+    { Root = root; Framebuffer = fb }
+
+let private runHostDomFixture fixture action =
+    let parsed = Browser.DomService.parseHtml fixture.Html
+    let factory = Browser.MutableDomService.createFactory()
+    let root = Browser.MutableDomService.fromDomNode factory parsed
+    action factory root
+    let fb = renderMutableRoot fixture.Html fixture.Width fixture.Height root
+    { Root = root; Framebuffer = fb }
+
+let private runFixtureActions fixture =
+    match fixture.Mode with
+    | FullBrowser -> runFullBrowserFixture fixture
+    | ModernQuoteDomCore script -> runModernQuoteDomFixture fixture script None
+    | ModernQuoteDomCoreWithHostActions(script, action) -> runModernQuoteDomFixture fixture script (Some action)
+    | HostDomActions action -> runHostDomFixture fixture action
+
+let private checkQueries root expectations =
+    expectations
+    |> List.collect (fun expected ->
+        let nodes = Browser.QueryService.querySelectorAll root expected.Selector
+        let countFailures =
+            match expected.Count with
+            | Some count when nodes.Length <> count ->
+                [ sprintf "%s count expected %d, got %d" expected.Name count nodes.Length ]
+            | _ -> []
+        let needsFirstNode =
+            expected.Text.IsSome || not expected.Attributes.IsEmpty || expected.TagName.IsSome
+        let firstFailures =
+            if not needsFirstNode then
+                []
+            else
+                match nodes |> List.tryHead with
+                | None -> [ sprintf "%s missing first match for %s" expected.Name expected.Selector ]
+                | Some node ->
+                    let textFailures =
+                        match expected.Text with
+                        | Some text when textOf node <> text ->
+                            [ sprintf "%s text expected %A, got %A" expected.Name text (textOf node) ]
+                        | _ -> []
+                    let tagFailures =
+                        match expected.TagName, tagAndAttrs node with
+                        | Some tag, Some(actualTag, _) when not (actualTag.Equals(tag, System.StringComparison.OrdinalIgnoreCase)) ->
+                            [ sprintf "%s tag expected %s, got %s" expected.Name tag actualTag ]
+                        | Some tag, None -> [ sprintf "%s expected element tag %s, got non-element" expected.Name tag ]
+                        | _ -> []
+                    let attrFailures =
+                        match tagAndAttrs node with
+                        | Some(_, attrs) ->
+                            expected.Attributes
+                            |> List.choose (fun (name, value) ->
+                                match attrs.TryFind name with
+                                | Some actual when actual = value -> None
+                                | Some actual -> Some(sprintf "%s attr %s expected %A, got %A" expected.Name name value actual)
+                                | None -> Some(sprintf "%s missing attr %s" expected.Name name))
+                        | None when expected.Attributes.IsEmpty -> []
+                        | None -> [ sprintf "%s expected element attributes, got non-element" expected.Name ]
+                    textFailures @ tagFailures @ attrFailures
+        countFailures @ firstFailures)
+
+let private checkPixels fb expectations =
+    expectations
+    |> List.choose (fun expected ->
+        let count =
+            countColor
+                fb
+                expected.X
+                expected.Y
+                expected.Width
+                expected.Height
+                expected.Color
+                expected.Tolerance
+        if count >= expected.MinCount then
+            None
+        else
+            Some(sprintf "%s pixels expected >= %d, got %d" expected.Name expected.MinCount count))
+
+let private checkReports expectations =
+    expectations
+    |> List.choose (fun expected ->
+        match App.BrowserDomBridge.tryGetTestReport expected.Id with
+        | Some report when report.Passed -> None
+        | Some report -> Some(sprintf "%s report failed: %s" expected.Name report.Text)
+        | None -> Some(sprintf "%s missing report %d" expected.Name expected.Id))
+
+let private runFixture fixture =
+    let artifacts = runFixtureActions fixture
+    let failures =
+        checkReports fixture.Reports
+        @ checkQueries artifacts.Root fixture.Queries
+        @ checkPixels artifacts.Framebuffer fixture.Pixels
+    if failures.IsEmpty then
+        true, "ok"
+    else
+        false, String.concat "; " failures
+
+let private fullBrowserAsyncMutationFixture =
+    { Name = "full browser async mutation queries and pixels"
+      Url = "https://example.test/dom-fixture/full"
+      Width = 220
+      Height = 120
+      Mode = FullBrowser
+      PumpIterations = 80
+      Html = """<html><head><style>
+body { margin: 0; background: white; }
+#fixture-root { width: 180px; height: 80px; background: #eeeeee; }
+.fixture-child { width: 90px; height: 44px; background: rgb(51, 102, 255); color: white; font-size: 12px; }
+</style></head><body><div id="fixture-root"></div><script>
+(function() {
+setTimeout(function() {
+  try {
+    var root = document.getElementById('fixture-root');
+    var child = document.createElement('div');
+    child.setAttribute('id', 'fixture-child');
+    child.setAttribute('class', 'fixture-child');
+    child.setAttribute('data-fixture', 'full');
+    child.appendChild(document.createTextNode('full fixture'));
+    root.appendChild(child);
+  } catch (e) {
+  }
+}, 0);
+})();
+</script></body></html>"""
+      Queries =
+        [ query "#fixture-child"
+          |> withCount 1
+          |> withTag "div"
+          |> withText "full fixture"
+          |> withAttr "data-fixture" "full"
+          |> withAttr "class" "fixture-child" ]
+      Pixels =
+        [ pixel "full fixture blue child" 0 0 90 44 (Color.rgba 51uy 102uy 255uy 255uy) 35 1200 ]
+      Reports = [] }
+
+let private modernQuoteDomMutationFixture =
+    { Name = "modern quotelang dom mutation queries and pixels"
+      Url = "https://example.test/dom-fixture/modern"
+      Width = 220
+      Height = 120
+      PumpIterations = 0
+      Mode =
+        ModernQuoteDomCore """
+var root = document.getElementById('fixture-root');
+var rootAgain = document.querySelector('#fixture-root');
+var modernCheck = 'ok';
+function modernOk(value, label) { if (!value && modernCheck === 'ok') modernCheck = label; }
+modernOk(root === rootAgain, 'root identity');
+var child = document.createElement('div');
+child.setAttribute('id', 'modern-fixture-child');
+child.setAttribute('class', 'modern-fixture-child');
+child.setAttribute('data-fixture', 'modern');
+child.appendChild(document.createTextNode('modern fixture'));
+root.appendChild(child);
+var found = document.querySelector('#modern-fixture-child');
+modernOk(found === child, 'child identity');
+root.setAttribute('data-modern-check', modernCheck);
+"""
+      Html = """<html><head><style>
+body { margin: 0; background: white; }
+#fixture-root { width: 180px; height: 80px; background: #eeeeee; }
+.modern-fixture-child { width: 92px; height: 46px; background: rgb(0, 128, 0); color: white; font-size: 12px; }
+</style></head><body><div id="fixture-root"></div></body></html>"""
+      Queries =
+        [ query "#modern-fixture-child"
+          |> withCount 1
+          |> withTag "div"
+          |> withText "modern fixture"
+          |> withAttr "data-fixture" "modern"
+          |> withAttr "class" "modern-fixture-child"
+          query "#fixture-root"
+          |> withCount 1
+          |> withAttr "data-modern-check" "ok" ]
+      Pixels =
+        [ pixel "modern fixture green child" 0 0 92 46 (Color.rgba 0uy 128uy 0uy 255uy) 35 1300 ]
+      Reports = [] }
+
+let private fullBrowserDomSurfaceFixture =
+    { Name = "full browser dom mutation and query surface"
+      Url = "https://example.test/dom-fixture/full-surface"
+      Width = 260
+      Height = 180
+      Mode = FullBrowser
+      PumpIterations = 80
+      Html = """<html><head><style>
+body { margin: 0; background: white; font-size: 12px; }
+#fixture-root { width: 240px; min-height: 160px; background: #f4f4f4; }
+.seed { display: none; }
+#first { display: block; width: 96px; height: 36px; background: rgb(180, 30, 60); color: white; }
+#new-parent { display: block; width: 96px; min-height: 20px; background: #dddddd; }
+</style></head><body>
+<div id="fixture-root">
+  <p id="seed-a" class="seed primary" data-role="primary extra"><span id="nested" class="nested">seed</span></p>
+  <p id="seed-b" class="seed secondary" data-role="secondary">seed b</p>
+</div>
+<script>
+(function() {
+setTimeout(function() {
+  var failures = [];
+  function ok(value, label) { if (!value) failures.push(label); }
+  function check(label, fn) {
+    try {
+      if (!fn()) failures.push(label);
+    } catch (e) {
+      failures.push(label + ':' + (e && e.name) + ':' + (e && e.message));
+    }
+  }
+  try {
+    var root = document.getElementById('fixture-root');
+    var seedA = document.getElementById('seed-a');
+    var nested = document.getElementById('nested');
+
+    check('document roots', function() { return !!document.body && !!document.documentElement; });
+    check('getElementById', function() { return document.getElementById('fixture-root') === root; });
+    check('document.querySelector', function() { return document.querySelector('#seed-a') === seedA; });
+    check('document.querySelectorAll class', function() { return document.querySelectorAll('.seed').length === 2; });
+    check('document.getElementsByClassName', function() { return document.getElementsByClassName('seed').length === 2; });
+    check('document.getElementsByTagName', function() { return document.getElementsByTagName('p').length === 2; });
+    check('element.querySelector', function() { return root.querySelector('.nested') === nested; });
+    check('element.querySelectorAll attr contains', function() { return root.querySelectorAll('p.seed[data-role~="primary"]').length === 1; });
+    check('matches', function() { return seedA.matches('p.seed.primary[data-role~="primary"]'); });
+    check('closest', function() { return nested.closest('#fixture-root') === root; });
+
+    var first = document.createElement('div');
+    var text = document.createTextNode('First text');
+    var comment = document.createComment('ignored');
+    first.appendChild(text);
+    first.appendChild(comment);
+    root.appendChild(first);
+    first.setAttribute('id', 'first');
+    first.setAttribute('class', 'item first');
+    first.setAttribute('data-kind', 'alpha');
+    first.setAttribute('title', 'temporary');
+    check('set/get/hasAttribute', function() { return first.getAttribute('data-kind') === 'alpha' && first.hasAttribute('title'); });
+    first.removeAttribute('title');
+    check('removeAttribute', function() { return !first.hasAttribute('title'); });
+    first.classList.add('active');
+    first.classList.add('first');
+    first.classList.remove('item');
+    var toggleOn = first.classList.toggle ? first.classList.toggle('toggle') : (first.classList.add('toggle'), true);
+    var toggleOff = first.classList.toggle ? first.classList.toggle('toggle') : (first.classList.remove('toggle'), false);
+    check('classList add/remove/toggle', function() { return first.classList.contains('active') && !first.classList.contains('item') && toggleOn === true && toggleOff === false; });
+    check('append text/comment', function() { return first.parentNode === root && first.textContent === 'First text' && comment.nodeType === 8 && first.childNodes.length === 2; });
+
+    var frag = document.createDocumentFragment();
+    var fragA = document.createElement('span');
+    fragA.setAttribute('id', 'frag-a');
+    fragA.setAttribute('class', 'frag query-target');
+    fragA.appendChild(document.createTextNode('A'));
+    var fragB = document.createElement('span');
+    fragB.setAttribute('id', 'frag-b');
+    fragB.setAttribute('class', 'frag');
+    fragB.appendChild(document.createTextNode('B'));
+    frag.appendChild(fragA);
+    frag.appendChild(fragB);
+    root.appendChild(frag);
+    check('documentFragment append', function() { return fragA.parentNode === root && fragB.parentNode === root; });
+
+    var before = document.createElement('span');
+    before.id = 'before-frag-b';
+    root.insertBefore(before, fragB);
+    check('insertBefore sibling links', function() { return before.nextSibling === fragB && fragB.previousSibling === before; });
+
+    var replacement = document.createElement('div');
+    replacement.setAttribute('id', 'replacement');
+    replacement.setAttribute('class', 'query-target');
+    replacement.appendChild(document.createTextNode('Replacement'));
+    var old = root.replaceChild(replacement, before);
+    check('replaceChild', function() { return old === before && !before.parentNode && replacement.parentNode === root; });
+
+    var newParent = document.createElement('div');
+    newParent.setAttribute('id', 'new-parent');
+    root.appendChild(newParent);
+    newParent.appendChild(fragA);
+    check('reparent and contains', function() { return fragA.parentNode === newParent && newParent.contains(fragA) && root.querySelector('#frag-a') === fragA; });
+
+    var removed = root.removeChild(fragB);
+    check('removeChild', function() { return removed === fragB && !fragB.parentNode && document.querySelector('#frag-b') === null; });
+
+    var htmlBox = document.createElement('div');
+    htmlBox.setAttribute('id', 'html-box');
+    htmlBox.innerHTML = '<span class="from-html" data-x="1">HTML</span><span class="from-html second">Two</span>';
+    root.appendChild(htmlBox);
+    check('innerHTML parse/query', function() { return htmlBox.children.length === 2 && htmlBox.querySelectorAll('.from-html').length === 2 && htmlBox.textContent === 'HTMLTwo'; });
+
+    replacement.textContent = 'Reset';
+    check('textContent replacement', function() { return replacement.childNodes.length === 1 && replacement.textContent === 'Reset'; });
+    replacement.insertAdjacentHTML('afterend', '<span id="adjacent" class="query-target">Adjacent</span>');
+    check('insertAdjacentHTML', function() { var adjacent = root.querySelector('#adjacent'); return adjacent && adjacent.previousSibling === replacement; });
+    replacement.style.setProperty('background-color', 'rgb(200, 10, 20)');
+    check('style setProperty', function() { return replacement.getAttribute('style').indexOf('background-color') >= 0; });
+
+    var complexCount = root.querySelectorAll('#fixture-root > .query-target, #fixture-root .from-html').length;
+    check('selector list query count ' + complexCount, function() { return complexCount === 4; });
+    check('attribute operator queries', function() { return root.querySelectorAll('[data-kind^="alp"], [data-x="1"]').length === 2; });
+    check('not pseudo query', function() { return root.querySelectorAll('.query-target:not(#missing)').length === 3; });
+    check('relationship getters', function() { return root.children.length >= 5 && root.firstChild && root.lastChild && replacement.nextSibling && replacement.nextSibling.id === 'adjacent'; });
+
+    __browserTestReport(5110, failures.length === 0, failures.join('|'));
+  } catch (e) {
+    __browserTestReport(5110, false, 'error=' + (e && e.name) + ':' + (e && e.message));
+  }
+}, 0);
+})();
+</script></body></html>"""
+      Queries =
+        [ query "#first"
+          |> withCount 1
+          |> withTag "div"
+          |> withText "First text"
+          |> withAttr "data-kind" "alpha"
+          query "#first.active.first" |> withCount 1
+          query "#new-parent #frag-a"
+          |> withCount 1
+          |> withTag "span"
+          |> withText "A"
+          query "#frag-b" |> withCount 0
+          query "#html-box .from-html" |> withCount 2
+          query "#replacement"
+          |> withCount 1
+          |> withTag "div"
+          |> withText "Reset"
+          query "#adjacent.query-target"
+          |> withCount 1
+          |> withText "Adjacent"
+          query "[data-kind^=\"alp\"], [data-x=\"1\"]" |> withCount 2
+          query ".query-target:not(#missing)" |> withCount 3 ]
+      Pixels =
+        [ pixel "full dom surface class-driven paint" 0 0 96 36 (Color.rgba 180uy 30uy 60uy 255uy) 35 900 ]
+      Reports = [ report "full dom surface browser report" 5110 ] }
+
+let private hostDomMutationAndQueryFixture =
+    let action (factory: Browser.MutableDom.NodeFactory) (root: Browser.MutableDom.DomNode) =
+        let fixtureRoot =
+            Browser.MutableDom.getElementById root "fixture-root"
+            |> Option.defaultWith (fun () -> failwith "missing fixture root")
+        let el tag = Browser.MutableDom.createElement factory tag []
+        let text value = Browser.MutableDom.createText factory value
+        let comment value = Browser.MutableDom.createComment factory value
+        let setAttr node name value = Browser.MutableDom.setAttribute node name value
+        let resetText node value =
+            Browser.MutableDom.clearChildren node
+            Browser.MutableDom.appendChild node (text value)
+
+        let first = el "div"
+        setAttr first "id" "first"
+        setAttr first "class" "first active"
+        setAttr first "data-kind" "alpha"
+        setAttr first "title" "temporary"
+        Browser.MutableDom.removeAttribute first "title"
+        Browser.MutableDom.appendChild first (text "First text")
+        Browser.MutableDom.appendChild first (comment "ignored")
+        Browser.MutableDom.appendChild fixtureRoot first
+
+        let fragA = el "span"
+        setAttr fragA "id" "frag-a"
+        setAttr fragA "class" "frag query-target"
+        Browser.MutableDom.appendChild fragA (text "A")
+        let fragB = el "span"
+        setAttr fragB "id" "frag-b"
+        setAttr fragB "class" "frag"
+        Browser.MutableDom.appendChild fragB (text "B")
+        Browser.MutableDom.appendChild fixtureRoot fragA
+        Browser.MutableDom.appendChild fixtureRoot fragB
+
+        let before = el "span"
+        setAttr before "id" "before-frag-b"
+        Browser.MutableDom.insertBefore fixtureRoot before fragB
+
+        let replacement = el "div"
+        setAttr replacement "id" "replacement"
+        setAttr replacement "class" "query-target"
+        Browser.MutableDom.appendChild replacement (text "Replacement")
+        Browser.MutableDom.replaceChild fixtureRoot replacement before
+
+        let newParent = el "div"
+        setAttr newParent "id" "new-parent"
+        Browser.MutableDom.appendChild fixtureRoot newParent
+        Browser.MutableDom.appendChild newParent fragA
+        Browser.MutableDom.removeChild fixtureRoot fragB
+
+        let htmlBox = el "div"
+        setAttr htmlBox "id" "html-box"
+        let htmlOne = el "span"
+        setAttr htmlOne "class" "from-html"
+        setAttr htmlOne "data-x" "1"
+        Browser.MutableDom.appendChild htmlOne (text "HTML")
+        let htmlTwo = el "span"
+        setAttr htmlTwo "class" "from-html second"
+        Browser.MutableDom.appendChild htmlTwo (text "Two")
+        Browser.MutableDom.appendChild htmlBox htmlOne
+        Browser.MutableDom.appendChild htmlBox htmlTwo
+        Browser.MutableDom.appendChild fixtureRoot htmlBox
+
+        resetText replacement "Reset"
+        let adjacent = el "span"
+        setAttr adjacent "id" "adjacent"
+        setAttr adjacent "class" "query-target"
+        Browser.MutableDom.appendChild adjacent (text "Adjacent")
+        match Browser.MutableDom.getNextSibling replacement with
+        | Some next -> Browser.MutableDom.insertBefore fixtureRoot adjacent next
+        | None -> Browser.MutableDom.appendChild fixtureRoot adjacent
+        Browser.MutableDom.setStyle replacement "background-color" "rgb(200, 10, 20)"
+
+    { Name = "host dom mutation and query service surface"
+      Url = "https://example.test/dom-fixture/host-surface"
+      Width = 260
+      Height = 180
+      Mode = HostDomActions action
+      PumpIterations = 0
+      Html = """<html><head><style>
+body { margin: 0; background: white; font-size: 12px; }
+#fixture-root { width: 240px; min-height: 160px; background: #f4f4f4; }
+.seed { display: none; }
+#first { display: block; width: 96px; height: 36px; background: rgb(180, 30, 60); color: white; }
+#new-parent { display: block; width: 96px; min-height: 20px; background: #dddddd; }
+</style></head><body>
+<div id="fixture-root">
+  <p id="seed-a" class="seed primary" data-role="primary extra"><span id="nested" class="nested">seed</span></p>
+  <p id="seed-b" class="seed secondary" data-role="secondary">seed b</p>
+</div>
+</body></html>"""
+      Queries =
+        [ query "#seed-a.primary[data-role~=\"primary\"]" |> withCount 1
+          query "#fixture-root .nested" |> withCount 1
+          query "#fixture-root > #first"
+          |> withCount 1
+          |> withTag "div"
+          |> withText "First text"
+          |> withAttr "data-kind" "alpha"
+          query "#first.active:first-of-type" |> withCount 1
+          query "#new-parent #frag-a"
+          |> withCount 1
+          |> withTag "span"
+          |> withText "A"
+          query "#frag-b" |> withCount 0
+          query "#html-box .from-html" |> withCount 2
+          query "#replacement + #adjacent" |> withCount 1
+          query "#replacement"
+          |> withCount 1
+          |> withTag "div"
+          |> withText "Reset"
+          query "[data-kind^=\"alp\"], [data-x=\"1\"]" |> withCount 2
+          query ".query-target:not(#missing)" |> withCount 3 ]
+      Pixels =
+        [ pixel "host dom surface class-driven paint" 0 0 96 36 (Color.rgba 180uy 30uy 60uy 255uy) 35 900 ]
+      Reports = [] }
+
+let private modernQuoteDomSurfaceFixture =
+    { Name = "modern quotelang dom handle mutation and query surface"
+      Url = "https://example.test/dom-fixture/modern-surface"
+      Width = 240
+      Height = 180
+      PumpIterations = 0
+      Mode =
+        ModernQuoteDomCoreWithHostActions(
+          """
+var root = document.getElementById('fixture-root');
+var rootAgain = document.querySelector('#fixture-root');
+var surfaceCheck = 'ok';
+function surfaceOk(value, label) { if (!value && surfaceCheck === 'ok') surfaceCheck = label; }
+surfaceOk(!!root && root === rootAgain, 'root query identity');
+surfaceOk(!!document.body && !!document.documentElement, 'document root handles');
+surfaceOk(!!document.head && document.head.tagName === 'HEAD', 'document head handle');
+surfaceOk(document.readyState === 'loading' && document.currentScript === null, 'document parser primitive state');
+surfaceOk(document.scripts.length === 0 && document.hasFocus() === false, 'document script/focus primitives');
+var encoder = new TextEncoder();
+var encoded = encoder.encode('A\u00A2\u20AC');
+var encodedSummary = 'len=' + encoded.length + ' bytes=' + encoded[0] + ',' + encoded[1] + ',' + encoded[2] + ',' + encoded[3] + ',' + encoded[4] + ',' + encoded[5];
+surfaceOk(encoded.length === 6 && encoded[0] === 65 && encoded[1] === 194 && encoded[2] === 162 && encoded[3] === 226 && encoded[4] === 130 && encoded[5] === 172, 'TextEncoder utf8 bytes ' + encodedSummary);
+var encodeIntoTarget = [0, 0, 0, 0];
+var encodeIntoResult = encoder.encodeInto('Az', encodeIntoTarget);
+surfaceOk(encodeIntoResult.read === 2 && encodeIntoResult.written === 2 && encodeIntoTarget[0] === 65 && encodeIntoTarget[1] === 122, 'TextEncoder encodeInto');
+var decoder = new TextDecoder();
+surfaceOk(decoder.decode(encoded) === 'A\u00A2\u20AC', 'TextDecoder utf8 decode');
+var abortController = new AbortController();
+surfaceOk(abortController.signal && abortController.signal.aborted === false, 'AbortController signal initial');
+abortController.abort('stop');
+surfaceOk(abortController.signal.aborted === true && abortController.signal.reason === 'stop', 'AbortController abort');
+surfaceOk(AbortSignal.abort('done').aborted === true && AbortSignal.timeout(10).aborted === false, 'AbortSignal statics');
+
+var seedA = document.getElementById('seed-a');
+var seedB = document.getElementById('seed-b');
+var nestedSeed = document.getElementById('nested-seed');
+surfaceOk(document.querySelector('#seed-a') === seedA, 'document query seed identity');
+surfaceOk(document.querySelectorAll('.seed').length === 2, 'document querySelectorAll count');
+surfaceOk(document.getElementsByClassName('seed').length === 2, 'document class query count');
+surfaceOk(document.getElementsByTagName('p').length === 2, 'document tag query count');
+surfaceOk(root.querySelectorAll('p.seed[data-role~="primary"]').length === 1, 'element querySelectorAll attr count');
+surfaceOk(seedA.matches('p.seed.primary[data-role~="primary"]'), 'matches');
+surfaceOk(nestedSeed.closest('#fixture-root') === root, 'closest');
+surfaceOk(root.ownerDocument === document && seedA.ownerDocument === document && document.ownerDocument === null, 'ownerDocument');
+surfaceOk(seedA.parentElement === root && nestedSeed.parentElement === seedA, 'parentElement child links');
+surfaceOk(root.parentElement === document.body, 'parentElement body link');
+surfaceOk(document.documentElement.parentElement === null, 'parentElement documentElement null');
+surfaceOk(root.firstElementChild === seedA && root.lastElementChild === seedB && seedA.nextElementSibling === seedB && seedB.previousElementSibling === seedA && nestedSeed.parentElement === seedA, 'element structural getters');
+
+var child = document.createElement('section');
+child.setAttribute('id', 'modern-surface-child');
+child.setAttribute('class', 'modern-surface-child query-target');
+child.setAttribute('data-kind', 'modern');
+child.setAttribute('data-temp', 'remove-me');
+surfaceOk(child.getAttribute('data-kind') === 'modern' && child.hasAttribute('data-temp'), 'attribute read before remove');
+surfaceOk(child.id === 'modern-surface-child' && child.className === 'modern-surface-child query-target', 'id/className accessors');
+surfaceOk(child.tagName === 'SECTION' && child.nodeName === 'SECTION', 'tag/node names');
+var text = document.createTextNode('modern surface');
+child.appendChild(text);
+var comment = document.createComment('ignored');
+child.appendChild(comment);
+root.appendChild(child);
+var eventPixel = document.createElement('div');
+eventPixel.setAttribute('id', 'modern-event-pixel');
+eventPixel.setAttribute('class', 'event-pixel-box');
+eventPixel.style.setProperty('background-color', 'rgb(180, 20, 20)');
+root.appendChild(eventPixel);
+var hostClickBox = document.createElement('div');
+hostClickBox.setAttribute('id', 'host-click-box');
+hostClickBox.setAttribute('class', 'host-click-box');
+hostClickBox.style.setProperty('background-color', 'rgb(110, 30, 30)');
+root.appendChild(hostClickBox);
+var hostRingBox = document.createElement('div');
+hostRingBox.setAttribute('id', 'host-ring-box');
+hostRingBox.setAttribute('class', 'host-ring-box');
+hostRingBox.style.setProperty('background-color', 'rgb(120, 35, 35)');
+root.appendChild(hostRingBox);
+var cloneSource = document.createElement('div');
+cloneSource.setAttribute('class', 'clone-source');
+cloneSource.setAttribute('data-clone', 'source');
+var cloneSourceChild = document.createElement('em');
+cloneSourceChild.setAttribute('class', 'clone-child');
+cloneSourceChild.appendChild(document.createTextNode('Clone child'));
+cloneSource.appendChild(cloneSourceChild);
+var shallowClone = cloneSource.cloneNode(false);
+shallowClone.setAttribute('id', 'modern-shallow-clone');
+shallowClone.setAttribute('class', 'clone-box shallow');
+shallowClone.textContent = 'Shallow';
+root.appendChild(shallowClone);
+var deepClone = cloneSource.cloneNode(true);
+deepClone.setAttribute('id', 'modern-deep-clone');
+deepClone.setAttribute('class', 'clone-box deep');
+deepClone.setAttribute('data-clone', 'deep');
+root.appendChild(deepClone);
+surfaceOk(shallowClone !== cloneSource && shallowClone.children.length === 0 && shallowClone.textContent === 'Shallow' && shallowClone.getAttribute('data-clone') === 'source', 'cloneNode shallow');
+surfaceOk(deepClone !== cloneSource && deepClone.firstChild !== cloneSource.firstChild && deepClone.children.length === 1 && deepClone.textContent === 'Clone child' && deepClone.getAttribute('data-clone') === 'deep', 'cloneNode deep');
+surfaceOk(child.parentNode === root && child.firstChild === text && child.lastChild === comment, 'append relationship');
+surfaceOk(text.nextSibling === comment && comment.previousSibling === text && comment.nodeType === 8, 'sibling/comment relationship');
+surfaceOk(child.childNodes.length === 2 && child.children.length === 0 && child.textContent === 'modern surface', 'child/text getters before nested');
+child.removeAttribute('data-temp');
+surfaceOk(!child.hasAttribute('data-temp') && child.getAttribute('data-temp') === null, 'removeAttribute readback');
+
+var nested = document.createElement('span');
+nested.setAttribute('id', 'modern-nested');
+nested.setAttribute('class', 'nested query-target');
+nested.appendChild(document.createTextNode('nested'));
+child.appendChild(nested);
+surfaceOk(child.childNodes.length === 3 && child.children.length === 1 && child.children[0] === nested, 'child collections after nested');
+surfaceOk(child.textContent === 'modern surfacenested', 'textContent getter after nested');
+child.className = 'modern-surface-child query-target renamed';
+surfaceOk(child.getAttribute('class') === 'modern-surface-child query-target renamed', 'className setter');
+child.classList.add('active');
+child.classList.remove('renamed');
+var toggleOn = child.classList.toggle('toggle');
+var toggleOff = child.classList.toggle('toggle');
+surfaceOk(child.classList.contains('active') && !child.classList.contains('renamed') && toggleOn === true && toggleOff === false && child.getAttribute('class') === 'modern-surface-child query-target active', 'classList methods');
+child.dataset.bootPhase = 'modern-dataset';
+child.dataset.loaded = 'true';
+surfaceOk(child.dataset.bootPhase === 'modern-dataset' && child.dataset.loaded === 'true' && child.dataset.failed === undefined && child.getAttribute('data-boot-phase') === 'modern-dataset' && child.getAttribute('data-loaded') === 'true', 'dataset child accessors');
+root.dataset.version = 'fixture-v1';
+surfaceOk(root.dataset.version === 'fixture-v1' && root.getAttribute('data-version') === 'fixture-v1', 'dataset root version');
+var reflected = document.createElement('a');
+reflected.id = 'modern-reflected';
+reflected.href = 'https://example.test/path';
+reflected.title = 'Reflected';
+reflected.name = 'anchor-name';
+reflected.disabled = true;
+var reflectedDisabledOn = reflected.disabled && reflected.hasAttribute('disabled');
+reflected.disabled = false;
+root.appendChild(reflected);
+var input = document.createElement('input');
+input.id = 'modern-input';
+input.type = 'checkbox';
+input.value = 'yes';
+input.placeholder = 'choose';
+input.checked = true;
+root.appendChild(input);
+surfaceOk(reflected.href === 'https://example.test/path' && reflected.title === 'Reflected' && reflected.name === 'anchor-name' && reflectedDisabledOn && reflected.disabled === false && !reflected.hasAttribute('disabled'), 'reflected string/bool accessors');
+surfaceOk(input.type === 'checkbox' && input.value === 'yes' && input.placeholder === 'choose' && input.checked === true && input.getAttribute('checked') === '', 'reflected input accessors');
+var eventLog = '';
+function addEventLog(part) { eventLog = eventLog === '' ? part : eventLog + '|' + part; }
+function modernListener(ev) { addEventLog(ev.type + ':' + (ev.target === child ? 'true' : 'false') + ':' + (ev.currentTarget === child ? 'true' : 'false')); ev.preventDefault(); }
+function removedListener() { addEventLog('removed'); }
+child.addEventListener('modern-event', modernListener);
+child.addEventListener('modern-event', modernListener);
+child.addEventListener('modern-event', removedListener);
+child.removeEventListener('modern-event', removedListener);
+var eventObj = new Event('modern-event', { cancelable: true });
+var dispatchResult = child.dispatchEvent(eventObj);
+var objectListener = { handleEvent: function(ev) { addEventLog('obj:' + ev.type + ':' + (this === objectListener ? 'true' : 'false')); } };
+child.addEventListener('object-event', objectListener);
+child.dispatchEvent(new Event('object-event'));
+child.onmoderninline = function(ev) { addEventLog('inline:' + ev.type + ':' + (ev.target === child ? 'true' : 'false')); };
+child.dispatchEvent(new Event('moderninline'));
+var documentHit = 'none';
+document.addEventListener('modern-doc', function(ev) { documentHit = ev.type + ':' + (ev.target === document ? 'true' : 'false'); });
+document.dispatchEvent(new Event('modern-doc'));
+var windowHit = 'none';
+var windowType = typeof window;
+var windowSameGlobal = window === globalThis ? 'true' : 'false';
+var windowAddType = typeof window.addEventListener;
+var globalAddType = typeof globalThis.addEventListener;
+window.addEventListener('modern-window', function(ev) { windowHit = ev.type + ':' + (ev.target === window ? 'true' : 'false'); });
+window.dispatchEvent(new Event('modern-window'));
+surfaceOk(eventLog === 'modern-event:true:true|obj:object-event:true|inline:moderninline:true' && dispatchResult === false && eventObj.defaultPrevented === true && eventObj.currentTarget === null, 'event target dispatch');
+surfaceOk(documentHit === 'modern-doc:true' && windowHit === 'modern-window:true', 'document/window event targets doc=' + documentHit + ' window=' + windowHit + ' windowType=' + windowType + ' sameGlobal=' + windowSameGlobal + ' winAdd=' + windowAddType + ' globalAdd=' + globalAddType);
+var propagationLog = '';
+function addPropagationLog(part) { propagationLog = propagationLog === '' ? part : propagationLog + '|' + part; }
+function rootCapture(ev) { addPropagationLog('root-capture:' + ev.eventPhase + ':' + (ev.currentTarget === root ? 'true' : 'false') + ':' + (ev.target === eventPixel ? 'true' : 'false')); }
+function rootBubble(ev) { addPropagationLog('root-bubble:' + ev.eventPhase + ':' + (ev.currentTarget === root ? 'true' : 'false')); }
+function targetCapture(ev) { addPropagationLog('target-capture:' + ev.eventPhase); }
+function targetOnce(ev) { addPropagationLog('target-once:' + ev.eventPhase); eventPixel.style.setProperty('background-color', 'rgb(40, 90, 210)'); ev.preventDefault(); }
+root.addEventListener('paint-probe', rootCapture, { capture: true });
+root.addEventListener('paint-probe', rootBubble);
+eventPixel.addEventListener('paint-probe', targetCapture, true);
+eventPixel.addEventListener('paint-probe', targetOnce, { once: true });
+eventPixel['onpaint-probe'] = function(ev) { addPropagationLog('inline:' + ev.eventPhase); };
+var firstPaintEvent = new Event('paint-probe', { bubbles: true, cancelable: true });
+var firstPaintResult = eventPixel.dispatchEvent(firstPaintEvent);
+var secondPaintResult = eventPixel.dispatchEvent(new Event('paint-probe', { bubbles: true, cancelable: true }));
+surfaceOk(propagationLog === 'root-capture:1:true:true|target-capture:2|target-once:2|inline:2|root-bubble:3:true|root-capture:1:true:true|target-capture:2|inline:2|root-bubble:3:true' && firstPaintResult === false && secondPaintResult === true && firstPaintEvent.defaultPrevented === true && firstPaintEvent.composedPath()[0] === eventPixel, 'event propagation/options');
+var stopLog = '';
+root.addEventListener('stop-probe', function() { stopLog = 'root'; });
+eventPixel.addEventListener('stop-probe', function(ev) { stopLog = 'target'; ev.stopPropagation(); });
+eventPixel.dispatchEvent(new Event('stop-probe', { bubbles: true }));
+surfaceOk(stopLog === 'target', 'event stopPropagation');
+var removedCaptureLog = 'none';
+function removedCapture() { removedCaptureLog = 'hit'; }
+root.addEventListener('remove-probe', removedCapture, true);
+root.removeEventListener('remove-probe', removedCapture, { capture: true });
+eventPixel.dispatchEvent(new Event('remove-probe', { bubbles: true }));
+surfaceOk(removedCaptureLog === 'none', 'event remove capture');
+var customEvent = new CustomEvent('custom-probe', { detail: 'payload', bubbles: true });
+var mouseEvent = new MouseEvent('click', { clientX: 31, clientY: 32, button: 1, buttons: 1, ctrlKey: true });
+var keyboardEvent = new KeyboardEvent('keydown', { key: 'A', code: 'KeyA', ctrlKey: true, keyCode: 65 });
+var messageEvent = new MessageEvent('message', { data: 'hello', origin: 'https://example.test' });
+var inputEvent = new InputEvent('input', { data: 'x', inputType: 'insertText' });
+var wheelEvent = new WheelEvent('wheel', { deltaX: 4, deltaY: 9, deltaZ: 0 });
+surfaceOk(customEvent.detail === 'payload' && mouseEvent.clientX === 31 && mouseEvent.clientY === 32 && mouseEvent.button === 1 && mouseEvent.ctrlKey === true && keyboardEvent.key === 'A' && keyboardEvent.code === 'KeyA' && keyboardEvent.ctrlKey === true && keyboardEvent.keyCode === 65 && keyboardEvent.which === 65 && messageEvent.data === 'hello' && messageEvent.origin === 'https://example.test' && inputEvent.data === 'x' && inputEvent.inputType === 'insertText' && wheelEvent.deltaY === 9, 'event subclasses');
+hostClickBox.addEventListener('click', function(ev) {
+  hostClickBox.style.setProperty('background-color', 'rgb(20, 180, 60)');
+  hostClickBox.setAttribute('data-host-clicked', 'yes');
+  hostClickBox.setAttribute('data-host-click-pos', ev.clientX === 7 && ev.clientY === 8 ? 'ok' : 'bad');
+  ev.preventDefault();
+});
+hostRingBox.addEventListener('input', function(ev) {
+  hostRingBox.setAttribute('data-host-input', ev.data === 'ring-data' ? 'ok' : 'bad');
+});
+hostRingBox.addEventListener('wheel', function(ev) {
+  hostRingBox.setAttribute('data-host-wheel', ev.deltaX === 3 && ev.deltaY === 12 ? 'ok' : 'bad');
+});
+hostRingBox.addEventListener('scroll', function(ev) {
+  hostRingBox.setAttribute('data-host-scroll', ev.scrollX === 11 && ev.scrollY === 22 ? 'ok' : 'bad');
+});
+hostRingBox.addEventListener('focusin', function(ev) {
+  hostRingBox.setAttribute('data-host-focusin', ev.target === hostRingBox ? 'ok' : 'bad');
+});
+hostRingBox.addEventListener('focus', function(ev) {
+  hostRingBox.setAttribute('data-host-focus', ev.target === hostRingBox ? 'ok' : 'bad');
+  hostRingBox.setAttribute('data-host-active', document.activeElement === hostRingBox ? 'ok' : 'bad');
+});
+hostRingBox.addEventListener('blur', function(ev) {
+  hostRingBox.setAttribute('data-host-blur', document.activeElement === null ? 'ok' : 'bad');
+});
+hostRingBox.addEventListener('host-custom', function(ev) {
+  hostRingBox.setAttribute('data-host-custom', ev.type === 'host-custom' ? 'ok' : 'bad');
+  hostRingBox.style.setProperty('background-color', 'rgb(70, 60, 210)');
+  ev.preventDefault();
+});
+root.addEventListener('host-custom-flags', function(ev) {
+  hostRingBox.setAttribute('data-host-custom-bubbled', 'bad');
+});
+hostRingBox.addEventListener('host-custom-flags', function(ev) {
+  hostRingBox.setAttribute('data-host-custom-flags', ev.bubbles === false && ev.cancelable === false ? 'ok' : 'bad');
+  ev.preventDefault();
+});
+document.addEventListener('keydown', function(ev) {
+  if (ev.key === 'K' && ev.ctrlKey === true) {
+    hostRingBox.setAttribute('data-host-key', 'ok');
+    ev.preventDefault();
+  }
+});
+window.addEventListener('resize', function(ev) {
+  hostRingBox.setAttribute('data-host-resize', ev.width === 333 && ev.height === 222 ? 'ok' : 'bad');
+});
+var attrNames = child.getAttributeNames();
+var sawDataKind = false;
+for (var attrNameIndex = 0; attrNameIndex < attrNames.length; attrNameIndex = attrNameIndex + 1) {
+  if (attrNames[attrNameIndex] === 'data-kind') sawDataKind = true;
+}
+var sawDataKindAttr = false;
+for (var attrIndex = 0; attrIndex < child.attributes.length; attrIndex = attrIndex + 1) {
+  if (child.attributes[attrIndex].name === 'data-kind' && child.attributes[attrIndex].value === 'modern') sawDataKindAttr = true;
+}
+surfaceOk(attrNames.length === 5 && sawDataKind && child.attributes.length === 5 && sawDataKindAttr, 'attribute enumeration');
+
+surfaceOk(document.querySelector('#modern-surface-child') === child, 'document query child identity');
+surfaceOk(root.querySelector('.nested') === nested, 'element query nested identity');
+surfaceOk(root.getElementsByClassName('query-target').length === 2, 'element class query count before fragment');
+surfaceOk(root.getElementsByTagName('span').length === 2, 'element tag query count before fragment');
+
+var frag = document.createDocumentFragment();
+var fragA = document.createElement('span');
+fragA.setAttribute('id', 'modern-frag-a');
+fragA.setAttribute('class', 'frag query-target');
+fragA.appendChild(document.createTextNode('A'));
+var fragB = document.createElement('span');
+fragB.setAttribute('id', 'modern-frag-b');
+fragB.setAttribute('class', 'frag');
+fragB.appendChild(document.createTextNode('B'));
+frag.appendChild(fragA);
+frag.appendChild(fragB);
+root.appendChild(frag);
+surfaceOk(fragA.parentNode === root && fragB.parentNode === root && root.contains(fragA), 'fragment append');
+
+var before = document.createElement('span');
+before.setAttribute('id', 'modern-before-frag-b');
+root.insertBefore(before, fragB);
+surfaceOk(before.nextSibling === fragB && fragB.previousSibling === before, 'insertBefore links');
+
+var replacement = document.createElement('div');
+replacement.setAttribute('id', 'modern-replacement');
+replacement.setAttribute('class', 'query-target');
+replacement.appendChild(document.createTextNode('Replacement'));
+var old = root.replaceChild(replacement, before);
+surfaceOk(old === before && before.parentNode === null && replacement.parentNode === root, 'replaceChild');
+
+var newParent = document.createElement('div');
+newParent.setAttribute('id', 'modern-new-parent');
+root.appendChild(newParent);
+newParent.appendChild(fragA);
+surfaceOk(fragA.parentNode === newParent && newParent.contains(fragA) && root.querySelector('#modern-frag-a') === fragA, 'reparent');
+
+var removed = root.removeChild(fragB);
+surfaceOk(removed === fragB && fragB.parentNode === null && document.querySelector('#modern-frag-b') === null, 'removeChild');
+
+var htmlBox = document.createElement('div');
+htmlBox.setAttribute('id', 'modern-html-box');
+htmlBox.innerHTML = '<span class="from-html" data-x="1">HTML</span><span class="from-html second">Two</span>';
+root.appendChild(htmlBox);
+surfaceOk(htmlBox.children.length === 2 && htmlBox.querySelectorAll('.from-html').length === 2 && htmlBox.textContent === 'HTMLTwo', 'innerHTML parse/query');
+var parsedDoc = new DOMParser().parseFromString('<html><body><div id="parsed-one" data-p="ok">Parsed</div></body></html>', 'text/html');
+var parsedNode = parsedDoc.getElementById('parsed-one');
+var serializedParsed = new XMLSerializer().serializeToString(parsedNode);
+surfaceOk(!!parsedDoc.documentElement && !!parsedDoc.body && parsedNode && parsedDoc.querySelector('#parsed-one') === parsedNode && parsedDoc.querySelectorAll('div').length === 1 && parsedDoc.getElementsByTagName('div').length === 1 && serializedParsed.indexOf('data-p="ok"') >= 0 && serializedParsed.indexOf('Parsed') >= 0, 'DOMParser/XMLSerializer');
+root.setAttribute('data-parser-check', parsedNode ? parsedNode.getAttribute('data-p') : 'missing');
+
+replacement.textContent = 'Reset';
+replacement.style.setProperty('background-color', 'rgb(200, 10, 20)');
+surfaceOk(replacement.textContent === 'Reset' && replacement.childNodes.length === 1 && replacement.getAttribute('style') === 'background-color: rgb(200, 10, 20)' && replacement.style.getPropertyValue('background-color') === 'rgb(200, 10, 20)' && replacement.style.backgroundColor === 'rgb(200, 10, 20)', 'text/style readback');
+replacement.insertAdjacentHTML('afterend', '<span id="modern-adjacent" class="query-target">Adjacent</span>');
+surfaceOk(root.querySelector('#modern-adjacent').previousSibling === replacement, 'insertAdjacentHTML');
+surfaceOk(root.querySelectorAll('#fixture-root > .query-target, #fixture-root .frag').length === 4, 'selector list count');
+root.setAttribute('data-modern-surface-check', surfaceCheck);
+""",
+          fun bridge rootNode ->
+              match Browser.QueryService.querySelector rootNode "#host-click-box" with
+              | Some target ->
+                  match App.BrowserDomBridge.dispatchClickToJs bridge target 7.0 8.0 ignore with
+                  | Some false -> ()
+                  | other -> failwithf "host click expected preventDefault false result, got %A" other
+              | None -> failwith "host click target missing"
+              match Browser.QueryService.querySelector rootNode "#host-ring-box" with
+              | Some target ->
+                  let handle = bridge.Handles.GetOrAllocate target
+                  Browser.NativeBridge.sendInputEvent bridge.Region 0 handle handle "ring-data" |> ignore
+                  Browser.NativeBridge.sendWheelEvent bridge.Region 0 handle handle 3.0f 12.0f 0.0f |> ignore
+                  Browser.NativeBridge.sendScrollEvent bridge.Region 0 handle handle 11.0f 22.0f |> ignore
+                  Browser.NativeBridge.sendResizeEvent bridge.Region 0 333 222 |> ignore
+                  App.BrowserDomBridge.runTick()
+                  Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore
+                  match App.BrowserDomBridge.dispatchKeyToJs "keydown" "K" true false ignore with
+                  | Some false -> ()
+                  | other -> failwithf "host key expected preventDefault false result, got %A" other
+                  match App.BrowserDomBridge.dispatchFocusChangeToJs bridge None (Some target) ignore with
+                  | Some focusHandle when focusHandle = handle -> ()
+                  | other -> failwithf "host focus expected handle %d, got %A" handle other
+                  match App.BrowserDomBridge.dispatchFocusChangeToJs bridge (Some handle) None ignore with
+                  | None -> ()
+                  | other -> failwithf "host blur expected no focused handle, got %A" other
+                  match App.BrowserDomBridge.dispatchHostEventToJs bridge target "host-custom" true true ignore with
+                  | Some false -> ()
+                  | other -> failwithf "host custom expected preventDefault false result, got %A" other
+                  match App.BrowserDomBridge.dispatchHostEventToJs bridge target "host-custom-flags" false false ignore with
+                  | Some true -> ()
+                  | other -> failwithf "host non-cancelable custom expected true result, got %A" other
+              | None -> failwith "host ring target missing")
+      Html = """<html><head><style>
+body { margin: 0; background: white; font-size: 12px; }
+#fixture-root { width: 220px; min-height: 100px; background: #eeeeee; }
+.seed { display: none; }
+.modern-surface-child { display: block; width: 104px; height: 42px; background: rgb(20, 150, 110); color: white; }
+.event-pixel-box { display: block; width: 104px; height: 24px; background: rgb(180, 20, 20); }
+.host-click-box { display: block; width: 104px; height: 24px; background: rgb(110, 30, 30); }
+.host-ring-box { display: block; width: 104px; height: 24px; background: rgb(120, 35, 35); }
+.clone-box { display: block; width: 104px; height: 22px; background: rgb(150, 80, 10); color: white; }
+.clone-box.deep { background: rgb(30, 120, 170); }
+</style></head><body><div id="fixture-root">
+  <p id="seed-a" class="seed primary" data-role="primary extra"><span id="nested-seed" class="nested-seed">seed</span></p>
+  <p id="seed-b" class="seed secondary" data-role="secondary">seed b</p>
+</div></body></html>"""
+      Queries =
+        [ query "#modern-surface-child"
+          |> withCount 1
+          |> withTag "section"
+          |> withText "modern surfacenested"
+          |> withAttr "data-kind" "modern"
+          |> withAttr "data-boot-phase" "modern-dataset"
+          |> withAttr "data-loaded" "true"
+          |> withAttr "class" "modern-surface-child query-target active"
+          query "#modern-surface-child[data-temp]" |> withCount 0
+          query "#modern-reflected"
+          |> withCount 1
+          |> withTag "a"
+          |> withAttr "href" "https://example.test/path"
+          |> withAttr "title" "Reflected"
+          |> withAttr "name" "anchor-name"
+          query "#modern-reflected[disabled]" |> withCount 0
+          query "#modern-input"
+          |> withCount 1
+          |> withTag "input"
+          |> withAttr "type" "checkbox"
+          |> withAttr "value" "yes"
+          |> withAttr "placeholder" "choose"
+          |> withAttr "checked" ""
+          query "#modern-event-pixel"
+          |> withCount 1
+          |> withTag "div"
+          |> withAttr "style" "background-color: rgb(40, 90, 210)"
+          query "#host-click-box"
+          |> withCount 1
+          |> withTag "div"
+          |> withAttr "data-host-clicked" "yes"
+          |> withAttr "data-host-click-pos" "ok"
+          |> withAttr "style" "background-color: rgb(20, 180, 60)"
+          query "#host-ring-box"
+          |> withCount 1
+          |> withTag "div"
+          |> withAttr "data-host-input" "ok"
+          |> withAttr "data-host-wheel" "ok"
+          |> withAttr "data-host-scroll" "ok"
+          |> withAttr "data-host-resize" "ok"
+          |> withAttr "data-host-key" "ok"
+          |> withAttr "data-host-focusin" "ok"
+          |> withAttr "data-host-focus" "ok"
+          |> withAttr "data-host-active" "ok"
+          |> withAttr "data-host-blur" "ok"
+          |> withAttr "data-host-custom" "ok"
+          |> withAttr "data-host-custom-flags" "ok"
+          |> withAttr "style" "background-color: rgb(70, 60, 210)"
+          query "#host-ring-box[data-host-custom-bubbled]" |> withCount 0
+          query "#modern-shallow-clone"
+          |> withCount 1
+          |> withTag "div"
+          |> withText "Shallow"
+          |> withAttr "data-clone" "source"
+          |> withAttr "class" "clone-box shallow"
+          query "#modern-shallow-clone .clone-child" |> withCount 0
+          query "#modern-deep-clone"
+          |> withCount 1
+          |> withTag "div"
+          |> withText "Clone child"
+          |> withAttr "data-clone" "deep"
+          |> withAttr "class" "clone-box deep"
+          query "#modern-deep-clone .clone-child"
+          |> withCount 1
+          |> withTag "em"
+          |> withText "Clone child"
+          query "#modern-surface-child .nested"
+          |> withCount 1
+          |> withTag "span"
+          |> withText "nested"
+          query "#modern-new-parent #modern-frag-a"
+          |> withCount 1
+          |> withTag "span"
+          |> withText "A"
+          query "#modern-frag-b" |> withCount 0
+          query "#modern-replacement"
+          |> withCount 1
+          |> withTag "div"
+          |> withText "Reset"
+          |> withAttr "style" "background-color: rgb(200, 10, 20)"
+          query "#modern-html-box .from-html" |> withCount 2
+          query "#modern-adjacent.query-target"
+          |> withCount 1
+          |> withText "Adjacent"
+          query ".query-target" |> withCount 5
+          query "#fixture-root > .query-target, #fixture-root .frag" |> withCount 4
+          query "#fixture-root"
+          |> withCount 1
+          |> withAttr "data-version" "fixture-v1"
+          |> withAttr "data-parser-check" "ok"
+          |> withAttr "data-modern-surface-check" "ok" ]
+      Pixels =
+        [ pixel "modern dom surface handle paint" 0 0 104 42 (Color.rgba 20uy 150uy 110uy 255uy) 35 1100
+          pixel "modern event propagated paint" 0 42 104 24 (Color.rgba 40uy 90uy 210uy 255uy) 35 700
+          pixel "modern host click paint" 0 66 104 24 (Color.rgba 20uy 180uy 60uy 255uy) 35 700
+          pixel "modern host ring event paint" 0 90 104 24 (Color.rgba 70uy 60uy 210uy 255uy) 35 700
+          pixel "modern shallow clone paint" 0 114 104 22 (Color.rgba 150uy 80uy 10uy 255uy) 35 600
+          pixel "modern deep clone paint" 0 136 104 22 (Color.rgba 30uy 120uy 170uy 255uy) 35 600 ]
+      Reports = [] }
+
+let private modernQuoteDomCanvasFixture =
+    { Name = "modern quotelang canvas draws through primitive host boundary"
+      Url = "https://example.test/dom-fixture/modern-canvas"
+      Width = 96
+      Height = 64
+      PumpIterations = 0
+      Mode =
+        ModernQuoteDomCore
+          """
+var root = document.getElementById('fixture-root');
+var canvas = document.getElementById('fixture-canvas');
+var check = 'ok';
+var ctx = canvas.getContext('2d');
+if (!ctx || typeof ctx.fillRect !== 'function') check = 'context';
+if (typeof CanvasRenderingContext2D !== 'function') check = 'constructor';
+if (ctx) {
+  ctx.fillStyle = 'rgb(255, 0, 0)';
+  ctx.fillRect(0, 0, 32, 20);
+  ctx.strokeStyle = 'rgb(0, 0, 255)';
+  ctx.lineWidth = 4;
+  ctx.strokeRect(36, 4, 20, 18);
+  ctx.beginPath();
+  ctx.moveTo(4, 30);
+  ctx.lineTo(60, 30);
+  ctx.stroke();
+  if (canvas.getContext('2d') !== ctx) check = 'cache';
+}
+root.setAttribute('data-canvas-check', check);
+"""
+      Html = """<html><head><style>
+body { margin: 0; background: white; }
+#fixture-root { display: block; width: 96px; height: 64px; background: white; }
+#fixture-canvas { display: block; width: 64px; height: 40px; }
+</style></head><body><div id="fixture-root"><canvas id="fixture-canvas" width="64" height="40"></canvas></div></body></html>"""
+      Queries =
+        [ query "#fixture-root"
+          |> withCount 1
+          |> withAttr "data-canvas-check" "ok"
+          query "#fixture-canvas" |> withCount 1 |> withTag "canvas" ]
+      Pixels =
+        [ pixel "modern canvas red fillRect" 0 0 32 20 (Color.rgba 255uy 0uy 0uy 255uy) 25 500
+          pixel "modern canvas blue stroke" 34 2 26 24 (Color.rgba 0uy 0uy 255uy 255uy) 35 60 ]
+      Reports = [] }
+
+let private fixtures =
+    [ fullBrowserAsyncMutationFixture
+      modernQuoteDomMutationFixture
+      hostDomMutationAndQueryFixture
+      modernQuoteDomSurfaceFixture
+      modernQuoteDomCanvasFixture ]
+
+let runAll () =
+    results <- []
+    printfn ""
+    printfn "=========================================="
+    printfn " DOM Fixture Tests"
+    printfn "=========================================="
+    printfn ""
+
+    for fixture in fixtures do
+        test fixture.Name (fun () -> runFixture fixture)
+
+    let passed = results |> List.filter (fun r -> r.Passed) |> List.length
+    let failed = results |> List.filter (fun r -> not r.Passed) |> List.length
+    let total = results.Length
+    printfn ""
+    printfn "=========================================="
+    printfn " Results: %d/%d passed, %d failed" passed total failed
+    printfn "=========================================="
+
+    if failed > 0 then
+        printfn ""
+        printfn "Failed tests:"
+        for r in results do
+            if not r.Passed then
+                printfn "  - %s: %s" r.Name r.Message
+
+    failed = 0

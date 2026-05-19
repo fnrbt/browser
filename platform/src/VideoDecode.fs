@@ -228,15 +228,9 @@ let private findDecoder () =
         envPath
     else
         let baseDir = AppContext.BaseDirectory
-        // run.sh wraps the musl-built binary with its bundled libc + .so
-        // closure; prefer it over the raw binary so we don't depend on the
-        // host having ffmpeg/dav1d installed.  Falls back to a direct
-        // invocation for environments where the bundled libs are missing
-        // (e.g. an Alpine host or a developer with system ffmpeg).
+        // vid-decoder is built as a static musl binary, so prefer direct
+        // invocation and do not depend on a bundled shared-library closure.
         let candidates = [
-            "./decoder/vid-decoder/run.sh"
-            "decoder/vid-decoder/run.sh"
-            IO.Path.GetFullPath(IO.Path.Combine(baseDir, "..", "..", "..", "..", "decoder", "vid-decoder", "run.sh"))
             "./decoder/vid-decoder/vid-decoder"
             "./decoder/vid-decoder/zig-out/bin/vid-decoder"
             IO.Path.Combine(baseDir, "vid-decoder")

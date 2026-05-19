@@ -251,6 +251,7 @@ let advanceWriteHead (region: SharedRegion) (len: int) =
     let span = region.Memory.Span
     let head = readInt64 span region.BrowserToJsHeaderOffset
     writeInt64 span region.BrowserToJsHeaderOffset (head + int64 len)
+    bumpDoorbell span region.BrowserToJsHeaderOffset
 
 /// Get the raw pointer to the shared memory (for passing to JS)
 let getPointer (region: SharedRegion) : nativeint =
@@ -357,21 +358,39 @@ let readBlobFromJs (region: SharedRegion) (offset: int) (len: int) : byte[] opti
 
 type private ImmutableBufferEntry = {
     Bytes: byte[]
+    Offset: int
+    Length: int
     mutable RefCount: int
 }
 
 let private immutableBuffers = ConcurrentDictionary<int, ImmutableBufferEntry>()
 let mutable private nextImmutableBufferId = 1
 
+type private ImmutableBufferChainEntry = {
+    Segments: int[]
+    Length: int
+    mutable RefCount: int
+}
+
+let private immutableBufferChains = ConcurrentDictionary<int, ImmutableBufferChainEntry>()
+let mutable private nextImmutableBufferChainId = 1
+
 let createImmutableBuffer (bytes: byte[]) : int =
     let id = Interlocked.Increment(&nextImmutableBufferId)
     let frozen = Array.copy bytes
-    immutableBuffers.[id] <- { Bytes = frozen; RefCount = 1 }
+    immutableBuffers.[id] <- { Bytes = frozen; Offset = 0; Length = frozen.Length; RefCount = 1 }
     id
 
 let createOwnedImmutableBuffer (bytes: byte[]) : int =
     let id = Interlocked.Increment(&nextImmutableBufferId)
-    immutableBuffers.[id] <- { Bytes = bytes; RefCount = 1 }
+    immutableBuffers.[id] <- { Bytes = bytes; Offset = 0; Length = bytes.Length; RefCount = 1 }
+    id
+
+let createOwnedImmutableBufferSlice (bytes: byte[]) (offset: int) (length: int) : int =
+    if isNull bytes then invalidArg (nameof bytes) "bytes cannot be null"
+    if offset < 0 || length < 0 || offset + length > bytes.Length then invalidArg (nameof length) "slice is out of range"
+    let id = Interlocked.Increment(&nextImmutableBufferId)
+    immutableBuffers.[id] <- { Bytes = bytes; Offset = offset; Length = length; RefCount = 1 }
     id
 
 let addImmutableBufferRef (id: int) : bool =
@@ -392,10 +411,100 @@ let releaseImmutableBuffer (id: int) : bool =
 
 let immutableBufferLength (id: int) : int option =
     match immutableBuffers.TryGetValue(id) with
-    | true, entry -> Some entry.Bytes.Length
+    | true, entry -> Some entry.Length
     | false, _ -> None
+
+let immutableBufferByteAt (id: int) (offset: int) : int option =
+    match immutableBuffers.TryGetValue(id) with
+    | true, entry when offset >= 0 && offset < entry.Length ->
+        Some (int entry.Bytes.[entry.Offset + offset])
+    | _ -> None
 
 let readImmutableBuffer (id: int) : byte[] option =
     match immutableBuffers.TryGetValue(id) with
-    | true, entry -> Some (Array.copy entry.Bytes)
+    | true, entry ->
+        let output = Array.zeroCreate<byte> entry.Length
+        Buffer.BlockCopy(entry.Bytes, entry.Offset, output, 0, entry.Length)
+        Some output
+    | false, _ -> None
+
+let createImmutableBufferChain (segments: int seq) : int =
+    let segmentArray =
+        segments
+        |> Seq.filter (fun id -> id > 0)
+        |> Seq.toArray
+    let mutable total = 0
+    let mutable ok = true
+    let addedRefs = ResizeArray<int>()
+    for id in segmentArray do
+        match immutableBufferLength id with
+        | Some len ->
+            if addImmutableBufferRef id then
+                addedRefs.Add(id)
+                total <- total + len
+            else ok <- false
+        | None -> ok <- false
+    if not ok then
+        for id in addedRefs do releaseImmutableBuffer id |> ignore
+        for id in segmentArray do releaseImmutableBuffer id |> ignore
+        0
+    else
+        let id = Interlocked.Increment(&nextImmutableBufferChainId)
+        immutableBufferChains.[id] <- { Segments = segmentArray; Length = total; RefCount = 1 }
+        for segmentId in segmentArray do releaseImmutableBuffer segmentId |> ignore
+        id
+
+let addImmutableBufferChainRef (id: int) : bool =
+    match immutableBufferChains.TryGetValue(id) with
+    | true, entry ->
+        Interlocked.Increment(&entry.RefCount) |> ignore
+        true
+    | false, _ -> false
+
+let releaseImmutableBufferChain (id: int) : bool =
+    match immutableBufferChains.TryGetValue(id) with
+    | true, entry ->
+        if Interlocked.Decrement(&entry.RefCount) <= 0 then
+            let mutable removed = Unchecked.defaultof<ImmutableBufferChainEntry>
+            if immutableBufferChains.TryRemove(id, &removed) then
+                for segmentId in removed.Segments do releaseImmutableBuffer segmentId |> ignore
+        true
+    | false, _ -> false
+
+let immutableBufferChainLength (id: int) : int option =
+    match immutableBufferChains.TryGetValue(id) with
+    | true, entry -> Some entry.Length
+    | false, _ -> None
+
+let immutableBufferChainByteAt (id: int) (offset: int) : int option =
+    match immutableBufferChains.TryGetValue(id) with
+    | true, entry when offset >= 0 && offset < entry.Length ->
+        let mutable remaining = offset
+        let mutable found = None
+        let mutable index = 0
+        while index < entry.Segments.Length && found.IsNone do
+            let segmentId = entry.Segments.[index]
+            match immutableBufferLength segmentId with
+            | Some len when remaining < len ->
+                found <- immutableBufferByteAt segmentId remaining
+            | Some len ->
+                remaining <- remaining - len
+            | None ->
+                found <- Some 0
+            index <- index + 1
+        found
+    | _ -> None
+
+let readImmutableBufferChain (id: int) : byte[] option =
+    match immutableBufferChains.TryGetValue(id) with
+    | true, entry ->
+        let output = Array.zeroCreate<byte> entry.Length
+        let mutable offset = 0
+        for segmentId in entry.Segments do
+            match readImmutableBuffer segmentId with
+            | Some bytes ->
+                Buffer.BlockCopy(bytes, 0, output, offset, bytes.Length)
+                offset <- offset + bytes.Length
+            | None -> ()
+        Some output
     | false, _ -> None

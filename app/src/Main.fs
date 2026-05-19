@@ -5,9 +5,10 @@ let main argv =
     if argv.Length > 0 && argv.[0] = "--test" then
         let simPassed = App.Sim.SimTests.runAll()
         let chromePassed = App.Sim.ChromeTests.runAll()
+        let domFixturePassed = App.Sim.DomFixtureTests.runAll()
         let storagePassed = Storage.StorageTests.runAll()
         let jsRtPassed = App.Sim.JsRuntimeTests.runAll()
-        if simPassed && chromePassed && storagePassed && jsRtPassed then 0 else 1
+        if simPassed && chromePassed && domFixturePassed && storagePassed && jsRtPassed then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--jsruntime-test" then
         if App.Sim.JsRuntimeTests.runAll() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--jsruntime-new-world-test" then
@@ -32,6 +33,10 @@ let main argv =
         if chromePassed && jsRtPassed then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--dombridge-created-test" then
         if App.Sim.ChromeTests.runCreatedElementDomSurfaceOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-modern-core-test" then
+        if App.Sim.ChromeTests.runModernDomCoreOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dom-fixture-test" then
+        if App.Sim.DomFixtureTests.runAll() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--dombridge-youtube-first-inline-test" then
         if App.Sim.ChromeTests.runYoutubeFirstInlineGuardOnly() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--dombridge-timer-test" then
@@ -42,6 +47,15 @@ let main argv =
         if App.Sim.ChromeTests.runMediaElementBootstrapSurfaceOnly() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--dombridge-youtube-bootstrap-api-test" then
         if App.Sim.ChromeTests.runYoutubeBootstrapApiSurfaceOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-youtube-callback-battery-test" then
+        if App.Sim.ChromeTests.runYoutubeCallbackSurfaceBatteryOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-parser-promise-callback-test" then
+        if App.Sim.ChromeTests.runParserPromiseCallbackAppendsDomOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-callback-surface-test" then
+        let name = if argv.Length > 1 then argv.[1] else ""
+        if App.Sim.ChromeTests.runCallbackSurfaceOnly name then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-youtube-async-order-test" then
+        if App.Sim.ChromeTests.runYoutubeAsyncOrderingBatteryOnly() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--dombridge-network-test" then
         if App.Sim.ChromeTests.runNetworkRequestResponseSurfaceOnly() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--dombridge-promise-unhandled-test" then

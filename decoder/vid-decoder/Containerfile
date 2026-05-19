@@ -1,27 +1,55 @@
 FROM alpine:3.22 AS builder
 
-# Build tools + ffmpeg dev libraries.  Static variants of ffmpeg/dav1d are
-# no longer published in Alpine, so we link dynamically and copy the
-# transitive .so closure into the final image alongside the binary.
+ARG FFMPEG_VERSION=7.1.1
+
 RUN apk add --no-cache \
-    zig musl-dev gcc \
-    ffmpeg-dev dav1d-dev \
-    zlib-dev bzip2-dev xz-dev
+    zig musl-dev gcc make pkgconf perl nasm tar xz curl zlib-dev zlib-static
+
+WORKDIR /build
+
+# Build a small static FFmpeg: demux/decode/scale only, no network stack.
+# The browser downloads bytes itself and feeds FFmpeg through custom AVIO.
+RUN curl -fsSL "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" -o ffmpeg.tar.xz && \
+    tar -xf ffmpeg.tar.xz && \
+    cd "ffmpeg-${FFMPEG_VERSION}" && \
+    ./configure \
+      --prefix=/opt/ffmpeg \
+      --cc=gcc \
+      --pkg-config=pkg-config \
+      --enable-static \
+      --disable-shared \
+      --disable-programs \
+      --disable-doc \
+      --disable-debug \
+      --disable-autodetect \
+      --disable-everything \
+      --enable-avformat \
+      --enable-avcodec \
+      --enable-avutil \
+      --enable-swscale \
+      --enable-protocol=file \
+      --enable-demuxer=mov,matroska,webm,mpegts,hls,aac,mp3,ogg,wav \
+      --enable-parser=h264,hevc,vp8,vp9,av1,aac,mpegaudio,opus,vorbis \
+      --enable-decoder=h264,hevc,vp8,vp9,av1,aac,mp3,opus,vorbis,pcm_s16le \
+      --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,av1_frame_merge \
+      --enable-zlib && \
+    make -j"$(nproc)" && \
+    make install
 
 WORKDIR /src/vid-decoder
-COPY main.zig build.zig protocol.h ./
+COPY main.zig protocol.h ./
 
-# Build with Zig.  build.zig produces zig-out/bin/vid-decoder directly
-# (an exe, not a static lib — unlike img-decoder which builds a static
-# lib and re-links with gcc).
-RUN zig build -Doptimize=ReleaseSafe && \
-    cp zig-out/bin/vid-decoder /vid-decoder.elf && \
-    strip /vid-decoder.elf
+RUN zig build-exe main.zig \
+      -target x86_64-linux-musl \
+      -O ReleaseSafe \
+      -I. \
+      -I/opt/ffmpeg/include \
+      -L/opt/ffmpeg/lib \
+      -L/usr/lib \
+      -static \
+      -lavformat -lavcodec -lswscale -lswresample -lavutil -lz -lm -lpthread -lc \
+      --name vid-decoder && \
+    strip vid-decoder
 
-# Output stage: alpine + transitive .so closure for dynamic libs we link
-FROM alpine:3.22
-RUN apk add --no-cache \
-    ffmpeg-libavformat ffmpeg-libavcodec ffmpeg-libswscale ffmpeg-libavutil \
-    dav1d zlib bzip2 xz-libs
-COPY --from=builder /vid-decoder.elf /vid-decoder
-ENTRYPOINT ["/vid-decoder"]
+FROM scratch
+COPY --from=builder /src/vid-decoder/vid-decoder /vid-decoder
