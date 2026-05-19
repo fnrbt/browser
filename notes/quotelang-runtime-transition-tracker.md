@@ -66,6 +66,10 @@ should shrink as call sites disappear.
       `encodeURI`/`encodeURIComponent`/`decodeURI`/`decodeURIComponent` are
       now installed from GC-mode QuoteLang instead of managed identity stubs or
       an inline JavaScript source snippet.
+      `Object.keys`/`Object.values`/`Object.entries` no longer allocate
+      bootstrap managed callback functions; initial Object construction uses
+      JIT builtin functions and the final runtime surface is overlaid from
+      GC-mode QuoteLang.
 - [ ] **Managed-to-JIT re-entry.**
       `Compile.invokeFnApplyManaged` remains the banned dispatch mechanism.
       QuoteLang Promise `then`/`catch` handler dispatch now queues and drains
@@ -197,6 +201,9 @@ Strict-mode verification gates:
       pass strict v4 coverage.
 - [x] URI globals are installed from GC-mode QuoteLang and pass strict v4
       coverage without managed callbacks or runtime JavaScript source.
+- [x] `Object.keys`/`Object.values`/`Object.entries` avoid bootstrap managed
+      callbacks, are overlaid from GC-mode QuoteLang, and pass strict v4
+      coverage.
 - [ ] Full `ObjectDef` core prototype suite passes with strict mode.
 - [ ] Full DOM/browser bootstrap suite passes with strict mode.
 - [ ] Strict boundary mode can become default for runtime tests.
