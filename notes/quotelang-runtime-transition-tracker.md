@@ -398,6 +398,9 @@ Strict-mode verification gates:
 - [x] Add no-managed shape-aware assignment and `globalThis` publication helpers.
 - [ ] Add safe QuoteLang getter/setter/constructor descriptors.
 - [ ] Quarantine `RuntimeMethod`, `ManagedServiceMethod`, and `SourceMethod`.
+      The unused class-descriptor `SourceMethod` variant/helper has been
+      removed; direct legacy source-method compilation remains quarantined in
+      `ObjectDef`/`BrowserDomBridge` until those surfaces are ported.
 - [ ] Move class/prototype realization into JIT-owned runtime APIs.
 - [ ] Port `Response` as the first declarative runtime class.
 - [ ] Port `WebSocket` after `Response`.
