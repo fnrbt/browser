@@ -134,6 +134,11 @@ Strict-mode verification gates:
 - [x] Lowered `for...of` uses GC-mode QuoteLang `forOfIter`, including custom
       iterator and string materialization strict probes, with no managed
       iterator lookup or callback re-entry.
+- [x] `RegExp` construction plus `RegExp.prototype.toString/source/flags/test/exec`
+      are owned by GC-mode QuoteLang (`Js.QuoteLang.RegExpRuntime`) and pass a
+      strict constructor/prototype probe. Regex bytecode execution remains a
+      native JIT builtin; the JS-visible surface no longer calls back into
+      managed code.
 - [x] `Reflect.ownKeys`, `Reflect.getPrototypeOf`, and `Reflect.get` pass
       strict probes.
 - [x] `Reflect.has`, `Reflect.set`, `Reflect.deleteProperty`,
@@ -218,6 +223,9 @@ Strict-mode verification gates:
       on managed-owned name strings.
 - [x] Move the lowered `for...of` helper into GC-mode QuoteLang, so iterator
       calls and materialization happen on the JIT side.
+- [x] Move the reachable `RegExp` constructor/prototype surface into GC-mode
+      QuoteLang, leaving only the raw regex VM builtins below the JS-visible
+      boundary.
 - [x] Remove the opt-in `JS_OBJECTDEF_ERGONOMIC`/`JS_OBJECTDEF_NATIVE`
       prototype experiments that installed managed/raw test methods such as
       `pushNative2` and `pushNativeQ` onto Object/Array prototypes.
