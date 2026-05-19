@@ -350,6 +350,8 @@ Strict-mode verification gates:
 - [x] Fetch completion delivers primitive status/header/body handles only.
 - [x] Response construction and promise settlement happen in QuoteLang/JIT code.
 - [x] Response body reads consume immutable linked buffers without managed JS value access.
+- [x] Fetch and response body methods now return real QuoteLang Promise objects
+      instead of bespoke thenable wrapper objects.
 - [x] Add GC-mode QuoteLang `Response` materialization experiment over immutable buffer-chain handles.
 - [x] Add GC-mode lowering smoke for host fetch request primitives.
 - [x] Install QuoteLang `Response` construction on the fetch completion path.
