@@ -40,8 +40,8 @@ should shrink as call sites disappear.
       `Function.prototype.bind` probe both pass strict mode. Also fixed the
       x64 `leaRegSib` encoder so RBP/R13 SIB bases use the required disp0 form.
 - [ ] **`ObjectDef` managed method surface.**
-      Remaining managed callbacks include performance plus primitive, Date,
-      and legacy browser helpers. Modern Promise construction,
+      Remaining managed callbacks include primitive, Date, and legacy browser
+      helpers. Modern Promise construction,
       reactions, handler throws, and unhandled-rejection dispatch are now
       QuoteLang/JIT-owned; the old Promise implementation that remains in this
       file is legacy/quarantine path only. Convert remaining surfaces to
@@ -138,6 +138,10 @@ Strict-mode verification gates:
       (`Js.QuoteLang.ConsoleRuntime`) and write through JIT console-buffer
       builtins; the DOM QuoteLang console uses the same path, so managed code
       only flushes bytes.
+- [x] `performance` and `performance.timing` are installed from GC-mode
+      QuoteLang (`Js.QuoteLang.PerformanceRuntime`) over a primitive monotonic
+      host-clock callback; the legacy browser bridge no longer overwrites it
+      with managed JS-visible methods.
 - [x] Spread call/argument-array construction uses JIT-owned helpers:
       JsIR lowering builds the temporary array with internal builtins,
       `array_spread_append` is a QuoteLang/JIT builtin, and the old
@@ -254,6 +258,10 @@ Strict-mode verification gates:
 - [x] Move the core `console` object into GC-mode QuoteLang over opaque
       console-buffer markers, and remove the JS-visible managed
       `console.log/warn/error` callback surface from `ObjectDef`.
+- [x] Move the core `performance` object into GC-mode QuoteLang over an opaque
+      primitive host-clock marker, and remove the managed `performance.now`
+      object/callback construction from `ObjectDef` and the legacy browser
+      bridge.
 - [ ] Fix the strict Baseline V4 heap-number stringification crash
       (`'' + 3.5`); the modern Number migration avoids introducing managed
       wrappers for it, but the JIT `num_to_str` path still needs hardening.

@@ -4005,7 +4005,7 @@ let private installFormDataRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
     with _ ->
         ()
 
-let private installDateAndPerformanceRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
+let private installDateRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
     try
         let domFloat = Js.Compile.Compile.domFloat
         let normalize bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
@@ -4169,20 +4169,6 @@ let private installDateAndPerformanceRuntimeSurface (jit: Js.Asm.Jit.JitCompiler
             let ms = intArgOr 0 args 6
             let dt = System.DateTime(y, m + 1, d, h, mi, s, ms, System.DateTimeKind.Utc)
             domFloat (float (System.DateTimeOffset(dt).ToUnixTimeMilliseconds()))))
-        let navStart = System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()
-        let performanceBits = int64 (Js.Compile.BridgeClass.createObject 8) |> normalize
-        let timingBits = int64 (Js.Compile.BridgeClass.createObject 4) |> normalize
-        ignore (Js.Runtime.ObjectDef.defineMethodProperty jit performanceBits "now" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ _ ->
-            domFloat (float (System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() - navStart))))
-        ignore (Js.Runtime.ObjectDef.defineMethodProperty jit performanceBits "mark" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ _ ->
-            int64 Js.Value.Tagged.jsUndefined))
-        ignore (Js.Runtime.ObjectDef.defineMethodProperty jit performanceBits "clearMarks" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ _ ->
-            int64 Js.Value.Tagged.jsUndefined))
-        ignore (Js.Runtime.ObjectDef.defineMethodProperty jit performanceBits "measure" Js.Runtime.ObjectDef.PropertyFlags.method_ (fun _ _ ->
-            int64 Js.Value.Tagged.jsUndefined))
-        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe timingBits "navigationStart" (domFloat (float navStart)))
-        ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe performanceBits "timing" timingBits)
-        publishGlobal "performance" performanceBits
         Js.Compile.BridgeClass.syncAllocPtr()
     with _ ->
         ()
@@ -4805,19 +4791,7 @@ let private installUtilityRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) (quoteLan
                 nsBits
         let ytcsiNowBits =
             makeMethod "ytcsi.now" (fun _ _ ->
-                let perfBits = getNamed winBits "performance"
-                let timingBits = getNamed perfBits "timing"
-                let navStart = getNamed timingBits "navigationStart"
-                let nowBits = getNamed perfBits "now"
-                if isFunctionBits nowBits then
-                    let rel = Js.Runtime.ObjectDef.invokeMethod jit nowBits perfBits [||] |> normalize
-                    let relV = Js.Value.Tagged.JsValue.FromBits(int32 rel)
-                    let navV = Js.Value.Tagged.JsValue.FromBits(int32 navStart)
-                    let total =
-                        (if navV.IsSmi then float (navV.ToSmi()) elif navV.IsInt32 then float (navV.ToInt32()) else 0.0)
-                        + (if relV.IsDouble then relV.AsDouble elif relV.IsInt32 then float (relV.ToInt32()) elif relV.IsSmi then float (relV.ToSmi()) else 0.0)
-                    int64 (Js.Value.Tagged.ofDouble total).Bits
-                else int64 (Js.Value.Tagged.mkSmi 0))
+                int64 (Js.Value.Tagged.mkSmi (int (hostNowMs()))))
         setNamed ytcsiBits "gt" (makeMethod "ytcsi.gt" (fun _ a -> let ns = if a.Length > 0 then Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 (normalize a[0]))) else "" in ensureYtcsiNs ns))
         setNamed ytcsiBits "now" ytcsiNowBits
         setNamed ytcsiBits "tick" (makeMethod "ytcsi.tick" (fun _ a ->
@@ -12349,7 +12323,7 @@ function ytcfgSet(key, value) {{
                 installBlobAndFileRuntimeSurface jit
                 installMediaSourceRuntimeSurface jit
                 installFormDataRuntimeSurface jit
-                installDateAndPerformanceRuntimeSurface jit
+                installDateRuntimeSurface jit
             let installWindowBootstrapObjects () =
                 let normalize bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
                 let permanentStringBits (value: string) = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(value).Bits)
