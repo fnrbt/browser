@@ -266,7 +266,8 @@ Strict-mode verification gates:
 - [ ] Define branded object/internal-slot handles.
 - [x] Define initial immutable linked-buffer QuoteLang access APIs.
 - [x] Define primitive-only host fetch request emission APIs.
-- [ ] Replace remaining per-code-unit host fetch envelope emission with ring-buffer records.
+- [x] Replace remaining per-code-unit host fetch envelope emission with an
+      immutable buffer-chain handoff.
 - [ ] Define a source-snippet ban and CI/audit rule for runtime files.
 
 ## JSON Lane
@@ -375,6 +376,10 @@ Strict-mode verification gates:
       message to immutable buffer-chain handles. `BRHTTP2` request envelopes
       carry `chain:<id>`, the managed HTTP layer streams those segments as
       scatter/gather request content, and ownership is released after send.
+- [x] Move fetch/XHR abstract HTTP request envelopes off fetch-specific
+      per-code-unit managed buffering. QuoteLang now builds the envelope with
+      the shared HostBuffer builder and transfers it as one immutable
+      buffer-chain handle to the managed HTTP layer.
 - [x] WebSocket events deliver primitive socket/message handles only.
 - [x] WebSocket JS events/callbacks are constructed and dispatched in QuoteLang/JIT code.
 - [x] WebSocket outbound text/binary sends build immutable buffer-chain handles

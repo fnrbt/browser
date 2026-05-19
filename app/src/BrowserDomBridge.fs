@@ -699,11 +699,6 @@ let private createCanvasContextForHandle (jit: Js.Asm.Jit.JitCompiler) (handles:
 
 type FetchResult = { Id: int; Status: int; BodyChainId: int; ContentType: string option; Error: string }
 type BrowserTestReport = { Passed: bool; Text: string }
-type private PendingFetchMessage = {
-    Message: System.Text.StringBuilder
-    mutable Overflowed: bool
-}
-
 type private PendingUtf8Buffer = {
     Bytes: ResizeArray<byte>
     mutable Overflowed: bool
@@ -723,14 +718,12 @@ let timerRootCount () = 0
 let mutable private fetchTasks = System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<FetchResult>>()
 let mutable private completedFetches = System.Collections.Generic.Queue<FetchResult>()
 let mutable private announcedFetchResponses = System.Collections.Generic.HashSet<int>()
-let mutable private pendingFetchMessages = System.Collections.Generic.Dictionary<int, PendingFetchMessage>()
 let mutable private pendingFetchBodies = System.Collections.Generic.Dictionary<int, PendingUtf8Buffer>()
 let mutable private pendingHostBufferBuilders = System.Collections.Generic.Dictionary<int, PendingUtf8Buffer>()
 let mutable private nextHostBufferBuilderId = 0
 let mutable private totalFetchesStarted = 0
 let mutable private totalFetchesCompleted = 0
 let private fetchConcurrency = new System.Threading.SemaphoreSlim(8)
-let private maxPendingFetchMessageChars = 64 * 1024 * 1024
 let private maxPendingFetchBodyBytes = 64 * 1024 * 1024
 let private hostWaitWake = new System.Threading.AutoResetEvent(false)
 let mutable private hostTimerBaseTimestamp = System.Diagnostics.Stopwatch.GetTimestamp()
@@ -857,36 +850,24 @@ let private startFetchRequestFromMessage (id: int) (message: string) : unit =
     task.ContinueWith(System.Action<System.Threading.Tasks.Task<FetchResult>>(fun _ -> wakeHostWait())) |> ignore
     totalFetchesStarted <- totalFetchesStarted + 1
 
-let private fetchMessageBeginFromPrimitives (id: int) : int =
-    if id <= 0 then 0
+let private fetchMessageChainFromPrimitives (id: int) (chainId: int) : int =
+    if id <= 0 || chainId <= 0 then 0
     else
-        pendingFetchMessages.[id] <- {
-            Message = System.Text.StringBuilder()
-            Overflowed = false
-        }
-        1
-
-let private appendFetchMessageCodeUnit (id: int) (codeUnit: int) : unit =
-    match pendingFetchMessages.TryGetValue(id) with
-    | true, pending when codeUnit >= 0 && codeUnit <= 0xFFFF ->
-        if pending.Message.Length < maxPendingFetchMessageChars then
-            pending.Message.Append(char codeUnit) |> ignore
-        else
-            pending.Overflowed <- true
-    | _ -> ()
-
-let private fetchMessageCommitFromPrimitives (id: int) : int =
-    match pendingFetchMessages.TryGetValue(id) with
-    | true, pending ->
-        pendingFetchMessages.Remove(id) |> ignore
-        if pending.Overflowed then 0
-        else
-            let message = pending.Message.ToString()
+        match Browser.SharedMemory.readImmutableBufferChain chainId with
+        | None -> 0
+        | Some bytes ->
+            Browser.SharedMemory.releaseImmutableBufferChain chainId |> ignore
+            let message = System.Text.Encoding.UTF8.GetString(bytes)
             if System.Environment.GetEnvironmentVariable("JS_TRACE_FETCH_PRIMITIVES") = "1" then
-                eprintfn "[fetch-primitive] commit id=%d chars=%d message=%s" id message.Length (message.Replace("\n", "\\n"))
-            startFetchRequestFromMessage id message
+                eprintfn "[fetch-primitive] commit id=%d bytes=%d message=%s" id bytes.Length (message.Replace("\n", "\\n"))
+            try
+                startFetchRequestFromMessage id message
+            with ex ->
+                completedFetches.Enqueue({ Id = id; Status = 0; BodyChainId = 0; ContentType = None; Error = ex.Message })
+                totalFetchesStarted <- totalFetchesStarted + 1
+                totalFetchesCompleted <- totalFetchesCompleted + 1
+                wakeHostWait()
             1
-    | false, _ -> 0
 
 let private fetchBodyBeginFromPrimitives (id: int) : int =
     if id <= 0 then 0
@@ -1521,7 +1502,6 @@ let restoreBridgeState (s: BridgeTabState) =
     fetchTasks <- s.FetchTasks
     completedFetches <- s.CompletedFetches
     announcedFetchResponses <- s.AnnouncedFetchResponses
-    pendingFetchMessages <- System.Collections.Generic.Dictionary<int, PendingFetchMessage>()
     pendingFetchBodies <- System.Collections.Generic.Dictionary<int, PendingUtf8Buffer>()
     pendingHostBufferBuilders <- System.Collections.Generic.Dictionary<int, PendingUtf8Buffer>()
     nextHostBufferBuilderId <- 0
@@ -1568,7 +1548,6 @@ let releaseCurrentManagedResponseBuffers () : unit =
         releaseFetchResultBuffer result
     completedFetches.Clear()
     announcedFetchResponses.Clear()
-    pendingFetchMessages.Clear()
     pendingFetchBodies.Clear()
     pendingHostBufferBuilders.Clear()
     nextHostBufferBuilderId <- 0
@@ -2359,16 +2338,9 @@ let private installCustomElementNativeMethods (jit: Js.Asm.Jit.JitCompiler) : un
 let private installFetchAndXhrRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
     try
         registerSharedBufferPrimitiveBuiltins jit
-        Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_fetch_message_begin"
-            (Js.Compile.Compile.DomUnaryDelegate(fun fetchId ->
-                int64 (fetchMessageBeginFromPrimitives (int fetchId))))
-        Js.Compile.Compile.registerManagedPrimitiveSmiArgUnitBuiltin2 jit "browser_fetch_message_code_unit"
-            (Js.Compile.Compile.DomBinaryDelegate(fun fetchId codeUnit ->
-                appendFetchMessageCodeUnit (int fetchId) (int codeUnit)
-                0L))
-        Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_fetch_message_commit"
-            (Js.Compile.Compile.DomUnaryDelegate(fun fetchId ->
-                int64 (fetchMessageCommitFromPrimitives (int fetchId))))
+        Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_fetch_message_chain"
+            (Js.Compile.Compile.DomBinaryDelegate(fun fetchId chainId ->
+                int64 (fetchMessageChainFromPrimitives (int fetchId) (int chainId))))
         Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_fetch_body_begin"
             (Js.Compile.Compile.DomUnaryDelegate(fun fetchId ->
                 int64 (fetchBodyBeginFromPrimitives (int fetchId))))
@@ -6343,7 +6315,6 @@ let resetFetches () =
     fetchTasks.Clear()
     completedFetches.Clear()
     announcedFetchResponses.Clear()
-    pendingFetchMessages.Clear()
     pendingFetchBodies.Clear()
     pendingHostBufferBuilders.Clear()
     nextHostBufferBuilderId <- 0
