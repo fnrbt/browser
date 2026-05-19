@@ -77,15 +77,19 @@ should shrink as call sites disappear.
       helper functions it still calls. The unused `ObjectDef` wrapper DSL
       (`JsVal`/`JsArgs`/`JsReceiver`/`JsArrayHandle` plus managed/source method
       definer entry points) has been removed from the prototype registration
-      scaffold.
+      scaffold. The old `defineMethodValueFromSource` adapter for the
+      JavaScript-snippet Promise unhandled-rejection queue has also been
+      deleted; unhandled rejection event delivery is owned by
+      `BrowserPromiseRuntime`.
 - [ ] **Managed-to-JIT re-entry.**
       `Compile.invokeFnApplyManaged` remains the banned dispatch mechanism.
       QuoteLang Promise `then`/`catch` handler dispatch now queues and drains
       JIT-owned reactions through `fn_apply_protected`, so handler throws are
       captured on the JIT side and child promises are rejected without managed
       re-entry. The legacy `ObjectDef` Promise implementation that used
-      managed `invokeMethod`/`invokeFnApplyManaged` has been deleted. Remaining
-      users include other host/bootstrap callbacks. Replace
+      managed `invokeMethod`/`invokeFnApplyManaged` has been deleted, along
+      with the Promise source-snippet unhandled-rejection dispatch adapter.
+      Remaining users include other host/bootstrap callbacks. Replace
       them with JIT calls through `fn_apply`/`fn_apply_protected` from JIT-owned
       runtime code or queued JIT jobs. Spread-call lowering no longer uses the
       old managed `fnApplyNative` trampoline, the non-standard helper global
