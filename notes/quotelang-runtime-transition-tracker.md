@@ -71,7 +71,10 @@ should shrink as call sites disappear.
       `Object.keys`/`Object.values`/`Object.entries` no longer allocate
       bootstrap managed callback functions; initial Object construction uses
       JIT builtin functions and the final runtime surface is overlaid from
-      GC-mode QuoteLang.
+      GC-mode QuoteLang. Dead managed installer factories for
+      `Object.setPrototypeOf`, `Object.create`, and `Object.defineProperties`
+      have been removed; the legacy reference path keeps only the lower-level
+      helper functions it still calls.
 - [ ] **Managed-to-JIT re-entry.**
       `Compile.invokeFnApplyManaged` remains the banned dispatch mechanism.
       QuoteLang Promise `then`/`catch` handler dispatch now queues and drains

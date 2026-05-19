@@ -1089,6 +1089,10 @@ let runAll () =
         "var o = {}; var ok = Reflect.defineProperty(o, 'x', { value: 5 }); var d = Object.getOwnPropertyDescriptor(o, 'x'); ok + ':' + o.x + ':' + Object.keys(o).length + ':' + d.enumerable + ':' + d.writable + ':' + d.configurable"
         "true:5:0:false:false:false"
 
+    testStrictBaselineV4 "strict v4 Object.defineProperties stays jit-owned"
+        "var proto = { p: 3 }; var o = Object.create(proto); var target = {}; Object.setPrototypeOf(target, proto); var ret = Object.defineProperties(o, { x: { value: 7, enumerable: true }, y: { value: 9, enumerable: false } }); var dx = Object.getOwnPropertyDescriptor(o, 'x'); var dy = Object.getOwnPropertyDescriptor(o, 'y'); var r = []; r.push(ret === o); r.push(o.p); r.push(target.p); r.push(o.x); r.push(Object.keys(o).join(',')); r.push(dx.enumerable); r.push(dy.enumerable); r.join(':')"
+        "true:3:3:7:x:true:false"
+
     testStrictBaselineV4 "strict v4 assign skips non-enumerables"
         "var target = { a: 1 }; var source1 = { b: 2 }; var source2 = { a: 3, c: 4 }; Reflect.defineProperty(source2, 'hidden', { value: 5, enumerable: false, writable: true, configurable: true }); var result = Object.assign(target, source1, source2, null, undefined); var keys = Object.keys(source2); var desc = Object.getOwnPropertyDescriptor(source2, 'hidden'); (result === target) + ':' + target.a + ':' + target.b + ':' + target.c + ':' + target.hidden + ':' + keys.length + ':' + keys[0] + ':' + keys[1] + ':' + desc.enumerable + ':' + desc.writable + ':' + desc.configurable"
         "true:3:2:4:undefined:2:a:c:false:true:true"
