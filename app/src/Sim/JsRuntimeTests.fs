@@ -1129,6 +1129,10 @@ let runAll () =
         "var of = Array.of(1, 'x', true); Array.isArray(of) + ':' + of.length + ':' + of[0] + ':' + of[1] + ':' + of[2]"
         "true:3:1:x:true"
 
+    testStrictBaselineV4 "strict v4 Array constructor stays jit-owned"
+        "var a = Array(3); var b = Array(1, 'x'); var c = new Array(2); var d = Array('q'); var r = []; r.push(Array.isArray(a)); r.push(a.length); r.push(b.length); r.push(b[0]); r.push(b[1]); r.push(Array.isArray(c)); r.push(c.length); r.push(d.length); r.push(d[0]); r.push(Array.prototype.constructor === Array); r.join(':')"
+        "true:3:2:1:x:true:2:1:q:true"
+
     testStrictBaselineV4 "strict v4 array symbol iterator"
         "var it = [10,20][Symbol.iterator](); var a = it.next(); var b = it.next(); var c = it.next(); a.value + ':' + a.done + ':' + b.value + ':' + b.done + ':' + c.value + ':' + c.done + ':' + (it[Symbol.iterator]() === it)"
         "10:false:20:false:undefined:true:true"

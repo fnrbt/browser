@@ -53,9 +53,11 @@ should shrink as call sites disappear.
       the later registered-prototype repair no longer has to overwrite managed
       callbacks for those statics. `Array.of` bootstrap now uses the same
       JIT-owned varargs adapter as the registered-prototype path instead of a
-      managed argument-packaging callback. `Object` construction is now a JIT
-      builtin as well, so `Object()`/`new Object()` no longer enter managed
-      value decoding. `String` and `Boolean` constructors are also JIT
+      managed argument-packaging callback. The public `Array` constructor is
+      now overlaid by GC-mode QuoteLang and reuses the existing JIT-owned
+      statics/prototype from the bootstrap scaffold. `Object` construction is
+      now a JIT builtin as well, so `Object()`/`new Object()` no longer enter
+      managed value decoding. `String` and `Boolean` constructors are also JIT
       builtins now; the GC-mode `String`/`Number` constructors use
       `JsArgs.current()` so no-arg calls remain distinguishable from explicit
       `undefined`. `String.fromCharCode` is no longer a bootstrap managed
@@ -104,7 +106,8 @@ Strict-mode verification gates:
 - [x] Modern DOM core/network strict suites pass for the converted paths.
 - [x] `Array.isArray`, `Array.from`, `Array.of`, and `Array.prototype.push`
       pass strict probes; `Array.of` no longer has a managed bootstrap
-      callback.
+      callback. The public `Array` constructor is overlaid from GC-mode
+      QuoteLang and passes strict call/new coverage.
 - [x] `Array.prototype.keys/values/entries/forEach/map/filter/flatMap/reduce/
       reduceRight/find/findIndex/findLast/findLastIndex/every/some/sort/concat/indexOf/
       includes/join/fill/slice/reverse/flat/unshift/splice` are installed from
@@ -312,6 +315,10 @@ Strict-mode verification gates:
 - [ ] Fix the strict Baseline V4 heap-number stringification crash
       (`'' + 3.5`); the modern Number migration avoids introducing managed
       wrappers for it, but the JIT `num_to_str` path still needs hardening.
+- [ ] Fix the full-suite strict Baseline V4 `js_add_slow` string-concat crash
+      observed in a long primitive `+ ':' +` assertion chain. The public Array
+      constructor migration uses `join` in its regression test so this
+      unrelated arithmetic/stringification fault stays isolated.
 - [ ] Fix strict Baseline V4 heap-number relational comparison for fractional
       values (`let r = Math.random(); r < 1` currently reports false even when
       `Math.floor(r) === 0`).
