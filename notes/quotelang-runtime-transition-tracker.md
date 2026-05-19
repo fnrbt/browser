@@ -40,18 +40,18 @@ should shrink as call sites disappear.
       `Function.prototype.bind` probe both pass strict mode. Also fixed the
       x64 `leaRegSib` encoder so RBP/R13 SIB bases use the required disp0 form.
 - [ ] **`ObjectDef` managed method surface.**
-      Remaining managed callbacks include `Promise`, `Map`, `Set`, `WeakMap`, `WeakSet`,
+      Remaining managed callbacks include `Promise`, `WeakMap`, `WeakSet`,
       console/performance/message channel, and several primitive/string/regex/
       number helpers. Convert to QuoteLang/JIT builtins or JIT-owned queued
       jobs; do not replace one managed wrapper with another.
 - [ ] **Managed-to-JIT re-entry.**
       `Compile.invokeFnApplyManaged` remains the banned dispatch mechanism.
       Current users include callback-heavy runtime behavior: Promise handlers,
-      Map/Set `forEach`, iterator fallbacks, MessageChannel dispatch, and
-      Promise unhandled-rejection dispatch. Replace with JIT calls through
-      `fn_apply` from JIT-owned runtime code or queued JIT jobs. Spread-call
-      lowering no longer uses the old managed `fnApplyNative` trampoline, and
-      that non-standard helper global has been removed.
+      MessageChannel dispatch, and Promise unhandled-rejection dispatch.
+      Replace with JIT calls through `fn_apply` from JIT-owned runtime code or
+      queued JIT jobs. Spread-call lowering no longer uses the old managed
+      `fnApplyNative` trampoline, and that non-standard helper global has been
+      removed.
 - [ ] **Browser DOM bridge legacy shims.**
       `BrowserDomBridge.fs` still installs managed methods for custom
       elements, IndexedDB, URLSearchParams, typed arrays/DataView, Blob/URL,
@@ -83,6 +83,11 @@ Strict-mode verification gates:
       registrations were removed. `unshift`, `splice`, and `concat` now read
       the actual current call arguments through opaque `JsArgs` lowering
       instead of fixed compatibility arities.
+- [x] `Array.prototype[Symbol.iterator]` is installed from GC-mode QuoteLang
+      with JIT-owned iterator state and result objects.
+- [x] `Map` and `Set` are published from GC-mode QuoteLang
+      (`Js.QuoteLang.CollectionRuntime`) with JIT-side callback invocation and
+      iterator consumption.
 - [x] `String.prototype.at/charAt/charCodeAt/codePointAt/substring/slice/
       substr/indexOf/lastIndexOf/startsWith/endsWith/includes/toUpperCase/
       toLowerCase/trim/trimStart/trimEnd/concat/repeat/padStart/padEnd` are
@@ -162,6 +167,11 @@ Strict-mode verification gates:
 - [x] Move `Array.prototype.keys/values/entries/indexOf/includes/join/fill/
       slice/reverse/flat/unshift/splice` into the same GC-mode QuoteLang
       installation.
+- [x] Move Array `Symbol.iterator` into the same GC-mode QuoteLang
+      installation.
+- [x] Publish `Map` and `Set` from GC-mode QuoteLang (`CollectionRuntime`)
+      with ordinary heap storage, callback invocation through `JsHeap.call*`,
+      and JIT-owned iterators.
 - [x] Add a proper opaque `JsArgs`/rest-argument API so vararg-exact methods
       (`unshift`, `splice`, `concat`) do not have fixed compatibility arities.
 - [x] Move practical `String.prototype` methods into GC-mode QuoteLang over
