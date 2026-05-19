@@ -1097,6 +1097,10 @@ let runAll () =
         "var proto = { inherited: 11 }; var child = Object.create(proto, { own: { value: 7, enumerable: true } }); var nil = Object.create(null); (Object.getPrototypeOf(child) === proto) + ':' + child.inherited + ':' + child.own + ':' + Object.keys(child).join(',') + ':' + (Object.getPrototypeOf(nil) === null)"
         "true:11:7:own:true"
 
+    testStrictBaselineV4 "strict v4 Object constructor stays jit-owned"
+        "var a = Object(); a.x = 5; var b = { y: 7 }; var c = Object(b); var d = new Object(); d.z = 9; a.x + ':' + (c === b) + ':' + d.z"
+        "5:true:9"
+
     testStrictBaselineV4 "strict v4 array keys values entries"
         "var a = [10,20]; var k = a.keys(); var v = a.values(); var e = a.entries(); typeof Array.prototype.entries + ':' + k.length + ':' + k[0] + ':' + k[1] + ':' + v[0] + ':' + v[1] + ':' + e.length + ':' + e[0][0] + ':' + e[0][1] + ':' + e[1][0] + ':' + e[1][1]"
         "function:2:0:1:10:20:2:0:10:1:20"

@@ -53,7 +53,9 @@ should shrink as call sites disappear.
       the later registered-prototype repair no longer has to overwrite managed
       callbacks for those statics. `Array.of` bootstrap now uses the same
       JIT-owned varargs adapter as the registered-prototype path instead of a
-      managed argument-packaging callback.
+      managed argument-packaging callback. `Object` construction is now a JIT
+      builtin as well, so `Object()`/`new Object()` no longer enter managed
+      value decoding.
 - [ ] **Managed-to-JIT re-entry.**
       `Compile.invokeFnApplyManaged` remains the banned dispatch mechanism.
       QuoteLang Promise `then`/`catch` handler dispatch now queues and drains
@@ -175,6 +177,8 @@ Strict-mode verification gates:
       statics use JIT builtins and pass a strict focused probe.
 - [x] `Object.getPrototypeOf` and `Object.create` bootstrap statics use
       JIT-owned builtins and pass strict v4 coverage.
+- [x] `Object()` and `new Object()` use a JIT-owned constructor builtin and
+      pass strict v4 coverage.
 - [ ] Full `ObjectDef` core prototype suite passes with strict mode.
 - [ ] Full DOM/browser bootstrap suite passes with strict mode.
 - [ ] Strict boundary mode can become default for runtime tests.
