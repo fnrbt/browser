@@ -96,9 +96,10 @@ Strict-mode verification gates:
 - [x] `MessageChannel`/port delivery is published from GC-mode QuoteLang
       (`Js.QuoteLang.BrowserMessageRuntime`) with queued message records and
       handler invocation on the JIT side.
-- [x] Core `Promise` construction, pending resolution, `then`, and `catch`
-      strict dispatch are installed from GC-mode QuoteLang
-      (`Js.QuoteLang.BrowserPromiseRuntime`) with JIT-owned reaction queues.
+- [x] Core `Promise` construction, pending resolution, `then`, `catch`, and
+      `Promise.all/race/allSettled/any` strict dispatch are installed from
+      GC-mode QuoteLang (`Js.QuoteLang.BrowserPromiseRuntime`) with JIT-owned
+      reaction queues.
 - [x] `String.prototype.at/charAt/charCodeAt/codePointAt/substring/slice/
       substr/indexOf/lastIndexOf/startsWith/endsWith/includes/toUpperCase/
       toLowerCase/trim/trimStart/trimEnd/concat/repeat/padStart/padEnd` are
@@ -187,8 +188,8 @@ Strict-mode verification gates:
       (`CollectionRuntime`) so modern object-key operations no longer use
       managed hidden slots or weak-map native stores.
 - [x] Install the core `Promise` surface from GC-mode QuoteLang for the strict
-      runtime path; pending executor resolver callbacks use the QuoteLang JS-call
-      ABI and handler dispatch stays in the JIT microtask queue.
+      runtime path; pending executor resolver callbacks, static combinator
+      reactions, and handler dispatch stay in the JIT microtask queue.
 - [x] Add a proper opaque `JsArgs`/rest-argument API so vararg-exact methods
       (`unshift`, `splice`, `concat`) do not have fixed compatibility arities.
 - [x] Move practical `String.prototype` methods into GC-mode QuoteLang over
