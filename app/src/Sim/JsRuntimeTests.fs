@@ -1118,6 +1118,11 @@ let runAll () =
         "__message_channel_result"
         "before:after:ping:true:true"
 
+    testStrictBaselineV4GlobalAfterRun "strict v4 reportError dispatch"
+        "globalThis.__strict_report_error_result = 'unset'; console.error = function(e) { globalThis.__strict_report_error_result = e && e.message ? e.message : e; }; reportError(new Error('boom'));"
+        "__strict_report_error_result"
+        "boom"
+
     testStrictBaselineV4GlobalAfterRun "strict v4 Promise then callback dispatch"
         "var order = 'start'; var resolveP; var p = new Promise(function(resolve) { resolveP = resolve; }); p.then(function(v) { globalThis.__strict_promise_then_result = order + ':' + v; }); resolveP('ok'); order = 'after';"
         "__strict_promise_then_result"
