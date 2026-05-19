@@ -156,13 +156,13 @@ js/Program.fs:818:            elif postProbe.IsString then Js.Runtime.LegacyMana
 js/Program.fs:834:            Some(Js.Runtime.LegacyManagedRuntime.valueToString v)
 js/Program.fs:4508:                let display = Js.Runtime.LegacyManagedRuntime.valueToString result
 js/JsTabContext.fs:60:        Js.Runtime.LegacyManagedRuntime.setGlobalStore globalStore
-app/src/Sim/ChromeTests.fs:202:        let resultStr = Js.Runtime.LegacyManagedRuntime.valueToString result
-app/src/Sim/ChromeTests.fs:205:            let bits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty name |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-app/src/Sim/ChromeTests.fs:209:                    let winBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-app/src/Sim/ChromeTests.fs:210:                    Js.Runtime.LegacyManagedRuntime.getNamedProperty winBits name |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-app/src/Sim/ChromeTests.fs:211:            bits |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits) |> Js.Runtime.LegacyManagedRuntime.valueToString
-app/src/Sim/ChromeTests.fs:282:            Js.Runtime.LegacyManagedRuntime.getGlobalProperty name
-app/src/Sim/ChromeTests.fs:284:            |> Js.Runtime.LegacyManagedRuntime.valueToString
+app/src/BrowserApp.fs:2768:                        if v.IsString then Js.Runtime.LegacyManagedRuntime.valueToString v
+app/src/BrowserApp.fs:2813:                            if v.IsString then Js.Runtime.LegacyManagedRuntime.valueToString v
+app/src/BrowserApp.fs:2844:                    (describeOpt (Js.Runtime.LegacyManagedRuntime.tryGetGlobal "String"))
+app/src/BrowserApp.fs:2845:                    (describeBits (Js.Runtime.LegacyManagedRuntime.getGlobalProperty "String"))
+app/src/BrowserApp.fs:2846:                    (describeOpt (Js.Runtime.LegacyManagedRuntime.tryGetGlobal "Object"))
+app/src/BrowserApp.fs:2847:                    (describeBits (Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Object"))
+app/src/BrowserApp.fs:2848:                    (describeOpt (Js.Runtime.LegacyManagedRuntime.tryGetGlobal "Function"))
 ```
 
 ## managed JS value decoding
@@ -208,8 +208,8 @@ js/Value/Tagged.fs:323:let inline True() = JsValue.FromBits(jsTrue)
 js/Value/Tagged.fs:326:let inline False() = JsValue.FromBits(jsFalse)
 js/Value/Tagged.fs:329:let inline ofBool (b: bool) = JsValue.FromBits(mkBool b)
 js/Value/Tagged.fs:345:    JsValue.FromBits(mkSmi funcId)
-js/Object/JsObject.fs:50:    JsValue.FromBits(bits)
 js/Runtime/LegacyManagedRuntime.fs:1041:        let value = JsValue.FromBits(int32 protoBits)
+js/Runtime/LegacyManagedRuntime.fs:1328:    let idVal = JsValue.FromBits(int32 idBits)
 ```
 
 ## managed JS object allocation
@@ -267,26 +267,26 @@ js/Program.fs:351:            Js.Compile.Compile.registerDomBuiltin1 jit "date_n
 js/Program.fs:358:            Js.Compile.Compile.registerDomBuiltin2 jit "unicode_normalize"
 js/Runtime/ObjectDef.fs:1709:    Compile.registerManagedPrimitiveSmiResultBuiltin0 jit "runtime_host_now_ms"
 js/Runtime/ObjectDef.fs:1724:    Compile.registerManagedPrimitiveBuiltin0 jit "runtime_host_date_now_ms"
-app/src/BrowserDomBridge.fs:493:    let reg1 = Js.Compile.Compile.registerDomBuiltin1
-app/src/BrowserDomBridge.fs:494:    let reg2 = Js.Compile.Compile.registerDomBuiltin2
-app/src/BrowserDomBridge.fs:495:    let reg3 = Js.Compile.Compile.registerDomBuiltin3
-app/src/BrowserDomBridge.fs:496:    let reg0 = Js.Compile.Compile.registerDomBuiltin0
-app/src/BrowserDomBridge.fs:891:    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_buffer_length"
-app/src/BrowserDomBridge.fs:894:    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_buffer_u8"
-app/src/BrowserDomBridge.fs:897:    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_buffer_retain"
-app/src/BrowserDomBridge.fs:900:    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_buffer_release"
-app/src/BrowserDomBridge.fs:1904:    let reg1 = Js.Compile.Compile.registerDomBuiltin1
-app/src/BrowserDomBridge.fs:1933:    let reg2 = Js.Compile.Compile.registerDomBuiltin2
-app/src/BrowserDomBridge.fs:2227:        Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_fetch_message_begin"
-app/src/BrowserDomBridge.fs:2230:        Js.Compile.Compile.registerManagedPrimitiveSmiArgUnitBuiltin2 jit "browser_fetch_message_code_unit"
-app/src/BrowserDomBridge.fs:2234:        Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_fetch_message_commit"
-app/src/BrowserDomBridge.fs:4011:    Js.Compile.Compile.registerManagedPrimitiveSmiResultBuiltin0 jit "browser_host_now_ms"
-app/src/BrowserDomBridge.fs:4013:    Js.Compile.Compile.registerManagedPrimitiveSmiArgUnitBuiltin1 jit "browser_host_wait_ms"
-app/src/BrowserDomBridge.fs:4017:    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_host_timer_arm"
-app/src/BrowserDomBridge.fs:4020:    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_host_timer_clear"
-app/src/BrowserDomBridge.fs:6136:        Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_ws_begin"
-app/src/BrowserDomBridge.fs:6139:        Js.Compile.Compile.registerManagedPrimitiveSmiArgUnitBuiltin2 jit "browser_ws_url_code_unit"
-app/src/BrowserDomBridge.fs:6143:        Js.Compile.Compile.registerManagedPrimitiveSmiArgUnitBuiltin2 jit "browser_ws_protocol_code_unit"
+js/Compile/Compile.fs:4226:let private registerManagedCallbackBuiltin
+js/Compile/Compile.fs:4288:let registerManagedPrimitiveBuiltin (jit: JitCompiler) (name: string) (arity: int) (callbackPtr: nativeint) : int64 =
+js/Compile/Compile.fs:4289:    registerManagedCallbackBuiltin Js.Runtime.ManagedBoundary.PrimitiveCallback jit name arity callbackPtr
+js/Compile/Compile.fs:4313:let registerManagedPrimitiveSmiResultBuiltin0 (jit: JitCompiler) (name: string) (callback: DomNullaryDelegate) =
+js/Compile/Compile.fs:4336:let registerManagedPrimitiveSmiArgUnitBuiltin1 (jit: JitCompiler) (name: string) (callback: DomUnaryDelegate) =
+js/Compile/Compile.fs:4360:let registerManagedPrimitiveSmiArgUnitBuiltin2 (jit: JitCompiler) (name: string) (callback: DomBinaryDelegate) =
+js/Compile/Compile.fs:4385:let registerManagedPrimitiveSmiArgSmiResultBuiltin1 (jit: JitCompiler) (name: string) (callback: DomUnaryDelegate) =
+js/Compile/Compile.fs:4409:let registerManagedPrimitiveSmiArgSmiResultBuiltin2 (jit: JitCompiler) (name: string) (callback: DomBinaryDelegate) =
+js/Compile/Compile.fs:4435:let registerManagedPrimitiveSmiArgSmiResultBuiltin3 (jit: JitCompiler) (name: string) (callback: DomTernaryDelegate) =
+js/Compile/Compile.fs:4461:let registerManagedPrimitiveBuiltin0 (jit: JitCompiler) (name: string) (callback: DomNullaryDelegate) =
+js/Compile/Compile.fs:4463:    registerManagedPrimitiveBuiltin jit name 0 (Marshal.GetFunctionPointerForDelegate(callback)) |> ignore
+js/Compile/Compile.fs:4464:let registerManagedPrimitiveBuiltin1 (jit: JitCompiler) (name: string) (callback: DomUnaryDelegate) =
+js/Compile/Compile.fs:4466:    registerManagedPrimitiveBuiltin jit name 1 (Marshal.GetFunctionPointerForDelegate(callback)) |> ignore
+js/Compile/Compile.fs:4467:let registerManagedPrimitiveBuiltin2 (jit: JitCompiler) (name: string) (callback: DomBinaryDelegate) =
+js/Compile/Compile.fs:4469:    registerManagedPrimitiveBuiltin jit name 2 (Marshal.GetFunctionPointerForDelegate(callback)) |> ignore
+js/Compile/Compile.fs:4470:let registerManagedPrimitiveBuiltin3 (jit: JitCompiler) (name: string) (callback: DomTernaryDelegate) =
+js/Compile/Compile.fs:4472:    registerManagedPrimitiveBuiltin jit name 3 (Marshal.GetFunctionPointerForDelegate(callback)) |> ignore
+js/Compile/Compile.fs:4474:let registerDomBuiltin (jit: JitCompiler) (name: string) (arity: int) (callbackPtr: nativeint) : int64 =
+js/Compile/Compile.fs:4475:    registerManagedCallbackBuiltin Js.Runtime.ManagedBoundary.LegacyRawJsValueCompatibility jit name arity callbackPtr
+js/Compile/Compile.fs:4477:let registerDomBuiltin0 (jit: JitCompiler) (name: string) (callback: DomNullaryDelegate) =
 ```
 
 ## legacy bc builtin references

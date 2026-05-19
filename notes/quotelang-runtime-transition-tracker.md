@@ -102,7 +102,7 @@ should shrink as call sites disappear.
       JIT-owned `bound_call_invoker`.
 - [ ] **Browser DOM bridge legacy shims.**
       `BrowserDomBridge.fs` still installs managed methods for custom
-      elements, IndexedDB, URLSearchParams, typed arrays/DataView, Blob/URL,
+      elements, IndexedDB, typed arrays/DataView, URL legacy aliases,
       EventTarget, MediaSource, FormData, Date, and the legacy full-browser DOM
       bootstrap. These must move to QuoteLang classes backed by primitive host
       handles/buffers, with host queries exposed as primitive callbacks only.
@@ -110,7 +110,11 @@ should shrink as call sites disappear.
       GC-mode QuoteLang; FileReader completion is queued as JIT microtasks, and
       fixture coverage exercises Blob text, File metadata, FileReader
       text/data URL/array-buffer reads, and abort without managed value
-      wrappers.
+      wrappers. URLSearchParams is now published from the same JIT-owned DOM
+      runtime with parse, mutation, sort, enumeration-array, encoding/decoding,
+      and URL.searchParams fixture coverage; lookups compare string contents
+      through opaque `JsHeap` string accessors instead of managed heap strings
+      or value representation.
 - [ ] **Raw JS value conversion helpers.**
       `Compile.domValueTo*`, `domFloat`, `MethodFrame`, dynamic compile/import,
       Baseline V3 OSR callbacks, and trace callbacks are still instrumented as
@@ -128,6 +132,9 @@ Strict-mode verification gates:
 - [x] Modern DOM core/network strict suites pass for the converted paths.
 - [x] Modern DOM fixture covers Blob/File/FileReader and promise-only
       microtask draining through `__browserRuntimeRunFor`.
+- [x] Modern DOM fixture covers URLSearchParams parsing, duplicate keys,
+      mutation, sorting, serialization, and URL.searchParams construction in
+      the GC-mode QuoteLang DOM runtime.
 - [x] `Array.isArray`, `Array.from`, `Array.of`, and `Array.prototype.push`
       pass strict probes; `Array.of` no longer has a managed bootstrap
       callback. The public `Array` constructor is overlaid from GC-mode
