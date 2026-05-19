@@ -1102,8 +1102,8 @@ let runAll () =
         "5:true:9"
 
     testStrictBaselineV4 "strict v4 String and Boolean constructors stay jit-owned"
-        "'[' + String() + ']:' + String(12) + ':' + String(false) + ':' + String(null) + '|' + Boolean() + ':' + Boolean(0) + ':' + Boolean(1) + ':' + Boolean(null) + ':' + Boolean(false) + ':' + Boolean(true) + ':' + Boolean(String()) + ':' + Boolean('x')"
-        "[]:12:false:null|false:false:true:false:false:true:false:true"
+        "'[' + String() + ']:' + String(12) + ':' + String(false) + ':' + String(null) + ':' + String(undefined) + '|' + Boolean() + ':' + Boolean(0) + ':' + Boolean(1) + ':' + Boolean(null) + ':' + Boolean(false) + ':' + Boolean(true) + ':' + Boolean(String()) + ':' + Boolean('x')"
+        "[]:12:false:null:undefined|false:false:true:false:false:true:false:true"
 
     testStrictBaselineV4 "strict v4 array keys values entries"
         "var a = [10,20]; var k = a.keys(); var v = a.values(); var e = a.entries(); typeof Array.prototype.entries + ':' + k.length + ':' + k[0] + ':' + k[1] + ':' + v[0] + ':' + v[1] + ':' + e.length + ':' + e[0][0] + ':' + e[0][1] + ':' + e[1][0] + ':' + e[1][1]"
@@ -1130,8 +1130,8 @@ let runAll () =
         "123:3:6:hell0 w0rld:abc123:3:9def:a,1,b,2,c"
 
     testStrictBaselineV4 "strict v4 Number and parse globals stay jit-owned"
-        "Number('42') + ':' + Number.isNaN(NaN) + ':' + Number.isNaN('x') + ':' + Number.isFinite(42) + ':' + Number.isFinite('42') + ':' + isNaN('x') + ':' + isFinite('42') + ':' + parseInt('ff', 16) + ':' + (parseFloat('3.5px') * 2) + ':' + (255).toString(16) + ':' + (12).toFixed(2)"
-        "42:true:false:true:false:true:true:255:7:ff:12.00"
+        "Number() + ':' + Number(undefined) + ':' + Number(null) + ':' + Number(false) + ':' + Number(true) + ':' + Number('42') + ':' + Number.isNaN(NaN) + ':' + Number.isNaN('x') + ':' + Number.isFinite(42) + ':' + Number.isFinite('42') + ':' + isNaN('x') + ':' + isFinite('42') + ':' + parseInt('ff', 16) + ':' + (parseFloat('3.5px') * 2) + ':' + (255).toString(16) + ':' + (12).toFixed(2)"
+        "0:NaN:0:0:1:42:true:false:true:false:true:true:255:7:ff:12.00"
 
     testStrictBaselineV4 "strict v4 Math object stays jit-owned"
         "Math.abs(-3) + ':' + Math.floor(3.9) + ':' + Math.ceil(3.1) + ':' + Math.round(3.5) + ':' + Math.max(1, 5, 3) + ':' + Math.min(1, -2, 3) + ':' + Math.pow(2, 8) + ':' + Math.sqrt(16) + ':' + Math.imul(2, 3) + ':' + Math.clz32(1) + ':' + (Math.E > 2) + ':' + (Math.floor(Math.random()) === 0)"

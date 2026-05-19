@@ -56,7 +56,9 @@ should shrink as call sites disappear.
       managed argument-packaging callback. `Object` construction is now a JIT
       builtin as well, so `Object()`/`new Object()` no longer enter managed
       value decoding. `String` and `Boolean` constructors are also JIT
-      builtins now.
+      builtins now; the GC-mode `String`/`Number` constructors use
+      `JsArgs.current()` so no-arg calls remain distinguishable from explicit
+      `undefined`.
 - [ ] **Managed-to-JIT re-entry.**
       `Compile.invokeFnApplyManaged` remains the banned dispatch mechanism.
       QuoteLang Promise `then`/`catch` handler dispatch now queues and drains
@@ -269,7 +271,9 @@ Strict-mode verification gates:
       methods, and global numeric parse/check helpers into GC-mode QuoteLang,
       and route `JsHeap.numberFromFloat64Bits` through the JIT numeric
       constructor so integer results stay as primitive SMIs instead of forced
-      heap-number allocations.
+      heap-number allocations. The constructor now reads actual argument count
+      through `JsArgs.current()` so `Number()` and `Number(undefined)` have
+      distinct JS-visible results without managed involvement.
 - [x] Move the reachable `Math` object surface into GC-mode QuoteLang so
       constants and method dispatch are ordinary JIT-owned heap properties,
       while low-level numeric helpers stay behind opaque `JsHeap`/`Float`
