@@ -135,6 +135,11 @@ Strict-mode verification gates:
 - [x] Modern DOM fixture covers URLSearchParams parsing, duplicate keys,
       mutation, sorting, serialization, and URL.searchParams construction in
       the GC-mode QuoteLang DOM runtime.
+- [x] Modern DOM fixture covers `customElements.define/get/whenDefined`,
+      constructor/prototype upgrade, connected/disconnected lifecycle
+      callbacks, and observed-attribute callbacks in the GC-mode QuoteLang DOM
+      runtime. The registry resolves names by opaque JIT string contents, so
+      host tag-name buffers do not require managed heap inspection.
 - [x] `Array.isArray`, `Array.from`, `Array.of`, and `Array.prototype.push`
       pass strict probes; `Array.of` no longer has a managed bootstrap
       callback. The public `Array` constructor is overlaid from GC-mode

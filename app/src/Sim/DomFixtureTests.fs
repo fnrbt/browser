@@ -725,6 +725,39 @@ surfaceOk(root.parentElement === document.body, 'parentElement body link');
 surfaceOk(document.documentElement.parentElement === null, 'parentElement documentElement null');
 surfaceOk(root.firstElementChild === seedA && root.lastElementChild === seedB && seedA.nextElementSibling === seedB && seedB.previousElementSibling === seedA && nestedSeed.parentElement === seedA, 'element structural getters');
 
+var ceLog = [];
+function FixtureElement() {
+  ceLog.push('ctor:' + this.tagName);
+  this.setAttribute('data-ctor', 'yes');
+}
+FixtureElement.observedAttributes = ['data-watch'];
+FixtureElement.prototype = Object.create(HTMLElement.prototype);
+FixtureElement.prototype.constructor = FixtureElement;
+FixtureElement.prototype.connectedCallback = function() {
+  ceLog.push('connected');
+  this.setAttribute('data-connected', 'yes');
+};
+FixtureElement.prototype.disconnectedCallback = function() {
+  ceLog.push('disconnected');
+};
+FixtureElement.prototype.attributeChangedCallback = function(name, oldValue, newValue) {
+  ceLog.push('attr:' + name + ':' + oldValue + ':' + newValue);
+  this.setAttribute('data-attr', newValue);
+};
+customElements.define('x-fixture-element', FixtureElement);
+var customElement = document.createElement('x-fixture-element');
+surfaceOk(customElements.get('x-fixture-element') === FixtureElement && customElement instanceof FixtureElement, 'customElements define/get/prototype');
+customElement.setAttribute('id', 'custom-fixture');
+customElement.setAttribute('data-watch', 'one');
+root.appendChild(customElement);
+customElement.setAttribute('data-watch', 'two');
+root.removeChild(customElement);
+root.appendChild(customElement);
+var whenDefinedResult = 'pending';
+customElements.whenDefined('x-fixture-element').then(function(ctor) { whenDefinedResult = ctor === FixtureElement ? 'ok' : 'bad'; });
+__browserRuntimeRunFor(5);
+surfaceOk(whenDefinedResult === 'ok' && customElement.getAttribute('data-ctor') === 'yes' && customElement.getAttribute('data-connected') === 'yes' && customElement.getAttribute('data-attr') === 'two' && ceLog.indexOf('connected') >= 0 && ceLog.indexOf('disconnected') >= 0, 'customElements lifecycle');
+
 var child = document.createElement('section');
 child.setAttribute('id', 'modern-surface-child');
 child.setAttribute('class', 'modern-surface-child query-target');
@@ -1038,7 +1071,13 @@ body { margin: 0; background: white; font-size: 12px; }
   <p id="seed-b" class="seed secondary" data-role="secondary">seed b</p>
 </div></body></html>"""
       Queries =
-        [ query "#modern-surface-child"
+        [ query "#custom-fixture"
+          |> withCount 1
+          |> withTag "x-fixture-element"
+          |> withAttr "data-ctor" "yes"
+          |> withAttr "data-connected" "yes"
+          |> withAttr "data-attr" "two"
+          query "#modern-surface-child"
           |> withCount 1
           |> withTag "section"
           |> withText "modern surfacenested"
