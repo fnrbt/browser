@@ -82,7 +82,10 @@ should shrink as call sites disappear.
       deleted; unhandled rejection event delivery is owned by
       `BrowserPromiseRuntime`. The dead managed `enqueueMicrotaskViaBuiltin`
       helper has been removed after the last managed thenable wrapper user was
-      deleted.
+      deleted. The public `objDeleteByNameOp`/`objDeleteByKeyOp` compatibility
+      helpers now point at the JIT-owned `reflect_delete_property` builtin
+      instead of managed callbacks that return a tagged boolean; the builtin
+      now writes the same deleted sentinel used by ordinary JIT `delete`.
 - [ ] **Managed-to-JIT re-entry.**
       `Compile.invokeFnApplyManaged` remains the banned dispatch mechanism.
       QuoteLang Promise `then`/`catch` handler dispatch now queues and drains

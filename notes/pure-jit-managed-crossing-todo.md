@@ -88,7 +88,10 @@ Required apply subcases:
   `Reflect.setPrototypeOf`, `Reflect.isExtensible`,
   `Reflect.preventExtensions`, and Object freeze/seal/extensibility statics
   have been moved off managed methods for the converted paths and have a
-  strict-mode focused probe.
+  strict-mode focused probe. The old public delete compatibility helpers now
+  share the same JIT-owned delete builtin instead of allocating managed
+  callback functions, and that builtin writes the same deleted sentinel used
+  by ordinary JIT `delete`.
 - Spread calls no longer route through the managed `fnApplyNative` trampoline
   or `arraySpreadNative`; the non-standard globals are removed. JsIR
   spread-array construction uses internal builtins and `array_spread_append`
