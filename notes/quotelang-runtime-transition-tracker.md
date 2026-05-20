@@ -452,6 +452,11 @@ Strict-mode verification gates:
 - [x] Make the full-browser QuoteLang DOM path the Baseline V4 default; the
       legacy managed DOM bootstrap is now an explicit
       `JS_QUOTELANG_DOM_FULL_BROWSER=0` compatibility path.
+- [x] Add fail-fast guards around the legacy full-browser DOM bootstrap
+      helpers (`installDocumentSurfaceFromJit`, bridge global publication,
+      document/window bootstrap accessors, prototype repair, and document
+      hydration) so accidental modern-path calls stop before managed code can
+      inspect heap/global/tagged DOM state.
 - [ ] Replace the full browser legacy DOM bootstrap and element-specific accessors with the QuoteLang DOM surface.
 - [ ] Move layout/query callbacks that still need host render state behind primitive managed callbacks only.
 - [ ] Quarantine or delete legacy `bridgeWrapNode`/`hostHandleOf`/document-active-element helpers after full-browser migration.

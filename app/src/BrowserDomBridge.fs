@@ -10856,7 +10856,11 @@ function ytcfgSet(key, value) {{
                 Js.Program.runBridgePrelude bridgePreludeSections |> ignore
             if browserDebugEnabled() then
                 eprintfn "[bridge-prelude-call] done"
+            let requireLegacyFullBrowserDomPath name =
+                if quoteLangFullBrowserDom then
+                    invalidOp (sprintf "%s is a legacy managed DOM bootstrap path and cannot run in QuoteLang full-browser DOM mode" name)
             let installDocumentSurfaceFromJit () =
+                requireLegacyFullBrowserDomPath "installDocumentSurfaceFromJit"
                 let source = """
 (function() {
   if (typeof document !== "object" || !document) return;
@@ -10885,6 +10889,7 @@ function ytcfgSet(key, value) {{
             if not quoteLangFullBrowserDom then
                 installDocumentSurfaceFromJit ()
             let publishBridgeGlobalsToLiveWindow () =
+                requireLegacyFullBrowserDomPath "publishBridgeGlobalsToLiveWindow"
                 let winBits =
                     Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window"
                     |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
@@ -10958,6 +10963,7 @@ function ytcfgSet(key, value) {{
                 installNativeRootEventTargetMethods "document" (Js.Runtime.LegacyManagedRuntime.getGlobalProperty "document")
                 installNativeRootEventTargetMethods "window" (Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window")
             let installYtcfgRuntimeObject () =
+                requireLegacyFullBrowserDomPath "installYtcfgRuntimeObject"
                 let dataBits =
                     Js.Runtime.LegacyManagedRuntime.getGlobalProperty "ytcfgData"
                     |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
@@ -10986,6 +10992,7 @@ function ytcfgSet(key, value) {{
             if not quoteLangFullBrowserDom then
                 installYtcfgRuntimeObject()
             let installBridgeGlobalAliases () =
+                requireLegacyFullBrowserDomPath "installBridgeGlobalAliases"
                 let winBits =
                     Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window"
                     |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
@@ -11025,6 +11032,7 @@ function ytcfgSet(key, value) {{
                 installBridgeGlobalAliases()
             syncSharedRuntimeConstructors()
             let createLiveDomPrototypes () =
+                requireLegacyFullBrowserDomPath "createLiveDomPrototypes"
                 let tryGetGlobalBits (name: string) =
                     Js.Runtime.LegacyManagedRuntime.getGlobalProperty name
                     |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
@@ -11123,6 +11131,7 @@ function ytcfgSet(key, value) {{
                 createLiveDomPrototypes()
                 installCustomElementNativeMethods jit
             let installDocumentRuntimeAccessors () =
+                requireLegacyFullBrowserDomPath "installDocumentRuntimeAccessors"
                 let documentCtorBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Document"
                 if documentCtorBits <> int64 Js.Value.Tagged.jsUndefined && documentCtorBits <> 0L then
                     let documentBits =
@@ -11949,6 +11958,7 @@ function ytcfgSet(key, value) {{
                 installBlobAndFileRuntimeSurface jit
                 installMediaSourceRuntimeSurface jit
             let installWindowBootstrapObjects () =
+                requireLegacyFullBrowserDomPath "installWindowBootstrapObjects"
                 let normalize bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
                 let permanentStringBits (value: string) = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(value).Bits)
                 let setNamed target name valueBits = ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe target name valueBits)
@@ -12047,10 +12057,12 @@ try {
             // B3 executes the bridge prelude directly; this legacy cleanup snippet
             // uses callback-heavy Array.prototype.forEach/delete patterns that are
             // not needed after the runtime-owned DOM surface is installed.
-            if System.Environment.GetEnvironmentVariable("JS_BRIDGE_LEGACY_CLEAR_DOC_SURFACE") = "1" then
+            if not quoteLangFullBrowserDom
+               && System.Environment.GetEnvironmentVariable("JS_BRIDGE_LEGACY_CLEAR_DOC_SURFACE") = "1" then
                 Js.Program.runPageScript clearDocumentOwnSurface |> ignore
 
             let installNodeElementRuntimeAccessors () =
+                requireLegacyFullBrowserDomPath "installNodeElementRuntimeAccessors"
                 let permanentStringBits (s: string) =
                     int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(s).Bits)
                 let makeGetter scopeName localName impl =
@@ -15555,6 +15567,7 @@ try {
             if not quoteLangFullBrowserDom then
                 installNodeElementRuntimeAccessors()
             let installDomPrototypeInheritance () =
+                requireLegacyFullBrowserDomPath "installDomPrototypeInheritance"
                 let setProto child parent =
                     let childBits = tryGetPrototypeBits child
                     let parentBits = tryGetPrototypeBits parent
@@ -15608,6 +15621,7 @@ try {
             if not quoteLangFullBrowserDom then
                 Js.Program.runPageScript stripLegacyBridgeProtoSurface |> ignore
             let repairRuntimeSurface () =
+                requireLegacyFullBrowserDomPath "repairRuntimeSurface"
                 try
                     let symbolBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Symbol"
                     let symbolRaw = int32 symbolBits
@@ -15960,6 +15974,7 @@ try {
                 installNodeElementRuntimeAccessors()
                 installDomPrototypeInheritance()
             let syncWindowBrowserSurface () =
+                requireLegacyFullBrowserDomPath "syncWindowBrowserSurface"
                 let winBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
                 if winBits <> int64 Js.Value.Tagged.jsUndefined
                    && winBits <> int64 Js.Value.Tagged.jsNull
@@ -16155,6 +16170,7 @@ try {
                         ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe documentBits "readyState" stateBits)
                         ignore (Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe documentBits "scripts" (wrappedQueryByTagArray 0 "script"))
             let hydrateDocumentStructureSlots () =
+                requireLegacyFullBrowserDomPath "hydrateDocumentStructureSlots"
                 let globalDocumentBits =
                     Js.Runtime.LegacyManagedRuntime.getGlobalProperty "document"
                     |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
