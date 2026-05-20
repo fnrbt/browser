@@ -12167,7 +12167,6 @@ function ytcfgSet(key, value) {{
                 installUrlAndBinaryRuntimeSurface jit
                 installBlobAndFileRuntimeSurface jit
                 installMediaSourceRuntimeSurface jit
-                installFormDataRuntimeSurface jit
             let installWindowBootstrapObjects () =
                 let normalize bits = Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue bits
                 let permanentStringBits (value: string) = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue(value).Bits)

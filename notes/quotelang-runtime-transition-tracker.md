@@ -103,7 +103,7 @@ should shrink as call sites disappear.
 - [ ] **Browser DOM bridge legacy shims.**
       `BrowserDomBridge.fs` still installs managed methods for custom
       elements, IndexedDB, typed arrays/DataView, URL legacy aliases,
-      EventTarget, MediaSource, FormData, Date, and the legacy full-browser DOM
+      EventTarget, MediaSource, Date, and the legacy full-browser DOM
       bootstrap. These must move to QuoteLang classes backed by primitive host
       handles/buffers, with host queries exposed as primitive callbacks only.
       The modern DOM surface now publishes Blob, File, and FileReader from
@@ -119,7 +119,8 @@ should shrink as call sites disappear.
       internal property, `new FormData(form)` scans host controls through
       primitive DOM handle traversal, callbacks run through `JsHeap.call3`,
       and fixture coverage exercises mutation, enumeration, `forEach`, and
-      form-backed construction.
+      form-backed construction. The legacy BrowserDomBridge FormData installer
+      is no longer called, so FormData has no reachable managed wrapper path.
 - [ ] **Raw JS value conversion helpers.**
       `Compile.domValueTo*`, `domFloat`, `MethodFrame`, dynamic compile/import,
       Baseline V3 OSR callbacks, and trace callbacks are still instrumented as
