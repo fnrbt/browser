@@ -105,8 +105,15 @@ should shrink as call sites disappear.
       construction instead of doing their own extra
       `LegacyManagedRuntime.getGlobalProperty`/`getNamedProperty "prototype"`
       lookup. Baseline v4 missing-global reads now perform the
-      binding-existence check and ReferenceError sentinel load on the JIT side;
-      the legacy Error republish/prototype-repair loop remains quarantined until
+      binding-existence check and ReferenceError sentinel load on the JIT side.
+      Bootstrap `Error.prototype.toString` is now a GC-mode QuoteLang/JIT
+      builtin. The bootstrap `RegExp` constructor is only a temporary
+      JIT-owned `regex_compile` function shell so `RegExpRuntime` can recover
+      the prototype; the old managed regex state reader and raw RegExp object
+      allocator have been deleted. The legacy bootstrap Array iterator factory
+      and `Array.iterator.next` managed method have also been removed because
+      `Js.QuoteLang.ArrayRuntime` owns `Array.prototype[Symbol.iterator]`. The
+      legacy Error republish/prototype-repair loop remains quarantined until
       the bootstrap scaffold is removed.
 - [ ] **Managed-to-JIT re-entry.**
       `Compile.invokeFnApplyManaged` remains the banned dispatch mechanism.
@@ -186,7 +193,8 @@ Strict-mode verification gates:
       the actual current call arguments through opaque `JsArgs` lowering
       instead of fixed compatibility arities.
 - [x] `Array.prototype[Symbol.iterator]` is installed from GC-mode QuoteLang
-      with JIT-owned iterator state and result objects.
+      with JIT-owned iterator state and result objects. The old bootstrap
+      managed iterator factory/`next` path has been deleted.
 - [x] `Map` and `Set` are published from GC-mode QuoteLang
       (`Js.QuoteLang.CollectionRuntime`) with JIT-side callback invocation and
       iterator consumption.
@@ -253,7 +261,9 @@ Strict-mode verification gates:
       are owned by GC-mode QuoteLang (`Js.QuoteLang.RegExpRuntime`) and pass a
       strict constructor/prototype probe. Regex bytecode execution remains a
       native JIT builtin; the JS-visible surface no longer calls back into
-      managed code.
+      managed code. Bootstrap now uses only a JIT `regex_compile` placeholder
+      to carry the prototype until QuoteLang installs the real constructor;
+      managed regex heap inspection/allocation is gone from `ObjectDef`.
 - [x] `Reflect.ownKeys`, `Reflect.getPrototypeOf`, and `Reflect.get` pass
       strict probes.
 - [x] `Reflect.has`, `Reflect.set`, `Reflect.deleteProperty`,

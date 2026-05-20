@@ -108,7 +108,11 @@ Required apply subcases:
   sentinels now use the constructor/prototype handles kept from bootstrap
   construction instead of doing their own extra managed global/prototype lookup;
   Baseline v4 missing-global reads now perform the binding-existence check and
-  ReferenceError sentinel load on the JIT side. The legacy Error
+  ReferenceError sentinel load on the JIT side. Bootstrap
+  `Error.prototype.toString` is now a GC-mode QuoteLang/JIT builtin, the
+  bootstrap `RegExp` constructor is only a JIT `regex_compile` placeholder
+  until `Js.QuoteLang.RegExpRuntime` installs the real surface, and the dead
+  managed regex heap readers/writers have been removed. The legacy Error
   republish/prototype-repair loop remains quarantined.
 - Spread calls no longer route through the managed `fnApplyNative` trampoline
   or `arraySpreadNative`; the non-standard globals are removed. JsIR
@@ -127,7 +131,9 @@ Required apply subcases:
   splice`) for the converted path. `unshift`, `splice`, and `concat` read the
   actual current call arguments with opaque `JsArgs.current/count/at`, so these
   methods no longer rely on fixed compatibility arities or managed vararg
-  wrappers.
+  wrappers. The old bootstrap `Array.prototype.@@1` managed iterator factory
+  and managed `Array.iterator.next` path have been deleted; array iterators are
+  now provided by `ArrayRuntime` only.
 - `StringRuntime` now owns the practical String prototype surface in GC-mode
   QuoteLang. Baseline V4 direct named reads use a primitive property-hash
   lookup on the non-IC path, and default global binding reads use the same hash
