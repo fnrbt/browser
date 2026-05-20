@@ -115,8 +115,17 @@ should shrink as call sites disappear.
       `Js.QuoteLang.ArrayRuntime` owns `Array.prototype[Symbol.iterator]`.
       Bootstrap `Symbol` now runs the GC-mode QuoteLang installer directly,
       and the managed Symbol constructor/registry/prototype-method scaffold
-      has been deleted. The legacy Error republish/prototype-repair loop
-      remains quarantined until the bootstrap scaffold is removed.
+      has been deleted. Bootstrap `Array`, typed-array constructors, and
+      `Number` now use temporary JIT-owned bootstrap builtins instead of
+      managed callbacks/RuntimeMethod bodies. `ArrayRuntime` owns
+      `Array.isArray`/`Array.from`/`Array.of` directly instead of copying
+      statics from the bootstrap constructor. The typed-array bootstrap shape
+      is still a stopgap ordinary JIT object, but managed code no longer
+      decodes the constructor arguments or writes typed-array heap state. The
+      remaining constructor-shaped managed callback in this slice is the
+      legacy `Function` constructor. The legacy Error
+      republish/prototype-repair loop remains quarantined until the bootstrap
+      scaffold is removed.
 - [ ] **Managed-to-JIT re-entry.**
       `Compile.invokeFnApplyManaged` remains the banned dispatch mechanism.
       QuoteLang Promise `then`/`catch` handler dispatch now queues and drains
@@ -183,9 +192,12 @@ Strict-mode verification gates:
       runtime. The registry resolves names by opaque JIT string contents, so
       host tag-name buffers do not require managed heap inspection.
 - [x] `Array.isArray`, `Array.from`, `Array.of`, and `Array.prototype.push`
-      pass strict probes; `Array.of` no longer has a managed bootstrap
-      callback. The public `Array` constructor is overlaid from GC-mode
-      QuoteLang and passes strict call/new coverage.
+      pass strict probes; the bootstrap statics and temporary constructor are
+      JIT-owned, with the final public `Array` surface overlaid from GC-mode
+      QuoteLang.
+- [x] Typed-array bootstrap constructors are temporary JIT-owned ordinary-object
+      constructors for the reachable strict surface; managed code no longer
+      decodes constructor arguments or writes typed-array heap fields.
 - [x] `Array.prototype.keys/values/entries/forEach/map/filter/flatMap/reduce/
       reduceRight/find/findIndex/findLast/findLastIndex/every/some/sort/concat/indexOf/
       includes/join/fill/slice/reverse/flat/unshift/splice` are installed from
@@ -234,7 +246,8 @@ Strict-mode verification gates:
       `Number.prototype.toString/toLocaleString/toFixed/valueOf`, and global
       `parseFloat`/`parseInt`/`isNaN`/`isFinite` are installed from GC-mode
       QuoteLang (`Js.QuoteLang.NumberRuntime`) over opaque numeric helpers and
-      strict v4 coverage.
+      strict v4 coverage. The bootstrap `Number` constructor is also a
+      JIT-owned builtin instead of a managed `RuntimeMethod`.
 - [x] `Math` constants and methods are installed from GC-mode QuoteLang
       (`Js.QuoteLang.MathRuntime`) over opaque numeric helpers/JIT intrinsics,
       with no JS-visible managed callbacks and strict v4 coverage.

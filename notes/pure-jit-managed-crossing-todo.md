@@ -114,8 +114,16 @@ Required apply subcases:
   until `Js.QuoteLang.RegExpRuntime` installs the real surface, and the dead
   managed regex heap readers/writers have been removed. Bootstrap `Symbol`
   now uses the GC-mode QuoteLang installer directly; the managed Symbol
-  constructor/registry/prototype-method scaffold has been deleted. The legacy
-  Error republish/prototype-repair loop remains quarantined.
+  constructor/registry/prototype-method scaffold has been deleted. Bootstrap
+  `Array`, typed-array constructors, and `Number` now point at temporary
+  JIT-owned bootstrap builtins instead of managed callbacks/RuntimeMethod
+  bodies. `ArrayRuntime` owns the real `Array.isArray`/`Array.from`/`Array.of`
+  statics directly, so it no longer copies functions back from the bootstrap
+  constructor. The typed-array bootstrap object shape is still a stopgap, but
+  managed code no longer decodes constructor arguments or writes the heap
+  representation for that path. The only remaining constructor-shaped managed
+  callback in this ObjectDef slice is the legacy `Function` constructor. The
+  legacy Error republish/prototype-repair loop remains quarantined.
 - Spread calls no longer route through the managed `fnApplyNative` trampoline
   or `arraySpreadNative`; the non-standard globals are removed. JsIR
   spread-array construction uses internal builtins and `array_spread_append`
