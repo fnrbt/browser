@@ -88,7 +88,11 @@ should shrink as call sites disappear.
       now writes the same deleted sentinel used by ordinary JIT `delete`.
       `jsInstanceOfOp` now points at the JIT-owned `js_instanceof` builtin, and
       the old managed prototype-walking callback plus the dead managed `jsIn`
-      shim were removed.
+      shim were removed. `forInKeysIter` now always points at the JIT-owned
+      `obj_keys_enum_proto` builtin instead of managed prototype enumeration,
+      and the dead managed prototype-enumeration helper has been removed. The
+      baseline-v4 `Proxy` compatibility placeholder now points at a JIT-owned
+      builtin instead of allocating a managed target-returning callback.
 - [ ] **Managed-to-JIT re-entry.**
       `Compile.invokeFnApplyManaged` remains the banned dispatch mechanism.
       QuoteLang Promise `then`/`catch` handler dispatch now queues and drains

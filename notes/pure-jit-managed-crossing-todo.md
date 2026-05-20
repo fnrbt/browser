@@ -93,7 +93,11 @@ Required apply subcases:
   callback functions, and that builtin writes the same deleted sentinel used
   by ordinary JIT `delete`. The public `jsInstanceOfOp` helper now shares the
   JIT-owned `js_instanceof` builtin instead of prototype walking in managed
-  code.
+  code. The public `forInKeysIter` helper now always uses the JIT-owned
+  `obj_keys_enum_proto` builtin instead of managed prototype enumeration, and
+  the dead managed prototype-enumeration helper has been removed. The
+  baseline-v4 `Proxy` compatibility placeholder is also now a JIT builtin
+  instead of a managed target-returning callback.
 - Spread calls no longer route through the managed `fnApplyNative` trampoline
   or `arraySpreadNative`; the non-standard globals are removed. JsIR
   spread-array construction uses internal builtins and `array_spread_append`

@@ -1097,6 +1097,14 @@ let runAll () =
         "function C() {} var c = new C(); var f = function() {}; jsInstanceOfOp([], Array) + ':' + jsInstanceOfOp(f, Function) + ':' + jsInstanceOfOp(c, C) + ':' + ([] instanceof Array)"
         "true:true:true:true"
 
+    testStrictBaselineV4 "strict v4 for-in helper stays jit-owned"
+        "var proto = { inherited: 11 }; Object.defineProperty(proto, 'hidden', { value: 13, enumerable: false }); var child = Object.create(proto, { own: { value: 7, enumerable: true } }); var direct = forInKeysIter(child).join(','); var loop = ''; for (var k in child) { loop = loop + k + ':' + child[k] + ';'; } direct + '|' + loop"
+        "own,inherited|own:7;inherited:11;"
+
+    testStrictBaselineV4 "strict v4 Proxy placeholder stays jit-owned"
+        "var target = { a: 1 }; var proxy = new Proxy(target, {}); (proxy === target) + ':' + proxy.a"
+        "true:1"
+
     testStrictBaselineV4 "strict v4 Object.defineProperties stays jit-owned"
         "var proto = { p: 3 }; var o = Object.create(proto); var target = {}; Object.setPrototypeOf(target, proto); var ret = Object.defineProperties(o, { x: { value: 7, enumerable: true }, y: { value: 9, enumerable: false } }); var dx = Object.getOwnPropertyDescriptor(o, 'x'); var dy = Object.getOwnPropertyDescriptor(o, 'y'); var r = []; r.push(ret === o); r.push(o.p); r.push(target.p); r.push(o.x); r.push(Object.keys(o).join(',')); r.push(dx.enumerable); r.push(dy.enumerable); r.join(':')"
         "true:3:3:7:x:true:false"
