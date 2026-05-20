@@ -116,6 +116,42 @@ let private browserDebugEnabled () =
     | "FALSE" -> false
     | _ -> true
 
+let private envValueIsExplicitFalse (value: string) =
+    match value with
+    | "0"
+    | "false"
+    | "False"
+    | "FALSE"
+    | "off"
+    | "Off"
+    | "OFF" -> true
+    | _ -> false
+
+let private envValueIsExplicitTrue (value: string) =
+    match value with
+    | null
+    | ""
+    | "0"
+    | "false"
+    | "False"
+    | "FALSE"
+    | "off"
+    | "Off"
+    | "OFF" -> false
+    | _ -> true
+
+let private quoteLangFullBrowserDomEnabled (baselineV3: bool) =
+    if Js.Runtime.ManagedBoundary.strictBoundaryEnabled() then
+        true
+    else
+        let configured = Environment.GetEnvironmentVariable("JS_QUOTELANG_DOM_FULL_BROWSER")
+        if envValueIsExplicitFalse configured then
+            false
+        elif envValueIsExplicitTrue configured then
+            true
+        else
+            not baselineV3
+
 // =============================================================================
 // Network tracking (for DevTools)
 // =============================================================================
@@ -7820,9 +7856,7 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
             | Some sw -> eprintfn "[browse-timing] applyInlineScripts.%s=%dms" stage sw.ElapsedMilliseconds
             | None -> ()
         let baselineV3 = (System.Environment.GetEnvironmentVariable("JS_BASELINE_V3") = "1")
-        let quoteLangFullBrowserDomEarly =
-            System.Environment.GetEnvironmentVariable("JS_QUOTELANG_DOM_FULL_BROWSER") = "1"
-            || Js.Runtime.ManagedBoundary.strictBoundaryEnabled()
+        let quoteLangFullBrowserDomEarly = quoteLangFullBrowserDomEnabled baselineV3
         if browserDebugEnabled() then
             eprintfn "[apply-inline-scripts] enter scripts=%d" scripts.Length
             eprintfn "[apply-inline-scripts] baselineV3=%b raw=%A" baselineV3 (System.Environment.GetEnvironmentVariable("JS_BASELINE_V3"))

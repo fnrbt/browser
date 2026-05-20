@@ -255,7 +255,9 @@ Strict-mode verification gates:
       `--sim-jsruntime-test` reports `JS Runtime Regression Tests` as
       `113/113 passed`; the surrounding sim harness still has unrelated
       sandbox HTTP permission failures.
-- [ ] Full DOM/browser bootstrap suite passes with strict mode.
+- [x] Full DOM/browser bootstrap suite passes with strict mode.
+      `JS_MANAGED_BOUNDARY_STRICT=1 JS_QUOTELANG_DOM_FULL_BROWSER=1
+      --dom-fixture-test` passes `5/5`.
 - [ ] Strict boundary mode can become default for runtime tests.
 
 ## Design Work
@@ -447,6 +449,9 @@ Strict-mode verification gates:
       QuoteLang, with page URL text crossing as immutable buffer-chain handles.
 - [x] Stop running the legacy managed window bootstrap object installer in the
       opt-in full-browser QuoteLang DOM path.
+- [x] Make the full-browser QuoteLang DOM path the Baseline V4 default; the
+      legacy managed DOM bootstrap is now an explicit
+      `JS_QUOTELANG_DOM_FULL_BROWSER=0` compatibility path.
 - [ ] Replace the full browser legacy DOM bootstrap and element-specific accessors with the QuoteLang DOM surface.
 - [ ] Move layout/query callbacks that still need host render state behind primitive managed callbacks only.
 - [ ] Quarantine or delete legacy `bridgeWrapNode`/`hostHandleOf`/document-active-element helpers after full-browser migration.
