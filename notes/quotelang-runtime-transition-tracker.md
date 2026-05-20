@@ -114,7 +114,12 @@ should shrink as call sites disappear.
       runtime with parse, mutation, sort, enumeration-array, encoding/decoding,
       and URL.searchParams fixture coverage; lookups compare string contents
       through opaque `JsHeap` string accessors instead of managed heap strings
-      or value representation.
+      or value representation. FormData is also published from GC-mode
+      QuoteLang; its entries live as JIT heap arrays behind a non-enumerable
+      internal property, `new FormData(form)` scans host controls through
+      primitive DOM handle traversal, callbacks run through `JsHeap.call3`,
+      and fixture coverage exercises mutation, enumeration, `forEach`, and
+      form-backed construction.
 - [ ] **Raw JS value conversion helpers.**
       `Compile.domValueTo*`, `domFloat`, `MethodFrame`, dynamic compile/import,
       Baseline V3 OSR callbacks, and trace callbacks are still instrumented as
