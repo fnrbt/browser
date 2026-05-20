@@ -251,7 +251,10 @@ Strict-mode verification gates:
 - [x] `Object.keys`/`Object.values`/`Object.entries` avoid bootstrap managed
       callbacks, are overlaid from GC-mode QuoteLang, and pass strict v4
       coverage.
-- [ ] Full `ObjectDef` core prototype suite passes with strict mode.
+- [x] Full `ObjectDef` core prototype suite passes with strict mode.
+      `--sim-jsruntime-test` reports `JS Runtime Regression Tests` as
+      `113/113 passed`; the surrounding sim harness still has unrelated
+      sandbox HTTP permission failures.
 - [ ] Full DOM/browser bootstrap suite passes with strict mode.
 - [ ] Strict boundary mode can become default for runtime tests.
 
