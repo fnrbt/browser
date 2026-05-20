@@ -120,7 +120,7 @@ should shrink as call sites disappear.
       primitive DOM handle traversal, callbacks run through `JsHeap.call3`,
       and fixture coverage exercises mutation, enumeration, `forEach`, and
       form-backed construction. The legacy BrowserDomBridge FormData installer
-      is no longer called, so FormData has no reachable managed wrapper path.
+      has been deleted, so FormData has no reachable managed wrapper path.
 - [ ] **Raw JS value conversion helpers.**
       `Compile.domValueTo*`, `domFloat`, `MethodFrame`, dynamic compile/import,
       Baseline V3 OSR callbacks, and trace callbacks are still instrumented as
