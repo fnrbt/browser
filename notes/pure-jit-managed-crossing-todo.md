@@ -112,8 +112,10 @@ Required apply subcases:
   `Error.prototype.toString` is now a GC-mode QuoteLang/JIT builtin, the
   bootstrap `RegExp` constructor is only a JIT `regex_compile` placeholder
   until `Js.QuoteLang.RegExpRuntime` installs the real surface, and the dead
-  managed regex heap readers/writers have been removed. The legacy Error
-  republish/prototype-repair loop remains quarantined.
+  managed regex heap readers/writers have been removed. Bootstrap `Symbol`
+  now uses the GC-mode QuoteLang installer directly; the managed Symbol
+  constructor/registry/prototype-method scaffold has been deleted. The legacy
+  Error republish/prototype-repair loop remains quarantined.
 - Spread calls no longer route through the managed `fnApplyNative` trampoline
   or `arraySpreadNative`; the non-standard globals are removed. JsIR
   spread-array construction uses internal builtins and `array_spread_append`

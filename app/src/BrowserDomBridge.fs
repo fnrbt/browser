@@ -15648,7 +15648,7 @@ try {
                                     && Js.Value.Tagged.readHeapTagVal symbolForRaw = Js.Value.Tagged.HeapTag.Function)
                             || symbolIteratorRaw = int Js.Value.Tagged.Tag.Undefined
                     if brokenSymbol then
-                        ignore (Js.Runtime.ObjectDef.installSymbolRuntime jit)
+                        Js.Runtime.ObjectDef.installSymbolRuntimeGlobals jit
                 with _ -> ()
                 try
                     let arrayBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Array"

@@ -112,9 +112,11 @@ should shrink as call sites disappear.
       the prototype; the old managed regex state reader and raw RegExp object
       allocator have been deleted. The legacy bootstrap Array iterator factory
       and `Array.iterator.next` managed method have also been removed because
-      `Js.QuoteLang.ArrayRuntime` owns `Array.prototype[Symbol.iterator]`. The
-      legacy Error republish/prototype-repair loop remains quarantined until
-      the bootstrap scaffold is removed.
+      `Js.QuoteLang.ArrayRuntime` owns `Array.prototype[Symbol.iterator]`.
+      Bootstrap `Symbol` now runs the GC-mode QuoteLang installer directly,
+      and the managed Symbol constructor/registry/prototype-method scaffold
+      has been deleted. The legacy Error republish/prototype-repair loop
+      remains quarantined until the bootstrap scaffold is removed.
 - [ ] **Managed-to-JIT re-entry.**
       `Compile.invokeFnApplyManaged` remains the banned dispatch mechanism.
       QuoteLang Promise `then`/`catch` handler dispatch now queues and drains
@@ -280,7 +282,9 @@ Strict-mode verification gates:
 - [x] `Symbol`, `Symbol.for`/`Symbol.keyFor`, well-known symbols, and
       `Symbol.prototype.toString`/`valueOf` are installed from GC-mode
       QuoteLang over opaque symbol allocation/context-publication helpers and
-      pass strict v4 coverage.
+      pass strict v4 coverage. The old bootstrap managed Symbol scaffold has
+      been removed, so `ObjectDef` no longer creates a temporary managed
+      Symbol constructor before the QuoteLang surface is installed.
 - [x] URI globals are installed from GC-mode QuoteLang and pass strict v4
       coverage without managed callbacks or runtime JavaScript source.
 - [x] `Object.keys`/`Object.values`/`Object.entries` avoid bootstrap managed
