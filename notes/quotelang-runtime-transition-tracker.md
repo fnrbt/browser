@@ -96,6 +96,11 @@ should shrink as call sites disappear.
       baseline-v4 source-method compatibility hook for `Event.preventDefault`
       now points at a JIT builtin, and unsupported source-method fallback uses
       the JIT legacy no-op stub instead of registering a managed callback.
+      The core `dynamicImportImpl` global is now installed from GC-mode
+      QuoteLang next to `Promise`, and the old managed wrapper that called
+      back into JIT with raw tagged values has been removed. Real dynamic
+      module loading still needs a primitive/buffer IPC design before it can be
+      re-enabled on the strict path.
 - [ ] **Managed-to-JIT re-entry.**
       `Compile.invokeFnApplyManaged` remains the banned dispatch mechanism.
       QuoteLang Promise `then`/`catch` handler dispatch now queues and drains

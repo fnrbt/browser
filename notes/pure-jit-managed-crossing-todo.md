@@ -100,7 +100,11 @@ Required apply subcases:
   instead of a managed target-returning callback. The baseline-v4 source-method
   compatibility hook for `Event.preventDefault` now installs a JIT builtin, and
   the unsupported source-method fallback uses the JIT legacy no-op stub instead
-  of registering a managed callback.
+  of registering a managed callback. The core `dynamicImportImpl` wrapper now
+  comes from GC-mode QuoteLang beside `Promise` and resolves on the JIT side;
+  the old managed wrapper that invoked `dynamic_import` and `Promise.resolve`
+  with raw tagged values is gone. Real host-backed module loading remains a
+  separate IPC/buffer migration item.
 - Spread calls no longer route through the managed `fnApplyNative` trampoline
   or `arraySpreadNative`; the non-standard globals are removed. JsIR
   spread-array construction uses internal builtins and `array_spread_append`

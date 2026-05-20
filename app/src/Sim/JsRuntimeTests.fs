@@ -1283,6 +1283,11 @@ let runAll () =
         "__strict_promise_combined"
         "1:2:3|fast|fulfilled:a:rejected:b:c|y|AggregateError:All promises were rejected"
 
+    testStrictBaselineV4GlobalAfterRun "strict v4 dynamic import wrapper stays jit-owned"
+        "globalThis.__strict_dynamic_import = 'unset'; import('placeholder').then(function(v) { globalThis.__strict_dynamic_import = v === undefined ? 'resolved' : 'unexpected'; });"
+        "__strict_dynamic_import"
+        "resolved"
+
     // Summary
     let passed = results |> List.filter (fun r -> r.Passed) |> List.length
     let failed = results |> List.filter (fun r -> not r.Passed) |> List.length
