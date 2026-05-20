@@ -6940,6 +6940,82 @@ let private modernDomLocationComponentChain (part: int) =
         traceModernDom (sprintf "location part=%d value=%s" part value)
         modernDomStringChain value)
 
+let private finiteOrZero value =
+    if Double.IsFinite value then value else 0.0
+
+let private modernDomViewportWidth () =
+    match getViewportWidthCallback with
+    | Some cb -> cb()
+    | None -> 1280
+
+let private modernDomViewportHeight () =
+    match getViewportHeightCallback with
+    | Some cb -> cb()
+    | None -> 800
+
+let private modernDomScrollTo (xBits: int64) (yBits: int64) =
+    let x = System.BitConverter.Int64BitsToDouble xBits |> finiteOrZero
+    let y = System.BitConverter.Int64BitsToDouble yBits |> finiteOrZero
+    match scrollToCallback with
+    | Some cb -> cb x y
+    | None -> ()
+    1
+
+let private modernDomScrollBy (xBits: int64) (yBits: int64) =
+    let x = System.BitConverter.Int64BitsToDouble xBits |> finiteOrZero
+    let y = System.BitConverter.Int64BitsToDouble yBits |> finiteOrZero
+    match scrollByCallback with
+    | Some cb -> cb x y
+    | None -> ()
+    1
+
+let private modernDomNavigate (mode: int) (slot: int) =
+    let url = modernDomText slot
+    match mode with
+    | 1 ->
+        match navigateCallback with
+        | Some cb -> cb url
+        | None -> ()
+    | 2 ->
+        match navigateCallback with
+        | Some cb -> cb url
+        | None -> ()
+    | 3 ->
+        match reloadCallback with
+        | Some cb -> cb()
+        | None -> ()
+    | _ -> ()
+    1
+
+let private modernDomHistory (mode: int) (delta: int) (slot: int) =
+    let url = modernDomText slot
+    match mode with
+    | 1 ->
+        match pushStateCallback with
+        | Some cb when not (String.IsNullOrEmpty url) -> cb url
+        | _ -> ()
+    | 2 ->
+        match replaceStateCallback with
+        | Some cb when not (String.IsNullOrEmpty url) -> cb url
+        | _ -> ()
+    | 3 ->
+        match delta with
+        | -1 ->
+            match goBackCallback with
+            | Some cb -> cb()
+            | None -> ()
+        | 1 ->
+            match goForwardCallback with
+            | Some cb -> cb()
+            | None -> ()
+        | 0 ->
+            match reloadCallback with
+            | Some cb -> cb()
+            | None -> ()
+        | _ -> ()
+    | _ -> ()
+    1
+
 let private modernDomCreateElement (slot: int) =
     withModernDomContext 0 (fun ctx ->
         let tag = modernDomText slot
@@ -7586,6 +7662,18 @@ let private registerModernDomPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) =
         (Js.Compile.Compile.DomNullaryDelegate(fun () -> int64 modernDomReadyState))
     Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_dom_location_component_chain"
         (Js.Compile.Compile.DomUnaryDelegate(fun part -> int64 (modernDomLocationComponentChain (int part))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiResultBuiltin0 jit "browser_dom_viewport_width"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () -> int64 (modernDomViewportWidth())))
+    Js.Compile.Compile.registerManagedPrimitiveSmiResultBuiltin0 jit "browser_dom_viewport_height"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () -> int64 (modernDomViewportHeight())))
+    Js.Compile.Compile.registerManagedPrimitiveBuiltin2 jit "browser_dom_scroll_to"
+        (Js.Compile.Compile.DomBinaryDelegate(fun xBits yBits -> int64 (modernDomScrollTo xBits yBits)))
+    Js.Compile.Compile.registerManagedPrimitiveBuiltin2 jit "browser_dom_scroll_by"
+        (Js.Compile.Compile.DomBinaryDelegate(fun xBits yBits -> int64 (modernDomScrollBy xBits yBits)))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_dom_navigate"
+        (Js.Compile.Compile.DomBinaryDelegate(fun mode slot -> int64 (modernDomNavigate (int mode) (int slot))))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin3 jit "browser_dom_history"
+        (Js.Compile.Compile.DomTernaryDelegate(fun mode delta slot -> int64 (modernDomHistory (int mode) (int delta) (int slot))))
     Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_dom_create_element"
         (Js.Compile.Compile.DomUnaryDelegate(fun slot -> int64 (modernDomCreateElement (int slot))))
     Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_dom_create_text_node"

@@ -158,6 +158,12 @@ Required apply subcases:
 - The old opt-in `JS_OBJECTDEF_ERGONOMIC` and `JS_OBJECTDEF_NATIVE` prototype
   experiments are gone; they installed non-standard Object/Array prototype
   methods backed by managed callbacks or raw QuoteLang experiments.
+- Full-browser QuoteLang DOM now owns the window platform hooks for viewport
+  dimensions, scroll functions, location navigation/reload, and history
+  navigation/state publication. The host side sees only primitive arguments
+  and text-slot ids; Baseline V4 global binding reads invoke accessors on the
+  JIT side, and the legacy global dynamic mirror no longer masks JIT-owned
+  accessor properties.
 - Next burn-down order:
   1. Convert remaining small `ObjectDef`/`Object` managed methods that map
      directly to existing JIT builtins.

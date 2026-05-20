@@ -813,13 +813,18 @@ try {
 let private testQuoteLangDomFullBrowserPlatformOnly () =
     test "QuoteLang DOM full-browser platform objects are runtime owned" (fun () ->
         withFullQuoteLangDom (fun () ->
-            resetBrowserTestReports()
-            let html = """<html><head><title>Before</title></head><body>
+            let prevStrict = System.Environment.GetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT")
+            try
+                System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", "1")
+                resetBrowserTestReports()
+                let html = """<html><head><title>Before</title></head><body>
 <form id="f"></form><img id="im" src="/p.png"><a id="a" name="top" href="/next">go</a>
 <script>
 try {
   document.title = 'After';
   history.pushState({ ok: 1 }, '', '/state');
+  scrollTo(0, 12);
+  scrollBy({ left: 0, top: 4 });
   var made = document.createElement('div');
   document.body.appendChild(made);
   var hrefDescriptor = Object.getOwnPropertyDescriptor(location, 'href');
@@ -867,6 +872,8 @@ try {
     navigator.language,
     navigator.languages.join(','),
     String(screen.width) + 'x' + String(screen.height),
+    String(innerWidth) + 'x' + String(innerHeight),
+    typeof scrollTo + ':' + typeof scrollBy + ':' + typeof scroll,
     String(history.length) + ':' + String(history.state && history.state.ok),
     String(NodeFilter.SHOW_ELEMENT) + ':' + String(NodeFilter.FILTER_ACCEPT),
     String(made instanceof HTMLElement),
@@ -912,6 +919,8 @@ try {
     'en-US',
     'en-US,en',
     '1280x800',
+    '400x238',
+    'function:function:function',
     '1:1',
     '1:1',
     'true',
@@ -922,9 +931,11 @@ try {
   __browserTestReport(2306, false, 'error=' + (e && e.name) + ':' + (e && e.message));
 }
 </script></body></html>"""
-            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/ql-dom-platform/path?q=1#frag" html
-            let tab = TestHelpers.getActiveTab state
-            waitForTestReport tab 2306 80))
+                let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/ql-dom-platform/path?q=1#frag" html
+                let tab = TestHelpers.getActiveTab state
+                waitForTestReport tab 2306 80
+            finally
+                System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", prevStrict)))
 
 let private testParserScriptVarPersistsAcrossScriptsOnly () =
     test "Parser script var persists across scripts" (fun () ->

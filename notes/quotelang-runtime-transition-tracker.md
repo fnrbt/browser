@@ -318,6 +318,12 @@ Strict-mode verification gates:
 - [x] Full DOM/browser bootstrap suite passes with strict mode.
       `JS_MANAGED_BOUNDARY_STRICT=1 JS_QUOTELANG_DOM_FULL_BROWSER=1
       --dom-fixture-test` passes `5/5`.
+- [x] Full DOM/browser platform hooks pass under strict mode.
+      `--dombridge-modern-core-test` covers the full-browser QuoteLang path
+      with `innerWidth`/`innerHeight`, scroll functions, location/history,
+      and the primitive test-report channel. Baseline V4 global binding reads
+      now invoke accessor getters like property reads, and the legacy global
+      dynamic mirror no longer overrides JIT-owned accessors.
 - [ ] Strict boundary mode can become default for runtime tests.
 
 ## Design Work
@@ -517,6 +523,11 @@ Strict-mode verification gates:
       document/window bootstrap accessors, prototype repair, and document
       hydration) so accidental modern-path calls stop before managed code can
       inspect heap/global/tagged DOM state.
+- [x] Move full-browser window platform hooks into the QuoteLang DOM surface.
+      `innerWidth`/`innerHeight`, `outerWidth`/`outerHeight`, `scrollTo`,
+      `scroll`, `scrollBy`, location navigation, reload, and history
+      navigation now cross through primitive HostDom callbacks plus text slots
+      instead of managed wrappers or JS-value readback.
 - [ ] Replace the full browser legacy DOM bootstrap and element-specific accessors with the QuoteLang DOM surface.
 - [ ] Move layout/query callbacks that still need host render state behind primitive managed callbacks only.
 - [ ] Quarantine or delete legacy `bridgeWrapNode`/`hostHandleOf`/document-active-element helpers after full-browser migration.
