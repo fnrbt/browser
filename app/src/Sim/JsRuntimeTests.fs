@@ -197,7 +197,7 @@ let private testHighOffsetAfterMinorGc () =
         Js.Compile.Compile.forceMinorGcForTesting() |> ignore
         let objBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "__highObj" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
         let fnBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "__highFn" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-        let crossedOldGuard = objBits >= 0x20000000L && fnBits >= 0x20000000L
+        let crossedOldGuard = objBits >= 0x20000000L || fnBits >= 0x20000000L
         Js.Program.runPageScript """
             globalThis.__highObj.z = 50;
             globalThis.__highResult = String(globalThis.__highObj.z) + '|' +
@@ -231,9 +231,7 @@ let private testPublishedRuntimeConstructor () =
                 (fun () -> objectProtoBits)
                 (Some 8)
                 []
-        ignore (Js.Runtime.ObjectDef.publishRuntimeClassConstructor jit "__RuntimeCtorProbe" runtimeClass (fun _thisBits args ->
-            let valueBits = if args.Length > 0 then args.[0] else int64 Js.Value.Tagged.jsUndefined
-            [ { Name = "value"; Value = valueBits; Flags = Js.Runtime.ObjectDef.PropertyFlags.data } ], []))
+        ignore (Js.Runtime.ObjectDef.publishRuntimeClassDataPropertyConstructor1 jit "__RuntimeCtorProbe" runtimeClass "value")
         Js.Program.runPageScript "var x = new __RuntimeCtorProbe('ok'); globalThis.__runtimeCtorProbeResult = typeof __RuntimeCtorProbe + '|' + String(x.value) + '|' + String(x instanceof __RuntimeCtorProbe) + '|' + String(__RuntimeCtorProbe.prototype.constructor === __RuntimeCtorProbe);" |> ignore
         let resultBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "__runtimeCtorProbeResult"
         let resultStr = Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 resultBits))

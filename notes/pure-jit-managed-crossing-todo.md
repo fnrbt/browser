@@ -104,7 +104,12 @@ Required apply subcases:
   comes from GC-mode QuoteLang beside `Promise` and resolves on the JIT side;
   the old managed wrapper that invoked `dynamic_import` and `Promise.resolve`
   with raw tagged values is gone. Real host-backed module loading remains a
-  separate IPC/buffer migration item.
+  separate IPC/buffer migration item. The internal TypeError/ReferenceError
+  sentinels now use the constructor/prototype handles kept from bootstrap
+  construction instead of doing their own extra managed global/prototype lookup;
+  Baseline v4 missing-global reads now perform the binding-existence check and
+  ReferenceError sentinel load on the JIT side. The legacy Error
+  republish/prototype-repair loop remains quarantined.
 - Spread calls no longer route through the managed `fnApplyNative` trampoline
   or `arraySpreadNative`; the non-standard globals are removed. JsIR
   spread-array construction uses internal builtins and `array_spread_append`

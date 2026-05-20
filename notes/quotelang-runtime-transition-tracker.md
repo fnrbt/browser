@@ -100,7 +100,14 @@ should shrink as call sites disappear.
       QuoteLang next to `Promise`, and the old managed wrapper that called
       back into JIT with raw tagged values has been removed. Real dynamic
       module loading still needs a primitive/buffer IPC design before it can be
-      re-enabled on the strict path.
+      re-enabled on the strict path. The internal TypeError/ReferenceError
+      sentinels now use the constructor/prototype handles kept from bootstrap
+      construction instead of doing their own extra
+      `LegacyManagedRuntime.getGlobalProperty`/`getNamedProperty "prototype"`
+      lookup. Baseline v4 missing-global reads now perform the
+      binding-existence check and ReferenceError sentinel load on the JIT side;
+      the legacy Error republish/prototype-repair loop remains quarantined until
+      the bootstrap scaffold is removed.
 - [ ] **Managed-to-JIT re-entry.**
       `Compile.invokeFnApplyManaged` remains the banned dispatch mechanism.
       QuoteLang Promise `then`/`catch` handler dispatch now queues and drains
