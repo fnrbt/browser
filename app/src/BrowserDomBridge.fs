@@ -6715,39 +6715,6 @@ let private registerVideoTrampolines (jit: Js.Asm.Jit.JitCompiler) : unit =
 
 let private perfStopwatch = System.Diagnostics.Stopwatch()
 
-// ============================================================================
-// IndexedDB runtime helpers
-// ============================================================================
-
-
-/// Helper: look up store+tx from a store handle
-let private lookupStoreAndTx (storeHandle: int) =
-    match idbObjectStores.TryGetValue(storeHandle) with
-    | true, (txHandle, storeName) ->
-        match idbTransactions.TryGetValue(txHandle) with
-        | true, tx -> Some (tx, storeName)
-        | _ -> None
-    | _ -> None
-
-/// Helper: parse store names from a JIT value (string or array)
-let private parseStoreNames (storeNamesVal: int64) : string list =
-    let compressed = int32 storeNamesVal
-    if Js.Value.Tagged.isHeap compressed then
-        let ptr = nativeint (Js.Value.Tagged.heapAbsolute compressed)
-        let tag = System.Runtime.InteropServices.Marshal.ReadByte(ptr)
-        if int tag = 4 then  // Array
-            let len = System.Runtime.InteropServices.Marshal.ReadInt32(ptr + 4n)
-            [ for i in 0..len-1 do
-                let elemBits = System.Runtime.InteropServices.Marshal.ReadInt32(ptr + nativeint (8 + i * 4))
-                yield Js.Compile.Compile.domValueToString (int64 elemBits) ]
-        elif int tag = 1 then  // String
-            let heap = Js.Runtime.Heap.get()
-            [heap.ReadString(ptr)]
-        else []
-    else
-        let s = Js.Compile.Compile.domValueToString storeNamesVal
-        [s]
-
 /// Helper: build a JS array on the heap from a list of int32 element bits
 let private buildJsArray (elements: int32 list) : int64 =
     Js.Compile.BridgeClass.syncHeapFromContext()
@@ -6758,19 +6725,6 @@ let private buildJsArray (elements: int32 list) : int64 =
         |> Js.Runtime.ObjectDef.arrayValue
     Js.Compile.BridgeClass.syncAllocPtr()
     arrBits
-
-/// Helper: parse optional key range argument
-let private parseOptionalRange (queryBits: int64) : Storage.StorageKey.KeyRange option =
-    let compressed = int32 queryBits
-    if compressed = Js.Value.Tagged.jsUndefined || compressed = Js.Value.Tagged.jsNull then None
-    else Some (jitToKeyRange queryBits)
-
-/// Helper: parse optional count argument
-let private parseOptionalCount (countBits: int64) : int option =
-    let cb = int32 countBits
-    if cb = Js.Value.Tagged.jsUndefined || cb = Js.Value.Tagged.jsNull then None
-    elif Js.Value.Tagged.isSmi cb then Some (Js.Value.Tagged.smiValue cb)
-    else None
 
 // ============================================================================
 // Bulk DOM query builtins ($bridge_queryByClass, $bridge_queryByTag, $bridge_queryAll)

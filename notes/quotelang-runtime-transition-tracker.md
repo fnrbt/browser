@@ -121,6 +121,8 @@ should shrink as call sites disappear.
       and fixture coverage exercises mutation, enumeration, `forEach`, and
       form-backed construction. The legacy BrowserDomBridge FormData installer
       has been deleted, so FormData has no reachable managed wrapper path.
+      Dead top-level IndexedDB helper functions that decoded tagged values and
+      walked heap arrays have also been removed from `BrowserDomBridge.fs`.
 - [ ] **Raw JS value conversion helpers.**
       `Compile.domValueTo*`, `domFloat`, `MethodFrame`, dynamic compile/import,
       Baseline V3 OSR callbacks, and trace callbacks are still instrumented as
