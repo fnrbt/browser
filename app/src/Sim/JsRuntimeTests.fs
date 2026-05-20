@@ -248,6 +248,47 @@ let private testPublishedRuntimeConstructor () =
         results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
         printfn "ERROR: %s" ex.Message
 
+let private testStrictBaselineV4SourcePreventDefault () =
+    let name = "strict v4 source preventDefault stays jit-owned"
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    let keys =
+        [| "JS_MANAGED_BOUNDARY_STRICT"
+           "JS_BASELINE_V4"
+           "JS_BASELINE_USE_JSIR"
+           "JS_BASELINE_V4_FAIL_UNSUPPORTED"
+           "JS_BASELINE_V3" |]
+    let saved = keys |> Array.map (fun k -> k, System.Environment.GetEnvironmentVariable k)
+    let prevBaseline = Js.Compile.Compile.useBaselineJIT
+    try
+        try
+            System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_USE_JSIR", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V3", null)
+            Js.Compile.Compile.useBaselineJIT <- true
+            Js.Program.resetEngineForTesting()
+            let jit = Js.Program.ensureJitInitialized()
+            let methodBits = Js.Runtime.ObjectDef.defineMethodValueFromSource jit "(function() { this.defaultPrevented = true; })"
+            Js.Runtime.LegacyManagedRuntime.setGlobalPropertySafe "__sourcePreventDefaultProbe" methodBits
+            let result = Js.Program.run "var ev = { defaultPrevented: false }; __sourcePreventDefaultProbe.call(ev); ev.defaultPrevented"
+            let resultStr = Js.Runtime.LegacyManagedRuntime.valueToString result
+            if resultStr = "true" then
+                results <- results @ [{ Name = name; Passed = true; Message = "" }]
+                printfn "PASS"
+            else
+                results <- results @ [{ Name = name; Passed = false; Message = sprintf "expected true, got %s" resultStr }]
+                printfn "FAIL: expected true, got %s" resultStr
+        with ex ->
+            results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+            printfn "ERROR: %s" ex.Message
+    finally
+        for (key, value) in saved do
+            System.Environment.SetEnvironmentVariable(key, value)
+        Js.Compile.Compile.useBaselineJIT <- prevBaseline
+        Js.Program.resetEngineForTesting()
+
 let private testGlobalPromiseValueAfterRun (name: string) (code: string) (globalName: string) (expected: string) =
     printf "  %-50s " name
     System.Console.Out.Flush()
@@ -513,6 +554,7 @@ let runAll () =
     printfn "--- Runtime class publication ---"
 
     testPublishedRuntimeConstructor()
+    testStrictBaselineV4SourcePreventDefault()
 
     printfn ""
     printfn "--- Array.unshift heap safety ---"

@@ -97,7 +97,10 @@ Required apply subcases:
   `obj_keys_enum_proto` builtin instead of managed prototype enumeration, and
   the dead managed prototype-enumeration helper has been removed. The
   baseline-v4 `Proxy` compatibility placeholder is also now a JIT builtin
-  instead of a managed target-returning callback.
+  instead of a managed target-returning callback. The baseline-v4 source-method
+  compatibility hook for `Event.preventDefault` now installs a JIT builtin, and
+  the unsupported source-method fallback uses the JIT legacy no-op stub instead
+  of registering a managed callback.
 - Spread calls no longer route through the managed `fnApplyNative` trampoline
   or `arraySpreadNative`; the non-standard globals are removed. JsIR
   spread-array construction uses internal builtins and `array_spread_append`

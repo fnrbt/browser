@@ -92,7 +92,10 @@ should shrink as call sites disappear.
       `obj_keys_enum_proto` builtin instead of managed prototype enumeration,
       and the dead managed prototype-enumeration helper has been removed. The
       baseline-v4 `Proxy` compatibility placeholder now points at a JIT-owned
-      builtin instead of allocating a managed target-returning callback.
+      builtin instead of allocating a managed target-returning callback. The
+      baseline-v4 source-method compatibility hook for `Event.preventDefault`
+      now points at a JIT builtin, and unsupported source-method fallback uses
+      the JIT legacy no-op stub instead of registering a managed callback.
 - [ ] **Managed-to-JIT re-entry.**
       `Compile.invokeFnApplyManaged` remains the banned dispatch mechanism.
       QuoteLang Promise `then`/`catch` handler dispatch now queues and drains
