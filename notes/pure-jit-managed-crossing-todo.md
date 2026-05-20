@@ -121,9 +121,13 @@ Required apply subcases:
   statics directly, so it no longer copies functions back from the bootstrap
   constructor. The typed-array bootstrap object shape is still a stopgap, but
   managed code no longer decodes constructor arguments or writes the heap
-  representation for that path. The only remaining constructor-shaped managed
-  callback in this ObjectDef slice is the legacy `Function` constructor. The
-  legacy Error republish/prototype-repair loop remains quarantined.
+  representation for that path. The legacy `Function` constructor callback has
+  been replaced by a JIT bootstrap stub plus a GC-mode QuoteLang public
+  constructor that returns an inert generated function without dynamic source
+  compilation. The old `dynCompileNative` helper is no longer published as a
+  global; real `Function` dynamic compilation is blocked on a future primitive
+  buffer IPC design. The legacy Error republish/prototype-repair loop remains
+  quarantined.
 - Spread calls no longer route through the managed `fnApplyNative` trampoline
   or `arraySpreadNative`; the non-standard globals are removed. JsIR
   spread-array construction uses internal builtins and `array_spread_append`

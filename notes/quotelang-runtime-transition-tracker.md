@@ -121,9 +121,13 @@ should shrink as call sites disappear.
       `Array.isArray`/`Array.from`/`Array.of` directly instead of copying
       statics from the bootstrap constructor. The typed-array bootstrap shape
       is still a stopgap ordinary JIT object, but managed code no longer
-      decodes the constructor arguments or writes typed-array heap state. The
-      remaining constructor-shaped managed callback in this slice is the
-      legacy `Function` constructor. The legacy Error
+      decodes the constructor arguments or writes typed-array heap state.
+      `Function` now uses a JIT bootstrap stub and the public constructor is
+      overlaid from GC-mode QuoteLang. It returns an inert generated function
+      without entering managed dynamic compilation; the old `dynCompileNative`
+      helper global has been removed. Real dynamic `Function` source
+      compilation is deferred until source text can cross as primitive
+      buffers/handles instead of managed heap reads. The legacy Error
       republish/prototype-repair loop remains quarantined until the bootstrap
       scaffold is removed.
 - [ ] **Managed-to-JIT re-entry.**
@@ -233,6 +237,10 @@ Strict-mode verification gates:
       `Boolean.prototype.valueOf` are installed from GC-mode QuoteLang for the
       strict modern path; the old source/managed fallback remains legacy
       quarantine only.
+- [x] `Function` construction is installed from GC-mode QuoteLang for the
+      strict modern path. It currently returns an inert generated function
+      instead of dynamically compiling source; dynamic source compilation is
+      quarantined until it can use primitive buffer IPC.
 - [x] `String.fromCharCode` and `String.prototype.at/charAt/charCodeAt/codePointAt/substring/slice/
       substr/indexOf/lastIndexOf/startsWith/endsWith/includes/toUpperCase/
       toLowerCase/trim/trimStart/trimEnd/replace/match/search/split/concat/
