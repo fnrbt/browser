@@ -91,7 +91,9 @@ Required apply subcases:
   strict-mode focused probe. The old public delete compatibility helpers now
   share the same JIT-owned delete builtin instead of allocating managed
   callback functions, and that builtin writes the same deleted sentinel used
-  by ordinary JIT `delete`.
+  by ordinary JIT `delete`. The public `jsInstanceOfOp` helper now shares the
+  JIT-owned `js_instanceof` builtin instead of prototype walking in managed
+  code.
 - Spread calls no longer route through the managed `fnApplyNative` trampoline
   or `arraySpreadNative`; the non-standard globals are removed. JsIR
   spread-array construction uses internal builtins and `array_spread_append`

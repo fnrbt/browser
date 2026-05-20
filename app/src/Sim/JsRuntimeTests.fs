@@ -1093,6 +1093,10 @@ let runAll () =
         "var o = { a: 1, b: 2, c: 3, d: 4, e: 5 }; var r = []; r.push(delete o.a); r.push(delete o['b']); r.push(Reflect.deleteProperty(o, 'c')); r.push(objDeleteByNameOp(o, 'd')); r.push(objDeleteByKeyOp(o, 'e')); r.push(Object.keys(o).join(',')); r.join(':')"
         "true:true:true:true:true:"
 
+    testStrictBaselineV4 "strict v4 instanceof helper stays jit-owned"
+        "function C() {} var c = new C(); var f = function() {}; jsInstanceOfOp([], Array) + ':' + jsInstanceOfOp(f, Function) + ':' + jsInstanceOfOp(c, C) + ':' + ([] instanceof Array)"
+        "true:true:true:true"
+
     testStrictBaselineV4 "strict v4 Object.defineProperties stays jit-owned"
         "var proto = { p: 3 }; var o = Object.create(proto); var target = {}; Object.setPrototypeOf(target, proto); var ret = Object.defineProperties(o, { x: { value: 7, enumerable: true }, y: { value: 9, enumerable: false } }); var dx = Object.getOwnPropertyDescriptor(o, 'x'); var dy = Object.getOwnPropertyDescriptor(o, 'y'); var r = []; r.push(ret === o); r.push(o.p); r.push(target.p); r.push(o.x); r.push(Object.keys(o).join(',')); r.push(dx.enumerable); r.push(dy.enumerable); r.join(':')"
         "true:3:3:7:x:true:false"

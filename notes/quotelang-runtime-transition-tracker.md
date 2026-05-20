@@ -86,6 +86,9 @@ should shrink as call sites disappear.
       helpers now point at the JIT-owned `reflect_delete_property` builtin
       instead of managed callbacks that return a tagged boolean; the builtin
       now writes the same deleted sentinel used by ordinary JIT `delete`.
+      `jsInstanceOfOp` now points at the JIT-owned `js_instanceof` builtin, and
+      the old managed prototype-walking callback plus the dead managed `jsIn`
+      shim were removed.
 - [ ] **Managed-to-JIT re-entry.**
       `Compile.invokeFnApplyManaged` remains the banned dispatch mechanism.
       QuoteLang Promise `then`/`catch` handler dispatch now queues and drains
