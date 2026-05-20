@@ -6969,6 +6969,12 @@ let private modernDomScrollBy (xBits: int64) (yBits: int64) =
     | None -> ()
     1
 
+let private modernDomMatchMedia (slot: int) =
+    let query = modernDomText slot
+    let vw = float (modernDomViewportWidth())
+    let vh = float (modernDomViewportHeight())
+    if Browser.StyleService.evaluateMediaQuery query vw vh then 1 else 0
+
 let private modernDomNavigate (mode: int) (slot: int) =
     let url = modernDomText slot
     match mode with
@@ -7670,6 +7676,8 @@ let private registerModernDomPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) =
         (Js.Compile.Compile.DomBinaryDelegate(fun xBits yBits -> int64 (modernDomScrollTo xBits yBits)))
     Js.Compile.Compile.registerManagedPrimitiveBuiltin2 jit "browser_dom_scroll_by"
         (Js.Compile.Compile.DomBinaryDelegate(fun xBits yBits -> int64 (modernDomScrollBy xBits yBits)))
+    Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin1 jit "browser_dom_match_media"
+        (Js.Compile.Compile.DomUnaryDelegate(fun slot -> int64 (modernDomMatchMedia (int slot))))
     Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin2 jit "browser_dom_navigate"
         (Js.Compile.Compile.DomBinaryDelegate(fun mode slot -> int64 (modernDomNavigate (int mode) (int slot))))
     Js.Compile.Compile.registerManagedPrimitiveSmiArgSmiResultBuiltin3 jit "browser_dom_history"

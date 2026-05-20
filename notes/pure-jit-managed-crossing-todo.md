@@ -164,6 +164,9 @@ Required apply subcases:
   and text-slot ids; Baseline V4 global binding reads invoke accessors on the
   JIT side, and the legacy global dynamic mirror no longer masks JIT-owned
   accessor properties.
+- Full-browser `matchMedia` now uses HostDom text-slot IPC and a primitive
+  boolean return instead of the legacy `bc_match_media` callback that decoded
+  a JS string in managed code.
 - Next burn-down order:
   1. Convert remaining small `ObjectDef`/`Object` managed methods that map
      directly to existing JIT builtins.

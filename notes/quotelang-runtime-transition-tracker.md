@@ -324,6 +324,9 @@ Strict-mode verification gates:
       and the primitive test-report channel. Baseline V4 global binding reads
       now invoke accessor getters like property reads, and the legacy global
       dynamic mirror no longer overrides JIT-owned accessors.
+- [x] Full DOM/browser `matchMedia` uses a primitive/text-slot host query
+      instead of the legacy `bc_match_media` string-decoding callback; strict
+      platform coverage checks viewport-dependent true/false results.
 - [ ] Strict boundary mode can become default for runtime tests.
 
 ## Design Work
@@ -528,6 +531,9 @@ Strict-mode verification gates:
       `scroll`, `scrollBy`, location navigation, reload, and history
       navigation now cross through primitive HostDom callbacks plus text slots
       instead of managed wrappers or JS-value readback.
+- [x] Move full-browser `matchMedia` onto HostDom text-slot IPC. Managed code
+      evaluates the media query against host viewport primitives and returns
+      only a primitive boolean.
 - [ ] Replace the full browser legacy DOM bootstrap and element-specific accessors with the QuoteLang DOM surface.
 - [ ] Move layout/query callbacks that still need host render state behind primitive managed callbacks only.
 - [ ] Quarantine or delete legacy `bridgeWrapNode`/`hostHandleOf`/document-active-element helpers after full-browser migration.
