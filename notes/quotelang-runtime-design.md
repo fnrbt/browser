@@ -49,7 +49,7 @@ Managed code may compile the bootstrap and start it, but it must not allocate
 runtime objects, inspect runtime objects, thread constructors by hand, or
 publish globals by writing heap state directly.
 
-The cache artifact should be the initialized JIT-owned runtime image:
+The eventual cache artifact should be the initialized JIT-owned runtime image:
 
 - compiled builtin code
 - initialized heap objects produced by QuoteLang bootstrap
@@ -59,6 +59,24 @@ The cache artifact should be the initialized JIT-owned runtime image:
 Restoring that image should not require replaying managed semantic setup. The
 managed side can map memory, provide host services, and resume execution; the
 runtime state itself is a JIT artifact.
+
+Current implementation is split into two artifacts:
+
+- Disk snapshot: compiled builtin/stub machine code plus builtin registry
+  metadata. It deliberately does not contain heap, context, shape-table, or
+  validity-cell bytes. Loading it reruns the cheap bootstrap/prelude on a fresh
+  heap so heap objects and their shape ids are rebuilt together.
+- In-memory `runtimeImage`: initialized heap/context bytes plus the matching
+  shape-table prefix and validity-cell bytes. Page worlds clone this mutable
+  runtime state while sharing compiled machine code.
+
+Heap object headers contain shape ids whose meaning is relative to the active
+`ShapeTableBase`/`ShapeCount`. Any future disk format that persists heap bytes
+must persist the matching shape table, validity cells, name-symbol tables,
+permanent-space prefix, and any remaining side tables in the same image. A heap
+image without its shape image is invalid. Mutable shape pages are per-world
+state; sharing is only safe for an explicitly immutable base-shape prefix with
+per-world mutable suffixes and per-world validity cells.
 
 Wrappers and trampolines that understand JIT values are temporary migration
 blockers. A valid bridge accepts primitive values or opaque handles only.
@@ -256,8 +274,8 @@ only. Its unsafe pieces are:
 
 - `defineObjectRaw` / `definePrototypeRaw` live heap allocation from managed
 - `defineProperty` live heap mutation from managed
-- `RuntimeMethod` and `ManagedServiceMethod` managed callbacks as method bodies
-- `SourceMethod` JavaScript snippets
+- method-body callbacks and source-method JavaScript snippets, which are now
+  deleted from the product object-definition surface
 
 The replacement shape is QuoteLang code that creates an object/prototype handle,
 chains descriptor installs, and returns an opaque value:

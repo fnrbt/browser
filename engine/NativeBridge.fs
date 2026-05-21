@@ -324,6 +324,20 @@ let readString (data: byte[]) (offset: int) : string * int =
     let str = Text.Encoding.UTF8.GetString(data, offset + 2, len)
     (str, offset + 2 + len)
 
+let private readPayloadInt32 (data: byte[]) (offset: int) : int =
+    MemoryMarshal.Read<int>(ReadOnlySpan(data, offset, 4))
+
+let private takeUtf8Chain (chainId: int) : string =
+    if chainId <= 0 then
+        ""
+    else
+        let text =
+            match readImmutableBufferChain chainId with
+            | Some bytes -> Text.Encoding.UTF8.GetString(bytes)
+            | None -> ""
+        releaseImmutableBufferChain chainId |> ignore
+        text
+
 /// Write a length-prefixed UTF-8 string to buffer
 let writeString (str: string) : byte[] =
     let strBytes = Text.Encoding.UTF8.GetBytes(str)
@@ -526,9 +540,9 @@ let processMessage
         | None -> ()
 
     | MsgType.SetInnerHTML ->
-        // Payload: [node:i32][html:string]
-        let nodeHandle = MemoryMarshal.Read<int>(ReadOnlySpan(payload, 0, 4))
-        let html, _ = readString payload 4
+        // Payload: [node:i32][htmlChain:i32]
+        let nodeHandle = readPayloadInt32 payload 0
+        let html = takeUtf8Chain (readPayloadInt32 payload 4)
         match handles.TryGetNode(nodeHandle) with
         | Some node ->
             // Invalidate old subtree handles
@@ -553,10 +567,10 @@ let processMessage
         | None -> ()
 
     | MsgType.InsertAdjacentHTML ->
-        // Payload: [node:i32][position:string][html:string]
-        let nodeHandle = MemoryMarshal.Read<int>(ReadOnlySpan(payload, 0, 4))
-        let position, offset1 = readString payload 4
-        let html, _ = readString payload offset1
+        // Payload: [node:i32][positionChain:i32][htmlChain:i32]
+        let nodeHandle = readPayloadInt32 payload 0
+        let position = takeUtf8Chain (readPayloadInt32 payload 4)
+        let html = takeUtf8Chain (readPayloadInt32 payload 8)
         match handles.TryGetNode(nodeHandle) with
         | Some node ->
             let newNodes =
@@ -598,26 +612,26 @@ let processMessage
         | None -> ()
 
     | MsgType.SetAttribute ->
-        // Payload: [nodeHandle:i32][key:string][value:string]
-        let nodeHandle = MemoryMarshal.Read<int>(ReadOnlySpan(payload, 0, 4))
-        let key, offset1 = readString payload 4
-        let value, _ = readString payload offset1
+        // Payload: [nodeHandle:i32][keyChain:i32][valueChain:i32]
+        let nodeHandle = readPayloadInt32 payload 0
+        let key = takeUtf8Chain (readPayloadInt32 payload 4)
+        let value = takeUtf8Chain (readPayloadInt32 payload 8)
         match handles.TryGetNode(nodeHandle) with
         | Some node -> MutableDom.setAttribute node key value
         | None -> ()
 
     | MsgType.RemoveAttribute ->
-        // Payload: [nodeHandle:i32][key:string]
-        let nodeHandle = MemoryMarshal.Read<int>(ReadOnlySpan(payload, 0, 4))
-        let key, _ = readString payload 4
+        // Payload: [nodeHandle:i32][keyChain:i32]
+        let nodeHandle = readPayloadInt32 payload 0
+        let key = takeUtf8Chain (readPayloadInt32 payload 4)
         match handles.TryGetNode(nodeHandle) with
         | Some node -> MutableDom.removeAttribute node key
         | None -> ()
 
     | MsgType.SetTextContent ->
-        // Payload: [nodeHandle:i32][text:string]
-        let nodeHandle = MemoryMarshal.Read<int>(ReadOnlySpan(payload, 0, 4))
-        let text, _ = readString payload 4
+        // Payload: [nodeHandle:i32][textChain:i32]
+        let nodeHandle = readPayloadInt32 payload 0
+        let text = takeUtf8Chain (readPayloadInt32 payload 4)
         match handles.TryGetNode(nodeHandle) with
         | Some node ->
             match node.kind with
@@ -641,10 +655,10 @@ let processMessage
         | None -> ()
 
     | MsgType.SetStyle ->
-        // Payload: [nodeHandle:i32][property:string][value:string]
-        let nodeHandle = MemoryMarshal.Read<int>(ReadOnlySpan(payload, 0, 4))
-        let prop, offset1 = readString payload 4
-        let value, _ = readString payload offset1
+        // Payload: [nodeHandle:i32][propertyChain:i32][valueChain:i32]
+        let nodeHandle = readPayloadInt32 payload 0
+        let prop = takeUtf8Chain (readPayloadInt32 payload 4)
+        let value = takeUtf8Chain (readPayloadInt32 payload 8)
         match handles.TryGetNode(nodeHandle) with
         | Some node -> MutableDom.setStyle node prop value
         | None -> ()
@@ -668,25 +682,25 @@ let processMessage
         | None -> ()
 
     | MsgType.AddClass ->
-        // Payload: [handle:i32][className:string]
-        let handle = MemoryMarshal.Read<int>(ReadOnlySpan(payload, 0, 4))
-        let className, _ = readString payload 4
+        // Payload: [handle:i32][classNameChain:i32]
+        let handle = readPayloadInt32 payload 0
+        let className = takeUtf8Chain (readPayloadInt32 payload 4)
         match handles.TryGetNode(handle) with
         | Some node -> MutableDom.addClass node className
         | None -> ()
 
     | MsgType.RemoveClass ->
-        // Payload: [handle:i32][className:string]
-        let handle = MemoryMarshal.Read<int>(ReadOnlySpan(payload, 0, 4))
-        let className, _ = readString payload 4
+        // Payload: [handle:i32][classNameChain:i32]
+        let handle = readPayloadInt32 payload 0
+        let className = takeUtf8Chain (readPayloadInt32 payload 4)
         match handles.TryGetNode(handle) with
         | Some node -> MutableDom.removeClass node className
         | None -> ()
 
     | MsgType.ToggleClass ->
-        // Payload: [handle:i32][className:string]
-        let handle = MemoryMarshal.Read<int>(ReadOnlySpan(payload, 0, 4))
-        let className, _ = readString payload 4
+        // Payload: [handle:i32][classNameChain:i32]
+        let handle = readPayloadInt32 payload 0
+        let className = takeUtf8Chain (readPayloadInt32 payload 4)
         match handles.TryGetNode(handle) with
         | Some node -> MutableDom.toggleClass node className |> ignore
         | None -> ()

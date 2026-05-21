@@ -5,27 +5,30 @@ repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 out="${1:-"$repo_root/notes/managed-boundary-inventory.md"}"
 scan_roots=("app" "js" "compiler")
 rg_common=(--glob '!js/Compile/reference/**')
+product_rg_common=(--glob '!js/Compile/reference/**' --glob '!app/src/Sim/**')
 
 labels=(
   'managed-to-JIT re-entry'
   'low-level managed apply'
+  'legacy raw JS value crossing'
   'runtime JS source compilation'
-  'legacy heap/property/global access'
+  'managed heap/property/global access'
   'managed JS value decoding'
   'managed JS object allocation'
   'managed callback registration'
-  'legacy bc builtin references'
+  'bc builtin references'
   'managed microtask enqueue'
 )
 
 regexes=(
-  'ObjectDef\.invokeMethod'
+  'ObjectDef\.invokeMethod|registerJsCallTrampoline|MethodFrame|JsReceiver\.Apply|recordLegacyManagedToJitUse|LegacyManagedToJitCompatibility'
   'Compile\.invokeFnApplyManaged'
+  'recordLegacyRawJsValueUse|LegacyRawJsValueCompatibility|RawCallTraceDelegate|getRawCallTraceCallbackPtr'
   'defineMethodValueFromSource|defineMethodPropertyFromSource|compileWithBuiltinAccess|runPageScript|runBridgePrelude'
   'LegacyManagedRuntime\.(getNamedProperty|getGlobalProperty|setNamedPropertySafe|setGlobalProperty|tryGetHiddenSlot|setHiddenSlot|tryGetGlobal|setGlobal|valueToString|normalizeForwardedHeapValue)'
   'Js\.Value\.Tagged\.JsValue\.FromBits|JsValue\.FromBits'
   'BridgeClass\.createObject'
-  'registerDomBuiltin[0-9]?|registerManaged[A-Za-z0-9_]*Builtin'
+  'registerDomBuiltin[0-9]?\s+jit\s+"|registerManaged[A-Za-z0-9_]*Builtin[0-9]?\s+jit\s+"'
   '\$bc_[A-Za-z0-9_]+'
   'enqueueMicrotaskViaBuiltin'
 )
@@ -33,12 +36,13 @@ regexes=(
 descriptions=(
   'Managed callers invoking JS/JIT functions.'
   'Direct managed apply path.'
+  'Managed callbacks receiving raw tagged JS values.'
   'Runtime-created JS source or snippets.'
   'Managed reads/writes of JS heap/global/value state.'
   'Managed code interpreting tagged JS value bits.'
   'Managed code allocating JS heap objects.'
   'Managed callbacks exposed to JIT/runtime.'
-  'Legacy browser-call helper names in runtime-visible source.'
+  'Browser-call helper names in runtime-visible source.'
   'Managed code pushing JS callbacks into the microtask queue.'
 )
 
@@ -52,8 +56,8 @@ cd "$repo_root"
   printf 'A hit is acceptable only when it is a low-level primitive boundary or explicitly quarantined compatibility code.\n\n'
 
   printf '## Summary\n\n'
-  printf '| Category | Matches | Files | Meaning |\n'
-  printf '| --- | ---: | ---: | --- |\n'
+  printf '| Category | Matches | Product Matches | Files | Product Files | Meaning |\n'
+  printf '| --- | ---: | ---: | ---: | ---: | --- |\n'
   for i in "${!labels[@]}"; do
     label="${labels[$i]}"
     regex="${regexes[$i]}"
@@ -61,7 +65,10 @@ cd "$repo_root"
     counts="$(rg "${rg_common[@]}" --count-matches -- "$regex" "${scan_roots[@]}" || true)"
     total="$(printf '%s\n' "$counts" | awk -F: 'NF >= 2 { sum += $2 } END { print sum + 0 }')"
     files="$(printf '%s\n' "$counts" | awk -F: 'NF >= 2 { files += 1 } END { print files + 0 }')"
-    printf '| %s | %s | %s | %s |\n' "$label" "$total" "$files" "$description"
+    product_counts="$(rg "${product_rg_common[@]}" --count-matches -- "$regex" "${scan_roots[@]}" || true)"
+    product_total="$(printf '%s\n' "$product_counts" | awk -F: 'NF >= 2 { sum += $2 } END { print sum + 0 }')"
+    product_files="$(printf '%s\n' "$product_counts" | awk -F: 'NF >= 2 { files += 1 } END { print files + 0 }')"
+    printf '| %s | %s | %s | %s | %s | %s |\n' "$label" "$total" "$product_total" "$files" "$product_files" "$description"
   done
 
   for i in "${!labels[@]}"; do
@@ -71,9 +78,12 @@ cd "$repo_root"
     counts="$(rg "${rg_common[@]}" --count-matches -- "$regex" "${scan_roots[@]}" || true)"
     total="$(printf '%s\n' "$counts" | awk -F: 'NF >= 2 { sum += $2 } END { print sum + 0 }')"
     files="$(printf '%s\n' "$counts" | awk -F: 'NF >= 2 { files += 1 } END { print files + 0 }')"
+    product_counts="$(rg "${product_rg_common[@]}" --count-matches -- "$regex" "${scan_roots[@]}" || true)"
+    product_total="$(printf '%s\n' "$product_counts" | awk -F: 'NF >= 2 { sum += $2 } END { print sum + 0 }')"
+    product_files="$(printf '%s\n' "$product_counts" | awk -F: 'NF >= 2 { files += 1 } END { print files + 0 }')"
 
     printf '\n## %s\n\n' "$label"
-    printf 'Matches: `%s` across `%s` files.\n\n' "$total" "$files"
+    printf 'Matches: `%s` across `%s` files. Product scope: `%s` across `%s` files.\n\n' "$total" "$files" "$product_total" "$product_files"
 
     printf 'Top files:\n\n'
     if [ "$total" -eq 0 ]; then
@@ -96,3 +106,15 @@ cd "$repo_root"
     fi
   done
 } > "$out"
+
+for i in 0 1 2; do
+  label="${labels[$i]}"
+  regex="${regexes[$i]}"
+  counts="$(rg "${rg_common[@]}" --count-matches -- "$regex" "${scan_roots[@]}" || true)"
+  total="$(printf '%s\n' "$counts" | awk -F: 'NF >= 2 { sum += $2 } END { print sum + 0 }')"
+  if [ "$total" -ne 0 ]; then
+    printf 'managed boundary inventory failed: %s has %s matches\n' "$label" "$total" >&2
+    printf '%s\n' "$counts" >&2
+    exit 1
+  fi
+done

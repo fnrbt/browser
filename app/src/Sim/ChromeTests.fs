@@ -61,6 +61,9 @@ let private waitForTestReport (tab: App.BrowserApp.TabState) id iterations =
         remaining <- remaining - 1
     testReport id
 
+let private globalString name =
+    Js.Program.globalPropertyToString name
+
 // =============================================================================
 // Chrome rendering
 // =============================================================================
@@ -197,18 +200,10 @@ let private testDocumentQuerySelectorAvailableToScripts () =
                 let hit = attrs.TryFind "data-hit"
                 hit = Some "yes", sprintf "data-hit=%A" hit
             | None -> false, "target node not found"
-        let result =
-            Js.Program.run "var proto = { stateText: function() { return 'ok'; } }; var obj = Object.create(proto); var arr = []; for (var i = 0; i < 20; i++) arr.unshift({ tag: i }); typeof obj.stateText"
-        let resultStr = Js.Runtime.LegacyManagedRuntime.valueToString result
+        let resultStr =
+            Js.Program.runToString "var proto = { stateText: function() { return 'ok'; } }; var obj = Object.create(proto); var arr = []; for (var i = 0; i < 20; i++) arr.unshift({ tag: i }); typeof obj.stateText"
         let runtimePassed = resultStr = "function"
-        let getGlobal name =
-            let bits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty name |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-            let bits =
-                if bits <> int64 Js.Value.Tagged.jsUndefined then bits
-                else
-                    let winBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-                    Js.Runtime.LegacyManagedRuntime.getNamedProperty winBits name |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-            bits |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits) |> Js.Runtime.LegacyManagedRuntime.valueToString
+        let getGlobal name = globalString name
         let symbolIteratorType = getGlobal "__symbolIteratorType"
         let entriesBefore = getGlobal "__entriesBefore"
         let entriesAfterGuard = getGlobal "__entriesAfterGuard"
@@ -278,10 +273,7 @@ let private testCreatedElementDomSurfaceOnly () =
         </body></html>"""
         let state = TestHelpers.createTestBrowser 400 300 html
         let _ = TestHelpers.getActiveTab state
-        let getGlobal name =
-            Js.Runtime.LegacyManagedRuntime.getGlobalProperty name
-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.LegacyManagedRuntime.valueToString
+        let getGlobal name = globalString name
         let value =
             [ "__domCreate"; "__domProto"; "__domClass"; "__domDataset"; "__domAppend"; "__domNodeSurface"; "__domInner"; "__domMutate"; "__domRel"; "__domStyle"; "__domEvent"; "__domCustomElement" ]
             |> List.map getGlobal
@@ -300,10 +292,7 @@ let private testLookupWrapperDomSurfaceOnly () =
         </body></html>"""
         let state = TestHelpers.createTestBrowser 400 300 html
         let _ = TestHelpers.getActiveTab state
-        let getGlobal name =
-            Js.Runtime.LegacyManagedRuntime.getGlobalProperty name
-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.LegacyManagedRuntime.valueToString
+        let getGlobal name = globalString name
         let value =
             [ "__lookupById"; "__lookupByIdRead"; "__lookupByQs"; "__lookupByTag" ]
             |> List.map getGlobal
@@ -419,10 +408,7 @@ let private testCurrentScriptIdentityProbeOnly () =
         ].join('|');
         </script></head><body><div id="player"></div></body></html>"""
         TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html |> ignore
-        let value =
-            Js.Runtime.LegacyManagedRuntime.getGlobalProperty "__currentScriptProbe"
-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.LegacyManagedRuntime.valueToString
+        let value = globalString "__currentScriptProbe"
         let expected = "object|false|true|SCRIPT|s1|s1|s1|s1|true|true"
         value = expected, sprintf "expected %s, got %s" expected value
     )
@@ -696,6 +682,215 @@ let private testModernDomCoreQuoteLangOnly () =
         | None ->
             false, "modern-child was not appended")
 
+let private testModernDomMutationBufferChainPayloadsOnly () =
+    test "QuoteLang DOM mutation payloads use buffer chains" (fun () ->
+        let html = "<html><body><div id='root'></div></body></html>"
+        let dom = Browser.DomService.parseHtml html
+        let factory = Browser.MutableDomService.createFactory()
+        let mutableRoot = Browser.MutableDomService.fromDomNode factory dom
+        App.BrowserDomBridge.installModernDomCoreForTest mutableRoot |> ignore
+
+        let prevStrict = System.Environment.GetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT")
+        try
+            System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", "1")
+            Js.Program.runPageScriptForEffectsNoManagedRepair """
+                var root = document.getElementById('root');
+                var large = '';
+                for (var i = 0; i < 4000; i = i + 1) large = large + '\u03A9\u03A9\u03A9\u03A9\u03A9\u03A9\u03A9\u03A9\u03A9\u03A9';
+                large = large + 'Z';
+
+                var attrTarget = document.createElement('div');
+                attrTarget.id = 'chain-attr';
+                root.appendChild(attrTarget);
+                attrTarget.setAttribute('data-large', large);
+                attrTarget.setAttribute('data-remove', 'gone');
+                attrTarget.removeAttribute('data-remove');
+                attrTarget.classList.add('one');
+                attrTarget.classList.add('two');
+                attrTarget.classList.remove('one');
+                var toggledOn = attrTarget.classList.toggle('three');
+                var toggledOff = attrTarget.classList.toggle('two');
+                attrTarget.setAttribute('data-toggle', String(toggledOn) + '|' + String(toggledOff));
+                attrTarget.style.cssText = 'width: 12px; height: 7px; display: block';
+                attrTarget.style.setProperty('background-color', 'rgb(1, 2, 3)');
+
+                var textTarget = document.createElement('p');
+                textTarget.id = 'chain-text';
+                root.appendChild(textTarget);
+                textTarget.textContent = large;
+
+                var htmlTarget = document.createElement('section');
+                htmlTarget.id = 'chain-html';
+                root.appendChild(htmlTarget);
+                htmlTarget.innerHTML = '<span id="chain-inner">inner</span>';
+                var staleInner = document.getElementById('chain-inner');
+                htmlTarget.innerHTML = '<span id="chain-inner">inner</span>';
+                var freshInner = document.getElementById('chain-inner');
+                freshInner.setAttribute('data-fresh-wrapper', String(staleInner !== freshInner));
+                staleInner.setAttribute('data-stale-write', 'should-not-land');
+                staleInner.textContent = 'stale';
+                htmlTarget.insertAdjacentHTML('beforeend', '<em id="chain-adj">adj</em>');
+            """
+        finally
+            System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", prevStrict)
+
+        let rec findById id (node: Browser.MutableDom.DomNode) =
+            match node.kind with
+            | Browser.MutableDom.ElementNode(_, attrs, _, _) when attrs.TryFind "id" = Some id -> Some node
+            | _ -> node.children |> List.tryPick (findById id)
+
+        let attr name (node: Browser.MutableDom.DomNode) =
+            match node.kind with
+            | Browser.MutableDom.ElementNode(_, attrs, _, _) -> attrs.TryFind name
+            | _ -> None
+
+        let expectedLen = 40001
+        let expectedUtf8Bytes = 80001
+        match findById "chain-attr" mutableRoot, findById "chain-text" mutableRoot, findById "chain-inner" mutableRoot, findById "chain-adj" mutableRoot with
+        | Some attrTarget, Some textTarget, Some innerNode, Some adjNode ->
+            let dataLarge = attr "data-large" attrTarget |> Option.defaultValue ""
+            let removed = attr "data-remove" attrTarget
+            let className = attr "class" attrTarget |> Option.defaultValue ""
+            let toggle = attr "data-toggle" attrTarget |> Option.defaultValue ""
+            let style = attr "style" attrTarget |> Option.defaultValue ""
+            let freshWrapper = attr "data-fresh-wrapper" innerNode |> Option.defaultValue ""
+            let staleWrite = attr "data-stale-write" innerNode
+            let text = Browser.MutableDomService.getTextContent textTarget
+            let innerText = Browser.MutableDomService.getTextContent innerNode
+            let adjText = Browser.MutableDomService.getTextContent adjNode
+            let dataLargeUtf8Bytes = System.Text.Encoding.UTF8.GetByteCount(dataLarge)
+            let textUtf8Bytes = System.Text.Encoding.UTF8.GetByteCount(text)
+            let ok =
+                dataLarge.Length = expectedLen
+                && dataLargeUtf8Bytes = expectedUtf8Bytes
+                && dataLarge.EndsWith("Z")
+                && removed.IsNone
+                && className = "three"
+                && toggle = "true|false"
+                && style.Contains("width: 12px")
+                && style.Contains("background-color: rgb(1, 2, 3)")
+                && text.Length = expectedLen
+                && textUtf8Bytes = expectedUtf8Bytes
+                && text.EndsWith("Z")
+                && innerText = "inner"
+                && freshWrapper = "true"
+                && staleWrite.IsNone
+                && adjText = "adj"
+            ok,
+                sprintf "attrLen=%d attrBytes=%d textLen=%d textBytes=%d class=%s toggle=%s style=%s removed=%A inner=%s fresh=%s stale=%A adj=%s"
+                    dataLarge.Length dataLargeUtf8Bytes text.Length textUtf8Bytes className toggle style removed innerText freshWrapper staleWrite adjText
+        | attrNode, textNode, innerNode, adjNode ->
+            false, sprintf "missing nodes attr=%b text=%b inner=%b adj=%b" attrNode.IsSome textNode.IsSome innerNode.IsSome adjNode.IsSome)
+
+let private testModernDomSyncTextBufferChainsOnly () =
+    test "QuoteLang DOM sync text inputs use buffer chains" (fun () ->
+        let html = "<html><body><div id='root'></div></body></html>"
+        let dom = Browser.DomService.parseHtml html
+        let factory = Browser.MutableDomService.createFactory()
+        let mutableRoot = Browser.MutableDomService.fromDomNode factory dom
+        App.BrowserDomBridge.installModernDomCoreForTest mutableRoot |> ignore
+
+        let events = System.Collections.Generic.List<string>()
+        let prevStrict = System.Environment.GetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT")
+        let prevNavigate = App.BrowserDomBridge.navigateCallback
+        let prevPushState = App.BrowserDomBridge.pushStateCallback
+        let prevReplaceState = App.BrowserDomBridge.replaceStateCallback
+        let prevReload = App.BrowserDomBridge.reloadCallback
+        let prevGoBack = App.BrowserDomBridge.goBackCallback
+        let prevGoForward = App.BrowserDomBridge.goForwardCallback
+        try
+            App.BrowserDomBridge.navigateCallback <- Some(fun url -> events.Add("nav:" + url))
+            App.BrowserDomBridge.pushStateCallback <- Some(fun url -> events.Add("push:" + url))
+            App.BrowserDomBridge.replaceStateCallback <- Some(fun url -> events.Add("replace:" + url))
+            App.BrowserDomBridge.reloadCallback <- Some(fun () -> events.Add("reload"))
+            App.BrowserDomBridge.goBackCallback <- Some(fun () -> events.Add("back"))
+            App.BrowserDomBridge.goForwardCallback <- Some(fun () -> events.Add("forward"))
+            System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", "1")
+            Js.Program.runPageScriptForEffectsNoManagedRepair """
+                function assert(cond, label) {
+                    if (!cond) throw new Error(label);
+                }
+                var suffix = '';
+                for (var i = 0; i < 512; i = i + 1) suffix = suffix + '\u03A9x';
+                suffix = suffix + 'Z';
+                var id = 'syncid' + suffix;
+                var className = 'syncclass' + suffix;
+                var value = 'value-' + suffix;
+                var root = document.getElementById('root');
+                var made = document.createElement('article');
+                made.id = id;
+                made.className = className + ' extra';
+                made.setAttribute('data-long', value);
+                made.style.cssText = 'font-family: serif; color: rgb(4, 5, 6)';
+                made.appendChild(document.createTextNode('text-' + suffix));
+                made.appendChild(document.createComment('comment-' + suffix));
+                root.appendChild(made);
+
+                assert(document.getElementById(id) === made, 'getElementById');
+                assert(document.querySelector('#' + id) === made, 'document.querySelector');
+                assert(document.querySelectorAll('.' + className).length === 1, 'document.querySelectorAll');
+                assert(root.querySelectorAll('article.' + className + '[data-long="' + value + '"]').length === 1, 'element.querySelectorAll attr');
+                assert(document.getElementsByClassName(className).length === 1, 'document.getElementsByClassName');
+                assert(root.getElementsByClassName(className).length === 1, 'element.getElementsByClassName');
+                assert(document.getElementsByTagName('article').length === 1, 'document.getElementsByTagName');
+                assert(root.getElementsByTagName('article').length === 1, 'element.getElementsByTagName');
+                assert(made.hasAttribute('data-long') && made.getAttribute('data-long') === value, 'attribute reads');
+                assert(made.classList.contains(className), 'classList.contains');
+                assert(made.style.getPropertyValue('font-family') === 'serif', 'style.getPropertyValue');
+                assert(made.matches('article.' + className + '[data-long="' + value + '"]'), 'matches');
+                assert(made.closest('.' + className) === made, 'closest');
+
+                var parsed = new DOMParser().parseFromString('<html><body><div id="parsed' + suffix + '" class="' + className + '">Parsed</div></body></html>', 'text/html');
+                assert(parsed.querySelector('#parsed' + suffix).textContent === 'Parsed', 'parsed querySelector');
+                assert(parsed.querySelectorAll('.' + className).length === 1, 'parsed querySelectorAll');
+                assert(parsed.getElementsByClassName(className).length === 1, 'parsed class query');
+                assert(parsed.getElementsByTagName('div').length === 1, 'parsed tag query');
+
+                var canvas = document.createElement('canvas');
+                var ctx = canvas.getContext('2d');
+                assert(!!ctx, 'canvas context');
+                ctx.fillStyle = 'rgb(9, 8, 7)';
+                ctx.font = '16px serif';
+                assert(ctx.fillStyle === 'rgb(9, 8, 7)' && ctx.font === '16px serif', 'canvas text style');
+                assert(matchMedia('(min-width: 1px)').matches, 'matchMedia');
+
+                location.href = 'https://example.test/nav-sync-' + suffix;
+                location.replace('https://example.test/replace-sync-' + suffix);
+                history.pushState({ x: 1 }, '', '/push-sync-' + suffix);
+                history.replaceState({ x: 2 }, '', '/replace-state-sync-' + suffix);
+                history.back();
+                history.forward();
+                history.go(0);
+                location.reload();
+                window.__qlSyncTextResult = String(suffix.length) + '|' + String(made.textContent.length) + '|' + made.textContent.slice(-1) + '|' + parsed.querySelector('#parsed' + suffix).textContent;
+            """
+        finally
+            System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", prevStrict)
+            App.BrowserDomBridge.navigateCallback <- prevNavigate
+            App.BrowserDomBridge.pushStateCallback <- prevPushState
+            App.BrowserDomBridge.replaceStateCallback <- prevReplaceState
+            App.BrowserDomBridge.reloadCallback <- prevReload
+            App.BrowserDomBridge.goBackCallback <- prevGoBack
+            App.BrowserDomBridge.goForwardCallback <- prevGoForward
+
+        let eventList = events |> Seq.toList
+        let result = globalString "__qlSyncTextResult"
+        let hasEvent prefix =
+            eventList
+            |> List.exists (fun value -> value.StartsWith(prefix, System.StringComparison.Ordinal) && value.EndsWith("Z", System.StringComparison.Ordinal))
+        let reloadCount = eventList |> List.filter ((=) "reload") |> List.length
+        let ok =
+            result = "1025|1030|Z|Parsed"
+            && hasEvent "nav:https://example.test/nav-sync-"
+            && hasEvent "nav:https://example.test/replace-sync-"
+            && hasEvent "push:/push-sync-"
+            && hasEvent "replace:/replace-state-sync-"
+            && (eventList |> List.contains "back")
+            && (eventList |> List.contains "forward")
+            && reloadCount = 2
+        ok, sprintf "result=%s events=%s" result (System.String.Join(",", eventList))
+    )
+
 let private testQuoteLangDomFullBrowserBootstrapOnly () =
     test "QuoteLang DOM full-browser bootstrap uses primitive document state" (fun () ->
         withFullQuoteLangDom (fun () ->
@@ -821,31 +1016,43 @@ let private testQuoteLangDomFullBrowserPlatformOnly () =
 <form id="f"></form><img id="im" src="/p.png"><a id="a" name="top" href="/next">go</a>
 <script>
 try {
+  var platformStep = 'start';
+  platformStep = 'title';
   document.title = 'After';
+  platformStep = 'history';
   history.pushState({ ok: 1 }, '', '/state');
+  platformStep = 'scrollTo';
   scrollTo(0, 12);
+  platformStep = 'scrollBy';
   scrollBy({ left: 0, top: 4 });
+  platformStep = 'createElement';
   var made = document.createElement('div');
+  platformStep = 'appendChild';
   document.body.appendChild(made);
+  platformStep = 'hrefDescriptor';
   var hrefDescriptor = Object.getOwnPropertyDescriptor(location, 'href');
   function diag(name, fn) {
     try { return String(fn()); }
     catch (e) { return name + ':' + (e && e.name) + ':' + (e && e.message); }
   }
+  platformStep = 'build-output';
   var out = [
-    String(location === window.location && document.location === location),
-    location.href,
-    location.protocol,
-    location.host,
-    location.hostname,
-    location.pathname,
-    location.search,
-    location.hash,
-    location.origin,
+    diag('location-identity', function() { return String(location === window.location && document.location === location); }),
+    diag('location.href', function() { return location.href; }),
+    diag('location.protocol', function() { return location.protocol; }),
+    diag('location.host', function() { return location.host; }),
+    diag('location.hostname', function() { return location.hostname; }),
+    diag('location.pathname', function() { return location.pathname; }),
+    diag('location.search', function() { return location.search; }),
+    diag('location.hash', function() { return location.hash; }),
+    diag('location.origin', function() { return location.origin; }),
     diag('gopd-type', function() { return typeof Object.getOwnPropertyDescriptor; }),
     diag('reflect-type', function() { return typeof Reflect === 'object' && Reflect ? typeof Reflect.getOwnPropertyDescriptor : 'no-Reflect'; }),
     diag('hasOwn', function() { return typeof Object.hasOwn === 'function' ? Object.hasOwn(location, 'href') : 'no-hasOwn'; }),
     diag('hop', function() { return location.hasOwnProperty ? location.hasOwnProperty('href') : 'no-hasOwnProperty'; }),
+    diag('own-toString', function() { return Object.prototype.hasOwnProperty.call(location, 'toString'); }),
+    diag('proto-location', function() { return Object.getPrototypeOf(location) === location; }),
+    diag('proto-names', function() { var p = Object.getPrototypeOf(location); var n = Object.getOwnPropertyNames(p); return typeof n + ':' + (n && n.length) + ':' + (n && n[0]) + ':' + (n && n.indexOf('href')); }),
     diag('in', function() { return 'href' in location; }),
     diag('keys', function() { return Object.keys(location).indexOf('href'); }),
     diag('names', function() { return typeof Object.getOwnPropertyNames === 'function' ? Object.getOwnPropertyNames(location).indexOf('href') : 'no-getOwnPropertyNames'; }),
@@ -854,32 +1061,33 @@ try {
     diag('gopd-simple', function() { var o = { x: 1 }; var d = Object.getOwnPropertyDescriptor(o, 'x'); return d ? String(d.value) + ':' + Object.keys(d).join(',') : 'missing'; }),
     diag('gopd-call', function() { var d = Object.getOwnPropertyDescriptor.call(Object, location, 'href'); return d ? 'call-present' : 'call-missing'; }),
     diag('reflect-desc', function() { return typeof Reflect === 'object' && Reflect && typeof Reflect.getOwnPropertyDescriptor === 'function' && Reflect.getOwnPropertyDescriptor(location, 'href') ? 'reflect-present' : 'reflect-missing'; }),
-    String(!!hrefDescriptor && typeof hrefDescriptor.get === 'function'),
-    hrefDescriptor ? typeof hrefDescriptor.get : 'missing',
-    hrefDescriptor ? typeof hrefDescriptor.set : 'missing',
-    hrefDescriptor ? typeof hrefDescriptor.value : 'missing',
-    hrefDescriptor ? Object.keys(hrefDescriptor).join(',') : 'missing',
-    location.toString(),
-    String(document.URL === location.href && document.documentURI === location.href),
-    document.title,
-    document.querySelector('title').textContent,
-    String(document.forms.length),
-    String(document.images.length),
-    String(document.links.length),
-    String(document.anchors.length),
-    String(document.scrollingElement === document.documentElement),
-    navigator.userAgent,
-    navigator.language,
-    navigator.languages.join(','),
-    String(screen.width) + 'x' + String(screen.height),
-    String(innerWidth) + 'x' + String(innerHeight),
-    typeof scrollTo + ':' + typeof scrollBy + ':' + typeof scroll,
-    String(matchMedia('(min-width: 300px)').matches) + ':' + String(matchMedia('(min-width: 500px)').matches),
-    String(history.length) + ':' + String(history.state && history.state.ok),
-    String(NodeFilter.SHOW_ELEMENT) + ':' + String(NodeFilter.FILTER_ACCEPT),
-    String(made instanceof HTMLElement),
-    String(made instanceof HTMLDivElement)
+    diag('hrefDescriptor.get-function', function() { return String(!!hrefDescriptor && typeof hrefDescriptor.get === 'function'); }),
+    diag('hrefDescriptor.get', function() { return hrefDescriptor ? typeof hrefDescriptor.get : 'missing'; }),
+    diag('hrefDescriptor.set', function() { return hrefDescriptor ? typeof hrefDescriptor.set : 'missing'; }),
+    diag('hrefDescriptor.value', function() { return hrefDescriptor ? typeof hrefDescriptor.value : 'missing'; }),
+    diag('hrefDescriptor.keys', function() { return hrefDescriptor ? Object.keys(hrefDescriptor).join(',') : 'missing'; }),
+    diag('location.toString', function() { return location.toString(); }),
+    diag('document-url', function() { return String(document.URL === location.href && document.documentURI === location.href); }),
+    diag('document.title', function() { return document.title; }),
+    diag('title.textContent', function() { return document.querySelector('title').textContent; }),
+    diag('document.forms.length', function() { return String(document.forms.length); }),
+    diag('document.images.length', function() { return String(document.images.length); }),
+    diag('document.links.length', function() { return String(document.links.length); }),
+    diag('document.anchors.length', function() { return String(document.anchors.length); }),
+    diag('document.scrollingElement', function() { return String(document.scrollingElement === document.documentElement); }),
+    diag('navigator.userAgent', function() { return navigator.userAgent; }),
+    diag('navigator.language', function() { return navigator.language; }),
+    diag('navigator.languages', function() { return navigator.languages.join(','); }),
+    diag('screen.size', function() { return String(screen.width) + 'x' + String(screen.height); }),
+    diag('inner-size', function() { return String(innerWidth) + 'x' + String(innerHeight); }),
+    diag('scroll-functions', function() { return typeof scrollTo + ':' + typeof scrollBy + ':' + typeof scroll; }),
+    diag('matchMedia', function() { return String(matchMedia('(min-width: 300px)').matches) + ':' + String(matchMedia('(min-width: 500px)').matches); }),
+    diag('history', function() { return String(history.length) + ':' + String(history.state && history.state.ok); }),
+    diag('NodeFilter', function() { return String(NodeFilter.SHOW_ELEMENT) + ':' + String(NodeFilter.FILTER_ACCEPT); }),
+    diag('HTMLElement-instanceof', function() { return String(made instanceof HTMLElement); }),
+    diag('HTMLDivElement-instanceof', function() { return String(made instanceof HTMLDivElement); })
   ].join('|');
+  platformStep = 'build-expected';
   var expected = [
     'true',
     'https://example.test/ql-dom-platform/path?q=1#frag',
@@ -894,6 +1102,9 @@ try {
     'function',
     'true',
     'true',
+    'false',
+    'false',
+    'object:4:toString:-1',
     'true',
     '0',
     '0',
@@ -928,9 +1139,10 @@ try {
     'true',
     'true'
   ].join('|');
+  platformStep = 'report';
   __browserTestReport(2306, out === expected, 'expected ' + expected + ', got ' + out);
 } catch (e) {
-  __browserTestReport(2306, false, 'error=' + (e && e.name) + ':' + (e && e.message));
+  __browserTestReport(2306, false, 'step=' + platformStep + ' error=' + (e && e.name) + ':' + (e && e.message));
 }
 </script></body></html>"""
                 let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/ql-dom-platform/path?q=1#frag" html
@@ -946,10 +1158,7 @@ let private testParserScriptVarPersistsAcrossScriptsOnly () =
         <script>__crossScriptState = typeof crossScriptVar + '|' + crossScriptVar + '|' + typeof crossScriptFn + '|' + crossScriptFn(); window.__crossScriptWindowState = __crossScriptState;</script>
         </body></html>"""
         TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html |> ignore
-        let value =
-            Js.Runtime.LegacyManagedRuntime.getGlobalProperty "__crossScriptState"
-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.LegacyManagedRuntime.valueToString
+        let value = globalString "__crossScriptState"
         let expected = "number|41|function|42"
         value = expected, sprintf "expected %s, got %s" expected value
     )
@@ -961,10 +1170,7 @@ let private testParserTypeofMissingGlobalContinuesOnly () =
         window.__typeofMissingAfter = 'continued';
         </script></body></html>"""
         TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html |> ignore
-        let getGlobal name =
-            Js.Runtime.LegacyManagedRuntime.getGlobalProperty name
-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.LegacyManagedRuntime.valueToString
+        let getGlobal name = globalString name
         let value = [ getGlobal "__typeofMissingState"; getGlobal "__typeofMissingAfter" ] |> String.concat "|"
         let expected = "undefined|continued"
         value = expected, sprintf "expected %s, got %s" expected value
@@ -977,10 +1183,7 @@ let private testHeadCurrentScriptHiddenSlotOnly () =
         if ('undefined' == typeof Symbol || 'undefined' == typeof Symbol.iterator) { delete Array.prototype.entries; }
         </script></head><body><div id="player"></div></body></html>"""
         TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html |> ignore
-        let value =
-            Js.Runtime.LegacyManagedRuntime.getGlobalProperty "__headCurrentScript"
-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.LegacyManagedRuntime.valueToString
+        let value = globalString "__headCurrentScript"
         let expected = "SCRIPT|HEAD"
         value = expected, sprintf "expected %s, got %s" expected value
     )
@@ -2745,6 +2948,8 @@ let runModernDomCoreOnly () =
     printfn "Browser DOM QuoteLang Core Test"
     printfn "==============================="
     testModernDomCoreQuoteLangOnly()
+    testModernDomMutationBufferChainPayloadsOnly()
+    testModernDomSyncTextBufferChainsOnly()
     testQuoteLangDomFullBrowserBootstrapOnly()
     testQuoteLangDomFullBrowserLifecycleOnly()
     testQuoteLangDomFullBrowserPlatformOnly()
@@ -2975,10 +3180,7 @@ let runWindowPropertyResetProbeOnly () =
         let html2 = "<html><body><script>window.__bridgeResetProbeResult=(typeof window.__bridgeResetProbe)+':'+String(window.__bridgeResetProbe);</script></body></html>"
         TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/one" html1 |> ignore
         TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/two" html2 |> ignore
-        let value =
-            Js.Runtime.LegacyManagedRuntime.getGlobalProperty "__bridgeResetProbeResult"
-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.LegacyManagedRuntime.valueToString
+        let value = globalString "__bridgeResetProbeResult"
         value = "undefined:undefined", sprintf "expected undefined:undefined, got %s" value)
     results |> List.forall (fun r -> r.Passed)
 
@@ -3050,10 +3252,7 @@ let runDynamicThenParserStepProbeOnly () =
         window.__step6 = s ? s.src : 'none';
         </script></body></html>""".Replace("__EXTERNAL_URL__", externalUrl)
         TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/page" html |> ignore
-        let getGlobal name =
-            Js.Runtime.LegacyManagedRuntime.getGlobalProperty name
-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.LegacyManagedRuntime.valueToString
+        let getGlobal name = globalString name
         let value = [ "__step0"; "__step1"; "__step2"; "__step3"; "__step4"; "__step5"; "__step6" ] |> List.map getGlobal |> String.concat "|"
         let expected = sprintf "ran|true|2|true|complete|%s|%s" externalUrl externalUrl
         value = expected, sprintf "expected %s, got %s" expected value)
@@ -3068,10 +3267,7 @@ let runDynamicThenArrayJoinProbeOnly () =
     test "Array join works after dynamic page" (fun () ->
         let html = "<html><body><script>window.__joinType=typeof Array.prototype.join; window.__joinProbe=['ran','true','2'].join('|'); window.__joinAfter='after';</script></body></html>"
         TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/join" html |> ignore
-        let getGlobal name =
-            Js.Runtime.LegacyManagedRuntime.getGlobalProperty name
-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.LegacyManagedRuntime.valueToString
+        let getGlobal name = globalString name
         let value =
             [ "__joinType"; "__joinProbe"; "__joinAfter" ]
             |> List.map getGlobal
@@ -3089,10 +3285,7 @@ let runParserThenArrayPushProbeOnly () =
     test "Array push works after parser pages" (fun () ->
         let html = "<html><body><script>var a=[]; window.__pushType=typeof Array.prototype.push; a.push('x'); window.__pushProbe=a.length+':'+a[0]; window.__pushAfter='after';</script></body></html>"
         TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/push" html |> ignore
-        let getGlobal name =
-            Js.Runtime.LegacyManagedRuntime.getGlobalProperty name
-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.LegacyManagedRuntime.valueToString
+        let getGlobal name = globalString name
         let value = [ "__pushType"; "__pushProbe"; "__pushAfter" ] |> List.map getGlobal |> String.concat "|"
         value = "function|1:x|after", sprintf "expected function|1:x|after, got %s" value)
     results |> List.forall (fun r -> r.Passed)
@@ -3124,20 +3317,14 @@ let runDomBridgeSurfaceOnly () =
     test "Array join survives dynamic page reuse" (fun () ->
         let html = "<html><body><script>window.__joinReuse=['ran','true','2'].join('|');</script></body></html>"
         TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/join-reuse" html |> ignore
-        let value =
-            Js.Runtime.LegacyManagedRuntime.getGlobalProperty "__joinReuse"
-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.LegacyManagedRuntime.valueToString
+        let value = globalString "__joinReuse"
         value = "ran|true|2", sprintf "expected ran|true|2, got %s" value)
     testParserExternalScriptDomOnly()
     testParserExternalScriptLoaderCallbackOnly()
     test "Array push survives parser page reuse" (fun () ->
         let html = "<html><body><script>var a=[]; a.push('x'); window.__pushReuse=a.length+':'+a[0];</script></body></html>"
         TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/push-reuse" html |> ignore
-        let value =
-            Js.Runtime.LegacyManagedRuntime.getGlobalProperty "__pushReuse"
-            |> fun bits -> Js.Value.Tagged.JsValue.FromBits(int32 bits)
-            |> Js.Runtime.LegacyManagedRuntime.valueToString
+        let value = globalString "__pushReuse"
         value = "1:x", sprintf "expected 1:x, got %s" value)
     testCreatedElementDomSurfaceOnly()
     testLookupWrapperDomSurfaceOnly()

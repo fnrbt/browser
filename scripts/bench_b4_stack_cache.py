@@ -44,7 +44,6 @@ def format_ms(value: float) -> str:
 
 def mode_env(base: dict[str, str], mode: str) -> dict[str, str]:
     env = dict(base)
-    env["JS_BASELINE_V3"] = "1"
     env["JS_BASELINE_V4"] = "1"
     env["JS_BASELINE_USE_JSIR"] = "1"
     env["JS_RUNTEST_RESET_WORLD"] = "1"

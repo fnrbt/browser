@@ -91,7 +91,7 @@ type TabState = {
     mutable FormValues: Map<Browser.MutableDom.NodeId, string>
     ContentScrollX: Signal<float>
     ContentScrollY: Signal<float>
-    // Per-tab bridge state (IDB handles, session storage, canvas state)
+    // Per-tab bridge state (canvas/network/runtime host state)
     mutable BridgeState: BrowserDomBridge.BridgeTabState
     // CSS animation/transition runtime state
     mutable ActiveTransitions: ResizeArray<Browser.Transition.ActiveTransition>
@@ -2563,17 +2563,34 @@ module TestHelpers =
 // =============================================================================
 
 let run (argv: string array) =
-    // Check for --baseline flag (can be combined with any mode)
-    if argv |> Array.exists (fun a -> a = "--baseline") then
+    let argv =
+        argv
+        |> Array.collect (fun a ->
+            match a with
+            | "--baseline-level" -> [| "--level"; "--baseline" |]
+            | "--baseline-v4-level" -> [| "--level"; "--baseline-v4" |]
+            | "--baseline-v4-all" -> [| "--baseline-v4-sweep" |]
+            | _ -> [| a |])
+
+    // Check for baseline flags (can be combined with any mode).
+    let baselineV4Mode = argv |> Array.exists (fun a -> a = "--baseline-v4")
+    if argv |> Array.exists (fun a -> a = "--baseline" || a = "--baseline-v4") then
         Js.Compile.Compile.useBaselineJIT <- true
+        if baselineV4Mode then
+            for name, value in
+                [ "JS_BASELINE_V4", "1"
+                  "JS_BASELINE_USE_JSIR", "1"
+                  "JS_BASELINE_V4_FAIL_UNSUPPORTED", "1"
+                  "JS_RUNTEST_RESET_WORLD", "1" ] do
+                Environment.SetEnvironmentVariable(name, value)
         let tierUpState =
             if System.Environment.GetEnvironmentVariable("BL_ENABLE_TIERUP") = "1" then
                 sprintf "enabled threshold=%d" Js.Compile.BaselineJIT.tierUpThreshold
             else
                 "disabled"
         eprintfn "[baseline] Baseline JIT enabled (tier-up %s)" tierUpState
-    // Strip --baseline from argv for subsequent parsing
-    let argv = argv |> Array.filter (fun a -> a <> "--baseline")
+    // Strip baseline flags from argv for subsequent parsing.
+    let argv = argv |> Array.filter (fun a -> a <> "--baseline" && a <> "--baseline-v4")
 
     // Run web page rendering tests
     if argv.Length > 0 && argv.[0] = "--webtest" then
@@ -2747,106 +2764,15 @@ let run (argv: string array) =
             logStage "wait"
 
             if asyncDebugEnabled then
-                let jsAsyncProbe = """
-(() => {
-  try {
-    var fw = (typeof __fetchWaiting === "object" && __fetchWaiting) ? Object.keys(__fetchWaiting).length : -1;
-    var idb = (typeof __idbPendingLen === "undefined") ? -1 : __idbPendingLen;
-    var pm = (typeof __pmPendingLen === "undefined") ? -1 : __pmPendingLen;
-    var ce = (typeof customElements === "object" && customElements && customElements.ready) ? "ready" : "none";
-    var rs = (typeof document === "object" && document) ? document.readyState : "none";
-    return "__fetchWaiting=" + fw + " __idbPendingLen=" + idb + " __pmPendingLen=" + pm + " ce=" + ce + " readyState=" + rs;
-  } catch (e) {
-    return "ERR:" + (e && e.message ? e.message : e);
-  }
-})()
-"""
-                let jsAsyncDesc =
-                    try
-                        let probeVal = Js.Program.runPageScript jsAsyncProbe
-                        let v = probeVal
-                        if v.IsString then Js.Runtime.LegacyManagedRuntime.valueToString v
-                        elif v.IsUndefined then "undefined"
-                        else sprintf "bits=0x%X" (uint64 v.Bits)
-                    with ex ->
-                        sprintf "ERR:%s" ex.Message
                 let microHead = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.MicrotaskQueueHead)
                 let microTail = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.MicrotaskQueueTail)
-                eprintfn "[browse-async] native=%s js=%s"
+                eprintfn "[browse-async] native=%s"
                     (BrowserDomBridge.pendingWorkSummary())
-                    jsAsyncDesc
                 eprintfn "[browse-microtasks] head=0x%X tail=0x%X" microHead microTail
                 let tab = getActiveTab state
                 eprintfn "[browse-dom] %s" (summarizeDom tab.DomRoot)
                 eprintfn "[browse-dom-probe] %s"
                     (match tryFindBodyProbe tab.DomRoot with | Some s -> s | None -> "<none>")
-                let jsStateProbe = """
-(() => {
-  try {
-    return "ytcfg=" + (typeof ytcfg) +
-           " yt=" + (typeof yt) +
-           " ytInitialData=" + (typeof ytInitialData) +
-           " ytInitialPlayerResponse=" + (typeof ytInitialPlayerResponse) +
-            " ytcsi=" + (typeof ytcsi) +
-            " writeEmbed=" + (typeof writeEmbed) +
-            " ytAtP=" + (typeof window !== "undefined" ? typeof window.ytAtP : "no-window") +
-            " ytAtN=" + (typeof window !== "undefined" ? typeof window.ytAtN : "no-window") +
-            " ytAtRC=" + (typeof window !== "undefined" ? typeof window.ytAtRC : "no-window") +
-             " default_base=" + (typeof default_base) +
-             " wdefault_base=" + (typeof window !== "undefined" ? typeof window.default_base : "no-window") +
-            " customElements=" + (typeof customElements) +
-           " dk=" + (typeof default_kevlar_base) +
-           " wdk=" + (typeof window !== "undefined" ? typeof window.default_kevlar_base : "no-window") +
-           " gdk=" + (typeof globalThis !== "undefined" ? typeof globalThis.default_kevlar_base : "no-global") +
-           " tw=" + (typeof window) +
-           " twg=" + (typeof window !== "undefined" && typeof globalThis !== "undefined" ? String(window === globalThis) : "no-global");
-  } catch (e) {
-    return "ERR:" + (e && e.message ? e.message : e);
-  }
-})()
-"""
-                let runJsProbe (label: string) (src: string) =
-                    let desc =
-                        try
-                            let probeVal = Js.Program.runPageScript src
-                            let v = probeVal
-                            if v.IsString then Js.Runtime.LegacyManagedRuntime.valueToString v
-                            elif v.IsUndefined then "undefined"
-                            else sprintf "bits=0x%X" (uint64 v.Bits)
-                        with ex ->
-                            sprintf "ERR:%s" ex.Message
-                    eprintfn "[%s] %s" label desc
-
-                runJsProbe "browse-js-state" jsStateProbe
-                runJsProbe "browse-js-k0" """(() => { try { return typeof window; } catch (e) { return "ERR:" + (e && e.message ? e.message : e); } })()"""
-                runJsProbe "browse-js-k1" """(() => { try { return typeof globalThis; } catch (e) { return "ERR:" + (e && e.message ? e.message : e); } })()"""
-                runJsProbe "browse-js-k2" """(() => { try { return typeof default_kevlar_base; } catch (e) { return "ERR:" + (e && e.message ? e.message : e); } })()"""
-                runJsProbe "browse-js-k3" """(() => { try { return typeof window.default_kevlar_base; } catch (e) { return "ERR:" + (e && e.message ? e.message : e); } })()"""
-                runJsProbe "browse-js-k4" """(() => { try { return typeof globalThis.default_kevlar_base; } catch (e) { return "ERR:" + (e && e.message ? e.message : e); } })()"""
-                runJsProbe "browse-js-k5" """(() => { try { return window === globalThis ? 1 : 0; } catch (e) { return "ERR:" + (e && e.message ? e.message : e); } })()"""
-                runJsProbe "browse-js-k6" """(() => { try { return window === window ? 1 : 0; } catch (e) { return "ERR:" + (e && e.message ? e.message : e); } })()"""
-                runJsProbe "browse-js-k7" """(() => { try { return globalThis === globalThis ? 1 : 0; } catch (e) { return "ERR:" + (e && e.message ? e.message : e); } })()"""
-                runJsProbe "browse-js-k8" """(() => { try { return typeof String; } catch (e) { return "ERR:" + (e && e.message ? e.message : e); } })()"""
-                runJsProbe "browse-js-base" """(() => { try { var b = (typeof window !== "undefined") ? window.default_base : null; return "base=" + (b ? "object" : String(b)) + " Hba=" + (b && b.Hba ? typeof b.Hba : "none") + " Hba.then=" + (b && b.Hba ? typeof b.Hba.then : "none") + " hr=" + (b ? typeof b.hr : "none") + " ar=" + (b ? typeof b.ar : "none") + " mod=" + (b ? typeof b._ModuleManager_initialize : "none") + " brMark=" + (b && b.br ? typeof b.br.mark : "none") + " perfMark=" + (typeof performance !== "undefined" ? typeof performance.mark : "none") + " same=" + (typeof default_base !== "undefined" && b === default_base ? "1" : "0"); } catch (e) { return "ERR:" + (e && e.message ? e.message : e); } })()"""
-                let describeBits (bits: int64) =
-                    let v = Js.Value.Tagged.JsValue.FromBits(int32 bits)
-                    if v.IsUndefined then "undefined"
-                    elif v.IsNull then "null"
-                    elif v.IsFunction then "function"
-                    elif v.IsString then "string"
-                    elif v.IsArray then "array"
-                    elif v.IsObject then "object"
-                    elif v.IsDouble then "double"
-                    elif v.IsInt32 then "int32"
-                    else sprintf "bits=0x%X" (uint64 bits)
-                let describeOpt = function | Some bits -> describeBits bits | None -> "<none>"
-                eprintfn "[browse-native-globals] store.String=%s live.String=%s store.Object=%s live.Object=%s store.Function=%s live.Function=%s"
-                    (describeOpt (Js.Runtime.LegacyManagedRuntime.tryGetGlobal "String"))
-                    (describeBits (Js.Runtime.LegacyManagedRuntime.getGlobalProperty "String"))
-                    (describeOpt (Js.Runtime.LegacyManagedRuntime.tryGetGlobal "Object"))
-                    (describeBits (Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Object"))
-                    (describeOpt (Js.Runtime.LegacyManagedRuntime.tryGetGlobal "Function"))
-                    (describeBits (Js.Runtime.LegacyManagedRuntime.getGlobalProperty "Function"))
 
             if managedBrowseDebugEnabled then
                 let tab = getActiveTab state
@@ -2959,6 +2885,10 @@ let run (argv: string array) =
     elif argv.Length > 1 && argv.[0] = "--baseline-run" then
         Js.Program.main argv
 
+    // Run Baseline V4 level sweep.
+    elif argv.Length > 0 && argv.[0] = "--baseline-v4-sweep" then
+        Js.Program.main argv
+
     // Run JS file: --run <file.js>
     elif argv.Length > 1 && argv.[0] = "--run" then
         Js.Program.main argv
@@ -2971,7 +2901,7 @@ let run (argv: string array) =
 
     // Catch unrecognized flags starting with -- before treating as URL
     if argv.Length > 0 && argv.[0].StartsWith("--") then
-        let knownFlags = [| "--test"; "--jsruntime-test"; "--jsruntime-reset-test"; "--sim-jsruntime-test"; "--chrome-jsruntime-test"; "--chrome-render-jsruntime-test"; "--dombridge-jsruntime-test"; "--dombridge-reset-jsruntime-test"; "--storage-jsruntime-test"; "--webtest"; "--browse"; "--run"; "--baseline-run"; "--baseline"; "--level" |]
+        let knownFlags = [| "--test"; "--jsruntime-test"; "--jsruntime-reset-test"; "--sim-jsruntime-test"; "--chrome-jsruntime-test"; "--chrome-render-jsruntime-test"; "--dombridge-jsruntime-test"; "--dombridge-reset-jsruntime-test"; "--storage-jsruntime-test"; "--webtest"; "--browse"; "--run"; "--baseline-run"; "--baseline"; "--baseline-v4"; "--baseline-level"; "--baseline-v4-level"; "--baseline-v4-all"; "--baseline-v4-sweep"; "--level" |]
         if not (knownFlags |> Array.exists (fun f -> argv.[0] = f)) then
             eprintfn "Error: Unknown flag '%s'" argv.[0]
             eprintfn "Known flags: %s" (String.concat ", " knownFlags)

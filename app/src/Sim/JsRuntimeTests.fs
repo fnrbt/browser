@@ -13,8 +13,7 @@ let private test (name: string) (code: string) (expected: string) =
     printf "  %-50s " name
     System.Console.Out.Flush()
     try
-        let result = Js.Program.run code
-        let resultStr = Js.Runtime.LegacyManagedRuntime.valueToString result
+        let resultStr = Js.Program.runToString code
         if resultStr = expected then
             results <- results @ [{ Name = name; Passed = true; Message = "" }]
             printfn "PASS"
@@ -29,8 +28,7 @@ let private testPageScript (name: string) (code: string) (expected: string) =
     printf "  %-50s " name
     System.Console.Out.Flush()
     try
-        let result = Js.Program.runPageScript code
-        let resultStr = Js.Runtime.LegacyManagedRuntime.valueToString result
+        let resultStr = Js.Program.runPageScriptToString code
         if resultStr = expected then
             results <- results @ [{ Name = name; Passed = true; Message = "" }]
             printfn "PASS"
@@ -48,8 +46,7 @@ let private testStrictBaselineV4 (name: string) (code: string) (expected: string
         [| "JS_MANAGED_BOUNDARY_STRICT"
            "JS_BASELINE_V4"
            "JS_BASELINE_USE_JSIR"
-           "JS_BASELINE_V4_FAIL_UNSUPPORTED"
-           "JS_BASELINE_V3" |]
+           "JS_BASELINE_V4_FAIL_UNSUPPORTED" |]
     let saved = keys |> Array.map (fun k -> k, System.Environment.GetEnvironmentVariable k)
     let prevBaseline = Js.Compile.Compile.useBaselineJIT
     try
@@ -58,11 +55,9 @@ let private testStrictBaselineV4 (name: string) (code: string) (expected: string
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", "1")
             System.Environment.SetEnvironmentVariable("JS_BASELINE_USE_JSIR", "1")
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED", "1")
-            System.Environment.SetEnvironmentVariable("JS_BASELINE_V3", null)
             Js.Compile.Compile.useBaselineJIT <- true
             Js.Program.resetEngineForTesting()
-            let result = Js.Program.run code
-            let resultStr = Js.Runtime.LegacyManagedRuntime.valueToString result
+            let resultStr = Js.Program.runToString code
             if resultStr = expected then
                 results <- results @ [{ Name = name; Passed = true; Message = "" }]
                 printfn "PASS"
@@ -85,8 +80,7 @@ let private testStrictBaselineV4GlobalAfterRun (name: string) (code: string) (gl
         [| "JS_MANAGED_BOUNDARY_STRICT"
            "JS_BASELINE_V4"
            "JS_BASELINE_USE_JSIR"
-           "JS_BASELINE_V4_FAIL_UNSUPPORTED"
-           "JS_BASELINE_V3" |]
+           "JS_BASELINE_V4_FAIL_UNSUPPORTED" |]
     let saved = keys |> Array.map (fun k -> k, System.Environment.GetEnvironmentVariable k)
     let prevBaseline = Js.Compile.Compile.useBaselineJIT
     try
@@ -95,12 +89,10 @@ let private testStrictBaselineV4GlobalAfterRun (name: string) (code: string) (gl
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", "1")
             System.Environment.SetEnvironmentVariable("JS_BASELINE_USE_JSIR", "1")
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED", "1")
-            System.Environment.SetEnvironmentVariable("JS_BASELINE_V3", null)
             Js.Compile.Compile.useBaselineJIT <- true
             Js.Program.resetEngineForTesting()
             Js.Program.run code |> ignore
-            let result = Js.Runtime.LegacyManagedRuntime.getGlobalProperty globalName
-            let resultStr = Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 result))
+            let resultStr = Js.Program.globalPropertyToString globalName
             if resultStr = expected then
                 results <- results @ [{ Name = name; Passed = true; Message = "" }]
                 printfn "PASS"
@@ -122,8 +114,7 @@ let private testGlobalAfterRun (name: string) (code: string) (globalName: string
     System.Console.Out.Flush()
     try
         Js.Program.run code |> ignore
-        let result = Js.Runtime.LegacyManagedRuntime.getGlobalProperty globalName
-        let resultStr = Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 result))
+        let resultStr = Js.Program.globalPropertyToString globalName
         if resultStr = expected then
             results <- results @ [{ Name = name; Passed = true; Message = "" }]
             printfn "PASS"
@@ -139,8 +130,7 @@ let private testGlobalAfterPageScript (name: string) (code: string) (globalName:
     System.Console.Out.Flush()
     try
         Js.Program.runPageScript code |> ignore
-        let result = Js.Runtime.LegacyManagedRuntime.getGlobalProperty globalName
-        let resultStr = Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 result))
+        let resultStr = Js.Program.globalPropertyToString globalName
         if resultStr = expected then
             results <- results @ [{ Name = name; Passed = true; Message = "" }]
             printfn "PASS"
@@ -163,8 +153,7 @@ let private testNativeObjectAfterPageScript (name: string) (code: string) (globa
         Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe objBits "pre" (int64 (Js.Value.Tagged.mkSmi 11))
         Js.Runtime.LegacyManagedRuntime.setGlobalPropertySafe globalName objBits
         Js.Program.runPageScript code |> ignore
-        let result = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "__native_shape_result"
-        let resultStr = Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 result))
+        let resultStr = Js.Program.globalPropertyToString "__native_shape_result"
         if resultStr = expected then
             results <- results @ [{ Name = name; Passed = true; Message = "" }]
             printfn "PASS"
@@ -204,8 +193,7 @@ let private testHighOffsetAfterMinorGc () =
                 String(globalThis.__highObj.m(2)) + '|' +
                 String(globalThis.__highFn.apply(null, [3, 4]));
         """ |> ignore
-        let resultBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "__highResult"
-        let result = Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 resultBits))
+        let result = Js.Program.globalPropertyToString "__highResult"
         if crossedOldGuard && result = "51|52|57" then
             results <- results @ [{ Name = name; Passed = true; Message = "" }]
             printfn "PASS"
@@ -217,45 +205,15 @@ let private testHighOffsetAfterMinorGc () =
         results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
         printfn "ERROR: %s" ex.Message
 
-let private testPublishedRuntimeConstructor () =
-    let name = "published runtime constructor is ordinary JS"
-    printf "  %-50s " name
-    System.Console.Out.Flush()
-    try
-        let jit = Js.Program.ensureJitInitialized()
-        let objectProtoBits = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ObjectProtoAddr)
-        let runtimeClass =
-            Js.Runtime.ObjectDef.createRuntimeClass
-                jit
-                "__RuntimeCtorProbe"
-                (fun () -> objectProtoBits)
-                (Some 8)
-                []
-        ignore (Js.Runtime.ObjectDef.publishRuntimeClassDataPropertyConstructor1 jit "__RuntimeCtorProbe" runtimeClass "value")
-        Js.Program.runPageScript "var x = new __RuntimeCtorProbe('ok'); globalThis.__runtimeCtorProbeResult = typeof __RuntimeCtorProbe + '|' + String(x.value) + '|' + String(x instanceof __RuntimeCtorProbe) + '|' + String(__RuntimeCtorProbe.prototype.constructor === __RuntimeCtorProbe);" |> ignore
-        let resultBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "__runtimeCtorProbeResult"
-        let resultStr = Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 resultBits))
-        let expected = "function|ok|true|true"
-        if resultStr = expected then
-            results <- results @ [{ Name = name; Passed = true; Message = "" }]
-            printfn "PASS"
-        else
-            results <- results @ [{ Name = name; Passed = false; Message = sprintf "expected %s, got %s" expected resultStr }]
-            printfn "FAIL: expected %s, got %s" expected resultStr
-    with ex ->
-        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
-        printfn "ERROR: %s" ex.Message
-
-let private testStrictBaselineV4SourcePreventDefault () =
-    let name = "strict v4 source preventDefault stays jit-owned"
+let private testStrictBaselineV4PreventDefaultBuiltin () =
+    let name = "strict v4 preventDefault builtin stays jit-owned"
     printf "  %-50s " name
     System.Console.Out.Flush()
     let keys =
         [| "JS_MANAGED_BOUNDARY_STRICT"
            "JS_BASELINE_V4"
            "JS_BASELINE_USE_JSIR"
-           "JS_BASELINE_V4_FAIL_UNSUPPORTED"
-           "JS_BASELINE_V3" |]
+           "JS_BASELINE_V4_FAIL_UNSUPPORTED" |]
     let saved = keys |> Array.map (fun k -> k, System.Environment.GetEnvironmentVariable k)
     let prevBaseline = Js.Compile.Compile.useBaselineJIT
     try
@@ -264,14 +222,12 @@ let private testStrictBaselineV4SourcePreventDefault () =
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", "1")
             System.Environment.SetEnvironmentVariable("JS_BASELINE_USE_JSIR", "1")
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED", "1")
-            System.Environment.SetEnvironmentVariable("JS_BASELINE_V3", null)
             Js.Compile.Compile.useBaselineJIT <- true
             Js.Program.resetEngineForTesting()
             let jit = Js.Program.ensureJitInitialized()
-            let methodBits = Js.Runtime.ObjectDef.defineMethodValueFromSource jit "(function() { this.defaultPrevented = true; })"
+            let methodBits = Js.Runtime.ObjectDef.defineEventPreventDefaultMethodValue jit
             Js.Runtime.LegacyManagedRuntime.setGlobalPropertySafe "__sourcePreventDefaultProbe" methodBits
-            let result = Js.Program.run "var ev = { defaultPrevented: false }; __sourcePreventDefaultProbe.call(ev); ev.defaultPrevented"
-            let resultStr = Js.Runtime.LegacyManagedRuntime.valueToString result
+            let resultStr = Js.Program.runToString "var ev = { defaultPrevented: false }; __sourcePreventDefaultProbe.call(ev); ev.defaultPrevented"
             if resultStr = "true" then
                 results <- results @ [{ Name = name; Passed = true; Message = "" }]
                 printfn "PASS"
@@ -300,7 +256,7 @@ let private testGlobalPromiseValueAfterRun (name: string) (code: string) (global
             let valueBits = int64 (System.Runtime.InteropServices.Marshal.ReadInt32(ptr + 12n))
             let resultStr =
                 if marker = Js.Runtime.Promise.PromiseMarkerVal then
-                    Js.Runtime.LegacyManagedRuntime.valueToString (Js.Value.Tagged.JsValue.FromBits(int32 valueBits))
+                    Js.Program.debugRawValueBitsToStringForTesting valueBits
                 else "<not-promise>"
             if resultStr = expected then
                 results <- results @ [{ Name = name; Passed = true; Message = "" }]
@@ -549,10 +505,9 @@ let runAll () =
     printfn "==========================="
 
     printfn ""
-    printfn "--- Runtime class publication ---"
+    printfn "--- JIT-owned bootstrap method probes ---"
 
-    testPublishedRuntimeConstructor()
-    testStrictBaselineV4SourcePreventDefault()
+    testStrictBaselineV4PreventDefaultBuiltin()
 
     printfn ""
     printfn "--- Array.unshift heap safety ---"
@@ -750,7 +705,7 @@ let runAll () =
         "11,22"
 
     printfn ""
-    printfn "--- Baseline V3 function escape analysis ---"
+    printfn "--- Baseline function escape analysis ---"
 
     testPageScript "function declaration escapes through object property"
         "function f(){ var x = 4; function g(){ return x + 1; } var o = {}; o.m = g; return o.m(); } f()"
@@ -797,7 +752,7 @@ let runAll () =
         "6"
 
     printfn ""
-    printfn "--- Baseline V3 control-flow semantics ---"
+    printfn "--- Baseline control-flow semantics ---"
 
     testPageScript "logical and preserves left call result before test"
         "var x = 0; function f(){ x = x + 1; return x; } f() && f()"
@@ -894,19 +849,19 @@ let runAll () =
         "10"
 
     printfn ""
-    printfn "--- Baseline V3 OSR linearity ---"
+    printfn "--- Baseline OSR linearity ---"
     testLinearityDropSubstitution ()
     testLinearityPreservesMatchedCatchPop ()
     testLinearityDropsStaleCatchPop ()
 
-    if System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_AWAIT_OSR_SCAFFOLD") = "1"
-       && System.Environment.GetEnvironmentVariable("JS_BASELINE_V3_OSR_PROMISE_RESUME_SCAFFOLD") = "1" then
+    if System.Environment.GetEnvironmentVariable("JS_BASELINE_AWAIT_OSR_SCAFFOLD") = "1"
+       && System.Environment.GetEnvironmentVariable("JS_BASELINE_OSR_PROMISE_RESUME_SCAFFOLD") = "1" then
         let prevBaseline = Js.Compile.Compile.useBaselineJIT
-        let prevBaselineV3 = System.Environment.GetEnvironmentVariable("JS_BASELINE_V3")
+        let prevBaselineV4 = System.Environment.GetEnvironmentVariable("JS_BASELINE_V4")
         Js.Compile.Compile.useBaselineJIT <- true
-        System.Environment.SetEnvironmentVariable("JS_BASELINE_V3", "1")
+        System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", "1")
         printfn ""
-        printfn "--- baseline-v3 await OSR scaffold ---"
+        printfn "--- baseline await OSR scaffold ---"
         testGlobalPromiseValueAfterRun "async await resolves scaffold promise"
             "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var x = 2; var y = await p; return x + y; } globalThis.__osr_async_promise = f(); resolveP(5);"
             "__osr_async_promise"
@@ -1116,7 +1071,7 @@ let runAll () =
             "__osr_rejected_nested_throw_override"
             "99"
         Js.Compile.Compile.useBaselineJIT <- prevBaseline
-        System.Environment.SetEnvironmentVariable("JS_BASELINE_V3", prevBaselineV3)
+        System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", prevBaselineV4)
 
     printfn ""
     printfn "--- Strict v4 object descriptor builtins ---"

@@ -151,7 +151,6 @@ def generate_benchmark(root: Path, output: Path, include_heavy: bool, sunspider_
 
 def mode_env(base: dict[str, str], mode: str, exec_timeout_ms: int) -> dict[str, str]:
     env = dict(base)
-    env["JS_BASELINE_V3"] = "1"
     env["JS_BASELINE_V4"] = "1"
     env["JS_BASELINE_USE_JSIR"] = "1"
     env["JS_RUNTEST_RESET_WORLD"] = "1"

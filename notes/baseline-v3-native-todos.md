@@ -3,7 +3,10 @@
 Hard rule:
 - Runtime execution must be native code only: generated machine code plus native builtin-registry entrypoints.
 - No managed JS semantics on the runtime path.
-- Managed code is allowed only at explicit host/service boundaries such as storage/IndexedDB and a few approved special services like float formatting.
+- Managed code is allowed only at explicit primitive host/service boundaries.
+  Storage/IndexedDB must not inspect JIT heap state; if restored, they need
+  QuoteLang/JIT-visible objects over primitive IPC, immutable buffers, or
+  opaque host handles.
 
 ## Current removals in progress
 
