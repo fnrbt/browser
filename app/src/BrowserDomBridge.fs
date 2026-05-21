@@ -1462,6 +1462,7 @@ and ModernDomLocation = {
 let mutable private modernDomContext : ModernDomContext option = None
 let mutable private modernDomCurrentScriptHandle = 0
 let mutable private modernDomReadyState = 0
+let private modernDomPendingDynamicScripts = ResizeArray<int>()
 
 let private defaultModernDomLocation = {
     Href = ""
@@ -1483,6 +1484,7 @@ let private setModernDomContext (region: Browser.SharedMemory.SharedRegion) (han
     modernDomContext <- Some { Region = region; Handles = handles; Root = root; Location = location }
     modernDomCurrentScriptHandle <- 0
     modernDomReadyState <- 0
+    modernDomPendingDynamicScripts.Clear()
     setCurrentRegion region
 
 let private findFirstElementByTag (tagName: string) (root: Browser.MutableDom.DomNode) =
@@ -1493,6 +1495,28 @@ let private findFirstElementByTag (tagName: string) (root: Browser.MutableDom.Do
         | _ ->
             node.children |> List.tryPick walk
     walk root
+
+let private isDomElementTag (tagName: string) (node: Browser.MutableDom.DomNode) =
+    match node.kind with
+    | Browser.MutableDom.ElementNode (tag, _, _, _) -> tag.Equals(tagName, StringComparison.OrdinalIgnoreCase)
+    | _ -> false
+
+let private ensureDomHead (ctx: ModernDomContext) =
+    match findFirstElementByTag "head" ctx.Root with
+    | Some node -> node
+    | None ->
+        let head = Browser.MutableDomService.createElement ctx.Handles.Factory "head" []
+        let parent =
+            match findFirstElementByTag "html" ctx.Root with
+            | Some html -> html
+            | None -> ctx.Root
+        match findFirstElementByTag "body" parent with
+        | Some body when body.parent |> Option.exists (fun p -> p.id = parent.id) ->
+            Browser.MutableDomService.insertBefore parent head body
+        | _ ->
+            Browser.MutableDomService.appendChild parent head
+        ctx.Handles.AllocateTree head
+        head
 
 let private modernDomStringChain (value: string) =
     let bytes = System.Text.Encoding.UTF8.GetBytes(value)
@@ -1557,12 +1581,10 @@ let private modernDomBodyHandle () =
 
 let private modernDomHeadHandle () =
     withModernDomContext 0 (fun ctx ->
-        match findFirstElementByTag "head" ctx.Root with
-        | Some node ->
-            let handle = ctx.Handles.GetOrAllocate node
-            traceModernDom (sprintf "head handle=%d" handle)
-            handle
-        | None -> 0)
+        let node = ensureDomHead ctx
+        let handle = ctx.Handles.GetOrAllocate node
+        traceModernDom (sprintf "head handle=%d" handle)
+        handle)
 
 let private modernDomDocumentElementHandle () =
     withModernDomContext 0 (fun ctx ->
@@ -1940,13 +1962,67 @@ let private modernDomToggleClass (nodeHandle: int) (classChainId: int) =
     modernDomClassMutation nodeHandle classChainId Browser.NativeBridge.MsgType.ToggleClass |> ignore
     willHaveClass
 
+let private queueDynamicScript (ctx: ModernDomContext) (scriptHandle: int) =
+    match ctx.Handles.TryGetNode scriptHandle with
+    | Some node when isDomElementTag "script" node ->
+        let alreadyLoaded =
+            Browser.MutableDomService.getAttribute node "data-loaded"
+            |> Option.exists (fun value -> value.Equals("true", StringComparison.OrdinalIgnoreCase))
+        if not alreadyLoaded && not (modernDomPendingDynamicScripts.Contains scriptHandle) then
+            modernDomPendingDynamicScripts.Add scriptHandle
+    | _ -> ()
+
+let private runQueuedDynamicScript (region: Browser.SharedMemory.SharedRegion) (handles: Browser.NativeBridge.HandleTable) (scriptHandle: int) =
+    match handles.TryGetNode scriptHandle with
+    | Some node when isDomElementTag "script" node ->
+        let alreadyLoaded =
+            Browser.MutableDomService.getAttribute node "data-loaded"
+            |> Option.exists (fun value -> value.Equals("true", StringComparison.OrdinalIgnoreCase))
+        if not alreadyLoaded then
+            let src = Browser.MutableDomService.getAttribute node "src" |> Option.defaultValue ""
+            let scriptText =
+                if String.IsNullOrWhiteSpace src then
+                    Browser.MutableDomService.getTextContent node
+                else
+                    Browser.NetworkService.fetchString src
+            let previousCurrentScript = modernDomCurrentScriptHandle
+            modernDomCurrentScriptHandle <- scriptHandle
+            try
+                try
+                    if not (String.IsNullOrWhiteSpace scriptText) then
+                        traceModernDom (sprintf "dynamic script run handle=%d src=%s len=%d" scriptHandle (if src = "" then "<inline>" else src) scriptText.Length)
+                        Js.Program.runPageScriptForEffectsNoManagedRepair scriptText
+                        Browser.NativeBridge.processMessages region handles |> ignore
+                    Js.Program.runPageScriptForEffectsNoManagedRepair (sprintf "__qlDomScriptDidLoad(%d);" scriptHandle)
+                    Browser.NativeBridge.processMessages region handles |> ignore
+                with ex ->
+                    eprintfn "[js-bridge] dynamic script error (url=%s): %s" (if src = "" then "<inline>" else src) ex.Message
+            finally
+                modernDomCurrentScriptHandle <- previousCurrentScript
+    | _ -> ()
+
+let private drainQueuedDynamicScripts (region: Browser.SharedMemory.SharedRegion) (handles: Browser.NativeBridge.HandleTable) =
+    let mutable ran = 0
+    let mutable rounds = 0
+    while modernDomPendingDynamicScripts.Count > 0 && rounds < 100 do
+        rounds <- rounds + 1
+        let queued = modernDomPendingDynamicScripts.ToArray()
+        modernDomPendingDynamicScripts.Clear()
+        for scriptHandle in queued do
+            runQueuedDynamicScript region handles scriptHandle
+            ran <- ran + 1
+    ran
+
 let private modernDomAppendChild (parentHandle: int) (childHandle: int) =
     withModernDomContext 0 (fun ctx ->
         traceModernDom (sprintf "append parent=%d child=%d" parentHandle childHandle)
         let payload = Array.zeroCreate<byte> 8
         System.BitConverter.GetBytes(parentHandle).CopyTo(payload, 0)
         System.BitConverter.GetBytes(childHandle).CopyTo(payload, 4)
-        emitModernDomMutation ctx Browser.NativeBridge.MsgType.AppendChild payload)
+        let result = emitModernDomMutation ctx Browser.NativeBridge.MsgType.AppendChild payload
+        if result <> 0 then
+            queueDynamicScript ctx childHandle
+        result)
 
 let private modernDomRemoveChild (parentHandle: int) (childHandle: int) =
     withModernDomContext 0 (fun ctx ->
@@ -1963,7 +2039,10 @@ let private modernDomInsertBefore (parentHandle: int) (newChildHandle: int) (ref
         System.BitConverter.GetBytes(parentHandle).CopyTo(payload, 0)
         System.BitConverter.GetBytes(newChildHandle).CopyTo(payload, 4)
         System.BitConverter.GetBytes(refChildHandle).CopyTo(payload, 8)
-        emitModernDomMutation ctx Browser.NativeBridge.MsgType.InsertBefore payload)
+        let result = emitModernDomMutation ctx Browser.NativeBridge.MsgType.InsertBefore payload
+        if result <> 0 then
+            queueDynamicScript ctx newChildHandle
+        result)
 
 let private modernDomReplaceChild (parentHandle: int) (newChildHandle: int) (oldChildHandle: int) =
     withModernDomContext 0 (fun ctx ->
@@ -1972,7 +2051,10 @@ let private modernDomReplaceChild (parentHandle: int) (newChildHandle: int) (old
         System.BitConverter.GetBytes(parentHandle).CopyTo(payload, 0)
         System.BitConverter.GetBytes(newChildHandle).CopyTo(payload, 4)
         System.BitConverter.GetBytes(oldChildHandle).CopyTo(payload, 8)
-        emitModernDomMutation ctx Browser.NativeBridge.MsgType.ReplaceChild payload)
+        let result = emitModernDomMutation ctx Browser.NativeBridge.MsgType.ReplaceChild payload
+        if result <> 0 then
+            queueDynamicScript ctx newChildHandle
+        result)
 
 let private modernDomCloneNode (nodeHandle: int) (deep: int) =
     withModernDomContext 0 (fun ctx ->
@@ -2516,14 +2598,16 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
             let maxExistingId = maxNodeId mutableRoot
             if handles.Factory.nextId <= maxExistingId then
                 handles.Factory.nextId <- maxExistingId + 1
+            let isPageScriptUrl (sourceUrl: string) =
+                match pageUrl with
+                | Some url -> String.Equals(sourceUrl, url, StringComparison.Ordinal)
+                | None -> false
+            let isParserExternalScriptUrl (sourceUrl: string) =
+                not (String.IsNullOrWhiteSpace sourceUrl) && not (isPageScriptUrl sourceUrl)
             let parserExternalScriptUrls =
                 let set = System.Collections.Generic.HashSet<string>(StringComparer.Ordinal)
                 for _, _, sourceUrl, _ in scripts do
-                    let isPageScriptUrl =
-                        match pageUrl with
-                        | Some url -> String.Equals(sourceUrl, url, StringComparison.Ordinal)
-                        | None -> false
-                    if not (String.IsNullOrWhiteSpace sourceUrl) && not isPageScriptUrl then
+                    if isParserExternalScriptUrl sourceUrl then
                         set.Add(sourceUrl) |> ignore
                 set
             let pageContext =
@@ -2598,6 +2682,11 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                 match handles.TryGetNode(handle) with
                 | Some node -> Browser.MutableDomService.getTextContent node
                 | None -> ""
+            let markScriptLoaded handle =
+                match handles.TryGetNode(handle) with
+                | Some node when isDomElementTag "script" node ->
+                    Browser.MutableDomService.setAttribute node "data-loaded" "true"
+                | _ -> ()
             let setBridgeCurrentScript (scriptRefOpt: (int * string * string) option) =
                 modernDomCurrentScriptHandle <-
                     match scriptRefOpt with
@@ -2654,6 +2743,9 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                     if traceBrowseTiming then
                         let elapsedMs = (System.Diagnostics.Stopwatch.GetTimestamp() - processStart) * 1000L / System.Diagnostics.Stopwatch.Frequency
                         eprintfn "[browse-timing] applyInlineScripts.script#%d.processMessages1 count=%d elapsed=%dms" i processed elapsedMs
+                    let dynamicScriptCount = drainQueuedDynamicScripts region handles
+                    if traceBrowseTiming && dynamicScriptCount > 0 then
+                        eprintfn "[browse-timing] applyInlineScripts.script#%d.dynamicScripts count=%d" i dynamicScriptCount
                     if drainAsyncAfterEachScript then
                         let mutable rounds = 0
                         let mutable keepFiring = true
@@ -2670,6 +2762,8 @@ let applyInlineScripts (mutableRoot: Browser.MutableDom.DomNode) (scripts: (stri
                     if traceBrowseTiming then
                         let elapsedMs = (System.Diagnostics.Stopwatch.GetTimestamp() - processStart) * 1000L / System.Diagnostics.Stopwatch.Frequency
                         eprintfn "[browse-timing] applyInlineScripts.script#%d.processMessages2 count=%d elapsed=%dms" i processed elapsedMs
+                    if isParserExternalScriptUrl sourceUrl then
+                        markScriptLoaded modernDomCurrentScriptHandle
                     setBridgeCurrentScript None
                 with ex ->
                     setBridgeCurrentScript None
