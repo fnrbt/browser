@@ -153,6 +153,9 @@ let private runModernQuoteDomFixture fixture script hostAction =
     let parsed = Browser.DomService.parseHtml fixture.Html
     let factory = Browser.MutableDomService.createFactory()
     let root = Browser.MutableDomService.fromDomNode factory parsed
+    let styleCss = Browser.ResourceDomService.extractStyleText parsed |> String.concat "\n"
+    let stylesheet = Browser.StyleService.parseStylesheet (Browser.UserAgentCss.css + "\n" + styleCss)
+    App.BrowserDomBridge.setStyleContext stylesheet (Some root)
     let bridge = App.BrowserDomBridge.installModernDomCoreForTest root
 
     let prevStrict = System.Environment.GetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT")
@@ -640,11 +643,18 @@ var encodeIntoResult = encoder.encodeInto('Az', encodeIntoTarget);
 surfaceOk(encodeIntoResult.read === 2 && encodeIntoResult.written === 2 && encodeIntoTarget[0] === 65 && encodeIntoTarget[1] === 122, 'TextEncoder encodeInto');
 var decoder = new TextDecoder();
 surfaceOk(decoder.decode(encoded) === 'A\u00A2\u20AC', 'TextDecoder utf8 decode');
-var abortController = new AbortController();
-surfaceOk(abortController.signal && abortController.signal.aborted === false, 'AbortController signal initial');
-abortController.abort('stop');
-surfaceOk(abortController.signal.aborted === true && abortController.signal.reason === 'stop', 'AbortController abort');
-surfaceOk(AbortSignal.abort('done').aborted === true && AbortSignal.timeout(10).aborted === false, 'AbortSignal statics');
+	var abortController = new AbortController();
+	surfaceOk(typeof AbortSignal === 'function' && typeof AbortSignal.prototype === 'object', 'AbortSignal constructor shape');
+	surfaceOk(typeof AbortSignal.prototype.throwIfAborted === 'function', 'AbortSignal prototype throwIfAborted');
+	surfaceOk(typeof AbortSignal.abort === 'function' && typeof AbortSignal.timeout === 'function' && typeof AbortSignal.any === 'function', 'AbortSignal static methods');
+	surfaceOk(abortController.signal && abortController.signal.aborted === false, 'AbortController signal initial');
+	surfaceOk(typeof abortController.signal.throwIfAborted === 'function', 'AbortController signal throwIfAborted');
+	abortController.abort('stop');
+	surfaceOk(abortController.signal.aborted === true && abortController.signal.reason === 'stop', 'AbortController abort');
+	var alreadyAborted = AbortSignal.abort('done');
+	var neverAborted = AbortSignal.timeout(10);
+	var anyAborted = AbortSignal.any([neverAborted, alreadyAborted]);
+	surfaceOk(alreadyAborted.aborted === true && neverAborted.aborted === false && anyAborted.aborted === true && anyAborted.reason === 'done', 'AbortSignal statics');
 var params = new URLSearchParams('?b=2&a=1&b=3&space=hello+world&encoded=a%2Bb');
 surfaceOk(params.size === 5, 'URLSearchParams size ' + params.size);
 surfaceOk(params.get('b') === '2', 'URLSearchParams first value ' + params.get('b'));
@@ -755,6 +765,32 @@ surfaceOk(root.parentElement === document.body, 'parentElement body link');
 surfaceOk(document.documentElement.parentElement === null, 'parentElement documentElement null');
 surfaceOk(root.firstElementChild === seedA && root.lastElementChild === seedB && seedA.nextElementSibling === seedB && seedB.previousElementSibling === seedA && nestedSeed.parentElement === seedA, 'element structural getters');
 
+function ObservedFixtureBase() {}
+Object.defineProperties(ObservedFixtureBase, {
+  observedAttributes: { configurable: true, enumerable: true, get: function() { return ['data-watch']; } }
+});
+function ObservedFixtureChild() {}
+ObservedFixtureChild.prototype = Object.create(ObservedFixtureBase.prototype);
+ObservedFixtureChild.prototype.constructor = ObservedFixtureChild;
+var observedDescriptor = Object.getOwnPropertyDescriptor(ObservedFixtureBase, 'observedAttributes');
+var observedFinder = function(ctor) {
+  for (; ctor;) {
+    var descriptor = Object.getOwnPropertyDescriptor(ctor, 'observedAttributes');
+    if (descriptor) return descriptor.get;
+    ctor = Object.getPrototypeOf(ctor.prototype).constructor;
+  }
+  return function() { return []; };
+};
+surfaceOk(
+  !!observedDescriptor &&
+  typeof observedDescriptor.get === 'function' &&
+  observedDescriptor.get.call(ObservedFixtureBase)[0] === 'data-watch' &&
+  observedFinder(ObservedFixtureChild).call(ObservedFixtureChild)[0] === 'data-watch' &&
+  Object.getPrototypeOf(Element.prototype).constructor === Node &&
+  Object.getPrototypeOf(Node.prototype).constructor === EventTarget,
+  'constructor accessor descriptors and DOM prototype walk'
+);
+
 var ceLog = [];
 function FixtureElement() {
   ceLog.push('ctor:' + this.tagName);
@@ -787,6 +823,31 @@ var whenDefinedResult = 'pending';
 customElements.whenDefined('x-fixture-element').then(function(ctor) { whenDefinedResult = ctor === FixtureElement ? 'ok' : 'bad'; });
 __browserRuntimeRunFor(5);
 surfaceOk(whenDefinedResult === 'ok' && customElement.getAttribute('data-ctor') === 'yes' && customElement.getAttribute('data-connected') === 'yes' && customElement.getAttribute('data-attr') === 'two' && ceLog.indexOf('connected') >= 0 && ceLog.indexOf('disconnected') >= 0, 'customElements lifecycle');
+
+var parsedLog = [];
+function ParsedFixtureElement() {
+  parsedLog.push('ctor:' + this.id);
+  this.setAttribute('data-ctor', 'yes');
+}
+ParsedFixtureElement.observedAttributes = ['data-watch'];
+ParsedFixtureElement.prototype = Object.create(HTMLElement.prototype);
+ParsedFixtureElement.prototype.constructor = ParsedFixtureElement;
+ParsedFixtureElement.prototype.connectedCallback = function() {
+  parsedLog.push('connected:' + this.id);
+  this.setAttribute('data-connected', 'yes');
+  if (!document.getElementById('parsed-fixture-child')) {
+    var parsedChild = document.createElement('span');
+    parsedChild.setAttribute('id', 'parsed-fixture-child');
+    this.appendChild(parsedChild);
+  }
+};
+ParsedFixtureElement.prototype.attributeChangedCallback = function(name, oldValue, newValue) {
+  parsedLog.push('attr:' + name + ':' + oldValue + ':' + newValue);
+  this.setAttribute('data-attr', newValue);
+};
+customElements.define('x-parsed-fixture', ParsedFixtureElement);
+var parsedFixture = document.getElementById('parsed-fixture');
+surfaceOk(parsedFixture instanceof ParsedFixtureElement && parsedFixture.getAttribute('data-ctor') === 'yes' && parsedFixture.getAttribute('data-connected') === 'yes' && parsedFixture.getAttribute('data-attr') === 'initial' && !!document.getElementById('parsed-fixture-child') && parsedLog.join('|') === 'ctor:parsed-fixture|attr:data-watch:null:initial|connected:parsed-fixture', 'customElements parsed upgrade lifecycle ' + parsedLog.join('|'));
 
 var child = document.createElement('section');
 child.setAttribute('id', 'modern-surface-child');
@@ -1040,6 +1101,13 @@ htmlBox.setAttribute('id', 'modern-html-box');
 htmlBox.innerHTML = '<span class="from-html" data-x="1">HTML</span><span class="from-html second">Two</span>';
 root.appendChild(htmlBox);
 surfaceOk(htmlBox.children.length === 2 && htmlBox.querySelectorAll('.from-html').length === 2 && htmlBox.textContent === 'HTMLTwo', 'innerHTML parse/query');
+var template = document.createElement('template');
+template.innerHTML = '<span id="modern-template-source">Template</span><em>Two</em>';
+surfaceOk(template.content && template.content === template.content && template.content.nodeType === Node.DOCUMENT_FRAGMENT_NODE && template.children.length === 0 && template.content.children.length === 2, 'template content');
+var templateClone = document.importNode(template.content, true);
+templateClone.firstChild.id = 'modern-template-clone';
+root.appendChild(templateClone);
+surfaceOk(root.querySelector('#modern-template-clone').textContent === 'Template', 'template content clone');
 var parsedDoc = new DOMParser().parseFromString('<html><body><div id="parsed-one" data-p="ok">Parsed</div></body></html>', 'text/html');
 var parsedNode = parsedDoc.getElementById('parsed-one');
 var serializedParsed = new XMLSerializer().serializeToString(parsedNode);
@@ -1099,7 +1167,7 @@ body { margin: 0; background: white; font-size: 12px; }
 </style></head><body><div id="fixture-root">
   <p id="seed-a" class="seed primary" data-role="primary extra"><span id="nested-seed" class="nested-seed">seed</span></p>
   <p id="seed-b" class="seed secondary" data-role="secondary">seed b</p>
-</div></body></html>"""
+</div><x-parsed-fixture id="parsed-fixture" data-watch="initial"></x-parsed-fixture></body></html>"""
       Queries =
         [ query "#custom-fixture"
           |> withCount 1
@@ -1107,6 +1175,13 @@ body { margin: 0; background: white; font-size: 12px; }
           |> withAttr "data-ctor" "yes"
           |> withAttr "data-connected" "yes"
           |> withAttr "data-attr" "two"
+          query "#parsed-fixture"
+          |> withCount 1
+          |> withTag "x-parsed-fixture"
+          |> withAttr "data-ctor" "yes"
+          |> withAttr "data-connected" "yes"
+          |> withAttr "data-attr" "initial"
+          query "#parsed-fixture-child" |> withCount 1
           query "#modern-surface-child"
           |> withCount 1
           |> withTag "section"
@@ -1207,6 +1282,81 @@ body { margin: 0; background: white; font-size: 12px; }
           pixel "modern deep clone paint" 0 136 104 22 (Color.rgba 30uy 120uy 170uy 255uy) 35 600 ]
       Reports = [] }
 
+let private modernQuoteDomComputedStyleFixture =
+    { Name = "modern quotelang generic css declaration surface"
+      Url = "https://example.test/dom-fixture/modern-computed-style"
+      Width = 180
+      Height = 100
+      PumpIterations = 0
+      Mode =
+        ModernQuoteDomCore
+          """
+var root = document.getElementById('fixture-root');
+var target = document.getElementById('target');
+var inline = document.getElementById('inline-style');
+var failures = [];
+function check(value, label) { if (!value) failures.push(label); }
+
+var rootStyle = getComputedStyle(document.documentElement);
+check(rootStyle.fontSize === '16px', 'root fontSize=' + rootStyle.fontSize);
+check(rootStyle.fontSize.replace('px', '') === '16', 'root fontSize replace');
+check(rootStyle.getPropertyValue('font-size') === '16px', 'root getPropertyValue font-size=' + rootStyle.getPropertyValue('font-size'));
+check(typeof rootStyle.then === 'undefined', 'root style then=' + rootStyle.then);
+
+var targetStyle = getComputedStyle(target);
+check('fontSize' in targetStyle, 'fontSize in computed style');
+check(targetStyle.fontSize === '24px', 'target fontSize=' + targetStyle.fontSize);
+check(targetStyle.getPropertyValue('font-size') === '24px', 'target getPropertyValue font-size=' + targetStyle.getPropertyValue('font-size'));
+check(targetStyle.backgroundColor === 'rgb(30, 40, 50)', 'target backgroundColor=' + targetStyle.backgroundColor);
+check(targetStyle['background-color'] === 'rgb(30, 40, 50)', 'target background-color=' + targetStyle['background-color']);
+check(targetStyle.paddingTop === '7px' && targetStyle['padding-top'] === '7px', 'target paddingTop=' + targetStyle.paddingTop + '/' + targetStyle['padding-top']);
+check(targetStyle.paddingLeft === '11px' && targetStyle['padding-left'] === '11px', 'target paddingLeft=' + targetStyle.paddingLeft + '/' + targetStyle['padding-left']);
+check(targetStyle.boxSizing === 'border-box' && targetStyle['box-sizing'] === 'border-box', 'target boxSizing=' + targetStyle.boxSizing);
+check(targetStyle.overflowY === 'auto' && targetStyle['overflow-y'] === 'auto', 'target overflowY=' + targetStyle.overflowY);
+check(targetStyle.direction === 'rtl', 'target direction=' + targetStyle.direction);
+
+check(inline.style.fontSize === '18px', 'inline style.fontSize=' + inline.style.fontSize);
+check(inline.style['font-size'] === '18px', 'inline style font-size=' + inline.style['font-size']);
+inline.style.backgroundColor = 'rgb(1, 2, 3)';
+inline.style.paddingTop = '5px';
+inline.style.setProperty('marginLeft', '9px');
+inline.style['border-left-width'] = '3px';
+inline.style['margin-right'] = '4px';
+check(inline.style.backgroundColor === 'rgb(1, 2, 3)', 'inline style.backgroundColor=' + inline.style.backgroundColor);
+check(inline.style['background-color'] === 'rgb(1, 2, 3)', 'inline style background-color=' + inline.style['background-color']);
+check(inline.style.paddingTop === '5px' && inline.style['padding-top'] === '5px', 'inline style paddingTop=' + inline.style.paddingTop + '/' + inline.style['padding-top']);
+check(inline.style.marginLeft === '9px' && inline.style['margin-left'] === '9px', 'inline style marginLeft=' + inline.style.marginLeft + '/' + inline.style['margin-left']);
+check(inline.style.borderLeftWidth === '3px' && inline.style['border-left-width'] === '3px', 'inline style borderLeftWidth=' + inline.style.borderLeftWidth + '/' + inline.style['border-left-width']);
+check(inline.style.marginRight === '4px' && inline.style['margin-right'] === '4px', 'inline style marginRight=' + inline.style.marginRight + '/' + inline.style['margin-right']);
+inline.style.cssText = 'font-size: 19px; background-color: rgb(4, 5, 6); padding-top: 6px';
+check(inline.style.fontSize === '19px' && inline.style['font-size'] === '19px', 'cssText fontSize=' + inline.style.fontSize + '/' + inline.style['font-size']);
+check(inline.style.backgroundColor === 'rgb(4, 5, 6)' && inline.style['background-color'] === 'rgb(4, 5, 6)', 'cssText backgroundColor=' + inline.style.backgroundColor + '/' + inline.style['background-color']);
+check(inline.style.paddingTop === '6px' && inline.style['padding-top'] === '6px', 'cssText paddingTop=' + inline.style.paddingTop + '/' + inline.style['padding-top']);
+check(getComputedStyle(inline).fontSize === '19px', 'inline computed fontSize=' + getComputedStyle(inline).fontSize);
+check(getComputedStyle(inline).backgroundColor === 'rgb(4, 5, 6)', 'inline computed backgroundColor=' + getComputedStyle(inline).backgroundColor);
+
+root.setAttribute('data-style-check', failures.length === 0 ? 'ok' : failures.join('|'));
+"""
+      Html = """<html><head><style>
+html { font-size: 16px; }
+body { margin: 0; background: white; }
+#fixture-root { font-size: 24px; color: rgb(10, 20, 30); }
+#target {
+  background-color: rgb(30, 40, 50);
+  padding-top: 7px;
+  padding-left: 11px;
+  box-sizing: border-box;
+  overflow-y: auto;
+  direction: rtl;
+}
+</style></head><body><div id="fixture-root"><div id="target">target</div><div id="inline-style" style="font-size: 18px">inline</div></div></body></html>"""
+      Queries =
+        [ query "#fixture-root"
+          |> withCount 1
+          |> withAttr "data-style-check" "ok" ]
+      Pixels = []
+      Reports = [] }
+
 let private modernQuoteDomCanvasFixture =
     { Name = "modern quotelang canvas draws through primitive host boundary"
       Url = "https://example.test/dom-fixture/modern-canvas"
@@ -1256,6 +1406,7 @@ let private fixtures =
       modernQuoteDomMutationFixture
       hostDomMutationAndQueryFixture
       modernQuoteDomSurfaceFixture
+      modernQuoteDomComputedStyleFixture
       modernQuoteDomCanvasFixture ]
 
 let runAll () =

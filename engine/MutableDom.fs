@@ -79,6 +79,35 @@ let private allocId (f: NodeFactory) =
     f.nextId <- f.nextId + 1
     id
 
+let private normalizeCssPropertyName (prop: string) =
+    let text = prop.Trim()
+    let sb = System.Text.StringBuilder(text.Length + 4)
+    for c in text do
+        if System.Char.IsUpper c then
+            if sb.Length > 0 && sb.[sb.Length - 1] <> '-' then
+                sb.Append('-') |> ignore
+            sb.Append(System.Char.ToLowerInvariant c) |> ignore
+        else
+            sb.Append(System.Char.ToLowerInvariant c) |> ignore
+    sb.ToString()
+
+let private parseStyleAttr (styleText: string) : Map<string, string> =
+    styleText.Split([| ';' |], System.StringSplitOptions.RemoveEmptyEntries)
+    |> Array.choose (fun decl ->
+        let idx = decl.IndexOf(':')
+        if idx <= 0 then None
+        else
+            let name = decl.Substring(0, idx).Trim() |> normalizeCssPropertyName
+            let value = decl.Substring(idx + 1).Trim()
+            if name = "" then None else Some (name, value))
+    |> Map.ofArray
+
+let private formatStyleAttr (styles: Map<string, string>) : string =
+    styles
+    |> Map.toList
+    |> List.map (fun (k, v) -> k + ": " + v)
+    |> String.concat "; "
+
 let createText (f: NodeFactory) (text: string) : DomNode =
     { id = allocId f
       kind = TextNode text
@@ -91,8 +120,14 @@ let createText (f: NodeFactory) (text: string) : DomNode =
       shadowStyles = None }
 
 let createElement (f: NodeFactory) (tag: string) (attrs: (string * string) list) : DomNode =
+    let attrMap = Map.ofList attrs
+    let styles =
+        attrMap
+        |> Map.tryFind "style"
+        |> Option.map parseStyleAttr
+        |> Option.defaultValue Map.empty
     { id = allocId f
-      kind = ElementNode (tag, Map.ofList attrs, Map.empty, [])
+      kind = ElementNode (tag, attrMap, styles, [])
       children = []
       parent = None
       dirty = true
@@ -141,38 +176,28 @@ let setText (node: DomNode) (text: string) =
 let setAttribute (node: DomNode) (key: string) (value: string) =
     match node.kind with
     | ElementNode (tag, attrs, styles, listeners) ->
-        node.kind <- ElementNode (tag, Map.add key value attrs, styles, listeners)
+        let nextStyles =
+            if key.Equals("style", System.StringComparison.OrdinalIgnoreCase) then
+                parseStyleAttr value
+            else
+                styles
+        node.kind <- ElementNode (tag, Map.add key value attrs, nextStyles, listeners)
         markDirty node
     | _ -> ()  // Silently ignore on text nodes
 
 let removeAttribute (node: DomNode) (key: string) =
     match node.kind with
     | ElementNode (tag, attrs, styles, listeners) ->
-        node.kind <- ElementNode (tag, Map.remove key attrs, styles, listeners)
+        let nextStyles =
+            if key.Equals("style", System.StringComparison.OrdinalIgnoreCase) then Map.empty else styles
+        node.kind <- ElementNode (tag, Map.remove key attrs, nextStyles, listeners)
         markDirty node
     | _ -> ()
-
-let private parseStyleAttr (styleText: string) : Map<string, string> =
-    styleText.Split([| ';' |], System.StringSplitOptions.RemoveEmptyEntries)
-    |> Array.choose (fun decl ->
-        let idx = decl.IndexOf(':')
-        if idx <= 0 then None
-        else
-            let name = decl.Substring(0, idx).Trim().ToLowerInvariant()
-            let value = decl.Substring(idx + 1).Trim()
-            if name = "" then None else Some (name, value))
-    |> Map.ofArray
-
-let private formatStyleAttr (styles: Map<string, string>) : string =
-    styles
-    |> Map.toList
-    |> List.map (fun (k, v) -> k + ": " + v)
-    |> String.concat "; "
 
 let setStyle (node: DomNode) (prop: string) (value: string) =
     match node.kind with
     | ElementNode (tag, attrs, styles, listeners) ->
-        let normProp = prop.Trim().ToLowerInvariant()
+        let normProp = normalizeCssPropertyName prop
         let mergedStyles =
             match Map.tryFind "style" attrs with
             | Some inlineStyle ->
@@ -303,7 +328,14 @@ let getAttribute (node: DomNode) (key: string) : string option =
 /// Get style value
 let getStyle (node: DomNode) (prop: string) : string option =
     match node.kind with
-    | ElementNode (_, _, styles, _) -> Map.tryFind prop styles
+    | ElementNode (_, attrs, styles, _) ->
+        let normProp = normalizeCssPropertyName prop
+        match Map.tryFind normProp styles with
+        | Some value -> Some value
+        | None ->
+            attrs
+            |> Map.tryFind "style"
+            |> Option.bind (parseStyleAttr >> Map.tryFind normProp)
     | _ -> None
 
 /// Get all event listeners for an event type
