@@ -977,6 +977,28 @@ surfaceOk(disableUpgradeFixture instanceof DisableUpgradeFixture && disableUpgra
 disableUpgradeFixture.removeAttribute('disable-upgrade');
 surfaceOk(disableUpgradeFixture.__isUpgradeDisabled === false && !disableUpgradeFixture.hasAttribute('disable-upgrade') && disableUpgradeFixture.getAttribute('data-resumed') === 'true' && !!document.getElementById('disable-upgrade-child') && disableUpgradeLog.indexOf('connected-ready:true') >= 0, 'customElements disable-upgrade resumes on connected removal ' + disableUpgradeLog.join('|'));
 
+var attrOverrideLog = [];
+function AttributeOverrideFixture() {}
+AttributeOverrideFixture.observedAttributes = ['data-override'];
+AttributeOverrideFixture.prototype = Object.create(HTMLElement.prototype);
+AttributeOverrideFixture.prototype.constructor = AttributeOverrideFixture;
+AttributeOverrideFixture.prototype.setAttribute = function(name, value) {
+  attrOverrideLog.push('set:' + name + ':' + value);
+  return HTMLElement.prototype.setAttribute.call(this, name, value);
+};
+AttributeOverrideFixture.prototype.removeAttribute = function(name) {
+  attrOverrideLog.push('remove:' + name);
+  return HTMLElement.prototype.removeAttribute.call(this, name);
+};
+AttributeOverrideFixture.prototype.attributeChangedCallback = function(name, oldValue, newValue) {
+  attrOverrideLog.push('attr:' + name + ':' + String(oldValue) + ':' + String(newValue));
+};
+customElements.define('x-attr-override-fixture', AttributeOverrideFixture);
+var attrOverrideFixture = document.getElementById('attr-override-fixture');
+attrOverrideFixture.setAttribute('data-override', 'one');
+attrOverrideFixture.removeAttribute('data-override');
+surfaceOk(attrOverrideFixture instanceof AttributeOverrideFixture && !Object.prototype.hasOwnProperty.call(attrOverrideFixture, 'removeAttribute') && !Object.prototype.hasOwnProperty.call(attrOverrideFixture, 'setAttribute') && attrOverrideLog.join('|') === 'set:data-override:one|attr:data-override:null:one|remove:data-override|attr:data-override:one:null', 'customElements prototype attribute overrides ' + attrOverrideLog.join('|'));
+
 var child = document.createElement('section');
 child.setAttribute('id', 'modern-surface-child');
 child.setAttribute('class', 'modern-surface-child query-target');
@@ -1321,7 +1343,7 @@ body { margin: 0; background: white; font-size: 12px; }
 </style></head><body><div id="fixture-root">
   <p id="seed-a" class="seed primary" data-role="primary extra"><span id="nested-seed" class="nested-seed">seed</span></p>
   <p id="seed-b" class="seed secondary" data-role="secondary">seed b</p>
-</div><x-parsed-fixture id="parsed-fixture" data-watch="initial"></x-parsed-fixture><x-legacy-attached-fixture id="legacy-attached-fixture"></x-legacy-attached-fixture><x-patched-controller-fixture id="patched-controller-fixture"></x-patched-controller-fixture><x-disable-upgrade-fixture id="disable-upgrade-fixture" disable-upgrade></x-disable-upgrade-fixture></body></html>"""
+</div><x-parsed-fixture id="parsed-fixture" data-watch="initial"></x-parsed-fixture><x-legacy-attached-fixture id="legacy-attached-fixture"></x-legacy-attached-fixture><x-patched-controller-fixture id="patched-controller-fixture"></x-patched-controller-fixture><x-disable-upgrade-fixture id="disable-upgrade-fixture" disable-upgrade></x-disable-upgrade-fixture><x-attr-override-fixture id="attr-override-fixture"></x-attr-override-fixture></body></html>"""
       Queries =
         [ query "#custom-fixture"
           |> withCount 1
