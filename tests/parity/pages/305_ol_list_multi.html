@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>305 ol with multiple list-styled li (matches lobsters layout)</title>
+<style>
+  body { margin: 0; padding: 24px; background: #fafafa; font-family: sans-serif; }
+  /* Mirror lobsters.css */
+  ol.stories {
+    padding: 0;
+    list-style: none;
+    margin: 0;
+  }
+  li.story {
+    clear: both;
+  }
+  ol.stories li.story div.story_liner {
+    padding-top: 0.25em;
+    padding-bottom: 0.25em;
+    word-break: break-word;
+  }
+  div.voters {
+    float: left;
+    margin-top: 0px;
+    text-align: center;
+    width: 40px;
+  }
+  li div.details {
+    margin-left: 32px;
+    padding-top: 0.1em;
+  }
+  /* Cached-links menu (nested ul inside li) */
+  .caches ul {
+    position: absolute;
+    background: #fff;
+    border: 1px solid #ccc;
+  }
+</style>
+</head>
+<body>
+  <ol class="stories list ">
+    <li id="story_aaa" class="story ">
+      <div class="story_liner">
+        <div class="voters"><a href="#" class="upvoter">48</a></div>
+        <div class="details">
+          <span class="link"><a href="#">First story title</a></span>
+          <div class="byline">by alice</div>
+          <span class="caches"><ul><li><a href="#">cache 1</a></li></ul></span>
+        </div>
+      </div>
+    </li>
+    <li id="story_bbb" class="story ">
+      <div class="story_liner">
+        <div class="voters"><a href="#" class="upvoter">23</a></div>
+        <div class="details">
+          <span class="link"><a href="#">Second story title</a></span>
+          <div class="byline">by bob</div>
+          <span class="caches"><ul><li><a href="#">cache 2</a></li></ul></span>
+        </div>
+      </div>
+    </li>
+    <li id="story_ccc" class="story ">
+      <div class="story_liner">
+        <div class="voters"><a href="#" class="upvoter">7</a></div>
+        <div class="details">
+          <span class="link"><a href="#">Third story title</a></span>
+          <div class="byline">by carol</div>
+          <span class="caches"><ul><li><a href="#">cache 3</a></li></ul></span>
+        </div>
+      </div>
+    </li>
+    <li id="story_ddd" class="story ">
+      <div class="story_liner">
+        <div class="voters"><a href="#" class="upvoter">99</a></div>
+        <div class="details">
+          <span class="link"><a href="#">Fourth story title</a></span>
+          <div class="byline">by dave</div>
+          <span class="caches"><ul><li><a href="#">cache 4</a></li></ul></span>
+        </div>
+      </div>
+    </li>
+  </ol>
+</body>
+</html>

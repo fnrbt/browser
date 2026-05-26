@@ -224,6 +224,30 @@
       "notes": "Tags, story rows, sidebar. Modern but lightweight."
     },
     {
+      "id": 308,
+      "file": "308_inline_block_tags.html",
+      "title": "display:inline-block on span / div / details / section",
+      "notes": "Tests which tags honour display:inline-block in CSS class override. Span should work; the question is which others fail to flow inline."
+    },
+    {
+      "id": 307,
+      "file": "307_details_inline_block.html",
+      "title": "<details class=caches> with display:inline-block stays inline",
+      "notes": "Expected: 'before-text | caches | after-text' all on one line. If our renderer puts details on its own line, display:inline-block isn't winning over the UA display:block."
+    },
+    {
+      "id": 306,
+      "file": "306_lobsters_3stories.html",
+      "title": "Lobsters stories trimmed to 3 + inlined CSS",
+      "notes": "Standalone subset of lobste.rs: first 3 ol.stories li + the full application.css inlined. Isolates the 'huge vertical gap between stories' bug from network/JS."
+    },
+    {
+      "id": 305,
+      "file": "305_ol_list_multi.html",
+      "title": "Repro for lobste.rs: ol with nested-list-bearing li rows",
+      "notes": "Each li.story contains float:left voter + details with nested span.caches > ul > li (position:absolute). If only first li renders, this is the lobsters bug."
+    },
+    {
       "id": 304,
       "file": "304_float_text_align_center.html",
       "title": "text-align:center on float makes text invisible",

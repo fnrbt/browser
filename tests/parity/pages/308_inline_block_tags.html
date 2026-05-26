@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>308 various tags with display:inline-block in mid-text</title>
+<style>
+  body { margin: 0; padding: 24px; background: #fafafa; font-family: sans-serif; font-size: 14px; }
+  .row { padding: 4px; background: #ffffff; border-bottom: 1px solid #d0d4da; }
+  .pill {
+    display: inline-block;
+    padding: 1px 8px;
+    background: #ccddff;
+    border: 1px solid #88aacc;
+    border-radius: 8px;
+  }
+</style>
+</head>
+<body>
+  <div class="row">before | <span class="pill">SPAN pill</span> | after</div>
+  <div class="row">before | <div class="pill">DIV pill</div> | after</div>
+  <div class="row">before | <details class="pill"><summary>DETAILS</summary></details> | after</div>
+  <div class="row">before | <details style="display:inline-block;padding:1px 8px;background:#ccddff"><summary>DETAILS-inline-style</summary></details> | after</div>
+  <div class="row">before | <section class="pill">SECTION pill</section> | after</div>
+</body>
+</html>

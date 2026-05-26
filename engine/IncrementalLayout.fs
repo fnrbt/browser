@@ -987,6 +987,10 @@ let rec layoutIncremental
                 elif style.Float <> FloatNone then
                     // Floated elements use shrink-to-fit: measure children at intrinsic width
                     100000.0
+                elif (style.Display = InlineBlock || style.Display = InlineFlex) && style.Width.IsNone then
+                    // Inline-block / inline-flex without explicit width use shrink-to-fit
+                    // so they don't expand to fill the parent's content area.
+                    100000.0
                 else
                     ownWidth
 
