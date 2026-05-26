@@ -2693,12 +2693,7 @@ let run (argv: string array) =
                   "JS_BASELINE_V4_FAIL_UNSUPPORTED", "1"
                   "JS_RUNTEST_RESET_WORLD", "1" ] do
                 Environment.SetEnvironmentVariable(name, value)
-        let tierUpState =
-            if System.Environment.GetEnvironmentVariable("BL_ENABLE_TIERUP") = "1" then
-                sprintf "enabled threshold=%d" Js.Compile.BaselineJIT.tierUpThreshold
-            else
-                "disabled"
-        eprintfn "[baseline] Baseline JIT enabled (tier-up %s)" tierUpState
+        eprintfn "[baseline] Baseline compiler enabled"
     // Strip baseline flags from argv for subsequent parsing.
     let argv = argv |> Array.filter (fun a -> a <> "--baseline" && a <> "--baseline-v4")
 
