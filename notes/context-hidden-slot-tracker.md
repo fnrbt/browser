@@ -59,7 +59,7 @@ All context fields below should stay in `RuntimeContext` unless marked otherwise
 | `mapKeys`, `mapValues`, `setItems` | Map/Set backing arrays | Migrated. |
 | `weakMapKeys`, `weakMapValues`, `weakSetItems` | Current WeakMap/WeakSet compatibility backing arrays | Migrated. Long term replace with real weak ephemeron storage. |
 | `animationTimeline`, `keyframeEffectKeyframes`, `keyframeEffectTiming`, `animationTimelineAnimations`, `animationTargetAnimations` | Web Animations shim state | Migrated. Timeline and target animation lists are hidden per-object state; public `getAnimations()` returns copies. |
-| `shadowRoot`, `shadowHost`, `shadowMode` | Shadow DOM host/root links and mode | Migrated. JS-visible `Element.shadowRoot`, `ShadowRoot.host`, and `ShadowRoot.mode` are accessors over hidden slots; native DOM attachment crosses the host boundary as primitive handles through the ring buffer. |
+| `shadowRoot`, `shadowHost`, `shadowMode` | Shadow DOM host/root links and mode | Migrated. `Element.shadowRoot` reads hidden state; `ShadowRoot.host` and `ShadowRoot.mode` are also materialized as public DOM API own properties when a root is created so polyfilled `ShadowRoot.prototype` replacements keep working. Native DOM attachment crosses the host boundary as primitive handles through the ring buffer. |
 | `performanceStartMs` | `performance.timeOrigin`/`now()` start timestamp on the `performance` object | Migrated. |
 | `dateMs` | Date instance timestamp | Migrated. |
 | `promiseReactionQueue`, `promiseUnhandledQueue` | Per-world Promise queue roots on `globalThis` | Migrated. Acceptable as global hidden slots while queues are JS heap objects. |

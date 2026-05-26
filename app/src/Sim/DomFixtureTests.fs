@@ -1253,6 +1253,15 @@ surfaceOk(shadowRoot instanceof DocumentFragment && shadowRoot instanceof Shadow
 surfaceOk(shadowHost.shadowRoot === shadowRoot && shadowRoot.parentNode === null && shadowChild.parentNode === shadowRoot && shadowChild.getRootNode() === shadowRoot, 'shadow root links');
 surfaceOk(shadowRoot.childNodes.length === 1 && shadowRoot.children.length === 1 && shadowRoot.querySelector('#modern-shadow-child') === shadowChild && shadowHost.querySelector('#modern-shadow-child') === null, 'shadow root query boundary');
 surfaceOk(shadowChild.isConnected === true, 'shadow child connectivity');
+var nativeShadowRootCtor = ShadowRoot;
+function PolyShadowRoot() {}
+PolyShadowRoot.prototype = Object.create(DocumentFragment.prototype);
+window.ShadowRoot = PolyShadowRoot;
+var polyShadowHost = document.createElement('div');
+root.appendChild(polyShadowHost);
+var polyShadowRoot = polyShadowHost.attachShadow({mode: 'closed'});
+surfaceOk(polyShadowRoot instanceof ShadowRoot && polyShadowRoot.host === polyShadowHost && polyShadowRoot.mode === 'closed' && polyShadowHost.shadowRoot === null, 'shadow root survives constructor replacement');
+window.ShadowRoot = nativeShadowRootCtor;
 var parsedDoc = new DOMParser().parseFromString('<html><body><div id="parsed-one" data-p="ok">Parsed</div></body></html>', 'text/html');
 var parsedNode = parsedDoc.getElementById('parsed-one');
 var serializedParsed = new XMLSerializer().serializeToString(parsedNode);
