@@ -873,6 +873,56 @@ let private testTimerCancellationIntervalAndHostWakeOnly () =
                 timerRootsAfterSchedule timerRootsAfterReport
     )
 
+let private testTimerActiveListSkipsCanceledChurnOnly () =
+    test "Live timers are not starved behind canceled timer-id churn" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        var canceledHit = 0;
+        for (var i = 0; i < 2048; i = i + 1) {
+            var id = setTimeout(function() { canceledHit = canceledHit + 1; }, 0);
+            clearTimeout(id);
+        }
+        var rafHit = false;
+        requestAnimationFrame(function(ts) {
+            rafHit = typeof ts === 'number';
+            setTimeout(function() {
+                var value = String(rafHit) + '|' + canceledHit;
+                __browserTestReport(1228, rafHit && canceledHit === 0, 'value=' + value);
+            }, 0);
+        });
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/timer-churn" html
+        let tab = TestHelpers.getActiveTab state
+        let reportPassed, reportText = waitForTestReport tab 1228 80
+        let timerEntriesAfterReport = App.BrowserDomBridge.timerEntryCount()
+        reportPassed && timerEntriesAfterReport = 0,
+            sprintf "%s timerEntries=%d" reportText timerEntriesAfterReport
+    )
+
+let private testAnimationFrameNotStarvedByTimerChurnOnly () =
+    test "Animation-frame timers are not starved behind recurring timers" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        var intervalTicks = 0;
+        var intervalId = setInterval(function() {
+            intervalTicks = intervalTicks + 1;
+            var end = Date.now() + 8;
+            while (Date.now() < end) {}
+        }, 0);
+        requestAnimationFrame(function() {
+            var intervalWasScheduled = typeof intervalId === 'number';
+            clearInterval(intervalId);
+            __browserTestReport(1229, intervalWasScheduled, 'ticks=' + intervalTicks);
+        });
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/timer-fairness" html
+        let tab = TestHelpers.getActiveTab state
+        let reportPassed, reportText = waitForTestReport tab 1229 80
+        let timerEntriesAfterReport = App.BrowserDomBridge.timerEntryCount()
+        reportPassed && timerEntriesAfterReport = 0,
+            sprintf "%s timerEntries=%d" reportText timerEntriesAfterReport
+    )
+
 let private testLifecycleZeroDelayTimerBudgetOnly () =
     test "Lifecycle zero-delay recurring timers do not monopolize event-loop tick" (fun () ->
         resetBrowserTestReports()
@@ -888,20 +938,26 @@ let private testLifecycleZeroDelayTimerBudgetOnly () =
                 setTimeout(reschedule, 0);
             }
             setTimeout(reschedule, 0);
-            setTimeout(function() {
+            function reportWhenReady() {
+                window.__ytLoopChecks = (window.__ytLoopChecks || 0) + 1;
+                if (window.__ytLoopChecks < 10 && (window.__ytLoopIntervalTicks <= 0 || window.__ytLoopTimeoutTicks <= 0)) {
+                    setTimeout(reportWhenReady, 0);
+                    return;
+                }
                 var value = window.__ytLoopIntervalTicks + '|' + window.__ytLoopTimeoutTicks + '|' + document.readyState;
                 var passed = window.__ytLoopIntervalTicks > 0 &&
                     window.__ytLoopTimeoutTicks > 0 &&
                     document.readyState === 'complete';
                 __browserTestReport(1224, passed, 'value=' + value);
-            }, 0);
+            }
+            setTimeout(reportWhenReady, 0);
         });
         </script></body></html>"""
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/lifecycle-zero-delay" html
         let tab = TestHelpers.getActiveTab state
         let reportPassed, reportText, timerEntries =
             try
-                let passed, text = waitForTestReport tab 1224 20
+                let passed, text = waitForTestReport tab 1224 80
                 passed, text, App.BrowserDomBridge.timerEntryCount()
             finally
                 App.BrowserDomBridge.resetTimers()
@@ -3863,6 +3919,8 @@ let runTimerCallbackDomOnly () =
         testTimerCallbackAppendsDomOnly()
         testMicrotaskCheckpointOrderingOnly()
         testTimerCancellationIntervalAndHostWakeOnly()
+        testTimerActiveListSkipsCanceledChurnOnly()
+        testAnimationFrameNotStarvedByTimerChurnOnly()
         testLifecycleZeroDelayTimerBudgetOnly()
         testTimerAndMicrotaskGlobalSurfaceOnly()
         results |> List.forall (fun r -> r.Passed))

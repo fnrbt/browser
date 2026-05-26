@@ -364,6 +364,8 @@ type private PendingUtf8Buffer = {
 // anything about JS values.
 let private hostTimerLock = obj()
 let mutable private hostTimerDeadlines = System.Collections.Generic.Dictionary<int, int64>()
+let mutable private hostTimerKinds = System.Collections.Generic.Dictionary<int, int>()
+let mutable private hostTimerCursor = 0
 let mutable private browserTestReports = System.Collections.Generic.Dictionary<int, BrowserTestReport>()
 let mutable private pendingBrowserTestReports = System.Collections.Generic.Dictionary<int, System.Text.StringBuilder>()
 let mutable private testReportRuntimeBuiltinsRegistered = false
@@ -423,10 +425,14 @@ let private armManagedTimerWake () : unit =
     try managedTimerWake.Change(due, System.Threading.Timeout.Infinite) |> ignore
     with _ -> ()
 
-let private armHostTimerFromJit (timerId: int64) (deadlineMs: int64) : int64 =
+let private armHostTimerFromJit (timerId: int64) (deadlineMs: int64) (kind: int64) : int64 =
     if timerId > 0L then
         lock hostTimerLock (fun () ->
-            hostTimerDeadlines.[int timerId] <- deadlineMs)
+            let id = int timerId
+            hostTimerDeadlines.[id] <- deadlineMs
+            hostTimerKinds.[id] <- int kind)
+        if envFlag "JS_TRACE_BRIDGE_TIMER" then
+            eprintfn "[bridge-timer] arm id=%d deadline=%d kind=%d" timerId deadlineMs kind
         armManagedTimerWake()
         wakeHostWait()
         1L
@@ -436,12 +442,55 @@ let private armHostTimerFromJit (timerId: int64) (deadlineMs: int64) : int64 =
 let private clearHostTimerFromJit (timerId: int64) : int64 =
     if timerId > 0L then
         lock hostTimerLock (fun () ->
-            hostTimerDeadlines.Remove(int timerId) |> ignore)
+            let id = int timerId
+            hostTimerDeadlines.Remove(id) |> ignore
+            hostTimerKinds.Remove(id) |> ignore)
+        if envFlag "JS_TRACE_BRIDGE_TIMER" then
+            eprintfn "[bridge-timer] clear id=%d" timerId
         armManagedTimerWake()
         wakeHostWait()
         1L
     else
         0L
+
+let private takeDueHostTimerFromJit (preferredKind: int64) : int64 =
+    lock hostTimerLock (fun () ->
+        if hostTimerDeadlines.Count = 0 then
+            if envFlag "JS_TRACE_BRIDGE_TIMER" then
+                eprintfn "[bridge-timer] take preferred=%d selected=0 empty" preferredKind
+            0L
+        else
+            let now = hostNowMs()
+            let preferred = int preferredKind
+            let due =
+                hostTimerDeadlines
+                |> Seq.choose (fun kv ->
+                    let id = kv.Key
+                    if kv.Value > now then
+                        None
+                    elif preferred >= 0 &&
+                         (match hostTimerKinds.TryGetValue(id) with | true, kind -> kind | false, _ -> 0) <> preferred then
+                        None
+                    else
+                        Some id)
+                |> Seq.toArray
+            if due.Length = 0 then
+                if envFlag "JS_TRACE_BRIDGE_TIMER" then
+                    eprintfn "[bridge-timer] take preferred=%d selected=0 due=0 timers=%d" preferredKind hostTimerDeadlines.Count
+                0L
+            else
+                let afterCursor =
+                    due
+                    |> Array.filter (fun id -> id > hostTimerCursor)
+                let selected =
+                    if afterCursor.Length > 0 then
+                        afterCursor |> Array.min
+                    else
+                        due |> Array.min
+                hostTimerCursor <- selected
+                if envFlag "JS_TRACE_BRIDGE_TIMER" then
+                    eprintfn "[bridge-timer] take preferred=%d selected=%d due=%d cursor=%d" preferredKind selected due.Length hostTimerCursor
+                int64 selected)
 
 let private releaseFetchResultBuffer (result: FetchResult) : unit =
     if result.BodyChainId > 0 then
@@ -991,6 +1040,8 @@ type BridgeTabState = {
     CanvasByCtxBits: System.Collections.Generic.Dictionary<int64, CanvasState>
     CanvasFBsByNodeId: System.Collections.Generic.Dictionary<int, R.Framebuffer>
     HostTimerDeadlines: System.Collections.Generic.Dictionary<int, int64>
+    HostTimerKinds: System.Collections.Generic.Dictionary<int, int>
+    HostTimerCursor: int
     FetchTasks: System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<FetchResult>>
     CompletedFetches: System.Collections.Generic.Queue<FetchResult>
     AnnouncedFetchResponses: System.Collections.Generic.HashSet<int>
@@ -1006,6 +1057,8 @@ let saveBridgeState () : BridgeTabState = {
     CanvasByCtxBits = canvasByCtxBits
     CanvasFBsByNodeId = canvasFBsByNodeId
     HostTimerDeadlines = lock hostTimerLock (fun () -> System.Collections.Generic.Dictionary<int, int64>(hostTimerDeadlines))
+    HostTimerKinds = lock hostTimerLock (fun () -> System.Collections.Generic.Dictionary<int, int>(hostTimerKinds))
+    HostTimerCursor = lock hostTimerLock (fun () -> hostTimerCursor)
     FetchTasks = fetchTasks
     CompletedFetches = completedFetches
     AnnouncedFetchResponses = announcedFetchResponses
@@ -1020,7 +1073,10 @@ let saveBridgeState () : BridgeTabState = {
 let restoreBridgeState (s: BridgeTabState) =
     canvasByCtxBits <- s.CanvasByCtxBits
     canvasFBsByNodeId <- s.CanvasFBsByNodeId
-    lock hostTimerLock (fun () -> hostTimerDeadlines <- s.HostTimerDeadlines)
+    lock hostTimerLock (fun () ->
+        hostTimerDeadlines <- s.HostTimerDeadlines
+        hostTimerKinds <- s.HostTimerKinds
+        hostTimerCursor <- s.HostTimerCursor)
     armManagedTimerWake()
     fetchTasks <- s.FetchTasks
     completedFetches <- s.CompletedFetches
@@ -1038,6 +1094,8 @@ let freshBridgeState () : BridgeTabState = {
     CanvasByCtxBits = System.Collections.Generic.Dictionary<int64, CanvasState>()
     CanvasFBsByNodeId = System.Collections.Generic.Dictionary<int, R.Framebuffer>()
     HostTimerDeadlines = System.Collections.Generic.Dictionary<int, int64>()
+    HostTimerKinds = System.Collections.Generic.Dictionary<int, int>()
+    HostTimerCursor = 0
     FetchTasks = System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<FetchResult>>()
     CompletedFetches = System.Collections.Generic.Queue<FetchResult>()
     AnnouncedFetchResponses = System.Collections.Generic.HashSet<int>()
@@ -1220,12 +1278,15 @@ let private registerEventLoopPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : u
         (Js.Compile.Compile.DomUnaryDelegate(fun ms ->
             waitHostOrTimeout ms
             0L))
-    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_host_timer_arm"
-        (Js.Compile.Compile.DomBinaryDelegate(fun timerId deadlineMs ->
-            armHostTimerFromJit timerId deadlineMs))
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin3 jit "browser_host_timer_arm"
+        (Js.Compile.Compile.DomTernaryDelegate(fun timerId deadlineMs kind ->
+            armHostTimerFromJit timerId deadlineMs kind))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_host_timer_clear"
         (Js.Compile.Compile.DomUnaryDelegate(fun timerId ->
             clearHostTimerFromJit timerId))
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_host_timer_take_due"
+        (Js.Compile.Compile.DomUnaryDelegate(fun preferredKind ->
+            takeDueHostTimerFromJit preferredKind))
 
 let private installEventLoopQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) : unit =
     installTimerQuoteLangRuntimeGlobals jit
@@ -1324,7 +1385,10 @@ let checkCompletedFetches () : bool =
 let hasPendingFetches () = fetchTasks.Count > 0 || completedFetches.Count > 0
 
 let resetTimers () =
-    lock hostTimerLock (fun () -> hostTimerDeadlines.Clear())
+    lock hostTimerLock (fun () ->
+        hostTimerDeadlines.Clear()
+        hostTimerKinds.Clear()
+        hostTimerCursor <- 0)
     armManagedTimerWake()
     wakeHostWait()
 
