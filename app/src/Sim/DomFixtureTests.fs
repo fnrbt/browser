@@ -1241,6 +1241,18 @@ var templateClone = document.importNode(template.content, true);
 templateClone.firstChild.id = 'modern-template-clone';
 root.appendChild(templateClone);
 surfaceOk(root.querySelector('#modern-template-clone').textContent === 'Template', 'template content clone');
+var shadowHost = document.createElement('div');
+shadowHost.setAttribute('id', 'modern-shadow-host');
+root.appendChild(shadowHost);
+var shadowRoot = shadowHost.attachShadow({mode: 'open'});
+var shadowChild = document.createElement('span');
+shadowChild.setAttribute('id', 'modern-shadow-child');
+shadowChild.textContent = 'Shadow';
+shadowRoot.appendChild(shadowChild);
+surfaceOk(shadowRoot instanceof DocumentFragment && shadowRoot instanceof ShadowRoot && shadowRoot.host === shadowHost && shadowRoot.mode === 'open', 'shadow root prototype and host');
+surfaceOk(shadowHost.shadowRoot === shadowRoot && shadowRoot.parentNode === null && shadowChild.parentNode === shadowRoot && shadowChild.getRootNode() === shadowRoot, 'shadow root links');
+surfaceOk(shadowRoot.childNodes.length === 1 && shadowRoot.children.length === 1 && shadowRoot.querySelector('#modern-shadow-child') === shadowChild && shadowHost.querySelector('#modern-shadow-child') === null, 'shadow root query boundary');
+surfaceOk(shadowChild.isConnected === true, 'shadow child connectivity');
 var parsedDoc = new DOMParser().parseFromString('<html><body><div id="parsed-one" data-p="ok">Parsed</div></body></html>', 'text/html');
 var parsedNode = parsedDoc.getElementById('parsed-one');
 var serializedParsed = new XMLSerializer().serializeToString(parsedNode);
@@ -1415,6 +1427,8 @@ body { margin: 0; background: white; font-size: 12px; }
           query "#modern-adjacent.query-target"
           |> withCount 1
           |> withText "Adjacent"
+          query "#modern-shadow-host" |> withCount 1 |> withTag "div"
+          query "#modern-shadow-child" |> withCount 0
           query ".query-target" |> withCount 5
           query "#fixture-root > .query-target, #fixture-root .frag" |> withCount 4
           query "#fixture-root"

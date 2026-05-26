@@ -66,6 +66,9 @@ let rec clearFlags (node: DomNode) =
     for child in node.children do
         if child.dirty || child.subtreeDirty then
             clearFlags child
+    match node.shadowRoot with
+    | Some shadowRoot when shadowRoot.dirty || shadowRoot.subtreeDirty -> clearFlags shadowRoot
+    | _ -> ()
 
 // --- Node creation ---
 

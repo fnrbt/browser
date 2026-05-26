@@ -59,6 +59,7 @@ All context fields below should stay in `RuntimeContext` unless marked otherwise
 | `mapKeys`, `mapValues`, `setItems` | Map/Set backing arrays | Migrated. |
 | `weakMapKeys`, `weakMapValues`, `weakSetItems` | Current WeakMap/WeakSet compatibility backing arrays | Migrated. Long term replace with real weak ephemeron storage. |
 | `animationTimeline`, `keyframeEffectKeyframes`, `keyframeEffectTiming`, `animationTimelineAnimations`, `animationTargetAnimations` | Web Animations shim state | Migrated. Timeline and target animation lists are hidden per-object state; public `getAnimations()` returns copies. |
+| `shadowRoot`, `shadowHost`, `shadowMode` | Shadow DOM host/root links and mode | Migrated. JS-visible `Element.shadowRoot`, `ShadowRoot.host`, and `ShadowRoot.mode` are accessors over hidden slots; native DOM attachment crosses the host boundary as primitive handles through the ring buffer. |
 | `performanceStartMs` | `performance.timeOrigin`/`now()` start timestamp on the `performance` object | Migrated. |
 | `dateMs` | Date instance timestamp | Migrated. |
 | `promiseReactionQueue`, `promiseUnhandledQueue` | Per-world Promise queue roots on `globalThis` | Migrated. Acceptable as global hidden slots while queues are JS heap objects. |
@@ -113,6 +114,7 @@ These names are tracked because they were or still are JS-visible internal-looki
 | `__qlMutationObserverCallback`, `__qlMutationObserverRecords`, `__qlMutationObserverTargets`, `__qlIntersectionObserverCallback`, `__qlIntersectionObserverTargets` | Migrated to observer hidden slots; mutation batches should use ring/message buffers when crossing host boundary. |
 | `__qlCustomElementUpgraded`, `__qlCustomElementFlushCallback`, `__CE_state` | Migrated to custom-element hidden slots. Regression tests verify `__CE_state` is not visible runtime state. |
 | `__qlTemplateContent`, `__qlNamespaceURI`, `__qlLocationHref` | Migrated to DOM wrapper hidden slots. |
+| Shadow DOM host/root/mode backing | Migrated to numeric hidden slots. No JS-visible internal-name backing properties should be introduced for `attachShadow`, `shadowRoot`, `host`, or `mode`. |
 | `__qlClassListOwner`, `__qlDatasetOwner`, `__qlStyleOwner`, `__qlComputedStyle` | Migrated to wrapper owner/style hidden slots. |
 | `__qlCanvasContext2d`, `__qlCanvasCtx`, `__qlFillStyle`, `__qlStrokeStyle`, `__qlLineWidth`, `__qlGlobalAlpha`, `__qlFont` | Migrated to canvas context/style hidden slots; public API remains `fillStyle`, `strokeStyle`, etc. |
 | `__qlMediaSource`, `__qlMediaSourceOwner` | Migrated to MediaSource/SourceBuffer hidden slots. |

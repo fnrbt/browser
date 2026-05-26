@@ -1874,6 +1874,14 @@ let private modernDomCreateDocumentFragment () =
         traceModernDom (sprintf "createDocumentFragment handle=%d" handle)
         handle)
 
+let private modernDomCreateShadowRoot (modeChainId: int) =
+    let mode = takeUtf8ChainString modeChainId
+    withModernDomContext 0 (fun ctx ->
+        let node = Browser.MutableDomService.createElement ctx.Handles.Factory "#shadow-root" [ ("mode", mode) ]
+        let handle = ctx.Handles.Allocate node
+        traceModernDom (sprintf "createShadowRoot mode=%s handle=%d" mode handle)
+        handle)
+
 let private modernDomGetElementById (idChainId: int) =
     let id = takeUtf8ChainString idChainId
     withModernDomContext 0 (fun ctx ->
@@ -2123,9 +2131,7 @@ let private modernDomHasClassName (nodeHandle: int) (className: string) =
 
 let private modernDomClassMutation (nodeHandle: int) (classChainId: int) (msgType: uint16) =
     withModernDomContextAndOwnedChains 0 [ classChainId ] (fun ctx ->
-        let payload = Array.zeroCreate<byte> 8
-        System.BitConverter.GetBytes(nodeHandle).CopyTo(payload, 0)
-        System.BitConverter.GetBytes(classChainId).CopyTo(payload, 4)
+        let payload = Browser.NativeBridge.buildInt32PairPayload nodeHandle classChainId
         emitModernDomMutationWithOwnedChains ctx msgType payload [ classChainId ])
 
 let private modernDomAddClass (nodeHandle: int) (classChainId: int) =
@@ -2248,9 +2254,7 @@ let private drainQueuedDynamicScripts (region: Browser.SharedMemory.SharedRegion
 let private modernDomAppendChild (parentHandle: int) (childHandle: int) =
     withModernDomContext 0 (fun ctx ->
         traceModernDom (sprintf "append parent=%d child=%d" parentHandle childHandle)
-        let payload = Array.zeroCreate<byte> 8
-        System.BitConverter.GetBytes(parentHandle).CopyTo(payload, 0)
-        System.BitConverter.GetBytes(childHandle).CopyTo(payload, 4)
+        let payload = Browser.NativeBridge.buildInt32PairPayload parentHandle childHandle
         let result = emitModernDomMutation ctx Browser.NativeBridge.MsgType.AppendChild payload
         if result <> 0 then
             queueDynamicScript ctx childHandle
@@ -2259,18 +2263,13 @@ let private modernDomAppendChild (parentHandle: int) (childHandle: int) =
 let private modernDomRemoveChild (parentHandle: int) (childHandle: int) =
     withModernDomContext 0 (fun ctx ->
         traceModernDom (sprintf "remove parent=%d child=%d" parentHandle childHandle)
-        let payload = Array.zeroCreate<byte> 8
-        System.BitConverter.GetBytes(parentHandle).CopyTo(payload, 0)
-        System.BitConverter.GetBytes(childHandle).CopyTo(payload, 4)
+        let payload = Browser.NativeBridge.buildInt32PairPayload parentHandle childHandle
         emitModernDomMutation ctx Browser.NativeBridge.MsgType.RemoveChild payload)
 
 let private modernDomInsertBefore (parentHandle: int) (newChildHandle: int) (refChildHandle: int) =
     withModernDomContext 0 (fun ctx ->
         traceModernDom (sprintf "insertBefore parent=%d new=%d ref=%d" parentHandle newChildHandle refChildHandle)
-        let payload = Array.zeroCreate<byte> 12
-        System.BitConverter.GetBytes(parentHandle).CopyTo(payload, 0)
-        System.BitConverter.GetBytes(newChildHandle).CopyTo(payload, 4)
-        System.BitConverter.GetBytes(refChildHandle).CopyTo(payload, 8)
+        let payload = Browser.NativeBridge.buildInt32TriplePayload parentHandle newChildHandle refChildHandle
         let result = emitModernDomMutation ctx Browser.NativeBridge.MsgType.InsertBefore payload
         if result <> 0 then
             queueDynamicScript ctx newChildHandle
@@ -2279,14 +2278,17 @@ let private modernDomInsertBefore (parentHandle: int) (newChildHandle: int) (ref
 let private modernDomReplaceChild (parentHandle: int) (newChildHandle: int) (oldChildHandle: int) =
     withModernDomContext 0 (fun ctx ->
         traceModernDom (sprintf "replaceChild parent=%d new=%d old=%d" parentHandle newChildHandle oldChildHandle)
-        let payload = Array.zeroCreate<byte> 12
-        System.BitConverter.GetBytes(parentHandle).CopyTo(payload, 0)
-        System.BitConverter.GetBytes(newChildHandle).CopyTo(payload, 4)
-        System.BitConverter.GetBytes(oldChildHandle).CopyTo(payload, 8)
+        let payload = Browser.NativeBridge.buildInt32TriplePayload parentHandle newChildHandle oldChildHandle
         let result = emitModernDomMutation ctx Browser.NativeBridge.MsgType.ReplaceChild payload
         if result <> 0 then
             queueDynamicScript ctx newChildHandle
         result)
+
+let private modernDomAttachShadowRoot (hostHandle: int) (shadowRootHandle: int) =
+    withModernDomContext 0 (fun ctx ->
+        traceModernDom (sprintf "attachShadowRoot host=%d shadowRoot=%d" hostHandle shadowRootHandle)
+        let payload = Browser.NativeBridge.buildInt32PairPayload hostHandle shadowRootHandle
+        emitModernDomMutation ctx Browser.NativeBridge.MsgType.AttachShadowRoot payload)
 
 let private modernDomCloneNode (nodeHandle: int) (deep: int) =
     withModernDomContext 0 (fun ctx ->
@@ -2328,7 +2330,7 @@ let private modernDomPreviousSibling (handle: int) =
 let private modernDomNodeType (handle: int) =
     withModernDomContext 0 (fun ctx ->
         match ctx.Handles.TryGetNode handle with
-        | Some { kind = Browser.MutableDom.ElementNode (tag, _, _, _) } when tag = "#fragment" ->
+        | Some { kind = Browser.MutableDom.ElementNode (tag, _, _, _) } when tag = "#fragment" || tag = "#shadow-root" ->
             traceModernDom (sprintf "nodeType handle=%d type=11" handle)
             11
         | Some { kind = Browser.MutableDom.ElementNode (tag, _, _, _) } ->
@@ -2379,40 +2381,28 @@ let private modernDomSetAttribute (nodeHandle: int) (nameChainId: int) (valueCha
                     activeStmtIdx
                     activeStmtKind
             | _ -> ()
-        let payload = Array.zeroCreate<byte> 12
-        System.BitConverter.GetBytes(nodeHandle).CopyTo(payload, 0)
-        System.BitConverter.GetBytes(nameChainId).CopyTo(payload, 4)
-        System.BitConverter.GetBytes(valueChainId).CopyTo(payload, 8)
+        let payload = Browser.NativeBridge.buildInt32TriplePayload nodeHandle nameChainId valueChainId
         emitModernDomMutationWithOwnedChains ctx Browser.NativeBridge.MsgType.SetAttribute payload [ nameChainId; valueChainId ])
 
 let private modernDomRemoveAttribute (nodeHandle: int) (nameChainId: int) =
     withModernDomContextAndOwnedChains 0 [ nameChainId ] (fun ctx ->
         traceModernDom (sprintf "removeAttribute node=%d nameChain=%d" nodeHandle nameChainId)
-        let payload = Array.zeroCreate<byte> 8
-        System.BitConverter.GetBytes(nodeHandle).CopyTo(payload, 0)
-        System.BitConverter.GetBytes(nameChainId).CopyTo(payload, 4)
+        let payload = Browser.NativeBridge.buildInt32PairPayload nodeHandle nameChainId
         emitModernDomMutationWithOwnedChains ctx Browser.NativeBridge.MsgType.RemoveAttribute payload [ nameChainId ])
 
 let private modernDomSetTextContent (nodeHandle: int) (textChainId: int) =
     withModernDomContextAndOwnedChains 0 [ textChainId ] (fun ctx ->
-        let payload = Array.zeroCreate<byte> 8
-        System.BitConverter.GetBytes(nodeHandle).CopyTo(payload, 0)
-        System.BitConverter.GetBytes(textChainId).CopyTo(payload, 4)
+        let payload = Browser.NativeBridge.buildInt32PairPayload nodeHandle textChainId
         emitModernDomMutationWithOwnedChains ctx Browser.NativeBridge.MsgType.SetTextContent payload [ textChainId ])
 
 let private modernDomSetInnerHtml (nodeHandle: int) (htmlChainId: int) =
     withModernDomContextAndOwnedChains 0 [ htmlChainId ] (fun ctx ->
-        let payload = Array.zeroCreate<byte> 8
-        System.BitConverter.GetBytes(nodeHandle).CopyTo(payload, 0)
-        System.BitConverter.GetBytes(htmlChainId).CopyTo(payload, 4)
+        let payload = Browser.NativeBridge.buildInt32PairPayload nodeHandle htmlChainId
         emitModernDomMutationWithOwnedChains ctx Browser.NativeBridge.MsgType.SetInnerHTML payload [ htmlChainId ])
 
 let private modernDomInsertAdjacentHtml (nodeHandle: int) (positionChainId: int) (htmlChainId: int) =
     withModernDomContextAndOwnedChains 0 [ positionChainId; htmlChainId ] (fun ctx ->
-        let payload = Array.zeroCreate<byte> 12
-        System.BitConverter.GetBytes(nodeHandle).CopyTo(payload, 0)
-        System.BitConverter.GetBytes(positionChainId).CopyTo(payload, 4)
-        System.BitConverter.GetBytes(htmlChainId).CopyTo(payload, 8)
+        let payload = Browser.NativeBridge.buildInt32TriplePayload nodeHandle positionChainId htmlChainId
         emitModernDomMutationWithOwnedChains ctx Browser.NativeBridge.MsgType.InsertAdjacentHTML payload [ positionChainId; htmlChainId ])
 
 let private modernDomParseHtml (htmlChainId: int) =
@@ -2429,10 +2419,7 @@ let private modernDomParseHtml (htmlChainId: int) =
 let private modernDomSetStyle (nodeHandle: int) (nameChainId: int) (valueChainId: int) =
     withModernDomContextAndOwnedChains 0 [ nameChainId; valueChainId ] (fun ctx ->
         traceModernDom (sprintf "setStyle node=%d nameChain=%d valueChain=%d" nodeHandle nameChainId valueChainId)
-        let payload = Array.zeroCreate<byte> 12
-        System.BitConverter.GetBytes(nodeHandle).CopyTo(payload, 0)
-        System.BitConverter.GetBytes(nameChainId).CopyTo(payload, 4)
-        System.BitConverter.GetBytes(valueChainId).CopyTo(payload, 8)
+        let payload = Browser.NativeBridge.buildInt32TriplePayload nodeHandle nameChainId valueChainId
         emitModernDomMutationWithOwnedChains ctx Browser.NativeBridge.MsgType.SetStyle payload [ nameChainId; valueChainId ])
 
 let private canvasDimensionAttr (node: Browser.MutableDom.DomNode) (name: string) (fallback: int) =
@@ -2680,6 +2667,8 @@ let private registerModernDomPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) =
         (Js.Compile.Compile.DomUnaryDelegate(fun textChain -> int64 (modernDomCreateComment (int textChain))))
     Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_dom_create_document_fragment"
         (Js.Compile.Compile.DomNullaryDelegate(fun () -> int64 (modernDomCreateDocumentFragment())))
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_dom_create_shadow_root"
+        (Js.Compile.Compile.DomUnaryDelegate(fun modeChain -> int64 (modernDomCreateShadowRoot (int modeChain))))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_dom_get_element_by_id"
         (Js.Compile.Compile.DomUnaryDelegate(fun idChain -> int64 (modernDomGetElementById (int idChain))))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_dom_query_selector"
@@ -2742,6 +2731,8 @@ let private registerModernDomPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) =
         (Js.Compile.Compile.DomTernaryDelegate(fun parent newChild refChild -> int64 (modernDomInsertBefore (int parent) (int newChild) (int refChild))))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin3 jit "browser_dom_replace_child"
         (Js.Compile.Compile.DomTernaryDelegate(fun parent newChild oldChild -> int64 (modernDomReplaceChild (int parent) (int newChild) (int oldChild))))
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_dom_attach_shadow_root"
+        (Js.Compile.Compile.DomBinaryDelegate(fun host shadowRoot -> int64 (modernDomAttachShadowRoot (int host) (int shadowRoot))))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_dom_clone_node"
         (Js.Compile.Compile.DomBinaryDelegate(fun node deep -> int64 (modernDomCloneNode (int node) (int deep))))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_dom_contains"

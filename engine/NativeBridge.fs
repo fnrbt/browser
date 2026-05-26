@@ -68,6 +68,8 @@ module MsgType =
     [<Literal>]
     let RemoveStylesheet = 0x23us
     [<Literal>]
+    let AttachShadowRoot = 0x24us
+    [<Literal>]
     let SetTimeout = 0x30us
     [<Literal>]
     let SetInterval = 0x31us
@@ -327,6 +329,37 @@ let readString (data: byte[]) (offset: int) : string * int =
 let private readPayloadInt32 (data: byte[]) (offset: int) : int =
     MemoryMarshal.Read<int>(ReadOnlySpan(data, offset, 4))
 
+[<Struct; StructLayout(LayoutKind.Sequential, Pack = 1)>]
+type Int32PairPayload =
+    val First: int
+    val Second: int
+    new(first, second) = { First = first; Second = second }
+
+[<Struct; StructLayout(LayoutKind.Sequential, Pack = 1)>]
+type Int32TriplePayload =
+    val First: int
+    val Second: int
+    val Third: int
+    new(first, second, third) = { First = first; Second = second; Third = third }
+
+let buildInt32PairPayload (first: int) (second: int) : byte[] =
+    let mutable payload = Int32PairPayload(first, second)
+    let bytes = Array.zeroCreate<byte> (Marshal.SizeOf<Int32PairPayload>())
+    MemoryMarshal.Write(Span<byte>(bytes), &payload)
+    bytes
+
+let buildInt32TriplePayload (first: int) (second: int) (third: int) : byte[] =
+    let mutable payload = Int32TriplePayload(first, second, third)
+    let bytes = Array.zeroCreate<byte> (Marshal.SizeOf<Int32TriplePayload>())
+    MemoryMarshal.Write(Span<byte>(bytes), &payload)
+    bytes
+
+let private readInt32PairPayload (data: byte[]) =
+    MemoryMarshal.Read<Int32PairPayload>(ReadOnlySpan<byte>(data))
+
+let private readInt32TriplePayload (data: byte[]) =
+    MemoryMarshal.Read<Int32TriplePayload>(ReadOnlySpan<byte>(data))
+
 let private takeUtf8Chain (chainId: int) : string =
     if chainId <= 0 then
         ""
@@ -491,35 +524,29 @@ let processMessage
 
     | MsgType.AppendChild ->
         // Payload: [parentHandle:i32][childHandle:i32]
-        let parentHandle = MemoryMarshal.Read<int>(ReadOnlySpan(payload, 0, 4))
-        let childHandle = MemoryMarshal.Read<int>(ReadOnlySpan(payload, 4, 4))
-        match handles.TryGetNode(parentHandle), handles.TryGetNode(childHandle) with
+        let data = readInt32PairPayload payload
+        match handles.TryGetNode(data.First), handles.TryGetNode(data.Second) with
         | Some parent, Some child -> MutableDom.appendChild parent child
         | _ -> ()
 
     | MsgType.RemoveChild ->
         // Payload: [parentHandle:i32][childHandle:i32]
-        let parentHandle = MemoryMarshal.Read<int>(ReadOnlySpan(payload, 0, 4))
-        let childHandle = MemoryMarshal.Read<int>(ReadOnlySpan(payload, 4, 4))
-        match handles.TryGetNode(parentHandle), handles.TryGetNode(childHandle) with
+        let data = readInt32PairPayload payload
+        match handles.TryGetNode(data.First), handles.TryGetNode(data.Second) with
         | Some parent, Some child -> MutableDom.removeChild parent child
         | _ -> ()
 
     | MsgType.InsertBefore ->
         // Payload: [parent:i32][newChild:i32][refChild:i32]
-        let parentH = MemoryMarshal.Read<int>(ReadOnlySpan(payload, 0, 4))
-        let newH = MemoryMarshal.Read<int>(ReadOnlySpan(payload, 4, 4))
-        let refH = MemoryMarshal.Read<int>(ReadOnlySpan(payload, 8, 4))
-        match handles.TryGetNode(parentH), handles.TryGetNode(newH), handles.TryGetNode(refH) with
+        let data = readInt32TriplePayload payload
+        match handles.TryGetNode(data.First), handles.TryGetNode(data.Second), handles.TryGetNode(data.Third) with
         | Some p, Some n, Some r -> MutableDom.insertBefore p n r
         | _ -> ()
 
     | MsgType.ReplaceChild ->
         // Payload: [parent:i32][newChild:i32][oldChild:i32]
-        let parentH = MemoryMarshal.Read<int>(ReadOnlySpan(payload, 0, 4))
-        let newH = MemoryMarshal.Read<int>(ReadOnlySpan(payload, 4, 4))
-        let oldH = MemoryMarshal.Read<int>(ReadOnlySpan(payload, 8, 4))
-        match handles.TryGetNode(parentH), handles.TryGetNode(newH), handles.TryGetNode(oldH) with
+        let data = readInt32TriplePayload payload
+        match handles.TryGetNode(data.First), handles.TryGetNode(data.Second), handles.TryGetNode(data.Third) with
         | Some p, Some n, Some o ->
             MutableDom.replaceChild p n o
             // Don't invalidate oldH — JS may re-insert it (same as removeChild).
@@ -541,8 +568,9 @@ let processMessage
 
     | MsgType.SetInnerHTML ->
         // Payload: [node:i32][htmlChain:i32]
-        let nodeHandle = readPayloadInt32 payload 0
-        let html = takeUtf8Chain (readPayloadInt32 payload 4)
+        let data = readInt32PairPayload payload
+        let nodeHandle = data.First
+        let html = takeUtf8Chain data.Second
         match handles.TryGetNode(nodeHandle) with
         | Some node ->
             // Invalidate old subtree handles
@@ -568,9 +596,10 @@ let processMessage
 
     | MsgType.InsertAdjacentHTML ->
         // Payload: [node:i32][positionChain:i32][htmlChain:i32]
-        let nodeHandle = readPayloadInt32 payload 0
-        let position = takeUtf8Chain (readPayloadInt32 payload 4)
-        let html = takeUtf8Chain (readPayloadInt32 payload 8)
+        let data = readInt32TriplePayload payload
+        let nodeHandle = data.First
+        let position = takeUtf8Chain data.Second
+        let html = takeUtf8Chain data.Third
         match handles.TryGetNode(nodeHandle) with
         | Some node ->
             let newNodes =
@@ -613,25 +642,28 @@ let processMessage
 
     | MsgType.SetAttribute ->
         // Payload: [nodeHandle:i32][keyChain:i32][valueChain:i32]
-        let nodeHandle = readPayloadInt32 payload 0
-        let key = takeUtf8Chain (readPayloadInt32 payload 4)
-        let value = takeUtf8Chain (readPayloadInt32 payload 8)
+        let data = readInt32TriplePayload payload
+        let nodeHandle = data.First
+        let key = takeUtf8Chain data.Second
+        let value = takeUtf8Chain data.Third
         match handles.TryGetNode(nodeHandle) with
         | Some node -> MutableDom.setAttribute node key value
         | None -> ()
 
     | MsgType.RemoveAttribute ->
         // Payload: [nodeHandle:i32][keyChain:i32]
-        let nodeHandle = readPayloadInt32 payload 0
-        let key = takeUtf8Chain (readPayloadInt32 payload 4)
+        let data = readInt32PairPayload payload
+        let nodeHandle = data.First
+        let key = takeUtf8Chain data.Second
         match handles.TryGetNode(nodeHandle) with
         | Some node -> MutableDom.removeAttribute node key
         | None -> ()
 
     | MsgType.SetTextContent ->
         // Payload: [nodeHandle:i32][textChain:i32]
-        let nodeHandle = readPayloadInt32 payload 0
-        let text = takeUtf8Chain (readPayloadInt32 payload 4)
+        let data = readInt32PairPayload payload
+        let nodeHandle = data.First
+        let text = takeUtf8Chain data.Second
         match handles.TryGetNode(nodeHandle) with
         | Some node ->
             match node.kind with
@@ -656,9 +688,10 @@ let processMessage
 
     | MsgType.SetStyle ->
         // Payload: [nodeHandle:i32][propertyChain:i32][valueChain:i32]
-        let nodeHandle = readPayloadInt32 payload 0
-        let prop = takeUtf8Chain (readPayloadInt32 payload 4)
-        let value = takeUtf8Chain (readPayloadInt32 payload 8)
+        let data = readInt32TriplePayload payload
+        let nodeHandle = data.First
+        let prop = takeUtf8Chain data.Second
+        let value = takeUtf8Chain data.Third
         match handles.TryGetNode(nodeHandle) with
         | Some node -> MutableDom.setStyle node prop value
         | None -> ()
@@ -683,24 +716,27 @@ let processMessage
 
     | MsgType.AddClass ->
         // Payload: [handle:i32][classNameChain:i32]
-        let handle = readPayloadInt32 payload 0
-        let className = takeUtf8Chain (readPayloadInt32 payload 4)
+        let data = readInt32PairPayload payload
+        let handle = data.First
+        let className = takeUtf8Chain data.Second
         match handles.TryGetNode(handle) with
         | Some node -> MutableDom.addClass node className
         | None -> ()
 
     | MsgType.RemoveClass ->
         // Payload: [handle:i32][classNameChain:i32]
-        let handle = readPayloadInt32 payload 0
-        let className = takeUtf8Chain (readPayloadInt32 payload 4)
+        let data = readInt32PairPayload payload
+        let handle = data.First
+        let className = takeUtf8Chain data.Second
         match handles.TryGetNode(handle) with
         | Some node -> MutableDom.removeClass node className
         | None -> ()
 
     | MsgType.ToggleClass ->
         // Payload: [handle:i32][classNameChain:i32]
-        let handle = readPayloadInt32 payload 0
-        let className = takeUtf8Chain (readPayloadInt32 payload 4)
+        let data = readInt32PairPayload payload
+        let handle = data.First
+        let className = takeUtf8Chain data.Second
         match handles.TryGetNode(handle) with
         | Some node -> MutableDom.toggleClass node className |> ignore
         | None -> ()
@@ -720,6 +756,20 @@ let processMessage
         // Payload: (none — just allocates a fragment node)
         let node = MutableDom.createElement handles.Factory "#fragment" []
         handles.Allocate(node) |> ignore
+
+    | MsgType.AttachShadowRoot ->
+        // Payload: [hostHandle:i32][shadowRootHandle:i32]
+        let data = readInt32PairPayload payload
+        match handles.TryGetNode(data.First), handles.TryGetNode(data.Second) with
+        | Some host, Some shadowRoot ->
+            match host.shadowRoot with
+            | Some oldRoot when oldRoot.id <> shadowRoot.id -> oldRoot.parent <- None
+            | _ -> ()
+            shadowRoot.parent <- Some host
+            host.shadowRoot <- Some shadowRoot
+            MutableDom.markDirty host
+            MutableDom.markDirty shadowRoot
+        | _ -> ()
 
     | _ ->
         // Unknown message type - ignore
