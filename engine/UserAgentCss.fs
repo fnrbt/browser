@@ -9,7 +9,7 @@ html { display: block; }
 body {
     display: block;
     margin: 8px;
-    font-family: sans-serif;
+    font-family: "Times New Roman", Times, serif;
     font-size: 16px;
     color: black;
     background: white;
