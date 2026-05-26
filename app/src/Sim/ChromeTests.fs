@@ -2070,6 +2070,9 @@ let private testWebAnimationsNativeSurfaceOnly () =
           var initialTimelineList = timeline.getAnimations();
           var initialTargetList = target.getAnimations();
           var initialDocumentList = document.getAnimations();
+          var constructedTimeline = new DocumentTimeline();
+          var baseEffect = new AnimationEffect();
+          baseEffect.updateTiming({ duration: 44 });
           var initialDocumentListLen = initialDocumentList.length;
           initialDocumentList.push('spoof');
           var documentListCopyLen = document.getAnimations().length;
@@ -2142,6 +2145,7 @@ let private testWebAnimationsNativeSurfaceOnly () =
             String(Element.prototype.animate === before),
             String(anim instanceof Animation),
             String(effect instanceof KeyframeEffect) + ':' +
+              String(effect instanceof AnimationEffect) + ':' +
               String(effect.target === document.documentElement) + ':' +
               String(typeof effect.getTiming === 'function') + ':' +
               String(typeof effect.getComputedTiming === 'function') + ':' +
@@ -2154,6 +2158,15 @@ let private testWebAnimationsNativeSurfaceOnly () =
               String(typeof timeline.play) + ':' +
               String(Array.isArray(target.getAnimations())) + ':' +
               String(typeof document.getAnimations),
+            String(typeof AnimationEffect) + ':' +
+              String(baseEffect instanceof AnimationEffect) + ':' +
+              String(baseEffect.getTiming().duration) + ':' +
+              String(typeof DocumentTimeline) + ':' +
+              String(timeline instanceof DocumentTimeline) + ':' +
+              String(timeline instanceof AnimationTimeline) + ':' +
+              String(constructedTimeline instanceof DocumentTimeline) + ':' +
+              String(constructedTimeline instanceof AnimationTimeline) + ':' +
+              String(KeyframeEffect.prototype instanceof AnimationEffect),
             initialDocList.length + ':' + String(initialDocList[0] === anim) + ':' +
               initialTimelineList.length + ':' + String(initialTimelineList[0] === anim) + ':' +
               initialTargetList.length,
@@ -2171,7 +2184,7 @@ let private testWebAnimationsNativeSurfaceOnly () =
             String(spoofDuration) + ':' + String(updatedDuration) + ':' + String(effect.__qlTiming.duration) + ':' + String(effect.__qlKeyframes),
             keyframeCopyLen + ':' + keyframeSetLen + ':' + spoofKeyframesLen
           ].join('|');
-          var expected = 'true|none|true|true|true:true:true:true:true:true:true|true:number:true:function:true:function|1:true:1:true:0|1:true:1|paused:finished:2:0:0:1:1|true:true|true:true:true:0:0:1:true:1:true:1:true:0:0|true:true:true:1:true:1:1:true|0:0:1:1|none|0:33:999:bad|0:2:2';
+          var expected = 'true|none|true|true|true:true:true:true:true:true:true:true|true:number:true:function:true:function|function:true:44:function:true:true:true:true:true|1:true:1:true:0|1:true:1|paused:finished:2:0:0:1:1|true:true|true:true:true:0:0:1:true:1:true:1:true:0:0|true:true:true:1:true:1:1:true|0:0:1:1|none|0:33:999:bad|0:2:2';
           __browserTestReport(1219, value === expected, 'expected ' + expected + ', got ' + value);
         } catch (e) {
           __browserTestReport(1219, false, 'error=' + (e && e.name) + ':' + (e && e.message));
