@@ -88,6 +88,62 @@ let private testStrictBaselineV4 (name: string) (code: string) (expected: string
         Js.Compile.Compile.useBaselineJIT <- prevBaseline
         Js.Program.resetEngineForTesting()
 
+let private testStrictBaselineV4PerfMax (name: string) (code: string) (expected: string) (maxIcSlowGet: int64 option) (maxObjSetProp: int64 option) =
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    let keys =
+        [| "JS_MANAGED_BOUNDARY_STRICT"
+           "JS_BASELINE_V4"
+           "JS_BASELINE_USE_JSIR"
+           "JS_BASELINE_V4_FAIL_UNSUPPORTED"
+           "JS_BASELINE_V4_MONOIC" |]
+    let saved = keys |> Array.map (fun k -> k, System.Environment.GetEnvironmentVariable k)
+    let prevBaseline = Js.Compile.Compile.useBaselineJIT
+    let prevCounters = Js.Runtime.Builtins.builtinPerfCountersEnabled()
+    try
+        try
+            System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_USE_JSIR", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_MONOIC", null)
+            Js.Compile.Compile.useBaselineJIT <- true
+            Js.Program.resetEngineForTesting()
+            Js.Runtime.Builtins.resetBuiltinPerfCounters()
+            Js.Runtime.Builtins.setBuiltinPerfCountersEnabled true
+            let resultStr = Js.Program.runToString code
+            let counters = Js.Runtime.Builtins.readBuiltinPerfCounters()
+            let icOk =
+                match maxIcSlowGet with
+                | Some maxValue -> counters.IcSlowGet <= maxValue
+                | None -> true
+            let setOk =
+                match maxObjSetProp with
+                | Some maxValue -> counters.ObjSetProp <= maxValue
+                | None -> true
+            if resultStr = expected && icOk && setOk then
+                results <- results @ [{ Name = name; Passed = true; Message = "" }]
+                printfn "PASS"
+            else
+                let message =
+                    sprintf
+                        "expected %s, got %s; ic_slow_get=%d, obj_set_prop=%d"
+                        expected
+                        resultStr
+                        counters.IcSlowGet
+                        counters.ObjSetProp
+                results <- results @ [{ Name = name; Passed = false; Message = message }]
+                printfn "FAIL: %s" message
+        with ex ->
+            results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+            printfn "ERROR: %s" ex.Message
+    finally
+        Js.Runtime.Builtins.setBuiltinPerfCountersEnabled prevCounters
+        for (key, value) in saved do
+            System.Environment.SetEnvironmentVariable(key, value)
+        Js.Compile.Compile.useBaselineJIT <- prevBaseline
+        Js.Program.resetEngineForTesting()
+
 let private testStrictBaselineV4GlobalAfterRun (name: string) (code: string) (globalName: string) (expected: string) =
     printf "  %-50s " name
     System.Console.Out.Flush()
@@ -767,6 +823,18 @@ let runAll () =
     testStrictBaselineV4 "strict v4 named write IC keeps own data live across GC"
         "(function(){function churn(){var junk=[]; for(var i=0;i<4096;i=i+1) junk.push({v:i}); return junk.length;} var o={}; function write(v){o.x=v;} write(1); churn(); __forceMinorGC(); write(2); return o.x;})()"
         "2"
+
+    testStrictBaselineV4PerfMax "strict v4 named read IC slots are site-local"
+        "(function(){var a={x:1,a:1}; var b={y:1,x:2}; function ra(){return a.x;} function rb(){return b.x;} var s=0; for(var i=0;i<200;i=i+1){s=s+ra()+rb();} return s;})()"
+        "600"
+        (Some 12L)
+        None
+
+    testStrictBaselineV4PerfMax "strict v4 named write IC slots are site-local"
+        "(function(){var a={x:0,a:1}; var b={y:1,x:0}; function wa(v){a.x=v;} function wb(v){b.x=v;} for(var i=0;i<200;i=i+1){wa(i); wb(i+1);} return a.x + ':' + b.x;})()"
+        "199:200"
+        (Some 12L)
+        (Some 30L)
 
     testPageScript "Function.apply throw reaches caller catch"
         "function g(){ throw Error('x'); } var out; try { g.apply(null, []); out = 'after'; } catch(e) { out = 'caught:' + e.name; } out"
