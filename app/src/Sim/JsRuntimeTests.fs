@@ -88,6 +88,44 @@ let private testStrictBaselineV4 (name: string) (code: string) (expected: string
         Js.Compile.Compile.useBaselineJIT <- prevBaseline
         Js.Program.resetEngineForTesting()
 
+let private testStrictBaselineV4RestoresActiveFunctionDiagnostic () =
+    let name = "strict v4 active function diagnostic restores caller"
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    let keys =
+        [| "JS_MANAGED_BOUNDARY_STRICT"
+           "JS_BASELINE_V4"
+           "JS_BASELINE_USE_JSIR"
+           "JS_BASELINE_V4_FAIL_UNSUPPORTED" |]
+    let saved = keys |> Array.map (fun k -> k, System.Environment.GetEnvironmentVariable k)
+    let prevBaseline = Js.Compile.Compile.useBaselineJIT
+    try
+        try
+            System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_USE_JSIR", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED", "1")
+            Js.Compile.Compile.useBaselineJIT <- true
+            Js.Program.resetEngineForTesting()
+            Js.Program.run "function leaf(){ return 1; } function mid(){ return leaf() + 1; } mid();" |> ignore
+            let currentFt =
+                Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.CurrentBaselineFtIdx)
+            if currentFt = -1L then
+                results <- results @ [{ Name = name; Passed = true; Message = "" }]
+                printfn "PASS"
+            else
+                let message = sprintf "expected active ft -1 after script return, got %d" currentFt
+                results <- results @ [{ Name = name; Passed = false; Message = message }]
+                printfn "FAIL: %s" message
+        with ex ->
+            results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+            printfn "ERROR: %s" ex.Message
+    finally
+        for (key, value) in saved do
+            System.Environment.SetEnvironmentVariable(key, value)
+        Js.Compile.Compile.useBaselineJIT <- prevBaseline
+        Js.Program.resetEngineForTesting()
+
 let private testStrictBaselineV4PerfMax (name: string) (code: string) (expected: string) (maxIcSlowGet: int64 option) (maxObjSetProp: int64 option) =
     printf "  %-50s " name
     System.Console.Out.Flush()
@@ -1081,6 +1119,8 @@ let runAll () =
     testStrictBaselineV4 "strict v4 heap number relational does not compare allocation order"
         "var a = Date.now(); var b = a + 13.666667; var c = a + 1; [a < b, a <= b, c < b, c >= b, (a + 100) >= b, (b - a) > 13, (b - a) < 14].join(':')"
         "true:true:true:false:true:true:true"
+
+    testStrictBaselineV4RestoresActiveFunctionDiagnostic()
 
     testStrictBaselineV4 "strict v4 YouTube scheduler deadline drain loop"
         "var hits = []; function R(a) { a.g = 0; } function O(a) { a(); } function na(a) {} function U(a) { return false; } function V(a, b, c) { a.C && a.m === 4 && a.g || R(a); a.l = true; b = Date.now() + (b || a.o); for (var d = a.i[5]; d.length;) { var e = d.shift(), f = a.h[e]; delete a.h[e]; if (f) try { f(c); } catch (ta) {} } for (d = a.i[4]; d.length;) c = d.shift(), e = a.h[c], delete a.h[c], e && O(e); d = a.G ? 0 : 1; d = a.j > d ? a.j : d; if (!(Date.now() >= b)) { do { a: { c = a; e = d; for (f = 3; f >= e; f--) for (var v = c.i[f]; v.length;) { var ca = v.shift(), da = c.h[ca]; delete c.h[ca]; if (da) { c = da; break a; } } c = null; } c && O(c); } while (c && Date.now() < b); } a.l = false; na(a); a.o = 13.666667; U(a) && a.start(); } var s = { i: [[], [], [], [4, 17], [], []], h: { 4: function() { hits.push(4); }, 17: function() { hits.push(17); } }, G: false, j: 0, C: true, m: 3, g: 1, l: false, o: 13.666667 }; V(s, void 0, 123); hits.join(',') + '|' + s.i[3].length"
