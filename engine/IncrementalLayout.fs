@@ -410,11 +410,17 @@ let buildLineBoxesWithFloats
             let leftOffset = getLeftOffset ()
             let lineAvailWidth = getLineWidth ()
 
-            // Apply text-align within the available width
+            // Apply text-align within the available width. When the container
+            // is in shrink-to-fit mode (availWidth is the ~100000 sentinel),
+            // align against the line content itself, not the sentinel: parent
+            // will shrink to content width anyway, so center/right relative to
+            // the sentinel would push text far off-screen.
+            let alignWidth =
+                if lineAvailWidth > 50000.0 then lineWidth else lineAvailWidth
             let xOffset =
                 match textAlign with
-                | TextLayout.Right -> lineAvailWidth - lineWidth
-                | TextLayout.Center -> (lineAvailWidth - lineWidth) / 2.0
+                | TextLayout.Right -> alignWidth - lineWidth
+                | TextLayout.Center -> (alignWidth - lineWidth) / 2.0
                 | _ -> 0.0
 
             // Adjust boxes in line with alignment offset

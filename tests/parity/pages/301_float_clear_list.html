@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>301 float + clear repro</title>
+<style>
+  body { margin: 0; padding: 24px; background: #fafafa; font-family: sans-serif; }
+  ol.list { list-style: none; padding: 0; margin: 0; width: 480px; }
+  li.row {
+    clear: both;
+    padding: 8px;
+    border-bottom: 1px solid #d0d4da;
+    background: #ffffff;
+  }
+  div.score {
+    float: left;
+    width: 40px;
+    text-align: center;
+    font-weight: 700;
+    color: #3366cc;
+  }
+  div.title {
+    margin-left: 56px;
+    color: #1a1a1a;
+  }
+  div.byline {
+    margin-left: 56px;
+    font-size: 12px;
+    color: #6a7280;
+  }
+</style>
+</head>
+<body>
+  <ol class="list">
+    <li class="row">
+      <div class="score">12</div>
+      <div class="title">First story title</div>
+      <div class="byline">posted by alice</div>
+    </li>
+    <li class="row">
+      <div class="score">8</div>
+      <div class="title">Second story title</div>
+      <div class="byline">posted by bob</div>
+    </li>
+    <li class="row">
+      <div class="score">3</div>
+      <div class="title">Third story title</div>
+      <div class="byline">posted by carol</div>
+    </li>
+    <li class="row">
+      <div class="score">99</div>
+      <div class="title">Fourth story title</div>
+      <div class="byline">posted by dave</div>
+    </li>
+  </ol>
+</body>
+</html>

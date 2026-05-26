@@ -224,6 +224,30 @@
       "notes": "Tags, story rows, sidebar. Modern but lightweight."
     },
     {
+      "id": 304,
+      "file": "304_float_text_align_center.html",
+      "title": "text-align:center on float makes text invisible",
+      "notes": "Two floats — one with text-align:center, one without. Without it, text shows; with it, text vanishes. Suspected cause: centering computes negative x against 100000 shrink-to-fit width."
+    },
+    {
+      "id": 303,
+      "file": "303_float_variants.html",
+      "title": "Float variants: div float / span float / inline-block",
+      "notes": "Three rows — each has a float/inline-block sibling next to text. Tests where text-inside-floats stops rendering."
+    },
+    {
+      "id": 302,
+      "file": "302_float_text_minimum.html",
+      "title": "Minimal-of-minimal: one float:left with text",
+      "notes": "Single float:left div containing text 'SCORE 42'; sibling div pushed right. If float is invisible, this confirms text-in-block-float bug."
+    },
+    {
+      "id": 301,
+      "file": "301_float_clear_list.html",
+      "title": "Minimal repro for #105 lobste.rs: ol of float-cleared rows",
+      "notes": "Each li.row has float:left score column + clear:both. If clear works, all 4 rows stack vertically; if not, rows collapse onto the first."
+    },
+    {
       "id": 200,
       "file": "200_rtc_smoke.html",
       "title": "RTCPeerConnection smoke (ports the re-added bridge)",
