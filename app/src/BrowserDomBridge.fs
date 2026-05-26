@@ -840,6 +840,9 @@ let private installFetchQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) : 
 let private installWebSocketQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) : unit =
     runQuoteLangInstaller jit "quotelang-websocket-install" Js.QuoteLang.BrowserNetworkRuntime.webSocketGlobalsQuotation
 
+let private installWebRtcQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) : unit =
+    runQuoteLangInstaller jit "quotelang-webrtc-install" Js.QuoteLang.BrowserWebRtcRuntime.webRtcGlobalsQuotation
+
 let private installTimerQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) : unit =
     runQuoteLangInstaller jit "quotelang-timer-install" Js.QuoteLang.BrowserTimerRuntime.timerGlobalsQuotation
 
@@ -1059,6 +1062,84 @@ let private wsCloseFromPrimitives (id: int) (code: int) : int =
             } |> ignore) |> ignore
         1
     | false, _ -> 0
+
+// ============================================================================
+// WebRTC primitive trampolines — JS side reaches these through HostWebRtc.*
+// quotations lowered to `browser_rtc_*` builtins. The Platform pipeline
+// (Platform.WebRtcManager) is independent; events flow back via sweepRtc-
+// EventsToRing into Browser.NativeBridge.sendRtcEvent (defined above).
+// ============================================================================
+
+let private parseIceServers (chainId: int) : string list =
+    let json = takeUtf8ChainString chainId
+    if System.String.IsNullOrWhiteSpace(json) then []
+    else
+        try
+            let doc = System.Text.Json.JsonDocument.Parse(json)
+            [for el in doc.RootElement.EnumerateArray() do
+                if el.ValueKind = System.Text.Json.JsonValueKind.String then
+                    yield el.GetString()
+                elif el.ValueKind = System.Text.Json.JsonValueKind.Object then
+                    let mutable urls = Unchecked.defaultof<System.Text.Json.JsonElement>
+                    if el.TryGetProperty("urls", &urls) then
+                        if urls.ValueKind = System.Text.Json.JsonValueKind.String then
+                            yield urls.GetString()
+                        elif urls.ValueKind = System.Text.Json.JsonValueKind.Array then
+                            for u in urls.EnumerateArray() do
+                                yield u.GetString() ]
+        with _ -> []
+
+let private rtcCreatePeerConnection (iceServersChainId: int) : int =
+    let servers = parseIceServers iceServersChainId
+    Platform.WebRtcManager.createPeerConnection servers
+
+let private rtcCreateOffer (pcId: int) : int =
+    let sdp = Platform.WebRtcManager.createOffer pcId
+    createWsChainFromString sdp
+
+let private rtcCreateAnswer (_pcId: int) : int =
+    // Platform.WebRtcManager has no createAnswer yet (LiveKit flow uses
+    // createOffer + setRemoteDescription(answer)). Return an empty chain so JS
+    // promise resolves with "" rather than crashing.
+    createWsChainFromString ""
+
+let private rtcSetLocalDescription (pcId: int) (typeChainId: int) (sdpChainId: int) : int =
+    let sdpType = takeUtf8ChainString typeChainId
+    let sdp = takeUtf8ChainString sdpChainId
+    Platform.WebRtcManager.setLocalDescription pcId
+        (if sdpType = "" then "offer" else sdpType) sdp
+    1
+
+let private rtcSetRemoteDescription (pcId: int) (typeChainId: int) (sdpChainId: int) : int =
+    let sdpType = takeUtf8ChainString typeChainId
+    let sdp = takeUtf8ChainString sdpChainId
+    Platform.WebRtcManager.setRemoteDescription pcId
+        (if sdpType = "" then "answer" else sdpType) sdp
+    1
+
+let private rtcAddIceCandidate (pcId: int) (candidateChainId: int) (sdpMidChainId: int) : int =
+    let candidate = takeUtf8ChainString candidateChainId
+    let sdpMid = takeUtf8ChainString sdpMidChainId
+    Platform.WebRtcManager.addIceCandidate pcId candidate
+        (if sdpMid = "" then "0" else sdpMid)
+    1
+
+let private rtcClosePeerConnection (pcId: int) : int =
+    Platform.WebRtcManager.closePeerConnection pcId
+    1
+
+let private rtcEnableMedia (pcId: int) : int =
+    Platform.WebRtcManager.enableMedia pcId
+    1
+
+let private rtcCreateDataChannel (pcId: int) (labelChainId: int) : int =
+    let label = takeUtf8ChainString labelChainId
+    Platform.WebRtcManager.createDataChannel pcId label
+
+let private rtcSendDataChannel (pcId: int) (dcId: int) (dataChainId: int) : int =
+    let data = takeUtf8ChainString dataChainId
+    Platform.WebRtcManager.sendDataChannelMessage pcId dcId data
+    1
 
 // Ring buffer event polling state
 let mutable private currentRegion : Browser.SharedMemory.SharedRegion option = None
@@ -1364,6 +1445,47 @@ let private installWebSocketRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit 
     with ex ->
         if System.Environment.GetEnvironmentVariable("JS_TRACE_BOOTSTRAP_API") = "1" then
             eprintfn "[websocket-surface] install failed: %s" ex.Message
+
+let private registerWebRtcPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
+    registerSharedBufferPrimitiveBuiltins jit
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_rtc_create_peer_connection"
+        (Js.Compile.Compile.DomUnaryDelegate(fun iceChainId ->
+            int64 (rtcCreatePeerConnection (int iceChainId))))
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_rtc_create_offer"
+        (Js.Compile.Compile.DomUnaryDelegate(fun pcId ->
+            int64 (rtcCreateOffer (int pcId))))
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_rtc_create_answer"
+        (Js.Compile.Compile.DomUnaryDelegate(fun pcId ->
+            int64 (rtcCreateAnswer (int pcId))))
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin3 jit "browser_rtc_set_local_desc"
+        (Js.Compile.Compile.DomTernaryDelegate(fun pcId typeChainId sdpChainId ->
+            int64 (rtcSetLocalDescription (int pcId) (int typeChainId) (int sdpChainId))))
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin3 jit "browser_rtc_set_remote_desc"
+        (Js.Compile.Compile.DomTernaryDelegate(fun pcId typeChainId sdpChainId ->
+            int64 (rtcSetRemoteDescription (int pcId) (int typeChainId) (int sdpChainId))))
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin3 jit "browser_rtc_add_ice_candidate"
+        (Js.Compile.Compile.DomTernaryDelegate(fun pcId candChainId midChainId ->
+            int64 (rtcAddIceCandidate (int pcId) (int candChainId) (int midChainId))))
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_rtc_close"
+        (Js.Compile.Compile.DomUnaryDelegate(fun pcId ->
+            int64 (rtcClosePeerConnection (int pcId))))
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_rtc_enable_media"
+        (Js.Compile.Compile.DomUnaryDelegate(fun pcId ->
+            int64 (rtcEnableMedia (int pcId))))
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_rtc_create_dc"
+        (Js.Compile.Compile.DomBinaryDelegate(fun pcId labelChainId ->
+            int64 (rtcCreateDataChannel (int pcId) (int labelChainId))))
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin3 jit "browser_rtc_dc_send"
+        (Js.Compile.Compile.DomTernaryDelegate(fun pcId dcId dataChainId ->
+            int64 (rtcSendDataChannel (int pcId) (int dcId) (int dataChainId))))
+
+let private installWebRtcRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
+    try
+        registerWebRtcPrimitiveBuiltins jit
+        installWebRtcQuoteLangRuntimeGlobals jit
+    with ex ->
+        if System.Environment.GetEnvironmentVariable("JS_TRACE_BOOTSTRAP_API") = "1" then
+            eprintfn "[webrtc-surface] install failed: %s" ex.Message
 
 // ============================================================================
 // Fetch async (fetch() with background HTTP)
@@ -3405,6 +3527,8 @@ let applyInlineScripts
             logTiming "installFetchXhr"
             installWebSocketRuntimeSurface jit
             logTiming "installWebSocket"
+            installWebRtcRuntimeSurface jit
+            logTiming "installWebRtc"
             if enableTestReportRuntime then
                 installTestReportRuntimeSurface jit
                 Js.Compile.BaselineV4.invalidateAllICSlots()
