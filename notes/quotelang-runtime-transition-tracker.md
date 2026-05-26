@@ -289,7 +289,7 @@ Strict-mode verification gates:
 - [x] Fetch/XHR/WebSocket network suite passes with `JS_MANAGED_BOUNDARY_STRICT=1`.
 - [x] Modern DOM core/network strict suites pass for the converted paths.
 - [x] DOM fixture covers Blob/File/FileReader and promise-only
-      microtask draining through `__browserRuntimeRunFor`.
+      microtask draining through the test-only `__browserTestRunFor` wrapper.
 - [x] Full runtime strict suite passes with
       `JS_MANAGED_BOUNDARY_STRICT=1 --jsruntime-test` (`119/119`).
 - [x] DOM fixture covers URLSearchParams parsing, duplicate keys,

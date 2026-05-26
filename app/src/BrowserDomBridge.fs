@@ -2976,6 +2976,7 @@ let installModernDomCoreForTest (root: Browser.MutableDom.DomNode) : PageJsBridg
     installDomQuoteLangRuntimeGlobals jit
     registerRingEventBuiltins jit
     installCoreQuoteLangRuntimeGlobals jit
+    installTestReportRuntimeSurface jit
     Js.Compile.BaselineV4.invalidateAllICSlots()
     { Region = region; Handles = handles; Context = context }
 

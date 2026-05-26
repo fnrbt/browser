@@ -108,7 +108,7 @@ These names are tracked because they were or still are JS-visible internal-looki
 | `__qlPromiseState`, `__qlPromiseValue`, `__qlPromiseHandlers`, `__qlPromiseHandled`, `__qlPromiseReactionQueue`, `__qlPromiseUnhandledQueue` | Migrated to Promise hidden slots. |
 | `__requestUrl`, `__requestMethod`, `__requestHeaders`, `__requestBody`, `__requestCredentials`, `__browserFetchState`, `__browserFetchNextId`, `__responseBody`, `__headersMap`, `__xhrMethod`, `__xhrUrl`, `__xhrAsync`, `__xhrHeaders`, `__xhrResponseHeaders`, `__xhrListeners`, `__xhrAborted`, `__xhrSeq` | Migrated to Request/fetch/Response/Headers/XHR hidden slots. Regression tests spoof or shadow visible names and verify runtime state ignores them. |
 | `__browserWsRegistry`, `__browserWsNextId`, `__wsId`, `__listeners` | Migrated to WebSocket constructor/instance hidden slots. Constructor slots route through the function companion object. Regression tests spoof these visible names and verify runtime state ignores them. |
-| `__browserTimerState`, `__browserRuntimeRunFor` | Timer state migrated to `browserTimerState`; `__browserRuntimeRunFor` remains test/dev API only. |
+| `__browserTimerState`, `__browserRuntimeRunFor` | Timer state migrated to `browserTimerState`; runtime event-loop runner moved to a bridge-private `RuntimeContext` callback slot. `__browserRuntimeRunFor` should not be reintroduced. |
 | `__qlMessageChannelQueue`, `__qlPostMessageQueue`, `__qlFileReaderQueue`, `__qlFileReaderToken` | Migrated to message/postMessage/FileReader hidden slots. |
 | `__qlBlobText`, `__qlStorageData`, `__qlCacheStorageEntries`, `__qlCacheEntries`, `__qlCacheName`, `__qlObjectUrlRegistry`, `__qlObjectUrlNext` | Migrated to Blob/Storage/Cache/object URL hidden slots. Large data should stay in immutable host buffers. |
 | `__qlEventListeners`, `__qlListeners`, `__qlStopImmediatePropagation`, `__qlDispatchPath` | Migrated to EventTarget/Event hidden slots. |
@@ -121,7 +121,7 @@ These names are tracked because they were or still are JS-visible internal-looki
 | `__qlMediaSource`, `__qlMediaSourceOwner` | Migrated to MediaSource/SourceBuffer hidden slots. |
 | `__qlUrlSearchParamsEntries`, `__qlFormDataEntries`, `__text`, `__closed`, `__dateMs` | Migrated to URLSearchParams/FormData/Blob/MessagePort/Date hidden slots. |
 | `__qlDomNodeForHandle`, `__qlDomHostHandleOf`, `__qlDomScriptDidLoad`, `__browserFetchComplete`, `__browserWsDispatch` | Migrated away from ordinary production globals. DOM callbacks live in `RuntimeContext`; fetch and WebSocket callbacks already use context callback roots. |
-| `__browserTestReport`, `__browserTestReportBegin`, `__browserTestReportCodeUnit`, `__browserTestReportCommit` | Stay as test harness API; not production runtime state. |
+| `__browserTestReport`, `__browserTestReportBegin`, `__browserTestReportCodeUnit`, `__browserTestReportCommit`, `__browserTestRunFor` | Stay as test harness API; not production runtime state. |
 
 ## Follow-Up Work
 
