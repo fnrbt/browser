@@ -46,7 +46,7 @@ All context fields below should stay in `RuntimeContext` unless marked otherwise
 | `HiddenShapeTransitionBucketsBase`, `HiddenShapeTransitionCount`, `HiddenShapeEntriesBase`, `HiddenShapeEntryCapacity`, `HiddenShapeCount` | Stay | Hidden-shape tables. Hidden slots are object-attached storage; hidden shapes describe where each numeric hidden slot lives in that storage. The old object-keyed hidden-slot side table is gone; these fields contain no GC roots. |
 | `HiddenSlotICEntriesBase`, `HiddenSlotICEntryCapacity` | Stay | Native monomorphic hidden-slot get IC table. Stores only shape ids, slot ids, and dense indexes; no heap roots. The `HiddenSlotIC` name is correct because these are IC entries for hidden-slot lookups, not hidden-shape storage. |
 | `JsonParseNext`, `JsonParseSourceSlot` | Stay | Parser state/root. |
-| `FetchResponseFactory`, `FetchCompleteHandler`, `WsDispatchHandler` | Stay | Runtime callback roots, not per-object state. |
+| `FetchResponseFactory`, `FetchCompleteHandler`, `WsDispatchHandler`, `DomNodeForHandleFunction`, `DomHostHandleOfFunction`, `DomScriptDidLoadHandler` | Stay | Runtime callback roots, not per-object state. These replace JS-visible internal bridge globals. |
 | `TypedArraySetFn`, `TypedArraySubarrayFn`, `TypedArraySliceFn` | Stay | Shared builtin function roots. |
 
 ## QuoteLang HiddenSlot Ids
@@ -119,7 +119,7 @@ These names are tracked because they were or still are JS-visible internal-looki
 | `__qlCanvasContext2d`, `__qlCanvasCtx`, `__qlFillStyle`, `__qlStrokeStyle`, `__qlLineWidth`, `__qlGlobalAlpha`, `__qlFont` | Migrated to canvas context/style hidden slots; public API remains `fillStyle`, `strokeStyle`, etc. |
 | `__qlMediaSource`, `__qlMediaSourceOwner` | Migrated to MediaSource/SourceBuffer hidden slots. |
 | `__qlUrlSearchParamsEntries`, `__qlFormDataEntries`, `__text`, `__closed`, `__dateMs` | Migrated to URLSearchParams/FormData/Blob/MessagePort/Date hidden slots. |
-| `__qlDomNodeForHandle`, `__qlDomHostHandleOf`, `__qlDomScriptDidLoad`, `__browserFetchComplete`, `__browserWsDispatch` | Bridge functions should not be ordinary production globals. Prefer context roots/host callbacks; keep only if explicitly test-only or install as non-enumerable documented bridge API. |
+| `__qlDomNodeForHandle`, `__qlDomHostHandleOf`, `__qlDomScriptDidLoad`, `__browserFetchComplete`, `__browserWsDispatch` | Migrated away from ordinary production globals. DOM callbacks live in `RuntimeContext`; fetch and WebSocket callbacks already use context callback roots. |
 | `__browserTestReport`, `__browserTestReportBegin`, `__browserTestReportCodeUnit`, `__browserTestReportCommit` | Stay as test harness API; not production runtime state. |
 
 ## Follow-Up Work

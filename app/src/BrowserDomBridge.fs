@@ -2353,7 +2353,7 @@ let private runQueuedDynamicScript (region: Browser.SharedMemory.SharedRegion) (
                         traceModernDom (sprintf "dynamic script run handle=%d src=%s fetch=%s len=%d" scriptHandle (if src = "" then "<inline>" else src) (if fetchSrc = "" then "<inline>" else fetchSrc) scriptText.Length)
                         Js.Program.runPageScriptForEffectsNoManagedRepair scriptText
                         Browser.NativeBridge.processMessages region handles |> ignore
-                    Js.Program.runPageScriptForEffectsNoManagedRepair (sprintf "__qlDomScriptDidLoad(%d);" scriptHandle)
+                    Js.Program.runDomScriptDidLoadForEffects scriptHandle
                     Browser.NativeBridge.processMessages region handles |> ignore
                 with ex ->
                     eprintfn "[js-bridge] dynamic script error (url=%s fetch=%s): %s" (if src = "" then "<inline>" else src) (if fetchSrc = "" then "<inline>" else fetchSrc) ex.Message

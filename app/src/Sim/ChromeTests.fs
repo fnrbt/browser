@@ -440,6 +440,9 @@ let private testDomInternalSlotsAreHiddenOnly () =
         var found = document.getElementById('made');
         var beforeOwnHandle = Object.prototype.hasOwnProperty.call(found, '__qlHostHandle');
         var beforeOwnState = Object.prototype.hasOwnProperty.call(window, '__browserDomState');
+        var bridgeFunctions = typeof window.__qlDomNodeForHandle + ':' +
+          typeof window.__qlDomHostHandleOf + ':' +
+          typeof window.__qlDomScriptDidLoad;
         found.__qlHostHandle = 0;
         window.__browserDomState = { objectCache: [] };
         var afterOwnHandle = Object.prototype.hasOwnProperty.call(found, '__qlHostHandle');
@@ -453,7 +456,8 @@ let private testDomInternalSlotsAreHiddenOnly () =
           String(document.querySelector('#made') === made),
           String(beforeOwnState),
           String(afterOwnState),
-          String(window.__browserDomState && window.__browserDomState.objectCache && window.__browserDomState.objectCache.length)
+          String(window.__browserDomState && window.__browserDomState.objectCache && window.__browserDomState.objectCache.length),
+          bridgeFunctions
         ].join('|');
         window.__domInternalSlots = after;
         </script>
@@ -461,7 +465,7 @@ let private testDomInternalSlotsAreHiddenOnly () =
         let state = TestHelpers.createTestBrowser 400 300 html
         let _ = TestHelpers.getActiveTab state
         let value = globalString "__domInternalSlots"
-        let expected = "true|false|true|0|true|true|false|true|0"
+        let expected = "true|false|true|0|true|true|false|true|0|undefined:undefined:undefined"
         value = expected, sprintf "expected %s, got %s" expected value
     )
 
