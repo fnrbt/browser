@@ -2185,7 +2185,24 @@ let private testWebAnimationsNativeSurfaceOnly () =
             keyframeCopyLen + ':' + keyframeSetLen + ':' + spoofKeyframesLen
           ].join('|');
           var expected = 'true|none|true|true|true:true:true:true:true:true:true:true|true:number:true:function:true:function|function:true:44:function:true:true:true:true:true|1:true:1:true:0|1:true:1|paused:finished:2:0:0:1:1|true:true|true:true:true:0:0:1:true:1:true:1:true:0:0|true:true:true:1:true:1:1:true|0:0:1:1|none|0:33:999:bad|0:2:2';
-          __browserTestReport(1219, value === expected, 'expected ' + expected + ', got ' + value);
+          var delayed = target.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 5 });
+          var delayedFinishSeen = 0;
+          var delayedFinishPropSeen = 0;
+          delayed.addEventListener('finish', function() { delayedFinishSeen = delayedFinishSeen + 1; });
+          delayed.onfinish = function() { delayedFinishPropSeen = delayedFinishPropSeen + 1; };
+          setTimeout(function() {
+            var delayedValue = delayed.playState + ':' +
+              target.getAnimations().length + ':' +
+              timeline.getAnimations().indexOf(delayed) + ':' +
+              document.getAnimations().indexOf(delayed) + ':' +
+              delayedFinishSeen + ':' +
+              delayedFinishPropSeen;
+            var delayedExpected = 'finished:0:-1:-1:1:1';
+            __browserTestReport(
+              1219,
+              value === expected && delayedValue === delayedExpected,
+              'expected ' + expected + ' and ' + delayedExpected + ', got ' + value + ' and ' + delayedValue);
+          }, 25);
         } catch (e) {
           __browserTestReport(1219, false, 'error=' + (e && e.name) + ':' + (e && e.message));
         }
