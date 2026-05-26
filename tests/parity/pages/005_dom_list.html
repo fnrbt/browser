@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>005 dom list</title>
+<style>
+  body { margin: 0; padding: 24px; background: #fafafa; font-family: sans-serif; }
+  .panel {
+    width: 280px;
+    background: #ffffff;
+    border: 1px solid #d0d4da;
+    padding: 14px 18px;
+  }
+  .panel h2 { margin: 0 0 8px 0; font-size: 15px; }
+  ul { margin: 0; padding-left: 18px; font-size: 14px; line-height: 1.6; }
+</style>
+</head>
+<body>
+  <div class="panel">
+    <h2>Generated list</h2>
+    <ul id="list"></ul>
+  </div>
+  <script>
+    var items = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"];
+    var list = document.getElementById("list");
+    for (var i = 0; i < items.length; i++) {
+      var li = document.createElement("li");
+      li.textContent = items[i];
+      list.appendChild(li);
+    }
+  </script>
+</body>
+</html>

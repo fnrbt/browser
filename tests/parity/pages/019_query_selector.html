@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>019 querySelector / querySelectorAll</title>
+<style>
+  body { margin: 0; padding: 24px; background: #fafafa; font-family: sans-serif; }
+  .grid { display: grid; grid-template-columns: repeat(4, 60px); gap: 8px; }
+  .cell { height: 60px; display: flex; align-items: center; justify-content: center; font-weight: 700; background: #eef0f3; color: #1a1a1a; }
+  .cell.mark { background: #339966; color: white; }
+  .cell.first { background: #3366cc; color: white; }
+</style>
+</head>
+<body>
+  <div class="grid">
+    <div class="cell">1</div>
+    <div class="cell odd">2</div>
+    <div class="cell">3</div>
+    <div class="cell odd">4</div>
+    <div class="cell">5</div>
+    <div class="cell odd">6</div>
+    <div class="cell">7</div>
+    <div class="cell odd">8</div>
+  </div>
+  <script>
+    var all = document.querySelectorAll(".cell.odd");
+    for (var i = 0; i < all.length; i++) all[i].classList.add("mark");
+    var first = document.querySelector(".cell");
+    first.classList.add("first");
+  </script>
+</body>
+</html>

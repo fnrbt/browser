@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>012 textContent mutation</title>
+<style>
+  body { margin: 0; padding: 24px; background: #fafafa; font-family: sans-serif; }
+  .card { width: 260px; padding: 14px 18px; background: #ffffff; border: 1px solid #d0d4da; }
+  .name { font-size: 20px; font-weight: 700; color: #1a1a1a; }
+  .stat { margin-top: 8px; font-size: 13px; color: #6a7280; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="name" id="name">Loading…</div>
+    <div class="stat" id="stat">…</div>
+  </div>
+  <script>
+    document.getElementById("name").textContent = "Ada Lovelace";
+    document.getElementById("stat").textContent = "Programs: 1 (Note G, 1843)";
+  </script>
+</body>
+</html>

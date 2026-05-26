@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>030 overflow + z-index stacking</title>
+<style>
+  body { margin: 0; padding: 24px; background: #fafafa; font-family: sans-serif; }
+  .row { display: flex; gap: 24px; }
+  .panel { width: 200px; height: 140px; border: 1px solid #d0d4da; background: #ffffff; padding: 8px; position: relative; }
+  .panel h3 { margin: 0 0 6px 0; font-size: 13px; }
+  .overflow { overflow: hidden; }
+  .scroll { overflow: auto; }
+  .long { background: #eef0f3; font-size: 12px; line-height: 1.4; padding: 6px 8px; height: 280px; }
+  .stack { position: relative; }
+  .layer { position: absolute; width: 80px; height: 80px; display: flex; align-items: center; justify-content: center; color: #fff; font-weight: 700; }
+  .l1 { background: #3366cc; left: 10px;  top: 10px;  z-index: 1; }
+  .l2 { background: #cc6633; left: 40px;  top: 30px;  z-index: 3; }
+  .l3 { background: #339966; left: 70px;  top: 50px;  z-index: 2; }
+</style>
+</head>
+<body>
+  <div class="row">
+    <div class="panel overflow">
+      <h3>overflow: hidden</h3>
+      <div class="long">Should be clipped at the panel edge. Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam.</div>
+    </div>
+    <div class="panel scroll">
+      <h3>overflow: auto</h3>
+      <div class="long">Should show a scrollbar. Lorem ipsum dolor sit amet, consectetur adipiscing elit, sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. Ut enim ad minim veniam.</div>
+    </div>
+    <div class="panel stack">
+      <h3>z-index</h3>
+      <div class="layer l1">1</div>
+      <div class="layer l2">3 top</div>
+      <div class="layer l3">2</div>
+    </div>
+  </div>
+</body>
+</html>

@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>025 position: absolute</title>
+<style>
+  body { margin: 0; padding: 24px; background: #fafafa; font-family: sans-serif; }
+  .stage { position: relative; width: 320px; height: 180px; background: #eef0f3; border: 1px solid #d0d4da; }
+  .pin { position: absolute; width: 24px; height: 24px; background: #cc3366; border-radius: 50%; }
+  .tl { top: 8px; left: 8px; }
+  .tr { top: 8px; right: 8px; background: #339966; }
+  .bl { bottom: 8px; left: 8px; background: #cc6633; }
+  .br { bottom: 8px; right: 8px; background: #3366cc; }
+  .center {
+    position: absolute; top: 50%; left: 50%; width: 60px; height: 32px;
+    margin-left: -30px; margin-top: -16px;
+    background: #ffffff; border: 2px solid #1a1a1a; color: #1a1a1a;
+    display: flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 700;
+  }
+</style>
+</head>
+<body>
+  <div class="stage">
+    <div class="pin tl"></div>
+    <div class="pin tr"></div>
+    <div class="pin bl"></div>
+    <div class="pin br"></div>
+    <div class="center">CENTER</div>
+  </div>
+</body>
+</html>

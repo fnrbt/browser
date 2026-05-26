@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>029 CSS transforms</title>
+<style>
+  body { margin: 0; padding: 24px; background: #fafafa; font-family: sans-serif; }
+  .row { display: flex; gap: 16px; align-items: center; }
+  .box {
+    width: 80px; height: 80px;
+    background: #3366cc; color: white;
+    display: flex; align-items: center; justify-content: center;
+    font-weight: 700; font-size: 12px;
+  }
+  .r { transform: rotate(20deg); }
+  .s { transform: scale(0.7); }
+  .t { transform: translate(20px, -10px); background: #cc6633; }
+  .c { transform: translate(40px, 0) rotate(-15deg) scale(1.1); background: #339966; }
+</style>
+</head>
+<body>
+  <div class="row">
+    <div class="box">none</div>
+    <div class="box r">rot 20°</div>
+    <div class="box s">scale 0.7</div>
+    <div class="box t">translate</div>
+    <div class="box c">combined</div>
+  </div>
+</body>
+</html>

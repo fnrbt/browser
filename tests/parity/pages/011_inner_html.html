@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>011 innerHTML</title>
+<style>
+  body { margin: 0; padding: 24px; background: #fafafa; font-family: sans-serif; }
+  .panel { width: 320px; padding: 14px 18px; background: #ffffff; border: 1px solid #d0d4da; }
+  .panel h2 { margin: 0 0 6px 0; font-size: 15px; color: #1a1a1a; }
+  .panel ul { margin: 0; padding-left: 18px; font-size: 14px; line-height: 1.6; }
+  .panel strong { color: #3366cc; }
+  .panel em { color: #cc6633; font-style: normal; text-decoration: underline; }
+</style>
+</head>
+<body>
+  <div class="panel" id="panel">
+    <p>placeholder</p>
+  </div>
+  <script>
+    document.getElementById("panel").innerHTML =
+      "<h2>Rendered via <strong>innerHTML</strong></h2>" +
+      "<ul><li>first</li><li><em>second</em></li><li>third</li></ul>";
+  </script>
+</body>
+</html>

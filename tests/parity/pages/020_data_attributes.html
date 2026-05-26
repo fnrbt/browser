@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>020 data-* attributes via dataset</title>
+<style>
+  body { margin: 0; padding: 24px; background: #fafafa; font-family: sans-serif; }
+  .row { display: flex; gap: 8px; }
+  .chip {
+    padding: 6px 12px; border-radius: 6px; font-size: 13px; font-weight: 600;
+    background: #eef0f3; color: #1a1a1a;
+  }
+  .chip[data-priority="high"] { background: #cc3366; color: white; }
+  .chip[data-priority="med"] { background: #cc6633; color: white; }
+  .chip[data-priority="low"] { background: #339966; color: white; }
+</style>
+</head>
+<body>
+  <div class="row">
+    <span class="chip" id="c1">a</span>
+    <span class="chip" id="c2">b</span>
+    <span class="chip" id="c3">c</span>
+  </div>
+  <script>
+    document.getElementById("c1").dataset.priority = "high";
+    document.getElementById("c1").textContent = "urgent";
+    document.getElementById("c2").setAttribute("data-priority", "med");
+    document.getElementById("c2").textContent = "soon";
+    document.getElementById("c3").dataset.priority = "low";
+    document.getElementById("c3").textContent = "later";
+  </script>
+</body>
+</html>

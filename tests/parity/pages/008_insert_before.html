@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>008 insertBefore</title>
+<style>
+  body { margin: 0; padding: 24px; background: #fafafa; font-family: sans-serif; }
+  .row { display: flex; gap: 8px; }
+  .box { width: 60px; height: 60px; color: white; display: flex; align-items: center; justify-content: center; font-weight: 700; }
+  .a { background: #3366cc; }
+  .b { background: #cc6633; }
+  .c { background: #339966; }
+  .d { background: #cc3366; }
+</style>
+</head>
+<body>
+  <div class="row" id="row">
+    <div class="box b">B</div>
+    <div class="box c">C</div>
+  </div>
+  <script>
+    var row = document.getElementById("row");
+    var a = document.createElement("div");
+    a.className = "box a"; a.textContent = "A";
+    row.insertBefore(a, row.firstChild);
+    var d = document.createElement("div");
+    d.className = "box d"; d.textContent = "D";
+    row.appendChild(d);
+  </script>
+</body>
+</html>

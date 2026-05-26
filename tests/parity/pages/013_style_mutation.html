@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>013 .style mutation</title>
+<style>
+  body { margin: 0; padding: 24px; background: #fafafa; font-family: sans-serif; }
+  .row { display: flex; gap: 12px; }
+  .box { width: 100px; height: 100px; }
+</style>
+</head>
+<body>
+  <div class="row">
+    <div class="box" id="a"></div>
+    <div class="box" id="b"></div>
+    <div class="box" id="c"></div>
+  </div>
+  <script>
+    var a = document.getElementById("a");
+    a.style.background = "#3366cc";
+    a.style.borderRadius = "8px";
+
+    var b = document.getElementById("b");
+    b.style.background = "#cc6633";
+    b.style.transform = "rotate(8deg)";
+
+    var c = document.getElementById("c");
+    c.style.background = "#339966";
+    c.style.opacity = "0.5";
+    c.style.border = "4px solid #1a1a1a";
+  </script>
+</body>
+</html>

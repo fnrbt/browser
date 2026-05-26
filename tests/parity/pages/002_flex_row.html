@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>002 flex row</title>
+<style>
+  body { margin: 0; padding: 24px; background: #fafafa; font-family: sans-serif; }
+  .row {
+    display: flex;
+    gap: 12px;
+    justify-content: space-between;
+    width: 480px;
+    background: #eef1f5;
+    padding: 12px;
+  }
+  .item {
+    flex: 1;
+    height: 80px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #fff;
+    font-weight: 600;
+    font-size: 14px;
+  }
+  .a { background: #3366cc; }
+  .b { background: #cc6633; }
+  .c { background: #339966; }
+</style>
+</head>
+<body>
+  <div class="row">
+    <div class="item a">A</div>
+    <div class="item b">B</div>
+    <div class="item c">C</div>
+  </div>
+</body>
+</html>

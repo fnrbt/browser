@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>010 replaceChild</title>
+<style>
+  body { margin: 0; padding: 24px; background: #fafafa; font-family: sans-serif; }
+  .row { display: flex; gap: 8px; }
+  .box { width: 60px; height: 60px; color: white; display: flex; align-items: center; justify-content: center; font-weight: 700; }
+  .old { background: #cc3366; }
+  .new { background: #339966; }
+</style>
+</head>
+<body>
+  <div class="row" id="row">
+    <div class="box new">A</div>
+    <div class="box old" id="swap">OLD</div>
+    <div class="box new">C</div>
+  </div>
+  <script>
+    var row = document.getElementById("row");
+    var swap = document.getElementById("swap");
+    var fresh = document.createElement("div");
+    fresh.className = "box new"; fresh.textContent = "B";
+    row.replaceChild(fresh, swap);
+  </script>
+</body>
+</html>

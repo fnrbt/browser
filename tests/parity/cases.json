@@ -1,0 +1,233 @@
+{
+  "_comment": "Parity case registry. Append new entries with the next integer id. Display order in the report is descending by id (newest on top). Filename: pages/NNN_slug.html where NNN matches id. Optional `url` field overrides the local-served URL.",
+  "cases": [
+    {
+      "id": 1,
+      "file": "001_box_layout.html",
+      "title": "Basic block + padding + border",
+      "notes": "Single block with padding, border, margin. No JS."
+    },
+    {
+      "id": 2,
+      "file": "002_flex_row.html",
+      "title": "Flex row with gap and justify-content",
+      "notes": "Three coloured boxes in a flex row, gap:12px, justify-content:space-between."
+    },
+    {
+      "id": 3,
+      "file": "003_text_wrap.html",
+      "title": "Long paragraph wraps inside fixed-width column",
+      "notes": "300px column, ~80 word lorem, default sans, line-height:1.5."
+    },
+    {
+      "id": 4,
+      "file": "004_js_counter.html",
+      "title": "JS counter renders initial value into DOM",
+      "notes": "Pure DOM mutation on load: textContent = String(count). No async."
+    },
+    {
+      "id": 5,
+      "file": "005_dom_list.html",
+      "title": "for-loop createElement/appendChild list",
+      "notes": "Generates a UL with 6 LI items via createElement + appendChild."
+    },
+    {
+      "id": 6,
+      "file": "006_click_toggle.html",
+      "title": "Synthetic click toggles class on load",
+      "notes": "Dispatches a click via element.click() during load; handler toggles a class that changes background colour."
+    },
+    {
+      "id": 7,
+      "file": "007_form_default_values.html",
+      "title": "Form controls render their default values",
+      "notes": "input[type=text] with value, textarea with text content, select with selected option, checkbox checked."
+    },
+    {
+      "id": 8,
+      "file": "008_insert_before.html",
+      "title": "insertBefore + appendChild reorders flex row",
+      "notes": "Insert A before B at firstChild, append D last. Final order A B C D."
+    },
+    {
+      "id": 9,
+      "file": "009_remove_child.html",
+      "title": "removeChild shrinks flex row",
+      "notes": "Remove middle child from 1/2/3/4. Final order 1 3 4."
+    },
+    {
+      "id": 10,
+      "file": "010_replace_child.html",
+      "title": "replaceChild swaps a node",
+      "notes": "Replace OLD (pink) with B (green) so all 3 are green."
+    },
+    {
+      "id": 11,
+      "file": "011_inner_html.html",
+      "title": "innerHTML assignment builds nested markup",
+      "notes": "Set innerHTML to a heading + UL with strong/em children. Tests parsing and inheritance."
+    },
+    {
+      "id": 12,
+      "file": "012_text_content.html",
+      "title": "textContent mutation after creation",
+      "notes": "Replace placeholder text in two existing elements via textContent."
+    },
+    {
+      "id": 13,
+      "file": "013_style_mutation.html",
+      "title": ".style property mutation",
+      "notes": "Set background/border-radius/transform/opacity/border via element.style.* on three boxes."
+    },
+    {
+      "id": 14,
+      "file": "014_set_attribute.html",
+      "title": "setAttribute + className + href/title",
+      "notes": "Sets class via setAttribute, via .className, plus an anchor with href + title."
+    },
+    {
+      "id": 15,
+      "file": "015_classlist.html",
+      "title": "classList.add / remove / toggle",
+      "notes": "Add 'active', remove 'active', toggle 'danger' once, toggle 'danger' twice (net zero)."
+    },
+    {
+      "id": 16,
+      "file": "016_clone_node.html",
+      "title": "cloneNode(true) vs cloneNode(false)",
+      "notes": "Deep clone preserves children; shallow clone is empty. Both appended after the template."
+    },
+    {
+      "id": 17,
+      "file": "017_dispatch_event.html",
+      "title": "dispatchEvent with CustomEvent + detail",
+      "notes": "Synchronous CustomEvent('hello', { detail: { name: 'world' } }) updates the log via handler."
+    },
+    {
+      "id": 18,
+      "file": "018_event_bubbling.html",
+      "title": "Event bubbling: click on inner reaches outer",
+      "notes": "Both inner and outer have click handlers; log should read 'inner → outer'."
+    },
+    {
+      "id": 19,
+      "file": "019_query_selector.html",
+      "title": "querySelectorAll('.cell.odd') marks every other cell",
+      "notes": "QSA returns 4 nodes; classList.add('mark') turns them green. First cell gets 'first' class via querySelector."
+    },
+    {
+      "id": 20,
+      "file": "020_data_attributes.html",
+      "title": "dataset / data-* attribute selector",
+      "notes": "Three chips get data-priority via dataset/setAttribute; CSS attribute selector colours them."
+    },
+    {
+      "id": 21,
+      "file": "021_document_fragment.html",
+      "title": "DocumentFragment batched appendChild",
+      "notes": "Build 4 LI elements in a DocumentFragment with mixed elements + text nodes, append once."
+    },
+    {
+      "id": 22,
+      "file": "022_inline_style_initial.html",
+      "title": "Inline style attribute parsed at load",
+      "notes": "Four boxes with bg color, border-radius, border, and linear-gradient via inline style attribute."
+    },
+    {
+      "id": 23,
+      "file": "023_nested_grid.html",
+      "title": "CSS grid nested two deep",
+      "notes": "Outer grid 1fr/2fr, inner grid 3 columns. Tests grid sizing & gap propagation."
+    },
+    {
+      "id": 24,
+      "file": "024_pseudo_elements.html",
+      "title": "::before / ::after content",
+      "notes": "Breadcrumb prefix, star suffix, hashtag prefix via generated content."
+    },
+    {
+      "id": 25,
+      "file": "025_position_absolute.html",
+      "title": "position:absolute corners + centred",
+      "notes": "Relative stage with 4 corner pins + a centred badge via margin offsets."
+    },
+    {
+      "id": 26,
+      "file": "026_click_vs_dispatch.html",
+      "title": ".click() vs dispatchEvent(Event/MouseEvent)",
+      "notes": "Characterises the synthetic click bug found in #006/#018. A uses .click(); B uses dispatchEvent(new Event('click')); C uses dispatchEvent(new MouseEvent('click'))."
+    },
+    {
+      "id": 27,
+      "file": "027_input_value.html",
+      "title": "input.value attribute vs setter; readback",
+      "notes": "input with value attribute, second input set via JS .value, readback displayed in DOM."
+    },
+    {
+      "id": 28,
+      "file": "028_table_spans.html",
+      "title": "table with colspan + rowspan + footer span",
+      "notes": "thead has nested header with rowspan/colspan; tbody Average row spans 3 columns."
+    },
+    {
+      "id": 29,
+      "file": "029_transforms.html",
+      "title": "CSS transforms: rotate / scale / translate / combined",
+      "notes": "Row of 5 boxes: identity, rotate(20deg), scale(0.7), translate, and a combined transform."
+    },
+    {
+      "id": 30,
+      "file": "030_overflow_zindex.html",
+      "title": "overflow:hidden, overflow:auto, z-index stacking",
+      "notes": "Three panels: clipped content, scrollable content, three absolutely-positioned layers with z-index 1/3/2 (middle is on top)."
+    },
+    {
+      "id": 100,
+      "slug": "example_com",
+      "url": "https://example.com/",
+      "title": "example.com (canonical IANA placeholder)",
+      "notes": "Simplest live site: single H1 + paragraph + link. No JS."
+    },
+    {
+      "id": 101,
+      "slug": "motherfuckingwebsite",
+      "url": "http://motherfuckingwebsite.com/",
+      "title": "motherfuckingwebsite.com (plain HTML, no CSS)",
+      "notes": "Raw browser defaults: h1/h2/p/ul/li/blockquote/img. Zero CSS, no JS. Tests our UA stylesheet."
+    },
+    {
+      "id": 102,
+      "slug": "info_cern",
+      "url": "https://info.cern.ch/",
+      "title": "info.cern.ch (first website, 1991)",
+      "notes": "Tiny anchor-only page. Tests basic <a> styling + line layout."
+    },
+    {
+      "id": 103,
+      "slug": "wikipedia_html",
+      "url": "https://en.wikipedia.org/wiki/HTML",
+      "title": "Wikipedia: HTML article",
+      "notes": "Heavy real-world page: TOC, infobox, images, tables, sticky header. JS-heavy chrome but content renders without scripts."
+    },
+    {
+      "id": 104,
+      "slug": "hacker_news",
+      "url": "https://news.ycombinator.com/",
+      "title": "Hacker News front page",
+      "notes": "Classic table-layout HTML, minimal CSS, minimal JS. Should render cleanly."
+    },
+    {
+      "id": 105,
+      "slug": "lobsters",
+      "url": "https://lobste.rs/",
+      "title": "lobste.rs front page",
+      "notes": "Tags, story rows, sidebar. Modern but lightweight."
+    },
+    {
+      "id": 200,
+      "file": "200_rtc_smoke.html",
+      "title": "RTCPeerConnection smoke (ports the re-added bridge)",
+      "notes": "Constructs RTCPeerConnection, reads state, calls createOffer + createDataChannel. Each step prints ✓/✗ in the card. Proves the QuoteLang HostWebRtc → Platform.WebRtcManager pipe is wired."
+    }
+  ]
+}

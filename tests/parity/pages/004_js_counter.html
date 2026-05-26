@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>004 js counter</title>
+<style>
+  body { margin: 0; padding: 24px; background: #fafafa; font-family: sans-serif; }
+  .card {
+    width: 240px;
+    padding: 16px;
+    background: #ffffff;
+    border: 1px solid #d0d4da;
+    text-align: center;
+  }
+  .card .label { font-size: 12px; color: #6a7280; text-transform: uppercase; letter-spacing: 0.05em; }
+  .card .value { font-size: 36px; font-weight: 700; color: #1a1a1a; margin-top: 6px; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <div class="label">Count</div>
+    <div class="value" id="value">0</div>
+  </div>
+  <script>
+    var count = 0;
+    for (var i = 1; i <= 7; i++) count += i;
+    document.getElementById("value").textContent = String(count);
+  </script>
+</body>
+</html>
