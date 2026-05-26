@@ -2903,6 +2903,45 @@ let private testFetchRequestBodyChainSurface () =
         waitForTestReport tab 1105 200
     )
 
+let private testFetchRequestInternalSlotsSurface () =
+    test "DOM bridge fetch uses Request internal slots" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        try {
+        var step = 'start';
+        var dataUrl = 'data:application/json;base64,eyJvayI6dHJ1ZSwidmFsdWUiOjIzfQ==';
+        var bodyGetterTouched = false;
+        var req = new Request(dataUrl, { headers: { 'X-Test': 'A' } });
+        var originalPublicUrl = req.url;
+        step = 'override';
+        Object.defineProperty(req, 'url', { configurable: true, get: function() { return 'https://example.test/spoofed'; } });
+        Object.defineProperty(req, 'method', { configurable: true, get: function() { return 'POST'; } });
+        Object.defineProperty(req, 'headers', { configurable: true, get: function() { var h = new Headers(); h.set('x-test', 'spoofed'); return h; } });
+        Object.defineProperty(req, 'body', { configurable: true, get: function() { bodyGetterTouched = true; throw new Error('public body getter touched'); } });
+        step = 'clone';
+        var cloned = req.clone();
+        var copied = new Request(req);
+        step = 'fetch';
+        fetch(req).then(function(resp) {
+          return resp.json();
+        }).then(function(obj) {
+          var publicSpoofed = req.url === 'https://example.test/spoofed' && req.method === 'POST';
+          var clonedOk = cloned.url === dataUrl && cloned.method === 'GET' && cloned.headers.get('x-test') === 'A';
+          var copiedOk = copied.url === dataUrl && copied.method === 'GET' && copied.headers.get('x-test') === 'A';
+          var passed = originalPublicUrl === dataUrl && publicSpoofed && clonedOk && copiedOk && !bodyGetterTouched && obj.ok === true && obj.value === 23;
+          __browserTestReport(1107, passed, 'step=' + step + ' public=' + publicSpoofed + ' cloned=' + clonedOk + ' copied=' + copiedOk + ' touched=' + bodyGetterTouched + ' obj=' + obj.ok + ':' + obj.value);
+        }, function(err) {
+          __browserTestReport(1107, false, 'step=' + step + ' error=' + err + ' touched=' + bodyGetterTouched);
+        });
+        } catch (e) {
+          __browserTestReport(1107, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message) + ' touched=' + bodyGetterTouched);
+        }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/fetch-request-internal" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1107 200
+    )
+
 let private testXhrAsyncSurface () =
     test "DOM bridge XMLHttpRequest loads response text and events" (fun () ->
         resetBrowserTestReports()
@@ -4147,6 +4186,7 @@ let runNetworkRequestResponseSurfaceOnly () =
     testResponseConsumptionAndCloneSurface()
     testFetchAsyncBodySurface()
     testFetchRequestBodyChainSurface()
+    testFetchRequestInternalSlotsSurface()
     testXhrAsyncSurface()
     testNetworkRequestResponseSurfaceOnly()
     testWebSocketEchoBufferSurface()
@@ -4419,6 +4459,7 @@ let runDomBridgeSurfaceOnly () =
     testResponseConsumptionAndCloneSurface()
     testFetchAsyncBodySurface()
     testFetchRequestBodyChainSurface()
+    testFetchRequestInternalSlotsSurface()
     testXhrAsyncSurface()
     testNetworkRequestResponseSurfaceOnly()
     testCacheStorageSurfaceOnly()

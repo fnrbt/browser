@@ -544,6 +544,55 @@ let private isHttpUrl (url: string) =
     url.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
     || url.StartsWith("https://", StringComparison.OrdinalIgnoreCase)
 
+let private isDataUrl (url: string) =
+    url.StartsWith("data:", StringComparison.OrdinalIgnoreCase)
+
+let private tryDecodeDataUrl (url: string) : (byte[] * string option) option =
+    if isNull url || not (isDataUrl url) then None
+    else
+        let comma = url.IndexOf(',')
+        if comma < 0 then invalidArg "url" "Invalid data URL"
+        let metadata = url.Substring("data:".Length, comma - "data:".Length)
+        let payload = url.Substring(comma + 1)
+        let parts = metadata.Split([| ';' |], StringSplitOptions.None)
+        let isBase64 =
+            parts
+            |> Array.exists (fun part -> part.Equals("base64", StringComparison.OrdinalIgnoreCase))
+        let firstPart = if parts.Length > 0 then parts.[0] else ""
+        let parameters =
+            parts
+            |> Array.skip (if parts.Length > 0 then 1 else 0)
+            |> Array.filter (fun part ->
+                not (String.IsNullOrWhiteSpace part)
+                && not (part.Equals("base64", StringComparison.OrdinalIgnoreCase)))
+        let contentTypeParts =
+            if String.IsNullOrWhiteSpace firstPart then
+                if parameters.Length = 0 then Array.append [| "text/plain" |] [| "charset=US-ASCII" |]
+                else Array.append [| "text/plain" |] parameters
+            else
+                Array.append [| firstPart |] parameters
+        let decodedPayload = Uri.UnescapeDataString(payload)
+        let bytes =
+            if isBase64 then Convert.FromBase64String(decodedPayload)
+            else Encoding.UTF8.GetBytes(decodedPayload)
+        Some (bytes, Some (String.Join(";", contentTypeParts)))
+
+let private dataUrlToSegments (url: string) =
+    match tryDecodeDataUrl url with
+    | Some (bytes, contentType) -> Some ([ ArraySegment<byte>(bytes) ], contentType)
+    | None -> None
+
+let private materializeDataUrl (url: string) =
+    match tryDecodeDataUrl url with
+    | Some (bytes, contentType) ->
+        ensureCacheDir()
+        let path = dataPath (hashUrl url)
+        if not (File.Exists path) then
+            File.WriteAllBytes(path, bytes)
+        contentTypeCache.[url] <- contentType
+        Some path
+    | None -> None
+
 let private readStreamSegments (stream: Stream) : ArraySegment<byte> list =
     let segments = ResizeArray<ArraySegment<byte>>()
     let bufferSize = 64 * 1024
@@ -752,28 +801,38 @@ let private createRequestWithBody (url: string) (httpMethod: string) (headers: (
     request
 
 let private fetchBytesWithRequestBody (url: string) (httpMethod: string) (headers: (string*string) list) (body: RequestBody option) : int * byte[] * string option =
-    use request = createRequestWithBody url httpMethod headers body
-    use response = getHttpClient().Send(request)
-    processSetCookieHeaders response url
-    let bytes = response.Content.ReadAsByteArrayAsync().Result
-    let contentType =
-        if isNull response.Content.Headers.ContentType then None
-        else Some response.Content.Headers.ContentType.MediaType
-    (int response.StatusCode, bytes, contentType)
-
-let private fetchByteSegmentsWithRequestBody (url: string) (httpMethod: string) (headers: (string*string) list) (body: RequestBody option) : int * ArraySegment<byte> list * string option =
-    if httpMethod.Equals("GET", StringComparison.OrdinalIgnoreCase) && List.isEmpty headers && body.IsNone && not (isHttpUrl url) then
-        let path = toLocalPath url
-        (200, readFileSegments path, None)
-    else
+    match tryDecodeDataUrl url with
+    | Some (bytes, contentType) ->
+        contentTypeCache.[url] <- contentType
+        (200, bytes, contentType)
+    | None ->
         use request = createRequestWithBody url httpMethod headers body
-        use response = getHttpClient().Send(request, HttpCompletionOption.ResponseHeadersRead)
+        use response = getHttpClient().Send(request)
         processSetCookieHeaders response url
+        let bytes = response.Content.ReadAsByteArrayAsync().Result
         let contentType =
             if isNull response.Content.Headers.ContentType then None
             else Some response.Content.Headers.ContentType.MediaType
-        use stream = response.Content.ReadAsStreamAsync().Result
-        (int response.StatusCode, readStreamSegments stream, contentType)
+        (int response.StatusCode, bytes, contentType)
+
+let private fetchByteSegmentsWithRequestBody (url: string) (httpMethod: string) (headers: (string*string) list) (body: RequestBody option) : int * ArraySegment<byte> list * string option =
+    match dataUrlToSegments url with
+    | Some (segments, contentType) ->
+        contentTypeCache.[url] <- contentType
+        (200, segments, contentType)
+    | None ->
+        if httpMethod.Equals("GET", StringComparison.OrdinalIgnoreCase) && List.isEmpty headers && body.IsNone && not (isHttpUrl url) then
+            let path = toLocalPath url
+            (200, readFileSegments path, None)
+        else
+            use request = createRequestWithBody url httpMethod headers body
+            use response = getHttpClient().Send(request, HttpCompletionOption.ResponseHeadersRead)
+            processSetCookieHeaders response url
+            let contentType =
+                if isNull response.Content.Headers.ContentType then None
+                else Some response.Content.Headers.ContentType.MediaType
+            use stream = response.Content.ReadAsStreamAsync().Result
+            (int response.StatusCode, readStreamSegments stream, contentType)
 
 /// Fetch URL with HTTP method, custom headers, and optional body.
 /// Returns (statusCode, responseBodyBytes, contentType). Does not use cache.
@@ -811,74 +870,95 @@ let fetchWithOptions (url: string) (httpMethod: string) (headers: (string*string
 /// Fetch URL as string. Handles http(s), file://, bare file paths.
 /// HTTP responses are cached with RFC 9111 freshness semantics.
 let fetchString (url: string) : string =
-    if isHttpUrl url then
-        let (bytes, _ct) = httpFetch url
+    match tryDecodeDataUrl url with
+    | Some (bytes, contentType) ->
+        contentTypeCache.[url] <- contentType
         Encoding.UTF8.GetString(bytes)
-    elif url.StartsWith("file://") then
-        File.ReadAllText(toLocalPath url)
-    else
-        File.ReadAllText(toLocalPath url)
+    | None ->
+        if isHttpUrl url then
+            let (bytes, _ct) = httpFetch url
+            Encoding.UTF8.GetString(bytes)
+        elif url.StartsWith("file://") then
+            File.ReadAllText(toLocalPath url)
+        else
+            File.ReadAllText(toLocalPath url)
 
 /// Fetch URL as raw bytes plus optional content type.
 /// Handles http(s), file://, and bare file paths.
 let fetchBytesWithContentType (url: string) : byte[] * string option =
-    if isHttpUrl url then
-        httpFetch url
-    elif url.StartsWith("file://") then
-        (File.ReadAllBytes(toLocalPath url), None)
-    else
-        (File.ReadAllBytes(toLocalPath url), None)
+    match tryDecodeDataUrl url with
+    | Some (bytes, contentType) ->
+        contentTypeCache.[url] <- contentType
+        (bytes, contentType)
+    | None ->
+        if isHttpUrl url then
+            httpFetch url
+        elif url.StartsWith("file://") then
+            (File.ReadAllBytes(toLocalPath url), None)
+        else
+            (File.ReadAllBytes(toLocalPath url), None)
 
 let fetchByteSegmentsWithContentType (url: string) : ArraySegment<byte> list * string option =
-    if isHttpUrl url then
-        let hash = hashUrl url
-        let path = dataPath hash
-        match readMeta hash with
-        | Some entry when File.Exists(path) && isFresh entry ->
-            touchAccess hash entry
-            contentTypeCache.[url] <- entry.ContentType
-            (readFileSegments path, entry.ContentType)
-        | _ ->
-            let (bytes, contentType) = httpFetch url
-            ([ ArraySegment<byte>(bytes) ], contentType)
-    elif url.StartsWith("file://") then
-        (readFileSegments (toLocalPath url), None)
-    else
-        (readFileSegments (toLocalPath url), None)
+    match dataUrlToSegments url with
+    | Some (segments, contentType) ->
+        contentTypeCache.[url] <- contentType
+        (segments, contentType)
+    | None ->
+        if isHttpUrl url then
+            let hash = hashUrl url
+            let path = dataPath hash
+            match readMeta hash with
+            | Some entry when File.Exists(path) && isFresh entry ->
+                touchAccess hash entry
+                contentTypeCache.[url] <- entry.ContentType
+                (readFileSegments path, entry.ContentType)
+            | _ ->
+                let (bytes, contentType) = httpFetch url
+                ([ ArraySegment<byte>(bytes) ], contentType)
+        elif url.StartsWith("file://") then
+            (readFileSegments (toLocalPath url), None)
+        else
+            (readFileSegments (toLocalPath url), None)
 
 /// Fetch URL to a local file path (for image decoder).
 /// For HTTP: returns path to cached .data file. For local: returns path as-is.
 let fetchToFile (url: string) : string =
-    if isHttpUrl url then
-        let hash = hashUrl url
-        let dp = dataPath hash
-        // If cached and fresh, return path directly
-        match readMeta hash with
-        | Some entry when File.Exists(dp) && isFresh entry ->
-            touchAccess hash entry
-            contentTypeCache.[url] <- entry.ContentType
-            dp
-        | _ ->
-            // Fetch (will write to cache)
-            let (_bytes, _ct) = httpFetch url
-            dp
-    elif url.StartsWith("file://") then
-        toLocalPath url
-    else
-        toLocalPath url
+    match materializeDataUrl url with
+    | Some path -> path
+    | None ->
+        if isHttpUrl url then
+            let hash = hashUrl url
+            let dp = dataPath hash
+            // If cached and fresh, return path directly
+            match readMeta hash with
+            | Some entry when File.Exists(dp) && isFresh entry ->
+                touchAccess hash entry
+                contentTypeCache.[url] <- entry.ContentType
+                dp
+            | _ ->
+                // Fetch (will write to cache)
+                let (_bytes, _ct) = httpFetch url
+                dp
+        elif url.StartsWith("file://") then
+            toLocalPath url
+        else
+            toLocalPath url
 
 /// Return a fresh cached local file path without performing network I/O.
 let tryGetCachedFile (url: string) : string option =
-    if isHttpUrl url then
-        let hash = hashUrl url
-        let dp = dataPath hash
-        match readMeta hash with
-        | Some entry when File.Exists(dp) && isFresh entry ->
-            touchAccess hash entry
-            contentTypeCache.[url] <- entry.ContentType
-            Some dp
-        | _ -> None
-    elif url.StartsWith("file://") then
-        Some (toLocalPath url)
-    else
-        Some (toLocalPath url)
+    match materializeDataUrl url with
+    | Some path -> Some path
+    | None ->
+        if isHttpUrl url then
+            let hash = hashUrl url
+            let dp = dataPath hash
+            match readMeta hash with
+            | Some entry when File.Exists(dp) && isFresh entry ->
+                touchAccess hash entry
+                contentTypeCache.[url] <- entry.ContentType
+                Some dp
+            | _ -> None
+        elif url.StartsWith("file://") then
+            Some (toLocalPath url)
+        else
+            Some (toLocalPath url)
