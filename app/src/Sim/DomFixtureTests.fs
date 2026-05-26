@@ -161,7 +161,7 @@ let private runModernQuoteDomFixture fixture script hostAction =
     let prevStrict = System.Environment.GetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT")
     try
         System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", "1")
-        Js.Program.runPageScriptForEffectsNoManagedRepair script
+        Js.Program.runPageScriptForEffects script
         match hostAction with
         | Some action -> action bridge root
         | None -> ()

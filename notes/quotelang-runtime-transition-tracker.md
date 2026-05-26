@@ -51,8 +51,8 @@ managed code. `Compile.fs` and
 `Program.fs` no longer appears in managed heap/property/global access or managed
 JS value decoding. Top-level/test result display now asks GC-mode QuoteLang to
 stringify JS values and returns text through primitive `program_result_*`
-callbacks; world reset uses an explicit clear for the managed root/name table
-instead of a global setter path.
+callbacks; world reset explicitly clears the native root table instead of using
+a global setter path.
 The dormant managed `StructuredClone` heap walker/materializer has been removed
 from product code; only the property-hash diagnostic registry remains until
 structured clone is reintroduced as a QuoteLang/JIT job over primitive buffers.
@@ -137,7 +137,7 @@ those chains, so mutation payload bytes no longer live inline in the ring.
       re-enabled on the strict path. The internal TypeError/ReferenceError
       sentinels are now allocated by the GC-mode QuoteLang `ErrorRuntime`
       installer and published into the JIT context via the opaque
-      `JsHeap.publishErrorContext` marker; managed bootstrap no longer creates
+      `JsHeap.publishErrorContext` marker; host bootstrap no longer creates
       or wires those objects by reading constructors/prototypes from the heap.
       Baseline v4 missing-global reads now perform the
       binding-existence check and ReferenceError sentinel load on the JIT side.
@@ -186,7 +186,7 @@ those chains, so mutation payload bytes no longer live inline in the ring.
       QuoteLang/JIT-owned `NaN`/`Infinity`/`Number.*` values, so bootstrap no
       longer allocates heap numbers from managed. The remaining `ObjectDef`
       inventory is concentrated in prototype-value normalization/header checks
-      plus managed bootstrap object/property mutation helpers and shaped
+      plus host-side bootstrap object/property mutation helpers and shaped
       `globalThis` publication.
 - [x] **Managed-to-JIT re-entry.**
       `Compile.invokeFnApplyManaged` has been removed from the active runtime.
@@ -492,7 +492,7 @@ Strict-mode verification gates:
 - [x] Update `Snapshot.fs` comments to match the actual code-only disk format and
       explicitly forbid heap-without-shapes snapshots.
 - [x] Remove `GlobalStore` from `RuntimeImage`; cloned worlds now restore
-      heap/context/shape/validity bytes, reset the managed root table, and do
+      heap/context/shape/validity bytes, reset the native root table, and do
       not replay managed globals onto `globalThis`.
 - [x] Remove accessor getter/setter maps from `RuntimeImage`; accessor
       descriptor metadata now lives in heap-owned hidden properties plus shape
@@ -776,7 +776,7 @@ Strict-mode verification gates:
       semantics.
 - [ ] Replace managed temporary roots used only for heap mutation.
       Progress: TypeError/ReferenceError sentinels moved to GC-mode QuoteLang,
-      so the managed bootstrap no longer roots their constructors/prototypes just
+      so bootstrap no longer roots their constructors/prototypes just
       to allocate and wire sentinel objects.
 - [ ] Delete or shrink `ObjectDef` managed mutation helpers.
       Progress: managed object allocation, managed JS value decoding,
@@ -828,7 +828,7 @@ Strict-mode verification gates:
       `RuntimeImage`; it remains only as a temporary root/debug table for managed
       host code. Remaining work is removing that compatibility root map entirely
       and proving no bootstrap path depends on dynamic props for globals.
-- [x] Remove managed runtime-image mirror snapshots once the corresponding
+- [x] Remove runtime-image mirror snapshots once the corresponding
       bootstrap state is JIT/QuoteLang-owned.
 - [ ] Remove JS-value wrappers from managed callback surfaces.
       Media `play()` no longer fabricates a bespoke managed thenable;

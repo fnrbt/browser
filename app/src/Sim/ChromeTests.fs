@@ -1128,7 +1128,7 @@ let private testModernDomCoreQuoteLangOnly () =
         let prevStrict = System.Environment.GetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT")
         try
             System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", "1")
-            Js.Program.runPageScriptForEffectsNoManagedRepair """
+            Js.Program.runPageScriptForEffects """
                 var root = document.getElementById('root');
                 var rootAgain = document.querySelector('#root');
                 if (root !== rootAgain) throw new Error('root identity failed');
@@ -1174,7 +1174,7 @@ let private testModernDomMutationBufferChainPayloadsOnly () =
         let prevStrict = System.Environment.GetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT")
         try
             System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", "1")
-            Js.Program.runPageScriptForEffectsNoManagedRepair """
+            Js.Program.runPageScriptForEffects """
                 var root = document.getElementById('root');
                 var large = '';
                 for (var i = 0; i < 4000; i = i + 1) large = large + '\u03A9\u03A9\u03A9\u03A9\u03A9\u03A9\u03A9\u03A9\u03A9\u03A9';
@@ -1309,7 +1309,7 @@ let private testModernDomSyncTextBufferChainsOnly () =
             App.BrowserDomBridge.goBackCallback <- Some(fun () -> events.Add("back"))
             App.BrowserDomBridge.goForwardCallback <- Some(fun () -> events.Add("forward"))
             System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", "1")
-            Js.Program.runPageScriptForEffectsNoManagedRepair """
+            Js.Program.runPageScriptForEffects """
                 function assert(cond, label) {
                     if (!cond) throw new Error(label);
                 }

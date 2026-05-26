@@ -125,7 +125,7 @@ let private emitJsWindowProbe (label: string) (names: string list) =
             + "console.log('probe:host:" + label.Replace("'", "") + " '+out.join(' | '));"
             + "})()"
         try
-            Js.Program.runPageScriptForEffectsNoManagedRepair script
+            Js.Program.runPageScriptForEffects script
             flushAndCollectConsole() |> ignore
         with ex ->
             eprintfn "[probe:host:%s] js probe failed: %s" label ex.Message
@@ -171,7 +171,7 @@ let private emitJsDomStateProbe (label: string) =
         + "console.log(" + prefix + "+out.join(' '));"
         + "}catch(e){console.log(" + prefix + "+'error='+((e&&e.name)||typeof e)+':'+((e&&e.message)||String(e)));}})()"
     try
-        Js.Program.runPageScriptForEffectsNoManagedRepair script
+        Js.Program.runPageScriptForEffects script
         flushAndCollectConsole() |> ignore
     with ex ->
         eprintfn "[probe:dom:%s] js probe failed: %s" safeLabel ex.Message
@@ -359,8 +359,8 @@ type private PendingUtf8Buffer = {
     mutable PendingHighSurrogate: int
 }
 
-// Timer callbacks and arguments live in the JIT heap. Managed only mirrors
-// primitive timer deadlines so the host pump can wake/redraw without knowing
+// Timer callbacks and arguments live in the JIT heap. The host tracks only
+// primitive timer deadlines so the pump can wake/redraw without knowing
 // anything about JS values.
 let private hostTimerLock = obj()
 let mutable private hostTimerDeadlines = System.Collections.Generic.Dictionary<int, int64>()
@@ -2351,7 +2351,7 @@ let private runQueuedDynamicScript (region: Browser.SharedMemory.SharedRegion) (
                 try
                     if not (String.IsNullOrWhiteSpace scriptText) then
                         traceModernDom (sprintf "dynamic script run handle=%d src=%s fetch=%s len=%d" scriptHandle (if src = "" then "<inline>" else src) (if fetchSrc = "" then "<inline>" else fetchSrc) scriptText.Length)
-                        Js.Program.runPageScriptForEffectsNoManagedRepair scriptText
+                        Js.Program.runPageScriptForEffects scriptText
                         Browser.NativeBridge.processMessages region handles |> ignore
                     Js.Program.runDomScriptDidLoadForEffects scriptHandle
                     Browser.NativeBridge.processMessages region handles |> ignore
@@ -2961,7 +2961,7 @@ let installModernDomCoreForTest (root: Browser.MutableDom.DomNode) : PageJsBridg
         ParserExternalScriptUrls = parserExternalScriptUrls
     }
     let jit = Js.Program.ensureJitInitialized()
-    Js.Program.newWorldFromRuntimeImageNoManagedMirrors()
+    Js.Program.newWorldFromRuntimeImage()
     setModernDomContext region handles root defaultModernDomLocation
     registerSharedBufferPrimitiveBuiltins jit
     registerModernDomPrimitiveBuiltins jit
@@ -3178,7 +3178,7 @@ let applyInlineScripts
             resetWebSockets()
             lastComputedHandle <- -1
             lastComputedMap <- Map.empty
-            Js.Program.newWorldFromRuntimeImageNoManagedMirrors()
+            Js.Program.newWorldFromRuntimeImage()
             Browser.SharedMemory.drainBrowserToJs region
             logTiming "newWorld"
             let modernLocation = {
@@ -3387,7 +3387,7 @@ let applyInlineScripts
                         jsModuleCount <- jsModuleCount + 1
                         jsChars <- jsChars + int64 script.Length
                         let modules = Js.Compile.ModuleLoader.resolveModulesFromUrl sourceUrl script moduleFetcher
-                        Js.Program.runModuleGraphForEffectsNoManagedRepair modules
+                        Js.Program.runModuleGraphForEffects modules
                         let totalMs = elapsedMs scriptRunStart
                         jsModuleTotalMs <- jsModuleTotalMs + totalMs
                         jsScriptTotalMs <- jsScriptTotalMs + totalMs
@@ -3403,7 +3403,7 @@ let applyInlineScripts
                     else
                         jsScriptCount <- jsScriptCount + 1
                         jsChars <- jsChars + int64 script.Length
-                        let timing = Js.Program.runPageScriptForEffectsNoManagedRepairTimed script
+                        let timing = Js.Program.runPageScriptForEffectsTimed script
                         jsCompileMs <- jsCompileMs + timing.CompileMs
                         jsExecMs <- jsExecMs + timing.ExecMs
                         jsLazyCompileMs <- jsLazyCompileMs + timing.LazyCompileMs

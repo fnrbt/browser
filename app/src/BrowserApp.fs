@@ -14,7 +14,7 @@ open App.Chrome
 open App.BrowserDomBridge
 
 let private asyncDebugEnabled = Environment.GetEnvironmentVariable("JS_ASYNC_DEBUG") = "1"
-let private managedBrowseDebugEnabled = Environment.GetEnvironmentVariable("BROWSER_MANAGED_DEBUG") = "1"
+let private browseDomSummaryDebugEnabled = Environment.GetEnvironmentVariable("BROWSER_DEBUG_DOM_SUMMARY") = "1"
 
 // =============================================================================
 // Display server detection
@@ -2889,16 +2889,16 @@ let run (argv: string array) =
                 eprintfn "[browse-dom-probe] %s"
                     (match tryFindBodyProbe tab.DomRoot with | Some s -> s | None -> "<none>")
 
-            if managedBrowseDebugEnabled then
+            if browseDomSummaryDebugEnabled then
                 let tab = getActiveTab state
-                eprintfn "[browse-managed-dom] %s" (summarizeDom tab.DomRoot)
-                eprintfn "[browse-managed-body-probe] %s"
+                eprintfn "[browse-dom-summary] %s" (summarizeDom tab.DomRoot)
+                eprintfn "[browse-body-probe] %s"
                     (match tryFindBodyProbe tab.DomRoot with | Some s -> s | None -> "<none>")
                 let networkSummary =
                     BrowserDomBridge.takeNetworkLog()
                     |> List.map (fun n -> sprintf "%d:%d:%d:%s" n.Id n.Status n.BodySize n.Url)
                     |> fun entries -> String.Join(" | ", entries)
-                eprintfn "[browse-managed-network] %s" networkSummary
+                eprintfn "[browse-network-summary] %s" networkSummary
 
             // Render (sync mode ensures images are loaded during paint)
             let _fb0 = renderFrame "initial"
