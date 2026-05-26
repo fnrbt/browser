@@ -814,7 +814,7 @@ Strict-mode verification gates:
 - [x] Delete the unused product `Compile.registerJsCallTrampoline` and
       `MethodFrame` raw-value readers; remaining references are confined to the
       excluded Baseline reference interpreter tree.
-- [ ] Remove the managed global/dynamic-property mirror from normal runtime
+- [x] Remove the managed global/dynamic-property mirror from normal runtime
       semantics. JIT property lookup now carries an explicit found bit,
       `globalThis` writes no longer mirror into native dynamic props, and
       computed array string writes go through the normal shaped property setter.
@@ -825,16 +825,18 @@ Strict-mode verification gates:
       miss markers.
       `GlobalStore` is no longer a semantic path for `globalThis`, no longer
       feeds JS global constant folding, and is no longer serialized into
-      `RuntimeImage`; it remains only as a temporary root/debug table for managed
-      host code. Remaining work is removing that compatibility root map entirely
-      and proving no bootstrap path depends on dynamic props for globals.
+      `RuntimeImage`; the managed compatibility root/debug table has been
+      deleted. The remaining native dynamic-property table is JIT-side
+      compatibility state for non-shaped legacy/dynamic storage, not a managed
+      mirror of `globalThis`.
 - [x] Remove runtime-image mirror snapshots once the corresponding
       bootstrap state is JIT/QuoteLang-owned.
-- [ ] Remove JS-value wrappers from managed callback surfaces.
+- [x] Remove JS-value wrappers from managed callback surfaces.
       Media `play()` no longer fabricates a bespoke managed thenable;
       it uses the real Promise surface, and the registered media/MSE
       `bc_*` trampoline surface has been deleted. The per-wrapper media
       decorations and prototype-level media accessors have now been removed
-      from the active bridge file; remaining wrapper work is in the broader
-      managed DOM accessor/mutation code, not media-specific managed
-      callback dispatch.
+      from the active bridge file. The public `Js.Program.run*` APIs that
+      returned managed `JsValue` compatibility wrappers have also been deleted;
+      tests and diagnostics now use JS-side stringification or effect-only
+      runners.

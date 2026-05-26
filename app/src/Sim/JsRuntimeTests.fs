@@ -107,7 +107,7 @@ let private testStrictBaselineV4RestoresActiveFunctionDiagnostic () =
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED", "1")
             Js.Compile.Compile.useBaselineJIT <- true
             Js.Program.resetEngineForTesting()
-            Js.Program.run "function leaf(){ return 1; } function mid(){ return leaf() + 1; } mid();" |> ignore
+            Js.Program.runToString "function leaf(){ return 1; } function mid(){ return leaf() + 1; } mid();" |> ignore
             let currentFt =
                 Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.CurrentBaselineFtIdx)
             if currentFt = -1L then
@@ -200,7 +200,7 @@ let private testStrictBaselineV4GlobalAfterRun (name: string) (code: string) (gl
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED", "1")
             Js.Compile.Compile.useBaselineJIT <- true
             Js.Program.resetEngineForTesting()
-            Js.Program.run code |> ignore
+            Js.Program.runToString code |> ignore
             let resultStr = Js.Program.globalPropertyToString globalName
             if resultStr = expected then
                 results <- results @ [{ Name = name; Passed = true; Message = "" }]
@@ -270,7 +270,7 @@ let private testGlobalAfterRun (name: string) (code: string) (globalName: string
     printf "  %-50s " name
     System.Console.Out.Flush()
     try
-        Js.Program.run code |> ignore
+        Js.Program.runToString code |> ignore
         let resultStr = Js.Program.globalPropertyToString globalName
         if resultStr = expected then
             results <- results @ [{ Name = name; Passed = true; Message = "" }]
@@ -286,7 +286,7 @@ let private testGlobalAfterPageScript (name: string) (code: string) (globalName:
     printf "  %-50s " name
     System.Console.Out.Flush()
     try
-        Js.Program.runPageScript code |> ignore
+        Js.Program.runPageScriptForEffects code
         let resultStr = Js.Program.globalPropertyToString globalName
         if resultStr = expected then
             results <- results @ [{ Name = name; Passed = true; Message = "" }]
@@ -315,7 +315,7 @@ let private testNativeObjectAfterPageScript (name: string) (code: string) (globa
                 ]
             }
         Js.Runtime.ObjectDef.publishGlobal globalName objBits
-        Js.Program.runPageScript code |> ignore
+        Js.Program.runPageScriptForEffects code
         let resultStr = Js.Program.globalPropertyToString "__native_shape_result"
         if resultStr = expected then
             results <- results @ [{ Name = name; Passed = true; Message = "" }]
@@ -378,7 +378,7 @@ let private testHighOffsetAfterMinorGc () =
         let crossedOldGuard = int64 (Js.Runtime.Heap.get().FromSpaceBase() - Js.Value.Tagged.heapBase) >= 0x20000000L
         if crossedOldGuard then
             Js.Compile.Compile.forceMinorGcForTesting() |> ignore
-        Js.Program.runPageScript """
+        Js.Program.runPageScriptForEffects """
             globalThis.__highObj = {
                 x: 41,
                 m: function(a) { return this.x + a; }
@@ -388,14 +388,14 @@ let private testHighOffsetAfterMinorGc () =
                 set: function(v) { this.x = v; }
             });
             globalThis.__highFn = function(a, b) { return a + b + globalThis.__highObj.x; };
-        """ |> ignore
+        """
         Js.Compile.Compile.forceMinorGcForTesting() |> ignore
-        Js.Program.runPageScript """
+        Js.Program.runPageScriptForEffects """
             globalThis.__highObj.z = 50;
             globalThis.__highResult = String(globalThis.__highObj.z) + '|' +
                 String(globalThis.__highObj.m(2)) + '|' +
                 String(globalThis.__highFn.apply(null, [3, 4]));
-        """ |> ignore
+        """
         let result = Js.Program.globalPropertyToString "__highResult"
         if crossedOldGuard && result = "51|52|57" then
             results <- results @ [{ Name = name; Passed = true; Message = "" }]

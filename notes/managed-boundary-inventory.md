@@ -13,7 +13,7 @@ This is a broad burn-down index, not a proof that every hit is equally unsafe. A
 | managed-to-JIT re-entry | 0 | 0 | 0 | 0 | Managed callers invoking JS/JIT functions. |
 | low-level managed apply | 0 | 0 | 0 | 0 | Direct managed apply path. |
 | raw JS value callback crossing | 0 | 0 | 0 | 0 | Managed callbacks receiving raw tagged JS values. |
-| runtime JS source compilation | 40 | 29 | 6 | 3 | Runtime-created JS source or snippets. |
+| runtime JS source compilation | 34 | 23 | 6 | 3 | Runtime-created JS source or snippets. |
 | managed heap/property/global access | 0 | 0 | 0 | 0 | Managed reads/writes of JS heap/global/value state. |
 | managed JS value decoding | 0 | 0 | 0 | 0 | Managed code interpreting tagged JS value bits. |
 | managed JS object allocation | 0 | 0 | 0 | 0 | Managed code allocating JS heap objects. |
@@ -65,11 +65,11 @@ Examples:
 
 ## runtime JS source compilation
 
-Matches: `40` across `6` files. Product scope: `29` across `3` files.
+Matches: `34` across `6` files. Product scope: `23` across `3` files.
 
 Top files:
 
-- `js/Program.fs`: 22
+- `js/Program.fs`: 16
 - `app/src/Sim/JsRuntimeTests.fs`: 7
 - `app/src/BrowserDomBridge.fs`: 4
 - `js/Compile/Compile.fs`: 3
@@ -79,30 +79,30 @@ Top files:
 Examples:
 
 ```text
+js/Program.fs:958:let private runPageScriptCoreBits (syncCoreGlobals: bool) (code: string) : int64 =
+js/Program.fs:965:        eprintfn "[runPageScript] compile-start len=%d" code.Length
+js/Program.fs:981:        eprintfn "[runPageScript] compile-done len=%d elapsed=%dms" code.Length ms
+js/Program.fs:986:        eprintfn "[runPageScript] exec-start len=%d elapsed=%dms" code.Length ms
+js/Program.fs:990:        eprintfn "[runPageScript] exec-done len=%d elapsed=%dms" code.Length ms
+js/Program.fs:993:let runPageScriptToString (code: string) : string =
+js/Program.fs:994:    valueBitsToString (runPageScriptCoreBits true code)
+js/Program.fs:996:let runPageScriptNoCoreGlobalSyncToString (code: string) : string =
+js/Program.fs:997:    valueBitsToString (runPageScriptCoreBits false code)
+js/Program.fs:999:let runPageScriptForEffectsTimed (code: string) : PageScriptExecutionTiming =
+js/Program.fs:1009:        eprintfn "[runPageScript/effects] compile-start len=%d" code.Length
+js/Program.fs:1021:        eprintfn "[runPageScript/effects] compile-done len=%d elapsed=%dms" code.Length ms
+js/Program.fs:1027:        eprintfn "[runPageScript/effects] exec-start len=%d elapsed=%dms" code.Length ms
+js/Program.fs:1036:        eprintfn "[runPageScript/effects] exec-done len=%d elapsed=%dms" code.Length ms
+js/Program.fs:1052:let runPageScriptForEffects (code: string) : unit =
+js/Program.fs:1053:    runPageScriptForEffectsTimed code |> ignore
 app/src/BrowserDomBridge.fs:128:            Js.Program.runPageScriptForEffects script
 app/src/BrowserDomBridge.fs:174:        Js.Program.runPageScriptForEffects script
-app/src/BrowserDomBridge.fs:2354:                        Js.Program.runPageScriptForEffects scriptText
-app/src/BrowserDomBridge.fs:3406:                        let timing = Js.Program.runPageScriptForEffectsTimed script
-js/Program.fs:986:let private runPageScriptCoreBits (syncCoreGlobals: bool) (code: string) : int64 =
-js/Program.fs:993:        eprintfn "[runPageScript] compile-start len=%d" code.Length
-js/Program.fs:1009:        eprintfn "[runPageScript] compile-done len=%d elapsed=%dms" code.Length ms
-js/Program.fs:1014:        eprintfn "[runPageScript] exec-start len=%d elapsed=%dms" code.Length ms
-js/Program.fs:1018:        eprintfn "[runPageScript] exec-done len=%d elapsed=%dms" code.Length ms
-js/Program.fs:1021:let private runPageScriptCore (syncCoreGlobals: bool) (code: string) : JsValue =
-js/Program.fs:1022:    jsValueFromRawBits (runPageScriptCoreBits syncCoreGlobals code)
-js/Program.fs:1024:let runPageScript (code: string) : JsValue =
-js/Program.fs:1025:    runPageScriptCore true code
-js/Program.fs:1027:let runPageScriptNoCoreGlobalSync (code: string) : JsValue =
-js/Program.fs:1028:    runPageScriptCore false code
-js/Program.fs:1030:let runPageScriptToString (code: string) : string =
-js/Program.fs:1031:    valueBitsToString (runPageScriptCoreBits true code)
-js/Program.fs:1033:let runPageScriptNoCoreGlobalSyncToString (code: string) : string =
-js/Program.fs:1034:    valueBitsToString (runPageScriptCoreBits false code)
-js/Program.fs:1036:let runPageScriptForEffectsTimed (code: string) : PageScriptExecutionTiming =
-js/Program.fs:1046:        eprintfn "[runPageScript/effects] compile-start len=%d" code.Length
-js/Program.fs:1058:        eprintfn "[runPageScript/effects] compile-done len=%d elapsed=%dms" code.Length ms
-js/Program.fs:1064:        eprintfn "[runPageScript/effects] exec-start len=%d elapsed=%dms" code.Length ms
-js/Program.fs:1073:        eprintfn "[runPageScript/effects] exec-done len=%d elapsed=%dms" code.Length ms
+app/src/BrowserDomBridge.fs:2363:                        Js.Program.runPageScriptForEffects scriptText
+app/src/BrowserDomBridge.fs:3416:                        let timing = Js.Program.runPageScriptForEffectsTimed script
+app/src/Sim/DomFixtureTests.fs:164:        Js.Program.runPageScriptForEffects script
+app/src/Sim/ChromeTests.fs:1131:            Js.Program.runPageScriptForEffects """
+app/src/Sim/ChromeTests.fs:1177:            Js.Program.runPageScriptForEffects """
+app/src/Sim/ChromeTests.fs:1312:            Js.Program.runPageScriptForEffects """
 ```
 
 ## managed heap/property/global access
@@ -163,27 +163,27 @@ Examples:
 js/Program.fs:151:        Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "program_result_begin"
 js/Program.fs:154:        Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "program_result_code_unit"
 js/Program.fs:158:        Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "program_result_commit"
-app/src/BrowserDomBridge.fs:666:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_length"
-app/src/BrowserDomBridge.fs:669:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_buffer_u8"
-app/src/BrowserDomBridge.fs:672:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_retain"
-app/src/BrowserDomBridge.fs:675:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_release"
-app/src/BrowserDomBridge.fs:678:    Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_buffer_builder_begin"
-app/src/BrowserDomBridge.fs:681:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_buffer_builder_code_unit"
-app/src/BrowserDomBridge.fs:684:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_buffer_builder_byte"
-app/src/BrowserDomBridge.fs:687:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_builder_commit"
-app/src/BrowserDomBridge.fs:690:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_builder_abort"
-app/src/BrowserDomBridge.fs:1258:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_fetch_message_chain"
-app/src/BrowserDomBridge.fs:1273:    Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_host_now_ms"
-app/src/BrowserDomBridge.fs:1275:    Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_host_event_loop_budget_ms"
-app/src/BrowserDomBridge.fs:1277:    Js.Compile.Compile.registerManagedPrimitiveI32ArgUnitBuiltin1 jit "browser_host_wait_ms"
-app/src/BrowserDomBridge.fs:1281:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin3 jit "browser_host_timer_arm"
-app/src/BrowserDomBridge.fs:1284:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_host_timer_clear"
-app/src/BrowserDomBridge.fs:1287:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_host_timer_take_due"
-app/src/BrowserDomBridge.fs:1310:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin3 jit "browser_ws_connect_chains"
-app/src/BrowserDomBridge.fs:1313:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin3 jit "browser_ws_send_chain"
-app/src/BrowserDomBridge.fs:1316:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_ws_close"
-app/src/BrowserDomBridge.fs:1334:        Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_test_report_begin"
-app/src/BrowserDomBridge.fs:1337:        Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_test_report_code_unit"
+app/src/BrowserDomBridge.fs:675:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_length"
+app/src/BrowserDomBridge.fs:678:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_buffer_u8"
+app/src/BrowserDomBridge.fs:681:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_retain"
+app/src/BrowserDomBridge.fs:684:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_release"
+app/src/BrowserDomBridge.fs:687:    Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_buffer_builder_begin"
+app/src/BrowserDomBridge.fs:690:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_buffer_builder_code_unit"
+app/src/BrowserDomBridge.fs:693:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_buffer_builder_byte"
+app/src/BrowserDomBridge.fs:696:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_builder_commit"
+app/src/BrowserDomBridge.fs:699:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_builder_abort"
+app/src/BrowserDomBridge.fs:1267:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_fetch_message_chain"
+app/src/BrowserDomBridge.fs:1282:    Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_host_now_ms"
+app/src/BrowserDomBridge.fs:1284:    Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_host_event_loop_budget_ms"
+app/src/BrowserDomBridge.fs:1286:    Js.Compile.Compile.registerManagedPrimitiveI32ArgUnitBuiltin1 jit "browser_host_wait_ms"
+app/src/BrowserDomBridge.fs:1290:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin3 jit "browser_host_timer_arm"
+app/src/BrowserDomBridge.fs:1293:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_host_timer_clear"
+app/src/BrowserDomBridge.fs:1296:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_host_timer_take_due"
+app/src/BrowserDomBridge.fs:1319:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin3 jit "browser_ws_connect_chains"
+app/src/BrowserDomBridge.fs:1322:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin3 jit "browser_ws_send_chain"
+app/src/BrowserDomBridge.fs:1325:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_ws_close"
+app/src/BrowserDomBridge.fs:1343:        Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_test_report_begin"
+app/src/BrowserDomBridge.fs:1346:        Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_test_report_code_unit"
 ```
 
 ## bc builtin references
