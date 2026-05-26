@@ -1593,6 +1593,92 @@ let private runTickStage trace label action =
     else
         action()
 
+let private eventLoopPerfThresholdMs () =
+    match System.Environment.GetEnvironmentVariable("BROWSER_EVENT_LOOP_HOT_MS") with
+    | null
+    | "" -> 250L
+    | raw ->
+        match Int64.TryParse raw with
+        | true, value -> value
+        | _ -> 250L
+
+let private formatEventLoopHotName bits count =
+    if bits = 0L || count = 0L then "<empty>"
+    else
+        match Js.Runtime.Builtins.tryDecodeTaggedString bits with
+        | Some name ->
+            let shown =
+                if name.Length <= 48 then name
+                else name.Substring(0, 45) + "..."
+            sprintf "%s(0x%X):%d" shown bits count
+        | None -> sprintf "0x%X:%d" bits count
+
+let private logHotEventLoopRuntimeSummary
+    (label: string)
+    (elapsedMs: int64)
+    (perfStart: Js.Runtime.Builtins.BuiltinPerfSnapshot)
+    (perfEnd: Js.Runtime.Builtins.BuiltinPerfSnapshot)
+    =
+    eprintfn
+        "[hot-event-loop] %s elapsed=%dms ops: get=%d set=%d flags=%d icSlow=%d"
+        label
+        elapsedMs
+        (perfEnd.ObjGetByName - perfStart.ObjGetByName)
+        (perfEnd.ObjSetProp - perfStart.ObjSetProp)
+        (perfEnd.ObjGetPropFlags - perfStart.ObjGetPropFlags)
+        (perfEnd.IcSlowGet - perfStart.IcSlowGet)
+    eprintfn
+        "[hot-event-loop] %s named: length g/s=%d/%d numeric g/s=%d/%d yt g/s=%d/%d scheduler g/s=%d/%d instance g/s=%d/%d initialized g/s=%d/%d"
+        label
+        (perfEnd.GetLength - perfStart.GetLength)
+        (perfEnd.SetLength - perfStart.SetLength)
+        (perfEnd.GetNumeric - perfStart.GetNumeric)
+        (perfEnd.SetNumeric - perfStart.SetNumeric)
+        (perfEnd.GetYt - perfStart.GetYt)
+        (perfEnd.SetYt - perfStart.SetYt)
+        (perfEnd.GetScheduler - perfStart.GetScheduler)
+        (perfEnd.SetScheduler - perfStart.SetScheduler)
+        (perfEnd.GetInstance - perfStart.GetInstance)
+        (perfEnd.SetInstance - perfStart.SetInstance)
+        (perfEnd.GetInitialized - perfStart.GetInitialized)
+        (perfEnd.SetInitialized - perfStart.SetInitialized)
+    eprintfn
+        "[hot-event-loop] %s keys: Reflect=%d construct=%d prototype=%d call=%d apply=%d setPrototypeOf=%d create=%d defineProperty=%d defineProperties=%d assign=%d next=%d value=%d hot=[%s | %s | %s | %s]"
+        label
+        (perfEnd.GetReflect - perfStart.GetReflect)
+        (perfEnd.GetConstruct - perfStart.GetConstruct)
+        (perfEnd.GetPrototype - perfStart.GetPrototype)
+        (perfEnd.GetCall - perfStart.GetCall)
+        (perfEnd.GetApply - perfStart.GetApply)
+        (perfEnd.GetSetPrototypeOf - perfStart.GetSetPrototypeOf)
+        (perfEnd.GetCreate - perfStart.GetCreate)
+        (perfEnd.GetDefineProperty - perfStart.GetDefineProperty)
+        (perfEnd.GetDefineProperties - perfStart.GetDefineProperties)
+        (perfEnd.GetAssign - perfStart.GetAssign)
+        (perfEnd.GetNext - perfStart.GetNext)
+        (perfEnd.GetValue - perfStart.GetValue)
+        (formatEventLoopHotName perfEnd.HotName0Bits perfEnd.HotName0Count)
+        (formatEventLoopHotName perfEnd.HotName1Bits perfEnd.HotName1Count)
+        (formatEventLoopHotName perfEnd.HotName2Bits perfEnd.HotName2Count)
+        (formatEventLoopHotName perfEnd.HotName3Bits perfEnd.HotName3Count)
+
+let private runRuntimeEventLoopWithPerfSummary label maxMs =
+    if envFlag "BROWSER_TRACE_EVENT_LOOP_PERF" || envFlag "BROWSER_TRACE_BUILTIN_PERF" then
+        let previous = Js.Runtime.Builtins.builtinPerfCountersEnabled()
+        Js.Runtime.Builtins.setBuiltinPerfCountersEnabled true
+        let perfStart = Js.Runtime.Builtins.readBuiltinPerfCounters()
+        let start = timestamp()
+        try
+            runRuntimeEventLoopImpl maxMs
+        finally
+            let elapsed = elapsedMs start
+            let perfEnd = Js.Runtime.Builtins.readBuiltinPerfCounters()
+            Js.Runtime.Builtins.setBuiltinPerfCountersEnabled previous
+            if elapsed >= eventLoopPerfThresholdMs() then
+                logHotEventLoopRuntimeSummary label elapsed perfStart perfEnd
+    else
+        runRuntimeEventLoopImpl maxMs
+
 /// Drain queued async/browser events through the runtime-owned event edge.
 let runTick () =
     let traceTick = envFlag "JS_TRACE_BRIDGE_TICK"
@@ -1601,7 +1687,7 @@ let runTick () =
         if traceTick then
             eprintfn "[bridge-tick] run start pending=%s" (pendingWorkSummary())
         runTickStage traceTick "drain-browser-events" drainBrowserEventsImpl
-        runTickStage traceTick "runtime-event-loop" (fun () -> runRuntimeEventLoopImpl 5)
+        runTickStage traceTick "runtime-event-loop" (fun () -> runRuntimeEventLoopWithPerfSummary "runtime-event-loop" 5)
         runTickStage traceTick "microtask-checkpoint" (fun () -> performBridgeMicrotaskCheckpoint 1000)
         if traceTick then
             eprintfn "[bridge-tick] run done elapsed=%dms pending=%s" (elapsedMs tickStart) (pendingWorkSummary())
