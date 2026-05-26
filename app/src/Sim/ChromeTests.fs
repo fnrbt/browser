@@ -2260,6 +2260,25 @@ let private testWebAnimationsNativeSurfaceOnly () =
           var afterFillBackPlay = fillBackTarget.style.opacity;
           fillBack.cancel();
           var fillValue = beforeFillForward + ':' + afterFillForward + ':' + afterNoFill + ':' + afterFillBackPlay;
+          var objectFormTarget = document.createElement('div');
+          document.body.appendChild(objectFormTarget);
+          var objectFormBefore = Element.prototype.animate;
+          var objectFormAnim = objectFormTarget.animate({
+            opacity: ['0.41', '0.41'],
+            transform: ['scale(0.8)', 'scale(0.8)']
+          }, { duration: 1 });
+          objectFormAnim.currentTime = 0;
+          var objectFormFrames = objectFormAnim.effect.getKeyframes();
+          var objectFormComputed = getComputedStyle(objectFormTarget).getPropertyValue('opacity') ||
+            getComputedStyle(objectFormTarget).opacity;
+          var objectFormValue =
+            String(Element.prototype.animate === objectFormBefore) + ':' +
+            objectFormFrames.length + ':' +
+            String(objectFormFrames[0].opacity) + ':' +
+            objectFormTarget.style.opacity + ':' +
+            objectFormComputed + ':' +
+            objectFormTarget.style.transform;
+          objectFormAnim.cancel();
           step = 'value';
           var value = [
             String(!!document.documentElement.animate),
@@ -2308,9 +2327,10 @@ let private testWebAnimationsNativeSurfaceOnly () =
               mergedTiming + ':' + String(effect.__qlTiming.duration) + ':' + String(effect.__qlKeyframes),
             keyframeCopyLen + ':' + keyframeSetLen + ':' + String(keyframeFirstOpacity) + ':' + spoofKeyframesLen,
             beforeCommitStyle + ':' + afterCommitStyle + ':' + afterCommitCancel,
-            fillValue
+            fillValue,
+            objectFormValue
           ].join('|');
-          var expected = 'true|none|true|true|true:true:true:true:true:true:true:true|true:number:true:function:true:function|function:true:44:function:true:true:true:true:true|1:true:1:true:0|1:true:1|paused:finished:2:0:0:1:1|true:true|true:true:true:0:0:1:true:1:true:1:true:0:0|true:true:true:1:true:1:1:true|0:0:1:1|none|0:33:0:33:33:7:999:bad|0:2:0:2|::0.75:translateY(4px):12:number:idle:true:true|::0.9:scale(1)::0.3';
+          var expected = 'true|none|true|true|true:true:true:true:true:true:true:true|true:number:true:function:true:function|function:true:44:function:true:true:true:true:true|1:true:1:true:0|1:true:1|paused:finished:2:0:0:1:1|true:true|true:true:true:0:0:1:true:1:true:1:true:0:0|true:true:true:1:true:1:1:true|0:0:1:1|none|0:33:0:33:33:7:999:bad|0:2:0:2|::0.75:translateY(4px):12:number:idle:true:true|::0.9:scale(1)::0.3|true:2:0.41:0.41:0.41:scale(0.8)';
           step = 'delayed animation';
           var delayed = target.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 5 });
           var delayedFinishSeen = 0;
