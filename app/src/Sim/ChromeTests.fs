@@ -2942,6 +2942,45 @@ let private testFetchRequestInternalSlotsSurface () =
         waitForTestReport tab 1107 200
     )
 
+let private testWindowBase64Surface () =
+    test "DOM bridge window base64 surfaces handle large Latin-1 strings" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        try {
+        var step = 'basic';
+        var binary = String.fromCharCode(0, 255, 128);
+        var basicOk =
+          btoa('') === '' &&
+          btoa('f') === 'Zg==' &&
+          btoa('fo') === 'Zm8=' &&
+          btoa('abc') === 'YWJj' &&
+          btoa(binary) === 'AP+A' &&
+          atob('YQ==') === 'a' &&
+          atob('Y WJj') === 'abc';
+        step = 'large-build';
+        var large = '';
+        for (var i = 0; i < 16385; i++) large += String.fromCharCode((i * 17) & 255);
+        step = 'large-encode';
+        var encoded = btoa(large);
+        step = 'large-decode';
+        var decoded = atob(encoded);
+        var largeOk =
+          encoded.length === Math.ceil(large.length / 3) * 4 &&
+          decoded.length === large.length &&
+          decoded.charCodeAt(0) === 0 &&
+          decoded.charCodeAt(1) === 17 &&
+          decoded.charCodeAt(4096) === ((4096 * 17) & 255) &&
+          decoded.charCodeAt(16384) === ((16384 * 17) & 255);
+        __browserTestReport(1108, basicOk && largeOk, 'step=' + step + ' basic=' + basicOk + ' large=' + largeOk + ' encoded=' + encoded.length + ' decoded=' + decoded.length);
+        } catch (e) {
+          __browserTestReport(1108, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/base64" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1108 120
+    )
+
 let private testXhrAsyncSurface () =
     test "DOM bridge XMLHttpRequest loads response text and events" (fun () ->
         resetBrowserTestReports()
@@ -4187,6 +4226,7 @@ let runNetworkRequestResponseSurfaceOnly () =
     testFetchAsyncBodySurface()
     testFetchRequestBodyChainSurface()
     testFetchRequestInternalSlotsSurface()
+    testWindowBase64Surface()
     testXhrAsyncSurface()
     testNetworkRequestResponseSurfaceOnly()
     testWebSocketEchoBufferSurface()
@@ -4460,6 +4500,7 @@ let runDomBridgeSurfaceOnly () =
     testFetchAsyncBodySurface()
     testFetchRequestBodyChainSurface()
     testFetchRequestInternalSlotsSurface()
+    testWindowBase64Surface()
     testXhrAsyncSurface()
     testNetworkRequestResponseSurfaceOnly()
     testCacheStorageSurfaceOnly()
