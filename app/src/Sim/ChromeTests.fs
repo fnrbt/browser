@@ -2223,6 +2223,23 @@ let private testWebAnimationsNativeSurfaceOnly () =
           var timingAfterReturnedMutation = effect.getTiming().duration;
           effect.updateTiming({ delay: 7 });
           var mergedTiming = String(effect.getTiming().duration) + ':' + String(effect.getTiming().delay);
+          var commitTarget = document.createElement('div');
+          document.body.appendChild(commitTarget);
+          var commitAnim = commitTarget.animate([
+            { opacity: 0, offset: 0, easing: 'linear' },
+            { opacity: 0.75, transform: 'translateY(4px)', offset: 1 }
+          ], { duration: 12 });
+          commitAnim.finish();
+          var beforeCommitStyle = commitTarget.style.opacity + ':' + commitTarget.style.transform;
+          commitAnim.commitStyles();
+          var afterCommitStyle = commitTarget.style.opacity + ':' +
+            commitTarget.style.transform + ':' +
+            String(commitAnim.currentTime) + ':' +
+            String(typeof commitAnim.startTime);
+          commitAnim.cancel();
+          var afterCommitCancel = commitAnim.playState + ':' +
+            String(commitAnim.currentTime === null) + ':' +
+            String(commitAnim.startTime === null);
           step = 'value';
           var value = [
             String(!!document.documentElement.animate),
@@ -2269,9 +2286,10 @@ let private testWebAnimationsNativeSurfaceOnly () =
             String(spoofDuration) + ':' + String(updatedDuration) + ':' +
               String(timingCopyDuration) + ':' + String(timingAfterReturnedMutation) + ':' +
               mergedTiming + ':' + String(effect.__qlTiming.duration) + ':' + String(effect.__qlKeyframes),
-            keyframeCopyLen + ':' + keyframeSetLen + ':' + String(keyframeFirstOpacity) + ':' + spoofKeyframesLen
+            keyframeCopyLen + ':' + keyframeSetLen + ':' + String(keyframeFirstOpacity) + ':' + spoofKeyframesLen,
+            beforeCommitStyle + ':' + afterCommitStyle + ':' + afterCommitCancel
           ].join('|');
-          var expected = 'true|none|true|true|true:true:true:true:true:true:true:true|true:number:true:function:true:function|function:true:44:function:true:true:true:true:true|1:true:1:true:0|1:true:1|paused:finished:2:0:0:1:1|true:true|true:true:true:0:0:1:true:1:true:1:true:0:0|true:true:true:1:true:1:1:true|0:0:1:1|none|0:33:0:33:33:7:999:bad|0:2:0:2';
+          var expected = 'true|none|true|true|true:true:true:true:true:true:true:true|true:number:true:function:true:function|function:true:44:function:true:true:true:true:true|1:true:1:true:0|1:true:1|paused:finished:2:0:0:1:1|true:true|true:true:true:0:0:1:true:1:true:1:true:0:0|true:true:true:1:true:1:1:true|0:0:1:1|none|0:33:0:33:33:7:999:bad|0:2:0:2|::0.75:translateY(4px):12:number:idle:true:true';
           step = 'delayed animation';
           var delayed = target.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 5 });
           var delayedFinishSeen = 0;
