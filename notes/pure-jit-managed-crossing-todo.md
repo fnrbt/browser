@@ -58,8 +58,8 @@ re-enter JS through ad-hoc invocation helpers for semantic callbacks.
 Status: basic guardrails are installed. `registerDomBuiltin*`,
 `registerJsCallTrampoline`, `domValueTo*`, managed value-return helpers,
 `num_to_string`, and `invokeFnApplyManaged` are now classified as raw
-crossings and are blocked by strict boundary mode. The legacy raw JS value
-callback marker and optional Baseline V4 raw-call trace callback are deleted;
+crossings and are blocked by strict boundary mode. The raw JS value callback
+marker and optional Baseline V4 raw-call trace callback are deleted;
 the generated inventory fails if either marker is reintroduced.
 
 ## Phase 2: Function Prototype
@@ -219,8 +219,8 @@ so prototype shaping and slot layout are no longer managed heap writes.
 and the managed heap interop file has been deleted. Top-level, test, and debug
 result stringification now runs in GC-mode QuoteLang or JS-side console probes
 and reports text through primitive result callbacks. The generated inventory now reports
-0 managed-to-JIT re-entry hits, 0 low-level managed apply hits, 0 legacy raw JS
-value crossing hits, 9 managed heap/property/global hits with 0 of those in
+0 managed-to-JIT re-entry hits, 0 low-level managed apply hits, 0 raw JS value
+callback crossing hits, 9 managed heap/property/global hits with 0 of those in
 product code, 0 managed JS value decoding hits, and 101 concrete managed
 callback registration callsites. DOM string-bearing mutations now cross as
 primitive ring messages containing DOM handles plus immutable buffer-chain ids;

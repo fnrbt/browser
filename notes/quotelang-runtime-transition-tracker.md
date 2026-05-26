@@ -34,14 +34,14 @@ do not receive JS values, and immutable/refcounted buffers.
 Audit commands:
 
 ```sh
-rg -n "invokeFnApplyManaged|ObjectDef\\.invokeMethod|registerJsCallTrampoline|MethodFrame|JsReceiver\\.Apply|recordLegacyRawJsValueUse|registerManagedCallbackSurface|LegacyRawJsValueCompatibility|defineMethodProperty jit|MethodV\\(" js app compiler engine -g'*.fs'
+rg -n "invokeFnApplyManaged|ObjectDef\\.invokeMethod|registerJsCallTrampoline|MethodFrame|JsReceiver\\.Apply|record[A-Za-z]*RawJsValueUse|registerManagedCallbackSurface|[A-Za-z]*RawJsValueCompatibility|defineMethodProperty jit|MethodV\\(" js app compiler engine -g'*.fs'
 rg -n "Managed[A-Za-z0-9_]*Heap[A-Za-z0-9_]*Interop\\.|JsValue\\.FromBits|Tagged\\.isHeap|Tagged\\.isSmi|objectPtrFromVal|heapAbsolute|Marshal\\.(Read|Write)" js app compiler engine -g'*.fs'
 ```
 
 Current generated inventory: runtime JS source compilation 41, managed
 heap/property/global access 0, managed JS value decoding 0, managed JS
 object allocation 0, managed-to-JIT re-entry 0, low-level managed apply 0,
-legacy raw JS value crossing 0, managed callback registration 100, and `bc_*`
+raw JS value callback crossing 0, managed callback registration 102, and `bc_*`
 runtime-visible references 0. The heap/property/global category is now empty.
 `BrowserDomBridge.fs` no longer appears in managed heap/property/global access,
 managed JS value decoding, or managed JS object allocation categories; host debug
@@ -208,8 +208,8 @@ those chains, so mutation payload bytes no longer live inline in the ring.
       JIT-owned `bound_call_invoker`. The active managed-boundary inventory now
       reports 0 ordinary managed-to-JIT re-entry hits and 0 low-level managed
       apply hits. The dead managed closure caller, generator-iterator
-      bootstrap/re-entry helpers, and unused legacy managed-to-JIT boundary
-      marker API have also been removed.
+      bootstrap/re-entry helpers, and unused managed-to-JIT boundary marker API
+      have also been removed.
 - [x] **Browser DOM bridge managed shims.**
       `BrowserDomBridge.fs` now runs the full-browser QuoteLang DOM path only.
       The managed DOM bootstrap/accessor branch, bridge prelude generation,
@@ -279,9 +279,9 @@ those chains, so mutation payload bytes no longer live inline in the ring.
       also accepts the V4 baseline flags and forwards level/sweep runs through
       the supported Baseline V4 path.
 - [ ] **Reference/non-product paths.**
-      `js/Compile/reference/baseline-legacy/*`, baseline compatibility probes,
-      and tests may still decode tagged values. Mark as non-product runtime or
-      remove from the product path before enforcing the invariant globally.
+      The old `js/Compile/reference` tree is gone. Baseline compatibility
+      probes and tests may still decode tagged values; keep them non-product or
+      remove them before enforcing the invariant globally.
 
 Strict-mode verification gates:
 

@@ -86,13 +86,13 @@ APIs or be removed.
 
 ## QuoteLang Modes
 
-QuoteLang has three intended capability profiles:
+QuoteLang has two intended capability profiles plus a quarantined migration path:
 
 - `gc`: ordinary managed-shape QuoteLang. Can allocate records, tuples, DUs, and
   other GC-managed runtime objects. Cannot use raw memory or typed pointer APIs.
 - `typed-unsafe`: may use typed pointers/typed arrays for low-level runtime
   structures. Cannot use raw byte pointer arithmetic or raw load/store.
-- `legacy-raw`: temporary migration mode for existing runtime builtins that still
+- `raw-migration`: temporary quarantine mode for runtime builtins that still
   use raw pointer arithmetic or raw heap layout.
 
 New runtime code starts in `gc`. It only moves to `typed-unsafe` for a measured
@@ -325,8 +325,8 @@ New runtime builtins must be declared in one of two modes:
   load/store stay outside this mode; use typed field/element accessors instead.
 
 The old raw-memory compiler path is migration-only. It exists for current
-legacy builtins that still need conversion, not as a third supported builtin
-class.
+raw-layout builtins that still need conversion, not as a third supported
+builtin class.
 
 Current production JSON direction:
 
@@ -368,7 +368,7 @@ There are currently two different safepoint shapes:
   path.
 - CPS registered builtin calls use the QuoteLang builtin mode metadata.
   `LowLevelNoGc` calls preserve normal caller-save registers but do not publish
-  a GC root frame; `RuntimeGc` and legacy/unannotated calls are conservative and
+  a GC root frame; `RuntimeGc` and unannotated calls are conservative and
   publish roots.
 - Baseline V4 publishes an activation frame rooted from its value stack, an
   explicit table of tagged local slots, and its environment around raw builtin

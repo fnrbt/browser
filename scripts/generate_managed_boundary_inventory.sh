@@ -10,7 +10,7 @@ product_rg_common=(--glob '!js/Compile/reference/**' --glob '!app/src/Sim/**')
 labels=(
   'managed-to-JIT re-entry'
   'low-level managed apply'
-  'legacy raw JS value crossing'
+  'raw JS value callback crossing'
   'runtime JS source compilation'
   'managed heap/property/global access'
   'managed JS value decoding'
@@ -21,9 +21,9 @@ labels=(
 )
 
 regexes=(
-  'ObjectDef\.invokeMethod|registerJsCallTrampoline|MethodFrame|JsReceiver\.Apply|recordLegacyManagedToJitUse|LegacyManagedToJitCompatibility'
+  'ObjectDef\.invokeMethod|registerJsCallTrampoline|MethodFrame|JsReceiver\.Apply|record[A-Za-z]*ManagedToJitUse|[A-Za-z]*ManagedToJitCompatibility'
   'Compile\.invokeFnApplyManaged'
-  'recordLegacyRawJsValueUse|LegacyRawJsValueCompatibility|RawCallTraceDelegate|getRawCallTraceCallbackPtr'
+  'record[A-Za-z]*RawJsValueUse|[A-Za-z]*RawJsValueCompatibility|RawCallTraceDelegate|getRawCallTraceCallbackPtr'
   'defineMethodValueFromSource|defineMethodPropertyFromSource|compileWithBuiltinAccess|runPageScript|runBridgePrelude'
   'Managed[A-Za-z0-9_]*Heap[A-Za-z0-9_]*Interop\.(getNamedProperty|getOwnNamedPropertyDirect|getGlobalProperty|setNamedPropertySafe|setGlobalProperty|tryGetHiddenSlot|setHiddenSlot|tryGetGlobal|setGlobal|valueToString|normalizeForwardedHeapValue)'
   'Js\.Value\.Tagged\.JsValue\.FromBits|JsValue\.FromBits'

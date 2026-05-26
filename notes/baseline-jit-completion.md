@@ -33,7 +33,7 @@ Supporting shared-runtime commits that baseline JIT also needs semantically:
 1. Object and array materialization
 - Object literals must route through shared `ObjectDef` semantics.
 - Array literals and array-like construction must use shared runtime-backed allocation and indexing.
-- Bridge helpers that construct arrays or typed arrays should not depend on legacy prelude semantics.
+- Bridge helpers that construct arrays or typed arrays should not depend on compatibility prelude semantics.
 
 2. Call, construct, delete, and error semantics
 - Non-callable calls must throw through shared runtime paths.

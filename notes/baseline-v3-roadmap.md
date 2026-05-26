@@ -6,11 +6,8 @@ Build a clean AST-direct baseline JIT that does minimal analysis, relies on shar
 objects/environments/ICs for dynamic behavior, and does not depend on the old HL/CPS path or
 runtime-exec bring-up scaffolding.
 
-The old baseline implementation is archived under:
-
-- `js/Compile/reference/baseline-legacy/`
-
-That code is reference only.
+The old baseline implementation reference tree has been removed from the
+product repository. Baseline work should target the supported V4 path.
 
 ## Non-goals
 

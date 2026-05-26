@@ -12,12 +12,12 @@ This is a broad burn-down index, not a proof that every hit is equally unsafe. A
 | --- | ---: | ---: | ---: | ---: | --- |
 | managed-to-JIT re-entry | 0 | 0 | 0 | 0 | Managed callers invoking JS/JIT functions. |
 | low-level managed apply | 0 | 0 | 0 | 0 | Direct managed apply path. |
-| legacy raw JS value crossing | 0 | 0 | 0 | 0 | Managed callbacks receiving raw tagged JS values. |
+| raw JS value callback crossing | 0 | 0 | 0 | 0 | Managed callbacks receiving raw tagged JS values. |
 | runtime JS source compilation | 41 | 30 | 6 | 3 | Runtime-created JS source or snippets. |
 | managed heap/property/global access | 0 | 0 | 0 | 0 | Managed reads/writes of JS heap/global/value state. |
 | managed JS value decoding | 0 | 0 | 0 | 0 | Managed code interpreting tagged JS value bits. |
 | managed JS object allocation | 0 | 0 | 0 | 0 | Managed code allocating JS heap objects. |
-| managed callback registration | 100 | 100 | 3 | 3 | Managed callbacks exposed to JIT/runtime. |
+| managed callback registration | 102 | 102 | 3 | 3 | Managed callbacks exposed to JIT/runtime. |
 | bc builtin references | 0 | 0 | 0 | 0 | Browser-call helper names in runtime-visible source. |
 | managed microtask enqueue | 0 | 0 | 0 | 0 | Managed code pushing JS callbacks into the microtask queue. |
 
@@ -49,7 +49,7 @@ Examples:
 (no matches)
 ```
 
-## legacy raw JS value crossing
+## raw JS value callback crossing
 
 Matches: `0` across `0` files. Product scope: `0` across `0` files.
 
@@ -102,7 +102,7 @@ js/Program.fs:1030:        eprintfn "[runPageScript/effects] exec-done len=%d el
 js/Program.fs:1046:let runPageScriptForEffectsNoManagedRepair (code: string) : unit =
 js/Program.fs:1047:    runPageScriptForEffectsNoManagedRepairTimed code |> ignore
 app/src/BrowserDomBridge.fs:114:            Js.Program.runPageScriptForEffectsNoManagedRepair script
-app/src/BrowserDomBridge.fs:2194:                        Js.Program.runPageScriptForEffectsNoManagedRepair scriptText
+app/src/BrowserDomBridge.fs:162:        Js.Program.runPageScriptForEffectsNoManagedRepair script
 ```
 
 ## managed heap/property/global access
@@ -149,11 +149,11 @@ Examples:
 
 ## managed callback registration
 
-Matches: `100` across `3` files. Product scope: `100` across `3` files.
+Matches: `102` across `3` files. Product scope: `102` across `3` files.
 
 Top files:
 
-- `app/src/BrowserDomBridge.fs`: 95
+- `app/src/BrowserDomBridge.fs`: 97
 - `js/Program.fs`: 3
 - `js/Runtime/ObjectDef.fs`: 2
 
@@ -163,27 +163,27 @@ Examples:
 js/Program.fs:150:        Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "program_result_begin"
 js/Program.fs:153:        Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "program_result_code_unit"
 js/Program.fs:157:        Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "program_result_commit"
-app/src/BrowserDomBridge.fs:560:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_length"
-app/src/BrowserDomBridge.fs:563:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_buffer_u8"
-app/src/BrowserDomBridge.fs:566:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_retain"
-app/src/BrowserDomBridge.fs:569:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_release"
-app/src/BrowserDomBridge.fs:572:    Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_buffer_builder_begin"
-app/src/BrowserDomBridge.fs:575:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_buffer_builder_code_unit"
-app/src/BrowserDomBridge.fs:578:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_buffer_builder_byte"
-app/src/BrowserDomBridge.fs:581:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_builder_commit"
-app/src/BrowserDomBridge.fs:584:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_builder_abort"
-app/src/BrowserDomBridge.fs:1143:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_fetch_message_chain"
-app/src/BrowserDomBridge.fs:1158:    Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_host_now_ms"
-app/src/BrowserDomBridge.fs:1160:    Js.Compile.Compile.registerManagedPrimitiveI32ArgUnitBuiltin1 jit "browser_host_wait_ms"
-app/src/BrowserDomBridge.fs:1164:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_host_timer_arm"
-app/src/BrowserDomBridge.fs:1167:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_host_timer_clear"
-app/src/BrowserDomBridge.fs:1186:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin3 jit "browser_ws_connect_chains"
-app/src/BrowserDomBridge.fs:1189:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin3 jit "browser_ws_send_chain"
-app/src/BrowserDomBridge.fs:1192:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_ws_close"
-app/src/BrowserDomBridge.fs:1210:        Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_test_report_begin"
-app/src/BrowserDomBridge.fs:1213:        Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_test_report_code_unit"
-app/src/BrowserDomBridge.fs:1217:        Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_test_report_commit"
-app/src/BrowserDomBridge.fs:1447:        Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_event_current_type"
+app/src/BrowserDomBridge.fs:604:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_length"
+app/src/BrowserDomBridge.fs:607:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_buffer_u8"
+app/src/BrowserDomBridge.fs:610:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_retain"
+app/src/BrowserDomBridge.fs:613:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_release"
+app/src/BrowserDomBridge.fs:616:    Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_buffer_builder_begin"
+app/src/BrowserDomBridge.fs:619:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_buffer_builder_code_unit"
+app/src/BrowserDomBridge.fs:622:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_buffer_builder_byte"
+app/src/BrowserDomBridge.fs:625:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_builder_commit"
+app/src/BrowserDomBridge.fs:628:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_builder_abort"
+app/src/BrowserDomBridge.fs:1187:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_fetch_message_chain"
+app/src/BrowserDomBridge.fs:1202:    Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_host_now_ms"
+app/src/BrowserDomBridge.fs:1204:    Js.Compile.Compile.registerManagedPrimitiveI32ArgUnitBuiltin1 jit "browser_host_wait_ms"
+app/src/BrowserDomBridge.fs:1208:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_host_timer_arm"
+app/src/BrowserDomBridge.fs:1211:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_host_timer_clear"
+app/src/BrowserDomBridge.fs:1230:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin3 jit "browser_ws_connect_chains"
+app/src/BrowserDomBridge.fs:1233:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin3 jit "browser_ws_send_chain"
+app/src/BrowserDomBridge.fs:1236:    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_ws_close"
+app/src/BrowserDomBridge.fs:1254:        Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_test_report_begin"
+app/src/BrowserDomBridge.fs:1257:        Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_test_report_code_unit"
+app/src/BrowserDomBridge.fs:1261:        Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_test_report_commit"
+app/src/BrowserDomBridge.fs:1499:        Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_event_current_type"
 ```
 
 ## bc builtin references
