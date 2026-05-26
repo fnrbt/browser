@@ -2308,6 +2308,24 @@ let private testWebAnimationsNativeSurfaceOnly () =
             throw new Error('finished missing; names=' + Object.getOwnPropertyNames(promiseTimed).join(',') +
               '; ready=' + typeof promiseTimed.ready + '; state=' + promiseTimed.playState);
           }
+          step = 'constructed timed animation';
+          var ytTarget = document.createElement('div');
+          document.body.appendChild(ytTarget);
+          var constructedTimed = new Animation(new KeyframeEffect(ytTarget, [
+            { transform: 'translateY(0px)' },
+            { transform: 'translateY(9px)' }
+          ], { duration: 5 }), document.timeline);
+          var constructedTimedFinishSeen = 0;
+          var constructedTimedPropSeen = 0;
+          constructedTimed.addEventListener('finish', function() { constructedTimedFinishSeen = constructedTimedFinishSeen + 1; });
+          constructedTimed.onfinish = function() {
+            constructedTimedPropSeen = constructedTimedPropSeen + 1;
+            ytTarget.style.display = 'none';
+          };
+          constructedTimed.play();
+          var constructedTimedDuring = ytTarget.getAnimations().length + ':' +
+            String(ytTarget.getAnimations()[0] === constructedTimed) + ':' +
+            document.getAnimations().indexOf(constructedTimed);
           promiseTimed.finished.then(function(value) {
             promiseFinalSeen = promiseFinalSeen + (value === promiseTimed ? 1 : 10);
           });
@@ -2330,8 +2348,16 @@ let private testWebAnimationsNativeSurfaceOnly () =
               promiseFinalSeen + ':' +
               promiseAfterFinishSeen + ':' +
               promiseStateBeforeFinish + ':' +
-              promiseTimed.playState;
-            var delayedExpected = 'finished:0:-1:-1:1:1:0:1:1:running:finished';
+              promiseTimed.playState + ':' +
+              constructedTimedDuring + ':' +
+              constructedTimed.playState + ':' +
+              String(constructedTimed.currentTime) + ':' +
+              constructedTimedFinishSeen + ':' +
+              constructedTimedPropSeen + ':' +
+              ytTarget.style.display + ':' +
+              ytTarget.getAnimations().length + ':' +
+              document.getAnimations().indexOf(constructedTimed);
+            var delayedExpected = 'finished:0:-1:-1:1:1:0:1:1:running:finished:1:true:2:finished:5:1:1:none:0:-1';
             __browserTestReport(
               1219,
               value === expected && delayedValue === delayedExpected,
