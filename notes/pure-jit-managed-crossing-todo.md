@@ -41,8 +41,9 @@ re-enter JS through ad-hoc invocation helpers for semantic callbacks.
 - `js/Compile/Compile.fs` exposes managed callback registration by primitive
   wire type (`I32`/`I64`). Smi tagging remains a private generated-adapter
   detail of the JIT builtin ABI, not a product callback contract.
-- `js/Runtime/LegacyManagedRuntime.fs` is the file that still contains
-  not-yet-migrated global/heap/value helpers. Do not add new crossings there.
+- The managed heap interop quarantine has been deleted. Do not add managed
+  global/property/heap readback helpers; use QuoteLang/JIT APIs, primitive
+  callbacks, ring messages, or host-buffer/handle channels.
 
 ## Phase 1: Inventory And Guardrails
 
@@ -215,10 +216,9 @@ flag writes also run through cached JIT/QuoteLang thunks over the shape-aware
 object builtins, and object creation uses the JIT `newObjectWithPrototype` path
 so prototype shaping and slot layout are no longer managed heap writes.
 `JsObject.fs` has been reduced to allocation constants plus slot initialization,
-and `LegacyManagedRuntime.fs` no longer constructs `JsValue` wrappers for its
-remaining direct bit predicates or diagnostic/test value display. Top-level and
-test result stringification now runs in GC-mode QuoteLang and reports text
-through primitive result callbacks. The generated inventory now reports
+and the managed heap interop file has been deleted. Top-level, test, and debug
+result stringification now runs in GC-mode QuoteLang or JS-side console probes
+and reports text through primitive result callbacks. The generated inventory now reports
 0 managed-to-JIT re-entry hits, 0 low-level managed apply hits, 0 legacy raw JS
 value crossing hits, 9 managed heap/property/global hits with 0 of those in
 product code, 0 managed JS value decoding hits, and 101 concrete managed

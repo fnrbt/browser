@@ -39,6 +39,21 @@ let private testPageScript (name: string) (code: string) (expected: string) =
         results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
         printfn "ERROR: %s" ex.Message
 
+let private testNativeString (name: string) (run: unit -> string) (expected: string) =
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        let resultStr = run()
+        if resultStr = expected then
+            results <- results @ [{ Name = name; Passed = true; Message = "" }]
+            printfn "PASS"
+        else
+            results <- results @ [{ Name = name; Passed = false; Message = sprintf "expected %s, got %s" expected resultStr }]
+            printfn "FAIL: expected %s, got %s" expected resultStr
+    with ex ->
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
 let private testStrictBaselineV4 (name: string) (code: string) (expected: string) =
     printf "  %-50s " name
     System.Console.Out.Flush()
@@ -108,6 +123,54 @@ let private testStrictBaselineV4GlobalAfterRun (name: string) (code: string) (gl
         Js.Compile.Compile.useBaselineJIT <- prevBaseline
         Js.Program.resetEngineForTesting()
 
+let private testStrictBaselineV4DeferredBodiesCore (forceLazyCallbackGc: bool) (name: string) (code: string) (expected: string) =
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    let keys =
+        [| "JS_MANAGED_BOUNDARY_STRICT"
+           "JS_BASELINE_V4"
+           "JS_BASELINE_USE_JSIR"
+           "JS_BASELINE_V4_FAIL_UNSUPPORTED"
+           "JS_BASELINE_V4_DEFER_BODIES"
+           "JS_BASELINE_V4_DEFER_BODY_THRESHOLD"
+           "JS_LAZY_THRESHOLD"
+           "JS_BASELINE_V4_LAZY_FORCE_GC_IN_CALLBACK" |]
+    let saved = keys |> Array.map (fun k -> k, System.Environment.GetEnvironmentVariable k)
+    let prevBaseline = Js.Compile.Compile.useBaselineJIT
+    try
+        try
+            System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_USE_JSIR", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODIES", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODY_THRESHOLD", null)
+            System.Environment.SetEnvironmentVariable("JS_LAZY_THRESHOLD", null)
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_LAZY_FORCE_GC_IN_CALLBACK", if forceLazyCallbackGc then "1" else null)
+            Js.Compile.Compile.useBaselineJIT <- true
+            Js.Program.resetEngineForTesting()
+            let resultStr = Js.Program.runToString code
+            if resultStr = expected then
+                results <- results @ [{ Name = name; Passed = true; Message = "" }]
+                printfn "PASS"
+            else
+                results <- results @ [{ Name = name; Passed = false; Message = sprintf "expected %s, got %s" expected resultStr }]
+                printfn "FAIL: expected %s, got %s" expected resultStr
+        with ex ->
+            results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+            printfn "ERROR: %s" ex.Message
+    finally
+        for (key, value) in saved do
+            System.Environment.SetEnvironmentVariable(key, value)
+        Js.Compile.Compile.useBaselineJIT <- prevBaseline
+        Js.Program.resetEngineForTesting()
+
+let private testStrictBaselineV4DeferredBodies (name: string) (code: string) (expected: string) =
+    testStrictBaselineV4DeferredBodiesCore false name code expected
+
+let private testStrictBaselineV4DeferredBodiesWithCallbackGc (name: string) (code: string) (expected: string) =
+    testStrictBaselineV4DeferredBodiesCore true name code expected
+
 
 let private testGlobalAfterRun (name: string) (code: string) (globalName: string) (expected: string) =
     printf "  %-50s " name
@@ -146,12 +209,18 @@ let private testNativeObjectAfterPageScript (name: string) (code: string) (globa
     System.Console.Out.Flush()
     try
         Js.Program.ensureJitInitialized() |> ignore
-        Js.Compile.BridgeClass.syncHeapFromContext()
-        let ptr = Js.Runtime.Heap.get().AllocObject(8)
-        Js.Compile.BridgeClass.syncAllocPtr()
-        let objBits = int64 (int32 (int64 ptr - int64 Js.Value.Tagged.heapBase))
-        Js.Runtime.LegacyManagedRuntime.setNamedPropertySafe objBits "pre" (int64 (Js.Value.Tagged.mkSmi 11))
-        Js.Runtime.LegacyManagedRuntime.setGlobalPropertySafe globalName objBits
+        let objBits =
+            Js.Runtime.ObjectDef.defineObjectRaw {
+                DebugName = Some "native-shape-carrier"
+                Prototype = Some (Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ObjectProtoAddr))
+                SlotCapacity = Some 8
+                Properties = [
+                    { Name = "pre"
+                      Value = int64 (Js.Value.Tagged.mkSmi 11)
+                      Flags = Js.Runtime.ObjectDef.PropertyFlags.data }
+                ]
+            }
+        Js.Runtime.ObjectDef.publishGlobal globalName objBits
         Js.Program.runPageScript code |> ignore
         let resultStr = Js.Program.globalPropertyToString "__native_shape_result"
         if resultStr = expected then
@@ -164,13 +233,56 @@ let private testNativeObjectAfterPageScript (name: string) (code: string) (globa
         results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
         printfn "ERROR: %s" ex.Message
 
+let private testRuntimeShapeTransitionCacheReuse () =
+    let name = "runtime shape transitions are side-table cached"
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        ignore (Js.Program.runPageScriptToString "0")
+        let shapeBefore = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
+        let transitionBefore = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeTransitionCount)
+        let resultStr =
+            Js.Program.runPageScriptToString """
+                (function(){
+                    var sum = 0;
+                    for (var i = 0; i < 200; i++) {
+                        var o = {};
+                        o.__shapeCacheAlpha_20260524 = i;
+                        o.__shapeCacheBeta_20260524 = i + 1;
+                        o.__shapeCacheGamma_20260524 = i + 2;
+                        sum += o.__shapeCacheAlpha_20260524 + o.__shapeCacheBeta_20260524 + o.__shapeCacheGamma_20260524;
+                    }
+                    return sum;
+                })()
+            """
+        let shapeAfter = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
+        let transitionAfter = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeTransitionCount)
+        let shapeDelta = shapeAfter - shapeBefore
+        let transitionDelta = transitionAfter - transitionBefore
+        if resultStr = "60300" && shapeDelta <= 32L && transitionDelta >= 3L then
+            results <- results @ [{ Name = name; Passed = true; Message = "" }]
+            printfn "PASS"
+        else
+            let msg =
+                sprintf
+                    "expected result=60300, shapeDelta<=32, transitionDelta>=3; got result=%s shapeDelta=%d transitionDelta=%d"
+                    resultStr
+                    shapeDelta
+                    transitionDelta
+            results <- results @ [{ Name = name; Passed = false; Message = msg }]
+            printfn "FAIL: %s" msg
+    with ex ->
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
 let private testHighOffsetAfterMinorGc () =
     let name = "high-offset heap refs work after minor GC"
     printf "  %-50s " name
     System.Console.Out.Flush()
     try
         Js.Program.ensureJitInitialized() |> ignore
-        if int64 (Js.Runtime.Heap.get().FromSpaceBase() - Js.Value.Tagged.heapBase) >= 0x20000000L then
+        let crossedOldGuard = int64 (Js.Runtime.Heap.get().FromSpaceBase() - Js.Value.Tagged.heapBase) >= 0x20000000L
+        if crossedOldGuard then
             Js.Compile.Compile.forceMinorGcForTesting() |> ignore
         Js.Program.runPageScript """
             globalThis.__highObj = {
@@ -184,9 +296,6 @@ let private testHighOffsetAfterMinorGc () =
             globalThis.__highFn = function(a, b) { return a + b + globalThis.__highObj.x; };
         """ |> ignore
         Js.Compile.Compile.forceMinorGcForTesting() |> ignore
-        let objBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "__highObj" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-        let fnBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "__highFn" |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-        let crossedOldGuard = objBits >= 0x20000000L || fnBits >= 0x20000000L
         Js.Program.runPageScript """
             globalThis.__highObj.z = 50;
             globalThis.__highResult = String(globalThis.__highObj.z) + '|' +
@@ -198,7 +307,7 @@ let private testHighOffsetAfterMinorGc () =
             results <- results @ [{ Name = name; Passed = true; Message = "" }]
             printfn "PASS"
         else
-            let msg = sprintf "crossed=%b obj=0x%X fn=0x%X result=%s" crossedOldGuard (uint64 objBits) (uint64 fnBits) result
+            let msg = sprintf "crossed=%b result=%s" crossedOldGuard result
             results <- results @ [{ Name = name; Passed = false; Message = msg }]
             printfn "FAIL: %s" msg
     with ex ->
@@ -226,7 +335,7 @@ let private testStrictBaselineV4PreventDefaultBuiltin () =
             Js.Program.resetEngineForTesting()
             let jit = Js.Program.ensureJitInitialized()
             let methodBits = Js.Runtime.ObjectDef.defineEventPreventDefaultMethodValue jit
-            Js.Runtime.LegacyManagedRuntime.setGlobalPropertySafe "__sourcePreventDefaultProbe" methodBits
+            Js.Runtime.ObjectDef.publishGlobal "__sourcePreventDefaultProbe" methodBits
             let resultStr = Js.Program.runToString "var ev = { defaultPrevented: false }; __sourcePreventDefaultProbe.call(ev); ev.defaultPrevented"
             if resultStr = "true" then
                 results <- results @ [{ Name = name; Passed = true; Message = "" }]
@@ -242,34 +351,6 @@ let private testStrictBaselineV4PreventDefaultBuiltin () =
             System.Environment.SetEnvironmentVariable(key, value)
         Js.Compile.Compile.useBaselineJIT <- prevBaseline
         Js.Program.resetEngineForTesting()
-
-let private testGlobalPromiseValueAfterRun (name: string) (code: string) (globalName: string) (expected: string) =
-    printf "  %-50s " name
-    System.Console.Out.Flush()
-    try
-        Js.Program.run code |> ignore
-        let promiseBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty globalName |> Js.Runtime.LegacyManagedRuntime.normalizeForwardedHeapValue
-        let raw = int32 promiseBits
-        if raw <> 0 && Js.Value.Tagged.isHeap raw then
-            let ptr = nativeint (int64 Js.Value.Tagged.heapBase + int64 raw)
-            let marker = System.Runtime.InteropServices.Marshal.ReadInt32(ptr + 32n)
-            let valueBits = int64 (System.Runtime.InteropServices.Marshal.ReadInt32(ptr + 12n))
-            let resultStr =
-                if marker = Js.Runtime.Promise.PromiseMarkerVal then
-                    Js.Program.debugRawValueBitsToStringForTesting valueBits
-                else "<not-promise>"
-            if resultStr = expected then
-                results <- results @ [{ Name = name; Passed = true; Message = "" }]
-                printfn "PASS"
-            else
-                results <- results @ [{ Name = name; Passed = false; Message = sprintf "expected %s, got %s" expected resultStr }]
-                printfn "FAIL: expected %s, got %s" expected resultStr
-        else
-            results <- results @ [{ Name = name; Passed = false; Message = "global was not a promise" }]
-            printfn "FAIL: global was not a promise"
-    with ex ->
-        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
-        printfn "ERROR: %s" ex.Message
 
 let rec private linearityExprExists predicate expr =
     predicate expr
@@ -552,6 +633,18 @@ let runAll () =
         "var a = []; for (var i = 0; i < 100; i++) a.push(i); a.length"
         "100"
 
+    test "push appends all arguments"
+        "var a = [0]; var r = a.push(1,2,3); r + ':' + a.length + ':' + a.join(',')"
+        "4:4:0,1,2,3"
+
+    testPageScript "push apply appends all arguments"
+        "var a = [0]; var r = Array.prototype.push.apply(a, [1,2,3]); r + ':' + a.length + ':' + a.join(',')"
+        "4:4:0,1,2,3"
+
+    test "push with no arguments returns length"
+        "var a = [1,2]; var r = a.push(); r + ':' + a.length + ':' + a.join(',')"
+        "2:2:1,2"
+
     test "push preserves adjacent objects"
         "var obj = {x:1,y:2,z:3}; var a = []; for (var i = 0; i < 50; i++) a.push(i); obj.x + obj.y + obj.z"
         "6"
@@ -567,6 +660,26 @@ let runAll () =
         "var C = function() { this.x = 1; }; C.prototype.m = function() { return this.x + 1; }; var obj = new C(); typeof obj.m + ',' + obj.m()"
         "function,2"
 
+    testStrictBaselineV4 "strict v4 named function expression self binding"
+        "var f = function named(){ return named === f; }; String(f()) + ':' + typeof named"
+        "true:undefined"
+
+    testStrictBaselineV4 "strict v4 named function expression recursion"
+        "var f = function fact(n){ return n <= 1 ? 1 : n * fact(n - 1); }; f(5)"
+        "120"
+
+    testStrictBaselineV4 "strict v4 named function expression captures self"
+        "var f = function named(){ return function(){ return named === f; }(); }; String(f()) + ':' + typeof named"
+        "true:undefined"
+
+    testStrictBaselineV4 "strict v4 named function expression shadows self"
+        "var a = function f(f){ return String(f === undefined) + ':' + typeof f; }; var b = function g(){ var g; return String(g === undefined) + ':' + typeof g; }; a() + '|' + b()"
+        "true:undefined|true:undefined"
+
+    testStrictBaselineV4 "strict v4 named function expression property self reference"
+        "var outer = function m(){ function t(){}; t.gamma = m; return t; }(); typeof outer.gamma + ':' + outer.gamma.name + ':' + String(outer.gamma(1).gamma === outer.gamma) + ':' + typeof m"
+        "function:m:true:undefined"
+
     test "member constructor prototype methods"
         "var ns = {}; ns.C = function() { this.x = 1; }; ns.C.prototype.m = function() { return this.x + 2; }; var obj = new ns.C(); typeof obj.m + ',' + obj.m()"
         "function,3"
@@ -579,9 +692,69 @@ let runAll () =
         "var k = {x: 1}; var m = new Map([[k, 'v']][Symbol.iterator]()); m.get(k) + ',' + m.size"
         "v,1"
 
+    testPageScript "Map and Set inherited has methods keep distinct IC guards"
+        "var s=new Set(); s.add('design:type'); s.has.name; var m=new Map(); function KJ(){}; m.set('design:type', KJ); [m.has === Map.prototype.has, m.has('design:type'), Map.prototype.has.call(m,'design:type'), m.get('design:type')===KJ].join(':')"
+        "true:true:true:true"
+
+    testPageScript "QuoteLang strict equality matches split string keys"
+        "var arr='_noAccessors attached beforeRegister constructor created detached ready registered properties observers'.split(' '); var s=new Set(arr); [arr.indexOf('constructor'), arr.includes('constructor'), s.has('constructor'), s.has(arr[3]), arr[3] === 'constructor'].join(':')"
+        "3:true:true:true:true"
+
+    testPageScript "QuoteLang Map uses string content key equality"
+        "var key='constructor sentinel'.split(' ')[0]; var m=new Map([[key, 7]]); [m.get('constructor'), m.has('constructor')].join(':')"
+        "7:true"
+
+    testPageScript "QuoteLang collection internals avoid public property storage"
+        "var m=new Map(); var mapOwn=Object.prototype.hasOwnProperty.call(m,'__qlMapKeys'); m.__qlMapKeys='bad'; m.set('a',1); var s=new Set(); var setOwn=Object.prototype.hasOwnProperty.call(s,'__qlSetItems'); s.__qlSetItems='bad'; s.add('x'); var wm=new WeakMap(); var k={}; wm.__qlWeakMapKeys='bad'; wm.set(k,2); var it=[10][Symbol.iterator](); it.__qlIteratorIndex=99; var n=it.next(); [mapOwn,setOwn,m.get('a'),m.__qlMapKeys,s.has('x'),s.__qlSetItems,wm.get(k),n.value,n.done].join(':')"
+        "false:false:1:bad:true:bad:2:10:false"
+
+    testNativeString "QuoteLang hidden shapes compact sparse slot ids"
+        Js.Program.runHiddenShapeSelfTestForTesting
+        "41:7:9:41:104:undefined:public"
+
+    testStrictBaselineV4 "strict v4 collection backing arrays mark old-to-young writes"
+        "function churn(){var junk=[]; for(var i=0;i<4096;i=i+1) junk.push({v:i}); return junk.length;} var warm={}; var m=new Map(); var wm=new WeakMap(); m.set(warm,{warm:1}); wm.set(warm,{warm:2}); __forceMinorGC(); var mk={id:'map'}; var mv={answer:42}; var wk={id:'weak'}; var wv={answer:43}; m.set(mk,mv); wm.set(wk,wv); __forceMinorGC(); churn(); __forceMinorGC(); churn(); __forceMinorGC(); var gotM=m.get(mk); var gotW=wm.get(wk); [m.has(mk),gotM===mv,gotM&&gotM.answer,wm.has(wk),gotW===wv,gotW&&gotW.answer].join(':')"
+        "true:true:42:true:true:43"
+
+    testStrictBaselineV4 "strict v4 reflect-style metadata survives collection GC"
+        "function churn(){var junk=[]; for(var i=0;i<4096;i=i+1) junk.push({v:i}); return junk.length;} var store=new WeakMap(); store.set({},new Map()); __forceMinorGC(); function setMeta(k,v,target,prop){var targetMap=store.get(target); if(!targetMap){targetMap=new Map(); store.set(target,targetMap);} var propMap=targetMap.get(prop); if(!propMap){propMap=new Map(); targetMap.set(prop,propMap);} propMap.set(k,v);} function getMeta(k,target,prop){var targetMap=store.get(target); var propMap=targetMap&&targetMap.get(prop); return propMap&&propMap.get(k);} var proto={}; function Type(){} setMeta('design:type',Type,proto,'field'); __forceMinorGC(); churn(); __forceMinorGC(); churn(); __forceMinorGC(); var got=getMeta('design:type',proto,'field'); [got===Type,typeof got].join(':')"
+        "true:function"
+
+    testPageScript "Reflect-style metadata has/get survives shared has IC"
+        "var s=new Set(); s.add('design:type'); s.has.name; var store=new WeakMap(); function setMeta(k,v,target,prop){var targetMap=store.get(target); if(!targetMap){targetMap=new Map(); store.set(target,targetMap);} var propMap=targetMap.get(prop); if(!propMap){propMap=new Map(); targetMap.set(prop,propMap);} propMap.set(k,v);} function getMeta(k,target,prop){var targetMap=store.get(target); var propMap=targetMap&&targetMap.get(prop); return propMap&&propMap.has(k)?propMap.get(k):void 0;} var proto={}; function Type(){} setMeta('design:type',Type,proto,'field'); var got=getMeta('design:type',proto,'field'); [got===Type,typeof got].join(':')"
+        "true:function"
+
+    testPageScript "Polymer copy guard preserves generated constructor"
+        "var skip=new Set('_noAccessors attached beforeRegister constructor created detached ready registered properties observers'.split(' ')); function Base(){} Base.finalize=function(){return 'ok'}; function Original(){} Original.prototype.foo=function(){return 1}; function Generated(){} Generated.prototype=Object.create(Base.prototype); Generated.prototype.constructor=Generated; Object.setPrototypeOf(Generated, Base); function copy(R,U){ for (var names=Object.getOwnPropertyNames(R), i=0; i<names.length; i++) { var k=names[i]; if (!skip.has(k)) { var d=Object.getOwnPropertyDescriptor(R,k); if (d) { d.configurable=true; Object.defineProperty(U,k,d); } } } } copy(Original.prototype, Generated.prototype); var g=Object.create(Generated.prototype); [skip.has('constructor'), Object.getOwnPropertyNames(Original.prototype).join(','), Generated.prototype.constructor === Generated, g.constructor === Generated, typeof g.constructor.finalize, g.foo()].join(':')"
+        "true:constructor,foo:true:true:function:1"
+
+    testPageScript "Polymer copied constructor preserves static finalizer inheritance"
+        "function CkD(p){ function F(){} F.prototype = p; return new F; } function K(R,U){ R.prototype = CkD(U.prototype); R.prototype.constructor = R; Object.setPrototypeOf(R,U); R.superClass_ = U.prototype; } function HTMLElement(){} function Data(){} K(Data, HTMLElement); Data.finalize = function(){ return 'ok'; }; function Base(){ this._initializeProperties(); return this; } K(Base, Data); Base.prototype._initializeProperties = function(){ this.hit = this.constructor.finalize(); }; function Source(){} K(Source, Base); Source.prototype.foo = function(){ return 1; }; function Generated(){ return Base.apply(this, arguments) || this; } K(Generated, Base); Object.defineProperty(Generated.prototype, 'constructor', Object.getOwnPropertyDescriptor(Source.prototype, 'constructor')); var el = {}; Object.setPrototypeOf(el, Generated.prototype); Base.call(el); [el.hit, el.constructor === Source, typeof Source.finalize, String(Object.getOwnPropertyDescriptor(Generated, 'finalize')), el.foo()].join(':')"
+        "ok:true:function:undefined:1"
+
     testPageScript "accessor setter assignment invokes setter"
         "var hit = 'no'; var obj = {}; Object.defineProperty(obj, 'x', { get: function(){ return 'get'; }, set: function(v){ hit = 'set:' + v; } }); obj.x = 7; hit"
         "set:7"
+
+    testPageScript "accessor backing names are not own properties"
+        "var g=function(){return 3}; var s=function(v){}; var o={}; Object.defineProperty(o,'x',{get:g,set:s,enumerable:true,configurable:true}); var d=Object.getOwnPropertyDescriptor(o,'x'); [d.get===g,d.set===s,o.x,Object.prototype.hasOwnProperty.call(o,'__get_x'),Object.prototype.hasOwnProperty.call(o,'__set_x'),Object.getOwnPropertyNames(o).join(',')].join(':')"
+        "true:true:3:false:false:x"
+
+    testPageScript "setter-only descriptor uses hidden setter"
+        "var hit='none'; var s=function(v){hit='set:'+v}; var o={}; Object.defineProperty(o,'x',{set:s,configurable:true}); var d=Object.getOwnPropertyDescriptor(o,'x'); o.x=9; [d.set===s,String(d.get),hit,String(o.x),Object.prototype.hasOwnProperty.call(o,'__set_x')].join(':')"
+        "true:undefined:set:9:undefined:false"
+
+    testPageScript "inherited accessor setter uses receiver"
+        "var proto={}; Object.defineProperty(proto,'x',{set:function(v){this.flag=v},configurable:true}); var child=Object.create(proto); child.x=4; [child.flag,Object.prototype.hasOwnProperty.call(child,'x'),Object.prototype.hasOwnProperty.call(proto,'__set_x')].join(':')"
+        "4:false:false"
+
+    testPageScript "function object accessor setter uses hidden setter"
+        "var hit='none'; function F(){} var s=function(v){hit='set:'+v}; Object.defineProperty(F,'template',{get:function(){return 'g'},set:s,configurable:true}); F.template=12; var d=Object.getOwnPropertyDescriptor(F,'template'); [F.template,hit,d.set===s,Object.prototype.hasOwnProperty.call(F,'__set_template')].join(':')"
+        "g:set:12:true:false"
+
+    testPageScript "object literal accessor setter uses hidden setter"
+        "var hit='none'; var o={get x(){return 'g'},set x(v){hit='set:'+v}}; o.x=6; var d=Object.getOwnPropertyDescriptor(o,'x'); [o.x,hit,typeof d.get,typeof d.set,Object.prototype.hasOwnProperty.call(o,'__set_x')].join(':')"
+        "g:set:6:function:function:false"
 
     testPageScript "Function.apply throw reaches caller catch"
         "function g(){ throw Error('x'); } var out; try { g.apply(null, []); out = 'after'; } catch(e) { out = 'caught:' + e.name; } out"
@@ -594,6 +767,14 @@ let runAll () =
     testPageScript "Function.apply with arguments throw reaches catch"
         "function g(){ throw Error('x'); } function f(){ var out; try { g.apply(null, arguments); out = 'after'; } catch(e) { out = 'caught:' + e.name; } return out; } f('a')"
         "caught:Error"
+
+    testPageScript "Function.apply follows forwarded indexed args array"
+        "function capture(){return arguments.length + ':' + arguments[0] + ':' + arguments[8];} var a=[]; for (var i=0;i<9;i++) a[i]=i+1; capture.apply(null,a)"
+        "9:1:9"
+
+    testPageScript "Function.apply preserves forwarded decorator args"
+        "function zG(){for(var R=Number(this),U=[],b=R;b<arguments.length;b++)U[b-R]=arguments[b];return U} function Ku(R){return R instanceof Array?R:Array.prototype.slice.call(R)} function c53(R){return function(){var U=zG.apply(0,arguments);return function(b,Q,l){return R.apply(null,Ku(U))(b,Q,l)}}} function gjB(){var R=zG.apply(0,arguments);if(R.length===0)throw Error('fe');return function(U,b){return b+'('+R.join(',')+')'}} function qP(){return c53(gjB).apply(null,Ku(zG.apply(0,arguments)))} var f=qP('icon','active','defaultToFilled','size','targetContainer','isAttached','isDarkTheme','gradientColor','iconFilter'); f({}, 'handlePropertyChange', {})"
+        "handlePropertyChange(icon,active,defaultToFilled,size,targetContainer,isAttached,isDarkTheme,gradientColor,iconFilter)"
 
     testPageScript "Function.apply return inside try catches throw"
         "function g(){ throw Error('x'); } function f(){ try { return g.apply(null, []); } catch(e) { return 'caught:' + e.name; } } f()"
@@ -634,6 +815,22 @@ let runAll () =
     testPageScript "captured function value stays callable"
         "function yq(){ return 7; } function fk(a){ return function(){ return typeof a + ':' + typeof a.apply + ':' + a(); }; } fk(yq)()"
         "function:function:7"
+
+    testStrictBaselineV4 "strict v4 function own apply overrides prototype fast path"
+        "function f(){}; f.apply = function(){ return 'own:' + this.name; }; f.apply()"
+        "own:f"
+
+    testStrictBaselineV4 "strict v4 Function.prototype apply mutation stays live"
+        "var old = Function.prototype.apply; Function.prototype.apply = function(){ return 'proto:' + this.name; }; function f(){}; var r = f.apply(null, []); Function.prototype.apply = old; r"
+        "proto:f"
+
+    testStrictBaselineV4 "strict v4 Function.prototype getter still invokes"
+        "Object.defineProperty(Function.prototype, '__ytProbe', { configurable: true, get: function(){ return 'get:' + this.name; } }); function f(){}; var r = f.__ytProbe; delete Function.prototype.__ytProbe; r"
+        "get:f"
+
+    testStrictBaselineV4 "strict v4 function prototype read still creates constructor link"
+        "function C(){}; var p = C.prototype; String(p.constructor === C) + ':' + String(Object.getPrototypeOf(p) === Object.prototype)"
+        "true:true"
 
     testPageScript "function declaration typeof is function"
         "function yq(){ return 7; } typeof yq + ':' + yq()"
@@ -704,6 +901,20 @@ let runAll () =
         "__nativeShapeCarrier"
         "11,22"
 
+    testPageScript "static object literal duplicate slots survive transition"
+        "var o = { a: 1, b: 2, a: 3 }; o.c = 4; String(o.a) + ',' + String(o.b) + ',' + String(o.c) + ',' + Object.keys(o).join('|')"
+        "3,2,4,a|b|c"
+
+    testPageScript "large shape sibling transitions stay isolated"
+        "function makeBase(){ var o = {}; for (var i = 0; i < 45; i++) o['p' + i] = i; return o; } var a = makeBase(); var b = makeBase(); a.ax = 1; b.by = 2; String(a.by) + ',' + String(b.ax) + ',' + String(a.ax) + ',' + String(b.by) + ',' + String(Object.keys(a).length) + ',' + String(Object.keys(b).length)"
+        "undefined,undefined,1,2,46,46"
+
+    testPageScript "large shape chain preserves keys"
+        "var o = {}; for (var i = 0; i < 300; i++) o['p' + i] = i; String(o.p0 + o.p299) + ',' + String(Object.keys(o).length)"
+        "299,300"
+
+    testRuntimeShapeTransitionCacheReuse()
+
     printfn ""
     printfn "--- Baseline function escape analysis ---"
 
@@ -730,6 +941,14 @@ let runAll () =
     testPageScript "escaped function captures read-only parameter"
         "function f(x){ function g(){ return x + 2; } var o = { m: g }; return o.m(); } f(5)"
         "7"
+
+    testStrictBaselineV4DeferredBodies "deferred v4 body compiles on first call"
+        "var holder = (function(){ var seed = 40; function cold(n){ function nested(m){ return seed + n + m; } return nested(0); } return { cold: cold }; })(); var c0 = compiledCountNative(); var fn = holder.cold; var c1 = compiledCountNative(); var out = fn(2); var c2 = compiledCountNative(); String((c1 - c0) === 0) + ',' + String((c2 - c1) > 0) + ',' + String(out)"
+        "true,true,42"
+
+    testStrictBaselineV4DeferredBodiesWithCallbackGc "deferred v4 first call refreshes forwarded frame"
+        "var holder = (function(){ var seed = { v: 5 }; return { x: 10, cold: function(a, b){ return this.x + ':' + a.v + ':' + b.v + ':' + seed.v + ':' + (this === holder) + ':' + (a.keep === holder); } }; })(); var a = { v: 1, keep: holder }; var b = { v: 2 }; holder.cold(a, b)"
+        "10:1:2:5:true:true"
 
     testPageScript "multiple escaped closures share captured var box"
         "function f(){ var x = 1; function inc(){ x = x + 1; return x; } function get(){ return x; } var o = { inc: inc, get: get }; return o.inc() + ',' + o.get(); } f()"
@@ -818,6 +1037,25 @@ let runAll () =
         "true,undefined,function"
 
     printfn ""
+    printfn "--- Computed primitive property keys ---"
+
+    testPageScript "computed undefined and null keys round-trip"
+        "var o = {}; o[undefined] = 41; var p = {}; p[null] = 42; [o[undefined], o['undefined'], p[null], p['null']].join(',')"
+        "41,41,42,42"
+
+    testPageScript "computed boolean keys round-trip"
+        "var o = {}; o[true] = 't'; o[false] = 'f'; [o[true], o['true'], o[false], o['false']].join(',')"
+        "t,t,f,f"
+
+    testPageScript "computed primitive delete uses string key"
+        "var o = {}; o[undefined] = 1; o[null] = 2; delete o[undefined]; [String(o['undefined']), o['null']].join(',')"
+        "undefined,2"
+
+    testPageScript "YouTube observer set map accepts undefined component name"
+        "var VYP = {}; function uIa(R,U){ VYP[R] != null || (VYP[R] = new Set); VYP[R].add(U); return VYP[R].has(U) + ':' + typeof VYP[R].add; } uIa(undefined, 'observer') + '|' + uIa(null, 'observer')"
+        "true:function|true:function"
+
+    printfn ""
     printfn "--- String.split with regex capture groups ---"
 
     test "split with regex capture group"
@@ -827,6 +1065,18 @@ let runAll () =
     test "split with regex capture group multiple"
         "'a1b2c'.split(/([0-9])/).join(',')"
         "a,1,b,2,c"
+
+    testPageScript "unicode property number escapes"
+        "/\\p{N}/u.test('5') + ':' + /\\P{N}/u.test('5') + ':' + /\\P{N}/u.test('x') + ':' + /\\p{N}/u.test('\\u0661')"
+        "true:false:true:true"
+
+    testPageScript "XRegExp unicode token parser captures property"
+        "var m = /\\\\([pP])(?:{(\\^?)([^}]*)}|([A-Za-z]))/.exec('\\\\P{N}'); [m[0], m[1], m[2], m[3], m[4]].join(',')"
+        "\\P{N},P,,N,"
+
+    testPageScript "regex literal brace at group start"
+        "var a = /(?:{(\\^?)([^}]*)}|([A-Za-z]))/.exec('{N}'); var b = /(?:a|{2})/.exec('{2}'); [a[0], a[1], a[2], a[3], b[0]].join(',')"
+        "{N},,N,,{2}"
 
     printfn ""
     printfn "--- var hoisting (declaration without initializer) ---"
@@ -862,9 +1112,9 @@ let runAll () =
         System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", "1")
         printfn ""
         printfn "--- baseline await OSR scaffold ---"
-        testGlobalPromiseValueAfterRun "async await resolves scaffold promise"
-            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var x = 2; var y = await p; return x + y; } globalThis.__osr_async_promise = f(); resolveP(5);"
-            "__osr_async_promise"
+        testGlobalAfterRun "async await resolves scaffold promise"
+            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var x = 2; var y = await p; return x + y; } f().then(function(v){ globalThis.__osr_async_promise_value = v; }); resolveP(5);"
+            "__osr_async_promise_value"
             "7"
         testGlobalAfterRun "async await scaffold promise then observes value"
             "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var x = 2; var y = await p; return x + y; } f().then(function(v){ globalThis.__osr_async_then = v; }); resolveP(5);"
@@ -1092,6 +1342,10 @@ let runAll () =
         "function C() {} var c = new C(); var f = function() {}; jsInstanceOfOp([], Array) + ':' + jsInstanceOfOp(f, Function) + ':' + jsInstanceOfOp(c, C) + ':' + ([] instanceof Array)"
         "true:true:true:true"
 
+    testStrictBaselineV4 "strict v4 instanceof primitive left sides are false"
+        "function C() {} var u; ('x' instanceof C) + ':' + (42 instanceof C) + ':' + (true instanceof C) + ':' + (null instanceof C) + ':' + (u instanceof C) + ':' + jsInstanceOfOp('#543005', C)"
+        "false:false:false:false:false:false"
+
     testStrictBaselineV4 "strict v4 for-in helper stays jit-owned"
         "var proto = { inherited: 11 }; Object.defineProperty(proto, 'hidden', { value: 13, enumerable: false }); var child = Object.create(proto, { own: { value: 7, enumerable: true } }); var direct = forInKeysIter(child).join(','); var loop = ''; for (var k in child) { loop = loop + k + ':' + child[k] + ';'; } direct + '|' + loop"
         "own,inherited|own:7;inherited:11;"
@@ -1104,9 +1358,29 @@ let runAll () =
         "var proto = { p: 3 }; var o = Object.create(proto); var target = {}; Object.setPrototypeOf(target, proto); var ret = Object.defineProperties(o, { x: { value: 7, enumerable: true }, y: { value: 9, enumerable: false } }); var dx = Object.getOwnPropertyDescriptor(o, 'x'); var dy = Object.getOwnPropertyDescriptor(o, 'y'); var r = []; r.push(ret === o); r.push(o.p); r.push(target.p); r.push(o.x); r.push(Object.keys(o).join(',')); r.push(dx.enumerable); r.push(dy.enumerable); r.join(':')"
         "true:3:3:7:x:true:false"
 
+    testStrictBaselineV4 "strict v4 Object.setPrototypeOf links function constructors"
+        "function A(){} A.answer = 42; function B(){} var ret = Object.setPrototypeOf(B, A); var p0 = Object.getPrototypeOf(B) === A; var p1 = B.__proto__ === A; var p2 = B.answer; var p3 = ret === B; Object.setPrototypeOf(B, null); [p0, p1, p2, p3, Object.getPrototypeOf(B) === null].join(':')"
+        "true:true:42:true:true"
+
+    testStrictBaselineV4 "strict v4 function inherited statics are not own properties"
+        "function A(){} A.answer = 42; Object.defineProperty(A, 'observedAttributes', { configurable: true, get: function(){ return ['x']; } }); function B(){} Object.setPrototypeOf(B, A); [B.answer, B.observedAttributes[0], 'answer' in B, Object.prototype.hasOwnProperty.call(B, 'answer'), String(Object.getOwnPropertyDescriptor(B, 'answer')), Object.keys(B).indexOf('__proto__'), Object.getOwnPropertyNames(B).indexOf('__proto__'), Object.prototype.hasOwnProperty.call(B, '__proto__'), String(Object.getOwnPropertyDescriptor(B, '__proto__'))].join(':')"
+        "42:x:true:false:undefined:-1:-1:false:undefined"
+
+    testStrictBaselineV4 "strict v4 Polymer-style function inheritance chain"
+        "function CkD(p){ function F(){} F.prototype = p; return new F; } function K(R, U){ R.prototype = CkD(U.prototype); R.prototype.constructor = R; Object.setPrototypeOf(R, U); R.superClass_ = U.prototype; } function A(){} A.prototype.connectedCallback = function(){ return 'a'; }; function B(){ return A.apply(this, arguments) || this; } K(B, A); function C(){ return B.apply(this, arguments) || this; } K(C, B); function D(){ return C.apply(this, arguments) || this; } K(D, C); var U = D; for (var i = 0; i < 3; i++) U = Object.getPrototypeOf(U); var before = typeof U.prototype.connectedCallback; var deleted = delete U.prototype.connectedCallback; [U === A, before, deleted, typeof A.prototype.connectedCallback, Object.getPrototypeOf(D) === C, Object.getPrototypeOf(C) === B, Object.getPrototypeOf(B) === A].join(':')"
+        "true:function:true:undefined:true:true:true"
+
+    testStrictBaselineV4 "strict v4 function accessor descriptors stay visible"
+        "function Base(){} Object.defineProperties(Base, { observedAttributes: { configurable: true, enumerable: true, get: function(){ return ['data-x']; } } }); function Mid(){} Mid.prototype = Object.create(Base.prototype); Mid.prototype.constructor = Mid; function Leaf(){} Leaf.prototype = Object.create(Mid.prototype); Leaf.prototype.constructor = Leaf; var direct = Object.getOwnPropertyDescriptor(Base, 'observedAttributes'); var find = function(R){ for (; R;) { var d = Object.getOwnPropertyDescriptor(R, 'observedAttributes'); if (d) return d.get; R = Object.getPrototypeOf(R.prototype).constructor; } return function(){ return []; }; }; [typeof direct.get, direct.enumerable, direct.configurable, Base.observedAttributes[0], find(Leaf).call(Leaf)[0]].join(':')"
+        "function:true:true:data-x:data-x"
+
     testStrictBaselineV4 "strict v4 assign skips non-enumerables"
         "var target = { a: 1 }; var source1 = { b: 2 }; var source2 = { a: 3, c: 4 }; Reflect.defineProperty(source2, 'hidden', { value: 5, enumerable: false, writable: true, configurable: true }); var result = Object.assign(target, source1, source2, null, undefined); var keys = Object.keys(source2); var desc = Object.getOwnPropertyDescriptor(source2, 'hidden'); (result === target) + ':' + target.a + ':' + target.b + ':' + target.c + ':' + target.hidden + ':' + keys.length + ':' + keys[0] + ':' + keys[1] + ':' + desc.enumerable + ':' + desc.writable + ':' + desc.configurable"
         "true:3:2:4:undefined:2:a:c:false:true:true"
+
+    testStrictBaselineV4 "strict v4 Object freeze seal statics return targets"
+        "var a = { x: 1 }; var b = { y: 2 }; var c = { z: 3 }; var sealed = Object.seal(a); var frozen = Object.freeze(b); var prevented = Object.preventExtensions(c); [sealed === a, frozen === b, prevented === c, typeof sealed, Object.prototype.toString.call(sealed), sealed.x, frozen.y, prevented.z, Object.seal(5), Object.freeze(6), Object.preventExtensions(7)].join(':')"
+        "true:true:true:object:[object Object]:1:2:3:5:6:7"
 
     testStrictBaselineV4 "strict v4 Object keys values entries stay jit-owned"
         "var o = { a: 1, b: 2 }; Object.defineProperty(o, 'hidden', { value: 3, enumerable: false }); var keys = Object.keys(o); var values = Object.values(o); var entries = Object.entries(o); keys.join(',') + '|' + values.join(',') + '|' + entries[0][0] + ':' + entries[0][1] + ':' + entries[1][0] + ':' + entries[1][1] + ':' + Object.keys(null).length"
@@ -1124,9 +1398,29 @@ let runAll () =
         "'[' + String() + ']:' + String(12) + ':' + String(false) + ':' + String(null) + ':' + String(undefined) + '|' + Boolean() + ':' + Boolean(0) + ':' + Boolean(1) + ':' + Boolean(null) + ':' + Boolean(false) + ':' + Boolean(true) + ':' + Boolean(String()) + ':' + Boolean('x')"
         "[]:12:false:null:undefined|false:false:true:false:false:true:false:true"
 
+    testStrictBaselineV4 "strict v4 String prototype toString preserves primitive string"
+        "var url = '//www.google.com/js/th/hf.js'; url.toString() + '|' + String.prototype.toString.call(url) + '|' + String.prototype.valueOf.call(url)"
+        "//www.google.com/js/th/hf.js|//www.google.com/js/th/hf.js|//www.google.com/js/th/hf.js"
+
     testStrictBaselineV4 "strict v4 Function constructor stays jit-owned"
         "var f = Function('return 1'); typeof f + ':' + f() + ':' + (Function.prototype.constructor === Function) + ':' + Function.prototype.call.call(function(){ return 'ok'; }, null)"
         "function:undefined:true:ok"
+
+    testStrictBaselineV4 "strict v4 bound constructors from bind.apply allocate target receiver"
+        "function C(a,b){ this.a = a; this.b = b; } var B = Function.prototype.bind.apply(C, [null, 1]); var o = new B(2); [o instanceof C, Object.getPrototypeOf(o) === C.prototype, o.a, o.b].join(':')"
+        "true:true:1:2"
+
+    testStrictBaselineV4 "strict v4 bound constructors from bind.apply keep prebound args"
+        "function C(a,b){ this.a = a; this.b = b; } var o = new (Function.prototype.bind.apply(C, [null, 3, 4])); [o instanceof C, Object.getPrototypeOf(o) === C.prototype, o.a, o.b].join(':')"
+        "true:true:3:4"
+
+    testStrictBaselineV4 "strict v4 Reflect.construct unwraps bound constructors"
+        "function C(a,b){ this.a = a; this.b = b; } var B = C.bind(null, 5); var o = Reflect.construct(B, [6]); [o instanceof C, Object.getPrototypeOf(o) === C.prototype, o.a, o.b].join(':')"
+        "true:true:5:6"
+
+    testStrictBaselineV4 "strict v4 bound calls still ignore call receiver"
+        "function f(){ 'use strict'; return this === null; } var g = f.bind(null); g.call({x:1})"
+        "true"
 
     testStrictBaselineV4 "strict v4 String.fromCharCode stays jit-owned"
         "var empty = String.fromCharCode(); var s = String.fromCharCode(65, 66, 67); var wrap = String.fromCharCode(65536 + 65); var nan = String.fromCharCode(NaN); var inf = String.fromCharCode(Infinity); var neg = String.fromCharCode(-1); empty.length + ':' + s + ':' + wrap + ':' + nan.charCodeAt(0) + ':' + inf.charCodeAt(0) + ':' + neg.charCodeAt(0)"
@@ -1140,6 +1434,14 @@ let runAll () =
         "var e = String.fromCharCode(233); var encoded = encodeURIComponent('a b/?' + e); var decoded = decodeURIComponent('a%20b%2F%3F%C3%A9'); var uri = encodeURI('https://x.test/a b?x=1&y=' + e + '#z'); var duri = decodeURI('https://x.test/a%20b?x=1%26y=2#z'); encoded + '|' + decoded.slice(0, 5) + ':' + decoded.charCodeAt(5) + '|' + uri + '|' + duri + '|' + encodeURIComponent()"
         "a%20b%2F%3F%C3%A9|a b/?:233|https://x.test/a%20b?x=1&y=%C3%A9#z|https://x.test/a b?x=1%26y=2#z|undefined"
 
+    testStrictBaselineV4 "strict v4 JSON parse long unescaped strings"
+        """var text = ''; for (var i = 0; i < 8192; i++) text += 'x'; var parsed = JSON.parse('{"program":"' + text + '","tail":"ok"}'); parsed.program.length + ':' + parsed.program.charCodeAt(8191) + ':' + parsed.tail"""
+        "8192:120:ok"
+
+    testStrictBaselineV4 "strict v4 JSON parse escaped string runs"
+        """var parsed = JSON.parse('{"a":"abc\\ndef","b":"x\\/y","u":"\\u0041","q":"\\\""}'); parsed.a.charCodeAt(3) + ':' + parsed.a.length + ':' + parsed.b + ':' + parsed.u + ':' + parsed.q"""
+        "10:7:x/y:A:\""
+
     testStrictBaselineV4 "strict v4 array keys values entries"
         "var a = [10,20]; var k = a.keys(); var v = a.values(); var e = a.entries(); typeof Array.prototype.entries + ':' + k.length + ':' + k[0] + ':' + k[1] + ':' + v[0] + ':' + v[1] + ':' + e.length + ':' + e[0][0] + ':' + e[0][1] + ':' + e[1][0] + ':' + e[1][1]"
         "function:2:0:1:10:20:2:0:10:1:20"
@@ -1152,6 +1454,98 @@ let runAll () =
         "var a = Array(3); var b = Array(1, 'x'); var c = new Array(2); var d = Array('q'); var r = []; r.push(Array.isArray(a)); r.push(a.length); r.push(b.length); r.push(b[0]); r.push(b[1]); r.push(Array.isArray(c)); r.push(c.length); r.push(d.length); r.push(d[0]); r.push(Array.prototype.constructor === Array); r.join(':')"
         "true:3:2:1:x:true:2:1:q:true"
 
+    testStrictBaselineV4 "strict v4 sparse array callbacks skip holes"
+        "var calls = 0, seen = ''; var a = Array(3); var m = a.map(function(v, i) { calls++; seen += i + ':' + v + ';'; return 1; }); var fe = 0; a.forEach(function() { fe++; }); var f = a.filter(function() { calls += 100; return true; }); var some = a.some(function() { calls += 1000; return true; }); var every = a.every(function() { calls += 10000; return false; }); [calls, seen, m.length, Object.keys(m).join(','), fe, f.length, some, every, Object.keys(a).join(',')].join(':')"
+        "0::3::0:0:false:true:"
+
+    testStrictBaselineV4 "strict v4 sparse concat map preserves holes"
+        "var calls = 0, seen = ''; var a = Array(3).concat('x'); var r = a.map(function(v, i) { calls++; seen += i + ':' + v + ';'; return v + '!'; }); calls + ':' + seen + ':' + a.length + ':' + Object.keys(a).join(',') + ':' + Object.keys(r).join(',') + ':' + r[3]"
+        "1:3:x;:4:3:3:x!"
+
+    testStrictBaselineV4 "strict v4 explicit undefined array element is present"
+        "var calls = 0; var a = [undefined]; var m = a.map(function(v) { calls++; return v === undefined ? 'u' : 'bad'; }); calls + ':' + Object.keys(a).join(',') + ':' + Object.keys(m).join(',') + ':' + m[0] + ':' + a.indexOf(undefined) + ':' + Array(1).indexOf(undefined) + ':' + Array(1).includes(undefined)"
+        "1:0:0:u:0:-1:true"
+
+    testStrictBaselineV4 "strict v4 sparse array reduce skips holes"
+        "var a = Array(2).concat([3]); var calls = 0; var r = a.reduce(function(acc, v, i) { calls++; return acc + v + i; }, 10); var b = Array(2).concat([3, 4]); var calls2 = 0; var r2 = b.reduce(function(acc, v, i) { calls2++; return acc + v + i; }); calls + ':' + r + ':' + calls2 + ':' + r2"
+        "1:15:1:10"
+
+    testStrictBaselineV4 "strict v4 sparse slice reverse and flat preserve holes"
+        "var a = Array(2).concat(['x']); var s = a.slice(0, 3); var before = Object.keys(s).join(','); s.reverse(); var fmCalls = 0; var fm = a.flatMap(function(v) { fmCalls++; return Array(1).concat(v); }); var fl = [Array(1).concat('y')].flat(); before + ':' + Object.keys(s).join(',') + ':' + s[0] + ':' + s.length + ':' + fmCalls + ':' + fm.length + ':' + Object.keys(fm).join(',') + ':' + fm[0] + ':' + fl.length + ':' + Object.keys(fl).join(',') + ':' + fl[0]"
+        "2:0:x:3:1:1:0:x:1:0:y"
+
+    testStrictBaselineV4 "strict v4 Array sort default lexicographic"
+        "var a = [10, 2, 1]; a.sort(); a.join(',')"
+        "1,10,2"
+
+    testStrictBaselineV4 "strict v4 Array sort comparator is nlogn"
+        "var n = 256; var a = []; for (var i = 0; i < n; i++) a[i] = n - i; var calls = 0; a.sort(function(a, b) { calls++; return a - b; }); a[0] + ':' + a[n - 1] + ':' + (calls > 0) + ':' + (calls < 5000)"
+        "1:256:true:true"
+
+    testStrictBaselineV4 "strict v4 Array sort reversed comparator"
+        "var a = [1, 2, 3, 4, 5]; a.sort(function(R, U) { return R < U ? 1 : -1; }); a.join(',')"
+        "5,4,3,2,1"
+
+    testStrictBaselineV4 "strict v4 Array sort preserves undefined before holes"
+        "var a = Array(3); a[1] = 'b'; a[2] = undefined; a.sort(); Object.keys(a).join(',') + ':' + a.length + ':' + a[0] + ':' + (a[1] === undefined)"
+        "0,1:3:b:true"
+
+    testStrictBaselineV4 "strict v4 Uint8Array sparse zero fill"
+        "var a = new Uint8Array(100000); a.length + ':' + a.byteLength + ':' + a[0] + ':' + a[99999] + ':' + (a[100000] === undefined)"
+        "100000:100000:0:0:true"
+
+    testStrictBaselineV4 "strict v4 Uint8Array writes materialize elements"
+        "var a = new Uint8Array(4); a[2] = 5; a[0] + ':' + a[2] + ':' + a.length"
+        "0:5:4"
+
+    testStrictBaselineV4 "strict v4 Uint8Array set copies source values"
+        "var a = new Uint8Array(3); a.set([7,8,9]); a[0] + ':' + a[1] + ':' + a[2]"
+        "7:8:9"
+
+    testStrictBaselineV4 "strict v4 Uint8Array set stays non-enumerable"
+        "var a = new Uint8Array(2); typeof a.set + ':' + Object.getOwnPropertyDescriptor(a, 'set').enumerable"
+        "function:false"
+
+    testStrictBaselineV4 "strict v4 Uint16Array uses element byte width"
+        "var a = new Uint16Array(32768); a[1] = 0x1234; a[32767] = 0xffff; function clear(R) { for (var U = R.length; --U >= 0;) R[U] = 0; } clear(a); a[0] + ':' + a[1] + ':' + a[32767] + ':' + a.length + ':' + a.byteLength"
+        "0:0:0:32768:65536"
+
+    testStrictBaselineV4 "strict v4 typed arrays share ArrayBuffer backing bytes"
+        "var a = new Uint16Array(4); var d = new DataView(a.buffer); a[1] = 0x1234; var before = d.getUint16(2, true); d.setUint32(4, 0x01020304, true); before + ':' + a[2] + ':' + a.byteOffset + ':' + a.byteLength + ':' + ArrayBuffer.isView(a) + ':' + ArrayBuffer.isView(a.buffer)"
+        "4660:772:0:8:true:false"
+
+    testStrictBaselineV4 "strict v4 Uint16Array copies array-like sources"
+        "var a = new Uint16Array([1, 258, 65535]); a.length + ':' + a.byteLength + ':' + a[0] + ':' + a[1] + ':' + a[2]"
+        "3:6:1:258:65535"
+
+    testStrictBaselineV4 "strict v4 typed array subarray shares backing"
+        "var b = new ArrayBuffer(8); var a = new Uint8Array(b); for (var i = 0; i < a.length; i++) a[i] = i + 1; var s = a.subarray(2, 5); s[0] = 99; [s.length, s.byteOffset, s.byteLength, s[0], a[2], s.buffer === b, ArrayBuffer.isView(s)].join(':')"
+        "3:2:3:99:99:true:true"
+
+    testStrictBaselineV4 "strict v4 typed array slice copies backing"
+        "var a = new Uint8Array([1, 2, 3, 4]); var s = a.slice(1, 3); s[0] = 99; [s.length, s.byteOffset, s.byteLength, s[0], a[1], s.buffer === a.buffer].join(':')"
+        "2:0:2:99:2:false"
+
+    testStrictBaselineV4 "strict v4 typed array set honors offset and overlap"
+        "var a = new Uint8Array([1, 2, 3, 4]); var b = new Uint8Array(6); b.set(a.subarray(1, 3), 2); a.set(a.subarray(0, 3), 1); [b[0], b[2], b[3], a[0], a[1], a[2], a[3]].join(':')"
+        "0:2:3:1:1:2:3"
+
+    testStrictBaselineV4 "strict v4 typed array object toString tags"
+        "var a = new Uint16Array(2); var d = new DataView(a.buffer); [Object.prototype.toString.call(a.buffer), Object.prototype.toString.call(a), Object.prototype.toString.call(d)].join(':')"
+        "[object ArrayBuffer]:[object Uint16Array]:[object DataView]"
+
+    testStrictBaselineV4 "strict v4 ArrayBuffer DataView uint storage"
+        "var b = new ArrayBuffer(12); var d = new DataView(b); d.setUint8(0, 18); d.setUint32(1, 0x3456789a, true); d.setUint32(5, 0x01020304); [typeof ArrayBuffer, typeof DataView, b.byteLength, d.byteLength, d.getUint8(0), d.getUint32(1, true), d.getUint32(5), d instanceof DataView, ArrayBuffer.isView(d)].join(':')"
+        "function:function:12:12:18:878082202:16909060:true:true"
+
+    testStrictBaselineV4 "strict v4 DataView float writers expose uint words"
+        "var d = new DataView(new ArrayBuffer(8)); d.setFloat64(0, 1, true); var f = new DataView(new ArrayBuffer(4)); f.setFloat32(0, 1, true); [d.getUint32(0, true), d.getUint32(4, true), f.getUint32(0, true)].join(':')"
+        "0:1072693248:1065353216"
+
+    testStrictBaselineV4 "strict v4 DataView shares Uint8Array backing object"
+        "var a = new Uint8Array(4); var d = new DataView(a.buffer); d.setUint32(0, 0x01020304); a[0] + ':' + a[1] + ':' + a[2] + ':' + a[3] + ':' + (a instanceof Uint8Array)"
+        "1:2:3:4:true"
+
     testStrictBaselineV4 "strict v4 array symbol iterator"
         "var it = [10,20][Symbol.iterator](); var a = it.next(); var b = it.next(); var c = it.next(); a.value + ':' + a.done + ':' + b.value + ':' + b.done + ':' + c.value + ':' + c.done + ':' + (it[Symbol.iterator]() === it)"
         "10:false:20:false:undefined:true:true"
@@ -1163,6 +1557,22 @@ let runAll () =
     testStrictBaselineV4 "strict v4 RegExp constructor and prototype stay jit-owned"
         "var m = /(\\d+)-(\\d+)/.exec('2024-01'); var re = /a/g; var one = re.exec('ba'); var afterOne = re.lastIndex; var two = re.exec('ba'); m[2] + ':' + /a/i.test('A') + ':' + /a/i.source + ':' + /a/i.flags + ':' + /a/i.toString() + ':' + one[0] + ':' + afterOne + ':' + (two === null) + ':' + re.lastIndex"
         "01:true:a:i:/a/i:a:2:true:0"
+
+    testStrictBaselineV4 "strict v4 RegExp expando props use native side table"
+        "var proto = Object.create(RegExp.prototype); proto.protoValue = 13; var r = /a/g; r.xregexp = { source: r.source }; r['computed'] = 7; r.__proto__ = proto; r.lastIndex = 1; var m = r.exec('ba'); r.source = 'shadow'; var lit = /b/i; lit['xregexp'] = { source: lit.source }; lit['__proto__'] = proto; Object.prototype.toString.call(r) + ':' + r.source + ':' + r.flags + ':' + r.xregexp.source + ':' + r.computed + ':' + r.protoValue + ':' + (r instanceof RegExp) + ':' + m[0] + ':' + m.index + ':' + r.lastIndex + ':' + Object.prototype.toString.call(lit) + ':' + lit.source + ':' + lit.flags + ':' + lit.xregexp.source + ':' + lit.protoValue"
+        "[object RegExp]:a:g:a:7:13:true:a:undefined:2:[object RegExp]:b:i:b:13"
+
+    testStrictBaselineV4 "strict v4 XRegExp-style RegExp mutation keeps brand"
+        "var proto = Object.create(RegExp.prototype); proto.extra = function() { return this.xregexp.source; }; function isRegExp(x) { return Object.prototype.toString.call(x) === '[object RegExp]'; } function tag(k) { if (!isRegExp(k)) throw new TypeError('Type RegExp expected'); k.xregexp = { captureNames: null }; if (k.__proto__) k.__proto__ = proto; k.xregexp.source = k.source; if (!isRegExp(k)) throw new TypeError('Type RegExp expected'); return k; } var r = tag(/ab/g); Object.prototype.toString.call(r) + ':' + r.source + ':' + r.flags + ':' + r.xregexp.source + ':' + r.extra() + ':' + (r instanceof RegExp)"
+        "[object RegExp]:ab:g:ab:ab:true"
+
+    testStrictBaselineV4 "strict v4 RegExp large alternation scratch isolation"
+        "var parts = []; for (var i = 0; i < 400; i++) parts.push('p' + i); parts.push('\\u00ba'); var r = new RegExp('^(?:' + parts.join('|') + ')$'); r.test('p399') + ':' + r.test('\\u00ba') + ':' + r.test('missing')"
+        "true:true:false"
+
+    testStrictBaselineV4 "strict v4 RegExp grouped alternation scratch isolation"
+        "var parts = []; for (var i = 0; i < 300; i++) parts.push('(?:x' + i + '|y' + i + ')'); var r = new RegExp('^(?:' + parts.join('|') + ')$'); r.test('y299') + ':' + r.test('x0') + ':' + r.test('z299')"
+        "true:true:false"
 
     testStrictBaselineV4 "strict v4 String regex methods stay jit-owned"
         "var m = 'hello 123'.match(/(\\d+)/); var g = 'aaa'.match(/a/g); var s = 'hello world'.search(/world/); var r = 'hello world'.replace(/o/g, '0'); var c = 'abc123def'.replace(/(\\d+)/, function(x, y, i, whole) { return y + ':' + i + ':' + whole.length; }); var p = 'a1b2c'.split(/([0-9])/).join(','); m[1] + ':' + g.length + ':' + s + ':' + r + ':' + c + ':' + p"
@@ -1189,16 +1599,20 @@ let runAll () =
         "function:true:1970:2020-01-02T03:04:05.006Z:86400000"
 
     testStrictBaselineV4 "strict v4 core prototype methods"
-        "Object.prototype.toString.call(undefined) + '|' + Object.prototype.toString.call(null) + '|' + Object.prototype.toString.call([1]) + '|' + Object.prototype.toString.call(function(){}) + '|' + Object.prototype.toString.call('x') + '|' + Object.prototype.toString.call(3) + '|' + Object.prototype.toString.call(true) + '|' + Object.prototype.toString.call({}) + '|' + Boolean.prototype.toString.call(false) + ':' + Boolean.prototype.valueOf.call(true)"
-        "[object Undefined]|[object Null]|[object Array]|[object Function]|[object String]|[object Number]|[object Boolean]|[object Object]|false:true"
+        "Object.prototype.toString.call(undefined) + '|' + Object.prototype.toString.call(null) + '|' + Object.prototype.toString.call([1]) + '|' + Object.prototype.toString.call(function(){}) + '|' + Object.prototype.toString.call('x') + '|' + Object.prototype.toString.call(3) + '|' + Object.prototype.toString.call(true) + '|' + Object.prototype.toString.call({}) + '|' + Object.prototype.toString.call(/a/) + '|' + Boolean.prototype.toString.call(false) + ':' + Boolean.prototype.valueOf.call(true)"
+        "[object Undefined]|[object Null]|[object Array]|[object Function]|[object String]|[object Number]|[object Boolean]|[object Object]|[object RegExp]|false:true"
+
+    testStrictBaselineV4 "strict v4 instanceof rejects unrelated prototypes"
+        "(Object.create(null) instanceof Map) + ':' + (Object.create(null) instanceof Object) + ':' + ({} instanceof Map) + ':' + ({} instanceof Object) + ':' + ([] instanceof Map) + ':' + ([] instanceof Array) + ':' + (new Map() instanceof Map) + ':' + (function(){} instanceof Function)"
+        "false:false:false:true:false:true:true:true"
 
     testStrictBaselineV4 "strict v4 map set callbacks and iterators"
-        "var k = {x:1}; var m = new Map([[k,'v']][Symbol.iterator]()); m.set('n', 2); var out = m.get(k) + ':' + m.size; m.forEach(function(v, key, self) { if (self === m && key === 'n') out = out + ':' + v; }); var e = m.entries().next().value; var s = new Set([1,1,2]); var sv = ''; s.forEach(function(v, key, self) { if (self === s) sv = sv + v + key; }); out + ':' + e[1] + ':' + s.size + ':' + sv + ':' + s.values().next().value"
-        "v:2:2:v:2:1122:1"
+        "var k = {x:1}; var m = new Map([[k,'v']][Symbol.iterator]()); var direct = new Map([['d','direct']]); m.set('n', 2); var out = m.get(k) + ':' + m.size; m.forEach(function(v, key, self) { if (self === m && key === 'n') out = out + ':' + v; }); var e = m.entries().next().value; var s = new Set([1,1,2]); var sv = ''; s.forEach(function(v, key, self) { if (self === s) sv = sv + v + key; }); out + ':' + e[1] + ':' + s.size + ':' + sv + ':' + s.values().next().value + ':' + direct.get('d')"
+        "v:2:2:v:2:1122:1:direct"
 
     testStrictBaselineV4 "strict v4 weak collections"
-        "var a = {x:1}, b = {x:2}; var wm = new WeakMap([[a,'a']][Symbol.iterator]()); wm.set(b, 'b'); var out = wm.get(a) + ':' + wm.get(b) + ':' + wm.has(a) + ':' + wm.delete(a) + ':' + wm.has(a) + ':' + (wm.get({}) === undefined); var ws = new WeakSet([a,b][Symbol.iterator]()); ws.delete(a); out + ':' + ws.has(a) + ':' + ws.has(b)"
-        "a:b:true:true:false:true:false:true"
+        "var a = {x:1}, b = {x:2}; var wm = new WeakMap([[a,'a']][Symbol.iterator]()); wm.set(b, 'b'); var c = Object.seal({}), d = Object.seal({}); var direct = new WeakMap([[c,2],[d,3]]); var conform = direct.get(c) + ':' + direct.get(d); direct.delete(c); direct.set(d,4); conform = conform + ':' + (!direct.has(c)) + ':' + direct.get(d); var out = wm.get(a) + ':' + wm.get(b) + ':' + wm.has(a) + ':' + wm.delete(a) + ':' + wm.has(a) + ':' + (wm.get({}) === undefined); var ws = new WeakSet([a,b][Symbol.iterator]()); ws.delete(a); out + ':' + ws.has(a) + ':' + ws.has(b) + ':' + conform"
+        "a:b:true:true:false:true:false:true:2:3:true:4"
 
     testStrictBaselineV4GlobalAfterRun "strict v4 MessageChannel callback dispatch"
         "var ch = new MessageChannel(); globalThis.__message_channel_result = 'before'; ch.port1.onmessage = function(e) { globalThis.__message_channel_result = globalThis.__message_channel_result + ':' + e.data + ':' + (this === ch.port1) + ':' + (e.target === ch.port1); }; ch.port2.postMessage('ping'); globalThis.__message_channel_result = globalThis.__message_channel_result + ':after';"

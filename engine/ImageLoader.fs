@@ -3,6 +3,7 @@
 /// onImageReady triggers a redraw and the next paint gets the real framebuffer.
 module Browser.ImageLoader
 
+open System
 open System.Collections.Concurrent
 open Renderer
 
@@ -12,6 +13,18 @@ let private cache = ImageCache()
 
 /// When true, loadImage blocks until the image is decoded (for headless rendering)
 let mutable syncMode = false
+
+let private maxDecodeDim = 2048
+let private httpLoadsInFlight = ConcurrentDictionary<string, byte>()
+
+let private traceTimingEnabled () =
+    Environment.GetEnvironmentVariable("BROWSER_TRACE_BROWSE_TIMING") = "1" ||
+    Environment.GetEnvironmentVariable("BROWSER_TRACE_IMAGE_TIMING") = "1"
+
+let private trimUrlForLog (url: string) =
+    if String.IsNullOrEmpty(url) then url
+    elif url.Length <= 160 then url
+    else url.Substring(0, 157) + "..."
 
 /// Guess file extension from URL path (strips query string) or Content-Type header
 let private guessExtension (url: string) (contentType: string option) : string =
@@ -41,6 +54,47 @@ let private guessExtension (url: string) (contentType: string option) : string =
 /// Download a URL to a local file via the HTTP cache, returning the file path
 let private downloadToLocal (url: string) : string =
     HttpFetch.fetchToFile url
+
+let private requestDecodeWhenSlotAvailable (url: string) (filePath: string) =
+    let mutable submitted = false
+    let deadline = DateTime.UtcNow.AddSeconds(30.0)
+    while not submitted && DateTime.UtcNow < deadline do
+        submitted <- Platform.ImageDecode.requestDecode url filePath maxDecodeDim maxDecodeDim 4uy 50uy 50uy
+        if not submitted then
+            System.Threading.Thread.Sleep(20)
+    submitted
+
+let private startHttpLoad (url: string) =
+    if httpLoadsInFlight.TryAdd(url, 0uy) then
+        cache.[url] <- Error "loading"
+        let _ =
+            System.Threading.Tasks.Task.Run(fun () ->
+                let traceTiming = traceTimingEnabled()
+                let sw = if traceTiming then Some (Diagnostics.Stopwatch.StartNew()) else None
+                let logStage stage =
+                    match sw with
+                    | Some sw -> eprintfn "[browse-timing] image.%s=%dms url=%s" stage sw.ElapsedMilliseconds (trimUrlForLog url)
+                    | None -> ()
+                try
+                    try
+                        let filePath = downloadToLocal url
+                        logStage "fetch"
+                        if String.IsNullOrEmpty(filePath) then
+                            cache.[url] <- Error "download failed"
+                        else
+                            if requestDecodeWhenSlotAvailable url filePath then
+                                logStage "decodeQueued"
+                            else
+                                let mutable removed = Unchecked.defaultof<Result<Framebuffer, string>>
+                                cache.TryRemove(url, &removed) |> ignore
+                                eprintfn "[img-decoder] no slot available for %s" (trimUrlForLog url)
+                    with ex ->
+                        cache.[url] <- Error (sprintf "download failed: %s" ex.Message)
+                        logStage "failed"
+                finally
+                    let mutable ignored = 0uy
+                    httpLoadsInFlight.TryRemove(url, &ignored) |> ignore)
+        ()
 
 /// Check if a URL points to an SVG file
 let isSvgUrl (url: string) : bool =
@@ -117,32 +171,22 @@ let loadImage (url: string) : Result<Framebuffer, string> =
         | false, _ ->
             // First request — start async decode
             printfn "Loading image: %s" url
-            let filePath =
-                if url.StartsWith("http://") || url.StartsWith("https://") then
-                    try downloadToLocal url
-                    with ex ->
-                        let err = sprintf "download failed: %s" ex.Message
-                        cache.[url] <- Error err
-                        ""
-                else toLocalPath url
-            if filePath <> "" then
-                // Max target size that fits in a decoder slot (16MB / 4 bytes = 2048x2048)
-                let maxDim = 2048
+            let isHttp = url.StartsWith("http://") || url.StartsWith("https://")
+            match HttpFetch.tryGetCachedFile url with
+            | Some filePath when filePath <> "" ->
                 if syncMode then
-                    // Synchronous: decode and wait for result
+                    // Synchronous headless mode may wait for decode, but never for HTTP fetch.
                     let result = Platform.ImageDecode.decodeToFramebuffer filePath
                     cache.[url] <- result
                     result
                 else
-                    // Async: start decode, return placeholder
-                    // Use scale_down (fit=4) so images larger than maxDim are downscaled to fit
-                    let submitted = Platform.ImageDecode.requestDecode url filePath maxDim maxDim 4uy 50uy 50uy
+                    // Async: start decode, return placeholder. Use scale_down so large images fit a slot.
+                    let submitted = Platform.ImageDecode.requestDecode url filePath maxDecodeDim maxDecodeDim 4uy 50uy 50uy
                     if submitted then
                         cache.[url] <- Error "loading"
-                    // else: don't cache — next paint will retry
                     Error "loading"
-            else
-                // Download failed — error already stored in cache
-                match cache.TryGetValue(url) with
-                | true, err -> err
-                | _ -> Error "download failed"
+            | _ when isHttp ->
+                startHttpLoad url
+                Error "loading"
+            | _ ->
+                Error "download failed"

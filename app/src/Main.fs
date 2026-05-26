@@ -11,6 +11,10 @@ let main argv =
         if simPassed && chromePassed && domFixturePassed && storagePassed && jsRtPassed then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--jsruntime-test" then
         if App.Sim.JsRuntimeTests.runAll() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--hidden-shape-test" then
+        let result = Js.Program.runHiddenShapeSelfTestForTesting()
+        printfn "%s" result
+        if result = "41:7:9:41:104:undefined:public:88:public-fn" then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--jsruntime-new-world-test" then
         Js.Program.ensureJitInitialized() |> ignore
         Js.Program.newWorldFromRuntimeImage()
@@ -27,6 +31,8 @@ let main argv =
         let chromePassed = App.Sim.ChromeTests.runChromeRenderSmokeOnly()
         let jsRtPassed = App.Sim.JsRuntimeTests.runAll()
         if chromePassed && jsRtPassed then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--webfont-async-test" then
+        if App.Sim.ChromeTests.runWebFontAsyncOnly() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--dombridge-jsruntime-test" then
         let chromePassed = App.Sim.ChromeTests.runDomBridgeScriptSmokeOnly()
         let jsRtPassed = App.Sim.JsRuntimeTests.runAll()
@@ -35,6 +41,8 @@ let main argv =
         if App.Sim.ChromeTests.runCreatedElementDomSurfaceOnly() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--dombridge-modern-core-test" then
         if App.Sim.ChromeTests.runModernDomCoreOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-modern-platform-test" then
+        if App.Sim.ChromeTests.runModernDomPlatformOnly() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--dom-fixture-test" then
         if App.Sim.DomFixtureTests.runAll() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--dombridge-youtube-first-inline-test" then
@@ -43,6 +51,8 @@ let main argv =
         if App.Sim.ChromeTests.runTimerCallbackDomOnly() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--dombridge-event-gc-test" then
         if App.Sim.ChromeTests.runLiveEventListenerGcOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-wrapper-gc-test" then
+        if App.Sim.ChromeTests.runDomWrapperGcOnly() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--dombridge-media-bootstrap-test" then
         if App.Sim.ChromeTests.runMediaElementBootstrapSurfaceOnly() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--dombridge-youtube-bootstrap-api-test" then
@@ -68,6 +78,8 @@ let main argv =
         if App.Sim.ChromeTests.runPageLifecycleSurfaceOnly() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--dombridge-lookup-test" then
         if App.Sim.ChromeTests.runLookupWrapperDomSurfaceOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-internal-slots-test" then
+        if App.Sim.ChromeTests.runDomInternalSlotsOnly() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--dombridge-dynamic-script-test" then
         if App.Sim.ChromeTests.runDynamicScriptDomOnly() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--dombridge-parser-script-test" then

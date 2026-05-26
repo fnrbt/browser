@@ -77,101 +77,49 @@ let flushAndCollectConsole () : string list =
         | None -> []
     with _ -> []
 
-let private describeProbeBits (bits: int64) =
-    let bits32 = int32 bits
-    if Js.Value.Tagged.isString bits32 then
-        Js.Runtime.Heap.readString (nativeint (Js.Value.Tagged.heapAbsolute bits32))
-    elif Js.Value.Tagged.isUndefined bits32 then
-        "undefined"
-    elif Js.Value.Tagged.isNull bits32 then
-        "null"
-    elif Js.Value.Tagged.isBool bits32 then
-        if Js.Value.Tagged.boolValue bits32 then "true" else "false"
-    elif Js.Value.Tagged.isSmi bits32 then
-        string (Js.Value.Tagged.smiValue bits32)
-    else
-        sprintf "0x%X" (uint32 bits32)
+let private jsStringLiteral (value: string) =
+    let b = System.Text.StringBuilder(value.Length + 2)
+    b.Append('"') |> ignore
+    for ch in value do
+        match ch with
+        | '"' -> b.Append("\\\"") |> ignore
+        | '\\' -> b.Append("\\\\") |> ignore
+        | '\n' -> b.Append("\\n") |> ignore
+        | '\r' -> b.Append("\\r") |> ignore
+        | '\t' -> b.Append("\\t") |> ignore
+        | _ when int ch < 0x20 || int ch > 0x7E ->
+            b.Append("\\u").Append((int ch).ToString("X4", CultureInfo.InvariantCulture)) |> ignore
+        | _ -> b.Append(ch) |> ignore
+    b.Append('"') |> ignore
+    b.ToString()
 
-let private describeProbeGlobal (name: string) =
-    try
-        Js.Runtime.LegacyManagedRuntime.getGlobalProperty name |> describeProbeBits
-    with ex ->
-        sprintf "<read-failed:%s>" ex.Message
-
-let private describeProbeGlobalSlot (name: string) =
-    try
-        let globalThisOffset = Js.Runtime.Context.readCtx32 (int Js.Runtime.Context.ContextOffsets.GlobalThis)
-        if globalThisOffset = 0 then
-            "<globalThis=0>"
-        else
-            let objPtr = nativeint (Js.Value.Tagged.heapAbsolute globalThisOffset)
-            let shapeId = int64 (Runtime.InteropServices.Marshal.ReadInt32(objPtr + 4n))
-            let tableIdx = shapeId >>> 8
-            let shapeTableBase = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeTableBase)
-            if shapeTableBase = 0L then
-                sprintf "shape=0x%X table=<none>" shapeId
-            else
-                let hash = Js.Runtime.Builtins.hashPropertyName name
-                let nameSymbol = Js.Runtime.NameSymbols.tryFindName name
-                let shapeDescSize = int64 Js.Runtime.Context.ShapeDescriptorSize
-                let shapeHeaderSize = nativeint (Runtime.InteropServices.Marshal.SizeOf<Js.Runtime.Context.ShapeHeader>())
-                let propDescSize = nativeint (Runtime.InteropServices.Marshal.SizeOf<Js.Runtime.Context.PropDescriptor>())
-                let maxPB = Js.Runtime.Context.MaxPropsPerBlock
-                let mutable blkAddr = nativeint (shapeTableBase + tableIdx * shapeDescSize)
-                let propCount = Runtime.InteropServices.Marshal.ReadInt32(blkAddr)
-                let mutable found = false
-                let mutable slotIndex = -1
-                let mutable slotValue = 0
-                let mutable descHash = 0L
-                let mutable descSymbol = 0
-                let mutable bj = 0
-                let mutable i = 0
-                while i < propCount && not found do
-                    if bj >= maxPB then
-                        blkAddr <- nativeint (Runtime.InteropServices.Marshal.ReadInt64(blkAddr + shapeHeaderSize + nativeint (maxPB * int propDescSize)))
-                        bj <- 0
-                    if blkAddr <> 0n then
-                        let pdAddr = blkAddr + shapeHeaderSize + nativeint (bj * int propDescSize)
-                        let h = Runtime.InteropServices.Marshal.ReadInt64(pdAddr)
-                        let rawNameBits = Runtime.InteropServices.Marshal.ReadInt32(pdAddr + 12n)
-                        let sym = Runtime.InteropServices.Marshal.ReadInt32(pdAddr + 16n)
-                        if h = hash
-                           && (sym = nameSymbol
-                               || (rawNameBits <> 0 && Js.Value.Tagged.isString rawNameBits && Js.Runtime.Heap.readString (nativeint (Js.Value.Tagged.heapAbsolute rawNameBits)) = name)) then
-                            let si = Runtime.InteropServices.Marshal.ReadInt32(pdAddr + 8n) &&& 0xFFFF
-                            slotIndex <- si
-                            slotValue <- Runtime.InteropServices.Marshal.ReadInt32(objPtr + nativeint (8 + si * 4))
-                            descHash <- h
-                            descSymbol <- sym
-                            found <- true
-                    bj <- bj + 1
-                    i <- i + 1
-                if found then
-                    sprintf
-                        "shape=0x%X props=%d slot=%d raw=0x%X value=%s hash=0x%X sym=%d"
-                        shapeId
-                        propCount
-                        slotIndex
-                        (uint32 slotValue)
-                        (describeProbeBits (int64 slotValue))
-                        (uint64 descHash)
-                        descSymbol
-                else
-                    sprintf "shape=0x%X props=%d slot=<missing> hash=0x%X sym=%d" shapeId propCount (uint64 hash) nameSymbol
-    with ex ->
-        sprintf "<slot-read-failed:%s>" ex.Message
-
-let private describeProbeWindowProperty (name: string) =
-    try
-        let windowBits = Js.Runtime.LegacyManagedRuntime.getGlobalProperty "window"
-        Js.Runtime.LegacyManagedRuntime.getOwnNamedPropertyDirect windowBits name |> describeProbeBits
-    with ex ->
-        sprintf "<read-failed:%s>" ex.Message
+let private emitJsWindowProbe (label: string) (names: string list) =
+    if names.Length > 0 then
+        let namesLiteral = names |> List.map jsStringLiteral |> String.concat ","
+        let script =
+            "(function(){"
+            + "function d(v){try{if(v===void 0)return'undefined';if(v===null)return'null';var t=typeof v;"
+            + "if(t==='string')return'str('+v.length+'):'+v.slice(0,160);"
+            + "if(t==='number'||t==='boolean'||t==='bigint')return t+':'+String(v);"
+            + "if(t==='function'){var fk=[];try{fk=Object.keys(v).slice(0,8)}catch(e){}return'fn:'+((v&&v.name)||'')+' keys='+fk.join(',')}"
+            + "if(t==='object'){var k=[];try{k=Object.keys(v).slice(0,8)}catch(e){}return'obj:'+((v&&v.constructor&&v.constructor.name)||'')+' keys='+k.join(',')}"
+            + "return t+':'+String(v).slice(0,160)}catch(e){return'desc-error:'+((e&&e.message)||e)}}"
+            + "function prop(n){try{var v=window[n];var own=Object.prototype.hasOwnProperty.call(window,n)?'own':'inherited';"
+            + "var pd=Object.getOwnPropertyDescriptor(window,n);var ds=pd?(pd.get?'get':(pd.set?'set':'data')):'no-desc';"
+            + "return n+'='+d(v)+'/'+own+'/'+ds}catch(e){return n+'=<throw:'+((e&&e.message)||e)+'>'}}"
+            + "var ns=[" + namesLiteral + "], out=[];for(var i=0;i<ns.length;i++)out.push(prop(ns[i]));"
+            + "console.log('probe:host:" + label.Replace("'", "") + " '+out.join(' | '));"
+            + "})()"
+        try
+            Js.Program.runPageScriptForEffectsNoManagedRepair script
+            flushAndCollectConsole() |> ignore
+        with ex ->
+            eprintfn "[probe:host:%s] js probe failed: %s" label ex.Message
 
 let private describeProbeContextValue (offset: int64) =
     try
         let bits = Js.Runtime.Context.readCtx64 (int offset)
-        if bits = 0L then "<none>" else describeProbeBits bits
+        if bits = 0L then "<none>" else sprintf "0x%X" (uint64 bits)
     with ex ->
         sprintf "<read-failed:%s>" ex.Message
 
@@ -1412,8 +1360,27 @@ let hasPendingWork () : bool =
     || not wsEvents.IsEmpty
 
 let pendingWorkSummary () : string =
-    sprintf "timers=%d fetch=%d/%d/%d/%d wsEvents=%b"
+    let timerDetails =
+        lock hostTimerLock (fun () ->
+            if hostTimerDeadlines.Count = 0 then
+                ""
+            else
+                let now = hostNowMs()
+                let pending =
+                    hostTimerDeadlines
+                    |> Seq.map (fun kv -> kv.Key, kv.Value - now)
+                    |> Seq.sortBy snd
+                    |> Seq.truncate 5
+                    |> Seq.map (fun (id, dueMs) -> sprintf "%d:%+dms" id dueMs)
+                    |> String.concat ","
+                let overdue =
+                    hostTimerDeadlines.Values
+                    |> Seq.filter (fun deadline -> deadline <= now)
+                    |> Seq.length
+                sprintf " overdue=%d next=[%s]" overdue pending)
+    sprintf "timers=%d%s fetch=%d/%d/%d/%d wsEvents=%b"
         (timerEntryCount())
+        timerDetails
         fetchTasks.Count
         completedFetches.Count
         totalFetchesStarted
@@ -2257,22 +2224,11 @@ let private runQueuedDynamicScript (region: Browser.SharedMemory.SharedRegion) (
                         |> Seq.map (fun ch -> sprintf "%02X" (int ch))
                         |> String.concat " "
                     eprintfn "[js-bridge] dynamic script detail handle=%d attrs=%s fetch=%s textLen=%d textCodes=%s textPreview=%s" scriptHandle attrs fetchSrc scriptText.Length codes preview
-                    eprintfn
-                        "[js-bridge] dynamic script att-probe ytatt=%s b0p=%s i3l=%s base=%s byx=%s ytsrc=%s setattr=%s srcprop=%s dgh=%s x9=%s s6=%s vl=%s wl=%s bz=%s"
-                        (describeProbeWindowProperty "__ytatt")
-                        (describeProbeWindowProperty "__ytatt_b0p")
-                        (describeProbeWindowProperty "__ytatt_i3l")
-                        (describeProbeWindowProperty "__ytatt_base")
-                        (describeProbeWindowProperty "__ytatt_byx")
-                        (describeProbeWindowProperty "__ytsrc")
-                        (describeProbeWindowProperty "__ytsetattr")
-                        (describeProbeWindowProperty "__ytsrcprop")
-                        (describeProbeWindowProperty "__ytdgh")
-                        (describeProbeWindowProperty "__ytx9")
-                        (describeProbeWindowProperty "__yts6")
-                        (describeProbeWindowProperty "__ytvl")
-                        (describeProbeWindowProperty "__ytwl")
-                        (describeProbeWindowProperty "__ytbz")
+                    emitJsWindowProbe
+                        "dynamic-script-error"
+                        [ "__ytatt"; "__ytatt_b0p"; "__ytatt_i3l"; "__ytatt_base"; "__ytatt_byx"
+                          "__ytsrc"; "__ytsetattr"; "__ytsrcprop"; "__ytdgh"; "__ytx9"; "__yts6"
+                          "__ytvl"; "__ytwl"; "__ytbz" ]
             finally
                 modernDomCurrentScriptHandle <- previousCurrentScript
     | _ -> ()
@@ -2406,12 +2362,12 @@ let private modernDomSetAttribute (nodeHandle: int) (nameChainId: int) (valueCha
                 let oldSrc = Browser.MutableDomService.getAttribute node "src" |> Option.defaultValue ""
                 let oldId = Browser.MutableDomService.getAttribute node "id" |> Option.defaultValue ""
                 let activeScopeId, activeStmtIdx, activeStmtKind =
-                    Js.Runtime.LegacyManagedRuntime.getActiveBaselineExecPosition ()
+                    Js.Runtime.ExecutionDiagnostics.getActiveBaselineExecPosition ()
                 let activeFtIdx =
                     try Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.CurrentBaselineFtIdx)
                     with _ -> -1L
                 eprintfn
-                    "[modern-dom-script] setAttribute handle=%d name=%s value=%s oldSrc=%s oldId=%s currentScript=%d activeFt=%d activeScope=%d activeStmt=%d activeKind=%s ytsrc=%s setattr=%s srcprop=%s dgh=%s x9=%s s6=%s vl=%s wl=%s bz=%s"
+                    "[modern-dom-script] setAttribute handle=%d name=%s value=%s oldSrc=%s oldId=%s currentScript=%d activeFt=%d activeScope=%d activeStmt=%d activeKind=%s"
                     nodeHandle
                     name
                     value
@@ -2422,15 +2378,6 @@ let private modernDomSetAttribute (nodeHandle: int) (nameChainId: int) (valueCha
                     activeScopeId
                     activeStmtIdx
                     activeStmtKind
-                    (describeProbeWindowProperty "__ytsrc")
-                    (describeProbeWindowProperty "__ytsetattr")
-                    (describeProbeWindowProperty "__ytsrcprop")
-                    (describeProbeWindowProperty "__ytdgh")
-                    (describeProbeWindowProperty "__ytx9")
-                    (describeProbeWindowProperty "__yts6")
-                    (describeProbeWindowProperty "__ytvl")
-                    (describeProbeWindowProperty "__ytwl")
-                    (describeProbeWindowProperty "__ytbz")
             | _ -> ()
         let payload = Array.zeroCreate<byte> 12
         System.BitConverter.GetBytes(nodeHandle).CopyTo(payload, 0)
@@ -2912,7 +2859,14 @@ let private envInt64 (name: string) (defaultValue: int64) =
 
 let private formatHotName bits count =
     if bits = 0L || count = 0L then "<empty>"
-    else sprintf "0x%X:%d" bits count
+    else
+        match Js.Runtime.Builtins.tryDecodeTaggedString bits with
+        | Some name ->
+            let shown =
+                if name.Length <= 48 then name
+                else name.Substring(0, 45) + "..."
+            sprintf "%s(0x%X):%d" shown bits count
+        | None -> sprintf "0x%X:%d" bits count
 
 let private logHotScriptRuntimeSummary
     (scriptIndex: int)
@@ -3351,7 +3305,7 @@ try{window.__ytmmrjh="after-W tag="+U+" O="+(typeof O)+" name="+(O&&O.name)}catc
                         try Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ExceptionValue)
                         with _ -> 0L
                     let activeScopeId, activeStmtIdx, activeStmtKind =
-                        Js.Runtime.LegacyManagedRuntime.getActiveBaselineExecPosition ()
+                        Js.Runtime.ExecutionDiagnostics.getActiveBaselineExecPosition ()
                     let activeFtIdx =
                         try Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.CurrentBaselineFtIdx)
                         with _ -> -1L
@@ -3416,19 +3370,9 @@ try{window.__ytmmrjh="after-W tag="+U+" O="+(typeof O)+" name="+(O&&O.name)}catc
                     let sourceKind = if isModule then "module" else "script"
                     let sourceSummary = if String.IsNullOrEmpty sourceUrl then "<inline>" else sourceUrl
                     if traceGlobalNames.Length > 0 then
-                        for name in traceGlobalNames do
-                            eprintfn
-                                "[browse-global-trace] script#%d.before name=%s global=%s window=%s"
-                                i
-                                name
-                                (describeProbeGlobal name)
-                                (describeProbeWindowProperty name)
-                            if traceGlobalSlots then
-                                eprintfn
-                                    "[browse-global-slot] script#%d.before name=%s %s"
-                                    i
-                                    name
-                                    (describeProbeGlobalSlot name)
+                        emitJsWindowProbe (sprintf "browse-global-trace script#%d.before" i) (Array.toList traceGlobalNames)
+                        if traceGlobalSlots then
+                            eprintfn "[browse-global-slot] script#%d.before raw slot inspection disabled; JS-side descriptor probe emitted" i
                     let script =
                         let isKevlarScript = sourceSummary.Contains("ytmainappweb.kevlar", StringComparison.Ordinal)
                         let isPlayerBaseScript =
@@ -3456,6 +3400,26 @@ try{window.__ytmmrjh="after-W tag="+U+" O="+(typeof O)+" name="+(O&&O.name)}catc
                                     .Replace(
                                         "b=_.d$();b.parkOrScheduleJob(function(){U.transition(\"after-render-deferred\")},10,\"carml\");",
                                         "b=_.d$();try{window.__ytlife=(window.__ytlife||\"\")+\"|park-deferred carml=\"+(_.cH?_.cH(b,\"carml\"):\"?\")+\" state=\"+U.state}catch(__ytLifeProbeError){}b.parkOrScheduleJob(function(){try{window.__ytlife=(window.__ytlife||\"\")+\"|run-deferred state=\"+U.state}catch(__ytLifeProbeError){}U.transition(\"after-render-deferred\");try{window.__ytlife=(window.__ytlife||\"\")+\"|ran-deferred state=\"+U.state}catch(__ytLifeProbeError){}},10,\"carml\");"
+                                    )
+                                    .Replace(
+                                        "(function(){var R=document.querySelector(\"ytd-app\");if(!R)throw Error(\"wk\");mK9();R=new zf({root:R,injector:_.cT()});",
+                                        "(function(){try{window.__ytmmstage=\"enter-app-init\"}catch(__ytmmAppProbeError){}var R=document.querySelector(\"ytd-app\");try{window.__ytmmapp=\"query type=\"+(R===void 0?\"undef\":R===null?\"null\":typeof R)+\" ctor=\"+(R&&R.constructor&&R.constructor.name)+\" local=\"+(R&&R.localName)+\" kids=\"+(R&&R.children&&R.children.length)+\" hasTransition=\"+(typeof(R&&R.transition));window.__ytmmstage=\"after-ytd-query\"}catch(__ytmmAppProbeError){}if(!R)throw Error(\"wk\");try{window.__ytmmstage=\"before-app-mK9\"}catch(__ytmmAppProbeError){}mK9();try{window.__ytmmstage=\"after-app-mK9\"}catch(__ytmmAppProbeError){}R=new zf({root:R,injector:_.cT()});try{window.__ytmmapp=(window.__ytmmapp||\"\")+\"|after-new-zf type=\"+(typeof R)+\" hasInstall=\"+(typeof(R&&R.install))+\" hasTransition=\"+(typeof(R&&R.transition));var __ytmmInstall=R.install,__ytmmInstallCount=0;R.install=function(){__ytmmInstallCount++;try{window.__ytmmapp=(window.__ytmmapp||\"\")+\"|install#\"+__ytmmInstallCount+\" argc=\"+arguments.length+\" argType=\"+(arguments[0]===void 0?\"undef\":arguments[0]===null?\"null\":typeof arguments[0])}catch(__ytmmAppInstallProbeError){}return __ytmmInstall.apply(this,arguments)}}catch(__ytmmAppProbeError){}"
+                                    )
+                                    .Replace(
+                                        "R.transition(\"initialized\")})();var Gn$=new _.Yp;",
+                                        "try{window.__ytmmstage=\"before-app-transition\"}catch(__ytmmAppProbeError){}R.transition(\"initialized\");try{window.__ytmmstage=\"after-app-transition\"}catch(__ytmmAppProbeError){}})();try{window.__ytmmstage=\"before-Gn\"}catch(__ytmmAppProbeError){}var Gn$=new _.Yp;"
+                                    )
+                                    .Replace(
+                                        "var Gn$=new _.Yp;(function(R){_.iL(\"mm_is\");var U=new WPQ;_.qL1(U);",
+                                        "var Gn$=new _.Yp;try{window.__ytmmstage=\"before-mm-iife\"}catch(__ytmmMmProbeError){}(function(R){try{window.__ytmmstage=\"enter-mm-iife\"}catch(__ytmmMmProbeError){}_.iL(\"mm_is\");try{window.__ytmmstage=\"after-mm-iL\"}catch(__ytmmMmProbeError){}var U=new WPQ;try{window.__ytmmstage=\"after-new-WPQ\"}catch(__ytmmMmProbeError){}_.qL1(U);try{window.__ytmmstage=\"after-mm-qL1\"}catch(__ytmmMmProbeError){}"
+                                    )
+                                    .Replace(
+                                        "U.registerInitializationCallback(function(){IhL();_.iL(\"mm_ie\");R==null||R()});",
+                                        "U.registerInitializationCallback(function(){try{window.__ytmmstage=\"mm-init-callback-enter\"}catch(__ytmmMmProbeError){}IhL();try{window.__ytmmstage=\"mm-init-after-IhL\"}catch(__ytmmMmProbeError){}_.iL(\"mm_ie\");try{window.__ytmmstage=\"mm-init-after-iL\"}catch(__ytmmMmProbeError){}R==null||R();try{window.__ytmmstage=\"mm-init-after-resolve\"}catch(__ytmmMmProbeError){}});try{window.__ytmminitcb=\"registered\"}catch(__ytmmMmProbeError){}"
+                                    )
+                                    .Replace(
+                                        "_._ModuleManager_initialize=function(R,U){if(!_.Mx){if(!_.rUP)return;_.qL1(_.rUP())}_.Mx.setAllModuleInfoString(R,U)};",
+                                        "_._ModuleManager_initialize=function(R,U){try{window.__ytmmstage=\"init-enter\"}catch(__ytmmInitProbeError){}try{if(!_.Mx){if(!_.rUP){try{window.__ytmmstage=\"init-no-rUP\"}catch(__ytmmInitProbeError){}return}try{window.__ytmmstage=\"before-rUP\"}catch(__ytmmInitProbeError){}_.qL1(_.rUP());try{window.__ytmmstage=\"after-qL1\"}catch(__ytmmInitProbeError){}}try{window.__ytmmstage=\"before-setAll\"}catch(__ytmmInitProbeError){}_.Mx.setAllModuleInfoString(R,U);try{window.__ytmmstage=\"after-setAll\"}catch(__ytmmInitProbeError){}}catch(e){try{window.__ytmmstage=\"init-throw\";window.__ytmminitError=(e&&e.message)||String(e)}catch(__ytmmInitProbeError){}throw e}};"
                                     )
                                     .Replace(
                                         "_.h.attached=function(){var R=this;_.d$().processSignal(\"ci\");",
@@ -3544,6 +3508,53 @@ try{window.__ytmmrjh="after-W tag="+U+" O="+(typeof O)+" name="+(O&&O.name)}catc
                             else
                                 script
                         let script =
+                            if System.Environment.GetEnvironmentVariable("JS_BROWSER_PATCH_KEVLAR_REFLECT_PROBE") = "1"
+                               && isKevlarScript then
+                                script.Replace(
+                                    """function c(n){var A=Object.getPrototypeOf(n);if(typeof n!=="function"||n===x||A!==x)return A;var z=Object.getPrototypeOf(n.prototype);if(z==null||z===Object.prototype)return A;z=z.constructor;return typeof z!=="function"||z===n?A:z}""",
+                                    """function c(n){function __ytmmd(v){try{if(v===void 0)return"undef";if(v===null)return"null";var t=typeof v;if(t==="function")return"fn:"+(v.name||"<anon>")+":ownProto="+Object.prototype.hasOwnProperty.call(v,"prototype")+":protoType="+typeof v.prototype;if(t==="object")return"obj:"+(v.constructor&&v.constructor.name||"<noctor>")+":keys="+(Object.keys?Object.keys(v).slice(0,4).join(","):"");return t+":"+String(v)}catch(e){return"desc-error:"+((e&&e.message)||e)}}try{window.__ytmmreflectLog=((window.__ytmmreflectLog||"")+" | enter "+__ytmmd(n)).slice(-1200);window.__ytmmreflect="enter "+__ytmmd(n)}catch(__ytReflectEntryProbeError){}var A;try{A=Object.getPrototypeOf(n)}catch(__ytReflectGetProtoError){try{window.__ytmmreflect="getProto-throw target="+__ytmmd(n)+" err="+((__ytReflectGetProtoError&&__ytReflectGetProtoError.message)||__ytReflectGetProtoError);window.__ytmmreflectLog=((window.__ytmmreflectLog||"")+" | "+window.__ytmmreflect).slice(-1200)}catch(e){}throw __ytReflectGetProtoError}try{window.__ytmmreflect="after-getProto target="+__ytmmd(n)+" A="+__ytmmd(A)+" guard="+(typeof n!=="function")+":"+(n===x)+":"+(A!==x);window.__ytmmreflectLog=((window.__ytmmreflectLog||"")+" | "+window.__ytmmreflect).slice(-1200)}catch(__ytReflectAfterProbeError){}if(typeof n!=="function"||n===x||A!==x)return A;var __ytmmProto;try{__ytmmProto=n.prototype;window.__ytmmreflect="pre-proto target="+__ytmmd(n)+" proto="+__ytmmd(__ytmmProto);window.__ytmmreflectLog=((window.__ytmmreflectLog||"")+" | "+window.__ytmmreflect).slice(-1200)}catch(__ytReflectProtoReadError){try{window.__ytmmreflect="proto-read-throw target="+__ytmmd(n)+" err="+((__ytReflectProtoReadError&&__ytReflectProtoReadError.message)||__ytReflectProtoReadError);window.__ytmmreflectLog=((window.__ytmmreflectLog||"")+" | "+window.__ytmmreflect).slice(-1200)}catch(e){}throw __ytReflectProtoReadError}var z;try{z=Object.getPrototypeOf(__ytmmProto)}catch(__ytReflectProtoGetError){try{window.__ytmmreflect="proto-get-throw target="+__ytmmd(n)+" proto="+__ytmmd(__ytmmProto)+" err="+((__ytReflectProtoGetError&&__ytReflectProtoGetError.message)||__ytReflectProtoGetError);window.__ytmmreflectLog=((window.__ytmmreflectLog||"")+" | "+window.__ytmmreflect).slice(-1200)}catch(e){}throw __ytReflectProtoGetError}if(z==null||z===Object.prototype)return A;z=z.constructor;return typeof z!=="function"||z===n?A:z}"""
+                                )
+                            else
+                                script
+                        let script =
+                            if System.Environment.GetEnvironmentVariable("JS_BROWSER_PATCH_KEVLAR_REFLECT_NESTED_GUARD") = "1"
+                               && isKevlarScript then
+                                script.Replace(
+                                    """function c(n){var A=Object.getPrototypeOf(n);if(typeof n!=="function"||n===x||A!==x)return A;var z=Object.getPrototypeOf(n.prototype);if(z==null||z===Object.prototype)return A;z=z.constructor;return typeof z!=="function"||z===n?A:z}""",
+                                    """function c(n){var A=Object.getPrototypeOf(n);if(typeof n!=="function")return A;if(n===x)return A;if(A!==x)return A;var z=Object.getPrototypeOf(n.prototype);if(z==null||z===Object.prototype)return A;z=z.constructor;return typeof z!=="function"||z===n?A:z}"""
+                                )
+                            else
+                                script
+                        let script =
+                            if System.Environment.GetEnvironmentVariable("JS_BROWSER_PATCH_KEVLAR_Z41_PROBE") = "1"
+                               && isKevlarScript then
+                                script.Replace(
+                                    """z41=function(R){return function(U,b){U.behaviors=U.behaviors||[];U.behaviors.push(R||(window.Reflect!==void 0&&window.Reflect.getMetadata!==void 0?Reflect.getMetadata("design:type",U,b).prototype:void 0));Object.defineProperty(U,b,{get:function(){return this},
+enumerable:!0,configurable:!0})}};""",
+                                    """z41=function(R){return function(U,b){U.behaviors=U.behaviors||[];try{var __ytz41Meta=void 0;if(!R&&window.Reflect!==void 0&&window.Reflect.getMetadata!==void 0)__ytz41Meta=Reflect.getMetadata("design:type",U,b);window.__ytz41="R="+(R===void 0?"undef":R===null?"null":typeof R)+" meta="+(__ytz41Meta===void 0?"undef":__ytz41Meta===null?"null":typeof __ytz41Meta)+" b="+String(b)+" Uis="+(U&&U.is)+" Uctor="+(U&&U.constructor&&U.constructor.name)+" Ukeys="+(U&&Object.keys?Object.keys(U).slice(0,8).join(","):"")+" behLen="+(U.behaviors&&U.behaviors.length)}catch(__ytz41ProbeError){try{window.__ytz41="probe-error:"+((__ytz41ProbeError&&__ytz41ProbeError.message)||__ytz41ProbeError)}catch(e){}}U.behaviors.push(R||(window.Reflect!==void 0&&window.Reflect.getMetadata!==void 0?Reflect.getMetadata("design:type",U,b).prototype:void 0));Object.defineProperty(U,b,{get:function(){return this},
+enumerable:!0,configurable:!0})}};"""
+                                )
+                            else
+                                script
+                        let script =
+                            if System.Environment.GetEnvironmentVariable("JS_BROWSER_PATCH_KEVLAR_DECORATOR_TRACE") = "1"
+                               && isKevlarScript then
+                                script.Replace(
+                                    """_.k=function(R,U,b,Q){var l=arguments.length,O=l<3?U:Q===null?Q=Object.getOwnPropertyDescriptor(U,b):Q,a;if(Reflect&&typeof Reflect==="object"&&typeof Reflect.decorate==="function")O=Reflect.decorate(R,U,b,Q);else for(var f=R.length-1;f>=0;f--)if(a=R[f])O=(l<3?a(O):l>3?a(U,b,O):a(U,b))||O;l>3&&O&&Object.defineProperty(U,b,O)};""",
+                                    """_.k=function(R,U,b,Q){try{if(String(b)==="ytScrollableChipCloudBehavior"){function __ytdm(v){return v===void 0?"undef":v===null?"null":typeof v+":"+(v&&v.name||v&&v.constructor&&v.constructor.name||"")}var __ytBefore=window.Reflect&&Reflect.getMetadata?Reflect.getMetadata("design:type",U,b):void 0;window.__ytdecortrace="k-start len="+(R&&R.length)+" d0="+typeof R[0]+" d1="+typeof R[1]+" before="+__ytdm(__ytBefore);R=Array.prototype.slice.call(R);for(var __ytDecorI=0;__ytDecorI<R.length;__ytDecorI++)(function(__orig,__idx){R[__idx]=function(){try{var __m0=window.Reflect&&Reflect.getMetadata?Reflect.getMetadata("design:type",U,b):void 0;window.__ytdecortrace=(window.__ytdecortrace||"")+"|call"+__idx+" argc="+arguments.length+" same="+(arguments[0]===U)+" key="+String(arguments[1])+" metaBefore="+__ytdm(__m0)}catch(__ytDecorCallProbeError){}var __ret=__orig.apply(this,arguments);try{var __m1=window.Reflect&&Reflect.getMetadata?Reflect.getMetadata("design:type",U,b):void 0;window.__ytdecortrace=(window.__ytdecortrace||"")+"|ret"+__idx+" ret="+typeof __ret+" metaAfter="+__ytdm(__m1)}catch(__ytDecorRetProbeError){}return __ret}})(R[__ytDecorI],__ytDecorI)}}catch(__ytDecorProbeError){try{window.__ytdecortrace="probe-error:"+((__ytDecorProbeError&&__ytDecorProbeError.message)||__ytDecorProbeError)}catch(e){}}var l=arguments.length,O=l<3?U:Q===null?Q=Object.getOwnPropertyDescriptor(U,b):Q,a;if(Reflect&&typeof Reflect==="object"&&typeof Reflect.decorate==="function")O=Reflect.decorate(R,U,b,Q);else for(var f=R.length-1;f>=0;f--)if(a=R[f])O=(l<3?a(O):l>3?a(U,b,O):a(U,b))||O;l>3&&O&&Object.defineProperty(U,b,O)};"""
+                                )
+                            else
+                                script
+                        let script =
+                            if System.Environment.GetEnvironmentVariable("JS_BROWSER_PATCH_KEVLAR_METADATA_TRACE") = "1"
+                               && isKevlarScript then
+                                script.Replace(
+                                    """R.metadata=function(n,A){return function(z,t){if(q(t)){if(!d(z))throw new TypeError;U(z,void 0,!0).set(n,A)}else{if(!I(z))throw new TypeError;t=B(t);U(z,t,!0).set(n,A)}}};""",
+                                    """R.metadata=function(n,A){function __ytmd(v){return v===void 0?"undef":v===null?"null":typeof v+":"+(v&&v.name||v&&v.constructor&&v.constructor.name||"")}try{if(n==="design:type"&&(A===void 0||(A&&A.name==="KJ")))window.__ytmetatrace=((window.__ytmetatrace||"")+"|factory A="+__ytmd(A)).slice(-2000)}catch(__ytMetaFactoryProbeError){}return function(z,t){var __ytMetaKey;try{__ytMetaKey=q(t)?"<class>":String(t);if(n==="design:type"&&(__ytMetaKey==="ytScrollableChipCloudBehavior"||A===void 0||(A&&A.name==="KJ")))window.__ytmetatrace=((window.__ytmetatrace||"")+"|call key="+__ytMetaKey+" A="+__ytmd(A)+" targetSame="+(z&&z.constructor&&z.constructor.name)).slice(-2000)}catch(__ytMetaCallProbeError){}if(q(t)){if(!d(z))throw new TypeError;U(z,void 0,!0).set(n,A)}else{if(!I(z))throw new TypeError;t=B(t);U(z,t,!0).set(n,A)}try{if(n==="design:type"&&(__ytMetaKey==="ytScrollableChipCloudBehavior"||A===void 0||(A&&A.name==="KJ"))){var __ytHas=q(t)?Q(n,z,void 0):Q(n,z,t),__ytVal=q(t)?O(n,z,void 0):O(n,z,t);window.__ytmetatrace=((window.__ytmetatrace||"")+"|after key="+__ytMetaKey+" has="+__ytHas+" val="+__ytmd(__ytVal)).slice(-2000)}}catch(__ytMetaAfterProbeError){try{window.__ytmetatrace=((window.__ytmetatrace||"")+"|after-error "+((__ytMetaAfterProbeError&&__ytMetaAfterProbeError.message)||__ytMetaAfterProbeError)).slice(-2000)}catch(e){}}}};"""
+                                )
+                            else
+                                script
+                        let script =
                             if System.Environment.GetEnvironmentVariable("JS_BROWSER_PATCH_YT_ATT_PROBE") = "1"
                                && isPlayerBaseScript then
                                 let valueProbe =
@@ -3606,7 +3617,7 @@ try{window.__ytmmrjh="after-W tag="+U+" O="+(typeof O)+" name="+(O&&O.name)}catc
                                 )
                                     .Replace(
                                     "R.prototype.create=function(l,O){l=document.createElement(l);if(O)if(l.setProperties)l.setProperties(O);else for(var a in O)l[a]=O[a];return l};",
-                                    "R.prototype.create=function(l,O){var __ytTag=l,__ytOpts=O;try{window.__ytmmcreate=\"enter tag=\"+__ytTag+\" opts=\"+(__ytOpts?Object.keys(__ytOpts).join(\",\"):\"<none>\")+\" ceGet=\"+(typeof customElements.get===\"function\"&&customElements.get(__ytTag)?\"yes\":\"no\")}catch(__ytmmCreateProbeError){}try{window.__ytmmcreate=\"before-create tag=\"+__ytTag;l=document.createElement(l);try{window.__ytmmcreate=\"after-create tag=\"+__ytTag+\" obj=\"+(l===void 0?\"undef\":l===null?\"null\":typeof l)+\" ctor=\"+(l&&l.constructor&&l.constructor.name)+\" local=\"+(l&&l.localName)+\" ce=\"+(l&&l.__CE_state)+\" up=\"+(l&&l.__qlCustomElementUpgraded)+\" setProps=\"+(typeof(l&&l.setProperties))}catch(__ytmmCreateAfterProbeError){}if(__ytOpts)if(l.setProperties){try{window.__ytmmcreate=\"before-setProperties tag=\"+__ytTag}catch(__ytmmCreateSetProbeError){}l.setProperties(__ytOpts);try{window.__ytmmcreate=\"after-setProperties tag=\"+__ytTag+\" type=\"+(l&&l.type)+\" key=\"+(l&&l.key)+\" valueType=\"+(typeof(l&&l.value))}catch(__ytmmCreateSetAfterProbeError){}}else for(var a in __ytOpts){try{window.__ytmmcreate=\"assign tag=\"+__ytTag+\" prop=\"+a}catch(__ytmmCreateAssignProbeError){}l[a]=__ytOpts[a]}return l}catch(e){try{window.__ytmmcreate=\"throw tag=\"+__ytTag+\" err=\"+((e&&e.name)||typeof e)+\":\"+((e&&e.message)||String(e));window.__ytmmcreateStack=(e&&e.stack)||\"\"}catch(__ytmmCreateThrowProbeError){}throw e}};"
+                                    "R.prototype.create=function(l,O){var __ytTag=l,__ytOpts=O;try{window.__ytmmcreate=\"enter tag=\"+__ytTag+\" opts=\"+(__ytOpts?Object.keys(__ytOpts).join(\",\"):\"<none>\")+\" ceGet=\"+(typeof customElements.get===\"function\"&&customElements.get(__ytTag)?\"yes\":\"no\")}catch(__ytmmCreateProbeError){}try{window.__ytmmcreate=\"before-create tag=\"+__ytTag;l=document.createElement(l);try{window.__ytmmcreate=\"after-create tag=\"+__ytTag+\" obj=\"+(l===void 0?\"undef\":l===null?\"null\":typeof l)+\" ctor=\"+(l&&l.constructor&&l.constructor.name)+\" local=\"+(l&&l.localName)+\" setProps=\"+(typeof(l&&l.setProperties))}catch(__ytmmCreateAfterProbeError){}if(__ytOpts)if(l.setProperties){try{window.__ytmmcreate=\"before-setProperties tag=\"+__ytTag}catch(__ytmmCreateSetProbeError){}l.setProperties(__ytOpts);try{window.__ytmmcreate=\"after-setProperties tag=\"+__ytTag+\" type=\"+(l&&l.type)+\" key=\"+(l&&l.key)+\" valueType=\"+(typeof(l&&l.value))}catch(__ytmmCreateSetAfterProbeError){}}else for(var a in __ytOpts){try{window.__ytmmcreate=\"assign tag=\"+__ytTag+\" prop=\"+a}catch(__ytmmCreateAssignProbeError){}l[a]=__ytOpts[a]}return l}catch(e){try{window.__ytmmcreate=\"throw tag=\"+__ytTag+\" err=\"+((e&&e.name)||typeof e)+\":\"+((e&&e.message)||String(e));window.__ytmmcreateStack=(e&&e.stack)||\"\"}catch(__ytmmCreateThrowProbeError){}throw e}};"
                                 )
                                     .Replace(
                                     "Polymer.GenerateClassFromInfo=VwW;_.s4=function(R){var U=typeof R===\"function\"?R:_.s4.Class(R);R._legacyForceObservedAttributes&&(U.prototype._legacyForceObservedAttributes=R._legacyForceObservedAttributes);customElements.define(U.is,U);return U};",
@@ -3623,6 +3634,14 @@ try{window.__ytmmrjh="after-W tag="+U+" O="+(typeof O)+" name="+(O&&O.name)}catc
                                     .Replace(
                                     "function c(n){var A=Object.getPrototypeOf(n);if(typeof n!==\"function\"||n===x||A!==x)return A;var z=Object.getPrototypeOf(n.prototype);if(z==null||z===Object.prototype)return A;z=z.constructor;return typeof z!==\"function\"||z===n?A:z}",
                                     "function c(n){window.__ytmmstage=\"enter-reflect-c\";try{window.__ytmmreflect=\"enter type=\"+(typeof n)+\" null=\"+(n===null)+\" undef=\"+(n===void 0)+\" name=\"+(n&&n.name)+\" ctor=\"+(n&&n.constructor&&n.constructor.name)+\" hasOwnProto=\"+(!!(n&&Object.prototype.hasOwnProperty.call(n,\"prototype\")))+\" protoType=\"+(typeof(n&&n.prototype))}catch(__ytmmReflectProbeError){}var A=Object.getPrototypeOf(n);try{window.__ytmmreflect=window.__ytmmreflect+\" A=\"+(A===null?\"null\":typeof A+\":\"+((A&&A.name)||(A&&A.constructor&&A.constructor.name)||\"<anon>\"))}catch(__ytmmReflectProbeError){}if(typeof n!==\"function\"||n===x||A!==x)return A;window.__ytmmstage=\"reflect-c-before-proto\";var z=Object.getPrototypeOf(n.prototype);if(z==null||z===Object.prototype)return A;window.__ytmmstage=\"reflect-c-before-constructor\";z=z.constructor;window.__ytmmstage=\"reflect-c-after-constructor\";return typeof z!==\"function\"||z===n?A:z}"
+                                )
+                                    .Replace(
+                                    "for(t=n.length-1;t>=0;--t)(0,n[t])(A,z)}else{",
+                                    "for(t=n.length-1;t>=0;--t){try{if(z===\"ytScrollableChipCloudBehavior\")window.__ytmmdecorate=\"before idx=\"+t+\" dtype=\"+(typeof n[t])+\" meta=\"+(typeof R.getMetadata===\"function\"?(R.getMetadata(\"design:type\",A,z)===void 0?\"undef\":\"set\"):\"no-get\")}catch(__ytmmDecorateProbeError){}(0,n[t])(A,z);try{if(z===\"ytScrollableChipCloudBehavior\"){var __ytmmDecorMeta=typeof R.getMetadata===\"function\"?R.getMetadata(\"design:type\",A,z):void 0;window.__ytmmdecorate=\"after idx=\"+t+\" meta=\"+(__ytmmDecorMeta===void 0?\"undef\":typeof __ytmmDecorMeta+\":\"+((__ytmmDecorMeta&&__ytmmDecorMeta.name)||(__ytmmDecorMeta&&__ytmmDecorMeta.constructor&&__ytmmDecorMeta.constructor.name)||\"<anon>\"))}}catch(__ytmmDecorateAfterProbeError){}}}else{"
+                                )
+                                    .Replace(
+                                    "R.metadata=function(n,A){return function(z,t){if(q(t)){if(!d(z))throw new TypeError;U(z,void 0,!0).set(n,A)}else{if(!I(z))throw new TypeError;t=B(t);U(z,t,!0).set(n,A)}}};",
+                                    "R.metadata=function(n,A){return function(z,t){try{if(t===\"ytScrollableChipCloudBehavior\")window.__ytmmmeta=\"enter name=\"+n+\" val=\"+(A===void 0?\"undef\":typeof A+\":\"+((A&&A.name)||(A&&A.constructor&&A.constructor.name)||\"<anon>\"))+\" target=\"+(z&&z.constructor&&z.constructor.name)}catch(__ytmmMetaProbeError){}if(q(t)){if(!d(z))throw new TypeError;U(z,void 0,!0).set(n,A)}else{if(!I(z))throw new TypeError;t=B(t);U(z,t,!0).set(n,A);try{if(t===\"ytScrollableChipCloudBehavior\"){var __ytmmOwn=Q(n,z,t),__ytmmGot=O(n,z,t)===A,__ytmmPropMap=U(z,t,!1);window.__ytmmmeta=\"set name=\"+n+\" val=\"+(A===void 0?\"undef\":typeof A+\":\"+((A&&A.name)||(A&&A.constructor&&A.constructor.name)||\"<anon>\"))+\" own=\"+__ytmmOwn+\" got=\"+__ytmmGot+\" mapOwn0=\"+(!!(__ytmmPropMap&&Object.prototype.hasOwnProperty.call(__ytmmPropMap,\"0\")))+\" mapCtor=\"+(__ytmmPropMap&&__ytmmPropMap.constructor&&__ytmmPropMap.constructor.name)+\" hasEq=\"+!!(__ytmmPropMap&&__ytmmPropMap.has===Map.prototype.has)+\" getEq=\"+!!(__ytmmPropMap&&__ytmmPropMap.get===Map.prototype.get)+\" size=\"+(__ytmmPropMap&&__ytmmPropMap.size)}}catch(__ytmmMetaSetProbeError){}}}};"
                                 )
                                     .Replace(
                                     "})(H$h||(H$h={}));var MIP=self;",
@@ -3932,19 +3951,9 @@ try{window.__ytmmrjh="after-W tag="+U+" O="+(typeof O)+" name="+(O&&O.name)}catc
                             jsShapeTransitionDelta <- jsShapeTransitionDelta + transitionDelta
                             eprintfn "[js-metrics] script#%d kind=%s len=%d compile=%dms exec=%dms total=%dms lazyCompiles=%d lazyCompile=%dms shapes=+%d shapesCompile=+%d shapesExec=+%d shapeCount=%d transitions=+%d transitionsCompile=+%d transitionsExec=+%d transitionCount=%d url=%s" i sourceKind script.Length timing.CompileMs timing.ExecMs timing.TotalMs timing.LazyCompileCount timing.LazyCompileMs shapeDelta shapeCompileDelta shapeExecDelta timing.ShapeAfterExec transitionDelta transitionCompileDelta transitionExecDelta timing.ShapeTransitionsAfterExec sourceSummary
                     if traceGlobalNames.Length > 0 then
-                        for name in traceGlobalNames do
-                            eprintfn
-                                "[browse-global-trace] script#%d.after name=%s global=%s window=%s"
-                                i
-                                name
-                                (describeProbeGlobal name)
-                                (describeProbeWindowProperty name)
-                            if traceGlobalSlots then
-                                eprintfn
-                                    "[browse-global-slot] script#%d.after name=%s %s"
-                                    i
-                                    name
-                                    (describeProbeGlobalSlot name)
+                        emitJsWindowProbe (sprintf "browse-global-trace script#%d.after" i) (Array.toList traceGlobalNames)
+                        if traceGlobalSlots then
+                            eprintfn "[browse-global-slot] script#%d.after raw slot inspection disabled; JS-side descriptor probe emitted" i
                     if traceBrowseTiming then
                         let runElapsedMs = elapsedMs scriptRunStart
                         eprintfn "[browse-timing] applyInlineScripts.script#%d.run kind=%s elapsed=%dms" i sourceKind runElapsedMs
@@ -3966,51 +3975,19 @@ try{window.__ytmmrjh="after-W tag="+U+" O="+(typeof O)+" name="+(O&&O.name)}catc
                     logTypeErrorDiag i sourceKind sourceSummary
                     if System.Environment.GetEnvironmentVariable("JS_BROWSER_PRINT_PROBES") = "1"
                         && sourceSummary.Contains("ytmainappweb.kevlar", StringComparison.Ordinal) then
-                        eprintfn
-                            "[probe:mm:host] globalStage=%s windowStage=%s prevStage=%s stmt=%s missingGlobal=%s zf=%s aZ=%s xre=%s xreReject=%s pw=%s ql=%s jfc=%s cu=%s ab=%s vo=%s reflect=%s decor=%s uk=%s ukStack=%s uvw=%s uvwStack=%s rjh=%s rjhStack=%s nun=%s nunStack=%s define=%s defineIron=%s create=%s createStack=%s ceAdapter=%s ceAdapterStack=%s wpq=%s wpqGet=%s app=%s onload=%s base=%s ytlife=%s ytsig=%s ytce=%s ytattached=%s ytmatch=%s dump=%s stack=%s"
-                            (describeProbeGlobal "__ytmmstage")
-                            (describeProbeWindowProperty "__ytmmstage")
-                            (describeProbeWindowProperty "__ytmmprevstage")
-                            (describeProbeWindowProperty "__ytmmstmt")
-                            (describeProbeContextValue Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot3)
-                            (describeProbeWindowProperty "__ytmmzf")
-                            (describeProbeWindowProperty "__ytmmaz")
-                            (describeProbeWindowProperty "__ytmmxre")
-                            (describeProbeWindowProperty "__ytmmxreReject")
-                            (describeProbeWindowProperty "__ytmmpw")
-                            (describeProbeWindowProperty "__ytmmql")
-                            (describeProbeWindowProperty "__ytmmjfc")
-                            (describeProbeWindowProperty "__ytmmcu")
-                            (describeProbeWindowProperty "__ytmmab")
-                            (describeProbeWindowProperty "__ytmmvo")
-                            (describeProbeWindowProperty "__ytmmreflect")
-                            (describeProbeWindowProperty "__ytmmdecor")
-                            (describeProbeWindowProperty "__ytmmuk")
-                            (describeProbeWindowProperty "__ytmmukStack")
-                            (describeProbeWindowProperty "__ytmmuvw")
-                            (describeProbeWindowProperty "__ytmmuvwStack")
-                            (describeProbeWindowProperty "__ytmmrjh")
-                            (describeProbeWindowProperty "__ytmmrjhStack")
-                            (describeProbeWindowProperty "__ytmmnun")
-                            (describeProbeWindowProperty "__ytmmnunStack")
-                            (describeProbeWindowProperty "__ytmmdefine")
-                            (describeProbeWindowProperty "__ytmmdefineIron")
-                            (describeProbeWindowProperty "__ytmmcreate")
-                            (describeProbeWindowProperty "__ytmmcreateStack")
-                            (describeProbeWindowProperty "__ytceAdapterErr")
-                            (describeProbeWindowProperty "__ytceAdapterStack")
-                            (describeProbeWindowProperty "__ytmmwpq")
-                            (describeProbeWindowProperty "__ytmmwpqget")
-                            (describeProbeWindowProperty "__ytmmapp")
-                            (describeProbeWindowProperty "__ytmmonload")
-                            (describeProbeWindowProperty "__ytmmbase")
-                            (describeProbeWindowProperty "__ytlife")
-                            (describeProbeWindowProperty "__ytsig")
-                            (describeProbeWindowProperty "__ytce")
-                            (describeProbeWindowProperty "__ytattached")
-                            (describeProbeWindowProperty "__ytmatch")
-                            (describeProbeWindowProperty "__ytmmdump")
-                            (describeProbeWindowProperty "__ytmmdumpStack")
+                        eprintfn "[probe:mm:host] missingGlobalRaw=%s" (describeProbeContextValue Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot3)
+                        emitJsWindowProbe
+                            "mm-host"
+                            [ "__ytmmstage"; "__ytmmprevstage"; "__ytmmstmt"; "__ytmmzf"; "__ytmmaz"
+                              "__ytmmxre"; "__ytmmxreReject"; "__ytmmpw"; "__ytmmql"; "__ytmmjfc"
+                              "__ytmmcu"; "__ytmmab"; "__ytmmvo"; "__ytmmreflect"; "__ytmmreflectLog"
+                              "__ytz41"; "__ytdecortrace"; "__ytmetatrace"; "__ytmmdecorate"; "__ytmmmeta"
+                              "__ytmmdecor"; "__ytmmuk"; "__ytmmukStack"; "__ytmmuvw"; "__ytmmuvwStack"
+                              "__ytmmrjh"; "__ytmmrjhStack"; "__ytmmnun"; "__ytmmnunStack"; "__ytmmdefine"
+                              "__ytmmdefineIron"; "__ytmmcreate"; "__ytmmcreateStack"; "__ytceAdapterErr"
+                              "__ytceAdapterStack"; "__ytmmwpq"; "__ytmmwpqget"; "__ytmmapp"; "__ytmmonload"
+                              "__ytmmbase"; "__ytlife"; "__ytsig"; "__ytce"; "__ytattached"; "__ytmatch"
+                              "__ytmmdump"; "__ytmmdumpStack" ]
                     restoreBuiltinPerf()
                     eprintfn "[run-script#%d] done" i
                     flushAndCollectConsole() |> ignore

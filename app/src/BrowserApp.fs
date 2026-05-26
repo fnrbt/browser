@@ -466,6 +466,10 @@ type BrowserState = {
     mutable DevTools: DevToolsState option
     // Settings
     mutable Settings: SettingsState option
+    // Test-only JS reporting surface (__browserTestReport*).
+    mutable EnableBrowserTestRuntime: bool
+    // Incremented on each document load so background resource completions can ignore stale pages.
+    mutable LoadGeneration: int64
 }
 
 /// Get the active tab state
@@ -495,6 +499,8 @@ let private createBrowserState width height =
         ContextMenu = None
         DevTools = Some (createDevToolsState())
         Settings = Some (createSettingsState())
+        EnableBrowserTestRuntime = false
+        LoadGeneration = 0L
     }
 
 // =============================================================================
@@ -572,6 +578,14 @@ let mutable private currentPageUrl : string = ""
 /// Parse HTML and set up live DOM + stylesheet
 let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
     let tab = getActiveTab state
+    state.LoadGeneration <- state.LoadGeneration + 1L
+    let loadGeneration = state.LoadGeneration
+    let traceBrowseTiming = System.Environment.GetEnvironmentVariable("BROWSER_TRACE_BROWSE_TIMING") = "1"
+    let loadSw = if traceBrowseTiming then Some (Diagnostics.Stopwatch.StartNew()) else None
+    let logLoadStage stage =
+        match loadSw with
+        | Some sw -> eprintfn "[browse-timing] loadContent.%s=%dms" stage sw.ElapsedMilliseconds
+        | None -> ()
     try
         BrowserDomBridge.clearDomBridgeHandlers ()
         BrowserDomBridge.setLayoutContext None None
@@ -580,12 +594,27 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
         tab.PdfViewer <- None
         tab.PdfFilename <- None
         let scriptEntries = BrowserDomBridge.extractScripts html
+        logLoadStage "extractScripts"
         // Resolve scripts: classic scripts become (code, false), modules become (code, true)
         let scripts =
-            scriptEntries |> List.choose (fun entry ->
+            let annotateDumpExceptions (source: string) =
+                if Environment.GetEnvironmentVariable("JS_BROWSER_ANNOTATE_DUMP_EXCEPTION") = "1"
+                   && source.Contains("_._DumpException(e)") then
+                    let mutable dumpIndex = 0
+                    System.Text.RegularExpressions.Regex.Replace(
+                        source,
+                        @"_\._DumpException\(e\)",
+                        System.Text.RegularExpressions.MatchEvaluator(fun _ ->
+                            dumpIndex <- dumpIndex + 1
+                            sprintf "_._DumpException(e,\"dump#%d\")" dumpIndex))
+                else
+                    source
+
+            let pageScripts =
+                scriptEntries |> List.choose (fun entry ->
                 match entry with
-                | BrowserDomBridge.InlineScript (code, attrs) -> Some (code, false, baseUrl, attrs)
-                | BrowserDomBridge.InlineModule (code, attrs) -> Some (code, true, baseUrl, attrs)
+                | BrowserDomBridge.InlineScript (code, attrs) -> Some (annotateDumpExceptions code, false, baseUrl, attrs)
+                | BrowserDomBridge.InlineModule (code, attrs) -> Some (annotateDumpExceptions code, true, baseUrl, attrs)
                 | BrowserDomBridge.ExternalScript (url, attrs) ->
                     let resolved =
                         if Browser.UrlService.isAbsoluteUrl url then url
@@ -595,7 +624,7 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                         None
                     else
                     try
-                        Some (Browser.NetworkService.fetchString resolved, false, resolved, attrs)
+                        Some (Browser.NetworkService.fetchString resolved |> annotateDumpExceptions, false, resolved, attrs)
                     with ex ->
                         eprintfn "[script] Failed to fetch %s: %s" resolved ex.Message
                         None
@@ -608,10 +637,26 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                         None
                     else
                     try
-                        Some (Browser.NetworkService.fetchString resolved, true, resolved, attrs)
+                        Some (Browser.NetworkService.fetchString resolved |> annotateDumpExceptions, true, resolved, attrs)
                     with ex ->
                         eprintfn "[script] Failed to fetch module %s: %s" resolved ex.Message
                         None)
+            let pageScripts =
+                match Environment.GetEnvironmentVariable("JS_BROWSER_PRE_SCRIPT_FILE") with
+                | null | "" -> pageScripts
+                | path when IO.File.Exists(path) ->
+                    [ IO.File.ReadAllText(path), false, baseUrl + "#pre-probe", "" ] @ pageScripts
+                | path ->
+                    eprintfn "[script] Pre script file missing: %s" path
+                    pageScripts
+            match Environment.GetEnvironmentVariable("JS_BROWSER_POST_SCRIPT_FILE") with
+            | null | "" -> pageScripts
+            | path when IO.File.Exists(path) ->
+                pageScripts @ [ IO.File.ReadAllText(path), false, baseUrl + "#post-probe", "" ]
+            | path ->
+                eprintfn "[script] Post script file missing: %s" path
+                pageScripts
+        logLoadStage "fetchScripts"
         if System.Environment.GetEnvironmentVariable("JS_BRIDGE_DEBUG") = "1" then
             eprintfn "[js-bridge] scripts found: %d (from %d entries)" scripts.Length scriptEntries.Length
         let dom = Browser.DomService.parseHtml html
@@ -621,6 +666,7 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
         // Resolve relative URLs in the DOM
         if baseUrl <> "" then
             Browser.PageResourceService.resolveDomUrls baseUrl mutableRoot
+        logLoadStage "parseDom"
 
         // Inline CSS from <style> elements (resolve url() against page URL)
         let inlineCssTexts =
@@ -628,11 +674,49 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
             |> List.map (Browser.PageResourceService.resolveCssUrls baseUrl)
         let inlineCss = inlineCssTexts |> String.concat "\n"
 
+        let runParallel (items: 'a list) (worker: 'a -> 'b) (fallback: 'b) =
+            if items.IsEmpty then []
+            else
+                let tasks =
+                    items
+                    |> List.map (fun item -> Threading.Tasks.Task.Run(fun () -> worker item))
+                    |> List.toArray
+                let waitTasks = tasks |> Array.map (fun task -> task :> Threading.Tasks.Task)
+                try
+                    Threading.Tasks.Task.WaitAll(waitTasks)
+                with _ -> ()
+                tasks
+                |> Array.map (fun task ->
+                    if task.IsCompletedSuccessfully then task.Result
+                    else fallback)
+                |> Array.toList
+
+        let resolveStylesheetImports stylesheet =
+            let imports = Browser.StyleService.extractImports stylesheet
+            if imports.IsEmpty then stylesheet
+            else
+                let fetchImport (url, _mediaQuery) =
+                    let resolved =
+                        if Browser.UrlService.isAbsoluteUrl url then url
+                        else Browser.UrlService.resolve baseUrl url
+                    try
+                        let importedCss = Browser.NetworkService.fetchString resolved
+                        let importedCss = Browser.PageResourceService.resolveCssUrls resolved importedCss
+                        Browser.StyleService.parseStylesheet importedCss
+                    with ex ->
+                        eprintfn "[css] Failed to fetch import %s: %s" resolved ex.Message
+                        []
+                let importedRules =
+                    runParallel imports fetchImport []
+                    |> List.collect id
+                // @import rules should come before other rules (per CSS spec)
+                let nonImportRules = stylesheet |> List.filter (function Browser.CssParser.ImportRule _ -> false | _ -> true)
+                importedRules @ nonImportRules
+
         // External CSS from <link rel="stylesheet">
         let linkedHrefs = Browser.ResourceDomService.extractLinkedStylesheets dom
         let fetchExternalCssTexts () =
-            linkedHrefs
-            |> List.map (fun href ->
+            let fetchOne href =
                 let resolvedHref =
                     if Browser.UrlService.isAbsoluteUrl href then href
                     else Browser.UrlService.resolve baseUrl href
@@ -647,7 +731,8 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                     Browser.PageResourceService.resolveCssUrls resolvedHref css
                 with ex ->
                     eprintfn "[css] Failed to fetch stylesheet %s: %s" resolvedHref ex.Message
-                    "")
+                    ""
+            runParallel linkedHrefs fetchOne ""
 
         // Cosmetic filtering (adblock element hiding CSS)
         let cosmeticCss =
@@ -669,23 +754,8 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
             |> List.collect Browser.StyleService.parseStylesheet
 
         // Process @import rules: fetch external CSS and prepend to stylesheet
-        let stylesheet =
-            let imports = Browser.StyleService.extractImports stylesheet
-            if imports.IsEmpty then stylesheet
-            else
-                let importedRules =
-                    imports |> List.collect (fun (url, _mediaQuery) ->
-                        let resolved =
-                            if Browser.UrlService.isAbsoluteUrl url then url
-                            else Browser.UrlService.resolve baseUrl url
-                        try
-                            let importedCss = Browser.NetworkService.fetchString resolved
-                            let importedCss = Browser.PageResourceService.resolveCssUrls resolved importedCss
-                            Browser.StyleService.parseStylesheet importedCss
-                        with _ -> [])
-                // @import rules should come before other rules (per CSS spec)
-                let nonImportRules = stylesheet |> List.filter (function Browser.CssParser.ImportRule _ -> false | _ -> true)
-                importedRules @ nonImportRules
+        let stylesheet = resolveStylesheetImports stylesheet
+        logLoadStage "fetchInlineCssImports"
 
         // Merge cosmetic rules from adblock
         let stylesheet =
@@ -707,18 +777,36 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                     not (Browser.AdblockService.shouldBlock ab imgUrl baseUrl rt))
             | _ -> None)
 
-        let loadFontFaces stylesheet =
+        let queueFontFaceLoads stylesheet =
             let fontFaces = Browser.StyleService.extractFontFaces stylesheet
-            for ff in fontFaces do
-                match Browser.StyleService.extractFontUrl ff.Src with
-                | Some url ->
-                    let resolved = if Browser.UrlService.isAbsoluteUrl url then url
-                                   else Browser.UrlService.resolve baseUrl url
+            let queued =
+                fontFaces
+                |> List.choose (fun ff ->
+                    match Browser.StyleService.extractFontUrl ff.Src with
+                    | Some url ->
+                        let resolved =
+                            if Browser.UrlService.isAbsoluteUrl url then url
+                            else Browser.UrlService.resolve baseUrl url
+                        if not (shouldFetchResource state resolved baseUrl "font") then
+                            eprintfn "[adblock] Blocked font: %s" resolved
+                            None
+                        else
+                            Some (resolved, ff.Family, ff.Weight, ff.Style = "italic")
+                    | None -> None)
+                |> List.distinct
+            for (resolved, family, weight, italic) in queued do
+                Threading.Tasks.Task.Run(fun () ->
                     try
                         let (bytes, _) = Browser.NetworkService.fetchBytesWithContentType resolved
-                        Browser.RenderService.registerWebFont ff.Family ff.Weight (ff.Style = "italic") bytes
-                    with _ -> ()
-                | None -> ()
+                        Browser.RenderService.registerWebFont family weight italic bytes
+                        if state.LoadGeneration = loadGeneration && Object.ReferenceEquals(getActiveTab state, tab) then
+                            tab.LayoutCache <- Map.empty
+                            tab.LayoutRoot <- None
+                            tab.ContentDirty <- true
+                    with ex ->
+                        if traceBrowseTiming then
+                            eprintfn "[font-face] async load failed %s: %s" resolved ex.Message) |> ignore
+            queued.Length
 
         tab.DomRoot <- Some mutableRoot
         tab.Stylesheet <- stylesheet
@@ -800,39 +888,37 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                 | _ -> true
             if debugBrowser then
                 eprintfn "[browser-app] before-apply-inline-scripts scripts=%d" scripts.Length
-            tab.PageJsBridge <- BrowserDomBridge.applyInlineScripts mutableRoot scripts (Some state.Storage.Value) (Some pageOrigin) (Some baseUrl)
+            tab.PageJsBridge <-
+                BrowserDomBridge.applyInlineScripts
+                    mutableRoot
+                    scripts
+                    (Some state.Storage.Value)
+                    (Some pageOrigin)
+                    (Some baseUrl)
+                    state.EnableBrowserTestRuntime
             if debugBrowser then
                 eprintfn "[browser-app] after-apply-inline-scripts hasBridge=%b" tab.PageJsBridge.IsSome
+        logLoadStage "applyInlineScripts"
 
         let externalCssTexts = fetchExternalCssTexts()
+        logLoadStage "fetchExternalCss"
         let externalCss = externalCssTexts |> String.concat "\n"
         tab.CurrentCss <- externalCss + "\n" + inlineCss
         let fullStylesheet =
             [ defaultCss ] @ externalCssTexts @ inlineCssTexts @ [ cosmeticCss ]
             |> List.collect Browser.StyleService.parseStylesheet
-        let fullStylesheet =
-            let imports = Browser.StyleService.extractImports fullStylesheet
-            if imports.IsEmpty then fullStylesheet
-            else
-                let importedRules =
-                    imports |> List.collect (fun (url, _mediaQuery) ->
-                        let resolved =
-                            if Browser.UrlService.isAbsoluteUrl url then url
-                            else Browser.UrlService.resolve baseUrl url
-                        try
-                            let importedCss = Browser.NetworkService.fetchString resolved
-                            let importedCss = Browser.PageResourceService.resolveCssUrls resolved importedCss
-                            Browser.StyleService.parseStylesheet importedCss
-                        with _ -> [])
-                let nonImportRules = fullStylesheet |> List.filter (function Browser.CssParser.ImportRule _ -> false | _ -> true)
-                importedRules @ nonImportRules
+        logLoadStage "parseExternalCss"
+        let fullStylesheet = resolveStylesheetImports fullStylesheet
+        logLoadStage "fetchCssImports"
         let fullStylesheet =
             match state.Adblock with
             | Some ab when ab.Enabled ->
                 let domain = try System.Uri(baseUrl).Host with _ -> ""
                 fullStylesheet @ Browser.AdblockService.cosmeticStylesheet ab domain
             | _ -> fullStylesheet
-        loadFontFaces fullStylesheet
+        let queuedFontCount = queueFontFaceLoads fullStylesheet
+        if traceBrowseTiming then
+            eprintfn "[browse-timing] loadContent.queueWebFonts count=%d elapsed=%dms" queuedFontCount loadSw.Value.ElapsedMilliseconds
         tab.Stylesheet <- fullStylesheet
         BrowserDomBridge.setStyleContext fullStylesheet (Some mutableRoot)
 
@@ -852,6 +938,7 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
         Browser.RenderService.setStyleOverrides Map.empty
         Browser.SelectionService.clearSelection ()
         Browser.SelectionService.clearEditFocus ()
+        logLoadStage "done"
     with ex ->
         BrowserDomBridge.clearDomBridgeHandlers ()
         tab.PageJsBridge <- None
@@ -859,6 +946,7 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
         tab.PdfViewer <- None
         tab.PdfFilename <- None
         tab.FormValues <- Map.empty
+        logLoadStage "error"
         eprintfn "HTML parse error: %s" ex.Message
 
 let private loadPdfContent (state: BrowserState) (url: string) (bytes: byte[]) =
@@ -1451,6 +1539,12 @@ let private renderHistoryPage (state: BrowserState) : string =
         "<html><body style='background:#1e1e26;color:#ddd;padding:20px'><h2>Browsing History</h2><p>Storage not available.</p></body></html>"
 
 let private loadUrlIntoState (state: BrowserState) (resolvedUrl: string) =
+    let traceBrowseTiming = System.Environment.GetEnvironmentVariable("BROWSER_TRACE_BROWSE_TIMING") = "1"
+    let sw = if traceBrowseTiming then Some (Diagnostics.Stopwatch.StartNew()) else None
+    let logStage stage =
+        match sw with
+        | Some sw -> eprintfn "[browse-timing] loadUrlIntoState.%s=%dms" stage sw.ElapsedMilliseconds
+        | None -> ()
     // Handle browser:// internal URLs
     if resolvedUrl.StartsWith("browser://") then
         let page = resolvedUrl.Substring(10).TrimEnd('/')
@@ -1461,19 +1555,25 @@ let private loadUrlIntoState (state: BrowserState) (resolvedUrl: string) =
             | _ -> sprintf "<html><body style='background:#1e1e26;color:#ddd;padding:20px'><h2>Not Found</h2><p>Unknown page: %s</p></body></html>" page
         updateChromeState state resolvedUrl html
         loadContent state resolvedUrl html
+        logStage "browserPage"
     else
         // Track network request for DevTools
         BrowserDomBridge.clearNetworkLog()
         let netId = BrowserDomBridge.recordNetworkStart resolvedUrl "GET"
         let bytes, contentType = fetchBytesWithContentType resolvedUrl
+        logStage "fetchBytes"
         BrowserDomBridge.recordNetworkComplete netId 200 bytes.Length
         if isPdfContent resolvedUrl contentType bytes then
             loadPdfContent state resolvedUrl bytes
             updateChromePdfState state resolvedUrl
+            logStage "loadPdf"
         else
             let html = Text.Encoding.UTF8.GetString(bytes)
+            logStage "decodeHtml"
             updateChromeState state resolvedUrl html
+            logStage "updateChrome"
             loadContent state resolvedUrl html
+            logStage "loadContent"
 
 /// Record a page visit to persistent history
 let private recordHistory (state: BrowserState) (url: string) (html: string) =
@@ -1508,6 +1608,12 @@ let private syncDevTools (state: BrowserState) =
 /// Navigate to a URL: fetch, push history, load content
 let private navigate (state: BrowserState) (url: string) =
     let tab = getActiveTab state
+    let traceBrowseTiming = System.Environment.GetEnvironmentVariable("BROWSER_TRACE_BROWSE_TIMING") = "1"
+    let sw = if traceBrowseTiming then Some (Diagnostics.Stopwatch.StartNew()) else None
+    let logStage stage =
+        match sw with
+        | Some sw -> eprintfn "[browse-timing] navigate.%s=%dms" stage sw.ElapsedMilliseconds
+        | None -> ()
     // Resolve relative URL against current page
     let resolvedUrl =
         if Browser.UrlService.isAbsoluteUrl url then url
@@ -1525,8 +1631,10 @@ let private navigate (state: BrowserState) (url: string) =
         // Sync bookmark state
         syncIsBookmarked state
         state.Chrome.IsLoading.Value <- false
+        logStage "done"
     with ex ->
         state.Chrome.IsLoading.Value <- false
+        logStage "error"
         eprintfn "Navigation failed: %s - %s" resolvedUrl ex.Message
 
 /// Submit a form: collect data, navigate with GET or POST
@@ -2501,12 +2609,14 @@ module TestHelpers =
     /// Create a BrowserState with default settings, load HTML, and wire callbacks.
     let createTestBrowser (width: int) (height: int) (html: string) =
         let state = createBrowserState width height
+        state.EnableBrowserTestRuntime <- true
         state.Callbacks <- makeChromeCallbacks state
         loadContent state "" html
         state
 
     let createTestBrowserWithUrl (width: int) (height: int) (url: string) (html: string) =
         let state = createBrowserState width height
+        state.EnableBrowserTestRuntime <- true
         state.Callbacks <- makeChromeCallbacks state
         loadContent state url html
         state
@@ -2716,10 +2826,14 @@ let run (argv: string array) =
                     asyncChanged <- true
                 BrowserDomBridge.runTick()
                 let tab = getActiveTab state
-                tab.ContentDirty <- true
+                if BrowserDomBridge.consumeDomMutationDirty() then
+                    tab.ContentDirty <- true
                 match tab.PageJsBridge with
                 | Some bridge ->
-                    try Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore with _ -> ()
+                    try
+                        if Browser.NativeBridge.processMessages bridge.Region bridge.Handles > 0 then
+                            tab.ContentDirty <- true
+                    with _ -> ()
                 | None -> ()
                 syncDevTools state
                 if tab.ContentDirty then updateContent state width height
@@ -2754,10 +2868,14 @@ let run (argv: string array) =
                         tab.ContentDirty <- true
                     BrowserDomBridge.runTick()
                     BrowserDomBridge.flushAndCollectConsole() |> ignore
-                    tab.ContentDirty <- true
+                    if BrowserDomBridge.consumeDomMutationDirty() then
+                        tab.ContentDirty <- true
                     match tab.PageJsBridge with
                     | Some bridge ->
-                        try Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore with _ -> ()
+                        try
+                            if Browser.NativeBridge.processMessages bridge.Region bridge.Handles > 0 then
+                                tab.ContentDirty <- true
+                        with _ -> ()
                     | None -> ()
                     if tab.ContentDirty then updateContent state width height
                     Threading.Thread.Sleep(10)
@@ -2901,7 +3019,7 @@ let run (argv: string array) =
 
     // Catch unrecognized flags starting with -- before treating as URL
     if argv.Length > 0 && argv.[0].StartsWith("--") then
-        let knownFlags = [| "--test"; "--jsruntime-test"; "--jsruntime-reset-test"; "--sim-jsruntime-test"; "--chrome-jsruntime-test"; "--chrome-render-jsruntime-test"; "--dombridge-jsruntime-test"; "--dombridge-reset-jsruntime-test"; "--storage-jsruntime-test"; "--webtest"; "--browse"; "--run"; "--baseline-run"; "--baseline"; "--baseline-v4"; "--baseline-level"; "--baseline-v4-level"; "--baseline-v4-all"; "--baseline-v4-sweep"; "--level" |]
+        let knownFlags = [| "--test"; "--jsruntime-test"; "--jsruntime-reset-test"; "--sim-jsruntime-test"; "--chrome-jsruntime-test"; "--chrome-render-jsruntime-test"; "--webfont-async-test"; "--dombridge-jsruntime-test"; "--dombridge-reset-jsruntime-test"; "--storage-jsruntime-test"; "--webtest"; "--browse"; "--run"; "--baseline-run"; "--baseline"; "--baseline-v4"; "--baseline-level"; "--baseline-v4-level"; "--baseline-v4-all"; "--baseline-v4-sweep"; "--level" |]
         if not (knownFlags |> Array.exists (fun f -> argv.[0] = f)) then
             eprintfn "Error: Unknown flag '%s'" argv.[0]
             eprintfn "Known flags: %s" (String.concat ", " knownFlags)
@@ -3105,14 +3223,20 @@ let run (argv: string array) =
             let mutable asyncChanged = false
             if BrowserDomBridge.sweepAsyncToRing() then
                 asyncChanged <- true
-            if asyncChanged then
+            let shouldTickJs = asyncChanged || BrowserDomBridge.hasPendingWork()
+            if shouldTickJs then
                 BrowserDomBridge.runTick()
-                BrowserDomBridge.flushAndCollectConsole() |> ignore
+                if asyncChanged then
+                    BrowserDomBridge.flushAndCollectConsole() |> ignore
                 let tab = getActiveTab state
-                tab.ContentDirty <- true
+                if BrowserDomBridge.consumeDomMutationDirty() then
+                    tab.ContentDirty <- true
                 match tab.PageJsBridge with
                 | Some bridge ->
-                    try Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore with _ -> ()
+                    try
+                        if Browser.NativeBridge.processMessages bridge.Region bridge.Handles > 0 then
+                            tab.ContentDirty <- true
+                    with _ -> ()
                 | None -> ()
                 syncDevTools state
             // Tick CSS animations/transitions

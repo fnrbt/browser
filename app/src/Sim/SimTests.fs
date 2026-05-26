@@ -3061,6 +3061,31 @@ let private testInsertAdjacentHtmlParsesNodes () =
         childCount = 2 && hasSpan && textOk, sprintf "children=%d hasSpan=%b spanText=%A" childCount hasSpan spanText
     )
 
+let private testHtmlParserMalformedFragmentIsNonFatal () =
+    test "HtmlParser: malformed fragment keeps parsing later nodes" (fun () ->
+        let fragment = """<span id="before">Before</span><div /`bad></div><em id="after">After</em>"""
+        let parsed =
+            try Some (Browser.HtmlParser.parseFragment fragment)
+            with ex ->
+                printfn "parseFragment threw: %s" ex.Message
+                None
+
+        let rec hasElement id node =
+            match node with
+            | Browser.Dom.Element (_, _, attrs, children) ->
+                (attrs |> List.exists (fun (name, value) -> name = "id" && value = id))
+                || (children |> List.exists (hasElement id))
+            | _ -> false
+
+        match parsed with
+        | Some nodes ->
+            let before = nodes |> List.exists (hasElement "before")
+            let after = nodes |> List.exists (hasElement "after")
+            before && after, sprintf "before=%b after=%b count=%d" before after nodes.Length
+        | None ->
+            false, "parseFragment threw"
+    )
+
 let private testCloneNodeCopiesAllAttributes () =
     test "cloneNode copies all attributes (href, data-*, src)" (fun () ->
         // Test getAttributeNames via MutableDom directly
@@ -3375,6 +3400,7 @@ let runAll () =
     printfn ""
     printfn "--- DOM Operations ---"
     testInsertAdjacentHtmlParsesNodes()
+    testHtmlParserMalformedFragmentIsNonFatal()
     testCloneNodeCopiesAllAttributes()
     testDomParserParsesHtml()
     testNoscriptFallbackNotParsedWithScriptingEnabled()

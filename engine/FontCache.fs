@@ -22,6 +22,7 @@ type GlyphPosition = {
 
 // Cache: (family, weight, italic) -> FontData
 let private fontCache = System.Collections.Generic.Dictionary<string, Renderer.Text.FontData>()
+let private fontLock = obj()
 let mutable private defaultFont: Renderer.Text.FontData option = None
 let mutable private defaultBoldFont: Renderer.Text.FontData option = None
 
@@ -56,15 +57,16 @@ let private buildFcSpec (family: string) (weight: int) (italic: bool) : string =
 
 /// Load the default fallback font
 let private getDefaultFont () : Renderer.Text.FontData option =
-    match defaultFont with
-    | Some f -> Some f
-    | None ->
-        match defaultFontSearchPaths |> List.tryFind System.IO.File.Exists with
-        | Some path ->
-            let f = Renderer.Text.loadFontFile path
-            defaultFont <- Some f
-            Some f
-        | None -> None
+    lock fontLock (fun () ->
+        match defaultFont with
+        | Some f -> Some f
+        | None ->
+            match defaultFontSearchPaths |> List.tryFind System.IO.File.Exists with
+            | Some path ->
+                let f = Renderer.Text.loadFontFile path
+                defaultFont <- Some f
+                Some f
+            | None -> None)
 
 /// Resolve a font-family list + weight/italic to a loaded font, with caching
 let private resolveFont (families: string list) (weight: int) (italic: bool) : Renderer.Text.FontData option =
@@ -74,28 +76,28 @@ let private resolveFont (families: string list) (weight: int) (italic: bool) : R
             // Fallback: try to get a bold/italic variant of the default font
             let defaultSpec = buildFcSpec "sans-serif" weight italic
             let key = defaultSpec.ToLowerInvariant()
-            match fontCache.TryGetValue(key) with
+            match lock fontLock (fun () -> fontCache.TryGetValue(key)) with
             | true, font -> Some font
             | false, _ ->
                 match fcMatch defaultSpec with
                 | Some path ->
                     try
                         let font = Renderer.Text.loadFontFile path
-                        fontCache.[key] <- font
+                        lock fontLock (fun () -> fontCache.[key] <- font)
                         Some font
                     with _ -> getDefaultFont()
                 | None -> getDefaultFont()
         | family :: rest ->
             let spec = buildFcSpec family weight italic
             let key = spec.ToLowerInvariant()
-            match fontCache.TryGetValue(key) with
+            match lock fontLock (fun () -> fontCache.TryGetValue(key)) with
             | true, font -> Some font
             | false, _ ->
                 match fcMatch spec with
                 | Some path ->
                     try
                         let font = Renderer.Text.loadFontFile path
-                        fontCache.[key] <- font
+                        lock fontLock (fun () -> fontCache.[key] <- font)
                         Some font
                     with _ -> tryFamilies rest
                 | None -> tryFamilies rest
@@ -199,17 +201,20 @@ let shapeForRendering (families: string list) (size: float) (weight: int) (itali
 /// Register a web font (from @font-face) by loading raw font bytes
 let registerWebFont (family: string) (weight: int) (italic: bool) (fontBytes: byte[]) =
     let key = (buildFcSpec family weight italic).ToLowerInvariant()
-    if not (fontCache.ContainsKey(key)) then
+    if not (lock fontLock (fun () -> fontCache.ContainsKey(key))) then
         try
             let font = Renderer.Text.loadFont fontBytes
-            fontCache.[key] <- font
+            lock fontLock (fun () ->
+                if not (fontCache.ContainsKey(key)) then
+                    fontCache.[key] <- font)
         with ex ->
             eprintfn "[font-face] Failed to load %s: %s" family ex.Message
 
 /// Clear the font cache
 let clearCache () =
-    defaultFont <- None
-    fontCache.Clear()
+    lock fontLock (fun () ->
+        defaultFont <- None
+        fontCache.Clear())
 
 #else
 

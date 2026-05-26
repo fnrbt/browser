@@ -284,10 +284,16 @@ let private readRawUntilClose (state: LexerState) (tagName: string) : string =
 let rec private nextToken state =
     if atEnd state then TEof
     elif peek state = '<' then
-        let tok = parseTag state
-        match tok with
-        | TText "" -> nextToken state  // Skip empty tokens (e.g. from comments)
-        | _ -> tok
+        let start = state.Pos
+        try
+            let tok = parseTag state
+            match tok with
+            | TText "" -> nextToken state  // Skip empty tokens (e.g. from comments)
+            | _ -> tok
+        with _ ->
+            // HTML is error-tolerant; malformed tag-like text must not abort DOM mutation handling.
+            state.Pos <- min state.Input.Length (start + 1)
+            TText "<"
     else parseText state
 
 let tokenize input =
@@ -425,52 +431,62 @@ and private parseChildrenNs (ns: Namespace) state stopTag =
 
 /// Parse HTML/SVG document
 let parse html =
-    let tokens = tokenize html
-    let state = create tokens
     try
-        let rec parseAll acc =
-            match peek state with
-            | Some TEof -> List.rev acc
-            | Some (TText text) when text.Trim().Length = 0 ->
-                advance state |> ignore
-                parseAll acc
-            | Some (TCloseTag _) ->
-                // Stray close tag at top level - skip it
-                advance state |> ignore
-                parseAll acc
-            | _ -> parseAll (parseElementNs HTML state :: acc)
-        let children = parseAll []
-        match children with
-        | [] -> Element ("span", HTML, [], [])
-        | [single] -> single
-        | multiple -> Element ("div", HTML, [], multiple)
+        let tokens = tokenize html
+        let state = create tokens
+        try
+            let rec parseAll acc =
+                match peek state with
+                | Some TEof -> List.rev acc
+                | Some (TText text) when text.Trim().Length = 0 ->
+                    advance state |> ignore
+                    parseAll acc
+                | Some (TCloseTag _) ->
+                    // Stray close tag at top level - skip it
+                    advance state |> ignore
+                    parseAll acc
+                | _ -> parseAll (parseElementNs HTML state :: acc)
+            let children = parseAll []
+            match children with
+            | [] -> Element ("span", HTML, [], [])
+            | [single] -> single
+            | multiple -> Element ("div", HTML, [], multiple)
+        with ex ->
+            let currentTok =
+                match peek state with
+                | Some tok -> sprintf "%A" tok
+                | None -> "EOF"
+            printfn "HTML parse error at token %d/%d (%s): %s" state.Pos state.Tokens.Length currentTok ex.Message
+            eprintfn "%s" (ex.ToString())
+            Element ("span", HTML, [], [])
     with ex ->
-        let currentTok =
-            match peek state with
-            | Some tok -> sprintf "%A" tok
-            | None -> "EOF"
-        printfn "HTML parse error at token %d/%d (%s): %s" state.Pos state.Tokens.Length currentTok ex.Message
+        printfn "HTML parse error before token parse: %s" ex.Message
         eprintfn "%s" (ex.ToString())
         Element ("span", HTML, [], [])
 
 /// Parse an HTML fragment, returning a list of nodes (for innerHTML)
 let parseFragment html =
-    let tokens = tokenize html
-    let state = create tokens
     try
-        let rec parseAll acc =
-            match peek state with
-            | Some TEof -> List.rev acc
-            | Some (TCloseTag _) ->
-                advance state |> ignore
-                parseAll acc
-            | _ -> parseAll (parseElementNs HTML state :: acc)
-        parseAll []
+        let tokens = tokenize html
+        let state = create tokens
+        try
+            let rec parseAll acc =
+                match peek state with
+                | Some TEof -> List.rev acc
+                | Some (TCloseTag _) ->
+                    advance state |> ignore
+                    parseAll acc
+                | _ -> parseAll (parseElementNs HTML state :: acc)
+            parseAll []
+        with ex ->
+            let currentTok =
+                match peek state with
+                | Some tok -> sprintf "%A" tok
+                | None -> "EOF"
+            printfn "HTML parseFragment error at token %d/%d (%s): %s" state.Pos state.Tokens.Length currentTok ex.Message
+            eprintfn "%s" (ex.ToString())
+            []
     with ex ->
-        let currentTok =
-            match peek state with
-            | Some tok -> sprintf "%A" tok
-            | None -> "EOF"
-        printfn "HTML parseFragment error at token %d/%d (%s): %s" state.Pos state.Tokens.Length currentTok ex.Message
+        printfn "HTML parseFragment error before token parse: %s" ex.Message
         eprintfn "%s" (ex.ToString())
         []

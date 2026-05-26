@@ -426,6 +426,9 @@ let private evictIfNeeded () =
 /// Proxy configuration: (type, host, port)
 let mutable proxyConfig : (string * string * int) option = None
 
+let desktopUserAgent =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+
 let private createHttpClient () =
     let handler = new HttpClientHandler()
     handler.MaxConnectionsPerServer <- 8
@@ -442,7 +445,8 @@ let private createHttpClient () =
         handler.UseProxy <- false
     let c = new HttpClient(handler)
     c.Timeout <- TimeSpan.FromSeconds(15.0)
-    c.DefaultRequestHeaders.Add("User-Agent", "Mozilla/5.0 (compatible; BrowserBrowser/1.0)")
+    c.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", desktopUserAgent) |> ignore
+    c.DefaultRequestHeaders.TryAddWithoutValidation("Accept-Language", "en-US,en;q=0.9") |> ignore
     c
 
 let mutable private currentClient : HttpClient option = None
@@ -862,3 +866,19 @@ let fetchToFile (url: string) : string =
         toLocalPath url
     else
         toLocalPath url
+
+/// Return a fresh cached local file path without performing network I/O.
+let tryGetCachedFile (url: string) : string option =
+    if isHttpUrl url then
+        let hash = hashUrl url
+        let dp = dataPath hash
+        match readMeta hash with
+        | Some entry when File.Exists(dp) && isFresh entry ->
+            touchAccess hash entry
+            contentTypeCache.[url] <- entry.ContentType
+            Some dp
+        | _ -> None
+    elif url.StartsWith("file://") then
+        Some (toLocalPath url)
+    else
+        Some (toLocalPath url)

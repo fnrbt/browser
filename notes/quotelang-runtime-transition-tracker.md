@@ -35,19 +35,18 @@ Audit commands:
 
 ```sh
 rg -n "invokeFnApplyManaged|ObjectDef\\.invokeMethod|registerJsCallTrampoline|MethodFrame|JsReceiver\\.Apply|recordLegacyRawJsValueUse|registerManagedCallbackSurface|LegacyRawJsValueCompatibility|defineMethodProperty jit|MethodV\\(" js app compiler engine -g'*.fs'
-rg -n "LegacyManagedRuntime\\.|JsValue\\.FromBits|Tagged\\.isHeap|Tagged\\.isSmi|objectPtrFromVal|heapAbsolute|Marshal\\.(Read|Write)" js app compiler engine -g'*.fs'
+rg -n "Managed[A-Za-z0-9_]*Heap[A-Za-z0-9_]*Interop\\.|JsValue\\.FromBits|Tagged\\.isHeap|Tagged\\.isSmi|objectPtrFromVal|heapAbsolute|Marshal\\.(Read|Write)" js app compiler engine -g'*.fs'
 ```
 
-Current generated inventory: runtime JS source compilation 32, managed
-heap/property/global access 9, managed JS value decoding 0, managed JS
+Current generated inventory: runtime JS source compilation 41, managed
+heap/property/global access 0, managed JS value decoding 0, managed JS
 object allocation 0, managed-to-JIT re-entry 0, low-level managed apply 0,
-legacy raw JS value crossing 0, managed callback registration 101, and `bc_*`
-runtime-visible references 0. The
-heap/property/global category now has 0 product matches; remaining hits are
-quarantined outside product scope.
-`BrowserDomBridge.fs` no longer appears in
-the managed heap/property/global access, managed JS value decoding, or managed
-JS object allocation categories. `Compile.fs`, `LegacyManagedRuntime.fs`, and
+legacy raw JS value crossing 0, managed callback registration 100, and `bc_*`
+runtime-visible references 0. The heap/property/global category is now empty.
+`BrowserDomBridge.fs` no longer appears in managed heap/property/global access,
+managed JS value decoding, or managed JS object allocation categories; host debug
+probes now collect JS-side console strings instead of reading the JS heap from
+managed code. `Compile.fs` and
 `JsObject.fs` no longer appear in the managed JS value decoding category.
 `Program.fs` no longer appears in managed heap/property/global access or managed
 JS value decoding. Top-level/test result display now asks GC-mode QuoteLang to
@@ -762,7 +761,9 @@ Strict-mode verification gates:
 
 ## Managed Runtime Removal Lane
 
-- [ ] Audit `LegacyManagedRuntime` call sites by category.
+- [x] Delete the managed heap interop quarantine; no active API or file may
+      read/write JS heap properties or globals from managed code.
+- [x] Audit managed heap/property/global call sites by category.
 - [x] Add a checked-in generated inventory for managed boundary violations so
       this tracker can be updated mechanically. Regenerate
       `notes/managed-boundary-inventory.md` with
@@ -795,9 +796,9 @@ Strict-mode verification gates:
       have been deleted from `js/Dom`, and `JsObject.fs` has been reduced to
       allocation constants plus slot initialization; the managed property
       reader/writer/debug wrapper code and its context-base wiring are gone.
-      `LegacyManagedRuntime.fs` no longer constructs `JsValue` wrappers for
-      prototype validation, WeakMap store ids, RegExp `lastIndex`, primitive
-      prototype lookup, or diagnostic/test value display.
+      The managed heap interop file has been deleted. Diagnostic/test display
+      now uses JS-side strings or JIT/QuoteLang value stringification instead of
+      managed property/global reads.
 - [x] Remove source-method compilation from runtime bootstrapping.
       `defineMethodValueFromSource`/`defineMethodPropertyFromSource`, the
       source-method cache, and the bridge prelude cache/runner have been

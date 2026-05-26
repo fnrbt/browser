@@ -764,6 +764,13 @@ surfaceOk(seedA.parentElement === root && nestedSeed.parentElement === seedA, 'p
 surfaceOk(root.parentElement === document.body, 'parentElement body link');
 surfaceOk(document.documentElement.parentElement === null, 'parentElement documentElement null');
 surfaceOk(root.firstElementChild === seedA && root.lastElementChild === seedB && seedA.nextElementSibling === seedB && seedB.previousElementSibling === seedA && nestedSeed.parentElement === seedA, 'element structural getters');
+surfaceOk(document.isConnected && document.body.isConnected && document.contains(root) && document.contains(nestedSeed), 'document connectivity surface');
+var connectedProbe = document.createElement('div');
+surfaceOk(!connectedProbe.isConnected && root.isConnected && nestedSeed.isConnected, 'Node.isConnected initial states');
+root.appendChild(connectedProbe);
+surfaceOk(connectedProbe.isConnected, 'Node.isConnected after append');
+root.removeChild(connectedProbe);
+surfaceOk(!connectedProbe.isConnected, 'Node.isConnected after remove');
 
 function ObservedFixtureBase() {}
 Object.defineProperties(ObservedFixtureBase, {
@@ -786,10 +793,43 @@ surfaceOk(
   typeof observedDescriptor.get === 'function' &&
   observedDescriptor.get.call(ObservedFixtureBase)[0] === 'data-watch' &&
   observedFinder(ObservedFixtureChild).call(ObservedFixtureChild)[0] === 'data-watch' &&
+  HTMLElement !== Element &&
+  HTMLElement.prototype !== Element.prototype &&
+  Object.getPrototypeOf(HTMLElement.prototype).constructor === Element &&
   Object.getPrototypeOf(Element.prototype).constructor === Node &&
   Object.getPrototypeOf(Node.prototype).constructor === EventTarget,
   'constructor accessor descriptors and DOM prototype walk'
 );
+function StaticAccessorFixture() {}
+Object.defineProperties(StaticAccessorFixture, {
+  template: { configurable: true, enumerable: true, get: function() { return 'static-template'; } }
+});
+surfaceOk(('template' in StaticAccessorFixture) && Object.prototype.hasOwnProperty.call(StaticAccessorFixture, 'template') && StaticAccessorFixture.template === 'static-template', 'function static accessor existence');
+
+var NativeHTMLElementForProtoWalk = HTMLElement;
+function ShimHTMLElementForProtoWalk() {
+  return NativeHTMLElementForProtoWalk.call(this) || this;
+}
+ShimHTMLElementForProtoWalk.prototype = NativeHTMLElementForProtoWalk.prototype;
+ShimHTMLElementForProtoWalk.prototype.constructor = ShimHTMLElementForProtoWalk;
+Object.setPrototypeOf(ShimHTMLElementForProtoWalk, NativeHTMLElementForProtoWalk);
+window.HTMLElement = ShimHTMLElementForProtoWalk;
+function ObservedShimFixtureBase() {}
+Object.defineProperties(ObservedShimFixtureBase, {
+  observedAttributes: { configurable: true, enumerable: true, get: function() { return ['data-shim-watch']; } }
+});
+ObservedShimFixtureBase.prototype = Object.create(HTMLElement.prototype);
+ObservedShimFixtureBase.prototype.constructor = ObservedShimFixtureBase;
+function ObservedShimFixtureChild() {}
+ObservedShimFixtureChild.prototype = Object.create(ObservedShimFixtureBase.prototype);
+ObservedShimFixtureChild.prototype.constructor = ObservedShimFixtureChild;
+surfaceOk(
+  Element.prototype.constructor === Element &&
+  Object.getPrototypeOf(NativeHTMLElementForProtoWalk.prototype).constructor === Element &&
+  observedFinder(ObservedShimFixtureChild).call(ObservedShimFixtureChild)[0] === 'data-shim-watch',
+  'custom elements adapter keeps DOM prototype walk isolated'
+);
+window.HTMLElement = NativeHTMLElementForProtoWalk;
 
 var ceLog = [];
 function FixtureElement() {
@@ -848,6 +888,94 @@ ParsedFixtureElement.prototype.attributeChangedCallback = function(name, oldValu
 customElements.define('x-parsed-fixture', ParsedFixtureElement);
 var parsedFixture = document.getElementById('parsed-fixture');
 surfaceOk(parsedFixture instanceof ParsedFixtureElement && parsedFixture.getAttribute('data-ctor') === 'yes' && parsedFixture.getAttribute('data-connected') === 'yes' && parsedFixture.getAttribute('data-attr') === 'initial' && !!document.getElementById('parsed-fixture-child') && parsedLog.join('|') === 'ctor:parsed-fixture|attr:data-watch:null:initial|connected:parsed-fixture', 'customElements parsed upgrade lifecycle ' + parsedLog.join('|'));
+
+var legacyLog = [];
+function LegacyAttachedFixture() {
+  legacyLog.push('ctor:' + this.id);
+}
+LegacyAttachedFixture.prototype = Object.create(HTMLElement.prototype);
+LegacyAttachedFixture.prototype.constructor = LegacyAttachedFixture;
+LegacyAttachedFixture.prototype.attached = function() {
+  legacyLog.push('attached:' + this.id);
+  this.setAttribute('data-attached', 'yes');
+};
+LegacyAttachedFixture.prototype.detached = function() {
+  legacyLog.push('detached:' + this.id);
+  this.setAttribute('data-detached', 'yes');
+};
+customElements.define('x-legacy-attached-fixture', LegacyAttachedFixture);
+var legacyFixture = document.getElementById('legacy-attached-fixture');
+root.appendChild(legacyFixture);
+root.removeChild(legacyFixture);
+root.appendChild(legacyFixture);
+surfaceOk(legacyFixture instanceof LegacyAttachedFixture && legacyFixture.getAttribute('data-attached') === 'yes' && legacyFixture.getAttribute('data-detached') === 'yes' && legacyLog.join('|') === 'ctor:legacy-attached-fixture|attached:legacy-attached-fixture|detached:legacy-attached-fixture|attached:legacy-attached-fixture', 'customElements legacy attached/detached lifecycle ' + legacyLog.join('|'));
+
+var patchedLog = [];
+function PatchedControllerFixture() {
+  var host = this;
+  patchedLog.push('ctor:' + this.id);
+  this.usePatchedLifecycles = true;
+  this.lifecycleIsConnected = false;
+  this.polymerController = {
+    connectedCallback: function() {
+      patchedLog.push('connected:' + host.id + ':' + String(this === host.polymerController) + ':' + String(host.lifecycleIsConnected));
+      host.setAttribute('data-patched-connected', 'yes');
+      if (!document.getElementById('patched-controller-child')) {
+        var patchedChild = document.createElement('div');
+        patchedChild.setAttribute('id', 'patched-controller-child');
+        patchedChild.textContent = 'patched';
+        host.appendChild(patchedChild);
+      }
+    },
+    disconnectedCallback: function() {
+      patchedLog.push('disconnected:' + host.id + ':' + String(this === host.polymerController) + ':' + String(host.lifecycleIsConnected));
+      host.setAttribute('data-patched-disconnected', 'yes');
+    }
+  };
+}
+PatchedControllerFixture.prototype = Object.create(HTMLElement.prototype);
+PatchedControllerFixture.prototype.constructor = PatchedControllerFixture;
+customElements.define('x-patched-controller-fixture', PatchedControllerFixture);
+var patchedFixture = document.getElementById('patched-controller-fixture');
+root.appendChild(patchedFixture);
+root.removeChild(patchedFixture);
+root.appendChild(patchedFixture);
+surfaceOk(patchedFixture instanceof PatchedControllerFixture && patchedFixture.getAttribute('data-patched-connected') === 'yes' && patchedFixture.getAttribute('data-patched-disconnected') === 'yes' && !!document.getElementById('patched-controller-child') && patchedLog.join('|') === 'ctor:patched-controller-fixture|connected:patched-controller-fixture:true:true|disconnected:patched-controller-fixture:true:false|connected:patched-controller-fixture:true:true', 'customElements patched controller lifecycle ' + patchedLog.join('|'));
+
+var disableUpgradeLog = [];
+function DisableUpgradeFixture() {
+  this.__isUpgradeDisabled = this.hasAttribute('disable-upgrade');
+  disableUpgradeLog.push('ctor:' + String(this.__isUpgradeDisabled) + ':' + String(this.isConnected));
+}
+DisableUpgradeFixture.observedAttributes = ['disable-upgrade'];
+DisableUpgradeFixture.prototype = Object.create(HTMLElement.prototype);
+DisableUpgradeFixture.prototype.constructor = DisableUpgradeFixture;
+DisableUpgradeFixture.prototype.connectedCallback = function() {
+  if (this.__isUpgradeDisabled) {
+    disableUpgradeLog.push('connected-blocked:' + String(this.isConnected));
+    return;
+  }
+  disableUpgradeLog.push('connected-ready:' + String(this.isConnected));
+  this.setAttribute('data-resumed', String(this.isConnected));
+  if (!document.getElementById('disable-upgrade-child')) {
+    var resumedChild = document.createElement('span');
+    resumedChild.setAttribute('id', 'disable-upgrade-child');
+    resumedChild.textContent = 'resumed';
+    this.appendChild(resumedChild);
+  }
+};
+DisableUpgradeFixture.prototype.attributeChangedCallback = function(name, oldValue, newValue) {
+  disableUpgradeLog.push('attr:' + name + ':' + String(newValue === null) + ':' + String(this.isConnected));
+  if (name === 'disable-upgrade' && newValue === null) {
+    this.__isUpgradeDisabled = false;
+    if (this.isConnected) this.connectedCallback();
+  }
+};
+customElements.define('x-disable-upgrade-fixture', DisableUpgradeFixture);
+var disableUpgradeFixture = document.getElementById('disable-upgrade-fixture');
+surfaceOk(disableUpgradeFixture instanceof DisableUpgradeFixture && disableUpgradeFixture.__isUpgradeDisabled === true && disableUpgradeFixture.getAttribute('data-resumed') === null && !document.getElementById('disable-upgrade-child'), 'customElements disable-upgrade stays blocked before attribute removal ' + disableUpgradeLog.join('|'));
+disableUpgradeFixture.removeAttribute('disable-upgrade');
+surfaceOk(disableUpgradeFixture.__isUpgradeDisabled === false && !disableUpgradeFixture.hasAttribute('disable-upgrade') && disableUpgradeFixture.getAttribute('data-resumed') === 'true' && !!document.getElementById('disable-upgrade-child') && disableUpgradeLog.indexOf('connected-ready:true') >= 0, 'customElements disable-upgrade resumes on connected removal ' + disableUpgradeLog.join('|'));
 
 var child = document.createElement('section');
 child.setAttribute('id', 'modern-surface-child');
@@ -1104,6 +1232,11 @@ surfaceOk(htmlBox.children.length === 2 && htmlBox.querySelectorAll('.from-html'
 var template = document.createElement('template');
 template.innerHTML = '<span id="modern-template-source">Template</span><em>Two</em>';
 surfaceOk(template.content && template.content === template.content && template.content.nodeType === Node.DOCUMENT_FRAGMENT_NODE && template.children.length === 0 && template.content.children.length === 2, 'template content');
+var templateElementClone = template.cloneNode(true);
+var templateElementCloneChild = templateElementClone.content.querySelector('#modern-template-source');
+surfaceOk(templateElementClone !== template && templateElementClone.content !== template.content && templateElementClone.children.length === 0 && templateElementClone.content.children.length === 2 && templateElementCloneChild && templateElementCloneChild.textContent === 'Template', 'template element deep clone content');
+var templateElementShallowClone = template.cloneNode(false);
+surfaceOk(templateElementShallowClone.content && templateElementShallowClone.content.children.length === 0, 'template element shallow clone content empty');
 var templateClone = document.importNode(template.content, true);
 templateClone.firstChild.id = 'modern-template-clone';
 root.appendChild(templateClone);
@@ -1167,7 +1300,7 @@ body { margin: 0; background: white; font-size: 12px; }
 </style></head><body><div id="fixture-root">
   <p id="seed-a" class="seed primary" data-role="primary extra"><span id="nested-seed" class="nested-seed">seed</span></p>
   <p id="seed-b" class="seed secondary" data-role="secondary">seed b</p>
-</div><x-parsed-fixture id="parsed-fixture" data-watch="initial"></x-parsed-fixture></body></html>"""
+</div><x-parsed-fixture id="parsed-fixture" data-watch="initial"></x-parsed-fixture><x-legacy-attached-fixture id="legacy-attached-fixture"></x-legacy-attached-fixture><x-patched-controller-fixture id="patched-controller-fixture"></x-patched-controller-fixture><x-disable-upgrade-fixture id="disable-upgrade-fixture" disable-upgrade></x-disable-upgrade-fixture></body></html>"""
       Queries =
         [ query "#custom-fixture"
           |> withCount 1
@@ -1182,6 +1315,22 @@ body { margin: 0; background: white; font-size: 12px; }
           |> withAttr "data-connected" "yes"
           |> withAttr "data-attr" "initial"
           query "#parsed-fixture-child" |> withCount 1
+          query "#legacy-attached-fixture"
+          |> withCount 1
+          |> withTag "x-legacy-attached-fixture"
+          |> withAttr "data-attached" "yes"
+          |> withAttr "data-detached" "yes"
+          query "#patched-controller-fixture"
+          |> withCount 1
+          |> withTag "x-patched-controller-fixture"
+          |> withAttr "data-patched-connected" "yes"
+          |> withAttr "data-patched-disconnected" "yes"
+          query "#patched-controller-child" |> withCount 1 |> withText "patched"
+          query "#disable-upgrade-fixture"
+          |> withCount 1
+          |> withTag "x-disable-upgrade-fixture"
+          |> withAttr "data-resumed" "true"
+          query "#disable-upgrade-child" |> withCount 1 |> withText "resumed"
           query "#modern-surface-child"
           |> withCount 1
           |> withTag "section"

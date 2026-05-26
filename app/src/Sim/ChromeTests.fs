@@ -64,6 +64,61 @@ let private waitForTestReport (tab: App.BrowserApp.TabState) id iterations =
 let private globalString name =
     Js.Program.globalPropertyToString name
 
+let private withOneShotHttpScript (scriptText: string) (f: string -> 'T) =
+    let listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0)
+    listener.Start()
+    let port = (listener.LocalEndpoint :?> System.Net.IPEndPoint).Port
+    let serverTask =
+        System.Threading.Tasks.Task.Run(fun () ->
+            try
+                use client = listener.AcceptTcpClient()
+                use stream = client.GetStream()
+                let body = System.Text.Encoding.UTF8.GetBytes(scriptText)
+                let headers =
+                    sprintf
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nContent-Length: %d\r\nConnection: close\r\n\r\n"
+                        body.Length
+                let headerBytes = System.Text.Encoding.ASCII.GetBytes(headers)
+                stream.Write(headerBytes, 0, headerBytes.Length)
+                stream.Write(body, 0, body.Length)
+            with _ ->
+                ())
+    try
+        f (sprintf "http://127.0.0.1:%d" port)
+    finally
+        listener.Stop()
+        try serverTask.Wait(1000) |> ignore with _ -> ()
+
+let private withOneShotHttpTextCapture (contentType: string) (bodyText: string) (f: string -> string ref -> 'T) =
+    let listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0)
+    listener.Start()
+    let port = (listener.LocalEndpoint :?> System.Net.IPEndPoint).Port
+    let requestText = ref ""
+    let serverTask =
+        System.Threading.Tasks.Task.Run(fun () ->
+            try
+                use client = listener.AcceptTcpClient()
+                use stream = client.GetStream()
+                let buffer = Array.zeroCreate<byte> 8192
+                let read = stream.Read(buffer, 0, buffer.Length)
+                requestText.Value <- System.Text.Encoding.ASCII.GetString(buffer, 0, read)
+                let body = System.Text.Encoding.UTF8.GetBytes(bodyText)
+                let headers =
+                    sprintf
+                        "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n"
+                        contentType
+                        body.Length
+                let headerBytes = System.Text.Encoding.ASCII.GetBytes(headers)
+                stream.Write(headerBytes, 0, headerBytes.Length)
+                stream.Write(body, 0, body.Length)
+            with _ ->
+                ())
+    try
+        f (sprintf "http://127.0.0.1:%d" port) requestText
+    finally
+        listener.Stop()
+        try serverTask.Wait(1000) |> ignore with _ -> ()
+
 // =============================================================================
 // Chrome rendering
 // =============================================================================
@@ -112,6 +167,76 @@ let private testStyleBlocksAreFaultIsolated () =
         eprintfn "  content red=%d" contentPx
         let passed = contentPx > 50
         passed, sprintf "content=%d" contentPx
+    )
+
+let private allocateLoopbackPort () =
+    let listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0)
+    listener.Start()
+    let port = (listener.LocalEndpoint :?> System.Net.IPEndPoint).Port
+    listener.Stop()
+    port
+
+let private testWebFontsDoNotBlockDocumentLoad () =
+    test "Web fonts load asynchronously after first document load" (fun () ->
+        let port = allocateLoopbackPort()
+        let prefix = sprintf "http://localhost:%d/" port
+        let listener = new System.Net.HttpListener()
+        let requestStarted = new System.Threading.ManualResetEventSlim(false)
+        let releaseResponse = new System.Threading.ManualResetEventSlim(false)
+        let serverDone = new System.Threading.ManualResetEventSlim(false)
+        try
+            listener.Prefixes.Add(prefix)
+            listener.Start()
+            let serverTask =
+                System.Threading.Tasks.Task.Run(fun () ->
+                    try
+                        try
+                            let ctx = listener.GetContext()
+                            requestStarted.Set()
+                            releaseResponse.Wait(5000) |> ignore
+                            let bytes = [| 0uy; 1uy; 2uy; 3uy |]
+                            ctx.Response.StatusCode <- 200
+                            ctx.Response.ContentType <- "font/ttf"
+                            ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
+                            ctx.Response.Close()
+                        with _ -> ()
+                    finally
+                        serverDone.Set())
+
+            let fontUrl = prefix + "slow-font.ttf"
+            let html =
+                sprintf
+                    """<html><head><style>
+@font-face { font-family: "SlowFont"; src: url("%s"); font-weight: 400; }
+body { font-family: "SlowFont", sans-serif; margin: 0; }
+</style></head><body>font load should not block</body></html>"""
+                    fontUrl
+            let sw = System.Diagnostics.Stopwatch.StartNew()
+            let loadTask =
+                System.Threading.Tasks.Task.Run(fun () ->
+                    TestHelpers.createTestBrowserWithUrl 400 300 prefix html)
+            let completedBeforeFontResponse = loadTask.Wait(1000)
+            sw.Stop()
+            let requestedBeforeRelease = requestStarted.Wait(1000)
+            releaseResponse.Set()
+            let completedEventually = loadTask.Wait(3000)
+            serverDone.Wait(3000) |> ignore
+            serverTask.Wait(100) |> ignore
+
+            let passed = completedBeforeFontResponse && requestedBeforeRelease && completedEventually
+            passed,
+                sprintf
+                    "completedBeforeFontResponse=%b elapsed=%dms requestedBeforeRelease=%b completedEventually=%b"
+                    completedBeforeFontResponse
+                    sw.ElapsedMilliseconds
+                    requestedBeforeRelease
+                    completedEventually
+        finally
+            releaseResponse.Set()
+            try listener.Close() with _ -> ()
+            requestStarted.Dispose()
+            releaseResponse.Dispose()
+            serverDone.Dispose()
     )
 
 let private testDocumentQuerySelectorAvailableToScripts () =
@@ -258,7 +383,7 @@ let private testDocumentQuerySelectorAvailableToScripts () =
 let private testCreatedElementDomSurfaceOnly () =
     test "DOM bridge created elements expose core APIs" (fun () ->
         let html = """<html><body><div id="target"></div>
-        <script>var target=document.querySelector('#target'); var made=document.createElement('div'); var madeTag=made.tagName; var madeOwner=String(made.ownerDocument===document); made.id='made'; made.className='one'; window.__domCreate=madeTag+'|'+madeOwner+'|'+made.tagName;</script>
+        <script>var target=document.querySelector('#target'); var made=document.createElement('div'); var custom=document.createElement('ytd-app'); var madeTag=made.tagName; var madeOwner=String(made.ownerDocument===document); made.id='made'; made.className='one'; window.__domCreate=madeTag+'|'+madeOwner+'|'+made.tagName+'|'+made.localName+'|'+made.nodeName+'|'+target.localName+'|'+custom.localName+'|'+custom.tagName+'|'+String(made.namespaceURI)+'|'+String(made.prefix);</script>
         <script>window.__domProto=String(Object.getPrototypeOf(made)===HTMLDivElement.prototype)+'|'+String(made instanceof HTMLDivElement)+'|'+String(made instanceof HTMLElement)+'|'+String(made instanceof Element)+'|'+String(made instanceof Node);</script>
         <script>made.classList.add('two'); made.classList.remove('one'); window.__domClass=String(made.classList.contains('two'))+'|'+String(!made.classList.contains('one'));</script>
         <script>made.dataset.bootPhase='writeEmbed'; window.__domDataset=made.dataset.bootPhase+'|'+made.getAttribute('data-boot-phase');</script>
@@ -270,15 +395,18 @@ let private testCreatedElementDomSurfaceOnly () =
         <script>made.style.cssText='width: 12px; height: 7px; display: block'; made.style.backgroundColor='red'; var rect=made.getBoundingClientRect(); window.__domStyle=made.style.getPropertyValue('width')+'|'+made.style.display+'|'+made.style.backgroundColor+'|'+String(!!rect && typeof rect.width==='number')+'|'+String(typeof made.clientWidth==='number')+'|'+String(typeof made.clientHeight==='number')+'|'+String(typeof made.offsetWidth==='number')+'|'+String(typeof made.offsetHeight==='number')+'|'+String(made.contains(document.getElementById('inner-made')))+'|'+String(!!made.getRootNode());</script>
         <script>var eventHit='no'; made.addEventListener('yt-probe',function(ev){eventHit=ev.type+':'+String(ev.target===made);}); made.dispatchEvent({type:'yt-probe'}); window.__domEvent=eventHit;</script>
         <script>function XProbeElement(){} customElements.define('x-probe-element', XProbeElement); window.__domCustomElement=String(customElements.get('x-probe-element')===XProbeElement);</script>
+        <script>var preUpgrade=document.createElement('x-upgrade-probe'); document.body.appendChild(preUpgrade); function XUpgradeProbe(){window.__domCustomCtor=typeof this.constructor+':'+String(this.constructor===XUpgradeProbe)+':'+String(Object.getPrototypeOf(this)===XUpgradeProbe.prototype)+':'+String(Object.prototype.hasOwnProperty.call(this,'constructor'));} XUpgradeProbe.prototype=Object.create(HTMLElement.prototype); XUpgradeProbe.prototype.constructor=XUpgradeProbe; customElements.define('x-upgrade-probe',XUpgradeProbe); window.__domCustomElementCtor=(window.__domCustomCtor||'missing')+'|'+String(preUpgrade.constructor===XUpgradeProbe)+'|'+String(preUpgrade instanceof HTMLElement);</script>
+        <script>var NativeHTMLElement=HTMLElement; function XPolyBase(){var self=NativeHTMLElement.call(this)||this; self.__polyBaseHit=true; return self;} XPolyBase.prototype=Object.create(NativeHTMLElement.prototype); XPolyBase.prototype.constructor=XPolyBase; function XPolyProbe(){var self=XPolyBase.call(this)||this; self.setAttribute('data-poly','ctor'); return self;} XPolyProbe.prototype=Object.create(XPolyBase.prototype); XPolyProbe.prototype.constructor=XPolyProbe; customElements.define('x-polymer-probe',XPolyProbe); var polyEl=document.createElement('x-polymer-probe'); window.__domCustomElementPolymer=String(polyEl instanceof XPolyProbe)+'|'+String(polyEl instanceof NativeHTMLElement)+'|'+String(polyEl.__polyBaseHit)+'|'+polyEl.localName+'|'+polyEl.getAttribute('data-poly')+'|'+String(Object.prototype.hasOwnProperty.call(polyEl,'__CE_state'))+'|'+String(polyEl.__CE_state);</script>
+        <script>function ShimHTMLElement(){return Reflect.construct(NativeHTMLElement,[],this.constructor);} ShimHTMLElement.prototype=NativeHTMLElement.prototype; ShimHTMLElement.prototype.constructor=ShimHTMLElement; Object.setPrototypeOf(ShimHTMLElement,NativeHTMLElement); window.HTMLElement=ShimHTMLElement; function XReflectProbe(){var self=HTMLElement.call(this)||this; self.setAttribute('data-reflect','ctor'); return self;} XReflectProbe.prototype=Object.create(HTMLElement.prototype); XReflectProbe.prototype.constructor=XReflectProbe; customElements.define('x-reflect-probe',XReflectProbe); var reflectEl=document.createElement('x-reflect-probe'); var reflectNew=new XReflectProbe(); window.__domCustomElementReflect=String(reflectEl instanceof XReflectProbe)+'|'+String(reflectEl instanceof NativeHTMLElement)+'|'+reflectEl.localName+'|'+reflectEl.getAttribute('data-reflect')+'|'+String(Object.prototype.hasOwnProperty.call(reflectEl,'__CE_state'))+'|'+String(reflectEl.__CE_state)+'|'+String(reflectNew instanceof XReflectProbe)+'|'+reflectNew.localName+'|'+reflectNew.getAttribute('data-reflect')+'|'+String(Object.prototype.hasOwnProperty.call(reflectNew,'__CE_state'))+'|'+String(reflectNew.__CE_state); window.HTMLElement=NativeHTMLElement;</script>
         </body></html>"""
         let state = TestHelpers.createTestBrowser 400 300 html
         let _ = TestHelpers.getActiveTab state
         let getGlobal name = globalString name
         let value =
-            [ "__domCreate"; "__domProto"; "__domClass"; "__domDataset"; "__domAppend"; "__domNodeSurface"; "__domInner"; "__domMutate"; "__domRel"; "__domStyle"; "__domEvent"; "__domCustomElement" ]
+            [ "__domCreate"; "__domProto"; "__domClass"; "__domDataset"; "__domAppend"; "__domNodeSurface"; "__domInner"; "__domMutate"; "__domRel"; "__domStyle"; "__domEvent"; "__domCustomElement"; "__domCustomElementCtor"; "__domCustomElementPolymer"; "__domCustomElementReflect" ]
             |> List.map getGlobal
             |> String.concat "|"
-        let expected = "DIV|true|DIV|true|true|true|true|true|true|true|writeEmbed|writeEmbed|true|child text|DIV|1|reset text|true|1|inner|true|1|true|true|true|true|12px|block|red|true|true|true|true|true|true|true|yt-probe:true|true"
+        let expected = "DIV|true|DIV|div|DIV|div|ytd-app|YTD-APP|http://www.w3.org/1999/xhtml|null|true|true|true|true|true|true|true|writeEmbed|writeEmbed|true|child text|DIV|1|reset text|true|1|inner|true|1|true|true|true|true|12px|block|red|true|true|true|true|true|true|true|yt-probe:true|true|function:true:true:false|true|true|true|true|true|x-polymer-probe|ctor|false|undefined|true|true|x-reflect-probe|ctor|false|undefined|true|x-reflect-probe|ctor|false|undefined"
         value = expected, sprintf "expected %s, got %s" expected value
     )
 
@@ -301,6 +429,42 @@ let private testLookupWrapperDomSurfaceOnly () =
         value = expected, sprintf "expected %s, got %s" expected value
     )
 
+let private testDomInternalSlotsAreHiddenOnly () =
+    test "DOM bridge internal slots ignore public property spoofing" (fun () ->
+        let html = """<html><body><div id="target"></div>
+        <script>
+        var target = document.getElementById('target');
+        var made = document.createElement('div');
+        made.id = 'made';
+        target.appendChild(made);
+        var found = document.getElementById('made');
+        var beforeOwnHandle = Object.prototype.hasOwnProperty.call(found, '__qlHostHandle');
+        var beforeOwnState = Object.prototype.hasOwnProperty.call(window, '__browserDomState');
+        found.__qlHostHandle = 0;
+        window.__browserDomState = { objectCache: [] };
+        var afterOwnHandle = Object.prototype.hasOwnProperty.call(found, '__qlHostHandle');
+        var afterOwnState = Object.prototype.hasOwnProperty.call(window, '__browserDomState');
+        var after = [
+          String(found === made),
+          String(beforeOwnHandle),
+          String(afterOwnHandle),
+          String(found.__qlHostHandle),
+          String(found.parentNode === target),
+          String(document.querySelector('#made') === made),
+          String(beforeOwnState),
+          String(afterOwnState),
+          String(window.__browserDomState && window.__browserDomState.objectCache && window.__browserDomState.objectCache.length)
+        ].join('|');
+        window.__domInternalSlots = after;
+        </script>
+        </body></html>"""
+        let state = TestHelpers.createTestBrowser 400 300 html
+        let _ = TestHelpers.getActiveTab state
+        let value = globalString "__domInternalSlots"
+        let expected = "true|false|true|0|true|true|false|true|0"
+        value = expected, sprintf "expected %s, got %s" expected value
+    )
+
 let private testDynamicScriptDomOnly () =
     test "DOM bridge dynamic scripts fire and mutate DOM" (fun () ->
         resetBrowserTestReports()
@@ -316,6 +480,22 @@ let private testDynamicScriptDomOnly () =
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/page" html
         let tab = TestHelpers.getActiveTab state
         waitForTestReport tab 2300 20
+    )
+
+let private testDynamicProtocolRelativeScriptDomOnly () =
+    test "DOM bridge dynamic protocol-relative scripts resolve" (fun () ->
+        resetBrowserTestReports()
+        withOneShotHttpScript
+            "document.getElementById('target').setAttribute('data-protocol-script','ran-protocol');"
+            (fun origin ->
+                let protocolRelativeUrl = origin.Substring("http:".Length) + "/dynamic.js"
+                let html = """<html><body><div id="target"></div>
+                <script>var dynStep='start'; try { dynStep='create'; window.__dynProtocolScript=document.createElement('script'); window.__dynProtocolLoadHit='no'; window.__dynProtocolScript.addEventListener('load',function(ev){window.__dynProtocolLoadHit=ev.type+':'+String(window.__dynProtocolScript.readyState);}); dynStep='src'; window.__dynProtocolScript.src='__PROTOCOL_RELATIVE_URL__'; dynStep='append'; document.head.appendChild(window.__dynProtocolScript); dynStep='read'; window.__dynProtocolImmediate=window.__dynProtocolLoadHit+'|'+String(window.__dynProtocolScript.readyState)+'|'+String(document.getElementById('target').getAttribute('data-protocol-script')); } catch (e) { __browserTestReport(2304, false, 'step=' + dynStep + ' error=' + (e && e.name) + ':' + (e && e.message)); }</script>
+                <script>try { var dynProtocolExternal=window.__dynProtocolLoadHit+'|'+window.__dynProtocolScript.readyState+'|'+document.getElementById('target').getAttribute('data-protocol-script'); var value=window.__dynProtocolImmediate+'|'+dynProtocolExternal; var expected='no|loading|null|load:complete|complete|ran-protocol'; __browserTestReport(2304, value===expected, 'expected '+expected+', got '+value); } catch (e) { __browserTestReport(2304, false, 'report error=' + (e && e.name) + ':' + (e && e.message)); }</script>
+                </body></html>""".Replace("__PROTOCOL_RELATIVE_URL__", protocolRelativeUrl)
+                let state = TestHelpers.createTestBrowserWithUrl 400 300 (origin + "/page") html
+                let tab = TestHelpers.getActiveTab state
+                waitForTestReport tab 2304 40)
     )
 
 let private testParserExternalScriptDomOnly () =
@@ -380,15 +560,153 @@ let private testBrowserGlobalDomSurfaceOnly () =
         let html = """<html><head><script id="s1">window.__surfaceCurrent=String(document.currentScript && document.currentScript.id);</script></head><body><div id="player"></div>
         <script>var winHit='no'; window.addEventListener('yt-global-probe',function(ev){winHit=ev.type+':'+String(ev.target===window);}); window.dispatchEvent(new Event('yt-global-probe'));</script>
         <script>
-        window.__surface=String(typeof setTimeout)+'|'+String(typeof clearTimeout)+'|'+String(typeof window.setTimeout)+'|'+String(typeof window.clearTimeout)+'|'+String(typeof window.dispatchEvent)+'|'+String(document.readyState)+'|'+String(document.scripts.length)+'|'+String(document.getElementsByTagName('script').length)+'|'+String(!!document.documentElement)+'|'+String(!!document.head)+'|'+String(!!document.body)+'|'+winHit;
+        var navSurface=[
+          String(navigator.userAgent.indexOf('Mozilla/5.0')===0),
+          String(navigator.userAgent.indexOf('Chrome/')!==-1),
+          String(navigator.appVersion===navigator.userAgent),
+          String(navigator.platform),
+          String(navigator.vendor),
+          String(navigator.language),
+          String(navigator.languages && navigator.languages.join(',')),
+          String(navigator.cookieEnabled),
+          String(navigator.onLine),
+          String(navigator.webdriver),
+          String(navigator.hardwareConcurrency > 0),
+          String(navigator.deviceMemory > 0),
+          String(navigator.maxTouchPoints)
+        ].join('|');
+        window.__surface=String(typeof setTimeout)+'|'+String(typeof clearTimeout)+'|'+String(typeof window.setTimeout)+'|'+String(typeof window.clearTimeout)+'|'+String(typeof window.dispatchEvent)+'|'+String(document.readyState)+'|'+String(document.scripts.length)+'|'+String(document.getElementsByTagName('script').length)+'|'+String(!!document.documentElement)+'|'+String(!!document.head)+'|'+String(!!document.body)+'|'+winHit+'|'+navSurface;
         var value = window.__surfaceCurrent + '|' + window.__surface;
-        var expected = 's1|function|function|function|function|function|loading|3|3|true|true|true|yt-global-probe:true';
+        var expected = 's1|function|function|function|function|function|loading|3|3|true|true|true|yt-global-probe:true|true|true|true|Linux x86_64|Google Inc.|en-US|en-US,en|true|true|false|true|true|0';
         __browserTestReport(1223, value === expected, 'expected ' + expected + ', got ' + value);
         </script>
         </body></html>"""
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html
         let tab = TestHelpers.getActiveTab state
         waitForTestReport tab 1223 80
+    )
+
+let private testNetworkBrowserHeadersOnly () =
+    test "Network fetch sends coherent browser headers" (fun () ->
+        withOneShotHttpTextCapture "text/plain" "ok" (fun origin requestText ->
+            Browser.NetworkService.resetHttpClient()
+            let body = Browser.NetworkService.fetchString (origin + "/headers")
+            let request = requestText.Value
+            let hasUa =
+                request.IndexOf("User-Agent:", System.StringComparison.OrdinalIgnoreCase) >= 0
+                && request.Contains("Mozilla/5.0")
+                && request.Contains("Chrome/124.0.0.0")
+                && request.Contains("Safari/537.36")
+            let hasAcceptLanguage =
+                request.IndexOf("Accept-Language: en-US,en;q=0.9", System.StringComparison.OrdinalIgnoreCase) >= 0
+            let passed = body = "ok" && hasUa && hasAcceptLanguage
+            passed, sprintf "body=%s ua=%b acceptLanguage=%b request=%s" body hasUa hasAcceptLanguage (request.Replace("\r\n", "|"))
+        )
+    )
+
+let private testCacheStorageSurfaceOnly () =
+    test "DOM bridge CacheStorage surface works" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        (function() {
+          var log = [];
+          var step = 'surface';
+          function push(value) { log.push(value); }
+          function report() {
+            var value = log.join('|');
+            var expected = 'surface:function|function|function|function|function|initial-keys:0|missing-delete:false|miss|cache:function|function|function|function|function|function|function|same:true|add|addAll|match|matchAll:1:true|keys:1:/asset.js|storage-match|has:true|del-entry:true|entry-miss|del-cache:true|has-after:false|keys-after:0';
+            __browserTestReport(1226, value === expected, 'expected ' + expected + ', got ' + value);
+          }
+          try {
+            if (!('caches' in window)) {
+              __browserTestReport(1226, false, 'caches missing');
+              return;
+            }
+            push('surface:' + typeof caches.match + '|' + typeof caches.open + '|' + typeof caches.delete + '|' + typeof caches.has + '|' + typeof caches.keys);
+            var cacheRef;
+            var responseRef = { kind: 'cached-response' };
+            caches.keys().then(function(keys) {
+              step = 'missing-delete';
+              push('initial-keys:' + keys.length);
+              return caches.delete('missing-cache');
+            }).then(function(deleted) {
+              step = 'storage-miss';
+              push('missing-delete:' + deleted);
+              return caches.match('/app_shell_home', { cacheName: 'yt-appshell-assets' });
+            }).then(function(value) {
+              step = 'open';
+              push(value === undefined ? 'miss' : 'unexpected-hit');
+              return caches.open('yt-appshell-assets');
+            }).then(function(cache) {
+              step = 'same-open';
+              cacheRef = cache;
+              push('cache:' + typeof cache.match + '|' + typeof cache.matchAll + '|' + typeof cache.put + '|' + typeof cache.delete + '|' + typeof cache.keys + '|' + typeof cache.add + '|' + typeof cache.addAll);
+              return caches.open('yt-appshell-assets');
+            }).then(function(cache) {
+              step = 'add';
+              push('same:' + (cache === cacheRef));
+              return cacheRef.add('/ignored');
+            }).then(function() {
+              step = 'addAll';
+              push('add');
+              return cacheRef.addAll(['/ignored-a', '/ignored-b']);
+            }).then(function() {
+              step = 'put';
+              push('addAll');
+              return cacheRef.put('/asset.js', responseRef);
+            }).then(function() {
+              step = 'match';
+              return cacheRef.match('/asset.js');
+            }).then(function(value) {
+              step = 'matchAll';
+              push(value === responseRef ? 'match' : 'bad-match');
+              return cacheRef.matchAll('/asset.js');
+            }).then(function(values) {
+              step = 'keys';
+              push('matchAll:' + values.length + ':' + (values[0] === responseRef));
+              return cacheRef.keys();
+            }).then(function(keys) {
+              step = 'storage-match';
+              push('keys:' + keys.length + ':' + keys[0]);
+              return caches.match('/asset.js', { cacheName: 'yt-appshell-assets' });
+            }).then(function(value) {
+              step = 'has';
+              push(value === responseRef ? 'storage-match' : 'bad-storage-match');
+              return caches.has('yt-appshell-assets');
+            }).then(function(hasCache) {
+              step = 'delete-entry';
+              push('has:' + hasCache);
+              return cacheRef.delete('/asset.js');
+            }).then(function(deleted) {
+              step = 'entry-miss';
+              push('del-entry:' + deleted);
+              return cacheRef.match('/asset.js');
+            }).then(function(value) {
+              step = 'delete-cache';
+              push(value === undefined ? 'entry-miss' : 'entry-hit');
+              return caches.delete('yt-appshell-assets');
+            }).then(function(deleted) {
+              step = 'has-after';
+              push('del-cache:' + deleted);
+              return caches.has('yt-appshell-assets');
+            }).then(function(hasCache) {
+              step = 'keys-after';
+              push('has-after:' + hasCache);
+              return caches.keys();
+            }).then(function(keys) {
+              push('keys-after:' + keys.length);
+              report();
+            }).catch(function(e) {
+              __browserTestReport(1226, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message) + ' log=' + log.join('|'));
+            });
+          } catch (e) {
+            __browserTestReport(1226, false, 'setup error=' + (e && e.name) + ':' + (e && e.message) + ' log=' + log.join('|'));
+          }
+        })();
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/cache-storage" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1226 120
     )
 
 let private testCurrentScriptIdentityProbeOnly () =
@@ -555,6 +873,42 @@ let private testTimerCancellationIntervalAndHostWakeOnly () =
                 timerRootsAfterSchedule timerRootsAfterReport
     )
 
+let private testLifecycleZeroDelayTimerBudgetOnly () =
+    test "Lifecycle zero-delay recurring timers do not monopolize event-loop tick" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        window.__ytLoopIntervalTicks = 0;
+        window.__ytLoopTimeoutTicks = 0;
+        window.addEventListener('load', function() {
+            setInterval(function() {
+                window.__ytLoopIntervalTicks = window.__ytLoopIntervalTicks + 1;
+            }, 0);
+            function reschedule() {
+                window.__ytLoopTimeoutTicks = window.__ytLoopTimeoutTicks + 1;
+                setTimeout(reschedule, 0);
+            }
+            setTimeout(reschedule, 0);
+            setTimeout(function() {
+                var value = window.__ytLoopIntervalTicks + '|' + window.__ytLoopTimeoutTicks + '|' + document.readyState;
+                var passed = window.__ytLoopIntervalTicks > 0 &&
+                    window.__ytLoopTimeoutTicks > 0 &&
+                    document.readyState === 'complete';
+                __browserTestReport(1224, passed, 'value=' + value);
+            }, 0);
+        });
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/lifecycle-zero-delay" html
+        let tab = TestHelpers.getActiveTab state
+        let reportPassed, reportText, timerEntries =
+            try
+                let passed, text = waitForTestReport tab 1224 20
+                passed, text, App.BrowserDomBridge.timerEntryCount()
+            finally
+                App.BrowserDomBridge.resetTimers()
+        reportPassed && timerEntries > 0,
+            sprintf "%s timerEntries=%d" reportText timerEntries
+    )
+
 let private testTimerAndMicrotaskGlobalSurfaceOnly () =
     test "Timer and microtask globals are coherent on window/globalThis" (fun () ->
         resetBrowserTestReports()
@@ -636,6 +990,72 @@ let private testParserPromiseCallbackAppendsDomOnly () =
         let child = tab.DomRoot |> Option.bind (findTextById "promise-player-child") |> Option.defaultValue "missing"
         reportPassed && child = "promise", sprintf "%s domChild=%s" reportText child
     )
+
+let private testYoutubeAtResolverLargePayloadOnly () =
+    withFullQuoteLangDom (fun () ->
+        test "YouTube ytAtN resolver keeps globals and appends DOM" (fun () ->
+            resetBrowserTestReports()
+            let payload = System.String('x', 39999)
+            let expected = "function|function|function|function|true|true|true|true|39999|token|loading"
+            let html = sprintf """<html><body><script>
+        try {
+        window.ytAtP = new Promise(function(resolve) { window.ytAtN = resolve; });
+        window.ytAtP.then(function(value) {
+          try {
+            var actual = [
+              typeof String,
+              typeof Object,
+              typeof Array,
+              typeof Function,
+              String(String === window.String),
+              String(Object === window.Object),
+              String(Array === window.Array),
+              String(Function === window.Function),
+              String(value && value.R && value.R.length),
+              String(value && value.T),
+              document.readyState
+            ].join('|');
+            var expected = '%s';
+            var marker = document.createElement('div');
+            marker.id = 'ytatn-marker';
+            marker.textContent = actual;
+            document.body.appendChild(marker);
+            __browserTestReport(1225, actual === expected, 'expected ' + expected + ', got ' + actual);
+          } catch (inner) {
+            __browserTestReport(1225, false, 'then error=' + (inner && inner.name) + ':' + (inner && inner.message));
+          }
+        });
+        } catch (e) {
+          __browserTestReport(1225, false, 'setup error=' + (e && e.name) + ':' + (e && e.message));
+        }
+        </script><script>
+        try {
+          if (window.ytAtN) {
+            window.ytAtN({ R: '%s', T: 'token' });
+          } else {
+            __browserTestReport(1225, false, 'missing resolver');
+          }
+        } catch (e) {
+          __browserTestReport(1225, false, 'resolve error=' + (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>""" expected payload
+            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/watch?v=ytatn-regression" html
+            let tab = TestHelpers.getActiveTab state
+            let reportPassed, reportText = waitForTestReport tab 1225 80
+            let rec findTextById id (node: Browser.MutableDom.DomNode) =
+                match node.kind with
+                | Browser.MutableDom.ElementNode(_, attrs, _, _) when attrs.TryFind "id" = Some id ->
+                    node.children
+                    |> List.choose (fun child ->
+                        match child.kind with
+                        | Browser.MutableDom.TextNode text -> Some text
+                        | _ -> None)
+                    |> String.concat ""
+                    |> Some
+                | _ -> node.children |> List.tryPick (findTextById id)
+            let marker = tab.DomRoot |> Option.bind (findTextById "ytatn-marker") |> Option.defaultValue "missing"
+            reportPassed && marker = expected, sprintf "%s marker=%s" reportText marker
+        ))
 
 let private testModernDomCoreQuoteLangOnly () =
     test "QuoteLang DOM core uses primitive host boundary" (fun () ->
@@ -731,6 +1151,22 @@ let private testModernDomMutationBufferChainPayloadsOnly () =
                 staleInner.setAttribute('data-stale-write', 'should-not-land');
                 staleInner.textContent = 'stale';
                 htmlTarget.insertAdjacentHTML('beforeend', '<em id="chain-adj">adj</em>');
+
+                var malformedTarget = document.createElement('div');
+                malformedTarget.id = 'chain-malformed';
+                root.appendChild(malformedTarget);
+                malformedTarget.innerHTML = '<span id="chain-mal-before">Before</span><div /`bad></div><em id="chain-mal-after">After</em>';
+                if (!document.getElementById('chain-mal-before') || !document.getElementById('chain-mal-after')) throw new Error('malformed innerHTML recovery');
+                malformedTarget.insertAdjacentHTML('beforeend', '<strong id="chain-mal-insert-before">A</strong><section /`bad></section><i id="chain-mal-insert-after">B</i>');
+                if (!document.getElementById('chain-mal-insert-before') || !document.getElementById('chain-mal-insert-after')) throw new Error('malformed insertAdjacentHTML recovery');
+
+                var tpl = document.createElement('template');
+                tpl.innerHTML = '<span id="tpl-source" class="tpl">Template</span><em class="tpl">Two</em>';
+                if (!tpl.content || tpl.content !== tpl.content || tpl.content.nodeType !== Node.DOCUMENT_FRAGMENT_NODE) throw new Error('template content');
+                if (tpl.children.length !== 0 || tpl.content.children.length !== 2 || tpl.innerHTML.indexOf('tpl-source') < 0) throw new Error('template innerHTML');
+                var tplClone = document.importNode(tpl.content, true);
+                tplClone.firstChild.id = 'tpl-clone';
+                root.appendChild(tplClone);
             """
         finally
             System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", prevStrict)
@@ -747,8 +1183,8 @@ let private testModernDomMutationBufferChainPayloadsOnly () =
 
         let expectedLen = 40001
         let expectedUtf8Bytes = 80001
-        match findById "chain-attr" mutableRoot, findById "chain-text" mutableRoot, findById "chain-inner" mutableRoot, findById "chain-adj" mutableRoot with
-        | Some attrTarget, Some textTarget, Some innerNode, Some adjNode ->
+        match findById "chain-attr" mutableRoot, findById "chain-text" mutableRoot, findById "chain-inner" mutableRoot, findById "chain-adj" mutableRoot, findById "chain-mal-after" mutableRoot, findById "chain-mal-insert-after" mutableRoot, findById "tpl-clone" mutableRoot with
+        | Some attrTarget, Some textTarget, Some innerNode, Some adjNode, Some malformedAfter, Some malformedInsertAfter, Some templateNode ->
             let dataLarge = attr "data-large" attrTarget |> Option.defaultValue ""
             let removed = attr "data-remove" attrTarget
             let className = attr "class" attrTarget |> Option.defaultValue ""
@@ -759,6 +1195,9 @@ let private testModernDomMutationBufferChainPayloadsOnly () =
             let text = Browser.MutableDomService.getTextContent textTarget
             let innerText = Browser.MutableDomService.getTextContent innerNode
             let adjText = Browser.MutableDomService.getTextContent adjNode
+            let malformedText = Browser.MutableDomService.getTextContent malformedAfter
+            let malformedInsertText = Browser.MutableDomService.getTextContent malformedInsertAfter
+            let templateText = Browser.MutableDomService.getTextContent templateNode
             let dataLargeUtf8Bytes = System.Text.Encoding.UTF8.GetByteCount(dataLarge)
             let textUtf8Bytes = System.Text.Encoding.UTF8.GetByteCount(text)
             let ok =
@@ -777,11 +1216,14 @@ let private testModernDomMutationBufferChainPayloadsOnly () =
                 && freshWrapper = "true"
                 && staleWrite.IsNone
                 && adjText = "adj"
+                && malformedText = "After"
+                && malformedInsertText = "B"
+                && templateText = "Template"
             ok,
-                sprintf "attrLen=%d attrBytes=%d textLen=%d textBytes=%d class=%s toggle=%s style=%s removed=%A inner=%s fresh=%s stale=%A adj=%s"
-                    dataLarge.Length dataLargeUtf8Bytes text.Length textUtf8Bytes className toggle style removed innerText freshWrapper staleWrite adjText
-        | attrNode, textNode, innerNode, adjNode ->
-            false, sprintf "missing nodes attr=%b text=%b inner=%b adj=%b" attrNode.IsSome textNode.IsSome innerNode.IsSome adjNode.IsSome)
+                sprintf "attrLen=%d attrBytes=%d textLen=%d textBytes=%d class=%s toggle=%s style=%s removed=%A inner=%s fresh=%s stale=%A adj=%s malformed=%s malformedInsert=%s template=%s"
+                    dataLarge.Length dataLargeUtf8Bytes text.Length textUtf8Bytes className toggle style removed innerText freshWrapper staleWrite adjText malformedText malformedInsertText templateText
+        | attrNode, textNode, innerNode, adjNode, malformedAfter, malformedInsertAfter, templateNode ->
+            false, sprintf "missing nodes attr=%b text=%b inner=%b adj=%b malformedAfter=%b malformedInsertAfter=%b template=%b" attrNode.IsSome textNode.IsSome innerNode.IsSome adjNode.IsSome malformedAfter.IsSome malformedInsertAfter.IsSome templateNode.IsSome)
 
 let private testModernDomSyncTextBufferChainsOnly () =
     test "QuoteLang DOM sync text inputs use buffer chains" (fun () ->
@@ -924,6 +1366,63 @@ try {
             let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/ql-dom-full" html
             let tab = TestHelpers.getActiveTab state
             waitForTestReport tab 2304 40))
+
+let private testQuoteLangDomDocumentRootsRefreshOnly () =
+    test "QuoteLang DOM document roots refresh for each page" (fun () ->
+        withFullQuoteLangDom (fun () ->
+            let rec findByTag tag (node: Browser.MutableDom.DomNode) =
+                match node.kind with
+                | Browser.MutableDom.ElementNode(name, _, _, _) when name.Equals(tag, System.StringComparison.OrdinalIgnoreCase) ->
+                    Some node
+                | _ ->
+                    node.children |> List.tryPick (findByTag tag)
+
+            let rec findById id (node: Browser.MutableDom.DomNode) =
+                match node.kind with
+                | Browser.MutableDom.ElementNode(_, attrs, _, _) when attrs.TryFind "id" = Some id -> Some node
+                | _ -> node.children |> List.tryPick (findById id)
+
+            let attr name (node: Browser.MutableDom.DomNode) =
+                match node.kind with
+                | Browser.MutableDom.ElementNode(_, attrs, _, _) -> attrs.TryFind name
+                | _ -> None
+
+            let runPage reportId url bodyId marker =
+                resetBrowserTestReports()
+                let html = $"""<html><body id="{bodyId}"><script>
+try {{
+  var sameBody = document.body === document.body;
+  var sameRoot = document.documentElement === document.documentElement;
+  document.body.setAttribute('data-page', '{marker}');
+  document.documentElement.setAttribute('data-root-page', '{marker}');
+  var child = document.createElement('div');
+  child.id = 'root-getter-child-{marker}';
+  document.body.appendChild(child);
+  var value = [
+    String(sameBody),
+    String(sameRoot),
+    document.body && document.body.id,
+    String(!!document.getElementById('root-getter-child-{marker}'))
+  ].join('|');
+  var expected = 'true|true|{bodyId}|true';
+  __browserTestReport({reportId}, value === expected, 'expected ' + expected + ', got ' + value);
+}} catch (e) {{
+  __browserTestReport({reportId}, false, 'error=' + (e && e.name) + ':' + (e && e.message));
+}}
+</script></body></html>"""
+                let state = TestHelpers.createTestBrowserWithUrl 400 300 url html
+                let tab = TestHelpers.getActiveTab state
+                let reportPassed, reportText = waitForTestReport tab reportId 40
+                let root = tab.DomRoot
+                let bodyPage = root |> Option.bind (findByTag "body") |> Option.bind (attr "data-page")
+                let rootPage = root |> Option.bind (findByTag "html") |> Option.bind (attr "data-root-page")
+                let child = root |> Option.bind (findById ("root-getter-child-" + marker)) |> Option.isSome
+                reportPassed && bodyPage = Some marker && rootPage = Some marker && child,
+                sprintf "report=%s body=%A root=%A child=%b" reportText bodyPage rootPage child
+
+            let firstOk, firstMsg = runPage 2310 "https://example.test/root-one" "first-body" "one"
+            let secondOk, secondMsg = runPage 2311 "https://example.test/root-two" "second-body" "two"
+            firstOk && secondOk, sprintf "first=(%s) second=(%s)" firstMsg secondMsg))
 
 let private testQuoteLangDomFullBrowserLifecycleOnly () =
     test "QuoteLang DOM full-browser lifecycle runs on QuoteLang EventTarget" (fun () ->
@@ -1077,8 +1576,17 @@ try {
     diag('document.anchors.length', function() { return String(document.anchors.length); }),
     diag('document.scrollingElement', function() { return String(document.scrollingElement === document.documentElement); }),
     diag('navigator.userAgent', function() { return navigator.userAgent; }),
+    diag('navigator.appVersion', function() { return String(navigator.appVersion === navigator.userAgent); }),
+    diag('navigator.platform', function() { return navigator.platform; }),
+    diag('navigator.vendor', function() { return navigator.vendor; }),
     diag('navigator.language', function() { return navigator.language; }),
     diag('navigator.languages', function() { return navigator.languages.join(','); }),
+    diag('navigator.cookieEnabled', function() { return String(navigator.cookieEnabled); }),
+    diag('navigator.onLine', function() { return String(navigator.onLine); }),
+    diag('navigator.webdriver', function() { return String(navigator.webdriver); }),
+    diag('navigator.hardwareConcurrency', function() { return String(navigator.hardwareConcurrency > 0); }),
+    diag('navigator.deviceMemory', function() { return String(navigator.deviceMemory > 0); }),
+    diag('navigator.maxTouchPoints', function() { return String(navigator.maxTouchPoints); }),
     diag('screen.size', function() { return String(screen.width) + 'x' + String(screen.height); }),
     diag('inner-size', function() { return String(innerWidth) + 'x' + String(innerHeight); }),
     diag('scroll-functions', function() { return typeof scrollTo + ':' + typeof scrollBy + ':' + typeof scroll; }),
@@ -1128,9 +1636,18 @@ try {
     '1',
     '1',
     'true',
-    'BrowserBridge/0.1',
+    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+    'true',
+    'Linux x86_64',
+    'Google Inc.',
     'en-US',
     'en-US,en',
+    'true',
+    'true',
+    'false',
+    'true',
+    'true',
+    '0',
     '1280x800',
     '400x238',
     'function:function:function',
@@ -1206,6 +1723,89 @@ let private testLiveEventListenerAfterGcOnly () =
         waitForTestReport tab 1203 40
     )
 
+let private testDomWrapperAfterGcRelocationOnly () =
+    test "Cached DOM wrappers survive minor GC relocation" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        (function() {
+          var step = 'start';
+          try {
+            function forceMinor() {
+              if (typeof __forceMinorGC === 'function') {
+                __forceMinorGC();
+              }
+            }
+            function assertWrapper(label, cached, fresh) {
+              if (cached !== fresh) {
+                throw new Error(label + ':identity');
+              }
+              if (typeof cached.setAttribute !== 'function') {
+                throw new Error(label + ':setAttribute=' + typeof cached.setAttribute);
+              }
+              if (typeof cached.getAttribute !== 'function') {
+                throw new Error(label + ':getAttribute=' + typeof cached.getAttribute);
+              }
+            }
+
+            step = 'cache';
+            var body = document.body;
+            var child = document.createElement('div');
+            child.id = 'gc-child';
+            body.appendChild(child);
+            assertWrapper('initial-body', body, document.body);
+            assertWrapper('initial-child', child, document.getElementById('gc-child'));
+            body.setAttribute('data-before-gc', 'ok');
+            child.setAttribute('data-before-gc', 'ok');
+
+            step = 'gc1';
+            forceMinor();
+            assertWrapper('after-gc1-body', body, document.body);
+            assertWrapper('after-gc1-child', child, document.getElementById('gc-child'));
+
+            step = 'gc2';
+            forceMinor();
+            assertWrapper('after-gc2-body', body, document.body);
+            assertWrapper('after-gc2-child', child, document.getElementById('gc-child'));
+
+            step = 'churn';
+            var churn = [];
+            for (var i = 0; i < 4096; i = i + 1) {
+              churn[i] = { v: i };
+            }
+
+            step = 'gc3';
+            forceMinor();
+            assertWrapper('after-churn-body', body, document.body);
+            assertWrapper('after-churn-child', child, document.getElementById('gc-child'));
+
+            step = 'mutate';
+            body.setAttribute('data-after-gc', 'ok');
+            child.setAttribute('data-after-gc', 'ok');
+            var freshBody = document.body;
+            var freshChild = document.getElementById('gc-child');
+            var value = [
+              String(body === freshBody),
+              String(child === freshChild),
+              typeof body.setAttribute,
+              typeof child.setAttribute,
+              body.getAttribute('data-before-gc'),
+              freshBody.getAttribute('data-after-gc'),
+              child.getAttribute('data-before-gc'),
+              freshChild.getAttribute('data-after-gc'),
+              String(churn.length)
+            ].join('|');
+            var expected = 'true|true|function|function|ok|ok|ok|ok|4096';
+            __browserTestReport(1227, value === expected, 'expected ' + expected + ', got ' + value);
+          } catch (e) {
+            __browserTestReport(1227, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
+          }
+        })();
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/dom-wrapper-gc" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1227 40
+    )
+
 let private testMediaElementBootstrapSurfaceOnly () =
     test "Media element bootstrap DOM surface works" (fun () ->
         resetBrowserTestReports()
@@ -1229,6 +1829,12 @@ let private testMediaElementBootstrapSurfaceOnly () =
         out.push(String(!!video.play() && typeof video.play().then === 'function'));
         out.push(video.canPlayType('video/mp4; codecs="avc1.42001E"'));
         out.push(String(typeof MediaSource === 'function' && MediaSource.isTypeSupported('video/mp4; codecs="avc1.42001E"')));
+        var audio = new Audio('https://cdn.example.test/silence.mp3');
+        out.push(String(typeof Audio === 'function'));
+        out.push(String(audio instanceof HTMLAudioElement));
+        out.push(String(audio instanceof HTMLMediaElement));
+        out.push(String(String(audio.src).indexOf('silence.mp3') >= 0));
+        out.push(audio.canPlayType('audio/mp4'));
         out.push(root.dataset.version);
         out.push(root.getAttribute('data-version'));
         out.push(typeof video.getBoundingClientRect);
@@ -1236,7 +1842,7 @@ let private testMediaElementBootstrapSurfaceOnly () =
         root.appendChild(container);
         player.appendChild(root);
         var value = out.join('|');
-        var expected = 'true|true|function|true|maybe|true|player-test|player-test|function';
+        var expected = 'true|true|function|true|maybe|true|true|true|true|true|maybe|player-test|player-test|function';
         __browserTestReport(1214, value === expected, 'expected ' + expected + ', got ' + value);
         </script></body></html>"""
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html
@@ -1392,6 +1998,129 @@ let private testVisibilityIntersectionRafOnly () =
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/viewport" html
         let tab = TestHelpers.getActiveTab state
         waitForTestReport tab 1205 80
+    )
+
+let private testIntersectionObserverNativeSurfaceOnly () =
+    test "IntersectionObserver native surface prevents polyfill replacement" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><div id="target" style="width:12px;height:7px"></div><script>
+        try {
+          var before = window.IntersectionObserver;
+          var guard = String("IntersectionObserver" in window) + ':' +
+            String("IntersectionObserverEntry" in window) + ':' +
+            String("intersectionRatio" in IntersectionObserverEntry.prototype) + ':' +
+            String("isIntersecting" in IntersectionObserverEntry.prototype);
+          if ("IntersectionObserver" in window &&
+              "IntersectionObserverEntry" in window &&
+              "intersectionRatio" in window.IntersectionObserverEntry.prototype) {
+            if (!("isIntersecting" in window.IntersectionObserverEntry.prototype)) {
+              Object.defineProperty(window.IntersectionObserverEntry.prototype, "isIntersecting", {
+                get: function() { return this.intersectionRatio > 0; }
+              });
+            }
+          } else {
+            window.IntersectionObserver = function ReplacedIntersectionObserver() {};
+          }
+          var target = document.getElementById('target');
+          var callbackValue = 'missing';
+          var observer = new IntersectionObserver(function(entries, obs) {
+            var entry = entries[0];
+            callbackValue = [
+              entries.length,
+              String(obs === observer),
+              String(entry instanceof IntersectionObserverEntry),
+              String(entry.target === target),
+              String(entry.isIntersecting),
+              String(entry.intersectionRatio),
+              String(typeof entry.boundingClientRect.width),
+              String(typeof entry.time)
+            ].join(':');
+          }, { threshold: [].concat([0, 0.5, 1]), root: document.body, rootMargin: '2px' });
+          observer.observe(target);
+          var value = [
+            guard,
+            String(window.IntersectionObserver === before),
+            String(observer.root === document.body),
+            observer.rootMargin,
+            observer.thresholds.length,
+            String(observer.thresholds[1]),
+            callbackValue
+          ].join('|');
+          var expected = 'true:true:true:true|true|true|2px|3|0.5|1:true:true:true:true:1:number:number';
+          __browserTestReport(1218, value === expected, 'expected ' + expected + ', got ' + value);
+        } catch (e) {
+          __browserTestReport(1218, false, 'error=' + (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/intersection-observer-native" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1218 80
+    )
+
+let private testWebAnimationsNativeSurfaceOnly () =
+    test "Web Animations native surface prevents polyfill replacement" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><div id="target"></div><script>
+        try {
+          var before = Element.prototype.animate;
+          var target = document.getElementById('target');
+          var anim = document.documentElement.animate([], 0);
+          var required = 'play currentTime pause reverse playbackRate cancel finish startTime playState'.split(' ');
+          var missing = [];
+          required.forEach(function(name) {
+            if (anim[name] === void 0) missing.push(name);
+          });
+          var effect = anim.effect;
+          var timing = effect.getComputedTiming();
+          var timeline = document.timeline;
+          anim.pause();
+          var paused = anim.playState;
+          anim.play();
+          anim.updatePlaybackRate(2);
+          anim.finish();
+          var constructed = new Animation(effect, timeline);
+          var effectNames = Object.getOwnPropertyNames(effect);
+          var internalNames = [];
+          for (var i = 0; i < effectNames.length; i = i + 1) {
+            if (effectNames[i] === '__qlTiming' || effectNames[i] === '__qlKeyframes') internalNames.push(effectNames[i]);
+          }
+          effect.__qlTiming = { duration: 999 };
+          effect.__qlKeyframes = 'bad';
+          var spoofDuration = effect.getTiming().duration;
+          effect.updateTiming({ duration: 33 });
+          var updatedDuration = effect.getTiming().duration;
+          var value = [
+            String(!!document.documentElement.animate),
+            missing.join(',') || 'none',
+            String(Element.prototype.animate === before),
+            String(anim instanceof Animation),
+            String(effect instanceof KeyframeEffect) + ':' +
+              String(effect.target === document.documentElement) + ':' +
+              String(typeof effect.getTiming === 'function') + ':' +
+              String(typeof effect.getComputedTiming === 'function') + ':' +
+              String(typeof timing.duration !== 'undefined'),
+            String(timeline instanceof AnimationTimeline) + ':' +
+              String(typeof timeline.currentTime) + ':' +
+              String(Array.isArray(timeline.getAnimations())) + ':' +
+              String(Array.isArray(target.getAnimations())),
+            paused + ':' + anim.playState + ':' + String(anim.playbackRate),
+            String(!!anim.ready && typeof anim.ready.then === 'function') + ':' +
+              String(!!anim.finished && typeof anim.finished.then === 'function'),
+            String(constructed instanceof Animation) + ':' +
+              String(constructed.timeline === timeline) + ':' +
+              String(constructed.effect === effect),
+            internalNames.join(',') || 'none',
+            String(spoofDuration) + ':' + String(updatedDuration) + ':' + String(effect.__qlTiming.duration) + ':' + String(effect.__qlKeyframes)
+          ].join('|');
+          var expected = 'true|none|true|true|true:true:true:true:true|true:number:true:true|paused:finished:2|true:true|true:true:true|none|0:33:999:bad';
+          __browserTestReport(1219, value === expected, 'expected ' + expected + ', got ' + value);
+        } catch (e) {
+          __browserTestReport(1219, false, 'error=' + (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/web-animations-native" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1219 80
     )
 
 let private testYoutubeCallbackVisualBatteryOnly () =
@@ -1741,6 +2470,8 @@ let private testResponseConsumptionAndCloneSurface () =
         try {
         var responseStep = 'construct-direct';
         var direct = new Response('{"ok":true,"value":9}', { status: 201, statusText: 'Created', url: 'https://example.test/data', headers: { 'Content-Type': 'application/json' } });
+        var responseInternal = typeof direct.__responseBody;
+        direct.__responseBody = 'spoofed';
         responseStep = 'clone';
         var cloned = direct.clone();
         responseStep = 'sync';
@@ -1757,8 +2488,9 @@ let private testResponseConsumptionAndCloneSurface () =
             jsonValue === 'true:9' &&
             cloneUsed === 'true' &&
             arrayBufferValue === '2' &&
-            blobValue === 'text/custom:9';
-          __browserTestReport(1101, passed, 'sync=' + sync + ' text=' + textValue + ' after=' + afterText + ' json=' + jsonValue + ' clone=' + cloneUsed + ' ab=' + arrayBufferValue + ' blob=' + blobValue);
+            blobValue === 'text/custom:9:undefined:blob-body' &&
+            responseInternal === 'undefined';
+          __browserTestReport(1101, passed, 'sync=' + sync + ' text=' + textValue + ' after=' + afterText + ' json=' + jsonValue + ' clone=' + cloneUsed + ' ab=' + arrayBufferValue + ' blob=' + blobValue + ' internal=' + responseInternal);
         }
         responseStep = 'text';
         direct.text().then(function(text) {
@@ -1779,8 +2511,12 @@ let private testResponseConsumptionAndCloneSurface () =
         });
         responseStep = 'blob';
         new Response('blob-body', { headers: { 'Content-Type': 'text/custom' } }).blob().then(function(blob) {
-          blobValue = blob.type + ':' + blob.size;
-          finishOne();
+          var blobInternal = typeof blob.__text;
+          blob.__text = 'spoofed';
+          blob.text().then(function(text) {
+            blobValue = blob.type + ':' + blob.size + ':' + blobInternal + ':' + text;
+            finishOne();
+          });
         });
         } catch (e) {
           __browserTestReport(1101, false, 'step=' + responseStep + ' error=' + (e && e.name) + ':' + (e && e.message));
@@ -1800,7 +2536,7 @@ let private testFetchAsyncBodySurface () =
         let html = ("""<html><body><script>
         try {
         var step = 'start';
-        var statusValue = '', textValue = '', bodyUsedValue = '', cloneJsonValue = '', errorValue = 'undefined', missingValue = '';
+        var statusValue = '', textValue = '', bodyUsedValue = '', cloneJsonValue = '', errorValue = 'undefined', missingValue = '', fetchStateVisible = '';
         var left = 3;
         function finishOne() {
           left = left - 1;
@@ -1810,14 +2546,16 @@ let private testFetchAsyncBodySurface () =
             bodyUsedValue === 'true' &&
             cloneJsonValue === 'true:11:true' &&
             errorValue === 'undefined' &&
-            missingValue === 'rejected:0';
-          __browserTestReport(1102, passed, 'step=' + step + ' status=' + statusValue + ' text=' + textValue + ' bodyUsed=' + bodyUsedValue + ' clone=' + cloneJsonValue + ' error=' + errorValue + ' missing=' + missingValue);
+            missingValue === 'rejected:0' &&
+            fetchStateVisible === 'undefined';
+          __browserTestReport(1102, passed, 'step=' + step + ' status=' + statusValue + ' text=' + textValue + ' bodyUsed=' + bodyUsedValue + ' clone=' + cloneJsonValue + ' error=' + errorValue + ' missing=' + missingValue + ' state=' + fetchStateVisible);
         }
         if (typeof Promise !== 'function' || typeof fetch !== 'function' || typeof globalThis.fetch !== 'function') {
           __browserTestReport(1102, false, 'step=' + step + ' Promise=' + typeof Promise + ' fetch=' + typeof fetch + ' globalFetch=' + typeof globalThis.fetch);
           throw new Error('network surface missing');
         }
         step = 'before-fetch';
+        fetchStateVisible = typeof globalThis.__browserFetchState;
         var pendingFetch = fetch('__PAYLOAD_URL__');
         step = 'after-fetch';
         if (!pendingFetch || typeof pendingFetch.then !== 'function') {
@@ -1852,8 +2590,7 @@ let private testFetchAsyncBodySurface () =
         });
         step = 'scheduled';
         } catch (e) {
-          var fetchState = globalThis.__browserFetchState;
-          __browserTestReport(1102, false, 'step=' + step + ' fetch=' + typeof fetch + ' fetchName=' + (fetch && fetch.name) + ' state=' + typeof fetchState + ' stateThen=' + (fetchState ? typeof fetchState.__browserFetchThen : 'missing') + ' pending=' + typeof pendingFetch + ' then=' + (pendingFetch ? typeof pendingFetch.then : 'missing') + ' error=' + (e && e.name) + ':' + (e && e.message));
+          __browserTestReport(1102, false, 'step=' + step + ' fetch=' + typeof fetch + ' fetchName=' + (fetch && fetch.name) + ' state=' + typeof globalThis.__browserFetchState + ' pending=' + typeof pendingFetch + ' then=' + (pendingFetch ? typeof pendingFetch.then : 'missing') + ' error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>""").Replace("__PAYLOAD_URL__", payloadUrl)
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/fetch" html
@@ -1913,6 +2650,10 @@ let private testXhrAsyncSurface () =
         xhrStep = 'before-ctor';
         var xhr = new XMLHttpRequest();
         xhrStep = 'after-ctor';
+        var xhrInternalVisible = typeof xhr.__xhrListeners + ':' + typeof xhr.__xhrHeaders + ':' + typeof xhr.__xhrSeq;
+        xhr.__xhrListeners = { load: [function() { xhrEvents.push('spoof-load'); }] };
+        xhr.__xhrHeaders = {};
+        xhr.__xhrSeq = -99;
         xhr.onreadystatechange = function() { xhrEvents.push('rs' + xhr.readyState + ':' + xhr.status); };
         var xhrResponseText = '', xhrHeader = '', xhrAllHeaders = '', xhrAbortState = '';
         xhr.onload = function() { xhrEvents.push('load:' + xhr.responseText); xhrResponseText = xhr.responseText; };
@@ -1932,8 +2673,10 @@ let private testXhrAsyncSurface () =
             xhrHeader === 'text/html' &&
             xhrAllHeaders.indexOf('content-type') >= 0 &&
             xhrAbortState === '0' &&
+            xhrInternalVisible === 'undefined:undefined:undefined' &&
+            events.indexOf('spoof-load') < 0 &&
             events.indexOf('error') < 0;
-          __browserTestReport(1103, passed, 'step=' + xhrStep + ' events=' + events + ' response=' + xhrResponseText + ' header=' + xhrHeader + ' all=' + xhrAllHeaders + ' abort=' + xhrAbortState);
+          __browserTestReport(1103, passed, 'step=' + xhrStep + ' events=' + events + ' response=' + xhrResponseText + ' header=' + xhrHeader + ' all=' + xhrAllHeaders + ' abort=' + xhrAbortState + ' internal=' + xhrInternalVisible);
         };
         xhr.onerror = function() { xhrEvents.push('error'); };
         xhrStep = 'before-listeners';
@@ -1977,6 +2720,7 @@ let private testNetworkRequestResponseSurfaceOnly () =
         networkStep = 'after-headers';
         var headerAppendType = typeof h.append;
         var headerMapType = typeof h.__headersMap;
+        h.__headersMap = { 'content-type': 'spoofed' };
         h.append('x-test','B');
         h.set('Content-Type','application/json');
         var headerSeen = [];
@@ -2000,10 +2744,11 @@ let private testNetworkRequestResponseSurfaceOnly () =
           reqClone.method,
           reqOverride.method,
           reqOverride.headers.has('x-next'),
-         reqOverride.headers.get('x-next')
+          reqOverride.headers.get('x-next'),
+          headerMapType + ':' + String(Object.prototype.hasOwnProperty.call(h, '__headersMap')) + ':' + h.get('content-type')
         ].join('|');
         networkStep = 'after-constructors';
-        var expected = 'true|application/json|false|x-test=B,content-type=application/json|POST|include|application/json|payload|true|POST|GET|true|C';
+        var expected = 'true|application/json|false|x-test=B,content-type=application/json|POST|include|application/json|payload|true|POST|GET|true|C|undefined:true:application/json';
         __browserTestReport(1104, constructors === expected, 'started=' + networkStarted + ' step=' + networkStep + ' constructors=' + constructors);
         } catch (e) {
           __browserTestReport(1104, false, 'step=' + networkStep + ' ctor=' + typeof Headers + ' proto=' + (Headers ? typeof Headers.prototype : 'missing') + ' protoAppend=' + (Headers && Headers.prototype ? typeof Headers.prototype.append : 'missing') + ' h=' + typeof h + ' append=' + headerAppendType + ' map=' + headerMapType + ' isCtor=' + (h === Headers) + ' error=' + (e && e.name) + ':' + (e && e.message));
@@ -2024,6 +2769,11 @@ let private testWebSocketPrimitiveSurfaceOnly () =
         var constants = supported && WebSocket.CONNECTING === 0 && WebSocket.OPEN === 1 && WebSocket.CLOSING === 2 && WebSocket.CLOSED === 3;
         wsStep = 'construct';
         var ws = new WebSocket('ws://127.0.0.1:9/socket', ['chat']);
+        var wsInternalVisible = typeof ws.__wsId + ':' + typeof ws.__listeners + ':' + typeof WebSocket.__browserWsRegistry + ':' + typeof WebSocket.__browserWsNextId;
+        ws.__wsId = 0;
+        ws.__listeners = {};
+        WebSocket.__browserWsRegistry = {};
+        WebSocket.__browserWsNextId = 0;
         var constructed = ws.url === 'ws://127.0.0.1:9/socket' &&
           ws.readyState === WebSocket.CONNECTING &&
           ws.protocol === '' &&
@@ -2033,8 +2783,8 @@ let private testWebSocketPrimitiveSurfaceOnly () =
         wsStep = 'close';
         ws.close(1000);
         var closedState = ws.readyState === WebSocket.CLOSING || ws.readyState === WebSocket.CLOSED;
-        __browserTestReport(1105, supported && constants && constructed && sendOk && closedState,
-          'step=' + wsStep + ' supported=' + supported + ' constants=' + constants + ' constructed=' + constructed + ' send=' + sendOk + ' state=' + ws.readyState);
+        __browserTestReport(1105, supported && constants && constructed && sendOk && closedState && wsInternalVisible === 'undefined:undefined:undefined:undefined',
+          'step=' + wsStep + ' supported=' + supported + ' constants=' + constants + ' constructed=' + constructed + ' send=' + sendOk + ' state=' + ws.readyState + ' internal=' + wsInternalVisible);
         } catch (e) {
           __browserTestReport(1105, false, 'step=' + wsStep + ' error=' + (e && e.name) + ':' + (e && e.message));
         }
@@ -2824,16 +3574,19 @@ let runAll () =
     testChromeRendersWithContent()
     testViewportHeightRootClipping()
     testStyleBlocksAreFaultIsolated()
+    testWebFontsDoNotBlockDocumentLoad()
     testDocumentQuerySelectorAvailableToScripts()
     testParserExternalScriptDomOnly()
     testParserExternalScriptLoaderCallbackOnly()
     testLiveEventListenerAfterGcOnly()
+    testDomWrapperAfterGcRelocationOnly()
     testParserScriptVarPersistsAcrossScriptsOnly()
     testParserTypeofMissingGlobalContinuesOnly()
     testTimerCallbackAppendsDomOnly()
     testMicrotaskCheckpointOrderingOnly()
     testTimerCancellationIntervalAndHostWakeOnly()
     testTimerAndMicrotaskGlobalSurfaceOnly()
+    testDomInternalSlotsAreHiddenOnly()
 
     printfn ""
     printfn "--- Keyboard Shortcuts ---"
@@ -2921,6 +3674,14 @@ let runChromeRenderSmokeOnly () =
     testStyleBlocksAreFaultIsolated()
     results |> List.forall (fun r -> r.Passed)
 
+let runWebFontAsyncOnly () =
+    results <- []
+    printfn ""
+    printfn "Browser Web Font Async Test"
+    printfn "==========================="
+    testWebFontsDoNotBlockDocumentLoad()
+    results |> List.forall (fun r -> r.Passed)
+
 let runDomBridgeScriptSmokeOnly () =
     results <- []
     printfn ""
@@ -2929,6 +3690,7 @@ let runDomBridgeScriptSmokeOnly () =
     testParserExternalScriptDomOnly()
     testParserExternalScriptLoaderCallbackOnly()
     testDynamicScriptDomOnly()
+    testDynamicProtocolRelativeScriptDomOnly()
     testYoutubeFirstInlineGuardOnly()
     testTimerCallbackAppendsDomOnly()
     testMicrotaskCheckpointOrderingOnly()
@@ -2937,10 +3699,15 @@ let runDomBridgeScriptSmokeOnly () =
     testMediaElementBootstrapSurfaceOnly()
     testPromiseUnhandledRejectionSurfaceOnly()
     testPromiseLateThenParserSurfaceOnly()
+    testYoutubeAtResolverLargePayloadOnly()
     testCreatedElementDomSurfaceOnly()
     testLookupWrapperDomSurfaceOnly()
+    testDomInternalSlotsAreHiddenOnly()
     testBrowserGlobalDomSurfaceOnly()
+    testNetworkBrowserHeadersOnly()
+    testCacheStorageSurfaceOnly()
     testDocumentQuerySelectorAvailableToScripts()
+    testDomWrapperAfterGcRelocationOnly()
     results |> List.forall (fun r -> r.Passed)
 
 let runModernDomCoreOnly () =
@@ -2952,7 +3719,16 @@ let runModernDomCoreOnly () =
     testModernDomMutationBufferChainPayloadsOnly()
     testModernDomSyncTextBufferChainsOnly()
     testQuoteLangDomFullBrowserBootstrapOnly()
+    testQuoteLangDomDocumentRootsRefreshOnly()
     testQuoteLangDomFullBrowserLifecycleOnly()
+    testQuoteLangDomFullBrowserPlatformOnly()
+    results |> List.forall (fun r -> r.Passed)
+
+let runModernDomPlatformOnly () =
+    results <- []
+    printfn ""
+    printfn "Browser DOM QuoteLang Platform Test"
+    printfn "==================================="
     testQuoteLangDomFullBrowserPlatformOnly()
     results |> List.forall (fun r -> r.Passed)
 
@@ -2992,6 +3768,14 @@ let runLiveEventListenerGcOnly () =
     testLiveEventListenerAfterGcOnly()
     results |> List.forall (fun r -> r.Passed)
 
+let runDomWrapperGcOnly () =
+    results <- []
+    printfn ""
+    printfn "Browser DOM Wrapper GC Test"
+    printfn "==========================="
+    testDomWrapperAfterGcRelocationOnly()
+    results |> List.forall (fun r -> r.Passed)
+
 let runMediaElementBootstrapSurfaceOnly () =
     withFullQuoteLangDom (fun () ->
         results <- []
@@ -3012,6 +3796,8 @@ let runYoutubeBootstrapApiSurfaceOnly () =
         testMediaSourceBlobVideoAttachOnly()
         testPostMessageSurfaceOnly()
         testVisibilityIntersectionRafOnly()
+        testIntersectionObserverNativeSurfaceOnly()
+        testWebAnimationsNativeSurfaceOnly()
         testYoutubeCallbackVisualBatteryOnly()
         testYoutubeAsyncOrderingBatteryOnly()
         results |> List.forall (fun r -> r.Passed))
@@ -3023,9 +3809,13 @@ let runYoutubeCallbackSurfaceBatteryOnly () =
         printfn "Browser DOM YouTube Callback Surface Battery"
         printfn "============================================"
         testTimerCallbackAppendsDomOnly()
+        testLifecycleZeroDelayTimerBudgetOnly()
         testParserPromiseCallbackAppendsDomOnly()
+        testYoutubeAtResolverLargePayloadOnly()
         testPostMessageSurfaceOnly()
         testVisibilityIntersectionRafOnly()
+        testIntersectionObserverNativeSurfaceOnly()
+        testWebAnimationsNativeSurfaceOnly()
         testMediaSourceSourceBufferOnly()
         testMediaSourceBlobVideoAttachOnly()
         testYoutubeCallbackVisualBatteryOnly()
@@ -3039,6 +3829,7 @@ let runParserPromiseCallbackAppendsDomOnly () =
         printfn "Browser DOM Parser Promise Callback Test"
         printfn "========================================"
         testParserPromiseCallbackAppendsDomOnly()
+        testYoutubeAtResolverLargePayloadOnly()
         results |> List.forall (fun r -> r.Passed))
 
 let runCallbackSurfaceOnly (name: string) =
@@ -3050,10 +3841,13 @@ let runCallbackSurfaceOnly (name: string) =
         match name with
         | "post-message" -> testPostMessageSurfaceOnly()
         | "visibility-raf-io" -> testVisibilityIntersectionRafOnly()
+        | "intersection-observer" -> testIntersectionObserverNativeSurfaceOnly()
+        | "web-animations" -> testWebAnimationsNativeSurfaceOnly()
         | "mse-sourcebuffer" -> testMediaSourceSourceBufferOnly()
         | "mse-blob-video" -> testMediaSourceBlobVideoAttachOnly()
         | "visual" -> testYoutubeCallbackVisualBatteryOnly()
         | "async-order" -> testYoutubeAsyncOrderingBatteryOnly()
+        | "lifecycle-zero-delay" -> testLifecycleZeroDelayTimerBudgetOnly()
         | _ ->
             results <- { Name = sprintf "unknown callback surface %s" name; Passed = false; Message = "unknown surface" } :: results
         results |> List.forall (fun r -> r.Passed))
@@ -3064,6 +3858,7 @@ let runYoutubeAsyncOrderingBatteryOnly () =
         printfn ""
         printfn "Browser DOM YouTube Async Ordering Test"
         printfn "======================================="
+        testLifecycleZeroDelayTimerBudgetOnly()
         testYoutubeAsyncOrderingBatteryOnly()
         results |> List.forall (fun r -> r.Passed))
 
@@ -3113,6 +3908,7 @@ let runPageLifecycleSurfaceOnly () =
     printfn "Browser DOM Page Lifecycle Test"
     printfn "==============================="
     testPageLifecycleEventsSurfaceOnly()
+    testLifecycleZeroDelayTimerBudgetOnly()
     results |> List.forall (fun r -> r.Passed)
 
 let runLookupWrapperDomSurfaceOnly () =
@@ -3123,12 +3919,21 @@ let runLookupWrapperDomSurfaceOnly () =
     testLookupWrapperDomSurfaceOnly()
     results |> List.forall (fun r -> r.Passed)
 
+let runDomInternalSlotsOnly () =
+    results <- []
+    printfn ""
+    printfn "Browser DOM Internal Slots Test"
+    printfn "==============================="
+    testDomInternalSlotsAreHiddenOnly()
+    results |> List.forall (fun r -> r.Passed)
+
 let runDynamicScriptDomOnly () =
     results <- []
     printfn ""
     printfn "Browser DOM Dynamic Script Test"
     printfn "==============================="
     testDynamicScriptDomOnly()
+    testDynamicProtocolRelativeScriptDomOnly()
     results |> List.forall (fun r -> r.Passed)
 
 let runParserExternalScriptDomOnly () =
@@ -3297,6 +4102,8 @@ let runBrowserGlobalDomSurfaceOnly () =
     printfn "Browser DOM Global Surface Test"
     printfn "==============================="
     testBrowserGlobalDomSurfaceOnly()
+    testNetworkBrowserHeadersOnly()
+    testCacheStorageSurfaceOnly()
     results |> List.forall (fun r -> r.Passed)
 
 let runCurrentScriptIdentityProbeOnly () =
@@ -3330,12 +4137,14 @@ let runDomBridgeSurfaceOnly () =
     testCreatedElementDomSurfaceOnly()
     testLookupWrapperDomSurfaceOnly()
     testBrowserGlobalDomSurfaceOnly()
+    testNetworkBrowserHeadersOnly()
     testTimerCallbackAppendsDomOnly()
     testParserPromiseCallbackAppendsDomOnly()
     testParserScriptVarPersistsAcrossScriptsOnly()
     testParserTypeofMissingGlobalContinuesOnly()
     testHeadCurrentScriptHiddenSlotOnly()
     testMediaElementBootstrapSurfaceOnly()
+    testWebAnimationsNativeSurfaceOnly()
     testMediaSourceSourceBufferOnly()
     testMediaSourceBlobVideoAttachOnly()
     testResponseConsumptionAndCloneSurface()
@@ -3343,6 +4152,7 @@ let runDomBridgeSurfaceOnly () =
     testFetchRequestBodyChainSurface()
     testXhrAsyncSurface()
     testNetworkRequestResponseSurfaceOnly()
+    testCacheStorageSurfaceOnly()
     testWebSocketEchoBufferSurface()
     testPromiseUnhandledRejectionSurfaceOnly()
     testPromiseLateThenParserSurfaceOnly()

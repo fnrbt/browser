@@ -25,7 +25,7 @@ regexes=(
   'Compile\.invokeFnApplyManaged'
   'recordLegacyRawJsValueUse|LegacyRawJsValueCompatibility|RawCallTraceDelegate|getRawCallTraceCallbackPtr'
   'defineMethodValueFromSource|defineMethodPropertyFromSource|compileWithBuiltinAccess|runPageScript|runBridgePrelude'
-  'LegacyManagedRuntime\.(getNamedProperty|getGlobalProperty|setNamedPropertySafe|setGlobalProperty|tryGetHiddenSlot|setHiddenSlot|tryGetGlobal|setGlobal|valueToString|normalizeForwardedHeapValue)'
+  'Managed[A-Za-z0-9_]*Heap[A-Za-z0-9_]*Interop\.(getNamedProperty|getOwnNamedPropertyDirect|getGlobalProperty|setNamedPropertySafe|setGlobalProperty|tryGetHiddenSlot|setHiddenSlot|tryGetGlobal|setGlobal|valueToString|normalizeForwardedHeapValue)'
   'Js\.Value\.Tagged\.JsValue\.FromBits|JsValue\.FromBits'
   'BridgeClass\.createObject'
   'registerDomBuiltin[0-9]?\s+jit\s+"|registerManaged[A-Za-z0-9_]*Builtin[0-9]?\s+jit\s+"'
