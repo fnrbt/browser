@@ -2126,8 +2126,15 @@ let private testWebAnimationsNativeSurfaceOnly () =
           var keyframesCopy = effect.getKeyframes();
           keyframesCopy.push({ opacity: 0.25 });
           var keyframeCopyLen = effect.getKeyframes().length;
-          effect.setKeyframes([{ opacity: 0 }, { opacity: 1 }]);
+          var originalKeyframes = [{ opacity: 0 }, { opacity: 1 }];
+          effect.setKeyframes(originalKeyframes);
+          originalKeyframes.push({ opacity: 2 });
+          originalKeyframes[0].opacity = 7;
           var keyframeSetLen = effect.getKeyframes().length;
+          var returnedKeyframes = effect.getKeyframes();
+          returnedKeyframes.push({ opacity: 3 });
+          returnedKeyframes[0].opacity = 8;
+          var keyframeFirstOpacity = effect.getKeyframes()[0].opacity;
           var effectNames = Object.getOwnPropertyNames(effect);
           var internalNames = [];
           for (var i = 0; i < effectNames.length; i = i + 1) {
@@ -2136,9 +2143,17 @@ let private testWebAnimationsNativeSurfaceOnly () =
           effect.__qlTiming = { duration: 999 };
           effect.__qlKeyframes = 'bad';
           var spoofDuration = effect.getTiming().duration;
+          var timingCopy = effect.getTiming();
+          timingCopy.duration = 777;
+          var timingCopyDuration = effect.getTiming().duration;
           var spoofKeyframesLen = effect.getKeyframes().length;
           effect.updateTiming({ duration: 33 });
           var updatedDuration = effect.getTiming().duration;
+          var timingCopyAfterUpdate = effect.getTiming();
+          timingCopyAfterUpdate.duration = 444;
+          var timingAfterReturnedMutation = effect.getTiming().duration;
+          effect.updateTiming({ delay: 7 });
+          var mergedTiming = String(effect.getTiming().duration) + ':' + String(effect.getTiming().delay);
           var value = [
             String(!!document.documentElement.animate),
             missing.join(',') || 'none',
@@ -2181,10 +2196,12 @@ let private testWebAnimationsNativeSurfaceOnly () =
             timelinePlayCounts,
             afterCancelCounts,
             internalNames.join(',') || 'none',
-            String(spoofDuration) + ':' + String(updatedDuration) + ':' + String(effect.__qlTiming.duration) + ':' + String(effect.__qlKeyframes),
-            keyframeCopyLen + ':' + keyframeSetLen + ':' + spoofKeyframesLen
+            String(spoofDuration) + ':' + String(updatedDuration) + ':' +
+              String(timingCopyDuration) + ':' + String(timingAfterReturnedMutation) + ':' +
+              mergedTiming + ':' + String(effect.__qlTiming.duration) + ':' + String(effect.__qlKeyframes),
+            keyframeCopyLen + ':' + keyframeSetLen + ':' + String(keyframeFirstOpacity) + ':' + spoofKeyframesLen
           ].join('|');
-          var expected = 'true|none|true|true|true:true:true:true:true:true:true:true|true:number:true:function:true:function|function:true:44:function:true:true:true:true:true|1:true:1:true:0|1:true:1|paused:finished:2:0:0:1:1|true:true|true:true:true:0:0:1:true:1:true:1:true:0:0|true:true:true:1:true:1:1:true|0:0:1:1|none|0:33:999:bad|0:2:2';
+          var expected = 'true|none|true|true|true:true:true:true:true:true:true:true|true:number:true:function:true:function|function:true:44:function:true:true:true:true:true|1:true:1:true:0|1:true:1|paused:finished:2:0:0:1:1|true:true|true:true:true:0:0:1:true:1:true:1:true:0:0|true:true:true:1:true:1:1:true|0:0:1:1|none|0:33:0:33:33:7:999:bad|0:2:0:2';
           var delayed = target.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 5 });
           var delayedFinishSeen = 0;
           var delayedFinishPropSeen = 0;
