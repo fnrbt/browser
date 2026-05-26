@@ -779,7 +779,7 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
 
         let queueFontFaceLoads stylesheet =
             let fontFaces = Browser.StyleService.extractFontFaces stylesheet
-            let queued =
+            let candidates =
                 fontFaces
                 |> List.choose (fun ff ->
                     match Browser.StyleService.extractFontUrl ff.Src with
@@ -794,6 +794,15 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                             Some (resolved, ff.Family, ff.Weight, ff.Style = "italic")
                     | None -> None)
                 |> List.distinct
+            let seenFaces = System.Collections.Generic.HashSet<string>(System.StringComparer.OrdinalIgnoreCase)
+            let queued =
+                candidates
+                |> List.choose (fun (resolved, family, weight, italic) ->
+                    let faceKey = sprintf "%s|%d|%b" family weight italic
+                    if seenFaces.Add(faceKey) then
+                        Some (resolved, family, weight, italic)
+                    else
+                        None)
             for (resolved, family, weight, italic) in queued do
                 Threading.Tasks.Task.Run(fun () ->
                     try

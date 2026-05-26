@@ -466,27 +466,36 @@ let private takeDueHostTimerFromJit (preferredKind: int64) : int64 =
                 hostTimerDeadlines
                 |> Seq.choose (fun kv ->
                     let id = kv.Key
-                    if kv.Value > now then
+                    let deadline = kv.Value
+                    if deadline > now then
                         None
                     elif preferred >= 0 &&
                          (match hostTimerKinds.TryGetValue(id) with | true, kind -> kind | false, _ -> 0) <> preferred then
                         None
                     else
-                        Some id)
+                        Some (id, deadline))
                 |> Seq.toArray
             if due.Length = 0 then
                 if envFlag "JS_TRACE_BRIDGE_TIMER" then
                     eprintfn "[bridge-timer] take preferred=%d selected=0 due=0 timers=%d" preferredKind hostTimerDeadlines.Count
                 0L
             else
-                let afterCursor =
+                let earliestDeadline =
                     due
+                    |> Array.map snd
+                    |> Array.min
+                let earliestDue =
+                    due
+                    |> Array.choose (fun (id, deadline) ->
+                        if deadline = earliestDeadline then Some id else None)
+                let afterCursor =
+                    earliestDue
                     |> Array.filter (fun id -> id > hostTimerCursor)
                 let selected =
                     if afterCursor.Length > 0 then
                         afterCursor |> Array.min
                     else
-                        due |> Array.min
+                        earliestDue |> Array.min
                 hostTimerCursor <- selected
                 if envFlag "JS_TRACE_BRIDGE_TIMER" then
                     eprintfn "[bridge-timer] take preferred=%d selected=%d due=%d cursor=%d" preferredKind selected due.Length hostTimerCursor
@@ -3526,25 +3535,39 @@ let applyInlineScripts
                 jsProcessMessagesMs <- jsProcessMessagesMs + processElapsed
                 if traceBrowseTiming then
                     eprintfn "[browse-timing] applyInlineScripts.lifecycle.processMessages count=%d elapsed=%dms" processed processElapsed
+                let lifecycleDrainRoundLimit =
+                    max 0 (int (envInt64 "JS_BRIDGE_LIFECYCLE_DRAIN_ROUNDS" 3L))
+                let lifecycleDrainBudgetMs =
+                    max 0L (envInt64 "JS_BRIDGE_LIFECYCLE_DRAIN_BUDGET_MS" 25L)
+                let lifecycleDrainStart = timestamp()
                 let mutable rounds = 0
                 let mutable keepFiring = true
-                while keepFiring && rounds < 20 do
-                    rounds <- rounds + 1
-                    if traceLifecycle then eprintfn "[bridge-lifecycle] drain round %d start" rounds
-                    if traceLifecycle then eprintfn "[bridge-lifecycle] drain round %d sweep start pending=%s" rounds (pendingWorkSummary())
-                    sweepAsyncToRing() |> ignore
-                    if traceLifecycle then eprintfn "[bridge-lifecycle] drain round %d sweep done pending=%s" rounds (pendingWorkSummary())
-                    if traceLifecycle then eprintfn "[bridge-lifecycle] drain round %d tick start pending=%s" rounds (pendingWorkSummary())
-                    runTick()
-                    if traceLifecycle then eprintfn "[bridge-lifecycle] drain round %d tick done pending=%s" rounds (pendingWorkSummary())
-                    let processStart = timestamp()
-                    let processed = Browser.NativeBridge.processMessages region handles
-                    let processElapsed = elapsedMs processStart
-                    jsProcessMessagesMs <- jsProcessMessagesMs + processElapsed
-                    if traceBrowseTiming then
-                        eprintfn "[browse-timing] applyInlineScripts.lifecycle.round%d.processMessages count=%d elapsed=%dms" rounds processed processElapsed
-                    if not (hasPendingFetches()) && not (hasPendingWebSocketEvents()) && not (hasDueTimers()) then
+                while keepFiring && rounds < lifecycleDrainRoundLimit do
+                    if rounds > 0 && lifecycleDrainBudgetMs > 0L && elapsedMs lifecycleDrainStart >= lifecycleDrainBudgetMs then
+                        if traceLifecycle then
+                            eprintfn
+                                "[bridge-lifecycle] drain stop budget rounds=%d elapsed=%dms pending=%s"
+                                rounds
+                                (elapsedMs lifecycleDrainStart)
+                                (pendingWorkSummary())
                         keepFiring <- false
+                    else
+                        rounds <- rounds + 1
+                        if traceLifecycle then eprintfn "[bridge-lifecycle] drain round %d start" rounds
+                        if traceLifecycle then eprintfn "[bridge-lifecycle] drain round %d sweep start pending=%s" rounds (pendingWorkSummary())
+                        sweepAsyncToRing() |> ignore
+                        if traceLifecycle then eprintfn "[bridge-lifecycle] drain round %d sweep done pending=%s" rounds (pendingWorkSummary())
+                        if traceLifecycle then eprintfn "[bridge-lifecycle] drain round %d tick start pending=%s" rounds (pendingWorkSummary())
+                        runTick()
+                        if traceLifecycle then eprintfn "[bridge-lifecycle] drain round %d tick done pending=%s" rounds (pendingWorkSummary())
+                        let processStart = timestamp()
+                        let processed = Browser.NativeBridge.processMessages region handles
+                        let processElapsed = elapsedMs processStart
+                        jsProcessMessagesMs <- jsProcessMessagesMs + processElapsed
+                        if traceBrowseTiming then
+                            eprintfn "[browse-timing] applyInlineScripts.lifecycle.round%d.processMessages count=%d elapsed=%dms" rounds processed processElapsed
+                        if not (hasPendingFetches()) && not (hasPendingWebSocketEvents()) && not (hasDueTimers()) then
+                            keepFiring <- false
                 flushAndCollectConsole() |> ignore
                 let processStart = timestamp()
                 let processed = Browser.NativeBridge.processMessages region handles
