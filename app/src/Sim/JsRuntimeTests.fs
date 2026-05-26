@@ -756,6 +756,18 @@ let runAll () =
         "var hit='none'; var o={get x(){return 'g'},set x(v){hit='set:'+v}}; o.x=6; var d=Object.getOwnPropertyDescriptor(o,'x'); [o.x,hit,typeof d.get,typeof d.set,Object.prototype.hasOwnProperty.call(o,'__set_x')].join(':')"
         "g:set:6:function:function:false"
 
+    testStrictBaselineV4 "strict v4 named write IC keeps inherited setter live"
+        "(function(){var count=0; var proto={}; Object.defineProperty(proto,'x',{set:function(v){count=count+v},configurable:true}); var o=Object.create(proto); function write(v){o.x=v;} write(1); write(2); write(3); return count + ':' + Object.prototype.hasOwnProperty.call(o,'x');})()"
+        "6:false"
+
+    testStrictBaselineV4 "strict v4 named write IC skips non-writable own data"
+        "(function(){var o={}; Object.defineProperty(o,'x',{value:1,writable:false,configurable:true}); function write(v){o.x=v;} write(2); write(3); return o.x;})()"
+        "1"
+
+    testStrictBaselineV4 "strict v4 named write IC keeps own data live across GC"
+        "(function(){function churn(){var junk=[]; for(var i=0;i<4096;i=i+1) junk.push({v:i}); return junk.length;} var o={}; function write(v){o.x=v;} write(1); churn(); __forceMinorGC(); write(2); return o.x;})()"
+        "2"
+
     testPageScript "Function.apply throw reaches caller catch"
         "function g(){ throw Error('x'); } var out; try { g.apply(null, []); out = 'after'; } catch(e) { out = 'caught:' + e.name; } out"
         "caught:Error"
