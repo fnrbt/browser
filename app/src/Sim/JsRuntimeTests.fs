@@ -126,7 +126,14 @@ let private testStrictBaselineV4RestoresActiveFunctionDiagnostic () =
         Js.Compile.Compile.useBaselineJIT <- prevBaseline
         Js.Program.resetEngineForTesting()
 
-let private testStrictBaselineV4PerfMax (name: string) (code: string) (expected: string) (maxIcSlowGet: int64 option) (maxObjSetProp: int64 option) =
+let private testStrictBaselineV4PerfMaxCore
+    (name: string)
+    (code: string)
+    (expected: string)
+    (maxIcSlowGet: int64 option)
+    (maxObjSetProp: int64 option)
+    (maxObjGetByName: int64 option)
+    =
     printf "  %-50s " name
     System.Console.Out.Flush()
     let keys =
@@ -159,17 +166,22 @@ let private testStrictBaselineV4PerfMax (name: string) (code: string) (expected:
                 match maxObjSetProp with
                 | Some maxValue -> counters.ObjSetProp <= maxValue
                 | None -> true
-            if resultStr = expected && icOk && setOk then
+            let getOk =
+                match maxObjGetByName with
+                | Some maxValue -> counters.ObjGetByName <= maxValue
+                | None -> true
+            if resultStr = expected && icOk && setOk && getOk then
                 results <- results @ [{ Name = name; Passed = true; Message = "" }]
                 printfn "PASS"
             else
                 let message =
                     sprintf
-                        "expected %s, got %s; ic_slow_get=%d, obj_set_prop=%d"
+                        "expected %s, got %s; ic_slow_get=%d, obj_set_prop=%d, obj_get_by_name=%d"
                         expected
                         resultStr
                         counters.IcSlowGet
                         counters.ObjSetProp
+                        counters.ObjGetByName
                 results <- results @ [{ Name = name; Passed = false; Message = message }]
                 printfn "FAIL: %s" message
         with ex ->
@@ -181,6 +193,12 @@ let private testStrictBaselineV4PerfMax (name: string) (code: string) (expected:
             System.Environment.SetEnvironmentVariable(key, value)
         Js.Compile.Compile.useBaselineJIT <- prevBaseline
         Js.Program.resetEngineForTesting()
+
+let private testStrictBaselineV4PerfMax (name: string) (code: string) (expected: string) (maxIcSlowGet: int64 option) (maxObjSetProp: int64 option) =
+    testStrictBaselineV4PerfMaxCore name code expected maxIcSlowGet maxObjSetProp None
+
+let private testStrictBaselineV4PerfMaxGet (name: string) (code: string) (expected: string) (maxIcSlowGet: int64 option) (maxObjGetByName: int64 option) =
+    testStrictBaselineV4PerfMaxCore name code expected maxIcSlowGet None maxObjGetByName
 
 let private testStrictBaselineV4GlobalAfterRun (name: string) (code: string) (globalName: string) (expected: string) =
     printf "  %-50s " name
@@ -1534,6 +1552,16 @@ let runAll () =
     testStrictBaselineV4 "strict v4 String prototype toString preserves primitive string"
         "var url = '//www.google.com/js/th/hf.js'; url.toString() + '|' + String.prototype.toString.call(url) + '|' + String.prototype.valueOf.call(url)"
         "//www.google.com/js/th/hf.js|//www.google.com/js/th/hf.js|//www.google.com/js/th/hf.js"
+
+    testStrictBaselineV4PerfMaxGet "strict v4 string method IC caches primitive prototype"
+        "(function(){var sum=0; function hot(v){return v.startsWith('data-') ? 1 : 0;} for(var i=0;i<200;i=i+1){sum=sum+hot('data-x')+hot('prop:x');} return sum;})()"
+        "200"
+        (Some 12L)
+        (Some 60L)
+
+    testStrictBaselineV4 "strict v4 string method IC invalidates on prototype write"
+        "(function(){var s='data-x'; function hot(){return s.startsWith('data');} var before=String(hot())+':'+String(hot()); String.prototype.startsWith=function(p){return 'patched:'+p;}; return before+':'+hot();})()"
+        "true:true:patched:data"
 
     testStrictBaselineV4 "strict v4 Function constructor stays jit-owned"
         "var f = Function('return 1'); typeof f + ':' + f() + ':' + (Function.prototype.constructor === Function) + ':' + Function.prototype.call.call(function(){ return 'ok'; }, null)"
