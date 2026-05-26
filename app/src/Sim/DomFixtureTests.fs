@@ -889,26 +889,26 @@ customElements.define('x-parsed-fixture', ParsedFixtureElement);
 var parsedFixture = document.getElementById('parsed-fixture');
 surfaceOk(parsedFixture instanceof ParsedFixtureElement && parsedFixture.getAttribute('data-ctor') === 'yes' && parsedFixture.getAttribute('data-connected') === 'yes' && parsedFixture.getAttribute('data-attr') === 'initial' && !!document.getElementById('parsed-fixture-child') && parsedLog.join('|') === 'ctor:parsed-fixture|attr:data-watch:null:initial|connected:parsed-fixture', 'customElements parsed upgrade lifecycle ' + parsedLog.join('|'));
 
-var legacyLog = [];
-function LegacyAttachedFixture() {
-  legacyLog.push('ctor:' + this.id);
+var classicLifecycleLog = [];
+function ClassicAttachedFixture() {
+  classicLifecycleLog.push('ctor:' + this.id);
 }
-LegacyAttachedFixture.prototype = Object.create(HTMLElement.prototype);
-LegacyAttachedFixture.prototype.constructor = LegacyAttachedFixture;
-LegacyAttachedFixture.prototype.attached = function() {
-  legacyLog.push('attached:' + this.id);
+ClassicAttachedFixture.prototype = Object.create(HTMLElement.prototype);
+ClassicAttachedFixture.prototype.constructor = ClassicAttachedFixture;
+ClassicAttachedFixture.prototype.attached = function() {
+  classicLifecycleLog.push('attached:' + this.id);
   this.setAttribute('data-attached', 'yes');
 };
-LegacyAttachedFixture.prototype.detached = function() {
-  legacyLog.push('detached:' + this.id);
+ClassicAttachedFixture.prototype.detached = function() {
+  classicLifecycleLog.push('detached:' + this.id);
   this.setAttribute('data-detached', 'yes');
 };
-customElements.define('x-legacy-attached-fixture', LegacyAttachedFixture);
-var legacyFixture = document.getElementById('legacy-attached-fixture');
-root.appendChild(legacyFixture);
-root.removeChild(legacyFixture);
-root.appendChild(legacyFixture);
-surfaceOk(legacyFixture instanceof LegacyAttachedFixture && legacyFixture.getAttribute('data-attached') === 'yes' && legacyFixture.getAttribute('data-detached') === 'yes' && legacyLog.join('|') === 'ctor:legacy-attached-fixture|attached:legacy-attached-fixture|detached:legacy-attached-fixture|attached:legacy-attached-fixture', 'customElements legacy attached/detached lifecycle ' + legacyLog.join('|'));
+customElements.define('x-classic-attached-fixture', ClassicAttachedFixture);
+var classicAttachedFixture = document.getElementById('classic-attached-fixture');
+root.appendChild(classicAttachedFixture);
+root.removeChild(classicAttachedFixture);
+root.appendChild(classicAttachedFixture);
+surfaceOk(classicAttachedFixture instanceof ClassicAttachedFixture && classicAttachedFixture.getAttribute('data-attached') === 'yes' && classicAttachedFixture.getAttribute('data-detached') === 'yes' && classicLifecycleLog.join('|') === 'ctor:classic-attached-fixture|attached:classic-attached-fixture|detached:classic-attached-fixture|attached:classic-attached-fixture', 'customElements attached/detached lifecycle ' + classicLifecycleLog.join('|'));
 
 var patchedLog = [];
 function PatchedControllerFixture() {
@@ -1343,7 +1343,7 @@ body { margin: 0; background: white; font-size: 12px; }
 </style></head><body><div id="fixture-root">
   <p id="seed-a" class="seed primary" data-role="primary extra"><span id="nested-seed" class="nested-seed">seed</span></p>
   <p id="seed-b" class="seed secondary" data-role="secondary">seed b</p>
-</div><x-parsed-fixture id="parsed-fixture" data-watch="initial"></x-parsed-fixture><x-legacy-attached-fixture id="legacy-attached-fixture"></x-legacy-attached-fixture><x-patched-controller-fixture id="patched-controller-fixture"></x-patched-controller-fixture><x-disable-upgrade-fixture id="disable-upgrade-fixture" disable-upgrade></x-disable-upgrade-fixture><x-attr-override-fixture id="attr-override-fixture"></x-attr-override-fixture></body></html>"""
+</div><x-parsed-fixture id="parsed-fixture" data-watch="initial"></x-parsed-fixture><x-classic-attached-fixture id="classic-attached-fixture"></x-classic-attached-fixture><x-patched-controller-fixture id="patched-controller-fixture"></x-patched-controller-fixture><x-disable-upgrade-fixture id="disable-upgrade-fixture" disable-upgrade></x-disable-upgrade-fixture><x-attr-override-fixture id="attr-override-fixture"></x-attr-override-fixture></body></html>"""
       Queries =
         [ query "#custom-fixture"
           |> withCount 1
@@ -1358,9 +1358,9 @@ body { margin: 0; background: white; font-size: 12px; }
           |> withAttr "data-connected" "yes"
           |> withAttr "data-attr" "initial"
           query "#parsed-fixture-child" |> withCount 1
-          query "#legacy-attached-fixture"
+          query "#classic-attached-fixture"
           |> withCount 1
-          |> withTag "x-legacy-attached-fixture"
+          |> withTag "x-classic-attached-fixture"
           |> withAttr "data-attached" "yes"
           |> withAttr "data-detached" "yes"
           query "#patched-controller-fixture"
