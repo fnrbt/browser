@@ -1,8 +1,8 @@
 #r "js/bin/Debug/net10.0/Js.dll"
 
 let probe code =
-    let result = Js.Program.runPageScript code
-    printfn "%s => %s" code (Js.Runtime.LegacyManagedRuntime.valueToString result)
+    let result = Js.Program.runPageScriptToString code
+    printfn "%s => %s" code result
 
 probe "(function(){ var out; try { missingGlobalFunction(); out = 'after'; } catch(e) { out = 'caught:' + e.name; } return out; })()"
 probe "(function(){ var out; try { var x = missingGlobalFunction(); out = 'after:' + x; } catch(e) { out = 'caught:' + e.name; } return out; })()"

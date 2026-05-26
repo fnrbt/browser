@@ -109,11 +109,7 @@ with ex ->
     printfn "[latest09] run-exn %s" ex.Message
 
 let probe expr =
-    let result = Js.Program.runPageScript ("(() => { try { return String(" + expr + "); } catch (e) { return 'ERR:' + (e && e.name) + ':' + (e && e.message); } })()")
-    let text =
-        if result.IsString then Js.Runtime.LegacyManagedRuntime.valueToString result
-        elif result.IsUndefined then "undefined"
-        else sprintf "bits=0x%X" (uint64 result.Bits)
+    let text = Js.Program.runPageScriptToString ("(() => { try { return String(" + expr + "); } catch (e) { return 'ERR:' + (e && e.name) + ':' + (e && e.message); } })()")
     printfn "[latest09-probe] %s => %s" expr text
 
 probe "typeof default_base"

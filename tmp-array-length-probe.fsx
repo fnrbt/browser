@@ -2,11 +2,11 @@
 
 let run source =
     printfn "SOURCE: %s" source
-    let result = Js.Program.runPageScript source
+    let result = Js.Program.runPageScriptToString source
     match Js.Runtime.Context.flushConsoleOutput() with
     | Some output -> printf "%s" output
     | None -> ()
-    printfn "RESULT: %s" (Js.Runtime.LegacyManagedRuntime.valueToString result)
+    printfn "RESULT: %s" result
 
 run "[].length"
 run "(function(){var a=[]; return a.length + ':' + (a.length=5) + ':' + a.length})();"

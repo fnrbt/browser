@@ -13,9 +13,5 @@ globalThis.bridgeDocumentCreateElement = function(name){ return { nodeName: Stri
 """)
 
 printfn "[script00] running len=%d" script.Length
-let result = Js.Program.runPageScript script
-let text =
-    if result.IsString then Js.Runtime.LegacyManagedRuntime.valueToString result
-    elif result.IsUndefined then "undefined"
-    else sprintf "bits=0x%X" (uint64 result.Bits)
+let text = Js.Program.runPageScriptToString script
 printfn "[script00] done result=%s" text

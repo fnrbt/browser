@@ -2,14 +2,11 @@
 
 let run label source =
     printfn "-- %s --" label
-    let result = Js.Program.runPageScript source
+    let result = Js.Program.runPageScriptToString source
     match Js.Runtime.Context.flushConsoleOutput() with
     | Some output -> printf "%s" output
     | None -> ()
-    if result.IsString then printfn "%s" (Js.Runtime.LegacyManagedRuntime.valueToString result)
-    elif result.IsUndefined then printfn "undefined"
-    elif result.IsObject then printfn "object"
-    else printfn "bits=0x%X" (uint64 result.Bits)
+    printfn "%s" result
 
 run "split only" """
 var ns="absolute_experiments client_dev_domain client_dev_expflag client_dev_regex_map client_dev_root_url client_rollout_override expflag forcedCapability jsfeat jsmode mods theme".split(" ");

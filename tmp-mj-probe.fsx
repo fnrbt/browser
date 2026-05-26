@@ -3,15 +3,11 @@
 let run label source =
     printfn "-- %s --" label
     try
-        let result = Js.Program.runPageScript source
+        let result = Js.Program.runPageScriptToString source
         match Js.Runtime.Context.flushConsoleOutput() with
         | Some output -> printf "%s" output
         | None -> ()
-        if result.IsString then printfn "result=%s" (Js.Runtime.LegacyManagedRuntime.valueToString result)
-        elif result.IsUndefined then printfn "result=undefined"
-        elif result.IsFunction then printfn "result=function"
-        elif result.IsObject then printfn "result=object"
-        else printfn "result bits=0x%X" (uint64 result.Bits)
+        printfn "result=%s" result
     with ex ->
         match Js.Runtime.Context.flushConsoleOutput() with
         | Some output -> printf "%s" output

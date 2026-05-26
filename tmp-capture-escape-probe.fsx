@@ -2,11 +2,7 @@
 
 let run label source =
     try
-        let result = Js.Program.runPageScript source
-        let text =
-            if result.IsString then Js.Runtime.LegacyManagedRuntime.valueToString result
-            elif result.IsUndefined then "undefined"
-            else sprintf "bits=0x%X" (uint64 result.Bits)
+        let text = Js.Program.runPageScriptToString source
         printfn "%s => %s" label text
     with ex ->
         printfn "%s EXN %s" label ex.Message

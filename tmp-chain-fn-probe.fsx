@@ -1,15 +1,11 @@
 #r "js/bin/Debug/net10.0/Js.dll"
 
 let run source =
-    let result = Js.Program.runPageScript source
+    let result = Js.Program.runPageScriptToString source
     match Js.Runtime.Context.flushConsoleOutput() with
     | Some output -> printf "%s" output
     | None -> ()
-    if result.IsString then printfn "%s" (Js.Runtime.LegacyManagedRuntime.valueToString result)
-    elif result.IsUndefined then printfn "undefined"
-    elif result.IsObject then printfn "object"
-    elif result.IsFunction then printfn "function"
-    else printfn "bits=0x%X" (uint64 result.Bits)
+    printfn "%s" result
 
 run "var C=function(){}; C.Ib=undefined; var k={}; k.na=function(){C.Ib.na.call(this);}; 'ok';"
 run "var k={}; k.isAvailable=function(){try{}catch(c){return c instanceof DOMException && c.name === 'x'}}; 'domex-ok';"

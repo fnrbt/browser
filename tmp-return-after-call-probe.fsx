@@ -1,14 +1,7 @@
 #r "js/bin/Debug/net10.0/Js.dll"
 
 let probe expr =
-    let result = Js.Program.runPageScript expr
-    let text =
-        if result.IsString then Js.Runtime.LegacyManagedRuntime.valueToString result
-        elif result.IsUndefined then "undefined"
-        elif result.IsNull then "null"
-        elif result.IsFunction then "function"
-        elif result.IsObject then "object"
-        else sprintf "bits=0x%X" (uint64 result.Bits)
+    let text = Js.Program.runPageScriptToString expr
     printfn "%s => %s" expr text
 
 probe "(function(){ function f(){return {x:1}}; try{f(); return 'ok'}catch(e){return 'bad'} })()"

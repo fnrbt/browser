@@ -1,14 +1,10 @@
 #r "js/bin/Debug/net10.0/Js.dll"
 #r "app/bin/Debug/net10.0/App.dll"
 
-let show label value =
-    let text = Js.Runtime.LegacyManagedRuntime.valueToString value
-    printfn "%s => %s" label text
-
 let run label source =
     try
-        let value = Js.Program.run source
-        show label value
+        let value = Js.Program.runToString source
+        printfn "%s => %s" label value
     with ex ->
         printfn "%s EXN %s" label ex.Message
 

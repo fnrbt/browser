@@ -3,8 +3,8 @@
 let run name code =
     printfn "-- %s" name
     try
-        let result = Js.Program.runPageScript code
-        printfn "result=%s" (Js.Runtime.LegacyManagedRuntime.valueToString result)
+        let result = Js.Program.runPageScriptToString code
+        printfn "result=%s" result
     with ex ->
         printfn "error=%s" ex.Message
     match Js.Runtime.Context.flushConsoleOutput() with

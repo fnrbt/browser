@@ -535,14 +535,7 @@ match Js.Runtime.Context.flushConsoleOutput() with
 | None -> ()
 
 let probe expr =
-    let result = Js.Program.runPageScript expr
-    let text =
-        if result.IsString then Js.Runtime.LegacyManagedRuntime.valueToString result
-        elif result.IsUndefined then "undefined"
-        elif result.IsNull then "null"
-        elif result.IsFunction then "function"
-        elif result.IsObject then "object:" + Js.Runtime.LegacyManagedRuntime.valueToString result
-        else sprintf "bits=0x%X" (uint64 result.Bits)
+    let text = Js.Program.runPageScriptToString expr
     printfn "%s => %s" expr text
 
 probe "typeof default_base"
