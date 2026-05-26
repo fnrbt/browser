@@ -1146,6 +1146,9 @@ let private testModernDomCoreQuoteLangOnly () =
                 if (document.body !== document.body) throw new Error('body identity failed');
                 if (document.head !== document.head) throw new Error('head identity failed');
                 if (document.documentElement !== document.documentElement) throw new Error('documentElement identity failed');
+                if (document.scrollingElement !== document.documentElement) throw new Error('scrollingElement identity failed');
+                if (root.parentElement !== document.body) throw new Error('parentElement failed');
+                if (!root.isConnected || !document.documentElement.isConnected) throw new Error('isConnected failed');
                 var typeText = document.createTextNode('type text');
                 var typeComment = document.createComment('type comment');
                 var typeFragment = document.createDocumentFragment();
