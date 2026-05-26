@@ -2121,11 +2121,15 @@ let private testWebAnimationsNativeSurfaceOnly () =
     test "Web Animations native surface prevents polyfill replacement" (fun () ->
         resetBrowserTestReports()
         let html = """<html><body><div id="target"></div><script>
+        var step = 'start';
         try {
+          step = 'surface';
           var before = Element.prototype.animate;
           var target = document.getElementById('target');
           var timeline = document.timeline;
+          step = 'initial animate';
           var anim = document.documentElement.animate([], 0);
+          step = 'initial lists';
           var initialDocList = document.documentElement.getAnimations();
           var initialTimelineList = timeline.getAnimations();
           var initialTargetList = target.getAnimations();
@@ -2143,6 +2147,7 @@ let private testWebAnimationsNativeSurfaceOnly () =
           });
           var effect = anim.effect;
           var timing = effect.getComputedTiming();
+          step = 'finish events';
           var finishSeen = 0;
           var finishPropSeen = 0;
           anim.addEventListener('finish', function() { finishSeen = finishSeen + 1; });
@@ -2155,6 +2160,7 @@ let private testWebAnimationsNativeSurfaceOnly () =
           var afterFinishCounts = document.documentElement.getAnimations().length + ':' +
             timeline.getAnimations().length + ':' + finishSeen;
           var constructed = new Animation(effect, timeline);
+          step = 'constructed animation';
           var constructedBefore = document.documentElement.getAnimations().length + ':' +
             timeline.getAnimations().length;
           constructed.play();
@@ -2167,6 +2173,7 @@ let private testWebAnimationsNativeSurfaceOnly () =
           var constructedAfter = document.documentElement.getAnimations().length + ':' +
             timeline.getAnimations().length;
           var playedEffect = new KeyframeEffect(target, [], { duration: 11 });
+          step = 'timeline play';
           var played = timeline.play(playedEffect);
           var cancelSeen = 0;
           var cancelPropSeen = 0;
@@ -2184,6 +2191,7 @@ let private testWebAnimationsNativeSurfaceOnly () =
           var afterCancelCounts = target.getAnimations().length + ':' +
             timeline.getAnimations().length + ':' + cancelSeen + ':' + cancelPropSeen;
           var keyframesCopy = effect.getKeyframes();
+          step = 'keyframes';
           keyframesCopy.push({ opacity: 0.25 });
           var keyframeCopyLen = effect.getKeyframes().length;
           var originalKeyframes = [{ opacity: 0 }, { opacity: 1 }];
@@ -2201,6 +2209,7 @@ let private testWebAnimationsNativeSurfaceOnly () =
             if (effectNames[i] === '__qlTiming' || effectNames[i] === '__qlKeyframes') internalNames.push(effectNames[i]);
           }
           effect.__qlTiming = { duration: 999 };
+          step = 'hidden timing';
           effect.__qlKeyframes = 'bad';
           var spoofDuration = effect.getTiming().duration;
           var timingCopy = effect.getTiming();
@@ -2214,6 +2223,7 @@ let private testWebAnimationsNativeSurfaceOnly () =
           var timingAfterReturnedMutation = effect.getTiming().duration;
           effect.updateTiming({ delay: 7 });
           var mergedTiming = String(effect.getTiming().duration) + ':' + String(effect.getTiming().delay);
+          step = 'value';
           var value = [
             String(!!document.documentElement.animate),
             missing.join(',') || 'none',
@@ -2262,26 +2272,55 @@ let private testWebAnimationsNativeSurfaceOnly () =
             keyframeCopyLen + ':' + keyframeSetLen + ':' + String(keyframeFirstOpacity) + ':' + spoofKeyframesLen
           ].join('|');
           var expected = 'true|none|true|true|true:true:true:true:true:true:true:true|true:number:true:function:true:function|function:true:44:function:true:true:true:true:true|1:true:1:true:0|1:true:1|paused:finished:2:0:0:1:1|true:true|true:true:true:0:0:1:true:1:true:1:true:0:0|true:true:true:1:true:1:1:true|0:0:1:1|none|0:33:0:33:33:7:999:bad|0:2:0:2';
+          step = 'delayed animation';
           var delayed = target.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 5 });
           var delayedFinishSeen = 0;
           var delayedFinishPropSeen = 0;
           delayed.addEventListener('finish', function() { delayedFinishSeen = delayedFinishSeen + 1; });
           delayed.onfinish = function() { delayedFinishPropSeen = delayedFinishPropSeen + 1; };
+          var promiseEarlySeen = -1;
+          var promiseAfterFinishSeen = -1;
+          var promiseFinalSeen = 0;
+          var promiseStateBeforeFinish = 'unset';
+          step = 'promise animation';
+          var promiseTimed = target.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 999999 });
+          step = 'promise finished';
+          if (!promiseTimed) throw new Error('promiseTimed missing');
+          if (!promiseTimed.finished) {
+            throw new Error('finished missing; names=' + Object.getOwnPropertyNames(promiseTimed).join(',') +
+              '; ready=' + typeof promiseTimed.ready + '; state=' + promiseTimed.playState);
+          }
+          promiseTimed.finished.then(function(value) {
+            promiseFinalSeen = promiseFinalSeen + (value === promiseTimed ? 1 : 10);
+          });
+          setTimeout(function() {
+            promiseEarlySeen = promiseFinalSeen;
+            promiseStateBeforeFinish = promiseTimed.playState;
+            promiseTimed.finish();
+            setTimeout(function() {
+              promiseAfterFinishSeen = promiseFinalSeen;
+            }, 0);
+          }, 0);
           setTimeout(function() {
             var delayedValue = delayed.playState + ':' +
               target.getAnimations().length + ':' +
               timeline.getAnimations().indexOf(delayed) + ':' +
               document.getAnimations().indexOf(delayed) + ':' +
               delayedFinishSeen + ':' +
-              delayedFinishPropSeen;
-            var delayedExpected = 'finished:0:-1:-1:1:1';
+              delayedFinishPropSeen + ':' +
+              promiseEarlySeen + ':' +
+              promiseFinalSeen + ':' +
+              promiseAfterFinishSeen + ':' +
+              promiseStateBeforeFinish + ':' +
+              promiseTimed.playState;
+            var delayedExpected = 'finished:0:-1:-1:1:1:0:1:1:running:finished';
             __browserTestReport(
               1219,
               value === expected && delayedValue === delayedExpected,
               'expected ' + expected + ' and ' + delayedExpected + ', got ' + value + ' and ' + delayedValue);
-          }, 25);
+          }, 50);
         } catch (e) {
-          __browserTestReport(1219, false, 'error=' + (e && e.name) + ':' + (e && e.message));
+          __browserTestReport(1219, false, 'step=' + step + '; error=' + (e && e.name) + ':' + (e && e.message));
         }
         </script></body></html>"""
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/web-animations-native" html
@@ -2514,10 +2553,27 @@ let private testPromiseLateThenParserSurfaceOnly () =
         var resolveReady;
         var ready = new Promise(function(resolve) { resolveReady = resolve; });
         resolveReady('ready');
+        var lateActual = '';
+        var capabilityActual = '';
+        function reportIfDone() {
+          if (lateActual && capabilityActual) {
+            var actual = lateActual + '|' + capabilityActual;
+            var expected = 'ready:loading|function:object:function:function:ok';
+            __browserTestReport(1210, actual === expected, 'expected ' + expected + ', got ' + actual);
+          }
+        }
         ready.then(function(value) {
-          var actual = value + ':' + document.readyState;
-          __browserTestReport(1210, actual === 'ready:loading', 'expected ready:loading, got ' + actual);
+          lateActual = value + ':' + document.readyState;
+          reportIfDone();
         });
+        var capability = Promise.withResolvers();
+        var capabilitySurface = typeof Promise.withResolvers + ':' + typeof capability.promise + ':' +
+          typeof capability.resolve + ':' + typeof capability.reject;
+        capability.promise.then(function(value) {
+          capabilityActual = capabilitySurface + ':' + value;
+          reportIfDone();
+        });
+        capability.resolve('ok');
         </script></body></html>"""
             let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/page" html
             let tab = TestHelpers.getActiveTab state

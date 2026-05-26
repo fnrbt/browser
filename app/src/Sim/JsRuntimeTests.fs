@@ -878,6 +878,11 @@ let runAll () =
         "__late_then_ready"
         "ready"
 
+    testGlobalAfterPageScript "Promise.withResolvers returns controlled capability"
+        "var cap = Promise.withResolvers(); var surface = typeof Promise.withResolvers + ':' + typeof cap.promise + ':' + typeof cap.resolve + ':' + typeof cap.reject; cap.promise.then(function(value){ globalThis.__promise_with_resolvers = surface + ':' + value; }); cap.resolve('ok');"
+        "__promise_with_resolvers"
+        "function:object:function:function:ok"
+
     testGlobalAfterPageScript "promise then throw reaches rejection continuation"
         "Promise.resolve().then(function(){ throw new Error('boom'); }).then(null, function(e){ globalThis.__promise_throw_rejected = e && e.name; });"
         "__promise_throw_rejected"
