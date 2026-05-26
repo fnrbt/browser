@@ -2146,10 +2146,33 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
     if not rubyHandled && not mathHandled then
         // SVG elements that applied their own transform use local coordinates for children
         let (childAbsX, childAbsY) = if appliedSvgTransform then (0.0, 0.0) else (x, y)
-        let mutable idx = 0
-        for child in box.children do
+        // CSS 2.1 stacking-order simplification: positioned children with an
+        // explicit z-index paint into three buckets — negative below, auto/0
+        // mid (in document order with non-positioned siblings), positive on top.
+        // Non-positioned children always sit in the mid bucket regardless of
+        // any (ignored) z-index value.
+        let childCount = List.length box.children
+        let indexed = box.children |> List.mapi (fun i c -> (i, c))
+        let isPositioned (c: MLayoutBox) =
+            c.style.Position <> Style.Static
+        let zBucket (c: MLayoutBox) =
+            if isPositioned c then
+                match c.style.ZIndex with
+                | Some z when z < 0 -> -1
+                | Some z when z > 0 -> 1
+                | _ -> 0
+            else 0
+        let neg = indexed |> List.filter (fun (_, c) -> zBucket c = -1)
+                          |> List.sortBy (fun (i, c) -> (c.style.ZIndex |> Option.defaultValue 0, i))
+        let mid = indexed |> List.filter (fun (_, c) -> zBucket c = 0)
+        let pos = indexed |> List.filter (fun (_, c) -> zBucket c = 1)
+                          |> List.sortBy (fun (i, c) -> (c.style.ZIndex |> Option.defaultValue 0, i))
+        let ordered =
+            if List.isEmpty neg && List.isEmpty pos then indexed
+            else neg @ mid @ pos
+        for (idx, child) in ordered do
             ops.AddRange(paintBoxWithContext childAbsX childAbsY child (Some box.tag) idx childSvgCtx)
-            idx <- idx + 1
+        ignore childCount
 
     // Draw column rules between multi-column columns
     if style.ColumnCount.IsSome || style.ColumnWidth.IsSome then
