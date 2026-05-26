@@ -993,6 +993,14 @@ let runAll () =
         "var s = ''; outer: for (var i = 0; i < 3; i = i + 1) { for (var j = 0; j < 3; j = j + 1) { if (j === 1) continue outer; s = s + i + j; } } s"
         "001020"
 
+    testStrictBaselineV4 "strict v4 heap number relational does not compare allocation order"
+        "var a = Date.now(); var b = a + 13.666667; var c = a + 1; [a < b, a <= b, c < b, c >= b, (a + 100) >= b, (b - a) > 13, (b - a) < 14].join(':')"
+        "true:true:true:false:true:true:true"
+
+    testStrictBaselineV4 "strict v4 YouTube scheduler deadline drain loop"
+        "var hits = []; function R(a) { a.g = 0; } function O(a) { a(); } function na(a) {} function U(a) { return false; } function V(a, b, c) { a.C && a.m === 4 && a.g || R(a); a.l = true; b = Date.now() + (b || a.o); for (var d = a.i[5]; d.length;) { var e = d.shift(), f = a.h[e]; delete a.h[e]; if (f) try { f(c); } catch (ta) {} } for (d = a.i[4]; d.length;) c = d.shift(), e = a.h[c], delete a.h[c], e && O(e); d = a.G ? 0 : 1; d = a.j > d ? a.j : d; if (!(Date.now() >= b)) { do { a: { c = a; e = d; for (f = 3; f >= e; f--) for (var v = c.i[f]; v.length;) { var ca = v.shift(), da = c.h[ca]; delete c.h[ca]; if (da) { c = da; break a; } } c = null; } c && O(c); } while (c && Date.now() < b); } a.l = false; na(a); a.o = 13.666667; U(a) && a.start(); } var s = { i: [[], [], [], [4, 17], [], []], h: { 4: function() { hits.push(4); }, 17: function() { hits.push(17); } }, G: false, j: 0, C: true, m: 3, g: 1, l: false, o: 13.666667 }; V(s, void 0, 123); hits.join(',') + '|' + s.i[3].length"
+        "4,17|0"
+
     test "Object.create preserves prototype chain"
         "var base = { a: function() { return 1; }, b: function() { return 2; } }; var child = Object.create(base); child.c = 3; child.a() + child.b() + child.c"
         "6"
