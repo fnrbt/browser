@@ -61,6 +61,21 @@ let mutable getViewportHeightCallback : (unit -> int) option = None
 let mutable private collectedConsoleOutput = ResizeArray<string>()
 let mutable private nextPageContextId = 1
 
+let private envFlag name =
+    match Environment.GetEnvironmentVariable(name) with
+    | null
+    | ""
+    | "0"
+    | "false"
+    | "False"
+    | "FALSE" -> false
+    | _ -> true
+
+let private timestamp () = System.Diagnostics.Stopwatch.GetTimestamp()
+
+let private elapsedMs start =
+    (timestamp() - start) * 1000L / System.Diagnostics.Stopwatch.Frequency
+
 /// Flush the JIT console output buffer and collect the lines.
 let flushAndCollectConsole () : string list =
     try
@@ -70,8 +85,7 @@ let flushAndCollectConsole () : string list =
             for line in lines do
                 if line.Length > 0 then
                     collectedConsoleOutput.Add(line)
-                    if System.Environment.GetEnvironmentVariable("JS_BROWSER_PRINT_PROBES") = "1"
-                       && line.StartsWith("probe:", StringComparison.Ordinal) then
+                    if envFlag "JS_BROWSER_PRINT_PROBES" && line.StartsWith("probe:", StringComparison.Ordinal) then
                         eprintfn "%s" line
             lines |> Array.toList |> List.filter (fun s -> s.Length > 0)
         | None -> []
@@ -129,6 +143,8 @@ let private emitJsDomStateProbe (label: string) =
         + "function field(o,p){try{var ks=Object.keys(o||{});for(var i=0;i<ks.length;i++)if(ks[i].indexOf(p)>=0)return o[ks[i]];}catch(e){}return void 0}"
         + "function cfg(n){try{return window.ytcfg&&window.ytcfg.get?String(window.ytcfg.get(n)):''}catch(e){return'<throw>'}}"
         + "function sigs(){try{var api=window.ytsignals;var inst=api&&api.getInstance&&api.getInstance();if(!inst)return'none';var sig=inst.signals&&inst.signals.join?inst.signals.join(','):'';var parked=field(inst,'parkedJobs');var compound=inst.compoundSignals;var processors=inst.parkedProcessors;return'signals='+sig+';parked='+mapKeys(parked)+';processors='+mapKeys(processors)+';compound='+mapKeys(compound)+';cold=H'+cfg('IS_HOMEPAGE_COLD')+',R'+cfg('IS_RESULTS_PAGE_COLD')+',W'+cfg('IS_WATCH_PAGE_COLD')}catch(e){return'error:'+((e&&e.name)||typeof e)+':'+((e&&e.message)||String(e))}}"
+        + "function sched(){try{var api=window.yt&&window.yt.scheduler&&window.yt.scheduler.instance;var s=window.ytglobal&&window.ytglobal.schedulerInstanceInstance_;if(!s)return'api='+kind(api);var q=[],h=0;if(s.i)for(var i=0;i<s.i.length;i++)if(s.i[i]&&s.i[i].length)q.push(i+':'+s.i[i].length);try{for(var k in s.h)Object.prototype.hasOwnProperty.call(s.h,k)&&h++;}catch(e){}function qd(p){var a=s.i&&s.i[p]||[],r=[];for(var n=0;n<a.length&&n<4;n++){var id=a[n],fn=s.h&&s.h[id],txt='';try{txt=String(fn).slice(0,48).replace(/\\s+/g,' ')}catch(e){}r.push(String(id)+':'+kind(fn)+':'+((fn&&fn.name)||'')+':'+txt)}return r.join('~')}return'api='+kind(api)+';j='+String(s.j)+';budget='+String(s.o)+';slice='+String(s.O)+';paused='+yn(s.D)+';active='+yn(s.l)+';timer='+yn(s.g)+';mode='+String(s.m)+';jobs='+h+';q='+q.join(',')+';q3='+qd(3)+';q2='+qd(2)}catch(e){return'error:'+((e&&e.name)||typeof e)+':'+((e&&e.message)||String(e))}}"
+        + "function csi(){try{var g=window.ytcsi&&window.ytcsi.gt&&window.ytcsi.gt('');var t=g&&g.tick||{};return'apa_b='+yn(Object.prototype.hasOwnProperty.call(t,'apa_b'))+',apa_a='+yn(Object.prototype.hasOwnProperty.call(t,'apa_a'))+',apr='+yn(Object.prototype.hasOwnProperty.call(t,'apr'))}catch(e){return'error:'+((e&&e.name)||typeof e)+':'+((e&&e.message)||String(e))}}"
         + "var app=document.querySelector('ytd-app');"
         + "var pm=document.querySelector('ytd-page-manager');"
         + "var watch=document.querySelector('ytd-watch-flexy');"
@@ -150,6 +166,8 @@ let private emitJsDomStateProbe (label: string) =
         + "out.push('ytcfg='+kind(window.ytcfg));"
         + "out.push('initialData='+kind(window.ytInitialData));"
         + "out.push('ytSignals='+sigs());"
+        + "out.push('ytScheduler='+sched());"
+        + "out.push('ytcsi='+csi());"
         + "console.log(" + prefix + "+out.join(' '));"
         + "}catch(e){console.log(" + prefix + "+'error='+((e&&e.name)||typeof e)+':'+((e&&e.message)||String(e)));}})()"
     try
@@ -157,6 +175,9 @@ let private emitJsDomStateProbe (label: string) =
         flushAndCollectConsole() |> ignore
     with ex ->
         eprintfn "[probe:dom:%s] js probe failed: %s" safeLabel ex.Message
+
+let printDomStateProbe (label: string) =
+    emitJsDomStateProbe label
 
 /// Take all collected console output and clear the buffer.
 let takeConsoleOutput () : string list =
@@ -359,6 +380,7 @@ let private fetchConcurrency = new System.Threading.SemaphoreSlim(8)
 let private maxPendingHostBufferBytes = 64 * 1024 * 1024
 let private hostWaitWake = new System.Threading.AutoResetEvent(false)
 let mutable private hostTimerBaseTimestamp = System.Diagnostics.Stopwatch.GetTimestamp()
+let mutable private hostEventLoopBudgetMs = 0L
 
 let private hostNowMs () : int64 =
     (System.Diagnostics.Stopwatch.GetTimestamp() - hostTimerBaseTimestamp) * 1000L
@@ -1192,6 +1214,8 @@ let private registerEventLoopPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : u
     hostTimerBaseTimestamp <- System.Diagnostics.Stopwatch.GetTimestamp()
     Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_host_now_ms"
         (Js.Compile.Compile.DomNullaryDelegate(fun () -> hostNowMs()))
+    Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_host_event_loop_budget_ms"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () -> hostEventLoopBudgetMs))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgUnitBuiltin1 jit "browser_host_wait_ms"
         (Js.Compile.Compile.DomUnaryDelegate(fun ms ->
             waitHostOrTimeout ms
@@ -1209,8 +1233,12 @@ let private installEventLoopQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler
     Js.Compile.BaselineV4.invalidateAllICSlots()
     let eventLoopDriver = compileTimerQuoteLangTick jit
     runRuntimeEventLoopImpl <-
-        fun _maxMs ->
-            ignore (Js.Compile.Compile.runWithHeapNamed "browser-event-loop" eventLoopDriver)
+        fun maxMs ->
+            hostEventLoopBudgetMs <- max 0L (int64 maxMs)
+            try
+                ignore (Js.Compile.Compile.runWithHeapNamed "browser-event-loop" eventLoopDriver)
+            finally
+                hostEventLoopBudgetMs <- 0L
 
 let private installEventLoopQuoteLangRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
     registerEventLoopPrimitiveBuiltins jit
@@ -1394,6 +1422,14 @@ let hasPendingWork () : bool =
     || completedFetches.Count > 0
     || not wsEvents.IsEmpty
 
+let hasDueTimers () : bool =
+    lock hostTimerLock (fun () ->
+        if hostTimerDeadlines.Count = 0 then
+            false
+        else
+            let now = hostNowMs()
+            hostTimerDeadlines.Values |> Seq.exists (fun deadline -> deadline <= now))
+
 let pendingWorkSummary () : string =
     let timerDetails =
         lock hostTimerLock (fun () ->
@@ -1447,15 +1483,34 @@ let private performBridgeMicrotaskCheckpoint maxIterations =
             bridgeMicrotaskCheckpointActive <- false
             bridgeMicrotaskCheckpointRequested <- false
 
+let private runTickStage trace label action =
+    if trace then
+        let start = timestamp()
+        eprintfn "[bridge-tick] %s start pending=%s" label (pendingWorkSummary())
+        try
+            action()
+            eprintfn "[bridge-tick] %s done elapsed=%dms pending=%s" label (elapsedMs start) (pendingWorkSummary())
+        with ex ->
+            eprintfn "[bridge-tick] %s failed elapsed=%dms error=%s pending=%s" label (elapsedMs start) ex.Message (pendingWorkSummary())
+            reraise()
+    else
+        action()
+
 /// Drain queued async/browser events through the runtime-owned event edge.
 let runTick () =
+    let traceTick = envFlag "JS_TRACE_BRIDGE_TICK"
+    let tickStart = timestamp()
     try
-        drainBrowserEventsImpl()
-        runRuntimeEventLoopImpl 5
-        performBridgeMicrotaskCheckpoint 1000
+        if traceTick then
+            eprintfn "[bridge-tick] run start pending=%s" (pendingWorkSummary())
+        runTickStage traceTick "drain-browser-events" drainBrowserEventsImpl
+        runTickStage traceTick "runtime-event-loop" (fun () -> runRuntimeEventLoopImpl 5)
+        runTickStage traceTick "microtask-checkpoint" (fun () -> performBridgeMicrotaskCheckpoint 1000)
+        if traceTick then
+            eprintfn "[bridge-tick] run done elapsed=%dms pending=%s" (elapsedMs tickStart) (pendingWorkSummary())
     with ex ->
-        if System.Environment.GetEnvironmentVariable("JS_BRIDGE_TRACE_TICK_ERRORS") = "1" then
-            eprintfn "[js-bridge] runTick error: %s" ex.Message
+        if envFlag "JS_BRIDGE_TRACE_TICK_ERRORS" || traceTick then
+            eprintfn "[js-bridge] runTick error after %dms: %s" (elapsedMs tickStart) ex.Message
 
 let private readCurrentPayloadI32 (offset: int) =
     if offset >= 0 && offset + 4 <= currentPayload.Length then
@@ -3423,7 +3478,7 @@ let applyInlineScripts
                     jsProcessMessagesMs <- jsProcessMessagesMs + processElapsed
                     if traceBrowseTiming then
                         eprintfn "[browse-timing] applyInlineScripts.lifecycle.round%d.processMessages count=%d elapsed=%dms" rounds processed processElapsed
-                    if not (hasPendingFetches()) && not (hasPendingWebSocketEvents()) then
+                    if not (hasPendingFetches()) && not (hasPendingWebSocketEvents()) && not (hasDueTimers()) then
                         keepFiring <- false
                 flushAndCollectConsole() |> ignore
                 let processStart = timestamp()

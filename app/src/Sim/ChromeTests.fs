@@ -3863,6 +3863,7 @@ let runTimerCallbackDomOnly () =
         testTimerCallbackAppendsDomOnly()
         testMicrotaskCheckpointOrderingOnly()
         testTimerCancellationIntervalAndHostWakeOnly()
+        testLifecycleZeroDelayTimerBudgetOnly()
         testTimerAndMicrotaskGlobalSurfaceOnly()
         results |> List.forall (fun r -> r.Passed))
 

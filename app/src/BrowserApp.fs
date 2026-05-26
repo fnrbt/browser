@@ -2875,6 +2875,8 @@ let run (argv: string array) =
                     if tab.ContentDirty then updateContent state width height
                     Threading.Thread.Sleep(10)
             logStage "wait"
+            if System.Environment.GetEnvironmentVariable("JS_BROWSER_PRINT_PROBES") = "1" then
+                BrowserDomBridge.printDomStateProbe "after-browse-wait"
 
             if asyncDebugEnabled then
                 let microHead = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.MicrotaskQueueHead)
