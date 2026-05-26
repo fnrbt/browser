@@ -55,6 +55,8 @@ All context fields below should stay in `RuntimeContext` unless marked otherwise
 | --- | --- | --- |
 | `domState` | Browser DOM state object on `globalThis` | Migrated. |
 | `hostHandle` | DOM wrapper host node handle | Migrated. Keep values primitive handles. Write after wrapper public-surface/property setup so the slot attaches to the final wrapper value. |
+| `domNodeType` | DOM wrapper cached node type | Migrated. Immutable wrapper metadata stays on the wrapper so `Node.nodeType` does not repeatedly cross to managed DOM. |
+| `domDocumentElement`, `domHead`, `domBody` | Per-world cached document root wrappers on the `Document` object | Migrated. These are JS heap wrapper roots reset with the document object on each page/world install; host handles remain primitive and wrapper lifetime is still owned by the object cache/GC. |
 | `iteratorIndex`, `iteratorSource`, `arrayIteratorSource` | Array/Map/Set iterator state | Migrated. |
 | `mapKeys`, `mapValues`, `setItems` | Map/Set backing arrays | Migrated. |
 | `weakMapKeys`, `weakMapValues`, `weakSetItems` | Current WeakMap/WeakSet compatibility backing arrays | Migrated. Long term replace with real weak ephemeron storage. |

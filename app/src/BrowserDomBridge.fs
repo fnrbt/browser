@@ -71,6 +71,29 @@ let private envFlag name =
     | "FALSE" -> false
     | _ -> true
 
+let private modernDomTraceCounts = Dictionary<string, int64>(StringComparer.Ordinal)
+
+let private modernDomTraceStatsEnabled () =
+    envFlag "JS_TRACE_MODERN_DOM_STATS"
+
+let private recordModernDomTrace (message: string) =
+    if modernDomTraceStatsEnabled() then
+        let split = message.IndexOf(' ')
+        let key = if split > 0 then message.Substring(0, split) else message
+        let mutable count = 0L
+        modernDomTraceCounts.TryGetValue(key, &count) |> ignore
+        modernDomTraceCounts.[key] <- count + 1L
+
+let private printModernDomTraceStats (label: string) =
+    if modernDomTraceStatsEnabled() && modernDomTraceCounts.Count > 0 then
+        let parts =
+            modernDomTraceCounts
+            |> Seq.map (fun pair -> pair.Key, pair.Value)
+            |> Seq.sortByDescending snd
+            |> Seq.map (fun (name, count) -> sprintf "%s=%d" name count)
+            |> String.concat " "
+        eprintfn "[modern-dom-stats] %s %s" label parts
+
 let private timestamp () = System.Diagnostics.Stopwatch.GetTimestamp()
 
 let private elapsedMs start =
@@ -143,7 +166,7 @@ let private emitJsDomStateProbe (label: string) =
         + "function field(o,p){try{var ks=Object.keys(o||{});for(var i=0;i<ks.length;i++)if(ks[i].indexOf(p)>=0)return o[ks[i]];}catch(e){}return void 0}"
         + "function cfg(n){try{return window.ytcfg&&window.ytcfg.get?String(window.ytcfg.get(n)):''}catch(e){return'<throw>'}}"
         + "function sigs(){try{var api=window.ytsignals;var inst=api&&api.getInstance&&api.getInstance();if(!inst)return'none';var sig=inst.signals&&inst.signals.join?inst.signals.join(','):'';var parked=field(inst,'parkedJobs');var compound=inst.compoundSignals;var processors=inst.parkedProcessors;return'signals='+sig+';parked='+mapKeys(parked)+';processors='+mapKeys(processors)+';compound='+mapKeys(compound)+';cold=H'+cfg('IS_HOMEPAGE_COLD')+',R'+cfg('IS_RESULTS_PAGE_COLD')+',W'+cfg('IS_WATCH_PAGE_COLD')}catch(e){return'error:'+((e&&e.name)||typeof e)+':'+((e&&e.message)||String(e))}}"
-        + "function sched(){try{var api=window.yt&&window.yt.scheduler&&window.yt.scheduler.instance;var s=window.ytglobal&&window.ytglobal.schedulerInstanceInstance_;if(!s)return'api='+kind(api);var q=[],h=0;if(s.i)for(var i=0;i<s.i.length;i++)if(s.i[i]&&s.i[i].length)q.push(i+':'+s.i[i].length);try{for(var k in s.h)Object.prototype.hasOwnProperty.call(s.h,k)&&h++;}catch(e){}function qd(p){var a=s.i&&s.i[p]||[],r=[];for(var n=0;n<a.length&&n<4;n++){var id=a[n],fn=s.h&&s.h[id],txt='';try{txt=String(fn).slice(0,48).replace(/\\s+/g,' ')}catch(e){}r.push(String(id)+':'+kind(fn)+':'+((fn&&fn.name)||'')+':'+txt)}return r.join('~')}return'api='+kind(api)+';j='+String(s.j)+';budget='+String(s.o)+';slice='+String(s.O)+';paused='+yn(s.D)+';active='+yn(s.l)+';timer='+yn(s.g)+';mode='+String(s.m)+';jobs='+h+';q='+q.join(',')+';q3='+qd(3)+';q2='+qd(2)}catch(e){return'error:'+((e&&e.name)||typeof e)+':'+((e&&e.message)||String(e))}}"
+        + "function sched(){try{var api=window.yt&&window.yt.scheduler&&window.yt.scheduler.instance;var s=window.ytglobal&&window.ytglobal.schedulerInstanceInstance_;if(!s)return'api='+kind(api);var q=[],h=0;if(s.i)for(var i=0;i<s.i.length;i++)if(s.i[i]&&s.i[i].length)q.push(i+':'+s.i[i].length);try{for(var k in s.h)Object.prototype.hasOwnProperty.call(s.h,k)&&h++;}catch(e){}function qd(p){var a=s.i&&s.i[p]||[],r=[];for(var n=0;n<a.length&&n<4;n++){var id=a[n],fn=s.h&&s.h[id],txt='';try{txt=String(fn).slice(0,72).replace(/\\s+/g,' ')}catch(e){}r.push(String(id)+':'+kind(fn)+':'+((fn&&fn.name)||'')+':'+txt)}return r.join('~')}return'api='+kind(api)+';j='+String(s.j)+';budget='+String(s.o)+';slice='+String(s.O)+';paused='+yn(s.D)+';active='+yn(s.l)+';timer='+String(s.g)+';mode='+String(s.m)+';jobs='+h+';q='+q.join(',')+';q5='+qd(5)+';q4='+qd(4)+';q3='+qd(3)+';q2='+qd(2)+';q1='+qd(1)+';q0='+qd(0)}catch(e){return'error:'+((e&&e.name)||typeof e)+':'+((e&&e.message)||String(e))}}"
         + "function csi(){try{var g=window.ytcsi&&window.ytcsi.gt&&window.ytcsi.gt('');var t=g&&g.tick||{};return'apa_b='+yn(Object.prototype.hasOwnProperty.call(t,'apa_b'))+',apa_a='+yn(Object.prototype.hasOwnProperty.call(t,'apa_a'))+',apr='+yn(Object.prototype.hasOwnProperty.call(t,'apr'))}catch(e){return'error:'+((e&&e.name)||typeof e)+':'+((e&&e.message)||String(e))}}"
         + "var app=document.querySelector('ytd-app');"
         + "var pm=document.querySelector('ytd-page-manager');"
@@ -173,6 +196,7 @@ let private emitJsDomStateProbe (label: string) =
     try
         Js.Program.runPageScriptForEffects script
         flushAndCollectConsole() |> ignore
+        printModernDomTraceStats safeLabel
     with ex ->
         eprintfn "[probe:dom:%s] js probe failed: %s" safeLabel ex.Message
 
@@ -1770,7 +1794,8 @@ let private defaultModernDomLocation = {
 }
 
 let private traceModernDom (message: string) =
-    if System.Environment.GetEnvironmentVariable("JS_TRACE_MODERN_DOM") = "1" then
+    recordModernDomTrace message
+    if envFlag "JS_TRACE_MODERN_DOM" then
         eprintfn "[modern-dom] %s" message
 
 let private traceScriptDomEnabled () =
@@ -1784,6 +1809,7 @@ let private setModernDomContext (region: Browser.SharedMemory.SharedRegion) (han
     modernDomReadyState <- 0
     modernDomMutatedSinceLastPump <- false
     modernDomPendingDynamicScripts.Clear()
+    modernDomTraceCounts.Clear()
     setCurrentRegion region
 
 let consumeDomMutationDirty () =

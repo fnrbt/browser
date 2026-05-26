@@ -1144,6 +1144,16 @@ let private testModernDomCoreQuoteLangOnly () =
                 var byElement = root.querySelector('#modern-child');
                 if (byElement !== made) throw new Error('element identity failed');
                 if (document.body !== document.body) throw new Error('body identity failed');
+                if (document.head !== document.head) throw new Error('head identity failed');
+                if (document.documentElement !== document.documentElement) throw new Error('documentElement identity failed');
+                var typeText = document.createTextNode('type text');
+                var typeComment = document.createComment('type comment');
+                var typeFragment = document.createDocumentFragment();
+                if (document.nodeType !== Node.DOCUMENT_NODE) throw new Error('document nodeType failed');
+                if (root.nodeType !== Node.ELEMENT_NODE || made.nodeType !== Node.ELEMENT_NODE) throw new Error('element nodeType failed');
+                if (typeText.nodeType !== Node.TEXT_NODE || typeComment.nodeType !== Node.COMMENT_NODE || typeFragment.nodeType !== Node.DOCUMENT_FRAGMENT_NODE) throw new Error('created nodeType failed');
+                if (Object.prototype.hasOwnProperty.call(made, '__qlHostHandle')) throw new Error('host handle leaked');
+                if (Object.prototype.hasOwnProperty.call(document, '__qlDomNodeType')) throw new Error('node type leaked');
             """
         finally
             System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", prevStrict)
