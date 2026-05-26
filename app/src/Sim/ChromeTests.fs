@@ -2240,6 +2240,26 @@ let private testWebAnimationsNativeSurfaceOnly () =
           var afterCommitCancel = commitAnim.playState + ':' +
             String(commitAnim.currentTime === null) + ':' +
             String(commitAnim.startTime === null);
+          var fillForwardTarget = document.createElement('div');
+          document.body.appendChild(fillForwardTarget);
+          var fillForward = fillForwardTarget.animate([
+            { opacity: '0.1', transform: 'scale(0.5)' },
+            { opacity: '0.9', transform: 'scale(1)' }
+          ], { duration: 1, fill: 'forwards' });
+          var beforeFillForward = fillForwardTarget.style.opacity + ':' + fillForwardTarget.style.transform;
+          fillForward.finish();
+          var afterFillForward = fillForwardTarget.style.opacity + ':' + fillForwardTarget.style.transform;
+          var noFillTarget = document.createElement('div');
+          document.body.appendChild(noFillTarget);
+          var noFill = noFillTarget.animate([{ opacity: '0.2' }, { opacity: '0.8' }], { duration: 1 });
+          noFill.finish();
+          var afterNoFill = noFillTarget.style.opacity;
+          var fillBackTarget = document.createElement('div');
+          document.body.appendChild(fillBackTarget);
+          var fillBack = fillBackTarget.animate([{ opacity: '0.3' }, { opacity: '0.7' }], { duration: 1, delay: 5, fill: 'backwards' });
+          var afterFillBackPlay = fillBackTarget.style.opacity;
+          fillBack.cancel();
+          var fillValue = beforeFillForward + ':' + afterFillForward + ':' + afterNoFill + ':' + afterFillBackPlay;
           step = 'value';
           var value = [
             String(!!document.documentElement.animate),
@@ -2287,9 +2307,10 @@ let private testWebAnimationsNativeSurfaceOnly () =
               String(timingCopyDuration) + ':' + String(timingAfterReturnedMutation) + ':' +
               mergedTiming + ':' + String(effect.__qlTiming.duration) + ':' + String(effect.__qlKeyframes),
             keyframeCopyLen + ':' + keyframeSetLen + ':' + String(keyframeFirstOpacity) + ':' + spoofKeyframesLen,
-            beforeCommitStyle + ':' + afterCommitStyle + ':' + afterCommitCancel
+            beforeCommitStyle + ':' + afterCommitStyle + ':' + afterCommitCancel,
+            fillValue
           ].join('|');
-          var expected = 'true|none|true|true|true:true:true:true:true:true:true:true|true:number:true:function:true:function|function:true:44:function:true:true:true:true:true|1:true:1:true:0|1:true:1|paused:finished:2:0:0:1:1|true:true|true:true:true:0:0:1:true:1:true:1:true:0:0|true:true:true:1:true:1:1:true|0:0:1:1|none|0:33:0:33:33:7:999:bad|0:2:0:2|::0.75:translateY(4px):12:number:idle:true:true';
+          var expected = 'true|none|true|true|true:true:true:true:true:true:true:true|true:number:true:function:true:function|function:true:44:function:true:true:true:true:true|1:true:1:true:0|1:true:1|paused:finished:2:0:0:1:1|true:true|true:true:true:0:0:1:true:1:true:1:true:0:0|true:true:true:1:true:1:1:true|0:0:1:1|none|0:33:0:33:33:7:999:bad|0:2:0:2|::0.75:translateY(4px):12:number:idle:true:true|::0.9:scale(1)::0.3';
           step = 'delayed animation';
           var delayed = target.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 5 });
           var delayedFinishSeen = 0;
