@@ -2069,6 +2069,10 @@ let private testWebAnimationsNativeSurfaceOnly () =
           var initialDocList = document.documentElement.getAnimations();
           var initialTimelineList = timeline.getAnimations();
           var initialTargetList = target.getAnimations();
+          var initialDocumentList = document.getAnimations();
+          var initialDocumentListLen = initialDocumentList.length;
+          initialDocumentList.push('spoof');
+          var documentListCopyLen = document.getAnimations().length;
           var required = 'play currentTime pause reverse playbackRate cancel finish startTime playState'.split(' ');
           var missing = [];
           required.forEach(function(name) {
@@ -2077,7 +2081,9 @@ let private testWebAnimationsNativeSurfaceOnly () =
           var effect = anim.effect;
           var timing = effect.getComputedTiming();
           var finishSeen = 0;
+          var finishPropSeen = 0;
           anim.addEventListener('finish', function() { finishSeen = finishSeen + 1; });
+          anim.onfinish = function() { finishPropSeen = finishPropSeen + 1; };
           anim.pause();
           var paused = anim.playState;
           anim.play();
@@ -2092,22 +2098,33 @@ let private testWebAnimationsNativeSurfaceOnly () =
           var constructedDuring = document.documentElement.getAnimations().length + ':' +
             String(document.documentElement.getAnimations()[0] === constructed) + ':' +
             timeline.getAnimations().length + ':' + String(timeline.getAnimations()[0] === constructed);
+          var constructedDuringDocument = document.getAnimations().length + ':' +
+            String(document.getAnimations()[0] === constructed);
           constructed.cancel();
           var constructedAfter = document.documentElement.getAnimations().length + ':' +
             timeline.getAnimations().length;
           var playedEffect = new KeyframeEffect(target, [], { duration: 11 });
           var played = timeline.play(playedEffect);
           var cancelSeen = 0;
+          var cancelPropSeen = 0;
           played.addEventListener('cancel', function() { cancelSeen = cancelSeen + 1; });
+          played.oncancel = function() { cancelPropSeen = cancelPropSeen + 1; };
           var timelinePlayCounts = String(played instanceof Animation) + ':' +
             String(played.effect === playedEffect) + ':' +
             String(played.timeline === timeline) + ':' +
             target.getAnimations().length + ':' +
             String(target.getAnimations()[0] === played) + ':' +
-            timeline.getAnimations().length;
+            timeline.getAnimations().length + ':' +
+            document.getAnimations().length + ':' +
+            String(document.getAnimations()[0] === played);
           played.cancel();
           var afterCancelCounts = target.getAnimations().length + ':' +
-            timeline.getAnimations().length + ':' + cancelSeen;
+            timeline.getAnimations().length + ':' + cancelSeen + ':' + cancelPropSeen;
+          var keyframesCopy = effect.getKeyframes();
+          keyframesCopy.push({ opacity: 0.25 });
+          var keyframeCopyLen = effect.getKeyframes().length;
+          effect.setKeyframes([{ opacity: 0 }, { opacity: 1 }]);
+          var keyframeSetLen = effect.getKeyframes().length;
           var effectNames = Object.getOwnPropertyNames(effect);
           var internalNames = [];
           for (var i = 0; i < effectNames.length; i = i + 1) {
@@ -2116,6 +2133,7 @@ let private testWebAnimationsNativeSurfaceOnly () =
           effect.__qlTiming = { duration: 999 };
           effect.__qlKeyframes = 'bad';
           var spoofDuration = effect.getTiming().duration;
+          var spoofKeyframesLen = effect.getKeyframes().length;
           effect.updateTiming({ duration: 33 });
           var updatedDuration = effect.getTiming().duration;
           var value = [
@@ -2127,28 +2145,33 @@ let private testWebAnimationsNativeSurfaceOnly () =
               String(effect.target === document.documentElement) + ':' +
               String(typeof effect.getTiming === 'function') + ':' +
               String(typeof effect.getComputedTiming === 'function') + ':' +
+              String(typeof effect.getKeyframes === 'function') + ':' +
+              String(typeof effect.setKeyframes === 'function') + ':' +
               String(typeof timing.duration !== 'undefined'),
             String(timeline instanceof AnimationTimeline) + ':' +
               String(typeof timeline.currentTime) + ':' +
               String(Array.isArray(timeline.getAnimations())) + ':' +
               String(typeof timeline.play) + ':' +
-              String(Array.isArray(target.getAnimations())),
+              String(Array.isArray(target.getAnimations())) + ':' +
+              String(typeof document.getAnimations),
             initialDocList.length + ':' + String(initialDocList[0] === anim) + ':' +
               initialTimelineList.length + ':' + String(initialTimelineList[0] === anim) + ':' +
               initialTargetList.length,
-            paused + ':' + anim.playState + ':' + String(anim.playbackRate) + ':' + afterFinishCounts,
+            initialDocumentListLen + ':' + String(initialDocumentList[0] === anim) + ':' + documentListCopyLen,
+            paused + ':' + anim.playState + ':' + String(anim.playbackRate) + ':' + afterFinishCounts + ':' + finishPropSeen,
             String(!!anim.ready && typeof anim.ready.then === 'function') + ':' +
               String(!!anim.finished && typeof anim.finished.then === 'function'),
             String(constructed instanceof Animation) + ':' +
               String(constructed.timeline === timeline) + ':' +
               String(constructed.effect === effect) + ':' +
-              constructedBefore + ':' + constructedDuring + ':' + constructedAfter,
+              constructedBefore + ':' + constructedDuring + ':' + constructedDuringDocument + ':' + constructedAfter,
             timelinePlayCounts,
             afterCancelCounts,
             internalNames.join(',') || 'none',
-            String(spoofDuration) + ':' + String(updatedDuration) + ':' + String(effect.__qlTiming.duration) + ':' + String(effect.__qlKeyframes)
+            String(spoofDuration) + ':' + String(updatedDuration) + ':' + String(effect.__qlTiming.duration) + ':' + String(effect.__qlKeyframes),
+            keyframeCopyLen + ':' + keyframeSetLen + ':' + spoofKeyframesLen
           ].join('|');
-          var expected = 'true|none|true|true|true:true:true:true:true|true:number:true:function:true|1:true:1:true:0|paused:finished:2:0:0:1|true:true|true:true:true:0:0:1:true:1:true:0:0|true:true:true:1:true:1|0:0:1|none|0:33:999:bad';
+          var expected = 'true|none|true|true|true:true:true:true:true:true:true|true:number:true:function:true:function|1:true:1:true:0|1:true:1|paused:finished:2:0:0:1:1|true:true|true:true:true:0:0:1:true:1:true:1:true:0:0|true:true:true:1:true:1:1:true|0:0:1:1|none|0:33:999:bad|0:2:2';
           __browserTestReport(1219, value === expected, 'expected ' + expected + ', got ' + value);
         } catch (e) {
           __browserTestReport(1219, false, 'error=' + (e && e.name) + ':' + (e && e.message));
