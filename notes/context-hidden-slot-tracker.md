@@ -58,7 +58,7 @@ All context fields below should stay in `RuntimeContext` unless marked otherwise
 | `iteratorIndex`, `iteratorSource`, `arrayIteratorSource` | Array/Map/Set iterator state | Migrated. |
 | `mapKeys`, `mapValues`, `setItems` | Map/Set backing arrays | Migrated. |
 | `weakMapKeys`, `weakMapValues`, `weakSetItems` | Current WeakMap/WeakSet compatibility backing arrays | Migrated. Long term replace with real weak ephemeron storage. |
-| `animationTimeline`, `keyframeEffectKeyframes`, `keyframeEffectTiming` | Web Animations shim state | Migrated. |
+| `animationTimeline`, `keyframeEffectKeyframes`, `keyframeEffectTiming`, `animationTimelineAnimations`, `animationTargetAnimations` | Web Animations shim state | Migrated. Timeline and target animation lists are hidden per-object state; public `getAnimations()` returns copies. |
 | `performanceStartMs` | `performance.timeOrigin`/`now()` start timestamp on the `performance` object | Migrated. |
 | `dateMs` | Date instance timestamp | Migrated. |
 | `promiseReactionQueue`, `promiseUnhandledQueue` | Per-world Promise queue roots on `globalThis` | Migrated. Acceptable as global hidden slots while queues are JS heap objects. |
