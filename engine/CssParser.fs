@@ -1666,23 +1666,36 @@ let parseClamp (s: string) : CalcExpr option =
 let rec parseValue (s: string) : Value =
     let s = s.Trim()
     let sLower = s.ToLower()
+    // calc()/min()/max()/clamp() that contain var() must defer parsing —
+    // the calc grammar doesn't know var() as a factor so it would partially
+    // parse (e.g. `2 * var(--x)` silently becomes just `2`). Keep the raw
+    // string so resolveVar will substitute var()s and re-parse later.
+    let containsVar = s.IndexOf("var(", System.StringComparison.OrdinalIgnoreCase) >= 0
     if s.Length = 0 then Keyword ""
     elif sLower.StartsWith("calc(") && s.EndsWith(")") then
-        match parseCalc s with
-        | Some expr -> Calc expr
-        | None -> Keyword s
+        if containsVar then Keyword s
+        else
+            match parseCalc s with
+            | Some expr -> Calc expr
+            | None -> Keyword s
     elif sLower.StartsWith("min(") && s.EndsWith(")") then
-        match parseMin s with
-        | Some expr -> Calc expr
-        | None -> Keyword s
+        if containsVar then Keyword s
+        else
+            match parseMin s with
+            | Some expr -> Calc expr
+            | None -> Keyword s
     elif sLower.StartsWith("max(") && s.EndsWith(")") then
-        match parseMax s with
-        | Some expr -> Calc expr
-        | None -> Keyword s
+        if containsVar then Keyword s
+        else
+            match parseMax s with
+            | Some expr -> Calc expr
+            | None -> Keyword s
     elif sLower.StartsWith("clamp(") && s.EndsWith(")") then
-        match parseClamp s with
-        | Some expr -> Calc expr
-        | None -> Keyword s
+        if containsVar then Keyword s
+        else
+            match parseClamp s with
+            | Some expr -> Calc expr
+            | None -> Keyword s
     elif sLower.StartsWith("repeating-linear-gradient(") && s.EndsWith(")") then
         match parseLinearGradient s true with
         | Some g -> Gradient g
