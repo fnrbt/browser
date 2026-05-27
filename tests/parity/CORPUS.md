@@ -81,15 +81,13 @@ Sites that flipped meaningfully:
 
 Visual triage of the 30 reachable sites after all fixes:
 
-- **MATCH:** 7/30  (no net change — see below; sites flipped both ways)
-- **NEAR:**  19/30 (was 10 — big improvement)
-- **FAIL:**  4/30  (was 13 — big drop, body-content bugs largely resolved)
+- **MATCH:** 9/30  (30%, was 7/23%)
+- **NEAR:**  16/30
+- **FAIL:**  5/30  (was 13 — body-content bugs largely resolved)
 
-MATCH set: #406 esafev, #407 vnn.io, #418 cleberg, #419 matthew.science (new),
-#420 ersei.net, #421 strat.moe (new), #431 getimiskon (new).
-Lost from MATCH: #401 hunicke (now NEAR — followed redirect but reference
-includes a sidebar we don't render), #428 jacob.earth, #430 secluded
-(borderline NEAR/MATCH after recapture).
+MATCH set (post-nesting fixes): #406 esafev, #407 vnn.io, #417 niffnay (new),
+#418 cleberg, #419 matthew.science (new), #420 ersei.net, #421 strat.moe (new),
+#430 secluded, #431 getimiskon (new).
 
 Remaining FAIL (each has a deeper root cause):
 - #413 mikebabb.com — SVG icons render at intrinsic size (Tailwind v4
