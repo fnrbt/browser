@@ -608,9 +608,14 @@ and private parseChildrenNs (ns: Namespace) (state: ParserState<Token>) stopTag 
             htmlAdvanceToken state |> ignore
             cont <- false
         | TCloseTag _ ->
-            // Mismatched close tag - stop parsing this level
+            // Mismatched close tag — per HTML5 we'd reconstruct, but the safe
+            // approximation is to ignore the stray tag and keep parsing the
+            // current parent's children. Stopping here was wrong: pages like
+            // bmoat.com that write `<p><h1>…</h1></p>` end up with an orphan
+            // `</p>` after the h1, and the previous behaviour broke out of
+            // `<main>` and dropped every following sibling (tables, h2s,
+            // movie cards) on the floor.
             htmlAdvanceToken state |> ignore
-            cont <- false
         | TOpenTag (childName, _, _) when
             stopTag.IsSome && implicitlyCloses stopTag.Value (childName.ToLowerInvariant()) ->
             // This child tag implicitly closes the parent - stop without consuming
