@@ -2286,12 +2286,24 @@ let rec layoutIncremental
                                     |> List.sumBy (fun r -> rowHeights.[r])
                                     |> (+) (borderSpacingVert * float (lastRow - rowIdx))
 
-                                // Vertical alignment within cell
-                                let verticalOffset =
+                                // Vertical alignment of cell *content* — NOT of the
+                                // cell box itself. The cell box occupies the full
+                                // rowspan height; only its inner content shifts.
+                                // Applying the offset to the box's y (as we used
+                                // to) pushed rowspan cells down by half the extra
+                                // row height, leaving the top of the rowspan area
+                                // unpainted.
+                                let contentVerticalOffset =
                                     match cell.style.VerticalAlign with
                                     | Some va when va = Browser.Style.Middle -> (cellHeight - cell.height) / 2.0
                                     | Some va when va = Browser.Style.Bottom -> cellHeight - cell.height
                                     | _ -> 0.0
+                                let shiftedChildren =
+                                    if contentVerticalOffset <> 0.0 then
+                                        cell.children
+                                        |> List.map (fun c -> { c with y = c.y + contentVerticalOffset })
+                                    else
+                                        cell.children
 
                                 // For border-collapse: collapse, every shared edge
                                 // must render as ONE full-width line. Each cell owns
@@ -2316,7 +2328,14 @@ let rec layoutIncremental
                                     else
                                         cell
 
-                                let positioned = { adjustedCell with x = x; y = rowYPositions.[rowIdx] + verticalOffset; width = cellWidth; height = cellHeight }
+                                let positioned = {
+                                    adjustedCell with
+                                        x = x
+                                        y = rowYPositions.[rowIdx]
+                                        width = cellWidth
+                                        height = cellHeight
+                                        children = shiftedChildren
+                                }
                                 positionedItems.Add(positioned)
                             | _ -> ()
 
