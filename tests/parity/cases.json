@@ -224,6 +224,12 @@
       "notes": "Tags, story rows, sidebar. Modern but lightweight."
     },
     {
+      "id": 310,
+      "file": "310_dataset_probe.html",
+      "title": "dataset setter / getAttribute readback (#020 root cause probe)",
+      "notes": "Each row prints what getAttribute('data-priority') and dataset.priority return AFTER the mutation. Reveals whether dataset writes-through to the attribute or not."
+    },
+    {
       "id": 309,
       "file": "309_grid_template_areas.html",
       "title": "CSS Grid grid-template-areas (Wikipedia-shape repro)",

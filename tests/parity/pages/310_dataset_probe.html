@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>310 dataset probe</title>
+<style>
+  body { margin: 0; padding: 24px; background: #fafafa; font-family: ui-monospace, monospace; font-size: 13px; }
+  .row { background: #fff; padding: 6px 10px; margin: 4px 0; border: 1px solid #d0d4da; }
+  .row b { color: #3366cc; }
+  .row.match-color { background: #d6efdb; }
+  .chip { padding: 4px 10px; border-radius: 6px; background: #eef; }
+  .chip[data-priority="high"] { background: #cc3366; color: white; }
+  .chip[data-priority="med"]  { background: #cc6633; color: white; }
+  .chip[data-priority="low"]  { background: #339966; color: white; }
+</style>
+</head>
+<body>
+  <div id="rows"></div>
+  <hr style="margin:18px 0">
+  <div style="display:flex;gap:8px">
+    <span class="chip" id="c1">c1</span>
+    <span class="chip" id="c2">c2</span>
+    <span class="chip" id="c3">c3</span>
+  </div>
+  <script>
+    function probe(id, op) {
+      var el = document.getElementById(id);
+      op(el);
+      var attr = el.getAttribute("data-priority");
+      var ds   = el.dataset && el.dataset.priority;
+      var row = document.createElement("div");
+      row.className = "row";
+      row.innerHTML = "<b>" + id + "</b> getAttribute('data-priority')=" + JSON.stringify(attr) +
+                      "   dataset.priority=" + JSON.stringify(ds);
+      document.getElementById("rows").appendChild(row);
+    }
+    probe("c1", function(el) { el.dataset.priority = "high"; });
+    probe("c2", function(el) { el.setAttribute("data-priority", "med"); });
+    probe("c3", function(el) { el.dataset.priority = "low"; });
+  </script>
+</body>
+</html>
