@@ -224,6 +224,12 @@
       "notes": "Tags, story rows, sidebar. Modern but lightweight."
     },
     {
+      "id": 309,
+      "file": "309_grid_template_areas.html",
+      "title": "CSS Grid grid-template-areas (Wikipedia-shape repro)",
+      "notes": "3-row 2-column grid with named areas — Wikipedia's .vector-body shape. If named areas don't resolve, the pageContent cell collapses and the article body never appears."
+    },
+    {
       "id": 308,
       "file": "308_inline_block_tags.html",
       "title": "display:inline-block on span / div / details / section",
