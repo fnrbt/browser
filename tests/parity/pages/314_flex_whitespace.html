@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>314 flex whitespace</title>
+<style>
+  body { margin: 0; padding: 8px; background: #fafafa; font-family: sans-serif; }
+  .row { display: flex; gap: 8px; background: #eef; margin-bottom: 4px; }
+  .pill { padding: 4px 8px; background: #fcc; }
+</style>
+</head>
+<body>
+  <div>A) no whitespace between children:</div>
+  <div class="row"><span class="pill">x</span><span class="pill">y</span><span class="pill">z</span></div>
+  <div>B) newline + indent between children (typical HTML):</div>
+  <div class="row">
+    <span class="pill">x</span>
+    <span class="pill">y</span>
+    <span class="pill">z</span>
+  </div>
+  <div>C) leading text node inside row:</div>
+  <div class="row">leading <span class="pill">x</span></div>
+</body>
+</html>

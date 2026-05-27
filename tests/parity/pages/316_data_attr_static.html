@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>316 data-* attributes — static (#020 with attrs hardcoded, no JS)</title>
+<style>
+  body { margin: 0; padding: 24px; background: #fafafa; font-family: sans-serif; }
+  .row { display: flex; gap: 8px; }
+  .chip {
+    padding: 6px 12px; border-radius: 6px; font-size: 13px; font-weight: 600;
+    background: #eef0f3; color: #1a1a1a;
+  }
+  .chip[data-priority="high"] { background: #cc3366; color: white; }
+  .chip[data-priority="med"]  { background: #cc6633; color: white; }
+  .chip[data-priority="low"]  { background: #339966; color: white; }
+</style>
+</head>
+<body>
+  <div class="row">
+    <span class="chip" data-priority="high">urgent</span>
+    <span class="chip" data-priority="med">soon</span>
+    <span class="chip" data-priority="low">later</span>
+  </div>
+</body>
+</html>

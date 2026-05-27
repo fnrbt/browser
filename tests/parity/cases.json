@@ -224,6 +224,48 @@
       "notes": "Tags, story rows, sidebar. Modern but lightweight."
     },
     {
+      "id": 317,
+      "file": "317_textcontent_only.html",
+      "title": "Isolate: textContent JS without dataset (#020 minus dataset call)",
+      "notes": "Same as #020 but the dataset.priority calls are removed — only textContent + setAttribute used. Reveals whether the chip size regression depends on the dataset access path."
+    },
+    {
+      "id": 316,
+      "file": "316_data_attr_static.html",
+      "title": "#020 with attributes hardcoded (no JS) — baseline",
+      "notes": "Same CSS/layout as #020 but data-priority set in HTML, no script. Confirms whether the chip sizing problem exists without JS in the loop."
+    },
+    {
+      "id": 315,
+      "file": "315_cascade_base_vs_specific.html",
+      "title": "Cascade probe: base .chip rule vs .chip[data-X] attribute rule",
+      "notes": "Three spans share .chip. One has matching [data-priority=med], one doesn't. All should get base .chip props (padding, font-size, font-weight); only the matching one gets the extra background colour. Probe prints computed style per chip."
+    },
+    {
+      "id": 314,
+      "file": "314_flex_whitespace.html",
+      "title": "Flex with vs without whitespace between children",
+      "notes": "A: no whitespace; B: indented HTML whitespace; C: leading text node. Per spec, whitespace-only nodes between flex children become 'anonymous' and don't take space. If our renderer treats them as items, B shifts content right vs A."
+    },
+    {
+      "id": 313,
+      "file": "313_chip_size_probe.html",
+      "title": "Probe: getComputedStyle on chip span inside flex",
+      "notes": "Prints font-size, font-weight, padding, width, height for chip spans in flex. Reveals whether the cascade is giving the chip its intended 13px / 600 / 6px-12px or something else."
+    },
+    {
+      "id": 312,
+      "file": "312_class_on_span_in_flex.html",
+      "title": ".chip class on span inside flex vs not-flex",
+      "notes": "Compares whether a class selector applies to <span> inside vs outside display:flex. Big red 30px chips expected in both — if flex breaks the cascade for spans, this exposes it."
+    },
+    {
+      "id": 311,
+      "file": "311_flex_spans.html",
+      "title": "Spans (inline) inside display:flex container — sizing repro",
+      "notes": "If our renderer makes flex-item spans grow far wider than their content, #020 layout shift is reproduced. Third row uses divs as control."
+    },
+    {
       "id": 310,
       "file": "310_dataset_probe.html",
       "title": "dataset setter / getAttribute readback (#020 root cause probe)",

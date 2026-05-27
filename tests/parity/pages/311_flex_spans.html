@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>311 spans inside display:flex</title>
+<style>
+  body { margin: 0; padding: 24px; background: #fafafa; font-family: sans-serif; }
+  .row {
+    display: flex;
+    gap: 8px;
+    background: #eef;
+    margin-bottom: 6px;
+    padding: 4px;
+  }
+  .chip {
+    padding: 6px 12px;
+    border-radius: 6px;
+    font-size: 13px;
+    font-weight: 600;
+    background: #fee;
+    color: #1a1a1a;
+  }
+</style>
+</head>
+<body>
+  <div class="row">
+    <span class="chip">a</span>
+    <span class="chip">b</span>
+    <span class="chip">c</span>
+  </div>
+  <div class="row">
+    <span class="chip">urgent</span>
+    <span class="chip">soon</span>
+    <span class="chip">later</span>
+  </div>
+  <div class="row">
+    <div class="chip">a</div>
+    <div class="chip">b</div>
+    <div class="chip">c</div>
+  </div>
+</body>
+</html>
