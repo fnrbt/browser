@@ -671,7 +671,7 @@ let layoutInlineFormattingContext
     layoutInlineFormattingContextWithFloats children availWidth padding textAlign []
 
 /// Compute desired absolute position (and optional size override) for an absolutely/fixed positioned element
-let computeAbsolutePosition (child: MLayoutBox) (containingBlock: ContainingBlock) (viewportWidth: float) (viewportHeight: float) : float * float * float option * float option =
+let computeAbsolutePosition (child: MLayoutBox) (containingBlock: ContainingBlock) (staticAbsX: float) (staticAbsY: float) (viewportWidth: float) (viewportHeight: float) : float * float * float option * float option =
     let style = child.style
     let isFixed = style.Position = Fixed
 
@@ -682,16 +682,18 @@ let computeAbsolutePosition (child: MLayoutBox) (containingBlock: ContainingBloc
         else
             (containingBlock.X, containingBlock.Y, containingBlock.Width, containingBlock.Height)
 
-    // Calculate absolute position based on top/right/bottom/left
-    // When both left+right or top+bottom are specified, compute width/height from them
+    // Calculate absolute position based on top/right/bottom/left.
+    // When both left+right or top+bottom are specified, compute width/height
+    // from them. When NEITHER is specified, fall back to the element's static
+    // position — where it would have ended up in normal flow — not the
+    // containing block's origin.
     let (x, newWidth) =
         match style.Left, style.Right with
         | Some left, Some right ->
-            // Both specified: x = cbX + left, width = cbWidth - left - right
             (cbX + left, Some (cbWidth - left - right))
         | Some left, None -> (cbX + left, None)
         | None, Some right -> (cbX + cbWidth - child.width - right, None)
-        | None, None -> (cbX, None)
+        | None, None -> (staticAbsX, None)
 
     let (y, newHeight) =
         match style.Top, style.Bottom with
@@ -699,7 +701,7 @@ let computeAbsolutePosition (child: MLayoutBox) (containingBlock: ContainingBloc
             (cbY + top, Some (cbHeight - top - bottom))
         | Some top, None -> (cbY + top, None)
         | None, Some bottom -> (cbY + cbHeight - child.height - bottom, None)
-        | None, None -> (cbY, None)
+        | None, None -> (staticAbsY, None)
 
     (x, y, newWidth, newHeight)
 
@@ -729,8 +731,13 @@ let rec positionAbsoluteElements (box: MLayoutBox) (containingBlock: ContainingB
         |> List.map (fun child ->
             match child.style.Position with
             | Absolute | Fixed ->
+                // Child's static position (where it would have been in normal flow):
+                // its local x,y carried from the BFC pass, made absolute via the
+                // current parent's absX/absY.
+                let staticAbsX = absX + child.x
+                let staticAbsY = absY + child.y
                 // Compute desired absolute position (and size if both sides specified)
-                let (desiredAbsX, desiredAbsY, newWidth, newHeight) = computeAbsolutePosition child newContainingBlock viewportWidth viewportHeight
+                let (desiredAbsX, desiredAbsY, newWidth, newHeight) = computeAbsolutePosition child newContainingBlock staticAbsX staticAbsY viewportWidth viewportHeight
                 // Convert to local coordinates (relative to this box)
                 let localX = desiredAbsX - absX
                 let localY = desiredAbsY - absY
@@ -2360,9 +2367,10 @@ let rec layoutIncremental
                             elif isInlineLevel child then
                                 currentInlineRun.Add(child)
                             elif child.style.Position = Absolute || child.style.Position = Fixed then
-                                // Absolute/fixed elements are out of flow: don't advance y
+                                // Absolute/fixed elements are out of flow: don't advance y, but
+                                // record the static position for positionAbsoluteElements.
                                 flushInlineRun ()
-                                positionedItems.Add(child)
+                                positionedItems.Add({ child with x = inset.Left; y = y })
                             else
                                 flushInlineRun ()
                                 let childMargin = child.style.BoxModel.Margin
@@ -2507,9 +2515,9 @@ let rec layoutIncremental
                                     elif isInlineLevel child then
                                         currentInlineRun.Add(child)
                                     elif child.style.Position = Absolute || child.style.Position = Fixed then
-                                        // Absolute/fixed elements are out of flow: don't advance y
+                                        // Out of flow: don't advance y, but record static position
                                         flushInlineRun ()
-                                        positionedItems.Add(child)
+                                        positionedItems.Add({ child with x = inset.Left; y = y })
                                     else
                                         flushInlineRun ()
                                         let childMargin = child.style.BoxModel.Margin
@@ -2651,9 +2659,12 @@ let rec layoutIncremental
                             | ClearBoth -> y <- max y (max leftFloatMaxY rightFloatMaxY)
                             | ClearNone -> ()
 
-                            // Absolute/fixed elements are out-of-flow: position them but don't advance y
+                            // Absolute/fixed elements are out-of-flow: don't advance y, but
+                            // record the static position (where they would have gone in flow)
+                            // so positionAbsoluteElements can fall back to it when no offset is set.
                             if childBox.style.Position = Absolute || childBox.style.Position = Fixed then
-                                positionedItems.Add(childBox)
+                                let staticPositioned = { childBox with x = inset.Left; y = y }
+                                positionedItems.Add(staticPositioned)
                             else
 
                             // Handle floats
