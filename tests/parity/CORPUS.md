@@ -53,7 +53,49 @@ filtered to 30–200 KB, random seed 42, first 35.
 
 See `cases.json` for the wired entries.
 
-## Current snapshot (2026-05-26 triage of cases 400-434)
+## After fixes (2026-05-26 second triage)
+
+Three fixes since the baseline:
+
+1. Flex-column shrink-to-fit when no positioned items
+2. Out-of-flow children excluded from flex layout (no more 100k-tall fixed nav-wrapper)
+3. Canvas-background propagation (CSS 2.1 §14.2: body bg → canvas)
+4. Skip `<link rel="stylesheet" disabled>` (matthew.science was loading opt-in dark.css)
+
+Visual triage of the 30 reachable sites:
+
+- **MATCH:** ~8/30 (was 7)
+- **NEAR:**  ~15/30 (was 10)
+- **FAIL:**  ~7/30  (was 13)
+
+Sites that flipped FAIL → NEAR/MATCH:
+- #417 niffnay.org — body content now visible (fixed nav-wrapper inflation)
+- #421 strat.moe — dark canvas now propagates correctly
+- #431 getimiskon.xyz — purple canvas now propagates
+- #405 scaledteam.ru — character visible (partial content)
+- #419 matthew.science — dark.css no longer applied (now blocked by `.content` opacity animation, different bug)
+- #433 isabelroses.com — improved
+
+Sites still FAIL (each has a deeper root cause):
+- #401 hunicke.com — meta-refresh redirect, we don't follow
+- #413 mikebabb.com — SVG icons render at intrinsic 560x272 because Tailwind v4 `calc(var(--spacing)*N)` h-5 utility unsupported
+- #419 matthew.science — `.content` has `animation: intro 0.3s both` with `animation-delay: 0.15s`; the backwards-fill leaves opacity:0 until we run the animation
+- #423 bmoat.com — React SPA, body rendered by JS
+- #426 cocoweb.fr — Astro custom elements, `bg-adaptive` custom utility uses CSS variables
+- #433 isabelroses.com — large SVG silhouette overlapping content (same SVG-sizing family)
+- #434 janilowski.pl — right column collapsed
+
+To hit 80% MATCH we'd need to flip 16 more sites. Bug families still standing:
+- **SVG intrinsic sizing** (Tailwind v4 `h-5` / `calc(var(--spacing)*5)` CSS-var-with-calc)
+- **CSS animation backwards fill** (`animation-fill-mode: both`/`backwards` with delay)
+- **Background-image propagation** to canvas (only color is propagated today)
+- **Meta-refresh redirects** (not followed)
+
+Realistic mid-term goal: getting NEARs to MATCH likely requires CSS-variable+calc parsing
+and image-loading reliability — both larger features. Stretch goal: 50% MATCH (15/30)
+after one more pass on those two.
+
+## Original baseline (2026-05-26 first triage of cases 400-434)
 
 Visual triage via `tools/combine.py`. 35 sampled; 4 sites unreachable from
 Chromium (dead/timeouts: #400 blog.darylsun.page, #408 brainbaking.com,
