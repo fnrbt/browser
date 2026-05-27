@@ -198,10 +198,41 @@ These are the **fix targets** — partial renders where bugs are isolatable:
 
 > **80% of the 30 reachable 512kb.club sample pages render MATCH.**
 
-Current state: **7/30 MATCH (23%)**, **10/30 NEAR (33%)**, **13/30 FAIL (43%)**.
+Current state (2026-05-27 after svg/img/color-scheme/parser fixes):
+**9/30 MATCH (30%)**, **17/30 NEAR (57%)**, **4/30 FAIL (13%)**.
 
-To hit 80% we need 17 more MATCHes — i.e. roughly all NEAR pages → MATCH and
-~half the FAIL pages → MATCH. The bug families above are each likely to flip
-multiple sites at once (a single SVG-sizing fix likely flips #413, #429, #433
-and a chunk of FAIL sites).
+Original baseline was 7/30/13. Five landed fixes flipped the corpus heavily
+toward NEAR (most FAILs now have visible content but layout/image gaps):
+
+1. `<use>`-of-`<symbol>` viewBox scaling — flipped #433 isabel from FAIL
+   (giant cat overlay) to MATCH; un-broke #413 mikebabb, #429 willhackett
+   icons.
+2. Synchronous HTTP image fetch under `--browse` — #415 matthewgraybosch's
+   profile photo now appears in the capture instead of a placeholder.
+3. `color-scheme: dark` honoured in `light-dark()` substitution — #426
+   cocoweb went from 81% diff (white body where Chromium shows flexoki
+   black) to MATCH.
+4. `Keyword` values containing only `light-dark(` now re-enter substitution
+   (not just ones also containing `var(`) — required for cocoweb's
+   `--background: light-dark(#fffcf0, #100f0f)`.
+5. HTML parser stops bailing on stray close tags — flipped #423 bmoat
+   from FAIL ("Best movies of all time" alone) to NEAR (full movie list
+   visible). The `<p><h1>…</h1></p>` idiom inside `<main>` had been
+   slamming the door on every following sibling.
+
+### MATCH (9): 401, 405, 406, 407, 417, 420, 426, 431, 433
+### NEAR (17): 402, 404, 410, 411, 412, 413, 415, 416, 418, 419, 421, 423, 424, 427, 428, 429, 430
+### FAIL (4): 403 val.packett, 409 ejv2, 432 benjaminrancourt, 434 janilowski
+
+Remaining FAIL families:
+- Picture/srcset with no JS to load (#432) — Chromium honours `data-srcset`
+  by running iconify-style JS; without JS we keep the placeholder GIF.
+- Grid `minmax(0, .78fr) minmax(420px, 1fr)` — #434 right column drops
+  below instead of laying out beside.
+- Heavy purple-background single-page (#403) — likely backdrop / overlay.
+- Image-heavy bio with floats (#409) — img elements present but unsized.
+
+To reach 80% MATCH (24/30) we'd need to flip ~15 of the 17 NEAR sites,
+which mostly come down to: image fetch/decode reliability for non-data
+URLs, `<picture>` element handling, and CSS grid track sizing.
 
