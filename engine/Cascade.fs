@@ -2171,8 +2171,11 @@ let rec resolveVar (computed: Map<string, Value>) (v: Value) : Value =
             match fallback with
             | Some fb -> resolveVar computed fb
             | None -> Keyword "unset"
-    | Keyword s when s.Contains("var(") ->
-        // String contains var() - substitute and re-parse
+    | Keyword s when s.Contains("var(") || s.Contains("light-dark(") ->
+        // String contains var() or light-dark() - substitute and re-parse.
+        // substituteVars handles both; we still need to enter this branch even
+        // when only light-dark() is present (e.g. --background:light-dark(...)
+        // has no var() but must resolve to the scheme-appropriate branch).
         let substituted = substituteVars computed s
         CssParser.parseValue substituted
     | other -> other
