@@ -169,24 +169,52 @@ type FontFaceDescriptor = {
     Style: string  // "normal" or "italic"
 }
 
-/// Extract font URL from src descriptor (e.g. "url(https://...)")
-let extractFontUrl (src: string) : string option =
+/// Extract all font URLs from a @font-face `src:` descriptor (in source order).
+/// CSS allows multiple `url(...) format("woff2"), url(...) format("woff")`
+/// items separated by commas; browsers walk the list and use the first
+/// format they can decode. We only support OpenType/TrueType today, so
+/// callers prefer .ttf/.otf URLs over the woff/woff2 ones we'd fail to load.
+let extractFontUrls (src: string) : string list =
     let s = src.Trim()
-    let idx = s.IndexOf("url(")
-    if idx >= 0 then
-        let start = idx + 4
-        let mutable endIdx = start
-        let mutable depth = 0
-        let mutable found = false
-        while endIdx < s.Length && not found do
-            if s.[endIdx] = '(' then depth <- depth + 1; endIdx <- endIdx + 1
-            elif s.[endIdx] = ')' then
-                if depth = 0 then found <- true  // don't advance past ')'
-                else depth <- depth - 1; endIdx <- endIdx + 1
-            else endIdx <- endIdx + 1
-        let urlPart = s.Substring(start, endIdx - start).Trim().Trim(''', '"')
-        if urlPart.Length > 0 then Some urlPart else None
-    else None
+    let urls = ResizeArray<string>()
+    let mutable i = 0
+    while i < s.Length do
+        let idx = s.IndexOf("url(", i)
+        if idx < 0 then i <- s.Length
+        else
+            let start = idx + 4
+            let mutable endIdx = start
+            let mutable depth = 0
+            let mutable found = false
+            while endIdx < s.Length && not found do
+                if s.[endIdx] = '(' then depth <- depth + 1; endIdx <- endIdx + 1
+                elif s.[endIdx] = ')' then
+                    if depth = 0 then found <- true
+                    else depth <- depth - 1; endIdx <- endIdx + 1
+                else endIdx <- endIdx + 1
+            let urlPart = s.Substring(start, endIdx - start).Trim().Trim(''', '"')
+            if urlPart.Length > 0 then urls.Add(urlPart)
+            i <- endIdx + 1
+    List.ofSeq urls
+
+/// Back-compat single-URL extractor — returns the first url(). Prefer
+/// extractFontUrls + format-aware selection at the call site.
+let extractFontUrl (src: string) : string option =
+    extractFontUrls src |> List.tryHead
+
+/// Score a URL by file-extension preference. Lower is better; -1 = unsupported.
+let fontUrlPriority (url: string) : int =
+    let u = url.ToLowerInvariant()
+    // strip query string for extension check
+    let bare =
+        let q = u.IndexOf('?')
+        if q >= 0 then u.Substring(0, q) else u
+    if bare.EndsWith(".ttf") || bare.EndsWith(".otf") then 0
+    elif bare.EndsWith(".woff") then 10        // not supported but harmless attempt
+    elif bare.EndsWith(".woff2") then 20
+    elif bare.EndsWith(".eot") then 30
+    elif bare.EndsWith(".svg") then 40         // SVG fonts — never supported
+    else 5                                      // unknown extension; try anyway
 
 /// Extract @font-face rules from stylesheet
 let extractFontFaces (stylesheet: CssParser.StyleSheet) : FontFaceDescriptor list =

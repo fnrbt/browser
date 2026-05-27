@@ -808,8 +808,16 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
             let candidates =
                 fontFaces
                 |> List.choose (fun ff ->
-                    match Browser.StyleService.extractFontUrl ff.Src with
-                    | Some url ->
+                    // CSS @font-face `src:` is a fallback list; we only
+                    // support OpenType/TrueType, so pick a `.ttf`/`.otf`
+                    // url if any exist instead of always loading the first
+                    // (typically `.woff2`) entry. Skip unknown SVG fonts.
+                    let urls =
+                        Browser.Cascade.extractFontUrls ff.Src
+                        |> List.filter (fun u -> Browser.Cascade.fontUrlPriority u < 40)
+                        |> List.sortBy Browser.Cascade.fontUrlPriority
+                    match urls with
+                    | url :: _ ->
                         let resolved =
                             if Browser.UrlService.isAbsoluteUrl url then url
                             else Browser.UrlService.resolve baseUrl url
@@ -818,7 +826,7 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                             None
                         else
                             Some (resolved, ff.Family, ff.Weight, ff.Style = "italic")
-                    | None -> None)
+                    | [] -> None)
                 |> List.distinct
             let seenFaces = System.Collections.Generic.HashSet<string>(System.StringComparer.OrdinalIgnoreCase)
             let queued =
