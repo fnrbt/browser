@@ -679,13 +679,11 @@ let rec private nextToken (state: LexerState) =
             let mutable p = pos + 1
             if p < length && input.[p] = '-' then
                 // Possible CSS custom property: --name
-                p <- p + 1
-                if p < length && (isIdentStart input.[p] || isDigit input.[p]) then
-                    // Read the rest of the identifier
-                    while p < length && (System.Char.IsLetterOrDigit(input.[p]) || input.[p] = '-' || input.[p] = '_') do
-                        p <- p + 1
-                    state.Pos <- p
-                    TIdent (input.Substring(start, p - start))
+                state.Pos <- pos + 2
+                if not (atEnd state) && (isIdentStart (peek state) || isDigit (peek state)) then
+                    // Read the rest of the identifier (escapes handled by readIdent)
+                    let suffix = readIdent state
+                    TIdent ("--" + suffix)
                 else
                     // Just "--" without identifier, back up and return TMinus for the first -
                     state.Pos <- start + 1
@@ -705,12 +703,12 @@ let rec private nextToken (state: LexerState) =
                     match System.Double.TryParse(numStr) with
                     | true, n -> TNumber n
                     | false, _ -> TMinus  // Fallback to minus operator
-                elif p < length && isIdentStart input.[p] then
-                    // Vendor-prefixed identifier: -webkit-foo, -moz-bar
-                    while p < length && isIdentChar input.[p] do
-                        p <- p + 1
-                    state.Pos <- p
-                    TIdent (input.Substring(start, p - start))
+                elif p < length && (isIdentStart input.[p] || input.[p] = '\\') then
+                    // Vendor-prefixed identifier or `-translate-y-\[...\]`: defer to
+                    // readIdent so backslash escapes inside the identifier are honored.
+                    state.Pos <- pos + 1
+                    let suffix = readIdent state
+                    TIdent ("-" + suffix)
                 else
                     state.Pos <- start + 1
                     TMinus
