@@ -1748,7 +1748,26 @@ let private syncDevTools (state: BrowserState) =
     | None -> ()
 
 /// Navigate to a URL: fetch, push history, load content
-let private navigate (state: BrowserState) (url: string) =
+/// Extract a `<meta http-equiv="refresh" content="N;url=X">` directive from
+/// already-loaded HTML. Returns (delaySeconds, target URL) when present.
+/// We follow when delay is small (≤ a few seconds) — this is the common
+/// "domain moved" / "use this instead" idiom; long-delay refreshes (60+s
+/// auto-refresh on a content page) we ignore.
+let private extractMetaRefresh (html: string) : (float * string) option =
+    if isNull html || html.Length = 0 then None else
+    let re = System.Text.RegularExpressions.Regex(
+                """<meta[^>]+http-equiv\s*=\s*["']?refresh["']?[^>]+content\s*=\s*["']?\s*([^"';\s]+)\s*[;,]\s*url\s*=\s*([^"'>\s]+)""",
+                System.Text.RegularExpressions.RegexOptions.IgnoreCase)
+    let m = re.Match(html)
+    if not m.Success then None
+    else
+        let delayStr = m.Groups.[1].Value
+        let url = m.Groups.[2].Value.Trim('\'', '"')
+        match System.Double.TryParse(delayStr) with
+        | true, d when d >= 0.0 && d <= 5.0 -> Some (d, url)
+        | _ -> None
+
+let rec private navigateWith (state: BrowserState) (url: string) (redirectsRemaining: int) =
     let tab = getActiveTab state
     let traceBrowseTiming = System.Environment.GetEnvironmentVariable("BROWSER_TRACE_BROWSE_TIMING") = "1"
     let sw = if traceBrowseTiming then Some (Diagnostics.Stopwatch.StartNew()) else None
@@ -1774,10 +1793,22 @@ let private navigate (state: BrowserState) (url: string) =
         syncIsBookmarked state
         state.Chrome.IsLoading.Value <- false
         logStage "done"
+        // Follow short-delay <meta http-equiv="refresh"> redirects.
+        if redirectsRemaining > 0 then
+            match extractMetaRefresh tab.CurrentHtml with
+            | Some (_delay, target) ->
+                let nextUrl =
+                    if Browser.UrlService.isAbsoluteUrl target then target
+                    else Browser.UrlService.resolve resolvedUrl target
+                if nextUrl <> resolvedUrl then
+                    navigateWith state nextUrl (redirectsRemaining - 1)
+            | None -> ()
     with ex ->
         state.Chrome.IsLoading.Value <- false
         logStage "error"
         eprintfn "Navigation failed: %s - %s" resolvedUrl ex.Message
+
+let private navigate (state: BrowserState) (url: string) = navigateWith state url 5
 
 /// Submit a form: collect data, navigate with GET or POST
 let private submitForm (state: BrowserState) (formNode: Browser.MutableDom.DomNode) =
