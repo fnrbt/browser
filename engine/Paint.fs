@@ -2313,9 +2313,17 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
 
     ops |> List.ofSeq
 
-/// Paint a layout box at absolute canvas coordinates (public API)
+/// Paint a layout box at absolute canvas coordinates (public API).
+/// Collects document-wide SVG `<symbol>` definitions up-front so a `<use>`
+/// element in one inline `<svg>` can reference a symbol defined in another
+/// (e.g. mikebabb.com's icon-library pattern of a hidden defs SVG plus per-
+/// icon `<svg><use href="#x"/></svg>` blocks).
 let rec paintBox (absX: float) (absY: float) (box: MLayoutBox) : DrawOp list =
-    paintBoxWithContext absX absY box None 0 emptySvgCtx
+    let docSymbols = collectSymbols box
+    let ctx =
+        if Map.isEmpty docSymbols then emptySvgCtx
+        else { emptySvgCtx with Symbols = docSymbols }
+    paintBoxWithContext absX absY box None 0 ctx
 
 /// Paint a layout box and its children
 let paint (box: MLayoutBox) : DrawOp list =
