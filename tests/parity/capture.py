@@ -96,7 +96,17 @@ def capture_chromium(cases, base_url):
                 page.screenshot(path=str(out), full_page=False)
                 print(f"  chromium #{c['id']:03d} ok  {target}")
             except Exception as e:
-                print(f"  chromium #{c['id']:03d} FAIL: {e}")
+                # Truncate to first line so cascade-noise stays short.
+                msg = str(e).split("\n", 1)[0]
+                print(f"  chromium #{c['id']:03d} FAIL: {msg}")
+                # Reset page state so a half-finished navigation doesn't
+                # poison every subsequent goto() with "interrupted by another
+                # navigation" errors.
+                try:
+                    page.close()
+                except Exception:
+                    pass
+                page = ctx.new_page()
         browser.close()
 
 
@@ -227,7 +237,11 @@ def process_case(c):
 
 
 def main():
-    only = set(int(a) for a in sys.argv[1:]) if len(sys.argv) > 1 else set()
+    args = sys.argv[1:]
+    skip_ours = "--skip-ours" in args
+    skip_chromium = "--skip-chromium" in args
+    args = [a for a in args if not a.startswith("--")]
+    only = set(int(a) for a in args) if args else set()
     cases = [c for c in CASES if not only or c["id"] in only]
     for d in (CHROMIUM_FULL, OURS_FULL, CHROMIUM, OURS, DIFF):
         d.mkdir(parents=True, exist_ok=True)
@@ -237,10 +251,12 @@ def main():
     base = f"http://127.0.0.1:{port}"
     print(f"serving {PAGES} on {base}")
 
-    print("\n== chromium ==")
-    capture_chromium(cases, base)
-    print("\n== ours ==")
-    capture_ours(cases, base)
+    if not skip_chromium:
+        print("\n== chromium ==")
+        capture_chromium(cases, base)
+    if not skip_ours:
+        print("\n== ours ==")
+        capture_ours(cases, base)
 
     print("\n== crop + diff ==")
     if only:

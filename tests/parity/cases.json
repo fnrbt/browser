@@ -107,7 +107,7 @@
       "id": 18,
       "file": "018_event_bubbling.html",
       "title": "Event bubbling: click on inner reaches outer",
-      "notes": "Both inner and outer have click handlers; log should read 'inner → outer'."
+      "notes": "Both inner and outer have click handlers; log should read 'inner \u2192 outer'."
     },
     {
       "id": 19,
@@ -227,21 +227,21 @@
       "id": 106,
       "slug": "danluu",
       "url": "https://danluu.com/",
-      "title": "danluu.com — minimalist blog index",
+      "title": "danluu.com \u2014 minimalist blog index",
       "notes": "Plain HTML, no CSS framework, lots of links."
     },
     {
       "id": 107,
       "slug": "xkcd",
       "url": "https://xkcd.com/",
-      "title": "xkcd.com — comic landing",
+      "title": "xkcd.com \u2014 comic landing",
       "notes": "Image-heavy, simple table layout."
     },
     {
       "id": 108,
       "slug": "daringfireball",
       "url": "https://daringfireball.net/",
-      "title": "daringfireball.net — blog feed",
+      "title": "daringfireball.net \u2014 blog feed",
       "notes": "Mixed posts and link-list items, classic blog typography."
     },
     {
@@ -280,6 +280,12 @@
       "notes": "Reference docs page with sidebar nav, code samples, ToC."
     },
     {
+      "id": 335,
+      "file": "335_grid_template_shorthand.html",
+      "title": "grid-template shorthand (rows/cols + areas) \u2014 Wikipedia .mw-body shape",
+      "notes": "Tests `display:grid; grid-template: ROWS / COLS; grid-template-areas: ...` exactly as Wikipedia uses for .mw-body. If our renderer doesn't parse grid-template shorthand, the article content area collapses."
+    },
+    {
       "id": 334,
       "file": "334_display_none_important.html",
       "title": "display:none !important via single + long selector list",
@@ -294,14 +300,14 @@
     {
       "id": 332,
       "file": "332_wiki_dropdown_repro.html",
-      "title": "Wikipedia dropdown repro — checkbox + hidden dropdown + article",
+      "title": "Wikipedia dropdown repro \u2014 checkbox + hidden dropdown + article",
       "notes": "Mimics Wikipedia's Main menu dropdown. Menu should be hidden, article body visible. If menu items show in ours, the wikipedia bug is reproduced."
     },
     {
       "id": 331,
       "file": "331_checked_pseudo.html",
       "title": ":checked sibling combinator on input toggle",
-      "notes": "Two panels — unchecked (should hide menu) and checked (should show menu). If both show menu, our :checked matches unchecked inputs."
+      "notes": "Two panels \u2014 unchecked (should hide menu) and checked (should show menu). If both show menu, our :checked matches unchecked inputs."
     },
     {
       "id": 330,
@@ -319,7 +325,7 @@
       "id": 328,
       "file": "328_li_flex_margin.html",
       "title": "li with display:flex + margin-bottom (danluu shape)",
-      "notes": "Repro for danluu row spacing — expect ~14px gap between li flex rows."
+      "notes": "Repro for danluu row spacing \u2014 expect ~14px gap between li flex rows."
     },
     {
       "id": 327,
@@ -348,13 +354,13 @@
     {
       "id": 323,
       "file": "323_lobsters_3probe.html",
-      "title": "Lobsters 3-story focused — repro for vertical bloat",
+      "title": "Lobsters 3-story focused \u2014 repro for vertical bloat",
       "notes": "Three li.story rows with lobsters CSS via <link>. If each story is rendered ~1000px tall here, bloat is reproduced locally."
     },
     {
       "id": 322,
       "file": "322_lobsters_probe.html",
-      "title": "Lobsters story probe — print width/height of each piece",
+      "title": "Lobsters story probe \u2014 print width/height of each piece",
       "notes": "Loads the lobsters CSS via <link> and renders one story with the actual element tree, then prints getBoundingClientRect heights so we can see which element is tall."
     },
     {
@@ -366,7 +372,7 @@
     {
       "id": 320,
       "file": "320_table_spacing_zero.html",
-      "title": "separate spacing 4 vs 0 vs collapse — find where borders vanish",
+      "title": "separate spacing 4 vs 0 vs collapse \u2014 find where borders vanish",
       "notes": "Tight test: same 2px red borders on td. Three rows compare the three border-collapse settings."
     },
     {
@@ -385,12 +391,12 @@
       "id": 317,
       "file": "317_textcontent_only.html",
       "title": "Isolate: textContent JS without dataset (#020 minus dataset call)",
-      "notes": "Same as #020 but the dataset.priority calls are removed — only textContent + setAttribute used. Reveals whether the chip size regression depends on the dataset access path."
+      "notes": "Same as #020 but the dataset.priority calls are removed \u2014 only textContent + setAttribute used. Reveals whether the chip size regression depends on the dataset access path."
     },
     {
       "id": 316,
       "file": "316_data_attr_static.html",
-      "title": "#020 with attributes hardcoded (no JS) — baseline",
+      "title": "#020 with attributes hardcoded (no JS) \u2014 baseline",
       "notes": "Same CSS/layout as #020 but data-priority set in HTML, no script. Confirms whether the chip sizing problem exists without JS in the loop."
     },
     {
@@ -415,12 +421,12 @@
       "id": 312,
       "file": "312_class_on_span_in_flex.html",
       "title": ".chip class on span inside flex vs not-flex",
-      "notes": "Compares whether a class selector applies to <span> inside vs outside display:flex. Big red 30px chips expected in both — if flex breaks the cascade for spans, this exposes it."
+      "notes": "Compares whether a class selector applies to <span> inside vs outside display:flex. Big red 30px chips expected in both \u2014 if flex breaks the cascade for spans, this exposes it."
     },
     {
       "id": 311,
       "file": "311_flex_spans.html",
-      "title": "Spans (inline) inside display:flex container — sizing repro",
+      "title": "Spans (inline) inside display:flex container \u2014 sizing repro",
       "notes": "If our renderer makes flex-item spans grow far wider than their content, #020 layout shift is reproduced. Third row uses divs as control."
     },
     {
@@ -433,7 +439,7 @@
       "id": 309,
       "file": "309_grid_template_areas.html",
       "title": "CSS Grid grid-template-areas (Wikipedia-shape repro)",
-      "notes": "3-row 2-column grid with named areas — Wikipedia's .vector-body shape. If named areas don't resolve, the pageContent cell collapses and the article body never appears."
+      "notes": "3-row 2-column grid with named areas \u2014 Wikipedia's .vector-body shape. If named areas don't resolve, the pageContent cell collapses and the article body never appears."
     },
     {
       "id": 308,
@@ -463,13 +469,13 @@
       "id": 304,
       "file": "304_float_text_align_center.html",
       "title": "text-align:center on float makes text invisible",
-      "notes": "Two floats — one with text-align:center, one without. Without it, text shows; with it, text vanishes. Suspected cause: centering computes negative x against 100000 shrink-to-fit width."
+      "notes": "Two floats \u2014 one with text-align:center, one without. Without it, text shows; with it, text vanishes. Suspected cause: centering computes negative x against 100000 shrink-to-fit width."
     },
     {
       "id": 303,
       "file": "303_float_variants.html",
       "title": "Float variants: div float / span float / inline-block",
-      "notes": "Three rows — each has a float/inline-block sibling next to text. Tests where text-inside-floats stops rendering."
+      "notes": "Three rows \u2014 each has a float/inline-block sibling next to text. Tests where text-inside-floats stops rendering."
     },
     {
       "id": 302,
@@ -487,7 +493,252 @@
       "id": 200,
       "file": "200_rtc_smoke.html",
       "title": "RTCPeerConnection smoke (ports the re-added bridge)",
-      "notes": "Constructs RTCPeerConnection, reads state, calls createOffer + createDataChannel. Each step prints ✓/✗ in the card. Proves the QuoteLang HostWebRtc → Platform.WebRtcManager pipe is wired."
+      "notes": "Constructs RTCPeerConnection, reads state, calls createOffer + createDataChannel. Each step prints \u2713/\u2717 in the card. Proves the QuoteLang HostWebRtc \u2192 Platform.WebRtcManager pipe is wired."
+    },
+    {
+      "id": 400,
+      "url": "https://blog.darylsun.page/",
+      "slug": "blog_darylsun",
+      "title": "blog.darylsun.page (512kb.club, 120 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~120 KB. Visual triage: MATCH/NEAR/FAIL."
+    },
+    {
+      "id": 401,
+      "url": "https://hunicke.com/",
+      "slug": "hunicke",
+      "title": "hunicke.com (512kb.club, 103 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~103 KB. Visual triage: MATCH/NEAR/FAIL."
+    },
+    {
+      "id": 402,
+      "url": "https://lukerissacher.com/blog",
+      "slug": "lukerissacher",
+      "title": "lukerissacher.com (512kb.club, 166 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~166 KB. Visual triage: MATCH/NEAR/FAIL."
+    },
+    {
+      "id": 403,
+      "url": "https://val.packett.cool/",
+      "slug": "val_packett",
+      "title": "val.packett.cool (512kb.club, 110 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~110 KB. Visual triage: MATCH/NEAR/FAIL."
+    },
+    {
+      "id": 404,
+      "url": "https://priyanshoon.me/",
+      "slug": "priyanshoon",
+      "title": "priyanshoon.me (512kb.club, 181 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~181 KB. Visual triage: MATCH/NEAR/FAIL."
+    },
+    {
+      "id": 405,
+      "url": "https://scaledteam.ru/",
+      "slug": "scaledteam",
+      "title": "scaledteam.ru (512kb.club, 34 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~34 KB. Visual triage: MATCH/NEAR/FAIL."
+    },
+    {
+      "id": 406,
+      "url": "https://esafev.com/",
+      "slug": "esafev",
+      "title": "esafev.com (512kb.club, 186 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~186 KB. Visual triage: MATCH/NEAR/FAIL."
+    },
+    {
+      "id": 407,
+      "url": "https://vnn.io/",
+      "slug": "vnn",
+      "title": "vnn.io (512kb.club, 77 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~77 KB. Visual triage: MATCH/NEAR/FAIL."
+    },
+    {
+      "id": 408,
+      "url": "https://brainbaking.com/",
+      "slug": "brainbaking",
+      "title": "brainbaking.com (512kb.club, 161 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~161 KB. Visual triage: MATCH/NEAR/FAIL."
+    },
+    {
+      "id": 409,
+      "url": "https://ejv2.cc/",
+      "slug": "ejv2",
+      "title": "ejv2.cc (512kb.club, 188 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~188 KB. Visual triage: MATCH/NEAR/FAIL."
+    },
+    {
+      "id": 410,
+      "url": "http://jamesmead.org/",
+      "slug": "jamesmead",
+      "title": "jamesmead.org (512kb.club, 35 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~35 KB. Visual triage: MATCH/NEAR/FAIL."
+    },
+    {
+      "id": 411,
+      "url": "https://paola.work/",
+      "slug": "paola",
+      "title": "paola.work (512kb.club, 144 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~144 KB. Visual triage: MATCH/NEAR/FAIL."
+    },
+    {
+      "id": 412,
+      "url": "https://vanten-s.com/",
+      "slug": "vanten_s",
+      "title": "vanten-s.com (512kb.club, 46 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~46 KB. Visual triage: MATCH/NEAR/FAIL."
+    },
+    {
+      "id": 413,
+      "url": "https://mikebabb.com/",
+      "slug": "mikebabb",
+      "title": "mikebabb.com (512kb.club, 68 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~68 KB. Visual triage: MATCH/NEAR/FAIL."
+    },
+    {
+      "id": 414,
+      "url": "https://matthews.studio/",
+      "slug": "matthews",
+      "title": "matthews.studio (512kb.club, 34 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~34 KB. Visual triage: MATCH/NEAR/FAIL."
+    },
+    {
+      "id": 415,
+      "url": "https://www.matthewgraybosch.com/",
+      "slug": "matthewgraybosch",
+      "title": "matthewgraybosch.com (512kb.club, 105 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~105 KB. Visual triage: MATCH/NEAR/FAIL."
+    },
+    {
+      "id": 416,
+      "url": "https://ethan.link/",
+      "slug": "ethan",
+      "title": "ethan.link (512kb.club, 41 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~41 KB. Visual triage: MATCH/NEAR/FAIL."
+    },
+    {
+      "id": 417,
+      "url": "http://niffnay.org/",
+      "slug": "niffnay",
+      "title": "niffnay.org (512kb.club, 59 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~59 KB. Visual triage: MATCH/NEAR/FAIL."
+    },
+    {
+      "id": 418,
+      "url": "https://cleberg.net/",
+      "slug": "cleberg",
+      "title": "cleberg.net (512kb.club, 38 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~38 KB. Visual triage: MATCH/NEAR/FAIL."
+    },
+    {
+      "id": 419,
+      "url": "https://matthew.science/",
+      "slug": "matthew",
+      "title": "matthew.science (512kb.club, 136 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~136 KB. Visual triage: MATCH/NEAR/FAIL."
+    },
+    {
+      "id": 420,
+      "url": "https://ersei.net/",
+      "slug": "ersei",
+      "title": "ersei.net (512kb.club, 145 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~145 KB. Visual triage: MATCH/NEAR/FAIL."
+    },
+    {
+      "id": 421,
+      "url": "https://strat.moe/",
+      "slug": "strat",
+      "title": "strat.moe (512kb.club, 73 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~73 KB. Visual triage: MATCH/NEAR/FAIL."
+    },
+    {
+      "id": 422,
+      "url": "https://www.barbierinotes.com/",
+      "slug": "barbierinotes",
+      "title": "barbierinotes.com (512kb.club, 74 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~74 KB. Visual triage: MATCH/NEAR/FAIL."
+    },
+    {
+      "id": 423,
+      "url": "https://bmoat.com/",
+      "slug": "bmoat",
+      "title": "bmoat.com (512kb.club, 190 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~190 KB. Visual triage: MATCH/NEAR/FAIL."
+    },
+    {
+      "id": 424,
+      "url": "https://hostingtrack.stackgui.de/",
+      "slug": "hostingtrack_stackgui",
+      "title": "hostingtrack.stackgui.de (512kb.club, 66 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~66 KB. Visual triage: MATCH/NEAR/FAIL."
+    },
+    {
+      "id": 425,
+      "url": "https://abf.li",
+      "slug": "abf",
+      "title": "abf.li (512kb.club, 79 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~79 KB. Visual triage: MATCH/NEAR/FAIL."
+    },
+    {
+      "id": 426,
+      "url": "https://cocoweb.fr/",
+      "slug": "cocoweb",
+      "title": "cocoweb.fr (512kb.club, 115 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~115 KB. Visual triage: MATCH/NEAR/FAIL."
+    },
+    {
+      "id": 427,
+      "url": "http://yinji.org/",
+      "slug": "yinji",
+      "title": "yinji.org (512kb.club, 165 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~165 KB. Visual triage: MATCH/NEAR/FAIL."
+    },
+    {
+      "id": 428,
+      "url": "https://jacob.earth/blog/",
+      "slug": "jacob",
+      "title": "jacob.earth (512kb.club, 65 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~65 KB. Visual triage: MATCH/NEAR/FAIL."
+    },
+    {
+      "id": 429,
+      "url": "https://willhackett.uk/",
+      "slug": "willhackett",
+      "title": "willhackett.uk (512kb.club, 120 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~120 KB. Visual triage: MATCH/NEAR/FAIL."
+    },
+    {
+      "id": 430,
+      "url": "https://secluded.site/",
+      "slug": "secluded",
+      "title": "secluded.site (512kb.club, 134 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~134 KB. Visual triage: MATCH/NEAR/FAIL."
+    },
+    {
+      "id": 431,
+      "url": "https://getimiskon.xyz/",
+      "slug": "getimiskon",
+      "title": "getimiskon.xyz (512kb.club, 166 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~166 KB. Visual triage: MATCH/NEAR/FAIL."
+    },
+    {
+      "id": 432,
+      "url": "https://www.benjaminrancourt.ca/",
+      "slug": "benjaminrancourt",
+      "title": "benjaminrancourt.ca (512kb.club, 190 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~190 KB. Visual triage: MATCH/NEAR/FAIL."
+    },
+    {
+      "id": 433,
+      "url": "http://isabelroses.com/",
+      "slug": "isabelroses",
+      "title": "isabelroses.com (512kb.club, 71 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~71 KB. Visual triage: MATCH/NEAR/FAIL."
+    },
+    {
+      "id": 434,
+      "url": "https://janilowski.pl/",
+      "slug": "janilowski",
+      "title": "janilowski.pl (512kb.club, 159 KB)",
+      "notes": "Sampled from 512kb.club. Page weight ~159 KB. Visual triage: MATCH/NEAR/FAIL."
     }
   ]
 }

@@ -2881,7 +2881,14 @@ let run (argv: string array) =
         try IO.Directory.CreateDirectory(outDir) |> ignore with _ -> ()
 
         let width = 1920
-        let height = 1080
+        let height =
+            // BROWSE_HEIGHT env override for debugging tall layouts headlessly.
+            match System.Environment.GetEnvironmentVariable("BROWSE_HEIGHT") with
+            | null | "" -> 1080
+            | s ->
+                match System.Int32.TryParse(s) with
+                | true, v when v > 0 -> v
+                | _ -> 1080
 
         // Init image decoder for browse mode (sync so images load before render)
         try Platform.ImageDecode.init ignore

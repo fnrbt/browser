@@ -1201,11 +1201,20 @@ let rec layoutIncremental
                     let alignContent = style.AlignContent |> Option.defaultValue AlignContentStretch
                     let flexWrap = style.FlexWrap |> Option.defaultValue NoWrap
 
-                    // Sort children by order property (default 0)
-                    // Filter out whitespace-only text nodes - they don't become flex items
+                    // Sort children by order property (default 0).
+                    // Filter out whitespace-only text nodes — they don't become flex items.
+                    // Also filter out absolute/fixed children — they're out of flow and must
+                    // not participate in flex layout (otherwise their static positions advance
+                    // the main axis and bloat the container's content size).
+                    let outOfFlowChildren =
+                        allChildBoxes
+                        |> List.filter (fun c ->
+                            c.style.Position = Absolute || c.style.Position = Fixed)
                     let childList =
                         allChildBoxes
                         |> List.filter (fun c -> not (isWhitespaceOnly c))
+                        |> List.filter (fun c ->
+                            not (c.style.Position = Absolute || c.style.Position = Fixed))
                         |> List.sortBy (fun c -> c.style.Order |> Option.defaultValue 0)
                     // Use actual container size for distributing flex items
                     // Block-level flex containers use their resolved width (ownWidth), not shrink-to-fit
@@ -1483,18 +1492,24 @@ let rec layoutIncremental
 
                         crossPos <- crossPos + lineCrossSize + crossLineSpacing
 
-                    // For shrink-to-fit mode (large containerMainSize), use actual content size
+                    // For shrink-to-fit mode (large containerMainSize), use actual content size.
+                    // When positionedItems is empty (no children, or all children produced zero-size
+                    // boxes), the main-axis size collapses to just the insets — NEVER fall back to
+                    // containerMainSize, since that is the 100000 placeholder and would inflate the
+                    // container to ~100k pixels.
                     let shrinkToFit = containerMainSize > 50000.0
                     let (cWidth, cHeight) =
-                        if shrinkToFit && positionedItems.Count > 0 then
-                            // Calculate actual size from positioned items
+                        if shrinkToFit then
                             let items = positionedItems |> List.ofSeq
                             if isRow then
-                                // maxRight already includes inset.Left in item positions
-                                let maxRight = items |> List.map (fun b -> b.x + b.width) |> List.max
+                                let maxRight =
+                                    if items.IsEmpty then inset.Left
+                                    else items |> List.map (fun b -> b.x + b.width) |> List.max
                                 (maxRight + inset.Right, totalCrossSize + inset.Top + inset.Bottom)
                             else
-                                let maxBottom = items |> List.map (fun b -> b.y + b.height) |> List.max
+                                let maxBottom =
+                                    if items.IsEmpty then inset.Top
+                                    else items |> List.map (fun b -> b.y + b.height) |> List.max
                                 (totalCrossSize + inset.Left + inset.Right, maxBottom + inset.Bottom)
                         else
                             let w = if isRow then containerMainSize + inset.Left + inset.Right
@@ -1502,6 +1517,10 @@ let rec layoutIncremental
                             let h = if isRow then totalCrossSize + inset.Top + inset.Bottom
                                     else containerMainSize + inset.Top + inset.Bottom
                             (w, h)
+                    // Re-attach out-of-flow children with their static position (top of
+                    // container content). They'll be re-positioned by positionAbsoluteElements.
+                    for oof in outOfFlowChildren do
+                        positionedItems.Add({ oof with x = inset.Left; y = inset.Top })
                     (cWidth, cHeight, positionedItems |> List.ofSeq)
 
                 | Grid ->
