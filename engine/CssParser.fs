@@ -661,8 +661,19 @@ let rec private nextToken (state: LexerState) =
             else
                 state.Pos <- pos + 1
                 nextToken state
-        | '>' -> state.Pos <- pos + 1; TGt
-        | '+' -> state.Pos <- pos + 1; TPlus
+        | '>' ->
+            advance state |> ignore
+            if not (atEnd state) && peek state = '=' then
+                advance state |> ignore
+                TIdent ">="
+            else TGt
+        | '<' ->
+            advance state |> ignore
+            if not (atEnd state) && peek state = '=' then
+                advance state |> ignore
+                TIdent "<="
+            else TIdent "<"
+        | '+' -> advance state |> ignore; TPlus
         | '~' ->
             if pos + 1 < length && input.[pos + 1] = '=' then
                 state.Pos <- pos + 2
@@ -2234,6 +2245,109 @@ and private parseRule state : Rule =
     cssExpectRBrace state
     { Rule.Selectors = selectors; Rule.Declarations = declarations }
 
+/// Parse a style rule's body, returning (declarations, nested at-rules).
+/// Supports CSS Nesting Module Level 1 for the common Tailwind v4 pattern:
+///   .foo { @media (...) { decls } }
+/// becomes equivalent to:
+///   @media (...) { .foo { decls } }
+/// More complex nesting (& selectors, selector-only nesting) is not yet
+/// covered — those declarations are silently lost as today.
+and private parseRuleBodyWithNesting state : Declaration list * StyleSheetItem list =
+    let decls = ResizeArray<Declaration>()
+    let nested = ResizeArray<StyleSheetItem>()
+    let mutable cont = true
+    while cont do
+        skipWS state
+        match ParserCombinators.peek state with
+        | Some TRBrace -> cont <- false
+        | Some TEof -> cont <- false
+        | Some (TAtKeyword "media") ->
+            // Nested @media inside a style rule contains bare declarations
+            // (Tailwind v4 pattern). Parse the query, then declarations, and
+            // synthesize a MediaRule whose single inner rule has empty
+            // selectors — parseRuleAllowNesting fills them in with the
+            // outer rule's selectors.
+            ParserCombinators.advance state |> ignore
+            skipWS state
+            let mutable qTokens = []
+            while not (check state TLBrace) && not (check state TEof) do
+                match ParserCombinators.advance state with
+                | Some tok -> qTokens <- tok :: qTokens
+                | None -> ()
+            let query =
+                qTokens |> List.rev
+                |> List.choose (function
+                    | TIdent s -> Some s
+                    | TNumber n -> Some (string n)
+                    | TColon -> Some ":"
+                    | TLParen -> Some "("
+                    | TRParen -> Some ")"
+                    | TGt -> Some ">"
+                    | _ -> None)
+                |> String.concat " "
+            expect state TLBrace
+            let innerDecls = parseDeclarations state
+            skipWS state
+            expect state TRBrace
+            let innerRule : Rule = { Selectors = []; Declarations = innerDecls }
+            nested.Add(MediaRule { Query = query.Trim(); Items = [NormalRule innerRule] })
+        | Some (TAtKeyword _) ->
+            match parseStyleSheetItem state with
+            | Some item -> nested.Add(item)
+            | None -> ()
+        | _ ->
+            let d = parseDeclaration state
+            if d.Property <> "" then decls.Add(d)
+    (List.ofSeq decls, List.ofSeq nested)
+
+/// Parse a rule potentially containing nested at-rules. Returns the outer
+/// rule (with non-nested decls) plus any nested at-rules with the outer
+/// selector applied to their inner items.
+and private parseRuleAllowNesting state : Rule * StyleSheetItem list =
+    let selectors = parseSelectorList state
+    skipWS state
+    expect state TLBrace
+    let (decls, nested) = parseRuleBodyWithNesting state
+    skipWS state
+    expect state TRBrace
+    let outer = { Rule.Selectors = selectors; Rule.Declarations = decls }
+    // Wrap each nested at-rule's inner content with the outer selectors so the
+    // synthesized item is a top-level @media/etc. that targets the same elements.
+    let liftedItems =
+        nested |> List.map (fun item ->
+            match item with
+            | MediaRule mr ->
+                let wrapped =
+                    mr.Items |> List.map (fun inner ->
+                        match inner with
+                        | NormalRule r ->
+                            // Inner rule's selectors might use & — for now,
+                            // ignore that and just use the outer selectors.
+                            NormalRule { r with Selectors = selectors }
+                        | other -> other)
+                // If the @media has no inner rules (Tailwind's typical shape
+                // is decls directly inside @media without a selector), wrap
+                // the bare decls as a NormalRule with our selectors.
+                let synthesized =
+                    if wrapped |> List.exists (fun i -> match i with NormalRule _ -> true | _ -> false)
+                    then wrapped
+                    else
+                        // mr.Items is decls-only; we need to build a NormalRule.
+                        // Since parseStyleSheetItem returns items list rather than
+                        // raw decls when parsing an @media body, the decls would
+                        // not appear directly. Leave wrapped as-is for now.
+                        wrapped
+                MediaRule { mr with Items = synthesized }
+            | SupportsRule sr ->
+                let wrapped =
+                    sr.Items |> List.map (fun inner ->
+                        match inner with
+                        | NormalRule r -> NormalRule { r with Selectors = selectors }
+                        | other -> other)
+                SupportsRule { sr with Items = wrapped }
+            | other -> other)
+    (outer, liftedItems)
+
 and private skipUntil state endTok =
     let rec loop depth =
         match cssPeekToken state with
@@ -2263,6 +2377,7 @@ and private parseMediaRule state =
             | TColon -> ":"
             | THash h -> "#" + h
             | TString s -> s
+            | TGt -> ">"  // bare `>` in a media range, e.g. (width > 600px)
             | TLParen -> "("
             | TRParen -> ")"
             | _ -> ""
@@ -2304,6 +2419,10 @@ and private parseBlockItems state =
             match parseStyleSheetItem state with
             | Some item -> items.Add(item)
             | None -> ()
+            // Drain nested rules surfaced from inside a style rule.
+            if pendingNestedItems.Count > 0 then
+                for n in pendingNestedItems do items.Add(n)
+                pendingNestedItems.Clear()
         with _ ->
             cssRecoverRule state false
         if state.Pos = posBefore then
@@ -2380,6 +2499,7 @@ and private parseContainerRule state =
             | TIdent s -> s
             | TNumber n -> string n
             | TColon -> ":"
+            | TGt -> ">"  // bare `>` in a container range, e.g. (width > 400px)
             | TLParen -> "("
             | TRParen -> ")"
             | TString s -> s
@@ -2504,7 +2624,14 @@ and private parseStyleSheetItem state =
     | TEof ->
         None
     | _ ->
-        Some (NormalRule (parseRule state))
+        let (outer, nested) = parseRuleAllowNesting state
+        for n in nested do pendingNestedItems.Add(n)
+        Some (NormalRule outer)
+
+/// Side-channel for nested rules surfaced by parseRuleAllowNesting.
+/// parseStyleSheetItem appends; callers (parseStyleSheet, parseBlockItems,
+/// parseMediaRule body, etc.) drain after each item.
+and private pendingNestedItems : ResizeArray<StyleSheetItem> = ResizeArray()
 
 let parseFirstItemBenchmarkShape (css: string) =
     let state = createTokenState css
@@ -2740,12 +2867,16 @@ let parse (css: string) : StyleSheet =
     try
         let state = createTokenState css
         let items = ResizeArray<StyleSheetItem>()
+        pendingNestedItems.Clear()
         while not (cssAtEof state) && not (cssParserAtEnd state) do
             let posBefore = state.Pos
             try
                 match parseStyleSheetItem state with
                 | Some item -> items.Add(item)
                 | None -> ()
+                if pendingNestedItems.Count > 0 then
+                    for n in pendingNestedItems do items.Add(n)
+                    pendingNestedItems.Clear()
             with _ ->
                 // Error recovery: skip the current rule.
                 // If the error happened before '{' was consumed, we need to
