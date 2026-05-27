@@ -82,8 +82,8 @@ Sites that flipped meaningfully:
 Visual triage of the 30 reachable sites after all fixes:
 
 - **MATCH:** 10/30 (33%, was 7/23%) — gained #429 willhackett after SVG viewport fix
-- **NEAR:**  16/30
-- **FAIL:**  4/30  (was 13 — body-content bugs largely resolved)
+- **NEAR:**  17/30 — gained #413 mikebabb after SVG non-rendering-container fix
+- **FAIL:**   3/30 (was 13)
 
 MATCH set (post-nesting fixes): #406 esafev, #407 vnn.io, #417 niffnay (new),
 #418 cleberg, #419 matthew.science (new), #420 ersei.net, #421 strat.moe (new),
