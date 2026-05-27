@@ -1709,6 +1709,9 @@ let inheritedProperties = Set.ofList [
     "--cellpadding"
     // Not inherited per CSS spec, but text nodes need parent's text-overflow for ellipsis rendering
     "text-overflow"
+    // CSS Color Adjust §2: color-scheme propagates down the tree so descendants
+    // can resolve light-dark() and UA colors against the same scheme as :root.
+    "color-scheme"
 ]
 
 /// Initial values for properties
@@ -2092,11 +2095,21 @@ let private resolveVarInString (computed: Map<string, Value>) (s: string) (start
                 | None -> fallback |> Option.defaultValue "unset"
             Some (resolved, i + 1)
 
-/// CSS Color 5 `light-dark(lightVal, darkVal)`. We default to the light
-/// branch (matching our @media (prefers-color-scheme: light) policy). Walks
-/// substring `s` looking for `light-dark(` and replaces each occurrence with
-/// its first comma-separated argument (respecting paren depth).
-let private substituteLightDark (s: string) : string =
+/// Inspect a `color-scheme` keyword value and decide whether dark applies.
+/// "dark" alone or "only dark" → dark. "dark light"/"light dark"/"normal"/
+/// "auto" → light (we default to light for ambiguous values, matching our
+/// prefers-color-scheme: light media-query policy).
+let private isColorSchemeDark (cs: string) : bool =
+    let tokens =
+        cs.ToLowerInvariant().Split([|' '; '\t'|], System.StringSplitOptions.RemoveEmptyEntries)
+        |> Array.filter (fun t -> t <> "only")
+    tokens.Length > 0 && tokens |> Array.forall (fun t -> t = "dark")
+
+/// CSS Color 5 `light-dark(lightVal, darkVal)`. Picks the dark branch when
+/// the cascaded color-scheme is dark-only, otherwise picks the light branch.
+/// Walks substring `s` looking for `light-dark(` and replaces each occurrence
+/// with the chosen comma-separated argument (respecting paren depth).
+let private substituteLightDark (isDark: bool) (s: string) : string =
     let mutable result = s
     let mutable searchStart = 0
     let mutable changed = true
@@ -2116,16 +2129,22 @@ let private substituteLightDark (s: string) : string =
                 if depth > 0 then i <- i + 1
             if depth = 0 && commaAt > idx then
                 let lightVal = result.Substring(idx + 11, commaAt - idx - 11).Trim()
-                result <- result.Substring(0, idx) + lightVal + result.Substring(i + 1)
+                let darkVal = result.Substring(commaAt + 1, i - commaAt - 1).Trim()
+                let chosen = if isDark then darkVal else lightVal
+                result <- result.Substring(0, idx) + chosen + result.Substring(i + 1)
                 changed <- true
-                searchStart <- idx + lightVal.Length
+                searchStart <- idx + chosen.Length
             else
                 searchStart <- idx + 11
     result
 
 /// Substitute all var() references in a string
 let private substituteVars (computed: Map<string, Value>) (s: string) : string =
-    let mutable result = substituteLightDark s
+    let isDark =
+        match Map.tryFind "color-scheme" computed with
+        | Some (Keyword cs) -> isColorSchemeDark cs
+        | _ -> false
+    let mutable result = substituteLightDark isDark s
     let mutable changed = true
     let mutable iterations = 0
     while changed && iterations < 10 do
@@ -2136,7 +2155,7 @@ let private substituteVars (computed: Map<string, Value>) (s: string) : string =
         | idx ->
             match resolveVarInString computed result idx with
             | Some (resolved, endIdx) ->
-                let resolved = substituteLightDark resolved
+                let resolved = substituteLightDark isDark resolved
                 result <- result.Substring(0, idx) + resolved + result.Substring(endIdx)
                 changed <- true
             | None -> ()
