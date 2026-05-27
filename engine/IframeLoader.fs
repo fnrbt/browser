@@ -34,17 +34,21 @@ let rec extractStyleText (node: Dom.Node) : string list =
         else
             children |> List.collect extractStyleText
 
-/// Extract href values from <link rel="stylesheet"> elements in a DOM tree
+/// Extract href values from <link rel="stylesheet"> elements in a DOM tree.
+/// Skips links with the `disabled` attribute (per the HTML5 spec, a disabled
+/// link element is not in the "obtain a resource" path until something
+/// removes the attribute — typically a dark-mode toggle script).
 let rec extractLinkedStylesheets (node: Dom.Node) : string list =
     match node with
     | Dom.Text _ -> []
     | Dom.Comment _ -> []
     | Dom.Element (tag, _, attrs, children) ->
         if tag = "link" then
+            let isDisabled = attrs |> List.exists (fun (k, _) -> k = "disabled")
             let rel = attrs |> List.tryFind (fun (k, _) -> k = "rel") |> Option.map snd
             let href = attrs |> List.tryFind (fun (k, _) -> k = "href") |> Option.map snd
-            match rel, href with
-            | Some r, Some h when r.ToLowerInvariant().Contains("stylesheet") -> [h]
+            match isDisabled, rel, href with
+            | false, Some r, Some h when r.ToLowerInvariant().Contains("stylesheet") -> [h]
             | _ -> []
         else
             children |> List.collect extractLinkedStylesheets

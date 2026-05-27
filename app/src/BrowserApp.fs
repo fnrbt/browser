@@ -1028,6 +1028,32 @@ let rec private buildLayoutBoxMap (box: Browser.IncrementalLayout.MLayoutBox) (a
     let acc = if box.nodeId > 0 then Map.add box.nodeId box acc else acc
     box.children |> List.fold (fun a child -> buildLayoutBoxMap child a) acc
 
+/// Find the background color that should fill the viewport ("canvas") per
+/// CSS 2.1 §14.2: html's background wins; if html has no background, body's
+/// background propagates to the canvas. Returns None when neither has a
+/// background-color, so callers can fall back to the UA default.
+let private findCanvasBackground (root: Browser.IncrementalLayout.MLayoutBox) : Color option =
+    let isTag t (b: Browser.IncrementalLayout.MLayoutBox) =
+        System.String.Equals(b.tag, t, System.StringComparison.OrdinalIgnoreCase)
+    let toRendererColor (c: Browser.DrawOp.Color) : Color = { R = c.R; G = c.G; B = c.B; A = c.A }
+    let pickBg (b: Browser.IncrementalLayout.MLayoutBox) = b.style.BackgroundColor |> Option.map toRendererColor
+    let htmlBox = if isTag "html" root then Some root else root.children |> List.tryFind (isTag "html")
+    match htmlBox with
+    | Some html ->
+        match pickBg html with
+        | Some _ as c -> c
+        | None ->
+            html.children
+            |> List.tryFind (isTag "body")
+            |> Option.bind pickBg
+    | None ->
+        match pickBg root with
+        | Some _ as c -> c
+        | None ->
+            root.children
+            |> List.tryFind (isTag "body")
+            |> Option.bind pickBg
+
 /// Apply sticky positioning fixup: adjust sticky elements based on scroll offset.
 /// Sticky elements stick to the viewport edge (scroll + top/bottom) but are
 /// constrained within their containing block.
@@ -2758,7 +2784,10 @@ module TestHelpers =
         elif tab.ContentRepaintDirty then
             paintExistingLayout state contentH
         let window = App.Sim.SimWindow.SimWindow(state.Width, contentH)
-        window.RenderSingle(fun _ _ -> [ Clear Color.white ] @ tab.ContentCmds)
+        let canvasBg =
+            tab.LayoutRoot |> Option.bind findCanvasBackground
+            |> Option.defaultValue Color.white
+        window.RenderSingle(fun _ _ -> [ Clear canvasBg ] @ tab.ContentCmds)
 
     /// Send an input event to the browser state (needs a mock window).
     let sendInput (state: BrowserState) (ev: InputEvent) =
@@ -2938,9 +2967,12 @@ let run (argv: string array) =
             let scrollY = tab.ContentScrollY.Peek()
             let zoom = state.ZoomLevel
             let renderSw = if traceBrowseTiming then Some (System.Diagnostics.Stopwatch.StartNew()) else None
+            let canvasBg =
+                tab.LayoutRoot |> Option.bind findCanvasBackground
+                |> Option.defaultValue Color.white
             let fb = window.RenderSingle(fun w h ->
                 let m = Matrix3x2.multiply (Matrix3x2.scale zoom zoom) (Matrix3x2.translate 0.0 (-scrollY))
-                [ Clear Color.white; Group(m, 1.0, tab.ContentCmds) ])
+                [ Clear canvasBg; Group(m, 1.0, tab.ContentCmds) ])
             match renderSw with
             | Some sw -> eprintfn "[browse-timing] renderFrame.renderSingleOnly=%dms" sw.ElapsedMilliseconds
             | None -> ()
@@ -3409,9 +3441,12 @@ let run (argv: string array) =
                 let scrollY = tab.ContentScrollY.Peek()
                 let zoom = state.ZoomLevel
                 let sim = App.Sim.SimWindow.SimWindow(state.Width, contentH)
+                let canvasBg =
+                    tab.LayoutRoot |> Option.bind findCanvasBackground
+                    |> Option.defaultValue Color.white
                 let fb = sim.RenderSingle(fun _ _ ->
                     let m = Matrix3x2.multiply (Matrix3x2.scale zoom zoom) (Matrix3x2.translate 0.0 (-scrollY))
-                    [ Clear Color.white; Group(m, 1.0, tab.ContentCmds) ])
+                    [ Clear canvasBg; Group(m, 1.0, tab.ContentCmds) ])
                 App.Sim.ImageCompare.writePngToBytes fb
             else
                 // Full window with chrome
