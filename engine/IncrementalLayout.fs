@@ -2953,14 +2953,18 @@ let rec layoutIncremental
                     | None ->
                         173.0 + padding.Left + padding.Right + borderH
                 elif tag = "svg" then
-                    // CSS width first, then HTML attribute, then viewBox, then content
+                    // CSS width first, then HTML attribute, then 300x150 default.
+                    // SVG is a replaced element — its intrinsic size shouldn't
+                    // come from content (children like <symbol>/<defs> would
+                    // otherwise inflate the box to hundreds of pixels for an
+                    // invisible icon-defs container).
                     match style.Width with
                     | Some w ->
                         match style.BoxModel.BoxSizing with
                         | ContentBox -> w + padding.Left + padding.Right + borderH
                         | BorderBox -> w
                     | None ->
-                        parseAttrFloat "width" |> Option.defaultValue contentWidth
+                        parseAttrFloat "width" |> Option.defaultValue 300.0
                 elif tag = "iframe" then
                     // HTML5 spec default for iframe: 300x150
                     // Check CSS width first, then attribute, then default
@@ -3091,14 +3095,15 @@ let rec layoutIncremental
                         let selectHeight = style.FontSize * 1.5 + 4.0
                         selectHeight + padding.Top + padding.Bottom + borderV
                 elif tag = "svg" then
-                    // CSS height first, then HTML attribute, then content
+                    // CSS height first, then HTML attribute, then 150 default.
+                    // (see SVG sizing note above — don't measure children).
                     match style.Height with
                     | Some h ->
                         match style.BoxModel.BoxSizing with
                         | ContentBox -> h + padding.Top + padding.Bottom + borderV
                         | BorderBox -> h
                     | None ->
-                        parseAttrFloat "height" |> Option.defaultValue contentHeight
+                        parseAttrFloat "height" |> Option.defaultValue 150.0
                 elif tag = "iframe" then
                     // HTML5 spec default for iframe: 300x150
                     // Check CSS height first, then attribute, then default

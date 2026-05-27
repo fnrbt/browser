@@ -2148,8 +2148,14 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
     // Handle ruby elements specially
     let rubyHandled = paintRuby ops x y box
 
-    // Paint children (unless ruby or math already handled them)
-    if not rubyHandled && not mathHandled then
+    // Paint children (unless ruby/math/svg-defs already handled them).
+    // SVG <symbol>, <defs>, <metadata>, <title>, <desc> are non-rendering
+    // containers — their content is only painted when referenced via <use>.
+    let isSvgNonRenderingContainer =
+        match box.tag with
+        | "symbol" | "defs" | "metadata" | "title" | "desc" -> true
+        | _ -> false
+    if not rubyHandled && not mathHandled && not isSvgNonRenderingContainer then
         // SVG elements that applied their own transform use local coordinates for children
         let (childAbsX, childAbsY) = if appliedSvgTransform then (0.0, 0.0) else (x, y)
         // CSS 2.1 stacking-order simplification: positioned children with an
