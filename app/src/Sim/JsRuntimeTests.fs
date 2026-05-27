@@ -822,7 +822,7 @@ let runAll () =
 
     testNativeString "QuoteLang hidden shapes compact sparse slot ids"
         Js.Program.runHiddenShapeSelfTestForTesting
-        "41:7:9:41:104:undefined:public"
+        "41:7:9:41:104:undefined:public:88:public-fn"
 
     testStrictBaselineV4 "strict v4 collection backing arrays mark old-to-young writes"
         "function churn(){var junk=[]; for(var i=0;i<4096;i=i+1) junk.push({v:i}); return junk.length;} var warm={}; var m=new Map(); var wm=new WeakMap(); m.set(warm,{warm:1}); wm.set(warm,{warm:2}); __forceMinorGC(); var mk={id:'map'}; var mv={answer:42}; var wk={id:'weak'}; var wv={answer:43}; m.set(mk,mv); wm.set(wk,wv); __forceMinorGC(); churn(); __forceMinorGC(); churn(); __forceMinorGC(); var gotM=m.get(mk); var gotW=wm.get(wk); [m.has(mk),gotM===mv,gotM&&gotM.answer,wm.has(wk),gotW===wv,gotW&&gotW.answer].join(':')"
@@ -841,7 +841,7 @@ let runAll () =
         "true:constructor,foo:true:true:function:1"
 
     testPageScript "Polymer copied constructor preserves static finalizer inheritance"
-        "function CkD(p){ function F(){} F.prototype = p; return new F; } function K(R,U){ R.prototype = CkD(U.prototype); R.prototype.constructor = R; Object.setPrototypeOf(R,U); R.superClass_ = U.prototype; } function HTMLElement(){} function Data(){} K(Data, HTMLElement); Data.finalize = function(){ return 'ok'; }; function Base(){ this._initializeProperties(); return this; } K(Base, Data); Base.prototype._initializeProperties = function(){ this.hit = this.constructor.finalize(); }; function Source(){} K(Source, Base); Source.prototype.foo = function(){ return 1; }; function Generated(){ return Base.apply(this, arguments) || this; } K(Generated, Base); Object.defineProperty(Generated.prototype, 'constructor', Object.getOwnPropertyDescriptor(Source.prototype, 'constructor')); var el = {}; Object.setPrototypeOf(el, Generated.prototype); Base.call(el); [el.hit, el.constructor === Source, typeof Source.finalize, String(Object.getOwnPropertyDescriptor(Generated, 'finalize')), el.foo()].join(':')"
+        "function CkD(p){ function F(){} F.prototype = p; return new F; } function K(R,U){ R.prototype = CkD(U.prototype); R.prototype.constructor = R; Object.setPrototypeOf(R,U); R.superClass_ = U.prototype; } function HTMLElement(){} function Data(){} K(Data, HTMLElement); Data.finalize = function(){ return 'ok'; }; function Base(){ this._initializeProperties(); return this; } K(Base, Data); Base.prototype._initializeProperties = function(){ this.hit = this.constructor.finalize(); }; function Source(){} K(Source, Base); Source.prototype.foo = function(){ return 1; }; function Generated(){ return Base.apply(this, arguments) || this; } K(Generated, Base); for (var names = Object.getOwnPropertyNames(Source.prototype), i = 0; i < names.length; i++) { Object.defineProperty(Generated.prototype, names[i], Object.getOwnPropertyDescriptor(Source.prototype, names[i])); } Object.defineProperty(Generated.prototype, 'constructor', Object.getOwnPropertyDescriptor(Source.prototype, 'constructor')); var el = {}; Object.setPrototypeOf(el, Generated.prototype); Base.call(el); [el.hit, el.constructor === Source, typeof Source.finalize, String(Object.getOwnPropertyDescriptor(Generated, 'finalize')), el.foo()].join(':')"
         "ok:true:function:undefined:1"
 
     testPageScript "accessor setter assignment invokes setter"
@@ -967,6 +967,22 @@ let runAll () =
     testStrictBaselineV4 "strict v4 function prototype read still creates constructor link"
         "function C(){}; var p = C.prototype; String(p.constructor === C) + ':' + String(Object.getPrototypeOf(p) === Object.prototype)"
         "true:true"
+
+    testStrictBaselineV4 "strict v4 function lazy prototype preserves existing statics"
+        "function F(){}; F.x = 1; var p1 = F.prototype; var p2 = F.prototype; var d = Object.getOwnPropertyDescriptor(F, 'prototype'); var dx = Object.getOwnPropertyDescriptor(F, 'x'); (p1 === p2) + ':' + Object.getOwnPropertyNames(F).join(',') + ':' + F.x + ':' + (d && d.value === p1) + ':' + (dx && dx.value)"
+        "true:x,prototype:1:true:1"
+
+    testStrictBaselineV4PerfMaxGet "strict v4 function companion IC caches lazy prototype"
+        "(function(){function F(){} F.x=1; var p=F.prototype; var s=0; for(var i=0;i<50000;i=i+1){ if(F.prototype===p)s=s+1; } return s;})()"
+        "50000"
+        (Some 8L)
+        (Some 8L)
+
+    testStrictBaselineV4PerfMaxGet "strict v4 function companion method IC caches statics"
+        "(function(){function F(){} F.m=function(){return 1;}; var s=0; for(var i=0;i<50000;i=i+1){ s=s+F.m(); } return s;})()"
+        "50000"
+        (Some 8L)
+        (Some 8L)
 
     testPageScript "function declaration typeof is function"
         "function yq(){ return 7; } typeof yq + ':' + yq()"
@@ -1710,6 +1726,18 @@ let runAll () =
     testStrictBaselineV4 "strict v4 array symbol iterator"
         "var it = [10,20][Symbol.iterator](); var a = it.next(); var b = it.next(); var c = it.next(); a.value + ':' + a.done + ':' + b.value + ':' + b.done + ':' + c.value + ':' + c.done + ':' + (it[Symbol.iterator]() === it)"
         "10:false:20:false:undefined:true:true"
+
+    testStrictBaselineV4 "strict v4 Array.from maps iterable arrays"
+        "var a = Array.from([1,2,3], function(x){ return x * 2; }); a.join(',')"
+        "2,4,6"
+
+    testStrictBaselineV4 "strict v4 Array.from copies array-like objects"
+        "var a = Array.from({0:'a',1:'b',length:2}); a.join('')"
+        "ab"
+
+    testStrictBaselineV4 "strict v4 array spread uses iterable values"
+        "var a = [0, ...[1,2], 3]; a.join(',')"
+        "0,1,2,3"
 
     testStrictBaselineV4 "strict v4 for-of helper stays jit-owned"
         "var obj = {}; obj[Symbol.iterator] = function() { var i = 0; return { next: function() { i = i + 1; if (i <= 3) return { value: i, done: false }; return { value: undefined, done: true }; } }; }; var s = 0; for (var x of obj) { s = s + x; } var text = ''; for (var ch of 'ab') { text = text + ch; } s + ':' + text"
