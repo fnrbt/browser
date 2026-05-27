@@ -2954,6 +2954,8 @@ let run (argv: string array) =
         try Platform.ImageDecode.init ignore
         with ex -> eprintfn "[img-decoder] init failed: %s" ex.Message
         Browser.ImageService.setSyncMode true
+        // Headless single-shot: render animations at their final state.
+        Browser.Transition.jumpToEndForHeadless <- true
 
         let state = createBrowserState width height
         state.Callbacks <- makeChromeCallbacks state

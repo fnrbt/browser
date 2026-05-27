@@ -355,15 +355,53 @@ let findBoundingKeyframes (pct: float) (kfs: (float * Style) list) =
         if fst kf >= pct then after <- kf
     (before, after)
 
-/// Calculate the animated style at the current time
+/// Calculate the animated style at the current time.
+///
+/// For a single-shot render the t=0 frame of a fade-in (opacity:0) would
+/// hide the entire content for the screenshot even though a user sitting at
+/// the page would see it 100–500ms later. We diverge from the CSS spec for
+/// headless output: skip backwards fill (during delay) entirely, and jump
+/// running infinite/long animations to their forwards-fill terminal value.
+/// Real ticking animations in interactive mode still run normally as the
+/// clock advances and tickAnimations completes them.
+/// When true, animations are rendered at their forwards-fill terminal state
+/// instead of interpolating. Set by --browse mode so a single screenshot
+/// captures the final visible state of a fade-in rather than its t≈0 frame.
+let mutable jumpToEndForHeadless = false
+
 let animateStyle (anim: ActiveAnimation) (now: float) : Style option =
     let elapsed = now - anim.StartTime - anim.Delay
     if elapsed < 0.0 then
-        match anim.FillMode with
-        | AnimationBackwards | AnimationBoth ->
-            Some (snd anim.Keyframes.[0])
-        | _ -> None
+        // CSS spec: backwards/both fill apply the first keyframe during the
+        // delay period. In interactive mode this is correct; in headless
+        // single-shot mode (jumpToEndForHeadless) we skip it so a fade-in
+        // doesn't hide its content for the entire screenshot.
+        if jumpToEndForHeadless then None
+        else
+            match anim.FillMode with
+            | AnimationBackwards | AnimationBoth ->
+                Some (snd anim.Keyframes.[0])
+            | _ -> None
     elif anim.Duration <= 0.0 then None
+    elif jumpToEndForHeadless then
+        // Apply the last keyframe's animated values *on top of* the base style
+        // so non-animated properties (background, padding, etc.) are preserved.
+        // Most animations only animate opacity/transform/color; cover those.
+        let endKf = snd (List.last anim.Keyframes)
+        let merged = anim.BaseStyle
+        let merged = match endKf.Opacity with Some _ -> { merged with Opacity = endKf.Opacity } | None -> merged
+        let merged = match endKf.BackgroundColor with Some _ -> { merged with BackgroundColor = endKf.BackgroundColor } | None -> merged
+        // Color is required (not option). Keyframes that don't set color
+        // produce a default color, so only override when caller actually set
+        // color in @keyframes — heuristically, when the keyframe color differs
+        // from the base. (Cheap check; rare to hit anyway.)
+        let merged =
+            if endKf.Color <> anim.BaseStyle.Color then { merged with Color = endKf.Color }
+            else merged
+        let merged = match endKf.Transform with Some _ -> { merged with Transform = endKf.Transform } | None -> merged
+        let merged = match endKf.Width with Some _ -> { merged with Width = endKf.Width } | None -> merged
+        let merged = match endKf.Height with Some _ -> { merged with Height = endKf.Height } | None -> merged
+        Some merged
     else
         let totalIter = elapsed / anim.Duration
         let maxIter = anim.IterationCount |> Option.defaultValue infinity
