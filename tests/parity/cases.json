@@ -224,6 +224,42 @@
       "notes": "Tags, story rows, sidebar. Modern but lightweight."
     },
     {
+      "id": 327,
+      "file": "327_upvoter_subset.html",
+      "title": "Upvoter flex rule subsets: flex / + column / + align-items",
+      "notes": "Pinpoint which exact rule combo breaks the float height."
+    },
+    {
+      "id": 326,
+      "file": "326_upvoter_noflex.html",
+      "title": "Same as #325 but no .upvoter flex rule",
+      "notes": "If removing the .upvoter flex column rule fixes #325's bloat, flex-column inside float is the trigger."
+    },
+    {
+      "id": 325,
+      "file": "325_upvoter_flex.html",
+      "title": "Voters float + .upvoter flex column + :before content",
+      "notes": "Focused repro of lobsters voter widget. If three li.story rows still stack with float and clear, lobsters main bug is reproduced minimally."
+    },
+    {
+      "id": 324,
+      "file": "324_lobsters_nocss.html",
+      "title": "Lobsters structure, NO external CSS",
+      "notes": "Same 3-story tree as #323 but no lobsters.css. If stories still pile up vertically here, the bug is in our default rendering of the HTML structure (e.g. <details> w/ nested <ul>)."
+    },
+    {
+      "id": 323,
+      "file": "323_lobsters_3probe.html",
+      "title": "Lobsters 3-story focused — repro for vertical bloat",
+      "notes": "Three li.story rows with lobsters CSS via <link>. If each story is rendered ~1000px tall here, bloat is reproduced locally."
+    },
+    {
+      "id": 322,
+      "file": "322_lobsters_probe.html",
+      "title": "Lobsters story probe — print width/height of each piece",
+      "notes": "Loads the lobsters CSS via <link> and renders one story with the actual element tree, then prints getBoundingClientRect heights so we can see which element is tall."
+    },
+    {
       "id": 321,
       "file": "321_table_1px_borders.html",
       "title": "1px vs 2px borders, separate and collapse",

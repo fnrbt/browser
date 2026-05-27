@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>326 voters float WITHOUT flex on upvoter</title>
+<style>
+  body { margin: 0; padding: 24px; background: #fafafa; font-family: sans-serif; }
+  div.voters {
+    float: left;
+    margin-top: 0;
+    text-align: center;
+    width: 40px;
+    background: #ffe;
+    border: 1px solid #ccc;
+  }
+  /* same as #325 BUT no .upvoter rule (no flex, no pseudo). Just default <a> inline. */
+  li.story { clear: both; padding-bottom: 4px; background: #fff; border-bottom: 1px dashed #ccc; }
+  ol.stories { list-style: none; padding: 0; margin: 0; }
+  .label { margin-left: 56px; }
+</style>
+</head>
+<body>
+  <ol class="stories">
+    <li class="story">
+      <div class="voters"><a class="upvoter" href="#">48</a></div>
+      <div class="label">First story</div>
+    </li>
+    <li class="story">
+      <div class="voters"><a class="upvoter" href="#">23</a></div>
+      <div class="label">Second story</div>
+    </li>
+    <li class="story">
+      <div class="voters"><a class="upvoter" href="#">7</a></div>
+      <div class="label">Third story</div>
+    </li>
+  </ol>
+</body>
+</html>

@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>322 lobsters probe</title>
+</head>
+<body>
+  <link rel="stylesheet" href="https://lobste.rs/assets/application-50d965fb.css">
+  <ol class="stories list ">
+    <li id="story_aaa" class="story ">
+      <div class="story_liner h-entry">
+        <div class="voters">
+          <a class="upvoter" href="/login">48</a>
+        </div>
+        <div class="details">
+          <span role="heading" aria-level="1" class="link h-cite u-repost-of">
+              <a class="u-url" href="#">First story title</a>
+          </span>
+            <span class="tags">
+                <a class="tag tag_art" title="Art" href="#">art</a>
+            </span>
+              <a class="domain" href="#">example.com</a>
+          <div class="byline">
+            <a tabindex="-1" aria-hidden="true" href="#"><img src="https://lobste.rs/avatars/suda-16.png" class="avatar" width="16" height="16"></a>
+                <span> authored by </span>
+              <a class="u-author h-card" href="#">alice</a>
+              <time>10 hours ago</time>
+                <span aria-hidden="true"> | </span>
+                <details class="caches" name="caches"><summary>caches</summary>
+                  <ul><li><a href="#">a</a></li></ul>
+                </details>
+                <span class="comments_label">
+                  <span> | </span>
+                  <a href="#">12 comments</a>
+                </span>
+          </div>
+        </div>
+      </div>
+    </li>
+  </ol>
+  <pre id="out" style="background:#fff;padding:10px;border:1px solid #999;white-space:pre-wrap;margin-top:20px;font-size:11px;"></pre>
+  <script>
+    var out = document.getElementById("out");
+    var lines = [];
+    function ms(el, label) {
+      var r = el.getBoundingClientRect();
+      var s = getComputedStyle(el);
+      lines.push(label + " w=" + r.width.toFixed(0) + " h=" + r.height.toFixed(0) +
+        " display=" + s.display + " position=" + s.position);
+    }
+    ms(document.querySelector("ol.stories"), "ol.stories");
+    ms(document.querySelector("li.story"), "li.story");
+    ms(document.querySelector(".story_liner"), ".story_liner");
+    ms(document.querySelector(".voters"), ".voters");
+    ms(document.querySelector(".details"), ".details");
+    ms(document.querySelector(".byline"), ".byline");
+    ms(document.querySelector(".byline img.avatar"), ".byline img.avatar");
+    ms(document.querySelector(".caches"), ".caches");
+    ms(document.querySelector(".caches ul"), ".caches ul");
+    out.textContent = lines.join("\n");
+  </script>
+</body>
+</html>

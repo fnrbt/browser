@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>327 upvoter rule subsets</title>
+<style>
+  body { margin: 0; padding: 24px; background: #fafafa; font-family: sans-serif; font-size: 14px; }
+  div.voters { float: left; width: 40px; background: #ffe; border: 1px solid #ccc; text-align: center; }
+  li.story { clear: both; padding-bottom: 6px; background: #fff; border-bottom: 1px dashed #ccc; margin-bottom: 2px; }
+  ol.stories { list-style: none; padding: 0; margin: 0; width: 360px; }
+  .label { margin-left: 56px; }
+  .A .upvoter { display: flex; }
+  .B .upvoter { display: flex; flex-direction: column; }
+  .C .upvoter { display: flex; flex-direction: column; align-items: center; }
+</style>
+</head>
+<body>
+  <ol class="stories A">
+    <li class="story"><div class="voters"><a class="upvoter" href="#">48</a></div><div class="label">A1: display:flex only</div></li>
+    <li class="story"><div class="voters"><a class="upvoter" href="#">23</a></div><div class="label">A2</div></li>
+  </ol>
+  <ol class="stories B">
+    <li class="story"><div class="voters"><a class="upvoter" href="#">48</a></div><div class="label">B1: flex + flex-direction:column</div></li>
+    <li class="story"><div class="voters"><a class="upvoter" href="#">23</a></div><div class="label">B2</div></li>
+  </ol>
+  <ol class="stories C">
+    <li class="story"><div class="voters"><a class="upvoter" href="#">48</a></div><div class="label">C1: flex + column + align-items:center</div></li>
+    <li class="story"><div class="voters"><a class="upvoter" href="#">23</a></div><div class="label">C2</div></li>
+  </ol>
+</body>
+</html>

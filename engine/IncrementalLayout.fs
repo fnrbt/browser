@@ -1183,13 +1183,16 @@ let rec layoutIncremental
                     let containerMainSize =
                         if isRow then ownWidth
                         else
+                            // Flex column main-axis = container height. Without an
+                            // explicit Height, shrink-to-fit. We do NOT fall back to
+                            // ctx.ContainingHeight here — that is set by every
+                            // ancestor with an explicit height (and ultimately by
+                            // the viewport at the root), so using it would inflate
+                            // every flex-column container without an explicit height
+                            // to the viewport, making nested floats huge.
                             match style.Height with
-                            | Some _ -> style.Height.Value
-                            | None ->
-                                // If parent provides a definite height (e.g. flex stretch), use it
-                                match ctx.ContainingHeight with
-                                | Some ch -> ch - inset.Top - inset.Bottom
-                                | None -> 100000.0  // Column without definite height: shrink-to-fit
+                            | Some h -> h
+                            | None -> 100000.0  // shrink-to-fit
 
                     // Calculate hypothetical main size for wrapping decisions
                     // Per CSS spec: use flex-basis (clamped by min/max-width), not content size
@@ -1470,7 +1473,6 @@ let rec layoutIncremental
                             let h = if isRow then totalCrossSize + inset.Top + inset.Bottom
                                     else containerMainSize + inset.Top + inset.Bottom
                             (w, h)
-
                     (cWidth, cHeight, positionedItems |> List.ofSeq)
 
                 | Grid ->
