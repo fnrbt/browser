@@ -65,6 +65,7 @@ Eight fixes landed against this corpus:
 6. CSS Color 5 `light-dark()` returns light branch
 7. `--browse` jumps animations to forwards-fill terminal state
 8. CSS lexer resolves backslash escapes in class identifiers (`.h-\[5rem\]`, `.max-w-\(--w\)`)
+9. CSS lexer routes leading-hyphen identifiers through readIdent so escapes in `.-translate-y-\[1px\]`-style selectors are honored (fixes niffnay body bg propagation)
 
 Sites that flipped meaningfully:
 
