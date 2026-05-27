@@ -186,7 +186,26 @@ let loadImage (url: string) : Result<Framebuffer, string> =
                         cache.[url] <- Error "loading"
                     Error "loading"
             | _ when isHttp ->
-                startHttpLoad url
-                Error "loading"
+                if syncMode then
+                    // Headless render: download synchronously so the first
+                    // paint sees the image instead of a placeholder. Without
+                    // this, sites whose images take longer than the --wait
+                    // budget render blank/black where the image should be.
+                    try
+                        let filePath = downloadToLocal url
+                        if System.String.IsNullOrEmpty(filePath) then
+                            cache.[url] <- Error "download failed"
+                            Error "download failed"
+                        else
+                            let result = Platform.ImageDecode.decodeToFramebuffer filePath
+                            cache.[url] <- result
+                            result
+                    with ex ->
+                        let err = Error (sprintf "download failed: %s" ex.Message)
+                        cache.[url] <- err
+                        err
+                else
+                    startHttpLoad url
+                    Error "loading"
             | _ ->
                 Error "download failed"
