@@ -808,13 +808,13 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
             let candidates =
                 fontFaces
                 |> List.choose (fun ff ->
-                    // CSS @font-face `src:` is a fallback list; we only
-                    // support OpenType/TrueType, so pick a `.ttf`/`.otf`
-                    // url if any exist instead of always loading the first
-                    // (typically `.woff2`) entry. Skip unknown SVG fonts.
+                    // CSS @font-face src is a fallback list. We can decode
+                    // OTF/TTF/WOFF/WOFF2 via OpenType.Font.load; EOT (legacy
+                    // Microsoft container) and SVG fonts we can't, so prefer
+                    // any decodable url over them.
                     let urls =
                         Browser.Cascade.extractFontUrls ff.Src
-                        |> List.filter (fun u -> Browser.Cascade.fontUrlPriority u < 40)
+                        |> List.filter (fun u -> Browser.Cascade.fontUrlPriority u < 30)
                         |> List.sortBy Browser.Cascade.fontUrlPriority
                     match urls with
                     | url :: _ ->

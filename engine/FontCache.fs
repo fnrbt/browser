@@ -198,126 +198,14 @@ let shapeForRendering (families: string list) (size: float) (weight: int) (itali
         }
     | None -> None
 
-/// Unwrap WOFF 1.0 (W3C TR/2012/REC-WOFF) to raw SFNT/OpenType bytes.
-/// WOFF wraps an OpenType font with per-table zlib compression and a small
-/// header; reverse it to feed the OT parser. Returns None if input isn't
-/// a recognised WOFF stream. (WOFF2 needs Brotli + table transforms — not
-/// implemented yet, so .woff2 input still throws.)
-let private tryUnwrapWoff (input: byte[]) : byte[] option =
-    if isNull input || input.Length < 44 then None
-    elif input.[0] <> 0x77uy || input.[1] <> 0x4Fuy || input.[2] <> 0x46uy || input.[3] <> 0x46uy then
-        // signature must be "wOFF"
-        None
-    else
-        try
-            let beU32 off =
-                (uint32 input.[off] <<< 24) |||
-                (uint32 input.[off+1] <<< 16) |||
-                (uint32 input.[off+2] <<< 8) |||
-                (uint32 input.[off+3])
-            let beU16 off =
-                (uint16 input.[off] <<< 8) ||| (uint16 input.[off+1])
-            // Header layout: u32 signature, u32 flavor (sfnt version),
-            // u32 length, u16 numTables, u16 reserved, u32 totalSfntSize, ...
-            let flavor = beU32 4
-            let numTables = int (beU16 12)
-            // Recreate SFNT header: u32 sfntVersion, u16 numTables,
-            // u16 searchRange, u16 entrySelector, u16 rangeShift
-            let log2Tables =
-                let mutable n = numTables
-                let mutable l = 0
-                while n > 1 do n <- n / 2; l <- l + 1
-                l
-            let pow2 = (1 <<< log2Tables)
-            let searchRange = pow2 * 16
-            let entrySelector = log2Tables
-            let rangeShift = numTables * 16 - searchRange
-            // Pre-decompress each table to know lengths.
-            let tableCount = numTables
-            let tables = Array.zeroCreate<struct (uint32 * uint32 * byte[])> tableCount
-            // WOFF table dir entry: u32 tag, u32 offset, u32 compLength,
-            // u32 origLength, u32 origChecksum  (20 bytes each, after the 44-byte header)
-            for i in 0 .. tableCount - 1 do
-                let dir = 44 + i * 20
-                let tag = beU32 dir
-                let off = int (beU32 (dir + 4))
-                let compLen = int (beU32 (dir + 8))
-                let origLen = int (beU32 (dir + 12))
-                let origCheck = beU32 (dir + 16)
-                if off < 0 || compLen < 0 || off + compLen > input.Length then
-                    failwithf "WOFF table %d out of range" i
-                let raw = Array.sub input off compLen
-                let data =
-                    if compLen = origLen then raw
-                    else
-                        // zlib stream; .NET DeflateStream needs the raw deflate
-                        // body without the 2-byte zlib header / 4-byte adler.
-                        use ms = new System.IO.MemoryStream(raw)
-                        // Skip 2-byte zlib header (CMF + FLG)
-                        ms.ReadByte() |> ignore
-                        ms.ReadByte() |> ignore
-                        use ds = new System.IO.Compression.DeflateStream(ms, System.IO.Compression.CompressionMode.Decompress)
-                        let out = new System.IO.MemoryStream(origLen)
-                        ds.CopyTo(out)
-                        let arr = out.ToArray()
-                        if arr.Length <> origLen then
-                            failwithf "WOFF table %d: expected %d bytes, got %d" i origLen arr.Length
-                        arr
-                tables.[i] <- struct (tag, origCheck, data)
-            // Compute new SFNT offsets and total size. Each table is padded
-            // to a 4-byte boundary.
-            let sfntHeaderSize = 12
-            let tableDirSize = 16 * tableCount
-            let mutable cursor = sfntHeaderSize + tableDirSize
-            let tableOffsets = Array.zeroCreate<int> tableCount
-            for i in 0 .. tableCount - 1 do
-                let struct (_, _, data) = tables.[i]
-                tableOffsets.[i] <- cursor
-                cursor <- cursor + data.Length
-                // pad to 4-byte boundary
-                while cursor % 4 <> 0 do cursor <- cursor + 1
-            let total = cursor
-            let output = Array.zeroCreate<byte> total
-            // Write SFNT header
-            let writeU32 off (v: uint32) =
-                output.[off]   <- byte (v >>> 24)
-                output.[off+1] <- byte (v >>> 16)
-                output.[off+2] <- byte (v >>> 8)
-                output.[off+3] <- byte v
-            let writeU16 off (v: uint16) =
-                output.[off]   <- byte (v >>> 8)
-                output.[off+1] <- byte v
-            writeU32 0 flavor
-            writeU16 4 (uint16 numTables)
-            writeU16 6 (uint16 searchRange)
-            writeU16 8 (uint16 entrySelector)
-            writeU16 10 (uint16 rangeShift)
-            // Write table directory entries: tag, checksum, offset, length
-            for i in 0 .. tableCount - 1 do
-                let struct (tag, checksum, data) = tables.[i]
-                let dir = sfntHeaderSize + i * 16
-                writeU32 dir tag
-                writeU32 (dir + 4) checksum
-                writeU32 (dir + 8) (uint32 tableOffsets.[i])
-                writeU32 (dir + 12) (uint32 data.Length)
-            // Write table bodies
-            for i in 0 .. tableCount - 1 do
-                let struct (_, _, data) = tables.[i]
-                System.Array.Copy(data, 0, output, tableOffsets.[i], data.Length)
-            Some output
-        with _ -> None
-
-/// Register a web font (from @font-face) by loading raw font bytes
+/// Register a web font (from @font-face) by loading raw font bytes.
+/// WOFF/WOFF2 unwrap happens transparently inside OpenType.Font.load now
+/// (renderer's OpenType.Core was rebuilt with Woff.fs and without the
+/// OPENTYPE_NO_WOFF guard) — so the bytes can be raw .ttf/.otf or .woff/.woff2
+/// and we don't need to do anything format-specific here.
 let registerWebFont (family: string) (weight: int) (italic: bool) (fontBytes: byte[]) =
     let key = (buildFcSpec family weight italic).ToLowerInvariant()
     if not (lock fontLock (fun () -> fontCache.ContainsKey(key))) then
-        // Auto-unwrap WOFF so .woff sources from sites that don't ship .ttf
-        // (most modern stacks) can still load. WOFF2 still throws because
-        // its Brotli + table-transform pipeline isn't implemented.
-        let fontBytes =
-            match tryUnwrapWoff fontBytes with
-            | Some sfnt -> sfnt
-            | None -> fontBytes
         try
             let font = Renderer.Text.loadFont fontBytes
             lock fontLock (fun () ->

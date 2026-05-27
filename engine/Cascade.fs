@@ -223,14 +223,18 @@ let extractFontFaces (stylesheet: CssParser.StyleSheet) : FontFaceDescriptor lis
         | CssParser.FontFaceRule ff -> Some ff
         | _ -> None)
     |> List.choose (fun ff ->
+        // CSS cascade: when an @font-face block has multiple `src:` lines
+        // (the classic bulletproof-syntax pattern with a `src: url(...eot)`
+        // for IE6-8 followed by a multi-format `src: local("") , url(...) ,
+        // ...`), the *later* declaration wins. tryFindBack returns the last
+        // matching decl rather than the first.
         let get prop =
-            ff.Declarations |> List.tryPick (fun d ->
-                if d.Property = prop then
-                    match d.Value with
-                    | CssParser.Keyword s -> Some s
-                    | CssParser.Length (n, u) -> Some (sprintf "%g%s" n u)
-                    | _ -> None
-                else None)
+            ff.Declarations |> List.tryFindBack (fun d -> d.Property = prop)
+            |> Option.bind (fun d ->
+                match d.Value with
+                | CssParser.Keyword s -> Some s
+                | CssParser.Length (n, u) -> Some (sprintf "%g%s" n u)
+                | _ -> None)
         match get "font-family", get "src" with
         | Some family, Some src ->
             let family = family.Trim().Trim(''', '"')
