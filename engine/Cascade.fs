@@ -782,9 +782,53 @@ let evaluateMediaQuery (query: string) (viewportWidth: float) (viewportHeight: f
             | (true, v) -> Some v
             | _ -> None
 
-    // Evaluate a single condition like "(min-width: 300px)"
+    // Evaluate a single condition like "(min-width: 300px)" or, in Media
+    // Queries Level 4 range syntax, "(width >= 64rem)" / "(64rem <= width)".
     let evalCondition (cond: string) =
         let c = cond.Trim().TrimStart('(').TrimEnd(')').Trim()
+        // Range syntax: detect comparison operator outside any quotes.
+        // Forms we handle: `width >= N`, `width <= N`, `width > N`, `width < N`,
+        // and the reversed forms (`N <= width`, etc.). We translate to a
+        // min-width/max-width equivalent so the rest of the matcher works.
+        let rangeMatch =
+            let ops = ["<="; ">="; "<"; ">"]
+            ops |> List.tryPick (fun op ->
+                let idx = c.IndexOf(op)
+                if idx > 0 then Some (op, c.Substring(0, idx).Trim(), c.Substring(idx + op.Length).Trim())
+                else None)
+        match rangeMatch with
+        | Some (op, left, right) ->
+            // Normalize so the property name is on the left.
+            let (prop, op, valueStr) =
+                match left.ToLowerInvariant(), right.ToLowerInvariant() with
+                | "width", _ | "height", _ -> (left, op, right)
+                | _, "width" | _, "height" ->
+                    // Flip: `64rem <= width` ≡ `width >= 64rem`
+                    let flipped =
+                        match op with
+                        | "<=" -> ">=" | ">=" -> "<=" | "<" -> ">" | ">" -> "<" | _ -> op
+                    (right, flipped, left)
+                | _ -> (left, op, right)
+            match parseMediaValue valueStr with
+            | Some v ->
+                let pl = prop.ToLowerInvariant()
+                if pl = "width" then
+                    match op with
+                    | ">=" -> viewportWidth >= v
+                    | "<=" -> viewportWidth <= v
+                    | ">" -> viewportWidth > v
+                    | "<" -> viewportWidth < v
+                    | _ -> false
+                elif pl = "height" then
+                    match op with
+                    | ">=" -> viewportHeight >= v
+                    | "<=" -> viewportHeight <= v
+                    | ">" -> viewportHeight > v
+                    | "<" -> viewportHeight < v
+                    | _ -> false
+                else false
+            | None -> false
+        | None ->
         let parts = c.Split(':') |> Array.map (fun s -> s.Trim())
         if parts.Length = 2 then
             let property = parts.[0]
