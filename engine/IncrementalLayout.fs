@@ -948,6 +948,30 @@ let rec layoutIncremental
                 (box, cache)
             else
 
+            // For <select> without a `value` attribute, derive the displayed
+            // text from the selected <option> child (or the first one if none
+            // explicitly selected). Our UA stylesheet hides <option> elements
+            // so the select chrome must paint the chosen text itself.
+            let attrs =
+                if tag = "select" && not (Map.containsKey "value" attrs) then
+                    let rec optionText (n: DomNode) : string =
+                        n.children |> List.fold (fun acc c ->
+                            match c.kind with
+                            | TextNode t -> acc + t
+                            | _ -> acc + optionText c) ""
+                    let options =
+                        (MutableDom.effectiveChildren node)
+                        |> List.choose (fun c ->
+                            match c.kind with
+                            | ElementNode (t, a, _, _) when t = "option" -> Some (a, c)
+                            | _ -> None)
+                    let chosen =
+                        options |> List.tryFind (fun (a, _) -> Map.containsKey "selected" a)
+                        |> Option.orElseWith (fun () -> List.tryHead options)
+                    match chosen with
+                    | Some (_, optNode) -> Map.add "value" ((optionText optNode).Trim()) attrs
+                    | None -> attrs
+                else attrs
             let padding = style.BoxModel.Padding
             let border = style.BoxModel.Border
             let borderH = border.Left.Width + border.Right.Width

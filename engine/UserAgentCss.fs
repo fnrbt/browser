@@ -80,6 +80,9 @@ input, textarea, select, button { display: inline-block; }
 
 /* Hidden elements */
 head, title, meta, link, style, script { display: none; }
+/* <option> content is painted by the <select> chrome itself (just the selected one).
+   Hide options so they don't also render below the select as a list. */
+option, optgroup { display: none; }
 noscript { display: inline; }
 
 /* Misc */
