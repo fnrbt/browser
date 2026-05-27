@@ -53,20 +53,52 @@ filtered to 30–200 KB, random seed 42, first 35.
 
 See `cases.json` for the wired entries.
 
-## After fixes (2026-05-26 second triage)
+## After fixes (2026-05-27)
 
-Three fixes since the baseline:
+Seven fixes landed against this corpus:
 
 1. Flex-column shrink-to-fit when no positioned items
 2. Out-of-flow children excluded from flex layout (no more 100k-tall fixed nav-wrapper)
 3. Canvas-background propagation (CSS 2.1 §14.2: body bg → canvas)
 4. Skip `<link rel="stylesheet" disabled>` (matthew.science was loading opt-in dark.css)
+5. Follow short-delay `<meta http-equiv="refresh">` (hunicke.com 0s domain-moved redirect)
+6. CSS Color 5 `light-dark()` returns light branch
+7. `--browse` jumps animations to forwards-fill terminal state
 
-Visual triage of the 30 reachable sites:
+Sites that flipped meaningfully:
 
-- **MATCH:** ~8/30 (was 7)
-- **NEAR:**  ~15/30 (was 10)
-- **FAIL:**  ~7/30  (was 13)
+- #401 hunicke.com — meta-refresh now followed → content visible
+- #417 niffnay.org — body now visible (flex/out-of-flow fix)
+- #421 strat.moe — dark canvas now propagates
+- #431 getimiskon.xyz — purple canvas now propagates
+- #419 matthew.science — both dark.css (disabled fix) AND `.content` fade-in (anim fix) now correct
+- #426 cocoweb.fr — flipped from fully blank to full content
+- #405 scaledteam.ru — partial content visible
+
+Visual triage of the 30 reachable sites after all fixes:
+
+- **MATCH:** 7/30  (no net change — see below; sites flipped both ways)
+- **NEAR:**  19/30 (was 10 — big improvement)
+- **FAIL:**  4/30  (was 13 — big drop, body-content bugs largely resolved)
+
+MATCH set: #406 esafev, #407 vnn.io, #418 cleberg, #419 matthew.science (new),
+#420 ersei.net, #421 strat.moe (new), #431 getimiskon (new).
+Lost from MATCH: #401 hunicke (now NEAR — followed redirect but reference
+includes a sidebar we don't render), #428 jacob.earth, #430 secluded
+(borderline NEAR/MATCH after recapture).
+
+Remaining FAIL (each has a deeper root cause):
+- #413 mikebabb.com — SVG icons render at intrinsic size (Tailwind v4
+  `h-5` = `calc(var(--spacing) * 5)` not honored on the parent)
+- #423 bmoat.com — React SPA, body rendered by JS we don't run
+- #433 isabelroses.com — large SVG silhouette (same SVG-sizing family)
+- #434 janilowski.pl — right column collapsed
+
+## Baseline (2026-05-26 first triage of cases 400-434) — for reference
+
+- **MATCH:** 7/30
+- **NEAR:**  10/30
+- **FAIL:**  13/30
 
 Sites that flipped FAIL → NEAR/MATCH:
 - #417 niffnay.org — body content now visible (fixed nav-wrapper inflation)
