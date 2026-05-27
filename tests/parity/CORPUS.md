@@ -66,6 +66,8 @@ Eight fixes landed against this corpus:
 7. `--browse` jumps animations to forwards-fill terminal state
 8. CSS lexer resolves backslash escapes in class identifiers (`.h-\[5rem\]`, `.max-w-\(--w\)`)
 9. CSS lexer routes leading-hyphen identifiers through readIdent so escapes in `.-translate-y-\[1px\]`-style selectors are honored (fixes niffnay body bg propagation)
+10. @media Level 4 range syntax `(width >= 64rem)` recognized; lexer emits `<`, `<=`, `>=` so they survive into the query string
+11. CSS Nesting Module Level 1 for the common Tailwind v4 pattern `.lg\:flex-row { @media (...) { decls } }` — surfaced as a top-level MediaRule with the outer selector applied to the inner decls. #417 niffnay's nav now flows inline at lg breakpoint, title centers, content matches chromium structurally
 
 Sites that flipped meaningfully:
 
