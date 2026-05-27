@@ -2340,9 +2340,13 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
     if appliedOpacity then
         ops.Add(Restore)
 
-    // Restore filters (only if we applied them - must be last since it was first)
+    // Restore filters (only if we applied them - must be last since it was first).
+    // SaveLayerWithFilters pushes onto layerStack in the backend, so we must
+    // emit RestoreLayer (not plain Restore) to pop that stack — otherwise the
+    // inner ResizeArray keeps swallowing every subsequent emit and the rest of
+    // the page draws into an unreachable layer (ethan.link rendered blank).
     if appliedFilters then
-        ops.Add(Restore)
+        ops.Add(RestoreLayer)
 
     ops |> List.ofSeq
 
