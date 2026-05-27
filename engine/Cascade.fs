@@ -2016,9 +2016,40 @@ let private resolveVarInString (computed: Map<string, Value>) (s: string) (start
                 | None -> fallback |> Option.defaultValue "unset"
             Some (resolved, i + 1)
 
+/// CSS Color 5 `light-dark(lightVal, darkVal)`. We default to the light
+/// branch (matching our @media (prefers-color-scheme: light) policy). Walks
+/// substring `s` looking for `light-dark(` and replaces each occurrence with
+/// its first comma-separated argument (respecting paren depth).
+let private substituteLightDark (s: string) : string =
+    let mutable result = s
+    let mutable searchStart = 0
+    let mutable changed = true
+    while changed do
+        changed <- false
+        let idx = result.IndexOf("light-dark(", searchStart, System.StringComparison.OrdinalIgnoreCase)
+        if idx >= 0 then
+            // Find matching close paren
+            let mutable depth = 1
+            let mutable i = idx + 11
+            let mutable commaAt = -1
+            while i < result.Length && depth > 0 do
+                let c = result.[i]
+                if c = '(' then depth <- depth + 1
+                elif c = ')' then depth <- depth - 1
+                elif c = ',' && depth = 1 && commaAt < 0 then commaAt <- i
+                if depth > 0 then i <- i + 1
+            if depth = 0 && commaAt > idx then
+                let lightVal = result.Substring(idx + 11, commaAt - idx - 11).Trim()
+                result <- result.Substring(0, idx) + lightVal + result.Substring(i + 1)
+                changed <- true
+                searchStart <- idx + lightVal.Length
+            else
+                searchStart <- idx + 11
+    result
+
 /// Substitute all var() references in a string
 let private substituteVars (computed: Map<string, Value>) (s: string) : string =
-    let mutable result = s
+    let mutable result = substituteLightDark s
     let mutable changed = true
     let mutable iterations = 0
     while changed && iterations < 10 do
@@ -2029,6 +2060,7 @@ let private substituteVars (computed: Map<string, Value>) (s: string) : string =
         | idx ->
             match resolveVarInString computed result idx with
             | Some (resolved, endIdx) ->
+                let resolved = substituteLightDark resolved
                 result <- result.Substring(0, idx) + resolved + result.Substring(endIdx)
                 changed <- true
             | None -> ()

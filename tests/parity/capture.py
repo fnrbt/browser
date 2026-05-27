@@ -84,7 +84,13 @@ def url_for(c, base_url):
 def capture_chromium(cases, base_url):
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
-        ctx = browser.new_context(viewport={"width": WIDTH, "height": HEIGHT})
+        # Force light mode so light-dark() returns the light branch and
+        # @media (prefers-color-scheme: dark) does not match — our renderer
+        # defaults to light, so this keeps the reference comparable.
+        ctx = browser.new_context(
+            viewport={"width": WIDTH, "height": HEIGHT},
+            color_scheme="light",
+        )
         page = ctx.new_page()
         for c in cases:
             out = CHROMIUM_FULL / (stem_of(c) + ".png")
