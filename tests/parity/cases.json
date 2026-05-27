@@ -224,6 +224,98 @@
       "notes": "Tags, story rows, sidebar. Modern but lightweight."
     },
     {
+      "id": 106,
+      "slug": "danluu",
+      "url": "https://danluu.com/",
+      "title": "danluu.com — minimalist blog index",
+      "notes": "Plain HTML, no CSS framework, lots of links."
+    },
+    {
+      "id": 107,
+      "slug": "xkcd",
+      "url": "https://xkcd.com/",
+      "title": "xkcd.com — comic landing",
+      "notes": "Image-heavy, simple table layout."
+    },
+    {
+      "id": 108,
+      "slug": "daringfireball",
+      "url": "https://daringfireball.net/",
+      "title": "daringfireball.net — blog feed",
+      "notes": "Mixed posts and link-list items, classic blog typography."
+    },
+    {
+      "id": 109,
+      "slug": "tailwindcss",
+      "url": "https://tailwindcss.com/",
+      "title": "tailwindcss.com landing",
+      "notes": "Modern marketing site, heavy CSS, animations."
+    },
+    {
+      "id": 110,
+      "slug": "github",
+      "url": "https://github.com/torvalds/linux",
+      "title": "github.com torvalds/linux repo",
+      "notes": "File browser, complex header, action buttons."
+    },
+    {
+      "id": 111,
+      "slug": "stackoverflow",
+      "url": "https://stackoverflow.com/questions",
+      "title": "stackoverflow.com questions",
+      "notes": "Question list with sidebar, tags, score columns."
+    },
+    {
+      "id": 112,
+      "slug": "wikipedia_simple",
+      "url": "https://simple.wikipedia.org/wiki/Cat",
+      "title": "simple.wikipedia Cat article",
+      "notes": "Simpler Wikipedia (smaller infobox, shorter article). Comparison to en.wikipedia (#103)."
+    },
+    {
+      "id": 113,
+      "slug": "mdn",
+      "url": "https://developer.mozilla.org/en-US/docs/Web/CSS/flex",
+      "title": "MDN CSS flex docs",
+      "notes": "Reference docs page with sidebar nav, code samples, ToC."
+    },
+    {
+      "id": 333,
+      "file": "333_wiki_supports_dropdown.html",
+      "title": "Wikipedia dropdown + @supports + nested unpinned-container",
+      "notes": "Adds @supports rule + nested container chain. If still works, bug isn't in this layer."
+    },
+    {
+      "id": 332,
+      "file": "332_wiki_dropdown_repro.html",
+      "title": "Wikipedia dropdown repro — checkbox + hidden dropdown + article",
+      "notes": "Mimics Wikipedia's Main menu dropdown. Menu should be hidden, article body visible. If menu items show in ours, the wikipedia bug is reproduced."
+    },
+    {
+      "id": 331,
+      "file": "331_checked_pseudo.html",
+      "title": ":checked sibling combinator on input toggle",
+      "notes": "Two panels — unchecked (should hide menu) and checked (should show menu). If both show menu, our :checked matches unchecked inputs."
+    },
+    {
+      "id": 330,
+      "file": "330_hidden_content.html",
+      "title": "visibility:hidden + height:0 + overflow:hidden combos",
+      "notes": "Three containers exercising the Wikipedia .vector-dropdown-content shape. Tests whether each hidden mechanism actually hides content."
+    },
+    {
+      "id": 329,
+      "file": "329_li_margin_huge.html",
+      "title": "li margin with various display values",
+      "notes": "Three groups: display:flex / display:block / default list-item. Reveals if margin-bottom respects display mode."
+    },
+    {
+      "id": 328,
+      "file": "328_li_flex_margin.html",
+      "title": "li with display:flex + margin-bottom (danluu shape)",
+      "notes": "Repro for danluu row spacing — expect ~14px gap between li flex rows."
+    },
+    {
       "id": 327,
       "file": "327_upvoter_subset.html",
       "title": "Upvoter flex rule subsets: flex / + column / + align-items",

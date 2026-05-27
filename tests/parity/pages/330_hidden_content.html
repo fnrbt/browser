@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>330 visibility/height-0/overflow:hidden combinations</title>
+<style>
+  body { margin: 0; padding: 24px; background: #fafafa; font-family: sans-serif; font-size: 14px; }
+  .container { width: 360px; background: #ffe; border: 1px solid #aaa; margin-bottom: 12px; padding: 8px; }
+  .label { font-weight: 700; }
+  .hidden-vis { visibility: hidden; }
+  .hidden-h0  { height: 0; overflow: hidden; }
+  .hidden-all { opacity: 0; height: 0; visibility: hidden; overflow: hidden auto; }
+  .visible-row { background: #cfc; }
+</style>
+</head>
+<body>
+  <div class="container">
+    <div class="label">A: visibility: hidden</div>
+    <div class="hidden-vis"><div class="visible-row">HIDDEN ROW 1 (visibility)</div><div class="visible-row">HIDDEN ROW 2 (visibility)</div></div>
+    <div class="label">After A</div>
+  </div>
+  <div class="container">
+    <div class="label">B: height: 0; overflow: hidden</div>
+    <div class="hidden-h0"><div class="visible-row">HIDDEN ROW 1 (height:0)</div><div class="visible-row">HIDDEN ROW 2 (height:0)</div></div>
+    <div class="label">After B</div>
+  </div>
+  <div class="container">
+    <div class="label">C: opacity:0; height:0; visibility:hidden; overflow:hidden auto (Wikipedia dropdown shape)</div>
+    <div class="hidden-all"><div class="visible-row">HIDDEN ROW 1 (all)</div><div class="visible-row">HIDDEN ROW 2 (all)</div></div>
+    <div class="label">After C</div>
+  </div>
+</body>
+</html>

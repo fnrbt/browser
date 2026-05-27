@@ -1,0 +1,55 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>333 Wikipedia dropdown + @supports</title>
+<style>
+  body { margin: 0; padding: 24px; background: #fafafa; font-family: sans-serif; font-size: 14px; }
+  /* Mirror Wikipedia order/structure */
+  .vector-pinned-container { background: #fff; padding: 0 16px; display: none; }
+  @supports (display: grid) { .vector-pinned-container { display: block; } }
+  .vector-dropdown { position: relative; display: inline-block; }
+  .vector-dropdown .vector-dropdown-content {
+    position: absolute; top: 100%; left: -1px;
+    opacity: 0; height: 0; visibility: hidden;
+    overflow: hidden auto;
+    z-index: 50;
+    background: #fff; padding: 16px;
+    box-shadow: 0 2px 6px -1px rgba(0,0,0,0.2);
+  }
+  .vector-dropdown .vector-dropdown-checkbox:checked ~ .vector-dropdown-content {
+    opacity: 1; visibility: visible; height: auto;
+  }
+  .vector-unpinned-container { /* no rule — should inherit visibility from ancestor */ }
+  .article { padding: 20px; background: #fff; border: 1px solid #ccc; margin-top: 16px; }
+  ul.menu-list { list-style: none; padding: 0; margin: 0; }
+  ul.menu-list li { padding: 4px 0; }
+</style>
+</head>
+<body>
+  <header>
+    <div class="vector-dropdown">
+      <input type="checkbox" class="vector-dropdown-checkbox" id="mm">
+      <label for="mm">Main menu icon</label>
+      <div class="vector-dropdown-content">
+        <div class="vector-unpinned-container">
+          <div class="vector-main-menu">
+            <ul class="menu-list">
+              <li><a href="#">Main page</a></li>
+              <li><a href="#">Contents</a></li>
+              <li><a href="#">Current events</a></li>
+              <li><a href="#">Random article</a></li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </div>
+    <span>Header content here</span>
+  </header>
+  <main class="article">
+    <h1>Article Title</h1>
+    <p>This is the article body that should be visible.</p>
+    <p>If 'Main page', 'Contents', etc. show above this, the dropdown hiding failed.</p>
+  </main>
+</body>
+</html>

@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>331 :checked pseudo-class cascade</title>
+<style>
+  body { margin: 0; padding: 24px; background: #fafafa; font-family: sans-serif; font-size: 14px; }
+  .panel { width: 300px; padding: 6px 10px; background: #eef; margin: 4px 0; }
+  /* hidden by default */
+  .menu { opacity: 0; height: 0; visibility: hidden; overflow: hidden; background: #fed; padding: 4px; }
+  /* shown when adjacent checkbox is :checked */
+  input.toggle:checked ~ .menu { opacity: 1; height: auto; visibility: visible; }
+  input.toggle { transform: scale(1.5); }
+</style>
+</head>
+<body>
+  <div class="panel">
+    <strong>A: Unchecked (default) — menu should be HIDDEN</strong>
+    <input class="toggle" type="checkbox">
+    <div class="menu">A menu items (should NOT show)</div>
+  </div>
+  <div class="panel">
+    <strong>B: Checked attribute set — menu should be SHOWN</strong>
+    <input class="toggle" type="checkbox" checked>
+    <div class="menu">B menu items (SHOULD show)</div>
+  </div>
+</body>
+</html>
