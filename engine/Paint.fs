@@ -1693,9 +1693,15 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
         | "svg", _ ->
             ops.Add(Save)
             ops.Add(Translate(x, y))
-            // Clip to the SVG viewport dimensions
-            let vpW = box.attrs.TryFind "width" |> Option.bind (fun s -> try Some (float (s.TrimEnd('p','x'))) with _ -> None) |> Option.defaultValue box.width
-            let vpH = box.attrs.TryFind "height" |> Option.bind (fun s -> try Some (float (s.TrimEnd('p','x'))) with _ -> None) |> Option.defaultValue box.height
+            // Use the laid-out box dimensions as the SVG viewport — CSS
+            // width/height (including `h-full` resolving against a constrained
+            // parent) overrides the SVG's width/height presentation
+            // attributes. Falling back to the attrs only matters when layout
+            // couldn't size the box (zero dimensions).
+            let attrW = box.attrs.TryFind "width" |> Option.bind (fun s -> try Some (float (s.TrimEnd('p','x'))) with _ -> None)
+            let attrH = box.attrs.TryFind "height" |> Option.bind (fun s -> try Some (float (s.TrimEnd('p','x'))) with _ -> None)
+            let vpW = if box.width > 0.0 then box.width else attrW |> Option.defaultValue 0.0
+            let vpH = if box.height > 0.0 then box.height else attrH |> Option.defaultValue 0.0
             ops.Add(SaveClip(0.0, 0.0, vpW, vpH))
             match box.attrs.TryFind "viewBox" with
             | Some vb ->
