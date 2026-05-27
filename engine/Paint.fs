@@ -270,6 +270,8 @@ type SvgContext = {
     Defs: Svg.SvgDefs
     Symbols: Map<string, MLayoutBox>  // symbol/g elements by id for <use>
     PatternContents: Map<string, MLayoutBox list>  // pattern children by id
+    ViewportW: float  // current SVG viewport width (for <use> default sizing)
+    ViewportH: float
 }
 
 let emptySvgCtx = {
@@ -278,6 +280,8 @@ let emptySvgCtx = {
     Defs = Svg.SvgDefs.empty
     Symbols = Map.empty
     PatternContents = Map.empty
+    ViewportW = 0.0
+    ViewportH = 0.0
 }
 
 /// Parse stroke-dasharray (comma/space separated values)
@@ -337,6 +341,8 @@ let mergeSvgStyle (ctx: SvgContext) (attrs: Map<string, string>) : SvgContext =
         Defs = ctx.Defs
         Symbols = ctx.Symbols
         PatternContents = ctx.PatternContents
+        ViewportW = ctx.ViewportW
+        ViewportH = ctx.ViewportH
     }
 
 /// Collect defs from a layout box (gradients, clipPaths, etc.)
@@ -1723,12 +1729,37 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 | Some symbolBox ->
                     // Apply position and transform
                     ops.Add(Save)
-                    let ux = box.attrs.TryFind "x" |> Option.bind (fun s -> try Some (float s) with _ -> None) |> Option.defaultValue 0.0
-                    let uy = box.attrs.TryFind "y" |> Option.bind (fun s -> try Some (float s) with _ -> None) |> Option.defaultValue 0.0
+                    let parseNum (s: string) =
+                        let trimmed = s.TrimEnd('p','x','e','m','%')
+                        try Some (float trimmed) with _ -> None
+                    let ux = box.attrs.TryFind "x" |> Option.bind parseNum |> Option.defaultValue 0.0
+                    let uy = box.attrs.TryFind "y" |> Option.bind parseNum |> Option.defaultValue 0.0
                     ops.Add(Translate(x + ux, y + uy))
                     match box.attrs.TryFind "transform" with
                     | Some t -> for op in Svg.Transform.parse t |> List.collect Svg.Transform.toDrawOps do ops.Add(op)
                     | None -> ()
+                    // When the referenced symbol declares a viewBox, map it to
+                    // the use's width/height (or, if absent, to the containing
+                    // SVG viewport per SVG 2). Without this, paths drawn in
+                    // the symbol's coordinate space (e.g. iconify's 0 0 640 640)
+                    // overflow icon-sized parents wildly.
+                    if symbolBox.tag = "symbol" then
+                        match symbolBox.attrs.TryFind "viewBox" with
+                        | Some vbStr ->
+                            match Svg.parseViewBox vbStr with
+                            | Some viewBox ->
+                                let useW =
+                                    box.attrs.TryFind "width" |> Option.bind parseNum
+                                    |> Option.defaultValue svgCtx.ViewportW
+                                let useH =
+                                    box.attrs.TryFind "height" |> Option.bind parseNum
+                                    |> Option.defaultValue svgCtx.ViewportH
+                                if useW > 0.0 && useH > 0.0 then
+                                    let par = symbolBox.attrs.TryFind "preserveAspectRatio"
+                                    for t in Svg.viewBoxTransform viewBox useW useH par do
+                                        for op in Svg.Transform.toDrawOps t do ops.Add(op)
+                            | None -> ()
+                        | None -> ()
                     // Paint the referenced symbol's children
                     let mutable cidx = 0
                     for child in symbolBox.children do
@@ -2133,7 +2164,9 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                         Masks = Map.fold (fun m k v -> Map.add k v m) merged.Defs.Masks defs.Masks
                         Filters = Map.fold (fun m k v -> Map.add k v m) merged.Defs.Filters defs.Filters }
                 Symbols = Map.fold (fun m k v -> Map.add k v m) merged.Symbols symbols
-                PatternContents = Map.fold (fun m k v -> Map.add k v m) merged.PatternContents patternContents }
+                PatternContents = Map.fold (fun m k v -> Map.add k v m) merged.PatternContents patternContents
+                ViewportW = (if box.width > 0.0 then box.width else merged.ViewportW)
+                ViewportH = (if box.height > 0.0 then box.height else merged.ViewportH) }
         elif box.tag = "g" then
             mergeSvgStyle svgCtx box.attrs
         else svgCtx
