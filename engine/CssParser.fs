@@ -198,6 +198,10 @@ and StyleSheetItem =
     | ContainerRule of ContainerRule
     | PropertyRule of PropertyRule
     | ScopeRule of ScopeRule
+    /// Internal intermediate produced by parseRuleBodyWithNesting: a nested
+    /// selector string (containing `&`) and its decls; parseRuleAllowNesting
+    /// substitutes `&` with the outer selector and rewrites to NormalRule.
+    | NestedSelectorRule of selectorString:string * Declaration list
 
 type StyleSheet = StyleSheetItem list
 
@@ -661,6 +665,11 @@ let rec private nextToken (state: LexerState) =
             else
                 state.Pos <- pos + 1
                 nextToken state
+        | '&' ->
+            // CSS Nesting parent selector marker — emit as identifier so we
+            // can detect and substitute it in parseRuleBodyWithNesting.
+            advance state |> ignore
+            TIdent "&"
         | '>' ->
             advance state |> ignore
             if not (atEnd state) && peek state = '=' then
@@ -2295,10 +2304,77 @@ and private parseRuleBodyWithNesting state : Declaration list * StyleSheetItem l
             match parseStyleSheetItem state with
             | Some item -> nested.Add(item)
             | None -> ()
+        | Some t when looksLikeNestedSelector state t ->
+            // Nested style rule (CSS Nesting Module Level 1). Capture the
+            // selector tokens to a string, substitute `&` with `OUTER`
+            // placeholder (parseRuleAllowNesting fills it in), then parse
+            // declarations. We synthesize a NormalRule with the substituted
+            // selector parsed back as a Selector.
+            let selStr = readSelectorTokens state
+            expect state TLBrace
+            let innerDecls = parseDeclarations state
+            skipWS state
+            expect state TRBrace
+            nested.Add(NestedSelectorRule (selStr, innerDecls))
         | _ ->
             let d = parseDeclaration state
             if d.Property <> "" then decls.Add(d)
     (List.ofSeq decls, List.ofSeq nested)
+
+/// Decide if the current token starts a nested selector rather than a
+/// declaration. Declarations begin with an ident followed by `:` (the
+/// property/value colon). Nested selectors begin with `:`, `.`, `#`,
+/// `[`, `&`, `*`, or an ident followed by something other than `:`.
+and private looksLikeNestedSelector state tok =
+    match tok with
+    | TColon -> true     // :where(...), :is(...), :hover, etc.
+    | TDot -> true       // .child
+    | THash _ -> true    // #id
+    | TStar -> true      // *
+    | TIdent "&" -> true // & nesting marker
+    | TIdent _ ->
+        // Look ahead one (skipping whitespace) to see if it's a `:` (decl)
+        // or `{` / space-before-token (selector). For now, treat plain
+        // identifiers as declarations; nested type selectors are rare in
+        // Tailwind output.
+        false
+    | _ -> false
+
+/// Capture raw selector text from the current position up to (but not
+/// consuming) the opening `{`. Reconstructs a CSS string from token form.
+and private readSelectorTokens state : string =
+    let sb = System.Text.StringBuilder()
+    let mutable depth = 0
+    let mutable cont = true
+    while cont do
+        match ParserCombinators.peek state with
+        | None | Some TEof -> cont <- false
+        | Some TLBrace when depth = 0 -> cont <- false
+        | Some tok ->
+            ParserCombinators.advance state |> ignore
+            match tok with
+            | TIdent s -> sb.Append(s) |> ignore
+            | THash h -> sb.Append('#').Append(h) |> ignore
+            | TDot -> sb.Append('.') |> ignore
+            | TStar -> sb.Append('*') |> ignore
+            | TColon -> sb.Append(':') |> ignore
+            | TDoubleColon -> sb.Append("::") |> ignore
+            | TComma -> sb.Append(',') |> ignore
+            | TGt -> sb.Append('>') |> ignore
+            | TPlus -> sb.Append('+') |> ignore
+            | TTilde -> sb.Append('~') |> ignore
+            | TLParen ->
+                sb.Append('(') |> ignore
+                depth <- depth + 1
+            | TRParen ->
+                sb.Append(')') |> ignore
+                if depth > 0 then depth <- depth - 1
+            | TLBracket -> sb.Append('[') |> ignore
+            | TRBracket -> sb.Append(']') |> ignore
+            | TWhitespace -> sb.Append(' ') |> ignore
+            | TString s -> sb.Append('"').Append(s).Append('"') |> ignore
+            | _ -> ()
+    sb.ToString().Trim()
 
 /// Parse a rule potentially containing nested at-rules. Returns the outer
 /// rule (with non-nested decls) plus any nested at-rules with the outer
@@ -2311,42 +2387,83 @@ and private parseRuleAllowNesting state : Rule * StyleSheetItem list =
     skipWS state
     expect state TRBrace
     let outer = { Rule.Selectors = selectors; Rule.Declarations = decls }
-    // Wrap each nested at-rule's inner content with the outer selectors so the
-    // synthesized item is a top-level @media/etc. that targets the same elements.
+    // Serialize the outer selectors to a string for `&` substitution.
+    let outerSelectorString =
+        selectors
+        |> List.map serializeSelector
+        |> String.concat ", "
+    let substituteAmp (s: string) =
+        // Replace standalone `&` with the outer selector. We don't handle the
+        // edge case of `&-suffix` (would need word-boundary parsing).
+        s.Replace("&", outerSelectorString)
+    let parseSubstituted (s: string) =
+        try
+            let tokens = tokenize s
+            let st = create tokens
+            let sels = parseSelectorList st
+            sels
+        with _ -> []
+    // Lift nested at-rules and nested selector rules to top-level items.
     let liftedItems =
-        nested |> List.map (fun item ->
+        nested |> List.collect (fun item ->
             match item with
             | MediaRule mr ->
                 let wrapped =
                     mr.Items |> List.map (fun inner ->
                         match inner with
-                        | NormalRule r ->
-                            // Inner rule's selectors might use & — for now,
-                            // ignore that and just use the outer selectors.
-                            NormalRule { r with Selectors = selectors }
+                        | NormalRule r -> NormalRule { r with Selectors = selectors }
+                        | NestedSelectorRule (selStr, innerDecls) ->
+                            let subst = substituteAmp selStr
+                            NormalRule { Selectors = parseSubstituted subst; Declarations = innerDecls }
                         | other -> other)
-                // If the @media has no inner rules (Tailwind's typical shape
-                // is decls directly inside @media without a selector), wrap
-                // the bare decls as a NormalRule with our selectors.
-                let synthesized =
-                    if wrapped |> List.exists (fun i -> match i with NormalRule _ -> true | _ -> false)
-                    then wrapped
-                    else
-                        // mr.Items is decls-only; we need to build a NormalRule.
-                        // Since parseStyleSheetItem returns items list rather than
-                        // raw decls when parsing an @media body, the decls would
-                        // not appear directly. Leave wrapped as-is for now.
-                        wrapped
-                MediaRule { mr with Items = synthesized }
+                [MediaRule { mr with Items = wrapped }]
             | SupportsRule sr ->
                 let wrapped =
                     sr.Items |> List.map (fun inner ->
                         match inner with
                         | NormalRule r -> NormalRule { r with Selectors = selectors }
+                        | NestedSelectorRule (selStr, innerDecls) ->
+                            let subst = substituteAmp selStr
+                            NormalRule { Selectors = parseSubstituted subst; Declarations = innerDecls }
                         | other -> other)
-                SupportsRule { sr with Items = wrapped }
-            | other -> other)
+                [SupportsRule { sr with Items = wrapped }]
+            | NestedSelectorRule (selStr, innerDecls) ->
+                let subst = substituteAmp selStr
+                [NormalRule { Selectors = parseSubstituted subst; Declarations = innerDecls }]
+            | other -> [other])
     (outer, liftedItems)
+
+/// Serialize a Selector back to a CSS string (round-tripping for `&` substitution).
+and private serializeSelector (sel: Selector) : string =
+    let rec go s =
+        match s with
+        | Universal -> "*"
+        | Element name -> name
+        | Class name -> "." + name
+        | Id id -> "#" + id
+        | WithPseudoClass (inner, pc) ->
+            go inner + ":" + serializePseudoClass pc
+        | Compound (a, b) -> go a + go b
+        | Combined (a, c, b) ->
+            let combStr =
+                match c with
+                | Descendant -> " "
+                | Child -> " > "
+                | AdjacentSibling -> " + "
+                | GeneralSibling -> " ~ "
+            go a + combStr + go b
+        | Attribute (name, _, _) -> "[" + name + "]"  // simplified
+        | WithAttribute (inner, name, _, _) -> go inner + "[" + name + "]"
+        | WithPseudoElement (inner, _) -> go inner  // skip pseudo-element for & substitution
+        | _ -> ""
+    go sel
+
+and private serializePseudoClass pc =
+    match pc with
+    | Hover -> "hover"
+    | Focus -> "focus"
+    | Active -> "active"
+    | _ -> ""
 
 and private skipUntil state endTok =
     let rec loop depth =
