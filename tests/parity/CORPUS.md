@@ -55,7 +55,7 @@ See `cases.json` for the wired entries.
 
 ## After fixes (2026-05-27)
 
-Seven fixes landed against this corpus:
+Eight fixes landed against this corpus:
 
 1. Flex-column shrink-to-fit when no positioned items
 2. Out-of-flow children excluded from flex layout (no more 100k-tall fixed nav-wrapper)
@@ -64,6 +64,7 @@ Seven fixes landed against this corpus:
 5. Follow short-delay `<meta http-equiv="refresh">` (hunicke.com 0s domain-moved redirect)
 6. CSS Color 5 `light-dark()` returns light branch
 7. `--browse` jumps animations to forwards-fill terminal state
+8. CSS lexer resolves backslash escapes in class identifiers (`.h-\[5rem\]`, `.max-w-\(--w\)`)
 
 Sites that flipped meaningfully:
 
