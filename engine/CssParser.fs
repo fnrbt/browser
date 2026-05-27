@@ -2295,11 +2295,16 @@ and private parseRuleBodyWithNesting state : Declaration list * StyleSheetItem l
                     | _ -> None)
                 |> String.concat " "
             expect state TLBrace
-            let innerDecls = parseDeclarations state
+            // Recursively allow nesting inside the @media body so patterns
+            // like `.foo { @media (...) { :where(& > X) { decls } } }` work.
+            let (innerDecls, innerNested) = parseRuleBodyWithNesting state
             skipWS state
             expect state TRBrace
-            let innerRule : Rule = { Selectors = []; Declarations = innerDecls }
-            nested.Add(MediaRule { Query = query.Trim(); Items = [NormalRule innerRule] })
+            let items = ResizeArray<StyleSheetItem>()
+            if not (List.isEmpty innerDecls) then
+                items.Add(NormalRule { Selectors = []; Declarations = innerDecls })
+            for n in innerNested do items.Add(n)
+            nested.Add(MediaRule { Query = query.Trim(); Items = List.ofSeq items })
         | Some (TAtKeyword _) ->
             match parseStyleSheetItem state with
             | Some item -> nested.Add(item)
