@@ -280,6 +280,12 @@
       "notes": "Reference docs page with sidebar nav, code samples, ToC."
     },
     {
+      "id": 334,
+      "file": "334_display_none_important.html",
+      "title": "display:none !important via single + long selector list",
+      "notes": "Tests whether our cascade honours !important on a long comma-separated selector list (the pattern MDN uses to hide ad slots)."
+    },
+    {
       "id": 333,
       "file": "333_wiki_supports_dropdown.html",
       "title": "Wikipedia dropdown + @supports + nested unpinned-container",

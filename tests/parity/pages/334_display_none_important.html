@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>334 display:none !important with long selector list</title>
+<style>
+  body { margin: 0; padding: 24px; background: #fafafa; font-family: sans-serif; font-size: 14px; }
+  .visible { background: #cfc; padding: 8px; margin: 4px 0; }
+  /* Single hide rule with !important */
+  .h1 { display: none !important; }
+  /* Long selector list rule with !important (MDN-shape) */
+  .article-footer, .content-section.article-footer, .footer__links, .footer__mozilla,
+  .footer__socials, .layout__left-sidebar, .layout__right-sidebar, .navigation__button,
+  .navigation__menu, .page-layout__banner, mdn-collection-save-button, mdn-color-theme,
+  mdn-placement-bottom, mdn-search-button, mdn-toggle-sidebar, mdn-user-menu {
+    display: none !important;
+  }
+  /* Custom element default would have size if shown */
+  mdn-placement-top { background: red; color: white; padding: 50px; display: block; }
+  .page-layout__banner { background: orange; padding: 20px; }
+</style>
+</head>
+<body>
+  <div class="visible">A: should show — before</div>
+  <div class="h1">B: display:none !important (single selector) — should HIDE</div>
+  <div class="visible">C: should show — after H1</div>
+  <div class="page-layout__banner">D: .page-layout__banner — should HIDE (in MDN's long-list rule)
+    <mdn-placement-top>F: child custom element (visible if parent shows)</mdn-placement-top>
+  </div>
+  <div class="visible">E: should show — after banner</div>
+</body>
+</html>
