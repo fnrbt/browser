@@ -81,9 +81,9 @@ Sites that flipped meaningfully:
 
 Visual triage of the 30 reachable sites after all fixes:
 
-- **MATCH:** 10/30 (33%, was 7/23%) — gained #429 willhackett after SVG viewport fix
-- **NEAR:**  17/30 — gained #413 mikebabb after SVG non-rendering-container fix
-- **FAIL:**   3/30 (was 13)
+- **MATCH:** 12/30 (40%, was 7/23%) — gained #429 (SVG viewport), #401 (UA body bg + print-media)
+- **NEAR:**  14/30 — gained #413 mikebabb (SVG non-rendering-container), #432 benjamin partial
+- **FAIL:**   4/30 (was 13) — only #416 ethan.link, #423 bmoat (React), #433 isabel (SVG), #434 janilowski
 
 MATCH set (post-nesting fixes): #406 esafev, #407 vnn.io, #417 niffnay (new),
 #418 cleberg, #419 matthew.science (new), #420 ersei.net, #421 strat.moe (new),
