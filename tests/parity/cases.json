@@ -224,6 +224,30 @@
       "notes": "Tags, story rows, sidebar. Modern but lightweight."
     },
     {
+      "id": 321,
+      "file": "321_table_1px_borders.html",
+      "title": "1px vs 2px borders, separate and collapse",
+      "notes": "Tight comparison: same red border at 1px and 2px, separate and collapse. Reveals whether the 1px case specifically fails."
+    },
+    {
+      "id": 320,
+      "file": "320_table_spacing_zero.html",
+      "title": "separate spacing 4 vs 0 vs collapse — find where borders vanish",
+      "notes": "Tight test: same 2px red borders on td. Three rows compare the three border-collapse settings."
+    },
+    {
+      "id": 319,
+      "file": "319_table_border_widths.html",
+      "title": "Table cell borders at 1/2/3/5 px widths + control divs",
+      "notes": "Isolates whether table-cell borders render at all at various widths, compared to same-widths div borders in isolation."
+    },
+    {
+      "id": 318,
+      "file": "318_table_basic_borders.html",
+      "title": "Plain table borders, no rowspan/colspan, collapse and separate",
+      "notes": "Two tables: border-collapse:collapse and border-collapse:separate. th+td have 1px borders. Confirms whether td borders are dropped in either mode."
+    },
+    {
       "id": 317,
       "file": "317_textcontent_only.html",
       "title": "Isolate: textContent JS without dataset (#020 minus dataset call)",

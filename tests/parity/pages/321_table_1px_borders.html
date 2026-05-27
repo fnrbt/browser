@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>321 table 1px borders specifically</title>
+<style>
+  body { margin: 0; padding: 24px; background: #fafafa; font-family: sans-serif; font-size: 13px; }
+  table { background: #ffffff; margin-bottom: 12px; }
+  td { padding: 8px; }
+  .red1 td { border: 1px solid red; }
+  .red1-collapse td { border: 1px solid red; }
+  .red1-collapse { border-collapse: collapse; }
+  .red2 td { border: 2px solid red; }
+  .red2-collapse td { border: 2px solid red; }
+  .red2-collapse { border-collapse: collapse; }
+  h3 { margin: 4px 0; font-size: 11px; }
+</style>
+</head>
+<body>
+  <h3>1px separate</h3>
+  <table class="red1"><tr><td>A</td><td>B</td></tr></table>
+  <h3>1px collapse</h3>
+  <table class="red1-collapse"><tr><td>A</td><td>B</td></tr></table>
+  <h3>2px separate</h3>
+  <table class="red2"><tr><td>A</td><td>B</td></tr></table>
+  <h3>2px collapse</h3>
+  <table class="red2-collapse"><tr><td>A</td><td>B</td></tr></table>
+</body>
+</html>

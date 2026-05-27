@@ -2293,19 +2293,23 @@ let rec layoutIncremental
                                     | Some va when va = Browser.Style.Bottom -> cellHeight - cell.height
                                     | _ -> 0.0
 
-                                // For border-collapse: collapse, adjust cell borders
+                                // For border-collapse: collapse, every shared edge
+                                // must render as ONE full-width line. Each cell owns
+                                // its top + left edges fully; right + bottom are
+                                // drawn only when the cell sits on the table edge.
+                                // (Previous impl halved right/bottom AND zeroed
+                                // top/left of inner cells, yielding ½ + 0 = ½ on
+                                // every shared seam — visibly missing at 1px.)
                                 let adjustedCell =
                                     if borderCollapse = Collapse then
                                         let border = cell.style.BoxModel.Border
-                                        let isFirstRow = rowIdx = 0
-                                        let isFirstCol = colIdx = 0
                                         let isLastRow = rowIdx + rowspan >= numRows
                                         let isLastCol = colIdx + colspan >= numCols
                                         let newBorder = {
-                                            Top = if isFirstRow then border.Top else { border.Top with Width = 0.0 }
-                                            Right = if isLastCol then border.Right else { border.Right with Width = border.Right.Width / 2.0 }
-                                            Bottom = if isLastRow then border.Bottom else { border.Bottom with Width = border.Bottom.Width / 2.0 }
-                                            Left = if isFirstCol then border.Left else { border.Left with Width = 0.0 }
+                                            Top = border.Top
+                                            Left = border.Left
+                                            Right = if isLastCol then border.Right else { border.Right with Width = 0.0 }
+                                            Bottom = if isLastRow then border.Bottom else { border.Bottom with Width = 0.0 }
                                         }
                                         let newBoxModel = { cell.style.BoxModel with Border = newBorder }
                                         { cell with style = { cell.style with BoxModel = newBoxModel } }
