@@ -2873,9 +2873,11 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | Some (Keyword "fixed") -> Style.Fixed
             | Some (Keyword "sticky") -> Style.Sticky
             | _ -> Style.Static
-        Top = get "top" |> Option.bind parseLength
+        // Per CSS: top/bottom percentages resolve against the containing block's
+        // height; left/right percentages resolve against its width.
+        Top = get "top" |> Option.bind parseHeightLength
         Right = get "right" |> Option.bind parseLength
-        Bottom = get "bottom" |> Option.bind parseLength
+        Bottom = get "bottom" |> Option.bind parseHeightLength
         Left = get "left" |> Option.bind parseLength
         ZIndex =
             match get "z-index" with
