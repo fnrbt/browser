@@ -1054,6 +1054,60 @@ let private findCanvasBackground (root: Browser.IncrementalLayout.MLayoutBox) : 
             |> List.tryFind (isTag "body")
             |> Option.bind pickBg
 
+/// Find the background-image URL that should fill the canvas (same propagation
+/// rule as findCanvasBackground but for the image layer). Returns None when
+/// neither html nor body sets a background-image.
+let private findCanvasBackgroundImage (root: Browser.IncrementalLayout.MLayoutBox) : string option =
+    let isTag t (b: Browser.IncrementalLayout.MLayoutBox) =
+        System.String.Equals(b.tag, t, System.StringComparison.OrdinalIgnoreCase)
+    let pickImg (b: Browser.IncrementalLayout.MLayoutBox) = b.style.BackgroundImage
+    let htmlBox = if isTag "html" root then Some root else root.children |> List.tryFind (isTag "html")
+    match htmlBox with
+    | Some html ->
+        match pickImg html with
+        | Some _ as i -> i
+        | None ->
+            html.children
+            |> List.tryFind (isTag "body")
+            |> Option.bind pickImg
+    | None ->
+        match pickImg root with
+        | Some _ as i -> i
+        | None ->
+            root.children
+            |> List.tryFind (isTag "body")
+            |> Option.bind pickImg
+
+/// Build draw ops that paint the propagated body background-image across the
+/// full canvas, respecting background-size: cover (the typical hero use case).
+/// Returns an empty list when no image is set or the image fails to load.
+let private canvasBackgroundImageOps (root: Browser.IncrementalLayout.MLayoutBox option) (canvasW: float) (canvasH: float) : Cmd list =
+    match root with
+    | None -> []
+    | Some r ->
+        match findCanvasBackgroundImage r with
+        | None -> []
+        | Some url ->
+            match Browser.ImageLoader.loadImage url with
+            | Ok fb ->
+                // background-size: cover semantics — scale to fill while
+                // preserving aspect ratio; centred.
+                let imgW = float fb.W
+                let imgH = float fb.H
+                if imgW > 0.0 && imgH > 0.0 then
+                    let scale = max (canvasW / imgW) (canvasH / imgH)
+                    let dw = imgW * scale
+                    let dh = imgH * scale
+                    let dx = (canvasW - dw) / 2.0
+                    let dy = (canvasH - dh) / 2.0
+                    let mkVec x y : Renderer.Types.Vec2 = { X = x * 1.0<Renderer.Types.px>; Y = y * 1.0<Renderer.Types.px> }
+                    let mkRect x y w h : Renderer.Types.Rect = { Pos = mkVec x y; Size = mkVec w h }
+                    let srcRect = mkRect 0.0 0.0 imgW imgH
+                    let dstRect = mkRect dx dy dw dh
+                    [ DrawImage(fb, srcRect, dstRect, true) ]
+                else []
+            | Error _ -> []
+
 /// Apply sticky positioning fixup: adjust sticky elements based on scroll offset.
 /// Sticky elements stick to the viewport edge (scroll + top/bottom) but are
 /// constrained within their containing block.
@@ -3003,9 +3057,10 @@ let run (argv: string array) =
             let canvasBg =
                 tab.LayoutRoot |> Option.bind findCanvasBackground
                 |> Option.defaultValue Color.white
+            let canvasBgImg = canvasBackgroundImageOps tab.LayoutRoot (float width) (float height)
             let fb = window.RenderSingle(fun w h ->
                 let m = Matrix3x2.multiply (Matrix3x2.scale zoom zoom) (Matrix3x2.translate 0.0 (-scrollY))
-                [ Clear canvasBg; Group(m, 1.0, tab.ContentCmds) ])
+                [ Clear canvasBg ] @ canvasBgImg @ [ Group(m, 1.0, tab.ContentCmds) ])
             match renderSw with
             | Some sw -> eprintfn "[browse-timing] renderFrame.renderSingleOnly=%dms" sw.ElapsedMilliseconds
             | None -> ()
