@@ -498,14 +498,40 @@ let private skipComments (state: LexerState) =
             cont <- false
 
 let private readIdent (state: LexerState) =
-    let input = state.Input
-    let length = input.Length
-    let start = state.Pos
-    let mutable pos = start
-    while pos < length && isIdentChar input.[pos] do
-        pos <- pos + 1
-    state.Pos <- pos
-    input.Substring(start, pos - start)
+    // CSS identifiers can contain escapes for characters that would otherwise
+    // be illegal (`.h-\[5rem\]`, `.max-w-\(--w\)`, etc.). Tailwind v4 leans on
+    // this heavily. We resolve escapes inline so the returned string is the
+    // *unescaped* class name (matches HTML class attribute values).
+    let sb = System.Text.StringBuilder()
+    let mutable cont = true
+    while cont && not (atEnd state) do
+        let c = peek state
+        if c = '\\' && state.Pos + 1 < state.Input.Length then
+            let next = state.Input.[state.Pos + 1]
+            if isHexDigit next then
+                advance state |> ignore  // consume backslash
+                let hexStart = state.Pos
+                let mutable hexCount = 0
+                while not (atEnd state) && hexCount < 6 && isHexDigit (peek state) do
+                    advance state |> ignore
+                    hexCount <- hexCount + 1
+                let hexStr = state.Input.Substring(hexStart, state.Pos - hexStart)
+                match System.Int32.TryParse(hexStr, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture) with
+                | true, codePoint when codePoint > 0 && codePoint <= 0x10FFFF ->
+                    sb.Append(System.Char.ConvertFromUtf32(codePoint)) |> ignore
+                | _ -> ()
+                if not (atEnd state) && (peek state = ' ' || peek state = '\t') then
+                    advance state |> ignore
+            else
+                advance state |> ignore  // consume backslash
+                sb.Append(next) |> ignore
+                advance state |> ignore  // consume escaped char
+        elif isIdentChar c then
+            sb.Append(c) |> ignore
+            advance state |> ignore
+        else
+            cont <- false
+    sb.ToString()
 
 let private readNumber (state: LexerState) =
     let input = state.Input
