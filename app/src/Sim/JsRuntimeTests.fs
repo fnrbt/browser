@@ -1923,6 +1923,23 @@ let private testBaselineAwaitOsrDescriptorsMaterializeForInvokedAwait () =
                     (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount() > 0)))
         "pending:true:true"
 
+let private testBaselineAwaitOsrDescriptorsMaterializePerCanonicalAwaitSite () =
+    testNativeString
+        "baseline await descriptors materialize per canonical await site"
+        (fun () ->
+            withBaselineAwaitOsrEnv false (fun () ->
+                Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
+                Js.Program.runToString
+                    "var r1; var p1 = new Promise(function(resolve){ r1 = resolve; }); var r2; var p2 = new Promise(function(resolve){ r2 = resolve; }); async function f(){ var a = await p1; var b = await p2; return a * 10 + b; } f().then(function(v){ globalThis.__canonical_site_resume = v; }); r1(2); r2(3);"
+                |> ignore
+                let result = Js.Program.globalPropertyToString "__canonical_site_resume"
+                sprintf
+                    "%s:%d:%d"
+                    result
+                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorCount())
+                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount())))
+        "23:2:2"
+
 let private testBaselineAwaitOsrDescriptorMaterializationSlicesLargeSource () =
     testNativeString
         "baseline await descriptor materialization slices large source"
@@ -2898,6 +2915,7 @@ let runAll () =
     testJsIrNonScopingSeqKeepsClassDesugarInFunctionScope ()
     testBaselineAwaitOsrDescriptorsStayLazyForUnusedDeferredBody ()
     testBaselineAwaitOsrDescriptorsMaterializeForInvokedAwait ()
+    testBaselineAwaitOsrDescriptorsMaterializePerCanonicalAwaitSite ()
     testBaselineAwaitOsrDescriptorMaterializationSlicesLargeSource ()
     testBaselineAwaitOsrDescriptorMaterializationSupportsHeapNumberLiterals ()
     testBaselineAwaitOsrDescriptorMaterializationSlicesLargeTargetFunction ()

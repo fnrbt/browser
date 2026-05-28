@@ -59,7 +59,10 @@ let private waitForTestReport (tab: App.BrowserApp.TabState) id iterations =
     while remaining > 0 && App.BrowserDomBridge.tryGetTestReport id |> Option.isNone do
         pumpBridgeAsync tab 1
         remaining <- remaining - 1
-    testReport id
+    let passed, text = testReport id
+    if not passed then
+        eprintfn "[browser-test-report] id=%d %s" id text
+    passed, text
 
 let private globalString name =
     Js.Program.globalPropertyToString name
@@ -5412,7 +5415,33 @@ let private testAsyncFunctionMutableCaptureAfterSuspendTierUpOnly () =
           resolveGate('mid');
         }, 0);
         setTimeout(function() {
-          __browserTestReport(1259, false, 'timeout waiting for mutable capture');
+          var debug = [
+            'setCont=' + (typeof window.__promiseDebugSetContinuationAny === 'number' ? window.__promiseDebugSetContinuationAny : 0),
+            'setPending=' + (typeof window.__promiseDebugSetContinuationPending === 'number' ? window.__promiseDebugSetContinuationPending : 0),
+            'setSettled=' + (typeof window.__promiseDebugSetContinuationSettled === 'number' ? window.__promiseDebugSetContinuationSettled : 0),
+            'queueOsr=' + (typeof window.__promiseDebugQueueOsr === 'number' ? window.__promiseDebugQueueOsr : 0),
+            'runOsr=' + (typeof window.__promiseDebugRunOsr === 'number' ? window.__promiseDebugRunOsr : 0),
+            'runOsrNonFn=' + (typeof window.__promiseDebugRunOsrNonFunction === 'number' ? window.__promiseDebugRunOsrNonFunction : 0),
+            'osrException=' + (typeof window.__promiseDebugOsrException === 'number' ? window.__promiseDebugOsrException : 0),
+            'osrCallState=' + (typeof window.__promiseDebugOsrCallState === 'number' ? window.__promiseDebugOsrCallState : -1),
+            'osrCallValue=' + (typeof window.__promiseDebugOsrCallValue === 'number' ? window.__promiseDebugOsrCallValue : -1),
+            'drain=' + (typeof window.__promiseDebugDrainHandlers === 'number' ? window.__promiseDebugDrainHandlers : 0),
+            'drainLast=' + (typeof window.__promiseDebugDrainHandlersLastLen === 'number' ? window.__promiseDebugDrainHandlersLastLen : -1),
+            'drainOsr=' + (typeof window.__promiseDebugDrainHandlersOsr === 'number' ? window.__promiseDebugDrainHandlersOsr : 0),
+            'drainOsrLast=' + (typeof window.__promiseDebugDrainHandlersLastOsrLen === 'number' ? window.__promiseDebugDrainHandlersLastOsrLen : -1),
+            'requeueTail=' + (typeof window.__promiseDebugDrainOsrRequeueTail === 'number' ? window.__promiseDebugDrainOsrRequeueTail : 0),
+            'requeueTailLen=' + (typeof window.__promiseDebugDrainOsrRequeueTailLen === 'number' ? window.__promiseDebugDrainOsrRequeueTailLen : -1),
+            'lowSet=' + (typeof window.__promiseDebugLowSetContinuationAny === 'number' ? window.__promiseDebugLowSetContinuationAny : 0),
+            'lowFastPending=' + (typeof window.__promiseDebugLowFastPending === 'number' ? window.__promiseDebugLowFastPending : 0),
+            'lowFastSettled=' + (typeof window.__promiseDebugLowFastSettled === 'number' ? window.__promiseDebugLowFastSettled : 0),
+            'lowHiddenState=' + (typeof window.__promiseDebugLowHiddenState === 'number' ? window.__promiseDebugLowHiddenState : -1),
+            'lowHiddenPending=' + (typeof window.__promiseDebugLowHiddenPending === 'number' ? window.__promiseDebugLowHiddenPending : 0),
+            'lowHiddenHandlers=' + (typeof window.__promiseDebugLowHiddenHandlers === 'number' ? window.__promiseDebugLowHiddenHandlers : 0),
+            'lowHiddenLenBefore=' + (typeof window.__promiseDebugLowHiddenHandlersLenBefore === 'number' ? window.__promiseDebugLowHiddenHandlersLenBefore : -1),
+            'lowHiddenLenAfter=' + (typeof window.__promiseDebugLowHiddenHandlersLenAfter === 'number' ? window.__promiseDebugLowHiddenHandlersLenAfter : -1),
+            'lowAttachMiss=' + (typeof window.__promiseDebugLowAttachMiss === 'number' ? window.__promiseDebugLowAttachMiss : 0)
+          ].join(',');
+          __browserTestReport(1259, false, 'timeout waiting for mutable capture debug ' + debug);
         }, 220);
         } catch (e) {
           __browserTestReport(1259, false, 'error=' + (e && e.name) + ':' + (e && e.message));
