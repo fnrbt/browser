@@ -40,7 +40,7 @@ let private pumpBridgeAsync (tab: App.BrowserApp.TabState) iterations =
     for _ in 1 .. iterations do
         App.BrowserDomBridge.sweepAsyncToRing() |> ignore
         App.BrowserDomBridge.runTick()
-        Js.Compile.Compile.performMicrotaskCheckpointBounded 1000 |> ignore
+        App.BrowserDomBridge.runMicrotaskCheckpointIfSafe 1000
         match tab.PageJsBridge with
         | Some bridge -> Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore
         | None -> ()
@@ -85,6 +85,31 @@ let private withOneShotHttpScript (scriptText: string) (f: string -> 'T) =
                 ())
     try
         f (sprintf "http://127.0.0.1:%d" port)
+    finally
+        listener.Stop()
+        try serverTask.Wait(1000) |> ignore with _ -> ()
+
+let private withOneShotHttpNotFound (f: string -> 'T) =
+    let listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0)
+    listener.Start()
+    let port = (listener.LocalEndpoint :?> System.Net.IPEndPoint).Port
+    let serverTask =
+        System.Threading.Tasks.Task.Run(fun () ->
+            try
+                use client = listener.AcceptTcpClient()
+                use stream = client.GetStream()
+                let body = System.Text.Encoding.UTF8.GetBytes("not found")
+                let headers =
+                    sprintf
+                        "HTTP/1.1 404 Not Found\r\nContent-Type: application/javascript\r\nContent-Length: %d\r\nConnection: close\r\n\r\n"
+                        body.Length
+                let headerBytes = System.Text.Encoding.ASCII.GetBytes(headers)
+                stream.Write(headerBytes, 0, headerBytes.Length)
+                stream.Write(body, 0, body.Length)
+            with _ ->
+                ())
+    try
+        f (sprintf "http://127.0.0.1:%d/missing.js" port)
     finally
         listener.Stop()
         try serverTask.Wait(1000) |> ignore with _ -> ()
@@ -502,6 +527,70 @@ let private testDynamicProtocolRelativeScriptDomOnly () =
                 waitForTestReport tab 2304 40)
     )
 
+let private testDynamicScriptFetchErrorDoesNotAbortOnly () =
+    test "DOM bridge dynamic script fetch errors do not abort caller" (fun () ->
+        resetBrowserTestReports()
+        withOneShotHttpNotFound (fun missingUrl ->
+            let html = """<html><head></head><body><div id="target"></div>
+            <script>
+            try {
+              var s = document.createElement('script');
+              window.__dyn404Log = [];
+              s.addEventListener('load', function(ev) { window.__dyn404Log.push('load:' + String(s.readyState)); });
+              s.addEventListener('error', function(ev) { window.__dyn404Log.push('listener:' + ev.type + ':' + String(s.readyState) + ':' + String(ev.target === s) + ':' + String(ev.currentTarget === s)); });
+              s.onerror = function(ev) { window.__dyn404Log.push('inline:' + ev.type + ':' + String(s.readyState)); };
+              s.src = '__MISSING_URL__';
+              document.head.appendChild(s);
+              window.__dyn404Immediate = 'after-append:' + String(s.readyState) + ':' + String(document.getElementById('target').getAttribute('data-missing-script'));
+              setTimeout(function() {
+                var value = window.__dyn404Immediate + '|' + window.__dyn404Log.join(',') + '|' + String(s.getAttribute('data-error')) + '|' + String(document.getElementById('target').getAttribute('data-missing-script'));
+                var expected = 'after-append:loading:null|listener:error:complete:true:true,inline:error:complete|true|null';
+                __browserTestReport(2307, value === expected, 'expected ' + expected + ', got ' + value);
+              }, 0);
+            } catch (e) {
+              __browserTestReport(2307, false, 'error=' + (e && e.name) + ':' + (e && e.message));
+            }
+            </script></body></html>""".Replace("__MISSING_URL__", missingUrl)
+            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/dynamic-script-404" html
+            let tab = TestHelpers.getActiveTab state
+            waitForTestReport tab 2307 80)
+    )
+
+let private testUrlAttributeReflectionOnly () =
+    test "DOM bridge URL attributes expose resolved IDL values" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body>
+        <script>
+        try {
+          var base = document.createElement('script');
+          base.setAttribute('src', '/s/_/ytembeds/_/js/k=ytbase/am=A/d=1/rs=R/m=root,base');
+          var rel = document.createElement('script');
+          rel.src = 'chunk.js';
+          var proto = document.createElement('script');
+          proto.src = '//cdn.example.test/lib.js';
+          var link = document.createElement('a');
+          link.setAttribute('href', '/watch?v=1');
+          var value = [
+            base.getAttribute('src'),
+            base.src,
+            String(base.src.indexOf('/k=ytbase/') >= 0 && base.src.indexOf('/rs=R/') >= 0),
+            rel.getAttribute('src'),
+            rel.src,
+            proto.src,
+            link.getAttribute('href'),
+            link.href
+          ].join('|');
+          var expected = '/s/_/ytembeds/_/js/k=ytbase/am=A/d=1/rs=R/m=root,base|https://example.test/s/_/ytembeds/_/js/k=ytbase/am=A/d=1/rs=R/m=root,base|true|chunk.js|https://example.test/path/chunk.js|https://cdn.example.test/lib.js|/watch?v=1|https://example.test/watch?v=1';
+          __browserTestReport(2308, value === expected, 'expected ' + expected + ', got ' + value);
+        } catch (e) {
+          __browserTestReport(2308, false, 'error=' + (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/path/page.html?x=1#hash" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 2308 20
+    )
+
 let private testParserExternalScriptDomOnly () =
     test "Parser external scripts expose loaded script element" (fun () ->
         resetBrowserTestReports()
@@ -558,6 +647,153 @@ let private testParserExternalScriptLoaderCallbackOnly () =
         waitForTestReport tab 2303 40
     )
 
+let private testYoutubeClosureBaseScriptUrlValidationOnly () =
+    test "Parser external script src passes YouTube closure module URL validation" (fun () ->
+        resetBrowserTestReports()
+        let scriptText = """
+        (function() {
+          try {
+            var Kb = RegExp("^(?:([^:/?#.]+):)?(?://(?:([^\\\\/?#]*)@)?([^\\\\/?#]*?)(?::([0-9]+))?(?=[\\\\/?#]|$))?([^?#]+)?(?:\\?([^#]*))?(?:#([\\s\\S]*))?$");
+            function pb(a) {
+              var m = String(a).match(Kb);
+              return m && m[5] ? decodeURI(m[5]) : null;
+            }
+            function me(a) {
+              a = pb(a);
+              return a === null ? false : RegExp("(/_/js/)|(/_/ss/)", "g").test(a) ? /\/k=/.test(a) : false;
+            }
+            function xe(id) {
+              var el = document.getElementById(id);
+              if (el) {
+                var tag = el.tagName.toUpperCase();
+                if (tag === "SCRIPT" || tag === "LINK") return el;
+              }
+              return null;
+            }
+            function ye(id, el) {
+              if (id && el) throw Error("L");
+              var c = "";
+              var d = window._F_jsUrl;
+              var node = el || xe(id);
+              if (node) c = node.src ? node.src : node.getAttribute("href");
+              if (d && c) {
+                if (d != c) throw Error("M`" + d + "`" + c);
+                c = d;
+              } else {
+                c = d || c;
+              }
+              if (!me(c)) throw Error("N");
+              return c;
+            }
+            var base = xe("base-js");
+            var resolved = ye("", base);
+            window.__closureBaseSrcValue = [
+              base && base.tagName,
+              base && base.getAttribute("src"),
+              base && base.src,
+              resolved,
+              String(me(resolved))
+            ].join("|");
+          } catch (e) {
+            var probe = document.getElementById("base-js");
+            window.__closureBaseSrcValue = "error:" + (e && e.message) + ":src=" + (probe && probe.src) + ":attr=" + (probe && probe.getAttribute("src"));
+          }
+        })();
+        """
+        withOneShotHttpScript scriptText (fun origin ->
+            let externalUrl = origin + "/s/_/ytembeds/_/js/k=ytembeds.base.en_US.test/m=root,base"
+            let html = """<html><head><script id="base-js" src="__EXTERNAL_URL__"></script></head><body>
+            <script>
+            try {
+              var value = window.__closureBaseSrcValue || 'missing';
+              var expected = 'SCRIPT|__EXTERNAL_URL__|__EXTERNAL_URL__|__EXTERNAL_URL__|true';
+              __browserTestReport(2304, value === expected, 'expected ' + expected + ', got ' + value);
+            } catch (e) {
+              __browserTestReport(2304, false, 'error=' + (e && e.name) + ':' + (e && e.message));
+            }
+            </script></body></html>""".Replace("__EXTERNAL_URL__", externalUrl)
+            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html
+            let tab = TestHelpers.getActiveTab state
+            waitForTestReport tab 2304 80)
+    )
+
+let private testYoutubeClosureModuleUrlBuilderCloneOnly () =
+    test "Parser external script builds YouTube closure module URLs from cloned base params" (fun () ->
+        resetBrowserTestReports()
+        let scriptText = """
+        (function() {
+          try {
+            var Kb = RegExp("^(?:([^:/?#.]+):)?(?://(?:([^\\\\/?#]*)@)?([^\\\\/?#]*?)(?::([0-9]+))?(?=[\\\\/?#]|$))?([^?#]+)?(?:\\?([^#]*))?(?:#([\\s\\S]*))?$");
+            function lb(a) { return String(a).match(Kb); }
+            function sa(a) { return { j: a, toString: function() { return this.j + ""; } }; }
+            function ta(a) { if (a && a.j !== void 0) return a.j; throw Error("h"); }
+            function hb(a) { return sa(a); }
+            function ld(a, b) { for (let c in a) b.call(void 0, a[c], c, a); }
+            function je(a, b, c) { c ? a.j[b] = c : delete a.j[b]; }
+            function ke(a, b) { a.o = b; }
+            function qe(a) {
+              var b = [];
+              function c(d) { if (a.j[d] !== void 0) b.push(d + "=" + a.j[d]); }
+              c("k"); c("am"); c("d"); c("exm");
+              if (a.j.exm) b.push("ed=1");
+              c("br"); c("rs"); c("m");
+              return b.join("/");
+            }
+            var ie = { sF: "k", wE: "m", YA: "am", aE: "d", UF: "rs", eC: "br", iC: "exm" };
+            class he {
+              constructor() { this.j = {}; this.o = ""; this.v = {}; }
+              toString() { return this.o + qe(this); }
+              clone() { var a = new he; a.j = {...this.j}; a.o = this.o; a.v = {...this.v}; return a; }
+            }
+            function le(a) {
+              var d = new he, e = lb(a)[5];
+              ld(ie, function(h) { var k = e.match("/" + h + "=([^/]+)"); if (k) je(d, h, k[1]); });
+              var f = "_/js/";
+              ke(d, a.substr(0, a.indexOf(f) + f.length));
+              return d;
+            }
+            function hr(a) { a = a.clone(); delete a.j.m; delete a.j.exm; delete a.j.ed; a.j.d = "0"; return a; }
+            function jr(a, b) {
+              a.j.m = b.join(",");
+              var out = a.toString();
+              if (out.lastIndexOf("/", 0) === 0) {
+                var p = lb(document.location.href);
+                out = (p[1] ? p[1] + ":" : "") + "//" + p[3] + out;
+              }
+              return sa(out);
+            }
+            function fg(a, b) { a = hr(a); a.j.d = "1"; a.j.exm = "base,root"; return jr(a, b); }
+            class Xg { constructor(a) { this.Y = le(ta(a).toString()); } }
+            var src = document.getElementById("base-js").src;
+            var loader = new Xg(hb(src));
+            window.__closureModuleUrlValue = ta(fg(loader.Y, ["r78Drb"])).toString();
+          } catch (e) {
+            window.__closureModuleUrlValue = "error:" + (e && e.name) + ":" + (e && e.message);
+          }
+        })();
+        """
+        withOneShotHttpScript scriptText (fun origin ->
+            let externalUrl = origin + "/s/_/ytembeds/_/js/k=ytembeds.base.en_US.test/am=AAAAAAE/d=1/br=1/rs=TESTREV/m=root,base"
+            let expectedUrl = origin + "/s/_/ytembeds/_/js/k=ytembeds.base.en_US.test/am=AAAAAAE/d=1/exm=base,root/ed=1/br=1/rs=TESTREV/m=r78Drb"
+            let htmlTemplate = """<html><head><script id="base-js" src="__EXTERNAL_URL__"></script></head><body>
+            <script>
+            try {
+              var value = window.__closureModuleUrlValue || 'missing';
+              var expected = '__EXPECTED_URL__';
+              __browserTestReport(2309, value === expected, 'expected ' + expected + ', got ' + value);
+            } catch (e) {
+              __browserTestReport(2309, false, 'error=' + (e && e.name) + ':' + (e && e.message));
+            }
+            </script></body></html>"""
+            let html =
+                htmlTemplate
+                    .Replace("__EXTERNAL_URL__", externalUrl)
+                    .Replace("__EXPECTED_URL__", expectedUrl)
+            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html
+            let tab = TestHelpers.getActiveTab state
+            waitForTestReport tab 2309 80)
+    )
+
 let private testBrowserGlobalDomSurfaceOnly () =
     test "DOM bridge exposes browser global and document surfaces" (fun () ->
         resetBrowserTestReports()
@@ -590,22 +826,90 @@ let private testBrowserGlobalDomSurfaceOnly () =
         waitForTestReport tab 1223 80
     )
 
+let private testNavigatorBatteryStatusOnly () =
+    test "Navigator getBattery resolves stable BatteryManager surface" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        (function() {
+          var step = 'start';
+          function fail(msg) { __browserTestReport(1230, false, 'step=' + step + ' ' + msg); }
+          try {
+            step = 'surface';
+            if (typeof navigator.getBattery !== 'function') {
+              fail('getBattery=' + typeof navigator.getBattery);
+              return;
+            }
+            step = 'call';
+            var promise = navigator.getBattery();
+            step = 'then';
+            promise.then(function(battery) {
+              step = 'resolved';
+              var value = [
+                typeof promise.then,
+                String(battery && battery.charging),
+                String(battery && battery.chargingTime),
+                String(battery && battery.dischargingTime),
+                String(battery && battery.level),
+                typeof (battery && battery.addEventListener),
+                typeof (battery && battery.removeEventListener),
+                typeof (battery && battery.dispatchEvent),
+                String(battery && battery.onlevelchange === null)
+              ].join('|');
+              var expected = 'function|true|0|0|1|function|function|function|true';
+              __browserTestReport(1230, value === expected, 'expected ' + expected + ', got ' + value);
+            }, function(err) {
+              fail('rejected=' + ((err && err.message) || String(err)));
+            });
+          } catch (e) {
+            fail('error=' + ((e && e.name) || typeof e) + ':' + ((e && e.message) || String(e)));
+          }
+        })();
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1230 80
+    )
+
 let private testNetworkBrowserHeadersOnly () =
     test "Network fetch sends coherent browser headers" (fun () ->
+        let prevReferrer = System.Environment.GetEnvironmentVariable("BROWSER_NAVIGATION_REFERER")
         withOneShotHttpTextCapture "text/plain" "ok" (fun origin requestText ->
-            Browser.NetworkService.resetHttpClient()
-            let body = Browser.NetworkService.fetchString (origin + "/headers")
-            let request = requestText.Value
-            let hasUa =
-                request.IndexOf("User-Agent:", System.StringComparison.OrdinalIgnoreCase) >= 0
-                && request.Contains("Mozilla/5.0")
-                && request.Contains("Chrome/124.0.0.0")
-                && request.Contains("Safari/537.36")
-            let hasAcceptLanguage =
-                request.IndexOf("Accept-Language: en-US,en;q=0.9", System.StringComparison.OrdinalIgnoreCase) >= 0
-            let passed = body = "ok" && hasUa && hasAcceptLanguage
-            passed, sprintf "body=%s ua=%b acceptLanguage=%b request=%s" body hasUa hasAcceptLanguage (request.Replace("\r\n", "|"))
+            try
+                System.Environment.SetEnvironmentVariable("BROWSER_NAVIGATION_REFERER", "https://example.com/embedder.html")
+                Browser.NetworkService.resetHttpClient()
+                let body = Browser.NetworkService.fetchString (origin + "/headers")
+                let request = requestText.Value
+                let hasUa =
+                    request.IndexOf("User-Agent:", System.StringComparison.OrdinalIgnoreCase) >= 0
+                    && request.Contains("Mozilla/5.0")
+                    && request.Contains("Chrome/124.0.0.0")
+                    && request.Contains("Safari/537.36")
+                let hasAcceptLanguage =
+                    request.IndexOf("Accept-Language: en-US,en;q=0.9", System.StringComparison.OrdinalIgnoreCase) >= 0
+                let hasReferer =
+                    request.IndexOf("Referer: https://example.com/embedder.html", System.StringComparison.OrdinalIgnoreCase) >= 0
+                let passed = body = "ok" && hasUa && hasAcceptLanguage && hasReferer
+                passed, sprintf "body=%s ua=%b acceptLanguage=%b referer=%b request=%s" body hasUa hasAcceptLanguage hasReferer (request.Replace("\r\n", "|"))
+            finally
+                System.Environment.SetEnvironmentVariable("BROWSER_NAVIGATION_REFERER", prevReferrer)
+                Browser.NetworkService.resetHttpClient()
         )
+    )
+
+let private testDocumentReferrerEnvOnly () =
+    test "Document referrer follows navigation referer env" (fun () ->
+        let prevReferrer = System.Environment.GetEnvironmentVariable("BROWSER_NAVIGATION_REFERER")
+        try
+            System.Environment.SetEnvironmentVariable("BROWSER_NAVIGATION_REFERER", "https://example.com/embedder.html")
+            resetBrowserTestReports()
+            let html = """<html><body><script>
+            __browserTestReport(1229, document.referrer === 'https://example.com/embedder.html', 'referrer=' + document.referrer);
+            </script></body></html>"""
+            let state = TestHelpers.createTestBrowserWithUrl 320 240 "https://www.youtube.com/embed/test" html
+            let tab = TestHelpers.getActiveTab state
+            waitForTestReport tab 1229 80
+        finally
+            System.Environment.SetEnvironmentVariable("BROWSER_NAVIGATION_REFERER", prevReferrer)
     )
 
 let private testCacheStorageSurfaceOnly () =
@@ -796,6 +1100,37 @@ let private testTimerCallbackAppendsDomOnly () =
                 reportText
                 rootsBeforeSchedule rootsAfterSchedule rootsAfterFire
                 timerRootsBeforeSchedule timerRootsAfterSchedule timerRootsAfterFire domHit
+    )
+
+let private testTimerCallbackTraceEdgeOnly () =
+    test "Timer callback execution is visible to host trace edge" (fun () ->
+        resetBrowserTestReports()
+        App.BrowserDomBridge.resetTimerCallbackTraceStats()
+        let html = """<html><body><script>
+        setTimeout(function tracedTimerCallback() {
+            __browserTestReport(1257, true, 'timer-fired');
+        }, 0);
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/timer-trace" html
+        let tab = TestHelpers.getActiveTab state
+        let reportPassed, reportText = waitForTestReport tab 1257 80
+        let stats = App.BrowserDomBridge.getTimerCallbackTraceStats()
+        reportPassed
+            && stats.Enters >= 1
+            && stats.Leaves >= 1
+            && stats.LastEnterId > 0
+            && stats.LastLeaveId = stats.LastEnterId
+            && stats.ActiveId = 0,
+            sprintf "%s enters=%d leaves=%d active=%d kind=%d lastEnter=%d lastLeave=%d elapsed=%d long=%d"
+                reportText
+                stats.Enters
+                stats.Leaves
+                stats.ActiveId
+                stats.ActiveKind
+                stats.LastEnterId
+                stats.LastLeaveId
+                stats.LastElapsedMs
+                stats.LongCallbacks
     )
 
 let private testMicrotaskCheckpointOrderingOnly () =
@@ -1016,6 +1351,112 @@ let private testTimerAndMicrotaskGlobalSurfaceOnly () =
         waitForTestReport tab 1222 80
     )
 
+let private testTimerCallbackReceiversOnly () =
+    test "Timer callbacks receive browser global this" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        var __timerReceiverResults = [];
+        var __timerReceiverDone = 0;
+        function record(label, ok) {
+            __timerReceiverResults.push(label + ':' + String(ok));
+            __timerReceiverDone = __timerReceiverDone + 1;
+            if (__timerReceiverDone === 4) report();
+        }
+        function receiverOk(value) {
+            return value === window &&
+                value === globalThis &&
+                value.document === document &&
+                typeof value.setTimeout === 'function';
+        }
+        function report() {
+            var value = __timerReceiverResults.sort().join('|');
+            var expected = 'idle:true|interval:true|raf:true|timeout:true';
+            __browserTestReport(1242, value === expected, 'expected ' + expected + ', got ' + value);
+        }
+        setTimeout(function() {
+            'use strict';
+            record('timeout', receiverOk(this));
+        }, 0);
+        var intervalId = setInterval(function() {
+            'use strict';
+            clearInterval(intervalId);
+            record('interval', receiverOk(this));
+        }, 0);
+        requestAnimationFrame(function(ts) {
+            'use strict';
+            record('raf', receiverOk(this) && typeof ts === 'number');
+        });
+        requestIdleCallback(function(deadline) {
+            'use strict';
+            record('idle', receiverOk(this) && !!deadline && typeof deadline.timeRemaining === 'function');
+        });
+        setTimeout(function() {
+            if (__timerReceiverDone !== 4) {
+                __browserTestReport(1242, false, 'timeout waiting for callbacks: ' + __timerReceiverResults.join('|'));
+            }
+        }, 120);
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/timer-receivers" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1242 160
+    )
+
+let private testTimerTypeErrorDiagnosticsOnly () =
+    test "Timer callback TypeError records property diagnostics" (fun () ->
+        resetBrowserTestReports()
+        Js.IR.LowCodeGen.resetTypeErrorDiagnostics()
+        let html = """<html><body><script>
+        setTimeout(function() {
+            var name = '';
+            var message = '';
+            try {
+                var target = undefined;
+                target.asyncMissingProp;
+            } catch (e) {
+                name = e && e.name;
+                message = e && e.message;
+            }
+            var ok = name === 'TypeError' && String(message).indexOf('undefined') >= 0;
+            __browserTestReport(1243, ok, 'name=' + name + ';message=' + message);
+        }, 0);
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/timer-typeerror-diag" html
+        let tab = TestHelpers.getActiveTab state
+        let reportPassed, reportText = waitForTestReport tab 1243 120
+        let diagCount = Js.IR.LowCodeGen.getTypeErrorDiagCountRaw()
+        let propHash = Js.IR.LowCodeGen.getTypeErrorPropHash()
+        let expectedHash = Js.Runtime.Builtins.hashPropertyName "asyncMissingProp"
+        let diagPassed = diagCount > 0L && propHash = expectedHash
+        let message =
+            sprintf "%s;diagCount=%d;propHash=0x%X;expected=0x%X"
+                reportText
+                diagCount
+                (uint64 propHash)
+                (uint64 expectedHash)
+        reportPassed && diagPassed, message
+    )
+
+let private testLongTimerCallbackDrainsFollowupWithBudgetOnly () =
+    test "Long timer callback drains follow-up timer with host budget" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        setTimeout(function() {
+            var end = Date.now() + 30;
+            while (Date.now() < end) {}
+            setTimeout(function() {
+                __browserTestReport(1257, true, 'follow-up fired');
+            }, 0);
+        }, 0);
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/timer-long-followup" html
+        let tab = TestHelpers.getActiveTab state
+        App.BrowserDomBridge.runTickWithBudget 120
+        match tab.PageJsBridge with
+        | Some bridge -> Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore
+        | None -> ()
+        testReport 1257
+    )
+
 let private testParserPromiseCallbackAppendsDomOnly () =
     test "Parser Promise callback can append DOM" (fun () ->
         resetBrowserTestReports()
@@ -1049,6 +1490,81 @@ let private testParserPromiseCallbackAppendsDomOnly () =
             | _ -> node.children |> List.tryPick (findTextById id)
         let child = tab.DomRoot |> Option.bind (findTextById "promise-player-child") |> Option.defaultValue "missing"
         reportPassed && child = "promise", sprintf "%s domChild=%s" reportText child
+    )
+
+let private testParserMicrotaskBeforeNextScriptOnly () =
+    test "Parser microtask checkpoint runs before next script" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><div id="player"></div>
+        <script>
+        window.__parserOrder = ['first'];
+        window.__parserReady = 'pending';
+        Promise.resolve().then(function() {
+            window.__parserReady = 'ready';
+            window.__parserOrder.push('microtask');
+            var child = document.createElement('div');
+            child.id = 'parser-microtask-child';
+            child.textContent = 'ready';
+            document.getElementById('player').appendChild(child);
+        });
+        </script>
+        <script>
+        window.__parserOrder.push('second:' + window.__parserReady);
+        var child = document.getElementById('parser-microtask-child');
+        var value = window.__parserOrder.join(',') + '|' + String(!!child) + '|' + (child ? child.textContent : 'missing');
+        var expected = 'first,microtask,second:ready|true|ready';
+        __browserTestReport(1232, value === expected, 'expected ' + expected + ', got ' + value);
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/parser-microtask" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1232 40
+    )
+
+let private testPromiseExecutorArrowThisDeferredOnly () =
+    test "Promise executor arrow captures constructor this under deferred baseline-v4" (fun () ->
+        resetBrowserTestReports()
+        let savedDefer = System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODIES")
+        let savedThreshold = System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODY_THRESHOLD")
+        try
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODIES", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODY_THRESHOLD", null)
+            let html = """<html><body><script>
+            (function() {
+              'use strict';
+              try {
+                class Deferred {
+                  constructor() {
+                    this.promise = new Promise((resolve, reject) => {
+                      this.resolve = resolve;
+                      this.reject = reject;
+                    });
+                  }
+                }
+                var ready = new Deferred();
+                var surface = typeof ready.resolve + ':' + typeof ready.reject;
+                ready.promise.then(function(value) {
+                  var actual = surface + ':' + value + ':' + String(typeof ready.resolve);
+                  var expected = 'function:function:loaded:function';
+                  __browserTestReport(1235, actual === expected, 'expected ' + expected + ', got ' + actual);
+                }, function(e) {
+                  __browserTestReport(1235, false, 'reject=' + (e && e.name) + ':' + (e && e.message));
+                });
+                if (typeof ready.resolve !== 'function') {
+                  __browserTestReport(1235, false, 'missing resolver surface=' + surface);
+                } else {
+                  ready.resolve('loaded');
+                }
+              } catch (e) {
+                __browserTestReport(1235, false, 'setup=' + (e && e.name) + ':' + (e && e.message));
+              }
+            })();
+            </script></body></html>"""
+            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/promise-arrow-this" html
+            let tab = TestHelpers.getActiveTab state
+            waitForTestReport tab 1235 100
+        finally
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODIES", savedDefer)
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODY_THRESHOLD", savedThreshold)
     )
 
 let private testYoutubeAtResolverLargePayloadOnly () =
@@ -1611,6 +2127,10 @@ try {
   platformStep = 'build-output';
   var out = [
     diag('location-identity', function() { return String(location === window.location && document.location === location); }),
+    diag('window-aliases', function() { return String(window.window === window && window.self === window && self === window && window.top === window && top === window && window.parent === window && parent === window); }),
+    diag('top-location', function() { return window.top.location.href; }),
+    diag('parent-location', function() { return window.parent.location.href; }),
+    diag('yt-window-document-location', function() { var b = new class { constructor(a, c) { this.j = a; this.o = c; } }(window, window.document); var e; try { e = b.j.top.location.href; } catch (F) { e = 'caught'; } return e + '|' + b.o.location.href + '|' + String(b.o === document); }),
     diag('location.href', function() { return location.href; }),
     diag('location.protocol', function() { return location.protocol; }),
     diag('location.host', function() { return location.host; }),
@@ -1666,12 +2186,18 @@ try {
     diag('matchMedia', function() { return String(matchMedia('(min-width: 300px)').matches) + ':' + String(matchMedia('(min-width: 500px)').matches); }),
     diag('history', function() { return String(history.length) + ':' + String(history.state && history.state.ok); }),
     diag('NodeFilter', function() { return String(NodeFilter.SHOW_ELEMENT) + ':' + String(NodeFilter.FILTER_ACCEPT); }),
+    diag('Intl.DateTimeFormat', function() { var r = (new Intl.DateTimeFormat).resolvedOptions(); return typeof Intl + ':' + typeof Intl.DateTimeFormat + ':' + typeof r.timeZone + ':' + r.locale; }),
+    diag('Intl.NumberFormat.supportedLocalesOf', function() { var a = Intl.NumberFormat.supportedLocalesOf(['en'.replace('_', '-')]); return typeof Intl.NumberFormat + ':' + String(a.length) + ':' + a[0]; }),
     diag('HTMLElement-instanceof', function() { return String(made instanceof HTMLElement); }),
     diag('HTMLDivElement-instanceof', function() { return String(made instanceof HTMLDivElement); })
   ].join('|');
   platformStep = 'build-expected';
   var expected = [
     'true',
+    'true',
+    'https://example.test/ql-dom-platform/path?q=1#frag',
+    'https://example.test/ql-dom-platform/path?q=1#frag',
+    'https://example.test/ql-dom-platform/path?q=1#frag|https://example.test/ql-dom-platform/path?q=1#frag|true',
     'https://example.test/ql-dom-platform/path?q=1#frag',
     'https:',
     'example.test',
@@ -1727,6 +2253,8 @@ try {
     'true:false',
     '1:1',
     '1:1',
+    'object:function:string:en-US',
+    'function:1:en',
     'true',
     'true'
   ].join('|');
@@ -1765,6 +2293,63 @@ let private testParserTypeofMissingGlobalContinuesOnly () =
         let value = [ getGlobal "__typeofMissingState"; getGlobal "__typeofMissingAfter" ] |> String.concat "|"
         let expected = "undefined|continued"
         value = expected, sprintf "expected %s, got %s" expected value
+    )
+
+let private testBaselineCallErrorsSurfaceOnly () =
+    test "Baseline call errors surface and abort current script" (fun () ->
+        let hostCase code =
+            try
+                let value = Js.Program.runToString code
+                "returned:" + value
+            with ex ->
+                "threw:" + ex.Message
+
+        let hostMissing = hostCase "__missingYouTubeBootstrapHost__();"
+        let hostNonCallable = hostCase "var __notCallableHost = {}; __notCallableHost();"
+        let hostPassed =
+            hostMissing.StartsWith("threw:Uncaught JavaScript exception", System.StringComparison.Ordinal)
+            && hostNonCallable.StartsWith("threw:Uncaught JavaScript exception", System.StringComparison.Ordinal)
+
+        resetBrowserTestReports()
+        let html = """<html><body>
+        <script>
+        (function() {
+          window.__callErrorLog = [];
+          function capture(label, fn) {
+            try {
+              fn();
+              window.__callErrorLog.push(label + ':after');
+            } catch (e) {
+              window.__callErrorLog.push(label + ':' + e.name);
+            }
+          }
+          capture('missing-direct', function() { __missingYouTubeBootstrapDirect__(); });
+          window.__notCallableWindow = {};
+          capture('window-call', function() { window.__notCallableWindow(); });
+          var localObject = {};
+          capture('local-call', function() { localObject(); });
+          window.__callErrorBeforeUnhandled = 'before';
+          __missingYouTubeBootstrapUnhandled__();
+          window.__callErrorAfterUnhandled = 'bad';
+        })();
+        </script>
+        <script>
+        (function() {
+          var value = [
+            window.__callErrorLog.join(','),
+            String(window.__callErrorBeforeUnhandled),
+            String(window.__callErrorAfterUnhandled),
+            'continued'
+          ].join('|');
+          var expected = 'missing-direct:ReferenceError,window-call:TypeError,local-call:TypeError|before|undefined|continued';
+          __browserTestReport(1238, value === expected, 'expected ' + expected + ', got ' + value);
+        })();
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/call-errors" html
+        let tab = TestHelpers.getActiveTab state
+        let reportPassed, reportText = waitForTestReport tab 1238 80
+        hostPassed && reportPassed,
+            sprintf "hostMissing=%s hostNonCallable=%s browser=%s" hostMissing hostNonCallable reportText
     )
 
 let private testHeadCurrentScriptHiddenSlotOnly () =
@@ -1945,7 +2530,7 @@ let private testMediaElementStateAndEventsOnly () =
         let html = """<html><body><video id="v"></video><script>
         var v = document.getElementById('v');
         var events = [];
-        ['loadstart','play','pause'].forEach(function(t) { v.addEventListener(t, function(ev) { events.push(ev.type); }); });
+        ['loadstart','loadedmetadata','loadeddata','canplay','play','playing','pause'].forEach(function(t) { v.addEventListener(t, function(ev) { events.push(ev.type); }); });
         v.src = 'https://cdn.example.test/video.mp4';
         v.load();
         var p = v.play();
@@ -1956,16 +2541,181 @@ let private testMediaElementStateAndEventsOnly () =
             String(typeof v.currentTime === 'number') + '|' +
             String(typeof v.duration === 'number') + '|' +
             String(typeof v.paused === 'boolean') + '|' +
-            String(typeof v.readyState === 'number') + '|' +
-            String(typeof v.networkState === 'number') + '|' +
+            String(v.readyState === HTMLMediaElement.HAVE_ENOUGH_DATA) + '|' +
+            String(v.networkState === HTMLMediaElement.NETWORK_IDLE) + '|' +
             v.canPlayType('video/mp4') + '|' + events.join(',');
-        var expected = 'true|true|true|true|true|true|maybe|loadstart,play,pause,play-promise';
+        var expected = 'true|true|true|true|true|true|maybe|loadstart,loadedmetadata,loadeddata,canplay,play,playing,pause,play-promise';
         __browserTestReport(1215, value === expected, 'expected ' + expected + ', got ' + value);
         }, 0);
         </script></body></html>"""
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/media-state" html
         let tab = TestHelpers.getActiveTab state
         waitForTestReport tab 1215 80
+    )
+
+let private testMediaElementAutoplayBridgeSurfaceOnly () =
+    test "Media element autoplay bridge contract works" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        (function() {
+          var step = 'start';
+          try {
+            var v = document.createElement('video');
+            document.body.appendChild(v);
+            var events = [];
+            ['loadstart','loadedmetadata','loadeddata','canplay','play','playing','pause'].forEach(function(t) {
+              v.addEventListener(t, function(ev) { events.push(ev.type); });
+            });
+            v.onplaying = function() { events.push('inline-playing'); };
+            step = 'surface';
+            var stringPolicy = navigator.getAutoplayPolicy('mediaelement');
+            var audioPolicy = navigator.getAutoplayPolicy('audiocontext');
+            v.muted = true;
+            v.playsInline = true;
+            v.webkitPlaysInline = true;
+            var elementPolicy = navigator.getAutoplayPolicy(v);
+            step = 'load-play';
+            v.src = 'https://cdn.example.test/autoplay.mp4';
+            v.load();
+            var playPromise = v.play();
+            if (playPromise && typeof playPromise.then === 'function') {
+              playPromise.then(function() { events.push('play-promise'); });
+            }
+            v.pause();
+            setTimeout(function() {
+              var value = [
+                typeof navigator.getAutoplayPolicy,
+                stringPolicy,
+                audioPolicy,
+                elementPolicy,
+                String(!!navigator.userActivation),
+                String(navigator.userActivation && navigator.userActivation.isActive),
+                String(navigator.userActivation && navigator.userActivation.hasBeenActive),
+                String(HTMLMediaElement.NETWORK_EMPTY),
+                String(HTMLMediaElement.NETWORK_IDLE),
+                String(HTMLMediaElement.NETWORK_LOADING),
+                String(HTMLMediaElement.NETWORK_NO_SOURCE),
+                String(HTMLMediaElement.HAVE_NOTHING),
+                String(HTMLMediaElement.HAVE_METADATA),
+                String(HTMLMediaElement.HAVE_CURRENT_DATA),
+                String(HTMLMediaElement.HAVE_FUTURE_DATA),
+                String(HTMLMediaElement.HAVE_ENOUGH_DATA),
+                String(v.NETWORK_LOADING),
+                String(v.HAVE_ENOUGH_DATA),
+                String(v.playsInline),
+                String(v.webkitPlaysInline),
+                String(v.muted),
+                String(v.paused),
+                String(v.readyState === HTMLMediaElement.HAVE_ENOUGH_DATA),
+                String(v.networkState === HTMLMediaElement.NETWORK_IDLE),
+                typeof v.onplaying,
+                events.join(',')
+              ].join('|');
+              var expected = 'function|allowed-muted|allowed|allowed|true|true|true|0|1|2|3|0|1|2|3|4|2|4|true|true|true|true|true|true|function|loadstart,loadedmetadata,loadeddata,canplay,play,playing,inline-playing,pause,play-promise';
+              __browserTestReport(1247, value === expected, 'expected ' + expected + ', got ' + value);
+            }, 0);
+          } catch (e) {
+            __browserTestReport(1247, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
+          }
+        })();
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/media-autoplay-bridge" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1247 80
+    )
+
+let private testMediaSourceYoutubeCapabilityMatrixOnly () =
+    test "MediaSource YouTube capability matrix is selective" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><video id="v"></video><script>
+        (function() {
+          var step = 'start';
+          try {
+            var v = document.getElementById('v');
+            var failures = [];
+            function expectText(name, actual, expected) {
+              if (actual !== expected) failures.push(name + '=' + actual + ' expected ' + expected);
+            }
+            function expectBool(name, actual, expected) {
+              if (!!actual !== expected) failures.push(name + '=' + actual + ' expected ' + expected);
+            }
+            step = 'canPlayType matrix';
+            expectText('can-avc', v.canPlayType('video/mp4; codecs="avc1.42001E"'), 'maybe');
+            expectText('can-youtube-avc-high', v.canPlayType('video/mp4; codecs="avc1.640028"'), 'maybe');
+            expectText('can-aac', v.canPlayType('audio/mp4; codecs="mp4a.40.2"'), 'maybe');
+            expectText('can-aac-he', v.canPlayType('audio/mp4; codecs="mp4a.40.5"'), 'maybe');
+            expectText('can-hls', v.canPlayType('application/x-mpegURL'), 'maybe');
+            expectText('can-empty', v.canPlayType(''), '');
+            expectText('can-bogus', v.canPlayType('video/mp4; codecs="bogus"'), '');
+            expectText('can-vp9-bad-profile', v.canPlayType('video/webm; codecs="vp09.02.51.10.01.09.99.99.00"'), '');
+            step = 'mse matrix';
+            expectBool('mse-avc', MediaSource.isTypeSupported('video/mp4; codecs="avc1.42001E"'), true);
+            expectBool('mse-aac', MediaSource.isTypeSupported('audio/mp4; codecs="mp4a.40.2"'), true);
+            expectBool('mse-vp9', MediaSource.isTypeSupported('video/webm; codecs="vp9"'), true);
+            expectBool('mse-vp09-baseline', MediaSource.isTypeSupported('video/webm; codecs="vp09.00.51.08.01.01.01.01.00"'), true);
+            expectBool('mse-youtube-vp09', MediaSource.isTypeSupported('video/webm; codecs="vp09.00.51.08"'), true);
+            expectBool('mse-vp09-profile2', MediaSource.isTypeSupported('video/webm; codecs="vp09.02.51.10.01.09.16.09.00"'), false);
+            expectBool('mse-vp09-invalid', MediaSource.isTypeSupported('video/webm; codecs="vp09.02.51.10.01.09.99.99.00"'), false);
+            expectBool('mse-vp9-params-valid', MediaSource.isTypeSupported('video/webm; codecs="vp9"; width=3840; height=2160; bitrate=2000000'), true);
+            expectBool('mse-vp9-bitrate-invalid', MediaSource.isTypeSupported('video/webm; codecs="vp9"; width=3840; height=2160; bitrate=20000000'), false);
+            expectBool('mse-vp9-width-invalid', MediaSource.isTypeSupported('video/webm; codecs="vp9"; width=16384; height=2160; bitrate=2000000'), false);
+            expectBool('mse-av1-valid', MediaSource.isTypeSupported('video/mp4; codecs="av01.0.08M.08"'), true);
+            expectBool('mse-youtube-av1', MediaSource.isTypeSupported('video/mp4; codecs="av01.0.05M.08"'), true);
+            expectBool('mse-av1-invalid', MediaSource.isTypeSupported('video/mp4; codecs="av01.0.99M.99"'), false);
+            expectBool('mse-hls', MediaSource.isTypeSupported('application/x-mpegURL'), false);
+            step = 'media element surface';
+            var quality = v.getVideoPlaybackQuality();
+            v.webkitSetPresentationMode('picture-in-picture');
+            var surface = [
+              String(v instanceof HTMLVideoElement),
+              String(v instanceof HTMLMediaElement),
+              typeof v.getVideoPlaybackQuality,
+              typeof v.webkitShowPlaybackTargetPicker,
+              typeof v.webkitSetPresentationMode,
+              String(typeof quality.creationTime === 'number'),
+              String(typeof quality.totalVideoFrames === 'number'),
+              String(typeof quality.droppedVideoFrames === 'number'),
+              String(v.buffered.length),
+              String(v.seekable.length),
+              String(v.played.length),
+              String(v.videoWidth),
+              String(v.videoHeight),
+              String(v.error === null),
+              String(v.srcObject === null),
+              String(v.webkitShowPlaybackTargetPicker()),
+              v.webkitPresentationMode
+            ].join('|');
+            var expectedSurface = 'true|true|function|function|function|true|true|true|0|0|0|0|0|true|true|false|picture-in-picture';
+            step = 'media capabilities';
+            expectText('mc-type', typeof navigator.mediaCapabilities, 'object');
+            expectText('mc-decodingInfo', typeof navigator.mediaCapabilities.decodingInfo, 'function');
+            var vp9Config = { type: 'media-source', video: { contentType: 'video/webm; codecs="vp09.00.51.08"', width: 1920, height: 1080, bitrate: 2000000, framerate: 30 } };
+            var avcAacConfig = { type: 'media-source', video: { contentType: 'video/mp4; codecs="avc1.640028"', width: 1920, height: 1080, bitrate: 4000000, framerate: 30 }, audio: { contentType: 'audio/mp4; codecs="mp4a.40.2"', channels: '2', bitrate: 128000, samplerate: 44100 } };
+            var badConfig = { type: 'media-source', video: { contentType: 'video/webm; codecs="vp09.02.51.10.01.09.99.99.00"', width: 1920, height: 1080, bitrate: 2000000, framerate: 30 } };
+            Promise.all([
+              navigator.mediaCapabilities.decodingInfo(vp9Config),
+              navigator.mediaCapabilities.decodingInfo(avcAacConfig),
+              navigator.mediaCapabilities.decodingInfo(badConfig)
+            ]).then(function(infos) {
+              expectBool('mc-vp9-supported', infos[0].supported, true);
+              expectBool('mc-vp9-smooth', infos[0].smooth, true);
+              expectBool('mc-avc-aac-supported', infos[1].supported, true);
+              expectBool('mc-avc-aac-efficient', infos[1].powerEfficient, true);
+              expectBool('mc-bad-supported', infos[2].supported, false);
+              expectBool('mc-bad-smooth', infos[2].smooth, false);
+              var ok = failures.length === 0 && surface === expectedSurface;
+              __browserTestReport(1246, ok, 'failures=' + failures.join(',') + ' surface=' + surface);
+            }, function(err) {
+              __browserTestReport(1246, false, 'step=' + step + ' rejection=' + (err && err.name) + ':' + (err && err.message));
+            });
+          } catch (e) {
+            __browserTestReport(1246, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
+          }
+        })();
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/mse-youtube-capabilities" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1246 80
     )
 
 let private testMediaSourceSourceBufferOnly () =
@@ -1986,7 +2736,9 @@ let private testMediaSourceSourceBufferOnly () =
         step = 'addSourceBuffer';
         sb = ms.addSourceBuffer('video/mp4; codecs="avc1.42001E"');
         step = 'add updateend listener';
-        sb.addEventListener('updateend', function(ev) { log.push(ev.type + ':' + String(sb.updating)); });
+        ['updatestart','update','updateend'].forEach(function(t) {
+          sb.addEventListener(t, function(ev) { log.push(ev.type + ':' + String(sb.updating)); });
+        });
         step = 'appendBuffer';
         sb.appendBuffer(new Uint8Array([1,2,3]));
         step = 'endOfStream';
@@ -1996,13 +2748,100 @@ let private testMediaSourceSourceBufferOnly () =
         step = 'check';
         var value = String(supported) + '|' + String(sb instanceof SourceBuffer) + '|' +
             String(ms.sourceBuffers.length) + '|' + String(ms.activeSourceBuffers.length) + '|' + log.join(',');
-        var expected = 'true|true|0|0|updateend:false,sourceended:ended';
+        var expected = 'true|true|0|0|updatestart:true,update:true,updateend:false,sourceended:ended';
         __browserTestReport(1216, value === expected, 'expected ' + expected + ', got ' + value);
         } catch (e) { __browserTestReport(1216, false, 'step:' + step + ':MediaSource=' + typeof MediaSource + ':ms=' + typeof ms + ':ms.add=' + (ms ? typeof ms.addEventListener : 'no-ms') + ':sb=' + typeof sb + ':error:' + (e && e.name) + ':' + (e && e.message)); }
         </script></body></html>"""
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/mse" html
         let tab = TestHelpers.getActiveTab state
         waitForTestReport tab 1216 40
+    )
+
+let private testMediaSourceControlSurfaceOnly () =
+    test "MediaSource bridge control surface does not forward bytes" (fun () ->
+        resetBrowserTestReports()
+        App.BrowserDomBridge.resetMediaBridgeTestStats()
+        let html = """<html><body><video id="v"></video><script>
+        (function() {
+          var step = 'start';
+          try {
+            var v = document.getElementById('v');
+            var ms = new MediaSource();
+            var log = [];
+            ms.duration = 42;
+            ms.addEventListener('sourceopen', function() {
+              log.push('open:' + ms.readyState);
+              step = 'addSourceBuffer';
+              var sb = ms.addSourceBuffer('video/gif');
+              sb.addEventListener('updateend', function() { log.push('updateend:' + String(sb.updating)); });
+              step = 'properties';
+              sb.timestampOffset = 3;
+              sb.appendWindowStart = 1;
+              sb.appendWindowEnd = 9;
+              sb.mode = 'sequence';
+              step = 'abort';
+              sb.abort();
+              step = 'remove';
+              var removeResult = sb.remove(0, 1);
+              setTimeout(function() {
+                var buffered = sb.buffered;
+                var value = [
+                  ms.readyState,
+                  String(ms.duration),
+                  String(ms.sourceBuffers.length),
+                  String(ms.activeSourceBuffers.length),
+                  String(sb instanceof SourceBuffer),
+                  typeof sb.appendBuffer,
+                  typeof sb.abort,
+                  typeof sb.remove,
+                  String(sb.updating),
+                  String(sb.timestampOffset),
+                  String(sb.appendWindowStart),
+                  String(sb.appendWindowEnd),
+                  sb.mode,
+                  String(buffered.length),
+                  String(buffered.start(0)),
+                  String(buffered.end(0)),
+                  String(removeResult === undefined),
+                  log.join(',')
+                ].join('|');
+                var expected = 'open|42|1|1|true|function|function|function|false|3|1|9|sequence|0|0|0|true|open:open';
+                __browserTestReport(1245, value === expected, 'expected ' + expected + ', got ' + value);
+              }, 0);
+            });
+            step = 'attach';
+            v.src = URL.createObjectURL(ms);
+          } catch (e) {
+            __browserTestReport(1245, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
+          }
+        })();
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/mse-control-surface" html
+        let tab = TestHelpers.getActiveTab state
+        let reportPassed, reportText = waitForTestReport tab 1245 80
+        let stats = App.BrowserDomBridge.getMediaBridgeTestStats()
+        let statsPassed =
+            stats.Creates = 1
+            && stats.Attaches = 1
+            && stats.Appends = 0
+            && stats.AppendBytes = 0L
+            && stats.Ends = 0
+            && stats.Plays = 0
+            && stats.Pauses = 0
+            && stats.LastNodeHandle > 0
+            && stats.LastMseId > 0
+        reportPassed && statsPassed,
+            sprintf "%s stats=create:%d attach:%d append:%d bytes:%d end:%d play:%d pause:%d node:%d mse:%d"
+                reportText
+                stats.Creates
+                stats.Attaches
+                stats.Appends
+                stats.AppendBytes
+                stats.Ends
+                stats.Plays
+                stats.Pauses
+                stats.LastNodeHandle
+                stats.LastMseId
     )
 
 let private testMediaSourceBlobVideoAttachOnly () =
@@ -2024,6 +2863,709 @@ let private testMediaSourceBlobVideoAttachOnly () =
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html
         let tab = TestHelpers.getActiveTab state
         waitForTestReport tab 1217 40
+    )
+
+let private redGreenGifBytesLiteral =
+    "71,73,70,56,57,97,32,0,32,0,240,0,0,255,0,0,0,0,0,33,255,11,78,69,84,83,67,65,80,69,50,46,48,3,1,0,0,0,33,249,4,0,0,0,0,0,44,0,0,0,0,32,0,32,0,0,2,30,132,143,169,203,237,15,163,156,180,218,139,179,222,188,251,15,134,226,72,150,230,137,166,234,202,182,238,11,155,5,0,33,249,4,0,100,0,0,0,44,0,0,0,0,32,0,32,0,128,0,255,0,0,0,0,2,30,132,143,169,203,237,15,163,156,180,218,139,179,222,188,251,15,134,226,72,150,230,137,166,234,202,182,238,11,155,5,0,59"
+
+let private testMediaSourceMediaBridgeOnly () =
+    test "MediaSource bridge feeds video bytes to decoder host" (fun () ->
+        resetBrowserTestReports()
+        App.BrowserDomBridge.resetMediaBridgeTestStats()
+        let html = sprintf """<html><body><video id="v"></video><script>
+        var step = 'start';
+        try {
+        var v = document.getElementById('v');
+        var ms = new MediaSource();
+        var log = [];
+        var gifBytes = new Uint8Array([%s]);
+        ms.addEventListener('sourceopen', function() {
+          log.push('sourceopen:' + ms.readyState);
+          step = 'audio source buffer';
+          var audio = ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+          audio.addEventListener('updateend', function() { log.push('audio-update:' + String(audio.updating)); });
+          audio.appendBuffer(new Uint8Array([91,92,93,94]));
+          step = 'video source buffer';
+          var video = ms.addSourceBuffer('video/gif');
+          video.addEventListener('updateend', function() { log.push('video-update:' + String(video.updating)); });
+          var first = gifBytes.subarray(0, 73);
+          video.appendBuffer(first);
+          var second = gifBytes.subarray(73);
+          video.appendBuffer(second);
+          ms.endOfStream();
+          log.push('ended:' + ms.readyState);
+          var p = v.play();
+          if (p && typeof p.then === 'function') p.then(function() { log.push('play-promise'); });
+          v.pause();
+        });
+        step = 'attach';
+        v.src = URL.createObjectURL(ms);
+        setTimeout(function() {
+          var value = String(v.src.indexOf('blob:') === 0) + '|' +
+            String(ms.sourceBuffers.length) + '|' +
+            String(ms.activeSourceBuffers.length) + '|' +
+            String(v.paused) + '|' +
+            log.join(',');
+          var expected = 'true|2|2|true|sourceopen:open,audio-update:false,video-update:false,video-update:false,ended:ended,play-promise';
+          __browserTestReport(1230, value === expected, 'expected ' + expected + ', got ' + value);
+        }, 0);
+        } catch (e) {
+          __browserTestReport(1230, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>""" redGreenGifBytesLiteral
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/mse-media-bridge" html
+        let tab = TestHelpers.getActiveTab state
+        let reportPassed, reportText = waitForTestReport tab 1230 80
+        let stats = App.BrowserDomBridge.getMediaBridgeTestStats()
+        let statsPassed =
+            stats.Creates = 1
+            && stats.Attaches = 1
+            && stats.Appends = 2
+            && stats.AppendBytes = 147L
+            && stats.Ends = 1
+            && stats.Plays = 1
+            && stats.Pauses = 1
+            && stats.LastNodeHandle > 0
+            && stats.LastMseId > 0
+        reportPassed && statsPassed,
+            sprintf "%s stats=create:%d attach:%d append:%d bytes:%d end:%d play:%d pause:%d node:%d mse:%d"
+                reportText
+                stats.Creates
+                stats.Attaches
+                stats.Appends
+                stats.AppendBytes
+                stats.Ends
+                stats.Plays
+                stats.Pauses
+                stats.LastNodeHandle
+                stats.LastMseId
+    )
+
+let private testMediaSourceBridgeByteFormsOnly () =
+    test "MediaSource bridge preserves ArrayBuffer and typed-array byte forms" (fun () ->
+        resetBrowserTestReports()
+        App.BrowserDomBridge.resetMediaBridgeTestStats()
+        let html = sprintf """<html><body><video id="v"></video><script>
+        var step = 'start';
+        try {
+        var v = document.getElementById('v');
+        var ms = new MediaSource();
+        var bytes = new Uint8Array([%s]);
+        var log = [];
+        ms.addEventListener('sourceopen', function() {
+          step = 'sourceopen';
+          log.push('sourceopen:' + ms.readyState);
+          var sb = ms.addSourceBuffer('video/gif');
+          sb.addEventListener('updateend', function() { log.push('updateend:' + String(sb.updating)); });
+
+          step = 'arraybuffer append';
+          var first = new ArrayBuffer(37);
+          var firstView = new Uint8Array(first);
+          for (var i = 0; i < 37; i++) firstView[i] = bytes[i];
+          sb.appendBuffer(first);
+
+          step = 'offset typed array append';
+          var backing = new Uint8Array(96);
+          for (var j = 37; j < 115; j++) backing[j - 29] = bytes[j];
+          sb.appendBuffer(backing.subarray(8, 86));
+
+          step = 'tail typed array append';
+          sb.appendBuffer(bytes.subarray(115));
+          ms.endOfStream();
+          log.push('ended:' + ms.readyState);
+
+          setTimeout(function() {
+            var value = String(v.src.indexOf('blob:') === 0) + '|' +
+              String(ms.sourceBuffers.length) + '|' +
+              String(ms.activeSourceBuffers.length) + '|' +
+              log.join(',');
+            var expected = 'true|1|1|sourceopen:open,updateend:false,updateend:false,updateend:false,ended:ended';
+            __browserTestReport(1233, value === expected, 'expected ' + expected + ', got ' + value);
+          }, 0);
+        });
+        step = 'attach';
+        v.src = URL.createObjectURL(ms);
+        } catch (e) {
+          __browserTestReport(1233, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>""" redGreenGifBytesLiteral
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/mse-byte-forms" html
+        let tab = TestHelpers.getActiveTab state
+        let reportPassed, reportText = waitForTestReport tab 1233 80
+        let stats = App.BrowserDomBridge.getMediaBridgeTestStats()
+        let statsPassed =
+            stats.Creates = 1
+            && stats.Attaches = 1
+            && stats.Appends = 3
+            && stats.AppendBytes = 147L
+            && stats.Ends = 1
+            && stats.LastNodeHandle > 0
+            && stats.LastMseId > 0
+        reportPassed && statsPassed,
+            sprintf "%s stats=create:%d attach:%d append:%d bytes:%d end:%d play:%d pause:%d node:%d mse:%d"
+                reportText
+                stats.Creates
+                stats.Attaches
+                stats.Appends
+                stats.AppendBytes
+                stats.Ends
+                stats.Plays
+                stats.Pauses
+                stats.LastNodeHandle
+                stats.LastMseId
+    )
+
+let private testMediaSourceAppendBeforeAttachDecodeOnly () =
+    test "MediaSource bridge opens appended bytes after later video attach" (fun () ->
+        resetBrowserTestReports()
+        App.BrowserDomBridge.resetMediaBridgeTestStats()
+        VideoDecode.resetDebugStats()
+        try
+            VideoDecode.init ignore
+            Browser.RenderService.setVideoFramebuffers None
+            let html = sprintf """<html><head><style>
+            body { margin: 0; background: white; }
+            video { width: 240px; height: 240px; background: black; border: 8px solid black; image-rendering: pixelated; display: block; }
+            </style></head><body><video id="v" muted playsinline></video><script>
+            (function() {
+              var step = 'start';
+              try {
+                var v = document.getElementById('v');
+                var bytes = new Uint8Array([%s]);
+                var ms = new MediaSource();
+                var log = [];
+                step = 'sourcebuffer-before-attach';
+                var sb = ms.addSourceBuffer('video/gif');
+                sb.addEventListener('updateend', function() { log.push('updateend:' + String(sb.updating)); });
+                step = 'append-before-attach';
+                sb.appendBuffer(bytes);
+                step = 'end-before-attach';
+                ms.endOfStream();
+                log.push('ended:' + ms.readyState);
+                ms.addEventListener('sourceopen', function() {
+                  log.push('sourceopen:' + ms.readyState);
+                  var p = v.play();
+                  if (p && typeof p.then === 'function') p.then(function() { log.push('play-resolved'); });
+                  setTimeout(function() {
+                    var events = log.join(',');
+                    var ok = bytes.byteLength === 147 &&
+                      v.src.indexOf('blob:') === 0 &&
+                      events.indexOf('updateend:false') >= 0 &&
+                      events.indexOf('ended:ended') >= 0 &&
+                      events.indexOf('sourceopen:open') >= 0;
+                    __browserTestReport(1234, ok, events + '|src=' + v.src + '|bytes=' + bytes.byteLength);
+                  }, 0);
+                });
+                step = 'attach-after-bytes';
+                v.src = URL.createObjectURL(ms);
+              } catch (e) {
+                __browserTestReport(1234, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
+              }
+            })();
+            </script></body></html>""" redGreenGifBytesLiteral
+            let state = TestHelpers.createTestBrowserWithUrl 320 320 "https://example.test/mse-append-before-attach" html
+            let tab = TestHelpers.getActiveTab state
+            let reportPassed, reportText = waitForTestReport tab 1234 120
+            let mutable redPixels = 0
+            let mutable greenPixels = 0
+            for _ in 1 .. 20 do
+                Browser.RenderService.setVideoFramebuffers (Browser.VideoService.getFramebuffers())
+                tab.ContentDirty <- true
+                let fb = TestHelpers.renderContentToFb state
+                let currentRed = countColor fb 0 0 260 260 (Color.rgba 255uy 0uy 0uy 255uy) 35
+                let currentGreen = countColor fb 0 0 260 260 (Color.rgba 0uy 255uy 0uy 255uy) 35
+                if currentRed > redPixels then redPixels <- currentRed
+                if currentGreen > greenPixels then greenPixels <- currentGreen
+                if max redPixels greenPixels < 1000 then System.Threading.Thread.Sleep(25)
+            let bridge = App.BrowserDomBridge.getMediaBridgeTestStats()
+            let decode = VideoDecode.getDebugStats()
+            let bridgePassed =
+                bridge.Creates = 1
+                && bridge.Attaches = 1
+                && bridge.Appends = 1
+                && bridge.AppendBytes = 147L
+                && bridge.Ends = 1
+                && bridge.Plays = 1
+                && bridge.LastNodeHandle > 0
+                && bridge.LastMseId > 0
+            let decodePassed =
+                decode.OpenStreamAttempts >= 1
+                && decode.StreamMetadata >= 1
+                && decode.DecodeFrames >= 1
+                && decode.Errors = 0
+                && decode.LastWidth = 32
+                && decode.LastHeight = 32
+                && decode.LastNodeId > 0
+            let paintPassed = max redPixels greenPixels >= 1000
+            reportPassed && bridgePassed && decodePassed && paintPassed,
+                sprintf "%s bridge=create:%d attach:%d append:%d bytes:%d end:%d play:%d node:%d mse:%d decode=open:%d metadata:%d frames:%d errors:%d size:%dx%d node:%d redPixels:%d greenPixels:%d"
+                    reportText
+                    bridge.Creates
+                    bridge.Attaches
+                    bridge.Appends
+                    bridge.AppendBytes
+                    bridge.Ends
+                    bridge.Plays
+                    bridge.LastNodeHandle
+                    bridge.LastMseId
+                    decode.OpenStreamAttempts
+                    decode.StreamMetadata
+                    decode.DecodeFrames
+                    decode.Errors
+                    decode.LastWidth
+                    decode.LastHeight
+                    decode.LastNodeId
+                    redPixels
+                    greenPixels
+        with ex ->
+            false, sprintf "error=%s" ex.Message
+    )
+
+let private testMediaSourceDecodeFrameOnly () =
+    test "MediaSource bridge decodes and paints video frame" (fun () ->
+        resetBrowserTestReports()
+        App.BrowserDomBridge.resetMediaBridgeTestStats()
+        VideoDecode.resetDebugStats()
+        try
+            VideoDecode.init ignore
+            Browser.RenderService.setVideoFramebuffers None
+            let html = sprintf """<html><head><style>
+            body { margin: 0; background: white; }
+            video { width: 240px; height: 240px; background: black; border: 8px solid black; image-rendering: pixelated; display: block; }
+            </style></head><body><video id="v" muted playsinline></video><script>
+            (function() {
+              var v = document.getElementById('v');
+              var bytes = new Uint8Array([%s]);
+              var ms = new MediaSource();
+              var log = [];
+              function has(s) { return log.join(',').indexOf(s) >= 0; }
+              ms.addEventListener('sourceopen', function() {
+                log.push('sourceopen:' + ms.readyState);
+                var sb = ms.addSourceBuffer('video/gif');
+                sb.addEventListener('updateend', function() { log.push('updateend:' + String(sb.updating)); });
+                sb.appendBuffer(bytes);
+                ms.endOfStream();
+                log.push('ended:' + ms.readyState);
+                var p = v.play();
+                if (p && typeof p.then === 'function') p.then(function() { log.push('play-resolved'); });
+                setTimeout(function() {
+                  var ok = bytes.byteLength === 147 &&
+                    v.src.indexOf('blob:') === 0 &&
+                    has('sourceopen:open') &&
+                    has('updateend:false') &&
+                    has('ended:ended');
+                  __browserTestReport(1231, ok, log.join(',') + '|src=' + v.src + '|bytes=' + bytes.byteLength);
+                }, 0);
+              });
+              v.src = URL.createObjectURL(ms);
+            })();
+            </script></body></html>""" redGreenGifBytesLiteral
+            let state = TestHelpers.createTestBrowserWithUrl 320 320 "https://example.test/mse-decode-frame" html
+            let tab = TestHelpers.getActiveTab state
+            let reportPassed, reportText = waitForTestReport tab 1231 120
+            let mutable redPixels = 0
+            let mutable greenPixels = 0
+            for _ in 1 .. 20 do
+                Browser.RenderService.setVideoFramebuffers (Browser.VideoService.getFramebuffers())
+                tab.ContentDirty <- true
+                let fb = TestHelpers.renderContentToFb state
+                let currentRed = countColor fb 0 0 260 260 (Color.rgba 255uy 0uy 0uy 255uy) 35
+                let currentGreen = countColor fb 0 0 260 260 (Color.rgba 0uy 255uy 0uy 255uy) 35
+                if currentRed > redPixels then redPixels <- currentRed
+                if currentGreen > greenPixels then greenPixels <- currentGreen
+                if max redPixels greenPixels < 1000 then System.Threading.Thread.Sleep(25)
+            let bridge = App.BrowserDomBridge.getMediaBridgeTestStats()
+            let decode = VideoDecode.getDebugStats()
+            let bridgePassed =
+                bridge.Creates = 1
+                && bridge.Attaches = 1
+                && bridge.Appends = 1
+                && bridge.AppendBytes = 147L
+                && bridge.Ends = 1
+                && bridge.Plays = 1
+                && bridge.LastNodeHandle > 0
+                && bridge.LastMseId > 0
+            let decodePassed =
+                decode.OpenStreamAttempts >= 1
+                && decode.StreamMetadata >= 1
+                && decode.DecodeFrames >= 1
+                && decode.Errors = 0
+                && decode.LastWidth = 32
+                && decode.LastHeight = 32
+                && decode.LastNodeId > 0
+            let paintPassed = max redPixels greenPixels >= 1000
+            reportPassed && bridgePassed && decodePassed && paintPassed,
+                sprintf "%s bridge=create:%d attach:%d append:%d bytes:%d end:%d play:%d node:%d mse:%d decode=open:%d metadata:%d frames:%d errors:%d size:%dx%d node:%d redPixels:%d greenPixels:%d"
+                    reportText
+                    bridge.Creates
+                    bridge.Attaches
+                    bridge.Appends
+                    bridge.AppendBytes
+                    bridge.Ends
+                    bridge.Plays
+                    bridge.LastNodeHandle
+                    bridge.LastMseId
+                    decode.OpenStreamAttempts
+                    decode.StreamMetadata
+                    decode.DecodeFrames
+                    decode.Errors
+                    decode.LastWidth
+                    decode.LastHeight
+                    decode.LastNodeId
+                    redPixels
+                    greenPixels
+        finally
+            Browser.RenderService.setVideoFramebuffers None
+    )
+
+let private testFetchArrayBufferMseBridgeOnly () =
+    test "Fetch Response.arrayBuffer feeds MediaSource without JS byte assembly" (fun () ->
+        resetBrowserTestReports()
+        App.BrowserDomBridge.resetMediaBridgeTestStats()
+        VideoDecode.resetDebugStats()
+        use server = new App.Sim.SimTests.TestHttpServer()
+        let gifBytes =
+            redGreenGifBytesLiteral.Split(',')
+            |> Array.map (fun s -> byte (System.Int32.Parse(s.Trim())))
+        server.AddHandler("/segment.gif", fun ctx ->
+            ctx.Response.ContentType <- "image/gif"
+            ctx.Response.ContentLength64 <- int64 gifBytes.Length
+            ctx.Response.OutputStream.Write(gifBytes, 0, gifBytes.Length)
+            ctx.Response.Close())
+        server.Start()
+        try
+            VideoDecode.init ignore
+            Browser.RenderService.setVideoFramebuffers None
+            let segmentUrl = server.BaseUrl + "/segment.gif"
+            let html = ("""<html><head><style>
+            body { margin: 0; background: white; }
+            video { width: 240px; height: 240px; background: black; border: 8px solid black; image-rendering: pixelated; display: block; }
+            </style></head><body><video id="v" muted playsinline></video><script>
+            (function() {
+              var step = 'start';
+              try {
+                var v = document.getElementById('v');
+                var ms = new MediaSource();
+                var log = [];
+                ms.addEventListener('sourceopen', function() {
+                  log.push('sourceopen:' + ms.readyState);
+                  step = 'fetch';
+                  fetch('__SEGMENT_URL__').then(function(resp) {
+                    log.push('fetch:' + resp.status + ':' + resp.ok + ':' + resp.bodyUsed);
+                    return resp.arrayBuffer().then(function(buf) {
+                      log.push('arrayBuffer:' + buf.byteLength + ':' + resp.bodyUsed);
+                      step = 'append';
+                      var sb = ms.addSourceBuffer('video/gif');
+                      sb.addEventListener('updateend', function() { log.push('updateend:' + String(sb.updating)); });
+                      sb.appendBuffer(buf);
+                      step = 'end';
+                      ms.endOfStream();
+                      log.push('ended:' + ms.readyState);
+                      var p = v.play();
+                      if (p && typeof p.then === 'function') {
+                        p.then(function() { log.push('play-resolved'); });
+                      }
+                      setTimeout(function() {
+                        var events = log.join(',');
+                        var ok = buf.byteLength === 147 &&
+                          resp.bodyUsed === true &&
+                          events.indexOf('sourceopen:open') >= 0 &&
+                          events.indexOf('fetch:200:true:false') >= 0 &&
+                          events.indexOf('arrayBuffer:147:true') >= 0 &&
+                          events.indexOf('updateend:false') >= 0 &&
+                          events.indexOf('ended:ended') >= 0;
+                        __browserTestReport(1238, ok, events + '|src=' + v.src + '|bytes=' + buf.byteLength);
+                      }, 0);
+                    });
+                  }, function(e) {
+                    __browserTestReport(1238, false, 'fetch error step=' + step + ' ' + (e && e.name) + ':' + (e && e.message));
+                  }).catch(function(e) {
+                    __browserTestReport(1238, false, 'catch step=' + step + ' ' + (e && e.name) + ':' + (e && e.message));
+                  });
+                });
+                step = 'attach';
+                v.src = URL.createObjectURL(ms);
+              } catch (e) {
+                __browserTestReport(1238, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
+              }
+            })();
+            </script></body></html>""").Replace("__SEGMENT_URL__", segmentUrl)
+            let state = TestHelpers.createTestBrowserWithUrl 320 320 "https://example.test/fetch-arraybuffer-mse" html
+            let tab = TestHelpers.getActiveTab state
+            let reportPassed, reportText = waitForTestReport tab 1238 180
+            let mutable redPixels = 0
+            let mutable greenPixels = 0
+            for _ in 1 .. 20 do
+                Browser.RenderService.setVideoFramebuffers (Browser.VideoService.getFramebuffers())
+                tab.ContentDirty <- true
+                let fb = TestHelpers.renderContentToFb state
+                let currentRed = countColor fb 0 0 260 260 (Color.rgba 255uy 0uy 0uy 255uy) 35
+                let currentGreen = countColor fb 0 0 260 260 (Color.rgba 0uy 255uy 0uy 255uy) 35
+                if currentRed > redPixels then redPixels <- currentRed
+                if currentGreen > greenPixels then greenPixels <- currentGreen
+                if max redPixels greenPixels < 1000 then System.Threading.Thread.Sleep(25)
+            let bridge = App.BrowserDomBridge.getMediaBridgeTestStats()
+            let decode = VideoDecode.getDebugStats()
+            let bridgePassed =
+                bridge.Creates = 1
+                && bridge.Attaches = 1
+                && bridge.Appends = 1
+                && bridge.AppendBytes = 147L
+                && bridge.Ends = 1
+                && bridge.Plays = 1
+                && bridge.LastNodeHandle > 0
+                && bridge.LastMseId > 0
+            let decodePassed =
+                decode.OpenStreamAttempts >= 1
+                && decode.StreamMetadata >= 1
+                && decode.DecodeFrames >= 1
+                && decode.Errors = 0
+                && decode.LastWidth = 32
+                && decode.LastHeight = 32
+                && decode.LastNodeId > 0
+            let paintPassed = max redPixels greenPixels >= 1000
+            reportPassed && bridgePassed && decodePassed && paintPassed,
+                sprintf "%s bridge=create:%d attach:%d append:%d bytes:%d end:%d play:%d node:%d mse:%d decode=open:%d metadata:%d frames:%d errors:%d size:%dx%d node:%d redPixels:%d greenPixels:%d"
+                    reportText
+                    bridge.Creates
+                    bridge.Attaches
+                    bridge.Appends
+                    bridge.AppendBytes
+                    bridge.Ends
+                    bridge.Plays
+                    bridge.LastNodeHandle
+                    bridge.LastMseId
+                    decode.OpenStreamAttempts
+                    decode.StreamMetadata
+                    decode.DecodeFrames
+                    decode.Errors
+                    decode.LastWidth
+                    decode.LastHeight
+                    decode.LastNodeId
+                    redPixels
+                    greenPixels
+        finally
+            Browser.RenderService.setVideoFramebuffers None
+    )
+
+let private testMediaSourcePlayBeforeAttachDecodeOnly () =
+    test "MediaSource bridge preserves play requested before MSE attach" (fun () ->
+        resetBrowserTestReports()
+        App.BrowserDomBridge.resetMediaBridgeTestStats()
+        VideoDecode.resetDebugStats()
+        try
+            VideoDecode.init ignore
+            Browser.RenderService.setVideoFramebuffers None
+            let html = sprintf """<html><head><style>
+            body { margin: 0; background: white; }
+            video { width: 240px; height: 240px; background: black; image-rendering: pixelated; display: block; }
+            </style></head><body><video id="v" muted playsinline></video><script>
+            (function() {
+              var step = 'start';
+              try {
+                var v = document.getElementById('v');
+                var bytes = new Uint8Array([%s]);
+                var log = [];
+                v.addEventListener('play', function() { log.push('play-event:' + String(v.paused)); });
+                var playPromise = v.play();
+                if (playPromise && typeof playPromise.then === 'function') playPromise.then(function() { log.push('play-resolved'); });
+                var ms = new MediaSource();
+                ms.addEventListener('sourceopen', function() {
+                  log.push('sourceopen:' + ms.readyState);
+                  var sb = ms.addSourceBuffer('video/gif');
+                  sb.addEventListener('updateend', function() { log.push('updateend:' + String(sb.updating)); });
+                  sb.appendBuffer(bytes);
+                  ms.endOfStream();
+                  log.push('ended:' + ms.readyState);
+                  setTimeout(function() {
+                    var events = log.join(',');
+                    var ok = bytes.byteLength === 147 &&
+                      v.src.indexOf('blob:') === 0 &&
+                      v.paused === false &&
+                      events.indexOf('play-event:false') >= 0 &&
+                      events.indexOf('play-resolved') >= 0 &&
+                      events.indexOf('sourceopen:open') >= 0 &&
+                      events.indexOf('updateend:false') >= 0 &&
+                      events.indexOf('ended:ended') >= 0;
+                    __browserTestReport(1236, ok, events + '|src=' + v.src + '|paused=' + v.paused);
+                  }, 0);
+                });
+                step = 'attach-after-play';
+                v.src = URL.createObjectURL(ms);
+              } catch (e) {
+                __browserTestReport(1236, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
+              }
+            })();
+            </script></body></html>""" redGreenGifBytesLiteral
+            let state = TestHelpers.createTestBrowserWithUrl 320 320 "https://example.test/mse-play-before-attach" html
+            let tab = TestHelpers.getActiveTab state
+            let reportPassed, reportText = waitForTestReport tab 1236 120
+            let mutable coloredPixels = 0
+            for _ in 1 .. 20 do
+                Browser.RenderService.setVideoFramebuffers (Browser.VideoService.getFramebuffers())
+                tab.ContentDirty <- true
+                let fb = TestHelpers.renderContentToFb state
+                let redPixels = countColor fb 0 0 260 260 (Color.rgba 255uy 0uy 0uy 255uy) 35
+                let greenPixels = countColor fb 0 0 260 260 (Color.rgba 0uy 255uy 0uy 255uy) 35
+                coloredPixels <- max coloredPixels (max redPixels greenPixels)
+                if coloredPixels < 1000 then System.Threading.Thread.Sleep(25)
+            let bridge = App.BrowserDomBridge.getMediaBridgeTestStats()
+            let decode = VideoDecode.getDebugStats()
+            let bridgePassed =
+                bridge.Creates = 1
+                && bridge.Attaches = 1
+                && bridge.Appends = 1
+                && bridge.AppendBytes = 147L
+                && bridge.Ends = 1
+                && bridge.Plays = 1
+                && bridge.Pauses = 0
+                && bridge.LastNodeHandle > 0
+                && bridge.LastMseId > 0
+            let decodePassed =
+                decode.OpenStreamAttempts >= 1
+                && decode.StreamMetadata >= 1
+                && decode.DecodeFrames >= 1
+                && decode.Errors = 0
+                && decode.LastWidth = 32
+                && decode.LastHeight = 32
+                && decode.LastNodeId > 0
+            reportPassed && bridgePassed && decodePassed && coloredPixels >= 1000,
+                sprintf "%s bridge=create:%d attach:%d append:%d bytes:%d end:%d play:%d pause:%d node:%d mse:%d decode=open:%d metadata:%d frames:%d errors:%d size:%dx%d node:%d coloredPixels:%d"
+                    reportText
+                    bridge.Creates
+                    bridge.Attaches
+                    bridge.Appends
+                    bridge.AppendBytes
+                    bridge.Ends
+                    bridge.Plays
+                    bridge.Pauses
+                    bridge.LastNodeHandle
+                    bridge.LastMseId
+                    decode.OpenStreamAttempts
+                    decode.StreamMetadata
+                    decode.DecodeFrames
+                    decode.Errors
+                    decode.LastWidth
+                    decode.LastHeight
+                    decode.LastNodeId
+                    coloredPixels
+        finally
+            Browser.RenderService.setVideoFramebuffers None
+    )
+
+let private testMediaSourceMultipleVideoIsolationOnly () =
+    test "MediaSource bridge keeps independent video sessions isolated" (fun () ->
+        resetBrowserTestReports()
+        App.BrowserDomBridge.resetMediaBridgeTestStats()
+        VideoDecode.resetDebugStats()
+        try
+            VideoDecode.init ignore
+            Browser.RenderService.setVideoFramebuffers None
+            let html = sprintf """<html><head><style>
+            body { margin: 0; background: white; }
+            video { width: 120px; height: 120px; background: black; image-rendering: pixelated; display: block; margin: 0 0 12px 0; }
+            </style></head><body><video id="v1" muted playsinline></video><video id="v2" muted playsinline></video><script>
+            (function() {
+              var bytes = new Uint8Array([%s]);
+              var log = [];
+              var ready = 0;
+              function wire(id, label) {
+                var v = document.getElementById(id);
+                var ms = new MediaSource();
+                ms.addEventListener('sourceopen', function() {
+                  log.push(label + ':sourceopen:' + ms.readyState);
+                  var sb = ms.addSourceBuffer('video/gif');
+                  sb.addEventListener('updateend', function() { log.push(label + ':updateend:' + String(sb.updating)); });
+                  sb.appendBuffer(bytes);
+                  ms.endOfStream();
+                  log.push(label + ':ended:' + ms.readyState);
+                  var p = v.play();
+                  if (p && typeof p.then === 'function') p.then(function() {
+                    log.push(label + ':play-resolved');
+                    ready++;
+                    if (ready === 2) setTimeout(report, 0);
+                  });
+                });
+                v.src = URL.createObjectURL(ms);
+              }
+              function has(s) { return log.join(',').indexOf(s) >= 0; }
+              function report() {
+                var ok = has('a:sourceopen:open') && has('b:sourceopen:open') &&
+                  has('a:updateend:false') && has('b:updateend:false') &&
+                  has('a:ended:ended') && has('b:ended:ended') &&
+                  has('a:play-resolved') && has('b:play-resolved') &&
+                  document.getElementById('v1').src.indexOf('blob:') === 0 &&
+                  document.getElementById('v2').src.indexOf('blob:') === 0;
+                __browserTestReport(1237, ok, log.join(','));
+              }
+              try {
+                wire('v1', 'a');
+                wire('v2', 'b');
+                setTimeout(function() { if (ready !== 2) report(); }, 0);
+              } catch (e) {
+                __browserTestReport(1237, false, 'error=' + (e && e.name) + ':' + (e && e.message) + ' log=' + log.join(','));
+              }
+            })();
+            </script></body></html>""" redGreenGifBytesLiteral
+            let state = TestHelpers.createTestBrowserWithUrl 220 280 "https://example.test/mse-multi-video" html
+            let tab = TestHelpers.getActiveTab state
+            let reportPassed, reportText = waitForTestReport tab 1237 120
+            let mutable topPixels = 0
+            let mutable bottomPixels = 0
+            for _ in 1 .. 24 do
+                Browser.RenderService.setVideoFramebuffers (Browser.VideoService.getFramebuffers())
+                tab.ContentDirty <- true
+                let fb = TestHelpers.renderContentToFb state
+                let topRed = countColor fb 0 0 140 130 (Color.rgba 255uy 0uy 0uy 255uy) 35
+                let topGreen = countColor fb 0 0 140 130 (Color.rgba 0uy 255uy 0uy 255uy) 35
+                let bottomRed = countColor fb 0 132 140 130 (Color.rgba 255uy 0uy 0uy 255uy) 35
+                let bottomGreen = countColor fb 0 132 140 130 (Color.rgba 0uy 255uy 0uy 255uy) 35
+                topPixels <- max topPixels (max topRed topGreen)
+                bottomPixels <- max bottomPixels (max bottomRed bottomGreen)
+                if topPixels < 700 || bottomPixels < 700 then System.Threading.Thread.Sleep(25)
+            let bridge = App.BrowserDomBridge.getMediaBridgeTestStats()
+            let decode = VideoDecode.getDebugStats()
+            let bridgePassed =
+                bridge.Creates = 2
+                && bridge.Attaches = 2
+                && bridge.Appends = 2
+                && bridge.AppendBytes = 294L
+                && bridge.Ends = 2
+                && bridge.Plays = 2
+                && bridge.Pauses = 0
+                && bridge.LastNodeHandle > 0
+                && bridge.LastMseId > 0
+            let decodePassed =
+                decode.OpenStreamAttempts >= 2
+                && decode.StreamMetadata >= 2
+                && decode.DecodeFrames >= 2
+                && decode.Errors = 0
+                && decode.LastWidth = 32
+                && decode.LastHeight = 32
+                && decode.LastNodeId > 0
+            reportPassed && bridgePassed && decodePassed && topPixels >= 700 && bottomPixels >= 700,
+                sprintf "%s bridge=create:%d attach:%d append:%d bytes:%d end:%d play:%d pause:%d node:%d mse:%d decode=open:%d metadata:%d frames:%d errors:%d size:%dx%d node:%d topPixels:%d bottomPixels:%d"
+                    reportText
+                    bridge.Creates
+                    bridge.Attaches
+                    bridge.Appends
+                    bridge.AppendBytes
+                    bridge.Ends
+                    bridge.Plays
+                    bridge.Pauses
+                    bridge.LastNodeHandle
+                    bridge.LastMseId
+                    decode.OpenStreamAttempts
+                    decode.StreamMetadata
+                    decode.DecodeFrames
+                    decode.Errors
+                    decode.LastWidth
+                    decode.LastHeight
+                    decode.LastNodeId
+                    topPixels
+                    bottomPixels
+        finally
+            Browser.RenderService.setVideoFramebuffers None
     )
 
 let private testPostMessageSurfaceOnly () =
@@ -2128,6 +3670,305 @@ let private testIntersectionObserverNativeSurfaceOnly () =
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/intersection-observer-native" html
         let tab = TestHelpers.getActiveTab state
         waitForTestReport tab 1218 80
+    )
+
+let private testMediaSourceLifecycleDetachOnly () =
+    test "MediaSource bridge ignores removed and stale source buffers" (fun () ->
+        let runRemovedBufferCase () =
+            resetBrowserTestReports()
+            App.BrowserDomBridge.resetMediaBridgeTestStats()
+            let html = sprintf """<html><body><video id="v"></video><script>
+            (function() {
+              var step = 'start';
+              try {
+                var v = document.getElementById('v');
+                var bytes = new Uint8Array([%s]);
+                var ms = new MediaSource();
+                var log = [];
+                ms.addEventListener('sourceopen', function() {
+                  log.push('open:' + ms.readyState);
+                  step = 'addSourceBuffer';
+                  var sb = ms.addSourceBuffer('video/gif');
+                  sb.addEventListener('updateend', function() { log.push('removed-update:' + String(sb.updating)); });
+                  step = 'removeSourceBuffer';
+                  ms.removeSourceBuffer(sb);
+                  step = 'appendRemoved';
+                  sb.appendBuffer(bytes);
+                  step = 'endOfStream';
+                  ms.endOfStream();
+                  setTimeout(function() {
+                    var value = ms.readyState + '|' + ms.sourceBuffers.length + '|' + ms.activeSourceBuffers.length + '|' + log.join(',');
+                    var expected = 'ended|0|0|open:open,removed-update:false';
+                    __browserTestReport(1240, value === expected, 'expected ' + expected + ', got ' + value);
+                  }, 0);
+                });
+                step = 'attach';
+                v.src = URL.createObjectURL(ms);
+              } catch (e) {
+                __browserTestReport(1240, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
+              }
+            })();
+            </script></body></html>""" redGreenGifBytesLiteral
+            let state = TestHelpers.createTestBrowserWithUrl 320 240 "https://example.test/mse-removed-buffer" html
+            let tab = TestHelpers.getActiveTab state
+            let reportPassed, reportText = waitForTestReport tab 1240 120
+            let stats = App.BrowserDomBridge.getMediaBridgeTestStats()
+            let statsPassed =
+                stats.Creates = 1
+                && stats.Attaches = 1
+                && stats.Appends = 0
+                && stats.AppendBytes = 0L
+                && stats.Ends = 1
+                && stats.Plays = 0
+                && stats.Pauses = 0
+            reportPassed && statsPassed,
+                sprintf "%s stats=create:%d attach:%d append:%d bytes:%d end:%d play:%d pause:%d"
+                    reportText
+                    stats.Creates
+                    stats.Attaches
+                    stats.Appends
+                    stats.AppendBytes
+                    stats.Ends
+                    stats.Plays
+                    stats.Pauses
+
+        let runStaleSourceCase () =
+            resetBrowserTestReports()
+            App.BrowserDomBridge.resetMediaBridgeTestStats()
+            let html = sprintf """<html><body><video id="v"></video><script>
+            (function() {
+              var step = 'start';
+              try {
+                var v = document.getElementById('v');
+                var bytes = new Uint8Array([%s]);
+                var log = [];
+                var revoked = new MediaSource();
+                var revokedUrl = URL.createObjectURL(revoked);
+                URL.revokeObjectURL(revokedUrl);
+                step = 'revoked attach';
+                v.src = revokedUrl;
+                log.push('revoked:' + revoked.readyState);
+
+                var oldMs = new MediaSource();
+                oldMs.addEventListener('sourceopen', function() { log.push('old-open:' + oldMs.readyState); });
+                step = 'old attach';
+                v.src = URL.createObjectURL(oldMs);
+                var oldBuffer = oldMs.addSourceBuffer('video/gif');
+                oldBuffer.addEventListener('updateend', function() { log.push('old-update:' + String(oldBuffer.updating) + ':' + oldMs.readyState); });
+
+                var newMs = new MediaSource();
+                newMs.addEventListener('sourceopen', function() {
+                  log.push('new-open:' + newMs.readyState);
+                  var newBuffer = newMs.addSourceBuffer('video/gif');
+                  newBuffer.addEventListener('updateend', function() { log.push('new-update:' + String(newBuffer.updating) + ':' + newMs.readyState); });
+                  step = 'append stale';
+                  oldBuffer.appendBuffer(new Uint8Array([9,9,9,9]));
+                  step = 'append current';
+                  newBuffer.appendBuffer(bytes);
+                  newMs.endOfStream();
+                  log.push('new-ended:' + newMs.readyState);
+                  var p = v.play();
+                  if (p && typeof p.then === 'function') p.then(function() { log.push('play-promise'); });
+                  setTimeout(function() {
+                    var joined = log.join(',');
+                    var ok =
+                      revoked.readyState === 'closed' &&
+                      oldMs.readyState === 'closed' &&
+                      newMs.readyState === 'ended' &&
+                      joined.indexOf('revoked:closed') >= 0 &&
+                      joined.indexOf('old-open:open') >= 0 &&
+                      joined.indexOf('old-update:false:closed') >= 0 &&
+                      joined.indexOf('new-open:open') >= 0 &&
+                      joined.indexOf('new-update:false:open') >= 0 &&
+                      joined.indexOf('new-ended:ended') >= 0 &&
+                      joined.indexOf('play-promise') >= 0;
+                    __browserTestReport(1241, ok, joined + '|old=' + oldMs.readyState + '|new=' + newMs.readyState);
+                  }, 0);
+                });
+                step = 'new attach';
+                v.src = URL.createObjectURL(newMs);
+              } catch (e) {
+                __browserTestReport(1241, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
+              }
+            })();
+            </script></body></html>""" redGreenGifBytesLiteral
+            let state = TestHelpers.createTestBrowserWithUrl 320 240 "https://example.test/mse-stale-source" html
+            let tab = TestHelpers.getActiveTab state
+            let reportPassed, reportText = waitForTestReport tab 1241 120
+            let stats = App.BrowserDomBridge.getMediaBridgeTestStats()
+            let statsPassed =
+                stats.Creates = 3
+                && stats.Attaches = 2
+                && stats.Appends = 1
+                && stats.AppendBytes = 147L
+                && stats.Ends = 1
+                && stats.Plays = 1
+                && stats.Pauses = 0
+                && stats.LastNodeHandle > 0
+                && stats.LastMseId > 0
+            reportPassed && statsPassed,
+                sprintf "%s stats=create:%d attach:%d append:%d bytes:%d end:%d play:%d pause:%d node:%d mse:%d"
+                    reportText
+                    stats.Creates
+                    stats.Attaches
+                    stats.Appends
+                    stats.AppendBytes
+                    stats.Ends
+                    stats.Plays
+                    stats.Pauses
+                    stats.LastNodeHandle
+                    stats.LastMseId
+
+        let removedPassed, removedText = runRemovedBufferCase()
+        let stalePassed, staleText = runStaleSourceCase()
+        removedPassed && stalePassed, sprintf "removed={%s} stale={%s}" removedText staleText
+    )
+
+let private testMediaSourceYoutubeLikeBridgeLifecycleOnly () =
+    test "MediaSource bridge keeps only the live YouTube-like stream active" (fun () ->
+        resetBrowserTestReports()
+        App.BrowserDomBridge.resetMediaBridgeTestStats()
+        VideoDecode.resetDebugStats()
+        try
+            VideoDecode.init ignore
+            Browser.RenderService.setVideoFramebuffers None
+            let html = sprintf """<html><head><style>
+            body { margin: 0; background: white; }
+            video { width: 240px; height: 240px; background: black; image-rendering: pixelated; display: block; }
+            </style></head><body><video id="v" muted playsinline></video><script>
+            (function() {
+              var step = 'start';
+              try {
+                var v = document.getElementById('v');
+                var bytes = new Uint8Array([%s]);
+                var log = [];
+                function has(s) { return log.join(',').indexOf(s) >= 0; }
+                function count(s) {
+                  var joined = log.join(',');
+                  var n = 0;
+                  var p = 0;
+                  while ((p = joined.indexOf(s, p)) >= 0) { n++; p += s.length; }
+                  return n;
+                }
+
+                var oldMs = new MediaSource();
+                oldMs.addEventListener('sourceopen', function() { log.push('old-open:' + oldMs.readyState); });
+                oldMs.addEventListener('sourceclose', function() { log.push('old-close:' + oldMs.readyState); });
+                step = 'old attach';
+                v.src = URL.createObjectURL(oldMs);
+                step = 'old buffer';
+                var oldBuffer = oldMs.addSourceBuffer('video/gif');
+                oldBuffer.addEventListener('updateend', function() { log.push('old-update:' + String(oldBuffer.updating) + ':' + oldMs.readyState); });
+
+                var newMs = new MediaSource();
+                newMs.addEventListener('sourceopen', function() {
+                  log.push('new-open:' + newMs.readyState);
+                  step = 'audio buffer';
+                  var audio = newMs.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');
+                  audio.addEventListener('updateend', function() { log.push('audio-update:' + String(audio.updating)); });
+                  audio.appendBuffer(new Uint8Array([7,8,9,10]));
+
+                  step = 'video buffer';
+                  var video = newMs.addSourceBuffer('video/gif');
+                  video.addEventListener('updateend', function() { log.push('video-update:' + String(video.updating) + ':' + newMs.readyState); });
+
+                  step = 'append stale';
+                  oldBuffer.appendBuffer(bytes.subarray(0, 8));
+                  step = 'append live head';
+                  video.appendBuffer(bytes.subarray(0, 73));
+                  step = 'append live tail';
+                  video.appendBuffer(bytes.subarray(73));
+                  step = 'end live';
+                  newMs.endOfStream();
+                  log.push('new-ended:' + newMs.readyState);
+
+                  step = 'play pause play';
+                  var p1 = v.play();
+                  if (p1 && typeof p1.then === 'function') p1.then(function() { log.push('play1'); });
+                  v.pause();
+                  var p2 = v.play();
+                  if (p2 && typeof p2.then === 'function') p2.then(function() { log.push('play2'); });
+
+                  setTimeout(function() {
+                    var ok =
+                      oldMs.readyState === 'closed' &&
+                      newMs.readyState === 'ended' &&
+                      newMs.sourceBuffers.length === 2 &&
+                      newMs.activeSourceBuffers.length === 2 &&
+                      v.src.indexOf('blob:') === 0 &&
+                      has('old-open:open') &&
+                      has('old-close:closed') &&
+                      has('old-update:false:closed') &&
+                      has('new-open:open') &&
+                      has('audio-update:false') &&
+                      count('video-update:false:open') === 2 &&
+                      has('new-ended:ended') &&
+                      has('play1') &&
+                      has('play2');
+                    __browserTestReport(1244, ok, log.join(',') + '|old=' + oldMs.readyState + '|new=' + newMs.readyState + '|src=' + v.src);
+                  }, 0);
+                });
+                step = 'new attach';
+                v.src = URL.createObjectURL(newMs);
+              } catch (e) {
+                __browserTestReport(1244, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
+              }
+            })();
+            </script></body></html>""" redGreenGifBytesLiteral
+            let state = TestHelpers.createTestBrowserWithUrl 320 320 "https://example.test/mse-youtube-like-bridge" html
+            let tab = TestHelpers.getActiveTab state
+            let reportPassed, reportText = waitForTestReport tab 1244 160
+            let mutable coloredPixels = 0
+            for _ in 1 .. 24 do
+                Browser.RenderService.setVideoFramebuffers (Browser.VideoService.getFramebuffers())
+                tab.ContentDirty <- true
+                let fb = TestHelpers.renderContentToFb state
+                let redPixels = countColor fb 0 0 260 260 (Color.rgba 255uy 0uy 0uy 255uy) 35
+                let greenPixels = countColor fb 0 0 260 260 (Color.rgba 0uy 255uy 0uy 255uy) 35
+                coloredPixels <- max coloredPixels (max redPixels greenPixels)
+                if coloredPixels < 1000 then System.Threading.Thread.Sleep(25)
+            let bridge = App.BrowserDomBridge.getMediaBridgeTestStats()
+            let decode = VideoDecode.getDebugStats()
+            let bridgePassed =
+                bridge.Creates = 2
+                && bridge.Attaches = 2
+                && bridge.Appends = 2
+                && bridge.AppendBytes = 147L
+                && bridge.Ends = 1
+                && bridge.Plays = 2
+                && bridge.Pauses = 1
+                && bridge.LastNodeHandle > 0
+                && bridge.LastMseId > 0
+            let decodePassed =
+                decode.OpenStreamAttempts >= 1
+                && decode.StreamMetadata >= 1
+                && decode.DecodeFrames >= 1
+                && decode.Errors = 0
+                && decode.LastWidth = 32
+                && decode.LastHeight = 32
+                && decode.LastNodeId > 0
+            reportPassed && bridgePassed && decodePassed && coloredPixels >= 1000,
+                sprintf "%s bridge=create:%d attach:%d append:%d bytes:%d end:%d play:%d pause:%d node:%d mse:%d decode=open:%d metadata:%d frames:%d errors:%d size:%dx%d node:%d coloredPixels:%d"
+                    reportText
+                    bridge.Creates
+                    bridge.Attaches
+                    bridge.Appends
+                    bridge.AppendBytes
+                    bridge.Ends
+                    bridge.Plays
+                    bridge.Pauses
+                    bridge.LastNodeHandle
+                    bridge.LastMseId
+                    decode.OpenStreamAttempts
+                    decode.StreamMetadata
+                    decode.DecodeFrames
+                    decode.Errors
+                    decode.LastWidth
+                    decode.LastHeight
+                    decode.LastNodeId
+                    coloredPixels
+        finally
+            Browser.RenderService.setVideoFramebuffers None
     )
 
 let private testWebAnimationsNativeSurfaceOnly () =
@@ -2292,6 +4133,21 @@ let private testWebAnimationsNativeSurfaceOnly () =
             objectFormComputed + ':' +
             objectFormTarget.style.transform;
           objectFormAnim.cancel();
+          var reverseTarget = document.createElement('div');
+          document.body.appendChild(reverseTarget);
+          var reverseAnim = reverseTarget.animate([
+            { opacity: '0.11' },
+            { opacity: '0.88' }
+          ], { duration: 10, fill: 'forwards' });
+          reverseAnim.reverse();
+          var reverseDuring = String(reverseAnim.playbackRate) + ':' +
+            String(reverseAnim.currentTime) + ':' +
+            reverseTarget.style.opacity;
+          reverseAnim.finish();
+          var reverseValue = reverseDuring + ':' +
+            String(reverseAnim.currentTime) + ':' +
+            reverseTarget.style.opacity + ':' +
+            reverseAnim.playState;
           step = 'value';
           var value = [
             String(!!document.documentElement.animate),
@@ -2341,9 +4197,10 @@ let private testWebAnimationsNativeSurfaceOnly () =
             keyframeCopyLen + ':' + keyframeSetLen + ':' + String(keyframeFirstOpacity) + ':' + spoofKeyframesLen,
             beforeCommitStyle + ':' + afterCommitStyle + ':' + afterCommitCancel,
             fillValue,
-            objectFormValue
+            objectFormValue,
+            reverseValue
           ].join('|');
-          var expected = 'true|none|true|true|true:true:true:true:true:true:true:true|true:number:true:function:true:function|function:true:44:function:true:true:true:true:true|1:true:1:true:0|1:true:1|paused:finished:2:0:0:1:1|true:true|true:true:true:0:0:1:true:1:true:1:true:0:0|true:true:true:1:true:1:1:true|0:0:1:1|none|0:33:0:33:33:7:999:bad|0:2:0:2|::0.75:translateY(4px):12:number:idle:true:true|::0.9:scale(1)::0.3|true:2:0.41:0.41:0.41:scale(0.8)';
+          var expected = 'true|none|true|true|true:true:true:true:true:true:true:true|true:number:true:function:true:function|function:true:44:function:true:true:true:true:true|1:true:1:true:0|1:true:1|paused:finished:2:0:0:1:1|true:true|true:true:true:0:0:1:true:1:true:1:true:0:0|true:true:true:1:true:1:1:true|0:0:1:1|none|0:33:0:33:33:7:999:bad|0:2:0:2|::0.75:translateY(4px):12:number:idle:true:true|::0.9:scale(1)::0.3|true:2:0.41:0.41:0.41:scale(0.8)|-1:10::0:0.11:finished';
           step = 'delayed animation';
           var delayed = target.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 5 });
           var delayedFinishSeen = 0;
@@ -2391,7 +4248,11 @@ let private testWebAnimationsNativeSurfaceOnly () =
               promiseAfterFinishSeen = promiseFinalSeen;
             }, 0);
           }, 0);
-          setTimeout(function() {
+          function reportDelayed(attempts) {
+            if (promiseAfterFinishSeen < 0 && attempts < 5) {
+              setTimeout(function() { reportDelayed(attempts + 1); }, 0);
+              return;
+            }
             var delayedValue = delayed.playState + ':' +
               target.getAnimations().length + ':' +
               timeline.getAnimations().indexOf(delayed) + ':' +
@@ -2416,7 +4277,8 @@ let private testWebAnimationsNativeSurfaceOnly () =
               1219,
               value === expected && delayedValue === delayedExpected,
               'expected ' + expected + ' and ' + delayedExpected + ', got ' + value + ' and ' + delayedValue);
-          }, 50);
+          }
+          setTimeout(function() { reportDelayed(0); }, 50);
         } catch (e) {
           __browserTestReport(1219, false, 'step=' + step + '; error=' + (e && e.name) + ':' + (e && e.message));
         }
@@ -2554,6 +4416,331 @@ let private testYoutubeCallbackVisualBatteryOnly () =
             sprintf "pixels=%A %s" counts reportText
     )
 
+let private testBigIntCompatibilitySurfaceOnly () =
+    test "Browser BigInt compatibility surface keeps YouTube int64 helpers alive" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        try {
+          var gr = BigInt(Number.MIN_SAFE_INTEGER);
+          var hr = BigInt(Number.MAX_SAFE_INTEGER);
+          var mask = Number(BigInt.asUintN(64, BigInt(4294967295)) & BigInt(255));
+          var shifted = String(BigInt(1) << BigInt(4) | BigInt(3));
+          var bounded = BigInt(0) >= gr && BigInt(0) <= hr;
+          var value =
+            typeof BigInt + ':' +
+            typeof BigInt.prototype + ':' +
+            typeof BigInt.asIntN + ':' +
+            typeof BigInt.asUintN + ':' +
+            String(BigInt(0)) + ':' +
+            Number(BigInt.asIntN(64, BigInt(-5))) + ':' +
+            mask + ':' +
+            shifted + ':' +
+            String(bounded);
+          var expected = 'function:object:function:function:0:-5:255:19:true';
+          __browserTestReport(1223, value === expected, 'expected ' + expected + ', got ' + value);
+        } catch (e) {
+          __browserTestReport(1223, false, (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/bigint-compat" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1223 80
+    )
+
+let private testOptionalMethodCallReceiverOnly () =
+    test "Browser optional method calls preserve receiver" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        try {
+          var mod = {
+            D: 'base',
+            getId: function() { 'use strict'; return this.D; }
+          };
+          var key = 'getId';
+          var missing = null;
+          var value =
+            mod?.getId() + ':' +
+            String(missing?.getId()) + ':' +
+            mod?.[key]() + ':' +
+            String(missing?.[key]()) + ':' +
+            mod.getId?.() + ':' +
+            String(mod.missing?.());
+          var expected = 'base:undefined:base:undefined:base:undefined';
+          __browserTestReport(1224, value === expected, 'expected ' + expected + ', got ' + value);
+        } catch (e) {
+          __browserTestReport(1224, false, (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/optional-call-receiver" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1224 80
+    )
+
+let private testSloppyPlainCallThisBindingOnly () =
+    test "Browser sloppy plain calls substitute global this" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        try {
+          function sloppy() { return this === window && this === globalThis; }
+          function strictUndefined() { 'use strict'; return this === undefined; }
+          function strictNull() { 'use strict'; return this === null; }
+          var value = [
+            sloppy(),
+            sloppy.call(null),
+            sloppy.call(undefined),
+            strictUndefined(),
+            strictNull.call(null)
+          ].join(':');
+          var expected = 'true:true:true:true:true';
+          __browserTestReport(1225, value === expected, 'expected ' + expected + ', got ' + value);
+        } catch (e) {
+          __browserTestReport(1225, false, (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/sloppy-this" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1225 80
+    )
+
+let private testSplitResultArrayPrototypeOnly () =
+    test "Browser String.split results retain Array.prototype mutators" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        try {
+          var aa = 'Int8 Uint8 Uint8Clamped Int16 Uint16 Int32 Uint32 Float32 Float64'.split(' ');
+          var firstPush = aa.push('BigInt64');
+          var secondPush = aa.push('BigUint64');
+          var value = [
+            Array.isArray(aa),
+            typeof aa.push,
+            firstPush,
+            secondPush,
+            aa.length,
+            aa[0],
+            aa[9],
+            aa[10],
+            aa.join('|')
+          ].join(':');
+          var expected = 'true:function:10:11:11:Int8:BigInt64:BigUint64:Int8|Uint8|Uint8Clamped|Int16|Uint16|Int32|Uint32|Float32|Float64|BigInt64|BigUint64';
+          __browserTestReport(1226, value === expected, 'expected ' + expected + ', got ' + value);
+        } catch (e) {
+          __browserTestReport(1226, false, (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/split-array-prototype" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1226 80
+    )
+
+let private testMapClassRegistrationSurfaceOnly () =
+    test "Browser Map-backed module registration stores derived class expressions" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        try {
+          var registry = new Map;
+          function register(name, ctor) {
+            registry.get(name);
+            registry.set(name, ctor);
+          }
+          var captured = 3;
+          class Base {
+            constructor(x) { this.base = x; }
+            show() { return 'base'; }
+          }
+          register('embed', class extends Base {
+            constructor(x) {
+              super(x);
+              this.local = captured;
+            }
+            create() {
+              return this.base + this.local;
+            }
+          });
+          var C = registry.get('embed');
+          var inst = new C(4);
+          var value = [
+            typeof C,
+            inst instanceof Base,
+            inst.create(),
+            registry.size,
+            registry.has('embed'),
+            typeof C.prototype.create
+          ].join(':');
+          var expected = 'function:true:7:1:true:function';
+          __browserTestReport(1227, value === expected, 'expected ' + expected + ', got ' + value);
+        } catch (e) {
+          __browserTestReport(1227, false, (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/map-class-registration" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1227 80
+    )
+
+let private testYoutubeModuleCleanupSurfaceOnly () =
+    test "Browser YouTube module cleanup deferred rest/spread/foreach shape" (fun () ->
+        resetBrowserTestReports()
+        let savedDefer = System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODIES")
+        let savedThreshold = System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODY_THRESHOLD")
+        try
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODIES", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODY_THRESHOLD", null)
+            let html = """<html><body><script>
+            (function() {
+              'use strict';
+              var reported = false;
+              function report(ok, msg) {
+                if (reported) return;
+                reported = true;
+                __browserTestReport(1228, ok, msg);
+              }
+              try {
+                var state = { D: Object.create(null), order: [] };
+                state.D.sy1 = true;
+                state.D.base = true;
+                state.D.video = true;
+                state.D.keep = true;
+                var eh = function(a, ...b) {
+                  if (typeof __forceMinorGC === 'function') __forceMinorGC();
+                  b.forEach(c => {
+                    delete a.D[c];
+                    a.order.push(c);
+                  });
+                };
+                var receiverCaller = {
+                  ee: function(a) {
+                    eh(this, a);
+                  }
+                };
+                var deps = ['sy1', 'base', 'skip'].filter(c => c !== 'skip');
+                var loader = {
+                  B: 0,
+                  J: [['sy1', 'base', 'loaded']],
+                  D: { sy1: true, base: true, loaded: true },
+                  order: [],
+                  errors: [],
+                  Y: { ob: true },
+                  o: {},
+                  v: {}
+                };
+                loader.Sa = function(x) {
+                  return {
+                    isLoaded: function() { return x === 'loaded'; },
+                    onError: function(e) { loader.errors.push(x + ':' + e); }
+                  };
+                };
+                var fakeLoad = function(y, b, v, opts) {
+                  opts.onError(500, 'fail');
+                };
+                var ah = function(a) {
+                  for (; a.B < Infinity && a.J.length > 0;) {
+                    let b = a.J.shift().filter(c => !a.Sa(c).isLoaded());
+                    if (b.length > 0) {
+                      a.B++;
+                      let c = () => {
+                        a.B--;
+                        c = () => {};
+                      };
+                      let d = 0, fh = [];
+                      let e = () => {
+                        if (Object.keys(a.o).length > 0 && !a.Y.ob) throw Error('W');
+                        fakeLoad(a.Y, b, a.v, { onError: (f, h) => {
+                          var k = fh[d++];
+                          k !== void 0 ? setTimeout(() => { e(); }, k) : (eh(a, ...b), c(), b.forEach(l => {
+                            l = a.Sa(l);
+                            if (!l.isLoaded()) l.onError('Wj');
+                          }));
+                        }});
+                      };
+                      e();
+                    }
+                  }
+                };
+                class Base {}
+                class Module {
+                  constructor(id) {
+                    this.id = id;
+                  }
+                  getId() {
+                    return this.id;
+                  }
+                  onLoad(fn) {
+                    fn();
+                    return null;
+                  }
+                }
+                class Sr extends Base {
+                  constructor() {
+                    super();
+                    this.v = new Map;
+                    this.D = Object.create(null);
+                    this.order = [];
+                    this.j = this.Sa('base');
+                  }
+                  Sa(a) {
+                    var b = this.v.get(a);
+                    b || (b = new Module(a), this.v.set(a, b));
+                    return b;
+                  }
+                  gh(a) {
+                    return !!this.D[a];
+                  }
+                  ee() {
+                    if (this.j) {
+                      var a = this.j.getId(), b = [];
+                      this.j.onLoad(() => null);
+                      this.j = null;
+                      (!this.gh(a) || a === 'synthetic_module_overhead') && this.v.delete(a);
+                      eh(this, a);
+                    }
+                  }
+                }
+                var manager = new Sr;
+                manager.D.base = true;
+                Promise.resolve().then(function() {
+                  eh(state, ...deps);
+                  receiverCaller.ee.call(state, 'video');
+                  ah(loader);
+                  manager.ee();
+                  return Promise.resolve();
+                }).then(function() {
+                  var value = [
+                    Array.isArray(deps),
+                    typeof deps.forEach,
+                    state.order.join('|'),
+                    String(state.D.sy1),
+                    String(state.D.base),
+                    String(state.D.video),
+                    String(state.D.keep),
+                    loader.order.join('|'),
+                    String(loader.D.sy1),
+                    String(loader.D.base),
+                    String(loader.D.loaded),
+                    loader.errors.join('|'),
+                    String(loader.B),
+                    manager.order.join('|'),
+                    String(manager.D.base),
+                    String(manager.v.has('base')),
+                    String(manager.j === null)
+                  ].join(':');
+                  var expected = 'true:function:sy1|base|video:undefined:undefined:undefined:true:sy1|base:undefined:undefined:true:sy1:Wj|base:Wj:0:base:undefined:true:true';
+                  report(value === expected, 'expected ' + expected + ', got ' + value);
+                }, function(e) {
+                  report(false, (e && e.name) + ':' + (e && e.message));
+                });
+              } catch (e) {
+                report(false, (e && e.name) + ':' + (e && e.message));
+              }
+            })();
+            </script></body></html>"""
+            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/youtube-module-cleanup" html
+            let tab = TestHelpers.getActiveTab state
+            waitForTestReport tab 1228 100
+        finally
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODIES", savedDefer)
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODY_THRESHOLD", savedThreshold)
+    )
+
 let private testYoutubeAsyncOrderingBatteryOnly () =
     test "YouTube async ordering and callback identity is deterministic" (fun () ->
         resetBrowserTestReports()
@@ -2607,6 +4794,697 @@ let private testYoutubeAsyncOrderingBatteryOnly () =
         let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/async-order" html
         let tab = TestHelpers.getActiveTab state
         waitForTestReport tab 1207 160
+    )
+
+let private testAsyncFunctionBodyAndAwaitSurfaceOnly () =
+    test "Async function bodies execute and resume after await" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        try {
+        window.__asyncFunctionBodyLog = [];
+        function push(label) { window.__asyncFunctionBodyLog.push(label); }
+        async function loadPlayerResponse(label) {
+          push('body-start:' + label);
+          var value = await Promise.resolve('resolved:' + label);
+          push('after-await:' + value);
+          return value + ':return';
+        }
+        var pending = loadPlayerResponse('yt');
+        push('after-call:' + (pending && typeof pending.then));
+        if (!pending || typeof pending.then !== 'function') {
+          __browserTestReport(1248, false, 'missing promise log=' + window.__asyncFunctionBodyLog.join('|'));
+        } else {
+          pending.then(function(value) {
+            push('then:' + value);
+            var actual = window.__asyncFunctionBodyLog.join('|');
+            var expected = 'body-start:yt|after-call:function|after-await:resolved:yt|then:resolved:yt:return';
+            __browserTestReport(1248, actual === expected, 'expected ' + expected + ', got ' + actual);
+          }, function(err) {
+            __browserTestReport(1248, false, 'rejected=' + (err && err.name) + ':' + (err && err.message) + ' log=' + window.__asyncFunctionBodyLog.join('|'));
+          });
+        }
+        setTimeout(function() {
+          var actual = window.__asyncFunctionBodyLog.join('|');
+          if (actual !== 'body-start:yt|after-call:function|after-await:resolved:yt|then:resolved:yt:return') {
+            __browserTestReport(1248, false, 'timeout log=' + actual);
+          }
+        }, 120);
+        } catch (e) {
+          __browserTestReport(1248, false, 'error=' + (e && e.name) + ':' + (e && e.message) + ' log=' + (window.__asyncFunctionBodyLog || []).join('|'));
+        }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/async-function-body" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1248 180
+    )
+
+let private testAsyncFunctionCapturedEnvAwaitTierUpOnly () =
+    test "Async await tier-up resumes with Linearity-layout captured env" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        try {
+        window.__asyncCaptureEnvLog = [];
+        function left(label) {
+          window.__asyncCaptureEnvLog.push('left:' + label);
+          return 'L' + label;
+        }
+        function right(label) {
+          window.__asyncCaptureEnvLog.push('right:' + label);
+          return 'R' + label;
+        }
+        async function useCaptured(label) {
+          left('start:' + label);
+          var value = await Promise.resolve(label + ':awaited');
+          right('after:' + value);
+          left('again:' + value);
+          return right('return:' + value);
+        }
+        var pending = useCaptured('yt');
+        window.__asyncCaptureEnvLog.push('after-call:' + (pending && typeof pending.then));
+        if (!pending || typeof pending.then !== 'function') {
+          __browserTestReport(1253, false, 'missing promise log=' + window.__asyncCaptureEnvLog.join('|'));
+        } else {
+          pending.then(function(value) {
+            window.__asyncCaptureEnvLog.push('then:' + value);
+            var actual = window.__asyncCaptureEnvLog.join('|');
+            var expected = 'left:start:yt|after-call:function|right:after:yt:awaited|left:again:yt:awaited|right:return:yt:awaited|then:Rreturn:yt:awaited';
+            __browserTestReport(1253, actual === expected, 'expected ' + expected + ', got ' + actual);
+          }, function(err) {
+            __browserTestReport(1253, false, 'rejected=' + (err && err.name) + ':' + (err && err.message) + ' log=' + window.__asyncCaptureEnvLog.join('|'));
+          });
+        }
+        setTimeout(function() {
+          var actual = window.__asyncCaptureEnvLog.join('|');
+          if (actual !== 'left:start:yt|after-call:function|right:after:yt:awaited|left:again:yt:awaited|right:return:yt:awaited|then:Rreturn:yt:awaited') {
+            __browserTestReport(1253, false, 'timeout log=' + actual);
+          }
+        }, 140);
+        } catch (e) {
+          __browserTestReport(1253, false, 'error=' + (e && e.name) + ':' + (e && e.message) + ' log=' + (window.__asyncCaptureEnvLog || []).join('|'));
+        }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/async-captured-env" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1253 220
+    )
+
+let private testAsyncFunctionPendingAwaitTierUpOnly () =
+    test "Async function fires startup side effects before pending await" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        try {
+        window.__asyncTierUpLog = [];
+        window.__asyncTierUpRequestStarted = false;
+        var resolveGate;
+        var gate = new Promise(function(resolve) { resolveGate = resolve; });
+        function push(label) { window.__asyncTierUpLog.push(label); }
+        async function startPlayerRequest() {
+          push('body-start');
+          window.__asyncTierUpRequestStarted = true;
+          var response = await gate;
+          push('after-await:' + response);
+          return 'done:' + response;
+        }
+        var pending = startPlayerRequest();
+        push('after-call:' + (pending && typeof pending.then) + ':' + window.__asyncTierUpRequestStarted);
+        if (!pending || typeof pending.then !== 'function') {
+          __browserTestReport(1249, false, 'missing promise log=' + window.__asyncTierUpLog.join('|'));
+        } else {
+          pending.then(function(value) {
+            push('then:' + value);
+            var actual = window.__asyncTierUpLog.join('|');
+            var expected = 'body-start|after-call:function:true|timer-before-resolve:true|after-await:net|then:done:net';
+            __browserTestReport(1249, actual === expected, 'expected ' + expected + ', got ' + actual);
+          }, function(err) {
+            __browserTestReport(1249, false, 'rejected=' + (err && err.name) + ':' + (err && err.message) + ' log=' + window.__asyncTierUpLog.join('|'));
+          });
+        }
+        setTimeout(function() {
+          push('timer-before-resolve:' + window.__asyncTierUpRequestStarted);
+          resolveGate('net');
+        }, 0);
+        setTimeout(function() {
+          var actual = window.__asyncTierUpLog.join('|');
+          if (actual !== 'body-start|after-call:function:true|timer-before-resolve:true|after-await:net|then:done:net') {
+            __browserTestReport(1249, false, 'timeout log=' + actual);
+          }
+        }, 160);
+        } catch (e) {
+          __browserTestReport(1249, false, 'error=' + (e && e.name) + ':' + (e && e.message) + ' log=' + (window.__asyncTierUpLog || []).join('|'));
+        }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/async-tier-up-pending" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1249 220
+    )
+
+let private testAsyncFunctionSecondAwaitAfterPendingTierUpOnly () =
+    test "Async function tier-up resumes a second resolved await after pending await" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        try {
+        window.__asyncSecondAwaitLog = [];
+        var resolveGate;
+        var gate = new Promise(function(resolve) { resolveGate = resolve; });
+        function push(label) { window.__asyncSecondAwaitLog.push(label); }
+        function debugCounters() {
+          return [
+            'hook=' + (typeof Promise.__setContinuationAny),
+            'setCont=' + (window.__promiseDebugSetContinuationAny || 0),
+            'setState=' + (typeof window.__promiseDebugSetContinuationState === 'number' ? window.__promiseDebugSetContinuationState : -1),
+            'setPending=' + (window.__promiseDebugSetContinuationPending || 0),
+            'setSettled=' + (window.__promiseDebugSetContinuationSettled || 0),
+            'osrState=' + (typeof window.__promiseDebugOsrCallState === 'number' ? window.__promiseDebugOsrCallState : -1),
+            'calleeState=' + (typeof window.__promiseDebugCalleeState === 'number' ? window.__promiseDebugCalleeState : -1)
+          ].join(',');
+        }
+        async function startPlayerRequest() {
+          push('body-start');
+          var response = await gate;
+          push('after-first:' + response);
+          var bodyPromise = Promise.resolve('body:' + response);
+          push('after-resolve:' + (bodyPromise && typeof bodyPromise.then));
+          var body = await bodyPromise;
+          push('after-second:' + body);
+          return 'done:' + body;
+        }
+        var pending = startPlayerRequest();
+        push('after-call:' + (pending && typeof pending.then));
+        if (!pending || typeof pending.then !== 'function') {
+          __browserTestReport(1254, false, 'missing promise log=' + window.__asyncSecondAwaitLog.join('|') + ' debug=' + debugCounters());
+        } else {
+          pending.then(function(value) {
+            push('then:' + value);
+            var actual = window.__asyncSecondAwaitLog.join('|');
+            var expected = 'body-start|after-call:function|timer-before-resolve|after-first:net|after-resolve:function|after-second:body:net|then:done:body:net';
+            __browserTestReport(1254, actual === expected, 'expected ' + expected + ', got ' + actual + ' debug=' + debugCounters());
+          }, function(err) {
+            __browserTestReport(1254, false, 'rejected=' + (err && err.name) + ':' + (err && err.message) + ' log=' + window.__asyncSecondAwaitLog.join('|') + ' debug=' + debugCounters());
+          });
+        }
+        setTimeout(function() {
+          push('timer-before-resolve');
+          resolveGate('net');
+        }, 0);
+        setTimeout(function() {
+          var actual = window.__asyncSecondAwaitLog.join('|');
+          if (actual !== 'body-start|after-call:function|timer-before-resolve|after-first:net|after-resolve:function|after-second:body:net|then:done:body:net') {
+            __browserTestReport(1254, false, 'timeout log=' + actual + ' debug=' + debugCounters());
+          }
+        }, 180);
+        } catch (e) {
+          __browserTestReport(1254, false, 'error=' + (e && e.name) + ':' + (e && e.message) + ' log=' + (window.__asyncSecondAwaitLog || []).join('|') + ' debug=' + debugCounters());
+        }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/async-tier-up-second-await" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1254 240
+    )
+
+let private testAsyncFunctionSecondPendingAwaitAfterTierUp () =
+    test "Async function tier-up resumes a second pending await after pending await" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        try {
+        window.__asyncSecondPendingLog = [];
+        var resolveFirst;
+        var first = new Promise(function(resolve) { resolveFirst = resolve; });
+        var resolveSecond;
+        var second = new Promise(function(resolve) { resolveSecond = resolve; });
+        function push(label) { window.__asyncSecondPendingLog.push(label); }
+        async function startPlayerRequest() {
+          push('body-start');
+          var response = await first;
+          push('after-first:' + response);
+          push('before-second');
+          var body = await second;
+          push('after-second:' + body);
+          return 'done:' + body;
+        }
+        var pending = startPlayerRequest();
+        push('after-call:' + (pending && typeof pending.then));
+        pending.then(function(value) {
+          push('then:' + value);
+          var actual = window.__asyncSecondPendingLog.join('|');
+          var expected = 'body-start|after-call:function|timer-first|after-first:one|before-second|timer-second|after-second:two|then:done:two';
+          __browserTestReport(1255, actual === expected, 'expected ' + expected + ', got ' + actual);
+        }, function(err) {
+          __browserTestReport(1255, false, 'rejected=' + (err && err.name) + ':' + (err && err.message) + ' log=' + window.__asyncSecondPendingLog.join('|'));
+        });
+        setTimeout(function() {
+          push('timer-first');
+          resolveFirst('one');
+        }, 0);
+        setTimeout(function() {
+          push('timer-second');
+          resolveSecond('two');
+        }, 20);
+        setTimeout(function() {
+          var actual = window.__asyncSecondPendingLog.join('|');
+          if (actual !== 'body-start|after-call:function|timer-first|after-first:one|before-second|timer-second|after-second:two|then:done:two') {
+            __browserTestReport(1255, false, 'timeout log=' + actual);
+          }
+        }, 240);
+        } catch (e) {
+          __browserTestReport(1255, false, 'threw=' + e.name + ':' + e.message + ' log=' + (window.__asyncSecondPendingLog || []).join('|'));
+        }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/async-tier-up-second-pending-await" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1255 320
+    )
+
+let private testAsyncFunctionReturnPromiseTierUpOnly () =
+    test "Async function return values resolve through returned promise" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        try {
+        window.__asyncReturnLog = [];
+        function push(label) { window.__asyncReturnLog.push(label); }
+        async function immediate(value) {
+          push('body:' + value);
+          return value + ':ok';
+        }
+        var p = immediate('yt');
+        push('after-call:' + (p && typeof p.then));
+        if (!p || typeof p.then !== 'function') {
+          __browserTestReport(1250, false, 'missing promise log=' + window.__asyncReturnLog.join('|'));
+        } else {
+          p.then(function(value) {
+            push('then:' + value);
+            var actual = window.__asyncReturnLog.join('|');
+            var expected = 'body:yt|after-call:function|then:yt:ok';
+            __browserTestReport(1250, actual === expected, 'expected ' + expected + ', got ' + actual);
+          }, function(err) {
+            __browserTestReport(1250, false, 'rejected=' + (err && err.name) + ':' + (err && err.message) + ' log=' + window.__asyncReturnLog.join('|'));
+          });
+        }
+        setTimeout(function() {
+          var actual = window.__asyncReturnLog.join('|');
+          if (actual !== 'body:yt|after-call:function|then:yt:ok') {
+            __browserTestReport(1250, false, 'timeout log=' + actual);
+          }
+        }, 120);
+        } catch (e) {
+          __browserTestReport(1250, false, 'error=' + (e && e.name) + ':' + (e && e.message) + ' log=' + (window.__asyncReturnLog || []).join('|'));
+        }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/async-return-promise" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1250 180
+    )
+
+let private testAsyncFunctionRejectedAwaitTierUpOnly () =
+    test "Async function tier-up resumes rejected pending awaits through catch/finally" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        try {
+        window.__asyncRejectedSeen = [];
+        function push(x) { window.__asyncRejectedSeen.push(x); }
+        var rejectCatch, rejectFinally, rejectOuter;
+        var pCatch = new Promise(function(resolve, reject) { rejectCatch = reject; });
+        var pFinally = new Promise(function(resolve, reject) { rejectFinally = reject; });
+        var pOuter = new Promise(function(resolve, reject) { rejectOuter = reject; });
+        async function catches(p) {
+          try {
+            return 1 + await p;
+          } catch (e) {
+            return e + 2;
+          }
+        }
+        async function finallyThenCatch(p) {
+          try {
+            return await p;
+          } finally {
+            push('finally');
+          }
+        }
+        async function rejectsOuter(p) {
+          return await p;
+        }
+        catches(pCatch).then(function(v) { push('catch:' + v); }, function(e) { push('catch-reject:' + e); });
+        finallyThenCatch(pFinally).then(function(v) { push('finally-value:' + v); }, function(e) { push('finally-reject:' + e); });
+        rejectsOuter(pOuter).then(function(v) { push('outer-value:' + v); }, function(e) { push('outer-reject:' + e); });
+        setTimeout(function() {
+          rejectCatch(7);
+          rejectFinally(11);
+          rejectOuter(13);
+        }, 0);
+        setTimeout(function() {
+          var actual = window.__asyncRejectedSeen.join('|');
+          var expected = 'finally|catch:9|finally-reject:11|outer-reject:13';
+          var debug = [
+            'osrCallState=' + (window.__promiseDebugOsrCallState || 0),
+            'osrCallValue=' + (window.__promiseDebugOsrCallValue || 0),
+            'calleeState=' + (window.__promiseDebugCalleeState || 0),
+            'calleeValue=' + (window.__promiseDebugCalleeValue || 0),
+            'rejectedOsrAwaitedState=' + (window.__promiseDebugRejectedOsrAwaitedState || 0),
+            'rejectedOsrAwaitedValue=' + (window.__promiseDebugRejectedOsrAwaitedValue || 0),
+            'rejectedOsrReturnState=' + (window.__promiseDebugRejectedOsrReturnState || 0),
+            'rejectedOsrReturnValue=' + (window.__promiseDebugRejectedOsrReturnValue || 0)
+          ].join(',');
+          __browserTestReport(1256, actual === expected, 'expected ' + expected + ', got ' + actual + ', debug ' + debug);
+        }, 180);
+        } catch (e) {
+          __browserTestReport(1256, false, 'error=' + (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/async-rejected-await-osr" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1256 260
+    )
+
+let private testAsyncFunctionComplexAwaitTierUpOnly () =
+    test "Async function tier-up resumes nested expressions, loops, catch, and finally" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        try {
+        window.__asyncComplexSeen = {};
+        var names = ['nested','loop','catch','finally','shape','array','numericShape','optionalCall','multiSlots','localSlot'];
+        function reportIfDone() {
+          for (var i = 0; i < names.length; i = i + 1) {
+            if (!(names[i] in window.__asyncComplexSeen)) return;
+          }
+          var actual = names.map(function(name) { return name + ':' + window.__asyncComplexSeen[name]; }).join('|');
+          var expected = 'nested:16|loop:16|catch:9|finally:99|shape:21|array:6|numericShape:8|optionalCall:sent:ok|multiSlots:1:2:ok:2|localSlot:old,mid,new';
+          __browserTestReport(1251, actual === expected, 'expected ' + expected + ', got ' + actual + ', numericShape=' + (window.__asyncNumericShapeDebug || 0));
+        }
+        function done(name, value) {
+          window.__asyncComplexSeen[name] = String(value);
+          reportIfDone();
+        }
+        function fail(name, err) {
+          window.__asyncComplexSeen[name] = 'rejected:' + (err && err.name) + ':' + (err && err.message || err);
+          reportIfDone();
+        }
+        function add3(a, b, c) { return a + b + c; }
+        function C(a, b) { this.v = a + b; }
+        var r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, rej4;
+        var p1 = new Promise(function(resolve) { r1 = resolve; });
+        var p2 = new Promise(function(resolve) { r2 = resolve; });
+        var p3 = new Promise(function(resolve) { r3 = resolve; });
+        var p4 = new Promise(function(resolve, reject) { rej4 = reject; });
+        var p5 = new Promise(function(resolve) { r5 = resolve; });
+        var p6 = new Promise(function(resolve) { r6 = resolve; });
+        var p7 = new Promise(function(resolve) { r7 = resolve; });
+        var p8 = new Promise(function(resolve) { r8 = resolve; });
+        var p9 = new Promise(function(resolve) { r9 = resolve; });
+        var p10 = new Promise(function(resolve) { r10 = resolve; });
+        async function nested(a, b) {
+          var x = 1;
+          var y = add3(x, await a, 3);
+          var z = (new C(2, await b)).v;
+          return y + z;
+        }
+        async function loop(p) {
+          var sum = 1;
+          for (var i = 0; i < 3; i = i + 1) {
+            var y = await p;
+            sum = sum + y;
+          }
+          return sum;
+        }
+        async function catches(p) {
+          try {
+            return 1 + await p;
+          } catch (e) {
+            return e + 2;
+          }
+        }
+        async function finallyOverride(p) {
+          try {
+            return await p;
+          } finally {
+            return 99;
+          }
+        }
+        async function shape(a, b, c) {
+          var obj = { base: 1, k: 7, m: function(x, y) { return this.base + x + y; } };
+          return obj.m(2, await a) + obj[await b] + ({ [await c]: 5 }).x;
+        }
+        async function arrayValue(p) {
+          return [1, await p, 3][1];
+        }
+        async function numericShape(p) {
+          var obj = {};
+          var isArr = Array.isArray(obj);
+          var objTag = Object.prototype.toString.call(obj);
+          var setResult = (obj[4] = 8);
+          var beforeDirect = obj[4];
+          var beforeHas = (4 in obj);
+          var beforeKeys = Object.keys(obj).join(',');
+          var key = await p;
+          var direct = obj[4];
+          var dyn = obj[key];
+          window.__asyncNumericShapeDebug =
+            'isArr:' + isArr +
+            '|tag:' + objTag +
+            '|set:' + setResult +
+            '|before:' + beforeDirect +
+            '|beforeHas:' + beforeHas +
+            '|beforeKeys:' + beforeKeys +
+            '|key:' + key +
+            '|direct:' + direct +
+            '|dyn:' + dyn +
+            '|has4:' + (4 in obj) +
+            '|hasKey:' + (key in obj) +
+            '|keys:' + Object.keys(obj).join(',');
+          return dyn;
+        }
+        async function optionalCallAwait(p) {
+          class Sender {
+            async send(cb) {
+              var f = { text: async function() { return await p; } };
+              var seen = '';
+              cb?.(await f.text());
+              return 'sent';
+            }
+          }
+          var got = '';
+          var result = await (new Sender()).send(function(v) { got = v; });
+          return result + ':' + got;
+        }
+        async function multiSlots(p) {
+          var n = 0;
+          function next() { n = n + 1; return n; }
+          function cb(a, b, c) { return '' + a + ':' + b + ':' + c + ':' + n; }
+          return cb(next(), next(), await p);
+        }
+        async function localSlot(p) {
+          var x = 'old';
+          window.__asyncSetLocalSlot = function(v) { x = v; };
+          function cb(a, b, c) { return a + ',' + b + ',' + c; }
+          return cb(x, await p, x);
+        }
+        nested(p1, p2).then(function(v) { done('nested', v); }, function(e) { fail('nested', e); });
+        loop(p3).then(function(v) { done('loop', v); }, function(e) { fail('loop', e); });
+        catches(p4).then(function(v) { done('catch', v); }, function(e) { fail('catch', e); });
+        finallyOverride(p5).then(function(v) { done('finally', v); }, function(e) { fail('finally', e); });
+        shape(p1, p7, p6).then(function(v) { done('shape', v); }, function(e) { fail('shape', e); });
+        arrayValue(p1).then(function(v) { done('array', v); }, function(e) { fail('array', e); });
+        numericShape(p2).then(function(v) { done('numericShape', v); }, function(e) { fail('numericShape', e); });
+        optionalCallAwait(p8).then(function(v) { done('optionalCall', v); }, function(e) { fail('optionalCall', e); });
+        multiSlots(p9).then(function(v) { done('multiSlots', v); }, function(e) { fail('multiSlots', e); });
+        localSlot(p10).then(function(v) { done('localSlot', v); }, function(e) { fail('localSlot', e); });
+        setTimeout(function() {
+          r1(6);
+          r2(4);
+          r3(5);
+          rej4(7);
+          r5(42);
+          r6('x');
+          r7('k');
+          r8('ok');
+          r9('ok');
+          window.__asyncSetLocalSlot('new');
+          r10('mid');
+        }, 0);
+        setTimeout(function() {
+          var actual = names.map(function(name) { return name + ':' + (window.__asyncComplexSeen[name] || 'missing'); }).join('|');
+          var expected = 'nested:16|loop:16|catch:9|finally:99|shape:21|array:6|numericShape:8|optionalCall:sent:ok|multiSlots:1:2:ok:2|localSlot:old,mid,new';
+          var debug = [
+            'settleRejected=' + (window.__promiseDebugSettleRejected || 0),
+            'drainRejected=' + (window.__promiseDebugDrainRejected || 0),
+            'drainRejectedLen=' + (window.__promiseDebugDrainRejectedLen || 0),
+            'queuedRejected=' + (window.__promiseDebugQueuedRejected || 0),
+            'queuedRejectedOsr=' + (window.__promiseDebugQueuedRejectedOsr || 0),
+            'runRejectedOsr=' + (window.__promiseDebugRunRejectedOsr || 0),
+            'osrCallState=' + (window.__promiseDebugOsrCallState || 0),
+            'osrCallValue=' + (window.__promiseDebugOsrCallValue || 0),
+            'rejectedOsrException=' + (window.__promiseDebugRejectedOsrException || 0),
+            'rejectedOsrAwaitedState=' + (window.__promiseDebugRejectedOsrAwaitedState || 0),
+            'rejectedOsrAwaitedValue=' + (window.__promiseDebugRejectedOsrAwaitedValue || 0),
+            'rejectedOsrReturnState=' + (window.__promiseDebugRejectedOsrReturnState || 0),
+            'rejectedOsrReturnValue=' + (window.__promiseDebugRejectedOsrReturnValue || 0),
+            'settleResolved9=' + (window.__promiseDebugSettleResolved9 || 0),
+            'queuedResolved9=' + (window.__promiseDebugQueuedResolved9 || 0),
+            'runResolved9=' + (window.__promiseDebugRunResolved9 || 0),
+            'numericShape=' + (window.__asyncNumericShapeDebug || 0)
+          ].join(',');
+          if (actual !== expected) {
+            __browserTestReport(1251, false, 'timeout expected ' + expected + ', got ' + actual + ', debug ' + debug);
+          }
+        }, 260);
+        } catch (e) {
+          __browserTestReport(1251, false, 'error=' + (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/async-tier-up-complex" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1251 340
+    )
+
+let private testAsyncFunctionConditionalOptionalAwaitTierUpOnly () =
+    test "Async function tier-up resumes await inside conditional optional-call branch" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        try {
+        var resolveGate;
+        var gate = new Promise(function(resolve) { resolveGate = resolve; });
+        async function optionalBranch(p) {
+          var got = '';
+          function cb(v) { got = v; }
+          cb?.(await p);
+          return 'sent:' + got;
+        }
+        optionalBranch(gate).then(function(actual) {
+          var expected = 'sent:ok';
+          __browserTestReport(1258, actual === expected, 'expected ' + expected + ', got ' + actual);
+        }, function(err) {
+          __browserTestReport(1258, false, 'rejected=' + (err && err.name) + ':' + (err && err.message || err));
+        });
+        setTimeout(function() { resolveGate('ok'); }, 0);
+        setTimeout(function() {
+          __browserTestReport(1258, false, 'timeout waiting for optional branch');
+        }, 220);
+        } catch (e) {
+          __browserTestReport(1258, false, 'error=' + (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/async-tier-up-optional-branch" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1258 300
+    )
+
+let private testAsyncFunctionMutableCaptureAfterSuspendTierUpOnly () =
+    test "Async function tier-up reloads boxed locals mutated while suspended" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        try {
+        var resolveGate;
+        var gate = new Promise(function(resolve) { resolveGate = resolve; });
+        async function mutableSlot(p) {
+          var x = 'old';
+          window.__setAsyncMutableSlot = function(v) { x = v; };
+          function join(a, b, c) { return a + ',' + b + ',' + c; }
+          return join(x, await p, x);
+        }
+        mutableSlot(gate).then(function(actual) {
+          var expected = 'old,mid,new';
+          __browserTestReport(1259, actual === expected, 'expected ' + expected + ', got ' + actual);
+        }, function(err) {
+          __browserTestReport(1259, false, 'rejected=' + (err && err.name) + ':' + (err && err.message || err));
+        });
+        setTimeout(function() {
+          window.__setAsyncMutableSlot('new');
+          resolveGate('mid');
+        }, 0);
+        setTimeout(function() {
+          __browserTestReport(1259, false, 'timeout waiting for mutable capture');
+        }, 220);
+        } catch (e) {
+          __browserTestReport(1259, false, 'error=' + (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/async-tier-up-mutable-capture" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1259 300
+    )
+
+let private testAsyncFunctionLabeledControlTierUpOnly () =
+    test "Async function tier-up compiles labeled break and continue in await bodies" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        try {
+        var resolveGate;
+        var gate = new Promise(function(resolve) { resolveGate = resolve; });
+        async function labeled(p) {
+          var out = [];
+          blockLabel: {
+            out.push('block-before');
+            break blockLabel;
+            out.push('block-after');
+          }
+          var i = 0;
+          outer: while (i < 4) {
+            var j = 0;
+            inner: while (j < 3) {
+              if (i === 2) {
+                out.push('break:' + i + ':' + j);
+                break outer;
+              }
+              if (j === 1) {
+                out.push('continue:' + i + ':' + j);
+                i = i + 1;
+                continue outer;
+              }
+              out.push('hit:' + i + ':' + j);
+              j = j + 1;
+            }
+            out.push('after-inner:' + i);
+            i = i + 1;
+          }
+          await p;
+          out.push('done:' + i);
+          return out.join('|');
+        }
+        labeled(gate).then(function(actual) {
+          var expected = 'block-before|hit:0:0|continue:0:1|hit:1:0|continue:1:1|break:2:0|done:2';
+          __browserTestReport(1252, actual === expected, 'expected ' + expected + ', got ' + actual);
+        }, function(err) {
+          __browserTestReport(1252, false, 'rejected=' + (err && err.name) + ':' + (err && err.message || err));
+        });
+        setTimeout(function() { resolveGate('go'); }, 0);
+        setTimeout(function() {
+          __browserTestReport(1252, false, 'timeout waiting for labeled control');
+        }, 220);
+        } catch (e) {
+          __browserTestReport(1252, false, 'error=' + (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/async-labeled-control" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1252 300
+    )
+
+let private testJsIrCanonicalAwaitSitesOnly () =
+    test "JSIR assigns canonical await sites independent of expression context" (fun () ->
+        let source = """
+        async function canonical(a, b, c, d) {
+          var obj = { k: 3, m: function(x, y) { return x + y; } };
+          return obj.m(await a, obj[await b]) + ({ [await c]: 5 }).x + [1, await d][1];
+        }
+        """
+        let ast = Js.Lang.Parser.parse source
+        let jsir = Js.Compile.JsAstToJsIR.compileProgram ast
+        let sitesByFunction = Js.Compile.JsIRFrameState.collectAwaitSites jsir
+        match Map.tryFind "canonical" sitesByFunction with
+        | Some sites ->
+            let siteIds = sites |> List.map (fun site -> site.SiteId)
+            let ordinals = sites |> List.map (fun site -> site.Ordinal)
+            let uniqueIds = siteIds |> Set.ofList
+            let allHaveResume =
+                sites
+                |> List.forall (fun site ->
+                    match site.Safepoint.ResumeValue with
+                    | Js.IR.FrameState.FrameEval _ -> true
+                    | _ -> false)
+            if sites.Length = 4 && uniqueIds.Count = 4 && ordinals = [0; 1; 2; 3] && allHaveResume then
+                true, "canonical await-site table assigned"
+            else
+                false, sprintf "expected 4 ordered canonical sites, got count=%d ids=%A ordinals=%A" sites.Length siteIds ordinals
+        | None ->
+            false, "missing canonical await sites for function"
     )
 
 let private testPromiseUnhandledRejectionSurfaceOnly () =
@@ -2754,6 +5632,258 @@ let private testModuleLoaderCompletionQueueSurfaceOnly () =
         waitForTestReport tab 1212 80
     )
 
+let private testModuleReadySameScriptLateThenSurfaceOnly () =
+    test "Same parser script module-ready late then publishes before next script" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        try {
+          (function(root) {
+            function Callback(fn, scope) {
+              this.fn = fn;
+              this.scope = scope;
+            }
+            Callback.prototype.execute = function(arg) {
+              if (this.fn) this.fn.call(this.scope || null, arg);
+              this.fn = null;
+              this.scope = null;
+            };
+            function flush(list, arg) {
+              for (var i = 0; i < list.length; i = i + 1) list[i].execute(arg);
+              list.length = 0;
+            }
+            function Deferred() {
+              var self = this;
+              this.promise = new Promise(function(resolve, reject) {
+                self.resolve = resolve;
+                self.reject = reject;
+              });
+            }
+            function Module(id) {
+              this.id = id;
+              this.callbacks = [];
+            }
+            Module.prototype.getId = function() { return this.id; };
+            Module.prototype.onLoad = function(state) { flush(this.callbacks, state); };
+            function addCompletion(module, fn) { module.callbacks.push(new Callback(fn)); }
+            function Loader() { this.j = new Module('{base}'); }
+            Loader.prototype.Ih = function() {
+              if (this.j && this.j.getId() === '{base}') this.ee();
+            };
+            Loader.prototype.ee = function() {
+              if (this.j) {
+                var module = this.j;
+                module.onLoad({ phase: 'base' });
+                this.j = null;
+              }
+            };
+            Loader.prototype.Lm = function(fn) {
+              if (this.j) addCompletion(this.j, fn);
+              else fn({ phase: 'late' });
+            };
+
+            var ready = new Deferred();
+            var loader = new Loader();
+            root.__sameScriptReadyLog = [];
+            root.__sameScriptReady = ready.promise;
+            loader.Lm(function(state) {
+              root.__sameScriptReadyLog.push('lm:' + state.phase);
+              ready.resolve('resolved:' + state.phase);
+              root.__sameScriptReadyLog.push('resolved');
+            });
+            loader.Ih();
+            root.__sameScriptAfterResolve = 'after:' + root.__sameScriptReadyLog.join(',');
+            root.__sameScriptReady.then((value) => {
+              root.__sameScriptReadyLog.push('then:' + value + ':' + document.readyState);
+              root.writeEmbedShim = function() { return value + ':' + root.__sameScriptReadyLog.join(','); };
+              var marker = document.createElement('div');
+              marker.id = 'same-script-ready-marker';
+              marker.textContent = root.writeEmbedShim();
+              document.body.appendChild(marker);
+            }, function(e) {
+              root.__sameScriptReadyError = (e && e.name) + ':' + (e && e.message);
+            });
+          })(window);
+        } catch (e) {
+          window.__sameScriptSetupError = (e && e.name) + ':' + (e && e.message);
+        }
+        </script><script>
+        try {
+          var marker = document.getElementById('same-script-ready-marker');
+          var value = [
+            window.__sameScriptAfterResolve,
+            typeof window.writeEmbedShim,
+            window.writeEmbedShim ? window.writeEmbedShim() : 'missing',
+            String(!!marker),
+            marker ? marker.textContent : 'missing',
+            window.__sameScriptSetupError || 'none',
+            window.__sameScriptReadyError || 'none'
+          ].join('|');
+          var expected = 'after:lm:base,resolved|function|resolved:base:lm:base,resolved,then:resolved:base:loading|true|resolved:base:lm:base,resolved,then:resolved:base:loading|none|none';
+          __browserTestReport(1214, value === expected, 'expected ' + expected + ', got ' + value);
+        } catch (e) {
+          __browserTestReport(1214, false, 'assert error=' + (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/same-script-module-ready" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1214 80
+    )
+
+let private testModuleManagerInitializeDeferredBodySurfaceOnly () =
+    test "Deferred BaselineV4 module manager initialize resolves readiness" (fun () ->
+        resetBrowserTestReports()
+        let savedDefer = System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODIES")
+        let savedThreshold = System.Environment.GetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODY_THRESHOLD")
+        try
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODIES", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODY_THRESHOLD", null)
+            let graph =
+                [ for i in 0 .. 420 -> sprintf "sy%d:%x" i i ]
+                |> String.concat "/"
+                |> fun value -> "root/" + value + "/base:e"
+            let modules =
+                [ for i in 0 .. 220 -> sprintf "'sy%d'" i ]
+                |> fun values -> values @ [ "'base'" ]
+                |> String.concat ","
+            let expectedGraph = sprintf "%d:%d" graph.Length 222
+            let html = sprintf """<html><body><script>
+            try {
+              window.__moduleInitLog = [];
+              (function(_) {
+                var Md;
+                _.Pd = function(a) {
+                  _.Ld = a;
+                  if (Md) for (var i = 0; i < Md.length; i = i + 1) Md[i](a);
+                  Md = void 0;
+                };
+                _.Sd = function() {
+                  if (_.Ld) _.Ld.ee();
+                };
+                function Callback(fn, scope) {
+                  this.fn = fn;
+                  this.scope = scope;
+                }
+                Callback.prototype.execute = function(arg) {
+                  if (this.fn) this.fn.call(this.scope || null, arg);
+                  this.fn = null;
+                  this.scope = null;
+                };
+                function flush(list, arg) {
+                  for (var i = 0; i < list.length; i = i + 1) list[i].execute(arg);
+                  list.length = 0;
+                }
+                function Module(deps, id) {
+                  this.deps = deps;
+                  this.D = id;
+                  this.v = [];
+                  this.lj = null;
+                }
+                Module.prototype.getId = function() { return this.D; };
+                Module.prototype.isLoaded = function() { return !!this.lj; };
+                Module.prototype.ee = function() { this.lj = {}; };
+                Module.prototype.onLoad = function(factory) {
+                  var state = factory();
+                  this.ee();
+                  flush(this.v, state);
+                  return null;
+                };
+                function ae(module, fn) {
+                  if (module.isLoaded()) fn(null);
+                  else module.v.push(new Callback(fn));
+                }
+                function Sr() {
+                  this.v = new Map;
+                  this.j = this.Sa('{base}');
+                }
+                Sr.prototype.Ih = function() {
+                  if (this.j && this.j.getId() === '{base}') this.ee();
+                };
+                Sr.prototype.Sa = function(id) {
+                  var module = this.v.get(id);
+                  if (!module) {
+                    module = new Module([], id);
+                    this.v.set(id, module);
+                  }
+                  return module;
+                };
+                Sr.prototype.ee = function() {
+                  if (this.j) {
+                    this.j.onLoad(() => null);
+                    this.j = null;
+                  }
+                };
+                Sr.prototype.Lm = function(fn) {
+                  if (!this.j) {
+                    var module = new Module([], 'synthetic_module_overhead');
+                    this.v.set('synthetic_module_overhead', module);
+                    this.j = module;
+                  }
+                  ae(this.j, fn);
+                };
+                _.Vr = class {
+                  constructor() {
+                    this.promise = new Promise((resolve, reject) => {
+                      this.resolve = resolve;
+                      this.reject = reject;
+                    });
+                  }
+                };
+                var Ts;
+                Ts = new _.Vr;
+                _.Us = Ts.promise;
+                (function(done) {
+                  window.__moduleInitLog.push('mm_is');
+                  var loader = new Sr;
+                  _.Pd(loader);
+                  loader.Lm(() => {
+                    window.__moduleInitLog.push('mm_ie');
+                    done?.();
+                  });
+                })(() => {
+                  window.__moduleInitLog.push('resolve');
+                  Ts.resolve();
+                });
+                _._ModuleManager_initialize = function(graph, modules) {
+                  if (!_.Ld) throw new Error('missing loader');
+                  window.__moduleInitGraph = graph.length + ':' + modules.length;
+                  _.Ld.Ih(graph, modules);
+                };
+                _._ModuleManager_initialize('%s', [%s]);
+                _.Us.then(() => {
+                  window.__moduleInitLog.push('then');
+                  window.writeEmbedDeferredProbe = function() {
+                    return window.__moduleInitLog.join(',');
+                  };
+                });
+                _.Sd();
+              })(window.__moduleInitNamespace = {});
+            } catch (e) {
+              window.__moduleInitError = (e && e.name) + ':' + (e && e.message);
+            }
+            </script><script>
+            try {
+              var value = [
+                typeof window.writeEmbedDeferredProbe,
+                window.writeEmbedDeferredProbe ? window.writeEmbedDeferredProbe() : window.__moduleInitLog.join(','),
+                window.__moduleInitGraph || 'missing',
+                window.__moduleInitError || 'none',
+                typeof window.__moduleInitNamespace._ModuleManager_initialize,
+                typeof window.__moduleInitNamespace.Us
+              ].join('|');
+              var expected = 'function|mm_is,mm_ie,resolve,then|%s|none|function|object';
+              __browserTestReport(1215, value === expected, 'expected ' + expected + ', got ' + value);
+            } catch (e) {
+              __browserTestReport(1215, false, 'assert error=' + (e && e.name) + ':' + (e && e.message));
+            }
+            </script></body></html>""" graph modules expectedGraph
+            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/deferred-module-manager" html
+            let tab = TestHelpers.getActiveTab state
+            waitForTestReport tab 1215 100
+        finally
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODIES", savedDefer)
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODY_THRESHOLD", savedThreshold)
+    )
+
 let private testPageLifecycleEventsSurfaceOnly () =
     test "DOM bridge dispatches page lifecycle readiness events" (fun () ->
         resetBrowserTestReports()
@@ -2847,17 +5977,164 @@ let private testResponseConsumptionAndCloneSurface () =
         waitForTestReport tab 1101 50
     )
 
+let private testReadableStreamResponseBodySurfaceOnly () =
+    test "DOM bridge ReadableStream and Response.body work" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        try {
+        var step = 'start';
+        var surface = '', constructedValues = '', constructedLock = '', responseValues = '', cloneValues = '', cancelValue = '';
+        var left = 4;
+        function fail(label) {
+          return function(e) {
+            __browserTestReport(1110, false, 'step=' + step + ' label=' + label + ' error=' + (e && e.name) + ':' + (e && e.message));
+          };
+        }
+        function finishOne() {
+          left = left - 1;
+          if (left > 0) return;
+          var passed = surface === 'function|function|function|true' &&
+            constructedValues === 'false:alpha|false:beta|true:undefined' &&
+            constructedLock === 'true:false' &&
+            responseValues === 'function:false:false:true:11:true:true:undefined:function' &&
+            cloneValues === 'false:true:10:false:true' &&
+            cancelValue === 'true:false';
+          __browserTestReport(1110, passed, 'surface=' + surface + ' constructed=' + constructedValues + ' lock=' + constructedLock + ' response=' + responseValues + ' clone=' + cloneValues + ' cancel=' + cancelValue);
+        }
+        step = 'surface';
+        var probeResponse = new Response('probe');
+        surface = [typeof ReadableStream, typeof ReadableStreamDefaultReader, typeof Response, '' + ('body' in probeResponse)].join('|');
+        step = 'constructed-stream';
+        var stream = new ReadableStream({
+          start: function(controller) {
+            controller.enqueue('alpha');
+            controller.enqueue('beta');
+            controller.close();
+          }
+        });
+        var reader = stream.getReader();
+        constructedLock = '' + stream.locked;
+        reader.read().then(function(first) {
+          constructedValues = first.done + ':' + first.value;
+          return reader.read();
+        }).then(function(second) {
+          constructedValues += '|' + second.done + ':' + second.value;
+          return reader.read();
+        }).then(function(third) {
+          constructedValues += '|' + third.done + ':' + typeof third.value;
+          reader.releaseLock();
+          constructedLock += ':' + stream.locked;
+          finishOne();
+        }, fail('constructed'));
+        step = 'response-body';
+        var response = new Response('stream-body', { headers: { 'Content-Type': 'text/plain' } });
+        var responseReader = response.body.getReader();
+        responseValues = typeof response.body.getReader + ':' + response.bodyUsed;
+        responseReader.read().then(function(first) {
+          responseValues += ':' + first.done + ':' + (first.value instanceof Uint8Array) + ':' + first.value.length + ':' + response.bodyUsed;
+          return responseReader.read();
+        }).then(function(second) {
+          var cancelPromise = responseReader.cancel('done');
+          responseValues += ':' + second.done + ':' + typeof second.value + ':' + typeof cancelPromise.catch;
+          return cancelPromise;
+        }).then(function() {
+          finishOne();
+        }, fail('response'));
+        step = 'clone-body';
+        var original = new Response('clone-body');
+        var cloned = original.clone();
+        cloned.body.getReader().read().then(function(first) {
+          cloneValues = first.done + ':' + (first.value instanceof Uint8Array) + ':' + first.value.length + ':' + original.bodyUsed + ':' + cloned.bodyUsed;
+          finishOne();
+        }, fail('clone'));
+        step = 'cancel-release';
+        var cancelStream = new ReadableStream({ start: function(controller) { controller.enqueue('cancel'); } });
+        var cancelReader = cancelStream.getReader();
+        cancelReader.cancel('stop').then(function() {
+          cancelValue = '' + cancelStream.locked;
+          cancelReader.releaseLock();
+          cancelValue += ':' + cancelStream.locked;
+          finishOne();
+        }, fail('cancel'));
+        step = 'scheduled';
+        } catch (e) {
+          __browserTestReport(1110, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/readable-stream" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1110 80
+    )
+
+let private testAbortControllerSurfaceOnly () =
+    test "DOM bridge AbortController and AbortSignal expose browser-compatible shape" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        try {
+        var step = 'start';
+        var events = [];
+        step = 'construct';
+        var controller = new AbortController();
+        var signal = controller.signal;
+        signal.addEventListener('abort', function() { events.push('listener:' + signal.reason); });
+        signal.onabort = function() { events.push('onabort:' + signal.reason); };
+        var before = [
+          typeof AbortController,
+          typeof AbortSignal,
+          String(signal instanceof AbortSignal),
+          String(signal.aborted),
+          String(signal.reason === undefined),
+          typeof signal.addEventListener,
+          typeof signal.removeEventListener
+        ].join('|');
+        step = 'abort';
+        controller.abort('because');
+        controller.abort('again');
+        var staticSignal = AbortSignal.abort('static-reason');
+        var timeoutSignal = AbortSignal.timeout(5);
+        var after = [
+          String(signal.aborted),
+          String(signal.reason),
+          events.join(','),
+          String(staticSignal instanceof AbortSignal),
+          String(staticSignal.aborted),
+          String(staticSignal.reason),
+          String(timeoutSignal instanceof AbortSignal),
+          String(timeoutSignal.aborted)
+        ].join('|');
+        step = 'fetch-signal';
+        var fetchController = new AbortController();
+        fetch('data:text/plain,signal-ok', { signal: fetchController.signal }).then(function(resp) {
+          return resp.text();
+        }).then(function(text) {
+          var expectedBefore = 'function|function|true|false|true|function|function';
+          var expectedAfter = 'true|because|listener:because,onabort:because|true|true|static-reason|true|false';
+          var ok = before === expectedBefore && after === expectedAfter && text === 'signal-ok';
+          __browserTestReport(1114, ok, 'step=' + step + ' before=' + before + ' after=' + after + ' text=' + text);
+        }, function(err) {
+          __browserTestReport(1114, false, 'step=' + step + ' fetch-error=' + (err && err.name) + ':' + (err && err.message));
+        });
+        } catch (e) {
+          __browserTestReport(1114, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/abort-controller" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1114 160
+    )
+
 let private testFetchAsyncBodySurface () =
     test "DOM bridge fetch resolves buffer-backed bodies" (fun () ->
         resetBrowserTestReports()
         let payloadPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "browser-dombridge-fetch.json")
         System.IO.File.WriteAllText(payloadPath, "{\"ok\":true,\"value\":11}")
         let payloadUrl = "file://" + payloadPath
-        let html = ("""<html><body><script>
+        let html =
+            ("""<html><body><script>
         try {
         var step = 'start';
         var statusValue = '', textValue = '', bodyUsedValue = '', cloneJsonValue = '', errorValue = 'undefined', missingValue = '', fetchStateVisible = '';
-        var left = 3;
+        var left = 6;
         function finishOne() {
           left = left - 1;
           if (left > 0) return;
@@ -2957,6 +6234,68 @@ let private testFetchRequestBodyChainSurface () =
         waitForTestReport tab 1105 200
     )
 
+let private testFetchRelativeUrlResolutionSurfaceOnly () =
+    test "DOM bridge fetch and XHR resolve page-relative URLs" (fun () ->
+        resetBrowserTestReports()
+        use server = new App.Sim.SimTests.TestHttpServer()
+        let writeText (ctx: System.Net.HttpListenerContext) (text: string) =
+            let bytes = System.Text.Encoding.UTF8.GetBytes(text)
+            ctx.Response.ContentType <- "text/plain; charset=utf-8"
+            ctx.Response.ContentLength64 <- int64 bytes.Length
+            ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
+            ctx.Response.Close()
+        server.AddHandler("/fetch-root", fun ctx ->
+            writeText ctx ("fetch-root:" + ctx.Request.HttpMethod))
+        server.AddHandler("/fetch-protocol", fun ctx ->
+            writeText ctx ("fetch-protocol:" + ctx.Request.HttpMethod))
+        server.AddHandler("/xhr-root", fun ctx ->
+            writeText ctx ("xhr-root:" + ctx.Request.HttpMethod))
+        server.Start()
+        let origin = server.BaseUrl.TrimEnd('/')
+        let uri = System.Uri(origin)
+        let protocolRelative = "//" + uri.Authority + "/fetch-protocol"
+        let html = ("""<html><body><script>
+        try {
+        var step = 'start';
+        var left = 9;
+        var seen = [];
+        function finish(name, value) {
+          seen.push(name + '=' + value);
+          left = left - 1;
+          if (left > 0) return;
+          seen.sort();
+          var actual = seen.join('|');
+          var expected = 'fetch=fetch-root:GET|proto=fetch-protocol:GET|xhr=xhr-root:GET';
+          __browserTestReport(1109, actual === expected, 'step=' + step + ' expected=' + expected + ' actual=' + actual);
+        }
+        step = 'fetch-root';
+        fetch('/fetch-root').then(function(resp) { return resp.text(); }).then(function(text) {
+          finish('fetch', text);
+        }, function(err) {
+          finish('fetch', 'error:' + err);
+        });
+        step = 'fetch-protocol';
+        fetch('__PROTOCOL_RELATIVE__').then(function(resp) { return resp.text(); }).then(function(text) {
+          finish('proto', text);
+        }, function(err) {
+          finish('proto', 'error:' + err);
+        });
+        step = 'xhr-root';
+        var xhr = new XMLHttpRequest();
+        xhr.onload = function() { finish('xhr', xhr.responseText); };
+        xhr.onerror = function() { finish('xhr', 'error:' + xhr.status); };
+        xhr.open('GET', '/xhr-root');
+        xhr.send();
+        step = 'scheduled';
+        } catch (e) {
+          __browserTestReport(1109, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>""").Replace("__PROTOCOL_RELATIVE__", protocolRelative)
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 (origin + "/page/path/index.html?x=1") html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1109 200
+    )
+
 let private testFetchRequestInternalSlotsSurface () =
     test "DOM bridge fetch uses Request internal slots" (fun () ->
         resetBrowserTestReports()
@@ -2994,6 +6333,664 @@ let private testFetchRequestInternalSlotsSurface () =
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/fetch-request-internal" html
         let tab = TestHelpers.getActiveTab state
         waitForTestReport tab 1107 200
+    )
+
+let private testFetchLazyBodySurfaceOnly () =
+    test "DOM bridge fetch completes large bodies lazily and consumes them on demand" (fun () ->
+        resetBrowserTestReports()
+        use server = new App.Sim.SimTests.TestHttpServer()
+        let completionBody = String.replicate (2 * 1024 * 1024) "A"
+        let consumePrefix = "lazy-body-start:"
+        let consumeSuffix = ":lazy-body-end"
+        let consumeMiddle = String.replicate (128 * 1024) "b"
+        let consumeBody = consumePrefix + consumeMiddle + consumeSuffix
+        let writeText (ctx: System.Net.HttpListenerContext) (text: string) =
+            let bytes = System.Text.Encoding.UTF8.GetBytes(text)
+            ctx.Response.ContentType <- "text/plain; charset=utf-8"
+            ctx.Response.ContentLength64 <- int64 bytes.Length
+            ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
+            ctx.Response.Close()
+        server.AddHandler("/large-complete", fun ctx -> writeText ctx completionBody)
+        server.AddHandler("/large-consume", fun ctx -> writeText ctx consumeBody)
+        server.Start()
+        let completeUrl = server.BaseUrl + "/large-complete"
+        let consumeUrl = server.BaseUrl + "/large-consume"
+        let html = ("""<html><body><script>
+        try {
+        var step = 'start';
+        var completeValue = '', textValue = '', streamValue = '';
+        var left = 3;
+        function finishOne() {
+          left = left - 1;
+          if (left > 0) return;
+          var passed =
+            completeValue === '200:true:false:function' &&
+            textValue === '131102:lazy-body-start:::lazy-body-end:true' &&
+            streamValue === 'false:true:131102:true:true:undefined';
+          __browserTestReport(1111, passed, 'complete=' + completeValue + ' text=' + textValue + ' stream=' + streamValue + ' step=' + step);
+        }
+        function fail(label) {
+          return function(e) {
+            __browserTestReport(1111, false, 'label=' + label + ' step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
+          };
+        }
+        step = 'complete-only';
+        fetch('__COMPLETE_URL__').then(function(resp) {
+          completeValue = [resp.status, resp.ok, resp.bodyUsed, typeof resp.body.getReader].join(':');
+          finishOne();
+        }, fail('complete'));
+        step = 'text-consume';
+        fetch('__CONSUME_URL__').then(function(resp) {
+          return resp.text().then(function(text) {
+            textValue = [text.length, text.slice(0, 16), text.slice(text.length - 14), resp.bodyUsed].join(':');
+            finishOne();
+          });
+        }, fail('text-fetch')).catch(fail('text'));
+        step = 'stream-consume';
+        fetch('__CONSUME_URL__').then(function(resp) {
+          var before = '' + resp.bodyUsed;
+          var reader = resp.body.getReader();
+          reader.read().then(function(first) {
+            return reader.read().then(function(second) {
+              var value = first.value || new Uint8Array(0);
+              streamValue = [before, value instanceof Uint8Array, value.length, resp.bodyUsed, second.done, typeof second.value].join(':');
+              finishOne();
+            });
+          }, fail('stream-read'));
+        }, fail('stream-fetch'));
+        step = 'scheduled';
+        } catch (e) {
+          __browserTestReport(1111, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>""").Replace("__COMPLETE_URL__", completeUrl).Replace("__CONSUME_URL__", consumeUrl)
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/fetch-lazy-body" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1111 300
+    )
+
+let private testFetchAwaitPlayerBodySurfaceOnly () =
+    test "DOM bridge async fetch awaits player body consumption" (fun () ->
+        resetBrowserTestReports()
+        use server = new App.Sim.SimTests.TestHttpServer()
+        let largePadding = String.replicate (160 * 1024) "x"
+        let writeText (ctx: System.Net.HttpListenerContext) (contentType: string) (text: string) =
+            let bytes = System.Text.Encoding.UTF8.GetBytes(text)
+            ctx.Response.ContentType <- contentType
+            ctx.Response.ContentLength64 <- int64 bytes.Length
+            ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
+            ctx.Response.Close()
+        let mutable playerJson = ""
+        server.AddHandler("/player-await", fun ctx -> writeText ctx "application/json; charset=utf-8" playerJson)
+        server.AddHandler("/media-await", fun ctx -> writeText ctx "video/mp4" "media:await")
+        server.Start()
+        playerJson <-
+            "{\"streamingData\":{\"formats\":[{\"url\":\"" + server.BaseUrl + "/media-await\"}],\"adaptiveFormats\":[{\"itag\":137,\"mimeType\":\"video/mp4\",\"url\":\"" + server.BaseUrl + "/adaptive-await\"}]},\"videoDetails\":{\"title\":\"await-regression\"},\"pad\":\"" + largePadding + "\"}"
+        let playerUrl = server.BaseUrl + "/player-await"
+        let html = ("""<html><body><script>
+        window.__fetchAwaitStep = 'boot';
+        window.__fetchAwaitReported = false;
+        function fetchAwaitDebug() {
+          return [
+            'step=' + window.__fetchAwaitStep,
+            'hook=' + (typeof Promise.__setContinuationAny),
+            'setCont=' + (window.__promiseDebugSetContinuationAny || 0),
+            'setState=' + (window.__promiseDebugSetContinuationState || -1),
+            'setPending=' + (window.__promiseDebugSetContinuationPending || 0),
+            'setSettled=' + (window.__promiseDebugSetContinuationSettled || 0),
+            'osrState=' + (window.__promiseDebugOsrCallState || -1),
+            'osrValue=' + (window.__promiseDebugOsrCallValue || -1),
+            'calleeState=' + (window.__promiseDebugCalleeState || -1),
+            'calleeValue=' + (window.__promiseDebugCalleeValue || -1),
+            'osrException=' + (window.__promiseDebugOsrException || 0)
+          ].join(' ');
+        }
+        function fetchAwaitReport(passed, message) {
+          if (window.__fetchAwaitReported) return;
+          window.__fetchAwaitReported = true;
+          __browserTestReport(1113, passed, message + ' ' + fetchAwaitDebug());
+        }
+        setTimeout(function() { fetchAwaitReport(false, 'timeout'); }, 250);
+        (async function() {
+          var step = 'start';
+          try {
+            step = 'fetch-player';
+            window.__fetchAwaitStep = step;
+            var resp = await fetch('__PLAYER_URL__', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: '{"case":"await"}'
+            });
+            step = 'read-player-text';
+            window.__fetchAwaitStep = step;
+            var text = await resp.text();
+            step = 'parse-player';
+            window.__fetchAwaitStep = step;
+            var obj = JSON.parse(text);
+            var adaptiveOk = obj.streamingData.adaptiveFormats &&
+              obj.streamingData.adaptiveFormats.length === 1 &&
+              obj.streamingData.adaptiveFormats[0].itag === 137 &&
+              obj.streamingData.adaptiveFormats[0].url.indexOf('/adaptive-await') !== -1;
+            step = 'fetch-media';
+            window.__fetchAwaitStep = step;
+            var mediaResp = await fetch(obj.streamingData.formats[0].url);
+            step = 'read-media-text';
+            window.__fetchAwaitStep = step;
+            var mediaText = await mediaResp.text();
+            fetchAwaitReport(adaptiveOk && mediaText === 'media:await', 'adaptive=' + adaptiveOk + ' media=' + mediaText + ' textLen=' + text.length);
+          } catch (e) {
+            window.__fetchAwaitStep = step;
+            fetchAwaitReport(false, 'error=' + (e && e.name) + ':' + (e && e.message));
+          }
+        })();
+        </script></body></html>""").Replace("__PLAYER_URL__", playerUrl)
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/fetch-await-player" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1113 500
+    )
+
+let private testFetchHostChainDecodeSurfaceOnly () =
+    test "DOM bridge fetch host-chain bodies decode through buffers, views, and streams" (fun () ->
+        resetBrowserTestReports()
+        use server = new App.Sim.SimTests.TestHttpServer()
+        let playerJson =
+            "{\"streamingData\":{\"formats\":[{\"url\":\"" + server.BaseUrl + "/media-host-chain\"}],\"adaptiveFormats\":[{\"itag\":137,\"mimeType\":\"video/mp4\",\"url\":\"" + server.BaseUrl + "/adaptive-host-chain\"}]},\"videoDetails\":{\"title\":\"host-chain-decode-€\"}}"
+        let writeText (ctx: System.Net.HttpListenerContext) (contentType: string) (text: string) =
+            let bytes = System.Text.Encoding.UTF8.GetBytes(text)
+            ctx.Response.ContentType <- contentType
+            ctx.Response.ContentLength64 <- int64 bytes.Length
+            ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
+            ctx.Response.Close()
+        server.AddHandler("/player-host-chain", fun ctx -> writeText ctx "application/json; charset=utf-8" playerJson)
+        server.Start()
+        let playerUrl = server.BaseUrl + "/player-host-chain"
+        let html = ("""<html><body><script>
+        try {
+        var step = 'start';
+        var left = 9;
+        var allOk = true;
+        var details = [];
+        function finish(label, ok, detail) {
+          allOk = allOk && ok;
+          details.push(label + ':' + ok + ':' + detail);
+          left = left - 1;
+          if (left === 0) {
+            details.sort();
+            __browserTestReport(1260, allOk, 'step=' + step + ' details=' + details.join('|'));
+          }
+        }
+        function fail(label, stage) {
+          return function(e) {
+            finish(label, false, stage + ':' + (e && e.name) + ':' + (e && e.message));
+          };
+        }
+        function check(label, text, extraOk, extraDetail) {
+          try {
+            var obj = JSON.parse(text);
+            var adaptiveOk = obj.streamingData &&
+              obj.streamingData.adaptiveFormats &&
+              obj.streamingData.adaptiveFormats.length === 1 &&
+              obj.streamingData.adaptiveFormats[0].itag === 137;
+            var title = obj.videoDetails && obj.videoDetails.title;
+            var titleOk = title === 'host-chain-decode-€';
+            finish(label, !!extraOk && adaptiveOk && titleOk, 'len=' + text.length + ',adaptive=' + adaptiveOk + ',title=' + title + ',' + extraDetail);
+          } catch (e) {
+            finish(label, false, 'parse:' + (e && e.name) + ':' + (e && e.message) + ',head=' + String(text).slice(0, 16) + ',' + extraDetail);
+          }
+        }
+        step = 'array-buffer';
+        fetch('__PLAYER_URL__').then(function(resp) {
+          return resp.arrayBuffer();
+        }).then(function(buf) {
+          check('arrayBuffer', new TextDecoder().decode(buf), buf.byteLength > 80, 'bytes=' + buf.byteLength);
+        }, fail('arrayBuffer', 'fetch'));
+        step = 'typed-view';
+        fetch('__PLAYER_URL__').then(function(resp) {
+          return resp.arrayBuffer();
+        }).then(function(buf) {
+          var view = new Uint8Array(buf);
+          check('typedView', new TextDecoder().decode(view), view instanceof Uint8Array && view.byteLength === buf.byteLength, 'view=' + view.byteLength + ',inst=' + (view instanceof Uint8Array));
+        }, fail('typedView', 'fetch'));
+        step = 'stream';
+        fetch('__PLAYER_URL__').then(function(resp) {
+          return resp.body.getReader().read();
+        }).then(function(first) {
+          var value = first.value || new Uint8Array(0);
+          check('stream', new TextDecoder().decode(value), !first.done && value instanceof Uint8Array && value.byteLength > 80, 'done=' + first.done + ',view=' + value.byteLength + ',inst=' + (value instanceof Uint8Array));
+        }, fail('stream', 'fetch'));
+        step = 'array-buffer-index';
+        fetch('__PLAYER_URL__').then(function(resp) {
+          return resp.arrayBuffer();
+        }).then(function(buf) {
+          var view = new Uint8Array(buf);
+          var last = view.length > 0 ? view[view.length - 1] : -1;
+          var directOk = view[0] === 123 && view[1] === 34 && last === 125;
+          finish('arrayBufferIndex', directOk, 'first=' + view[0] + ',second=' + view[1] + ',last=' + last + ',len=' + view.length);
+        }, fail('arrayBufferIndex', 'fetch'));
+        step = 'stream-index';
+        fetch('__PLAYER_URL__').then(function(resp) {
+          return resp.body.getReader().read();
+        }).then(function(first) {
+          var value = first.value || new Uint8Array(0);
+          var last = value.length > 0 ? value[value.length - 1] : -1;
+          var directOk = !first.done && value[0] === 123 && value[1] === 34 && last === 125;
+          finish('streamIndex', directOk, 'done=' + first.done + ',first=' + value[0] + ',second=' + value[1] + ',last=' + last + ',len=' + value.length);
+        }, fail('streamIndex', 'fetch'));
+        step = 'response-stream-rewrap';
+        fetch('__PLAYER_URL__').then(function(resp) {
+          return new Response(resp.body, resp).json();
+        }).then(function(obj) {
+          var adaptiveOk = obj && obj.streamingData && obj.streamingData.adaptiveFormats && obj.streamingData.adaptiveFormats.length === 1;
+          var title = obj && obj.videoDetails && obj.videoDetails.title;
+          finish('responseStreamRewrap', adaptiveOk && title === 'host-chain-decode-€', 'adaptive=' + adaptiveOk + ',title=' + title);
+        }, fail('responseStreamRewrap', 'fetch'));
+        step = 'response-clone-json';
+        fetch('__PLAYER_URL__').then(function(resp) {
+          var clone = resp.clone();
+          return clone.json().then(function(obj) {
+            var adaptiveOk = obj && obj.streamingData && obj.streamingData.adaptiveFormats && obj.streamingData.adaptiveFormats.length === 1;
+            var title = obj && obj.videoDetails && obj.videoDetails.title;
+            finish('responseCloneJson', adaptiveOk && title === 'host-chain-decode-€' && resp.bodyUsed === false && clone.bodyUsed === true, 'adaptive=' + adaptiveOk + ',title=' + title + ',respUsed=' + resp.bodyUsed + ',cloneUsed=' + clone.bodyUsed);
+          });
+        }, fail('responseCloneJson', 'fetch')).catch(fail('responseCloneJson', 'json'));
+        step = 'response-blob-text';
+        fetch('__PLAYER_URL__').then(function(resp) {
+          return resp.blob();
+        }).then(function(blob) {
+          return blob.text();
+        }).then(function(text) {
+          check('responseBlobText', text, text.length > 80, 'textLen=' + text.length);
+        }, fail('responseBlobText', 'fetch'));
+        step = 'response-blob-array-buffer';
+        fetch('__PLAYER_URL__').then(function(resp) {
+          return resp.blob();
+        }).then(function(blob) {
+          return blob.arrayBuffer();
+        }).then(function(buf) {
+          var view = new Uint8Array(buf);
+          var last = view.length > 0 ? view[view.length - 1] : -1;
+          check('responseBlobArrayBuffer', new TextDecoder().decode(buf), view[0] === 123 && view[1] === 34 && last === 125, 'bytes=' + buf.byteLength + ',first=' + view[0] + ',second=' + view[1] + ',last=' + last);
+        }, fail('responseBlobArrayBuffer', 'fetch'));
+        } catch (e) {
+          __browserTestReport(1260, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>""").Replace("__PLAYER_URL__", playerUrl)
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/fetch-host-chain-decode" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1260 500
+    )
+
+let private testFetchCompletionMicrotasksBeforeTimersSurfaceOnly () =
+    test "DOM bridge fetch completion microtasks run before due retry timers" (fun () ->
+        resetBrowserTestReports()
+        use server = new App.Sim.SimTests.TestHttpServer()
+        server.AddHandler("/player-ready", fun ctx ->
+            let bytes = System.Text.Encoding.UTF8.GetBytes("{\"ok\":true,\"streamingData\":{\"formats\":[{\"url\":\"media\"}]}}")
+            ctx.Response.ContentType <- "application/json; charset=utf-8"
+            ctx.Response.ContentLength64 <- int64 bytes.Length
+            ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
+            ctx.Response.Close())
+        server.Start()
+        let playerUrl = server.BaseUrl + "/player-ready"
+        let html = ("""<html><body><script>
+        try {
+        var order = [];
+        var gotManifest = false;
+        function finish() {
+          var text = order.join('|');
+          var fetchIndex = order.indexOf('fetch-json:true');
+          var timerIndex = order.indexOf('timer:true');
+          var passed = fetchIndex >= 0 && timerIndex >= 0 && fetchIndex < timerIndex;
+          __browserTestReport(1261, passed, text);
+        }
+        fetch('__PLAYER_URL__').then(function(resp) {
+          order.push('fetch-response');
+          return resp.json();
+        }).then(function(obj) {
+          gotManifest = !!(obj && obj.streamingData && obj.streamingData.formats && obj.streamingData.formats.length);
+          order.push('fetch-json:' + gotManifest);
+        }, function(err) {
+          order.push('fetch-error:' + (err && err.name) + ':' + (err && err.message));
+        });
+        setTimeout(function() {
+          order.push('timer:' + gotManifest);
+        }, 30);
+        var until = Date.now() + 120;
+        while (Date.now() < until) {}
+        setTimeout(finish, 60);
+        } catch (e) {
+          __browserTestReport(1261, false, 'error=' + (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>""").Replace("__PLAYER_URL__", playerUrl)
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/fetch-completion-before-timer" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1261 400
+    )
+
+let private testParserReadyFetchBeforeLifecycleSurfaceOnly () =
+    test "DOM bridge parser-ready fetch completions run before lifecycle callbacks" (fun () ->
+        resetBrowserTestReports()
+        use server = new App.Sim.SimTests.TestHttpServer()
+        server.AddHandler("/player-lifecycle", fun ctx ->
+            let bytes = System.Text.Encoding.UTF8.GetBytes("{\"ok\":true,\"streamingData\":{\"adaptiveFormats\":[{\"itag\":137,\"url\":\"media\"}]}}")
+            ctx.Response.ContentType <- "application/json; charset=utf-8"
+            ctx.Response.ContentLength64 <- int64 bytes.Length
+            ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
+            ctx.Response.Close())
+        server.Start()
+        let playerUrl = server.BaseUrl + "/player-lifecycle"
+        let html = ("""<html><body><script>
+        try {
+        var order = [];
+        var gotManifest = false;
+        var loadSawManifest = false;
+        var retryBeforeManifest = false;
+        fetch('__PLAYER_URL__').then(function(resp) {
+          order.push('fetch-response');
+          return resp.json();
+        }).then(function(obj) {
+          gotManifest = !!(obj && obj.streamingData && obj.streamingData.adaptiveFormats && obj.streamingData.adaptiveFormats.length === 1);
+          order.push('fetch-json:' + gotManifest);
+        }, function(err) {
+          order.push('fetch-error:' + (err && err.name) + ':' + (err && err.message));
+        });
+        setTimeout(function() {
+          if (!gotManifest) retryBeforeManifest = true;
+          order.push('retry:' + gotManifest);
+        }, 0);
+        window.addEventListener('load', function() {
+          loadSawManifest = gotManifest;
+          order.push('load:' + gotManifest);
+          setTimeout(function() {
+            var passed = gotManifest && loadSawManifest && !retryBeforeManifest;
+            __browserTestReport(1262, passed, order.join('|'));
+          }, 0);
+        });
+        var until = Date.now() + 150;
+        while (Date.now() < until) {}
+        } catch (e) {
+          __browserTestReport(1262, false, 'error=' + (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>""").Replace("__PLAYER_URL__", playerUrl)
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/parser-ready-fetch-lifecycle" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1262 500
+    )
+
+let private testTimerLoopYieldsToReadyFetchSurfaceOnly () =
+    test "DOM bridge timer loop yields to ready fetch before next due retry timer" (fun () ->
+        resetBrowserTestReports()
+        use server = new App.Sim.SimTests.TestHttpServer()
+        server.AddHandler("/player-during-timer", fun ctx ->
+            let bytes = System.Text.Encoding.UTF8.GetBytes("{\"ok\":true,\"streamingData\":{\"adaptiveFormats\":[{\"itag\":137,\"url\":\"media\"}]}}")
+            ctx.Response.ContentType <- "application/json; charset=utf-8"
+            ctx.Response.ContentLength64 <- int64 bytes.Length
+            ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
+            ctx.Response.Close())
+        server.Start()
+        let playerUrl = server.BaseUrl + "/player-during-timer"
+        let html = ("""<html><body><script>
+        try {
+        var order = [];
+        var gotManifest = false;
+        var retryBeforeManifest = false;
+        setTimeout(function() {
+          order.push('fetch-timer');
+          fetch('__PLAYER_URL__').then(function(resp) {
+            order.push('fetch-response');
+            return resp.json();
+          }).then(function(obj) {
+            gotManifest = !!(obj && obj.streamingData && obj.streamingData.adaptiveFormats && obj.streamingData.adaptiveFormats.length === 1);
+            order.push('fetch-json:' + gotManifest);
+          }, function(err) {
+            order.push('fetch-error:' + (err && err.name) + ':' + (err && err.message));
+          });
+          var until = Date.now() + 180;
+          while (Date.now() < until) {}
+          order.push('fetch-timer-done');
+        }, 0);
+        setTimeout(function() {
+          if (!gotManifest) retryBeforeManifest = true;
+          order.push('retry:' + gotManifest);
+        }, 10);
+        setTimeout(function() {
+          var fetchIndex = order.indexOf('fetch-json:true');
+          var retryIndex = order.indexOf('retry:true');
+          var passed = gotManifest && !retryBeforeManifest && fetchIndex >= 0 && retryIndex >= 0 && fetchIndex < retryIndex;
+          __browserTestReport(1263, passed, order.join('|'));
+        }, 60);
+        } catch (e) {
+          __browserTestReport(1263, false, 'error=' + (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>""").Replace("__PLAYER_URL__", playerUrl)
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/timer-loop-ready-fetch" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1263 600
+    )
+
+let private testTimerCallbackMicrotaskYieldsToReadyFetchSurfaceOnly () =
+    test "DOM bridge timer callback microtasks yield to ready fetch after long callback" (fun () ->
+        resetBrowserTestReports()
+        let playerUrl = "data:application/json,%7B%22ok%22%3Atrue%2C%22streamingData%22%3A%7B%22adaptiveFormats%22%3A%5B%7B%22itag%22%3A137%2C%22url%22%3A%22media%22%7D%5D%7D%7D"
+        let html = ("""<html><body><script>
+        try {
+        var order = [];
+        var gotManifest = false;
+        var microtaskBeforeManifest = false;
+        setTimeout(function() {
+          order.push('timer');
+          fetch('__PLAYER_URL__').then(function(resp) {
+            order.push('fetch-response');
+            return resp.json();
+          }).then(function(obj) {
+            gotManifest = !!(obj && obj.streamingData && obj.streamingData.adaptiveFormats && obj.streamingData.adaptiveFormats.length === 1);
+            order.push('fetch-json:' + gotManifest);
+          }, function(err) {
+            order.push('fetch-error:' + (err && err.name) + ':' + (err && err.message));
+          });
+          var spinSink = 0;
+          for (var spin = 0; spin < 20000000; spin++) {
+            spinSink = (spinSink + spin) & 255;
+          }
+          window.__timerMicrotaskSpinSink = spinSink;
+          Promise.resolve().then(function() {
+            if (!gotManifest) microtaskBeforeManifest = true;
+            order.push('timer-microtask:' + gotManifest);
+          });
+          order.push('timer-done');
+        }, 0);
+        setTimeout(function() {
+          var fetchIndex = order.indexOf('fetch-json:true');
+          var microtaskIndex = order.indexOf('timer-microtask:true');
+          var passed = gotManifest && !microtaskBeforeManifest && fetchIndex >= 0 && microtaskIndex >= 0 && fetchIndex < microtaskIndex;
+          __browserTestReport(1264, passed, order.join('|'));
+        }, 60);
+        } catch (e) {
+          __browserTestReport(1264, false, 'error=' + (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>""").Replace("__PLAYER_URL__", playerUrl)
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/timer-microtask-ready-fetch" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1264 8000
+    )
+
+let private testTimerYieldReadyFetchPromiseBeforeRetrySurfaceOnly () =
+    test "DOM bridge timer-yield fetch promise reactions run before retry timers" (fun () ->
+        resetBrowserTestReports()
+        use server = new App.Sim.SimTests.TestHttpServer()
+        server.AddHandler("/player-after-yield", fun ctx ->
+            System.Threading.Thread.Sleep(500)
+            let bytes = System.Text.Encoding.UTF8.GetBytes("{\"ok\":true,\"streamingData\":{\"adaptiveFormats\":[{\"itag\":137,\"url\":\"media\"}]}}")
+            ctx.Response.ContentType <- "application/json; charset=utf-8"
+            ctx.Response.ContentLength64 <- int64 bytes.Length
+            ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
+            ctx.Response.Close())
+        server.Start()
+        let playerUrl = server.BaseUrl + "/player-after-yield"
+        let html = ("""<html><body><script>
+        try {
+        var order = [];
+        var gotManifest = false;
+        var retryBeforeManifest = false;
+        var microtaskBeforeManifest = false;
+        setTimeout(function() {
+          order.push('timer');
+          fetch('__PLAYER_URL__').then(function(resp) {
+            order.push('fetch-response');
+            return resp.json();
+          }).then(function(obj) {
+            gotManifest = !!(obj && obj.streamingData && obj.streamingData.adaptiveFormats && obj.streamingData.adaptiveFormats.length === 1);
+            order.push('fetch-json:' + gotManifest);
+          }, function(err) {
+            order.push('fetch-error:' + (err && err.name) + ':' + (err && err.message));
+          });
+          var until = Date.now() + 140;
+          while (Date.now() < until) {}
+          Promise.resolve().then(function() {
+            if (!gotManifest) microtaskBeforeManifest = true;
+            order.push('timer-microtask:' + gotManifest);
+          });
+          order.push('timer-done');
+        }, 0);
+        setTimeout(function() {
+          if (!gotManifest) retryBeforeManifest = true;
+          order.push('retry:' + gotManifest);
+        }, 1200);
+        setTimeout(function() {
+          var fetchIndex = order.indexOf('fetch-json:true');
+          var retryIndex = order.indexOf('retry:true');
+          var passed =
+            gotManifest &&
+            !retryBeforeManifest &&
+            fetchIndex >= 0 &&
+            retryIndex >= 0 &&
+            fetchIndex < retryIndex;
+          __browserTestReport(1265, passed, order.join('|'));
+        }, 1450);
+        } catch (e) {
+          __browserTestReport(1265, false, 'error=' + (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>""").Replace("__PLAYER_URL__", playerUrl)
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/timer-yield-fetch-before-retry" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1265 2500
+    )
+
+let private testNetworkCompletionBeforeRetryTimerSurfaceOnly () =
+    test "DOM bridge network completions beat media retry timers after long callbacks" (fun () ->
+        resetBrowserTestReports()
+        use server = new App.Sim.SimTests.TestHttpServer()
+        let largePadding = String.replicate (160 * 1024) "x"
+        let writeText (ctx: System.Net.HttpListenerContext) (contentType: string) (text: string) =
+            let bytes = System.Text.Encoding.UTF8.GetBytes(text)
+            ctx.Response.ContentType <- contentType
+            ctx.Response.ContentLength64 <- int64 bytes.Length
+            ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
+            ctx.Response.Close()
+        let playerJson label =
+            "{\"streamingData\":{\"formats\":[{\"url\":\"" + server.BaseUrl + "/media-" + label + "\"}],\"adaptiveFormats\":[{\"itag\":137,\"mimeType\":\"video/mp4\",\"url\":\"" + server.BaseUrl + "/adaptive-" + label + "\"}]},\"videoDetails\":{\"title\":\"yt-regression\"},\"pad\":\"" + largePadding + "\"}"
+        server.AddHandler("/player-fetch", fun ctx -> writeText ctx "application/json; charset=utf-8" (playerJson "fetch"))
+        server.AddHandler("/player-xhr", fun ctx -> writeText ctx "application/json; charset=utf-8" (playerJson "xhr"))
+        server.AddHandler("/media-fetch", fun ctx -> writeText ctx "video/mp4" "media:fetch")
+        server.AddHandler("/media-xhr", fun ctx -> writeText ctx "video/mp4" "media:xhr")
+        server.Start()
+        let playerFetchUrl = server.BaseUrl + "/player-fetch"
+        let playerXhrUrl = server.BaseUrl + "/player-xhr"
+        let html = ("""<html><body><script>
+        try {
+        var step = 'start';
+        var left = 2;
+        var allOk = true;
+        var details = [];
+        function finishCase(label, ok, detail) {
+          allOk = allOk && ok;
+          details.push(label + ':' + ok + ':' + detail);
+          left = left - 1;
+          if (left === 0) {
+            details.sort();
+            __browserTestReport(1112, allOk, 'step=' + step + ' details=' + details.join('|'));
+          }
+        }
+        function fail(label, stage) {
+          return function(e) {
+            finishCase(label, false, stage + ':' + (e && e.name) + ':' + (e && e.message));
+          };
+        }
+        function burnLongCallback() {
+          var until = Date.now() + 80;
+          while (Date.now() < until) {}
+        }
+        function runFetchCase() {
+          setTimeout(function() {
+            step = 'fetch-start';
+            var gotPlayer = false;
+            var retryBeforePlayer = false;
+            var adaptiveOk = false;
+            fetch('__PLAYER_FETCH_URL__', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: '{"case":"fetch"}'
+            }).then(function(resp) {
+              step = 'fetch-player-response';
+              gotPlayer = true;
+              return resp.json();
+            }).then(function(obj) {
+              step = 'fetch-media-start';
+              adaptiveOk = obj.streamingData.adaptiveFormats &&
+                obj.streamingData.adaptiveFormats.length === 1 &&
+                obj.streamingData.adaptiveFormats[0].itag === 137 &&
+                obj.streamingData.adaptiveFormats[0].url.indexOf('/adaptive-fetch') !== -1;
+              return fetch(obj.streamingData.formats[0].url);
+            }).then(function(resp) {
+              return resp.text();
+            }).then(function(text) {
+              finishCase('fetch', !retryBeforePlayer && adaptiveOk && text === 'media:fetch', 'retryBefore=' + retryBeforePlayer + ',adaptive=' + adaptiveOk + ',text=' + text);
+            }, fail('fetch', 'media'));
+            setTimeout(function() {
+              if (!gotPlayer) retryBeforePlayer = true;
+            }, 0);
+            burnLongCallback();
+          }, 0);
+        }
+        function runXhrCase() {
+          setTimeout(function() {
+            step = 'xhr-start';
+            var gotPlayer = false;
+            var retryBeforePlayer = false;
+            var xhr = new XMLHttpRequest();
+            xhr.open('POST', '__PLAYER_XHR_URL__');
+            xhr.setRequestHeader('Content-Type', 'application/json');
+            xhr.onload = function() {
+              step = 'xhr-player-response';
+              gotPlayer = true;
+              var obj = JSON.parse(xhr.responseText);
+              var adaptiveOk = obj.streamingData.adaptiveFormats &&
+                obj.streamingData.adaptiveFormats.length === 1 &&
+                obj.streamingData.adaptiveFormats[0].itag === 137 &&
+                obj.streamingData.adaptiveFormats[0].url.indexOf('/adaptive-xhr') !== -1;
+              fetch(obj.streamingData.formats[0].url).then(function(resp) {
+                return resp.text();
+              }).then(function(text) {
+                finishCase('xhr', !retryBeforePlayer && adaptiveOk && text === 'media:xhr', 'retryBefore=' + retryBeforePlayer + ',adaptive=' + adaptiveOk + ',text=' + text);
+              }, fail('xhr', 'media'));
+            };
+            xhr.onerror = fail('xhr', 'player-error');
+            xhr.send('{"case":"xhr"}');
+            setTimeout(function() {
+              if (!gotPlayer) retryBeforePlayer = true;
+            }, 0);
+            burnLongCallback();
+          }, 0);
+        }
+        runFetchCase();
+        runXhrCase();
+        step = 'scheduled';
+        } catch (e) {
+          __browserTestReport(1112, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>""").Replace("__PLAYER_FETCH_URL__", playerFetchUrl).Replace("__PLAYER_XHR_URL__", playerXhrUrl)
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 (server.BaseUrl + "/network-interleave") html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1112 400
     )
 
 let private testWindowBase64Surface () =
@@ -3976,13 +7973,16 @@ let runAll () =
     testDocumentQuerySelectorAvailableToScripts()
     testParserExternalScriptDomOnly()
     testParserExternalScriptLoaderCallbackOnly()
+    testYoutubeClosureModuleUrlBuilderCloneOnly()
     testLiveEventListenerAfterGcOnly()
     testDomWrapperAfterGcRelocationOnly()
     testParserScriptVarPersistsAcrossScriptsOnly()
     testParserTypeofMissingGlobalContinuesOnly()
+    testBaselineCallErrorsSurfaceOnly()
     testTimerCallbackAppendsDomOnly()
     testMicrotaskCheckpointOrderingOnly()
     testTimerCancellationIntervalAndHostWakeOnly()
+    testLongTimerCallbackDrainsFollowupWithBudgetOnly()
     testTimerAndMicrotaskGlobalSurfaceOnly()
     testDomInternalSlotsAreHiddenOnly()
 
@@ -4087,16 +8087,24 @@ let runDomBridgeScriptSmokeOnly () =
     printfn "===================================="
     testParserExternalScriptDomOnly()
     testParserExternalScriptLoaderCallbackOnly()
+    testYoutubeClosureBaseScriptUrlValidationOnly()
+    testYoutubeClosureModuleUrlBuilderCloneOnly()
     testDynamicScriptDomOnly()
     testDynamicProtocolRelativeScriptDomOnly()
+    testDynamicScriptFetchErrorDoesNotAbortOnly()
+    testUrlAttributeReflectionOnly()
     testYoutubeFirstInlineGuardOnly()
     testTimerCallbackAppendsDomOnly()
     testMicrotaskCheckpointOrderingOnly()
     testTimerCancellationIntervalAndHostWakeOnly()
+    testLongTimerCallbackDrainsFollowupWithBudgetOnly()
     testTimerAndMicrotaskGlobalSurfaceOnly()
     testMediaElementBootstrapSurfaceOnly()
+    testBaselineCallErrorsSurfaceOnly()
     testPromiseUnhandledRejectionSurfaceOnly()
     testPromiseLateThenParserSurfaceOnly()
+    testModuleReadySameScriptLateThenSurfaceOnly()
+    testModuleManagerInitializeDeferredBodySurfaceOnly()
     testYoutubeAtResolverLargePayloadOnly()
     testCreatedElementDomSurfaceOnly()
     testLookupWrapperDomSurfaceOnly()
@@ -4159,6 +8167,9 @@ let runTimerCallbackDomOnly () =
         testAnimationFrameNotStarvedByTimerChurnOnly()
         testLifecycleZeroDelayTimerBudgetOnly()
         testTimerAndMicrotaskGlobalSurfaceOnly()
+        testTimerCallbackReceiversOnly()
+        testTimerTypeErrorDiagnosticsOnly()
+        testLongTimerCallbackDrainsFollowupWithBudgetOnly()
         results |> List.forall (fun r -> r.Passed))
 
 let runLiveEventListenerGcOnly () =
@@ -4184,6 +8195,8 @@ let runMediaElementBootstrapSurfaceOnly () =
         printfn "Browser DOM Media Bootstrap Test"
         printfn "================================"
         testMediaElementBootstrapSurfaceOnly()
+        testMediaElementAutoplayBridgeSurfaceOnly()
+        testMediaSourceYoutubeCapabilityMatrixOnly()
         results |> List.forall (fun r -> r.Passed))
 
 let runYoutubeBootstrapApiSurfaceOnly () =
@@ -4193,14 +8206,31 @@ let runYoutubeBootstrapApiSurfaceOnly () =
         printfn "Browser DOM YouTube Bootstrap API Surface Test"
         printfn "==============================================="
         testMediaElementStateAndEventsOnly()
+        testMediaElementAutoplayBridgeSurfaceOnly()
+        testMediaSourceYoutubeCapabilityMatrixOnly()
         testMediaSourceSourceBufferOnly()
         testMediaSourceBlobVideoAttachOnly()
         testPostMessageSurfaceOnly()
         testVisibilityIntersectionRafOnly()
         testIntersectionObserverNativeSurfaceOnly()
         testWebAnimationsNativeSurfaceOnly()
+        testBigIntCompatibilitySurfaceOnly()
+        testOptionalMethodCallReceiverOnly()
+        testSloppyPlainCallThisBindingOnly()
+        testSplitResultArrayPrototypeOnly()
+        testMapClassRegistrationSurfaceOnly()
+        testYoutubeModuleCleanupSurfaceOnly()
         testYoutubeCallbackVisualBatteryOnly()
         testYoutubeAsyncOrderingBatteryOnly()
+        testAsyncFunctionBodyAndAwaitSurfaceOnly()
+        testAsyncFunctionCapturedEnvAwaitTierUpOnly()
+        testAsyncFunctionPendingAwaitTierUpOnly()
+        testAsyncFunctionReturnPromiseTierUpOnly()
+        testAsyncFunctionRejectedAwaitTierUpOnly()
+        testAsyncFunctionComplexAwaitTierUpOnly()
+        testAsyncFunctionConditionalOptionalAwaitTierUpOnly()
+        testAsyncFunctionMutableCaptureAfterSuspendTierUpOnly()
+        testAsyncFunctionLabeledControlTierUpOnly()
         results |> List.forall (fun r -> r.Passed))
 
 let runYoutubeCallbackSurfaceBatteryOnly () =
@@ -4210,17 +8240,39 @@ let runYoutubeCallbackSurfaceBatteryOnly () =
         printfn "Browser DOM YouTube Callback Surface Battery"
         printfn "============================================"
         testTimerCallbackAppendsDomOnly()
+        testTimerCallbackTraceEdgeOnly()
         testLifecycleZeroDelayTimerBudgetOnly()
+        testLongTimerCallbackDrainsFollowupWithBudgetOnly()
         testParserPromiseCallbackAppendsDomOnly()
+        testParserMicrotaskBeforeNextScriptOnly()
+        testPromiseExecutorArrowThisDeferredOnly()
         testYoutubeAtResolverLargePayloadOnly()
         testPostMessageSurfaceOnly()
         testVisibilityIntersectionRafOnly()
         testIntersectionObserverNativeSurfaceOnly()
         testWebAnimationsNativeSurfaceOnly()
+        testBigIntCompatibilitySurfaceOnly()
+        testOptionalMethodCallReceiverOnly()
+        testSloppyPlainCallThisBindingOnly()
+        testSplitResultArrayPrototypeOnly()
+        testMapClassRegistrationSurfaceOnly()
+        testYoutubeModuleCleanupSurfaceOnly()
         testMediaSourceSourceBufferOnly()
+        testMediaElementAutoplayBridgeSurfaceOnly()
+        testMediaSourceYoutubeCapabilityMatrixOnly()
         testMediaSourceBlobVideoAttachOnly()
+        testMediaSourceMediaBridgeOnly()
+        testMediaSourceBridgeByteFormsOnly()
         testYoutubeCallbackVisualBatteryOnly()
         testYoutubeAsyncOrderingBatteryOnly()
+        testAsyncFunctionBodyAndAwaitSurfaceOnly()
+        testAsyncFunctionCapturedEnvAwaitTierUpOnly()
+        testAsyncFunctionPendingAwaitTierUpOnly()
+        testAsyncFunctionReturnPromiseTierUpOnly()
+        testAsyncFunctionRejectedAwaitTierUpOnly()
+        testAsyncFunctionComplexAwaitTierUpOnly()
+        testAsyncFunctionConditionalOptionalAwaitTierUpOnly()
+        testAsyncFunctionMutableCaptureAfterSuspendTierUpOnly()
         results |> List.forall (fun r -> r.Passed))
 
 let runParserPromiseCallbackAppendsDomOnly () =
@@ -4230,6 +8282,7 @@ let runParserPromiseCallbackAppendsDomOnly () =
         printfn "Browser DOM Parser Promise Callback Test"
         printfn "========================================"
         testParserPromiseCallbackAppendsDomOnly()
+        testParserMicrotaskBeforeNextScriptOnly()
         testYoutubeAtResolverLargePayloadOnly()
         results |> List.forall (fun r -> r.Passed))
 
@@ -4244,10 +8297,90 @@ let runCallbackSurfaceOnly (name: string) =
         | "visibility-raf-io" -> testVisibilityIntersectionRafOnly()
         | "intersection-observer" -> testIntersectionObserverNativeSurfaceOnly()
         | "web-animations" -> testWebAnimationsNativeSurfaceOnly()
+        | "parser-microtask" -> testParserMicrotaskBeforeNextScriptOnly()
+        | "promise-arrow-this" -> testPromiseExecutorArrowThisDeferredOnly()
+        | "media-autoplay-bridge" -> testMediaElementAutoplayBridgeSurfaceOnly()
         | "mse-sourcebuffer" -> testMediaSourceSourceBufferOnly()
+        | "mse-youtube-capabilities" -> testMediaSourceYoutubeCapabilityMatrixOnly()
+        | "mse-control-surface" -> testMediaSourceControlSurfaceOnly()
         | "mse-blob-video" -> testMediaSourceBlobVideoAttachOnly()
+        | "mse-media-bridge" -> testMediaSourceMediaBridgeOnly()
+        | "mse-byte-forms" -> testMediaSourceBridgeByteFormsOnly()
+        | "mse-append-before-attach" -> testMediaSourceAppendBeforeAttachDecodeOnly()
+        | "mse-decode-frame" -> testMediaSourceDecodeFrameOnly()
+        | "fetch-arraybuffer-mse" -> testFetchArrayBufferMseBridgeOnly()
+        | "mse-play-before-attach" -> testMediaSourcePlayBeforeAttachDecodeOnly()
+        | "mse-multi-video-isolation" -> testMediaSourceMultipleVideoIsolationOnly()
+        | "mse-lifecycle-detach" -> testMediaSourceLifecycleDetachOnly()
+        | "mse-youtube-like-bridge" -> testMediaSourceYoutubeLikeBridgeLifecycleOnly()
+        | "mse-media-bridge-regression" ->
+            testMediaSourceSourceBufferOnly()
+            testMediaElementAutoplayBridgeSurfaceOnly()
+            testMediaSourceYoutubeCapabilityMatrixOnly()
+            testMediaSourceControlSurfaceOnly()
+            testMediaSourceBlobVideoAttachOnly()
+            testMediaSourceMediaBridgeOnly()
+            testMediaSourceBridgeByteFormsOnly()
+            testMediaSourceAppendBeforeAttachDecodeOnly()
+            testMediaSourceDecodeFrameOnly()
+            testFetchArrayBufferMseBridgeOnly()
+            testFetchHostChainDecodeSurfaceOnly()
+            testMediaSourcePlayBeforeAttachDecodeOnly()
+            testMediaSourceMultipleVideoIsolationOnly()
+            testMediaSourceLifecycleDetachOnly()
+            testMediaSourceYoutubeLikeBridgeLifecycleOnly()
+        | "bigint-compat" -> testBigIntCompatibilitySurfaceOnly()
+        | "optional-call-receiver" -> testOptionalMethodCallReceiverOnly()
+        | "sloppy-this" -> testSloppyPlainCallThisBindingOnly()
+        | "split-array-prototype" -> testSplitResultArrayPrototypeOnly()
+        | "map-class-registration" -> testMapClassRegistrationSurfaceOnly()
+        | "youtube-module-cleanup" -> testYoutubeModuleCleanupSurfaceOnly()
+        | "call-errors" -> testBaselineCallErrorsSurfaceOnly()
+        | "battery-status" -> testNavigatorBatteryStatusOnly()
+        | "readable-stream" -> testReadableStreamResponseBodySurfaceOnly()
+        | "abort-controller" -> testAbortControllerSurfaceOnly()
+        | "fetch-relative-urls" -> testFetchRelativeUrlResolutionSurfaceOnly()
+        | "fetch-lazy-body" -> testFetchLazyBodySurfaceOnly()
+        | "fetch-await-player" -> testFetchAwaitPlayerBodySurfaceOnly()
+        | "fetch-host-chain-decode" -> testFetchHostChainDecodeSurfaceOnly()
+        | "fetch-completion-before-timer" -> testFetchCompletionMicrotasksBeforeTimersSurfaceOnly()
+        | "parser-ready-fetch-lifecycle" -> testParserReadyFetchBeforeLifecycleSurfaceOnly()
+        | "timer-loop-ready-fetch" -> testTimerLoopYieldsToReadyFetchSurfaceOnly()
+        | "timer-microtask-ready-fetch" -> testTimerCallbackMicrotaskYieldsToReadyFetchSurfaceOnly()
+        | "timer-yield-fetch-before-retry" -> testTimerYieldReadyFetchPromiseBeforeRetrySurfaceOnly()
+        | "network-retry-interleave" -> testNetworkCompletionBeforeRetryTimerSurfaceOnly()
+        | "network-headers" ->
+            testNetworkBrowserHeadersOnly()
+            testDocumentReferrerEnvOnly()
+        | "timer-callback-trace" -> testTimerCallbackTraceEdgeOnly()
+        | "timer-long-followup" -> testLongTimerCallbackDrainsFollowupWithBudgetOnly()
         | "visual" -> testYoutubeCallbackVisualBatteryOnly()
         | "async-order" -> testYoutubeAsyncOrderingBatteryOnly()
+        | "async-function-body" -> testAsyncFunctionBodyAndAwaitSurfaceOnly()
+        | "async-captured-env" -> testAsyncFunctionCapturedEnvAwaitTierUpOnly()
+        | "async-tier-up-pending" -> testAsyncFunctionPendingAwaitTierUpOnly()
+        | "async-tier-up-second-await" -> testAsyncFunctionSecondAwaitAfterPendingTierUpOnly()
+        | "async-tier-up-second-pending" -> testAsyncFunctionSecondPendingAwaitAfterTierUp()
+        | "async-return-promise" -> testAsyncFunctionReturnPromiseTierUpOnly()
+        | "async-rejected-await-osr" -> testAsyncFunctionRejectedAwaitTierUpOnly()
+        | "async-tier-up-complex" -> testAsyncFunctionComplexAwaitTierUpOnly()
+        | "async-tier-up-optional-branch" -> testAsyncFunctionConditionalOptionalAwaitTierUpOnly()
+        | "async-tier-up-mutable-capture" -> testAsyncFunctionMutableCaptureAfterSuspendTierUpOnly()
+        | "async-labeled-control" -> testAsyncFunctionLabeledControlTierUpOnly()
+        | "async-canonical-sites" -> testJsIrCanonicalAwaitSitesOnly()
+        | "async-tier-up" ->
+            testJsIrCanonicalAwaitSitesOnly()
+            testAsyncFunctionBodyAndAwaitSurfaceOnly()
+            testAsyncFunctionCapturedEnvAwaitTierUpOnly()
+            testAsyncFunctionPendingAwaitTierUpOnly()
+            testAsyncFunctionSecondAwaitAfterPendingTierUpOnly()
+            testAsyncFunctionSecondPendingAwaitAfterTierUp()
+            testAsyncFunctionReturnPromiseTierUpOnly()
+            testAsyncFunctionRejectedAwaitTierUpOnly()
+            testAsyncFunctionComplexAwaitTierUpOnly()
+            testAsyncFunctionConditionalOptionalAwaitTierUpOnly()
+            testAsyncFunctionMutableCaptureAfterSuspendTierUpOnly()
+            testAsyncFunctionLabeledControlTierUpOnly()
         | "lifecycle-zero-delay" -> testLifecycleZeroDelayTimerBudgetOnly()
         | _ ->
             results <- { Name = sprintf "unknown callback surface %s" name; Passed = false; Message = "unknown surface" } :: results
@@ -4261,6 +8394,15 @@ let runYoutubeAsyncOrderingBatteryOnly () =
         printfn "======================================="
         testLifecycleZeroDelayTimerBudgetOnly()
         testYoutubeAsyncOrderingBatteryOnly()
+        testAsyncFunctionBodyAndAwaitSurfaceOnly()
+        testAsyncFunctionCapturedEnvAwaitTierUpOnly()
+        testAsyncFunctionPendingAwaitTierUpOnly()
+        testAsyncFunctionReturnPromiseTierUpOnly()
+        testAsyncFunctionRejectedAwaitTierUpOnly()
+        testAsyncFunctionComplexAwaitTierUpOnly()
+        testAsyncFunctionConditionalOptionalAwaitTierUpOnly()
+        testAsyncFunctionMutableCaptureAfterSuspendTierUpOnly()
+        testAsyncFunctionLabeledControlTierUpOnly()
         results |> List.forall (fun r -> r.Passed))
 
 let runPromiseUnhandledRejectionSurfaceOnly () =
@@ -4277,9 +8419,18 @@ let runNetworkRequestResponseSurfaceOnly () =
     printfn "Browser DOM Network Surface Test"
     printfn "================================"
     testResponseConsumptionAndCloneSurface()
+    testReadableStreamResponseBodySurfaceOnly()
+    testAbortControllerSurfaceOnly()
     testFetchAsyncBodySurface()
     testFetchRequestBodyChainSurface()
+    testFetchRelativeUrlResolutionSurfaceOnly()
     testFetchRequestInternalSlotsSurface()
+    testFetchHostChainDecodeSurfaceOnly()
+    testFetchCompletionMicrotasksBeforeTimersSurfaceOnly()
+    testParserReadyFetchBeforeLifecycleSurfaceOnly()
+    testTimerLoopYieldsToReadyFetchSurfaceOnly()
+    testTimerCallbackMicrotaskYieldsToReadyFetchSurfaceOnly()
+    testNetworkCompletionBeforeRetryTimerSurfaceOnly()
     testWindowBase64Surface()
     testXhrAsyncSurface()
     testNetworkRequestResponseSurfaceOnly()
@@ -4303,6 +8454,8 @@ let runPromiseLateThenParserSurfaceOnly () =
     testPromiseLateThenParserSurfaceOnly()
     testModuleReadyDeferredParserSurfaceOnly()
     testModuleLoaderCompletionQueueSurfaceOnly()
+    testModuleReadySameScriptLateThenSurfaceOnly()
+    testModuleManagerInitializeDeferredBodySurfaceOnly()
     results |> List.forall (fun r -> r.Passed)
 
 let runPageLifecycleSurfaceOnly () =
@@ -4337,6 +8490,8 @@ let runDynamicScriptDomOnly () =
     printfn "==============================="
     testDynamicScriptDomOnly()
     testDynamicProtocolRelativeScriptDomOnly()
+    testDynamicScriptFetchErrorDoesNotAbortOnly()
+    testUrlAttributeReflectionOnly()
     results |> List.forall (fun r -> r.Passed)
 
 let runParserExternalScriptDomOnly () =
@@ -4346,6 +8501,8 @@ let runParserExternalScriptDomOnly () =
     printfn "======================================="
     testParserExternalScriptDomOnly()
     testParserExternalScriptLoaderCallbackOnly()
+    testYoutubeClosureBaseScriptUrlValidationOnly()
+    testYoutubeClosureModuleUrlBuilderCloneOnly()
     results |> List.forall (fun r -> r.Passed)
 
 let runParserThenDynamicScriptDomOnly () =
@@ -4505,6 +8662,7 @@ let runBrowserGlobalDomSurfaceOnly () =
     printfn "Browser DOM Global Surface Test"
     printfn "==============================="
     testBrowserGlobalDomSurfaceOnly()
+    testNavigatorBatteryStatusOnly()
     testNetworkBrowserHeadersOnly()
     testCacheStorageSurfaceOnly()
     results |> List.forall (fun r -> r.Passed)
@@ -4542,18 +8700,29 @@ let runDomBridgeSurfaceOnly () =
     testBrowserGlobalDomSurfaceOnly()
     testNetworkBrowserHeadersOnly()
     testTimerCallbackAppendsDomOnly()
+    testLongTimerCallbackDrainsFollowupWithBudgetOnly()
     testParserPromiseCallbackAppendsDomOnly()
+    testParserMicrotaskBeforeNextScriptOnly()
     testParserScriptVarPersistsAcrossScriptsOnly()
     testParserTypeofMissingGlobalContinuesOnly()
     testHeadCurrentScriptHiddenSlotOnly()
     testMediaElementBootstrapSurfaceOnly()
+    testMediaElementAutoplayBridgeSurfaceOnly()
+    testMediaSourceYoutubeCapabilityMatrixOnly()
     testWebAnimationsNativeSurfaceOnly()
     testMediaSourceSourceBufferOnly()
     testMediaSourceBlobVideoAttachOnly()
     testResponseConsumptionAndCloneSurface()
+    testAbortControllerSurfaceOnly()
     testFetchAsyncBodySurface()
     testFetchRequestBodyChainSurface()
     testFetchRequestInternalSlotsSurface()
+    testFetchHostChainDecodeSurfaceOnly()
+    testFetchCompletionMicrotasksBeforeTimersSurfaceOnly()
+    testParserReadyFetchBeforeLifecycleSurfaceOnly()
+    testTimerLoopYieldsToReadyFetchSurfaceOnly()
+    testTimerCallbackMicrotaskYieldsToReadyFetchSurfaceOnly()
+    testNetworkCompletionBeforeRetryTimerSurfaceOnly()
     testWindowBase64Surface()
     testXhrAsyncSurface()
     testNetworkRequestResponseSurfaceOnly()
@@ -4561,4 +8730,10 @@ let runDomBridgeSurfaceOnly () =
     testWebSocketEchoBufferSurface()
     testPromiseUnhandledRejectionSurfaceOnly()
     testPromiseLateThenParserSurfaceOnly()
+    testAsyncFunctionBodyAndAwaitSurfaceOnly()
+    testAsyncFunctionCapturedEnvAwaitTierUpOnly()
+    testAsyncFunctionPendingAwaitTierUpOnly()
+    testAsyncFunctionReturnPromiseTierUpOnly()
+    testAsyncFunctionRejectedAwaitTierUpOnly()
+    testAsyncFunctionComplexAwaitTierUpOnly()
     results |> List.forall (fun r -> r.Passed)

@@ -11,6 +11,10 @@ let main argv =
         if simPassed && chromePassed && domFixturePassed && storagePassed && jsRtPassed then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--jsruntime-test" then
         if App.Sim.JsRuntimeTests.runAll() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--snapshot-relocation-test" then
+        if App.Sim.JsRuntimeTests.runSnapshotRelocationOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--await-osr-lazy-test" then
+        if App.Sim.JsRuntimeTests.runAwaitOsrLazyOnly() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--hidden-shape-test" then
         let result = Js.Program.runHiddenShapeSelfTestForTesting()
         printfn "%s" result

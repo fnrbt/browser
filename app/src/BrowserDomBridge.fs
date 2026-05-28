@@ -99,6 +99,82 @@ let private timestamp () = System.Diagnostics.Stopwatch.GetTimestamp()
 let private elapsedMs start =
     (timestamp() - start) * 1000L / System.Diagnostics.Stopwatch.Frequency
 
+let mutable private lastLoggedTypeErrorDiagCount = 0L
+
+let private typeErrorDiagTraceEnabled () =
+    envFlag "JS_BROWSER_TRACE_TYPEERROR_DIAG"
+
+let private resetLoggedTypeErrorDiagCount () =
+    lastLoggedTypeErrorDiagCount <- Js.IR.LowCodeGen.getTypeErrorDiagCountRaw()
+
+let private tryReadCurrentTypeErrorNameDiagnostic () =
+    try
+        let symbol = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.CurrentNameSymbol)
+        if symbol <= 0L || symbol > int64 Int32.MaxValue then
+            None
+        else
+            let symbol32 = int32 symbol
+            let stringBits = Js.Runtime.NameSymbols.stringBits symbol32
+            if stringBits = 0 || stringBits = int32 Js.Value.Tagged.jsUndefined then
+                None
+            else
+                let text =
+                    Js.Runtime.Heap.readString
+                        (Js.Runtime.Heap.get().HeapBase + nativeint stringBits)
+                Some(symbol, Js.Runtime.NameSymbols.hash symbol32, text)
+    with _ ->
+        None
+
+let private describeTypeErrorPropHash propHash =
+    if propHash = 0L then "<none>"
+    else
+        match Js.Runtime.StructuredClone.tryGetPropertyName propHash with
+        | Some name -> name
+        | None ->
+            match tryReadCurrentTypeErrorNameDiagnostic() with
+            | Some(_, currentHash, text) when currentHash = propHash -> text
+            | Some(symbol, currentHash, text) ->
+                sprintf "hash=0x%X current='%s' currentHash=0x%X currentSymbol=%d" (uint64 propHash) text (uint64 currentHash) symbol
+            | None -> sprintf "hash=0x%X" (uint64 propHash)
+
+let private logAsyncTypeErrorDiagIfChanged (label: string) =
+    if typeErrorDiagTraceEnabled() then
+        let count = Js.IR.LowCodeGen.getTypeErrorDiagCountRaw()
+        if count <> lastLoggedTypeErrorDiagCount then
+            lastLoggedTypeErrorDiagCount <- count
+            let retAddr = Js.IR.LowCodeGen.getTypeErrorRetAddr()
+            let propHash = Js.IR.LowCodeGen.getTypeErrorPropHash()
+            let propName = describeTypeErrorPropHash propHash
+            let exceptionValue =
+                try Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ExceptionValue)
+                with _ -> 0L
+            let activeScopeId, activeStmtIdx, activeStmtKind =
+                Js.Runtime.ExecutionDiagnostics.getActiveBaselineExecPosition ()
+            let activeFtIdx =
+                try Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.CurrentBaselineFtIdx)
+                with _ -> -1L
+            let throwFtIdx =
+                try Js.IR.LowCodeGen.getTypeErrorFtIdx()
+                with _ -> -1L
+            eprintfn
+                "[js-typeerror-diag] async=%s count=%d retAddr=0x%X prop='%s' propHash=0x%X reason=%d aux=0x%X callSite=%d exception=0x%X throwCount=%d throwAbort=%d throwFt=%d activeFt=%d activeScope=%d activeStmt=%d activeKind=%s"
+                label
+                count
+                (uint64 retAddr)
+                propName
+                (uint64 propHash)
+                (Js.IR.LowCodeGen.getTypeErrorReason())
+                (uint64 (Js.IR.LowCodeGen.getTypeErrorAux()))
+                (Js.IR.LowCodeGen.getTypeErrorCallSite())
+                (uint64 exceptionValue)
+                (Js.IR.LowCodeGen.getThrowWithUnwindCount())
+                (Js.IR.LowCodeGen.getThrowWithUnwindTookAbort())
+                throwFtIdx
+                activeFtIdx
+                activeScopeId
+                activeStmtIdx
+                activeStmtKind
+
 /// Flush the JIT console output buffer and collect the lines.
 let flushAndCollectConsole () : string list =
     try
@@ -156,15 +232,36 @@ let private emitJsWindowProbe (label: string) (names: string list) =
 let private emitJsDomStateProbe (label: string) =
     let safeLabel = label.Replace("'", "").Replace("\n", " ").Replace("\r", " ")
     let prefix = jsStringLiteral ("probe:dom:" + safeLabel + " ")
+    let forceDefaultBaseSd =
+        match System.Environment.GetEnvironmentVariable("JS_BROWSER_PROBE_FORCE_DEFAULT_BASE_SD") with
+        | "1" | "true" | "True" | "TRUE" -> true
+        | _ -> false
+    let forceDefaultBaseSdJs = if forceDefaultBaseSd then "true" else "false"
+    let callWriteEmbed =
+        match System.Environment.GetEnvironmentVariable("JS_BROWSER_PROBE_CALL_WRITEEMBED") with
+        | "1" | "true" | "True" | "TRUE" -> true
+        | _ -> false
+    let callWriteEmbedJs = if callWriteEmbed then "true" else "false"
     let script =
         "(function(){try{"
         + "function yn(v){return v?'1':'0'};"
         + "function kind(v){if(v===void 0)return'undefined';if(v===null)return'null';return typeof v;}"
+        + "function one(s,n){s=String(s==null?'':s).replace(/\\s+/g,' ');return s.length>n?s.slice(0,n)+'...':s}"
+        + "function desc(v){try{if(v===void 0)return'undefined';if(v===null)return'null';var t=typeof v;if(t==='string')return'str('+v.length+'):'+one(v,80);if(t==='number'||t==='boolean'||t==='bigint')return t+':'+String(v);if(t==='function')return'fn:'+((v&&v.name)||'');if(t==='object'){var ks=[];try{ks=Object.keys(v).slice(0,12)}catch(e){}return'obj:'+((v&&v.constructor&&v.constructor.name)||'')+' keys='+ks.join(',')}return t}catch(e){return'<desc:'+((e&&e.message)||e)+'>'}}"
         + "function attr(el,n){try{return el&&el.getAttribute?String(el.getAttribute(n)):''}catch(e){return'<throw>'}}"
         + "function has(el,n){try{return el&&el.hasAttribute&&el.hasAttribute(n)?'1':'0'}catch(e){return'<throw>'}}"
+        + "function elem(e){try{if(!e)return'null';var tag=String(e.localName||e.tagName||'?').toLowerCase();var id=e.id?('#'+one(e.id,32)):'';var cn=String(e.className||'');var cls=cn?('.'+one(cn,48).replace(/ /g,'.')):'';var src=e.getAttribute&&e.getAttribute('src');var load=e.getAttribute&&e.getAttribute('data-loaded');var err=e.getAttribute&&e.getAttribute('data-error');var bits=[tag+id+cls,'kids='+(e.children?e.children.length:0),'txt='+(e.textContent?e.textContent.length:0)];if(src)bits.push('src='+one(src,96));if(load)bits.push('loaded='+load);if(err)bits.push('err='+err);return bits.join('/')}catch(x){return'<el:'+((x&&x.message)||x)+'>'}}"
+        + "function kids(el,n){var r=[];try{var a=el&&el.children||[];for(var i=0;i<a.length&&i<n;i++)r.push(i+':'+elem(a[i]));}catch(e){r.push('<kids:'+((e&&e.message)||e)+'>')}return r.join('|')}"
+        + "function scripts(n){var r=[];try{var a=document.scripts||[];for(var i=0;i<a.length&&i<n;i++)r.push(i+':'+elem(a[i]));}catch(e){r.push('<scripts:'+((e&&e.message)||e)+'>')}return r.join('|')}"
         + "function mapKeys(m){var r=[];if(!m)return'';try{if(m.keys){var it=m.keys(),n,g=0;while((n=it.next())&&!n.done&&g++<24)r.push(String(n.value));}}catch(e){r.push('<keys:'+((e&&e.message)||e)+'>')}try{if(!r.length&&m.forEach)m.forEach(function(v,k){if(r.length<24)r.push(String(k));});}catch(e){r.push('<forEach:'+((e&&e.message)||e)+'>')}return r.join(',')}"
         + "function field(o,p){try{var ks=Object.keys(o||{});for(var i=0;i<ks.length;i++)if(ks[i].indexOf(p)>=0)return o[ks[i]];}catch(e){}return void 0}"
         + "function cfg(n){try{return window.ytcfg&&window.ytcfg.get?String(window.ytcfg.get(n)):''}catch(e){return'<throw>'}}"
+        + "function cfgd(n){try{return n+'='+desc(window.ytcfg&&window.ytcfg.get?window.ytcfg.get(n):void 0)}catch(e){return n+'=<throw:'+((e&&e.message)||e)+'>'}}"
+        + "function ytcx(){try{var c=window.ytcfg&&window.ytcfg.get&&window.ytcfg.get('WEB_PLAYER_CONTEXT_CONFIGS');var e=c&&c.WEB_PLAYER_CONTEXT_CONFIG_ID_EMBEDDED_PLAYER;return'ctx='+desc(e)+';root='+desc(e&&e.rootElementId)+';js='+desc(e&&e.jsUrl)+';trustedJs='+desc(e&&e.trustedJsUrl)+';css='+desc(e&&e.cssUrl)+';trustedCss='+desc(e&&e.trustedCssUrl)}catch(x){return'ctx=<throw:'+((x&&x.message)||x)+'>'}}"
+        + "function dbs(){try{var forceSd=" + forceDefaultBaseSdJs + ";var d=window.default_base;var p=d&&d.Us;var l=d&&d.Ld;var baseModule=l&&l.v&&l.v.get&&l.v.get('{base}');var ticks=(window.ytcsi&&window.ytcsi.gt&&window.ytcsi.gt('').tick)||{};var before=window.__probeDefaultBaseUsThen||'unset';if(forceSd&&d&&typeof d.Sd==='function'&&window.__probeDefaultBaseSdForced!==1){window.__probeDefaultBaseSdForced=1;try{d.Sd();window.__probeDefaultBaseSdResult='called'}catch(sdEx){window.__probeDefaultBaseSdResult='throw:'+((sdEx&&sdEx.name)||typeof sdEx)+':'+((sdEx&&sdEx.message)||String(sdEx))}}if(p&&typeof p.then==='function'&&window.__probeDefaultBaseUsArmed!==1){window.__probeDefaultBaseUsArmed=1;window.__probeDefaultBaseUsThen='pending';p.then(function(v){window.__probeDefaultBaseUsThen='fulfilled:'+desc(v);console.log(" + prefix + "+'defaultBaseUsThen='+window.__probeDefaultBaseUsThen)},function(e){window.__probeDefaultBaseUsThen='rejected:'+((e&&e.name)||typeof e)+':'+((e&&e.message)||String(e));console.log(" + prefix + "+'defaultBaseUsThen='+window.__probeDefaultBaseUsThen)})}return'default_base='+desc(d)+';Ld='+desc(l)+';LdJ='+desc(l&&l.j)+';LdY='+desc(l&&l.Y)+';LdMap='+mapKeys(l&&l.v)+';baseModule='+desc(baseModule)+';baseLoaded='+(baseModule&&baseModule.isLoaded?String(baseModule.isLoaded()):'')+';baseO='+desc(baseModule&&baseModule.o)+';baseOLen='+(baseModule&&baseModule.o&&baseModule.o.length)+';Us='+desc(p)+';UsThen='+desc(p&&p.then)+';Sd='+desc(d&&d.Sd)+';forcedSd='+String(window.__probeDefaultBaseSdResult||'no')+';cssRow='+desc(window._F_cssRowKey)+';cssSig='+desc(window._F_combinedSignature)+';installCss='+desc(window._F_installCss)+';mm_is='+yn(Object.prototype.hasOwnProperty.call(ticks,'mm_is'))+';mm_ie='+yn(Object.prototype.hasOwnProperty.call(ticks,'mm_ie'))+';ModuleManagerInit='+desc(window._ModuleManager_initialize)+';dbMMInit='+desc(d&&d._ModuleManager_initialize)+';na='+desc(d&&d.na)+';ra='+desc(d&&d.ra)+';probeUsThen='+String(window.__probeDefaultBaseUsThen||before)}catch(e){return'error:'+((e&&e.name)||typeof e)+':'+((e&&e.message)||String(e))}}"
+        + "function callwe(){try{if(!(" + callWriteEmbedJs + "))return'skip';if(typeof window.writeEmbed!=='function')return'not-fn:'+desc(window.writeEmbed);if(window.__probeWriteEmbedCalled===1)return'already';window.__probeWriteEmbedCalled=1;var r=window.writeEmbed();return'called:'+desc(r)}catch(e){return'throw:'+((e&&e.name)||typeof e)+':'+((e&&e.message)||String(e))+':stack='+one(e&&e.stack,600)}}"
+        + "function ytgs(){try{var base=document.getElementById('base-js');var app=window.yt&&window.yt.player&&window.yt.player.Application;return'yt='+desc(window.yt)+';ytplayer='+desc(window.ytplayer)+';yt.player='+desc(window.yt&&window.yt.player)+';Application='+desc(app)+';create='+desc(app&&app.create)+';createAlt='+desc(app&&app.createAlternate)+';writeEmbed='+desc(window.writeEmbed)+';_yt_player='+desc(window._yt_player)+';baseSrc='+desc(base&&base.src)+';ytcfg='+desc(window.ytcfg)+';'+cfgd('PLAYER_CONFIG')+';'+cfgd('PLAYER_VARS')+';'+cfgd('WEB_PLAYER_CONTEXT_CONFIGS')+';'+cfgd('PLAYER_JS_URL')+';'+ytcx()}catch(e){return'error:'+((e&&e.name)||typeof e)+':'+((e&&e.message)||String(e))}}"
+        + "function ytapi(){try{var api=window.__ytLastInternalApi;var result=window.__ytLastAppCreateResult;var mp=document.getElementById('movie_player');function invoke(n){try{var f=api&&api[n];if(typeof f!=='function')return n+'='+desc(f);return n+'='+desc(f.call(api))}catch(e){return n+'=<throw:'+((e&&e.name)||typeof e)+':'+one((e&&e.message)||String(e),80)+'>'}}function invoke1(n,a){try{var f=api&&api[n];if(typeof f!=='function')return n+'('+a+')='+desc(f);return n+'('+a+')='+desc(f.call(api,a))}catch(e){return n+'('+a+')=<throw:'+((e&&e.name)||typeof e)+':'+one((e&&e.message)||String(e),80)+'>'}}function vd(v){try{if(!v)return desc(v);function alen(x){try{return x&&x.length!==void 0?String(x.length):desc(x)}catch(e){return'<len:'+((e&&e.message)||e)+'>'}}function call(o,n){try{var f=o&&o[n];return typeof f==='function'?desc(f.call(o)):desc(f)}catch(e){return'<throw:'+((e&&e.name)||typeof e)+':'+one((e&&e.message)||String(e),60)+'>'}}function sd(o,p){try{var s=o&&o.streamingData;return p+'='+desc(s)+';'+p+'.formats='+alen(s&&s.formats)+';'+p+'.adaptiveFormats='+alen(s&&s.adaptiveFormats)+';'+p+'.hls='+desc(s&&s.hlsManifestUrl)+';'+p+'.dash='+desc(s&&s.dashManifestUrl)+';'+p+'.sabr='+desc(s&&s.serverAbrStreamingUrl)}catch(e){return p+'=<sd:'+((e&&e.message)||e)+'>'}}var names=['video_id','isPlayable','errorCode','errorReason','reason','status','playabilityStatus','title','isLive','isLivePlayback','isManifestless','allowLiveDvr','cpn','author','qn','adaptiveFormats','i9','hlsvp','bM','loading','wc','lengthSeconds','cotn','Yt','Zm','isPremiere'];var out=[];for(var i=0;i<names.length;i++)out.push(names[i]+'='+desc(v[names[i]]));out.push('jI='+call(v,'jI'));out.push('bI='+call(v,'bI'));out.push('isLoaded='+call(v,'isLoaded'));out.push('isOtf='+call(v,'isOtf'));out.push('mp='+call(v,'mp'));out.push('n3='+call(v,'n3'));out.push(sd(v.playerResponse,'playerResponse'));out.push(sd(v.raw_player_response,'raw'));var m=v.A;out.push('manifest='+desc(m));out.push('manifestSource='+desc(m&&m.sourceUrl));out.push('manifestLive='+desc(m&&m.isLive));out.push('manifestless='+desc(m&&m.isManifestless));out.push('manifestDuration='+desc(m&&m.duration));return out.join(',')}catch(e){return'<vd:'+((e&&e.message)||e)+'>'}}var videoDataValue;try{videoDataValue=api&&typeof api.getVideoData==='function'?api.getVideoData():undefined}catch(vde){videoDataValue='throw:'+((vde&&vde.message)||vde)}return'result='+desc(result)+';api='+desc(api)+';apiErr='+String(window.__ytLastInternalApiError||'')+';movie='+desc(mp)+';movieKids='+(mp&&mp.children?mp.children.length:0)+';movieText='+(mp&&mp.textContent?mp.textContent.length:0)+';videoData='+desc(videoDataValue)+';videoDataFields='+vd(videoDataValue)+';playerState='+invoke('getPlayerState')+';appState='+invoke('getAppState')+';adState='+invoke('getAdState')+';presenting='+invoke('getPresentingPlayerType')+';canPlayMp4='+invoke1('canPlayType','video/mp4; codecs=\"avc1.42E01E\"')+';canPlayWebm='+invoke1('canPlayType','video/webm; codecs=\"vp9\"')}catch(e){return'error:'+((e&&e.name)||typeof e)+':'+((e&&e.message)||String(e))}}"
         + "function sigs(){try{var api=window.ytsignals;var inst=api&&api.getInstance&&api.getInstance();if(!inst)return'none';var sig=inst.signals&&inst.signals.join?inst.signals.join(','):'';var parked=field(inst,'parkedJobs');var compound=inst.compoundSignals;var processors=inst.parkedProcessors;return'signals='+sig+';parked='+mapKeys(parked)+';processors='+mapKeys(processors)+';compound='+mapKeys(compound)+';cold=H'+cfg('IS_HOMEPAGE_COLD')+',R'+cfg('IS_RESULTS_PAGE_COLD')+',W'+cfg('IS_WATCH_PAGE_COLD')}catch(e){return'error:'+((e&&e.name)||typeof e)+':'+((e&&e.message)||String(e))}}"
         + "function sched(){try{var api=window.yt&&window.yt.scheduler&&window.yt.scheduler.instance;var s=window.ytglobal&&window.ytglobal.schedulerInstanceInstance_;if(!s)return'api='+kind(api);var q=[],h=0;if(s.i)for(var i=0;i<s.i.length;i++)if(s.i[i]&&s.i[i].length)q.push(i+':'+s.i[i].length);try{for(var k in s.h)Object.prototype.hasOwnProperty.call(s.h,k)&&h++;}catch(e){}function qd(p){var a=s.i&&s.i[p]||[],r=[];for(var n=0;n<a.length&&n<4;n++){var id=a[n],fn=s.h&&s.h[id],txt='';try{txt=String(fn).slice(0,72).replace(/\\s+/g,' ')}catch(e){}r.push(String(id)+':'+kind(fn)+':'+((fn&&fn.name)||'')+':'+txt)}return r.join('~')}return'api='+kind(api)+';j='+String(s.j)+';budget='+String(s.o)+';slice='+String(s.O)+';paused='+yn(s.D)+';active='+yn(s.l)+';timer='+String(s.g)+';mode='+String(s.m)+';jobs='+h+';q='+q.join(',')+';q5='+qd(5)+';q4='+qd(4)+';q3='+qd(3)+';q2='+qd(2)+';q1='+qd(1)+';q0='+qd(0)}catch(e){return'error:'+((e&&e.name)||typeof e)+':'+((e&&e.message)||String(e))}}"
         + "function csi(){try{var g=window.ytcsi&&window.ytcsi.gt&&window.ytcsi.gt('');var t=g&&g.tick||{};return'apa_b='+yn(Object.prototype.hasOwnProperty.call(t,'apa_b'))+',apa_a='+yn(Object.prototype.hasOwnProperty.call(t,'apa_a'))+',apr='+yn(Object.prototype.hasOwnProperty.call(t,'apr'))}catch(e){return'error:'+((e&&e.name)||typeof e)+':'+((e&&e.message)||String(e))}}"
@@ -192,10 +289,19 @@ let private emitJsDomStateProbe (label: string) =
         + "out.push('ytScheduler='+sched());"
         + "out.push('ytcsi='+csi());"
         + "console.log(" + prefix + "+out.join(' '));"
+        + "console.log(" + prefix + "+'body='+kids(body,16));"
+        + "console.log(" + prefix + "+'scripts='+scripts(32));"
+        + "console.log(" + prefix + "+'ytGlobals='+ytgs());"
+        + "console.log(" + prefix + "+'ytApp='+ytapi());"
+        + "console.log(" + prefix + "+'defaultBase='+dbs());"
+        + "console.log(" + prefix + "+'writeEmbedCall='+callwe());"
         + "}catch(e){console.log(" + prefix + "+'error='+((e&&e.name)||typeof e)+':'+((e&&e.message)||String(e)));}})()"
     try
         Js.Program.runPageScriptForEffects script
         flushAndCollectConsole() |> ignore
+        let drained = Js.Compile.Compile.performMicrotaskCheckpointBounded 1000
+        if drained > 0 then
+            flushAndCollectConsole() |> ignore
         printModernDomTraceStats safeLabel
     with ex ->
         eprintfn "[probe:dom:%s] js probe failed: %s" safeLabel ex.Message
@@ -398,6 +504,8 @@ let timerRootCount () = 0
 let mutable private fetchTasks = System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<FetchResult>>()
 let mutable private completedFetches = System.Collections.Generic.Queue<FetchResult>()
 let mutable private announcedFetchResponses = System.Collections.Generic.HashSet<int>()
+let mutable private liveFetchBodyChainRefs = System.Collections.Generic.Dictionary<int, int>()
+let mutable private fetchBaseUrl = ""
 let mutable private pendingHostBufferBuilders = System.Collections.Generic.Dictionary<int, PendingUtf8Buffer>()
 let mutable private nextHostBufferBuilderId = 0
 let mutable private totalFetchesStarted = 0
@@ -407,10 +515,102 @@ let private maxPendingHostBufferBytes = 64 * 1024 * 1024
 let private hostWaitWake = new System.Threading.AutoResetEvent(false)
 let mutable private hostTimerBaseTimestamp = System.Diagnostics.Stopwatch.GetTimestamp()
 let mutable private hostEventLoopBudgetMs = 0L
+type TimerCallbackTraceStats = {
+    Enters: int
+    Leaves: int
+    ActiveId: int
+    ActiveKind: int
+    LastEnterId: int
+    LastLeaveId: int
+    LastElapsedMs: int64
+    LongCallbacks: int
+}
+let mutable private activeTimerCallbackId = 0
+let mutable private activeTimerCallbackKind = 0
+let mutable private activeTimerCallbackStartMs = 0L
+let mutable private timerCallbackEnterCount = 0
+let mutable private timerCallbackLeaveCount = 0
+let mutable private timerCallbackLastEnterId = 0
+let mutable private timerCallbackLastLeaveId = 0
+let mutable private timerCallbackLastElapsedMs = 0L
+let mutable private timerCallbackLongCount = 0
+let mutable private timerCallbackFetchYieldDeadlineMs = 0L
+let mutable private activeTimerCallbackMicrotaskHeadAtEnter = 0L
+let mutable private activeTimerCallbackMicrotaskTailAtEnter = 0L
+let mutable private deferredTimerMicrotaskHead = 0L
+let mutable private deferredTimerMicrotaskTail = 0L
+let mutable private deferPromiseReactionsForTimerYieldImpl : (unit -> unit) = fun () -> ()
+let mutable private restorePromiseReactionsForTimerYieldImpl : (unit -> unit) = fun () -> ()
 
 let private hostNowMs () : int64 =
     (System.Diagnostics.Stopwatch.GetTimestamp() - hostTimerBaseTimestamp) * 1000L
     / System.Diagnostics.Stopwatch.Frequency
+
+let private microtaskQueueHeadOffset = int Js.Runtime.Context.ContextOffsets.MicrotaskQueueHead
+let private microtaskQueueTailOffset = int Js.Runtime.Context.ContextOffsets.MicrotaskQueueTail
+
+let private readMicrotaskHead () =
+    Js.Runtime.Context.readCtx64 microtaskQueueHeadOffset
+
+let private readMicrotaskTail () =
+    Js.Runtime.Context.readCtx64 microtaskQueueTailOffset
+
+let private writeMicrotaskHead value =
+    Js.Runtime.Context.writeCtx64 microtaskQueueHeadOffset value
+
+let private writeMicrotaskTail value =
+    Js.Runtime.Context.writeCtx64 microtaskQueueTailOffset value
+
+let private readMicrotaskNext (node: int64) =
+    if node = 0L then 0L
+    else System.Runtime.InteropServices.Marshal.ReadInt64(nativeint node + nativeint 16)
+
+let private writeMicrotaskNext (node: int64) (nextNode: int64) =
+    if node <> 0L then
+        System.Runtime.InteropServices.Marshal.WriteInt64(nativeint node + nativeint 16, nextNode)
+
+let private appendDeferredTimerMicrotasks (head: int64) (tail: int64) =
+    if head <> 0L && tail <> 0L then
+        if deferredTimerMicrotaskHead = 0L then
+            deferredTimerMicrotaskHead <- head
+            deferredTimerMicrotaskTail <- tail
+        else
+            writeMicrotaskNext deferredTimerMicrotaskTail head
+            deferredTimerMicrotaskTail <- tail
+
+let private restoreDeferredTimerMicrotasks () =
+    if deferredTimerMicrotaskHead <> 0L && deferredTimerMicrotaskTail <> 0L then
+        restorePromiseReactionsForTimerYieldImpl()
+        let currentHead = readMicrotaskHead()
+        let currentTail = readMicrotaskTail()
+        if currentHead = 0L || currentTail = 0L then
+            writeMicrotaskHead deferredTimerMicrotaskHead
+            writeMicrotaskTail deferredTimerMicrotaskTail
+        else
+            writeMicrotaskNext currentTail deferredTimerMicrotaskHead
+            writeMicrotaskTail deferredTimerMicrotaskTail
+        deferredTimerMicrotaskHead <- 0L
+        deferredTimerMicrotaskTail <- 0L
+
+let private clearDeferredTimerMicrotasks () =
+    deferredTimerMicrotaskHead <- 0L
+    deferredTimerMicrotaskTail <- 0L
+
+let private deferMicrotasksQueuedDuringActiveTimer () =
+    let currentHead = readMicrotaskHead()
+    let currentTail = readMicrotaskTail()
+    if currentHead <> 0L && currentTail <> 0L then
+        if activeTimerCallbackMicrotaskHeadAtEnter = 0L then
+            writeMicrotaskHead 0L
+            writeMicrotaskTail 0L
+            appendDeferredTimerMicrotasks currentHead currentTail
+        elif currentHead = activeTimerCallbackMicrotaskHeadAtEnter && activeTimerCallbackMicrotaskTailAtEnter <> 0L then
+            let appendedHead = readMicrotaskNext activeTimerCallbackMicrotaskTailAtEnter
+            if appendedHead <> 0L then
+                writeMicrotaskNext activeTimerCallbackMicrotaskTailAtEnter 0L
+                writeMicrotaskHead activeTimerCallbackMicrotaskHeadAtEnter
+                writeMicrotaskTail activeTimerCallbackMicrotaskTailAtEnter
+                appendDeferredTimerMicrotasks appendedHead currentTail
 
 let private wakeHostWait () : unit =
     try hostWaitWake.Set() |> ignore
@@ -448,6 +648,103 @@ let private armManagedTimerWake () : unit =
                     else min System.Int32.MaxValue (int ms))
     try managedTimerWake.Change(due, System.Threading.Timeout.Infinite) |> ignore
     with _ -> ()
+
+let resetTimerCallbackTraceStats () =
+    activeTimerCallbackId <- 0
+    activeTimerCallbackKind <- 0
+    activeTimerCallbackStartMs <- 0L
+    timerCallbackEnterCount <- 0
+    timerCallbackLeaveCount <- 0
+    timerCallbackLastEnterId <- 0
+    timerCallbackLastLeaveId <- 0
+    timerCallbackLastElapsedMs <- 0L
+    timerCallbackLongCount <- 0
+    timerCallbackFetchYieldDeadlineMs <- 0L
+    activeTimerCallbackMicrotaskHeadAtEnter <- 0L
+    activeTimerCallbackMicrotaskTailAtEnter <- 0L
+    clearDeferredTimerMicrotasks()
+
+let getTimerCallbackTraceStats () =
+    {
+        Enters = timerCallbackEnterCount
+        Leaves = timerCallbackLeaveCount
+        ActiveId = activeTimerCallbackId
+        ActiveKind = activeTimerCallbackKind
+        LastEnterId = timerCallbackLastEnterId
+        LastLeaveId = timerCallbackLastLeaveId
+        LastElapsedMs = timerCallbackLastElapsedMs
+        LongCallbacks = timerCallbackLongCount
+    }
+
+let private timerCallbackTraceEnabled () =
+    envFlag "JS_TRACE_BRIDGE_TIMER_CALLBACK" || envFlag "JS_TRACE_BRIDGE_TIMER"
+
+let private timerCallbackLongThresholdMs () =
+    match System.Environment.GetEnvironmentVariable("JS_BRIDGE_TIMER_CALLBACK_HOT_MS") with
+    | null
+    | "" -> 100L
+    | raw ->
+        match Int64.TryParse raw with
+        | true, value -> value
+        | _ -> 100L
+
+let private timerCallbackFetchYieldWindowMs () =
+    let configured =
+        match System.Environment.GetEnvironmentVariable("JS_BRIDGE_ASYNC_YIELD_PENDING_MS") with
+        | null
+        | "" -> 3000L
+        | raw ->
+            match Int64.TryParse raw with
+            | true, value -> value
+            | _ -> 3000L
+    max 0L (min 10000L configured)
+
+let private timerCallbackFetchYieldActive () =
+    if timerCallbackFetchYieldDeadlineMs <= 0L then false
+    elif hostNowMs() >= timerCallbackFetchYieldDeadlineMs then
+        timerCallbackFetchYieldDeadlineMs <- 0L
+        restoreDeferredTimerMicrotasks()
+        false
+    elif fetchTasks.Count > 0 || completedFetches.Count > 0 then true
+    elif deferredTimerMicrotaskHead <> 0L then true
+    else
+        timerCallbackFetchYieldDeadlineMs <- 0L
+        false
+
+let private timerCallbackEnterFromJit (timerId: int64) (kind: int64) : int64 =
+    let id = int timerId
+    let timerKind = int kind
+    activeTimerCallbackId <- id
+    activeTimerCallbackKind <- timerKind
+    activeTimerCallbackStartMs <- hostNowMs()
+    activeTimerCallbackMicrotaskHeadAtEnter <- readMicrotaskHead()
+    activeTimerCallbackMicrotaskTailAtEnter <- readMicrotaskTail()
+    timerCallbackEnterCount <- timerCallbackEnterCount + 1
+    timerCallbackLastEnterId <- id
+    if timerCallbackTraceEnabled() then
+        eprintfn "[bridge-timer-callback] enter id=%d kind=%d timers=%d fetch=%d/%d" id timerKind (timerEntryCount()) fetchTasks.Count completedFetches.Count
+    1L
+
+let private timerCallbackLeaveFromJit (timerId: int64) : int64 =
+    let id = int timerId
+    let elapsed = hostNowMs() - activeTimerCallbackStartMs
+    timerCallbackLeaveCount <- timerCallbackLeaveCount + 1
+    timerCallbackLastLeaveId <- id
+    timerCallbackLastElapsedMs <- elapsed
+    if elapsed >= timerCallbackLongThresholdMs() then
+        timerCallbackLongCount <- timerCallbackLongCount + 1
+        if fetchTasks.Count > 0 || completedFetches.Count > 0 then
+            let yieldWindowMs = timerCallbackFetchYieldWindowMs()
+            if yieldWindowMs > 0L then
+                timerCallbackFetchYieldDeadlineMs <- hostNowMs() + yieldWindowMs
+                deferMicrotasksQueuedDuringActiveTimer()
+    if timerCallbackTraceEnabled() || elapsed >= timerCallbackLongThresholdMs() then
+        eprintfn "[bridge-timer-callback] leave id=%d elapsed=%dms timers=%d fetch=%d/%d" id elapsed (timerEntryCount()) fetchTasks.Count completedFetches.Count
+    if activeTimerCallbackId = id then
+        activeTimerCallbackId <- 0
+        activeTimerCallbackKind <- 0
+        activeTimerCallbackStartMs <- 0L
+    1L
 
 let private armHostTimerFromJit (timerId: int64) (deadlineMs: int64) (kind: int64) : int64 =
     if timerId > 0L then
@@ -529,6 +826,49 @@ let private releaseFetchResultBuffer (result: FetchResult) : unit =
     if result.BodyChainId > 0 then
         Browser.SharedMemory.releaseImmutableBufferChain result.BodyChainId |> ignore
 
+let private incrementLiveFetchBodyChainRef (chainId: int) : unit =
+    match liveFetchBodyChainRefs.TryGetValue(chainId) with
+    | true, count -> liveFetchBodyChainRefs.[chainId] <- count + 1
+    | false, _ -> liveFetchBodyChainRefs.[chainId] <- 1
+
+let private retainFetchBodyChainForJs (chainId: int) : bool =
+    if chainId <= 0 then false
+    elif Browser.SharedMemory.addImmutableBufferChainRef chainId then
+        incrementLiveFetchBodyChainRef chainId
+        if System.Environment.GetEnvironmentVariable("JS_TRACE_FETCH_PRIMITIVES") = "1" then
+            let len = Browser.SharedMemory.immutableBufferChainLength chainId |> Option.defaultValue -1
+            eprintfn "[fetch-primitive] retain-js chain=%d len=%d" chainId len
+        true
+    else
+        if System.Environment.GetEnvironmentVariable("JS_TRACE_FETCH_PRIMITIVES") = "1" then
+            eprintfn "[fetch-primitive] retain-js-miss chain=%d" chainId
+        false
+
+let private releaseFetchBodyChainFromJs (chainId: int) : bool =
+    if chainId <= 0 then false
+    else
+        if System.Environment.GetEnvironmentVariable("JS_TRACE_FETCH_PRIMITIVES") = "1" then
+            let len = Browser.SharedMemory.immutableBufferChainLength chainId |> Option.defaultValue -1
+            eprintfn "[fetch-primitive] release-js chain=%d len=%d" chainId len
+        match liveFetchBodyChainRefs.TryGetValue(chainId) with
+        | true, count when count > 1 ->
+            liveFetchBodyChainRefs.[chainId] <- count - 1
+            Browser.SharedMemory.releaseImmutableBufferChain chainId
+        | true, _ ->
+            liveFetchBodyChainRefs.Remove(chainId) |> ignore
+            Browser.SharedMemory.releaseImmutableBufferChain chainId
+        | false, _ ->
+            Browser.SharedMemory.releaseImmutableBufferChain chainId
+
+let private releaseTrackedFetchBodyChainRefs (refs: System.Collections.Generic.Dictionary<int, int>) : unit =
+    for kv in refs |> Seq.toArray do
+        for _i = 1 to kv.Value do
+            Browser.SharedMemory.releaseImmutableBufferChain kv.Key |> ignore
+    refs.Clear()
+
+let private releaseLiveFetchBodyChains () : unit =
+    releaseTrackedFetchBodyChainRefs liveFetchBodyChainRefs
+
 let private createFetchBodyChain (segments: System.ArraySegment<byte> list) : int =
     if List.isEmpty segments then 0
     else
@@ -544,14 +884,57 @@ let private createFetchBodyChain (segments: System.ArraySegment<byte> list) : in
                 Browser.SharedMemory.releaseImmutableBuffer segmentId |> ignore
             reraise()
 
+let private traceFetchResponseSummary (id: int) (status: int) (message: string) (segments: System.ArraySegment<byte> list) (contentType: string option) : unit =
+    if System.Environment.GetEnvironmentVariable("JS_TRACE_FETCH_RESPONSE_SUMMARY") = "1" then
+        let total = segments |> List.sumBy (fun segment -> segment.Count)
+        let maxBytes = min total (512 * 1024)
+        let bytes = Array.zeroCreate<byte> maxBytes
+        let mutable offset = 0
+        for segment in segments do
+            if offset < maxBytes && not (isNull segment.Array) && segment.Count > 0 then
+                let count = min segment.Count (maxBytes - offset)
+                System.Buffer.BlockCopy(segment.Array, segment.Offset, bytes, offset, count)
+                offset <- offset + count
+        let text = System.Text.Encoding.UTF8.GetString(bytes, 0, offset)
+        let countKey key =
+            System.Text.RegularExpressions.Regex.Matches(text, "\"" + System.Text.RegularExpressions.Regex.Escape(key) + "\"").Count
+        let stringField key =
+            let m =
+                System.Text.RegularExpressions.Regex.Match(
+                    text,
+                    "\"" + System.Text.RegularExpressions.Regex.Escape(key) + "\"\\s*:\\s*\"([^\"]{0,240})\"")
+            if m.Success then m.Groups.[1].Value else ""
+        let requestTarget =
+            let m = System.Text.RegularExpressions.Regex.Match(message, "BRHTTP2\\n\\d+\\n[A-Z]+(\\d+)\\n([^\\n]+)")
+            if m.Success then m.Groups.[2].Value else ""
+        eprintfn
+            "[fetch-response] id=%d status=%d bytes=%d sampled=%d target=%s ct=%A playability=%s reason=%s streamingData=%d formats=%d adaptiveFormats=%d hls=%d dash=%d mediaUrls=%d title=%s"
+            id
+            status
+            total
+            offset
+            requestTarget
+            contentType
+            (stringField "status")
+            (stringField "reason")
+            (countKey "streamingData")
+            (countKey "formats")
+            (countKey "adaptiveFormats")
+            (countKey "hlsManifestUrl")
+            (countKey "dashManifestUrl")
+            (countKey "url")
+            (stringField "title")
+
 let private startFetchRequestFromMessage (id: int) (message: string) : unit =
+    let requestBaseUrl = fetchBaseUrl
     let fetchWork = System.Func<System.Threading.Tasks.Task<FetchResult>>(fun () ->
         task {
             do! fetchConcurrency.WaitAsync()
             try
                 try
                     let (status, segments, contentType) =
-                        Browser.NetworkService.fetchByteSegmentsWithAbstractMessage message
+                        Browser.NetworkService.fetchByteSegmentsWithAbstractMessageResolved requestBaseUrl message
+                    traceFetchResponseSummary id status message segments contentType
                     let bodyChainId = createFetchBodyChain segments
                     if System.Environment.GetEnvironmentVariable("JS_TRACE_FETCH_PRIMITIVES") = "1" then
                         eprintfn "[fetch-primitive] complete id=%d status=%d chain=%d contentType=%A" id status bodyChainId contentType
@@ -698,7 +1081,11 @@ let tryGetTestReport (id: int) : BrowserTestReport option =
 let private registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_length"
         (Js.Compile.Compile.DomUnaryDelegate(fun chainId ->
-            int64 (Browser.SharedMemory.immutableBufferChainLength (int chainId) |> Option.defaultValue 0)))
+            let id = int chainId
+            let len = Browser.SharedMemory.immutableBufferChainLength id |> Option.defaultValue 0
+            if System.Environment.GetEnvironmentVariable("JS_TRACE_FETCH_PRIMITIVES") = "1" then
+                eprintfn "[fetch-primitive] buffer-length chain=%d len=%d" id len
+            int64 len))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_buffer_u8"
         (Js.Compile.Compile.DomBinaryDelegate(fun chainId offset ->
             int64 (Browser.SharedMemory.immutableBufferChainByteAt (int chainId) (int offset) |> Option.defaultValue 0)))
@@ -799,6 +1186,8 @@ let private allBrowserQuoteLangRuntimeThunks =
        "quotelang-websocket-install", Js.QuoteLang.BrowserNetworkRuntime.webSocketGlobalsQuotation
        "quotelang-timer-install", Js.QuoteLang.BrowserTimerRuntime.timerGlobalsQuotation
        "quotelang-promise-install", Js.QuoteLang.BrowserPromiseRuntime.promiseGlobalsQuotation
+       "quotelang-promise-defer-timer-reactions", Js.QuoteLang.BrowserPromiseRuntime.promiseDeferTimerReactionsQuotation
+       "quotelang-promise-restore-timer-reactions", Js.QuoteLang.BrowserPromiseRuntime.promiseRestoreTimerReactionsQuotation
        "quotelang-dom-install", Js.QuoteLang.BrowserDomRuntime.domGlobalsQuotation
        "quotelang-timer-tick", Js.QuoteLang.BrowserTimerRuntime.timerTickQuotation
        "browser-ring-event", Js.QuoteLang.BrowserNetworkRuntime.ringEventDispatchQuotation |]
@@ -848,6 +1237,26 @@ let private installTimerQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) : 
 
 let private installPromiseQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) : unit =
     runQuoteLangInstaller jit "quotelang-promise-install" Js.QuoteLang.BrowserPromiseRuntime.promiseGlobalsQuotation
+
+let private installPromiseTimerYieldQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) : unit =
+    let deferThunk, _ =
+        getQuoteLangThunk
+            jit
+            "quotelang-promise-defer-timer-reactions"
+            Js.QuoteLang.BrowserPromiseRuntime.promiseDeferTimerReactionsQuotation
+    let restoreThunk, _ =
+        getQuoteLangThunk
+            jit
+            "quotelang-promise-restore-timer-reactions"
+            Js.QuoteLang.BrowserPromiseRuntime.promiseRestoreTimerReactionsQuotation
+    deferPromiseReactionsForTimerYieldImpl <-
+        fun () ->
+            Js.Compile.Compile.runWithHeapNamed "quotelang-promise-defer-timer-reactions" deferThunk |> ignore
+            Js.Compile.BridgeClass.syncAllocPtr()
+    restorePromiseReactionsForTimerYieldImpl <-
+        fun () ->
+            Js.Compile.Compile.runWithHeapNamed "quotelang-promise-restore-timer-reactions" restoreThunk |> ignore
+            Js.Compile.BridgeClass.syncAllocPtr()
 
 let private installDomQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) : unit =
     let thunk, _ = getQuoteLangThunk jit "quotelang-dom-install" Js.QuoteLang.BrowserDomRuntime.domGlobalsQuotation
@@ -1149,6 +1558,7 @@ let mutable private ringBuiltinsRegistered = false
 let mutable private drainBrowserEventsImpl : (unit -> unit) = fun () -> ()
 let mutable private dispatchPrimitiveRingEventImpl : (unit -> unit) = fun () -> ()
 let mutable private runRuntimeEventLoopImpl : (int -> unit) = fun _ -> ()
+let mutable private hostAsyncReadyProbe : (unit -> bool) = fun () -> false
 /// Set to true by JS when an event's default is prevented (reset before each dispatch)
 let mutable private lastEventDefaultPrevented = false
 
@@ -1162,6 +1572,8 @@ type BridgeTabState = {
     FetchTasks: System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<FetchResult>>
     CompletedFetches: System.Collections.Generic.Queue<FetchResult>
     AnnouncedFetchResponses: System.Collections.Generic.HashSet<int>
+    LiveFetchBodyChainRefs: System.Collections.Generic.Dictionary<int, int>
+    FetchBaseUrl: string
     TotalFetchesStarted: int
     TotalFetchesCompleted: int
     WsConnections: System.Collections.Generic.Dictionary<int, WsConnection>
@@ -1180,6 +1592,8 @@ let saveBridgeState () : BridgeTabState = {
     FetchTasks = fetchTasks
     CompletedFetches = completedFetches
     AnnouncedFetchResponses = announcedFetchResponses
+    LiveFetchBodyChainRefs = liveFetchBodyChainRefs
+    FetchBaseUrl = fetchBaseUrl
     TotalFetchesStarted = totalFetchesStarted
     TotalFetchesCompleted = totalFetchesCompleted
     WsConnections = wsConnections
@@ -1200,6 +1614,8 @@ let restoreBridgeState (s: BridgeTabState) =
     fetchTasks <- s.FetchTasks
     completedFetches <- s.CompletedFetches
     announcedFetchResponses <- s.AnnouncedFetchResponses
+    liveFetchBodyChainRefs <- s.LiveFetchBodyChainRefs
+    fetchBaseUrl <- s.FetchBaseUrl
     pendingHostBufferBuilders <- System.Collections.Generic.Dictionary<int, PendingUtf8Buffer>()
     nextHostBufferBuilderId <- 0
     totalFetchesStarted <- s.TotalFetchesStarted
@@ -1219,6 +1635,8 @@ let freshBridgeState () : BridgeTabState = {
     FetchTasks = System.Collections.Generic.Dictionary<int, System.Threading.Tasks.Task<FetchResult>>()
     CompletedFetches = System.Collections.Generic.Queue<FetchResult>()
     AnnouncedFetchResponses = System.Collections.Generic.HashSet<int>()
+    LiveFetchBodyChainRefs = System.Collections.Generic.Dictionary<int, int>()
+    FetchBaseUrl = ""
     TotalFetchesStarted = 0
     TotalFetchesCompleted = 0
     WsConnections = System.Collections.Generic.Dictionary<int, WsConnection>()
@@ -1232,12 +1650,16 @@ let disposeBridgeState (s: BridgeTabState) : unit =
         releaseFetchResultBuffer result
     s.CompletedFetches.Clear()
     s.AnnouncedFetchResponses.Clear()
+    releaseTrackedFetchBodyChainRefs s.LiveFetchBodyChainRefs
 
 let releaseCurrentManagedResponseBuffers () : unit =
     for result in completedFetches do
         releaseFetchResultBuffer result
     completedFetches.Clear()
     announcedFetchResponses.Clear()
+    timerCallbackFetchYieldDeadlineMs <- 0L
+    clearDeferredTimerMicrotasks()
+    releaseLiveFetchBodyChains()
     pendingHostBufferBuilders.Clear()
     nextHostBufferBuilderId <- 0
 
@@ -1379,6 +1801,12 @@ let private registerFetchAndXhrPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) :
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_fetch_message_chain"
         (Js.Compile.Compile.DomBinaryDelegate(fun fetchId chainId ->
             int64 (fetchMessageChainFromPrimitives (int fetchId) (int chainId))))
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_fetch_body_retain"
+        (Js.Compile.Compile.DomUnaryDelegate(fun chainId ->
+            if retainFetchBodyChainForJs (int chainId) then chainId else 0L))
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_fetch_body_release"
+        (Js.Compile.Compile.DomUnaryDelegate(fun chainId ->
+            if releaseFetchBodyChainFromJs (int chainId) then 1L else 0L))
 
 let private installFetchAndXhrRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : unit =
     try
@@ -1408,10 +1836,20 @@ let private registerEventLoopPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : u
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_host_timer_take_due"
         (Js.Compile.Compile.DomUnaryDelegate(fun preferredKind ->
             takeDueHostTimerFromJit preferredKind))
+    Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_host_async_ready"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+            if hostAsyncReadyProbe() then 1L else 0L))
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_host_timer_callback_enter"
+        (Js.Compile.Compile.DomBinaryDelegate(fun timerId kind ->
+            timerCallbackEnterFromJit timerId kind))
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_host_timer_callback_leave"
+        (Js.Compile.Compile.DomUnaryDelegate(fun timerId ->
+            timerCallbackLeaveFromJit timerId))
 
 let private installEventLoopQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) : unit =
     installTimerQuoteLangRuntimeGlobals jit
     installPromiseQuoteLangRuntimeGlobals jit
+    installPromiseTimerYieldQuoteLangRuntimeGlobals jit
     Js.Compile.BaselineV4.invalidateAllICSlots()
     let eventLoopDriver = compileTimerQuoteLangTick jit
     runRuntimeEventLoopImpl <-
@@ -1520,6 +1958,9 @@ let resetFetches () =
     fetchTasks.Clear()
     completedFetches.Clear()
     announcedFetchResponses.Clear()
+    timerCallbackFetchYieldDeadlineMs <- 0L
+    clearDeferredTimerMicrotasks()
+    releaseLiveFetchBodyChains()
     pendingHostBufferBuilders.Clear()
     nextHostBufferBuilderId <- 0
     totalFetchesStarted <- 0
@@ -1563,23 +2004,36 @@ let sweepFetchesToRing () : bool =
     checkCompletedFetches () |> ignore
     if completedFetches.Count = 0 then false
     else
-        // Write one FetchResponse ring event per completed fetch. Response body
-        // ownership is transferred as an immutable buffer-chain handle when the
-        // event is dispatched into the JIT runtime.
+        // Write one FetchResponse ring event per completed fetch. The completed
+        // queue keeps its original chain ref until event dispatch drains it; JS
+        // receives a separately retained body ref tracked for explicit consume,
+        // clone/transfer, and realm cleanup.
         let mutable wrote = false
         for result in completedFetches |> Seq.toList do
             if not (announcedFetchResponses.Contains(result.Id)) then
+                let bodyChainForJs =
+                    if result.BodyChainId > 0 && retainFetchBodyChainForJs result.BodyChainId then
+                        result.BodyChainId
+                    else
+                        0
                 let sent =
                     Browser.NativeBridge.sendFetchResponse
                         region
                         result.Id
                         result.Status
-                        result.BodyChainId
+                        bodyChainForJs
                         (result.ContentType |> Option.defaultValue "")
                         result.Error
                 if sent then
+                    if System.Environment.GetEnvironmentVariable("JS_TRACE_FETCH_PRIMITIVES") = "1" then
+                        let len =
+                            if bodyChainForJs > 0 then Browser.SharedMemory.immutableBufferChainLength bodyChainForJs |> Option.defaultValue -1
+                            else -1
+                        eprintfn "[fetch-primitive] announce id=%d status=%d chain=%d len=%d" result.Id result.Status bodyChainForJs len
                     announcedFetchResponses.Add(result.Id) |> ignore
                     wrote <- true
+                elif bodyChainForJs > 0 then
+                    releaseFetchBodyChainFromJs bodyChainForJs |> ignore
         wrote
 
 /// Sweep pending WS events into ring. Returns true if any written.
@@ -1627,6 +2081,32 @@ let resetWebSockets () =
     nextWsId <- 1
 
 let hasPendingWebSocketEvents () = not wsEvents.IsEmpty
+
+let private hostAsyncReadyForRuntimeLoop () : bool =
+    checkCompletedFetches() |> ignore
+    if completedFetches.Count = 0 && fetchTasks.Count > 0 && timerCallbackLastElapsedMs >= 50L then
+        let rawWait = System.Environment.GetEnvironmentVariable("JS_BRIDGE_ASYNC_READY_WAIT_MS")
+        let configuredWait =
+            match System.Int64.TryParse(rawWait) with
+            | true, value -> value
+            | _ -> 100L
+        let waitMs = int (max 0L (min 250L configuredWait))
+        if waitMs > 0 then
+            let pending =
+                fetchTasks.Values
+                |> Seq.map (fun task -> task :> System.Threading.Tasks.Task)
+                |> Seq.toArray
+            if pending.Length > 0 then
+                try System.Threading.Tasks.Task.WaitAny(pending, waitMs) |> ignore
+                with _ -> ()
+            checkCompletedFetches() |> ignore
+    completedFetches.Count > 0
+    || timerCallbackFetchYieldActive()
+    || not wsEvents.IsEmpty
+    || Platform.WebRtcManager.hasPendingEvents()
+    || not rtcEvents.IsEmpty
+
+do hostAsyncReadyProbe <- hostAsyncReadyForRuntimeLoop
 
 /// Sweep pending RTC events from WebRtcManager into ring. Returns true if any written.
 let sweepRtcEventsToRing () : bool =
@@ -1741,6 +2221,11 @@ let private performBridgeMicrotaskCheckpoint maxIterations =
             bridgeMicrotaskCheckpointActive <- false
             bridgeMicrotaskCheckpointRequested <- false
 
+let runMicrotaskCheckpointIfSafe maxIterations =
+    if not (timerCallbackFetchYieldActive()) then
+        restoreDeferredTimerMicrotasks()
+        performBridgeMicrotaskCheckpoint maxIterations
+
 let private runTickStage trace label action =
     if trace then
         let start = timestamp()
@@ -1840,21 +2325,62 @@ let private runRuntimeEventLoopWithPerfSummary label maxMs =
     else
         runRuntimeEventLoopImpl maxMs
 
+let private drainReadyAsyncEventsWithoutTimers (label: string) : bool =
+    let traceTick = envFlag "JS_TRACE_BRIDGE_TICK"
+    let mutable swept = false
+    runTickStage traceTick (label + ".sweep-async") (fun () ->
+        swept <- sweepAsyncToRing())
+    if swept then
+        if deferredTimerMicrotaskHead <> 0L then
+            deferPromiseReactionsForTimerYieldImpl()
+        runTickStage traceTick (label + ".drain-browser-events") drainBrowserEventsImpl
+        runTickStage traceTick (label + ".microtask-checkpoint") (fun () -> performBridgeMicrotaskCheckpoint 1000)
+        restoreDeferredTimerMicrotasks()
+        true
+    else
+        false
+
+let private runMicrotasksAfterBrowserEvents traceTick label sweptAsync =
+    if timerCallbackFetchYieldActive() then
+        if sweptAsync then
+            if deferredTimerMicrotaskHead <> 0L then
+                deferPromiseReactionsForTimerYieldImpl()
+            runTickStage traceTick label (fun () -> performBridgeMicrotaskCheckpoint 1000)
+            restoreDeferredTimerMicrotasks()
+        elif traceTick then
+            eprintfn "[bridge-tick] skip %s for timer fetch yield pending=%s" label (pendingWorkSummary())
+    else
+        restoreDeferredTimerMicrotasks()
+        runTickStage traceTick label (fun () -> performBridgeMicrotaskCheckpoint 1000)
+
 /// Drain queued async/browser events through the runtime-owned event edge.
-let runTick () =
+let runTickWithBudget (runtimeEventLoopBudgetMs: int) =
     let traceTick = envFlag "JS_TRACE_BRIDGE_TICK"
     let tickStart = timestamp()
     try
         if traceTick then
             eprintfn "[bridge-tick] run start pending=%s" (pendingWorkSummary())
+        let mutable sweptAsync = false
+        runTickStage traceTick "sweep-async" (fun () -> sweptAsync <- sweepAsyncToRing())
         runTickStage traceTick "drain-browser-events" drainBrowserEventsImpl
-        runTickStage traceTick "runtime-event-loop" (fun () -> runRuntimeEventLoopWithPerfSummary "runtime-event-loop" 5)
-        runTickStage traceTick "microtask-checkpoint" (fun () -> performBridgeMicrotaskCheckpoint 1000)
+        runMicrotasksAfterBrowserEvents traceTick "microtask-checkpoint-after-events" sweptAsync
+        runTickStage traceTick "runtime-event-loop" (fun () -> runRuntimeEventLoopWithPerfSummary "runtime-event-loop" (max 0 runtimeEventLoopBudgetMs))
+        drainReadyAsyncEventsWithoutTimers "post-runtime-ready-async" |> ignore
+        if not (timerCallbackFetchYieldActive()) then
+            restoreDeferredTimerMicrotasks()
+            runTickStage traceTick "microtask-checkpoint" (fun () -> performBridgeMicrotaskCheckpoint 1000)
+        elif traceTick then
+            eprintfn "[bridge-tick] skip microtask-checkpoint for timer fetch yield pending=%s" (pendingWorkSummary())
+        logAsyncTypeErrorDiagIfChanged "runTick"
         if traceTick then
             eprintfn "[bridge-tick] run done elapsed=%dms pending=%s" (elapsedMs tickStart) (pendingWorkSummary())
     with ex ->
         if envFlag "JS_BRIDGE_TRACE_TICK_ERRORS" || traceTick then
             eprintfn "[js-bridge] runTick error after %dms: %s" (elapsedMs tickStart) ex.Message
+
+/// Default short pump used by interactive/event-dispatch paths.
+let runTick () =
+    runTickWithBudget 5
 
 let private readCurrentPayloadI32 (offset: int) =
     if offset >= 0 && offset + 4 <= currentPayload.Length then
@@ -1908,12 +2434,14 @@ let private registerRingEventBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
             let result = completedFetches.Dequeue()
             if result.Id = fetchId && not released then
                 announcedFetchResponses.Remove(fetchId) |> ignore
+                releaseFetchResultBuffer result
                 released <- true
             else
                 remaining.Enqueue(result)
         completedFetches <- remaining
         if not released then
             announcedFetchResponses.Remove(fetchId) |> ignore
+        timerCallbackFetchYieldDeadlineMs <- 0L
     let dispatchCurrentEventType (eventType: int) =
         lastEventDefaultPrevented <- false
         match eventType with
@@ -2005,13 +2533,187 @@ let mutable private videoBuiltinsRegistered = false
 let mutable private videoSessionByHandle = System.Collections.Generic.Dictionary<int, int>()
 let mutable private nextVideoSessionId = 0
 let mutable private mseBuffers = System.Collections.Generic.Dictionary<int, Platform.VideoDecode.DataBuffer>()
+let mutable private mseSessionById = System.Collections.Generic.Dictionary<int, int>()
+let mutable private mseOpenStarted = System.Collections.Generic.HashSet<int>()
 let mutable private nextMseId = 1
+
+type MediaBridgeTestStats = {
+    Creates: int
+    Attaches: int
+    Appends: int
+    AppendBytes: int64
+    Ends: int
+    Plays: int
+    Pauses: int
+    LastNodeHandle: int
+    LastMseId: int
+}
+
+let mutable private mediaBridgeCreates = 0
+let mutable private mediaBridgeAttaches = 0
+let mutable private mediaBridgeAppends = 0
+let mutable private mediaBridgeAppendBytes = 0L
+let mutable private mediaBridgeEnds = 0
+let mutable private mediaBridgePlays = 0
+let mutable private mediaBridgePauses = 0
+let mutable private mediaBridgeLastNodeHandle = 0
+let mutable private mediaBridgeLastMseId = 0
+
+let resetMediaBridgeTestStats () =
+    mediaBridgeCreates <- 0
+    mediaBridgeAttaches <- 0
+    mediaBridgeAppends <- 0
+    mediaBridgeAppendBytes <- 0L
+    mediaBridgeEnds <- 0
+    mediaBridgePlays <- 0
+    mediaBridgePauses <- 0
+    mediaBridgeLastNodeHandle <- 0
+    mediaBridgeLastMseId <- 0
+
+let getMediaBridgeTestStats () = {
+    Creates = mediaBridgeCreates
+    Attaches = mediaBridgeAttaches
+    Appends = mediaBridgeAppends
+    AppendBytes = mediaBridgeAppendBytes
+    Ends = mediaBridgeEnds
+    Plays = mediaBridgePlays
+    Pauses = mediaBridgePauses
+    LastNodeHandle = mediaBridgeLastNodeHandle
+    LastMseId = mediaBridgeLastMseId
+}
+
+let private traceMedia (message: string) =
+    if envFlag "JS_TRACE_MEDIA" then
+        eprintfn "[media] %s" message
 
 let private resetVideoState () =
     videoSessionByHandle.Clear()
     nextVideoSessionId <- 0
     mseBuffers.Clear()
+    mseSessionById.Clear()
+    mseOpenStarted.Clear()
     nextMseId <- 1
+
+let private nextVideoSession () =
+    nextVideoSessionId <- nextVideoSessionId + 1
+    nextVideoSessionId
+
+let private mediaNodeIdForHandle (nodeHandle: int) =
+    match currentHandleTable with
+    | Some handles ->
+        match handles.TryGetNode nodeHandle with
+        | Some node -> node.id
+        | None -> nodeHandle
+    | None -> nodeHandle
+
+let private triggerMseOpenIfNeeded (mseId: int) (sessionId: int) =
+    if mseOpenStarted.Add(mseId) then
+        traceMedia (sprintf "mse-open mse=%d session=%d" mseId sessionId)
+        Platform.VideoDecode.triggerDeferredOpen sessionId
+
+let private mediaMseCreateFromPrimitive () : int =
+    try
+        let id = nextMseId
+        nextMseId <- nextMseId + 1
+        let dataBuf = Platform.VideoDecode.createDataBuffer (128 * 1024 * 1024)
+        mseBuffers.[id] <- dataBuf
+        mediaBridgeCreates <- mediaBridgeCreates + 1
+        mediaBridgeLastMseId <- id
+        traceMedia (sprintf "mse-create mse=%d" id)
+        id
+    with ex ->
+        traceMedia (sprintf "mse-create failed: %s" ex.Message)
+        0
+
+let private mediaMseAttachFromPrimitive (nodeHandle: int) (mseId: int) : int =
+    match mseBuffers.TryGetValue(mseId) with
+    | true, dataBuf when nodeHandle > 0 ->
+        let nodeId = mediaNodeIdForHandle nodeHandle
+        let sessionId =
+            match mseSessionById.TryGetValue(mseId) with
+            | true, existing ->
+                existing
+            | false, _ ->
+                let created = nextVideoSession()
+                mseSessionById.[mseId] <- created
+                Platform.VideoDecode.openVideoDeferred created nodeId dataBuf
+                created
+        videoSessionByHandle.[nodeHandle] <- sessionId
+        mediaBridgeAttaches <- mediaBridgeAttaches + 1
+        mediaBridgeLastNodeHandle <- nodeId
+        mediaBridgeLastMseId <- mseId
+        traceMedia (sprintf "mse-attach handle=%d node=%d mse=%d session=%d bytes=%d" nodeHandle nodeId mseId sessionId dataBuf.WriteOffset)
+        if dataBuf.WriteOffset > 0L then
+            triggerMseOpenIfNeeded mseId sessionId
+        1
+    | _ ->
+        traceMedia (sprintf "mse-attach miss node=%d mse=%d" nodeHandle mseId)
+        0
+
+let private mediaMseAppendFromPrimitive (mseId: int) (chainId: int) : int =
+    let release () =
+        if chainId > 0 then
+            Browser.SharedMemory.releaseImmutableBufferChain chainId |> ignore
+    try
+        match mseBuffers.TryGetValue(mseId), Browser.SharedMemory.readImmutableBufferChain chainId with
+        | (true, dataBuf), Some bytes ->
+            Platform.VideoDecode.writeDataBuffer dataBuf bytes 0 bytes.Length
+            release()
+            mediaBridgeAppends <- mediaBridgeAppends + 1
+            mediaBridgeAppendBytes <- mediaBridgeAppendBytes + int64 bytes.Length
+            mediaBridgeLastMseId <- mseId
+            traceMedia (sprintf "mse-append mse=%d chain=%d bytes=%d total=%d" mseId chainId bytes.Length dataBuf.WriteOffset)
+            match mseSessionById.TryGetValue(mseId) with
+            | true, sessionId -> triggerMseOpenIfNeeded mseId sessionId
+            | false, _ -> ()
+            1
+        | _ ->
+            release()
+            traceMedia (sprintf "mse-append miss mse=%d chain=%d" mseId chainId)
+            0
+    with ex ->
+        release()
+        traceMedia (sprintf "mse-append failed mse=%d chain=%d: %s" mseId chainId ex.Message)
+        0
+
+let private mediaMseEndFromPrimitive (mseId: int) : int =
+    match mseBuffers.TryGetValue(mseId) with
+    | true, dataBuf ->
+        Platform.VideoDecode.finishDataBuffer dataBuf
+        mediaBridgeEnds <- mediaBridgeEnds + 1
+        mediaBridgeLastMseId <- mseId
+        traceMedia (sprintf "mse-end mse=%d bytes=%d" mseId dataBuf.WriteOffset)
+        match mseSessionById.TryGetValue(mseId) with
+        | true, sessionId -> triggerMseOpenIfNeeded mseId sessionId
+        | false, _ -> ()
+        1
+    | _ ->
+        traceMedia (sprintf "mse-end miss mse=%d" mseId)
+        0
+
+let private mediaPlayFromPrimitive (nodeHandle: int) : int =
+    match videoSessionByHandle.TryGetValue(nodeHandle) with
+    | true, sessionId ->
+        mediaBridgePlays <- mediaBridgePlays + 1
+        mediaBridgeLastNodeHandle <- nodeHandle
+        traceMedia (sprintf "play node=%d session=%d" nodeHandle sessionId)
+        Platform.VideoDecode.play sessionId
+        1
+    | false, _ ->
+        traceMedia (sprintf "play miss node=%d" nodeHandle)
+        0
+
+let private mediaPauseFromPrimitive (nodeHandle: int) : int =
+    match videoSessionByHandle.TryGetValue(nodeHandle) with
+    | true, sessionId ->
+        mediaBridgePauses <- mediaBridgePauses + 1
+        mediaBridgeLastNodeHandle <- nodeHandle
+        traceMedia (sprintf "pause node=%d session=%d" nodeHandle sessionId)
+        Platform.VideoDecode.pause sessionId
+        1
+    | false, _ ->
+        traceMedia (sprintf "pause miss node=%d" nodeHandle)
+        0
 
 /// Parse an M3U8 playlist and return segment URLs (resolved against base URL).
 let private parseM3u8 (playlistText: string) (baseUrl: string) : string list * bool =
@@ -2098,11 +2800,13 @@ let private traceScriptDomEnabled () =
 
 let private setModernDomContext (region: Browser.SharedMemory.SharedRegion) (handles: Browser.NativeBridge.HandleTable) (root: Browser.MutableDom.DomNode) (location: ModernDomLocation) =
     modernDomContext <- Some { Region = region; Handles = handles; Root = root; Location = location }
+    fetchBaseUrl <- location.Href
     modernDomCurrentScriptHandle <- 0
     modernDomReadyState <- 0
     modernDomMutatedSinceLastPump <- false
     modernDomPendingDynamicScripts.Clear()
     modernDomTraceCounts.Clear()
+    resetVideoState()
     setCurrentRegion region
 
 let consumeDomMutationDirty () =
@@ -2668,51 +3372,63 @@ let private runQueuedDynamicScript (region: Browser.SharedMemory.SharedRegion) (
         if not alreadyLoaded then
             let src = Browser.MutableDomService.getAttribute node "src" |> Option.defaultValue ""
             let fetchSrc = resolveDynamicScriptSrc pageUrl src
-            let scriptText =
-                if String.IsNullOrWhiteSpace src then
-                    Browser.MutableDomService.getTextContent node
-                else
-                    Browser.NetworkService.fetchString fetchSrc
             let previousCurrentScript = modernDomCurrentScriptHandle
             modernDomCurrentScriptHandle <- scriptHandle
             try
                 try
-                    if not (String.IsNullOrWhiteSpace scriptText) then
-                        traceModernDom (sprintf "dynamic script run handle=%d src=%s fetch=%s len=%d" scriptHandle (if src = "" then "<inline>" else src) (if fetchSrc = "" then "<inline>" else fetchSrc) scriptText.Length)
-                        Js.Program.runPageScriptForEffects scriptText
+                    let scriptText =
+                        if String.IsNullOrWhiteSpace src then
+                            Browser.MutableDomService.getTextContent node
+                        else
+                            Browser.NetworkService.fetchString fetchSrc
+                    try
+                        if not (String.IsNullOrWhiteSpace scriptText) then
+                            traceModernDom (sprintf "dynamic script run handle=%d src=%s fetch=%s len=%d" scriptHandle (if src = "" then "<inline>" else src) (if fetchSrc = "" then "<inline>" else fetchSrc) scriptText.Length)
+                            Js.Program.runPageScriptForEffects scriptText
+                            Browser.NativeBridge.processMessages region handles |> ignore
+                        Js.Program.runDomScriptDidLoadForEffects scriptHandle
                         Browser.NativeBridge.processMessages region handles |> ignore
-                    Js.Program.runDomScriptDidLoadForEffects scriptHandle
-                    Browser.NativeBridge.processMessages region handles |> ignore
+                    with ex ->
+                        eprintfn "[js-bridge] dynamic script error (url=%s fetch=%s): %s" (if src = "" then "<inline>" else src) (if fetchSrc = "" then "<inline>" else fetchSrc) ex.Message
+                        let attrs =
+                            match node.kind with
+                            | Browser.MutableDom.ElementNode (_, attrs, _, _) ->
+                                attrs
+                                |> Map.toList
+                                |> List.map (fun (name, value) -> sprintf "%s=%s" name value)
+                                |> String.concat ";"
+                            | _ -> ""
+                        let preview =
+                            scriptText
+                            |> Seq.truncate 240
+                            |> Seq.map (fun ch ->
+                                let code = int ch
+                                match ch with
+                                | '\r' -> "\\r"
+                                | '\n' -> "\\n"
+                                | '\t' -> "\\t"
+                                | _ when code >= 0x20 && code < 0x7F -> string ch
+                                | _ when code <= 0xFF -> sprintf "\\x%02X" code
+                                | _ -> sprintf "\\u%04X" code)
+                            |> String.concat ""
+                        let codes =
+                            scriptText
+                            |> Seq.truncate 16
+                            |> Seq.map (fun ch -> sprintf "%02X" (int ch))
+                            |> String.concat " "
+                        eprintfn "[js-bridge] dynamic script detail handle=%d attrs=%s fetch=%s textLen=%d textCodes=%s textPreview=%s" scriptHandle attrs fetchSrc scriptText.Length codes preview
+                        emitJsDomStateProbe "dynamic-script-error"
                 with ex ->
-                    eprintfn "[js-bridge] dynamic script error (url=%s fetch=%s): %s" (if src = "" then "<inline>" else src) (if fetchSrc = "" then "<inline>" else fetchSrc) ex.Message
-                    let attrs =
-                        match node.kind with
-                        | Browser.MutableDom.ElementNode (_, attrs, _, _) ->
-                            attrs
-                            |> Map.toList
-                            |> List.map (fun (name, value) -> sprintf "%s=%s" name value)
-                            |> String.concat ";"
-                        | _ -> ""
-                    let preview =
-                        scriptText
-                        |> Seq.truncate 240
-                        |> Seq.map (fun ch ->
-                            let code = int ch
-                            match ch with
-                            | '\r' -> "\\r"
-                            | '\n' -> "\\n"
-                            | '\t' -> "\\t"
-                            | _ when code >= 0x20 && code < 0x7F -> string ch
-                            | _ when code <= 0xFF -> sprintf "\\x%02X" code
-                            | _ -> sprintf "\\u%04X" code)
-                        |> String.concat ""
-                    let codes =
-                        scriptText
-                        |> Seq.truncate 16
-                        |> Seq.map (fun ch -> sprintf "%02X" (int ch))
-                        |> String.concat " "
-                    eprintfn "[js-bridge] dynamic script detail handle=%d attrs=%s fetch=%s textLen=%d textCodes=%s textPreview=%s" scriptHandle attrs fetchSrc scriptText.Length codes preview
-                    emitJsDomStateProbe "dynamic-script-error"
+                    if not (String.IsNullOrWhiteSpace src) then
+                        Browser.MutableDomService.setAttribute node "data-error" "true"
+                        try
+                            Js.Program.runDomScriptDidLoadForEffects scriptHandle
+                            Browser.NativeBridge.processMessages region handles |> ignore
+                        with dispatchEx ->
+                            eprintfn "[js-bridge] dynamic script fetch error dispatch failed (url=%s fetch=%s): %s" src fetchSrc dispatchEx.Message
+                        eprintfn "[js-bridge] dynamic script fetch error (url=%s fetch=%s): %s" src fetchSrc ex.Message
+                    else
+                        eprintfn "[js-bridge] dynamic inline script error handle=%d: %s" scriptHandle ex.Message
             finally
                 modernDomCurrentScriptHandle <- previousCurrentScript
     | _ -> ()
@@ -3243,6 +3959,18 @@ let private registerModernDomPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) =
         (Js.Compile.Compile.DomUnaryDelegate(fun htmlChain -> int64 (modernDomParseHtml (int htmlChain))))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin3 jit "browser_dom_set_style"
         (Js.Compile.Compile.DomTernaryDelegate(fun node nameChain valueChain -> int64 (modernDomSetStyle (int node) (int nameChain) (int valueChain))))
+    Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_media_mse_create"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () -> int64 (mediaMseCreateFromPrimitive())))
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_media_mse_attach"
+        (Js.Compile.Compile.DomBinaryDelegate(fun node mseId -> int64 (mediaMseAttachFromPrimitive (int node) (int mseId))))
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_media_mse_append"
+        (Js.Compile.Compile.DomBinaryDelegate(fun mseId chainId -> int64 (mediaMseAppendFromPrimitive (int mseId) (int chainId))))
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_media_mse_end"
+        (Js.Compile.Compile.DomUnaryDelegate(fun mseId -> int64 (mediaMseEndFromPrimitive (int mseId))))
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_media_play"
+        (Js.Compile.Compile.DomUnaryDelegate(fun node -> int64 (mediaPlayFromPrimitive (int node))))
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_media_pause"
+        (Js.Compile.Compile.DomUnaryDelegate(fun node -> int64 (mediaPauseFromPrimitive (int node))))
 
 let installModernDomCore
     (region: Browser.SharedMemory.SharedRegion)
@@ -3523,6 +4251,13 @@ let applyInlineScripts
             }
             installModernDomCore region handles mutableRoot modernLocation enableTestReportRuntime
             logTiming "installModernDomCore"
+            match System.Environment.GetEnvironmentVariable("BROWSER_NAVIGATION_REFERER") with
+            | null | "" -> ()
+            | referrer ->
+                let encoded = System.Text.Json.JsonSerializer.Serialize(referrer)
+                Js.Program.runPageScriptForEffects (
+                    "try{Object.defineProperty(document,'referrer',{value:" + encoded + ",configurable:true});}" +
+                    "catch(_){try{document.referrer=" + encoded + ";}catch(__){}}")
             installFetchAndXhrRuntimeSurface jit
             logTiming "installFetchXhr"
             installWebSocketRuntimeSurface jit
@@ -3572,6 +4307,7 @@ let applyInlineScripts
                     | _ -> 0
             setBridgeDocumentReadyState "loading"
             Js.IR.LowCodeGen.resetTypeErrorDiagnostics()
+            resetLoggedTypeErrorDiagCount()
             let drainAsyncAfterEachScript =
                 System.Environment.GetEnvironmentVariable("JS_BRIDGE_DRAIN_AFTER_EACH_SCRIPT") = "1"
             let scriptDumpDir =
@@ -3601,6 +4337,21 @@ let applyInlineScripts
                                     (Js.Runtime.Heap.get().HeapBase + nativeint stringBits)
                             Some(symbol, Js.Runtime.NameSymbols.hash symbol32, text)
                 with _ -> None
+            let tryReadRuntimeStringDiagnostic (offset: int64) =
+                try
+                    let bits64 = Js.Runtime.Context.readCtx64 (int offset)
+                    if bits64 <= 0L || bits64 > int64 Int32.MaxValue then
+                        None
+                    else
+                        let bits = int32 bits64
+                        if (bits &&& 7) <> 0 then
+                            None
+                        else
+                            let text =
+                                Js.Runtime.Heap.readString
+                                    (Js.Runtime.Heap.get().HeapBase + nativeint bits)
+                            Some text
+                with _ -> None
             let describeTypeErrorProp propHash =
                 if propHash = 0L then "<none>"
                 else
@@ -3628,8 +4379,11 @@ let applyInlineScripts
                     let throwFtIdx =
                         try Js.IR.LowCodeGen.getTypeErrorFtIdx()
                         with _ -> -1L
+                    let referenceMissingName =
+                        tryReadRuntimeStringDiagnostic Js.Runtime.Context.ContextOffsets.RuntimeScratchRoot3
+                        |> Option.defaultValue "<none>"
                     eprintfn
-                        "[js-typeerror-diag] script#%d kind=%s url=%s count=%d retAddr=0x%X prop='%s' propHash=0x%X reason=%d aux=0x%X exception=0x%X throwCount=%d throwAbort=%d throwFt=%d activeFt=%d activeScope=%d activeStmt=%d activeKind=%s"
+                        "[js-typeerror-diag] script#%d kind=%s url=%s count=%d retAddr=0x%X prop='%s' propHash=0x%X reason=%d aux=0x%X callSite=%d exception=0x%X referenceMissing='%s' throwCount=%d throwAbort=%d throwFt=%d activeFt=%d activeScope=%d activeStmt=%d activeKind=%s"
                         scriptIndex
                         sourceKind
                         sourceSummary
@@ -3639,7 +4393,9 @@ let applyInlineScripts
                         (uint64 propHash)
                         (Js.IR.LowCodeGen.getTypeErrorReason())
                         (uint64 (Js.IR.LowCodeGen.getTypeErrorAux()))
+                        (Js.IR.LowCodeGen.getTypeErrorCallSite())
                         (uint64 exceptionValue)
+                        referenceMissingName
                         (Js.IR.LowCodeGen.getThrowWithUnwindCount())
                         (Js.IR.LowCodeGen.getThrowWithUnwindTookAbort())
                         throwFtIdx
@@ -3673,6 +4429,44 @@ let applyInlineScripts
             let mutable jsShapeExecDelta = 0L
             let mutable jsShapeTransitionDelta = 0L
             let mutable sawKevlarScript = false
+            if System.Environment.GetEnvironmentVariable("JS_BROWSER_TRACE_ASYNC_THROW") = "1" then
+                Js.Program.runPageScriptForEffects """
+                    (function() {
+                        if (window.__browserAsyncThrowHookInstalled) return;
+                        window.__browserAsyncThrowHookInstalled = true;
+                        var oldSetTimeout = window.setTimeout;
+                        var asyncSeq = 0;
+                        function cleanStack(s) {
+                            try {
+                                s = String(s == null ? '' : s).replace(/\s+/g, ' ');
+                                return s.length > 900 ? s.slice(0, 900) + '...' : s;
+                            } catch (_) {
+                                return '';
+                            }
+                        }
+                        window.setTimeout = function(fn, delay) {
+                            var args = Array.prototype.slice.call(arguments, 2);
+                            if (typeof fn === 'function') {
+                                var id = ++asyncSeq;
+                                var registered = cleanStack((new Error('registered')).stack);
+                                var fnName = '';
+                                var fnSrc = '';
+                                try { fnName = fn.name || ''; } catch (_) {}
+                                try { fnSrc = cleanStack(String(fn).slice(0, 900)); } catch (_) {}
+                                return oldSetTimeout(function() {
+                                    try {
+                                        return fn.apply(this, args);
+                                    } catch (e) {
+                                        console.log('[async-throw] timer=' + id + ' delay=' + String(delay) + ' fn=' + fnName + ' err=' + ((e && e.name) || typeof e) + ':' + ((e && e.message) || String(e)) + ' fnsrc=' + fnSrc + ' stack=' + cleanStack(e && e.stack) + ' registered=' + registered);
+                                        throw e;
+                                    }
+                                }, delay);
+                            }
+                            return oldSetTimeout.apply(this, arguments);
+                        };
+                    })();
+                """
+                flushAndCollectConsole() |> ignore
             for i, (script, isModule, sourceUrl, scriptAttrs) in scripts |> List.indexed do
                 let mutable restoreBuiltinPerfEnabled : bool option = None
                 let restoreBuiltinPerf () =
@@ -3681,11 +4475,11 @@ let applyInlineScripts
                         Js.Runtime.Builtins.setBuiltinPerfCountersEnabled previous
                         restoreBuiltinPerfEnabled <- None
                     | None -> ()
+                let sourceKind = if isModule then "module" else "script"
+                let sourceSummary = if String.IsNullOrEmpty sourceUrl then "<inline>" else sourceUrl
                 try
                     setBridgeCurrentScript (Some (i, script, scriptAttrs))
                     Js.IR.LowCodeGen.resetTypeErrorDiagnostics()
-                    let sourceKind = if isModule then "module" else "script"
-                    let sourceSummary = if String.IsNullOrEmpty sourceUrl then "<inline>" else sourceUrl
                     if traceGlobalNames.Length > 0 then
                         emitJsWindowProbe (sprintf "browse-global-trace script#%d.before" i) (Array.toList traceGlobalNames)
                         if traceGlobalSlots then
@@ -3734,6 +4528,130 @@ let applyInlineScripts
                     else
                         jsScriptCount <- jsScriptCount + 1
                         jsChars <- jsChars + int64 script.Length
+                        let traceYtAppCreate =
+                            System.Environment.GetEnvironmentVariable("JS_BROWSER_TRACE_YT_APP_CREATE") = "1"
+                        let trimmedScript = script.Trim()
+                        let shouldTraceYtAppCreate =
+                            traceYtAppCreate
+                            && (trimmedScript = "writeEmbed();"
+                                || script.Contains("window.ytInitialPlayerResponse =")
+                                || script.Contains("ytInitialPlayerResponse ="))
+                        let script =
+                            if shouldTraceYtAppCreate then
+                                """
+(function(){
+  if (window.__traceYtAppCreateInstalled) return;
+  window.__traceYtAppCreateInstalled = true;
+  function desc(v) {
+    if (v === null) return "null";
+    if (v === undefined) return "undefined";
+    var t = typeof v;
+    if (t !== "object" && t !== "function") return t + ":" + String(v);
+    var id = v.id ? ("#" + v.id) : "";
+    var tag = v.tagName ? String(v.tagName).toLowerCase() : "";
+    var name = "";
+    try {
+      name = v.constructor && v.constructor.name ? v.constructor.name : "";
+    } catch (e) {}
+    return t + ":" + (tag || name || "[object]") + id;
+  }
+  function err(e) {
+    try {
+      var missing = "";
+      try {
+        if (e && e.missingGlobalName !== undefined) missing = " missingGlobalName=" + String(e.missingGlobalName);
+      } catch (_) {}
+      return desc(e) + " name=" + String(e && e.name) + " message=" + String(e && e.message) + missing + " stack=" + String(e && e.stack);
+    } catch (_) {
+      return String(e);
+    }
+  }
+  function wrap(path) {
+    var parts = path.split(".");
+    var obj = window;
+    for (var i = 0; i < parts.length - 1; i++) obj = obj && obj[parts[i]];
+    var key = parts[parts.length - 1];
+    var fn = obj && obj[key];
+    if (typeof fn !== "function") {
+      console.log("[yt-app-create] missing " + path + " value=" + desc(fn));
+      return;
+    }
+    obj[key] = function() {
+      var args = [];
+      for (var i = 0; i < arguments.length; i++) args.push(desc(arguments[i]));
+      console.log("[yt-app-create] call " + path + " this=" + desc(this) + " args=" + args.join(","));
+      try {
+        var result = fn.apply(this, arguments);
+        if (path === "yt.player.Application.create" || path === "yt.player.Application.createAlternate") {
+          window.__ytLastAppCreateResult = result;
+          try {
+            window.__ytLastInternalApi = result && typeof result.getInternalApi === "function" ? result.getInternalApi() : undefined;
+          } catch (apiErr) {
+            window.__ytLastInternalApiError = err(apiErr);
+          }
+        }
+        console.log("[yt-app-create] return " + path + " result=" + desc(result) + " getInternalApi=" + desc(result && result.getInternalApi));
+        if (path === "yt.player.Application.create" || path === "yt.player.Application.createAlternate") {
+          var apiKeys = "";
+          try { apiKeys = window.__ytLastInternalApi ? Object.keys(window.__ytLastInternalApi).slice(0, 32).join(",") : ""; } catch (_) {}
+          console.log("[yt-app-create] stored result=" + desc(window.__ytLastAppCreateResult) + " api=" + desc(window.__ytLastInternalApi) + " apiKeys=" + apiKeys + " apiError=" + String(window.__ytLastInternalApiError || ""));
+        }
+        return result;
+      } catch (e) {
+        console.log("[yt-app-create] throw " + path + " " + err(e));
+        throw e;
+      }
+    };
+  }
+  function wrapCtor(path) {
+    if (typeof Proxy !== "function" || typeof Reflect !== "object" || typeof Reflect.construct !== "function") return;
+    var parts = path.split(".");
+    var obj = window;
+    for (var i = 0; i < parts.length - 1; i++) obj = obj && obj[parts[i]];
+    var key = parts[parts.length - 1];
+    var Ctor = obj && obj[key];
+    if (typeof Ctor !== "function") {
+      console.log("[yt-app-create] ctor missing " + path + " value=" + desc(Ctor));
+      return;
+    }
+    obj[key] = new Proxy(Ctor, {
+      construct: function(target, args, newTarget) {
+        var argDesc = [];
+        for (var i = 0; i < args.length; i++) argDesc.push(desc(args[i]));
+        console.log("[yt-app-create] construct " + path + " args=" + argDesc.join(","));
+        var result = Reflect.construct(target, args, newTarget);
+        console.log("[yt-app-create] constructed " + path + " result=" + desc(result) + " state=" + desc(result && result.state) + " stateA=" + desc(result && result.state && result.state.A) + " stateK=" + desc(result && result.state && result.state.K));
+        return result;
+      }
+    });
+  }
+  function wrapMethod(path, name) {
+    var parts = path.split(".");
+    var obj = window;
+    for (var i = 0; i < parts.length; i++) obj = obj && obj[parts[i]];
+    var proto = obj && obj.prototype;
+    var fn = proto && proto[name];
+    if (typeof fn !== "function") {
+      console.log("[yt-app-create] method missing " + path + "." + name + " value=" + desc(fn));
+      return;
+    }
+    proto[name] = function() {
+      var args = [];
+      for (var i = 0; i < arguments.length; i++) args.push(desc(arguments[i]));
+      console.log("[yt-app-create] method " + path + "." + name + " this=" + desc(this) + " state=" + desc(this && this.state) + " stateA=" + desc(this && this.state && this.state.A) + " stateK=" + desc(this && this.state && this.state.K) + " args=" + args.join(","));
+      return fn.apply(this, arguments);
+    };
+  }
+  wrapCtor("_yt_player.GY");
+  wrapMethod("_yt_player.GY", "Iq");
+  wrap("yt.player.Application.create");
+  wrap("yt.player.Application.createAlternate");
+  wrap("writeEmbed");
+  console.log("[yt-app-create] installed player=" + desc(window.yt && window.yt.player) + " writeEmbed=" + desc(window.writeEmbed));
+})();
+                                """ + "\n" + script
+                            else
+                                script
                         let timing = Js.Program.runPageScriptForEffectsTimed script
                         jsCompileMs <- jsCompileMs + timing.CompileMs
                         jsExecMs <- jsExecMs + timing.ExecMs
@@ -3781,6 +4699,15 @@ let applyInlineScripts
                     restoreBuiltinPerf()
                     eprintfn "[run-script#%d] done" i
                     flushAndCollectConsole() |> ignore
+                    let microtaskStart = timestamp()
+                    performBridgeMicrotaskCheckpoint 1000
+                    let microtaskElapsed = elapsedMs microtaskStart
+                    if traceBrowseTiming then
+                        eprintfn "[browse-timing] applyInlineScripts.script#%d.microtasks elapsed=%dms" i microtaskElapsed
+                    let readyAsyncStart = timestamp()
+                    let readyAsyncDrained = drainReadyAsyncEventsWithoutTimers (sprintf "post-script#%d-ready-async" i)
+                    if traceBrowseTiming && readyAsyncDrained then
+                        eprintfn "[browse-timing] applyInlineScripts.script#%d.readyAsync elapsed=%dms" i (elapsedMs readyAsyncStart)
                     let processStart = timestamp()
                     let processed = Browser.NativeBridge.processMessages region handles
                     let processElapsed = elapsedMs processStart
@@ -3820,6 +4747,7 @@ let applyInlineScripts
                         if oneLine.Length <= 240 then oneLine else oneLine.Substring(0, 240)
                     eprintfn "[js-bridge] script#%d error (module=%b url=%s): %s" i isModule sourceUrl ex.Message
                     eprintfn "[js-bridge] script#%d preview: %s" i preview
+                    logTypeErrorDiag i sourceKind sourceSummary
                     let retAddr = Js.IR.LowCodeGen.getTypeErrorRetAddr()
                     let propHash = Js.IR.LowCodeGen.getTypeErrorPropHash()
                     if retAddr <> 0L || propHash <> 0L then
@@ -3834,6 +4762,7 @@ let applyInlineScripts
                         dispatchLifecycleEventPrimitive targetKind eventCode bubbles cancelable
                         performBridgeMicrotaskCheckpoint 1000
                     let runLifecycleStep (label: string) (dispatch: unit -> unit) =
+                        drainReadyAsyncEventsWithoutTimers (sprintf "lifecycle.%s.ready-async" label) |> ignore
                         if traceLifecycle || baselineJit then eprintfn "[bridge-lifecycle] step %s start" label
                         dispatch()
                         if traceLifecycle || baselineJit then eprintfn "[bridge-lifecycle] step %s done" label

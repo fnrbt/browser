@@ -1,0 +1,51 @@
+<!doctype html>
+<html>
+<head>
+<style>
+body { margin: 0; background: #eee; }
+video {
+  width: 240px;
+  height: 240px;
+  background: #111;
+  border: 8px solid #000;
+  image-rendering: pixelated;
+}
+#status { font: 16px sans-serif; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<video id="v" muted autoplay playsinline></video>
+<div id="status">boot</div>
+<script>
+(function() {
+  var st = document.getElementById('status');
+  var v = document.getElementById('v');
+  var log = [];
+  function m(x) {
+    log.push(x);
+    st.textContent = log.join('\n');
+  }
+  var bytes = new Uint8Array([71,73,70,56,57,97,32,0,32,0,240,0,0,255,0,0,0,0,0,33,255,11,78,69,84,83,67,65,80,69,50,46,48,3,1,0,0,0,33,249,4,0,0,0,0,0,44,0,0,0,0,32,0,32,0,0,2,30,132,143,169,203,237,15,163,156,180,218,139,179,222,188,251,15,134,226,72,150,230,137,166,234,202,182,238,11,155,5,0,33,249,4,0,100,0,0,0,44,0,0,0,0,32,0,32,0,128,0,255,0,0,0,0,2,30,132,143,169,203,237,15,163,156,180,218,139,179,222,188,251,15,134,226,72,150,230,137,166,234,202,182,238,11,155,5,0,59]);
+  m('bytes=' + bytes.byteLength);
+  var ms = new MediaSource();
+  ms.addEventListener('sourceopen', function() {
+    m('sourceopen:' + ms.readyState);
+    var sb = ms.addSourceBuffer('video/gif');
+    sb.addEventListener('updateend', function() {
+      m('updateend:' + sb.updating);
+    });
+    sb.appendBuffer(bytes);
+    ms.endOfStream();
+    m('end:' + ms.readyState);
+    var p = v.play();
+    if (p && p.then) {
+      p.then(function() { m('play-resolved'); });
+    }
+  });
+  v.addEventListener('play', function() { m('play-event'); });
+  v.src = URL.createObjectURL(ms);
+  m('src=' + v.src);
+})();
+</script>
+</body>
+</html>

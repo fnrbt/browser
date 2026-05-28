@@ -1,0 +1,73 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>MSE inline video decode probe</title>
+  <style>
+    html, body {
+      margin: 0;
+      background: #f5f1df;
+      color: #17210f;
+      font: 16px sans-serif;
+    }
+    #stage {
+      padding: 24px;
+    }
+    video {
+      display: block;
+      width: 240px;
+      height: 240px;
+      background: #111;
+      image-rendering: pixelated;
+      border: 8px solid #17210f;
+    }
+    #status {
+      margin-top: 12px;
+      white-space: pre-wrap;
+    }
+  </style>
+</head>
+<body>
+  <div id="stage">
+    <video id="v" muted autoplay playsinline></video>
+    <div id="status">boot</div>
+  </div>
+  <script>
+  (function () {
+    var status = document.getElementById('status');
+    var v = document.getElementById('v');
+    var log = [];
+    function mark(msg) {
+      log.push(msg);
+      status.textContent = log.join('\n');
+    }
+    var bytes = new Uint8Array([
+      26,69,223,163,159,66,134,129,1,66,247,129,1,66,242,129,4,66,243,129,8,66,130,132,119,101,98,109,66,135,129,4,66,133,129,2,24,83,128,103,1,255,255,255,255,255,255,255,21,73,169,102,153,42,215,177,131,15,66,64,77,128,134,67,104,114,111,109,101,87,65,134,67,104,114,111,
+      109,101,22,84,174,107,169,174,167,215,129,1,115,197,135,207,96,156,234,24,157,175,131,129,1,85,238,129,1,134,133,86,95,86,80,56,224,138,176,129,1,186,129,1,83,192,129,1,31,67,182,117,1,255,255,255,255,255,255,255,231,129,0,160,204,161,162,129,0,0,0,16,2,0,157,1,42,1,0,1,0,11,199,8,133,133,136,153,132,136,63,130,0,12,13,96,0,254,229,106,0,117,161,165,166,163,238,129,1,165,158,16,2,0,157,1,42,1,0,1,0,11,199,8,133,133,136,153,132,136,63,130,0,12,13,96,0,254,232,120,0,160,187,161,152,129,3,233,0,177,
+      1,0,47,17,252,0,24,0,48,63,244,12,0,0,0,254,229,106,0,117,161,155,166,153,238,129,1,165,148,177,1,0,47,17,252,0,24,0,48,63,244,12,0,0,0,254,232,120,0,251,129,0,160,188,161,152,129,7,208,0,177,1,0,47,17,252,0,24,0,48,63,244,12,0,0,0,254,229,106,0,117,161,155,166,153,238,129,1,165,148,177,1,0,47,17,252,0,24,0,48,63,244,12,0,0,0,254,232,120,0,251,130,3,233
+    ]);
+
+    mark('bytes=' + bytes.byteLength);
+    var ms = new MediaSource();
+    ms.addEventListener('sourceopen', function () {
+      mark('sourceopen:' + ms.readyState);
+      var sb = ms.addSourceBuffer('video/webm; codecs="vp8"');
+      sb.addEventListener('updateend', function () {
+        mark('updateend:' + String(sb.updating));
+      });
+      sb.appendBuffer(bytes);
+      ms.endOfStream();
+      mark('end:' + ms.readyState);
+      var p = v.play();
+      if (p && typeof p.then === 'function') {
+        p.then(function () { mark('play-resolved'); });
+      }
+    });
+    v.addEventListener('play', function () { mark('play-event'); });
+    v.addEventListener('timeupdate', function () { mark('timeupdate:' + v.currentTime); });
+    v.src = URL.createObjectURL(ms);
+    mark('src=' + v.src);
+  })();
+  </script>
+</body>
+</html>

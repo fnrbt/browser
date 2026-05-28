@@ -475,6 +475,7 @@ module NetworkService =
     let fetchBytesWithOptions = Browser.HttpFetch.fetchBytesWithOptions
     let fetchByteSegmentsWithOptions = Browser.HttpFetch.fetchByteSegmentsWithOptions
     let fetchByteSegmentsWithAbstractMessage = Browser.HttpFetch.fetchByteSegmentsWithAbstractMessage
+    let fetchByteSegmentsWithAbstractMessageResolved = Browser.HttpFetch.fetchByteSegmentsWithAbstractMessageResolved
     let fetchByteSegmentsWithContentType = Browser.HttpFetch.fetchByteSegmentsWithContentType
     let fetchWithOptions = Browser.HttpFetch.fetchWithOptions
     let setCookieJar jar = Browser.HttpFetch.cookieJar <- Some jar

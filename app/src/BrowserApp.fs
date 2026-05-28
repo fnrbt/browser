@@ -2865,24 +2865,54 @@ let run (argv: string array) =
                     | _ -> 50
                 | _ -> 50
             if waitMs > 0 then
-                let sw = System.Diagnostics.Stopwatch.StartNew()
-                while sw.ElapsedMilliseconds < int64 waitMs do
+                let waitEventLoopBudgetMs =
+                    match System.Environment.GetEnvironmentVariable("BROWSER_WAIT_EVENT_LOOP_BUDGET_MS") with
+                    | null
+                    | "" -> 25
+                    | raw ->
+                        match System.Int32.TryParse(raw) with
+                        | true, value -> max 0 value
+                        | _ -> 25
+                let waitSettleTicks =
+                    match System.Environment.GetEnvironmentVariable("BROWSER_WAIT_SETTLE_TICKS") with
+                    | null
+                    | "" -> 8
+                    | raw ->
+                        match System.Int32.TryParse(raw) with
+                        | true, value -> max 0 value
+                        | _ -> 8
+                let pumpBrowseWaitOnce () =
                     let tab = getActiveTab state
-                    if BrowserDomBridge.sweepAsyncToRing() then
+                    let asyncChanged = BrowserDomBridge.sweepAsyncToRing()
+                    if asyncChanged then
                         tab.ContentDirty <- true
-                    BrowserDomBridge.runTick()
+                    BrowserDomBridge.runTickWithBudget waitEventLoopBudgetMs
                     BrowserDomBridge.flushAndCollectConsole() |> ignore
-                    if BrowserDomBridge.consumeDomMutationDirty() then
+                    let domMutated = BrowserDomBridge.consumeDomMutationDirty()
+                    if domMutated then
                         tab.ContentDirty <- true
+                    let mutable bridgeProcessed = false
                     match tab.PageJsBridge with
                     | Some bridge ->
                         try
                             if Browser.NativeBridge.processMessages bridge.Region bridge.Handles > 0 then
+                                bridgeProcessed <- true
                                 tab.ContentDirty <- true
                         with _ -> ()
                     | None -> ()
                     if tab.ContentDirty then updateContent state width height
+                    asyncChanged || domMutated || bridgeProcessed
+                let sw = System.Diagnostics.Stopwatch.StartNew()
+                while sw.ElapsedMilliseconds < int64 waitMs do
+                    pumpBrowseWaitOnce() |> ignore
                     Threading.Thread.Sleep(10)
+                let mutable settleTicks = 0
+                while settleTicks < waitSettleTicks
+                      && (BrowserDomBridge.hasDueTimers()
+                          || BrowserDomBridge.hasPendingFetches()
+                          || BrowserDomBridge.hasPendingWebSocketEvents()) do
+                    pumpBrowseWaitOnce() |> ignore
+                    settleTicks <- settleTicks + 1
             logStage "wait"
             if System.Environment.GetEnvironmentVariable("JS_BROWSER_PRINT_PROBES") = "1" then
                 BrowserDomBridge.printDomStateProbe "after-browse-wait"

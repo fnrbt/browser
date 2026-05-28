@@ -204,6 +204,47 @@ let mutable private initialized = false
 
 let private pendingInits = Queue<int>()  // session IDs waiting for init
 
+type DecodeDebugStats = {
+    OpenStreamAttempts: int
+    StreamMetadata: int
+    DecodeFrames: int
+    Errors: int
+    LastWidth: int
+    LastHeight: int
+    LastNodeId: int
+    LastPtsUs: int64
+}
+
+let mutable private debugOpenStreamAttempts = 0
+let mutable private debugStreamMetadata = 0
+let mutable private debugDecodeFrames = 0
+let mutable private debugErrors = 0
+let mutable private debugLastWidth = 0
+let mutable private debugLastHeight = 0
+let mutable private debugLastNodeId = 0
+let mutable private debugLastPtsUs = 0L
+
+let resetDebugStats () =
+    debugOpenStreamAttempts <- 0
+    debugStreamMetadata <- 0
+    debugDecodeFrames <- 0
+    debugErrors <- 0
+    debugLastWidth <- 0
+    debugLastHeight <- 0
+    debugLastNodeId <- 0
+    debugLastPtsUs <- 0L
+
+let getDebugStats () = {
+    OpenStreamAttempts = debugOpenStreamAttempts
+    StreamMetadata = debugStreamMetadata
+    DecodeFrames = debugDecodeFrames
+    Errors = debugErrors
+    LastWidth = debugLastWidth
+    LastHeight = debugLastHeight
+    LastNodeId = debugLastNodeId
+    LastPtsUs = debugLastPtsUs
+}
+
 // Pre-pinned buffers
 let private cmdBuf = Array.zeroCreate<byte> 16
 let private cmdPin = GCHandle.Alloc(cmdBuf, GCHandleType.Pinned)
@@ -219,6 +260,11 @@ let private pathPin = GCHandle.Alloc(pathBuf, GCHandleType.Pinned)
 let private wallClockUs () =
     System.Diagnostics.Stopwatch.GetTimestamp() * 1000000L / System.Diagnostics.Stopwatch.Frequency
 
+let private traceDecode (message: string) =
+    match Environment.GetEnvironmentVariable("VID_TRACE_DECODE") with
+    | "1" | "true" | "True" | "TRUE" -> eprintfn "[vid-decode] %s" message
+    | _ -> ()
+
 // ============================================================================
 // Find decoder binary
 // ============================================================================
@@ -232,11 +278,14 @@ let private findDecoder () =
         // vid-decoder is built as a static musl binary, so prefer direct
         // invocation and do not depend on a bundled shared-library closure.
         let candidates = [
+            "./decoder/vid-decoder/run-vid-decoder"
             "./decoder/vid-decoder/vid-decoder"
             "./decoder/vid-decoder/zig-out/bin/vid-decoder"
+            IO.Path.GetFullPath(IO.Path.Combine(baseDir, "..", "..", "..", "..", "decoder", "vid-decoder", "run-vid-decoder"))
             IO.Path.Combine(baseDir, "vid-decoder")
             IO.Path.GetFullPath(IO.Path.Combine(baseDir, "..", "..", "..", "..", "decoder", "vid-decoder", "zig-out", "bin", "vid-decoder"))
             IO.Path.GetFullPath(IO.Path.Combine(baseDir, "..", "..", "..", "..", "decoder", "vid-decoder", "vid-decoder"))
+            "decoder/vid-decoder/run-vid-decoder"
             "decoder/vid-decoder/vid-decoder"
             "decoder/vid-decoder/zig-out/bin/vid-decoder"
         ]
@@ -371,13 +420,23 @@ let private tickSession (s: VideoSession) =
                         s.PlayStartWallUs <- wallClockUs()
                         s.PlayStartPtsUs <- resp.PtsUs
                     s.CurrentPtsUs <- resp.PtsUs
+                    debugDecodeFrames <- debugDecodeFrames + 1
+                    debugLastWidth <- int resp.Width
+                    debugLastHeight <- int resp.Height
+                    debugLastNodeId <- s.NodeId
+                    debugLastPtsUs <- resp.PtsUs
+                    traceDecode (sprintf "frame node=%d slot=%d size=%dx%d pts=%d frames=%d" s.NodeId (int slot) (int resp.Width) (int resp.Height) resp.PtsUs debugDecodeFrames)
                 | r when r = VID_RESP_EOF ->
                     s.Eof <- true
                     s.State <- Ended
+                    traceDecode (sprintf "eof node=%d" s.NodeId)
                 | _ ->
                     s.State <- ErrorState
+                    debugErrors <- debugErrors + 1
+                    traceDecode (sprintf "decode-error node=%d resp=%d" s.NodeId (int resp.Resp))
             with _ ->
                 s.State <- ErrorState
+                debugErrors <- debugErrors + 1
 
 // ============================================================================
 // Public API
@@ -402,18 +461,30 @@ let private openVideoFileInternal (s: VideoSession) =
 /// Internal: open a streaming source
 let private openVideoStreamInternal (s: VideoSession) (dataBuf: DataBuffer) =
     try
+        debugOpenStreamAttempts <- debugOpenStreamAttempts + 1
+        traceDecode (sprintf "open-stream node=%d bytes=%d done=%b" s.NodeId dataBuf.WriteOffset (NativePtr.read (NativePtr.ofNativeInt<byte> (dataBuf.Ptr + 8n)) = 1uy))
         let resp = sendOpenStream dataBuf
         if resp.Resp = VID_RESP_METADATA then
             s.Width <- int resp.Width
             s.Height <- int resp.Height
             s.DurationUs <- resp.PtsUs
+            debugStreamMetadata <- debugStreamMetadata + 1
+            debugLastWidth <- s.Width
+            debugLastHeight <- s.Height
+            debugLastNodeId <- s.NodeId
+            debugLastPtsUs <- resp.PtsUs
+            traceDecode (sprintf "metadata node=%d size=%dx%d duration=%d metadata=%d" s.NodeId s.Width s.Height s.DurationUs debugStreamMetadata)
             if s.State = Loading then s.State <- Paused
             onReady()
         else
             s.State <- ErrorState
+            debugErrors <- debugErrors + 1
+            traceDecode (sprintf "open-stream-error node=%d resp=%d" s.NodeId (int resp.Resp))
     with ex ->
         eprintfn "[vid-decoder] open stream failed: %s" ex.Message
         s.State <- ErrorState
+        debugErrors <- debugErrors + 1
+        traceDecode (sprintf "open-stream-exn node=%d error=%s" s.NodeId ex.Message)
 
 /// Initialize the persistent video decoder worker.
 let init (onFrameReady: unit -> unit) =
@@ -512,9 +583,10 @@ let getSessionState (sessionId: int) : (VideoState * int) option =
 /// Trigger the deferred OPEN_STREAM for an MSE session (runs on background thread).
 let triggerDeferredOpen (sessionId: int) =
     match sessions.TryGetValue(sessionId) with
-    | true, s when s.State = Loading && s.Width = 0 ->
+    | true, s when s.State <> ErrorState && s.Width = 0 ->
         match s.DataBuf with
         | Some dataBuf ->
+            traceDecode (sprintf "trigger-open session=%d node=%d bytes=%d" sessionId s.NodeId dataBuf.WriteOffset)
             System.Threading.Tasks.Task.Run(fun () ->
                 while sockFd < 0 do System.Threading.Thread.Sleep(50)
                 openVideoStreamInternal s dataBuf
@@ -601,7 +673,7 @@ let hasPlayingSession () : bool =
 
 /// Read the latest frame from the pool for a session.
 let private getLatestFrame (session: VideoSession) : Framebuffer option =
-    if poolPtr = 0n || session.CurrentPtsUs = 0L then None
+    if poolPtr = 0n || not session.HasFirstFrame then None
     else
         // The decode pump writes frames round-robin. Find the slot with
         // highest PTS ≤ target time.

@@ -126,7 +126,7 @@ let private pumpBrowserAsync (state: App.BrowserApp.BrowserState) iterations =
         if App.BrowserDomBridge.sweepAsyncToRing() then
             tab.ContentDirty <- true
         App.BrowserDomBridge.runTick()
-        Js.Compile.Compile.performMicrotaskCheckpointBounded 1000 |> ignore
+        App.BrowserDomBridge.runMicrotaskCheckpointIfSafe 1000
         match tab.PageJsBridge with
         | Some bridge -> Browser.NativeBridge.processMessages bridge.Region bridge.Handles |> ignore
         | None -> ()

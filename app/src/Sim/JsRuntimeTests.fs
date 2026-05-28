@@ -4,6 +4,8 @@ module App.Sim.JsRuntimeTests
 
 module Id = Js.IR.Ident
 module Linearity = Js.IR.Linearity
+module Low = Js.IR.LowIR
+module JIR = Js.Compile.JsIR
 
 type TestResult = { Name: string; Passed: bool; Message: string }
 
@@ -53,6 +55,51 @@ let private testNativeString (name: string) (run: unit -> string) (expected: str
     with ex ->
         results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
         printfn "ERROR: %s" ex.Message
+
+let private testFnApplyBadTraceSnapshotTarget () =
+    testNativeString
+        "fn_apply bad trace callback is snapshot-patched"
+        (fun () ->
+            let targets = Js.Compile.Compile.snapshotExternalCallTargets()
+            let resolved = Js.Compile.Compile.tryResolveSnapshotExternalCallTarget "compile:fn_apply_bad_trace"
+            let hasTarget =
+                targets
+                |> Array.exists (fun (key, addr) ->
+                    key = "compile:fn_apply_bad_trace" && addr <> 0L && resolved = Some addr)
+            string hasTarget)
+        "True"
+
+let private testSnapshotRelocatesWhenSavedExecBaseOccupied () =
+    testNativeString
+        "JIT snapshot reload relocates occupied exec base"
+        (fun () ->
+            let tempDir =
+                System.IO.Path.Combine(
+                    System.IO.Path.GetTempPath(),
+                    "browser-snapshot-reloc-" + System.Guid.NewGuid().ToString("N"))
+            try
+                System.IO.Directory.CreateDirectory(tempDir) |> ignore
+                let jit = Js.Program.ensureJitInitialized()
+                let currentBase =
+                    jit.Segments
+                    |> Seq.head
+                    |> fun seg -> int64 seg.ExecPtr
+                let snapPath = System.IO.Path.Combine(tempDir, "runtime.snap")
+                let repoRoot = System.IO.Directory.GetCurrentDirectory()
+                Js.Runtime.Snapshot.save snapPath jit repoRoot |> ignore
+                let loaded = Js.Runtime.Snapshot.load snapPath repoRoot
+                let loadedBase =
+                    loaded.Jit.Segments
+                    |> Seq.head
+                    |> fun seg -> int64 seg.ExecPtr
+                string (currentBase <> 0L && loadedBase <> 0L && loadedBase <> currentBase)
+            finally
+                try Js.Program.resetEngineForTesting() with _ -> ()
+                try
+                    if System.IO.Directory.Exists(tempDir) then
+                        System.IO.Directory.Delete(tempDir, true)
+                with _ -> ())
+        "True"
 
 let private testStrictBaselineV4 (name: string) (code: string) (expected: string) =
     printf "  %-50s " name
@@ -154,6 +201,7 @@ let private testStrictBaselineV4PerfMaxCore
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_MONOIC", null)
             Js.Compile.Compile.useBaselineJIT <- true
             Js.Program.resetEngineForTesting()
+            ignore (Js.Program.runToString "undefined")
             Js.Runtime.Builtins.resetBuiltinPerfCounters()
             Js.Runtime.Builtins.setBuiltinPerfCountersEnabled true
             let resultStr = Js.Program.runToString code
@@ -246,7 +294,8 @@ let private testStrictBaselineV4DeferredBodiesCore (forceLazyCallbackGc: bool) (
            "JS_BASELINE_V4_DEFER_BODIES"
            "JS_BASELINE_V4_DEFER_BODY_THRESHOLD"
            "JS_LAZY_THRESHOLD"
-           "JS_BASELINE_V4_LAZY_FORCE_GC_IN_CALLBACK" |]
+           "JS_BASELINE_V4_LAZY_FORCE_GC_IN_CALLBACK"
+           "JS_FAIL_ENVGET_WITHOUT_ENV" |]
     let saved = keys |> Array.map (fun k -> k, System.Environment.GetEnvironmentVariable k)
     let prevBaseline = Js.Compile.Compile.useBaselineJIT
     try
@@ -259,6 +308,7 @@ let private testStrictBaselineV4DeferredBodiesCore (forceLazyCallbackGc: bool) (
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODY_THRESHOLD", null)
             System.Environment.SetEnvironmentVariable("JS_LAZY_THRESHOLD", null)
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_LAZY_FORCE_GC_IN_CALLBACK", if forceLazyCallbackGc then "1" else null)
+            System.Environment.SetEnvironmentVariable("JS_FAIL_ENVGET_WITHOUT_ENV", "1")
             Js.Compile.Compile.useBaselineJIT <- true
             Js.Program.resetEngineForTesting()
             let resultStr = Js.Program.runToString code
@@ -505,7 +555,7 @@ let private linearityContainsDrop id expr =
     linearityExprExists (function Linearity.LDrop(v, _) when v = id -> true | _ -> false) expr
 
 let private linearityContainsBuiltin name expr =
-    linearityExprExists (function Linearity.LLetPrim(_, Linearity.LBuiltin n, [], _) when n = name -> true | _ -> false) expr
+    linearityExprExists (function Linearity.LLetPrim(_, Linearity.LBuiltin n, _, _) when n = name -> true | _ -> false) expr
 
 let private testLinearityDropSubstitution () =
     let name = "rejected OSR substitutes dropped cont param"
@@ -581,6 +631,737 @@ let private testLinearityDropSubstitution () =
             results <- results @ [{ Name = name; Passed = true; Message = "" }]
             printfn "PASS"
     with ex ->
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
+let private testLinearityRejectedResumeUsesExplicitExceptionValue () =
+    let name = "rejected await OSR uses explicit exception value"
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        let target = Id.gen "osrTarget"
+        let rejected = Id.gen "osrRejected"
+        let exnValue = Id.gen "osrExnValue"
+        let awaitVar = Id.gen "osrAwait"
+        let asyncPromise = Id.gen "osrAsyncPromise"
+        let resumeCont = Id.gen "osrResumeCont"
+        let targetBody =
+            Linearity.LLetCont(
+                rejected,
+                [],
+                Linearity.OneShot,
+                Linearity.LLetPrim(exnValue, Linearity.LBuiltin "load_exn_value", [], Linearity.LHalt(Linearity.LVar exnValue)),
+                Linearity.LLetAwait(awaitVar, Linearity.LConst 3L, asyncPromise, resumeCont, Linearity.LHalt(Linearity.LVar awaitVar)))
+        let prog = {
+            Linearity.Functions = []
+            Linearity.Main = Linearity.LLetCont(target, [], Linearity.AwaitResume, targetBody, Linearity.LHalt(Linearity.LConst 3L))
+        }
+        Js.IR.FrameState.clear()
+        Js.IR.FrameState.setAwaitRejectedContinuation awaitVar rejected
+        let rewritten = Linearity.makeAwaitResumeMicrotaskProgram prog
+        Js.IR.FrameState.clear()
+        if linearityContainsBuiltin "load_exn_value" rewritten.Main || linearityContainsBuiltin "store_exn_value" rewritten.Main then
+            let message = "rejected resume still uses ambient exception state"
+            results <- results @ [{ Name = name; Passed = false; Message = message }]
+            printfn "FAIL: %s" message
+        else
+            results <- results @ [{ Name = name; Passed = true; Message = "" }]
+            printfn "PASS"
+    with ex ->
+        Js.IR.FrameState.clear()
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
+let private testLinearityAwaitResumeClosureCallsUseFnApply () =
+    let name = "await resume closure calls use fn_apply"
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        let target = Id.gen "osrTarget"
+        let callback = Id.gen "osrCallback"
+        let awaitVar = Id.gen "osrAwait"
+        let callResult = Id.gen "osrCallResult"
+        let asyncPromise = Id.gen "osrAsyncPromise"
+        let resumeCont = Id.gen "osrResumeCont"
+        let prog = {
+            Linearity.Functions = []
+            Linearity.Main =
+                Linearity.LLetCont(
+                    target,
+                    [],
+                    Linearity.AwaitResume,
+                    Linearity.LLetAwait(
+                        awaitVar,
+                        Linearity.LConst 3L,
+                        asyncPromise,
+                        resumeCont,
+                        Linearity.LClosureCall(
+                            callResult,
+                            Linearity.LVar callback,
+                            [Linearity.LConst 3L; Linearity.LVar awaitVar],
+                            Linearity.LHalt(Linearity.LVar callResult))),
+                    Linearity.LHalt(Linearity.LConst 3L))
+        }
+        let rewritten = Linearity.makeAwaitResumeMicrotaskProgram prog
+        let hasFnApply = linearityContainsBuiltin "fn_apply" rewritten.Main
+        let hasDirectClosureCall =
+            linearityExprExists
+                (function
+                    | Linearity.LClosureCall _ -> true
+                    | _ -> false)
+                rewritten.Main
+        if hasFnApply && not hasDirectClosureCall then
+            results <- results @ [{ Name = name; Passed = true; Message = "" }]
+            printfn "PASS"
+        else
+            let message = sprintf "fn_apply=%b directClosureCall=%b" hasFnApply hasDirectClosureCall
+            results <- results @ [{ Name = name; Passed = false; Message = message }]
+            printfn "FAIL: %s" message
+    with ex ->
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
+let private testLinearityAwaitResumeCapturesVisibleAsyncRejectByOrigin () =
+    let name = "await resume captures visible async reject by origin"
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        let outer = Id.gen "osrOuter"
+        let target = Id.gen "osrTarget"
+        let envParam = Id.gen "env"
+        let asyncReject = Id.gen "osrAsyncReject"
+        let asyncPromise = Id.gen "osrAsyncPromise"
+        let asyncResolve = Id.gen "osrAsyncResolve"
+        let promise = Id.gen "osrPromise"
+        let awaitVar = Id.gen "osrAwait"
+        let targetBody =
+            Linearity.LLetAwait(
+                awaitVar,
+                Linearity.LVar promise,
+                asyncPromise,
+                target,
+                Linearity.LHalt(Linearity.LVar awaitVar))
+        let prog = {
+            Linearity.Functions = []
+            Linearity.Main =
+                Linearity.LLetCont(
+                    outer,
+                    [asyncReject],
+                    Linearity.OneShot,
+                    Linearity.LLetCont(
+                        target,
+                        [envParam],
+                        Linearity.AwaitResume,
+                        targetBody,
+                        Linearity.LLetMakeClosure(
+                            target,
+                            target,
+                            [Linearity.LVar asyncPromise; Linearity.LVar asyncResolve; Linearity.LVar promise],
+                            Linearity.LHalt(Linearity.LConst 3L))),
+                    Linearity.LHalt(Linearity.LConst 3L))
+        }
+        Js.IR.FrameState.clear()
+        Js.IR.FrameState.set asyncReject Js.IR.FrameState.FrameAsyncReject
+        let infos = Linearity.collectAwaitResumeInfos prog
+        let rewritten = Linearity.makeAwaitResumeMicrotaskProgram prog
+        Js.IR.FrameState.clear()
+        let descriptorHasAsyncReject =
+            infos
+            |> List.exists (fun info ->
+                info.ContName = target
+                && (info.ClosureCaptureOrigins |> List.exists ((=) Js.IR.FrameState.FrameAsyncReject)))
+        let rec closureCapturesAsyncReject = function
+            | Linearity.LLetMakeClosure(_, f, captures, _) when f = target ->
+                captures |> List.exists (function Linearity.LVar id -> id = asyncReject | _ -> false)
+            | Linearity.LLetVal(_, _, body)
+            | Linearity.LLetPrim(_, _, _, body)
+            | Linearity.LLetDup(_, _, _, body)
+            | Linearity.LDrop(_, body)
+            | Linearity.LLetLoad(_, _, _, body)
+            | Linearity.LStore(_, _, _, body)
+            | Linearity.LLetAllocBox(_, _, body)
+            | Linearity.LLetLoadBox(_, _, body)
+            | Linearity.LStoreBox(_, _, body)
+            | Linearity.LLetMakeClosure(_, _, _, body)
+            | Linearity.LLetEnvGet(_, _, _, body)
+            | Linearity.LLetJsPropGet(_, _, _, body)
+            | Linearity.LJsPropSet(_, _, _, body)
+            | Linearity.LLetJsPropGetDyn(_, _, _, body)
+            | Linearity.LJsPropSetDyn(_, _, _, body)
+            | Linearity.LLetJsArrayGet(_, _, _, body)
+            | Linearity.LJsArraySet(_, _, _, body)
+            | Linearity.LLetJsNewArray(_, _, body)
+            | Linearity.LLetJsNewObject(_, _, body)
+            | Linearity.LLetFuncAddr(_, _, body)
+            | Linearity.LLetICGet(_, _, _, _, body)
+            | Linearity.LLetAwait(_, _, _, _, body)
+            | Linearity.LCall(_, _, _, body)
+            | Linearity.LCallIndirect(_, _, _, body)
+            | Linearity.LClosureCall(_, _, _, body) -> closureCapturesAsyncReject body
+            | Linearity.LLetCont(_, _, _, contBody, body) -> closureCapturesAsyncReject contBody || closureCapturesAsyncReject body
+            | Linearity.LIf(_, thn, els) -> closureCapturesAsyncReject thn || closureCapturesAsyncReject els
+            | Linearity.LTry(body, catches, catchAll) ->
+                closureCapturesAsyncReject body
+                || (catches |> List.exists (fun (_, _, handler) -> closureCapturesAsyncReject handler))
+                || (catchAll |> Option.exists closureCapturesAsyncReject)
+            | Linearity.LAppCont _ | Linearity.LThrow _ | Linearity.LRethrow _ | Linearity.LHalt _ -> false
+        let closureHasAsyncReject = closureCapturesAsyncReject rewritten.Main
+        let hasFnApply = linearityContainsBuiltin "fn_apply" rewritten.Main
+        let hasRawPromiseReject = linearityContainsBuiltin "promise_reject" rewritten.Main
+        if descriptorHasAsyncReject && closureHasAsyncReject && hasFnApply && not hasRawPromiseReject then
+            results <- results @ [{ Name = name; Passed = true; Message = "" }]
+            printfn "PASS"
+        else
+            let message =
+                sprintf
+                    "descriptorReject=%b closureReject=%b fnApply=%b rawPromiseReject=%b"
+                    descriptorHasAsyncReject
+                    closureHasAsyncReject
+                    hasFnApply
+                    hasRawPromiseReject
+            results <- results @ [{ Name = name; Passed = false; Message = message }]
+            printfn "FAIL: %s" message
+    with ex ->
+        Js.IR.FrameState.clear()
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
+let private testLinearityAwaitResumeSynthesizesEnvForRequiredCapture () =
+    let name = "await resume synthesizes env for required capture"
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        let outer = Id.gen "osrOuter"
+        let target = Id.gen "osrTarget"
+        let asyncReject = Id.gen "osrAsyncReject"
+        let asyncPromise = Id.gen "osrAsyncPromise"
+        let asyncResolve = Id.gen "osrAsyncResolve"
+        let promise = Id.gen "osrPromise"
+        let awaitVar = Id.gen "osrAwait"
+        let targetBody =
+            Linearity.LLetAwait(
+                awaitVar,
+                Linearity.LVar promise,
+                asyncPromise,
+                target,
+                Linearity.LHalt(Linearity.LVar awaitVar))
+        let prog = {
+            Linearity.Functions = []
+            Linearity.Main =
+                Linearity.LLetCont(
+                    outer,
+                    [asyncReject],
+                    Linearity.OneShot,
+                    Linearity.LLetCont(
+                        target,
+                        [],
+                        Linearity.AwaitResume,
+                        targetBody,
+                        Linearity.LLetMakeClosure(
+                            target,
+                            target,
+                            [Linearity.LVar asyncPromise; Linearity.LVar asyncResolve; Linearity.LVar promise],
+                            Linearity.LHalt(Linearity.LConst 3L))),
+                    Linearity.LHalt(Linearity.LConst 3L))
+        }
+        Js.IR.FrameState.clear()
+        Js.IR.FrameState.set asyncReject Js.IR.FrameState.FrameAsyncReject
+        let rewritten = Linearity.makeAwaitResumeMicrotaskProgram prog
+        let mutable targetEnvParam = None
+        let mutable envGetSlot = None
+        let mutable closureSlot = None
+        let rec walk expr =
+            match expr with
+            | Linearity.LLetCont(n, pars, Linearity.AwaitResume, contBody, body) when n = target ->
+                match pars with
+                | envParam :: _ ->
+                    match Js.IR.FrameState.tryGet envParam with
+                    | Some Js.IR.FrameState.FrameEnv -> targetEnvParam <- Some envParam
+                    | _ -> ()
+                | [] -> ()
+                walk contBody
+                walk body
+            | Linearity.LLetMakeClosure(_, f, captures, body) when f = target ->
+                closureSlot <-
+                    captures
+                    |> List.tryFindIndex (function Linearity.LVar id -> id = asyncReject | _ -> false)
+                walk body
+            | Linearity.LLetEnvGet(v, env, slot, body) when v = asyncReject ->
+                match targetEnvParam with
+                | Some envParam when env = envParam -> envGetSlot <- Some slot
+                | _ -> ()
+                walk body
+            | Linearity.LLetVal(_, _, body)
+            | Linearity.LLetPrim(_, _, _, body)
+            | Linearity.LLetDup(_, _, _, body)
+            | Linearity.LDrop(_, body)
+            | Linearity.LLetLoad(_, _, _, body)
+            | Linearity.LStore(_, _, _, body)
+            | Linearity.LLetAllocBox(_, _, body)
+            | Linearity.LLetLoadBox(_, _, body)
+            | Linearity.LStoreBox(_, _, body)
+            | Linearity.LLetMakeClosure(_, _, _, body)
+            | Linearity.LLetEnvGet(_, _, _, body)
+            | Linearity.LLetJsPropGet(_, _, _, body)
+            | Linearity.LJsPropSet(_, _, _, body)
+            | Linearity.LLetJsPropGetDyn(_, _, _, body)
+            | Linearity.LJsPropSetDyn(_, _, _, body)
+            | Linearity.LLetJsArrayGet(_, _, _, body)
+            | Linearity.LJsArraySet(_, _, _, body)
+            | Linearity.LLetJsNewArray(_, _, body)
+            | Linearity.LLetJsNewObject(_, _, body)
+            | Linearity.LLetFuncAddr(_, _, body)
+            | Linearity.LLetICGet(_, _, _, _, body)
+            | Linearity.LLetAwait(_, _, _, _, body)
+            | Linearity.LCall(_, _, _, body)
+            | Linearity.LCallIndirect(_, _, _, body)
+            | Linearity.LClosureCall(_, _, _, body) -> walk body
+            | Linearity.LLetCont(_, _, _, contBody, body) ->
+                walk contBody
+                walk body
+            | Linearity.LIf(_, thn, els) ->
+                walk thn
+                walk els
+            | Linearity.LTry(body, catches, catchAll) ->
+                walk body
+                catches |> List.iter (fun (_, _, handler) -> walk handler)
+                catchAll |> Option.iter walk
+            | Linearity.LAppCont _ | Linearity.LThrow _ | Linearity.LRethrow _ | Linearity.LHalt _ -> ()
+        walk rewritten.Main
+        let ok =
+            match targetEnvParam, envGetSlot, closureSlot with
+            | Some _, Some envSlot, Some capSlot -> envSlot = capSlot
+            | _ -> false
+        Js.IR.FrameState.clear()
+        if ok then
+            results <- results @ [{ Name = name; Passed = true; Message = "" }]
+            printfn "PASS"
+        else
+            let message = sprintf "envParam=%b envGetSlot=%A closureSlot=%A" targetEnvParam.IsSome envGetSlot closureSlot
+            results <- results @ [{ Name = name; Passed = false; Message = message }]
+            printfn "FAIL: %s" message
+    with ex ->
+        Js.IR.FrameState.clear()
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
+let private testLinearityAwaitResumePropagatesRequiredCaptureThroughEscapingBoundary () =
+    let name = "await resume propagates capture through escaping boundary"
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        let outer = Id.gen "osrOuter"
+        let loop = Id.gen "osrLoop"
+        let target = Id.gen "osrTarget"
+        let loopEnv = Id.gen "env"
+        let targetEnv = Id.gen "env"
+        let asyncReject = Id.gen "osrAsyncReject"
+        let asyncPromise = Id.gen "osrAsyncPromise"
+        let asyncResolve = Id.gen "osrAsyncResolve"
+        let promise = Id.gen "osrPromise"
+        let awaitVar = Id.gen "osrAwait"
+        let targetBody =
+            Linearity.LLetAwait(
+                awaitVar,
+                Linearity.LVar promise,
+                asyncPromise,
+                target,
+                Linearity.LHalt(Linearity.LVar awaitVar))
+        let prog = {
+            Linearity.Functions = []
+            Linearity.Main =
+                Linearity.LLetCont(
+                    outer,
+                    [asyncReject],
+                    Linearity.OneShot,
+                    Linearity.LLetCont(
+                        loop,
+                        [loopEnv],
+                        Linearity.Escaping,
+                        Linearity.LLetCont(
+                            target,
+                            [targetEnv],
+                            Linearity.AwaitResume,
+                            targetBody,
+                            Linearity.LLetMakeClosure(
+                                target,
+                                target,
+                                [Linearity.LVar loop; Linearity.LVar asyncPromise; Linearity.LVar promise],
+                                Linearity.LHalt(Linearity.LConst 3L))),
+                        Linearity.LLetMakeClosure(
+                            loop,
+                            loop,
+                            [Linearity.LVar asyncPromise; Linearity.LVar asyncResolve; Linearity.LVar promise],
+                            Linearity.LHalt(Linearity.LConst 3L))),
+                    Linearity.LHalt(Linearity.LConst 3L))
+        }
+        Js.IR.FrameState.clear()
+        Js.IR.FrameState.set asyncReject Js.IR.FrameState.FrameAsyncReject
+        let rewritten = Linearity.makeAwaitResumeMicrotaskProgram prog
+        let mutable loopCaptureSlot = None
+        let mutable loopEnvGetSlot = None
+        let mutable targetCapturesReject = false
+        let rec walk inLoop expr =
+            match expr with
+            | Linearity.LLetCont(n, _, Linearity.Escaping, contBody, body) when n = loop ->
+                walk true contBody
+                walk inLoop body
+            | Linearity.LLetMakeClosure(_, f, captures, body) when f = loop ->
+                loopCaptureSlot <-
+                    captures
+                    |> List.tryFindIndex (function Linearity.LVar id -> id = asyncReject | _ -> false)
+                walk inLoop body
+            | Linearity.LLetMakeClosure(_, f, captures, body) when f = target ->
+                targetCapturesReject <-
+                    captures |> List.exists (function Linearity.LVar id -> id = asyncReject | _ -> false)
+                walk inLoop body
+            | Linearity.LLetEnvGet(v, env, slot, body) when inLoop && v = asyncReject && env = loopEnv ->
+                loopEnvGetSlot <- Some slot
+                walk inLoop body
+            | Linearity.LLetVal(_, _, body)
+            | Linearity.LLetPrim(_, _, _, body)
+            | Linearity.LLetDup(_, _, _, body)
+            | Linearity.LDrop(_, body)
+            | Linearity.LLetLoad(_, _, _, body)
+            | Linearity.LStore(_, _, _, body)
+            | Linearity.LLetAllocBox(_, _, body)
+            | Linearity.LLetLoadBox(_, _, body)
+            | Linearity.LStoreBox(_, _, body)
+            | Linearity.LLetMakeClosure(_, _, _, body)
+            | Linearity.LLetEnvGet(_, _, _, body)
+            | Linearity.LLetJsPropGet(_, _, _, body)
+            | Linearity.LJsPropSet(_, _, _, body)
+            | Linearity.LLetJsPropGetDyn(_, _, _, body)
+            | Linearity.LJsPropSetDyn(_, _, _, body)
+            | Linearity.LLetJsArrayGet(_, _, _, body)
+            | Linearity.LJsArraySet(_, _, _, body)
+            | Linearity.LLetJsNewArray(_, _, body)
+            | Linearity.LLetJsNewObject(_, _, body)
+            | Linearity.LLetFuncAddr(_, _, body)
+            | Linearity.LLetICGet(_, _, _, _, body)
+            | Linearity.LLetAwait(_, _, _, _, body)
+            | Linearity.LCall(_, _, _, body)
+            | Linearity.LCallIndirect(_, _, _, body)
+            | Linearity.LClosureCall(_, _, _, body) -> walk inLoop body
+            | Linearity.LLetCont(_, _, _, contBody, body) ->
+                walk inLoop contBody
+                walk inLoop body
+            | Linearity.LIf(_, thn, els) ->
+                walk inLoop thn
+                walk inLoop els
+            | Linearity.LTry(body, catches, catchAll) ->
+                walk inLoop body
+                catches |> List.iter (fun (_, _, handler) -> walk inLoop handler)
+                catchAll |> Option.iter (walk inLoop)
+            | Linearity.LAppCont _ | Linearity.LThrow _ | Linearity.LRethrow _ | Linearity.LHalt _ -> ()
+        walk false rewritten.Main
+        let ok =
+            match loopCaptureSlot, loopEnvGetSlot with
+            | Some captureSlot, Some envSlot -> captureSlot = envSlot && targetCapturesReject
+            | _ -> false
+        Js.IR.FrameState.clear()
+        if ok then
+            results <- results @ [{ Name = name; Passed = true; Message = "" }]
+            printfn "PASS"
+        else
+            let message = sprintf "loopCaptureSlot=%A loopEnvGetSlot=%A targetCapturesReject=%b" loopCaptureSlot loopEnvGetSlot targetCapturesReject
+            results <- results @ [{ Name = name; Passed = false; Message = message }]
+            printfn "FAIL: %s" message
+    with ex ->
+        Js.IR.FrameState.clear()
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
+let private testLinearityEscapingPlainAwaitDoesNotRequestAsyncRejectCapture () =
+    let name = "escaping plain await does not request async reject capture"
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        let outer = Id.gen "osrOuter"
+        let loop = Id.gen "osrLoop"
+        let loopEnv = Id.gen "env"
+        let asyncReject = Id.gen "osrAsyncReject"
+        let asyncPromise = Id.gen "osrAsyncPromise"
+        let promise = Id.gen "osrPromise"
+        let awaitVar = Id.gen "osrAwait"
+        let resume = Id.gen "osrResume"
+        let prog = {
+            Linearity.Functions = []
+            Linearity.Main =
+                Linearity.LLetCont(
+                    outer,
+                    [asyncReject],
+                    Linearity.OneShot,
+                    Linearity.LLetCont(
+                        loop,
+                        [loopEnv],
+                        Linearity.Escaping,
+                        Linearity.LLetAwait(
+                            awaitVar,
+                            Linearity.LVar promise,
+                            asyncPromise,
+                            resume,
+                            Linearity.LHalt(Linearity.LVar awaitVar)),
+                        Linearity.LLetMakeClosure(
+                            loop,
+                            loop,
+                            [Linearity.LVar asyncPromise; Linearity.LVar promise],
+                            Linearity.LHalt(Linearity.LConst 3L))),
+                    Linearity.LHalt(Linearity.LConst 3L))
+        }
+        Js.IR.FrameState.clear()
+        Js.IR.FrameState.set asyncReject Js.IR.FrameState.FrameAsyncReject
+        let rewritten = Linearity.makeAwaitResumeMicrotaskProgram prog
+        let loopCapturesReject, loopLoadsReject =
+            match rewritten.Main with
+            | Linearity.LLetCont(
+                _,
+                _,
+                Linearity.OneShot,
+                Linearity.LLetCont(
+                    n,
+                    _,
+                    Linearity.Escaping,
+                    contBody,
+                    Linearity.LLetMakeClosure(_, f, captures, _)),
+                _) when n = loop && f = loop ->
+                let capturesReject = captures |> List.exists (function Linearity.LVar id -> id = asyncReject | _ -> false)
+                let loadsReject =
+                    match contBody with
+                    | Linearity.LLetEnvGet(v, env, _, _) when v = asyncReject && env = loopEnv -> true
+                    | _ -> false
+                capturesReject, loadsReject
+            | _ -> true, true
+        Js.IR.FrameState.clear()
+        if not loopCapturesReject && not loopLoadsReject then
+            results <- results @ [{ Name = name; Passed = true; Message = "" }]
+            printfn "PASS"
+        else
+            let message = sprintf "loopCapturesReject=%b loopLoadsReject=%b" loopCapturesReject loopLoadsReject
+            results <- results @ [{ Name = name; Passed = false; Message = message }]
+            printfn "FAIL: %s" message
+    with ex ->
+        Js.IR.FrameState.clear()
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
+let private testLinearityAwaitResumePayloadlessThrowRejectsOriginalValue () =
+    let name = "await resume payloadless throw keeps rejected value"
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        let outer = Id.gen "osrOuter"
+        let target = Id.gen "osrTarget"
+        let rejected = Id.gen "osrRejected"
+        let envParam = Id.gen "env"
+        let asyncReject = Id.gen "osrAsyncReject"
+        let asyncPromise = Id.gen "osrAsyncPromise"
+        let promise = Id.gen "osrPromise"
+        let awaitVar = Id.gen "osrAwait"
+        let targetBody =
+            Linearity.LLetCont(
+                rejected,
+                [],
+                Linearity.OneShot,
+                Linearity.LThrow(-1, [Linearity.LConst 0L]),
+                Linearity.LLetAwait(
+                    awaitVar,
+                    Linearity.LVar promise,
+                    asyncPromise,
+                    target,
+                    Linearity.LHalt(Linearity.LVar awaitVar)))
+        let prog = {
+            Linearity.Functions = []
+            Linearity.Main =
+                Linearity.LLetCont(
+                    outer,
+                    [asyncReject],
+                    Linearity.OneShot,
+                    Linearity.LLetCont(
+                        target,
+                        [envParam],
+                        Linearity.AwaitResume,
+                        targetBody,
+                        Linearity.LLetMakeClosure(
+                            target,
+                            target,
+                            [Linearity.LVar asyncPromise; Linearity.LVar promise],
+                            Linearity.LHalt(Linearity.LConst 3L))),
+                    Linearity.LHalt(Linearity.LConst 3L))
+        }
+        Js.IR.FrameState.clear()
+        Js.IR.FrameState.set asyncReject Js.IR.FrameState.FrameAsyncReject
+        Js.IR.FrameState.setAwaitRejectedContinuation awaitVar rejected
+        let rewritten = Linearity.makeAwaitResumeMicrotaskProgram prog
+        Js.IR.FrameState.clear()
+        let rec fnApplyUsesConstArg valueConsts arrayConsts expr =
+            let continueWith = fnApplyUsesConstArg valueConsts arrayConsts
+            match expr with
+            | Linearity.LLetVal(v, Linearity.LConst bits, body) ->
+                fnApplyUsesConstArg (Map.add v bits valueConsts) arrayConsts body
+            | Linearity.LLetPrim(_, Linearity.LBuiltin "fn_apply", [_; _; Linearity.LVar arr], body) ->
+                match Map.tryFind arr arrayConsts with
+                | Some (Some _) -> true
+                | _ -> continueWith body
+            | Linearity.LLetVal(_, _, body)
+            | Linearity.LLetPrim(_, _, _, body)
+            | Linearity.LLetDup(_, _, _, body)
+            | Linearity.LDrop(_, body)
+            | Linearity.LLetLoad(_, _, _, body)
+            | Linearity.LStore(_, _, _, body)
+            | Linearity.LLetAllocBox(_, _, body)
+            | Linearity.LLetLoadBox(_, _, body)
+            | Linearity.LStoreBox(_, _, body)
+            | Linearity.LLetMakeClosure(_, _, _, body)
+            | Linearity.LLetEnvGet(_, _, _, body)
+            | Linearity.LLetJsPropGet(_, _, _, body)
+            | Linearity.LJsPropSet(_, _, _, body)
+            | Linearity.LLetJsPropGetDyn(_, _, _, body)
+            | Linearity.LJsPropSetDyn(_, _, _, body)
+            | Linearity.LLetJsArrayGet(_, _, _, body)
+            | Linearity.LJsArraySet(_, _, _, body)
+            | Linearity.LLetJsNewObject(_, _, body)
+            | Linearity.LLetFuncAddr(_, _, body)
+            | Linearity.LLetICGet(_, _, _, _, body)
+            | Linearity.LLetAwait(_, _, _, _, body)
+            | Linearity.LCall(_, _, _, body)
+            | Linearity.LCallIndirect(_, _, _, body)
+            | Linearity.LClosureCall(_, _, _, body) -> continueWith body
+            | Linearity.LLetJsNewArray(arr, [Linearity.LConst bits], body) ->
+                fnApplyUsesConstArg valueConsts (Map.add arr (Some bits) arrayConsts) body
+            | Linearity.LLetJsNewArray(arr, [Linearity.LVar id], body) ->
+                let constArg = Map.tryFind id valueConsts
+                fnApplyUsesConstArg valueConsts (Map.add arr constArg arrayConsts) body
+            | Linearity.LLetJsNewArray(_, _, body) -> continueWith body
+            | Linearity.LLetCont(_, _, _, contBody, body) -> continueWith contBody || continueWith body
+            | Linearity.LIf(_, thn, els) -> continueWith thn || continueWith els
+            | Linearity.LTry(body, catches, catchAll) ->
+                continueWith body
+                || (catches |> List.exists (fun (_, _, handler) -> continueWith handler))
+                || (catchAll |> Option.exists continueWith)
+            | Linearity.LAppCont _ | Linearity.LThrow _ | Linearity.LRethrow _ | Linearity.LHalt _ -> false
+        let hasFnApply = linearityContainsBuiltin "fn_apply" rewritten.Main
+        let usesConst = fnApplyUsesConstArg Map.empty Map.empty rewritten.Main
+        if hasFnApply && not usesConst then
+            results <- results @ [{ Name = name; Passed = true; Message = "" }]
+            printfn "PASS"
+        else
+            let message = sprintf "fnApply=%b constRejectArg=%b" hasFnApply usesConst
+            results <- results @ [{ Name = name; Passed = false; Message = message }]
+            printfn "FAIL: %s" message
+    with ex ->
+        Js.IR.FrameState.clear()
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
+let private testLinearityAwaitResumeBranchesFreshenContinuationBodies () =
+    let name = "await OSR branches freshen continuation bodies"
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        let target = Id.gen "osrTarget"
+        let rejected = Id.gen "osrRejected"
+        let rejectedInner = Id.gen "osrRejectedInner"
+        let fulfilledInner = Id.gen "osrFulfilledInner"
+        let exnValue = Id.gen "osrExnValue"
+        let fulfilledValue = Id.gen "osrFulfilledValue"
+        let awaitVar = Id.gen "osrAwait"
+        let asyncPromise = Id.gen "osrAsyncPromise"
+        let resumeCont = Id.gen "osrResumeCont"
+        let targetBody =
+            Linearity.LLetCont(
+                rejected,
+                [],
+                Linearity.OneShot,
+                Linearity.LLetPrim(
+                    exnValue,
+                    Linearity.LBuiltin "load_exn_value",
+                    [],
+                    Linearity.LLetCont(
+                        rejectedInner,
+                        [exnValue],
+                        Linearity.OneShot,
+                        Linearity.LHalt(Linearity.LVar exnValue),
+                        Linearity.LAppCont(rejectedInner, [Linearity.LVar exnValue]))),
+                Linearity.LLetAwait(
+                    awaitVar,
+                    Linearity.LConst 3L,
+                    asyncPromise,
+                    resumeCont,
+                    Linearity.LLetCont(
+                        fulfilledInner,
+                        [fulfilledValue],
+                        Linearity.OneShot,
+                        Linearity.LHalt(Linearity.LVar fulfilledValue),
+                        Linearity.LAppCont(fulfilledInner, [Linearity.LVar awaitVar]))))
+        let prog = {
+            Linearity.Functions = []
+            Linearity.Main = Linearity.LLetCont(target, [], Linearity.AwaitResume, targetBody, Linearity.LHalt(Linearity.LConst 3L))
+        }
+        Js.IR.FrameState.clear()
+        Js.IR.FrameState.setAwaitRejectedContinuation awaitVar rejected
+        let rewritten = Linearity.makeAwaitResumeMicrotaskProgram prog
+        Js.IR.FrameState.clear()
+        let rec collectContNames = function
+            | Linearity.LLetCont(name, _, _, contBody, body) ->
+                name :: (collectContNames contBody @ collectContNames body)
+            | Linearity.LLetVal(_, _, body)
+            | Linearity.LLetPrim(_, _, _, body)
+            | Linearity.LLetDup(_, _, _, body)
+            | Linearity.LDrop(_, body)
+            | Linearity.LLetLoad(_, _, _, body)
+            | Linearity.LStore(_, _, _, body)
+            | Linearity.LLetAllocBox(_, _, body)
+            | Linearity.LLetLoadBox(_, _, body)
+            | Linearity.LStoreBox(_, _, body)
+            | Linearity.LLetMakeClosure(_, _, _, body)
+            | Linearity.LLetEnvGet(_, _, _, body)
+            | Linearity.LLetJsPropGet(_, _, _, body)
+            | Linearity.LJsPropSet(_, _, _, body)
+            | Linearity.LLetJsPropGetDyn(_, _, _, body)
+            | Linearity.LJsPropSetDyn(_, _, _, body)
+            | Linearity.LLetJsArrayGet(_, _, _, body)
+            | Linearity.LJsArraySet(_, _, _, body)
+            | Linearity.LLetJsNewArray(_, _, body)
+            | Linearity.LLetJsNewObject(_, _, body)
+            | Linearity.LLetFuncAddr(_, _, body)
+            | Linearity.LLetICGet(_, _, _, _, body)
+            | Linearity.LLetAwait(_, _, _, _, body)
+            | Linearity.LCall(_, _, _, body)
+            | Linearity.LCallIndirect(_, _, _, body)
+            | Linearity.LClosureCall(_, _, _, body) -> collectContNames body
+            | Linearity.LIf(_, thn, els) -> collectContNames thn @ collectContNames els
+            | Linearity.LTry(body, catches, catchAll) ->
+                collectContNames body
+                @ (catches |> List.collect (fun (_, _, handler) -> collectContNames handler))
+                @ (catchAll |> Option.map collectContNames |> Option.defaultValue [])
+            | Linearity.LAppCont _ | Linearity.LThrow _ | Linearity.LRethrow _ | Linearity.LHalt _ -> []
+        let awaitResumeBody =
+            match rewritten.Main with
+            | Linearity.LLetCont(n, _, Linearity.AwaitResume, contBody, _) when n = target -> Some contBody
+            | _ -> None
+        match awaitResumeBody with
+        | Some contBody ->
+            let duplicates =
+                collectContNames contBody
+                |> List.groupBy id
+                |> List.filter (fun (_, items) -> items.Length > 1)
+            if List.isEmpty duplicates then
+                results <- results @ [{ Name = name; Passed = true; Message = "" }]
+                printfn "PASS"
+            else
+                let message =
+                    duplicates
+                    |> List.map (fun (id, items) -> sprintf "%s:%d" (Id.toLabel id) items.Length)
+                    |> String.concat ","
+                results <- results @ [{ Name = name; Passed = false; Message = "duplicate continuation bodies: " + message }]
+                printfn "FAIL: duplicate continuation bodies: %s" message
+        | None ->
+            let message = "missing await-resume continuation"
+            results <- results @ [{ Name = name; Passed = false; Message = message }]
+            printfn "FAIL: %s" message
+    with ex ->
+        Js.IR.FrameState.clear()
         results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
         printfn "ERROR: %s" ex.Message
 
@@ -691,6 +1472,714 @@ let private testLinearityDropsStaleCatchPop () =
         results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
         printfn "ERROR: %s" ex.Message
 
+let private testLinearityAwaitResumeOutcomeParamAbi () =
+    let name = "await OSR outcome params are first JS args"
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        let findAwaitResumeParams target expr =
+            let rec loop = function
+                | Linearity.LLetCont(n, pars, Linearity.AwaitResume, _, _) when n = target -> Some pars
+                | Linearity.LLetVal(_, _, body)
+                | Linearity.LLetPrim(_, _, _, body)
+                | Linearity.LLetDup(_, _, _, body)
+                | Linearity.LDrop(_, body)
+                | Linearity.LLetLoad(_, _, _, body)
+                | Linearity.LStore(_, _, _, body)
+                | Linearity.LLetAllocBox(_, _, body)
+                | Linearity.LLetLoadBox(_, _, body)
+                | Linearity.LStoreBox(_, _, body)
+                | Linearity.LLetMakeClosure(_, _, _, body)
+                | Linearity.LLetEnvGet(_, _, _, body)
+                | Linearity.LLetJsPropGet(_, _, _, body)
+                | Linearity.LJsPropSet(_, _, _, body)
+                | Linearity.LLetJsPropGetDyn(_, _, _, body)
+                | Linearity.LJsPropSetDyn(_, _, _, body)
+                | Linearity.LLetJsArrayGet(_, _, _, body)
+                | Linearity.LJsArraySet(_, _, _, body)
+                | Linearity.LLetJsNewArray(_, _, body)
+                | Linearity.LLetJsNewObject(_, _, body)
+                | Linearity.LLetFuncAddr(_, _, body)
+                | Linearity.LLetICGet(_, _, _, _, body)
+                | Linearity.LLetAwait(_, _, _, _, body)
+                | Linearity.LCall(_, _, _, body)
+                | Linearity.LCallIndirect(_, _, _, body)
+                | Linearity.LClosureCall(_, _, _, body) -> loop body
+                | Linearity.LLetCont(_, _, _, contBody, body) ->
+                    match loop contBody with Some found -> Some found | None -> loop body
+                | Linearity.LIf(_, thn, els) ->
+                    match loop thn with Some found -> Some found | None -> loop els
+                | Linearity.LTry(body, catches, catchAll) ->
+                    match loop body with
+                    | Some found -> Some found
+                    | None ->
+                        catches
+                        |> List.tryPick (fun (_, _, h) -> loop h)
+                        |> Option.orElseWith (fun () -> catchAll |> Option.bind loop)
+                | Linearity.LAppCont _ | Linearity.LThrow _ | Linearity.LRethrow _ | Linearity.LHalt _ -> None
+            loop expr
+        let makeProg target pars =
+            let awaitVar = Id.gen "osrAwait"
+            let asyncPromise = Id.gen "osrAsyncPromise"
+            let resumeCont = Id.gen "osrResumeCont"
+            {
+                Linearity.Functions = []
+                Linearity.Main =
+                    Linearity.LLetCont(
+                        target,
+                        pars,
+                        Linearity.AwaitResume,
+                        Linearity.LLetAwait(awaitVar, Linearity.LConst 3L, asyncPromise, resumeCont, Linearity.LHalt(Linearity.LVar awaitVar)),
+                        Linearity.LHalt(Linearity.LConst 3L))
+            }
+        let noEnvTarget = Id.gen "osrTarget"
+        let noEnvUser = Id.gen "osrUser"
+        let noEnvRewritten = Linearity.makeAwaitResumeMicrotaskProgram (makeProg noEnvTarget [noEnvUser])
+        let envTarget = Id.gen "osrTarget"
+        let envParam = Id.gen "env"
+        let envUser = Id.gen "osrUser"
+        let envRewritten = Linearity.makeAwaitResumeMicrotaskProgram (makeProg envTarget [envParam; envUser])
+        match findAwaitResumeParams noEnvTarget noEnvRewritten.Main, findAwaitResumeParams envTarget envRewritten.Main with
+        | Some [noEnvState; noEnvValue; noEnvUser'], Some [envParam'; envState; envValue; envUser'] when
+            noEnvUser' = noEnvUser
+            && noEnvState <> noEnvUser
+            && noEnvValue <> noEnvUser
+            && noEnvState <> noEnvValue
+            && envParam' = envParam
+            && envUser' = envUser
+            && envState <> envParam
+            && envState <> envUser
+            && envValue <> envParam
+            && envValue <> envUser
+            && envState <> envValue ->
+            results <- results @ [{ Name = name; Passed = true; Message = "" }]
+            printfn "PASS"
+        | noEnvPars, envPars ->
+            let message = sprintf "unexpected params noEnv=%A env=%A" noEnvPars envPars
+            results <- results @ [{ Name = name; Passed = false; Message = message }]
+            printfn "FAIL: %s" message
+    with ex ->
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
+let private testLoweredAwaitResumeClosureCarriesEnvCallMeta () =
+    let name = "lowered await resume closure carries env call meta"
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        let target = Id.gen "osrTarget"
+        let envParam = Id.gen "env"
+        let stateParam = Id.gen "osrState"
+        let valueParam = Id.gen "osrValue"
+        let prog = {
+            Linearity.Functions = []
+            Linearity.Main =
+                Linearity.LLetCont(
+                    target,
+                    [envParam; stateParam; valueParam],
+                    Linearity.AwaitResume,
+                    Linearity.LHalt(Linearity.LVar valueParam),
+                    Linearity.LLetMakeClosure(target, target, [], Linearity.LHalt(Linearity.LVar target)))
+        }
+        let rec callMetaStores = function
+            | Low.HeapStore(_, _, offset, Low.Lit value, body) when offset = Js.IR.LowerToLowIR.ClosureLayout.CallMetaOffset ->
+                value :: callMetaStores body
+            | Low.LetAtom(_, _, body)
+            | Low.LetPrim(_, _, _, body)
+            | Low.Call(_, _, _, body)
+            | Low.CallIndirect(_, _, _, body)
+            | Low.CallDirect(_, _, _, body)
+            | Low.JsCall(_, _, _, _, body)
+            | Low.JsCallIndirect(_, _, _, _, body)
+            | Low.LetAllocPtr(_, body)
+            | Low.SetAllocPtr(_, body)
+            | Low.LetLoad(_, _, _, body)
+            | Low.Store(_, _, _, body)
+            | Low.LetPtrAdd(_, _, _, body)
+            | Low.LetHeapLoad(_, _, _, _, body)
+            | Low.HeapStore(_, _, _, _, body)
+            | Low.LetICGet(_, _, _, _, body)
+            | Low.LetJsArgCount(_, body)
+            | Low.LetJsArgsBase(_, body)
+            | Low.LetJsPropGet(_, _, _, body)
+            | Low.LetJsPropGetDyn(_, _, _, body)
+            | Low.JsPropSet(_, _, _, body)
+            | Low.JsPropSetDyn(_, _, _, body)
+            | Low.LetJsArrayGet(_, _, _, body)
+            | Low.JsArraySet(_, _, _, body)
+            | Low.LetJsNewArray(_, _, body)
+            | Low.LetJsNewObject(_, _, body)
+            | Low.LetFuncAddr(_, _, body)
+            | Low.Label(_, body)
+            | Low.PushCatch(_, body)
+            | Low.PopCatch(body) ->
+                callMetaStores body
+            | Low.Case(_, thn, els) ->
+                callMetaStores thn @ callMetaStores els
+            | Low.MultiLabel blocks ->
+                blocks |> List.collect (fun (_, _, body) -> callMetaStores body)
+            | Low.Loop(_, _, _, body, after) ->
+                callMetaStores body @ callMetaStores after
+            | Low.PushCatchFrame(_, _, body, after) ->
+                callMetaStores body @ callMetaStores after
+            | Low.Return _
+            | Low.Goto _
+            | Low.Throw _
+            | Low.ThrowWithUnwind _ ->
+                []
+        let lowered = Js.IR.LowerToLowIR.lowerProgram prog true false
+        let expectedPayload = (2L <<< 1) ||| 1L
+        let expectedCallMeta = ((-(expectedPayload + 1L)) <<< 3) ||| 1L
+        let metas = callMetaStores lowered.Main
+        if List.contains expectedCallMeta metas then
+            results <- results @ [{ Name = name; Passed = true; Message = "" }]
+            printfn "PASS"
+        else
+            let message = sprintf "expected env call meta %d in %A" expectedCallMeta metas
+            results <- results @ [{ Name = name; Passed = false; Message = message }]
+            printfn "FAIL: %s" message
+    with ex ->
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
+let private testJsIrAwaitCatchControlOrdinals () =
+    let name = "JSIR await catch controls use canonical ordinals"
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        let source = """
+        async function canonical(a, b) {
+          try {
+            return (1 + await a) + (2 + await b);
+          } catch (e) {
+            return e;
+          }
+        }
+        """
+        let ast = Js.Lang.Parser.parse source
+        let jsir = Js.Compile.JsAstToJsIR.compileProgram ast
+        let sitesByFunction = Js.Compile.JsIRFrameState.collectAwaitSites jsir
+        match Map.tryFind "canonical" sitesByFunction with
+        | Some sites ->
+            let catchControls =
+                sites
+                |> List.map (fun site ->
+                    site.Safepoint.ControlStack
+                    |> List.choose (function Js.IR.FrameState.FrameCatch slot -> Some slot | _ -> None))
+            if sites.Length = 2 && catchControls = [[0]; [0]] then
+                results <- results @ [{ Name = name; Passed = true; Message = "" }]
+                printfn "PASS"
+            else
+                let message = sprintf "expected two await sites with catch[0], got count=%d controls=%A" sites.Length catchControls
+                results <- results @ [{ Name = name; Passed = false; Message = message }]
+                printfn "FAIL: %s" message
+        | None ->
+            results <- results @ [{ Name = name; Passed = false; Message = "missing canonical function sites" }]
+            printfn "FAIL: missing canonical function sites"
+    with ex ->
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
+let private testJsIrAwaitCatchDoesNotCatchOwnHandler () =
+    let name = "JSIR await catch control excludes catch body"
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        let source = """
+        async function canonical(a, b) {
+          try {
+            return await a;
+          } catch (e) {
+            return await b;
+          }
+        }
+        """
+        let ast = Js.Lang.Parser.parse source
+        let jsir = Js.Compile.JsAstToJsIR.compileProgram ast
+        let sitesByFunction = Js.Compile.JsIRFrameState.collectAwaitSites jsir
+        match Map.tryFind "canonical" sitesByFunction with
+        | Some [trySite; catchSite] ->
+            let tryControls =
+                trySite.Safepoint.ControlStack
+                |> List.choose (function Js.IR.FrameState.FrameCatch slot -> Some slot | _ -> None)
+            let catchControls =
+                catchSite.Safepoint.ControlStack
+                |> List.choose (function Js.IR.FrameState.FrameCatch slot -> Some slot | _ -> None)
+            if tryControls = [0] && catchControls = [] then
+                results <- results @ [{ Name = name; Passed = true; Message = "" }]
+                printfn "PASS"
+            else
+                let message = sprintf "expected try catch[0] and handler no self-catch, got try=%A handler=%A" tryControls catchControls
+                results <- results @ [{ Name = name; Passed = false; Message = message }]
+                printfn "FAIL: %s" message
+        | Some sites ->
+            let message = sprintf "expected two sites, got %d" sites.Length
+            results <- results @ [{ Name = name; Passed = false; Message = message }]
+            printfn "FAIL: %s" message
+        | None ->
+            results <- results @ [{ Name = name; Passed = false; Message = "missing canonical function sites" }]
+            printfn "FAIL: missing canonical function sites"
+    with ex ->
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
+let private testJsIrAwaitMetadataMatchesByFunctionIdentity () =
+    let name = "JSIR await metadata matches function identity"
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        let source = """
+        async function optionalCallAwait(p) {
+          class Sender {
+            async send(cb) {
+              var f = { text: async function() { return await p; } };
+              cb?.(await f.text());
+              return 'sent';
+            }
+          }
+          var got = '';
+          var result = await (new Sender()).send(function(v) { got = v; });
+          return result + ':' + got;
+        }
+        """
+        let ast = Js.Lang.Parser.parse source
+        let jsir = Js.Compile.JsAstToJsIR.compileProgram ast
+        let scopes = Js.Compile.JsIRFrameState.collectFunctionFrameMetadataScopesForCps jsir
+        let sitesByFunction = Js.Compile.JsIRFrameState.collectAwaitSites jsir
+        let sites =
+            sitesByFunction
+            |> Seq.collect (fun kv -> kv.Value |> List.map (fun site -> site.SiteId, site.FunctionName, site.Safepoint.Pending))
+            |> Seq.sortBy (fun (siteId, _, _) -> siteId)
+            |> Seq.toList
+        let scopeSites =
+            scopes
+            |> List.collect (fun scope ->
+                scope.AwaitSafepoints
+                |> List.choose (fun sp -> sp.SiteId |> Option.map (fun siteId -> siteId, scope.DebugName, sp.Pending)))
+            |> List.sortBy (fun (siteId, _, _) -> siteId)
+        let outOfOrderScope =
+            scopes
+            |> List.tryFind (fun scope -> scope.DebugName <> "optionalCallAwait" && not scope.AwaitSafepoints.IsEmpty)
+        match outOfOrderScope, Map.tryFind "optionalCallAwait" sitesByFunction with
+        | Some anonScope, Some [outerSite] when sites.Length = scopeSites.Length && sites = scopeSites ->
+            Js.IR.FrameState.seedFunctionFrameMetadataScopes scopes
+            Js.IR.FrameState.enterFunctionFrameMetadataScope anonScope.DebugName true
+            let anonTaken = Js.IR.FrameState.tryTakeAwaitSafepoint()
+            Js.IR.FrameState.enterFunctionFrameMetadataScope "optionalCallAwait" true
+            let outerTaken = Js.IR.FrameState.tryTakeAwaitSafepoint()
+            Js.IR.FrameState.clearSeededMetadata()
+            let anonExpected = anonScope.AwaitSafepoints |> List.tryHead |> Option.bind (fun sp -> sp.SiteId)
+            let outerExpected = Some outerSite.SiteId
+            let anonActual = anonTaken |> Option.bind (fun sp -> sp.SiteId)
+            let outerActual = outerTaken |> Option.bind (fun sp -> sp.SiteId)
+            if anonActual = anonExpected && outerActual = outerExpected then
+                results <- results @ [{ Name = name; Passed = true; Message = "" }]
+                printfn "PASS"
+            else
+                let message = sprintf "expected anon=%A outer=%A, got anon=%A outer=%A" anonExpected outerExpected anonActual outerActual
+                results <- results @ [{ Name = name; Passed = false; Message = message }]
+                printfn "FAIL: %s" message
+        | _ ->
+            Js.IR.FrameState.clearSeededMetadata()
+            let message =
+                sprintf
+                    "unexpected sites=%A scopeSites=%A scopes=%A"
+                    sites
+                    scopeSites
+                    (scopes |> List.map (fun s -> s.DebugName, s.AwaitSafepoints.Length))
+            results <- results @ [{ Name = name; Passed = false; Message = message }]
+            printfn "FAIL: %s" message
+    with ex ->
+        Js.IR.FrameState.clearSeededMetadata()
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
+let private testJsIrNonScopingSeqKeepsClassDesugarInFunctionScope () =
+    let name = "JSIR SSeq class desugar stays function-scoped"
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        let source = """
+        async function optionalCallAwait(p) {
+          class Sender {
+            async send() {
+              return await p;
+            }
+          }
+          var result = await (new Sender()).send();
+          return result;
+        }
+        """
+        let ast = Js.Lang.Parser.parse source
+        let jsir = Js.Compile.JsAstToJsIR.compileProgram ast
+        let optionalFn =
+            jsir.Body
+            |> List.tryPick (function
+                | JIR.SFunctionDecl("optionalCallAwait", fn) -> Some fn
+                | _ -> None)
+        let isSenderDecl = function
+            | JIR.SFunctionDecl("Sender", _) -> true
+            | _ -> false
+        match optionalFn with
+        | Some fn ->
+            let hasArtificialSenderBlock =
+                fn.Body
+                |> List.exists (function
+                    | JIR.SBlock body -> body |> List.exists isSenderDecl
+                    | _ -> false)
+            let hasSameScopeSender =
+                fn.Body |> List.exists isSenderDecl
+            let hasLaterResultDecl =
+                fn.Body
+                |> List.exists (function
+                    | JIR.SVarDecl decls -> decls |> List.exists (fun decl -> decl.Name = "result")
+                    | _ -> false)
+            if hasSameScopeSender && hasLaterResultDecl && not hasArtificialSenderBlock then
+                results <- results @ [{ Name = name; Passed = true; Message = "" }]
+                printfn "PASS"
+            else
+                let message =
+                    sprintf
+                        "expected Sender and result at function scope, got sameScope=%b result=%b artificialBlock=%b body=%A"
+                        hasSameScopeSender
+                        hasLaterResultDecl
+                        hasArtificialSenderBlock
+                        (fn.Body |> List.map (function
+                            | JIR.SFunctionDecl(n, _) -> "fn:" + n
+                            | JIR.SVarDecl decls -> "var:" + (decls |> List.map (fun d -> d.Name) |> String.concat ",")
+                            | JIR.SBlock body -> sprintf "block:%d" body.Length
+                            | other -> sprintf "%A" other))
+                results <- results @ [{ Name = name; Passed = false; Message = message }]
+                printfn "FAIL: %s" message
+        | None ->
+            results <- results @ [{ Name = name; Passed = false; Message = "missing optionalCallAwait" }]
+            printfn "FAIL: missing optionalCallAwait"
+    with ex ->
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
+let private withBaselineAwaitOsrEnv (forceDefer: bool) (work: unit -> string) =
+    let envKeys =
+        [ "JS_BASELINE_V4"
+          "JS_BASELINE_USE_JSIR"
+          "JS_BASELINE_V4_FAIL_UNSUPPORTED"
+          "JS_BASELINE_AWAIT_OSR_SCAFFOLD"
+          "JS_BASELINE_OSR_PROMISE_RESUME_SCAFFOLD"
+          "JS_BASELINE_V4_DEFER_BODIES"
+          "JS_BASELINE_V4_DEFER_BODY_THRESHOLD" ]
+    let savedEnv = envKeys |> List.map (fun key -> key, System.Environment.GetEnvironmentVariable(key))
+    let prevBaseline = Js.Compile.Compile.useBaselineJIT
+    try
+        System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", "1")
+        System.Environment.SetEnvironmentVariable("JS_BASELINE_USE_JSIR", "1")
+        System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED", "1")
+        System.Environment.SetEnvironmentVariable("JS_BASELINE_AWAIT_OSR_SCAFFOLD", "1")
+        System.Environment.SetEnvironmentVariable("JS_BASELINE_OSR_PROMISE_RESUME_SCAFFOLD", "1")
+        System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODIES", if forceDefer then "1" else "0")
+        System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODY_THRESHOLD", null)
+        Js.Compile.Compile.useBaselineJIT <- true
+        work()
+    finally
+        for key, value in savedEnv do
+            System.Environment.SetEnvironmentVariable(key, value)
+        Js.Compile.Compile.useBaselineJIT <- prevBaseline
+
+let private testBaselineAwaitOsrDescriptorsStayLazyForUnusedDeferredBody () =
+    testNativeString
+        "baseline await descriptors stay lazy for unused deferred body"
+        (fun () ->
+            withBaselineAwaitOsrEnv true (fun () ->
+                Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
+                let filler = String.replicate 4000 "keep = keep + 1;\n"
+                let code =
+                    "var fired = 1; globalThis.__lazy_unused_async_seen = 'unset';\n" +
+                    "async function unused(){ var keep = 0;\n" +
+                    filler +
+                    "var y = await Promise.resolve(1); return y + keep; }\n" +
+                    "globalThis.__lazy_unused_async_seen = fired;"
+                Js.Program.runPageScriptForEffects code
+                let result = Js.Program.globalPropertyToString "__lazy_unused_async_seen"
+                sprintf
+                    "%s:%d:%d"
+                    result
+                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorCount())
+                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount())))
+        "1:0:0"
+
+let private testBaselineAwaitOsrDescriptorsMaterializeForInvokedAwait () =
+    testNativeString
+        "baseline await descriptors materialize for invoked await"
+        (fun () ->
+            withBaselineAwaitOsrEnv false (fun () ->
+                Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
+                Js.Program.runToString
+                    "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); globalThis.__lazy_osr_value = 'pending'; async function f(){ var x = 2; var y = await p; return x + y; } f().then(function(v){ globalThis.__lazy_osr_value = v; }); resolveP(5);"
+                |> ignore
+                let result = Js.Program.globalPropertyToString "__lazy_osr_value"
+                sprintf
+                    "%s:%b:%b"
+                    result
+                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorCount() > 0)
+                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount() > 0)))
+        "pending:true:true"
+
+let private testBaselineAwaitOsrDescriptorMaterializationSlicesLargeSource () =
+    testNativeString
+        "baseline await descriptor materialization slices large source"
+        (fun () ->
+            withBaselineAwaitOsrEnv true (fun () ->
+                Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
+                let filler = String.replicate 120 "keep = keep + 1;\n"
+                let unused =
+                    [ 1 .. 120 ]
+                    |> List.map (fun i ->
+                        sprintf
+                            "async function unused%d(){ var keep = %d;\n%svar y = await Promise.resolve(1); return y + keep; }\n"
+                            i
+                            i
+                            filler)
+                    |> String.concat ""
+                let code =
+                    unused +
+                    "var p = Promise.resolve(5); async function used(){ var y = await p; return y; } used(); globalThis.__lazy_slice_seen = 1;"
+                Js.Program.runPageScriptForEffects code
+                let result = Js.Program.globalPropertyToString "__lazy_slice_seen"
+                let originalNodes, materializedNodes = Js.Compile.Compile.awaitResumeDescriptorNodeCountsForTesting()
+                let cpsFunctions = Js.Compile.Compile.awaitResumeDescriptorCpsFunctionCountForTesting()
+                let loweredFunctions = Js.Compile.Compile.awaitResumeDescriptorLoweredFunctionCountForTesting()
+                sprintf
+                    "%s:%b:%b:%b:%b:%b"
+                    result
+                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount() > 0)
+                    (originalNodes > 10000)
+                    (materializedNodes * 2 < originalNodes)
+                    (cpsFunctions > 0 && cpsFunctions < 20)
+                    (loweredFunctions > 0 && loweredFunctions < 20)))
+        "1:true:true:true:true:true"
+
+let private testBaselineAwaitOsrDescriptorMaterializationSupportsHeapNumberLiterals () =
+    testNativeString
+        "baseline await descriptor materialization supports heap number literals"
+        (fun () ->
+            withBaselineAwaitOsrEnv true (fun () ->
+                Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
+                let filler = String.replicate 120 "keep = keep + 1;\n"
+                let unused =
+                    [ 1 .. 120 ]
+                    |> List.map (fun i ->
+                        sprintf
+                            "async function unusedFloat%d(){ var keep = %d;\n%svar y = await Promise.resolve(1); return y + keep + 0.25; }\n"
+                            i
+                            i
+                            filler)
+                    |> String.concat ""
+                let code =
+                    unused +
+                    "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; });\n" +
+                    "async function usedFloat(){ var a = 0.5; var b = -0.25; var c = 268435456.5; var d = 0.000001; var y = await p; return a + b + c + d + y; }\n" +
+                    "usedFloat(); globalThis.__lazy_float_slice_seen = 1;"
+                Js.Program.runPageScriptForEffects code
+                let result = Js.Program.globalPropertyToString "__lazy_float_slice_seen"
+                let originalNodes, materializedNodes = Js.Compile.Compile.awaitResumeDescriptorNodeCountsForTesting()
+                let cpsFunctions = Js.Compile.Compile.awaitResumeDescriptorCpsFunctionCountForTesting()
+                let loweredFunctions = Js.Compile.Compile.awaitResumeDescriptorLoweredFunctionCountForTesting()
+                sprintf
+                    "%s:%b:%b:%b:%b:%b"
+                    result
+                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount() > 0)
+                    (originalNodes > 10000)
+                    (materializedNodes * 2 < originalNodes)
+                    (cpsFunctions > 0 && cpsFunctions < 20)
+                    (loweredFunctions > 0 && loweredFunctions < 20)))
+        "1:true:true:true:true:true"
+
+let private testBaselineAwaitOsrDescriptorMaterializationSlicesLargeTargetFunction () =
+    testNativeString
+        "baseline await descriptor materialization slices large target function"
+        (fun () ->
+            withBaselineAwaitOsrEnv true (fun () ->
+                Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
+                let filler = String.replicate 4000 "keep = keep + 1;\n"
+                let code =
+                    "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; });\n" +
+                    "async function usedLargeTarget(){ var keep = 0;\n" +
+                    filler +
+                    "var y = await p; globalThis.__large_target_resume_seen = y; return y + keep; }\n" +
+                    "usedLargeTarget(); globalThis.__large_target_slice_seen = 1;"
+                Js.Program.runPageScriptForEffects code
+                let result = Js.Program.globalPropertyToString "__large_target_slice_seen"
+                let originalNodes, materializedNodes = Js.Compile.Compile.awaitResumeDescriptorNodeCountsForTesting()
+                let cpsFunctions = Js.Compile.Compile.awaitResumeDescriptorCpsFunctionCountForTesting()
+                let loweredFunctions = Js.Compile.Compile.awaitResumeDescriptorLoweredFunctionCountForTesting()
+                sprintf
+                    "%s:%b:%b:%b:%b:%b"
+                    result
+                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount() > 0)
+                    (originalNodes > 10000)
+                    (materializedNodes * 4 < originalNodes)
+                    (cpsFunctions > 0 && cpsFunctions < 20)
+                    (loweredFunctions > 0 && loweredFunctions < 20)))
+        "1:true:true:true:true:true"
+
+let private testBaselineAwaitOsrDescriptorMaterializationStopsAtNextAwait () =
+    testNativeString
+        "baseline await descriptor materialization stops at next await"
+        (fun () ->
+            withBaselineAwaitOsrEnv true (fun () ->
+                Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
+                let tail = String.replicate 4000 "tail = tail + 1;\n"
+                let code =
+                    "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; });\n" +
+                    "var resolveQ; var q = new Promise(function(resolve){ resolveQ = resolve; });\n" +
+                    "async function usedAwaitWindow(){ var y = await p; var z = await q; var tail = 0;\n" +
+                    tail +
+                    "return y + z + tail; }\n" +
+                    "usedAwaitWindow(); globalThis.__await_window_slice_seen = 1;"
+                Js.Program.runPageScriptForEffects code
+                let result = Js.Program.globalPropertyToString "__await_window_slice_seen"
+                let originalNodes, materializedNodes = Js.Compile.Compile.awaitResumeDescriptorNodeCountsForTesting()
+                let cpsFunctions = Js.Compile.Compile.awaitResumeDescriptorCpsFunctionCountForTesting()
+                let loweredFunctions = Js.Compile.Compile.awaitResumeDescriptorLoweredFunctionCountForTesting()
+                sprintf
+                    "%s:%b:%b:%b:%b:%b"
+                    result
+                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount() > 0)
+                    (originalNodes > 10000)
+                    (materializedNodes * 4 < originalNodes)
+                    (cpsFunctions > 0 && cpsFunctions < 20)
+                    (loweredFunctions > 0 && loweredFunctions < 20)))
+        "1:true:true:true:true:true"
+
+let private testBaselineAwaitOsrDescriptorMaterializationSlicesExpressionWindow () =
+    testNativeString
+        "baseline await descriptor materialization slices expression window"
+        (fun () ->
+            withBaselineAwaitOsrEnv true (fun () ->
+                Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
+                let prefix = String.replicate 2000 "keep = keep + 1, "
+                let tail = String.replicate 2000 "keep = keep + 1, "
+                let code =
+                    "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; });\n" +
+                    "var resolveQ; var q = new Promise(function(resolve){ resolveQ = resolve; });\n" +
+                    "async function usedExpressionWindow(){ var keep = 0; return (" +
+                    prefix +
+                    "await p, await q, " +
+                    tail +
+                    "keep); }\n" +
+                    "usedExpressionWindow(); globalThis.__expr_window_slice_seen = 1;"
+                Js.Program.runPageScriptForEffects code
+                let result = Js.Program.globalPropertyToString "__expr_window_slice_seen"
+                let originalNodes, materializedNodes = Js.Compile.Compile.awaitResumeDescriptorNodeCountsForTesting()
+                let cpsFunctions = Js.Compile.Compile.awaitResumeDescriptorCpsFunctionCountForTesting()
+                let loweredFunctions = Js.Compile.Compile.awaitResumeDescriptorLoweredFunctionCountForTesting()
+                sprintf
+                    "%s:%b:%b:%b:%b:%b"
+                    result
+                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount() > 0)
+                    (originalNodes > 10000)
+                    (materializedNodes * 8 < originalNodes)
+                    (cpsFunctions > 0 && cpsFunctions < 20)
+                    (loweredFunctions > 0 && loweredFunctions < 20)))
+        "1:true:true:true:true:true"
+
+let private testBaselineAwaitOsrDescriptorMaterializationSlicesAncestorFunction () =
+    testNativeString
+        "baseline await descriptor materialization slices ancestor function"
+        (fun () ->
+            withBaselineAwaitOsrEnv true (fun () ->
+                Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
+                let filler = String.replicate 1000 "outerKeep = outerKeep + 1;\n"
+                let code =
+                    "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; });\n" +
+                    "function outer(){ var outerKeep = 0;\n" +
+                    filler +
+                    "async function inner(){ var y = await p; return y; }\n" +
+                    filler +
+                    "inner(); }\n" +
+                    "outer(); globalThis.__ancestor_slice_seen = 1;"
+                Js.Program.runPageScriptForEffects code
+                let result = Js.Program.globalPropertyToString "__ancestor_slice_seen"
+                let originalNodes, materializedNodes = Js.Compile.Compile.awaitResumeDescriptorNodeCountsForTesting()
+                let cpsFunctions = Js.Compile.Compile.awaitResumeDescriptorCpsFunctionCountForTesting()
+                let loweredFunctions = Js.Compile.Compile.awaitResumeDescriptorLoweredFunctionCountForTesting()
+                sprintf
+                    "%s:%b:%b:%b:%b:%b"
+                    result
+                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount() > 0)
+                    (originalNodes > 8000)
+                    (materializedNodes * 4 < originalNodes)
+                    (cpsFunctions > 0 && cpsFunctions < 20)
+                    (loweredFunctions > 0 && loweredFunctions < 20)))
+        "1:true:true:true:true:true"
+
+let private testBaselineAwaitOsrDescriptorMaterializationSlicesAncestorContainers () =
+    testNativeString
+        "baseline await descriptor materialization slices ancestor containers"
+        (fun () ->
+            withBaselineAwaitOsrEnv true (fun () ->
+                Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
+                let filler = String.replicate 700 "outerKeep = outerKeep + 1;\n"
+                let code =
+                    "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; });\n" +
+                    "function outer(){ var outerKeep = 0;\n" +
+                    "if (outerKeep === 0) {\n" +
+                    filler +
+                    "async function inner(){ var y = await p; return y; }\n" +
+                    filler +
+                    "inner();\n" +
+                    "} else {\n" +
+                    filler +
+                    "}\n" +
+                    "}\n" +
+                    "outer(); globalThis.__ancestor_container_slice_seen = 1;"
+                Js.Program.runPageScriptForEffects code
+                let result = Js.Program.globalPropertyToString "__ancestor_container_slice_seen"
+                let originalNodes, materializedNodes = Js.Compile.Compile.awaitResumeDescriptorNodeCountsForTesting()
+                let cpsFunctions = Js.Compile.Compile.awaitResumeDescriptorCpsFunctionCountForTesting()
+                let loweredFunctions = Js.Compile.Compile.awaitResumeDescriptorLoweredFunctionCountForTesting()
+                sprintf
+                    "%s:%b:%b:%b:%b:%b"
+                    result
+                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount() > 0)
+                    (originalNodes > 10000)
+                    (materializedNodes * 8 < originalNodes)
+                    (cpsFunctions > 0 && cpsFunctions < 20)
+                    (loweredFunctions > 0 && loweredFunctions < 20)))
+        "1:true:true:true:true:true"
+
+let private testBaselineAwaitOsrDescriptorMaterializationSlicesCallArgumentWindow () =
+    testNativeString
+        "baseline await descriptor materialization slices call argument window"
+        (fun () ->
+            withBaselineAwaitOsrEnv true (fun () ->
+                Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
+                let prefixArgs = String.replicate 100 "keep = keep + 1, "
+                let tailArgs = String.replicate 100 "keep = keep + 1, "
+                let code =
+                    "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; });\n" +
+                    "var resolveQ; var q = new Promise(function(resolve){ resolveQ = resolve; });\n" +
+                    "function sink(){ return 1; }\n" +
+                    "async function usedCallArgumentWindow(){ var keep = 0; return sink(" +
+                    prefixArgs +
+                    "await p, await q, " +
+                    tailArgs +
+                    "keep); }\n" +
+                    "usedCallArgumentWindow(); globalThis.__call_arg_window_slice_seen = 1;"
+                Js.Program.runPageScriptForEffects code
+                let result = Js.Program.globalPropertyToString "__call_arg_window_slice_seen"
+                let originalNodes, materializedNodes = Js.Compile.Compile.awaitResumeDescriptorNodeCountsForTesting()
+                let cpsFunctions = Js.Compile.Compile.awaitResumeDescriptorCpsFunctionCountForTesting()
+                let loweredFunctions = Js.Compile.Compile.awaitResumeDescriptorLoweredFunctionCountForTesting()
+                sprintf
+                    "%s:%b:%b:%b:%b:%b"
+                    result
+                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount() > 0)
+                    (originalNodes > 800)
+                    (materializedNodes * 8 < originalNodes)
+                    (cpsFunctions > 0 && cpsFunctions < 20)
+                    (loweredFunctions > 0 && loweredFunctions < 20)))
+        "1:true:true:true:true:true"
+
 let runAll () =
     results <- []
     printfn ""
@@ -796,6 +2285,22 @@ let runAll () =
         "var ns = {}; ns.C = function() { this.x = 1; }; ns.C.prototype.m = function() { return this.x + 2; }; var obj = new ns.C(); typeof obj.m + ',' + obj.m()"
         "function,3"
 
+    testStrictBaselineV4 "strict v4 optional property method call preserves receiver"
+        "(function(){ 'use strict'; var mod = { D: 'base', getId: function(){ return this.D; } }; var missing = null; return mod?.getId() + ':' + String(missing?.getId()); })()"
+        "base:undefined"
+
+    testStrictBaselineV4 "strict v4 optional computed method call preserves receiver"
+        "(function(){ 'use strict'; var mod = { D: 'base', getId: function(){ return this.D; } }; var key = 'getId'; var missing = null; return mod?.[key]() + ':' + String(missing?.[key]()); })()"
+        "base:undefined"
+
+    testStrictBaselineV4 "strict v4 optional call on member preserves receiver"
+        "(function(){ 'use strict'; var mod = { D: 'base', getId: function(){ return this.D; } }; return mod.getId?.() + ':' + String(mod.missing?.()); })()"
+        "base:undefined"
+
+    testStrictBaselineV4 "strict v4 sloppy plain calls substitute global this"
+        "(function(){ function sloppy(){ return this === globalThis; } function strictU(){ 'use strict'; return this === undefined; } function strictN(){ 'use strict'; return this === null; } return [sloppy(), sloppy.call(null), sloppy.call(undefined), strictU(), strictN.call(null)].join(':'); })()"
+        "true:true:true:true:true"
+
     testPageScript "Array length constructor and assignment"
         "Array(576).length + ',' + (function(){var a=[]; a.length=576; return a.length})() + ',' + (function(){var a=[]; a[575]=1; return a.length})()"
         "576,576,576"
@@ -808,9 +2313,65 @@ let runAll () =
         "var s=new Set(); s.add('design:type'); s.has.name; var m=new Map(); function KJ(){}; m.set('design:type', KJ); [m.has === Map.prototype.has, m.has('design:type'), Map.prototype.has.call(m,'design:type'), m.get('design:type')===KJ].join(':')"
         "true:true:true:true"
 
+    testPageScript "Map backed module registration stores derived class expression"
+        "(function(){ var registry=new Map; function register(name, ctor){ registry.get(name); registry.set(name, ctor); } var captured=3; class Base{ constructor(x){ this.base=x; } show(){ return 'base'; } } register('embed', class extends Base{ constructor(x){ super(x); this.local=captured; } create(){ return this.base + this.local; } }); var C=registry.get('embed'); var inst=new C(4); return [typeof C, inst instanceof Base, inst.create(), registry.size, registry.has('embed')].join(':'); })()"
+        "function:true:7:1:true"
+
+    testPageScript "YouTube module cleanup rest forEach deletes spread filter keys"
+        "(function(){ var state={D:Object.create(null)}; state.D.sy1=true; state.D.base=true; state.D.extra=true; var hits=[]; function eh(a,...b){ b.forEach(c=>{ delete a.D[c]; hits.push(c); }); } var deps=['sy1','base','skip']; eh(state,...deps.filter(c=>c!=='skip')); return [Array.isArray(deps), hits.join('|'), String(state.D.sy1), String(state.D.base), String(state.D.extra)].join(':'); })()"
+        "true:sy1|base:undefined:undefined:true"
+
+    testPageScript "YouTube module cleanup method receiver calls rest forEach helper"
+        "(function(){ var state={D:Object.create(null), order:[]}; state.D.base=true; state.D.video=true; function eh(a,...b){ b.forEach(c=>{ delete a.D[c]; a.order.push(c); }); } var Sr={ee:function(a){ eh(this,a); }}; Sr.ee.call(state,'base'); Sr.ee.call(state,'video'); return [state.order.join('|'), String(state.D.base), String(state.D.video), typeof state.order.forEach].join(':'); })()"
+        "base|video:undefined:undefined:function"
+
+    testPageScript "YouTube module cleanup apply forwards concat args into rest forEach"
+        "(function(){ var state={D:{a:true,b:true,c:true}}; var hits=[]; function eh(a,...b){ b.forEach(function(c){ delete a.D[c]; hits.push(c); }); } var keys=['a','b','drop'].filter(function(c){ return c !== 'drop'; }); eh.apply(null,[state].concat(keys)); return [hits.join('|'), String(state.D.a), String(state.D.b), String(state.D.c)].join(':'); })()"
+        "a|b:undefined:undefined:true"
+
+    testStrictBaselineV4DeferredBodies "deferred v4 module cleanup rest forEach deletes spread filter keys"
+        "var state={D:Object.create(null),order:[]}; state.D.sy1=true; state.D.base=true; state.D.keep=true; function eh(a,...b){ b.forEach(c=>{ delete a.D[c]; a.order.push(c); }); } var c0=compiledCountNative(); var deps=['sy1','base','skip'].filter(c=>c!=='skip'); eh(state,...deps); var c1=compiledCountNative(); [String(c1>c0), state.order.join('|'), String(state.D.sy1), String(state.D.base), String(state.D.keep)].join(':')"
+        "true:sy1|base:undefined:undefined:true"
+
+    testStrictBaselineV4DeferredBodies "deferred v4 module cleanup apply forwards concat args into rest forEach"
+        "var state={D:{a:true,b:true,c:true},order:[]}; function eh(a,...b){ b.forEach(function(c){ delete a.D[c]; a.order.push(c); }); } var keys=['a','b','drop'].filter(function(c){ return c !== 'drop'; }); var c0=compiledCountNative(); eh.apply(null,[state].concat(keys)); var c1=compiledCountNative(); [String(c1>c0), state.order.join('|'), String(state.D.a), String(state.D.b), String(state.D.c)].join(':')"
+        "true:a|b:undefined:undefined:true"
+
+    testStrictBaselineV4DeferredBodies "deferred v4 module loader error path spreads captured let array"
+        "'use strict'; var state={B:0,J:[['sy1','base','loaded']],D:{sy1:true,base:true,loaded:true},order:[],errors:[],Y:{ob:true},o:{},v:{}}; state.Sa=function(x){ return { isLoaded:function(){ return x==='loaded'; }, onError:function(e){ state.errors.push(x+':'+e); } }; }; function Zf(y,b,v,opts){ opts.onError(500,'fail'); } function eh(a,...b){ b.forEach(c=>{ delete a.D[c]; a.order.push(c); }); } function ah(a){ for(;a.B<Infinity&&a.J.length>0;){ let b=a.J.shift().filter(c=>!a.Sa(c).isLoaded()); if(b.length>0){ a.B++; let c=()=>{ a.B--; c=()=>{}; }; let d=0,fh=[]; let e=()=>{ if(Object.keys(a.o).length>0&&!a.Y.ob) throw Error('W'); Zf(a.Y,b,a.v,{onError:(f,h)=>{ var k=fh[d++]; k!==void 0?setTimeout(()=>{e()},k):(eh(a,...b),c(),b.forEach(l=>{ l=a.Sa(l); if(!l.isLoaded()) l.onError('Wj'); })); }}); }; e(); } } } var c0=compiledCountNative(); ah(state); var c1=compiledCountNative(); [String(c1>c0), state.order.join('|'), String(state.D.sy1), String(state.D.base), String(state.D.loaded), state.errors.join('|'), String(state.B)].join(':')"
+        "true:sy1|base:undefined:undefined:true:sy1:Wj|base:Wj:0"
+
+    testStrictBaselineV4DeferredBodies "deferred v4 assigned module cleanup helper initializes rest array"
+        "'use strict'; var state={B:0,J:[['sy1','base','loaded']],D:{sy1:true,base:true,loaded:true},order:[],errors:[],Y:{ob:true},o:{},v:{}}; state.Sa=function(x){ return { isLoaded:function(){ return x==='loaded'; }, onError:function(e){ state.errors.push(x+':'+e); } }; }; var Zf=function(y,b,v,opts){ opts.onError(500,'fail'); }; var eh=function(a,...b){ b.forEach(c=>{ delete a.D[c]; a.order.push(c); }); }; var ah=function(a){ for(;a.B<Infinity&&a.J.length>0;){ let b=a.J.shift().filter(c=>!a.Sa(c).isLoaded()); if(b.length>0){ a.B++; let c=()=>{ a.B--; c=()=>{}; }; let d=0,fh=[]; let e=()=>{ if(Object.keys(a.o).length>0&&!a.Y.ob) throw Error('W'); Zf(a.Y,b,a.v,{onError:(f,h)=>{ var k=fh[d++]; k!==void 0?setTimeout(()=>{e()},k):(eh(a,...b),c(),b.forEach(l=>{ l=a.Sa(l); if(!l.isLoaded()) l.onError('Wj'); })); }}); }; e(); } } }; var c0=compiledCountNative(); ah(state); var c1=compiledCountNative(); [String(c1>c0), state.order.join('|'), String(state.D.sy1), String(state.D.base), String(state.D.loaded), state.errors.join('|'), String(state.B)].join(':')"
+        "true:sy1|base:undefined:undefined:true:sy1:Wj|base:Wj:0"
+
+    testStrictBaselineV4DeferredBodies "deferred v4 class ee method calls assigned rest cleanup helper"
+        "'use strict'; var eh=function(a,...b){ b.forEach(c=>{ delete a.D[c]; a.order.push(c); }); }; class Base{}; class Module{ constructor(id){ this.id=id; } getId(){ return this.id; } onLoad(fn){ fn(); return null; } } class Sr extends Base{ constructor(){ super(); this.v=new Map; this.D=Object.create(null); this.order=[]; this.j=this.Sa('base'); } Sa(a){ var b=this.v.get(a); b||(b=new Module(a),this.v.set(a,b)); return b; } gh(a){ return !!this.D[a]; } ee(){ if(this.j){ var a=this.j.getId(), b=[]; this.j.onLoad(()=>null); this.j=null; (!this.gh(a)||a==='synthetic_module_overhead')&&this.v.delete(a); eh(this,a); } } } var c0=compiledCountNative(); var s=new Sr; s.D.base=true; s.ee(); var c1=compiledCountNative(); [String(c1>c0), s.order.join('|'), String(s.D.base), String(s.v.has('base')), String(s.j===null)].join(':')"
+        "true:base:undefined:true:true"
+
+    testStrictBaselineV4DeferredBodies "deferred v4 class super in try for tail spread"
+        "'use strict'; function Base(){} Base.prototype.Iq=function(name){ return name + ':' + Array.prototype.slice.call(arguments,1).join(','); }; class K extends Base{ constructor(){ super(); this.B=new Map; } Iq(name,...args){ if(this.B.has(name)) return this.B.get(name).push(args), true; var ok=false; try{ for(args=[args], this.B.set(name,args); args.length;) ok = super.Iq(name, ...args.shift()) === 'ready:a,b'; } finally { this.B.delete(name); } return ok; } } var c0=compiledCountNative(); var k=new K; var c1=compiledCountNative(); var out=k.Iq('ready','a','b'); var c2=compiledCountNative(); [String(c1>c0), String(c2>c1), String(out)].join(':')"
+        "true:true:true"
+
+    testStrictBaselineV4DeferredBodies "deferred v4 spread method call preserves outer this receiver"
+        "'use strict'; class H{ constructor(){ this.state={A:{tag:'inner', Iq:function(name,value){ return this.tag + ':' + name + ':' + value; }}}; } run(name,...args){ return this.state.A.Iq(name, ...args); } } var c0=compiledCountNative(); var h=new H; var c1=compiledCountNative(); var out=h.run('ready','a'); var c2=compiledCountNative(); [String(c1>c0), String(c2>c1), out].join(':')"
+        "true:true:inner:ready:a"
+
+    testStrictBaselineV4DeferredBodies "deferred v4 spread index method call preserves outer this receiver"
+        "'use strict'; class H{ constructor(){ this.key='Iq'; this.state={A:{tag:'inner', Iq:function(name,value){ return this.tag + ':' + name + ':' + value; }}}; } run(name,...args){ return this.state.A[this.key](name, ...args); } } var c0=compiledCountNative(); var h=new H; var c1=compiledCountNative(); var out=h.run('ready','a'); var c2=compiledCountNative(); [String(c1>c0), String(c2>c1), out].join(':')"
+        "true:true:inner:ready:a"
+
+    testStrictBaselineV4DeferredBodies "deferred v4 rest cleanup array survives forced gc before forEach"
+        "'use strict'; var eh=function(a,...b){ __forceMinorGC(); b.forEach(c=>{ delete a.D[c]; a.order.push(c); }); }; var s={D:Object.create(null),order:[]}; s.D.base=true; var c0=compiledCountNative(); eh(s,'base'); var c1=compiledCountNative(); [String(c1>c0), s.order.join('|'), String(s.D.base)].join(':')"
+        "true:base:undefined"
+
     testPageScript "QuoteLang strict equality matches split string keys"
         "var arr='_noAccessors attached beforeRegister constructor created detached ready registered properties observers'.split(' '); var s=new Set(arr); [arr.indexOf('constructor'), arr.includes('constructor'), s.has('constructor'), s.has(arr[3]), arr[3] === 'constructor'].join(':')"
         "3:true:true:true:true"
+
+    testStrictBaselineV4 "strict v4 string split result keeps Array.prototype push"
+        "(function(){ 'use strict'; var a='Int8 Uint8'.split(' '); var r=a.push('BigInt64','BigUint64'); return [Array.isArray(a), typeof a.push, r, a.length, a.join('|')].join(':'); })()"
+        "true:function:4:4:Int8|Uint8|BigInt64|BigUint64"
 
     testPageScript "QuoteLang Map uses string content key equality"
         "var key='constructor sentinel'.split(' ')[0]; var m=new Map([[key, 7]]); [m.get('constructor'), m.has('constructor')].join(':')"
@@ -903,6 +2464,13 @@ let runAll () =
     testPageScript "Function.apply with arguments throw reaches catch"
         "function g(){ throw Error('x'); } function f(){ var out; try { g.apply(null, arguments); out = 'after'; } catch(e) { out = 'caught:' + e.name; } return out; } f('a')"
         "caught:Error"
+
+    testPageScript "Function.apply non-callable target throws TypeError"
+        "var out=''; try { Function.prototype.apply.call(3, null, []); out='no'; } catch(e) { out = e && e.name ? e.name : String(e); } out"
+        "TypeError"
+
+    testFnApplyBadTraceSnapshotTarget()
+    testSnapshotRelocatesWhenSavedExecBaseOccupied()
 
     testPageScript "Function.apply follows forwarded indexed args array"
         "function capture(){return arguments.length + ':' + arguments[0] + ':' + arguments[8];} var a=[]; for (var i=0;i<9;i++) a[i]=i+1; capture.apply(null,a)"
@@ -1008,6 +2576,18 @@ let runAll () =
         "(function(){ var out; try { missingGlobalFunction(); out = 'after'; } catch(e) { out = 'caught:' + e.name; } return out; })()"
         "caught:ReferenceError"
 
+    testPageScript "missing global function ReferenceError exposes binding name"
+        "(function(){ try { missingFunctionReferenceDiagnostic(); return 'after'; } catch(e) { return e.name + ':' + e.missingGlobalName; } })()"
+        "ReferenceError:missingFunctionReferenceDiagnostic"
+
+    testPageScript "missing global read ReferenceError exposes binding name"
+        "(function(){ try { missingReferenceDiagnostic; return 'after'; } catch(e) { return e.name + ':' + e.missingGlobalName; } })()"
+        "ReferenceError:missingReferenceDiagnostic"
+
+    testPageScript "typeof missing global read stays undefined"
+        "(function(){ try { return typeof missingTypeofReferenceDiagnostic; } catch(e) { return e.name + ':' + e.missingGlobalName; } })()"
+        "undefined"
+
     testPageScript "closure env preserves more than six boxed captures"
         "(function(_){ var a=1,b=2,c=3,d=4,e=5,f=6,g=7; function sum(){ return a+b+c+d+e+f+g; } _.fn=function(){ return typeof _.z + ':' + sum(); }; _.z = {}; return _.fn(); })({})"
         "object:28"
@@ -1024,6 +2604,19 @@ let runAll () =
         "function Deferred(){ var self = this; this.promise = new Promise(function(resolve){ self.resolve = resolve; }); } var d = new Deferred(); d.promise.then(function(){ globalThis.__deferred_done = 'done'; }); d.resolve(); globalThis.__deferred_done = globalThis.__deferred_done || 'not-yet';"
         "__deferred_done"
         "done"
+
+    testGlobalAfterPageScript "promise executor arrow captures constructor this resolver"
+        "class Deferred { constructor(){ this.promise = new Promise((resolve, reject) => { this.resolve = resolve; this.reject = reject; }); } } var d = new Deferred(); var surface = typeof d.resolve + ':' + typeof d.reject; d.promise.then(function(value){ globalThis.__arrow_deferred_done = surface + ':' + value; }); d.resolve('ok');"
+        "__arrow_deferred_done"
+        "function:function:ok"
+
+    testStrictBaselineV4DeferredBodies "deferred v4 promise executor arrow captures constructor this"
+        "'use strict'; class Deferred { constructor(){ this.promise = new Promise((resolve, reject) => { this.resolve = resolve; this.reject = reject; }); } } var c0 = compiledCountNative(); var d = new Deferred(); var c1 = compiledCountNative(); var surface = typeof d.resolve + ':' + typeof d.reject; d.resolve('ok'); surface + ':' + String(c1 > c0)"
+        "function:function:true"
+
+    testPageScript "nested arrow captures nearest ordinary function this"
+        "var outer = { x: 1, m: function(){ return (function(){ return (() => this.x)(); }).call({ x: 3 }); } }; outer.m()"
+        "3"
 
     testGlobalAfterPageScript "late then on already-resolved promise runs"
         "var resolveReady; var ready = new Promise(function(resolve){ resolveReady = resolve; }); resolveReady('ready'); ready.then(function(value){ globalThis.__late_then_ready = value; });"
@@ -1265,11 +2858,38 @@ let runAll () =
         "function f() { var x = 10; return x; } f()"
         "10"
 
+    testPageScript "async function returns promise before pending await"
+        "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var y = await p; return y + 1; } var r = f(); String(!!r && typeof r.then === 'function') + ':' + String(resolveP !== undefined)"
+        "true:true"
+
     printfn ""
     printfn "--- Baseline OSR linearity ---"
     testLinearityDropSubstitution ()
+    testLinearityRejectedResumeUsesExplicitExceptionValue ()
+    testLinearityAwaitResumeClosureCallsUseFnApply ()
+    testLinearityAwaitResumeCapturesVisibleAsyncRejectByOrigin ()
+    testLinearityAwaitResumeSynthesizesEnvForRequiredCapture ()
+    testLinearityAwaitResumePropagatesRequiredCaptureThroughEscapingBoundary ()
+    testLinearityEscapingPlainAwaitDoesNotRequestAsyncRejectCapture ()
+    testLinearityAwaitResumePayloadlessThrowRejectsOriginalValue ()
+    testLinearityAwaitResumeBranchesFreshenContinuationBodies ()
     testLinearityPreservesMatchedCatchPop ()
     testLinearityDropsStaleCatchPop ()
+    testLinearityAwaitResumeOutcomeParamAbi ()
+    testLoweredAwaitResumeClosureCarriesEnvCallMeta ()
+    testJsIrAwaitCatchControlOrdinals ()
+    testJsIrAwaitCatchDoesNotCatchOwnHandler ()
+    testJsIrAwaitMetadataMatchesByFunctionIdentity ()
+    testJsIrNonScopingSeqKeepsClassDesugarInFunctionScope ()
+    testBaselineAwaitOsrDescriptorsStayLazyForUnusedDeferredBody ()
+    testBaselineAwaitOsrDescriptorsMaterializeForInvokedAwait ()
+    testBaselineAwaitOsrDescriptorMaterializationSlicesLargeSource ()
+    testBaselineAwaitOsrDescriptorMaterializationSupportsHeapNumberLiterals ()
+    testBaselineAwaitOsrDescriptorMaterializationSlicesLargeTargetFunction ()
+    testBaselineAwaitOsrDescriptorMaterializationStopsAtNextAwait ()
+    testBaselineAwaitOsrDescriptorMaterializationSlicesExpressionWindow ()
+    testBaselineAwaitOsrDescriptorMaterializationSlicesAncestorFunction ()
+    testBaselineAwaitOsrDescriptorMaterializationSlicesAncestorContainers ()
 
     if System.Environment.GetEnvironmentVariable("JS_BASELINE_AWAIT_OSR_SCAFFOLD") = "1"
        && System.Environment.GetEnvironmentVariable("JS_BASELINE_OSR_PROMISE_RESUME_SCAFFOLD") = "1" then
@@ -1295,6 +2915,22 @@ let runAll () =
             "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var y = await p; return y; } f().then(function(v){ globalThis.__osr_assign_return = v; }); resolveP(11);"
             "__osr_assign_return"
             "11"
+        testGlobalAfterRun "async awaited expression statement preserves call"
+            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var seen = ''; function cb(v){ seen = v; } cb(await p); return 'done:' + seen; } f().then(function(v){ globalThis.__osr_expr_stmt_call = v; }); resolveP('ok');"
+            "__osr_expr_stmt_call"
+            "done:ok"
+        testGlobalAfterRun "async awaited optional call preserves local box"
+            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var seen = ''; function cb(v){ seen = v; } cb?.(await p); return 'done:' + seen; } f().then(function(v){ globalThis.__osr_optional_expr_stmt_call = v; }); resolveP('ok');"
+            "__osr_optional_expr_stmt_call"
+            "done:ok"
+        testGlobalAfterRun "async awaited expression statement preserves assignment"
+            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var obj = {}; obj.x = await p; return obj.x; } f().then(function(v){ globalThis.__osr_expr_stmt_assign = v; }); resolveP(17);"
+            "__osr_expr_stmt_assign"
+            "17"
+        testGlobalAfterRun "async sequence head side effect survives await lowering"
+            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var seen = 0; (seen = 5, await p); return seen; } f().then(function(v){ globalThis.__osr_sequence_head = v; }); resolveP(1);"
+            "__osr_sequence_head"
+            "5"
         testGlobalAfterRun "async await multiply local"
             "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var x = 3; let y = await p; return x * y; } f().then(function(v){ globalThis.__osr_mul = v; }); resolveP(4);"
             "__osr_mul"
@@ -1310,6 +2946,14 @@ let runAll () =
         testGlobalAfterRun "async rejected expression await enters catch"
             "var rejectP; var p = new Promise(function(resolve, reject){ rejectP = reject; }); async function f(){ try { return 1 + await p; } catch(e) { return e + 2; } } f().then(function(v){ globalThis.__osr_rejected_expr_catch = v; }, function(e){ globalThis.__osr_rejected_expr_catch = 1000 + e; }); rejectP(7);"
             "__osr_rejected_expr_catch"
+            "9"
+        testGlobalAfterRun "async rejected expression catch chains cleanly"
+            "var rejectP; var p = new Promise(function(resolve, reject){ rejectP = reject; }); async function f(){ try { return 1 + await p; } catch(e) { return e + 2; } } f().then(function(v){ return v + 1; }, function(e){ return 1000 + e; }).then(function(v){ globalThis.__osr_rejected_expr_catch_chain = v; }, function(e){ globalThis.__osr_rejected_expr_catch_chain = 2000 + e; }); rejectP(7);"
+            "__osr_rejected_expr_catch_chain"
+            "10"
+        testGlobalAfterRun "async rejected statement catch clears queued microtask"
+            "var rejectP; var p = new Promise(function(resolve, reject){ rejectP = reject; }); async function f(){ try { await p; return 1; } catch(e) { return e + 1; } } f().then(function(v){ queueMicrotask(function(){ globalThis.__osr_rejected_stmt_catch_microtask = v + 1; }); }, function(e){ globalThis.__osr_rejected_stmt_catch_microtask = 1000 + e; }); rejectP(7);"
+            "__osr_rejected_stmt_catch_microtask"
             "9"
         testGlobalAfterRun "async finally return overrides rejected expression await"
             "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { return 1 + await p; } finally { return 99; } } f().then(function(v){ globalThis.__osr_rejected_expr_finally_return = v; }, function(e){ globalThis.__osr_rejected_expr_finally_return = 1000 + e; }); rejectP(7);"
@@ -1363,6 +3007,30 @@ let runAll () =
             "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); var o = { base: 1, m: function(a,b){ return this.base + a + b; } }; async function f(){ return o.m(2, await p); } f().then(function(v){ globalThis.__osr_await_method_arg = v; }); resolveP(6);"
             "__osr_await_method_arg"
             "9"
+        testGlobalAfterRun "async await in call argument preserves nested callee"
+            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function outer(){ var got = ''; var f = { text: async function(){ return await p; } }; function cb(v){ got = v; } cb(await f.text()); return got; } outer().then(function(v){ globalThis.__osr_await_nested_callee = v; }); resolveP('ok');"
+            "__osr_await_nested_callee"
+            "ok"
+        testGlobalAfterRun "async await in optional call argument preserves callee"
+            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function outer(){ var got = ''; var f = { text: async function(){ return await p; } }; function cb(v){ got = v; } cb?.(await f.text()); return got; } outer().then(function(v){ globalThis.__osr_await_optional_nested_callee = v; }); resolveP('ok');"
+            "__osr_await_optional_nested_callee"
+            "ok"
+        testGlobalAfterRun "async await in call argument preserves pre-await callee side effect"
+            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); var order = ''; function getCb(){ order = order + 'G'; return function(v){ order = order + 'C' + v; }; } async function f(){ getCb()(await p); return order; } f().then(function(v){ globalThis.__osr_await_call_eval_order = v; }); order = order + 'S'; resolveP('ok');"
+            "__osr_await_call_eval_order"
+            "GSCok"
+        testGlobalAfterRun "async await captures multiple pre-await result slots in order"
+            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); var n = 0; function next(){ n = n + 1; return n; } async function outer(){ function cb(a,b,c){ return '' + a + ':' + b + ':' + c + ':' + n; } return cb(next(), next(), await p); } outer().then(function(v){ globalThis.__osr_await_multi_result_slots = v; }); resolveP('ok');"
+            "__osr_await_multi_result_slots"
+            "1:2:ok:2"
+        testGlobalAfterRun "async await keeps pre-await local operand by stack slot"
+            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); var setX; async function outer(){ var x = 'old'; setX = function(v){ x = v; }; function cb(a,b,c){ return a + '|' + b + '|' + c; } return cb(x, await p, x); } outer().then(function(v){ globalThis.__osr_await_local_stack_slot = v; }); setX('new'); resolveP('mid');"
+            "__osr_await_local_stack_slot"
+            "old|mid|new"
+        testGlobalAfterRun "async await returned async promise preserves value"
+            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function outer(){ var f = { text: async function(){ return await p; } }; async function send(cb){ cb(await f.text()); return 'sent'; } var got = ''; return await send(function(v){ got = v; }) + ':' + got; } outer().then(function(v){ globalThis.__osr_nested_async_return = v; }); resolveP('ok');"
+            "__osr_nested_async_return"
+            "sent:ok"
         testGlobalAfterRun "async await as computed index uses canonical stack"
             "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var o = { k: 7 }; return o[await p]; } f().then(function(v){ globalThis.__osr_await_index = v; }); resolveP('k');"
             "__osr_await_index"
@@ -1553,6 +3221,10 @@ let runAll () =
         "var o = { a: 1, b: 2 }; Object.defineProperty(o, 'hidden', { value: 3, enumerable: false }); var keys = Object.keys(o); var values = Object.values(o); var entries = Object.entries(o); keys.join(',') + '|' + values.join(',') + '|' + entries[0][0] + ':' + entries[0][1] + ':' + entries[1][0] + ':' + entries[1][1] + ':' + Object.keys(null).length"
         "a,b|1,2|a:1:b:2:0"
 
+    testStrictBaselineV4 "strict v4 template substitution coerces before method read"
+        "function f(z){var D=[];if(z)for(let [Q,T]of Object.entries(z)){z=Q;var E=T;if(E===void 0)continue;E=typeof E==='boolean'?`${+E}`:`${E}`.replace(/[:,=]/g,'_');D.push(`${z}.${E}`)}return D.join(';')} f({a:0,b:'x:y=z',c:true,d:void 0})"
+        "a.0;b.x_y_z;c.1"
+
     testStrictBaselineV4 "strict v4 Object create prototype statics stay jit-owned"
         "var proto = { inherited: 11 }; var child = Object.create(proto, { own: { value: 7, enumerable: true } }); var nil = Object.create(null); (Object.getPrototypeOf(child) === proto) + ':' + child.inherited + ':' + child.own + ':' + Object.keys(child).join(',') + ':' + (Object.getPrototypeOf(nil) === null)"
         "true:11:7:own:true"
@@ -1568,6 +3240,10 @@ let runAll () =
     testStrictBaselineV4 "strict v4 String prototype toString preserves primitive string"
         "var url = '//www.google.com/js/th/hf.js'; url.toString() + '|' + String.prototype.toString.call(url) + '|' + String.prototype.valueOf.call(url)"
         "//www.google.com/js/th/hf.js|//www.google.com/js/th/hf.js|//www.google.com/js/th/hf.js"
+
+    testStrictBaselineV4 "strict v4 strings preserve length past 64k"
+        "var chunk=''; for(var j=0;j<1024;j=j+1) chunk+='b'; var s='start:'; for(var i=0;i<128;i=i+1) s+=chunk; s+=':end'; [s.length, s.slice(0,6), s.slice(s.length-4), s.charCodeAt(70000)].join(':')"
+        "131082:start::end:98"
 
     testStrictBaselineV4PerfMaxGet "strict v4 string method IC caches primitive prototype"
         "(function(){var sum=0; function hot(v){return v.startsWith('data-') ? 1 : 0;} for(var i=0;i<200;i=i+1){sum=sum+hot('data-x')+hot('prop:x');} return sum;})()"
@@ -1610,6 +3286,10 @@ let runAll () =
     testStrictBaselineV4 "strict v4 URI globals stay jit-owned"
         "var e = String.fromCharCode(233); var encoded = encodeURIComponent('a b/?' + e); var decoded = decodeURIComponent('a%20b%2F%3F%C3%A9'); var uri = encodeURI('https://x.test/a b?x=1&y=' + e + '#z'); var duri = decodeURI('https://x.test/a%20b?x=1%26y=2#z'); encoded + '|' + decoded.slice(0, 5) + ':' + decoded.charCodeAt(5) + '|' + uri + '|' + duri + '|' + encodeURIComponent()"
         "a%20b%2F%3F%C3%A9|a b/?:233|https://x.test/a%20b?x=1&y=%C3%A9#z|https://x.test/a b?x=1%26y=2#z|undefined"
+
+    testStrictBaselineV4 "strict v4 legacy unescape global stays jit-owned"
+        "var s = unescape('a%20b%2F%u00E9%25%zz'); [typeof unescape, s, s.charCodeAt(4), unescape()].join('|')"
+        "function|a b/é%%zz|233|undefined"
 
     testStrictBaselineV4 "strict v4 JSON parse long unescaped strings"
         """var text = ''; for (var i = 0; i < 8192; i++) text += 'x'; var parsed = JSON.parse('{"program":"' + text + '","tail":"ok"}'); parsed.program.length + ':' + parsed.program.charCodeAt(8191) + ':' + parsed.tail"""
@@ -1771,6 +3451,10 @@ let runAll () =
         "Number() + ':' + Number(undefined) + ':' + Number(null) + ':' + Number(false) + ':' + Number(true) + ':' + Number('42') + ':' + Number.isNaN(NaN) + ':' + Number.isNaN('x') + ':' + Number.isFinite(42) + ':' + Number.isFinite('42') + ':' + isNaN('x') + ':' + isFinite('42') + ':' + parseInt('ff', 16) + ':' + (parseFloat('3.5px') * 2) + ':' + (255).toString(16) + ':' + (12).toFixed(2)"
         "0:NaN:0:0:1:42:true:false:true:false:true:true:255:7:ff:12.00"
 
+    testStrictBaselineV4 "strict v4 BigInt compatibility surface stays jit-owned"
+        "var gr = BigInt(Number.MIN_SAFE_INTEGER); var hr = BigInt(Number.MAX_SAFE_INTEGER); var mask = Number(BigInt.asUintN(64, BigInt(4294967295)) & BigInt(255)); var shifted = String(BigInt(1) << BigInt(4) | BigInt(3)); typeof BigInt + ':' + typeof BigInt.prototype + ':' + typeof BigInt.asIntN + ':' + typeof BigInt.asUintN + ':' + String(BigInt(0)) + ':' + Number(BigInt.asIntN(64, BigInt(-5))) + ':' + mask + ':' + shifted + ':' + String(BigInt(0) >= gr && BigInt(0) <= hr)"
+        "function:object:function:function:0:-5:255:19:true"
+
     testStrictBaselineV4 "strict v4 Math object stays jit-owned"
         "Math.abs(-3) + ':' + Math.floor(3.9) + ':' + Math.ceil(3.1) + ':' + Math.round(3.5) + ':' + Math.max(1, 5, 3) + ':' + Math.min(1, -2, 3) + ':' + Math.pow(2, 8) + ':' + Math.sqrt(16) + ':' + Math.imul(2, 3) + ':' + Math.clz32(1) + ':' + (Math.E > 2) + ':' + (Math.floor(Math.random()) === 0)"
         "3:3:4:4:5:-2:256:4:6:31:true:true"
@@ -1865,3 +3549,28 @@ let runAll () =
                 printfn "  - %s: %s" r.Name r.Message
 
     failed = 0
+
+let runSnapshotRelocationOnly () =
+    results <- []
+    printfn ""
+    printfn "JS Runtime Snapshot Relocation Test"
+    printfn "==================================="
+    testFnApplyBadTraceSnapshotTarget()
+    testSnapshotRelocatesWhenSavedExecBaseOccupied()
+    results |> List.forall (fun r -> r.Passed)
+
+let runAwaitOsrLazyOnly () =
+    results <- []
+    printfn ""
+    printfn "JS Runtime Await OSR Lazy Descriptor Tests"
+    printfn "=========================================="
+    testBaselineAwaitOsrDescriptorsStayLazyForUnusedDeferredBody()
+    testBaselineAwaitOsrDescriptorsMaterializeForInvokedAwait()
+    testBaselineAwaitOsrDescriptorMaterializationSlicesLargeSource()
+    testBaselineAwaitOsrDescriptorMaterializationSupportsHeapNumberLiterals()
+    testBaselineAwaitOsrDescriptorMaterializationSlicesLargeTargetFunction()
+    testBaselineAwaitOsrDescriptorMaterializationStopsAtNextAwait()
+    testBaselineAwaitOsrDescriptorMaterializationSlicesExpressionWindow()
+    testBaselineAwaitOsrDescriptorMaterializationSlicesAncestorFunction()
+    testBaselineAwaitOsrDescriptorMaterializationSlicesAncestorContainers()
+    results |> List.forall (fun r -> r.Passed)

@@ -476,6 +476,11 @@ let mutable cookieJar : Storage.WebStorage.CookieJar option = None
 
 /// Add Cookie header to a request from the jar
 let private addCookieHeader (request: HttpRequestMessage) (url: string) =
+    match Environment.GetEnvironmentVariable("BROWSER_NAVIGATION_REFERER") with
+    | null | "" -> ()
+    | referer ->
+        if not (request.Headers.Contains("Referer")) then
+            request.Headers.TryAddWithoutValidation("Referer", referer) |> ignore
     match cookieJar with
     | None -> ()
     | Some jar ->
@@ -842,7 +847,19 @@ let fetchBytesWithOptions (url: string) (httpMethod: string) (headers: (string*s
 let fetchByteSegmentsWithOptions (url: string) (httpMethod: string) (headers: (string*string) list) (body: string option) : int * ArraySegment<byte> list * string option =
     fetchByteSegmentsWithRequestBody url httpMethod headers (body |> Option.map TextRequestBody)
 
-let fetchByteSegmentsWithAbstractMessage (message: string) : int * ArraySegment<byte> list * string option =
+let private resolveAbstractRequestUrl (baseUrl: string option) (url: string) : string =
+    if String.IsNullOrWhiteSpace url then url
+    elif Browser.UrlResolver.isAbsoluteUrl url then url
+    else
+        match baseUrl with
+        | Some baseUrl when not (String.IsNullOrWhiteSpace baseUrl) ->
+            Browser.UrlResolver.resolve baseUrl url
+        | _ when url.StartsWith("//", StringComparison.Ordinal) ->
+            "https:" + url
+        | _ ->
+            url
+
+let private fetchByteSegmentsWithAbstractMessageCore (baseUrl: string option) (message: string) : int * ArraySegment<byte> list * string option =
     match tryParseAbstractHttpRequestMessage message with
     | Some request when not (String.IsNullOrWhiteSpace request.Url) ->
         let body, releaseChainId =
@@ -854,12 +871,19 @@ let fetchByteSegmentsWithAbstractMessage (message: string) : int * ArraySegment<
                 | Some segments -> Some (SegmentedRequestBody segments), chainId
                 | None -> invalidArg "message" "Invalid abstract HTTP request body buffer"
         try
-            fetchByteSegmentsWithRequestBody request.Url request.Method request.Headers body
+            let url = resolveAbstractRequestUrl baseUrl request.Url
+            fetchByteSegmentsWithRequestBody url request.Method request.Headers body
         finally
             if releaseChainId > 0 then
                 Browser.SharedMemory.releaseImmutableBufferChain releaseChainId |> ignore
     | _ ->
         invalidArg "message" "Invalid abstract HTTP request message"
+
+let fetchByteSegmentsWithAbstractMessage (message: string) : int * ArraySegment<byte> list * string option =
+    fetchByteSegmentsWithAbstractMessageCore None message
+
+let fetchByteSegmentsWithAbstractMessageResolved (baseUrl: string) (message: string) : int * ArraySegment<byte> list * string option =
+    fetchByteSegmentsWithAbstractMessageCore (Some baseUrl) message
 
 /// Fetch URL with HTTP method, custom headers, and optional body.
 /// Returns (statusCode, responseBody). Does not use cache.

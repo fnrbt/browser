@@ -152,7 +152,7 @@ module EventType =
 
     // Fetch events (0x60-0x6F)
     [<Literal>]
-    let FetchResponse = 0x60us  // requestId:i32, status:i32, bodyChainId:i32, contentType:string, error:string
+    let FetchResponse = 0x60us  // requestId:i32, status:i32, jsBodyChainId:i32, contentType:string, error:string
     [<Literal>]
     let FetchError = 0x61us     // requestId: i32, error: string
     [<Literal>]
@@ -1091,12 +1091,12 @@ let sendIdbCallback
         writeToJs region (buildEvent EventType.IdbCallback payload)
 
 /// Send a fetch response event to JS.
-/// Payload: [requestId:i32][status:i32][bodyChainId:i32][contentTypeLen:u16][contentType:utf8][errorLen:u16][error:utf8]
+/// Payload: [requestId:i32][status:i32][jsBodyChainId:i32][contentTypeLen:u16][contentType:utf8][errorLen:u16][error:utf8]
 let sendFetchResponse
     (region: SharedRegion)
     (fetchId: int)
     (status: int)
-    (bodyChainId: int)
+    (jsBodyChainId: int)
     (contentType: string)
     (error: string)
     : bool =
@@ -1107,7 +1107,7 @@ let sendFetchResponse
     let p = Span(payload)
     writeInt32ToSpan p fetchId
     writeInt32ToSpan (p.Slice(4)) status
-    writeInt32ToSpan (p.Slice(8)) bodyChainId
+    writeInt32ToSpan (p.Slice(8)) jsBodyChainId
     let mutable contentTypeLen = uint16 contentTypeBytes.Length
     MemoryMarshal.Write(p.Slice(12), &contentTypeLen)
     for i = 0 to contentTypeBytes.Length - 1 do
