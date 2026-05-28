@@ -5401,8 +5401,12 @@ let private testAsyncFunctionMutableCaptureAfterSuspendTierUpOnly () =
         async function mutableSlot(p) {
           var x = 'old';
           window.__setAsyncMutableSlot = function(v) { x = v; };
-          function join(a, b, c) { return a + ',' + b + ',' + c; }
-          return join(x, await p, x);
+          function join(a, b, c) {
+            var joined = a + ',' + b + ',' + c;
+            window.__asyncMutableJoinCalled = joined;
+            return joined;
+          }
+          return join(x, await p, (window.__asyncMutableBeforeJoin = x));
         }
         mutableSlot(gate).then(function(actual) {
           var expected = 'old,mid,new';
@@ -5439,7 +5443,17 @@ let private testAsyncFunctionMutableCaptureAfterSuspendTierUpOnly () =
             'lowHiddenHandlers=' + (typeof window.__promiseDebugLowHiddenHandlers === 'number' ? window.__promiseDebugLowHiddenHandlers : 0),
             'lowHiddenLenBefore=' + (typeof window.__promiseDebugLowHiddenHandlersLenBefore === 'number' ? window.__promiseDebugLowHiddenHandlersLenBefore : -1),
             'lowHiddenLenAfter=' + (typeof window.__promiseDebugLowHiddenHandlersLenAfter === 'number' ? window.__promiseDebugLowHiddenHandlersLenAfter : -1),
-            'lowAttachMiss=' + (typeof window.__promiseDebugLowAttachMiss === 'number' ? window.__promiseDebugLowAttachMiss : 0)
+            'lowAttachMiss=' + (typeof window.__promiseDebugLowAttachMiss === 'number' ? window.__promiseDebugLowAttachMiss : 0),
+            'settleAny=' + (typeof window.__promiseDebugLowSettleAny === 'number' ? window.__promiseDebugLowSettleAny : 0),
+            'settleRaw=' + (typeof window.__promiseDebugLowSettleRaw === 'number' ? window.__promiseDebugLowSettleRaw : 0),
+            'settleHidden=' + (typeof window.__promiseDebugLowSettleHidden === 'number' ? window.__promiseDebugLowSettleHidden : 0),
+            'settleHiddenState=' + (typeof window.__promiseDebugLowSettleHiddenState === 'number' ? window.__promiseDebugLowSettleHiddenState : -1),
+            'settleHandlersLen=' + (typeof window.__promiseDebugLowSettleHandlersLen === 'number' ? window.__promiseDebugLowSettleHandlersLen : -1),
+            'settleDrainQueued=' + (typeof window.__promiseDebugLowSettleDrainQueued === 'number' ? window.__promiseDebugLowSettleDrainQueued : 0),
+            'settleDrainMissing=' + (typeof window.__promiseDebugLowSettleDrainMissing === 'number' ? window.__promiseDebugLowSettleDrainMissing : 0),
+            'settleMiss=' + (typeof window.__promiseDebugLowSettleMiss === 'number' ? window.__promiseDebugLowSettleMiss : 0),
+            'beforeJoin=' + (typeof window.__asyncMutableBeforeJoin === 'string' ? window.__asyncMutableBeforeJoin : ''),
+            'joinCalled=' + (typeof window.__asyncMutableJoinCalled === 'string' ? window.__asyncMutableJoinCalled : '')
           ].join(',');
           __browserTestReport(1259, false, 'timeout waiting for mutable capture debug ' + debug);
         }, 220);
@@ -5450,6 +5464,80 @@ let private testAsyncFunctionMutableCaptureAfterSuspendTierUpOnly () =
         let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/async-tier-up-mutable-capture" html
         let tab = TestHelpers.getActiveTab state
         waitForTestReport tab 1259 300
+    )
+
+let private testAsyncFunctionCanonicalEvalStackTierUpOnly () =
+    test "Async function tier-up preserves canonical eval stack across suspended calls" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        try {
+        var resolveGate;
+        var gate = new Promise(function(resolve) { resolveGate = resolve; });
+        async function direct(p) {
+          var x = 'old';
+          function join(a, b, c) { return 'direct:' + a + ':' + b + ':' + c; }
+          return join(x, await p, (x = 'new'));
+        }
+        async function method(p) {
+          var obj = {
+            tag: 'obj',
+            left: 'L',
+            join: function(a, b, c) { return this.tag + ':' + a + ':' + b + ':' + c; }
+          };
+          return obj.join(obj.left, await p, 'R');
+        }
+        async function computed(p) {
+          var obj = {
+            tag: 'dyn',
+            left: 'DL',
+            fn: function(a, b, c) { return this.tag + ':' + a + ':' + b + ':' + c; }
+          };
+          var key = 'fn';
+          return obj[key](obj.left, await p, 'DR');
+        }
+        Promise.all([direct(gate), method(gate), computed(gate)]).then(function(values) {
+          var actual = values.join('|');
+          var expected = 'direct:old:mid:new|obj:L:mid:R|dyn:DL:mid:DR';
+          __browserTestReport(1266, actual === expected, 'expected ' + expected + ', got ' + actual);
+        }, function(err) {
+          __browserTestReport(1266, false, 'rejected=' + (err && err.name) + ':' + (err && err.message || err));
+        });
+        setTimeout(function() { resolveGate('mid'); }, 0);
+        setTimeout(function() {
+          __browserTestReport(1266, false, 'timeout waiting for canonical eval stack tier-up');
+        }, 260);
+        } catch (e) {
+          __browserTestReport(1266, false, 'error=' + (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/async-tier-up-canonical-eval" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1266 350
+    )
+
+let private testAsyncFunctionImmediateReturnSettlesHiddenPromiseOnly () =
+    test "Async function immediate return settles browser Promise reactions" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        try {
+        async function immediate() {
+          return 42;
+        }
+        immediate().then(function(actual) {
+          __browserTestReport(1260, actual === 42, 'expected 42, got ' + actual);
+        }, function(err) {
+          __browserTestReport(1260, false, 'rejected=' + (err && err.name) + ':' + (err && err.message || err));
+        });
+        setTimeout(function() {
+          __browserTestReport(1260, false, 'timeout waiting for immediate async return');
+        }, 220);
+        } catch (e) {
+          __browserTestReport(1260, false, 'error=' + (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/async-immediate-return-hidden-promise" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1260 300
     )
 
 let private testAsyncFunctionLabeledControlTierUpOnly () =
@@ -8308,6 +8396,7 @@ let runYoutubeBootstrapApiSurfaceOnly () =
         testAsyncFunctionRejectedAwaitTierUpOnly()
         testAsyncFunctionComplexAwaitTierUpOnly()
         testAsyncFunctionConditionalOptionalAwaitTierUpOnly()
+        testAsyncFunctionCanonicalEvalStackTierUpOnly()
         testAsyncFunctionMutableCaptureAfterSuspendTierUpOnly()
         testAsyncFunctionLabeledControlTierUpOnly()
         results |> List.forall (fun r -> r.Passed))
@@ -8351,6 +8440,7 @@ let runYoutubeCallbackSurfaceBatteryOnly () =
         testAsyncFunctionRejectedAwaitTierUpOnly()
         testAsyncFunctionComplexAwaitTierUpOnly()
         testAsyncFunctionConditionalOptionalAwaitTierUpOnly()
+        testAsyncFunctionCanonicalEvalStackTierUpOnly()
         testAsyncFunctionMutableCaptureAfterSuspendTierUpOnly()
         results |> List.forall (fun r -> r.Passed))
 
@@ -8444,7 +8534,9 @@ let runCallbackSurfaceOnly (name: string) =
         | "async-rejected-await-osr" -> testAsyncFunctionRejectedAwaitTierUpOnly()
         | "async-tier-up-complex" -> testAsyncFunctionComplexAwaitTierUpOnly()
         | "async-tier-up-optional-branch" -> testAsyncFunctionConditionalOptionalAwaitTierUpOnly()
+        | "async-tier-up-canonical-eval" -> testAsyncFunctionCanonicalEvalStackTierUpOnly()
         | "async-tier-up-mutable-capture" -> testAsyncFunctionMutableCaptureAfterSuspendTierUpOnly()
+        | "async-immediate-return-hidden-promise" -> testAsyncFunctionImmediateReturnSettlesHiddenPromiseOnly()
         | "async-labeled-control" -> testAsyncFunctionLabeledControlTierUpOnly()
         | "async-canonical-sites" -> testJsIrCanonicalAwaitSitesOnly()
         | "async-tier-up" ->
@@ -8458,7 +8550,9 @@ let runCallbackSurfaceOnly (name: string) =
             testAsyncFunctionRejectedAwaitTierUpOnly()
             testAsyncFunctionComplexAwaitTierUpOnly()
             testAsyncFunctionConditionalOptionalAwaitTierUpOnly()
+            testAsyncFunctionCanonicalEvalStackTierUpOnly()
             testAsyncFunctionMutableCaptureAfterSuspendTierUpOnly()
+            testAsyncFunctionImmediateReturnSettlesHiddenPromiseOnly()
             testAsyncFunctionLabeledControlTierUpOnly()
         | "lifecycle-zero-delay" -> testLifecycleZeroDelayTimerBudgetOnly()
         | _ ->
@@ -8480,6 +8574,7 @@ let runYoutubeAsyncOrderingBatteryOnly () =
         testAsyncFunctionRejectedAwaitTierUpOnly()
         testAsyncFunctionComplexAwaitTierUpOnly()
         testAsyncFunctionConditionalOptionalAwaitTierUpOnly()
+        testAsyncFunctionCanonicalEvalStackTierUpOnly()
         testAsyncFunctionMutableCaptureAfterSuspendTierUpOnly()
         testAsyncFunctionLabeledControlTierUpOnly()
         results |> List.forall (fun r -> r.Passed))
