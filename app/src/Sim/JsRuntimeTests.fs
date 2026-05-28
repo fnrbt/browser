@@ -3520,6 +3520,11 @@ let runAll () =
         "var a = {x:1}, b = {x:2}; var wm = new WeakMap([[a,'a']][Symbol.iterator]()); wm.set(b, 'b'); var c = Object.seal({}), d = Object.seal({}); var direct = new WeakMap([[c,2],[d,3]]); var conform = direct.get(c) + ':' + direct.get(d); direct.delete(c); direct.set(d,4); conform = conform + ':' + (!direct.has(c)) + ':' + direct.get(d); var out = wm.get(a) + ':' + wm.get(b) + ':' + wm.has(a) + ':' + wm.delete(a) + ':' + wm.has(a) + ':' + (wm.get({}) === undefined); var ws = new WeakSet([a,b][Symbol.iterator]()); ws.delete(a); out + ':' + ws.has(a) + ':' + ws.has(b) + ':' + conform"
         "a:b:true:true:false:true:false:true:2:3:true:4"
 
+    testStrictBaselineV4GlobalAfterRun "strict v4 queueMicrotask checkpoint survives reset"
+        "globalThis.__strict_qm_checkpoint = 'before'; queueMicrotask(function() { globalThis.__strict_qm_checkpoint = globalThis.__strict_qm_checkpoint + ':first'; queueMicrotask(function() { globalThis.__strict_qm_checkpoint = globalThis.__strict_qm_checkpoint + ':nested'; }); }); globalThis.__strict_qm_checkpoint = globalThis.__strict_qm_checkpoint + ':after';"
+        "__strict_qm_checkpoint"
+        "before:after:first:nested"
+
     testStrictBaselineV4GlobalAfterRun "strict v4 MessageChannel callback dispatch"
         "var ch = new MessageChannel(); globalThis.__message_channel_result = 'before'; ch.port1.onmessage = function(e) { globalThis.__message_channel_result = globalThis.__message_channel_result + ':' + e.data + ':' + (this === ch.port1) + ':' + (e.target === ch.port1); }; ch.port2.postMessage('ping'); globalThis.__message_channel_result = globalThis.__message_channel_result + ':after';"
         "__message_channel_result"
