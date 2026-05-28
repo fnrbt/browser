@@ -2192,6 +2192,21 @@ let runAll () =
     testStrictBaselineV4PreventDefaultBuiltin()
 
     printfn ""
+    printfn "--- Baseline V4 strict equality and JS condition regressions ---"
+
+    testStrictBaselineV4 "strict v4 script smoke does not crash"
+        "1 + 1"
+        "2"
+
+    testStrictBaselineV4 "strict v4 equality handles strings and immediates"
+        "var a = 'media:' + 'await'; var b = 'media:await'; [a === b, a !== b, false === false, null === null, undefined === undefined, NaN === NaN].join(',')"
+        "true,false,true,true,true,false"
+
+    testStrictBaselineV4 "strict v4 JS conditions treat zero as false"
+        "var out = ''; for (var mi = 0; mi < 3; mi = mi + 1) { out = out + (mi ? ',' : '') + mi; } out"
+        "0,1,2"
+
+    printfn ""
     printfn "--- Array.unshift heap safety ---"
 
     // Regression: unshift used to write beyond array capacity, corrupting adjacent heap objects

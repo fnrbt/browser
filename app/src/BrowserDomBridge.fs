@@ -2082,9 +2082,19 @@ let resetWebSockets () =
 
 let hasPendingWebSocketEvents () = not wsEvents.IsEmpty
 
+let private hasOverdueHostTimer () =
+    lock hostTimerLock (fun () ->
+        if hostTimerDeadlines.Count = 0 then
+            false
+        else
+            let now = hostNowMs()
+            hostTimerDeadlines.Values |> Seq.exists (fun deadline -> deadline <= now))
+
 let private hostAsyncReadyForRuntimeLoop () : bool =
     checkCompletedFetches() |> ignore
-    if completedFetches.Count = 0 && fetchTasks.Count > 0 && timerCallbackLastElapsedMs >= 50L then
+    if completedFetches.Count = 0
+       && fetchTasks.Count > 0
+       && (timerCallbackLastElapsedMs >= 50L || hasOverdueHostTimer()) then
         let rawWait = System.Environment.GetEnvironmentVariable("JS_BRIDGE_ASYNC_READY_WAIT_MS")
         let configuredWait =
             match System.Int64.TryParse(rawWait) with
@@ -2364,6 +2374,7 @@ let runTickWithBudget (runtimeEventLoopBudgetMs: int) =
         runTickStage traceTick "sweep-async" (fun () -> sweptAsync <- sweepAsyncToRing())
         runTickStage traceTick "drain-browser-events" drainBrowserEventsImpl
         runMicrotasksAfterBrowserEvents traceTick "microtask-checkpoint-after-events" sweptAsync
+        drainReadyAsyncEventsWithoutTimers "pre-runtime-ready-async" |> ignore
         runTickStage traceTick "runtime-event-loop" (fun () -> runRuntimeEventLoopWithPerfSummary "runtime-event-loop" (max 0 runtimeEventLoopBudgetMs))
         drainReadyAsyncEventsWithoutTimers "post-runtime-ready-async" |> ignore
         if not (timerCallbackFetchYieldActive()) then
