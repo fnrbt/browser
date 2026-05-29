@@ -1113,12 +1113,17 @@ let private registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) 
 
 let private compileQuoteLangThunk
     (jit: Js.Asm.Jit.JitCompiler)
-    (_label: string)
+    (label: string)
     (quotation: Microsoft.FSharp.Quotations.Expr<Js.QuoteLang.JsHeap.Value>)
     =
+    let sw = System.Diagnostics.Stopwatch.StartNew()
     let hl = Js.QuoteLang.Compile.compileGcQuotation quotation.Raw
+    let tQl = sw.ElapsedMilliseconds
     let backend = Js.Asm.Backend.X64Backend() :> Js.Asm.BackendInterface.IBackend
     let addr = Js.Compile.Compile.compileIRToMachineCode backend jit hl
+    let tTotal = sw.ElapsedMilliseconds
+    if tTotal > 200L || System.Environment.GetEnvironmentVariable("JS_QUOTELANG_THUNK_PROFILE") = "1" then
+        eprintfn "[quotelang-thunk] label=%s qlang=%dms ir=%dms total=%dms addr=0x%X" label tQl (tTotal - tQl) tTotal (int64 addr)
     let thunk =
         System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(nativeint addr)
     int64 addr, thunk
@@ -1188,6 +1193,7 @@ let private allBrowserQuoteLangRuntimeThunks =
        "quotelang-promise-install", Js.QuoteLang.BrowserPromiseRuntime.promiseGlobalsQuotation
        "quotelang-promise-defer-timer-reactions", Js.QuoteLang.BrowserPromiseRuntime.promiseDeferTimerReactionsQuotation
        "quotelang-promise-restore-timer-reactions", Js.QuoteLang.BrowserPromiseRuntime.promiseRestoreTimerReactionsQuotation
+       "quotelang-webrtc-install", Js.QuoteLang.BrowserWebRtcRuntime.webRtcGlobalsQuotation
        "quotelang-dom-install", Js.QuoteLang.BrowserDomRuntime.domGlobalsQuotation
        "quotelang-timer-tick", Js.QuoteLang.BrowserTimerRuntime.timerTickQuotation
        "browser-ring-event", Js.QuoteLang.BrowserNetworkRuntime.ringEventDispatchQuotation |]
@@ -2177,6 +2183,23 @@ let hasDueTimers () : bool =
         else
             let now = hostNowMs()
             hostTimerDeadlines.Values |> Seq.exists (fun deadline -> deadline <= now))
+
+let nextTimerDueInMs () : int64 option =
+    lock hostTimerLock (fun () ->
+        if hostTimerDeadlines.Count = 0 then
+            None
+        else
+            let now = hostNowMs()
+            hostTimerDeadlines.Values
+            |> Seq.map (fun deadline -> deadline - now)
+            |> Seq.min
+            |> Some)
+
+let hasTimerDueWithin (windowMs: int) : bool =
+    let windowMs = int64 (max 0 windowMs)
+    match nextTimerDueInMs() with
+    | Some dueMs -> dueMs <= windowMs
+    | None -> false
 
 let pendingWorkSummary () : string =
     let timerDetails =
@@ -3998,6 +4021,7 @@ let installModernDomCore
     registerEventLoopPrimitiveBuiltins jit
     registerFetchAndXhrPrimitiveBuiltins jit
     registerWebSocketPrimitiveBuiltins jit
+    registerWebRtcPrimitiveBuiltins jit
     if enableTestReportRuntime then
         registerTestReportPrimitiveBuiltins jit
     registerRingEventPrimitiveBuiltins jit
@@ -4036,6 +4060,7 @@ let installModernDomCoreForTest (root: Browser.MutableDom.DomNode) : PageJsBridg
     registerEventLoopPrimitiveBuiltins jit
     registerFetchAndXhrPrimitiveBuiltins jit
     registerWebSocketPrimitiveBuiltins jit
+    registerWebRtcPrimitiveBuiltins jit
     registerTestReportPrimitiveBuiltins jit
     registerRingEventPrimitiveBuiltins jit
     prepareAllBrowserQuoteLangRuntimeThunks jit
@@ -4541,6 +4566,8 @@ let applyInlineScripts
                         jsChars <- jsChars + int64 script.Length
                         let traceYtAppCreate =
                             System.Environment.GetEnvironmentVariable("JS_BROWSER_TRACE_YT_APP_CREATE") = "1"
+                        let forceYtMediaCapabilities =
+                            System.Environment.GetEnvironmentVariable("JS_BROWSER_FORCE_YT_MEDIA_CAPABILITIES") = "1"
                         let trimmedScript = script.Trim()
                         let shouldTraceYtAppCreate =
                             traceYtAppCreate
@@ -4549,7 +4576,7 @@ let applyInlineScripts
                                 || script.Contains("ytInitialPlayerResponse ="))
                         let script =
                             if shouldTraceYtAppCreate then
-                                """
+                                (if forceYtMediaCapabilities then "window.__ytForceMediaCapabilities=true;\n" else "") + """
 (function(){
   if (window.__traceYtAppCreateInstalled) return;
   window.__traceYtAppCreateInstalled = true;
@@ -4575,6 +4602,32 @@ let applyInlineScripts
       return desc(e) + " name=" + String(e && e.name) + " message=" + String(e && e.message) + missing + " stack=" + String(e && e.stack);
     } catch (_) {
       return String(e);
+    }
+  }
+  function keys(v) {
+    try {
+      if (!v || (typeof v !== "object" && typeof v !== "function")) return "";
+      return Object.keys(v).slice(0, 24).join(",");
+    } catch (_) {
+      return "";
+    }
+  }
+  function errorDetail(v) {
+    try {
+      var detail = v && v.uK ? v.uK : v;
+      return desc(v) +
+        " keys=" + keys(v) +
+        " state=" + desc(v && v.state) +
+        " uK=" + desc(v && v.uK) +
+        " uKKeys=" + keys(v && v.uK) +
+        " errorCode=" + desc(detail && detail.errorCode) +
+        " errorDetail=" + desc(detail && detail.errorDetail) +
+        " errorMessage=" + desc(detail && detail.errorMessage) +
+        " Hh=" + desc(detail && detail.Hh) +
+        " D6=" + desc(detail && detail.D6) +
+        " severity=" + desc(v && v.severity);
+    } catch (e) {
+      return "detail-error:" + err(e);
     }
   }
   function wrap(path) {
@@ -4628,10 +4681,10 @@ let applyInlineScripts
     obj[key] = new Proxy(Ctor, {
       construct: function(target, args, newTarget) {
         var argDesc = [];
-        for (var i = 0; i < args.length; i++) argDesc.push(desc(args[i]));
+        for (var i = 0; i < args.length; i++) argDesc.push(errorDetail(args[i]));
         console.log("[yt-app-create] construct " + path + " args=" + argDesc.join(","));
         var result = Reflect.construct(target, args, newTarget);
-        console.log("[yt-app-create] constructed " + path + " result=" + desc(result) + " state=" + desc(result && result.state) + " stateA=" + desc(result && result.state && result.state.A) + " stateK=" + desc(result && result.state && result.state.K));
+        console.log("[yt-app-create] constructed " + path + " result=" + errorDetail(result) + " stateA=" + desc(result && result.state && result.state.A) + " stateK=" + desc(result && result.state && result.state.K));
         return result;
       }
     });
@@ -4653,8 +4706,123 @@ let applyInlineScripts
       return fn.apply(this, arguments);
     };
   }
+  function wrapErrorMethod(path, name) {
+    var parts = path.split(".");
+    var obj = window;
+    for (var i = 0; i < parts.length; i++) obj = obj && obj[parts[i]];
+    var proto = obj && obj.prototype;
+    var fn = proto && proto[name];
+    if (typeof fn !== "function") {
+      console.log("[yt-app-create] error-method missing " + path + "." + name + " value=" + desc(fn));
+      return;
+    }
+    proto[name] = function() {
+      var args = [];
+      for (var i = 0; i < arguments.length; i++) args.push(errorDetail(arguments[i]));
+      console.log("[yt-app-create] error-method " + path + "." + name + " this=" + errorDetail(this) + " args=" + args.join(" || "));
+      try {
+        var result = fn.apply(this, arguments);
+        console.log("[yt-app-create] error-method-return " + path + "." + name + " result=" + errorDetail(result) + " thisAfter=" + errorDetail(this));
+        return result;
+      } catch (e) {
+        console.log("[yt-app-create] error-method-throw " + path + "." + name + " " + err(e));
+        throw e;
+      }
+    };
+  }
+  function wrapErrorReporter(path) {
+    var parts = path.split(".");
+    var obj = window;
+    for (var i = 0; i < parts.length - 1; i++) obj = obj && obj[parts[i]];
+    var key = parts[parts.length - 1];
+    var fn = obj && obj[key];
+    if (typeof fn !== "function") {
+      console.log("[yt-app-create] reporter missing " + path + " value=" + desc(fn));
+      return;
+    }
+    obj[key] = function() {
+      if (arguments.length > 0) {
+        console.log("[yt-app-create] reporter " + path + " arg0=" + err(arguments[0]));
+      } else {
+        console.log("[yt-app-create] reporter " + path + " no-args");
+      }
+      return fn.apply(this, arguments);
+    };
+  }
+  function wrapCapabilityProbes() {
+    try {
+      if (window.MediaSource && typeof MediaSource.isTypeSupported === "function" && !MediaSource.__ytTraceIsTypeSupported) {
+        var oldIsTypeSupported = MediaSource.isTypeSupported;
+        MediaSource.__ytTraceIsTypeSupported = true;
+        MediaSource.isTypeSupported = function(mime) {
+          var result = oldIsTypeSupported.apply(this, arguments);
+          console.log("[yt-media-cap] MediaSource.isTypeSupported " + String(mime) + " => " + String(result));
+          return result;
+        };
+      }
+    } catch (e) {
+      console.log("[yt-media-cap] MediaSource wrap failed " + err(e));
+    }
+    try {
+      var mediaProto = window.HTMLMediaElement && HTMLMediaElement.prototype;
+      if (mediaProto && typeof mediaProto.canPlayType === "function" && !mediaProto.__ytTraceCanPlayType) {
+        var oldCanPlayType = mediaProto.canPlayType;
+        mediaProto.__ytTraceCanPlayType = true;
+        mediaProto.canPlayType = function(mime) {
+          var result = oldCanPlayType.apply(this, arguments);
+          console.log("[yt-media-cap] HTMLMediaElement.canPlayType " + String(mime) + " => " + String(result));
+          return result;
+        };
+      }
+    } catch (e) {
+      console.log("[yt-media-cap] HTMLMediaElement wrap failed " + err(e));
+    }
+    try {
+      var caps = window.navigator && navigator.mediaCapabilities;
+      if (caps && typeof caps.decodingInfo === "function" && !caps.__ytTraceDecodingInfo) {
+        var oldDecodingInfo = caps.decodingInfo;
+        caps.__ytTraceDecodingInfo = true;
+        try {
+          console.log("[yt-media-cap] mediaCapabilities.decodingInfo captured name=" + String(oldDecodingInfo && oldDecodingInfo.name) + " source=" + String(oldDecodingInfo).slice(0, 160).replace(/\s+/g, " "));
+        } catch (_) {}
+        caps.decodingInfo = function(config) {
+          var videoType = "";
+          var audioType = "";
+          try { videoType = config && config.video && config.video.contentType ? String(config.video.contentType) : ""; } catch (_) {}
+          try { audioType = config && config.audio && config.audio.contentType ? String(config.audio.contentType) : ""; } catch (_) {}
+          if (window.__ytForceMediaCapabilities) {
+            console.log("[yt-media-cap] mediaCapabilities.decodingInfo forced supported video=" + videoType + " audio=" + audioType);
+            return Promise.resolve({ supported: true, smooth: true, powerEfficient: true, keySystemAccess: null });
+          }
+          var promise = oldDecodingInfo.apply(this, arguments);
+          console.log("[yt-media-cap] mediaCapabilities.decodingInfo request type=" + String(config && config.type) + " video=" + videoType + " audio=" + audioType);
+          if (promise && typeof promise.then === "function") {
+            return promise.then(function(info) {
+              console.log("[yt-media-cap] mediaCapabilities.decodingInfo result supported=" + String(info && info.supported) + " smooth=" + String(info && info.smooth) + " powerEfficient=" + String(info && info.powerEfficient) + " video=" + videoType + " audio=" + audioType);
+              return info;
+            }, function(e) {
+              console.log("[yt-media-cap] mediaCapabilities.decodingInfo reject " + err(e) + " video=" + videoType + " audio=" + audioType);
+              throw e;
+            });
+          }
+          console.log("[yt-media-cap] mediaCapabilities.decodingInfo nonpromise " + desc(promise));
+          return promise;
+        };
+      }
+    } catch (e) {
+      console.log("[yt-media-cap] mediaCapabilities wrap failed " + err(e));
+    }
+  }
+  wrapCapabilityProbes();
+  wrapCtor("_yt_player.A9");
+  wrapCtor("_yt_player.sp");
+  wrapErrorMethod("_yt_player.sT", "Vk");
+  wrapErrorMethod("_yt_player.sT", "handleError");
+  wrapErrorMethod("_yt_player.sT", "v2");
+  wrapCtor("_yt_player.f3");
   wrapCtor("_yt_player.GY");
   wrapMethod("_yt_player.GY", "Iq");
+  wrapErrorReporter("_yt_player.y");
   wrap("yt.player.Application.create");
   wrap("yt.player.Application.createAlternate");
   wrap("writeEmbed");

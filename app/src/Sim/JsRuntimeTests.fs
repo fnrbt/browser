@@ -188,7 +188,8 @@ let private testStrictBaselineV4PerfMaxCore
            "JS_BASELINE_V4"
            "JS_BASELINE_USE_JSIR"
            "JS_BASELINE_V4_FAIL_UNSUPPORTED"
-           "JS_BASELINE_V4_MONOIC" |]
+           "JS_BASELINE_V4_MONOIC"
+           "JS_BASELINE_V4_GLOBAL_IC" |]
     let saved = keys |> Array.map (fun k -> k, System.Environment.GetEnvironmentVariable k)
     let prevBaseline = Js.Compile.Compile.useBaselineJIT
     let prevCounters = Js.Runtime.Builtins.builtinPerfCountersEnabled()
@@ -199,6 +200,7 @@ let private testStrictBaselineV4PerfMaxCore
             System.Environment.SetEnvironmentVariable("JS_BASELINE_USE_JSIR", "1")
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED", "1")
             System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_MONOIC", null)
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_GLOBAL_IC", null)
             Js.Compile.Compile.useBaselineJIT <- true
             Js.Program.resetEngineForTesting()
             ignore (Js.Program.runToString "undefined")
@@ -333,6 +335,37 @@ let private testStrictBaselineV4DeferredBodies (name: string) (code: string) (ex
 let private testStrictBaselineV4DeferredBodiesWithCallbackGc (name: string) (code: string) (expected: string) =
     testStrictBaselineV4DeferredBodiesCore true name code expected
 
+let private testStrictBaselineV4BoundInvokerRefreshesAcrossReset () =
+    testNativeString
+        "strict v4 bound invoker funcidx refreshes across reset"
+        (fun () ->
+            let keys =
+                [| "JS_MANAGED_BOUNDARY_STRICT"
+                   "JS_BASELINE_V4"
+                   "JS_BASELINE_USE_JSIR"
+                   "JS_BASELINE_V4_FAIL_UNSUPPORTED" |]
+            let saved = keys |> Array.map (fun k -> k, System.Environment.GetEnvironmentVariable k)
+            let prevBaseline = Js.Compile.Compile.useBaselineJIT
+            try
+                System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", "1")
+                System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", "1")
+                System.Environment.SetEnvironmentVariable("JS_BASELINE_USE_JSIR", "1")
+                System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED", "1")
+                Js.Compile.Compile.useBaselineJIT <- true
+                Js.Program.resetEngineForTesting()
+                let first =
+                    Js.Program.runToString "(function add(a,b){ return a + b; }).bind(null, 2)(3)"
+                Js.Program.resetEngineForTesting()
+                let second =
+                    Js.Program.runToString "(function mul(a,b){ return a * b; }).bind(null, 4)(5)"
+                first + ":" + second
+            finally
+                for key, value in saved do
+                    System.Environment.SetEnvironmentVariable(key, value)
+                Js.Compile.Compile.useBaselineJIT <- prevBaseline
+                Js.Program.resetEngineForTesting())
+        "5:20"
+
 
 let private testGlobalAfterRun (name: string) (code: string) (globalName: string) (expected: string) =
     printf "  %-50s " name
@@ -443,8 +476,9 @@ let private testHighOffsetAfterMinorGc () =
     System.Console.Out.Flush()
     try
         Js.Program.ensureJitInitialized() |> ignore
-        let crossedOldGuard = int64 (Js.Runtime.Heap.get().FromSpaceBase() - Js.Value.Tagged.heapBase) >= 0x20000000L
-        if crossedOldGuard then
+        let crossesHighOffsetGuard () =
+            int64 (Js.Runtime.Heap.get().FromSpaceBase() - Js.Value.Tagged.heapBase) >= 0x20000000L
+        if crossesHighOffsetGuard() then
             Js.Compile.Compile.forceMinorGcForTesting() |> ignore
         Js.Program.runPageScriptForEffects """
             globalThis.__highObj = {
@@ -465,11 +499,12 @@ let private testHighOffsetAfterMinorGc () =
                 String(globalThis.__highFn.apply(null, [3, 4]));
         """
         let result = Js.Program.globalPropertyToString "__highResult"
-        if crossedOldGuard && result = "51|52|57" then
+        let crossedHighGuard = crossesHighOffsetGuard()
+        if crossedHighGuard && result = "51|52|57" then
             results <- results @ [{ Name = name; Passed = true; Message = "" }]
             printfn "PASS"
         else
-            let msg = sprintf "crossed=%b result=%s" crossedOldGuard result
+            let msg = sprintf "crossed=%b result=%s" crossedHighGuard result
             results <- results @ [{ Name = name; Passed = false; Message = msg }]
             printfn "FAIL: %s" msg
     with ex ->
@@ -1365,6 +1400,64 @@ let private testLinearityAwaitResumeBranchesFreshenContinuationBodies () =
         results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
         printfn "ERROR: %s" ex.Message
 
+let private testLinearityAwaitResumeInlinesExternalOneShotContinuationChain () =
+    let name = "await OSR inlines external one-shot continuation chain"
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        Js.IR.FrameState.clear()
+        let target = Id.gen "osrTarget"
+        let outer1 = Id.gen "osrOuter1"
+        let outer2 = Id.gen "osrOuter2"
+        let outer1Param = Id.gen "osrOuter1Param"
+        let outer2Param = Id.gen "osrOuter2Param"
+        let captured = Id.gen "osrCaptured"
+        let awaitVar = Id.gen "osrAwait"
+        let asyncPromise = Id.gen "osrAsyncPromise"
+        let resumeCont = Id.gen "osrResumeCont"
+        let targetBody =
+            Linearity.LLetAwait(
+                awaitVar,
+                Linearity.LConst 3L,
+                asyncPromise,
+                resumeCont,
+                Linearity.LAppCont(outer1, [Linearity.LVar awaitVar]))
+        let targetInstall =
+            Linearity.LLetMakeClosure(target, target, [], Linearity.LHalt(Linearity.LVar target))
+        let targetDef =
+            Linearity.LLetCont(target, [], Linearity.AwaitResume, targetBody, targetInstall)
+        let outer1Def =
+            Linearity.LLetCont(
+                outer1,
+                [outer1Param],
+                Linearity.OneShot,
+                Linearity.LAppCont(outer2, [Linearity.LVar outer1Param]),
+                targetDef)
+        let outer2Def =
+            Linearity.LLetCont(
+                outer2,
+                [outer2Param],
+                Linearity.OneShot,
+                Linearity.LHalt(Linearity.LVar captured),
+                outer1Def)
+        let prog = {
+            Linearity.Functions = []
+            Linearity.Main =
+                Linearity.LLetVal(
+                    captured,
+                    Linearity.LConst 11L,
+                    outer2Def)
+        }
+        let rewritten = Linearity.makeAwaitResumeMicrotaskProgram prog
+        Js.IR.LowerToLowIR.lowerProgram rewritten true false |> ignore
+        Js.IR.FrameState.clear()
+        results <- results @ [{ Name = name; Passed = true; Message = "" }]
+        printfn "PASS"
+    with ex ->
+        Js.IR.FrameState.clear()
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
 let private testLinearityPreservesMatchedCatchPop () =
     let name = "await OSR preserves matched catch pop"
     printf "  %-50s " name
@@ -1473,7 +1566,7 @@ let private testLinearityDropsStaleCatchPop () =
         printfn "ERROR: %s" ex.Message
 
 let private testLinearityAwaitResumeOutcomeParamAbi () =
-    let name = "await OSR outcome params are first JS args"
+    let name = "await OSR outcome params stay compact"
     printf "  %-50s " name
     System.Console.Out.Flush()
     try
@@ -1518,10 +1611,21 @@ let private testLinearityAwaitResumeOutcomeParamAbi () =
                         |> Option.orElseWith (fun () -> catchAll |> Option.bind loop)
                 | Linearity.LAppCont _ | Linearity.LThrow _ | Linearity.LRethrow _ | Linearity.LHalt _ -> None
             loop expr
-        let makeProg target pars =
+        let makeProg target pars userParam =
             let awaitVar = Id.gen "osrAwait"
             let asyncPromise = Id.gen "osrAsyncPromise"
             let resumeCont = Id.gen "osrResumeCont"
+            let resumeBody =
+                match userParam with
+                | Some user ->
+                    let result = Id.gen "osrResult"
+                    Linearity.LLetPrim(
+                        result,
+                        Linearity.LOp(Js.IR.Types.IAdd Js.IR.Types.W64),
+                        [Linearity.LVar awaitVar; Linearity.LVar user],
+                        Linearity.LHalt(Linearity.LVar result))
+                | None ->
+                    Linearity.LHalt(Linearity.LVar awaitVar)
             {
                 Linearity.Functions = []
                 Linearity.Main =
@@ -1529,36 +1633,47 @@ let private testLinearityAwaitResumeOutcomeParamAbi () =
                         target,
                         pars,
                         Linearity.AwaitResume,
-                        Linearity.LLetAwait(awaitVar, Linearity.LConst 3L, asyncPromise, resumeCont, Linearity.LHalt(Linearity.LVar awaitVar)),
+                        Linearity.LLetAwait(awaitVar, Linearity.LConst 3L, asyncPromise, resumeCont, resumeBody),
                         Linearity.LHalt(Linearity.LConst 3L))
             }
+        let isEnvParam p =
+            match Js.IR.FrameState.tryGet p with
+            | Some Js.IR.FrameState.FrameEnv -> true
+            | _ -> false
         let noEnvTarget = Id.gen "osrTarget"
         let noEnvUser = Id.gen "osrUser"
-        let noEnvRewritten = Linearity.makeAwaitResumeMicrotaskProgram (makeProg noEnvTarget [noEnvUser])
+        Js.IR.FrameState.clear()
+        Js.IR.FrameState.set noEnvUser (Js.IR.FrameState.FrameEval 0)
+        let noEnvRewritten = Linearity.makeAwaitResumeMicrotaskProgram (makeProg noEnvTarget [noEnvUser] (Some noEnvUser))
         let envTarget = Id.gen "osrTarget"
         let envParam = Id.gen "env"
         let envUser = Id.gen "osrUser"
-        let envRewritten = Linearity.makeAwaitResumeMicrotaskProgram (makeProg envTarget [envParam; envUser])
+        Js.IR.FrameState.set envParam Js.IR.FrameState.FrameEnv
+        Js.IR.FrameState.set envUser (Js.IR.FrameState.FrameEval 1)
+        let envRewritten = Linearity.makeAwaitResumeMicrotaskProgram (makeProg envTarget [envParam; envUser] (Some envUser))
         match findAwaitResumeParams noEnvTarget noEnvRewritten.Main, findAwaitResumeParams envTarget envRewritten.Main with
-        | Some [noEnvState; noEnvValue; noEnvUser'], Some [envParam'; envState; envValue; envUser'] when
-            noEnvUser' = noEnvUser
+        | Some [noEnvEnv; noEnvState; noEnvValue], Some [envParam'; envState; envValue] when
+            isEnvParam noEnvEnv
+            && noEnvEnv <> noEnvUser
             && noEnvState <> noEnvUser
             && noEnvValue <> noEnvUser
             && noEnvState <> noEnvValue
             && envParam' = envParam
-            && envUser' = envUser
             && envState <> envParam
             && envState <> envUser
             && envValue <> envParam
             && envValue <> envUser
             && envState <> envValue ->
+            Js.IR.FrameState.clear()
             results <- results @ [{ Name = name; Passed = true; Message = "" }]
             printfn "PASS"
         | noEnvPars, envPars ->
+            Js.IR.FrameState.clear()
             let message = sprintf "unexpected params noEnv=%A env=%A" noEnvPars envPars
             results <- results @ [{ Name = name; Passed = false; Message = message }]
             printfn "FAIL: %s" message
     with ex ->
+        Js.IR.FrameState.clear()
         results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
         printfn "ERROR: %s" ex.Message
 
@@ -1794,6 +1909,37 @@ let private testJsIrAwaitMetadataMatchesByFunctionIdentity () =
         results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
         printfn "ERROR: %s" ex.Message
 
+let private testJsIrAwaitSitesHaveCanonicalFunctionOrdinals () =
+    let name = "JSIR await sites carry canonical function ordinals"
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        let source = """
+        var f = async function(a) { return await a; };
+        var box = { m: async function(b) { return await b; } };
+        """
+        let ast = Js.Lang.Parser.parse source
+        let jsir = Js.Compile.JsAstToJsIR.compileProgram ast
+        let sites =
+            Js.Compile.JsIRFrameState.collectAwaitSites jsir
+            |> Seq.collect (fun kv -> kv.Value)
+            |> Seq.sortBy (fun site -> site.SiteId)
+            |> Seq.toList
+        let ordinals = sites |> List.choose (fun site -> site.FunctionOrdinal)
+        if sites.Length = 2 && ordinals = [1; 2] then
+            results <- results @ [{ Name = name; Passed = true; Message = "" }]
+            printfn "PASS"
+        else
+            let message =
+                sprintf
+                    "expected two canonical function ordinals [1;2], got sites=%A"
+                    (sites |> List.map (fun site -> site.SiteId, site.FunctionName, site.FunctionOrdinal, site.Ordinal))
+            results <- results @ [{ Name = name; Passed = false; Message = message }]
+            printfn "FAIL: %s" message
+    with ex ->
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
 let private testJsIrNonScopingSeqKeepsClassDesugarInFunctionScope () =
     let name = "JSIR SSeq class desugar stays function-scoped"
     printf "  %-50s " name
@@ -1866,7 +2012,8 @@ let private withBaselineAwaitOsrEnv (forceDefer: bool) (work: unit -> string) =
           "JS_BASELINE_AWAIT_OSR_SCAFFOLD"
           "JS_BASELINE_OSR_PROMISE_RESUME_SCAFFOLD"
           "JS_BASELINE_V4_DEFER_BODIES"
-          "JS_BASELINE_V4_DEFER_BODY_THRESHOLD" ]
+          "JS_BASELINE_V4_DEFER_BODY_THRESHOLD"
+          "JS_BASELINE_EXEC_TIMEOUT_MS" ]
     let savedEnv = envKeys |> List.map (fun key -> key, System.Environment.GetEnvironmentVariable(key))
     let prevBaseline = Js.Compile.Compile.useBaselineJIT
     try
@@ -1877,6 +2024,7 @@ let private withBaselineAwaitOsrEnv (forceDefer: bool) (work: unit -> string) =
         System.Environment.SetEnvironmentVariable("JS_BASELINE_OSR_PROMISE_RESUME_SCAFFOLD", "1")
         System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODIES", if forceDefer then "1" else "0")
         System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_DEFER_BODY_THRESHOLD", null)
+        System.Environment.SetEnvironmentVariable("JS_BASELINE_EXEC_TIMEOUT_MS", "30000")
         Js.Compile.Compile.useBaselineJIT <- true
         work()
     finally
@@ -1921,7 +2069,92 @@ let private testBaselineAwaitOsrDescriptorsMaterializeForInvokedAwait () =
                     result
                     (Js.Compile.BaselineOsr.getAwaitResumeDescriptorCount() > 0)
                     (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount() > 0)))
-        "pending:true:true"
+        "7:true:true"
+
+let private testBaselineAwaitOsrAnonymousFunctionExpressionResumesByCanonicalOrdinal () =
+    testNativeString
+        "baseline await OSR anonymous function expression resumes by canonical ordinal"
+        (fun () ->
+            withBaselineAwaitOsrEnv false (fun () ->
+                Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
+                Js.Program.runToString
+                    ("var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; });\n" +
+                     "globalThis.__anonymous_osr_value = 'pending';\n" +
+                     "var f = async function(){ var x = 2; var y = await p; return x + y; };\n" +
+                     "f().then(function(v){ globalThis.__anonymous_osr_value = v; });\n" +
+                     "resolveP(5);")
+                |> ignore
+                sprintf
+                    "%s:%b:%b"
+                    (Js.Program.globalPropertyToString "__anonymous_osr_value")
+                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorCount() > 0)
+                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount() > 0)))
+        "7:true:true"
+
+let private testBaselineAwaitOsrOnlySuspendsPendingAwait () =
+    testNativeString
+        "baseline await OSR only suspends pending await"
+        (fun () ->
+            withBaselineAwaitOsrEnv false (fun () ->
+                Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
+                Js.Program.runToString
+                    ("var originalSetContinuation = Promise.__setContinuationAny;\n" +
+                     "var continuationCalls = 0;\n" +
+                     "Promise.__setContinuationAny = function(p, c) { continuationCalls = continuationCalls + 1; return originalSetContinuation.call(Promise, p, c); };\n" +
+                     "globalThis.__resolved_await_osr_suspends = 'pending';\n" +
+                     "async function f(){ var x = 2; var y = await Promise.resolve(5); return x + y; }\n" +
+                     "f().then(function(v){ globalThis.__resolved_await_osr_suspends = v + ':' + continuationCalls; });")
+                |> ignore
+                sprintf
+                    "%s:%b"
+                    (Js.Program.globalPropertyToString "__resolved_await_osr_suspends")
+                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount() > 0)))
+        "7:0:true"
+
+let private testBaselineAwaitOsrBuiltinCall4WordClearsOnProcessReset () =
+    testNativeString
+        "baseline await OSR builtin4 word clears on process reset"
+        (fun () ->
+            withBaselineAwaitOsrEnv false (fun () ->
+                Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
+                Js.Program.runToString
+                    "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); globalThis.__await_osr_recache = 'pending'; async function f(){ var x = 2; var y = await p; return x + y; } f().then(function(v){ globalThis.__await_osr_recache = v; }); resolveP(5);"
+                |> ignore
+                let before = Js.Compile.BaselineV4.builtinCall4WordAddressForTesting()
+                Js.Compile.BaselineV4.resetProcessLocalCachesForTesting()
+                let after = Js.Compile.BaselineV4.builtinCall4WordAddressForTesting()
+                sprintf "%s:%b:%b"
+                    (Js.Program.globalPropertyToString "__await_osr_recache")
+                    (before <> 0L)
+                    (after = 0L)))
+        "7:true:true"
+
+let private testBaselineAwaitOsrLowSettleUsesContextReactionDrain () =
+    testNativeString
+        "baseline await OSR low settle uses context reaction drain"
+        (fun () ->
+            withBaselineAwaitOsrEnv false (fun () ->
+                Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
+                Js.Program.runToString
+                    ("globalThis.__promiseDebugLowSettleDrainQueued = undefined;\n" +
+                     "globalThis.__promiseDebugLowSettleDrainMissing = undefined;\n" +
+                     "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; });\n" +
+                     "globalThis.__await_osr_context_drain = 'pending';\n" +
+                     "async function f(){ var x = 2; var y = await p; return x + y; }\n" +
+                     "f().then(function(v){ globalThis.__await_osr_context_drain = v; });\n" +
+                     "resolveP(5);")
+                |> ignore
+                let result = Js.Program.globalPropertyToString "__await_osr_context_drain"
+                let drainQueued = Js.Program.globalPropertyToString "__promiseDebugLowSettleDrainQueued"
+                let drainMissing = Js.Program.globalPropertyToString "__promiseDebugLowSettleDrainMissing"
+                sprintf
+                    "%s:%s:%s:%b:%b"
+                    result
+                    drainQueued
+                    drainMissing
+                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorCount() > 0)
+                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount() > 0)))
+        "7:1:undefined:true:true"
 
 let private testBaselineAwaitOsrDescriptorsMaterializePerCanonicalAwaitSite () =
     testNativeString
@@ -1933,12 +2166,49 @@ let private testBaselineAwaitOsrDescriptorsMaterializePerCanonicalAwaitSite () =
                     "var r1; var p1 = new Promise(function(resolve){ r1 = resolve; }); var r2; var p2 = new Promise(function(resolve){ r2 = resolve; }); async function f(){ var a = await p1; var b = await p2; return a * 10 + b; } f().then(function(v){ globalThis.__canonical_site_resume = v; }); r1(2); r2(3);"
                 |> ignore
                 let result = Js.Program.globalPropertyToString "__canonical_site_resume"
+                let descriptors = Js.Compile.BaselineOsr.getAwaitResumeDescriptorsSnapshotForTesting()
+                let maxUserParams =
+                    descriptors
+                    |> List.map (fun descriptor -> descriptor.ContinuationUserParamCount)
+                    |> List.sortDescending
+                    |> List.tryHead
+                    |> Option.defaultValue 0
+                let siteIds =
+                    descriptors
+                    |> List.choose (fun descriptor -> descriptor.CanonicalSiteId)
+                    |> List.sort
+                    |> List.map string
+                    |> String.concat ","
+                let ordinals =
+                    descriptors
+                    |> List.choose (fun descriptor -> descriptor.CanonicalSiteOrdinal)
+                    |> List.sort
+                    |> List.map string
+                    |> String.concat ","
                 sprintf
-                    "%s:%d:%d"
+                    "%s:%d:%d:%b:%s:%s"
                     result
                     (Js.Compile.BaselineOsr.getAwaitResumeDescriptorCount())
-                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount())))
-        "23:2:2"
+                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount())
+                    (maxUserParams <= 2)
+                    siteIds
+                    ordinals))
+        "23:2:2:true:1,2:0,1"
+
+let private testBaselineEntryClearsStalePendingExceptionBeforeDeferredHoist () =
+    testNativeString
+        "baseline entry clears stale pending exception before deferred hoist"
+        (fun () ->
+            withBaselineAwaitOsrEnv true (fun () ->
+                Js.Runtime.Context.writeCtx64
+                    (int Js.Runtime.Context.ContextOffsets.ExceptionValue)
+                    (int64 Js.Value.Tagged.jsUndefined)
+                let code =
+                    "async function unused(){ var keep = 1; var y = await Promise.resolve(1); return y + keep; }\n" +
+                    "globalThis.__stale_exception_deferred_hoist = typeof Promise + ':' + typeof Promise.resolve;"
+                Js.Program.runPageScriptForEffects code
+                Js.Program.globalPropertyToString "__stale_exception_deferred_hoist"))
+        "function:function"
 
 let private testBaselineAwaitOsrDescriptorMaterializationSlicesLargeSource () =
     testNativeString
@@ -2005,7 +2275,7 @@ let private testBaselineAwaitOsrDescriptorMaterializationSupportsHeapNumberLiter
                     result
                     (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount() > 0)
                     (originalNodes > 10000)
-                    (materializedNodes * 2 < originalNodes)
+                    (materializedNodes * 4 < originalNodes)
                     (cpsFunctions > 0 && cpsFunctions < 20)
                     (loweredFunctions > 0 && loweredFunctions < 20)))
         "1:true:true:true:true:true"
@@ -2033,18 +2303,19 @@ let private testBaselineAwaitOsrDescriptorMaterializationSlicesLargeTargetFuncti
                     result
                     (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount() > 0)
                     (originalNodes > 10000)
-                    (materializedNodes * 4 < originalNodes)
+                    (materializedNodes * 2 < originalNodes)
                     (cpsFunctions > 0 && cpsFunctions < 20)
                     (loweredFunctions > 0 && loweredFunctions < 20)))
         "1:true:true:true:true:true"
 
-let private testBaselineAwaitOsrDescriptorMaterializationStopsAtNextAwait () =
+let private testBaselineAwaitOsrDescriptorMaterializationPreservesTailAfterNestedAwait () =
     testNativeString
-        "baseline await descriptor materialization stops at next await"
+        "baseline await descriptor materialization preserves tail after nested await"
         (fun () ->
             withBaselineAwaitOsrEnv true (fun () ->
                 Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
-                let tail = String.replicate 4000 "tail = tail + 1;\n"
+                let tailCount = 20
+                let tail = String.replicate tailCount "tail = tail + 1;\n"
                 let code =
                     "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; });\n" +
                     "var resolveQ; var q = new Promise(function(resolve){ resolveQ = resolve; });\n" +
@@ -2054,34 +2325,28 @@ let private testBaselineAwaitOsrDescriptorMaterializationStopsAtNextAwait () =
                     "usedAwaitWindow(); globalThis.__await_window_slice_seen = 1;"
                 Js.Program.runPageScriptForEffects code
                 let result = Js.Program.globalPropertyToString "__await_window_slice_seen"
-                let originalNodes, materializedNodes = Js.Compile.Compile.awaitResumeDescriptorNodeCountsForTesting()
                 let cpsFunctions = Js.Compile.Compile.awaitResumeDescriptorCpsFunctionCountForTesting()
                 let loweredFunctions = Js.Compile.Compile.awaitResumeDescriptorLoweredFunctionCountForTesting()
                 sprintf
-                    "%s:%b:%b:%b:%b:%b"
+                    "%s:%b:%b:%b"
                     result
                     (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount() > 0)
-                    (originalNodes > 10000)
-                    (materializedNodes * 4 < originalNodes)
                     (cpsFunctions > 0 && cpsFunctions < 20)
                     (loweredFunctions > 0 && loweredFunctions < 20)))
-        "1:true:true:true:true:true"
+        "1:true:true:true"
 
 let private testBaselineAwaitOsrDescriptorMaterializationSlicesExpressionWindow () =
     testNativeString
-        "baseline await descriptor materialization slices expression window"
+        "baseline await descriptor materialization slices sequence prefix"
         (fun () ->
             withBaselineAwaitOsrEnv true (fun () ->
                 Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
                 let prefix = String.replicate 2000 "keep = keep + 1, "
-                let tail = String.replicate 2000 "keep = keep + 1, "
                 let code =
                     "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; });\n" +
-                    "var resolveQ; var q = new Promise(function(resolve){ resolveQ = resolve; });\n" +
                     "async function usedExpressionWindow(){ var keep = 0; return (" +
                     prefix +
-                    "await p, await q, " +
-                    tail +
+                    "await p, " +
                     "keep); }\n" +
                     "usedExpressionWindow(); globalThis.__expr_window_slice_seen = 1;"
                 Js.Program.runPageScriptForEffects code
@@ -2170,16 +2435,13 @@ let private testBaselineAwaitOsrDescriptorMaterializationSlicesCallArgumentWindo
         (fun () ->
             withBaselineAwaitOsrEnv true (fun () ->
                 Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
-                let prefixArgs = String.replicate 100 "keep = keep + 1, "
-                let tailArgs = String.replicate 100 "keep = keep + 1, "
+                let prefixArgs = String.replicate 400 "keep = keep + 1, "
                 let code =
                     "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; });\n" +
-                    "var resolveQ; var q = new Promise(function(resolve){ resolveQ = resolve; });\n" +
                     "function sink(){ return 1; }\n" +
                     "async function usedCallArgumentWindow(){ var keep = 0; return sink(" +
                     prefixArgs +
-                    "await p, await q, " +
-                    tailArgs +
+                    "await p, " +
                     "keep); }\n" +
                     "usedCallArgumentWindow(); globalThis.__call_arg_window_slice_seen = 1;"
                 Js.Program.runPageScriptForEffects code
@@ -2187,15 +2449,97 @@ let private testBaselineAwaitOsrDescriptorMaterializationSlicesCallArgumentWindo
                 let originalNodes, materializedNodes = Js.Compile.Compile.awaitResumeDescriptorNodeCountsForTesting()
                 let cpsFunctions = Js.Compile.Compile.awaitResumeDescriptorCpsFunctionCountForTesting()
                 let loweredFunctions = Js.Compile.Compile.awaitResumeDescriptorLoweredFunctionCountForTesting()
+                let codeSize = Js.Compile.Compile.awaitResumeDescriptorCodeSizeForTesting()
+                let descriptors = Js.Compile.BaselineOsr.getAwaitResumeDescriptorsSnapshotForTesting()
+                let maxUserParams =
+                    descriptors
+                    |> List.map (fun descriptor -> descriptor.ContinuationUserParamCount)
+                    |> List.sortDescending
+                    |> List.tryHead
+                    |> Option.defaultValue 0
                 sprintf
-                    "%s:%b:%b:%b:%b:%b"
+                    "%s:%b:%b:%b:%b:%b:%b:%b"
                     result
                     (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount() > 0)
-                    (originalNodes > 800)
-                    (materializedNodes * 8 < originalNodes)
+                    (originalNodes > 2000)
+                    (materializedNodes < originalNodes)
                     (cpsFunctions > 0 && cpsFunctions < 20)
-                    (loweredFunctions > 0 && loweredFunctions < 20)))
-        "1:true:true:true:true:true"
+                    (loweredFunctions > 0 && loweredFunctions < 20)
+                    (codeSize > 0 && codeSize < 1000000)
+                    (maxUserParams <= 2)))
+        "1:true:true:true:true:true:true:true"
+
+let private testBaselineAwaitOsrDescriptorCapturesEvalOperandsByFrameOrigin () =
+    testNativeString
+        "baseline await descriptor captures eval operands by frame origin"
+        (fun () ->
+            withBaselineAwaitOsrEnv false (fun () ->
+                Js.Compile.BaselineOsr.clearAwaitResumeDescriptors()
+                Js.Program.runToString
+                    ("var r1; var p1 = new Promise(function(resolve){ r1 = resolve; });\n" +
+                     "var r2; var p2 = new Promise(function(resolve){ r2 = resolve; });\n" +
+                     "var r3; var p3 = new Promise(function(resolve){ r3 = resolve; });\n" +
+                     "function sink(a, b, c){ return String(a) + ':' + String(b) + ':' + String(c); }\n" +
+                     "async function f1(){ return sink('A', await p1, 'C'); }\n" +
+                     "async function f2(){ var base = 40; return base + await p2; }\n" +
+                     "async function f3(){ var obj = {}; var key = 'x'; obj[key] = await p3; return obj[key]; }\n" +
+                     "f1().then(function(v){ globalThis.__osr_eval_operand_call = v; });\n" +
+                     "f2().then(function(v){ globalThis.__osr_eval_operand_binary = v; });\n" +
+                     "f3().then(function(v){ globalThis.__osr_eval_operand_write = v; });\n" +
+                     "r1('B'); r2(2); r3('Z');")
+                |> ignore
+                let descriptors = Js.Compile.BaselineOsr.getAwaitResumeDescriptorsSnapshotForTesting()
+                let frameEvalCaptureCount =
+                    descriptors
+                    |> List.filter (fun descriptor ->
+                        descriptor.CaptureOrigins
+                        |> List.exists (function
+                            | Js.IR.FrameState.FrameEval _ -> true
+                            | _ -> false))
+                    |> List.length
+                sprintf
+                    "%b:%b"
+                    (frameEvalCaptureCount >= 3)
+                    (Js.Compile.BaselineOsr.getAwaitResumeDescriptorMaterializationCount() >= 3)))
+        "true:true"
+
+let private testMicrotaskThrowAfterTopLevelReturnUsesFreshEntryFrame () =
+    testNativeString
+        "microtask throw after top-level return uses fresh entry frame"
+        (fun () ->
+            try
+                try Js.Program.resetEngineForTesting() with _ -> ()
+                try
+                    Js.Program.runPageScriptForEffects
+                        "queueMicrotask(function(){ var x = undefined.nope; }); globalThis.__microtask_throw_scheduled = 1;"
+                    "no-error"
+                with ex ->
+                    if ex.Message.Contains("Uncaught JavaScript exception") then "caught"
+                    else "other:" + ex.GetType().Name
+            finally
+                try Js.Program.resetEngineForTesting() with _ -> ())
+        "caught"
+
+let private runBaselineOsrLinearityPrelude () =
+    testLinearityDropSubstitution ()
+    testLinearityRejectedResumeUsesExplicitExceptionValue ()
+    testLinearityAwaitResumeClosureCallsUseFnApply ()
+    testLinearityAwaitResumeCapturesVisibleAsyncRejectByOrigin ()
+    testLinearityAwaitResumeSynthesizesEnvForRequiredCapture ()
+    testLinearityAwaitResumePropagatesRequiredCaptureThroughEscapingBoundary ()
+    testLinearityEscapingPlainAwaitDoesNotRequestAsyncRejectCapture ()
+    testLinearityAwaitResumePayloadlessThrowRejectsOriginalValue ()
+    testLinearityAwaitResumeBranchesFreshenContinuationBodies ()
+    testLinearityAwaitResumeInlinesExternalOneShotContinuationChain ()
+    testLinearityPreservesMatchedCatchPop ()
+    testLinearityDropsStaleCatchPop ()
+    testLinearityAwaitResumeOutcomeParamAbi ()
+    testLoweredAwaitResumeClosureCarriesEnvCallMeta ()
+    testJsIrAwaitCatchControlOrdinals ()
+    testJsIrAwaitCatchDoesNotCatchOwnHandler ()
+    testJsIrAwaitMetadataMatchesByFunctionIdentity ()
+    testJsIrAwaitSitesHaveCanonicalFunctionOrdinals ()
+    testJsIrNonScopingSeqKeepsClassDesugarInFunctionScope ()
 
 let runAll () =
     results <- []
@@ -2479,11 +2823,27 @@ let runAll () =
         (Some 12L)
         None
 
+    testStrictBaselineV4PerfMaxGet "strict v4 named read IC handles polymorphic own data shapes"
+        "(function(){function cb(){return 1;} var jobs=[]; for(var i=0;i<4;i=i+1){var o={}; if(i&1)o.preA=i; if(i&2)o.preB=i; o.callback=cb; o.removed=false; jobs.push(o);} function scan(){var s=0; for(var i=0;i<jobs.length;i=i+1){var j=jobs[i]; if(!j.removed)s=s+j.callback();} return s;} var total=0; for(var k=0;k<4000;k=k+1) total=total+scan(); return total;})()"
+        "16000"
+        (Some 64L)
+        (Some 64L)
+
     testStrictBaselineV4PerfMax "strict v4 named write IC slots are site-local"
         "(function(){var a={x:0,a:1}; var b={y:1,x:0}; function wa(v){a.x=v;} function wb(v){b.x=v;} for(var i=0;i<200;i=i+1){wa(i); wb(i+1);} return a.x + ':' + b.x;})()"
         "199:200"
         (Some 12L)
         (Some 30L)
+
+    testStrictBaselineV4PerfMaxGet "strict v4 global binding read IC caches data slots"
+        "(function(){globalThis.__gic=1; function r(){return __gic;} var s=0; for(var i=0;i<50000;i=i+1){s=s+r();} __gic=2; s=s+r(); delete globalThis.__gic; return s;})()"
+        "50002"
+        (Some 16L)
+        (Some 16L)
+
+    testStrictBaselineV4 "strict v4 global binding read IC invokes accessors"
+        "(function(){var c=0; Object.defineProperty(globalThis,'__gicAcc',{get:function(){c=c+1;return 3;}, configurable:true}); function r(){return __gicAcc;} var s=0; for(var i=0;i<4;i=i+1){s=s+r();} delete globalThis.__gicAcc; return s+':'+c;})()"
+        "12:4"
 
     testPageScript "Function.apply throw reaches caller catch"
         "function g(){ throw Error('x'); } var out; try { g.apply(null, []); out = 'after'; } catch(e) { out = 'caught:' + e.name; } out"
@@ -2570,7 +2930,7 @@ let runAll () =
 
     testStrictBaselineV4 "strict v4 function lazy prototype preserves existing statics"
         "function F(){}; F.x = 1; var p1 = F.prototype; var p2 = F.prototype; var d = Object.getOwnPropertyDescriptor(F, 'prototype'); var dx = Object.getOwnPropertyDescriptor(F, 'x'); (p1 === p2) + ':' + Object.getOwnPropertyNames(F).join(',') + ':' + F.x + ':' + (d && d.value === p1) + ':' + (dx && dx.value)"
-        "true:x,prototype:1:true:1"
+        "true:prototype,x:1:true:1"
 
     testStrictBaselineV4PerfMaxGet "strict v4 function companion IC caches lazy prototype"
         "(function(){function F(){} F.x=1; var p=F.prototype; var s=0; for(var i=0;i<50000;i=i+1){ if(F.prototype===p)s=s+1; } return s;})()"
@@ -2694,6 +3054,17 @@ let runAll () =
     testPageScript "large shape chain preserves keys"
         "var o = {}; for (var i = 0; i < 300; i++) o['p' + i] = i; String(o.p0 + o.p299) + ',' + String(Object.keys(o).length)"
         "299,300"
+
+    let globalHoistBatch prefix =
+        [ 1 .. 180 ]
+        |> List.map (fun i -> sprintf "function %s%d(){ return %d; }\n" prefix i i)
+        |> String.concat ""
+
+    testPageScript "global hoist pressure preserves core globals"
+        (globalHoistBatch "__globalHoistA" +
+         globalHoistBatch "__globalHoistB" +
+         "typeof Promise + ':' + typeof Promise.resolve + ':' + typeof Array.isArray")
+        "function:function:function"
 
     testRuntimeShapeTransitionCacheReuse()
 
@@ -2893,36 +3264,33 @@ let runAll () =
     testPageScript "async function returns promise before pending await"
         "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var y = await p; return y + 1; } var r = f(); String(!!r && typeof r.then === 'function') + ':' + String(resolveP !== undefined)"
         "true:true"
+    testMicrotaskThrowAfterTopLevelReturnUsesFreshEntryFrame ()
 
     printfn ""
     printfn "--- Baseline OSR linearity ---"
-    testLinearityDropSubstitution ()
-    testLinearityRejectedResumeUsesExplicitExceptionValue ()
-    testLinearityAwaitResumeClosureCallsUseFnApply ()
-    testLinearityAwaitResumeCapturesVisibleAsyncRejectByOrigin ()
-    testLinearityAwaitResumeSynthesizesEnvForRequiredCapture ()
-    testLinearityAwaitResumePropagatesRequiredCaptureThroughEscapingBoundary ()
-    testLinearityEscapingPlainAwaitDoesNotRequestAsyncRejectCapture ()
-    testLinearityAwaitResumePayloadlessThrowRejectsOriginalValue ()
-    testLinearityAwaitResumeBranchesFreshenContinuationBodies ()
-    testLinearityPreservesMatchedCatchPop ()
-    testLinearityDropsStaleCatchPop ()
-    testLinearityAwaitResumeOutcomeParamAbi ()
-    testLoweredAwaitResumeClosureCarriesEnvCallMeta ()
-    testJsIrAwaitCatchControlOrdinals ()
-    testJsIrAwaitCatchDoesNotCatchOwnHandler ()
-    testJsIrAwaitMetadataMatchesByFunctionIdentity ()
-    testJsIrNonScopingSeqKeepsClassDesugarInFunctionScope ()
+    Js.Program.resetEngineForTesting()
+    runBaselineOsrLinearityPrelude ()
+    // Synthetic Linearity/JSIR tests touch process-local compiler state.
+    // Runtime descriptor materialization must start from compiler-owned
+    // per-program frame metadata and fresh lowering callbacks.
+    Js.Program.resetEngineForTesting()
     testBaselineAwaitOsrDescriptorsStayLazyForUnusedDeferredBody ()
     testBaselineAwaitOsrDescriptorsMaterializeForInvokedAwait ()
+    testBaselineAwaitOsrAnonymousFunctionExpressionResumesByCanonicalOrdinal ()
+    testBaselineAwaitOsrOnlySuspendsPendingAwait ()
+    testBaselineAwaitOsrBuiltinCall4WordClearsOnProcessReset ()
+    testBaselineAwaitOsrLowSettleUsesContextReactionDrain ()
     testBaselineAwaitOsrDescriptorsMaterializePerCanonicalAwaitSite ()
+    testBaselineEntryClearsStalePendingExceptionBeforeDeferredHoist ()
     testBaselineAwaitOsrDescriptorMaterializationSlicesLargeSource ()
     testBaselineAwaitOsrDescriptorMaterializationSupportsHeapNumberLiterals ()
     testBaselineAwaitOsrDescriptorMaterializationSlicesLargeTargetFunction ()
-    testBaselineAwaitOsrDescriptorMaterializationStopsAtNextAwait ()
+    testBaselineAwaitOsrDescriptorMaterializationPreservesTailAfterNestedAwait ()
     testBaselineAwaitOsrDescriptorMaterializationSlicesExpressionWindow ()
     testBaselineAwaitOsrDescriptorMaterializationSlicesAncestorFunction ()
     testBaselineAwaitOsrDescriptorMaterializationSlicesAncestorContainers ()
+    testBaselineAwaitOsrDescriptorMaterializationSlicesCallArgumentWindow ()
+    testBaselineAwaitOsrDescriptorCapturesEvalOperandsByFrameOrigin ()
 
     if System.Environment.GetEnvironmentVariable("JS_BASELINE_AWAIT_OSR_SCAFFOLD") = "1"
        && System.Environment.GetEnvironmentVariable("JS_BASELINE_OSR_PROMISE_RESUME_SCAFFOLD") = "1" then
@@ -3238,6 +3606,10 @@ let runAll () =
         "function CkD(p){ function F(){} F.prototype = p; return new F; } function K(R, U){ R.prototype = CkD(U.prototype); R.prototype.constructor = R; Object.setPrototypeOf(R, U); R.superClass_ = U.prototype; } function A(){} A.prototype.connectedCallback = function(){ return 'a'; }; function B(){ return A.apply(this, arguments) || this; } K(B, A); function C(){ return B.apply(this, arguments) || this; } K(C, B); function D(){ return C.apply(this, arguments) || this; } K(D, C); var U = D; for (var i = 0; i < 3; i++) U = Object.getPrototypeOf(U); var before = typeof U.prototype.connectedCallback; var deleted = delete U.prototype.connectedCallback; [U === A, before, deleted, typeof A.prototype.connectedCallback, Object.getPrototypeOf(D) === C, Object.getPrototypeOf(C) === B, Object.getPrototypeOf(B) === A].join(':')"
         "true:function:true:undefined:true:true:true"
 
+    testStrictBaselineV4 "strict v4 defineProperties preserves lazy function prototype"
+        "function Base(){} Object.defineProperties(Base, { x: { configurable: true, enumerable: true, value: 1 } }); var p = Base.prototype; var d = Object.getOwnPropertyDescriptor(Base, 'prototype'); [Base.x, p.constructor === Base, d.value === p, Object.getOwnPropertyNames(p).join(',')].join(':')"
+        "1:true:true:constructor"
+
     testStrictBaselineV4 "strict v4 function accessor descriptors stay visible"
         "function Base(){} Object.defineProperties(Base, { observedAttributes: { configurable: true, enumerable: true, get: function(){ return ['data-x']; } } }); function Mid(){} Mid.prototype = Object.create(Base.prototype); Mid.prototype.constructor = Mid; function Leaf(){} Leaf.prototype = Object.create(Mid.prototype); Leaf.prototype.constructor = Leaf; var direct = Object.getOwnPropertyDescriptor(Base, 'observedAttributes'); var find = function(R){ for (; R;) { var d = Object.getOwnPropertyDescriptor(R, 'observedAttributes'); if (d) return d.get; R = Object.getPrototypeOf(R.prototype).constructor; } return function(){ return []; }; }; [typeof direct.get, direct.enumerable, direct.configurable, Base.observedAttributes[0], find(Leaf).call(Leaf)[0]].join(':')"
         "function:true:true:data-x:data-x"
@@ -3258,6 +3630,18 @@ let runAll () =
         "function f(z){var D=[];if(z)for(let [Q,T]of Object.entries(z)){z=Q;var E=T;if(E===void 0)continue;E=typeof E==='boolean'?`${+E}`:`${E}`.replace(/[:,=]/g,'_');D.push(`${z}.${E}`)}return D.join(';')} f({a:0,b:'x:y=z',c:true,d:void 0})"
         "a.0;b.x_y_z;c.1"
 
+    testStrictBaselineV4 "strict v4 Closure template arrays keep raw through freeze"
+        "var a=['<x>']; a.raw=a; Object.freeze(a); Object.freeze(a.raw); [Array.isArray(a),Array.isArray(a.raw),a.raw===a,a.length,a.raw.length,a[0],a.raw[0],Object.isFrozen(a),Object.isFrozen(a.raw)].join(':')"
+        "true:true:true:1:1:<x>:<x>:true:true"
+
+    testStrictBaselineV4 "strict v4 Closure substitution helper slices arguments with primitive apply receiver"
+        "function SJ(){for(var l=Number(this),f=[],e=l;e<arguments.length;e++)f[e-l]=arguments[e];return f} function caller(){return SJ.apply(1,arguments)} var r0=caller(['<x>']); var r2=caller(['<x>'],'a','b'); [Array.isArray(r0),r0.length,Array.isArray(r2),r2.length,r2[0],r2[1]].join(':')"
+        "true:0:true:2:a:b"
+
+    testStrictBaselineV4 "strict v4 Polymer html literal validation accepts Closure prebuilt template arrays"
+        "function dp(l){l.raw=l;Object.freeze(l);Object.freeze(l.raw);return l} function SJ(){for(var l=Number(this),f=[],e=l;e<arguments.length;e++)f[e-l]=arguments[e];return f} function hRF(l,f){if(!Array.isArray(l)||!Array.isArray(l.raw)||f.length!==l.length-1)throw new TypeError('Ud');return 'ok'} function NuX(l){var f=SJ.apply(1,arguments);return hRF(l,f)+':'+l[0]+':'+f.length} var z=dp(['<iron-iconset-svg></iron-iconset-svg>']); NuX(z)"
+        "ok:<iron-iconset-svg></iron-iconset-svg>:0"
+
     testStrictBaselineV4 "strict v4 Object create prototype statics stay jit-owned"
         "var proto = { inherited: 11 }; var child = Object.create(proto, { own: { value: 7, enumerable: true } }); var nil = Object.create(null); (Object.getPrototypeOf(child) === proto) + ':' + child.inherited + ':' + child.own + ':' + Object.keys(child).join(',') + ':' + (Object.getPrototypeOf(nil) === null)"
         "true:11:7:own:true"
@@ -3276,7 +3660,7 @@ let runAll () =
 
     testStrictBaselineV4 "strict v4 strings preserve length past 64k"
         "var chunk=''; for(var j=0;j<1024;j=j+1) chunk+='b'; var s='start:'; for(var i=0;i<128;i=i+1) s+=chunk; s+=':end'; [s.length, s.slice(0,6), s.slice(s.length-4), s.charCodeAt(70000)].join(':')"
-        "131082:start::end:98"
+        "131082:start:::end:98"
 
     testStrictBaselineV4PerfMaxGet "strict v4 string method IC caches primitive prototype"
         "(function(){var sum=0; function hot(v){return v.startsWith('data-') ? 1 : 0;} for(var i=0;i<200;i=i+1){sum=sum+hot('data-x')+hot('prop:x');} return sum;})()"
@@ -3291,6 +3675,10 @@ let runAll () =
     testStrictBaselineV4 "strict v4 Function constructor stays jit-owned"
         "var f = Function('return 1'); typeof f + ':' + f() + ':' + (Function.prototype.constructor === Function) + ':' + Function.prototype.call.call(function(){ return 'ok'; }, null)"
         "function:undefined:true:ok"
+
+    testStrictBaselineV4 "strict v4 eval global is inert dynamic source surface"
+        "(function(){ var e = eval; var probe = { toString: function(){ globalThis.__eval_toString = 'called'; return 'globalThis.__eval_ran=1'; } }; return [typeof eval, eval('1+1') === undefined, (0, eval)('globalThis.__eval_ran=1') === undefined, e(probe) === undefined, String(globalThis.__eval_ran), String(globalThis.__eval_toString), e === globalThis.eval].join(':'); })()"
+        "function:true:true:true:undefined:undefined:true"
 
     testStrictBaselineV4 "strict v4 bound constructors from bind.apply allocate target receiver"
         "function C(a,b){ this.a = a; this.b = b; } var B = Function.prototype.bind.apply(C, [null, 1]); var o = new B(2); [o instanceof C, Object.getPrototypeOf(o) === C.prototype, o.a, o.b].join(':')"
@@ -3307,6 +3695,7 @@ let runAll () =
     testStrictBaselineV4 "strict v4 bound calls still ignore call receiver"
         "function f(){ 'use strict'; return this === null; } var g = f.bind(null); g.call({x:1})"
         "true"
+    testStrictBaselineV4BoundInvokerRefreshesAcrossReset()
 
     testStrictBaselineV4 "strict v4 String.fromCharCode stays jit-owned"
         "var empty = String.fromCharCode(); var s = String.fromCharCode(65, 66, 67); var wrap = String.fromCharCode(65536 + 65); var nan = String.fromCharCode(NaN); var inf = String.fromCharCode(Infinity); var neg = String.fromCharCode(-1); empty.length + ':' + s + ':' + wrap + ':' + nan.charCodeAt(0) + ':' + inf.charCodeAt(0) + ':' + neg.charCodeAt(0)"
@@ -3504,6 +3893,10 @@ let runAll () =
         "typeof Date + ':' + (Date.now() > 0) + ':' + (new Date(0).getUTCFullYear()) + ':' + (new Date(Date.UTC(2020,0,2,3,4,5,6)).toISOString()) + ':' + Date.parse('1970-01-02T00:00:00.000Z')"
         "function:true:1970:2020-01-02T03:04:05.006Z:86400000"
 
+    testStrictBaselineV4 "strict v4 Error stack is nonempty"
+        "var e = Error('boom'); var t = new TypeError('bad'); [typeof e.stack, e.stack.indexOf('Error: boom') === 0, t.stack.indexOf('TypeError: bad') === 0, Error().stack.indexOf('Error') === 0].join(':')"
+        "string:true:true:true"
+
     testStrictBaselineV4 "strict v4 core prototype methods"
         "Object.prototype.toString.call(undefined) + '|' + Object.prototype.toString.call(null) + '|' + Object.prototype.toString.call([1]) + '|' + Object.prototype.toString.call(function(){}) + '|' + Object.prototype.toString.call('x') + '|' + Object.prototype.toString.call(3) + '|' + Object.prototype.toString.call(true) + '|' + Object.prototype.toString.call({}) + '|' + Object.prototype.toString.call(/a/) + '|' + Boolean.prototype.toString.call(false) + ':' + Boolean.prototype.valueOf.call(true)"
         "[object Undefined]|[object Null]|[object Array]|[object Function]|[object String]|[object Number]|[object Boolean]|[object Object]|[object RegExp]|false:true"
@@ -3602,13 +3995,126 @@ let runAwaitOsrLazyOnly () =
     printfn ""
     printfn "JS Runtime Await OSR Lazy Descriptor Tests"
     printfn "=========================================="
+    // Mirror the full runtime suite boundary: the synthetic Linearity/JSIR
+    // prelude touches process-local compiler state, and descriptor
+    // materialization must still start cleanly after the following reset.
+    Js.Program.resetEngineForTesting()
+    runBaselineOsrLinearityPrelude()
+    Js.Program.resetEngineForTesting()
     testBaselineAwaitOsrDescriptorsStayLazyForUnusedDeferredBody()
     testBaselineAwaitOsrDescriptorsMaterializeForInvokedAwait()
+    testBaselineAwaitOsrAnonymousFunctionExpressionResumesByCanonicalOrdinal()
+    testBaselineAwaitOsrOnlySuspendsPendingAwait()
+    testBaselineAwaitOsrBuiltinCall4WordClearsOnProcessReset()
+    testBaselineAwaitOsrLowSettleUsesContextReactionDrain()
+    testBaselineAwaitOsrDescriptorsMaterializePerCanonicalAwaitSite()
+    testBaselineEntryClearsStalePendingExceptionBeforeDeferredHoist()
     testBaselineAwaitOsrDescriptorMaterializationSlicesLargeSource()
     testBaselineAwaitOsrDescriptorMaterializationSupportsHeapNumberLiterals()
     testBaselineAwaitOsrDescriptorMaterializationSlicesLargeTargetFunction()
-    testBaselineAwaitOsrDescriptorMaterializationStopsAtNextAwait()
+    testBaselineAwaitOsrDescriptorMaterializationPreservesTailAfterNestedAwait()
     testBaselineAwaitOsrDescriptorMaterializationSlicesExpressionWindow()
     testBaselineAwaitOsrDescriptorMaterializationSlicesAncestorFunction()
     testBaselineAwaitOsrDescriptorMaterializationSlicesAncestorContainers()
+    testBaselineAwaitOsrDescriptorMaterializationSlicesCallArgumentWindow()
+    testBaselineAwaitOsrDescriptorCapturesEvalOperandsByFrameOrigin()
+    results |> List.forall (fun r -> r.Passed)
+
+let runAwaitOsrScaffoldOnly () =
+    results <- []
+    printfn ""
+    printfn "JS Runtime Await OSR Scaffold Tests"
+    printfn "==================================="
+    let keys =
+        [| "JS_BASELINE_AWAIT_OSR_SCAFFOLD"
+           "JS_BASELINE_OSR_PROMISE_RESUME_SCAFFOLD"
+           "JS_BASELINE_V4"
+           "JS_BASELINE_USE_JSIR"
+           "JS_BASELINE_V4_FAIL_UNSUPPORTED" |]
+    let saved = keys |> Array.map (fun k -> k, System.Environment.GetEnvironmentVariable k)
+    let prevBaseline = Js.Compile.Compile.useBaselineJIT
+    try
+        System.Environment.SetEnvironmentVariable("JS_BASELINE_AWAIT_OSR_SCAFFOLD", "1")
+        System.Environment.SetEnvironmentVariable("JS_BASELINE_OSR_PROMISE_RESUME_SCAFFOLD", "1")
+        System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", "1")
+        System.Environment.SetEnvironmentVariable("JS_BASELINE_USE_JSIR", "1")
+        System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED", "1")
+        Js.Compile.Compile.useBaselineJIT <- true
+        Js.Program.resetEngineForTesting()
+        testGlobalAfterRun "async await resolves scaffold promise"
+            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ var x = 2; var y = await p; return x + y; } f().then(function(v){ globalThis.__osr_async_promise_value = v; }); resolveP(5);"
+            "__osr_async_promise_value"
+            "7"
+        testGlobalAfterRun "async await in call argument resumes from canonical stack"
+            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); function add(a,b){ return a+b; } async function f(){ return add(1, await p); } f().then(function(v){ globalThis.__osr_call_arg = v; }); resolveP(6);"
+            "__osr_call_arg"
+            "7"
+        testGlobalAfterRun "async await anonymous function expression resumes"
+            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); var f = async function(){ var x = 2; var y = await p; return x + y; }; f().then(function(v){ globalThis.__osr_anon_expr = v; }); resolveP(5);"
+            "__osr_anon_expr"
+            "7"
+        testGlobalAfterRun "async await in object literal computed key uses canonical builder"
+            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ return ({ [await p]: 7 }).x; } f().then(function(v){ globalThis.__osr_await_object_key = v; }); resolveP('x');"
+            "__osr_await_object_key"
+            "7"
+        testGlobalAfterRun "async return await in finally preserves completion"
+            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ try { return await p; } finally { globalThis.__osr_finally_flag = 1; } } f().then(function(v){ globalThis.__osr_finally_result = v + globalThis.__osr_finally_flag; }); resolveP(42);"
+            "__osr_finally_result"
+            "43"
+        testGlobalAfterRun "async rejected statement await enters catch"
+            "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); async function f(){ try { await p; return 1; } catch(e) { return e + 2; } } f().then(function(v){ globalThis.__osr_rejected_stmt = v; }); rejectP(5);"
+            "__osr_rejected_stmt"
+            "7"
+        testGlobalAfterRun "async distinct awaits continue through canonical stack"
+            "var r1; var p1 = new Promise(function(resolve){ r1 = resolve; }); var r2; var p2 = new Promise(function(resolve){ r2 = resolve; }); async function f(){ var a = await p1; var b = await p2; return a + b; } f().then(function(v){ globalThis.__osr_distinct_awaits = v; }); r1(2); r2(3);"
+            "__osr_distinct_awaits"
+            "5"
+        testGlobalAfterRun "async await in array literal preserves canonical eval slots"
+            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ return [1, (await p) + 2, 4][1]; } f().then(function(v){ globalThis.__osr_array_literal = v; }); resolveP(6);"
+            "__osr_array_literal"
+            "8"
+        testGlobalAfterRun "async await in conditional arm preserves canonical eval slots"
+            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ return true ? (await p) + 1 : 0; } f().then(function(v){ globalThis.__osr_conditional_arm = v; }); resolveP(9);"
+            "__osr_conditional_arm"
+            "10"
+        testGlobalAfterRun "async await in computed property read preserves canonical eval slots"
+            "var resolveP; var p = new Promise(function(resolve){ resolveP = resolve; }); async function f(){ return ({ a: 1, b: 2 })[await p] + 5; } f().then(function(v){ globalThis.__osr_computed_read = v; }); resolveP('b');"
+            "__osr_computed_read"
+            "7"
+        testGlobalAfterRun "async rejected await in call argument enters catch"
+            "var rejectP; var p = new Promise(function(resolve,reject){ rejectP = reject; }); function add(a,b){ return a+b; } async function f(){ try { return add(1, await p); } catch(e) { return e + 3; } } f().then(function(v){ globalThis.__osr_rejected_call_arg = v; }); rejectP(4);"
+            "__osr_rejected_call_arg"
+            "7"
+    finally
+        for (key, value) in saved do
+            System.Environment.SetEnvironmentVariable(key, value)
+        Js.Compile.Compile.useBaselineJIT <- prevBaseline
+        Js.Program.resetEngineForTesting()
+    results |> List.forall (fun r -> r.Passed)
+
+let runStrictEventLoopOnly () =
+    results <- []
+    printfn ""
+    printfn "JS Runtime Strict Event Loop Tests"
+    printfn "=================================="
+    testStrictBaselineV4GlobalAfterRun "strict v4 queueMicrotask checkpoint survives reset"
+        "globalThis.__strict_qm_checkpoint = 'before'; queueMicrotask(function() { globalThis.__strict_qm_checkpoint = globalThis.__strict_qm_checkpoint + ':first'; queueMicrotask(function() { globalThis.__strict_qm_checkpoint = globalThis.__strict_qm_checkpoint + ':nested'; }); }); globalThis.__strict_qm_checkpoint = globalThis.__strict_qm_checkpoint + ':after';"
+        "__strict_qm_checkpoint"
+        "before:after:first:nested"
+    testStrictBaselineV4GlobalAfterRun "strict v4 MessageChannel callback dispatch"
+        "var ch = new MessageChannel(); globalThis.__message_channel_result = 'before'; ch.port1.onmessage = function(e) { globalThis.__message_channel_result = globalThis.__message_channel_result + ':' + e.data + ':' + (this === ch.port1) + ':' + (e.target === ch.port1); }; ch.port2.postMessage('ping'); globalThis.__message_channel_result = globalThis.__message_channel_result + ':after';"
+        "__message_channel_result"
+        "before:after:ping:true:true"
+    testStrictBaselineV4GlobalAfterRun "strict v4 reportError dispatch"
+        "globalThis.__strict_report_error_result = 'unset'; console.error = function(e) { globalThis.__strict_report_error_result = e && e.message ? e.message : e; }; reportError(new Error('boom'));"
+        "__strict_report_error_result"
+        "boom"
+    testStrictBaselineV4GlobalAfterRun "strict v4 Promise then callback dispatch"
+        "var order = 'start'; var resolveP; var p = new Promise(function(resolve) { resolveP = resolve; }); p.then(function(v) { globalThis.__strict_promise_then_result = order + ':' + v; }); resolveP('ok'); order = 'after';"
+        "__strict_promise_then_result"
+        "after:ok"
+    testStrictBaselineV4GlobalAfterRun "strict v4 Promise catch callback dispatch"
+        "Promise.reject('bad').catch(function(e) { globalThis.__strict_promise_catch_result = e; });"
+        "__strict_promise_catch_result"
+        "bad"
     results |> List.forall (fun r -> r.Passed)

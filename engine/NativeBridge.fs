@@ -541,8 +541,12 @@ let processMessage
     | MsgType.InsertBefore ->
         // Payload: [parent:i32][newChild:i32][refChild:i32]
         let data = readInt32TriplePayload payload
-        match handles.TryGetNode(data.First), handles.TryGetNode(data.Second), handles.TryGetNode(data.Third) with
-        | Some p, Some n, Some r -> MutableDom.insertBefore p n r
+        match handles.TryGetNode(data.First), handles.TryGetNode(data.Second) with
+        | Some p, Some n when data.Third = 0 -> MutableDom.appendChild p n
+        | Some p, Some n ->
+            match handles.TryGetNode(data.Third) with
+            | Some r -> MutableDom.insertBefore p n r
+            | None -> ()
         | _ -> ()
 
     | MsgType.ReplaceChild ->

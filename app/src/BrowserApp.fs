@@ -2881,6 +2881,14 @@ let run (argv: string array) =
                         match System.Int32.TryParse(raw) with
                         | true, value -> max 0 value
                         | _ -> 8
+                let waitSoonTimerMs =
+                    match System.Environment.GetEnvironmentVariable("BROWSER_WAIT_SOON_TIMER_MS") with
+                    | null
+                    | "" -> 1000
+                    | raw ->
+                        match System.Int32.TryParse(raw) with
+                        | true, value -> max 0 value
+                        | _ -> 1000
                 let pumpBrowseWaitOnce () =
                     let tab = getActiveTab state
                     let asyncChanged = BrowserDomBridge.sweepAsyncToRing()
@@ -2907,12 +2915,24 @@ let run (argv: string array) =
                     pumpBrowseWaitOnce() |> ignore
                     Threading.Thread.Sleep(10)
                 let mutable settleTicks = 0
+                let hasSettleWork () =
+                    BrowserDomBridge.hasDueTimers()
+                    || BrowserDomBridge.hasPendingFetches()
+                    || BrowserDomBridge.hasPendingWebSocketEvents()
+                    || (waitSoonTimerMs > 0 && BrowserDomBridge.hasTimerDueWithin waitSoonTimerMs)
+                let sleepForSoonTimer () =
+                    if not (BrowserDomBridge.hasDueTimers())
+                       && not (BrowserDomBridge.hasPendingFetches())
+                       && not (BrowserDomBridge.hasPendingWebSocketEvents()) then
+                        match BrowserDomBridge.nextTimerDueInMs() with
+                        | Some dueMs when dueMs > 0L && dueMs <= int64 waitSoonTimerMs ->
+                            Threading.Thread.Sleep(int (min 25L dueMs))
+                        | _ -> ()
                 while settleTicks < waitSettleTicks
-                      && (BrowserDomBridge.hasDueTimers()
-                          || BrowserDomBridge.hasPendingFetches()
-                          || BrowserDomBridge.hasPendingWebSocketEvents()) do
+                      && hasSettleWork() do
                     pumpBrowseWaitOnce() |> ignore
                     settleTicks <- settleTicks + 1
+                    sleepForSoonTimer()
             logStage "wait"
             if System.Environment.GetEnvironmentVariable("JS_BROWSER_PRINT_PROBES") = "1" then
                 BrowserDomBridge.printDomStateProbe "after-browse-wait"

@@ -829,6 +829,110 @@ let private testBrowserGlobalDomSurfaceOnly () =
         waitForTestReport tab 1223 80
     )
 
+let private testRangeSelectionSurfaceOnly () =
+    test "DOM bridge exposes Range and Selection surfaces used by YouTube" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        try {
+          var root = document.createElement('div');
+          var a = document.createElement('span');
+          a.appendChild(document.createTextNode('A'));
+          a.appendChild(document.createTextNode('B'));
+          root.appendChild(a);
+          document.body.appendChild(root);
+
+          var r = document.createRange();
+          var surface = [
+            typeof Range,
+            typeof Selection,
+            String(r instanceof Range),
+            String(Range.START_TO_END),
+            typeof document.createRange,
+            typeof window.getSelection,
+            typeof document.getSelection
+          ].join('|');
+
+          r.selectNode(a);
+          var selectNode = [
+            String(r.startContainer === root),
+            String(r.startOffset),
+            String(r.endContainer === root),
+            String(r.endOffset),
+            String(r.collapsed),
+            String(r.commonAncestorContainer === root)
+          ].join(':');
+
+          var contents = document.createRange();
+          contents.selectNodeContents(a);
+          var contentsValue = [
+            String(contents.startContainer === a),
+            String(contents.startOffset),
+            String(contents.endOffset),
+            contents.toString()
+          ].join(':');
+
+          var clone = contents.cloneRange();
+          var pointValue = [
+            String(contents.isPointInRange(a.firstChild, 1)),
+            String(contents.compareBoundaryPoints(Range.START_TO_START, clone))
+          ].join(':');
+
+          var frag = r.createContextualFragment('<b id="rb">B</b><i>I</i>');
+          var fragValue = [
+            String(frag.nodeType),
+            String(frag.childNodes.length),
+            frag.firstChild.localName,
+            frag.lastChild.textContent
+          ].join(':');
+
+          var extract = document.createRange();
+          extract.selectNodeContents(a);
+          var moved = extract.extractContents();
+          var extractValue = [
+            String(moved.childNodes.length),
+            String(a.childNodes.length),
+            String(extract.collapsed)
+          ].join(':');
+
+          var sel = window.getSelection();
+          sel.removeAllRanges();
+          sel.addRange(clone);
+          var selectionValue = [
+            String(sel instanceof Selection),
+            String(sel.rangeCount),
+            String(sel.getRangeAt(0) === clone),
+            String(sel.anchorNode === a),
+            String(sel.focusNode === a),
+            String(sel.isCollapsed)
+          ].join(':');
+
+          sel.collapse(root, 0);
+          var collapsedValue = [
+            String(sel.rangeCount),
+            String(sel.anchorNode === root),
+            String(sel.anchorOffset),
+            String(sel.isCollapsed)
+          ].join(':');
+
+          sel.setBaseAndExtent(root, 0, root, 1);
+          var baseValue = [
+            String(sel.anchorNode === root),
+            String(sel.focusNode === root),
+            String(sel.focusOffset)
+          ].join(':');
+
+          var value = [surface, selectNode, contentsValue, pointValue, fragValue, extractValue, selectionValue, collapsedValue, baseValue].join('|');
+          var expected = 'function|function|true|1|function|function|function|true:0:true:1:false:true|true:0:2:AB|true:0|11:2:b:I|2:0:true|true:1:true:true:true:false|1:true:0:true|true:true:1';
+          __browserTestReport(1271, value === expected, 'expected ' + expected + ', got ' + value);
+        } catch (e) {
+          __browserTestReport(1271, false, 'error=' + (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1271 80
+    )
+
 let private testNavigatorBatteryStatusOnly () =
     test "Navigator getBattery resolves stable BatteryManager surface" (fun () ->
         resetBrowserTestReports()
@@ -1215,6 +1319,29 @@ let private testTimerCancellationIntervalAndHostWakeOnly () =
                 timerRootsAfterSchedule timerRootsAfterReport
     )
 
+let private testNearFutureTimerVisibleToHeadlessSettleOnly () =
+    test "DOM bridge exposes near-future timers for headless settle" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        setTimeout(function() {
+            __browserTestReport(1268, true, 'near-timer-fired');
+        }, 500);
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/near-future-timer-settle" html
+        let tab = TestHelpers.getActiveTab state
+        let initiallyDue = App.BrowserDomBridge.hasDueTimers()
+        let nextBefore = App.BrowserDomBridge.nextTimerDueInMs()
+        let nextVisible =
+            match nextBefore with
+            | Some ms -> ms > 0L && ms <= 1000L
+            | None -> false
+        let soonVisible = App.BrowserDomBridge.hasTimerDueWithin 1000
+        let reportPassed, reportText = waitForTestReport tab 1268 900
+        reportPassed && not initiallyDue && nextVisible && soonVisible,
+            sprintf "%s initiallyDue=%b next=%A soonVisible=%b"
+                reportText initiallyDue nextBefore soonVisible
+    )
+
 let private testTimerActiveListSkipsCanceledChurnOnly () =
     test "Live timers are not starved behind canceled timer-id churn" (fun () ->
         resetBrowserTestReports()
@@ -1460,6 +1587,83 @@ let private testLongTimerCallbackDrainsFollowupWithBudgetOnly () =
         testReport 1257
     )
 
+let private testSchedulerStyleTimerCallbackBudgetOnly () =
+    test "Scheduler-style timer callback drains hot job records within budget" (fun () ->
+        resetBrowserTestReports()
+        App.BrowserDomBridge.resetTimerCallbackTraceStats()
+        let prevHot = System.Environment.GetEnvironmentVariable("JS_BRIDGE_TIMER_CALLBACK_HOT_MS")
+        let mutable prevPerf: bool option = None
+        try
+            System.Environment.SetEnvironmentVariable("JS_BRIDGE_TIMER_CALLBACK_HOT_MS", "750")
+            let html = """<html><body><script>
+            var jobs = [];
+            var expected = 0;
+            var ran = 0;
+            var index = 0;
+            var chunks = 0;
+            for (var i = 0; i < 4096; i = i + 1) {
+                var removed = (i % 17) === 0;
+                if (!removed) expected = expected + 1;
+                jobs.push({
+                    removed: removed,
+                    callback: function() { ran = ran + 1; }
+                });
+            }
+            function pump() {
+                chunks = chunks + 1;
+                var deadline = performance.now() + 4;
+                var local = 0;
+                while (index < jobs.length && (local < 64 || performance.now() < deadline)) {
+                    var job = jobs[index];
+                    index = index + 1;
+                    if (!job.removed) Reflect.apply(job.callback, null, []);
+                    local = local + 1;
+                }
+                if (index < jobs.length) {
+                    setTimeout(pump, 0);
+                    return;
+                }
+                var ok = ran === expected && chunks > 0;
+                __browserTestReport(1269, ok, 'ran=' + ran + ';expected=' + expected + ';chunks=' + chunks);
+            }
+            setTimeout(pump, 0);
+            </script></body></html>"""
+            let state = TestHelpers.createTestBrowserWithUrl 320 180 "https://www.youtube.com/embed/timer-scheduler-budget" html
+            let tab = TestHelpers.getActiveTab state
+            let previousPerf = Js.Runtime.Builtins.builtinPerfCountersEnabled()
+            prevPerf <- Some previousPerf
+            Js.Runtime.Builtins.resetBuiltinPerfCounters()
+            Js.Runtime.Builtins.setBuiltinPerfCountersEnabled true
+            let perfStart = Js.Runtime.Builtins.readBuiltinPerfCounters()
+            let reportPassed, reportText = waitForTestReport tab 1269 240
+            let perfEnd = Js.Runtime.Builtins.readBuiltinPerfCounters()
+            Js.Runtime.Builtins.setBuiltinPerfCountersEnabled previousPerf
+            let stats = App.BrowserDomBridge.getTimerCallbackTraceStats()
+            let icSlow = perfEnd.IcSlowGet - perfStart.IcSlowGet
+            let reflectGets = perfEnd.GetReflect - perfStart.GetReflect
+            reportPassed
+                && stats.Enters > 0
+                && stats.Leaves = stats.Enters
+                && stats.ActiveId = 0
+                && stats.LongCallbacks = 0
+                && icSlow < 512L
+                && reflectGets < 512L,
+                sprintf "%s enters=%d leaves=%d active=%d lastElapsed=%d long=%d icSlow=%d reflectGets=%d"
+                    reportText
+                    stats.Enters
+                    stats.Leaves
+                    stats.ActiveId
+                    stats.LastElapsedMs
+                    stats.LongCallbacks
+                    icSlow
+                    reflectGets
+        finally
+            match prevPerf with
+            | Some enabled -> Js.Runtime.Builtins.setBuiltinPerfCountersEnabled enabled
+            | None -> ()
+            System.Environment.SetEnvironmentVariable("JS_BRIDGE_TIMER_CALLBACK_HOT_MS", prevHot)
+    )
+
 let private testParserPromiseCallbackAppendsDomOnly () =
     test "Parser Promise callback can append DOM" (fun () ->
         resetBrowserTestReports()
@@ -1676,6 +1880,17 @@ let private testModernDomCoreQuoteLangOnly () =
                 if (typeText.nodeType !== Node.TEXT_NODE || typeComment.nodeType !== Node.COMMENT_NODE || typeFragment.nodeType !== Node.DOCUMENT_FRAGMENT_NODE) throw new Error('created nodeType failed');
                 if (Object.prototype.hasOwnProperty.call(made, '__qlHostHandle')) throw new Error('host handle leaked');
                 if (Object.prototype.hasOwnProperty.call(document, '__qlDomNodeType')) throw new Error('node type leaked');
+                if (!('appendChild' in made) || !('setAttribute' in made) || !('id' in made) || !('childNodes' in made)) throw new Error('prototype DOM surface missing');
+                if (Object.prototype.hasOwnProperty.call(made, 'appendChild')) throw new Error('appendChild materialized on wrapper');
+                if (Object.prototype.hasOwnProperty.call(made, 'setAttribute')) throw new Error('setAttribute materialized on wrapper');
+                if (Object.prototype.hasOwnProperty.call(made, 'id')) throw new Error('id accessor materialized on wrapper');
+                if (Object.prototype.hasOwnProperty.call(made, 'childNodes')) throw new Error('childNodes accessor materialized on wrapper');
+                if (made.appendChild !== Node.prototype.appendChild) throw new Error('appendChild not inherited from Node.prototype');
+                if (made.setAttribute !== Element.prototype.setAttribute) throw new Error('setAttribute not inherited from Element.prototype');
+                var video = document.createElement('video');
+                if (Object.prototype.hasOwnProperty.call(video, 'play')) throw new Error('play materialized on wrapper');
+                if (!Object.prototype.hasOwnProperty.call(video, 'paused')) throw new Error('media state not materialized on wrapper');
+                if (typeof video.play !== 'function' || video.play !== Element.prototype.play) throw new Error('media method not inherited from prototype');
             """
         finally
             System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", prevStrict)
@@ -2273,6 +2488,74 @@ try {
             finally
                 System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", prevStrict)))
 
+let private testTreeWalkerDomSurfaceOnly () =
+    test "DOM TreeWalker supports WebComponents traversal patterns" (fun () ->
+        withFullQuoteLangDom (fun () ->
+            resetBrowserTestReports()
+            let html = """<html><body><script>
+try {
+  var root = document.createElement('div');
+  var firstText = document.createTextNode('A');
+  var span = document.createElement('span');
+  span.appendChild(document.createTextNode('B'));
+  root.appendChild(firstText);
+  root.appendChild(span);
+  document.body.appendChild(root);
+
+  var all = document.createTreeWalker(root, NodeFilter.SHOW_ALL, null, false);
+  all.currentNode = root;
+  var first = all.firstChild();
+  var next = all.nextSibling();
+  var parentResult = all.parentNode();
+
+  var text = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null, false);
+  var text1 = text.nextNode();
+  var text2 = text.nextNode();
+  var text3 = text.nextNode();
+
+  var elements = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, null, false);
+  elements.currentNode = root;
+  var element1 = elements.firstChild();
+  var element2 = elements.nextSibling();
+
+  var documentWalker = document.createTreeWalker(document, NodeFilter.SHOW_ALL, null, false);
+  documentWalker.currentNode = document;
+  var documentFirst = documentWalker.firstChild();
+
+  var inert = document.implementation.createHTMLDocument('inert');
+  var inertDiv = inert.createElement('div');
+  inertDiv.innerHTML = '<span id="inert-span">I</span>';
+  inert.body.appendChild(inertDiv);
+  var inertWalker = inert.createTreeWalker(inertDiv, NodeFilter.SHOW_TEXT, null, false);
+  var inertText = inertWalker.nextNode();
+  var inertSpan = inert.querySelector('#inert-span');
+
+  var out = [
+    String(NodeFilter.SHOW_ALL),
+    typeof document.createTreeWalker,
+    typeof document.implementation.createHTMLDocument,
+    String(first && first.nodeType) + ':' + String(first && first.nodeValue),
+    String(next && next.nodeType) + ':' + String(next && next.tagName),
+    String(parentResult === root),
+    String(text1 && text1.nodeValue) + ':' + String(text2 && text2.nodeValue) + ':' + String(text3),
+    String(element1 && element1.tagName) + ':' + String(element2),
+    String(documentFirst && documentFirst.nodeType),
+    String(all.currentNode === root),
+    String(inert.nodeType) + ':' + String(inert.documentElement && inert.documentElement.nodeName) + ':' + String(inert.body && inert.body.nodeName),
+    String(inertSpan && inertSpan.textContent) + ':' + String(inertText && inertText.nodeValue),
+    typeof CharacterData + ':' + typeof CharacterData.prototype + ':' + typeof CDATASection + ':' + typeof CDATASection.prototype + ':' + typeof ProcessingInstruction + ':' + typeof ProcessingInstruction.prototype,
+    typeof Window + ':' + typeof Window.prototype + ':' + String(window instanceof Window) + ':' + typeof Window.prototype.addEventListener
+  ].join('|');
+  var expected = '-1|function|function|3:A|1:SPAN|true|A:B:null|SPAN:null|1|true|9:HTML:BODY|I:I|function:object:function:object:function:object|function:object:true:function';
+  __browserTestReport(2311, out === expected, 'expected ' + expected + ', got ' + out);
+} catch (e) {
+  __browserTestReport(2311, false, 'error=' + (e && e.name) + ':' + (e && e.message));
+}
+</script></body></html>"""
+            let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/tree-walker" html
+            let tab = TestHelpers.getActiveTab state
+            waitForTestReport tab 2311 80))
+
 let private testParserScriptVarPersistsAcrossScriptsOnly () =
     test "Parser script var persists across scripts" (fun () ->
         let html = """<html><body><div id="player"></div>
@@ -2499,7 +2782,7 @@ let private testMediaElementBootstrapSurfaceOnly () =
         out.push(root.dataset.version);
         out.push(root.getAttribute('data-version'));
         out.push(typeof video.getBoundingClientRect);
-        container.appendChild(video);
+        container.insertBefore(video, null);
         root.appendChild(container);
         player.appendChild(root);
         var value = out.join('|');
@@ -2721,6 +3004,56 @@ let private testMediaSourceYoutubeCapabilityMatrixOnly () =
         waitForTestReport tab 1246 80
     )
 
+let private testMediaCapabilitiesTimerMicrotaskOnly () =
+    test "MediaCapabilities decodingInfo resolves from timer callback before next timer" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        (function() {
+          var log = [];
+          try {
+            var oldDecodingInfo = navigator.mediaCapabilities.decodingInfo;
+            navigator.mediaCapabilities.decodingInfo = function(config) {
+              log.push('wrapper');
+              var promise = oldDecodingInfo.apply(this, arguments);
+              return promise.then(function(info) {
+                log.push('wrapped:' + String(info.supported));
+                return info;
+              });
+            };
+            setTimeout(function() {
+              log.push('timer');
+              navigator.mediaCapabilities.decodingInfo({
+                type: 'media-source',
+                video: {
+                  contentType: 'video/mp4; codecs="av01.0.12M.08"',
+                  width: 3840,
+                  height: 2160,
+                  bitrate: 8000000,
+                  framerate: 60
+                }
+              }).then(function(info) {
+                log.push('then:' + String(info.supported) + ':' + String(info.smooth) + ':' + String(info.powerEfficient));
+              }, function(err) {
+                log.push('reject:' + (err && err.name) + ':' + (err && err.message));
+              });
+              log.push('after-call');
+              setTimeout(function() {
+                log.push('next-timer');
+                var actual = log.join('|');
+                var expected = 'timer|wrapper|after-call|wrapped:true|then:true:true:true|next-timer';
+                __browserTestReport(1270, actual === expected, 'expected ' + expected + ', got ' + actual);
+              }, 0);
+            }, 0);
+          } catch (e) {
+            __browserTestReport(1270, false, 'error=' + (e && e.name) + ':' + (e && e.message) + ' log=' + log.join('|'));
+          }
+        })();
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/media-capabilities-timer" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1270 80
+    )
+
 let private testMediaSourceSourceBufferOnly () =
     test "MediaSource SourceBuffer event surface works" (fun () ->
         resetBrowserTestReports()
@@ -2866,6 +3199,44 @@ let private testMediaSourceBlobVideoAttachOnly () =
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html
         let tab = TestHelpers.getActiveTab state
         waitForTestReport tab 1217 40
+    )
+
+let private testDomExceptionSurfaceOnly () =
+    test "DOMException global exposes browser-compatible constructor shape" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        (function() {
+          try {
+            var abort = new DOMException('request cancelled', 'AbortError');
+            var fallback = new DOMException();
+            var thrown = '';
+            try { throw abort; } catch (e) { thrown = e.name + ':' + e.message + ':' + String(e instanceof DOMException); }
+            var text = abort.toString();
+            var value = [
+              typeof DOMException,
+              String(Object.getPrototypeOf(abort) === DOMException.prototype),
+              abort.name,
+              abort.message,
+              String(abort.code),
+              fallback.name,
+              fallback.message,
+              String(fallback.code),
+              String(DOMException.ABORT_ERR),
+              String(DOMException.DATA_CLONE_ERR),
+              String(DOMException.prototype.ABORT_ERR),
+              thrown,
+              String(text.indexOf('AbortError') >= 0 && text.indexOf('request cancelled') >= 0)
+            ].join('|');
+            var expected = 'function|true|AbortError|request cancelled|20|Error||0|20|25|20|AbortError:request cancelled:true|true';
+            __browserTestReport(1218, value === expected, 'expected ' + expected + ', got ' + value);
+          } catch (e) {
+            __browserTestReport(1218, false, 'error:' + (e && e.name) + ':' + (e && e.message));
+          }
+        })();
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/dom-exception" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1218 40
     )
 
 let private redGreenGifBytesLiteral =
@@ -8149,7 +8520,9 @@ let runAll () =
     testTimerCallbackAppendsDomOnly()
     testMicrotaskCheckpointOrderingOnly()
     testTimerCancellationIntervalAndHostWakeOnly()
+    testNearFutureTimerVisibleToHeadlessSettleOnly()
     testLongTimerCallbackDrainsFollowupWithBudgetOnly()
+    testSchedulerStyleTimerCallbackBudgetOnly()
     testTimerAndMicrotaskGlobalSurfaceOnly()
     testDomInternalSlotsAreHiddenOnly()
 
@@ -8265,6 +8638,7 @@ let runDomBridgeScriptSmokeOnly () =
     testMicrotaskCheckpointOrderingOnly()
     testTimerCancellationIntervalAndHostWakeOnly()
     testLongTimerCallbackDrainsFollowupWithBudgetOnly()
+    testSchedulerStyleTimerCallbackBudgetOnly()
     testTimerAndMicrotaskGlobalSurfaceOnly()
     testMediaElementBootstrapSurfaceOnly()
     testBaselineCallErrorsSurfaceOnly()
@@ -8303,6 +8677,7 @@ let runModernDomPlatformOnly () =
     printfn "Browser DOM QuoteLang Platform Test"
     printfn "==================================="
     testQuoteLangDomFullBrowserPlatformOnly()
+    testTreeWalkerDomSurfaceOnly()
     results |> List.forall (fun r -> r.Passed)
 
 let runCreatedElementDomSurfaceOnly () =
@@ -8337,6 +8712,7 @@ let runTimerCallbackDomOnly () =
         testTimerCallbackReceiversOnly()
         testTimerTypeErrorDiagnosticsOnly()
         testLongTimerCallbackDrainsFollowupWithBudgetOnly()
+        testSchedulerStyleTimerCallbackBudgetOnly()
         results |> List.forall (fun r -> r.Passed))
 
 let runLiveEventListenerGcOnly () =
@@ -8411,6 +8787,7 @@ let runYoutubeCallbackSurfaceBatteryOnly () =
         testTimerCallbackTraceEdgeOnly()
         testLifecycleZeroDelayTimerBudgetOnly()
         testLongTimerCallbackDrainsFollowupWithBudgetOnly()
+        testSchedulerStyleTimerCallbackBudgetOnly()
         testParserPromiseCallbackAppendsDomOnly()
         testParserMicrotaskBeforeNextScriptOnly()
         testPromiseExecutorArrowThisDeferredOnly()
@@ -8473,6 +8850,8 @@ let runCallbackSurfaceOnly (name: string) =
         | "mse-youtube-capabilities" -> testMediaSourceYoutubeCapabilityMatrixOnly()
         | "mse-control-surface" -> testMediaSourceControlSurfaceOnly()
         | "mse-blob-video" -> testMediaSourceBlobVideoAttachOnly()
+        | "dom-exception" -> testDomExceptionSurfaceOnly()
+        | "media-capabilities-timer" -> testMediaCapabilitiesTimerMicrotaskOnly()
         | "mse-media-bridge" -> testMediaSourceMediaBridgeOnly()
         | "mse-byte-forms" -> testMediaSourceBridgeByteFormsOnly()
         | "mse-append-before-attach" -> testMediaSourceAppendBeforeAttachDecodeOnly()
@@ -8483,9 +8862,11 @@ let runCallbackSurfaceOnly (name: string) =
         | "mse-lifecycle-detach" -> testMediaSourceLifecycleDetachOnly()
         | "mse-youtube-like-bridge" -> testMediaSourceYoutubeLikeBridgeLifecycleOnly()
         | "mse-media-bridge-regression" ->
+            testDomExceptionSurfaceOnly()
             testMediaSourceSourceBufferOnly()
             testMediaElementAutoplayBridgeSurfaceOnly()
             testMediaSourceYoutubeCapabilityMatrixOnly()
+            testMediaCapabilitiesTimerMicrotaskOnly()
             testMediaSourceControlSurfaceOnly()
             testMediaSourceBlobVideoAttachOnly()
             testMediaSourceMediaBridgeOnly()
@@ -8518,11 +8899,13 @@ let runCallbackSurfaceOnly (name: string) =
         | "timer-microtask-ready-fetch" -> testTimerCallbackMicrotaskYieldsToReadyFetchSurfaceOnly()
         | "timer-yield-fetch-before-retry" -> testTimerYieldReadyFetchPromiseBeforeRetrySurfaceOnly()
         | "network-retry-interleave" -> testNetworkCompletionBeforeRetryTimerSurfaceOnly()
+        | "near-future-timer-settle" -> testNearFutureTimerVisibleToHeadlessSettleOnly()
         | "network-headers" ->
             testNetworkBrowserHeadersOnly()
             testDocumentReferrerEnvOnly()
         | "timer-callback-trace" -> testTimerCallbackTraceEdgeOnly()
         | "timer-long-followup" -> testLongTimerCallbackDrainsFollowupWithBudgetOnly()
+        | "timer-scheduler-budget" -> testSchedulerStyleTimerCallbackBudgetOnly()
         | "visual" -> testYoutubeCallbackVisualBatteryOnly()
         | "async-order" -> testYoutubeAsyncOrderingBatteryOnly()
         | "async-function-body" -> testAsyncFunctionBodyAndAwaitSurfaceOnly()
@@ -8836,6 +9219,7 @@ let runBrowserGlobalDomSurfaceOnly () =
     printfn "Browser DOM Global Surface Test"
     printfn "==============================="
     testBrowserGlobalDomSurfaceOnly()
+    testRangeSelectionSurfaceOnly()
     testNavigatorBatteryStatusOnly()
     testNetworkBrowserHeadersOnly()
     testCacheStorageSurfaceOnly()
@@ -8875,11 +9259,13 @@ let runDomBridgeSurfaceOnly () =
     testNetworkBrowserHeadersOnly()
     testTimerCallbackAppendsDomOnly()
     testLongTimerCallbackDrainsFollowupWithBudgetOnly()
+    testSchedulerStyleTimerCallbackBudgetOnly()
     testParserPromiseCallbackAppendsDomOnly()
     testParserMicrotaskBeforeNextScriptOnly()
     testParserScriptVarPersistsAcrossScriptsOnly()
     testParserTypeofMissingGlobalContinuesOnly()
     testHeadCurrentScriptHiddenSlotOnly()
+    testRangeSelectionSurfaceOnly()
     testMediaElementBootstrapSurfaceOnly()
     testMediaElementAutoplayBridgeSurfaceOnly()
     testMediaSourceYoutubeCapabilityMatrixOnly()

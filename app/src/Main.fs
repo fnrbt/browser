@@ -15,6 +15,10 @@ let main argv =
         if App.Sim.JsRuntimeTests.runSnapshotRelocationOnly() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--await-osr-lazy-test" then
         if App.Sim.JsRuntimeTests.runAwaitOsrLazyOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--await-osr-scaffold-test" then
+        if App.Sim.JsRuntimeTests.runAwaitOsrScaffoldOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--strict-eventloop-jsruntime-test" then
+        if App.Sim.JsRuntimeTests.runStrictEventLoopOnly() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--hidden-shape-test" then
         let result = Js.Program.runHiddenShapeSelfTestForTesting()
         printfn "%s" result
