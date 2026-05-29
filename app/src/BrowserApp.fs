@@ -2739,6 +2739,28 @@ let run (argv: string array) =
         let state = createBrowserState width height
         state.Callbacks <- makeChromeCallbacks state
 
+        // Profiling hooks for YouTube/page-JS perf work. JS_PERFMAP=1 emits a
+        // perf symbol map for the memfd JIT region (builtins + B4 page code);
+        // JS_BUILTIN_COUNTERS=1 records property/call builtin counts + hot names.
+        // Both dump at process exit so they cover the whole navigation.
+        if System.Environment.GetEnvironmentVariable("JS_PERFMAP") = "1" then
+            Js.Runtime.BuiltinRegistry.extraPerfMapSymbols <- Js.Compile.Compile.perfMapSymbols
+            Js.Compile.BaselineV4.recordCodeBlockForPerfMap <- Some Js.Compile.Compile.recordExternalCodeBlock
+            System.AppDomain.CurrentDomain.ProcessExit.Add(fun _ ->
+                try Js.Runtime.BuiltinRegistry.dumpPerfMap() with _ -> ())
+        if System.Environment.GetEnvironmentVariable("JS_BUILTIN_COUNTERS") = "1" then
+            Js.Runtime.Builtins.resetBuiltinPerfCounters()
+            Js.Runtime.Builtins.setBuiltinPerfCountersEnabled true
+            System.AppDomain.CurrentDomain.ProcessExit.Add(fun _ ->
+                try
+                    let c = Js.Runtime.Builtins.readBuiltinPerfCounters()
+                    let dec b = if b = 0L then "<none>" else try Js.Program.valueBitsToStringPublic b with _ -> sprintf "0x%X" b
+                    eprintfn "[browse builtin-counters] icSlowGet=%d objGetByName=%d objSetProp=%d getLength=%d hotNames=[%s=%d %s=%d %s=%d %s=%d]"
+                        c.IcSlowGet c.ObjGetByName c.ObjSetProp c.GetLength
+                        (dec c.HotName0Bits) c.HotName0Count (dec c.HotName1Bits) c.HotName1Count
+                        (dec c.HotName2Bits) c.HotName2Count (dec c.HotName3Bits) c.HotName3Count
+                with _ -> ())
+
         let controlMode = argv |> Array.exists (fun a -> a = "--control")
         let window = App.Sim.SimWindow.SimWindow(width, height)
         try Platform.VideoDecode.init (fun () ->

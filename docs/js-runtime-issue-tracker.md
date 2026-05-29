@@ -30,6 +30,8 @@ Updated: 2026-05-29
 
 ## Snapshot/startup/perf
 
+- [x] Baseline-V4 named-read IC now follows tag-7 forwarding headers (2026-05-29): arrays grown via `push` relocate and leave a forwarding header, so every named read (esp. `.length`) on them used to bail to the `obj_get_by_name` slow builtin. Measured grown-array `.length` 38,619ms→~325ms (~117x) for 5M reads; deltablue (octane) 361.9→235.0 ms/iter (35% faster); JS runtime suite 300/300. Only activates on tag-7, so non-forwarded reads are byte-identical. Profiling tooling added: `JS_PERFMAP=1` (perf symbol map for memfd JIT code), `JS_BUILTIN_COUNTERS=1` (builtin call counts + hot property names).
+- [ ] Next B4 OO targets (measured, deltablue): `fn_apply` shared indirect call dispatch ~7%; `loose_eq` ~5%; array method reads (push/pop) inherently route through `obj_get_by_name`.
 - [x] Full JS runtime suite revalidated with hot relocated snapshot on 2026-05-29: `296/296`.
 - [x] Full JS runtime suite revalidated after compact await-resume ABI and direct array fill changes on 2026-05-29: `296/296`.
 - [x] Full JS runtime suite revalidated after pending-only await continuation install on 2026-05-29: `300/300`.

@@ -5036,6 +5036,21 @@ let applyInlineScripts
                     (runtimeShapeTransitionCount())
                     totalMs
             logTiming "done"
+            // Mid-run profiling dump: the browse process is usually killed by an
+            // outer timeout during the post-navigation wait, so the exit-time
+            // dump never fires. Emit here, after all page scripts have compiled
+            // and executed (allCodeBlocks fully populated), so perf can symbolize.
+            if System.Environment.GetEnvironmentVariable("JS_PERFMAP") = "1" then
+                try Js.Runtime.BuiltinRegistry.dumpPerfMap() with _ -> ()
+            if System.Environment.GetEnvironmentVariable("JS_BUILTIN_COUNTERS") = "1" then
+                try
+                    let c = Js.Runtime.Builtins.readBuiltinPerfCounters()
+                    let dec b = if b = 0L then "<none>" else try Js.Program.valueBitsToStringPublic b with _ -> sprintf "0x%X" b
+                    eprintfn "[yt builtin-counters] icSlowGet=%d objGetByName=%d objSetProp=%d getLength=%d hot=[%s=%d %s=%d %s=%d %s=%d]"
+                        c.IcSlowGet c.ObjGetByName c.ObjSetProp c.GetLength
+                        (dec c.HotName0Bits) c.HotName0Count (dec c.HotName1Bits) c.HotName1Count
+                        (dec c.HotName2Bits) c.HotName2Count (dec c.HotName3Bits) c.HotName3Count
+                with _ -> ()
             Some { Region = region; Handles = handles; Context = pageContext }
         with ex ->
             clearDomBridgeHandlers ()
