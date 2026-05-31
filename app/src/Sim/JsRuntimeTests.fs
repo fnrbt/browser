@@ -2567,6 +2567,10 @@ let runAll () =
         "var out = ''; for (var mi = 0; mi < 3; mi = mi + 1) { out = out + (mi ? ',' : '') + mi; } out"
         "0,1,2"
 
+    testStrictBaselineV4 "strict v4 postfix decrement returns previous value"
+        "var out=[]; var w=10,c=0; for(; w--; ) c++; out.push(c+'|'+w); w=1; c=0; for(; w--; ) c++; out.push(c+'|'+w); w=0; c=0; for(; w--; ) c++; out.push(c+'|'+w); out.join(',')"
+        "10|-1,1|-1,0|-1"
+
     printfn ""
     printfn "--- Array.unshift heap safety ---"
 
@@ -3662,6 +3666,52 @@ let runAll () =
         "var chunk=''; for(var j=0;j<1024;j=j+1) chunk+='b'; var s='start:'; for(var i=0;i<128;i=i+1) s+=chunk; s+=':end'; [s.length, s.slice(0,6), s.slice(s.length-4), s.charCodeAt(70000)].join(':')"
         "131082:start:::end:98"
 
+    // --- Tiered shape + per-object dynamic map (runtime/non-interned keys) ---
+    // NOTE (v1 enumeration order): keys enumerate shape-props-first, then dynamic-map
+    // keys (hash order within the map) — NOT fully interleaved spec insertion order.
+    // True interleaved insertion order needs a unified ordered backing store across
+    // both tiers; it is a documented follow-up. These tests therefore assert membership
+    // + values order-independently (the v1 guarantee), not exact key order.
+    testStrictBaselineV4 "strict v4 dynamic map shape+map enumerate membership and values"
+        "var o={}; o.a=1; o['x'+1]=2; o.b=3; o['y'+1]=4; Object.keys(o).sort().join(',')+'|'+o.x1+'|'+o.y1+'|'+o.a+'|'+o.b"
+        "a,b,x1,y1|2|4|1|3"
+
+    testStrictBaselineV4 "strict v4 dynamic map many runtime keys roundtrip"
+        "var m={}; for(var i=0;i<500;i++) m['k'+i]=i; var s=0; for(var i=0;i<500;i++) s+=m['k'+i]; s+'|'+Object.keys(m).length"
+        "124750|500"
+
+    testStrictBaselineV4 "strict v4 dynamic map overwrite delete hasOwn in"
+        "var m={}; var k='a'+'b'; m[k]=1; m[k]=2; var r1=m[k]; delete m[k]; var r2=m[k]; m['c'+1]=9; r1+'|'+r2+'|'+m.hasOwnProperty('c1')+'|'+('c1' in m)+'|'+('zz' in m)"
+        "2|undefined|true|true|false"
+
+    testStrictBaselineV4 "strict v4 dynamic map JSON.stringify includes map keys"
+        "var m={}; m.a=1; m['b'+1]=2; JSON.stringify(m)"
+        "{\"a\":1,\"b1\":2}"
+
+    testStrictBaselineV4 "strict v4 dynamic map for-in iterates map keys"
+        "var m={}; m['p'+1]=1; m['p'+2]=2; var ks=[]; for(var k in m) ks.push(k); ks.sort(); var s=''; for(var i=0;i<ks.length;i++) s+=ks[i]+'='+m[ks[i]]+';'; s"
+        "p1=1;p2=2;"
+
+    testStrictBaselineV4 "strict v4 dynamic map mixed named-shape and computed-map props"
+        "var m={}; m.foo=1; m['bar'+1]=2; m.baz=3; m.foo+'|'+m.bar1+'|'+m.baz+'|'+Object.keys(m).sort().join(',')"
+        "1|2|3|bar1,baz,foo"
+
+    testStrictBaselineV4 "strict v4 large array past 64k element read write length"
+        "var a=[]; for(var i=0;i<70000;i++) a.push(i*2); a.length+'|'+a[0]+'|'+a[69999]+'|'+a[40000]+'|'+a[12345]"
+        "70000|0|139998|80000|24690"
+
+    testStrictBaselineV4 "strict v4 large array past 64k holds object elements across gc"
+        "var a=[]; for(var i=0;i<70000;i++) a.push({v:i}); (a[0].v+a[1].v+a[69999].v)+'|'+a.length"
+        "70000|70000"
+
+    testStrictBaselineV4 "strict v4 new Array past 64k has correct length and element access"
+        "var a=new Array(70000); a[0]=5; a[69999]=7; a[35000]=9; a.length+'|'+a[0]+'|'+a[69999]+'|'+a[35000]"
+        "70000|5|7|9"
+
+    testStrictBaselineV4 "strict v4 large array past 64k named expandos use per-object map"
+        "var a=[]; for(var i=0;i<70000;i++) a.push(i); a.foo='hi'; a.bar=42; a.length+'|'+a.foo+'|'+a.bar+'|'+a[69999]"
+        "70000|hi|42|69999"
+
     testStrictBaselineV4PerfMaxGet "strict v4 string method IC caches primitive prototype"
         "(function(){var sum=0; function hot(v){return v.startsWith('data-') ? 1 : 0;} for(var i=0;i<200;i=i+1){sum=sum+hot('data-x')+hot('prop:x');} return sum;})()"
         "200"
@@ -3849,6 +3899,43 @@ let runAll () =
         "var m = /(\\d+)-(\\d+)/.exec('2024-01'); var re = /a/g; var one = re.exec('ba'); var afterOne = re.lastIndex; var two = re.exec('ba'); m[2] + ':' + /a/i.test('A') + ':' + /a/i.source + ':' + /a/i.flags + ':' + /a/i.toString() + ':' + one[0] + ':' + afterOne + ':' + (two === null) + ':' + re.lastIndex"
         "01:true:a:i:/a/i:a:2:true:0"
 
+    // --- Regex behavior oracle (lock current semantics before any engine rewrite) ---
+    testStrictBaselineV4 "strict v4 regex test anchors alternation"
+        "String(/abc/.test('xabcy'))+'|'+String(/^abc$/.test('abc'))+'|'+String(/^abc$/.test('abcd'))+'|'+String(/a|b|c/.test('zzc'))"
+        "true|true|false|true"
+
+    testStrictBaselineV4 "strict v4 regex replace global and callback"
+        "'a1b2c3'.replace(/\\d/g,'#')+'|'+'The cat'.replace(/(\\w)(\\w*)/g,function(m,a,b){return a.toUpperCase()+b;})"
+        "a#b#c#|The Cat"
+
+    testStrictBaselineV4 "strict v4 regex split and match-global"
+        "'a,b,,c'.split(/,/).join('|')+'|'+'a1b2'.match(/\\d/g).join('')"
+        "a|b||c|12"
+
+    testStrictBaselineV4 "strict v4 regex exec groups and char classes"
+        "/(\\d+)-(\\d+)/.exec('x12-34y').slice(0,3).join(',')+'|'+/[a-z]+/.exec('123abc456')[0]+'|'+/a{2,3}/.exec('aaaa')[0]+'|'+'foobar'.match(/o+/)[0]"
+        "12-34,12,34|abc|aaa|oo"
+
+    testStrictBaselineV4 "strict v4 regex backreference and word boundary"
+        "String(/(ab)\\1/.test('abab'))+'|'+String(/\\bcat\\b/.test('the cat sat'))+'|'+String(/\\bcat\\b/.test('category'))"
+        "true|true|false"
+
+    testStrictBaselineV4 "strict v4 regex lookahead survives alternation shifts"
+        "String(/^a(?!b)z|^c/.test('az'))+'|'+String(/^a(?!b)z|^c/.test('abz'))+'|'+String(/^a(?!b)z|^c/.test('c'))"
+        "true|false|true"
+
+    testStrictBaselineV4 "strict v4 regex youtube host label bound"
+        "String(/^([A-Za-z0-9-]{1,63}\\.)*googlevideo\\.com\\//.test('rr1---sn-bvvbaxivnuxqjvm-a5nl.googlevideo.com/'))+'|'+String(/^([A-Za-z0-9-]{1,63}\\.)*googlevideo\\.com\\//.test('googlevideo.com/'))"
+        "true|true"
+
+    testStrictBaselineV4 "strict v4 regex closure URL parser handles long media query"
+        "var Kb=RegExp('^(?:([^:/?#.]+):)?(?://(?:([^\\\\/?#]*)@)?([^\\\\/?#]*?)(?::([0-9]+))?(?=[\\\\/?#]|$))?([^?#]+)?(?:\\\\?([^#]*))?(?:#([\\\\s\\\\S]*))?$'); var q=''; for(var i=0;i<1200;i++) q+='x'; var u='https://rr1---sn-bvvbaxivnuxqjvm-a5nl.googlevideo.com/videoplayback?x='+q; var m=u.match(Kb); String(!!m)+':' +(m&&m[3])+':' +(m&&m[5])+':' +(m&&m[6].length)"
+        "true:rr1---sn-bvvbaxivnuxqjvm-a5nl.googlevideo.com:/videoplayback:1202"
+
+    testStrictBaselineV4 "strict v4 regex lastIndex advances under global flag"
+        "var r=/a/g; r.test('aaa'); var i1=r.lastIndex; r.test('aaa'); var i2=r.lastIndex; i1+','+i2"
+        "1,2"
+
     testStrictBaselineV4 "strict v4 RegExp expando props use native side table"
         "var proto = Object.create(RegExp.prototype); proto.protoValue = 13; var r = /a/g; r.xregexp = { source: r.source }; r['computed'] = 7; r.__proto__ = proto; r.lastIndex = 1; var m = r.exec('ba'); r.source = 'shadow'; var lit = /b/i; lit['xregexp'] = { source: lit.source }; lit['__proto__'] = proto; Object.prototype.toString.call(r) + ':' + r.source + ':' + r.flags + ':' + r.xregexp.source + ':' + r.computed + ':' + r.protoValue + ':' + (r instanceof RegExp) + ':' + m[0] + ':' + m.index + ':' + r.lastIndex + ':' + Object.prototype.toString.call(lit) + ':' + lit.source + ':' + lit.flags + ':' + lit.xregexp.source + ':' + lit.protoValue"
         "[object RegExp]:a:g:a:7:13:true:a:undefined:2:[object RegExp]:b:i:b:13"
@@ -3892,6 +3979,10 @@ let runAll () =
     testStrictBaselineV4 "strict v4 Date object stays jit-owned"
         "typeof Date + ':' + (Date.now() > 0) + ':' + (new Date(0).getUTCFullYear()) + ':' + (new Date(Date.UTC(2020,0,2,3,4,5,6)).toISOString()) + ':' + Date.parse('1970-01-02T00:00:00.000Z')"
         "function:true:1970:2020-01-02T03:04:05.006Z:86400000"
+
+    testStrictBaselineV4 "strict v4 Date parses timezone offsets"
+        "var a=['1970-01-01T06:30:04.000+06:30','1970-01-01T02:31:03.000+02:30','1969-12-31T23:00:05.000-01:00','1970-01-01T08:00:08.000+08:00']; a.map(function(s){ return Date.parse(s)/1000 + ':' + (new Date(s).getTime()/1000) + ':' + ((new Date(s)-new Date(0))/1000); }).join('|')"
+        "4:4:4|63:63:63|5:5:5|8:8:8"
 
     testStrictBaselineV4 "strict v4 Error stack is nonempty"
         "var e = Error('boom'); var t = new TypeError('bad'); [typeof e.stack, e.stack.indexOf('Error: boom') === 0, t.stack.indexOf('TypeError: bad') === 0, Error().stack.indexOf('Error') === 0].join(':')"

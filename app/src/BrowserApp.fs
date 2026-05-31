@@ -2778,6 +2778,10 @@ let run (argv: string array) =
                 | Some sw -> eprintfn "[browse-timing] renderFrame.%s=%dms" stage sw.ElapsedMilliseconds
                 | None -> ()
             let tab = getActiveTab state
+            if Platform.VideoDecode.hasPlayingSession() then
+                tab.ContentDirty <- true
+            if tab.ContentDirty then
+                updateContent state width height
             let scrollY = tab.ContentScrollY.Peek()
             let zoom = state.ZoomLevel
             let fb = window.RenderSingle(fun w h ->
@@ -2862,6 +2866,8 @@ let run (argv: string array) =
                     with _ -> ()
                 | None -> ()
                 syncDevTools state
+                if Platform.VideoDecode.hasPlayingSession() then
+                    tab.ContentDirty <- true
                 if tab.ContentDirty then updateContent state width height
                 if asyncChanged then
                     BrowserDomBridge.flushAndCollectConsole() |> ignore
@@ -2930,6 +2936,8 @@ let run (argv: string array) =
                                 tab.ContentDirty <- true
                         with _ -> ()
                     | None -> ()
+                    if Platform.VideoDecode.hasPlayingSession() then
+                        tab.ContentDirty <- true
                     if tab.ContentDirty then updateContent state width height
                     asyncChanged || domMutated || bridgeProcessed
                 let sw = System.Diagnostics.Stopwatch.StartNew()
@@ -3109,22 +3117,13 @@ let run (argv: string array) =
 
     let state = createBrowserState width height
 
-    // Determine initial URL and content
+    // Determine initial URL. Headful startup shows the window first, then lets
+    // the window loop run the expensive navigation work.
     let initialUrl =
         if argv.Length > 0 then argv.[0] else ""
 
-    if initialUrl <> "" then
-        try
-            let tab = getActiveTab state
-            tab.History <- NavigationHistory.push initialUrl tab.History
-            loadUrlIntoState state initialUrl
-        with ex ->
-            eprintfn "Failed to load initial URL: %s - %s" initialUrl ex.Message
-            let fallback = "<html><body><h1>Failed to load</h1><p>" + ex.Message + "</p></body></html>"
-            loadContent state "" fallback
-    else
-        let defaultHtml = "<html><body><h1>Hello, Browser!</h1><p>Welcome to the web browser.</p></body></html>"
-        loadContent state "" defaultHtml
+    let defaultHtml = "<html><body><h1>Hello, Browser!</h1><p>Welcome to the web browser.</p></body></html>"
+    loadContent state "" defaultHtml
 
     // Create window
     let window = createWindow "Browser" width height
@@ -3210,6 +3209,28 @@ let run (argv: string array) =
     if Platform.VideoDecode.hasPlayingSession() then
         (getActiveTab state).ContentDirty <- true
 
+    let mutable pendingNavigate : string option =
+        if initialUrl <> "" then Some initialUrl else None
+    let mutable deferInitialNavigate = initialUrl <> ""
+
+    let runPendingNavigate () =
+        if deferInitialNavigate then
+            deferInitialNavigate <- false
+            window.RequestRedraw()
+        else
+            match pendingNavigate with
+            | Some nextUrl ->
+                pendingNavigate <- None
+                try
+                    navigate state nextUrl
+                with ex ->
+                    eprintfn "Failed to load URL: %s - %s" nextUrl ex.Message
+                    let fallback = "<html><body><h1>Failed to load</h1><p>" + ex.Message + "</p></body></html>"
+                    loadContent state "" fallback
+                (getActiveTab state).ContentDirty <- true
+                window.RequestRedraw()
+            | None -> ()
+
     // Control server for programmatic automation
     let controlServer = new App.ControlServer.ControlServer()
     controlServer.ScreenshotProvider <- Some (fun viewportOnly ->
@@ -3235,7 +3256,9 @@ let run (argv: string array) =
         with ex ->
             eprintfn "[screenshot] EXCEPTION: %s" (ex.ToString())
             raise ex)
-    controlServer.NavigateHandler <- Some (navigate state)
+    controlServer.NavigateHandler <- Some (fun nextUrl ->
+        pendingNavigate <- Some nextUrl
+        window.RequestRedraw())
     controlServer.GetUrlHandler <- Some (fun () -> (getActiveTab state).History.Current)
     controlServer.GetHtmlHandler <- Some (fun () -> (getActiveTab state).CurrentHtml)
     controlServer.GetCssHandler <- Some (fun () -> (getActiveTab state).CurrentCss)
@@ -3281,7 +3304,9 @@ let run (argv: string array) =
             while controlPumpRunning do
                 if controlServer.HasPendingCommands
                    || BrowserDomBridge.hasPendingWebSocketEvents()
-                   || BrowserDomBridge.hasPendingFetches() then
+                   || BrowserDomBridge.hasPendingFetches()
+                   || BrowserDomBridge.hasDueTimers()
+                   || BrowserDomBridge.hasTimerDueWithin 16 then
                     try window.RequestRedraw() with _ -> ()
                 Threading.Thread.Sleep(5))
         thread.IsBackground <- true
@@ -3297,6 +3322,7 @@ let run (argv: string array) =
             state.Width <- w
             state.Height <- h
             controlServer.ProcessCommands()
+            runPendingNavigate()
             // Sweep async completions into ring, run __tick() to dispatch
             let mutable asyncChanged = false
             if BrowserDomBridge.sweepAsyncToRing() then
@@ -3304,8 +3330,7 @@ let run (argv: string array) =
             let shouldTickJs = asyncChanged || BrowserDomBridge.hasPendingWork()
             if shouldTickJs then
                 BrowserDomBridge.runTick()
-                if asyncChanged then
-                    BrowserDomBridge.flushAndCollectConsole() |> ignore
+                BrowserDomBridge.flushAndCollectConsole() |> ignore
                 let tab = getActiveTab state
                 if BrowserDomBridge.consumeDomMutationDirty() then
                     tab.ContentDirty <- true

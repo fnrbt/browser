@@ -182,6 +182,19 @@ let getViewport (inPath: string) (respPath: string) =
         failwithf "GetViewport failed: %s" (Text.Encoding.UTF8.GetString(payload))
     printfn "%s" (Text.Encoding.UTF8.GetString(payload))
 
+let click (inPath: string) (respPath: string) (x: string) (y: string) =
+    let payload = Text.Encoding.UTF8.GetBytes(sprintf "%s,%s" x y)
+    let (_cmdId, status, payload) = sendAndReceive inPath respPath 12 payload
+    if status <> 0 then
+        failwithf "Click failed: %s" (Text.Encoding.UTF8.GetString(payload))
+    printfn "Click handled: %s" (Text.Encoding.UTF8.GetString(payload))
+
+let key (inPath: string) (respPath: string) (value: string) =
+    let (_cmdId, status, payload) = sendAndReceive inPath respPath 13 (Text.Encoding.UTF8.GetBytes(value))
+    if status <> 0 then
+        failwithf "Key failed: %s" (Text.Encoding.UTF8.GetString(payload))
+    printfn "Key handled: %s" (Text.Encoding.UTF8.GetString(payload))
+
 // =============================================================================
 // CLI
 // =============================================================================
@@ -229,6 +242,10 @@ match filteredArgs with
     getScroll inPath respPath
 | "viewport" :: _ ->
     getViewport inPath respPath
+| "click" :: x :: y :: _ ->
+    click inPath respPath x y
+| "key" :: value :: _ ->
+    key inPath respPath value
 | _ ->
     eprintfn "Usage:"
     eprintfn "  dotnet fsi tools/browser-ctl.fsx screenshot /tmp/shot.png [--viewport] [--pid PID]"
@@ -242,4 +259,6 @@ match filteredArgs with
     eprintfn "  dotnet fsi tools/browser-ctl.fsx scroll <offset> [--pid PID]"
     eprintfn "  dotnet fsi tools/browser-ctl.fsx get-scroll [--pid PID]"
     eprintfn "  dotnet fsi tools/browser-ctl.fsx viewport [--pid PID]"
+    eprintfn "  dotnet fsi tools/browser-ctl.fsx click <x> <y> [--pid PID]"
+    eprintfn "  dotnet fsi tools/browser-ctl.fsx key <value> [--pid PID]"
     exit 1

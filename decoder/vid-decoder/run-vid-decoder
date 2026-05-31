@@ -2,4 +2,7 @@
 set -eu
 
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-exec "$DIR/libs/ld-musl-x86_64.so.1" --library-path "$DIR/libs" "$DIR/vid-decoder" "$@"
+if [ -x "$DIR/libs/ld-musl-x86_64.so.1" ]; then
+  exec "$DIR/libs/ld-musl-x86_64.so.1" --library-path "$DIR/libs" "$DIR/vid-decoder" "$@"
+fi
+exec "$DIR/vid-decoder" "$@"

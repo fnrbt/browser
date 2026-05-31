@@ -183,6 +183,15 @@ fn openSource(fmt_ctx_ptr: *?*c.AVFormatContext, path: ?[*:0]const u8, is_stream
 
     if (c.avformat_find_stream_info(fmt_ctx_ptr.*.?, null) < 0)
         return error.StreamInfo;
+
+    if (is_stream) {
+        const fc = fmt_ctx_ptr.*.?;
+        _ = c.av_seek_frame(fc, -1, 0, c.AVSEEK_FLAG_BYTE);
+        if (fc.*.pb != null) {
+            _ = c.avio_seek(fc.*.pb, 0, 0);
+        }
+        _ = c.avformat_flush(fc);
+    }
 }
 
 fn openCodec() !void {

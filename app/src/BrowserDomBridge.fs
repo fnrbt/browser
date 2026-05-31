@@ -2565,6 +2565,7 @@ let private dispatchLifecycleEventPrimitive (targetKind: int) (eventCode: int) (
 
 let mutable private videoBuiltinsRegistered = false
 let mutable private videoSessionByHandle = System.Collections.Generic.Dictionary<int, int>()
+let mutable private directSourceByHandle = System.Collections.Generic.Dictionary<int, int * Platform.VideoDecode.DataBuffer>()
 let mutable private nextVideoSessionId = 0
 let mutable private mseBuffers = System.Collections.Generic.Dictionary<int, Platform.VideoDecode.DataBuffer>()
 let mutable private mseSessionById = System.Collections.Generic.Dictionary<int, int>()
@@ -2622,6 +2623,7 @@ let private traceMedia (message: string) =
 
 let private resetVideoState () =
     videoSessionByHandle.Clear()
+    directSourceByHandle.Clear()
     nextVideoSessionId <- 0
     mseBuffers.Clear()
     mseSessionById.Clear()
@@ -2639,6 +2641,17 @@ let private mediaNodeIdForHandle (nodeHandle: int) =
         | Some node -> node.id
         | None -> nodeHandle
     | None -> nodeHandle
+
+let private mediaTagForHandle (nodeHandle: int) =
+    match currentHandleTable with
+    | Some handles ->
+        match handles.TryGetNode nodeHandle with
+        | Some node ->
+            match node.kind with
+            | Browser.MutableDom.ElementNode(tag, _, _, _) -> Some tag
+            | _ -> None
+        | None -> None
+    | None -> None
 
 let private triggerMseOpenIfNeeded (mseId: int) (sessionId: int) =
     if mseOpenStarted.Add(mseId) then
@@ -2724,6 +2737,67 @@ let private mediaMseEndFromPrimitive (mseId: int) : int =
     | _ ->
         traceMedia (sprintf "mse-end miss mse=%d" mseId)
         0
+
+let private mediaDirectSrcShouldSkip (url: string) =
+    System.String.IsNullOrWhiteSpace(url)
+    || url.StartsWith("blob:", System.StringComparison.OrdinalIgnoreCase)
+    || url.StartsWith("javascript:", System.StringComparison.OrdinalIgnoreCase)
+    || url.StartsWith("about:", System.StringComparison.OrdinalIgnoreCase)
+
+let private mediaLoadSrcFromPrimitive (nodeHandle: int) (urlChainId: int) : int =
+    let url = takeUtf8ChainString urlChainId
+    if nodeHandle <= 0 || mediaDirectSrcShouldSkip url then
+        traceMedia (sprintf "direct-src skip node=%d url=%s" nodeHandle (if url.Length > 160 then url.Substring(0, 160) else url))
+        0
+    elif
+        match mediaTagForHandle nodeHandle with
+        | Some tag -> not (tag.Equals("video", StringComparison.OrdinalIgnoreCase))
+        | None -> false
+    then
+        let tag = mediaTagForHandle nodeHandle |> Option.defaultValue "unknown"
+        traceMedia (sprintf "direct-src skip-non-video handle=%d tag=%s url=%s" nodeHandle tag (if url.Length > 160 then url.Substring(0, 160) else url))
+        0
+    else
+        try
+            match directSourceByHandle.TryGetValue(nodeHandle) with
+            | true, (oldSessionId, _) ->
+                Platform.VideoDecode.closeSession oldSessionId
+                directSourceByHandle.Remove(nodeHandle) |> ignore
+            | false, _ -> ()
+
+            let nodeId = mediaNodeIdForHandle nodeHandle
+            let sessionId = nextVideoSession()
+            let dataBuf = Platform.VideoDecode.createDataBuffer (128 * 1024 * 1024)
+            directSourceByHandle.[nodeHandle] <- (sessionId, dataBuf)
+            videoSessionByHandle.[nodeHandle] <- sessionId
+            Platform.VideoDecode.openVideoDeferred sessionId nodeId dataBuf
+            traceMedia (sprintf "direct-src attach handle=%d node=%d session=%d url=%s" nodeHandle nodeId sessionId (if url.Length > 220 then url.Substring(0, 220) else url))
+
+            System.Threading.Tasks.Task.Run(fun () ->
+                try
+                    traceMedia (sprintf "direct-src fetch session=%d" sessionId)
+                    let status, segments, contentType = Browser.HttpFetch.fetchByteSegmentsWithOptions url "GET" [] None
+                    if status < 200 || status >= 300 then
+                        Platform.VideoDecode.errorDataBuffer dataBuf
+                        traceMedia (sprintf "direct-src status session=%d status=%d" sessionId status)
+                    else
+                        let mutable total = 0L
+                        for segment in segments do
+                            if not (isNull segment.Array) && segment.Count > 0 then
+                                Platform.VideoDecode.writeDataBuffer dataBuf segment.Array segment.Offset segment.Count
+                                total <- total + int64 segment.Count
+                        Platform.VideoDecode.finishDataBuffer dataBuf
+                        Platform.VideoDecode.triggerDeferredOpen sessionId
+                        traceMedia (sprintf "direct-src ready session=%d status=%d bytes=%d ct=%A" sessionId status total contentType)
+                with ex ->
+                    Platform.VideoDecode.errorDataBuffer dataBuf
+                    Platform.VideoDecode.triggerDeferredOpen sessionId
+                    traceMedia (sprintf "direct-src failed session=%d: %s" sessionId ex.Message)
+            ) |> ignore
+            1
+        with ex ->
+            traceMedia (sprintf "direct-src attach failed node=%d: %s" nodeHandle ex.Message)
+            0
 
 let private mediaPlayFromPrimitive (nodeHandle: int) : int =
     match videoSessionByHandle.TryGetValue(nodeHandle) with
@@ -4001,6 +4075,8 @@ let private registerModernDomPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) =
         (Js.Compile.Compile.DomBinaryDelegate(fun mseId chainId -> int64 (mediaMseAppendFromPrimitive (int mseId) (int chainId))))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_media_mse_end"
         (Js.Compile.Compile.DomUnaryDelegate(fun mseId -> int64 (mediaMseEndFromPrimitive (int mseId))))
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_media_load_src"
+        (Js.Compile.Compile.DomBinaryDelegate(fun node urlChainId -> int64 (mediaLoadSrcFromPrimitive (int node) (int urlChainId))))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_media_play"
         (Js.Compile.Compile.DomUnaryDelegate(fun node -> int64 (mediaPlayFromPrimitive (int node))))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_media_pause"
@@ -4573,13 +4649,14 @@ let applyInlineScripts
                             traceYtAppCreate
                             && (trimmedScript = "writeEmbed();"
                                 || script.Contains("window.ytInitialPlayerResponse =")
-                                || script.Contains("ytInitialPlayerResponse ="))
+                                || script.Contains("ytInitialPlayerResponse =")
+                                || script.Contains("bootstrapPlayerContainer")
+                                || script.Contains("bootstrapWebPlayerContextConfig")
+                                || script.Contains("bootstrapPlayerResponse"))
                         let script =
                             if shouldTraceYtAppCreate then
                                 (if forceYtMediaCapabilities then "window.__ytForceMediaCapabilities=true;\n" else "") + """
 (function(){
-  if (window.__traceYtAppCreateInstalled) return;
-  window.__traceYtAppCreateInstalled = true;
   function desc(v) {
     if (v === null) return "null";
     if (v === undefined) return "undefined";
@@ -4612,6 +4689,373 @@ let applyInlineScripts
       return "";
     }
   }
+  function short(v) {
+    try {
+      var s = String(v);
+      return s.length > 240 ? s.slice(0, 240) + "..." : s;
+    } catch (e) {
+      return "<throw:" + ((e && e.name) || typeof e) + ":" + ((e && e.message) || String(e)) + ">";
+    }
+  }
+  function longText(v, n) {
+    try {
+      var s = String(v);
+      return s.length > n ? s.slice(0, n) + "..." : s;
+    } catch (e) {
+      return "<throw:" + ((e && e.name) || typeof e) + ":" + ((e && e.message) || String(e)) + ">";
+    }
+  }
+  function valueDetail(v) {
+    var out = [];
+    try { out.push("value=" + desc(v)); } catch (_) {}
+    try { out.push("str=" + short(v)); } catch (_) {}
+    try { out.push("keys=" + keys(v)); } catch (_) {}
+    try { out.push("ownToString=" + String(!!v && Object.prototype.hasOwnProperty.call(v, "toString"))); } catch (_) {}
+    try {
+      var toStringFn = v && v.toString;
+      out.push("toString=" + desc(toStringFn));
+      if (typeof toStringFn === "function") out.push("toStringCall=" + short(toStringFn.call(v)));
+    } catch (e) { out.push("toStringErr=" + ((e && e.name) || typeof e) + ":" + ((e && e.message) || String(e))); }
+    try {
+      var valueOfFn = v && v.valueOf;
+      out.push("valueOf=" + desc(valueOfFn));
+      if (typeof valueOfFn === "function") {
+        var valueOfResult = valueOfFn.call(v);
+        out.push("valueOfCall=" + desc(valueOfResult) + ":" + short(valueOfResult));
+      }
+    } catch (e) { out.push("valueOfErr=" + ((e && e.name) || typeof e) + ":" + ((e && e.message) || String(e))); }
+    try {
+      var sym = window.Symbol && Symbol.toPrimitive;
+      var symFn = sym && v && v[sym];
+      out.push("symToPrim=" + desc(symFn));
+      if (typeof symFn === "function") out.push("symToPrimCall=" + short(symFn.call(v, "string")));
+    } catch (e) { out.push("symToPrimErr=" + ((e && e.name) || typeof e) + ":" + ((e && e.message) || String(e))); }
+    try {
+      var p = v && Object.getPrototypeOf(v);
+      out.push("proto=" + desc(p));
+      out.push("protoKeys=" + keys(p));
+    } catch (_) {}
+    var names = ["A", "privateDoNotAccessOrElseTrustedResourceUrlWrappedValue", "privateDoNotAccessOrElseSafeScriptWrappedValue", "privateDoNotAccessOrElseSafeHtmlWrappedValue"];
+    for (var i = 0; i < names.length; i++) {
+      try {
+        var pv = v && v[names[i]];
+        out.push(names[i] + "=" + desc(pv) + ":" + short(pv));
+      } catch (e) {
+        out.push(names[i] + "=<throw:" + ((e && e.name) || typeof e) + ":" + ((e && e.message) || String(e)) + ">");
+      }
+    }
+    return out.join(";");
+  }
+  function wrapSrcTrace() {
+    try {
+      if (window.__ytSrcTraceWrapped) return;
+      var proto = window.Element && Element.prototype;
+      var d = proto && Object.getOwnPropertyDescriptor(proto, "src");
+      if (!d || typeof d.set !== "function") {
+        console.log("[yt-src-set] no descriptor " + desc(d));
+        return;
+      }
+      Object.defineProperty(proto, "src", {
+        get: d.get,
+        set: function(v) {
+          try {
+            var raw = longText(v, 1200);
+            var tag = "";
+            try { tag = this && this.tagName ? String(this.tagName).toLowerCase() : ""; } catch (_) {}
+            if (tag === "video" || tag === "audio" || tag === "source" || raw === "[object Object]" || raw.indexOf("cpn=") >= 0 || raw.indexOf("googlevideo") >= 0 || raw.indexOf("videoplayback") >= 0) {
+              var stack = "";
+              try { stack = longText((new Error("src-set")).stack, 900); } catch (_) {}
+              console.log("[yt-src-set] el=" + desc(this) + " raw=" + raw + " " + valueDetail(v) + " stack=" + stack);
+            }
+          } catch (e) {
+            console.log("[yt-src-set] detailErr=" + err(e));
+          }
+          return d.set.call(this, v);
+        },
+        enumerable: d.enumerable,
+        configurable: true
+      });
+      window.__ytSrcTraceWrapped = 1;
+      console.log("[yt-src-set] installed");
+    } catch (e) {
+      console.log("[yt-src-set] installErr=" + err(e));
+    }
+  }
+  function mediaState(el) {
+    var out = [];
+    try { out.push("el=" + desc(el)); } catch (_) {}
+    try { out.push("src=" + longText(el && el.src, 900)); } catch (_) {}
+    try { out.push("currentSrc=" + longText(el && el.currentSrc, 900)); } catch (_) {}
+    try { out.push("paused=" + String(el && el.paused)); } catch (_) {}
+    try { out.push("readyState=" + String(el && el.readyState)); } catch (_) {}
+    try { out.push("networkState=" + String(el && el.networkState)); } catch (_) {}
+    try { out.push("children=" + String(el && el.children && el.children.length)); } catch (_) {}
+    return out.join(" ");
+  }
+  function bufferDetail(data) {
+    var out = [];
+    try { out.push("data=" + desc(data)); } catch (_) {}
+    try { out.push("byteLength=" + String(data && data.byteLength)); } catch (_) {}
+    try { out.push("length=" + String(data && data.length)); } catch (_) {}
+    try { out.push("byteOffset=" + String(data && data.byteOffset)); } catch (_) {}
+    try { out.push("buffer=" + desc(data && data.buffer)); } catch (_) {}
+    try { out.push("hostChain=" + String(data && data.__arrayBufferHostChainId)); } catch (_) {}
+    try { out.push("bufferHostChain=" + String(data && data.buffer && data.buffer.__arrayBufferHostChainId)); } catch (_) {}
+    return out.join(" ");
+  }
+  function wrapMediaFlowTrace() {
+    try {
+      if (window.MediaSource && typeof MediaSource === "function" && typeof Proxy === "function" && typeof Reflect === "object" && !window.__ytMediaSourceCtorWrapped) {
+        var OriginalMediaSource = MediaSource;
+        window.__ytMediaSourceCtorWrapped = 1;
+        window.MediaSource = new Proxy(OriginalMediaSource, {
+          construct: function(target, args, newTarget) {
+            console.log("[yt-media-flow] new MediaSource args=" + String(args && args.length));
+            var result = Reflect.construct(target, args, newTarget);
+            try { console.log("[yt-media-flow] new MediaSource result=" + desc(result) + " readyState=" + String(result && result.readyState) + " keys=" + keys(result)); } catch (_) {}
+            return result;
+          }
+        });
+      }
+    } catch (e) {
+      console.log("[yt-media-flow] MediaSource ctor wrap failed " + err(e));
+    }
+    try {
+      var urlObj = window.URL;
+      if (urlObj && typeof urlObj.createObjectURL === "function" && !urlObj.__ytTraceCreateObjectURL) {
+        var oldCreateObjectURL = urlObj.createObjectURL;
+        urlObj.__ytTraceCreateObjectURL = true;
+        urlObj.createObjectURL = function(obj) {
+          console.log("[yt-media-flow] createObjectURL arg=" + desc(obj) + " readyState=" + short(obj && obj.readyState) + " keys=" + keys(obj));
+          var result = oldCreateObjectURL.apply(this, arguments);
+          console.log("[yt-media-flow] createObjectURL result=" + short(result));
+          return result;
+        };
+      }
+    } catch (e) {
+      console.log("[yt-media-flow] createObjectURL wrap failed " + err(e));
+    }
+    try {
+      var msProto = window.MediaSource && MediaSource.prototype;
+      if (msProto && typeof msProto.addSourceBuffer === "function" && !msProto.__ytTraceAddSourceBuffer) {
+        var oldAddSourceBuffer = msProto.addSourceBuffer;
+        msProto.__ytTraceAddSourceBuffer = true;
+        msProto.addSourceBuffer = function(mime) {
+          console.log("[yt-media-flow] addSourceBuffer mime=" + short(mime) + " ms=" + desc(this) + " readyState=" + short(this && this.readyState));
+          var result = oldAddSourceBuffer.apply(this, arguments);
+          console.log("[yt-media-flow] addSourceBuffer result=" + desc(result) + " updating=" + short(result && result.updating) + " buffers=" + short(this && this.sourceBuffers && this.sourceBuffers.length));
+          return result;
+        };
+      }
+    } catch (e) {
+      console.log("[yt-media-flow] addSourceBuffer wrap failed " + err(e));
+    }
+    try {
+      var sbProto = window.SourceBuffer && SourceBuffer.prototype;
+      if (sbProto && typeof sbProto.appendBuffer === "function" && !sbProto.__ytTraceAppendBuffer) {
+        var oldAppendBuffer = sbProto.appendBuffer;
+        sbProto.__ytTraceAppendBuffer = true;
+        sbProto.appendBuffer = function(data) {
+          console.log("[yt-media-flow] appendBuffer this=" + desc(this) + " " + bufferDetail(data));
+          var result = oldAppendBuffer.apply(this, arguments);
+          console.log("[yt-media-flow] appendBuffer return updating=" + short(this && this.updating));
+          return result;
+        };
+      }
+    } catch (e) {
+      console.log("[yt-media-flow] appendBuffer wrap failed " + err(e));
+    }
+    try {
+      var mediaProto = window.HTMLMediaElement && HTMLMediaElement.prototype;
+      if (mediaProto && typeof mediaProto.play === "function" && !mediaProto.__ytTracePlay) {
+        var oldPlay = mediaProto.play;
+        mediaProto.__ytTracePlay = true;
+        mediaProto.play = function() {
+          console.log("[yt-media-flow] play before " + mediaState(this));
+          var result = oldPlay.apply(this, arguments);
+          console.log("[yt-media-flow] play after " + mediaState(this) + " result=" + desc(result));
+          return result;
+        };
+      }
+      if (mediaProto && typeof mediaProto.pause === "function" && !mediaProto.__ytTracePause) {
+        var oldPause = mediaProto.pause;
+        mediaProto.__ytTracePause = true;
+        mediaProto.pause = function() {
+          console.log("[yt-media-flow] pause before " + mediaState(this));
+          var result = oldPause.apply(this, arguments);
+          console.log("[yt-media-flow] pause after " + mediaState(this) + " result=" + desc(result));
+          return result;
+        };
+      }
+      if (mediaProto && typeof mediaProto.load === "function" && !mediaProto.__ytTraceLoad) {
+        var oldLoad = mediaProto.load;
+        mediaProto.__ytTraceLoad = true;
+        mediaProto.load = function() {
+          console.log("[yt-media-flow] load before " + mediaState(this));
+          var result = oldLoad.apply(this, arguments);
+          console.log("[yt-media-flow] load after " + mediaState(this) + " result=" + desc(result));
+          return result;
+        };
+      }
+    } catch (e) {
+      console.log("[yt-media-flow] media element wrap failed " + err(e));
+    }
+  }
+  function wrapFdTrace() {
+    try {
+      var player = window._yt_player;
+      var Fd = player && player.fd;
+      if (typeof Fd !== "function" || Fd.__ytTraceFdWrapped) return;
+      var nextId = 1;
+      function fdRelevantText(s) {
+        try {
+          s = String(s);
+          return s.indexOf("googlevideo") >= 0 ||
+            s.indexOf("videoplayback") >= 0 ||
+            s.indexOf("signatureCipher") >= 0 ||
+            s.indexOf("cpn=") >= 0 ||
+            s.indexOf("://?") >= 0 ||
+            s.indexOf("//?") === 0;
+        } catch (_) {
+          return false;
+        }
+      }
+      function fdRelevant(obj, result) {
+        try {
+          return !!(obj && obj.__ytTraceFdId) ||
+            fdRelevantText(result) ||
+            fdRelevantText(obj && obj.X) ||
+            fdRelevantText(obj && obj.url) ||
+            fdRelevantText(obj && obj.path) ||
+            fdRelevantText(obj && obj.C);
+        } catch (_) {
+          return false;
+        }
+      }
+      function fdFields(obj) {
+        var out = [];
+        try { out.push("id=" + String(obj && obj.__ytTraceFdId)); } catch (_) {}
+        try { out.push("rawX=" + longText(obj && obj.X, 500)); } catch (_) {}
+        try { out.push("scheme=" + longText(obj && obj.scheme, 120)); } catch (_) {}
+        try { out.push("C=" + longText(obj && obj.C, 300)); } catch (_) {}
+        try { out.push("path=" + longText(obj && obj.path, 300)); } catch (_) {}
+        try { out.push("url=" + longText(obj && obj.url, 500)); } catch (_) {}
+        try { out.push("G=" + String(obj && obj.G)); } catch (_) {}
+        try { out.push("Akeys=" + keys(obj && obj.A)); } catch (_) {}
+        try {
+          var a = obj && obj.A;
+          if (a) {
+            var picks = ["url", "sp", "s", "sig", "n", "alr", "cpn", "expire", "ei", "id", "itag", "mime"];
+            for (var i = 0; i < picks.length; i++) {
+              if (Object.prototype.hasOwnProperty.call(a, picks[i])) out.push(picks[i] + "=" + longText(a[picks[i]], 260));
+            }
+          }
+        } catch (_) {}
+        return out.join(" ");
+      }
+      var WrappedFd = new Proxy(Fd, {
+        construct: function(target, args, newTarget) {
+          var raw = args && args.length ? args[0] : undefined;
+          var trace = fdRelevantText(raw);
+          var result = Reflect.construct(target, args, newTarget);
+          if (trace) {
+            try { result.__ytTraceFdId = nextId++; } catch (_) {}
+            console.log("[yt-fd] construct raw=" + longText(raw, 900) + " trust=" + String(args && args[1]) + " " + fdFields(result));
+          }
+          return result;
+        }
+      });
+      try { Object.setPrototypeOf(WrappedFd, Fd); } catch (_) {}
+      try { WrappedFd.prototype = Fd.prototype; } catch (_) {}
+      WrappedFd.__ytTraceFdWrapped = true;
+      player.fd = WrappedFd;
+      var proto = Fd.prototype;
+      if (proto && !proto.__ytTraceFdProtoWrapped) {
+        proto.__ytTraceFdProtoWrapped = true;
+        var oldSet = proto.set;
+        if (typeof oldSet === "function") {
+          proto.set = function(name, value) {
+            var before = fdRelevant(this, "") || fdRelevantText(name) || fdRelevantText(value);
+            var result = oldSet.apply(this, arguments);
+            if (before || fdRelevant(this, "")) console.log("[yt-fd] set name=" + short(name) + " value=" + longText(value, 500) + " " + fdFields(this));
+            return result;
+          };
+        }
+        var oldGet = proto.get;
+        if (typeof oldGet === "function") {
+          proto.get = function(name) {
+            var result = oldGet.apply(this, arguments);
+            if (fdRelevant(this, result) || fdRelevantText(name)) console.log("[yt-fd] get name=" + short(name) + " result=" + longText(result, 500) + " " + fdFields(this));
+            return result;
+          };
+        }
+        var oldER = proto.ER;
+        if (typeof oldER === "function") {
+          proto.ER = function() {
+            try {
+              var rawBefore = this && this.X;
+              if (fdRelevantText(rawBefore)) {
+                var parser = player && player.KP;
+                var matcher = player && player.Vc;
+                console.log("[yt-fd] ER-before " + fdFields(this) + " KP=" + desc(parser) + " Vc=" + desc(matcher));
+                if (typeof matcher === "function") {
+                  var match = matcher(rawBefore);
+                  var parts = [];
+                  try {
+                    if (match) for (var mi = 0; mi < match.length; mi++) parts.push(String(mi) + ":" + longText(match[mi], 220));
+                  } catch (_) {}
+                  console.log("[yt-fd] Vc raw match=" + desc(match) + " parts=" + parts.join("|"));
+                }
+                try {
+                  var rawText = String(rawBefore);
+                  var odd = "";
+                  for (var oi = 0; oi < rawText.length; oi++) {
+                    var cc = rawText.charCodeAt(oi);
+                    if (cc < 32 || cc > 126) {
+                      odd = String(oi) + ":" + String(cc);
+                      break;
+                    }
+                  }
+                  var localRe = RegExp("^(?:([^:/?#.]+):)?(?://(?:([^\\/?#]*)@)?([^\\/?#]*?)(?::([0-9]+))?(?=[\\/?#]|$))?([^?#]+)?(?:\\?([^#]*))?(?:#([\\s\\S]*))?$");
+                  var localMatch = rawText.match(localRe);
+                  var localParts = [];
+                  if (localMatch) for (var li = 0; li < localMatch.length; li++) localParts.push(String(li) + ":" + longText(localMatch[li], 180));
+                  console.log("[yt-fd] local raw len=" + String(rawText.length) + " odd=" + odd + " basic=" + String(/^https?:\/\//.test(rawText)) + " gv=" + String(/googlevideo\.com/.test(rawText)) + " vp=" + String(/\/videoplayback/.test(rawText)) + " match=" + desc(localMatch) + " parts=" + localParts.join("|"));
+                } catch (le) {
+                  console.log("[yt-fd] local raw testErr=" + err(le));
+                }
+                if (typeof parser === "function") {
+                  var parsed = parser(rawBefore);
+                  var q = "";
+                  try { q = parsed && parsed.G && typeof parsed.G.toString === "function" ? parsed.G.toString() : short(parsed && parsed.G); } catch (qe) { q = "<qerr:" + ((qe && qe.message) || qe) + ">"; }
+                  console.log("[yt-fd] KP raw parsed=" + desc(parsed) + " J=" + longText(parsed && parsed.J, 220) + " A=" + longText(parsed && parsed.A, 300) + " C=" + longText(parsed && parsed.C, 120) + " X=" + longText(parsed && parsed.X, 300) + " G=" + longText(q, 700) + " j=" + longText(parsed && parsed.j, 220));
+                }
+              }
+            } catch (pe) {
+              console.log("[yt-fd] ER-before parseErr=" + err(pe));
+            }
+            var result = oldER.apply(this, arguments);
+            if (fdRelevant(this, result)) console.log("[yt-fd] ER result=" + longText(result, 1200) + " " + fdFields(this));
+            return result;
+          };
+        }
+        var oldClone = proto.clone;
+        if (typeof oldClone === "function") {
+          proto.clone = function() {
+            var result = oldClone.apply(this, arguments);
+            if (fdRelevant(this, "") || fdRelevant(result, "")) {
+              try { result.__ytTraceFdId = nextId++; } catch (_) {}
+              console.log("[yt-fd] clone from=" + fdFields(this) + " to=" + fdFields(result));
+            }
+            return result;
+          };
+        }
+      }
+      console.log("[yt-fd] installed");
+    } catch (e) {
+      console.log("[yt-fd] installErr=" + err(e));
+    }
+  }
   function errorDetail(v) {
     try {
       var detail = v && v.uK ? v.uK : v;
@@ -4640,7 +5084,8 @@ let applyInlineScripts
       console.log("[yt-app-create] missing " + path + " value=" + desc(fn));
       return;
     }
-    obj[key] = function() {
+    if (fn.__ytTraceAppCreateWrapped) return;
+    var wrapped = function() {
       var args = [];
       for (var i = 0; i < arguments.length; i++) args.push(desc(arguments[i]));
       console.log("[yt-app-create] call " + path + " this=" + desc(this) + " args=" + args.join(","));
@@ -4666,6 +5111,8 @@ let applyInlineScripts
         throw e;
       }
     };
+    wrapped.__ytTraceAppCreateWrapped = true;
+    obj[key] = wrapped;
   }
   function wrapCtor(path) {
     if (typeof Proxy !== "function" || typeof Reflect !== "object" || typeof Reflect.construct !== "function") return;
@@ -4814,6 +5261,8 @@ let applyInlineScripts
     }
   }
   wrapCapabilityProbes();
+  wrapMediaFlowTrace();
+  wrapFdTrace();
   wrapCtor("_yt_player.A9");
   wrapCtor("_yt_player.sp");
   wrapErrorMethod("_yt_player.sT", "Vk");
@@ -4823,6 +5272,7 @@ let applyInlineScripts
   wrapCtor("_yt_player.GY");
   wrapMethod("_yt_player.GY", "Iq");
   wrapErrorReporter("_yt_player.y");
+  wrapSrcTrace();
   wrap("yt.player.Application.create");
   wrap("yt.player.Application.createAlternate");
   wrap("writeEmbed");

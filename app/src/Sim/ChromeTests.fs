@@ -506,8 +506,8 @@ let private testDynamicScriptDomOnly () =
         let html = """<html><body><div id="target"></div>
         <script>var s=document.createElement('script'); s.text='document.getElementById("target").setAttribute("data-inline-script","ran");'; document.body.appendChild(s);</script>
         <script>var dynInline=document.getElementById('target').getAttribute('data-inline-script');</script>
-        <script>var dynStep='start'; try { dynStep='create'; window.__dynScript=document.createElement('script'); window.__dynLoadHit='no'; window.__dynScript.addEventListener('load',function(ev){window.__dynLoadHit=ev.type+':'+String(window.__dynScript.readyState);}); dynStep='src'; window.__dynScript.src='__EXTERNAL_URL__'; dynStep='append'; document.head.appendChild(window.__dynScript); dynStep='read'; window.__dynImmediate=window.__dynLoadHit+'|'+String(window.__dynScript.readyState)+'|'+String(document.getElementById('target').getAttribute('data-external-script')); } catch (e) { __browserTestReport(2300, false, 'step=' + dynStep + ' error=' + (e && e.name) + ':' + (e && e.message)); }</script>
-        <script>try { var dynExternal=window.__dynLoadHit+'|'+window.__dynScript.readyState+'|'+document.getElementById('target').getAttribute('data-external-script'); var value=dynInline+'|'+window.__dynImmediate+'|'+dynExternal; var expected='ran|no|loading|null|load:complete|complete|ran-external'; __browserTestReport(2300, value===expected, 'expected '+expected+', got '+value); } catch (e) { __browserTestReport(2300, false, 'report error=' + (e && e.name) + ':' + (e && e.message)); }</script>
+        <script>var dynStep='start'; try { dynStep='create'; window.__dynScript=document.createElement('script'); window.__dynLoadHit='no'; window.__dynScript.addEventListener('load',function(ev){window.__dynLoadHit=ev.type+':'+String(window.__dynScript.readyState);}); dynStep='src'; window.__dynScript.src={ toString:function(){ return '__EXTERNAL_URL__'; } }; dynStep='append'; document.head.appendChild(window.__dynScript); dynStep='read'; window.__dynImmediate=window.__dynLoadHit+'|'+String(window.__dynScript.readyState)+'|'+String(window.__dynScript.getAttribute('src'))+'|'+String(document.getElementById('target').getAttribute('data-external-script')); } catch (e) { __browserTestReport(2300, false, 'step=' + dynStep + ' error=' + (e && e.name) + ':' + (e && e.message)); }</script>
+        <script>try { var dynExternal=window.__dynLoadHit+'|'+window.__dynScript.readyState+'|'+window.__dynScript.getAttribute('src')+'|'+document.getElementById('target').getAttribute('data-external-script'); var value=dynInline+'|'+window.__dynImmediate+'|'+dynExternal; var expected='ran|no|loading|__EXTERNAL_URL__|null|load:complete|complete|__EXTERNAL_URL__|ran-external'; __browserTestReport(2300, value===expected, 'expected '+expected+', got '+value); } catch (e) { __browserTestReport(2300, false, 'report error=' + (e && e.name) + ':' + (e && e.message)); }</script>
         </body></html>""".Replace("__EXTERNAL_URL__", externalUrl)
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/page" html
         let tab = TestHelpers.getActiveTab state
@@ -818,9 +818,17 @@ let private testBrowserGlobalDomSurfaceOnly () =
           String(navigator.deviceMemory > 0),
           String(navigator.maxTouchPoints)
         ].join('|');
-        window.__surface=String(typeof setTimeout)+'|'+String(typeof clearTimeout)+'|'+String(typeof window.setTimeout)+'|'+String(typeof window.clearTimeout)+'|'+String(typeof window.dispatchEvent)+'|'+String(document.readyState)+'|'+String(document.scripts.length)+'|'+String(document.getElementsByTagName('script').length)+'|'+String(!!document.documentElement)+'|'+String(!!document.head)+'|'+String(!!document.body)+'|'+winHit+'|'+navSurface;
+        var protoSurface=[
+          String(Object.getPrototypeOf(window)===Window.prototype),
+          String(Object.getPrototypeOf(Window.prototype)===EventTarget.prototype),
+          String(window instanceof Window),
+          String(window instanceof EventTarget)
+        ];
+        Object.defineProperty(EventTarget.prototype,'__test_native_addEventListener',Object.getOwnPropertyDescriptor(EventTarget.prototype,'addEventListener'));
+        protoSurface.push(typeof window.__test_native_addEventListener);
+        window.__surface=String(typeof setTimeout)+'|'+String(typeof clearTimeout)+'|'+String(typeof window.setTimeout)+'|'+String(typeof window.clearTimeout)+'|'+String(typeof window.dispatchEvent)+'|'+String(document.readyState)+'|'+String(document.scripts.length)+'|'+String(document.getElementsByTagName('script').length)+'|'+String(!!document.documentElement)+'|'+String(!!document.head)+'|'+String(!!document.body)+'|'+winHit+'|'+navSurface+'|'+protoSurface.join('|');
         var value = window.__surfaceCurrent + '|' + window.__surface;
-        var expected = 's1|function|function|function|function|function|loading|3|3|true|true|true|yt-global-probe:true|true|true|true|Linux x86_64|Google Inc.|en-US|en-US,en|true|true|false|true|true|0';
+        var expected = 's1|function|function|function|function|function|loading|3|3|true|true|true|yt-global-probe:true|true|true|true|Linux x86_64|Google Inc.|en-US|en-US,en|true|true|false|true|true|0|true|true|true|true|function';
         __browserTestReport(1223, value === expected, 'expected ' + expected + ', got ' + value);
         </script>
         </body></html>"""
@@ -1887,10 +1895,22 @@ let private testModernDomCoreQuoteLangOnly () =
                 if (Object.prototype.hasOwnProperty.call(made, 'childNodes')) throw new Error('childNodes accessor materialized on wrapper');
                 if (made.appendChild !== Node.prototype.appendChild) throw new Error('appendChild not inherited from Node.prototype');
                 if (made.setAttribute !== Element.prototype.setAttribute) throw new Error('setAttribute not inherited from Element.prototype');
+                if (made.setAttributeNS !== Element.prototype.setAttributeNS) throw new Error('setAttributeNS not inherited from Element.prototype');
                 var video = document.createElement('video');
                 if (Object.prototype.hasOwnProperty.call(video, 'play')) throw new Error('play materialized on wrapper');
                 if (!Object.prototype.hasOwnProperty.call(video, 'paused')) throw new Error('media state not materialized on wrapper');
                 if (typeof video.play !== 'function' || video.play !== Element.prototype.play) throw new Error('media method not inherited from prototype');
+                var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+                var use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+                if (!(svg instanceof SVGElement) || !(svg instanceof Element)) throw new Error('svg prototype chain failed');
+                if (String(svg.namespaceURI) !== 'http://www.w3.org/2000/svg') throw new Error('svg namespaceURI failed');
+                svg.appendChild(use);
+                use.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', '#shape');
+                if (use.getAttribute('href') !== '#shape') throw new Error('setAttributeNS local storage failed');
+                if (use.getAttributeNS('http://www.w3.org/1999/xlink', 'href') !== '#shape') throw new Error('getAttributeNS failed');
+                if (!use.hasAttributeNS('http://www.w3.org/1999/xlink', 'href')) throw new Error('hasAttributeNS failed');
+                use.removeAttributeNS('http://www.w3.org/1999/xlink', 'href');
+                if (use.getAttribute('href') !== null) throw new Error('removeAttributeNS failed');
             """
         finally
             System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", prevStrict)
@@ -3718,6 +3738,106 @@ let private testFetchArrayBufferMseBridgeOnly () =
                     decode.LastNodeId
                     redPixels
                     greenPixels
+        finally
+            Browser.RenderService.setVideoFramebuffers None
+    )
+
+let private testMediaElementDirectSrcDecodeOnly () =
+    test "HTMLMediaElement direct src decodes and paints video frame" (fun () ->
+        resetBrowserTestReports()
+        App.BrowserDomBridge.resetMediaBridgeTestStats()
+        VideoDecode.resetDebugStats()
+        use server = new App.Sim.SimTests.TestHttpServer()
+        let gifBytes =
+            redGreenGifBytesLiteral.Split(',')
+            |> Array.map (fun s -> byte (System.Int32.Parse(s.Trim())))
+        server.AddHandler("/direct.gif", fun ctx ->
+            ctx.Response.ContentType <- "image/gif"
+            ctx.Response.ContentLength64 <- int64 gifBytes.Length
+            ctx.Response.OutputStream.Write(gifBytes, 0, gifBytes.Length)
+            ctx.Response.Close())
+        server.Start()
+        try
+            VideoDecode.init ignore
+            Browser.RenderService.setVideoFramebuffers None
+            let mediaUrl = server.BaseUrl + "/direct.gif"
+            let html = ("""<html><head><style>
+            body { margin: 0; background: white; }
+            video { width: 240px; height: 240px; background: black; border: 8px solid black; image-rendering: pixelated; display: block; }
+            </style></head><body><video id="v" muted playsinline></video><script>
+            (function() {
+              var step = 'start';
+              try {
+                var v = document.getElementById('v');
+                var log = [];
+                v.addEventListener('play', function() { log.push('play:' + String(v.paused)); });
+                v.addEventListener('playing', function() { log.push('playing:' + String(v.readyState)); });
+                step = 'set-src';
+                v.src = '__MEDIA_URL__';
+                step = 'play';
+                var p = v.play();
+                if (p && typeof p.then === 'function') p.then(function() { log.push('play-resolved'); });
+                setTimeout(function() {
+                  var events = log.join(',');
+                  var ok = v.src === '__MEDIA_URL__' &&
+                    v.currentSrc === '__MEDIA_URL__' &&
+                    v.paused === false &&
+                    events.indexOf('play:false') >= 0 &&
+                    events.indexOf('playing:4') >= 0;
+                  __browserTestReport(1239, ok, events + '|src=' + v.src + '|currentSrc=' + v.currentSrc + '|paused=' + v.paused);
+                }, 0);
+              } catch (e) {
+                __browserTestReport(1239, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
+              }
+            })();
+            </script></body></html>""").Replace("__MEDIA_URL__", mediaUrl)
+            let state = TestHelpers.createTestBrowserWithUrl 320 320 "https://example.test/media-direct-src-decode" html
+            let tab = TestHelpers.getActiveTab state
+            let reportPassed, reportText = waitForTestReport tab 1239 180
+            let mutable coloredPixels = 0
+            for _ in 1 .. 30 do
+                Browser.RenderService.setVideoFramebuffers (Browser.VideoService.getFramebuffers())
+                tab.ContentDirty <- true
+                let fb = TestHelpers.renderContentToFb state
+                let redPixels = countColor fb 0 0 260 260 (Color.rgba 255uy 0uy 0uy 255uy) 35
+                let greenPixels = countColor fb 0 0 260 260 (Color.rgba 0uy 255uy 0uy 255uy) 35
+                coloredPixels <- max coloredPixels (max redPixels greenPixels)
+                if coloredPixels < 1000 then System.Threading.Thread.Sleep(25)
+            let bridge = App.BrowserDomBridge.getMediaBridgeTestStats()
+            let decode = VideoDecode.getDebugStats()
+            let bridgePassed =
+                bridge.Creates = 0
+                && bridge.Attaches = 0
+                && bridge.Appends = 0
+                && bridge.Ends = 0
+                && bridge.Plays = 1
+                && bridge.LastNodeHandle > 0
+            let decodePassed =
+                decode.OpenStreamAttempts >= 1
+                && decode.StreamMetadata >= 1
+                && decode.DecodeFrames >= 1
+                && decode.Errors = 0
+                && decode.LastWidth = 32
+                && decode.LastHeight = 32
+                && decode.LastNodeId > 0
+            let paintPassed = coloredPixels >= 1000
+            reportPassed && bridgePassed && decodePassed && paintPassed,
+                sprintf "%s bridge=create:%d attach:%d append:%d end:%d play:%d node:%d decode=open:%d metadata:%d frames:%d errors:%d size:%dx%d node:%d coloredPixels:%d"
+                    reportText
+                    bridge.Creates
+                    bridge.Attaches
+                    bridge.Appends
+                    bridge.Ends
+                    bridge.Plays
+                    bridge.LastNodeHandle
+                    decode.OpenStreamAttempts
+                    decode.StreamMetadata
+                    decode.DecodeFrames
+                    decode.Errors
+                    decode.LastWidth
+                    decode.LastHeight
+                    decode.LastNodeId
+                    coloredPixels
         finally
             Browser.RenderService.setVideoFramebuffers None
     )
@@ -8857,6 +8977,7 @@ let runCallbackSurfaceOnly (name: string) =
         | "mse-append-before-attach" -> testMediaSourceAppendBeforeAttachDecodeOnly()
         | "mse-decode-frame" -> testMediaSourceDecodeFrameOnly()
         | "fetch-arraybuffer-mse" -> testFetchArrayBufferMseBridgeOnly()
+        | "media-direct-src-decode" -> testMediaElementDirectSrcDecodeOnly()
         | "mse-play-before-attach" -> testMediaSourcePlayBeforeAttachDecodeOnly()
         | "mse-multi-video-isolation" -> testMediaSourceMultipleVideoIsolationOnly()
         | "mse-lifecycle-detach" -> testMediaSourceLifecycleDetachOnly()

@@ -28,9 +28,9 @@ RUN curl -fsSL "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" -o 
       --enable-avutil \
       --enable-swscale \
       --enable-protocol=file \
-      --enable-demuxer=mov,matroska,webm,mpegts,hls,aac,mp3,ogg,wav \
+      --enable-demuxer=mov,matroska,webm,mpegts,hls,aac,mp3,ogg,wav,gif \
       --enable-parser=h264,hevc,vp8,vp9,av1,aac,mpegaudio,opus,vorbis \
-      --enable-decoder=h264,hevc,vp8,vp9,av1,aac,mp3,opus,vorbis,pcm_s16le \
+      --enable-decoder=h264,hevc,vp8,vp9,av1,aac,mp3,opus,vorbis,pcm_s16le,gif \
       --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,av1_frame_merge \
       --enable-zlib && \
     make -j"$(nproc)" && \
