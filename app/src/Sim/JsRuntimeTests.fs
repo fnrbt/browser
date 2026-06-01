@@ -3784,6 +3784,10 @@ let runAll () =
         "var m={}; var k='a'+'b'; m[k]=1; m[k]=2; var r1=m[k]; delete m[k]; var r2=m[k]; m['c'+1]=9; r1+'|'+r2+'|'+m.hasOwnProperty('c1')+'|'+('c1' in m)+'|'+('zz' in m)"
         "2|undefined|true|true|false"
 
+    testStrictBaselineV4 "strict v4 dynamic map live count follows delete and restore"
+        "var m={}; var k='dyn'+1; m[k]=1; var before=Object.keys(m).length; delete m[k]; var after=Object.keys(m).length; m[k]=3; [before, after, m[k], Object.keys(m).length, Object.keys(m).join(',')].join(':')"
+        "1:0:3:1:dyn1"
+
     testStrictBaselineV4 "strict v4 dynamic map JSON.stringify includes map keys"
         "var m={}; m.a=1; m['b'+1]=2; JSON.stringify(m)"
         "{\"a\":1,\"b1\":2}"
