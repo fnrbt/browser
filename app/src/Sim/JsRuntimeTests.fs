@@ -3832,6 +3832,12 @@ let runAll () =
         "(function(){var o={}; var k='dyn'+'Key'; o[k]=1; function r(){return o.dynKey;} var a=r(); delete o[k]; var b=r(); o[k]=3; var c=r(); return String(a)+':'+String(b)+':'+String(c);})()"
         "1:undefined:3"
 
+    testStrictBaselineV4PerfMaxGet "strict v4 global IC caches dynamic-map bindings"
+        "(function(){globalThis['dynGlobalICField']=3; var s=0; for(var i=0;i<4000;i=i+1){s=s+dynGlobalICField;} return s;})()"
+        "12000"
+        (Some 32L)
+        (Some 32L)
+
     testStrictBaselineV4PerfMaxGet "strict v4 method IC caches dynamic-map methods"
         "(function(){var o={seed:5}; var k='run'+'It'; o[k]=function(){return this.seed;}; function call(){return o.runIt();} var s=0; for(var i=0;i<50000;i=i+1){s=s+call();} return s;})()"
         "250000"
