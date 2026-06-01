@@ -1173,7 +1173,7 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
             tab.ContentCmds <- Browser.RenderService.translate ops
             logStage "translate"
         with ex ->
-            eprintfn "HTML render error: %s" ex.Message
+            eprintfn "HTML render error: %O" ex
             let font = font()
             tab.ContentCmds <- [ DrawGlyphs(vec2 20.0 40.0, Text.layout font 16.0 (sprintf "Render error: %s" ex.Message), Solid Color.red) ]
 

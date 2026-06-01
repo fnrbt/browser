@@ -14,27 +14,29 @@ open Browser.AdblockFilter
 type RegexCache(maxSize: int) =
     let cache = Dictionary<string, Regex>()
     let order = LinkedList<string>()
+    let gate = obj()
 
     member _.Get(pattern: string) : Regex =
-        match cache.TryGetValue(pattern) with
-        | true, regex ->
-            // Move to front (most recently used)
-            order.Remove(pattern) |> ignore
-            order.AddFirst(pattern) |> ignore
-            regex
-        | false, _ ->
-            // Compile and cache
-            let regex =
-                try Regex(pattern, RegexOptions.Compiled ||| RegexOptions.IgnoreCase, System.TimeSpan.FromMilliseconds(50.0))
-                with _ -> Regex("(?!)")  // Never-match fallback
-            if cache.Count >= maxSize then
-                // Evict least recently used
-                let last = order.Last.Value
-                order.RemoveLast()
-                cache.Remove(last) |> ignore
-            cache.[pattern] <- regex
-            order.AddFirst(pattern) |> ignore
-            regex
+        lock gate (fun () ->
+            match cache.TryGetValue(pattern) with
+            | true, regex ->
+                // Move to front (most recently used)
+                order.Remove(pattern) |> ignore
+                order.AddFirst(pattern) |> ignore
+                regex
+            | false, _ ->
+                // Compile and cache
+                let regex =
+                    try Regex(pattern, RegexOptions.Compiled ||| RegexOptions.IgnoreCase, System.TimeSpan.FromMilliseconds(50.0))
+                    with _ -> Regex("(?!)")  // Never-match fallback
+                if cache.Count >= maxSize && order.Last <> null then
+                    // Evict least recently used
+                    let last = order.Last.Value
+                    order.RemoveLast()
+                    cache.Remove(last) |> ignore
+                cache.[pattern] <- regex
+                order.AddFirst(pattern) |> ignore
+                regex)
 
 let private regexCache = RegexCache(512)
 
