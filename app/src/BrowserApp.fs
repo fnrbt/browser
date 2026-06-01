@@ -2769,7 +2769,6 @@ let run (argv: string array) =
         let mutable pendingNavigate : string option = None
         let performNavigate (nextUrl: string) =
             navigate state nextUrl
-            updateContent state width height
         let renderFrame label =
             let traceBrowseTiming = System.Environment.GetEnvironmentVariable("BROWSER_TRACE_BROWSE_TIMING") = "1"
             let sw = if traceBrowseTiming then Some (System.Diagnostics.Stopwatch.StartNew()) else None
