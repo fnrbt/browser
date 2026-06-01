@@ -735,6 +735,8 @@ let mutable private timerCallbackLongCount = 0
 let mutable private timerCallbackFetchYieldDeadlineMs = 0L
 let mutable private activeTimerCallbackMicrotaskHeadAtEnter = 0L
 let mutable private activeTimerCallbackMicrotaskTailAtEnter = 0L
+let private timerCallbackNames = System.Collections.Generic.Dictionary<int, string>()
+let mutable private timerCallbackRegisterCount = 0L
 let mutable private deferPromiseReactionsForTimerYieldImpl : (unit -> unit) = fun () -> ()
 let mutable private restorePromiseReactionsForTimerYieldImpl : (unit -> unit) = fun () -> ()
 
@@ -903,6 +905,8 @@ let resetTimerCallbackTraceStats () =
     timerCallbackFetchYieldDeadlineMs <- 0L
     activeTimerCallbackMicrotaskHeadAtEnter <- 0L
     activeTimerCallbackMicrotaskTailAtEnter <- 0L
+    timerCallbackNames.Clear()
+    timerCallbackRegisterCount <- 0L
     clearDeferredTimerMicrotasks()
 
 let getTimerCallbackTraceStats () =
@@ -919,6 +923,11 @@ let getTimerCallbackTraceStats () =
 
 let private timerCallbackTraceEnabled () =
     envFlag "JS_TRACE_BRIDGE_TIMER_CALLBACK" || envFlag "JS_TRACE_BRIDGE_TIMER"
+
+let private timerCallbackName id =
+    match timerCallbackNames.TryGetValue(id) with
+    | true, name when not (String.IsNullOrWhiteSpace name) -> name
+    | _ -> "<anonymous>"
 
 let private timerCallbackLongThresholdMs () =
     match System.Environment.GetEnvironmentVariable("JS_BRIDGE_TIMER_CALLBACK_HOT_MS") with
@@ -963,7 +972,7 @@ let private timerCallbackEnterFromJit (timerId: int64) (kind: int64) : int64 =
     timerCallbackEnterCount <- timerCallbackEnterCount + 1
     timerCallbackLastEnterId <- id
     if timerCallbackTraceEnabled() then
-        eprintfn "[bridge-timer-callback] enter id=%d kind=%d timers=%d fetch=%d/%d" id timerKind (timerEntryCount()) fetchTasks.Count completedFetches.Count
+        eprintfn "[bridge-timer-callback] enter id=%d kind=%d name=%s timers=%d fetch=%d/%d" id timerKind (timerCallbackName id) (timerEntryCount()) fetchTasks.Count completedFetches.Count
     1L
 
 let private timerCallbackLeaveFromJit (timerId: int64) : int64 =
@@ -980,7 +989,7 @@ let private timerCallbackLeaveFromJit (timerId: int64) : int64 =
                 timerCallbackFetchYieldDeadlineMs <- hostNowMs() + yieldWindowMs
                 deferMicrotasksQueuedDuringActiveTimer()
     if timerCallbackTraceEnabled() || elapsed >= timerCallbackLongThresholdMs() then
-        eprintfn "[bridge-timer-callback] leave id=%d elapsed=%dms timers=%d fetch=%d/%d" id elapsed (timerEntryCount()) fetchTasks.Count completedFetches.Count
+        eprintfn "[bridge-timer-callback] leave id=%d elapsed=%dms name=%s timers=%d fetch=%d/%d" id elapsed (timerCallbackName id) (timerEntryCount()) fetchTasks.Count completedFetches.Count
     if activeTimerCallbackId = id then
         activeTimerCallbackId <- 0
         activeTimerCallbackKind <- 0
@@ -1622,6 +1631,42 @@ let private takeUtf8ChainString (chainId: int) : string =
     releaseChainIfPresent chainId
     text
 
+let private timerCallbackRegisterNameFromJit (timerId: int64) (nameChainId: int64) : int64 =
+    if timerId > 0L then
+        let name =
+            if nameChainId > 0L then takeUtf8ChainString (int nameChainId)
+            else ""
+        timerCallbackNames.[int timerId] <- name
+        if timerCallbackTraceEnabled() then
+            eprintfn "[bridge-timer-callback] register-name id=%d name=%s" timerId name
+        1L
+    else
+        releaseChainIfPresent (int nameChainId)
+        0L
+
+let private timerCallbackRegisterValueFromJit (timerIdBits: int64) (callbackBits: int64) : int64 =
+    let timerId =
+        if (timerIdBits &&& 7L) = int64 Js.Value.Tagged.Tag.Smi then int (timerIdBits >>> 3)
+        else int timerIdBits
+    if timerId > 0 then
+        timerCallbackRegisterCount <- timerCallbackRegisterCount + 1L
+        let fingerprint = sprintf "fn@0x%X#%d" (uint64 callbackBits) timerCallbackRegisterCount
+        let label =
+            match timerCallbackNames.TryGetValue(timerId) with
+            | true, name when not (String.IsNullOrWhiteSpace name) -> sprintf "%s %s" name fingerprint
+            | _ -> fingerprint
+        timerCallbackNames.[timerId] <- label
+        if timerCallbackTraceEnabled() then
+            eprintfn
+                "[bridge-timer-callback] register-value id=%d timerBits=0x%X callback=0x%X label=%s"
+                timerId
+                (uint64 timerIdBits)
+                (uint64 callbackBits)
+                label
+        int64 Js.Value.Tagged.jsUndefined
+    else
+        int64 Js.Value.Tagged.jsUndefined
+
 let private startWebSocketConnectionFromChains (id: int) (urlChainId: int) (protocolsChainId: int) : int =
     match tryReadUtf8Chain urlChainId, tryReadUtf8Chain protocolsChainId with
     | Some url, Some protocols when id > 0 && urlChainId > 0 && not (System.String.IsNullOrWhiteSpace(url)) ->
@@ -2089,6 +2134,7 @@ let private installFetchAndXhrRuntimeSurface (jit: Js.Asm.Jit.JitCompiler) : uni
             eprintfn "[fetch-xhr-surface] install failed: %s" ex.Message
 
 let private registerEventLoopPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
+    registerSharedBufferPrimitiveBuiltins jit
     Js.Compile.Compile.initEventLoopBoundary jit
     hostTimerBaseTimestamp <- System.Diagnostics.Stopwatch.GetTimestamp()
     Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_host_now_ms"
@@ -2111,6 +2157,15 @@ let private registerEventLoopPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : u
     Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_host_async_ready"
         (Js.Compile.Compile.DomNullaryDelegate(fun () ->
             if hostAsyncReadyProbe() then 1L else 0L))
+    Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_host_timer_callback_debug_enabled"
+        (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+            if timerCallbackTraceEnabled() then 1L else 0L))
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_host_timer_callback_register_name"
+        (Js.Compile.Compile.DomBinaryDelegate(fun timerId nameChainId ->
+            timerCallbackRegisterNameFromJit timerId nameChainId))
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin2 jit "browser_host_timer_callback_register_value"
+        (Js.Compile.Compile.DomBinaryDelegate(fun timerIdBits callbackBits ->
+            timerCallbackRegisterValueFromJit timerIdBits callbackBits))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_host_timer_callback_enter"
         (Js.Compile.Compile.DomBinaryDelegate(fun timerId kind ->
             timerCallbackEnterFromJit timerId kind))
@@ -2263,7 +2318,9 @@ let resetTimers () =
     lock hostTimerLock (fun () ->
         hostTimerDeadlines.Clear()
         hostTimerKinds.Clear()
-        hostTimerCursor <- 0)
+        hostTimerCursor <- 0
+        timerCallbackNames.Clear()
+        timerCallbackRegisterCount <- 0L)
     armManagedTimerWake()
     wakeHostWait()
 
