@@ -468,6 +468,8 @@ type BrowserState = {
     mutable Settings: SettingsState option
     // Test-only JS reporting surface (__browserTestReport*).
     mutable EnableBrowserTestRuntime: bool
+    // Dispatch DOM lifecycle events during document load.
+    mutable DispatchLifecycleEvents: bool
     // Incremented on each document load so background resource completions can ignore stale pages.
     mutable LoadGeneration: int64
 }
@@ -500,6 +502,7 @@ let private createBrowserState width height =
         DevTools = Some (createDevToolsState())
         Settings = Some (createSettingsState())
         EnableBrowserTestRuntime = false
+        DispatchLifecycleEvents = true
         LoadGeneration = 0L
     }
 
@@ -905,6 +908,7 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                     (Some pageOrigin)
                     (Some baseUrl)
                     state.EnableBrowserTestRuntime
+                    state.DispatchLifecycleEvents
             if debugBrowser then
                 eprintfn "[browser-app] after-apply-inline-scripts hasBridge=%b" tab.PageJsBridge.IsSome
         logLoadStage "applyInlineScripts"
@@ -2762,6 +2766,18 @@ let run (argv: string array) =
                 with _ -> ())
 
         let controlMode = argv |> Array.exists (fun a -> a = "--control")
+        let browseDispatchLifecycle =
+            match System.Environment.GetEnvironmentVariable("BROWSER_BROWSE_DISPATCH_LIFECYCLE") with
+            | "1"
+            | "true"
+            | "True"
+            | "TRUE" -> true
+            | "0"
+            | "false"
+            | "False"
+            | "FALSE" -> false
+            | _ -> controlMode
+        state.DispatchLifecycleEvents <- browseDispatchLifecycle
         let window = App.Sim.SimWindow.SimWindow(width, height)
         try Platform.VideoDecode.init (fun () ->
                 (getActiveTab state).ContentDirty <- true)

@@ -4497,6 +4497,7 @@ let applyInlineScripts
     (origin: string option)
     (pageUrl: string option)
     (enableTestReportRuntime: bool)
+    (dispatchLifecycleEvents: bool)
     : PageJsBridge option =
     ignore storage
     ignore origin
@@ -5641,7 +5642,17 @@ let applyInlineScripts
                         let propName = describeTypeErrorProp propHash
                         eprintfn "[js-bridge] TypeError diag: retAddr=0x%X prop='%s' propHash=0x%X" retAddr propName (uint64 propHash)
             try
-                let dispatchLifecycle = System.Environment.GetEnvironmentVariable("JS_BRIDGE_DISPATCH_LIFECYCLE") <> "0"
+                let dispatchLifecycle =
+                    match System.Environment.GetEnvironmentVariable("JS_BRIDGE_DISPATCH_LIFECYCLE") with
+                    | "0"
+                    | "false"
+                    | "False"
+                    | "FALSE" -> false
+                    | "1"
+                    | "true"
+                    | "True"
+                    | "TRUE" -> true
+                    | _ -> dispatchLifecycleEvents
                 let traceLifecycle = System.Environment.GetEnvironmentVariable("JS_TRACE_BRIDGE_LIFECYCLE") = "1"
                 let lifecycleStart = timestamp()
                 if dispatchLifecycle then
