@@ -2776,7 +2776,7 @@ let run (argv: string array) =
             | "false"
             | "False"
             | "FALSE" -> false
-            | _ -> controlMode
+            | _ -> true
         state.DispatchLifecycleEvents <- browseDispatchLifecycle
         let window = App.Sim.SimWindow.SimWindow(width, height)
         try Platform.VideoDecode.init (fun () ->
