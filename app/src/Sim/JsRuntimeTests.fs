@@ -4132,6 +4132,10 @@ let runAll () =
         "var Kb=RegExp('^(?:([^:/?#.]+):)?(?://(?:([^\\\\/?#]*)@)?([^\\\\/?#]*?)(?::([0-9]+))?(?=[\\\\/?#]|$))?([^?#]+)?(?:\\\\?([^#]*))?(?:#([\\\\s\\\\S]*))?$'); var q=''; for(var i=0;i<1200;i++) q+='x'; var u='https://rr1---sn-bvvbaxivnuxqjvm-a5nl.googlevideo.com/videoplayback?x='+q; var m=u.match(Kb); String(!!m)+':' +(m&&m[3])+':' +(m&&m[5])+':' +(m&&m[6].length)"
         "true:rr1---sn-bvvbaxivnuxqjvm-a5nl.googlevideo.com:/videoplayback:1202"
 
+    testStrictBaselineV4 "strict v4 signed right shift preserves negative smi results"
+        "var U=3; var a=3-6; [a >> 4, a >>> 4, U-6>>4<3, Number('-3') >> 4].join('|')"
+        "-1|268435455|true|-1"
+
     testStrictBaselineV4 "strict v4 regex lastIndex advances under global flag"
         "var r=/a/g; r.test('aaa'); var i1=r.lastIndex; r.test('aaa'); var i2=r.lastIndex; i1+','+i2"
         "1,2"
