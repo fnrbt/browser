@@ -2752,6 +2752,17 @@ let run (argv: string array) =
             Js.Compile.BaselineV4.recordCodeBlockForPerfMap <- Some Js.Compile.Compile.recordExternalCodeBlock
             System.AppDomain.CurrentDomain.ProcessExit.Add(fun _ ->
                 try Js.Runtime.BuiltinRegistry.dumpPerfMap() with _ -> ())
+            match System.Int32.TryParse(System.Environment.GetEnvironmentVariable("JS_PERFMAP_INTERVAL_MS")) with
+            | true, ms when ms > 0 ->
+                let dumper =
+                    System.Threading.Thread(System.Threading.ThreadStart(fun () ->
+                        while true do
+                            System.Threading.Thread.Sleep(ms)
+                            try Js.Runtime.BuiltinRegistry.dumpPerfMap() with _ -> ()))
+                dumper.IsBackground <- true
+                dumper.Name <- "js-perfmap-dumper"
+                dumper.Start()
+            | _ -> ()
         if System.Environment.GetEnvironmentVariable("JS_BUILTIN_COUNTERS") = "1" then
             Js.Runtime.Builtins.resetBuiltinPerfCounters()
             Js.Runtime.Builtins.setBuiltinPerfCountersEnabled true
