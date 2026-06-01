@@ -3931,6 +3931,10 @@ let runAll () =
         "var a = Array(3); var b = Array(1, 'x'); var c = new Array(2); var d = Array('q'); var r = []; r.push(Array.isArray(a)); r.push(a.length); r.push(b.length); r.push(b[0]); r.push(b[1]); r.push(Array.isArray(c)); r.push(c.length); r.push(d.length); r.push(d[0]); r.push(Array.prototype.constructor === Array); r.join(':')"
         "true:3:2:1:x:true:2:1:q:true"
 
+    testStrictBaselineV4 "strict v4 inline array read maps holes to undefined"
+        "var a = Array(2); a[1] = 4; [String(a[0]), a[0] === undefined, Object.keys(a).join(','), a[1]].join(':')"
+        "undefined:true:1:4"
+
     testStrictBaselineV4 "strict v4 sparse array callbacks skip holes"
         "var calls = 0, seen = ''; var a = Array(3); var m = a.map(function(v, i) { calls++; seen += i + ':' + v + ';'; return 1; }); var fe = 0; a.forEach(function() { fe++; }); var f = a.filter(function() { calls += 100; return true; }); var some = a.some(function() { calls += 1000; return true; }); var every = a.every(function() { calls += 10000; return false; }); [calls, seen, m.length, Object.keys(m).join(','), fe, f.length, some, every, Object.keys(a).join(',')].join(':')"
         "0::3::0:0:false:true:"
