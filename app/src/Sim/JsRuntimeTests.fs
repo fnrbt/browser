@@ -3991,6 +3991,12 @@ let runAll () =
         "var a = new Uint16Array(32768); a[1] = 0x1234; a[32767] = 0xffff; function clear(R) { for (var U = R.length; --U >= 0;) R[U] = 0; } clear(a); a[0] + ':' + a[1] + ':' + a[32767] + ':' + a.length + ':' + a.byteLength"
         "0:0:0:32768:65536"
 
+    testStrictBaselineV4PerfMaxGet "strict v4 typed array indexed access avoids named metadata lookups"
+        "(function(){var a=new Uint8Array(32); var s=0; for(var i=0;i<2000;i=i+1){var j=i&31; a[j]=j; s=s+a[j];} return s+':'+a.length+':'+a[31];})()"
+        "30872:32:31"
+        (Some 128L)
+        (Some 256L)
+
     testStrictBaselineV4 "strict v4 typed arrays share ArrayBuffer backing bytes"
         "var a = new Uint16Array(4); var d = new DataView(a.buffer); a[1] = 0x1234; var before = d.getUint16(2, true); d.setUint32(4, 0x01020304, true); before + ':' + a[2] + ':' + a.byteOffset + ':' + a.byteLength + ':' + ArrayBuffer.isView(a) + ':' + ArrayBuffer.isView(a.buffer)"
         "4660:772:0:8:true:false"
