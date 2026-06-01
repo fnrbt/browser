@@ -2652,6 +2652,10 @@ let runAll () =
         "var one = 0.5 + 0.5; var frac = 0.5 + 0.6; var empty = ''.slice(0, 0); var two = 'bc'.slice(0, 2); [1 === one, 1 !== frac, 1 !== '1', 1 !== {}, empty === '', 'a' !== two].join(',')"
         "true,true,true,true,true,true"
 
+    testStrictBaselineV4 "strict v4 typeof literal equality fast path"
+        "(function(){ function f(){}; var s = Symbol('s'); var checks = [typeof missingTypeofFastPath === 'undefined', typeof f === 'function', 'function' === typeof f, typeof f !== 'object', typeof null == 'object', 'undefined' != typeof f, typeof true === 'boolean', typeof 1 === 'number', typeof 'x' === 'string', typeof s === 'symbol', typeof {} === 'object']; return checks.join(':'); })()"
+        "true:true:true:true:true:true:true:true:true:true:true"
+
     testStrictBaselineV4 "strict v4 JS conditions treat zero as false"
         "var out = ''; for (var mi = 0; mi < 3; mi = mi + 1) { out = out + (mi ? ',' : '') + mi; } out"
         "0,1,2"
