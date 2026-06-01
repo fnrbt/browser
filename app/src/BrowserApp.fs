@@ -2685,6 +2685,39 @@ module TestHelpers =
 // Entry point
 // =============================================================================
 
+let private installJsProfilingHooks () =
+    // Profiling hooks for YouTube/page-JS perf work. JS_PERFMAP=1 emits a
+    // perf symbol map for the memfd JIT region (builtins + B4 page code);
+    // JS_BUILTIN_COUNTERS=1 records property/call builtin counts + hot names.
+    if System.Environment.GetEnvironmentVariable("JS_PERFMAP") = "1" then
+        Js.Runtime.BuiltinRegistry.extraPerfMapSymbols <- Js.Compile.Compile.perfMapSymbols
+        Js.Compile.BaselineV4.recordCodeBlockForPerfMap <- Some Js.Compile.Compile.recordExternalCodeBlock
+        System.AppDomain.CurrentDomain.ProcessExit.Add(fun _ ->
+            try Js.Runtime.BuiltinRegistry.dumpPerfMap() with _ -> ())
+        match System.Int32.TryParse(System.Environment.GetEnvironmentVariable("JS_PERFMAP_INTERVAL_MS")) with
+        | true, ms when ms > 0 ->
+            let dumper =
+                System.Threading.Thread(System.Threading.ThreadStart(fun () ->
+                    while true do
+                        System.Threading.Thread.Sleep(ms)
+                        try Js.Runtime.BuiltinRegistry.dumpPerfMap() with _ -> ()))
+            dumper.IsBackground <- true
+            dumper.Name <- "js-perfmap-dumper"
+            dumper.Start()
+        | _ -> ()
+    if System.Environment.GetEnvironmentVariable("JS_BUILTIN_COUNTERS") = "1" then
+        Js.Runtime.Builtins.resetBuiltinPerfCounters()
+        Js.Runtime.Builtins.setBuiltinPerfCountersEnabled true
+        System.AppDomain.CurrentDomain.ProcessExit.Add(fun _ ->
+            try
+                let c = Js.Runtime.Builtins.readBuiltinPerfCounters()
+                let dec b = if b = 0L then "<none>" else try Js.Program.valueBitsToStringPublic b with _ -> sprintf "0x%X" b
+                eprintfn "[browse builtin-counters] icSlowGet=%d objGetByName=%d objSetProp=%d getLength=%d hotNames=[%s=%d %s=%d %s=%d %s=%d]"
+                    c.IcSlowGet c.ObjGetByName c.ObjSetProp c.GetLength
+                    (dec c.HotName0Bits) c.HotName0Count (dec c.HotName1Bits) c.HotName1Count
+                    (dec c.HotName2Bits) c.HotName2Count (dec c.HotName3Bits) c.HotName3Count
+            with _ -> ())
+
 let run (argv: string array) =
     let argv =
         argv
@@ -2743,38 +2776,7 @@ let run (argv: string array) =
         let state = createBrowserState width height
         state.Callbacks <- makeChromeCallbacks state
 
-        // Profiling hooks for YouTube/page-JS perf work. JS_PERFMAP=1 emits a
-        // perf symbol map for the memfd JIT region (builtins + B4 page code);
-        // JS_BUILTIN_COUNTERS=1 records property/call builtin counts + hot names.
-        // Both dump at process exit so they cover the whole navigation.
-        if System.Environment.GetEnvironmentVariable("JS_PERFMAP") = "1" then
-            Js.Runtime.BuiltinRegistry.extraPerfMapSymbols <- Js.Compile.Compile.perfMapSymbols
-            Js.Compile.BaselineV4.recordCodeBlockForPerfMap <- Some Js.Compile.Compile.recordExternalCodeBlock
-            System.AppDomain.CurrentDomain.ProcessExit.Add(fun _ ->
-                try Js.Runtime.BuiltinRegistry.dumpPerfMap() with _ -> ())
-            match System.Int32.TryParse(System.Environment.GetEnvironmentVariable("JS_PERFMAP_INTERVAL_MS")) with
-            | true, ms when ms > 0 ->
-                let dumper =
-                    System.Threading.Thread(System.Threading.ThreadStart(fun () ->
-                        while true do
-                            System.Threading.Thread.Sleep(ms)
-                            try Js.Runtime.BuiltinRegistry.dumpPerfMap() with _ -> ()))
-                dumper.IsBackground <- true
-                dumper.Name <- "js-perfmap-dumper"
-                dumper.Start()
-            | _ -> ()
-        if System.Environment.GetEnvironmentVariable("JS_BUILTIN_COUNTERS") = "1" then
-            Js.Runtime.Builtins.resetBuiltinPerfCounters()
-            Js.Runtime.Builtins.setBuiltinPerfCountersEnabled true
-            System.AppDomain.CurrentDomain.ProcessExit.Add(fun _ ->
-                try
-                    let c = Js.Runtime.Builtins.readBuiltinPerfCounters()
-                    let dec b = if b = 0L then "<none>" else try Js.Program.valueBitsToStringPublic b with _ -> sprintf "0x%X" b
-                    eprintfn "[browse builtin-counters] icSlowGet=%d objGetByName=%d objSetProp=%d getLength=%d hotNames=[%s=%d %s=%d %s=%d %s=%d]"
-                        c.IcSlowGet c.ObjGetByName c.ObjSetProp c.GetLength
-                        (dec c.HotName0Bits) c.HotName0Count (dec c.HotName1Bits) c.HotName1Count
-                        (dec c.HotName2Bits) c.HotName2Count (dec c.HotName3Bits) c.HotName3Count
-                with _ -> ())
+        installJsProfilingHooks()
 
         let controlMode = argv |> Array.exists (fun a -> a = "--control")
         let browseDispatchLifecycle =
@@ -3139,6 +3141,7 @@ let run (argv: string array) =
     let height = 768
 
     let state = createBrowserState width height
+    installJsProfilingHooks()
 
     // Determine initial URL. Headful startup shows the window first, then lets
     // the window loop run the expensive navigation work.
