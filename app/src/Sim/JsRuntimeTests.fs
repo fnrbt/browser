@@ -2648,6 +2648,10 @@ let runAll () =
         "var a = new Uint8Array([1,2,3,4]); var total = 0; var i = 0; for (; i !== a.length; i = i + 1) { if (i > 16) throw Error('stuck'); total = total + a[i]; } total + ':' + i"
         "10:4"
 
+    testStrictBaselineV4 "strict v4 equality fast path keeps numeric heap cases slow"
+        "var one = 0.5 + 0.5; var frac = 0.5 + 0.6; var empty = ''.slice(0, 0); var two = 'bc'.slice(0, 2); [1 === one, 1 !== frac, 1 !== '1', 1 !== {}, empty === '', 'a' !== two].join(',')"
+        "true,true,true,true,true,true"
+
     testStrictBaselineV4 "strict v4 JS conditions treat zero as false"
         "var out = ''; for (var mi = 0; mi < 3; mi = mi + 1) { out = out + (mi ? ',' : '') + mi; } out"
         "0,1,2"
