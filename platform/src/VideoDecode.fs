@@ -662,13 +662,14 @@ let getVideoHeight (sessionId: int) : int =
     match sessions.TryGetValue(sessionId) with
     | true, s -> s.Height | _ -> 0
 
-/// Returns true if any session is currently playing.
+/// Returns true if any session is currently playing and can make render progress.
 let hasPlayingSession () : bool =
     if not initialized then false
     else
         let mutable found = false
         for kvp in sessions do
-            if kvp.Value.State = Playing then found <- true
+            let s = kvp.Value
+            if s.State = Playing && s.Width > 0 then found <- true
         found
 
 /// Read the latest frame from the pool for a session.
