@@ -2883,8 +2883,8 @@ let run (argv: string array) =
             performNavigate url
             logStage "performNavigate"
 
-            // Optional wait for async events (setTimeout, etc.) before rendering
-            // Default 50ms gives React scheduler etc. time to complete initial render
+            // Optional wait for ready host async events before rendering. Page timer
+            // callbacks are opt-in via BROWSER_WAIT_EVENT_LOOP_BUDGET_MS.
             let waitMs =
                 match argv |> Array.tryFindIndex (fun a -> a = "--wait") with
                 | Some i when i + 1 < argv.Length ->
@@ -2896,11 +2896,11 @@ let run (argv: string array) =
                 let waitEventLoopBudgetMs =
                     match System.Environment.GetEnvironmentVariable("BROWSER_WAIT_EVENT_LOOP_BUDGET_MS") with
                     | null
-                    | "" -> 25
+                    | "" -> 0
                     | raw ->
                         match System.Int32.TryParse(raw) with
                         | true, value -> max 0 value
-                        | _ -> 25
+                        | _ -> 0
                 let waitSettleTicks =
                     match System.Environment.GetEnvironmentVariable("BROWSER_WAIT_SETTLE_TICKS") with
                     | null
@@ -2936,7 +2936,6 @@ let run (argv: string array) =
                                 tab.ContentDirty <- true
                         with _ -> ()
                     | None -> ()
-                    if tab.ContentDirty then updateContent state width height
                     asyncChanged || domMutated || bridgeProcessed
                 let sw = System.Diagnostics.Stopwatch.StartNew()
                 while sw.ElapsedMilliseconds < int64 waitMs do
