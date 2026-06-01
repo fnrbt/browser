@@ -735,8 +735,6 @@ let mutable private timerCallbackLongCount = 0
 let mutable private timerCallbackFetchYieldDeadlineMs = 0L
 let mutable private activeTimerCallbackMicrotaskHeadAtEnter = 0L
 let mutable private activeTimerCallbackMicrotaskTailAtEnter = 0L
-let mutable private deferredTimerMicrotaskHead = 0L
-let mutable private deferredTimerMicrotaskTail = 0L
 let mutable private deferPromiseReactionsForTimerYieldImpl : (unit -> unit) = fun () -> ()
 let mutable private restorePromiseReactionsForTimerYieldImpl : (unit -> unit) = fun () -> ()
 
@@ -746,6 +744,13 @@ let private hostNowMs () : int64 =
 
 let private microtaskQueueHeadOffset = int Js.Runtime.Context.ContextOffsets.MicrotaskQueueHead
 let private microtaskQueueTailOffset = int Js.Runtime.Context.ContextOffsets.MicrotaskQueueTail
+let private runtimeContextHeapSlotsBaseOffset = Js.IR.RuntimeContextLayout.RuntimeContextHeapSlotsBase
+let private deferredTimerMicrotaskHeadOffset =
+    int (runtimeContextHeapSlotsBaseOffset + Js.QuoteLang.JsHeap.RuntimeContextSlot.nativeMicrotaskDeferredHead * 8L)
+let private deferredTimerMicrotaskTailOffset =
+    int (runtimeContextHeapSlotsBaseOffset + Js.QuoteLang.JsHeap.RuntimeContextSlot.nativeMicrotaskDeferredTail * 8L)
+let private microtaskNodeNextElementOffset =
+    Js.QuoteLang.TypedPtr.Offsets.ArrayData + Js.Runtime.Microtask.NodeSlots.Next * 4L
 
 let private readMicrotaskHead () =
     Js.Runtime.Context.readCtx64 microtaskQueueHeadOffset
@@ -759,40 +764,78 @@ let private writeMicrotaskHead value =
 let private writeMicrotaskTail value =
     Js.Runtime.Context.writeCtx64 microtaskQueueTailOffset value
 
+let private readDeferredTimerMicrotaskHead () =
+    Js.Runtime.Context.readCtx64 deferredTimerMicrotaskHeadOffset
+
+let private readDeferredTimerMicrotaskTail () =
+    Js.Runtime.Context.readCtx64 deferredTimerMicrotaskTailOffset
+
+let private writeDeferredTimerMicrotaskHead value =
+    Js.Runtime.Context.writeCtx64 deferredTimerMicrotaskHeadOffset value
+
+let private writeDeferredTimerMicrotaskTail value =
+    Js.Runtime.Context.writeCtx64 deferredTimerMicrotaskTailOffset value
+
+let private microtaskNodeAbsolute (node: int64) =
+    if node = 0L || (node &&& 7L) <> 0L then 0L
+    else
+        let heapBase = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.HeapBase)
+        let mutable live = node
+        let mutable abs = heapBase + live
+        let mutable guard = 0
+        let mutable doneFollowing = false
+        while guard < 16 && not doneFollowing do
+            let tag = System.Runtime.InteropServices.Marshal.ReadByte(nativeint abs)
+            if tag = 7uy then
+                live <- int64 (System.Runtime.InteropServices.Marshal.ReadInt32(nativeint (abs + 4L)))
+                abs <- heapBase + live
+                guard <- guard + 1
+            else
+                doneFollowing <- true
+        if guard >= 16 then 0L else abs
+
 let private readMicrotaskNext (node: int64) =
-    if node = 0L then 0L
-    else System.Runtime.InteropServices.Marshal.ReadInt64(nativeint node + nativeint 16)
+    let nodeAbs = microtaskNodeAbsolute node
+    if nodeAbs = 0L then 0L
+    else int64 (System.Runtime.InteropServices.Marshal.ReadInt32(nativeint (nodeAbs + microtaskNodeNextElementOffset)))
 
 let private writeMicrotaskNext (node: int64) (nextNode: int64) =
-    if node <> 0L then
-        System.Runtime.InteropServices.Marshal.WriteInt64(nativeint node + nativeint 16, nextNode)
+    let nodeAbs = microtaskNodeAbsolute node
+    if nodeAbs <> 0L then
+        System.Runtime.InteropServices.Marshal.WriteInt32(
+            nativeint (nodeAbs + microtaskNodeNextElementOffset),
+            int32 nextNode)
 
 let private appendDeferredTimerMicrotasks (head: int64) (tail: int64) =
     if head <> 0L && tail <> 0L then
-        if deferredTimerMicrotaskHead = 0L then
-            deferredTimerMicrotaskHead <- head
-            deferredTimerMicrotaskTail <- tail
+        let deferredHead = readDeferredTimerMicrotaskHead()
+        let deferredTail = readDeferredTimerMicrotaskTail()
+        if deferredHead = 0L then
+            writeDeferredTimerMicrotaskHead head
+            writeDeferredTimerMicrotaskTail tail
         else
-            writeMicrotaskNext deferredTimerMicrotaskTail head
-            deferredTimerMicrotaskTail <- tail
+            writeMicrotaskNext deferredTail head
+            writeDeferredTimerMicrotaskTail tail
 
 let private restoreDeferredTimerMicrotasks () =
-    if deferredTimerMicrotaskHead <> 0L && deferredTimerMicrotaskTail <> 0L then
+    let deferredHead = readDeferredTimerMicrotaskHead()
+    let deferredTail = readDeferredTimerMicrotaskTail()
+    if deferredHead <> 0L && deferredTail <> 0L then
         restorePromiseReactionsForTimerYieldImpl()
         let currentHead = readMicrotaskHead()
         let currentTail = readMicrotaskTail()
         if currentHead = 0L || currentTail = 0L then
-            writeMicrotaskHead deferredTimerMicrotaskHead
-            writeMicrotaskTail deferredTimerMicrotaskTail
+            writeMicrotaskHead deferredHead
+            writeMicrotaskTail deferredTail
         else
-            writeMicrotaskNext currentTail deferredTimerMicrotaskHead
-            writeMicrotaskTail deferredTimerMicrotaskTail
-        deferredTimerMicrotaskHead <- 0L
-        deferredTimerMicrotaskTail <- 0L
+            writeMicrotaskNext currentTail deferredHead
+            writeMicrotaskTail deferredTail
+        writeDeferredTimerMicrotaskHead 0L
+        writeDeferredTimerMicrotaskTail 0L
 
 let private clearDeferredTimerMicrotasks () =
-    deferredTimerMicrotaskHead <- 0L
-    deferredTimerMicrotaskTail <- 0L
+    writeDeferredTimerMicrotaskHead 0L
+    writeDeferredTimerMicrotaskTail 0L
 
 let private deferMicrotasksQueuedDuringActiveTimer () =
     let currentHead = readMicrotaskHead()
@@ -904,7 +947,7 @@ let private timerCallbackFetchYieldActive () =
         restoreDeferredTimerMicrotasks()
         false
     elif fetchTasks.Count > 0 || completedFetches.Count > 0 then true
-    elif deferredTimerMicrotaskHead <> 0L then true
+    elif readDeferredTimerMicrotaskHead() <> 0L then true
     else
         timerCallbackFetchYieldDeadlineMs <- 0L
         false
@@ -2610,7 +2653,7 @@ let private drainReadyAsyncEventsWithoutTimers (label: string) : bool =
     runTickStage traceTick (label + ".sweep-async") (fun () ->
         swept <- sweepAsyncToRing())
     if swept then
-        if deferredTimerMicrotaskHead <> 0L then
+        if readDeferredTimerMicrotaskHead() <> 0L then
             deferPromiseReactionsForTimerYieldImpl()
         runTickStage traceTick (label + ".drain-browser-events") drainBrowserEventsImpl
         runTickStage traceTick (label + ".microtask-checkpoint") (fun () -> performBridgeMicrotaskCheckpoint 1000)
@@ -2622,7 +2665,7 @@ let private drainReadyAsyncEventsWithoutTimers (label: string) : bool =
 let private runMicrotasksAfterBrowserEvents traceTick label sweptAsync =
     if timerCallbackFetchYieldActive() then
         if sweptAsync then
-            if deferredTimerMicrotaskHead <> 0L then
+            if readDeferredTimerMicrotaskHead() <> 0L then
                 deferPromiseReactionsForTimerYieldImpl()
             runTickStage traceTick label (fun () -> performBridgeMicrotaskCheckpoint 1000)
             restoreDeferredTimerMicrotasks()
