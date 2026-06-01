@@ -3822,6 +3822,12 @@ let runAll () =
         (Some 128L)
         (Some 128L)
 
+    testStrictBaselineV4PerfMaxGet "strict v4 named read IC hash-probes dynamic-map buckets"
+        "(function(){var blockers=['p22','p31','p44','p80','p97']; function make(n,v){var o={base:1}; for(var i=0;i<n;i=i+1){o[blockers[i]]=i;} var k='dyn'; o[k+'Key']=v; return o;} var xs=[make(0,1),make(1,2),make(2,3),make(3,4),make(4,5),make(5,6)]; function r(o){return o.dynKey;} var s=0; for(var i=0;i<3000;i=i+1){for(var j=0;j<xs.length;j=j+1){s=s+r(xs[j]);}} return s;})()"
+        "63000"
+        (Some 160L)
+        (Some 160L)
+
     testStrictBaselineV4 "strict v4 named read IC misses deleted dynamic-map fields"
         "(function(){var o={}; var k='dyn'+'Key'; o[k]=1; function r(){return o.dynKey;} var a=r(); delete o[k]; var b=r(); o[k]=3; var c=r(); return String(a)+':'+String(b)+':'+String(c);})()"
         "1:undefined:3"
@@ -3843,6 +3849,12 @@ let runAll () =
         "630000"
         (Some 128L)
         (Some 128L)
+
+    testStrictBaselineV4PerfMaxGet "strict v4 method IC hash-probes dynamic-map buckets"
+        "(function(){var blockers=['p2','p17','p39','p53','p66']; function make(n,v){var o={seed:v}; for(var i=0;i<n;i=i+1){o[blockers[i]]=i;} var k='run'; o[k+'It']=function(){return v;}; return o;} var xs=[make(0,10),make(1,20),make(2,30),make(3,40),make(4,50),make(5,60)]; function call(o){return o.runIt();} var s=0; for(var i=0;i<3000;i=i+1){for(var j=0;j<xs.length;j=j+1){s=s+call(xs[j]);}} return s;})()"
+        "630000"
+        (Some 160L)
+        (Some 160L)
 
     testStrictBaselineV4 "strict v4 large array past 64k element read write length"
         "var a=[]; for(var i=0;i<70000;i++) a.push(i*2); a.length+'|'+a[0]+'|'+a[69999]+'|'+a[40000]+'|'+a[12345]"
