@@ -159,6 +159,8 @@ module EventType =
     let WsEvent = 0x62us        // wsHandle:i32, subType:i32, opcode:i32, code:i32, bufferChainId:i32
     [<Literal>]
     let RtcEvent = 0x63us       // pcHandle: i32, subType: i32 (1=icecandidate, 2=connectionstate, 3=icestate, 4=dc_open, 5=dc_msg, 6=dc_close, 7=error)
+    [<Literal>]
+    let MediaEvent = 0x64us     // targetHandle:i32, eventCode:u16, readyState:i32, networkState:i32, errorCode:i32, message:string
 
     // IndexedDB callback events (0x80-0x8F)
     [<Literal>]
@@ -482,6 +484,17 @@ let inline writeCustomEventPayload (p: Span<byte>) eventId targetHandle currentT
     MemoryMarshal.Write(p.Slice(detailOffset), &detailLen)
     for i = 0 to detailUtf8.Length - 1 do
         p.[detailOffset + 2 + i] <- detailUtf8.[i]
+
+let inline writeMediaEventPayload (p: Span<byte>) targetHandle eventCode readyState networkState errorCode (messageUtf8: byte[]) =
+    writeInt32ToSpan p targetHandle
+    writeUInt16ToSpan (p.Slice(4)) eventCode
+    writeInt32ToSpan (p.Slice(6)) readyState
+    writeInt32ToSpan (p.Slice(10)) networkState
+    writeInt32ToSpan (p.Slice(14)) errorCode
+    let mutable messageLen = uint16 messageUtf8.Length
+    MemoryMarshal.Write(p.Slice(18), &messageLen)
+    for i = 0 to messageUtf8.Length - 1 do
+        p.[20 + i] <- messageUtf8.[i]
 
 /// Build an event message (fire-and-forget, no response) — used for wrap fallback and WASM events
 let buildEvent (eventType: uint16) (payload: byte[]) : byte[] =
@@ -1181,6 +1194,33 @@ let sendRtcEvent
         writeInt32ToSpan (Span(payload)) pcHandle
         writeInt32ToSpan (Span(payload).Slice(4)) subType
         writeToJs region (buildEvent EventType.RtcEvent payload)
+
+/// Send a media event to JS (zero-copy on the common non-wrapping path).
+let sendMediaEvent
+    (region: SharedRegion)
+    (targetHandle: int)
+    (eventCode: uint16)
+    (readyState: int)
+    (networkState: int)
+    (errorCode: int)
+    (message: string)
+    : bool =
+    let messageUtf8 = Text.Encoding.UTF8.GetBytes(if isNull message then "" else message)
+    let payloadLen = 20 + messageUtf8.Length
+    let totalLen = MSG_HEADER_SIZE + payloadLen
+    if not (canWriteToJs region totalLen) then false
+    else
+    let struct(wp, contig) = getWritePosition region
+    if totalLen <= contig then
+        let s = region.Memory.Span.Slice(region.BrowserToJsDataOffset + wp, totalLen)
+        writeEventHeader s EventType.MediaEvent payloadLen
+        writeMediaEventPayload (s.Slice(MSG_HEADER_SIZE)) targetHandle eventCode readyState networkState errorCode messageUtf8
+        advanceWriteHead region totalLen
+        true
+    else
+        let payload = Array.zeroCreate<byte> payloadLen
+        writeMediaEventPayload (Span(payload)) targetHandle eventCode readyState networkState errorCode messageUtf8
+        writeToJs region (buildEvent EventType.MediaEvent payload)
 
 /// Read next event from Browser→JS ring. Returns (eventType, payload) or None.
 let readNextBrowserToJsEvent (region: SharedRegion) : (uint16 * byte[]) option =

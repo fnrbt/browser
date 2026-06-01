@@ -3842,6 +3842,62 @@ let private testMediaElementDirectSrcDecodeOnly () =
             Browser.RenderService.setVideoFramebuffers None
     )
 
+let private testMediaElementDirectSrcErrorOnly () =
+    test "HTMLMediaElement direct src reports fetch failure" (fun () ->
+        resetBrowserTestReports()
+        App.BrowserDomBridge.resetMediaBridgeTestStats()
+        use server = new App.Sim.SimTests.TestHttpServer()
+        let body = System.Text.Encoding.UTF8.GetBytes("unsupported media transport")
+        server.AddHandler("/sabr", fun ctx ->
+            ctx.Response.StatusCode <- 403
+            ctx.Response.ContentType <- "application/vnd.yt-ump"
+            ctx.Response.ContentLength64 <- int64 body.Length
+            ctx.Response.OutputStream.Write(body, 0, body.Length)
+            ctx.Response.Close())
+        server.Start()
+        let mediaUrl = server.BaseUrl + "/sabr"
+        let html = ("""<html><body><video id="v" muted playsinline></video><script>
+        (function() {
+          var step = 'start';
+          try {
+            var v = document.getElementById('v');
+            var log = [];
+            function report(label) {
+              var err = v.error;
+              var value = [
+                label,
+                String(v.currentSrc === '__MEDIA_URL__'),
+                String(v.networkState),
+                String(v.readyState),
+                String(v.paused),
+                String(!!err),
+                String(err && err.code),
+                String(err && err.message && err.message.indexOf('403') >= 0),
+                log.join(',')
+              ].join('|');
+              var expectedPrefix = 'error|true|3|0|true|true|4|true|';
+              __browserTestReport(1248, value.indexOf(expectedPrefix) === 0 && log.indexOf('error') >= 0, value);
+            }
+            v.addEventListener('error', function() { log.push('error'); setTimeout(function() { report('error'); }, 0); });
+            v.addEventListener('playing', function() { log.push('playing:' + String(v.readyState)); });
+            step = 'set-src';
+            v.src = '__MEDIA_URL__';
+            step = 'play';
+            var p = v.play();
+            if (p && typeof p.then === 'function') p.then(function() { log.push('play-resolved'); });
+            setTimeout(function() {
+              if (!v.error) report('timeout');
+            }, 1000);
+          } catch (e) {
+            __browserTestReport(1248, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
+          }
+        })();
+        </script></body></html>""").Replace("__MEDIA_URL__", mediaUrl)
+        let state = TestHelpers.createTestBrowserWithUrl 320 220 "https://example.test/media-direct-src-error" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1248 2000
+    )
+
 let private testMediaSourcePlayBeforeAttachDecodeOnly () =
     test "MediaSource bridge preserves play requested before MSE attach" (fun () ->
         resetBrowserTestReports()
@@ -8978,6 +9034,7 @@ let runCallbackSurfaceOnly (name: string) =
         | "mse-decode-frame" -> testMediaSourceDecodeFrameOnly()
         | "fetch-arraybuffer-mse" -> testFetchArrayBufferMseBridgeOnly()
         | "media-direct-src-decode" -> testMediaElementDirectSrcDecodeOnly()
+        | "media-direct-src-error" -> testMediaElementDirectSrcErrorOnly()
         | "mse-play-before-attach" -> testMediaSourcePlayBeforeAttachDecodeOnly()
         | "mse-multi-video-isolation" -> testMediaSourceMultipleVideoIsolationOnly()
         | "mse-lifecycle-detach" -> testMediaSourceLifecycleDetachOnly()
@@ -8996,6 +9053,7 @@ let runCallbackSurfaceOnly (name: string) =
             testMediaSourceDecodeFrameOnly()
             testFetchArrayBufferMseBridgeOnly()
             testFetchHostChainDecodeSurfaceOnly()
+            testMediaElementDirectSrcErrorOnly()
             testMediaSourcePlayBeforeAttachDecodeOnly()
             testMediaSourceMultipleVideoIsolationOnly()
             testMediaSourceLifecycleDetachOnly()

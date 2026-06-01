@@ -1506,6 +1506,15 @@ type WsEventKind =
     | WsClose of code: int * reasonChainId: int
     | WsError of messageChainId: int
 
+type MediaEventKind = {
+    Handle: int
+    EventCode: int
+    ReadyState: int
+    NetworkState: int
+    ErrorCode: int
+    Message: string
+}
+
 type WsConnection = {
     Socket: System.Net.WebSockets.ClientWebSocket
     Url: string
@@ -1515,12 +1524,24 @@ type WsConnection = {
 let mutable private wsConnections = System.Collections.Generic.Dictionary<int, WsConnection>()
 let mutable private wsEvents = System.Collections.Concurrent.ConcurrentQueue<int * WsEventKind>()
 let mutable private nextWsId = 1
+let mutable private mediaEvents = System.Collections.Concurrent.ConcurrentQueue<MediaEventKind>()
 
 // WebRTC state — events come from Platform.WebRtcManager, consumed by JS builtins
 let mutable private rtcEvents = System.Collections.Concurrent.ConcurrentQueue<int * Platform.WebRtcManager.RtcEventKind>()
 
 let private enqueueWsEvent id kind =
     wsEvents.Enqueue((id, kind))
+    wakeHostWait()
+
+let private enqueueMediaEvent handle eventCode readyState networkState errorCode message =
+    mediaEvents.Enqueue({
+        Handle = handle
+        EventCode = eventCode
+        ReadyState = readyState
+        NetworkState = networkState
+        ErrorCode = errorCode
+        Message = if isNull message then "" else message
+    })
     wakeHostWait()
 
 let private createWsChainFromBytes (bytes: byte[]) : int =
@@ -1783,6 +1804,7 @@ type BridgeTabState = {
     WsConnections: System.Collections.Generic.Dictionary<int, WsConnection>
     WsEvents: System.Collections.Concurrent.ConcurrentQueue<int * WsEventKind>
     NextWsId: int
+    MediaEvents: System.Collections.Concurrent.ConcurrentQueue<MediaEventKind>
     RtcState: Platform.WebRtcManager.RtcTabState
 }
 
@@ -1803,6 +1825,7 @@ let saveBridgeState () : BridgeTabState = {
     WsConnections = wsConnections
     WsEvents = wsEvents
     NextWsId = nextWsId
+    MediaEvents = mediaEvents
     RtcState = Platform.WebRtcManager.saveState()
 }
 
@@ -1827,6 +1850,7 @@ let restoreBridgeState (s: BridgeTabState) =
     wsConnections <- s.WsConnections
     wsEvents <- s.WsEvents
     nextWsId <- s.NextWsId
+    mediaEvents <- s.MediaEvents
     Platform.WebRtcManager.restoreState s.RtcState
 
 /// Create a fresh (empty) bridge state for a new tab
@@ -1846,6 +1870,7 @@ let freshBridgeState () : BridgeTabState = {
     WsConnections = System.Collections.Generic.Dictionary<int, WsConnection>()
     WsEvents = System.Collections.Concurrent.ConcurrentQueue<int * WsEventKind>()
     NextWsId = 1
+    MediaEvents = System.Collections.Concurrent.ConcurrentQueue<MediaEventKind>()
     RtcState = Platform.WebRtcManager.freshState()
 }
 
@@ -2274,6 +2299,26 @@ let sweepWsEventsToRing () : bool =
                         keepWriting <- false
             wrote
 
+let sweepMediaEventsToRing () : bool =
+    match currentRegion with
+    | None -> false
+    | Some region ->
+        if mediaEvents.IsEmpty then false
+        else
+            let mutable wrote = false
+            let mutable keepWriting = true
+            while keepWriting do
+                match mediaEvents.TryPeek() with
+                | false, _ -> keepWriting <- false
+                | true, ev ->
+                    if Browser.NativeBridge.sendMediaEvent region ev.Handle (uint16 ev.EventCode) ev.ReadyState ev.NetworkState ev.ErrorCode ev.Message then
+                        let mutable dequeued = Unchecked.defaultof<MediaEventKind>
+                        mediaEvents.TryDequeue(&dequeued) |> ignore
+                        wrote <- true
+                    else
+                        keepWriting <- false
+            wrote
+
 let resetWebSockets () =
     for kv in wsConnections do
         try kv.Value.CancelSource.Cancel() with _ -> ()
@@ -2362,8 +2407,9 @@ let sweepAsyncToRing () : bool =
     let t = false
     let f = sweepFetchesToRing ()
     let w = sweepWsEventsToRing ()
+    let m = sweepMediaEventsToRing ()
     let r = sweepRtcEventsToRing ()
-    t || f || w || r
+    t || f || w || m || r
 
 /// Check if there is any pending async work that might produce events.
 let hasPendingWork () : bool =
@@ -2371,6 +2417,7 @@ let hasPendingWork () : bool =
     || fetchTasks.Count > 0
     || completedFetches.Count > 0
     || not wsEvents.IsEmpty
+    || not mediaEvents.IsEmpty
     || Platform.WebRtcManager.hasPendingEvents()
     || not rtcEvents.IsEmpty
 
@@ -2418,7 +2465,7 @@ let pendingWorkSummary () : string =
                     |> Seq.filter (fun deadline -> deadline <= now)
                     |> Seq.length
                 sprintf " overdue=%d next=[%s]" overdue pending)
-    sprintf "timers=%d%s fetch=%d/%d/%d/%d wsEvents=%b"
+    sprintf "timers=%d%s fetch=%d/%d/%d/%d wsEvents=%b mediaEvents=%b"
         (timerEntryCount())
         timerDetails
         fetchTasks.Count
@@ -2426,6 +2473,7 @@ let pendingWorkSummary () : string =
         totalFetchesStarted
         totalFetchesCompleted
         (not wsEvents.IsEmpty)
+        (not mediaEvents.IsEmpty)
 
 /// Set the current shared region (called during bridge setup).
 let setCurrentRegion (region: Browser.SharedMemory.SharedRegion) =
@@ -2716,6 +2764,9 @@ let private registerRingEventBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
                 dispatchCurrentEventWithPrimitiveDriver ()
             finally
                 releaseWsEventBufferFromPayload currentPayload
+        | 100 ->
+            currentEventTypeForJs <- eventType
+            dispatchCurrentEventWithPrimitiveDriver ()
         | _ -> ()
     drainBrowserEventsImpl <-
         (fun () ->
@@ -2737,7 +2788,7 @@ let private registerRingEventBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
             while evType > 0 && rounds < 500 do
                 rounds <- rounds + 1
                 match evType with
-                | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24 | 25 | 96 | 98 -> dispatchCurrentEventType evType
+                | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24 | 25 | 96 | 98 | 100 -> dispatchCurrentEventType evType
                 | _ -> ()
                 evType <- nextEventType ()
         )
@@ -2762,6 +2813,7 @@ let private dispatchLifecycleEventPrimitive (targetKind: int) (eventCode: int) (
 // ============================================================================
 
 let mutable private videoBuiltinsRegistered = false
+let private mediaStateLock = obj()
 let mutable private videoSessionByHandle = System.Collections.Generic.Dictionary<int, int>()
 let mutable private directSourceByHandle = System.Collections.Generic.Dictionary<int, int * Platform.VideoDecode.DataBuffer>()
 let mutable private nextVideoSessionId = 0
@@ -2820,17 +2872,20 @@ let private traceMedia (message: string) =
         eprintfn "[media] %s" message
 
 let private resetVideoState () =
-    videoSessionByHandle.Clear()
-    directSourceByHandle.Clear()
-    nextVideoSessionId <- 0
-    mseBuffers.Clear()
-    mseSessionById.Clear()
-    mseOpenStarted.Clear()
-    nextMseId <- 1
+    lock mediaStateLock (fun () ->
+        videoSessionByHandle.Clear()
+        directSourceByHandle.Clear()
+        nextVideoSessionId <- 0
+        mseBuffers.Clear()
+        mseSessionById.Clear()
+        mseOpenStarted.Clear()
+        nextMseId <- 1)
+    mediaEvents <- System.Collections.Concurrent.ConcurrentQueue<MediaEventKind>()
 
 let private nextVideoSession () =
-    nextVideoSessionId <- nextVideoSessionId + 1
-    nextVideoSessionId
+    lock mediaStateLock (fun () ->
+        nextVideoSessionId <- nextVideoSessionId + 1
+        nextVideoSessionId)
 
 let private mediaNodeIdForHandle (nodeHandle: int) =
     match currentHandleTable with
@@ -2875,15 +2930,17 @@ let private mediaMseAttachFromPrimitive (nodeHandle: int) (mseId: int) : int =
     | true, dataBuf when nodeHandle > 0 ->
         let nodeId = mediaNodeIdForHandle nodeHandle
         let sessionId =
-            match mseSessionById.TryGetValue(mseId) with
-            | true, existing ->
-                existing
-            | false, _ ->
-                let created = nextVideoSession()
-                mseSessionById.[mseId] <- created
-                Platform.VideoDecode.openVideoDeferred created nodeId dataBuf
-                created
-        videoSessionByHandle.[nodeHandle] <- sessionId
+            lock mediaStateLock (fun () ->
+                match mseSessionById.TryGetValue(mseId) with
+                | true, existing ->
+                    videoSessionByHandle.[nodeHandle] <- existing
+                    existing
+                | false, _ ->
+                    let created = nextVideoSession()
+                    mseSessionById.[mseId] <- created
+                    videoSessionByHandle.[nodeHandle] <- created
+                    Platform.VideoDecode.openVideoDeferred created nodeId dataBuf
+                    created)
         mediaBridgeAttaches <- mediaBridgeAttaches + 1
         mediaBridgeLastNodeHandle <- nodeId
         mediaBridgeLastMseId <- mseId
@@ -2942,6 +2999,35 @@ let private mediaDirectSrcShouldSkip (url: string) =
     || url.StartsWith("javascript:", System.StringComparison.OrdinalIgnoreCase)
     || url.StartsWith("about:", System.StringComparison.OrdinalIgnoreCase)
 
+let private mediaDirectContentTypeSupported (contentType: string option) =
+    match contentType with
+    | None -> true
+    | Some value ->
+        let mediaType = value.Split(';').[0].Trim().ToLowerInvariant()
+        mediaType.StartsWith("video/", StringComparison.Ordinal)
+        || mediaType = "image/gif"
+        || mediaType = "application/octet-stream"
+        || mediaType = "binary/octet-stream"
+        || mediaType = "application/mp4"
+        || mediaType = "application/webm"
+
+let private removeDirectSourceSession nodeHandle sessionId =
+    lock mediaStateLock (fun () ->
+        match directSourceByHandle.TryGetValue(nodeHandle) with
+        | true, (currentSessionId, _) when currentSessionId = sessionId ->
+            directSourceByHandle.Remove(nodeHandle) |> ignore
+            match videoSessionByHandle.TryGetValue(nodeHandle) with
+            | true, currentVideoSessionId when currentVideoSessionId = sessionId ->
+                videoSessionByHandle.Remove(nodeHandle) |> ignore
+            | _ -> ()
+        | _ -> ())
+
+let private failDirectSource nodeHandle sessionId (dataBuf: Platform.VideoDecode.DataBuffer) readyState networkState errorCode message =
+    try Platform.VideoDecode.errorDataBuffer dataBuf with _ -> ()
+    try Platform.VideoDecode.triggerDeferredOpen sessionId with _ -> ()
+    removeDirectSourceSession nodeHandle sessionId
+    enqueueMediaEvent nodeHandle 1 readyState networkState errorCode message
+
 let private mediaLoadSrcFromPrimitive (nodeHandle: int) (urlChainId: int) : int =
     let url = takeUtf8ChainString urlChainId
     if nodeHandle <= 0 || mediaDirectSrcShouldSkip url then
@@ -2957,17 +3043,24 @@ let private mediaLoadSrcFromPrimitive (nodeHandle: int) (urlChainId: int) : int 
         0
     else
         try
-            match directSourceByHandle.TryGetValue(nodeHandle) with
-            | true, (oldSessionId, _) ->
-                Platform.VideoDecode.closeSession oldSessionId
-                directSourceByHandle.Remove(nodeHandle) |> ignore
-            | false, _ -> ()
+            let oldSession =
+                lock mediaStateLock (fun () ->
+                    match directSourceByHandle.TryGetValue(nodeHandle) with
+                    | true, (oldSessionId, _) ->
+                        directSourceByHandle.Remove(nodeHandle) |> ignore
+                        videoSessionByHandle.Remove(nodeHandle) |> ignore
+                        Some oldSessionId
+                    | false, _ -> None)
+            match oldSession with
+            | Some oldSessionId -> Platform.VideoDecode.closeSession oldSessionId
+            | None -> ()
 
             let nodeId = mediaNodeIdForHandle nodeHandle
             let sessionId = nextVideoSession()
             let dataBuf = Platform.VideoDecode.createDataBuffer (128 * 1024 * 1024)
-            directSourceByHandle.[nodeHandle] <- (sessionId, dataBuf)
-            videoSessionByHandle.[nodeHandle] <- sessionId
+            lock mediaStateLock (fun () ->
+                directSourceByHandle.[nodeHandle] <- (sessionId, dataBuf)
+                videoSessionByHandle.[nodeHandle] <- sessionId)
             Platform.VideoDecode.openVideoDeferred sessionId nodeId dataBuf
             traceMedia (sprintf "direct-src attach handle=%d node=%d session=%d url=%s" nodeHandle nodeId sessionId (if url.Length > 220 then url.Substring(0, 220) else url))
 
@@ -2976,8 +3069,12 @@ let private mediaLoadSrcFromPrimitive (nodeHandle: int) (urlChainId: int) : int 
                     traceMedia (sprintf "direct-src fetch session=%d" sessionId)
                     let status, segments, contentType = Browser.HttpFetch.fetchByteSegmentsWithOptions url "GET" [] None
                     if status < 200 || status >= 300 then
-                        Platform.VideoDecode.errorDataBuffer dataBuf
+                        failDirectSource nodeHandle sessionId dataBuf 0 3 4 (sprintf "media fetch failed with HTTP %d" status)
                         traceMedia (sprintf "direct-src status session=%d status=%d" sessionId status)
+                    elif not (mediaDirectContentTypeSupported contentType) then
+                        let message = sprintf "unsupported media content type %s" (contentType |> Option.defaultValue "")
+                        failDirectSource nodeHandle sessionId dataBuf 0 3 4 message
+                        traceMedia (sprintf "direct-src unsupported session=%d status=%d ct=%A" sessionId status contentType)
                     else
                         let mutable total = 0L
                         for segment in segments do
@@ -2988,8 +3085,7 @@ let private mediaLoadSrcFromPrimitive (nodeHandle: int) (urlChainId: int) : int 
                         Platform.VideoDecode.triggerDeferredOpen sessionId
                         traceMedia (sprintf "direct-src ready session=%d status=%d bytes=%d ct=%A" sessionId status total contentType)
                 with ex ->
-                    Platform.VideoDecode.errorDataBuffer dataBuf
-                    Platform.VideoDecode.triggerDeferredOpen sessionId
+                    failDirectSource nodeHandle sessionId dataBuf 0 3 4 ex.Message
                     traceMedia (sprintf "direct-src failed session=%d: %s" sessionId ex.Message)
             ) |> ignore
             1
@@ -2998,26 +3094,36 @@ let private mediaLoadSrcFromPrimitive (nodeHandle: int) (urlChainId: int) : int 
             0
 
 let private mediaPlayFromPrimitive (nodeHandle: int) : int =
-    match videoSessionByHandle.TryGetValue(nodeHandle) with
-    | true, sessionId ->
+    let session =
+        lock mediaStateLock (fun () ->
+            match videoSessionByHandle.TryGetValue(nodeHandle) with
+            | true, sessionId -> Some sessionId
+            | false, _ -> None)
+    match session with
+    | Some sessionId ->
         mediaBridgePlays <- mediaBridgePlays + 1
         mediaBridgeLastNodeHandle <- nodeHandle
         traceMedia (sprintf "play node=%d session=%d" nodeHandle sessionId)
         Platform.VideoDecode.play sessionId
         1
-    | false, _ ->
+    | None ->
         traceMedia (sprintf "play miss node=%d" nodeHandle)
         0
 
 let private mediaPauseFromPrimitive (nodeHandle: int) : int =
-    match videoSessionByHandle.TryGetValue(nodeHandle) with
-    | true, sessionId ->
+    let session =
+        lock mediaStateLock (fun () ->
+            match videoSessionByHandle.TryGetValue(nodeHandle) with
+            | true, sessionId -> Some sessionId
+            | false, _ -> None)
+    match session with
+    | Some sessionId ->
         mediaBridgePauses <- mediaBridgePauses + 1
         mediaBridgeLastNodeHandle <- nodeHandle
         traceMedia (sprintf "pause node=%d session=%d" nodeHandle sessionId)
         Platform.VideoDecode.pause sessionId
         1
-    | false, _ ->
+    | None ->
         traceMedia (sprintf "pause miss node=%d" nodeHandle)
         0
 
