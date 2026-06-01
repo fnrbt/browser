@@ -2902,6 +2902,10 @@ let runAll () =
         "var hit='none'; var o={get x(){return 'g'},set x(v){hit='set:'+v}}; o.x=6; var d=Object.getOwnPropertyDescriptor(o,'x'); [o.x,hit,typeof d.get,typeof d.set,Object.prototype.hasOwnProperty.call(o,'__set_x')].join(':')"
         "g:set:6:function:function:false"
 
+    testPageScript "getOwnPropertyDescriptor sees dynamic-map data property"
+        "var o={}; Object.defineProperty(o,'shadowRoot',{get:function(){return 2},configurable:true}); var k='attachShadow'; o[k]=function(){return 1}; var d=Object.getOwnPropertyDescriptor(o,k); [Object.getOwnPropertyNames(o).join(','),d&&d.value===o.attachShadow,typeof (d&&d.value),d&&d.writable,d&&d.enumerable,d&&d.configurable].join(':')"
+        "shadowRoot,attachShadow:true:function:true:true:true"
+
     testStrictBaselineV4 "strict v4 named write IC keeps inherited setter live"
         "(function(){var count=0; var proto={}; Object.defineProperty(proto,'x',{set:function(v){count=count+v},configurable:true}); var o=Object.create(proto); function write(v){o.x=v;} write(1); write(2); write(3); return count + ':' + Object.prototype.hasOwnProperty.call(o,'x');})()"
         "6:false"
