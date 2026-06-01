@@ -3021,6 +3021,16 @@ let runAll () =
         "Object.defineProperty(Function.prototype, '__ytProbe', { configurable: true, get: function(){ return 'get:' + this.name; } }); function f(){}; var r = f.__ytProbe; delete Function.prototype.__ytProbe; r"
         "get:f"
 
+    testStrictBaselineV4PerfMaxGet "strict v4 function prototype IC caches apply reads"
+        "(function(){function f(){} var s=0; for(var i=0;i<50000;i=i+1){ if(typeof f.apply === 'function') s=s+1; } return s;})()"
+        "50000"
+        (Some 12L)
+        (Some 12L)
+
+    testStrictBaselineV4 "strict v4 function prototype IC misses after static proto install"
+        "(function(){function A(){} A.apply=function(){ return this === B ? 'static' : 'bad'; }; function B(){} var before=typeof B.apply; Object.setPrototypeOf(B,A); return before + ':' + B.apply();})()"
+        "function:static"
+
     testStrictBaselineV4 "strict v4 function prototype read still creates constructor link"
         "function C(){}; var p = C.prototype; String(p.constructor === C) + ':' + String(Object.getPrototypeOf(p) === Object.prototype)"
         "true:true"
