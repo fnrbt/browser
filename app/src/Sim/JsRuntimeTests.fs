@@ -470,6 +470,89 @@ let private testRuntimeShapeTransitionCacheReuse () =
         results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
         printfn "ERROR: %s" ex.Message
 
+let private testNamedMegamorphicAddsUseMap () =
+    let name = "named megamorphic new props switch to map"
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        ignore (Js.Program.runPageScriptToString "0")
+        let objectCount = 160
+        let propCount = 8
+        let objectStatements =
+            [ 0 .. objectCount - 1 ]
+            |> List.map (fun i ->
+                let props =
+                    [ 0 .. propCount - 1 ]
+                    |> List.choose (fun bit ->
+                        if ((i >>> bit) &&& 1) = 1 then Some(sprintf "p%d:%d" bit bit) else None)
+                    |> String.concat ","
+                sprintf "var o%d={%s}; sum+=addHotMega(o%d); last=o%d;" i props i i)
+            |> String.concat "\n"
+        let code =
+            "var sum=0; var last=null; function addHotMega(o){ o.hotMega=1; return o.hotMega; }\n"
+            + objectStatements
+            + "\nglobalThis.__namedMegaResult=String(sum)+':'"
+            + "+String(last.hotMega)+':'"
+            + "+String(Object.keys(last).indexOf('hotMega')>=0?1:0);"
+        let timing = Js.Program.runPageScriptForEffectsTimed code
+        let resultStr = Js.Program.globalPropertyToString "__namedMegaResult"
+        let transitionExecDelta = timing.ShapeTransitionsAfterExec - timing.ShapeTransitionsAfterCompile
+        let shapeExecDelta = timing.ShapeAfterExec - timing.ShapeAfterCompile
+        if resultStr = "160:1:1" && transitionExecDelta <= 90L && shapeExecDelta <= 100L then
+            results <- results @ [{ Name = name; Passed = true; Message = "" }]
+            printfn "PASS"
+        else
+            let msg =
+                sprintf
+                    "expected result=160:1:1, exec transitions<=90, exec shapes<=100; got result=%s transitions=%d shapes=%d"
+                    resultStr
+                    transitionExecDelta
+                    shapeExecDelta
+            results <- results @ [{ Name = name; Passed = false; Message = msg }]
+            printfn "FAIL: %s" msg
+    with ex ->
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
+let private testFunctionComputedStaticsUseMapShapeBudget () =
+    let name = "function computed statics stay map-backed before named statics"
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        ignore (Js.Program.runPageScriptToString "0")
+        let shapeBefore = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
+        let resultStr =
+            Js.Program.runPageScriptToString """
+                (function(){
+                    var total = 0;
+                    function Base() {}
+                    for (var i = 0; i < 80; i++) {
+                        function C() {}
+                        var key = 'dyn_' + i;
+                        C[key] = i;
+                        C.superClass_ = Base.prototype;
+                        total += C[key];
+                        if (C.superClass_ === Base.prototype) total += 1;
+                    }
+                    return total;
+                })()
+            """
+        let shapeAfter = Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeCount)
+        let shapeDelta = shapeAfter - shapeBefore
+        if resultStr = "3240" && shapeDelta <= 8L then
+            results <- results @ [{ Name = name; Passed = true; Message = "" }]
+            printfn "PASS"
+        else
+            results <- results @ [
+                { Name = name
+                  Passed = false
+                  Message = sprintf "expected result=3240 and shapeDelta<=8; got result=%s shapeDelta=%d" resultStr shapeDelta }
+            ]
+            printfn "FAIL: expected result=3240 and shapeDelta<=8; got result=%s shapeDelta=%d" resultStr shapeDelta
+    with ex ->
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
 let private testHighOffsetAfterMinorGc () =
     let name = "high-offset heap refs work after minor GC"
     printf "  %-50s " name
@@ -2948,6 +3031,12 @@ let runAll () =
         (Some 8L)
         (Some 8L)
 
+    testStrictBaselineV4 "strict v4 function computed statics enumerate and assign"
+        "function F(){}; var k = 'dyn_' + 7; F[k] = 11; F.named = 13; var keys = Object.keys(F).sort().join(','); var copy = Object.assign({}, F); (keys.indexOf(k) >= 0) + ':' + copy[k] + ':' + copy.named + ':' + F[k]"
+        "true:11:13:11"
+
+    testFunctionComputedStaticsUseMapShapeBudget()
+
     testPageScript "function declaration typeof is function"
         "function yq(){ return 7; } typeof yq + ':' + yq()"
         "function:7"
@@ -3071,6 +3160,7 @@ let runAll () =
         "function:function:function"
 
     testRuntimeShapeTransitionCacheReuse()
+    testNamedMegamorphicAddsUseMap()
 
     printfn ""
     printfn "--- Baseline function escape analysis ---"
@@ -3569,6 +3659,10 @@ let runAll () =
     testStrictBaselineV4 "strict v4 defineProperty data descriptors"
         "var v = {}; Object.defineProperty(v, 'x', { value: 5 }); var dx = Object.getOwnPropertyDescriptor(v, 'x'); var o = { a: 1, b: 2 }; Object.defineProperty(o, 'hidden', { value: 5, enumerable: false, writable: true, configurable: true }); Object.defineProperty(o, 'a', { enumerable: false }); var keys = Object.keys(o); var dh = Object.getOwnPropertyDescriptor(o, 'hidden'); var da = Object.getOwnPropertyDescriptor(o, 'a'); v.x + ':' + Object.keys(v).length + ':' + dx.enumerable + ':' + dx.writable + ':' + dx.configurable + '|' + o.hidden + ':' + keys.length + ':' + keys[0] + ':' + dh.enumerable + ':' + dh.writable + ':' + dh.configurable + ':' + da.enumerable + ':' + da.writable + ':' + da.configurable + ':' + o.a + ':' + o.b"
         "5:0:false:false:false|5:1:b:false:true:true:false:true:true:1:2"
+
+    testStrictBaselineV4 "strict v4 defineProperty writable-only new descriptor"
+        "var o = {}; Object.defineProperty(o, 'x', { value: 1, writable: true }); o.x = 2; var d = Object.getOwnPropertyDescriptor(o, 'x'); [o.x, d.writable, d.enumerable, d.configurable, Object.keys(o).length].join(':')"
+        "2:true:false:false:0"
 
     testStrictBaselineV4 "strict v4 Reflect.defineProperty descriptors"
         "var o = {}; var ok = Reflect.defineProperty(o, 'x', { value: 5 }); var d = Object.getOwnPropertyDescriptor(o, 'x'); ok + ':' + o.x + ':' + Object.keys(o).length + ':' + d.enumerable + ':' + d.writable + ':' + d.configurable"

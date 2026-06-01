@@ -2936,8 +2936,6 @@ let run (argv: string array) =
                                 tab.ContentDirty <- true
                         with _ -> ()
                     | None -> ()
-                    if Platform.VideoDecode.hasPlayingSession() then
-                        tab.ContentDirty <- true
                     if tab.ContentDirty then updateContent state width height
                     asyncChanged || domMutated || bridgeProcessed
                 let sw = System.Diagnostics.Stopwatch.StartNew()

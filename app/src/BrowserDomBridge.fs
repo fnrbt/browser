@@ -4,6 +4,7 @@ open System
 open System.Globalization
 open System.IO
 open System.Collections.Generic
+open System.Runtime.InteropServices
 
 // Live JS bridge state for the current page.
 type PageContext = {
@@ -98,6 +99,203 @@ let private timestamp () = System.Diagnostics.Stopwatch.GetTimestamp()
 
 let private elapsedMs start =
     (timestamp() - start) * 1000L / System.Diagnostics.Stopwatch.Frequency
+
+let private shapeTransitionProfileEnabled () =
+    envFlag "JS_BROWSER_TRACE_SHAPE_TRANSITIONS"
+
+let private logShapeTransitionProfile
+    (scriptIndex: int)
+    (sourceKind: string)
+    (sourceSummary: string)
+    (shapeBefore: int64)
+    (shapeAfter: int64)
+    (transitionBefore: int64)
+    (transitionAfter: int64)
+    =
+    if shapeTransitionProfileEnabled() && transitionAfter > transitionBefore then
+        try
+            let shapeTableBase =
+                Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeTableBase)
+            let entriesBase =
+                Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ShapeTransitionEntriesBase)
+            if shapeTableBase <> 0L && entriesBase <> 0L then
+                let shapeDescSize = int64 Js.Runtime.Context.ShapeDescriptorSize
+                let shapeHeaderSize = int64 (Marshal.SizeOf<Js.Runtime.Context.ShapeHeader>())
+                let propDescSize = int64 (Marshal.SizeOf<Js.Runtime.Context.PropDescriptor>())
+                let maxPropsPerBlock = int64 Js.Runtime.Context.MaxPropsPerBlock
+                let transitionEntrySize = int64 Js.Runtime.Context.NativeShapeTransitionEntrySize
+                let descNameStrOffset =
+                    int64 (Marshal.OffsetOf<Js.Runtime.Context.PropDescriptor>("NameStr"))
+                let readI64 addr = Marshal.ReadInt64(nativeint addr)
+                let readI32 addr = Marshal.ReadInt32(nativeint addr)
+                let incr (dict: Dictionary<'K, int64>) key =
+                    let mutable current = 0L
+                    if dict.TryGetValue(key, &current) then
+                        dict.[key] <- current + 1L
+                    else
+                        dict.[key] <- 1L
+                let bucketFor propCount =
+                    if propCount = 0L then "0"
+                    elif propCount = 1L then "1"
+                    elif propCount <= 3L then "2-3"
+                    elif propCount <= 7L then "4-7"
+                    elif propCount <= 15L then "8-15"
+                    elif propCount <= 31L then "16-31"
+                    elif propCount <= 63L then "32-63"
+                    elif propCount <= 127L then "64-127"
+                    else "128+"
+                let cleanText (text: string) =
+                    let oneLine =
+                        text.Replace("\r", "\\r").Replace("\n", "\\n").Replace("\t", "\\t")
+                    if oneLine.Length > 48 then oneLine.Substring(0, 48) + "..." else oneLine
+                let decodeNameBits (bits: int32) =
+                    try
+                        let mutable live = int64 bits
+                        if live = 0L || (live &&& 7L) <> 0L then
+                            sprintf "<bits:0x%X>" (uint32 bits)
+                        else
+                            let heap = Js.Runtime.Heap.get()
+                            let mutable abs = heap.HeapBase + nativeint live
+                            let mutable tag = Marshal.ReadInt32(abs) &&& 0xFF
+                            let mutable guard = 0
+                            while tag = 7 && guard < 8 do
+                                live <- int64 (Marshal.ReadInt32(abs + 4n))
+                                abs <- heap.HeapBase + nativeint live
+                                tag <- Marshal.ReadInt32(abs) &&& 0xFF
+                                guard <- guard + 1
+                            if tag = 1 then
+                                cleanText (Js.Runtime.Heap.readString abs)
+                            else
+                                sprintf "<tag:%d bits:0x%X>" tag (uint32 bits)
+                    with _ ->
+                        sprintf "<bits:0x%X>" (uint32 bits)
+                let descriptorAddr shapeAddr propIndex =
+                    let mutable block = shapeAddr
+                    let mutable index = propIndex
+                    while block <> 0L && index >= maxPropsPerBlock do
+                        block <- readI64 (block + shapeHeaderSize + maxPropsPerBlock * propDescSize)
+                        index <- index - maxPropsPerBlock
+                    if block = 0L then 0L else block + shapeHeaderSize + index * propDescSize
+                let propCountForShape shapeIdx =
+                    if shapeIdx < 0L then 0L
+                    else int64 (readI32 (shapeTableBase + shapeIdx * shapeDescSize))
+                let shapeNameSummary shapeIdx =
+                    try
+                        let propCount = propCountForShape shapeIdx
+                        if propCount <= 0L then
+                            ""
+                        else
+                            let shapeAddr = shapeTableBase + shapeIdx * shapeDescSize
+                            let limit = min propCount 4L
+                            let names = ResizeArray<string>()
+                            let mutable i = 0L
+                            while i < limit do
+                                let descAddr = descriptorAddr shapeAddr i
+                                if descAddr <> 0L then
+                                    names.Add(decodeNameBits (readI32 (descAddr + descNameStrOffset)))
+                                i <- i + 1L
+                            let suffix = if propCount > limit then ",..." else ""
+                            sprintf "[%s%s]" (String.concat "," names) suffix
+                    with _ ->
+                        ""
+                let parentBuckets = Dictionary<string, int64>(StringComparer.Ordinal)
+                let nameCounts = Dictionary<string, int64>(StringComparer.Ordinal)
+                let parentCounts = Dictionary<int64, int64>()
+                let mutable parentPropSum = 0L
+                let mutable maxParentProps = 0L
+                let mutable childDeltaNotOne = 0L
+                let mutable expectedShapeBlocks = 0L
+                let mutable idx = transitionBefore
+                while idx < transitionAfter do
+                    let entryAddr = entriesBase + idx * transitionEntrySize
+                    let parentShapeIdx = readI64 entryAddr
+                    let nameHash = readI64 (entryAddr + 8L)
+                    let childShapeIdx = readI64 (entryAddr + 16L)
+                    let parentPropCount = propCountForShape parentShapeIdx
+                    let childPropCount = propCountForShape childShapeIdx
+                    let childDelta = childPropCount - parentPropCount
+                    let childBlocks =
+                        if childPropCount <= 0L then
+                            1L
+                        else
+                            1L + ((childPropCount - 1L) / maxPropsPerBlock)
+                    expectedShapeBlocks <- expectedShapeBlocks + childBlocks
+                    if childDelta <> 1L then
+                        childDeltaNotOne <- childDeltaNotOne + 1L
+                    parentPropSum <- parentPropSum + parentPropCount
+                    if parentPropCount > maxParentProps then
+                        maxParentProps <- parentPropCount
+                    incr parentBuckets (bucketFor parentPropCount)
+                    incr parentCounts parentShapeIdx
+                    let propIndex =
+                        if parentPropCount >= 0L && parentPropCount < childPropCount then
+                            parentPropCount
+                        else
+                            childPropCount - 1L
+                    let name =
+                        if propIndex >= 0L then
+                            let childShapeAddr = shapeTableBase + childShapeIdx * shapeDescSize
+                            let descAddr = descriptorAddr childShapeAddr propIndex
+                            if descAddr <> 0L then
+                                decodeNameBits (readI32 (descAddr + descNameStrOffset))
+                            else
+                                sprintf "<hash:0x%X>" (uint64 nameHash)
+                        else
+                            sprintf "<hash:0x%X>" (uint64 nameHash)
+                    incr nameCounts name
+                    idx <- idx + 1L
+                let newTransitions = transitionAfter - transitionBefore
+                let bucketText =
+                    [ "0"; "1"; "2-3"; "4-7"; "8-15"; "16-31"; "32-63"; "64-127"; "128+" ]
+                    |> List.choose (fun key ->
+                        let mutable count = 0L
+                        if parentBuckets.TryGetValue(key, &count) then
+                            Some(sprintf "%s=%d" key count)
+                        else
+                            None)
+                    |> String.concat " "
+                let topNames =
+                    nameCounts
+                    |> Seq.sortByDescending (fun pair -> pair.Value)
+                    |> Seq.truncate 12
+                    |> Seq.map (fun pair -> sprintf "%s=%d" pair.Key pair.Value)
+                    |> String.concat " "
+                let topParents =
+                    parentCounts
+                    |> Seq.sortByDescending (fun pair -> pair.Value)
+                    |> Seq.truncate 8
+                    |> Seq.map (fun pair ->
+                        sprintf
+                            "%d:%d(p%d%s)"
+                            pair.Key
+                            pair.Value
+                            (propCountForShape pair.Key)
+                            (shapeNameSummary pair.Key))
+                    |> String.concat " "
+                let avgParentProps =
+                    if newTransitions > 0L then parentPropSum / newTransitions else 0L
+                eprintfn
+                    "[shape-transition-profile] script#%d kind=%s new=%d shapeDelta=%d expectedShapeBlocks=%d hiddenShapeAllocs=%d uniqueNames=%d uniqueParents=%d avgParentProps=%d maxParentProps=%d childDeltaNotOne=%d buckets=%s topNames=%s topParents=%s url=%s"
+                    scriptIndex
+                    sourceKind
+                    newTransitions
+                    (shapeAfter - shapeBefore)
+                    expectedShapeBlocks
+                    ((shapeAfter - shapeBefore) - expectedShapeBlocks)
+                    nameCounts.Count
+                    parentCounts.Count
+                    avgParentProps
+                    maxParentProps
+                    childDeltaNotOne
+                    bucketText
+                    topNames
+                    topParents
+                    sourceSummary
+        with ex ->
+            eprintfn
+                "[shape-transition-profile] script#%d failed: %s"
+                scriptIndex
+                ex.Message
 
 let mutable private lastLoggedTypeErrorDiagCount = 0L
 
@@ -4178,6 +4376,25 @@ let private formatHotName bits count =
             sprintf "%s(0x%X):%d" shown bits count
         | None -> sprintf "0x%X:%d" bits count
 
+let private formatHotNameWithFt bits count ftIdx =
+    match formatHotName bits count with
+    | "<empty>" -> "<empty>"
+    | text -> sprintf "%s@ft=%d" text ftIdx
+
+let private shapeOriginDelta (perfStart: Js.Runtime.Builtins.BuiltinPerfSnapshot) (perfEnd: Js.Runtime.Builtins.BuiltinPerfSnapshot) =
+    sprintf
+        "builtin=%d catchup=%d named=%d namedOverflow=%d companion=%d companionOverflow=%d fnPrototype=%d propFlags=%d defineFlags=%d preventExt=%d"
+        (perfEnd.ShapeAllocBuiltin - perfStart.ShapeAllocBuiltin)
+        (perfEnd.ShapeAllocCatchup - perfStart.ShapeAllocCatchup)
+        (perfEnd.ShapeAllocNamedNew - perfStart.ShapeAllocNamedNew)
+        (perfEnd.ShapeAllocNamedOverflow - perfStart.ShapeAllocNamedOverflow)
+        (perfEnd.ShapeAllocCompanionNew - perfStart.ShapeAllocCompanionNew)
+        (perfEnd.ShapeAllocCompanionOverflow - perfStart.ShapeAllocCompanionOverflow)
+        (perfEnd.ShapeAllocFunctionPrototype - perfStart.ShapeAllocFunctionPrototype)
+        (perfEnd.ShapeAllocPropFlags - perfStart.ShapeAllocPropFlags)
+        (perfEnd.ShapeAllocDefinePropertyFlags - perfStart.ShapeAllocDefinePropertyFlags)
+        (perfEnd.ShapeAllocPreventExtensions - perfStart.ShapeAllocPreventExtensions)
+
 let private logHotScriptRuntimeSummary
     (scriptIndex: int)
     (sourceKind: string)
@@ -4240,6 +4457,17 @@ let private logHotScriptRuntimeSummary
         (formatHotName perfEnd.HotName1Bits perfEnd.HotName1Count)
         (formatHotName perfEnd.HotName2Bits perfEnd.HotName2Count)
         (formatHotName perfEnd.HotName3Bits perfEnd.HotName3Count)
+    eprintfn
+        "[browse-hot-script] script#%d shapeOrigins: %s"
+        scriptIndex
+        (shapeOriginDelta perfStart perfEnd)
+    eprintfn
+        "[browse-hot-script] script#%d flagCloneKeys: hot=[%s | %s | %s | %s]"
+        scriptIndex
+        (formatHotNameWithFt perfEnd.FlagHotName0Bits perfEnd.FlagHotName0Count perfEnd.FlagHotName0FtIdx)
+        (formatHotNameWithFt perfEnd.FlagHotName1Bits perfEnd.FlagHotName1Count perfEnd.FlagHotName1FtIdx)
+        (formatHotNameWithFt perfEnd.FlagHotName2Bits perfEnd.FlagHotName2Count perfEnd.FlagHotName2FtIdx)
+        (formatHotNameWithFt perfEnd.FlagHotName3Bits perfEnd.FlagHotName3Count perfEnd.FlagHotName3FtIdx)
 
 let applyInlineScripts
     (mutableRoot: Browser.MutableDom.DomNode)
@@ -4263,7 +4491,8 @@ let applyInlineScripts
             | "FALSE" -> false
             | _ -> true
         let traceBrowseTiming = envEnabled "BROWSER_TRACE_BROWSE_TIMING"
-        let traceJsMetrics = traceBrowseTiming || envEnabled "BROWSER_TRACE_JS_METRICS"
+        let traceShapeTransitions = envEnabled "JS_BROWSER_TRACE_SHAPE_TRANSITIONS"
+        let traceJsMetrics = traceBrowseTiming || traceShapeTransitions || envEnabled "BROWSER_TRACE_JS_METRICS"
         let traceBuiltinPerf = traceBrowseTiming && envEnabled "BROWSER_TRACE_BUILTIN_PERF"
         let traceGlobalNames =
             match System.Environment.GetEnvironmentVariable("JS_BROWSER_TRACE_GLOBALS") with
@@ -4526,6 +4755,8 @@ let applyInlineScripts
             let mutable jsExecMs = 0L
             let mutable jsLazyCompileMs = 0L
             let mutable jsLazyCompileCount = 0L
+            let mutable jsLazyShapeDelta = 0L
+            let mutable jsLazyShapeTransitionDelta = 0L
             let mutable jsModuleTotalMs = 0L
             let mutable jsScriptTotalMs = 0L
             let mutable jsProcessMessagesMs = 0L
@@ -4637,6 +4868,8 @@ let applyInlineScripts
                             jsShapeExecDelta <- jsShapeExecDelta + shapeDelta
                             jsShapeTransitionDelta <- jsShapeTransitionDelta + transitionDelta
                             eprintfn "[js-metrics] script#%d kind=%s len=%d compile=n/a exec=n/a total=%dms shapes=+%d shapesCompile=+0 shapesExec=+%d shapeCount=%d transitions=+%d transitionCount=%d url=%s" i sourceKind script.Length totalMs shapeDelta shapeDelta shapeAfter transitionDelta transitionAfter sourceSummary
+                            if traceShapeTransitions then
+                                logShapeTransitionProfile i sourceKind sourceSummary shapeBefore shapeAfter transitionBefore transitionAfter
                     else
                         jsScriptCount <- jsScriptCount + 1
                         jsChars <- jsChars + int64 script.Length
@@ -5286,6 +5519,8 @@ let applyInlineScripts
                         jsExecMs <- jsExecMs + timing.ExecMs
                         jsLazyCompileMs <- jsLazyCompileMs + timing.LazyCompileMs
                         jsLazyCompileCount <- jsLazyCompileCount + timing.LazyCompileCount
+                        jsLazyShapeDelta <- jsLazyShapeDelta + timing.LazyShapeCountDelta
+                        jsLazyShapeTransitionDelta <- jsLazyShapeTransitionDelta + timing.LazyShapeTransitionDelta
                         jsScriptTotalMs <- jsScriptTotalMs + timing.TotalMs
                         if traceJsMetrics then
                             let shapeCompileDelta = timing.ShapeAfterCompile - timing.ShapeBefore
@@ -5298,7 +5533,9 @@ let applyInlineScripts
                             jsShapeCompileDelta <- jsShapeCompileDelta + shapeCompileDelta
                             jsShapeExecDelta <- jsShapeExecDelta + shapeExecDelta
                             jsShapeTransitionDelta <- jsShapeTransitionDelta + transitionDelta
-                            eprintfn "[js-metrics] script#%d kind=%s len=%d compile=%dms exec=%dms total=%dms lazyCompiles=%d lazyCompile=%dms shapes=+%d shapesCompile=+%d shapesExec=+%d shapeCount=%d transitions=+%d transitionsCompile=+%d transitionsExec=+%d transitionCount=%d url=%s" i sourceKind script.Length timing.CompileMs timing.ExecMs timing.TotalMs timing.LazyCompileCount timing.LazyCompileMs shapeDelta shapeCompileDelta shapeExecDelta timing.ShapeAfterExec transitionDelta transitionCompileDelta transitionExecDelta timing.ShapeTransitionsAfterExec sourceSummary
+                            eprintfn "[js-metrics] script#%d kind=%s len=%d compile=%dms exec=%dms total=%dms lazyCompiles=%d lazyCompile=%dms lazyShapes=+%d lazyTransitions=+%d shapes=+%d shapesCompile=+%d shapesExec=+%d shapeCount=%d transitions=+%d transitionsCompile=+%d transitionsExec=+%d transitionCount=%d url=%s" i sourceKind script.Length timing.CompileMs timing.ExecMs timing.TotalMs timing.LazyCompileCount timing.LazyCompileMs timing.LazyShapeCountDelta timing.LazyShapeTransitionDelta shapeDelta shapeCompileDelta shapeExecDelta timing.ShapeAfterExec transitionDelta transitionCompileDelta transitionExecDelta timing.ShapeTransitionsAfterExec sourceSummary
+                            if traceShapeTransitions then
+                                logShapeTransitionProfile i sourceKind sourceSummary timing.ShapeBefore timing.ShapeAfterExec timing.ShapeTransitionsBefore timing.ShapeTransitionsAfterExec
                     if traceGlobalNames.Length > 0 then
                         emitJsWindowProbe (sprintf "browse-global-trace script#%d.after" i) (Array.toList traceGlobalNames)
                         if traceGlobalSlots then
@@ -5465,7 +5702,7 @@ let applyInlineScripts
                     | Some sw -> sw.ElapsedMilliseconds
                     | None -> elapsedMs jsApplyStart
                 eprintfn
-                    "[js-metrics] summary classicScripts=%d modules=%d chars=%d setup=%dms compile=%dms exec=%dms lazyCompiles=%d lazyCompile=%dms moduleTotal=%dms scriptTotal=%dms processMessages=%dms lifecycle=%dms shapeDelta=%d shapesCompile=%d shapesExec=%d shapeCount=%d transitions=%d transitionCount=%d totalApply=%dms"
+                    "[js-metrics] summary classicScripts=%d modules=%d chars=%d setup=%dms compile=%dms exec=%dms lazyCompiles=%d lazyCompile=%dms lazyShapes=%d lazyTransitions=%d moduleTotal=%dms scriptTotal=%dms processMessages=%dms lifecycle=%dms shapeDelta=%d shapesCompile=%d shapesExec=%d shapeCount=%d transitions=%d transitionCount=%d totalApply=%dms"
                     jsScriptCount
                     jsModuleCount
                     jsChars
@@ -5474,6 +5711,8 @@ let applyInlineScripts
                     jsExecMs
                     jsLazyCompileCount
                     jsLazyCompileMs
+                    jsLazyShapeDelta
+                    jsLazyShapeTransitionDelta
                     jsModuleTotalMs
                     jsScriptTotalMs
                     jsProcessMessagesMs
