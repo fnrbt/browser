@@ -2640,6 +2640,14 @@ let runAll () =
         "var a = 'media:' + 'await'; var b = 'media:await'; [a === b, a !== b, false === false, null === null, undefined === undefined, NaN === NaN].join(',')"
         "true,false,true,true,true,false"
 
+    testStrictBaselineV4 "strict v4 equality fast path preserves generic cases"
+        "(function(){var o={};var p={};var f=function(){};var g=function(){};var s1='poly'+'mer';var s2='polymer';var n=NaN;var z=-0;return [o===o,o===p,f===f,f===g,s1===s2,s1!==s2,n===n,z===0,undefined!==null,true!==false,1==='1'].join(',');})()"
+        "true,false,true,false,true,false,false,true,true,true,false"
+
+    testStrictBaselineV4 "strict v4 equality fast path ignores stale stack high bits"
+        "var a = new Uint8Array([1,2,3,4]); var total = 0; var i = 0; for (; i !== a.length; i = i + 1) { if (i > 16) throw Error('stuck'); total = total + a[i]; } total + ':' + i"
+        "10:4"
+
     testStrictBaselineV4 "strict v4 JS conditions treat zero as false"
         "var out = ''; for (var mi = 0; mi < 3; mi = mi + 1) { out = out + (mi ? ',' : '') + mi; } out"
         "0,1,2"
