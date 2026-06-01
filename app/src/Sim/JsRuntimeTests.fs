@@ -3838,6 +3838,16 @@ let runAll () =
         (Some 32L)
         (Some 32L)
 
+    testStrictBaselineV4 "strict v4 typeof global IC keeps missing globals undefined"
+        "(function(){return typeof missingTypeofICGlobal;})()"
+        "undefined"
+
+    testStrictBaselineV4PerfMaxGet "strict v4 typeof global IC caches dynamic-map bindings"
+        "(function(){globalThis['dynTypeofICField']=3; var s=0; for(var i=0;i<4000;i=i+1){if(typeof dynTypeofICField==='number')s=s+1;} return s;})()"
+        "4000"
+        (Some 32L)
+        (Some 32L)
+
     testStrictBaselineV4PerfMaxGet "strict v4 method IC caches dynamic-map methods"
         "(function(){var o={seed:5}; var k='run'+'It'; o[k]=function(){return this.seed;}; function call(){return o.runIt();} var s=0; for(var i=0;i<50000;i=i+1){s=s+call();} return s;})()"
         "250000"
