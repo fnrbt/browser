@@ -470,41 +470,35 @@ let private testRuntimeShapeTransitionCacheReuse () =
         results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
         printfn "ERROR: %s" ex.Message
 
-let private testNamedMegamorphicAddsUseMap () =
-    let name = "named megamorphic new props switch to map"
+let private testNamedParentFanoutAddsUseMap () =
+    let name = "named parent fanout new props switch to map"
     printf "  %-50s " name
     System.Console.Out.Flush()
     try
         ignore (Js.Program.runPageScriptToString "0")
         let objectCount = 160
-        let propCount = 8
         let objectStatements =
             [ 0 .. objectCount - 1 ]
             |> List.map (fun i ->
-                let props =
-                    [ 0 .. propCount - 1 ]
-                    |> List.choose (fun bit ->
-                        if ((i >>> bit) &&& 1) = 1 then Some(sprintf "p%d:%d" bit bit) else None)
-                    |> String.concat ","
-                sprintf "var o%d={%s}; sum+=addHotMega(o%d); last=o%d;" i props i i)
+                sprintf "var o%d={}; o%d.p%d=%d; sum+=o%d.p%d; last=o%d;" i i i i i i i)
             |> String.concat "\n"
         let code =
-            "var sum=0; var last=null; function addHotMega(o){ o.hotMega=1; return o.hotMega; }\n"
+            "var sum=0; var last=null;\n"
             + objectStatements
-            + "\nglobalThis.__namedMegaResult=String(sum)+':'"
-            + "+String(last.hotMega)+':'"
-            + "+String(Object.keys(last).indexOf('hotMega')>=0?1:0);"
+            + "\nglobalThis.__namedFanoutResult=String(sum)+':'"
+            + "+String(last.p159)+':'"
+            + "+String(Object.keys(last).indexOf('p159')>=0?1:0);"
         let timing = Js.Program.runPageScriptForEffectsTimed code
-        let resultStr = Js.Program.globalPropertyToString "__namedMegaResult"
+        let resultStr = Js.Program.globalPropertyToString "__namedFanoutResult"
         let transitionExecDelta = timing.ShapeTransitionsAfterExec - timing.ShapeTransitionsAfterCompile
         let shapeExecDelta = timing.ShapeAfterExec - timing.ShapeAfterCompile
-        if resultStr = "160:1:1" && transitionExecDelta <= 90L && shapeExecDelta <= 100L then
+        if resultStr = "12720:159:1" && transitionExecDelta <= 48L && shapeExecDelta <= 64L then
             results <- results @ [{ Name = name; Passed = true; Message = "" }]
             printfn "PASS"
         else
             let msg =
                 sprintf
-                    "expected result=160:1:1, exec transitions<=90, exec shapes<=100; got result=%s transitions=%d shapes=%d"
+                    "expected result=12720:159:1, exec transitions<=48, exec shapes<=64; got result=%s transitions=%d shapes=%d"
                     resultStr
                     transitionExecDelta
                     shapeExecDelta
@@ -3160,7 +3154,7 @@ let runAll () =
         "function:function:function"
 
     testRuntimeShapeTransitionCacheReuse()
-    testNamedMegamorphicAddsUseMap()
+    testNamedParentFanoutAddsUseMap()
 
     printfn ""
     printfn "--- Baseline function escape analysis ---"
@@ -3789,6 +3783,22 @@ let runAll () =
     testStrictBaselineV4 "strict v4 dynamic map mixed named-shape and computed-map props"
         "var m={}; m.foo=1; m['bar'+1]=2; m.baz=3; m.foo+'|'+m.bar1+'|'+m.baz+'|'+Object.keys(m).sort().join(',')"
         "1|2|3|bar1,baz,foo"
+
+    testStrictBaselineV4PerfMaxGet "strict v4 named read IC caches dynamic-map fields"
+        "(function(){var o={base:1}; var k='dyn'+'Key'; o[k]=7; function r(){return o.dynKey;} var s=0; for(var i=0;i<50000;i=i+1){s=s+r();} return s+':'+Object.keys(o).sort().join(',');})()"
+        "350000:base,dynKey"
+        (Some 64L)
+        (Some 64L)
+
+    testStrictBaselineV4 "strict v4 named read IC misses deleted dynamic-map fields"
+        "(function(){var o={}; var k='dyn'+'Key'; o[k]=1; function r(){return o.dynKey;} var a=r(); delete o[k]; var b=r(); o[k]=3; var c=r(); return String(a)+':'+String(b)+':'+String(c);})()"
+        "1:undefined:3"
+
+    testStrictBaselineV4PerfMaxGet "strict v4 method IC caches dynamic-map methods"
+        "(function(){var o={seed:5}; var k='run'+'It'; o[k]=function(){return this.seed;}; function call(){return o.runIt();} var s=0; for(var i=0;i<50000;i=i+1){s=s+call();} return s;})()"
+        "250000"
+        (Some 64L)
+        (Some 64L)
 
     testStrictBaselineV4 "strict v4 large array past 64k element read write length"
         "var a=[]; for(var i=0;i<70000;i++) a.push(i*2); a.length+'|'+a[0]+'|'+a[69999]+'|'+a[40000]+'|'+a[12345]"

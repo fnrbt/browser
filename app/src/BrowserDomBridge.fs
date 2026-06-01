@@ -4462,6 +4462,27 @@ let private logHotScriptRuntimeSummary
         scriptIndex
         (shapeOriginDelta perfStart perfEnd)
     eprintfn
+        "[browse-hot-script] script#%d lookupBreakdown: ic ownShape=%d ownDyn=%d protoShape=%d protoDyn=%d accessor=%d missing=%d nonOrd=%d dynGet calls=%d withMap=%d noMap=%d hits=%d probes=%d dynSet calls=%d created=%d update=%d insert=%d grow=%d probes=%d"
+        scriptIndex
+        (perfEnd.IcSlowOwnShapeHit - perfStart.IcSlowOwnShapeHit)
+        (perfEnd.IcSlowOwnDynHit - perfStart.IcSlowOwnDynHit)
+        (perfEnd.IcSlowProtoShapeHit - perfStart.IcSlowProtoShapeHit)
+        (perfEnd.IcSlowProtoDynHit - perfStart.IcSlowProtoDynHit)
+        (perfEnd.IcSlowAccessorHit - perfStart.IcSlowAccessorHit)
+        (perfEnd.IcSlowMissing - perfStart.IcSlowMissing)
+        (perfEnd.IcSlowNonOrdinary - perfStart.IcSlowNonOrdinary)
+        (perfEnd.DynMapGet - perfStart.DynMapGet)
+        (perfEnd.DynMapGetWithMap - perfStart.DynMapGetWithMap)
+        (perfEnd.DynMapGetNoMap - perfStart.DynMapGetNoMap)
+        (perfEnd.DynMapGetHit - perfStart.DynMapGetHit)
+        (perfEnd.DynMapGetProbes - perfStart.DynMapGetProbes)
+        (perfEnd.DynMapSet - perfStart.DynMapSet)
+        (perfEnd.DynMapSetCreated - perfStart.DynMapSetCreated)
+        (perfEnd.DynMapSetUpdate - perfStart.DynMapSetUpdate)
+        (perfEnd.DynMapSetInsert - perfStart.DynMapSetInsert)
+        (perfEnd.DynMapSetGrow - perfStart.DynMapSetGrow)
+        (perfEnd.DynMapSetProbes - perfStart.DynMapSetProbes)
+    eprintfn
         "[browse-hot-script] script#%d flagCloneKeys: hot=[%s | %s | %s | %s]"
         scriptIndex
         (formatHotNameWithFt perfEnd.FlagHotName0Bits perfEnd.FlagHotName0Count perfEnd.FlagHotName0FtIdx)
