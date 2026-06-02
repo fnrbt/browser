@@ -2979,6 +2979,12 @@ let runAll () =
         "(function(){function churn(){var junk=[]; for(var i=0;i<4096;i=i+1) junk.push({v:i}); return junk.length;} var o={}; function write(v){o.x=v;} write(1); churn(); __forceMinorGC(); write(2); return o.x;})()"
         "2"
 
+    testStrictBaselineV4PerfMax "strict v4 named write IC caches dynamic-map fields"
+        "(function(){var o={base:1}; var k='dyn'+'Key'; o[k]=0; function write(v){o.dynKey=v;} for(var i=0;i<50000;i=i+1){write(i);} return o.dynKey+':'+Object.keys(o).sort().join(',');})()"
+        "49999:base,dynKey"
+        None
+        (Some 64L)
+
     testStrictBaselineV4PerfMax "strict v4 named read IC slots are site-local"
         "(function(){var a={x:1,a:1}; var b={y:1,x:2}; function ra(){return a.x;} function rb(){return b.x;} var s=0; for(var i=0;i<200;i=i+1){s=s+ra()+rb();} return s;})()"
         "600"
