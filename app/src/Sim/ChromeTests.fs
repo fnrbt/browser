@@ -1400,6 +1400,34 @@ let private testAnimationFrameNotStarvedByTimerChurnOnly () =
             sprintf "%s timerEntries=%d" reportText timerEntriesAfterReport
     )
 
+let private testZeroDelayTimerNotStarvedByAnimationFramesOnly () =
+    test "Zero-delay timers are not starved behind animation frames" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        var rafTicks = 0;
+        var keepRaf = true;
+        function frame() {
+            rafTicks = rafTicks + 1;
+            if (keepRaf) requestAnimationFrame(frame);
+        }
+        requestAnimationFrame(frame);
+        setTimeout(function() {
+            keepRaf = false;
+            __browserTestReport(1275, true, 'rafTicks=' + rafTicks);
+        }, 0);
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/timer-raf-fairness" html
+        let tab = TestHelpers.getActiveTab state
+        let reportPassed, reportText, timerEntries =
+            try
+                let passed, text = waitForTestReport tab 1275 80
+                passed, text, App.BrowserDomBridge.timerEntryCount()
+            finally
+                App.BrowserDomBridge.resetTimers()
+        reportPassed && timerEntries = 0,
+            sprintf "%s timerEntries=%d" reportText timerEntries
+    )
+
 let private testLifecycleZeroDelayTimerBudgetOnly () =
     test "Lifecycle zero-delay recurring timers do not monopolize event-loop tick" (fun () ->
         resetBrowserTestReports()
@@ -9205,6 +9233,7 @@ let runTimerCallbackDomOnly () =
         testTimerCancellationIntervalAndHostWakeOnly()
         testTimerActiveListSkipsCanceledChurnOnly()
         testAnimationFrameNotStarvedByTimerChurnOnly()
+        testZeroDelayTimerNotStarvedByAnimationFramesOnly()
         testLifecycleZeroDelayTimerBudgetOnly()
         testTimerAndMicrotaskGlobalSurfaceOnly()
         testTimerCallbackReceiversOnly()
