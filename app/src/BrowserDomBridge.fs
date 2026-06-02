@@ -1342,6 +1342,9 @@ let private registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) 
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_retain"
         (Js.Compile.Compile.DomUnaryDelegate(fun chainId ->
             if Browser.SharedMemory.addImmutableBufferChainRef (int chainId) then 1L else 0L))
+    Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin3 jit "browser_buffer_slice"
+        (Js.Compile.Compile.DomTernaryDelegate(fun chainId offset length ->
+            int64 (Browser.SharedMemory.createImmutableBufferChainSlice (int chainId) (int offset) (int length))))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_release"
         (Js.Compile.Compile.DomUnaryDelegate(fun chainId ->
             if Browser.SharedMemory.releaseImmutableBufferChain (int chainId) then 1L else 0L))

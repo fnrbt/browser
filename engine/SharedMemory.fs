@@ -466,6 +466,40 @@ let addImmutableBufferChainRef (id: int) : bool =
         true
     | false, _ -> false
 
+let createImmutableBufferChainSlice (id: int) (offset: int) (length: int) : int =
+    match immutableBufferChains.TryGetValue(id) with
+    | true, entry when offset >= 0 && length >= 0 && offset <= entry.Length && length <= entry.Length - offset ->
+        if length = 0 then
+            0
+        elif offset = 0 && length = entry.Length then
+            if addImmutableBufferChainRef id then id else 0
+        else
+            let segmentIds = ResizeArray<int>()
+            let mutable skip = offset
+            let mutable remaining = length
+            let mutable index = 0
+            let mutable ok = true
+            while index < entry.Segments.Length && remaining > 0 && ok do
+                match immutableBufferSegment entry.Segments.[index] with
+                | Some segment when skip >= segment.Count ->
+                    skip <- skip - segment.Count
+                | Some segment ->
+                    let sliceOffset = segment.Offset + skip
+                    let sliceLength = min (segment.Count - skip) remaining
+                    segmentIds.Add(createOwnedImmutableBufferSlice segment.Array sliceOffset sliceLength)
+                    remaining <- remaining - sliceLength
+                    skip <- 0
+                | None ->
+                    ok <- false
+                index <- index + 1
+            if ok && remaining = 0 && segmentIds.Count > 0 then
+                createImmutableBufferChain segmentIds
+            else
+                for segmentId in segmentIds do
+                    releaseImmutableBuffer segmentId |> ignore
+                0
+    | _ -> 0
+
 let releaseImmutableBufferChain (id: int) : bool =
     match immutableBufferChains.TryGetValue(id) with
     | true, entry ->
