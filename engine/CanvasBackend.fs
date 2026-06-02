@@ -216,6 +216,11 @@ let rec execute (ctx: Context) (op: DrawOp) =
         // For now, this is a placeholder - full implementation would require image loading
         ()
 
+    | DrawImageNearest (x, y, w, h, bitmap) ->
+        // Note: In Fable/Canvas, we'd need to convert SKBitmap to HTMLImageElement
+        // For now, this is a placeholder - full implementation would require image loading
+        ()
+
     | DrawBoxShadow (x, y, w, h, offsetX, offsetY, blur, spread, color, inset, radius) ->
         if not inset then
             // Set shadow properties

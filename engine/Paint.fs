@@ -1321,7 +1321,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             | Some fbs ->
                 match fbs.TryGetValue(box.nodeId) with
                 | true, fb ->
-                    ops.Add(DrawImage(contentX, contentY, contentW, contentH, fb))
+                    ops.Add(DrawImageNearest(contentX, contentY, contentW, contentH, fb))
                     drawn <- true
                 | _ -> ()
             | None -> ()
@@ -2338,4 +2338,3 @@ do renderSvgImageImpl <- Some (fun svgText x y w h ->
             | None -> []
         | None -> []
     with _ -> [])
-

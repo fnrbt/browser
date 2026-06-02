@@ -79,6 +79,7 @@ type DrawOp =
     | DrawGlyphs of glyphIds: uint16[] * positions: (float * float)[] * fontFamilies: string list * fontSize: float * fontWeight: int * italic: bool * fallbackText: string
     | SetFont of families: string list * size: float * weight: int * italic: bool
     | DrawImage of x: float * y: float * w: float * h: float * bitmap: ImageBitmap
+    | DrawImageNearest of x: float * y: float * w: float * h: float * bitmap: ImageBitmap
     | DrawBoxShadow of x: float * y: float * w: float * h: float * offsetX: float * offsetY: float * blur: float * spread: float * color: Color * inset: bool * radius: float option
     | DrawTextShadow of text: string * x: float * y: float * offsetX: float * offsetY: float * blur: float * color: Color
     | DrawTextShadowGlyphs of glyphIds: uint16[] * positions: (float * float)[] * fontFamilies: string list * fontSize: float * fontWeight: int * italic: bool * offsetX: float * offsetY: float * blur: float * color: Color
