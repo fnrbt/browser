@@ -247,20 +247,6 @@ fn openCodec() !void {
         codec.duration_us = fc.*.duration;
     }
 
-    codec.sws_ctx = c.sws_getContext(
-        codec.width,
-        codec.height,
-        codec.codec_ctx.?.*.pix_fmt,
-        codec.width,
-        codec.height,
-        c.AV_PIX_FMT_BGRA,
-        c.SWS_BILINEAR,
-        null,
-        null,
-        null,
-    );
-    if (codec.sws_ctx == null) return error.SwsContext;
-
     codec.frame = c.av_frame_alloc();
     codec.pkt = c.av_packet_alloc();
     if (codec.frame == null or codec.pkt == null) return error.AllocFrame;
@@ -275,8 +261,6 @@ fn decodeOneFrame(pool: [*]u8, slot: u8) struct { ok: bool, eof: bool, w: u16, h
     const frame = codec.frame orelse return .{ .ok = false, .eof = true, .w = 0, .h = 0, .pts = 0 };
     const pkt = codec.pkt orelse return .{ .ok = false, .eof = true, .w = 0, .h = 0, .pts = 0 };
     const cc = codec.codec_ctx orelse return .{ .ok = false, .eof = true, .w = 0, .h = 0, .pts = 0 };
-    const sws = codec.sws_ctx orelse return .{ .ok = false, .eof = true, .w = 0, .h = 0, .pts = 0 };
-
     // Keep reading packets until we get a video frame
     while (true) {
         const read_ret = c.av_read_frame(fc, pkt);
@@ -307,6 +291,22 @@ fn decodeOneFrame(pool: [*]u8, slot: u8) struct { ok: bool, eof: bool, w: u16, h
         const fw: usize = @intCast(frame.*.width);
         const fh: usize = @intCast(frame.*.height);
         if (fw * fh * 4 + PIXEL_OFFSET > SLOT_SIZE) continue;
+
+        if (codec.sws_ctx == null and fw > 0 and fh > 0) {
+            codec.sws_ctx = c.sws_getContext(
+                @intCast(fw),
+                @intCast(fh),
+                frame.*.format,
+                @intCast(fw),
+                @intCast(fh),
+                c.AV_PIX_FMT_BGRA,
+                c.SWS_BILINEAR,
+                null,
+                null,
+                null,
+            );
+        }
+        const sws = codec.sws_ctx orelse continue;
 
         // Convert YUV → BGRA directly into slot
         const dst_base = pool + @as(usize, slot) * SLOT_SIZE;
