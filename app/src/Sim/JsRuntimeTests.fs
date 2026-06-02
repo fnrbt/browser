@@ -2903,6 +2903,14 @@ let runAll () =
         "var key='constructor sentinel'.split(' ')[0]; var m=new Map([[key, 7]]); [m.get('constructor'), m.has('constructor')].join(':')"
         "7:true"
 
+    testPageScript "QuoteLang Map string index tracks overwrite delete and special names"
+        "var m=new Map(); for(var i=0;i<120;i=i+1)m.set('k'+i,i); m.set('k50',500); m.delete('k1'); m.delete('k50'); m.set('__proto__',7); m.set('constructor',8); var tail=Array.from(m.keys()).slice(-2).join('|'); [m.get('k99'), m.has('k1'), m.has('k50'), m.get('__proto__'), m.get('constructor'), tail, m.size].join(':')"
+        "99:false:false:7:8:__proto__|constructor:120"
+
+    testPageScript "QuoteLang Set string index tracks delete and special names"
+        "var s=new Set(); for(var i=0;i<120;i=i+1)s.add('k'+i); s.add('k50'); s.delete('k1'); s.delete('k50'); s.add('__proto__'); s.add('constructor'); var tail=Array.from(s).slice(-2).join('|'); [s.has('k99'), s.has('k1'), s.has('k50'), s.has('__proto__'), s.has('constructor'), tail, s.size].join(':')"
+        "true:false:false:true:true:__proto__|constructor:120"
+
     testPageScript "QuoteLang collection internals avoid public property storage"
         "var m=new Map(); var mapOwn=Object.prototype.hasOwnProperty.call(m,'__qlMapKeys'); m.__qlMapKeys='bad'; m.set('a',1); var s=new Set(); var setOwn=Object.prototype.hasOwnProperty.call(s,'__qlSetItems'); s.__qlSetItems='bad'; s.add('x'); var wm=new WeakMap(); var k={}; wm.__qlWeakMapKeys='bad'; wm.set(k,2); var it=[10][Symbol.iterator](); it.__qlIteratorIndex=99; var n=it.next(); [mapOwn,setOwn,m.get('a'),m.__qlMapKeys,s.has('x'),s.__qlSetItems,wm.get(k),n.value,n.done].join(':')"
         "false:false:1:bad:true:bad:2:10:false"
