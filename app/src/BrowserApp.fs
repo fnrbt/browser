@@ -81,6 +81,7 @@ type TabState = {
     mutable ContentCmds: Cmd list
     mutable ContentHeight: float
     mutable ContentDirty: bool
+    mutable ContentRepaintDirty: bool
     mutable CurrentHtml: string
     mutable CurrentCss: string
     mutable History: NavigationHistory
@@ -111,6 +112,7 @@ let private createTabState () : TabState = {
     ContentCmds = []
     ContentHeight = 0.0
     ContentDirty = true
+    ContentRepaintDirty = false
     CurrentHtml = ""
     CurrentCss = ""
     History = NavigationHistory.empty
@@ -130,6 +132,12 @@ let private createTabState () : TabState = {
     HasStickyElements = false
     LastStickyScrollY = 0.0
 }
+
+let private markContentRepaintDirty (tab: TabState) =
+    if tab.LayoutRoot.IsSome && not tab.ContentDirty then
+        tab.ContentRepaintDirty <- true
+    else
+        tab.ContentDirty <- true
 
 let private summarizeDom (rootOpt: Browser.MutableDom.DomNode option) =
     let tags = System.Collections.Generic.Dictionary<string, int>(StringComparer.OrdinalIgnoreCase)
@@ -1097,6 +1105,44 @@ let private snapshotTransitionStyles (layoutBoxMap: Map<Browser.MutableDom.NodeI
     |> Map.filter (fun _ box -> box.style.Transition.IsSome)
     |> Map.map (fun _ box -> box.style)
 
+let private updatePaintInputs (tab: TabState) =
+    Browser.RenderService.setFormValues tab.FormValues
+    Browser.RenderService.setCanvasFramebuffers (Some (App.BrowserDomBridge.getCanvasFramebuffers()))
+    Browser.RenderService.setVideoFramebuffers (Browser.VideoService.getFramebuffers())
+
+let private paintExistingLayout (state: BrowserState) (height: int) =
+    let tab = getActiveTab state
+    match tab.PdfViewer, tab.LayoutRoot with
+    | Some _, _ ->
+        tab.ContentRepaintDirty <- false
+    | None, Some layoutBox ->
+        tab.ContentRepaintDirty <- false
+        try
+            let traceBrowseTiming = System.Environment.GetEnvironmentVariable("BROWSER_TRACE_BROWSE_TIMING") = "1"
+            let sw = if traceBrowseTiming then Some (System.Diagnostics.Stopwatch.StartNew()) else None
+            let logStage stage =
+                match sw with
+                | Some sw -> eprintfn "[browse-timing] repaintContent.%s=%dms" stage sw.ElapsedMilliseconds
+                | None -> ()
+            let scrollY = tab.ContentScrollY.Peek()
+            let viewportH = float height
+            let paintBox =
+                if tab.HasStickyElements then
+                    tab.LastStickyScrollY <- scrollY
+                    applyStickyFixup scrollY viewportH layoutBox
+                else layoutBox
+            updatePaintInputs tab
+            let ops = Browser.RenderService.paint paintBox
+            logStage "paint"
+            tab.ContentCmds <- Browser.RenderService.translate ops
+            logStage "translate"
+        with ex ->
+            eprintfn "HTML repaint error: %O" ex
+    | None, None ->
+        tab.ContentRepaintDirty <- false
+        if tab.DomRoot.IsSome then
+            tab.ContentDirty <- true
+
 /// Re-layout and re-paint content
 let private updateContent (state: BrowserState) (width: int) (height: int) =
     let tab = getActiveTab state
@@ -1105,10 +1151,12 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
         viewer.ViewportWidth.Value <- float width
         viewer.ViewportHeight.Value <- float height
         tab.ContentDirty <- false
+        tab.ContentRepaintDirty <- false
     | None, None -> ()
     | None, Some domRoot ->
         // Clear dirty flag BEFORE rendering so events arriving during paint re-set it
         tab.ContentDirty <- false
+        tab.ContentRepaintDirty <- false
         try
             let traceBrowseTiming = System.Environment.GetEnvironmentVariable("BROWSER_TRACE_BROWSE_TIMING") = "1"
             let sw = if traceBrowseTiming then Some (System.Diagnostics.Stopwatch.StartNew()) else None
@@ -1165,9 +1213,7 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
                 else layoutBox
 
             Browser.SelectionService.setDomRoot domRoot
-            Browser.RenderService.setFormValues tab.FormValues
-            Browser.RenderService.setCanvasFramebuffers (Some (App.BrowserDomBridge.getCanvasFramebuffers()))
-            Browser.RenderService.setVideoFramebuffers (Browser.VideoService.getFramebuffers())
+            updatePaintInputs tab
             let ops = Browser.RenderService.paint paintBox
             logStage "paint"
             tab.ContentCmds <- Browser.RenderService.translate ops
@@ -2111,9 +2157,11 @@ let private render (state: BrowserState) (width: int) (height: int) : Cmd list =
     let chromeH = int Chrome.chromeHeight
 
     // Re-render content if dirty
-    let wasDirty = tab.ContentDirty
+    let wasDirty = tab.ContentDirty || tab.ContentRepaintDirty
     if tab.ContentDirty then
         updateContent state width (height - chromeH)
+    elif tab.ContentRepaintDirty then
+        paintExistingLayout state (height - chromeH)
 
     // Re-apply sticky fixup if scroll position changed since last render
     if tab.HasStickyElements && not tab.ContentDirty then
@@ -2124,8 +2172,7 @@ let private render (state: BrowserState) (width: int) (height: int) : Cmd list =
             | Some layoutBox ->
                 let viewportH = float (height - chromeH)
                 let paintBox = applyStickyFixup curScroll viewportH layoutBox
-                Browser.RenderService.setFormValues tab.FormValues
-                Browser.RenderService.setCanvasFramebuffers (Some (App.BrowserDomBridge.getCanvasFramebuffers()))
+                updatePaintInputs tab
                 let ops = Browser.RenderService.paint paintBox
                 tab.ContentCmds <- Browser.RenderService.translate ops
             | None -> ()
@@ -2651,6 +2698,8 @@ module TestHelpers =
         let tab = getActiveTab state
         if tab.ContentDirty then
             updateContent state state.Width contentH
+        elif tab.ContentRepaintDirty then
+            paintExistingLayout state contentH
         let window = App.Sim.SimWindow.SimWindow(state.Width, contentH)
         window.RenderSingle(fun _ _ -> [ Clear Color.white ] @ tab.ContentCmds)
 
@@ -2793,7 +2842,7 @@ let run (argv: string array) =
         state.DispatchLifecycleEvents <- browseDispatchLifecycle
         let window = App.Sim.SimWindow.SimWindow(width, height)
         try Platform.VideoDecode.init (fun () ->
-                (getActiveTab state).ContentDirty <- true)
+                markContentRepaintDirty (getActiveTab state))
         with ex -> eprintfn "[vid-decoder] init failed: %s (video decode disabled)" ex.Message
         let mutable pendingNavigate : string option = None
         let performNavigate (nextUrl: string) =
@@ -2807,9 +2856,11 @@ let run (argv: string array) =
                 | None -> ()
             let tab = getActiveTab state
             if Platform.VideoDecode.hasPlayingSession() then
-                tab.ContentDirty <- true
+                markContentRepaintDirty tab
             if tab.ContentDirty then
                 updateContent state width height
+            elif tab.ContentRepaintDirty then
+                paintExistingLayout state height
             let scrollY = tab.ContentScrollY.Peek()
             let zoom = state.ZoomLevel
             let fb = window.RenderSingle(fun w h ->
@@ -2855,6 +2906,7 @@ let run (argv: string array) =
         controlServer.KeyPressHandler <- Some (fun key ->
             let handled = pressKeyInPage state key
             if (getActiveTab state).ContentDirty then updateContent state width height
+            elif (getActiveTab state).ContentRepaintDirty then paintExistingLayout state height
             handled)
         let mutable controlRunning = true
         controlServer.ExitHandler <- Some (fun () -> controlRunning <- false)
@@ -2895,11 +2947,13 @@ let run (argv: string array) =
                 | None -> ()
                 syncDevTools state
                 if Platform.VideoDecode.hasPlayingSession() then
-                    tab.ContentDirty <- true
+                    markContentRepaintDirty tab
                 if tab.ContentDirty then updateContent state width height
+                elif tab.ContentRepaintDirty then paintExistingLayout state height
                 if asyncChanged then
                     BrowserDomBridge.flushAndCollectConsole() |> ignore
                     if tab.ContentDirty then updateContent state width height
+                    elif tab.ContentRepaintDirty then paintExistingLayout state height
                 Threading.Thread.Sleep(10)
         else
             let traceBrowseTiming = System.Environment.GetEnvironmentVariable("BROWSER_TRACE_BROWSE_TIMING") = "1"
@@ -3228,12 +3282,12 @@ let run (argv: string array) =
 
     // Start persistent video decoder worker
     try Platform.VideoDecode.init (fun () ->
-            (getActiveTab state).ContentDirty <- true
+            markContentRepaintDirty (getActiveTab state)
             window.RequestRedraw())
     with ex -> eprintfn "[vid-decoder] init failed: %s (video decode disabled)" ex.Message
     // Ensure redraw after video init (sessions may have been queued before init)
     if Platform.VideoDecode.hasPlayingSession() then
-        (getActiveTab state).ContentDirty <- true
+        markContentRepaintDirty (getActiveTab state)
 
     let mutable pendingNavigate : string option =
         if initialUrl <> "" then Some initialUrl else None
@@ -3266,6 +3320,7 @@ let run (argv: string array) =
                 // Content only, no chrome
                 let contentH = state.Height - int Chrome.chromeHeight
                 if tab.ContentDirty then updateContent state state.Width contentH
+                elif tab.ContentRepaintDirty then paintExistingLayout state contentH
                 let scrollY = tab.ContentScrollY.Peek()
                 let zoom = state.ZoomLevel
                 let sim = App.Sim.SimWindow.SimWindow(state.Width, contentH)
@@ -3304,9 +3359,11 @@ let run (argv: string array) =
         let contentH = state.Height - int Chrome.chromeHeight
         let tab = getActiveTab state
         if tab.ContentDirty then updateContent state state.Width contentH
+        elif tab.ContentRepaintDirty then paintExistingLayout state contentH
         let clicked = clickContentAt state x y
         if clicked then
             if tab.ContentDirty then updateContent state state.Width contentH
+            elif tab.ContentRepaintDirty then paintExistingLayout state contentH
             window.RequestRedraw()
         clicked)
     controlServer.KeyPressHandler <- Some (fun key ->
@@ -3317,6 +3374,7 @@ let run (argv: string array) =
         ignore (dispatchKeyToJs state "keyup" key state.CtrlDown state.ShiftDown)
         let handled = keyDownAllowed || edited || tab.PageJsBridge.IsSome || Browser.SelectionService.hasEditFocus ()
         if tab.ContentDirty then updateContent state state.Width contentH
+        elif tab.ContentRepaintDirty then paintExistingLayout state contentH
         window.RequestRedraw()
         handled)
     controlServer.OnCommandReceived <- Some (fun () -> window.RequestRedraw())
@@ -3376,7 +3434,7 @@ let run (argv: string array) =
                 tab.ContentDirty <- true
             // VIDEO: continuous repaint while any video is playing
             if Platform.VideoDecode.hasPlayingSession() then
-                tab.ContentDirty <- true
+                markContentRepaintDirty tab
                 window.RequestRedraw()
             // Keep ticking while async work is pending (fetch, timers, websockets)
             if BrowserDomBridge.hasPendingWork() then
