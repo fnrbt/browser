@@ -4165,9 +4165,21 @@ let runAll () =
         "var b = new ArrayBuffer(12); var d = new DataView(b); d.setUint8(0, 18); d.setUint32(1, 0x3456789a, true); d.setUint32(5, 0x01020304); [typeof ArrayBuffer, typeof DataView, b.byteLength, d.byteLength, d.getUint8(0), d.getUint32(1, true), d.getUint32(5), d instanceof DataView, ArrayBuffer.isView(d)].join(':')"
         "function:function:12:12:18:878082202:16909060:true:true"
 
+    testStrictBaselineV4 "strict v4 DataView signed integer reads"
+        "var b = new ArrayBuffer(10); var d = new DataView(b); d.setUint8(0, 255); d.setUint8(1, 128); d.setUint32(2, 0x80000001); d.setUint32(6, 0x7fffffff, true); [d.getInt8(0), d.getInt8(1), d.getInt32(2), d.getInt32(6, true)].join(':')"
+        "-1:-128:-2147483647:2147483647"
+
+    testStrictBaselineV4 "strict v4 DataView signed and uint16 writers"
+        "var b = new ArrayBuffer(8); var d = new DataView(b); var u = new Uint8Array(b); d.setUint16(0, 0x1234); d.setInt16(2, -2, true); d.setInt32(4, -3); [u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], d.getInt16(2, true), d.getInt32(4)].join(':')"
+        "18:52:254:255:255:255:255:253:-2:-3"
+
     testStrictBaselineV4 "strict v4 DataView float writers expose uint words"
         "var d = new DataView(new ArrayBuffer(8)); d.setFloat64(0, 1, true); var f = new DataView(new ArrayBuffer(4)); f.setFloat32(0, 1, true); [d.getUint32(0, true), d.getUint32(4, true), f.getUint32(0, true)].join(':')"
         "0:1072693248:1065353216"
+
+    testStrictBaselineV4 "strict v4 DataView float readers"
+        "var d = new DataView(new ArrayBuffer(8)); d.setFloat64(0, 1, true); var f = new DataView(new ArrayBuffer(4)); f.setFloat32(0, 1, true); [d.getFloat64(0, true), f.getFloat32(0, true)].join(':')"
+        "1:1"
 
     testStrictBaselineV4 "strict v4 DataView shares Uint8Array backing object"
         "var a = new Uint8Array(4); var d = new DataView(a.buffer); d.setUint32(0, 0x01020304); a[0] + ':' + a[1] + ':' + a[2] + ':' + a[3] + ':' + (a instanceof Uint8Array)"
