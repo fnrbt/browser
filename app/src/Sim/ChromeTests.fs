@@ -2052,6 +2052,181 @@ let private testModernDomMutationBufferChainPayloadsOnly () =
         | attrNode, textNode, innerNode, adjNode, malformedAfter, malformedInsertAfter, templateNode ->
             false, sprintf "missing nodes attr=%b text=%b inner=%b adj=%b malformedAfter=%b malformedInsertAfter=%b template=%b" attrNode.IsSome textNode.IsSome innerNode.IsSome adjNode.IsSome malformedAfter.IsSome malformedInsertAfter.IsSome templateNode.IsSome)
 
+let private testCustomElementDisableUpgradeTemplateSurfaceOnly () =
+    test "QuoteLang custom element disable-upgrade template resume" (fun () ->
+        let html = "<html><body><x-ytd-like id='yt-like' disable-upgrade></x-ytd-like></body></html>"
+        let dom = Browser.DomService.parseHtml html
+        let factory = Browser.MutableDomService.createFactory()
+        let mutableRoot = Browser.MutableDomService.fromDomNode factory dom
+        App.BrowserDomBridge.installModernDomCoreForTest mutableRoot |> ignore
+
+        Js.Program.runPageScriptForEffects """
+            var host = document.getElementById('yt-like');
+            var log = [];
+            var step = 'start';
+
+            try {
+
+            function BaseElement() {
+              var self = HTMLElement.call(this) || this;
+              step = 'base-ctor-before-init';
+              self._initializeProperties();
+              step = 'base-ctor-after-init';
+              return self;
+            }
+            BaseElement.prototype = Object.create(HTMLElement.prototype);
+            BaseElement.prototype.constructor = BaseElement;
+            BaseElement.prototype._initializeProperties = function() {};
+            BaseElement.prototype._attachDom = function(fragment) {
+              step = 'attach-dom-enter';
+              if (!fragment) return null;
+              if (!this.shadowRoot) {
+                step = 'attach-shadow';
+                this.attachShadow({ mode: 'open', shadyUpgradeFragment: fragment });
+              }
+              step = 'shadow-append';
+              this.shadowRoot.appendChild(fragment);
+              step = 'attach-dom-return';
+              return this.shadowRoot;
+            };
+            BaseElement.prototype._stampTemplate = function(tpl) {
+              step = 'stamp-before-import';
+              var fragment = document.importNode(tpl.content, true);
+              step = 'stamp-after-import';
+              fragment.$ = {};
+              for (var n = fragment.firstChild; n; n = n.nextSibling) {
+                step = 'stamp-id-loop';
+                var nodeId = n.id;
+                if (nodeId) fragment.$[nodeId] = n;
+              }
+              step = 'stamp-return';
+              return fragment;
+            };
+            BaseElement.prototype.ready = function() {
+              step = 'base-ready-enter';
+              if (this._template) {
+                step = 'base-ready-before-stamp';
+                var stamped = this._stampTemplate(this._template);
+                step = 'base-ready-after-stamp';
+                this.$ = stamped.$;
+                step = 'base-ready-before-attach';
+                this.root = this._attachDom(stamped);
+              }
+              step = 'base-ready-return';
+            };
+            BaseElement.prototype._enableProperties = function() {
+              step = 'enable-properties';
+              this.ready();
+            };
+            BaseElement.prototype.connectedCallback = function() {
+              step = 'base-connected';
+              this._enableProperties();
+            };
+
+            function YtdLike() {
+              step = 'ytd-ctor';
+              return BaseElement.call(this) || this;
+            }
+            YtdLike.prototype = Object.create(BaseElement.prototype);
+            YtdLike.prototype.constructor = YtdLike;
+            Object.defineProperty(YtdLike, 'observedAttributes', {
+              get: function() { return ['disable-upgrade']; },
+              configurable: true
+            });
+            Object.defineProperty(YtdLike, 'template', {
+              get: function() {
+                if (!this.__template) {
+                  var tpl = document.createElement('template');
+                  tpl.innerHTML = '<tp-yt-app-drawer id="guide"></tp-yt-app-drawer><div id="guide-inner-content"></div>';
+                  this.__template = tpl;
+                }
+                return this.__template;
+              },
+              configurable: true
+            });
+            Object.defineProperty(YtdLike.prototype, '_template', {
+              get: function() { return YtdLike.template; },
+              configurable: true
+            });
+            Object.defineProperty(YtdLike.prototype, 'guide', {
+              get: function() {
+                return this.$ ? this.$['guide'] : (this.root && this.root.querySelector('#guide'));
+              },
+              configurable: true
+            });
+            Object.defineProperty(YtdLike.prototype, 'guideInnerContent', {
+              get: function() {
+                return this.$ ? this.$['guide-inner-content'] : (this.root && this.root.querySelector('#guide-inner-content'));
+              },
+              configurable: true
+            });
+            YtdLike.prototype._initializeProperties = function() {
+              step = 'ytd-init';
+              if (this.hasAttribute('disable-upgrade')) {
+                this.__isUpgradeDisabled = true;
+              } else {
+                BaseElement.prototype._initializeProperties.call(this);
+              }
+            };
+            YtdLike.prototype.connectedCallback = function() {
+              step = 'ytd-connected';
+              if (!this.__isUpgradeDisabled) BaseElement.prototype.connectedCallback.call(this);
+            };
+            YtdLike.prototype.attributeChangedCallback = function(name, oldValue, newValue) {
+              step = 'ytd-attr';
+              log.push('attr:' + name + ':' + String(newValue));
+              if (name === 'disable-upgrade' && this.__isUpgradeDisabled && newValue === null) {
+                step = 'ytd-attr-resume-init';
+                BaseElement.prototype._initializeProperties.call(this);
+                this.__isUpgradeDisabled = false;
+                step = 'ytd-attr-resume-connected';
+                if (this.isConnected) this.connectedCallback();
+              }
+            };
+            YtdLike.prototype.ready = function() {
+              step = 'ytd-ready-before-base';
+              BaseElement.prototype.ready.call(this);
+              step = 'ytd-ready-after-base';
+              log.push('ready:' + String(!!this.root) + ':' + String(!!this.guide) + ':' + String(!!this.guideInnerContent));
+              step = 'ytd-guide-listener';
+              this.guide.addEventListener('transitionend', function() {});
+              step = 'ytd-guide-inner-listener';
+              this.guideInnerContent.addEventListener('scroll', function() {});
+              step = 'ytd-ready-return';
+            };
+
+            step = 'define';
+            customElements.define('x-ytd-like', YtdLike);
+            if (!(host instanceof YtdLike)) throw new Error('upgrade failed');
+            if (host.__isUpgradeDisabled !== true) throw new Error('not disabled before resume');
+            if (host.shadowRoot !== null) throw new Error('stamped while disabled');
+            step = 'remove-disable-upgrade';
+            host.removeAttribute('disable-upgrade');
+            step = 'after-remove-disable-upgrade';
+            if (host.__isUpgradeDisabled !== false) throw new Error('still disabled after removal');
+            if (!host.shadowRoot || host.shadowRoot.children.length !== 2) throw new Error('shadow not stamped');
+            if (!host.guide || !host.guideInnerContent) throw new Error('id-backed fields missing ' + log.join('|'));
+            host.setAttribute('data-log', log.join('|'));
+            } catch (e) {
+              throw new Error('step=' + step + ' log=' + log.join('|') + ' error=' + (e && e.name) + ':' + (e && e.message));
+            }
+        """
+
+        match Browser.MutableDomService.getElementById mutableRoot "yt-like" with
+        | Some node ->
+            match node.kind with
+            | Browser.MutableDom.ElementNode (_, attrs, _, _) ->
+                let log = attrs.TryFind "data-log" |> Option.defaultValue ""
+                let hasShadow =
+                    match node.shadowRoot with
+                    | Some root -> root.children.Length = 2
+                    | None -> false
+                hasShadow && log.Contains("ready:true:true:true"), sprintf "shadow=%b log=%s" hasShadow log
+            | _ ->
+                false, "yt-like is not an element"
+        | None ->
+            false, "yt-like missing")
+
 let private testModernDomSyncTextBufferChainsOnly () =
     test "QuoteLang DOM sync text inputs use buffer chains" (fun () ->
         let html = "<html><body><div id='root'></div></body></html>"
@@ -8883,6 +9058,7 @@ let runModernDomCoreOnly () =
     printfn "==============================="
     testModernDomCoreQuoteLangOnly()
     testModernDomMutationBufferChainPayloadsOnly()
+    testCustomElementDisableUpgradeTemplateSurfaceOnly()
     testModernDomSyncTextBufferChainsOnly()
     testQuoteLangDomFullBrowserBootstrapOnly()
     testQuoteLangDomDocumentRootsRefreshOnly()
@@ -9107,6 +9283,7 @@ let runCallbackSurfaceOnly (name: string) =
         | "sloppy-this" -> testSloppyPlainCallThisBindingOnly()
         | "split-array-prototype" -> testSplitResultArrayPrototypeOnly()
         | "map-class-registration" -> testMapClassRegistrationSurfaceOnly()
+        | "custom-element-disable-template" -> testCustomElementDisableUpgradeTemplateSurfaceOnly()
         | "youtube-module-cleanup" -> testYoutubeModuleCleanupSurfaceOnly()
         | "call-errors" -> testBaselineCallErrorsSurfaceOnly()
         | "battery-status" -> testNavigatorBatteryStatusOnly()

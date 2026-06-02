@@ -2955,6 +2955,14 @@ let runAll () =
         "var hit='none'; var o={get x(){return 'g'},set x(v){hit='set:'+v}}; o.x=6; var d=Object.getOwnPropertyDescriptor(o,'x'); [o.x,hit,typeof d.get,typeof d.set,Object.prototype.hasOwnProperty.call(o,'__set_x')].join(':')"
         "g:set:6:function:function:false"
 
+    testPageScript "crowded prototype accessor setters stay visible"
+        "(function(){var proto={}; var hit='none'; for (var i=0;i<16;i=i+1){ Object.defineProperty(proto, 'p'+i, { get:function(){return 1}, set:function(v){}, configurable:true }); } Object.defineProperty(proto, 'x', { get:function(){return 'g'}, set:function(v){hit='set:'+v}, configurable:true }); var d=Object.getOwnPropertyDescriptor(proto,'x'); var child=Object.create(proto); child.x=9; return [typeof d.get, typeof d.set, child.x, hit, Object.prototype.hasOwnProperty.call(child,'x'), Object.getOwnPropertyNames(proto).indexOf('x')>=0].join(':');})()"
+        "function:function:g:set:9:false:true"
+
+    testPageScript "crowded prototype accessor setters survive minor GC"
+        "(function(){var proto={}; var hit='none'; for (var i=0;i<16;i=i+1){ Object.defineProperty(proto, 'p'+i, { get:function(){return 1}, set:function(v){}, configurable:true }); } Object.defineProperty(proto, 'x', { get:function(){return 'g'}, set:function(v){hit='set:'+v}, configurable:true }); __forceMinorGC(); var d=Object.getOwnPropertyDescriptor(proto,'x'); var child=Object.create(proto); child.x=9; return [typeof d.get, typeof d.set, child.x, hit, Object.prototype.hasOwnProperty.call(child,'x')].join(':');})()"
+        "function:function:g:set:9:false"
+
     testPageScript "getOwnPropertyDescriptor sees dynamic-map data property"
         "var o={}; Object.defineProperty(o,'shadowRoot',{get:function(){return 2},configurable:true}); var k='attachShadow'; o[k]=function(){return 1}; var d=Object.getOwnPropertyDescriptor(o,k); [Object.getOwnPropertyNames(o).join(','),d&&d.value===o.attachShadow,typeof (d&&d.value),d&&d.writable,d&&d.enumerable,d&&d.configurable].join(':')"
         "shadowRoot,attachShadow:true:function:true:true:true"
