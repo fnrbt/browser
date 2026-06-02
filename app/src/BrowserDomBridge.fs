@@ -1446,6 +1446,7 @@ let private allBrowserQuoteLangRuntimeThunks =
        "quotelang-webrtc-install", Js.QuoteLang.BrowserWebRtcRuntime.webRtcGlobalsQuotation
        "quotelang-dom-install", Js.QuoteLang.BrowserDomRuntime.domGlobalsQuotation
        "quotelang-timer-tick", Js.QuoteLang.BrowserTimerRuntime.timerTickQuotation
+       "quotelang-timer-browser-task-tick", Js.QuoteLang.BrowserTimerRuntime.timerBrowserTaskTickQuotation
        "browser-ring-event", Js.QuoteLang.BrowserNetworkRuntime.ringEventDispatchQuotation |]
 
 let private prepareDomQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) : unit =
@@ -1524,6 +1525,14 @@ let private installTestReportQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompile
 
 let private compileTimerQuoteLangTick (jit: Js.Asm.Jit.JitCompiler) =
     let thunk, _ = getQuoteLangThunk jit "quotelang-timer-tick" Js.QuoteLang.BrowserTimerRuntime.timerTickQuotation
+    thunk
+
+let private compileTimerBrowserTaskQuoteLangTick (jit: Js.Asm.Jit.JitCompiler) =
+    let thunk, _ =
+        getQuoteLangThunk
+            jit
+            "quotelang-timer-browser-task-tick"
+            Js.QuoteLang.BrowserTimerRuntime.timerBrowserTaskTickQuotation
     thunk
 
 let private testReportBeginFromPrimitives (id: int) : int =
@@ -1871,6 +1880,7 @@ let mutable private ringBuiltinsRegistered = false
 let mutable private drainBrowserEventsImpl : (unit -> unit) = fun () -> ()
 let mutable private dispatchPrimitiveRingEventImpl : (unit -> unit) = fun () -> ()
 let mutable private runRuntimeEventLoopImpl : (int -> unit) = fun _ -> ()
+let mutable private runBrowserTaskEventLoopImpl : (int -> unit) = fun _ -> ()
 let mutable private hostAsyncReadyProbe : (unit -> bool) = fun () -> false
 /// Set to true by JS when an event's default is prevented (reset before each dispatch)
 let mutable private lastEventDefaultPrevented = false
@@ -2179,11 +2189,19 @@ let private installEventLoopQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler
     installPromiseTimerYieldQuoteLangRuntimeGlobals jit
     Js.Compile.BaselineV4.invalidateAllICSlots()
     let eventLoopDriver = compileTimerQuoteLangTick jit
+    let browserTaskDriver = compileTimerBrowserTaskQuoteLangTick jit
     runRuntimeEventLoopImpl <-
         fun maxMs ->
             hostEventLoopBudgetMs <- max 0L (int64 maxMs)
             try
                 ignore (Js.Compile.Compile.runWithHeapNamed "browser-event-loop" eventLoopDriver)
+            finally
+                hostEventLoopBudgetMs <- 0L
+    runBrowserTaskEventLoopImpl <-
+        fun maxMs ->
+            hostEventLoopBudgetMs <- max 0L (int64 maxMs)
+            try
+                ignore (Js.Compile.Compile.runWithHeapNamed "browser-event-loop.browser-task" browserTaskDriver)
             finally
                 hostEventLoopBudgetMs <- 0L
 
@@ -2529,6 +2547,17 @@ let hasDueTimers () : bool =
             let now = hostNowMs()
             hostTimerDeadlines.Values |> Seq.exists (fun deadline -> deadline <= now))
 
+let private hasDueTimerKind (kind: int) : bool =
+    lock hostTimerLock (fun () ->
+        if hostTimerDeadlines.Count = 0 then
+            false
+        else
+            let now = hostNowMs()
+            hostTimerDeadlines
+            |> Seq.exists (fun kv ->
+                kv.Value <= now
+                && (match hostTimerKinds.TryGetValue(kv.Key) with | true, timerKind -> timerKind | false, _ -> 0) = kind))
+
 let nextTimerDueInMs () : int64 option =
     lock hostTimerLock (fun () ->
         if hostTimerDeadlines.Count = 0 then
@@ -2703,6 +2732,14 @@ let private runRuntimeEventLoopWithPerfSummary label maxMs =
                 logHotEventLoopRuntimeSummary label elapsed perfStart perfEnd
     else
         runRuntimeEventLoopImpl maxMs
+
+let private drainBrowserTaskTimersWithoutPageTimers (label: string) : bool =
+    if hasDueTimerKind 3 then
+        let traceTick = envFlag "JS_TRACE_BRIDGE_TICK"
+        runTickStage traceTick label (fun () -> runBrowserTaskEventLoopImpl 5)
+        true
+    else
+        false
 
 let private drainReadyAsyncEventsWithoutTimers (label: string) : bool =
     let traceTick = envFlag "JS_TRACE_BRIDGE_TICK"
@@ -5798,6 +5835,11 @@ let applyInlineScripts
                     let microtaskElapsed = elapsedMs microtaskStart
                     if traceBrowseTiming then
                         eprintfn "[browse-timing] applyInlineScripts.script#%d.microtasks elapsed=%dms" i microtaskElapsed
+                    let browserTaskStart = timestamp()
+                    let browserTasksDrained =
+                        drainBrowserTaskTimersWithoutPageTimers (sprintf "post-script#%d-browser-tasks" i)
+                    if traceBrowseTiming && browserTasksDrained then
+                        eprintfn "[browse-timing] applyInlineScripts.script#%d.browserTasks elapsed=%dms" i (elapsedMs browserTaskStart)
                     let readyAsyncStart = timestamp()
                     let readyAsyncDrained = drainReadyAsyncEventsWithoutTimers (sprintf "post-script#%d-ready-async" i)
                     if traceBrowseTiming && readyAsyncDrained then

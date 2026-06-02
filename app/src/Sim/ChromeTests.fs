@@ -3492,6 +3492,29 @@ let private testMediaSourceBlobVideoLateSourceOpenListenerOnly () =
         waitForTestReport tab 1274 40
     )
 
+let private testMediaSourceSourceOpenBeforeFollowingParserScriptOnly () =
+    test "MediaSource sourceopen is not blocked behind following parser scripts" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><video id="v"></video><script>
+        var v = document.getElementById('v');
+        var ms = new MediaSource();
+        var log = [];
+        v.src = URL.createObjectURL(ms);
+        setTimeout(function() { log.push('page-timer'); }, 0);
+        ms.addEventListener('sourceopen', function(ev) { log.push(ev.type + ':' + ms.readyState); });
+        </script><script>
+        var duringNextParserScript = log.join(',');
+        setTimeout(function() {
+          var finalLog = log.join(',');
+          var ok = duringNextParserScript === 'sourceopen:open' && finalLog.indexOf('page-timer') >= 0;
+          __browserTestReport(1284, ok, 'during=' + duringNextParserScript + '|final=' + finalLog);
+        }, 0);
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/mse-parser-sourceopen" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1284 40
+    )
+
 let private testDomExceptionSurfaceOnly () =
     test "DOMException global exposes browser-compatible constructor shape" (fun () ->
         resetBrowserTestReports()
@@ -9280,6 +9303,7 @@ let runYoutubeBootstrapApiSurfaceOnly () =
         testMediaSourceYoutubeCapabilityMatrixOnly()
         testMediaSourceSourceBufferOnly()
         testMediaSourceBlobVideoAttachOnly()
+        testMediaSourceSourceOpenBeforeFollowingParserScriptOnly()
         testPostMessageSurfaceOnly()
         testVisibilityIntersectionRafOnly()
         testIntersectionObserverNativeSurfaceOnly()
@@ -9333,6 +9357,7 @@ let runYoutubeCallbackSurfaceBatteryOnly () =
         testMediaElementAutoplayBridgeSurfaceOnly()
         testMediaSourceYoutubeCapabilityMatrixOnly()
         testMediaSourceBlobVideoAttachOnly()
+        testMediaSourceSourceOpenBeforeFollowingParserScriptOnly()
         testMediaSourceMediaBridgeOnly()
         testMediaSourceBridgeByteFormsOnly()
         testYoutubeCallbackVisualBatteryOnly()
@@ -9379,6 +9404,7 @@ let runCallbackSurfaceOnly (name: string) =
         | "mse-control-surface" -> testMediaSourceControlSurfaceOnly()
         | "mse-blob-video" -> testMediaSourceBlobVideoAttachOnly()
         | "mse-late-sourceopen" -> testMediaSourceBlobVideoLateSourceOpenListenerOnly()
+        | "mse-parser-sourceopen" -> testMediaSourceSourceOpenBeforeFollowingParserScriptOnly()
         | "dom-exception" -> testDomExceptionSurfaceOnly()
         | "media-capabilities-timer" -> testMediaCapabilitiesTimerMicrotaskOnly()
         | "mse-media-bridge" -> testMediaSourceMediaBridgeOnly()
@@ -9400,6 +9426,7 @@ let runCallbackSurfaceOnly (name: string) =
             testMediaCapabilitiesTimerMicrotaskOnly()
             testMediaSourceControlSurfaceOnly()
             testMediaSourceBlobVideoAttachOnly()
+            testMediaSourceSourceOpenBeforeFollowingParserScriptOnly()
             testMediaSourceMediaBridgeOnly()
             testMediaSourceBridgeByteFormsOnly()
             testMediaSourceAppendBeforeAttachDecodeOnly()
