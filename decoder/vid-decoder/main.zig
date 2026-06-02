@@ -98,13 +98,9 @@ fn streamSeek(ctx_ptr: ?*anyopaque, offset: i64, whence: c_int) callconv(.c) i64
     const AVSEEK_SIZE = 0x10000;
 
     if (whence & AVSEEK_SIZE != 0) {
-        // Return total size — wait until download is done
-        while (true) {
-            const flags = (base + 8)[0];
-            if (flags & 0x01 != 0) break; // DONE
-            if (flags & 0x02 != 0) return -1; // ERROR
-            std.time.sleep(5_000_000); // 5ms
-        }
+        const flags = (base + 8)[0];
+        if (flags & 0x01 == 0) return -1;
+        if (flags & 0x02 != 0) return -1;
         return @intCast(@atomicLoad(u64, @as(*const volatile u64, @ptrCast(@alignCast(hdr_ptr))), .acquire));
     }
 
@@ -115,13 +111,9 @@ fn streamSeek(ctx_ptr: ?*anyopaque, offset: i64, whence: c_int) callconv(.c) i64
     } else if (actual_whence == 1) { // SEEK_CUR
         new_pos = @as(i64, @intCast(codec.stream_read_pos)) + offset;
     } else if (actual_whence == 2) { // SEEK_END
-        // Wait for download to finish to know size
-        while (true) {
-            const flags = (base + 8)[0];
-            if (flags & 0x01 != 0) break;
-            if (flags & 0x02 != 0) return -1;
-            std.time.sleep(5_000_000);
-        }
+        const flags = (base + 8)[0];
+        if (flags & 0x01 == 0) return -1;
+        if (flags & 0x02 != 0) return -1;
         const total: i64 = @intCast(@atomicLoad(u64, @as(*const volatile u64, @ptrCast(@alignCast(hdr_ptr))), .acquire));
         new_pos = total + offset;
     } else {
@@ -130,14 +122,11 @@ fn streamSeek(ctx_ptr: ?*anyopaque, offset: i64, whence: c_int) callconv(.c) i64
 
     if (new_pos < 0) return -1;
 
-    // Wait until enough data is available for the seek target
-    while (true) {
-        const written = @atomicLoad(u64, @as(*const volatile u64, @ptrCast(@alignCast(hdr_ptr))), .acquire);
-        if (@as(u64, @intCast(new_pos)) <= written) break;
+    const written = @atomicLoad(u64, @as(*const volatile u64, @ptrCast(@alignCast(hdr_ptr))), .acquire);
+    if (@as(u64, @intCast(new_pos)) > written) {
         const flags = (base + 8)[0];
-        if (flags & 0x01 != 0) break; // DONE — accept even if past end
+        if (flags & 0x01 == 0) return -1;
         if (flags & 0x02 != 0) return -1;
-        std.time.sleep(2_000_000);
     }
 
     codec.stream_read_pos = @intCast(new_pos);
