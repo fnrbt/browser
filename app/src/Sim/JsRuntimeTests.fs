@@ -4165,6 +4165,14 @@ let runAll () =
         "var b = new ArrayBuffer(12); var d = new DataView(b); d.setUint8(0, 18); d.setUint32(1, 0x3456789a, true); d.setUint32(5, 0x01020304); [typeof ArrayBuffer, typeof DataView, b.byteLength, d.byteLength, d.getUint8(0), d.getUint32(1, true), d.getUint32(5), d instanceof DataView, ArrayBuffer.isView(d)].join(':')"
         "function:function:12:12:18:878082202:16909060:true:true"
 
+    testStrictBaselineV4 "strict v4 DataView invalid constructor range throws"
+        "var out = []; try { new DataView(new ArrayBuffer(4), 5); out.push('after'); } catch (e) { out.push(e && e.name); } try { new DataView(new ArrayBuffer(4), 1, 4); out.push('after2'); } catch (e) { out.push(e && e.name); } out.join(':')"
+        "RangeError:RangeError"
+
+    testStrictBaselineV4 "strict v4 DataView getUint8 out of bounds throws"
+        "var d = new DataView(new ArrayBuffer(4)); var out = []; try { d.getUint8(4); out.push('after'); } catch (e) { out.push(e && e.name); } try { d.getUint8(-1); out.push('after2'); } catch (e) { out.push(e && e.name); } out.join(':')"
+        "RangeError:RangeError"
+
     testStrictBaselineV4 "strict v4 DataView signed integer reads"
         "var b = new ArrayBuffer(10); var d = new DataView(b); d.setUint8(0, 255); d.setUint8(1, 128); d.setUint32(2, 0x80000001); d.setUint32(6, 0x7fffffff, true); [d.getInt8(0), d.getInt8(1), d.getInt32(2), d.getInt32(6, true)].join(':')"
         "-1:-128:-2147483647:2147483647"
