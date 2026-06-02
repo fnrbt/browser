@@ -4101,6 +4101,16 @@ let runAll () =
         (Some 128L)
         (Some 256L)
 
+    testStrictBaselineV4PerfMaxGet "strict v4 ordinary numeric misses avoid named lookup"
+        "(function(){var o={named:1}; var total=0; for(var i=0;i<2000;i=i+1){ total=total+(o[i]===undefined?1:0); } return total;})()"
+        "2000"
+        (Some 16L)
+        (Some 16L)
+
+    testStrictBaselineV4 "strict v4 ordinary numeric reads preserve numeric properties"
+        "(function(){var own={}; Object.defineProperty(own,'1',{value:'own',configurable:true}); var proto={}; proto[2]='proto'; var o=Object.create(proto); o[3]='dyn'; Object.defineProperty(o,'4',{get:function(){return 'get'},configurable:true}); var s='abc'; return [own[1],o[2],o[3],o[4],s[1]].join(':');})()"
+        "own:proto:dyn:get:b"
+
     testStrictBaselineV4 "strict v4 typed arrays share ArrayBuffer backing bytes"
         "var a = new Uint16Array(4); var d = new DataView(a.buffer); a[1] = 0x1234; var before = d.getUint16(2, true); d.setUint32(4, 0x01020304, true); before + ':' + a[2] + ':' + a.byteOffset + ':' + a.byteLength + ':' + ArrayBuffer.isView(a) + ':' + ArrayBuffer.isView(a.buffer)"
         "4660:772:0:8:true:false"
