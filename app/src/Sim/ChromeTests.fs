@@ -3170,6 +3170,10 @@ let private testMediaSourceYoutubeCapabilityMatrixOnly () =
             expectBool('mse-vp9-bitrate-invalid', MediaSource.isTypeSupported('video/webm; codecs="vp9"; width=3840; height=2160; bitrate=20000000'), false);
             expectBool('mse-vp9-width-invalid', MediaSource.isTypeSupported('video/webm; codecs="vp9"; width=16384; height=2160; bitrate=2000000'), false);
             expectBool('mse-av1-valid', MediaSource.isTypeSupported('video/mp4; codecs="av01.0.08M.08"'), false);
+            var rejectedName = '';
+            try { (new MediaSource()).addSourceBuffer('video/mp4; codecs="av01.0.08M.08"'); }
+            catch (e) { rejectedName = e && e.name; }
+            expectText('mse-av1-addSourceBuffer', rejectedName, 'NotSupportedError');
             expectBool('mse-youtube-av1', MediaSource.isTypeSupported('video/mp4; codecs="av01.0.05M.08"'), false);
             expectBool('mse-av1-invalid', MediaSource.isTypeSupported('video/mp4; codecs="av01.0.99M.99"'), false);
             expectBool('mse-hls', MediaSource.isTypeSupported('application/x-mpegURL'), false);
