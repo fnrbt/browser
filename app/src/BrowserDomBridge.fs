@@ -3100,14 +3100,22 @@ let private mediaMseAppendFromPrimitive (mseId: int) (chainId: int) : int =
         if chainId > 0 then
             Browser.SharedMemory.releaseImmutableBufferChain chainId |> ignore
     try
-        match mseBuffers.TryGetValue(mseId), Browser.SharedMemory.readImmutableBufferChain chainId with
-        | (true, dataBuf), Some bytes ->
-            Platform.VideoDecode.writeDataBuffer dataBuf bytes 0 bytes.Length
+        match mseBuffers.TryGetValue(mseId), Browser.SharedMemory.immutableBufferChainSegments chainId with
+        | (true, dataBuf), Some segments ->
+            let mutable bytesWritten = 0
+            for segment in segments do
+                match segment.Array with
+                | null when segment.Count <> 0 -> invalidOp "immutable buffer chain segment has no backing array"
+                | null -> ()
+                | bytes ->
+                    if segment.Count > 0 then
+                        Platform.VideoDecode.writeDataBuffer dataBuf bytes segment.Offset segment.Count
+                    bytesWritten <- bytesWritten + segment.Count
             release()
             mediaBridgeAppends <- mediaBridgeAppends + 1
-            mediaBridgeAppendBytes <- mediaBridgeAppendBytes + int64 bytes.Length
+            mediaBridgeAppendBytes <- mediaBridgeAppendBytes + int64 bytesWritten
             mediaBridgeLastMseId <- mseId
-            traceMedia (sprintf "mse-append mse=%d chain=%d bytes=%d total=%d" mseId chainId bytes.Length dataBuf.WriteOffset)
+            traceMedia (sprintf "mse-append mse=%d chain=%d bytes=%d total=%d" mseId chainId bytesWritten dataBuf.WriteOffset)
             match mseSessionById.TryGetValue(mseId) with
             | true, sessionId -> triggerMseOpenIfNeeded mseId sessionId
             | false, _ -> ()
