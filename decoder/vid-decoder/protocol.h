@@ -23,6 +23,7 @@
 #define VID_RESP_FRAME     2  /* Frame decoded into requested slot */
 #define VID_RESP_EOF       3  /* No more frames */
 #define VID_RESP_ERROR     4  /* Error occurred */
+#define VID_RESP_WAIT      5  /* Live stream needs more bytes before it can progress */
 
 /* Command header: 16 bytes, followed by path_len bytes for OPEN_FILE */
 typedef struct __attribute__((packed)) {

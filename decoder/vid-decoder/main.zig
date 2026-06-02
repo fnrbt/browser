@@ -12,6 +12,9 @@ const SLOT_SIZE: usize = 8 * 1024 * 1024;
 const PIXEL_OFFSET: usize = 16;
 const DATA_OFFSET: usize = 16;
 const stderr = std.io.getStdErr().writer();
+const AVERROR_EAGAIN: c_int = -11;
+const STREAM_READ_IDLE_SLEEP_NS: u64 = 2_000_000;
+const STREAM_READ_IDLE_SPINS: u32 = 25;
 
 // ============================================================================
 // Codec state (one source at a time)
@@ -33,6 +36,8 @@ const Codec = struct {
     avio_buf: ?[*]u8 = null,
     stream_base: ?[*]u8 = null,
     stream_read_pos: usize = 0,
+    stream_probe_mode: bool = false,
+    stream_hit_idle: bool = false,
 
     fn close(self: *Codec) void {
         if (self.sws_ctx) |s| c.sws_freeContext(s);
@@ -45,14 +50,14 @@ const Codec = struct {
         if (self.codec_ctx != null) {
             c.avcodec_free_context(@ptrCast(&self.codec_ctx));
         }
-        if (self.avio_ctx != null) {
-            c.avio_context_free(@ptrCast(&self.avio_ctx));
-        }
         if (self.fmt_ctx) |fc| {
             if (self.avio_ctx != null) {
                 fc.*.pb = null;
             }
             c.avformat_close_input(@ptrCast(&self.fmt_ctx));
+        }
+        if (self.avio_ctx != null) {
+            c.avio_context_free(@ptrCast(&self.avio_ctx));
         }
         if (self.stream_base) |base| {
             // unmap — we don't know the exact size, but the mapping persists until munmap
@@ -71,7 +76,8 @@ var codec: Codec = .{};
 fn streamRead(ctx_ptr: ?*anyopaque, buf: [*c]u8, buf_size: c_int) callconv(.c) c_int {
     _ = ctx_ptr;
     const base = codec.stream_base orelse return c.AVERROR_EOF;
-    const hdr: *volatile align(1) u64 = @ptrCast(base);
+    const hdr: *align(1) volatile u64 = @ptrCast(base);
+    var idle_spins: u32 = 0;
 
     while (true) {
         const written = @atomicLoad(u64, @as(*const volatile u64, @ptrCast(@alignCast(hdr))), .acquire);
@@ -87,14 +93,20 @@ fn streamRead(ctx_ptr: ?*anyopaque, buf: [*c]u8, buf_size: c_int) callconv(.c) c
         const flags = (base + 8)[0];
         if (flags & 0x01 != 0) return c.AVERROR_EOF;
         if (flags & 0x02 != 0) return c.AVERROR_EOF;
-        std.time.sleep(2_000_000); // 2ms
+        if (idle_spins >= STREAM_READ_IDLE_SPINS) {
+            codec.stream_hit_idle = true;
+            if (codec.stream_probe_mode) return c.AVERROR_EOF;
+            return AVERROR_EAGAIN;
+        }
+        idle_spins += 1;
+        std.time.sleep(STREAM_READ_IDLE_SLEEP_NS);
     }
 }
 
 fn streamSeek(ctx_ptr: ?*anyopaque, offset: i64, whence: c_int) callconv(.c) i64 {
     _ = ctx_ptr;
     const base = codec.stream_base orelse return -1;
-    const hdr_ptr: *volatile align(1) u64 = @ptrCast(base);
+    const hdr_ptr: *align(1) volatile u64 = @ptrCast(base);
     const AVSEEK_SIZE = 0x10000;
 
     if (whence & AVSEEK_SIZE != 0) {
@@ -133,11 +145,24 @@ fn streamSeek(ctx_ptr: ?*anyopaque, offset: i64, whence: c_int) callconv(.c) i64
     return new_pos;
 }
 
+fn streamDoneOrError() bool {
+    const base = codec.stream_base orelse return true;
+    const flags = (base + 8)[0];
+    return flags & 0x03 != 0;
+}
+
 // ============================================================================
 // Open source (file or stream) and probe format
 // ============================================================================
 
 fn openSource(fmt_ctx_ptr: *?*c.AVFormatContext, path: ?[*:0]const u8, is_stream: bool) !void {
+    var stream_probe_enabled = false;
+    defer {
+        if (stream_probe_enabled) {
+            codec.stream_probe_mode = false;
+        }
+    }
+
     if (is_stream) {
         // Allocate AVIO buffer (32KB)
         const avio_buf_size: usize = 32768;
@@ -163,21 +188,36 @@ fn openSource(fmt_ctx_ptr: *?*c.AVFormatContext, path: ?[*:0]const u8, is_stream
         fc.*.flags |= c.AVFMT_FLAG_CUSTOM_IO;
         fmt_ctx_ptr.* = fc;
 
-        if (c.avformat_open_input(fmt_ctx_ptr, null, null, null) < 0)
+        codec.stream_probe_mode = true;
+        codec.stream_hit_idle = false;
+        stream_probe_enabled = true;
+
+        const open_ret = c.avformat_open_input(fmt_ctx_ptr, null, null, null);
+        if (open_ret < 0) {
+            if (codec.stream_hit_idle) return error.StreamNeedData;
             return error.OpenInput;
+        }
     } else {
         if (c.avformat_open_input(fmt_ctx_ptr, path, null, null) < 0)
             return error.OpenInput;
     }
 
-    if (c.avformat_find_stream_info(fmt_ctx_ptr.*.?, null) < 0)
-        return error.StreamInfo;
+    if (!is_stream or fmt_ctx_ptr.*.?.*.nb_streams == 0) {
+        codec.stream_hit_idle = false;
+        const info_ret = c.avformat_find_stream_info(fmt_ctx_ptr.*.?, null);
+        if (info_ret < 0) {
+            if (is_stream and codec.stream_hit_idle) return error.StreamNeedData;
+            return error.StreamInfo;
+        }
+    }
 
     if (is_stream) {
         const fc = fmt_ctx_ptr.*.?;
         _ = c.av_seek_frame(fc, -1, 0, c.AVSEEK_FLAG_BYTE);
         if (fc.*.pb != null) {
             _ = c.avio_seek(fc.*.pb, 0, 0);
+            fc.*.pb.*.eof_reached = 0;
+            fc.*.pb.*.@"error" = 0;
         }
         _ = c.avformat_flush(fc);
     }
@@ -241,6 +281,9 @@ fn decodeOneFrame(pool: [*]u8, slot: u8) struct { ok: bool, eof: bool, w: u16, h
     while (true) {
         const read_ret = c.av_read_frame(fc, pkt);
         if (read_ret < 0) {
+            if (read_ret == AVERROR_EAGAIN or (read_ret == c.AVERROR_EOF and !streamDoneOrError())) {
+                return .{ .ok = false, .eof = false, .w = 0, .h = 0, .pts = 0 };
+            }
             return .{ .ok = false, .eof = true, .w = 0, .h = 0, .pts = 0 };
         }
         defer c.av_packet_unref(pkt);
@@ -403,10 +446,20 @@ pub fn main() !void {
                 codec.stream_read_pos = 0;
                 std.posix.close(data_fd);
 
-                openSource(&codec.fmt_ctx, null, true) catch {
-                    sendError(sock_fd, "failed to open stream");
-                    codec.close();
-                    continue;
+                openSource(&codec.fmt_ctx, null, true) catch |err| {
+                    switch (err) {
+                        error.StreamNeedData => {
+                            resp.resp = c.VID_RESP_WAIT;
+                            writeAll(sock_fd, std.mem.asBytes(&resp)) catch break;
+                            codec.close();
+                            continue;
+                        },
+                        else => {
+                            sendError(sock_fd, "failed to open stream");
+                            codec.close();
+                            continue;
+                        },
+                    }
                 };
                 openCodec() catch {
                     sendError(sock_fd, "failed to open stream codec");
@@ -431,7 +484,7 @@ pub fn main() !void {
                 } else if (result.eof) {
                     resp.resp = c.VID_RESP_EOF;
                 } else {
-                    resp.resp = c.VID_RESP_ERROR;
+                    resp.resp = c.VID_RESP_WAIT;
                 }
                 writeAll(sock_fd, std.mem.asBytes(&resp)) catch break;
             },
@@ -527,11 +580,18 @@ pub fn main() !void {
                     codec.width = @intCast(fw);
                     codec.height = @intCast(fh);
                     codec.sws_ctx = c.sws_getContext(
-                        @intCast(fw), @intCast(fh), frame.*.format,
-                        @intCast(fw), @intCast(fh), c.AV_PIX_FMT_BGRA,
-                        c.SWS_BILINEAR, null, null, null,
+                        @intCast(fw),
+                        @intCast(fh),
+                        frame.*.format,
+                        @intCast(fw),
+                        @intCast(fh),
+                        c.AV_PIX_FMT_BGRA,
+                        c.SWS_BILINEAR,
+                        null,
+                        null,
+                        null,
                     );
-                    stderr.print("[vid-decoder] raw: {d}x{d}\n", .{fw, fh}) catch {};
+                    stderr.print("[vid-decoder] raw: {d}x{d}\n", .{ fw, fh }) catch {};
                 }
 
                 if (fw * fh * 4 + PIXEL_OFFSET > SLOT_SIZE or codec.sws_ctx == null) {

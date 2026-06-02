@@ -32,6 +32,7 @@ let [<Literal>] VID_RESP_METADATA = 1uy
 let [<Literal>] VID_RESP_FRAME    = 2uy
 let [<Literal>] VID_RESP_EOF      = 3uy
 let [<Literal>] VID_RESP_ERROR    = 4uy
+let [<Literal>] VID_RESP_WAIT     = 5uy
 
 // ============================================================================
 // Protocol structs
@@ -193,6 +194,7 @@ type VideoSession = {
     mutable Eof: bool
     mutable HasFirstFrame: bool        // true after first frame decoded
     mutable NextSlot: int              // round-robin slot index
+    mutable LastDecodeWaitBytes: int64 // stream offset that last returned WAIT
     mutable DataBuf: DataBuffer option // for streaming sessions
     NodeId: int
     FilePath: string
@@ -417,13 +419,18 @@ let private tickSession (s: VideoSession) =
     else
         let elapsed = wallClockUs() - s.PlayStartWallUs
         let targetPts = s.PlayStartPtsUs + elapsed
-        if not s.HasFirstFrame || s.CurrentPtsUs < targetPts then
+        let waitingForNewStreamBytes =
+            match s.DataBuf with
+            | Some dataBuf when s.LastDecodeWaitBytes = dataBuf.WriteOffset && (dataBufferFlags dataBuf &&& 0x03uy) = 0uy -> true
+            | _ -> false
+        if (not s.HasFirstFrame || s.CurrentPtsUs < targetPts) && not waitingForNewStreamBytes then
             let slot = byte (s.NextSlot % NUM_SLOTS)
             s.NextSlot <- s.NextSlot + 1
             try
                 let resp = sendCmd VID_OP_DECODE slot ""
                 match resp.Resp with
                 | r when r = VID_RESP_FRAME ->
+                    s.LastDecodeWaitBytes <- -1L
                     if not s.HasFirstFrame then
                         s.HasFirstFrame <- true
                         s.PlayStartWallUs <- wallClockUs()
@@ -439,6 +446,11 @@ let private tickSession (s: VideoSession) =
                     s.Eof <- true
                     s.State <- Ended
                     traceDecode (sprintf "eof node=%d" s.NodeId)
+                | r when r = VID_RESP_WAIT ->
+                    match s.DataBuf with
+                    | Some dataBuf -> s.LastDecodeWaitBytes <- dataBuf.WriteOffset
+                    | None -> ()
+                    traceDecode (sprintf "decode-wait node=%d" s.NodeId)
                 | _ ->
                     s.State <- ErrorState
                     debugErrors <- debugErrors + 1
@@ -485,15 +497,21 @@ let private openVideoStreamInternal (s: VideoSession) (dataBuf: DataBuffer) =
             traceDecode (sprintf "metadata node=%d size=%dx%d duration=%d metadata=%d" s.NodeId s.Width s.Height s.DurationUs debugStreamMetadata)
             if s.State = Loading then s.State <- Paused
             onReady()
+            true
+        elif resp.Resp = VID_RESP_WAIT then
+            traceDecode (sprintf "open-stream-wait node=%d bytes=%d" s.NodeId dataBuf.WriteOffset)
+            false
         else
             s.State <- ErrorState
             debugErrors <- debugErrors + 1
             traceDecode (sprintf "open-stream-error node=%d resp=%d" s.NodeId (int resp.Resp))
+            false
     with ex ->
         eprintfn "[vid-decoder] open stream failed: %s" ex.Message
         s.State <- ErrorState
         debugErrors <- debugErrors + 1
         traceDecode (sprintf "open-stream-exn node=%d error=%s" s.NodeId ex.Message)
+        false
 
 /// Initialize the persistent video decoder worker.
 let init (onFrameReady: unit -> unit) =
@@ -541,7 +559,7 @@ let init (onFrameReady: unit -> unit) =
         match sessions.TryGetValue(sid) with
         | true, s ->
             match s.DataBuf with
-            | Some dataBuf -> openVideoStreamInternal s dataBuf
+            | Some dataBuf -> openVideoStreamInternal s dataBuf |> ignore
             | None -> openVideoFileInternal s
         | _ -> ()
 
@@ -553,7 +571,7 @@ let openVideo (sessionId: int) (nodeId: int) (filePath: string) =
     let s = {
         State = Loading; Width = 0; Height = 0; DurationUs = 0L
         CurrentPtsUs = 0L; PlayStartWallUs = 0L; PlayStartPtsUs = 0L
-        Eof = false; HasFirstFrame = false; NextSlot = 0; DataBuf = None
+        Eof = false; HasFirstFrame = false; NextSlot = 0; LastDecodeWaitBytes = -1L; DataBuf = None
         NodeId = nodeId; FilePath = filePath
     }
     sessions.[sessionId] <- s
@@ -565,11 +583,11 @@ let openVideoStream (sessionId: int) (nodeId: int) (dataBuf: DataBuffer) =
     let s = {
         State = Loading; Width = 0; Height = 0; DurationUs = 0L
         CurrentPtsUs = 0L; PlayStartWallUs = 0L; PlayStartPtsUs = 0L
-        Eof = false; HasFirstFrame = false; NextSlot = 0; DataBuf = Some dataBuf
+        Eof = false; HasFirstFrame = false; NextSlot = 0; LastDecodeWaitBytes = -1L; DataBuf = Some dataBuf
         NodeId = nodeId; FilePath = StreamPlaceholder
     }
     sessions.[sessionId] <- s
-    if sockFd >= 0 then openVideoStreamInternal s dataBuf
+    if sockFd >= 0 then openVideoStreamInternal s dataBuf |> ignore
     else pendingInits.Enqueue(sessionId)
 
 /// Create a session for MSE without sending OPEN_STREAM yet.
@@ -578,7 +596,7 @@ let openVideoDeferred (sessionId: int) (nodeId: int) (dataBuf: DataBuffer) =
     let s = {
         State = Loading; Width = 0; Height = 0; DurationUs = 0L
         CurrentPtsUs = 0L; PlayStartWallUs = 0L; PlayStartPtsUs = 0L
-        Eof = false; HasFirstFrame = false; NextSlot = 0; DataBuf = Some dataBuf
+        Eof = false; HasFirstFrame = false; NextSlot = 0; LastDecodeWaitBytes = -1L; DataBuf = Some dataBuf
         NodeId = nodeId; FilePath = StreamPlaceholder
     }
     sessions.[sessionId] <- s
@@ -598,10 +616,22 @@ let triggerDeferredOpen (sessionId: int) =
             traceDecode (sprintf "trigger-open session=%d node=%d bytes=%d" sessionId s.NodeId dataBuf.WriteOffset)
             System.Threading.Tasks.Task.Run(fun () ->
                 while sockFd < 0 do System.Threading.Thread.Sleep(50)
-                while s.State <> ErrorState && s.Width = 0 && not (dataBufferReadyForDeferredOpen dataBuf) do
-                    System.Threading.Thread.Sleep(2)
-                if s.State <> ErrorState && s.Width = 0 && dataBuf.WriteOffset > 0L then
-                    openVideoStreamInternal s dataBuf
+                while s.State <> ErrorState && s.Width = 0 do
+                    while s.State <> ErrorState && s.Width = 0 && not (dataBufferReadyForDeferredOpen dataBuf) do
+                        System.Threading.Thread.Sleep(2)
+                    if s.State <> ErrorState && s.Width = 0 && dataBuf.WriteOffset > 0L then
+                        let attemptedBytes = dataBuf.WriteOffset
+                        let opened = openVideoStreamInternal s dataBuf
+                        if not opened && s.State <> ErrorState && s.Width = 0 then
+                            let mutable waiting = true
+                            while waiting && s.State <> ErrorState && s.Width = 0 do
+                                let flags = dataBufferFlags dataBuf
+                                if dataBuf.WriteOffset <> attemptedBytes || (flags &&& 0x03uy) <> 0uy then
+                                    waiting <- false
+                                else
+                                    System.Threading.Thread.Sleep(5)
+                    else
+                        System.Threading.Thread.Sleep(2)
             ) |> ignore
         | None -> ()
     | _ -> ()
@@ -793,7 +823,7 @@ let openVideoWebRtc (sessionId: int) (nodeId: int) =
     let s = {
         State = Loading; Width = 0; Height = 0; DurationUs = 0L
         CurrentPtsUs = 0L; PlayStartWallUs = 0L; PlayStartPtsUs = 0L
-        Eof = false; HasFirstFrame = false; NextSlot = 0
+        Eof = false; HasFirstFrame = false; NextSlot = 0; LastDecodeWaitBytes = -1L
         DataBuf = Some dataBuf; NodeId = nodeId; FilePath = StreamPlaceholder
     }
     sessions.[sessionId] <- s
