@@ -3515,6 +3515,68 @@ let private testMediaSourceSourceOpenBeforeFollowingParserScriptOnly () =
         waitForTestReport tab 1284 40
     )
 
+let private testMediaSourceSourceOpenBeforeFetchReadOnly () =
+    test "MediaSource sourceopen runs before ready fetch reads" (fun () ->
+        resetBrowserTestReports()
+        use server = new App.Sim.SimTests.TestHttpServer()
+        let bytes = [| 1uy; 2uy; 3uy; 4uy; 5uy; 6uy; 7uy; 8uy |]
+        server.AddHandler("/segment.bin", fun ctx ->
+            ctx.Response.ContentType <- "application/octet-stream"
+            ctx.Response.ContentLength64 <- int64 bytes.Length
+            ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
+            ctx.Response.Close())
+        server.Start()
+        let segmentUrl = server.BaseUrl + "/segment.bin"
+        let html = ("""<html><body><video id="v"></video><script>
+        (function() {
+          var step = 'start';
+          try {
+            var v = document.getElementById('v');
+            var ms = new MediaSource();
+            var log = [];
+            ms.addEventListener('sourceopen', function() {
+              log.push('sourceopen:' + ms.readyState);
+            });
+            step = 'attach';
+            v.src = URL.createObjectURL(ms);
+            step = 'fetch';
+            fetch('__SEGMENT_URL__').then(function(resp) {
+              log.push('fetch:' + resp.status);
+              return resp.body.getReader().read();
+            }).then(function(first) {
+              log.push('read:' + first.done + ':' + (first.value ? first.value.length : -1));
+              setTimeout(report, 0);
+            }, function(e) {
+              log.push('read-error:' + (e && e.name) + ':' + (e && e.message));
+              setTimeout(report, 0);
+            }).catch(function(e) {
+              log.push('catch:' + (e && e.name) + ':' + (e && e.message));
+              setTimeout(report, 0);
+            });
+            var spinStart = Date.now();
+            while (Date.now() - spinStart < 80) {}
+            step = 'waiting';
+            setTimeout(report, 30);
+            function report() {
+              if (window.__mseFetchOrderReported) return;
+              window.__mseFetchOrderReported = true;
+              var events = log.join(',');
+              var sourceIndex = events.indexOf('sourceopen:open');
+              var fetchIndex = events.indexOf('fetch:200');
+              var readIndex = events.indexOf('read:false:8');
+              var ok = sourceIndex >= 0 && fetchIndex > sourceIndex && readIndex > fetchIndex;
+              __browserTestReport(1285, ok, 'step=' + step + ' events=' + events);
+            }
+          } catch (e) {
+            __browserTestReport(1285, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
+          }
+        })();
+        </script></body></html>""").Replace("__SEGMENT_URL__", segmentUrl)
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/mse-sourceopen-fetch" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1285 80
+    )
+
 let private testDomExceptionSurfaceOnly () =
     test "DOMException global exposes browser-compatible constructor shape" (fun () ->
         resetBrowserTestReports()
@@ -9332,6 +9394,7 @@ let runYoutubeBootstrapApiSurfaceOnly () =
         testMediaSourceSourceBufferOnly()
         testMediaSourceBlobVideoAttachOnly()
         testMediaSourceSourceOpenBeforeFollowingParserScriptOnly()
+        testMediaSourceSourceOpenBeforeFetchReadOnly()
         testPostMessageSurfaceOnly()
         testVisibilityIntersectionRafOnly()
         testIntersectionObserverNativeSurfaceOnly()
@@ -9386,6 +9449,7 @@ let runYoutubeCallbackSurfaceBatteryOnly () =
         testMediaSourceYoutubeCapabilityMatrixOnly()
         testMediaSourceBlobVideoAttachOnly()
         testMediaSourceSourceOpenBeforeFollowingParserScriptOnly()
+        testMediaSourceSourceOpenBeforeFetchReadOnly()
         testMediaSourceMediaBridgeOnly()
         testMediaSourceBridgeByteFormsOnly()
         testYoutubeCallbackVisualBatteryOnly()
@@ -9433,6 +9497,7 @@ let runCallbackSurfaceOnly (name: string) =
         | "mse-blob-video" -> testMediaSourceBlobVideoAttachOnly()
         | "mse-late-sourceopen" -> testMediaSourceBlobVideoLateSourceOpenListenerOnly()
         | "mse-parser-sourceopen" -> testMediaSourceSourceOpenBeforeFollowingParserScriptOnly()
+        | "mse-sourceopen-before-fetch" -> testMediaSourceSourceOpenBeforeFetchReadOnly()
         | "dom-exception" -> testDomExceptionSurfaceOnly()
         | "media-capabilities-timer" -> testMediaCapabilitiesTimerMicrotaskOnly()
         | "mse-media-bridge" -> testMediaSourceMediaBridgeOnly()
