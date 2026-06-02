@@ -3429,14 +3429,39 @@ let private testMediaSourceBlobVideoAttachOnly () =
         ms.addEventListener('sourceopen', function(ev) { log.push(ev.type + ':' + ms.readyState); });
         ms.onsourceopen = function() { log.push('handler:' + ms.readyState); };
         v.src = URL.createObjectURL(ms);
-        var value = String(v.src.indexOf('blob:') === 0) + '|' + log.join(',');
-        var expected = 'true|sourceopen:open,handler:open';
-        __browserTestReport(1217, value === expected, 'expected ' + expected + ', got ' + value);
+        setTimeout(function() {
+          var value = String(v.src.indexOf('blob:') === 0) + '|' + log.join(',');
+          var expected = 'true|sourceopen:open,handler:open';
+          __browserTestReport(1217, value === expected, 'expected ' + expected + ', got ' + value);
+        }, 0);
         } catch (e) { __browserTestReport(1217, false, 'error:' + (e && e.name) + ':' + (e && e.message)); }
         </script></body></html>"""
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html
         let tab = TestHelpers.getActiveTab state
         waitForTestReport tab 1217 40
+    )
+
+let private testMediaSourceBlobVideoLateSourceOpenListenerOnly () =
+    test "MediaSource sourceopen reaches listener added after src attach" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><video id="v"></video><script>
+        try {
+        var v = document.getElementById('v');
+        var ms = new MediaSource();
+        var log = [];
+        v.src = URL.createObjectURL(ms);
+        ms.addEventListener('sourceopen', function(ev) { log.push(ev.type + ':' + ms.readyState); });
+        ms.onsourceopen = function() { log.push('handler:' + ms.readyState); };
+        setTimeout(function() {
+          var value = String(v.src.indexOf('blob:') === 0) + '|' + log.join(',');
+          var expected = 'true|sourceopen:open,handler:open';
+          __browserTestReport(1274, value === expected, 'expected ' + expected + ', got ' + value);
+        }, 0);
+        } catch (e) { __browserTestReport(1274, false, 'error:' + (e && e.name) + ':' + (e && e.message)); }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1274 40
     )
 
 let private testDomExceptionSurfaceOnly () =
@@ -9246,6 +9271,7 @@ let runCallbackSurfaceOnly (name: string) =
         | "media-prototype-split" -> testMediaElementPrototypeSplitOnly()
         | "mse-control-surface" -> testMediaSourceControlSurfaceOnly()
         | "mse-blob-video" -> testMediaSourceBlobVideoAttachOnly()
+        | "mse-late-sourceopen" -> testMediaSourceBlobVideoLateSourceOpenListenerOnly()
         | "dom-exception" -> testDomExceptionSurfaceOnly()
         | "media-capabilities-timer" -> testMediaCapabilitiesTimerMicrotaskOnly()
         | "mse-media-bridge" -> testMediaSourceMediaBridgeOnly()
