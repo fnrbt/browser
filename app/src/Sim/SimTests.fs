@@ -2812,7 +2812,8 @@ let private testAnimateStyleMidway () =
         let anim : Browser.Transition.ActiveAnimation = {
             NodeId = 1; AnimationName = "fade"
             Keyframes = [ (0.0, style0); (100.0, style100) ]
-            BaseStyle = style0; Duration = 1000.0; Delay = 0.0
+            BaseStyle = style0; RequiresLayout = false
+            Duration = 1000.0; Delay = 0.0
             Timing = Browser.Style.Linear; IterationCount = Some 1.0
             Direction = Browser.Style.AnimationNormal
             FillMode = Browser.Style.AnimationNone; StartTime = 0.0 }
@@ -2831,7 +2832,8 @@ let private testAnimateStyleWithDelay () =
         let anim : Browser.Transition.ActiveAnimation = {
             NodeId = 1; AnimationName = "fade"
             Keyframes = [ (0.0, style0); (100.0, style100) ]
-            BaseStyle = style0; Duration = 1000.0; Delay = 500.0
+            BaseStyle = style0; RequiresLayout = false
+            Duration = 1000.0; Delay = 500.0
             Timing = Browser.Style.Linear; IterationCount = Some 1.0
             Direction = Browser.Style.AnimationNormal
             FillMode = Browser.Style.AnimationNone; StartTime = 0.0 }
@@ -2849,7 +2851,8 @@ let private testAnimateStyleFillBackwards () =
         let anim : Browser.Transition.ActiveAnimation = {
             NodeId = 1; AnimationName = "fade"
             Keyframes = [ (0.0, style0); (100.0, style100) ]
-            BaseStyle = style0; Duration = 1000.0; Delay = 500.0
+            BaseStyle = style0; RequiresLayout = false
+            Duration = 1000.0; Delay = 500.0
             Timing = Browser.Style.Linear; IterationCount = Some 1.0
             Direction = Browser.Style.AnimationNormal
             FillMode = Browser.Style.AnimationBackwards; StartTime = 0.0 }

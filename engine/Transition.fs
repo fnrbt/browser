@@ -20,6 +20,7 @@ type ActiveAnimation = {
     AnimationName: string
     Keyframes: (float * Style) list  // (percentage 0-100, resolved style) sorted
     BaseStyle: Style
+    RequiresLayout: bool
     Duration: float
     Delay: float
     Timing: TransitionTiming
@@ -405,6 +406,153 @@ let buildStyleOverrides
         overrides <- Map.add t.NodeId interpolated overrides
     overrides
 
+let private styleLayoutEquivalent (a: Style) (b: Style) =
+    a.Display = b.Display
+    && a.Width = b.Width
+    && a.Height = b.Height
+    && a.BoxModel = b.BoxModel
+    && a.FontSize = b.FontSize
+    && a.FontFamily = b.FontFamily
+    && a.FontWeight = b.FontWeight
+    && a.FontStyle = b.FontStyle
+    && a.LineHeight = b.LineHeight
+    && a.TextAlign = b.TextAlign
+    && a.TextAlignLast = b.TextAlignLast
+    && a.TextIndent = b.TextIndent
+    && a.WhiteSpace = b.WhiteSpace
+    && a.WordBreak = b.WordBreak
+    && a.OverflowWrap = b.OverflowWrap
+    && a.TextTransform = b.TextTransform
+    && a.LetterSpacing = b.LetterSpacing
+    && a.WordSpacing = b.WordSpacing
+    && a.FlexDirection = b.FlexDirection
+    && a.FlexWrap = b.FlexWrap
+    && a.JustifyContent = b.JustifyContent
+    && a.AlignItems = b.AlignItems
+    && a.AlignContent = b.AlignContent
+    && a.Gap = b.Gap
+    && a.RowGap = b.RowGap
+    && a.ColumnGap = b.ColumnGap
+    && a.FlexGrow = b.FlexGrow
+    && a.FlexShrink = b.FlexShrink
+    && a.FlexBasis = b.FlexBasis
+    && a.AlignSelf = b.AlignSelf
+    && a.Order = b.Order
+    && a.GridTemplateColumns = b.GridTemplateColumns
+    && a.GridTemplateRows = b.GridTemplateRows
+    && a.GridAutoFlow = b.GridAutoFlow
+    && a.GridAutoRows = b.GridAutoRows
+    && a.GridAutoColumns = b.GridAutoColumns
+    && a.GridColumn = b.GridColumn
+    && a.GridRow = b.GridRow
+    && a.GridTemplateAreas = b.GridTemplateAreas
+    && a.GridArea = b.GridArea
+    && a.SubgridColumns = b.SubgridColumns
+    && a.SubgridRows = b.SubgridRows
+    && a.ColumnCount = b.ColumnCount
+    && a.ColumnWidth = b.ColumnWidth
+    && a.ContainerType = b.ContainerType
+    && a.ContainerName = b.ContainerName
+    && a.Position = b.Position
+    && a.Top = b.Top
+    && a.Right = b.Right
+    && a.Bottom = b.Bottom
+    && a.Left = b.Left
+    && a.OverflowX = b.OverflowX
+    && a.OverflowY = b.OverflowY
+    && a.Float = b.Float
+    && a.Clear = b.Clear
+    && a.Content = b.Content
+    && a.BorderCollapse = b.BorderCollapse
+    && a.BorderSpacing = b.BorderSpacing
+    && a.TableLayout = b.TableLayout
+    && a.VerticalAlign = b.VerticalAlign
+    && a.EmptyCells = b.EmptyCells
+    && a.CaptionSide = b.CaptionSide
+    && a.ListStyleType = b.ListStyleType
+    && a.ListStylePosition = b.ListStylePosition
+    && a.AspectRatio = b.AspectRatio
+
+let isLayoutAffectingProperty (property: string) =
+    let raw = property.Trim().ToLowerInvariant()
+    let property =
+        if raw.StartsWith("-webkit-") then raw.Substring(8)
+        elif raw.StartsWith("-moz-") then raw.Substring(5)
+        elif raw.StartsWith("-ms-") then raw.Substring(4)
+        elif raw.StartsWith("-o-") then raw.Substring(3)
+        else raw
+    match property with
+    | "opacity"
+    | "background-color"
+    | "color"
+    | "transform"
+    | "transform-origin"
+    | "border-radius"
+    | "border-top-left-radius"
+    | "border-top-right-radius"
+    | "border-bottom-left-radius"
+    | "border-bottom-right-radius"
+    | "outline-width"
+    | "outline-offset"
+    | "outline-color"
+    | "border-top-color"
+    | "border-right-color"
+    | "border-bottom-color"
+    | "border-left-color"
+    | "border-color" -> false
+    | "all"
+    | "width"
+    | "height"
+    | "margin"
+    | "margin-top"
+    | "margin-right"
+    | "margin-bottom"
+    | "margin-left"
+    | "padding"
+    | "padding-top"
+    | "padding-right"
+    | "padding-bottom"
+    | "padding-left"
+    | "font-size"
+    | "top"
+    | "right"
+    | "bottom"
+    | "left"
+    | "max-width"
+    | "max-height"
+    | "min-width"
+    | "min-height"
+    | "letter-spacing"
+    | "word-spacing"
+    | "line-height"
+    | "flex-grow"
+    | "flex-shrink"
+    | "gap"
+    | "row-gap"
+    | "column-gap"
+    | "border-width"
+    | "border-top-width"
+    | "border-right-width"
+    | "border-bottom-width"
+    | "border-left-width" -> true
+    | "" -> false
+    | _ -> true
+
+let private transitionRequiresLayout (transition: ActiveTransition) =
+    transition.EndStyle.Transition
+    |> Option.defaultValue []
+    |> List.exists (fun t ->
+        if t.Property.Trim().Equals("all", System.StringComparison.OrdinalIgnoreCase) then
+            not (styleLayoutEquivalent transition.StartStyle transition.EndStyle)
+        else
+            isLayoutAffectingProperty t.Property)
+
+let activeEffectsRequireLayout
+    (activeTransitions: ResizeArray<ActiveTransition>)
+    (activeAnimations: ResizeArray<ActiveAnimation>) =
+    activeTransitions |> Seq.exists transitionRequiresLayout
+    || activeAnimations |> Seq.exists (fun a -> a.RequiresLayout)
+
 /// Tick animations: remove completed ones, return whether any are still active
 let tickAnimations
     (activeTransitions: ResizeArray<ActiveTransition>)
@@ -437,4 +585,3 @@ let tickAnimations
 
     let hasActive = activeTransitions.Count > 0 || activeAnimations.Count > 0
     (hasActive, completedTransitionIds, completedAnimNames)
-

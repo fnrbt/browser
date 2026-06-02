@@ -1069,6 +1069,11 @@ let private scanAnimations
                        a.NodeId = nodeId && a.AnimationName = anim.Name)) then
                     match Map.tryFind anim.Name keyframeMap with
                     | Some frames when not frames.IsEmpty ->
+                        let requiresLayout =
+                            frames
+                            |> List.exists (fun (_, decls) ->
+                                decls
+                                |> List.exists (fun d -> Browser.Transition.isLayoutAffectingProperty d.Property))
                         let resolved = frames |> List.map (fun (pct, decls) ->
                             let kfComputed = decls |> List.fold (fun acc d ->
                                 Map.add d.Property d.Value acc) Map.empty
@@ -1076,6 +1081,7 @@ let private scanAnimations
                         activeAnimations.Add({
                             NodeId = nodeId; AnimationName = anim.Name
                             Keyframes = resolved; BaseStyle = box.style
+                            RequiresLayout = requiresLayout
                             Duration = anim.Duration; Delay = anim.Delay
                             Timing = anim.Timing
                             IterationCount = anim.IterationCount
@@ -1137,6 +1143,9 @@ let private paintExistingLayout (state: BrowserState) (height: int) =
                     tab.LastStickyScrollY <- scrollY
                     applyStickyFixup scrollY viewportH layoutBox
                 else layoutBox
+            let now = animClock.Elapsed.TotalMilliseconds
+            let overrides = Browser.TransitionService.buildStyleOverrides tab.ActiveAnimations tab.ActiveTransitions now
+            Browser.RenderService.setStyleOverrides overrides
             updatePaintInputs tab
             let ops = Browser.RenderService.paint paintBox
             logStage "paint"
@@ -3440,7 +3449,30 @@ let run (argv: string array) =
             let tab = getActiveTab state
             let (hasActive, _, _) = Browser.Transition.tickAnimations tab.ActiveTransitions tab.ActiveAnimations animNow
             if hasActive then
-                tab.ContentDirty <- true
+                let requiresLayout = Browser.Transition.activeEffectsRequireLayout tab.ActiveTransitions tab.ActiveAnimations
+                let transitionProps =
+                    tab.ActiveTransitions
+                    |> Seq.collect (fun t -> t.EndStyle.Transition |> Option.defaultValue [] |> Seq.map (fun tr -> tr.Property))
+                    |> Seq.truncate 8
+                    |> String.concat ","
+                let layoutAnimNames =
+                    tab.ActiveAnimations
+                    |> Seq.filter (fun a -> a.RequiresLayout)
+                    |> Seq.map (fun a -> a.AnimationName)
+                    |> Seq.truncate 8
+                    |> String.concat ","
+                traceDirtySource (
+                    sprintf
+                        "activeEffects transitions=%d animations=%d requiresLayout=%b props=[%s] layoutAnimations=[%s]"
+                        tab.ActiveTransitions.Count
+                        tab.ActiveAnimations.Count
+                        requiresLayout
+                        transitionProps
+                        layoutAnimNames)
+                if requiresLayout then
+                    tab.ContentDirty <- true
+                else
+                    markContentRepaintDirty tab
             // VIDEO: continuous repaint while any video is playing
             if Platform.VideoDecode.hasPlayingSession() then
                 markContentRepaintDirty tab
