@@ -163,6 +163,15 @@ let finishDataBuffer (buf: DataBuffer) =
 let errorDataBuffer (buf: DataBuffer) =
     NativePtr.write (NativePtr.ofNativeInt<byte> (buf.Ptr + 8n)) 2uy  // FLAG_ERROR
 
+let private dataBufferFlags (buf: DataBuffer) =
+    NativePtr.read (NativePtr.ofNativeInt<byte> (buf.Ptr + 8n))
+
+let private deferredStreamOpenMinBytes = 64L * 1024L
+
+let private dataBufferReadyForDeferredOpen (buf: DataBuffer) =
+    buf.WriteOffset >= deferredStreamOpenMinBytes ||
+    (dataBufferFlags buf &&& 0x03uy) <> 0uy
+
 let private freeDataBuffer (buf: DataBuffer) =
     ImageDecode.Native.munmap(buf.Ptr, unativeint buf.Size) |> ignore
     ImageDecode.Native.close(buf.Fd) |> ignore
@@ -589,7 +598,10 @@ let triggerDeferredOpen (sessionId: int) =
             traceDecode (sprintf "trigger-open session=%d node=%d bytes=%d" sessionId s.NodeId dataBuf.WriteOffset)
             System.Threading.Tasks.Task.Run(fun () ->
                 while sockFd < 0 do System.Threading.Thread.Sleep(50)
-                openVideoStreamInternal s dataBuf
+                while s.State <> ErrorState && s.Width = 0 && not (dataBufferReadyForDeferredOpen dataBuf) do
+                    System.Threading.Thread.Sleep(2)
+                if s.State <> ErrorState && s.Width = 0 && dataBuf.WriteOffset > 0L then
+                    openVideoStreamInternal s dataBuf
             ) |> ignore
         | None -> ()
     | _ -> ()
