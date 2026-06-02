@@ -3469,6 +3469,47 @@ let private testMediaSourceBlobVideoAttachOnly () =
         waitForTestReport tab 1217 40
     )
 
+let private testMediaSourceLoadDoesNotFakeReadyOnly () =
+    test "MediaSource media load does not report loaded frames before append" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><video id="v"></video><script>
+        try {
+        var v = document.getElementById('v');
+        var events = [];
+        ['emptied','loadstart','loadedmetadata','loadeddata','canplay','play','playing'].forEach(function(t) {
+          v.addEventListener(t, function(ev) { events.push(ev.type + ':' + v.readyState + ':' + v.networkState); });
+        });
+        v.load();
+        var afterEmpty = String(v.readyState) + ':' + String(v.networkState);
+        var ms = new MediaSource();
+        v.src = URL.createObjectURL(ms);
+        v.load();
+        var p = v.play();
+        if (p && typeof p.then === 'function') {
+          p.then(function() { events.push('play-promise:' + v.readyState + ':' + v.networkState); });
+        }
+        setTimeout(function() {
+          var joined = events.join(',');
+          var bad = joined.indexOf('loadedmetadata') >= 0 ||
+            joined.indexOf('loadeddata') >= 0 ||
+            joined.indexOf('canplay') >= 0 ||
+            joined.indexOf('playing') >= 0;
+          var ok = afterEmpty === '0:0' &&
+            v.src.indexOf('blob:') === 0 &&
+            v.readyState === HTMLMediaElement.HAVE_NOTHING &&
+            v.networkState === HTMLMediaElement.NETWORK_LOADING &&
+            v.paused === false &&
+            joined.indexOf('play:0:2') >= 0 &&
+            !bad;
+          __browserTestReport(1290, ok, 'afterEmpty=' + afterEmpty + '|final=' + v.readyState + ':' + v.networkState + ':' + v.paused + '|events=' + joined);
+        }, 0);
+        } catch (e) { __browserTestReport(1290, false, 'error:' + (e && e.name) + ':' + (e && e.message)); }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://www.youtube.com/embed/test" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1290 80
+    )
+
 let private testMediaSourceBlobVideoLateSourceOpenListenerOnly () =
     test "MediaSource sourceopen reaches listener added after src attach" (fun () ->
         resetBrowserTestReports()
@@ -9380,6 +9421,7 @@ let runMediaElementBootstrapSurfaceOnly () =
         testMediaElementBootstrapSurfaceOnly()
         testMediaElementAutoplayBridgeSurfaceOnly()
         testMediaSourceYoutubeCapabilityMatrixOnly()
+        testMediaSourceLoadDoesNotFakeReadyOnly()
         results |> List.forall (fun r -> r.Passed))
 
 let runYoutubeBootstrapApiSurfaceOnly () =
@@ -9393,6 +9435,7 @@ let runYoutubeBootstrapApiSurfaceOnly () =
         testMediaSourceYoutubeCapabilityMatrixOnly()
         testMediaSourceSourceBufferOnly()
         testMediaSourceBlobVideoAttachOnly()
+        testMediaSourceLoadDoesNotFakeReadyOnly()
         testMediaSourceSourceOpenBeforeFollowingParserScriptOnly()
         testMediaSourceSourceOpenBeforeFetchReadOnly()
         testPostMessageSurfaceOnly()
@@ -9448,6 +9491,7 @@ let runYoutubeCallbackSurfaceBatteryOnly () =
         testMediaElementAutoplayBridgeSurfaceOnly()
         testMediaSourceYoutubeCapabilityMatrixOnly()
         testMediaSourceBlobVideoAttachOnly()
+        testMediaSourceLoadDoesNotFakeReadyOnly()
         testMediaSourceSourceOpenBeforeFollowingParserScriptOnly()
         testMediaSourceSourceOpenBeforeFetchReadOnly()
         testMediaSourceMediaBridgeOnly()
@@ -9495,6 +9539,7 @@ let runCallbackSurfaceOnly (name: string) =
         | "media-prototype-split" -> testMediaElementPrototypeSplitOnly()
         | "mse-control-surface" -> testMediaSourceControlSurfaceOnly()
         | "mse-blob-video" -> testMediaSourceBlobVideoAttachOnly()
+        | "mse-load-does-not-fake-ready" -> testMediaSourceLoadDoesNotFakeReadyOnly()
         | "mse-late-sourceopen" -> testMediaSourceBlobVideoLateSourceOpenListenerOnly()
         | "mse-parser-sourceopen" -> testMediaSourceSourceOpenBeforeFollowingParserScriptOnly()
         | "mse-sourceopen-before-fetch" -> testMediaSourceSourceOpenBeforeFetchReadOnly()
@@ -9519,6 +9564,7 @@ let runCallbackSurfaceOnly (name: string) =
             testMediaCapabilitiesTimerMicrotaskOnly()
             testMediaSourceControlSurfaceOnly()
             testMediaSourceBlobVideoAttachOnly()
+            testMediaSourceLoadDoesNotFakeReadyOnly()
             testMediaSourceSourceOpenBeforeFollowingParserScriptOnly()
             testMediaSourceMediaBridgeOnly()
             testMediaSourceBridgeByteFormsOnly()
