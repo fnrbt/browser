@@ -2962,7 +2962,11 @@ let mutable private directSourceByHandle = System.Collections.Generic.Dictionary
 let mutable private nextVideoSessionId = 0
 let mutable private mseBuffers = System.Collections.Generic.Dictionary<int, Platform.VideoDecode.DataBuffer>()
 let mutable private mseSessionById = System.Collections.Generic.Dictionary<int, int>()
+let mutable private mseNodeHandleById = System.Collections.Generic.Dictionary<int, int>()
 let mutable private mseOpenStarted = System.Collections.Generic.HashSet<int>()
+let mutable private mseMetadataNotified = System.Collections.Generic.HashSet<int>()
+let mutable private mseDataNotified = System.Collections.Generic.HashSet<int>()
+let mutable private mediaPlayRequestedHandles = System.Collections.Generic.HashSet<int>()
 let mutable private nextMseId = 1
 
 type MediaBridgeTestStats = {
@@ -3021,7 +3025,11 @@ let private resetVideoState () =
         nextVideoSessionId <- 0
         mseBuffers.Clear()
         mseSessionById.Clear()
+        mseNodeHandleById.Clear()
         mseOpenStarted.Clear()
+        mseMetadataNotified.Clear()
+        mseDataNotified.Clear()
+        mediaPlayRequestedHandles.Clear()
         nextMseId <- 1)
     mediaEvents <- System.Collections.Concurrent.ConcurrentQueue<MediaEventKind>()
 
@@ -3053,6 +3061,22 @@ let private triggerMseOpenIfNeeded (mseId: int) (sessionId: int) =
     if mseOpenStarted.Add(mseId) then
         traceMedia (sprintf "mse-open mse=%d session=%d" mseId sessionId)
         Platform.VideoDecode.triggerDeferredOpen sessionId
+
+let private mseBufferedCanPlayBytes = 64L * 1024L
+
+let private notifyMseBufferedProgress (mseId: int) (dataBuf: Platform.VideoDecode.DataBuffer) =
+    match mseNodeHandleById.TryGetValue(mseId) with
+    | true, nodeHandle ->
+        if mseMetadataNotified.Add(mseId) then
+            traceMedia (sprintf "mse-loadedmetadata mse=%d handle=%d bytes=%d" mseId nodeHandle dataBuf.WriteOffset)
+            enqueueMediaEvent nodeHandle 3 1 2 0 ""
+        if dataBuf.WriteOffset >= mseBufferedCanPlayBytes && mseDataNotified.Add(mseId) then
+            traceMedia (sprintf "mse-canplay mse=%d handle=%d bytes=%d" mseId nodeHandle dataBuf.WriteOffset)
+            enqueueMediaEvent nodeHandle 4 2 2 0 ""
+            enqueueMediaEvent nodeHandle 5 4 2 0 ""
+            if mediaPlayRequestedHandles.Contains(nodeHandle) then
+                enqueueMediaEvent nodeHandle 6 4 2 0 ""
+    | false, _ -> ()
 
 let private mediaMseCreateFromPrimitive () : int =
     try
@@ -3087,6 +3111,7 @@ let private mediaMseAttachFromPrimitive (nodeHandle: int) (mseId: int) : int =
         mediaBridgeAttaches <- mediaBridgeAttaches + 1
         mediaBridgeLastNodeHandle <- nodeId
         mediaBridgeLastMseId <- mseId
+        mseNodeHandleById.[mseId] <- nodeHandle
         traceMedia (sprintf "mse-attach handle=%d node=%d mse=%d session=%d bytes=%d" nodeHandle nodeId mseId sessionId dataBuf.WriteOffset)
         if dataBuf.WriteOffset > 0L then
             triggerMseOpenIfNeeded mseId sessionId
@@ -3116,6 +3141,8 @@ let private mediaMseAppendFromPrimitive (mseId: int) (chainId: int) : int =
             mediaBridgeAppendBytes <- mediaBridgeAppendBytes + int64 bytesWritten
             mediaBridgeLastMseId <- mseId
             traceMedia (sprintf "mse-append mse=%d chain=%d bytes=%d total=%d" mseId chainId bytesWritten dataBuf.WriteOffset)
+            if bytesWritten > 0 then
+                notifyMseBufferedProgress mseId dataBuf
             match mseSessionById.TryGetValue(mseId) with
             | true, sessionId -> triggerMseOpenIfNeeded mseId sessionId
             | false, _ -> ()
@@ -3252,10 +3279,14 @@ let private mediaPlayFromPrimitive (nodeHandle: int) : int =
             | false, _ -> None)
     match session with
     | Some sessionId ->
+        mediaPlayRequestedHandles.Add(nodeHandle) |> ignore
         mediaBridgePlays <- mediaBridgePlays + 1
         mediaBridgeLastNodeHandle <- nodeHandle
         traceMedia (sprintf "play node=%d session=%d" nodeHandle sessionId)
         Platform.VideoDecode.play sessionId
+        for kv in mseNodeHandleById do
+            if kv.Value = nodeHandle && mseDataNotified.Contains(kv.Key) then
+                enqueueMediaEvent nodeHandle 6 4 2 0 ""
         1
     | None ->
         traceMedia (sprintf "play miss node=%d" nodeHandle)
@@ -3269,6 +3300,7 @@ let private mediaPauseFromPrimitive (nodeHandle: int) : int =
             | false, _ -> None)
     match session with
     | Some sessionId ->
+        mediaPlayRequestedHandles.Remove(nodeHandle) |> ignore
         mediaBridgePauses <- mediaBridgePauses + 1
         mediaBridgeLastNodeHandle <- nodeHandle
         traceMedia (sprintf "pause node=%d session=%d" nodeHandle sessionId)
