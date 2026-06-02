@@ -1459,7 +1459,10 @@ let private prepareAllBrowserQuoteLangRuntimeThunks (jit: Js.Asm.Jit.JitCompiler
     let mutable compiledAny = false
     for (label, quotation) in allBrowserQuoteLangRuntimeThunks do
         let _, compiledNow = getQuoteLangThunk jit label quotation
-        compiledAny <- compiledAny || compiledNow
+        if compiledNow then
+            compiledAny <- true
+            Js.Program.recaptureRuntimeImageForCurrentWorld()
+            Js.Program.saveRuntimeSnapshotWithQuoteLangExtension jit (cachedQuoteLangThunkAddresses jit)
     if compiledAny then
         Js.Program.recaptureRuntimeImageForCurrentWorld()
         Js.Program.saveRuntimeSnapshotWithQuoteLangExtension jit (cachedQuoteLangThunkAddresses jit)
