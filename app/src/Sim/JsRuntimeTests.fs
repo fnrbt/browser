@@ -4314,6 +4314,10 @@ let runAll () =
         "var k = {x:1}; var m = new Map([[k,'v']][Symbol.iterator]()); var direct = new Map([['d','direct']]); m.set('n', 2); var out = m.get(k) + ':' + m.size; m.forEach(function(v, key, self) { if (self === m && key === 'n') out = out + ':' + v; }); var e = m.entries().next().value; var s = new Set([1,1,2]); var sv = ''; s.forEach(function(v, key, self) { if (self === s) sv = sv + v + key; }); out + ':' + e[1] + ':' + s.size + ':' + sv + ':' + s.values().next().value + ':' + direct.get('d')"
         "v:2:2:v:2:1122:1:direct"
 
+    testStrictBaselineV4 "strict v4 Array.from consumes map and custom iterators"
+        "var m = new Map(); m.set('a', 1); m.set('b', 2); var entries = Array.from(m); var customIter = {}; customIter[Symbol.iterator] = function(){ var i = 0; return { next: function(){ i++; return i <= 2 ? { value: i, done: false } : { value: undefined, done: true }; } }; }; var mapped = Array.from(m.values(), function(v, i){ return v + i; }).join(','); [Array.from(m.keys()).join(','), Array.from(m.values()).join(','), entries[0][0] + entries[0][1] + ',' + entries[1][0] + entries[1][1], Array.from(customIter).join(','), mapped].join('|')"
+        "a,b|1,2|a1,b2|1,2|1,3"
+
     testStrictBaselineV4 "strict v4 weak collections"
         "var a = {x:1}, b = {x:2}; var wm = new WeakMap([[a,'a']][Symbol.iterator]()); wm.set(b, 'b'); var c = Object.seal({}), d = Object.seal({}); var direct = new WeakMap([[c,2],[d,3]]); var conform = direct.get(c) + ':' + direct.get(d); direct.delete(c); direct.set(d,4); conform = conform + ':' + (!direct.has(c)) + ':' + direct.get(d); var out = wm.get(a) + ':' + wm.get(b) + ':' + wm.has(a) + ':' + wm.delete(a) + ':' + wm.has(a) + ':' + (wm.get({}) === undefined); var ws = new WeakSet([a,b][Symbol.iterator]()); ws.delete(a); out + ':' + ws.has(a) + ':' + ws.has(b) + ':' + conform"
         "a:b:true:true:false:true:false:true:2:3:true:4"
