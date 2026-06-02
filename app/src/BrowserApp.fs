@@ -3414,6 +3414,7 @@ let run (argv: string array) =
                 if controlServer.HasPendingCommands
                    || BrowserDomBridge.hasPendingWebSocketEvents()
                    || BrowserDomBridge.hasPendingFetches()
+                   || BrowserDomBridge.hasPendingMediaEvents()
                    || BrowserDomBridge.hasDueTimers()
                    || BrowserDomBridge.hasTimerDueWithin 16 then
                     try window.RequestRedraw() with _ -> ()

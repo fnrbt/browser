@@ -2337,6 +2337,7 @@ let checkCompletedFetches () : bool =
     completed.Count > 0
 
 let hasPendingFetches () = fetchTasks.Count > 0 || completedFetches.Count > 0
+let hasPendingMediaEvents () = not mediaEvents.IsEmpty
 
 let resetTimers () =
     lock hostTimerLock (fun () ->
@@ -3261,6 +3262,13 @@ let private mediaLoadSrcFromPrimitive (nodeHandle: int) (urlChainId: int) : int 
                                 total <- total + int64 segment.Count
                         Platform.VideoDecode.finishDataBuffer dataBuf
                         Platform.VideoDecode.triggerDeferredOpen sessionId
+                        traceMedia (sprintf "direct-src-loadedmetadata handle=%d bytes=%d" nodeHandle total)
+                        enqueueMediaEvent nodeHandle 3 1 2 0 ""
+                        traceMedia (sprintf "direct-src-canplay handle=%d bytes=%d" nodeHandle total)
+                        enqueueMediaEvent nodeHandle 4 2 2 0 ""
+                        enqueueMediaEvent nodeHandle 5 4 2 0 ""
+                        if mediaPlayRequestedHandles.Contains(nodeHandle) then
+                            enqueueMediaEvent nodeHandle 6 4 2 0 ""
                         traceMedia (sprintf "direct-src ready session=%d status=%d bytes=%d ct=%A" sessionId status total contentType)
                 with ex ->
                     failDirectSource nodeHandle sessionId dataBuf 0 3 4 ex.Message
