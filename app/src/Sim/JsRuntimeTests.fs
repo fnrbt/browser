@@ -2995,6 +2995,12 @@ let runAll () =
         "(function(){var o={}; var a='a', b='b'; function write(k,v){o[k]=v;} write(a,1); write(b,2); write(a,3); return o.a+':'+o.b+':'+Object.keys(o).sort().join(',');})()"
         "3:2:a,b"
 
+    testStrictBaselineV4PerfMax "strict v4 computed write IC tolerates key churn"
+        "(function(){var o={}; function write(k,v){o[k]=v;} for(var i=0;i<2000;i=i+1){write('k'+i,i);} write('hot',0); for(var j=0;j<1000;j=j+1){write('hot',j);} return o.k0+':'+o.k1999+':'+o.hot+':'+Object.keys(o).length;})()"
+        "0:1999:999:2001"
+        None
+        (Some 2600L)
+
     testStrictBaselineV4PerfMax "strict v4 named read IC slots are site-local"
         "(function(){var a={x:1,a:1}; var b={y:1,x:2}; function ra(){return a.x;} function rb(){return b.x;} var s=0; for(var i=0;i<200;i=i+1){s=s+ra()+rb();} return s;})()"
         "600"
