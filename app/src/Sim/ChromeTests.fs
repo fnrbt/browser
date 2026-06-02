@@ -7154,7 +7154,14 @@ let private testFetchRequestBodyChainSurface () =
             let header (name: string) =
                 let value = ctx.Request.Headers.[name]
                 if isNull value then "" else value
-            let responseText = ctx.Request.HttpMethod + "|" + header "Origin" + "|" + header "Referer"
+            let responseText =
+                ctx.Request.HttpMethod
+                + "|" + header "Origin"
+                + "|" + header "Referer"
+                + "|" + header "Accept"
+                + "|" + header "Sec-Fetch-Dest"
+                + "|" + header "Sec-Fetch-Mode"
+                + "|" + header "Sec-Fetch-Site"
             let bytes = System.Text.Encoding.UTF8.GetBytes(responseText)
             ctx.Response.ContentType <- "text/plain; charset=utf-8"
             ctx.Response.ContentLength64 <- int64 bytes.Length
@@ -7217,7 +7224,7 @@ let private testFetchRequestBodyChainSurface () =
           bodyStep = 'headers-response';
           return resp.text();
         }).then(function(text) {
-          var passed = text === 'POST|__PAGE_ORIGIN__|__PAGE_URL__';
+          var passed = text === 'POST|__PAGE_ORIGIN__|__PAGE_URL__|*/*|empty|cors|same-origin';
           finish('headers', passed, 'text=' + text);
         }, fail('headers'));
         } catch (e) {

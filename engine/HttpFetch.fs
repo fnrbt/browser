@@ -815,6 +815,19 @@ let private sameOrigin (a: Uri) (b: Uri) =
     && a.Host.Equals(b.Host, StringComparison.OrdinalIgnoreCase)
     && a.Port = b.Port
 
+let private normalizedHost (uri: Uri) =
+    uri.Host.TrimEnd('.').ToLowerInvariant()
+
+let private sameSiteHost (a: Uri) (b: Uri) =
+    let ah = normalizedHost a
+    let bh = normalizedHost b
+    ah = bh || ah.EndsWith("." + bh, StringComparison.Ordinal) || bh.EndsWith("." + ah, StringComparison.Ordinal)
+
+let private fetchSiteHeader (baseUri: Uri) (targetUri: Uri) =
+    if sameOrigin baseUri targetUri then "same-origin"
+    elif baseUri.Scheme.Equals(targetUri.Scheme, StringComparison.OrdinalIgnoreCase) && sameSiteHost baseUri targetUri then "same-site"
+    else "cross-site"
+
 let private referrerWithoutFragment (uri: Uri) =
     uri.GetLeftPart(UriPartial.Path) + uri.Query
 
@@ -830,6 +843,10 @@ let private augmentBrowserFetchHeaders (baseUrl: string option) (url: string) (h
     | Some baseUri, Some targetUri ->
         let methodText = if isNull httpMethod then "" else httpMethod
         let mutable result = headers
+        result <- addHeaderIfMissing result "Accept" "*/*"
+        result <- addHeaderIfMissing result "Sec-Fetch-Dest" "empty"
+        result <- addHeaderIfMissing result "Sec-Fetch-Mode" "cors"
+        result <- addHeaderIfMissing result "Sec-Fetch-Site" (fetchSiteHeader baseUri targetUri)
         if not (methodText.Equals("GET", StringComparison.OrdinalIgnoreCase))
            && not (methodText.Equals("HEAD", StringComparison.OrdinalIgnoreCase)) then
             result <- addHeaderIfMissing result "Origin" (uriOrigin baseUri)
