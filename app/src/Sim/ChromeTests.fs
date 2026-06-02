@@ -8136,12 +8136,10 @@ let private testXhrAsyncSurface () =
         xhr.__xhrHeaders = {};
         xhr.__xhrSeq = -99;
         xhr.onreadystatechange = function() { xhrEvents.push('rs' + xhr.readyState + ':' + xhr.status); };
-        var xhrResponseText = '', xhrHeader = '', xhrAllHeaders = '', xhrAbortState = '';
-        xhr.onload = function() { xhrEvents.push('load:' + xhr.responseText); xhrResponseText = xhr.responseText; };
-        xhr.onloadend = function() {
-          xhrEvents.push('loadend:' + xhr.readyState);
-          xhrHeader = xhr.getResponseHeader('content-type');
-          xhrAllHeaders = xhr.getAllResponseHeaders();
+        var xhrResponseText = '', xhrHeader = '', xhrAllHeaders = '', xhrAbortState = '', xhrArrayBufferValue = '';
+        var xhrTextDone = false, xhrArrayBufferDone = false;
+        function reportIfDone() {
+          if (!xhrTextDone || !xhrArrayBufferDone) return;
           var events = xhrEvents.join(',');
           var passed = events.indexOf('rs1:0') >= 0 &&
             events.indexOf('rs2:200') >= 0 &&
@@ -8154,10 +8152,19 @@ let private testXhrAsyncSurface () =
             xhrHeader === 'text/html' &&
             xhrAllHeaders.indexOf('content-type') >= 0 &&
             xhrAbortState === '0' &&
+            xhrArrayBufferValue === '11:120:100:true:0:200' &&
             xhrInternalVisible === 'undefined:undefined:undefined' &&
             events.indexOf('spoof-load') < 0 &&
             events.indexOf('error') < 0;
-          __browserTestReport(1103, passed, 'step=' + xhrStep + ' events=' + events + ' response=' + xhrResponseText + ' header=' + xhrHeader + ' all=' + xhrAllHeaders + ' abort=' + xhrAbortState + ' internal=' + xhrInternalVisible);
+          __browserTestReport(1103, passed, 'step=' + xhrStep + ' events=' + events + ' response=' + xhrResponseText + ' header=' + xhrHeader + ' all=' + xhrAllHeaders + ' abort=' + xhrAbortState + ' array=' + xhrArrayBufferValue + ' internal=' + xhrInternalVisible);
+        }
+        xhr.onload = function() { xhrEvents.push('load:' + xhr.responseText); xhrResponseText = xhr.responseText; };
+        xhr.onloadend = function() {
+          xhrEvents.push('loadend:' + xhr.readyState);
+          xhrHeader = xhr.getResponseHeader('content-type');
+          xhrAllHeaders = xhr.getAllResponseHeaders();
+          xhrTextDone = true;
+          reportIfDone();
         };
         xhr.onerror = function() { xhrEvents.push('error'); };
         xhrStep = 'before-listeners';
@@ -8168,6 +8175,27 @@ let private testXhrAsyncSurface () =
         xhrStep = 'before-send';
         xhr.send();
         window.__xhrEvents = xhrEvents;
+        xhrStep = 'before-arraybuffer-ctor';
+        var xhrBinary = new XMLHttpRequest();
+        xhrStep = 'before-arraybuffer-open';
+        xhrBinary.open('GET', '__PAYLOAD_URL__');
+        xhrBinary.responseType = 'arraybuffer';
+        xhrBinary.onload = function() {
+          var resp = xhrBinary.response;
+          var view = new Uint8Array(resp);
+          xhrArrayBufferValue = [resp.byteLength, view[0], view[view.length - 1], String(resp !== xhrBinary.responseText), xhrBinary.responseText.length, xhrBinary.status].join(':');
+        };
+        xhrBinary.onloadend = function() {
+          xhrArrayBufferDone = true;
+          reportIfDone();
+        };
+        xhrBinary.onerror = function() {
+          xhrArrayBufferValue = 'error:' + xhrBinary.status;
+          xhrArrayBufferDone = true;
+          reportIfDone();
+        };
+        xhrStep = 'before-arraybuffer-send';
+        xhrBinary.send();
         xhrStep = 'before-abort-ctor';
         var xhrAbort = new XMLHttpRequest();
         xhrStep = 'before-abort-open';
