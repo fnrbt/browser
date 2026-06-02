@@ -7150,14 +7150,27 @@ let private testFetchRequestBodyChainSurface () =
             ctx.Response.ContentLength64 <- int64 bytes.Length
             ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
             ctx.Response.Close())
+        server.AddHandler("/headers", fun ctx ->
+            let header (name: string) =
+                let value = ctx.Request.Headers.[name]
+                if isNull value then "" else value
+            let responseText = ctx.Request.HttpMethod + "|" + header "Origin" + "|" + header "Referer"
+            let bytes = System.Text.Encoding.UTF8.GetBytes(responseText)
+            ctx.Response.ContentType <- "text/plain; charset=utf-8"
+            ctx.Response.ContentLength64 <- int64 bytes.Length
+            ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
+            ctx.Response.Close())
         server.Start()
         let echoUrl = server.BaseUrl + "/echo"
         let echoBytesUrl = server.BaseUrl + "/echo-bytes"
+        let headersUrl = server.BaseUrl + "/headers"
+        let pageUrl = server.BaseUrl + "/fetch-post"
+        let pageOrigin = server.BaseUrl.TrimEnd('/')
         let html = ("""<html><body><script>
         try {
         var bodyStep = 'start';
         var body = 'payload-' + String.fromCharCode(0x03c0) + '-' + String.fromCharCode(0xd83d, 0xde00);
-        var left = 3;
+        var left = 4;
         var allOk = true;
         var details = [];
         function finish(label, ok, detail) {
@@ -7199,11 +7212,24 @@ let private testFetchRequestBodyChainSurface () =
           var passed = text === 'POST|127,128,255|';
           finish('bytes-no-type', passed, 'text=' + text);
         }, fail('bytes-no-type'));
+        bodyStep = 'before-headers';
+        fetch('__HEADERS_URL__', { method: 'POST', body: new Uint8Array([7]) }).then(function(resp) {
+          bodyStep = 'headers-response';
+          return resp.text();
+        }).then(function(text) {
+          var passed = text === 'POST|__PAGE_ORIGIN__|__PAGE_URL__';
+          finish('headers', passed, 'text=' + text);
+        }, fail('headers'));
         } catch (e) {
           __browserTestReport(1105, false, 'step=' + bodyStep + ' error=' + (e && e.name) + ':' + (e && e.message));
         }
-        </script></body></html>""").Replace("__ECHO_URL__", echoUrl).Replace("__ECHO_BYTES_URL__", echoBytesUrl)
-        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/fetch-post" html
+        </script></body></html>""")
+                        .Replace("__ECHO_URL__", echoUrl)
+                        .Replace("__ECHO_BYTES_URL__", echoBytesUrl)
+                        .Replace("__HEADERS_URL__", headersUrl)
+                        .Replace("__PAGE_ORIGIN__", pageOrigin)
+                        .Replace("__PAGE_URL__", pageUrl)
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 pageUrl html
         let tab = TestHelpers.getActiveTab state
         waitForTestReport tab 1105 200
     )

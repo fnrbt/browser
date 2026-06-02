@@ -796,6 +796,54 @@ let private requestBodyKind (body: RequestBody option) =
     | Some (SegmentedRequestBody _) -> "bytes"
     | None -> "none"
 
+let private tryHttpUri (url: string) =
+    if String.IsNullOrWhiteSpace url then None
+    else
+        let mutable uri = Unchecked.defaultof<Uri>
+        if Uri.TryCreate(url, UriKind.Absolute, &uri)
+           && (uri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase)
+               || uri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase)) then
+            Some uri
+        else
+            None
+
+let private uriOrigin (uri: Uri) =
+    uri.GetLeftPart(UriPartial.Authority)
+
+let private sameOrigin (a: Uri) (b: Uri) =
+    a.Scheme.Equals(b.Scheme, StringComparison.OrdinalIgnoreCase)
+    && a.Host.Equals(b.Host, StringComparison.OrdinalIgnoreCase)
+    && a.Port = b.Port
+
+let private referrerWithoutFragment (uri: Uri) =
+    uri.GetLeftPart(UriPartial.Path) + uri.Query
+
+let private hasHeader (headers: (string * string) list) (name: string) =
+    headers |> List.exists (fun (k, _) -> k.Equals(name, StringComparison.OrdinalIgnoreCase))
+
+let private addHeaderIfMissing (headers: (string * string) list) (name: string) (value: string) =
+    if String.IsNullOrWhiteSpace value || hasHeader headers name then headers
+    else headers @ [ name, value ]
+
+let private augmentBrowserFetchHeaders (baseUrl: string option) (url: string) (httpMethod: string) (headers: (string * string) list) =
+    match baseUrl |> Option.bind tryHttpUri, tryHttpUri url with
+    | Some baseUri, Some targetUri ->
+        let methodText = if isNull httpMethod then "" else httpMethod
+        let mutable result = headers
+        if not (methodText.Equals("GET", StringComparison.OrdinalIgnoreCase))
+           && not (methodText.Equals("HEAD", StringComparison.OrdinalIgnoreCase)) then
+            result <- addHeaderIfMissing result "Origin" (uriOrigin baseUri)
+        if not (targetUri.Scheme.Equals("http", StringComparison.OrdinalIgnoreCase)
+                && baseUri.Scheme.Equals("https", StringComparison.OrdinalIgnoreCase)) then
+            let referer =
+                if sameOrigin baseUri targetUri then
+                    referrerWithoutFragment baseUri
+                else
+                    uriOrigin baseUri + "/"
+            result <- addHeaderIfMissing result "Referer" referer
+        result
+    | _ -> headers
+
 let private traceFetchRequestSummary (url: string) (httpMethod: string) (headers: (string * string) list) (body: RequestBody option) =
     if Environment.GetEnvironmentVariable("JS_TRACE_FETCH_REQUEST_SUMMARY") = "1"
        && not (isNull url)
@@ -914,7 +962,8 @@ let private fetchByteSegmentsWithAbstractMessageCore (baseUrl: string option) (m
                 | None -> invalidArg "message" "Invalid abstract HTTP request body buffer"
         try
             let url = resolveAbstractRequestUrl baseUrl request.Url
-            fetchByteSegmentsWithRequestBody url request.Method request.Headers body
+            let headers = augmentBrowserFetchHeaders baseUrl url request.Method request.Headers
+            fetchByteSegmentsWithRequestBody url request.Method headers body
         finally
             if releaseChainId > 0 then
                 Browser.SharedMemory.releaseImmutableBufferChain releaseChainId |> ignore
