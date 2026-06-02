@@ -7157,7 +7157,7 @@ let private testFetchRequestBodyChainSurface () =
         try {
         var bodyStep = 'start';
         var body = 'payload-' + String.fromCharCode(0x03c0) + '-' + String.fromCharCode(0xd83d, 0xde00);
-        var left = 2;
+        var left = 3;
         var allOk = true;
         var details = [];
         function finish(label, ok, detail) {
@@ -7191,6 +7191,14 @@ let private testFetchRequestBodyChainSurface () =
           var passed = text.indexOf('POST|65,127,128|') === 0 && text.indexOf('application/octet-stream') >= 0;
           finish('bytes', passed, 'text=' + text);
         }, fail('bytes'));
+        bodyStep = 'before-bytes-no-type';
+        fetch('__ECHO_BYTES_URL__', { method: 'POST', body: bytes.subarray(2, 5) }).then(function(resp) {
+          bodyStep = 'bytes-no-type-response';
+          return resp.text();
+        }).then(function(text) {
+          var passed = text === 'POST|127,128,255|';
+          finish('bytes-no-type', passed, 'text=' + text);
+        }, fail('bytes-no-type'));
         } catch (e) {
           __browserTestReport(1105, false, 'step=' + bodyStep + ' error=' + (e && e.name) + ':' + (e && e.message));
         }

@@ -783,21 +783,63 @@ let private requestContentType (headers: (string * string) list) =
     headers
     |> List.tryFind (fun (k, _) -> k.Equals("Content-Type", StringComparison.OrdinalIgnoreCase))
     |> Option.map snd
-    |> Option.defaultValue "text/plain"
+
+let private requestBodyLength (body: RequestBody option) =
+    match body with
+    | Some (TextRequestBody text) -> Encoding.UTF8.GetByteCount text
+    | Some (SegmentedRequestBody segments) -> segments |> List.sumBy (fun segment -> segment.Count)
+    | None -> 0
+
+let private requestBodyKind (body: RequestBody option) =
+    match body with
+    | Some (TextRequestBody _) -> "text"
+    | Some (SegmentedRequestBody _) -> "bytes"
+    | None -> "none"
+
+let private traceFetchRequestSummary (url: string) (httpMethod: string) (headers: (string * string) list) (body: RequestBody option) =
+    if Environment.GetEnvironmentVariable("JS_TRACE_FETCH_REQUEST_SUMMARY") = "1"
+       && not (isNull url)
+       && url.IndexOf("googlevideo.com", StringComparison.OrdinalIgnoreCase) >= 0 then
+        let headerValue name =
+            headers
+            |> List.tryFind (fun (k, _) -> k.Equals(name, StringComparison.OrdinalIgnoreCase))
+            |> Option.map snd
+            |> Option.defaultValue ""
+        let headerNames =
+            headers
+            |> List.map fst
+            |> String.concat ","
+        let clean (value: string) =
+            if isNull value then ""
+            else
+                let text = value.Replace("\r", "\\r").Replace("\n", "\\n")
+                if text.Length > 240 then text.Substring(0, 240) + "..." else text
+        eprintfn
+            "[fetch-request] method=%s bodyKind=%s bodyBytes=%d headers=%d names=%s contentType=%s accept=%s url=%s"
+            (clean httpMethod)
+            (requestBodyKind body)
+            (requestBodyLength body)
+            headers.Length
+            (clean headerNames)
+            (clean (headerValue "Content-Type"))
+            (clean (headerValue "Accept"))
+            (clean url)
 
 let private attachRequestBody (request: HttpRequestMessage) (headers: (string * string) list) (body: RequestBody option) : unit =
     match body with
     | Some (TextRequestBody text) ->
-        request.Content <- new StringContent(text, Encoding.UTF8, requestContentType headers)
+        request.Content <- new StringContent(text, Encoding.UTF8, requestContentType headers |> Option.defaultValue "text/plain")
     | Some (SegmentedRequestBody segments) ->
         let content = new SegmentedByteArrayContent(segments)
-        let mediaType = requestContentType headers
-        if not (String.IsNullOrWhiteSpace mediaType) then
+        match requestContentType headers with
+        | Some mediaType when not (String.IsNullOrWhiteSpace mediaType) ->
             content.Headers.TryAddWithoutValidation("Content-Type", mediaType) |> ignore
+        | _ -> ()
         request.Content <- content
     | None -> ()
 
 let private createRequestWithBody (url: string) (httpMethod: string) (headers: (string * string) list) (body: RequestBody option) =
+    traceFetchRequestSummary url httpMethod headers body
     let request = new HttpRequestMessage(new HttpMethod(httpMethod), url)
     addCookieHeader request url
     for (k, v) in headers do
