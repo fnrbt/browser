@@ -3156,6 +3156,7 @@ let private testMediaSourceYoutubeCapabilityMatrixOnly () =
             expectText('can-hls', v.canPlayType('application/x-mpegURL'), 'maybe');
             expectText('can-empty', v.canPlayType(''), '');
             expectText('can-bogus', v.canPlayType('video/mp4; codecs="bogus"'), '');
+            expectText('can-av1', v.canPlayType('video/mp4; codecs="av01.0.08M.08"'), '');
             expectText('can-vp9-bad-profile', v.canPlayType('video/webm; codecs="vp09.02.51.10.01.09.99.99.00"'), '');
             step = 'mse matrix';
             expectBool('mse-avc', MediaSource.isTypeSupported('video/mp4; codecs="avc1.42001E"'), true);
@@ -3168,8 +3169,8 @@ let private testMediaSourceYoutubeCapabilityMatrixOnly () =
             expectBool('mse-vp9-params-valid', MediaSource.isTypeSupported('video/webm; codecs="vp9"; width=3840; height=2160; bitrate=2000000'), true);
             expectBool('mse-vp9-bitrate-invalid', MediaSource.isTypeSupported('video/webm; codecs="vp9"; width=3840; height=2160; bitrate=20000000'), false);
             expectBool('mse-vp9-width-invalid', MediaSource.isTypeSupported('video/webm; codecs="vp9"; width=16384; height=2160; bitrate=2000000'), false);
-            expectBool('mse-av1-valid', MediaSource.isTypeSupported('video/mp4; codecs="av01.0.08M.08"'), true);
-            expectBool('mse-youtube-av1', MediaSource.isTypeSupported('video/mp4; codecs="av01.0.05M.08"'), true);
+            expectBool('mse-av1-valid', MediaSource.isTypeSupported('video/mp4; codecs="av01.0.08M.08"'), false);
+            expectBool('mse-youtube-av1', MediaSource.isTypeSupported('video/mp4; codecs="av01.0.05M.08"'), false);
             expectBool('mse-av1-invalid', MediaSource.isTypeSupported('video/mp4; codecs="av01.0.99M.99"'), false);
             expectBool('mse-hls', MediaSource.isTypeSupported('application/x-mpegURL'), false);
             step = 'media element surface';
@@ -3248,7 +3249,7 @@ let private testMediaCapabilitiesTimerMicrotaskOnly () =
               navigator.mediaCapabilities.decodingInfo({
                 type: 'media-source',
                 video: {
-                  contentType: 'video/mp4; codecs="av01.0.12M.08"',
+                  contentType: 'video/mp4; codecs="avc1.640028"',
                   width: 3840,
                   height: 2160,
                   bitrate: 8000000,
