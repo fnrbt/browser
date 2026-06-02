@@ -2985,6 +2985,16 @@ let runAll () =
         None
         (Some 64L)
 
+    testStrictBaselineV4PerfMax "strict v4 computed write IC caches dynamic-map fields"
+        "(function(){var o={base:1}; var k='dyn'+'Key'; o[k]=0; function write(v){o[k]=v;} for(var i=0;i<50000;i=i+1){write(i);} return o.dynKey+':'+Object.keys(o).sort().join(',');})()"
+        "49999:base,dynKey"
+        None
+        (Some 64L)
+
+    testStrictBaselineV4 "strict v4 computed write IC checks runtime key"
+        "(function(){var o={}; var a='a', b='b'; function write(k,v){o[k]=v;} write(a,1); write(b,2); write(a,3); return o.a+':'+o.b+':'+Object.keys(o).sort().join(',');})()"
+        "3:2:a,b"
+
     testStrictBaselineV4PerfMax "strict v4 named read IC slots are site-local"
         "(function(){var a={x:1,a:1}; var b={y:1,x:2}; function ra(){return a.x;} function rb(){return b.x;} var s=0; for(var i=0;i<200;i=i+1){s=s+ra()+rb();} return s;})()"
         "600"
