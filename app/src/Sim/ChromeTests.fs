@@ -7138,26 +7138,63 @@ let private testFetchRequestBodyChainSurface () =
             ctx.Response.ContentLength64 <- int64 bytes.Length
             ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
             ctx.Response.Close())
+        server.AddHandler("/echo-bytes", fun ctx ->
+            use ms = new System.IO.MemoryStream()
+            ctx.Request.InputStream.CopyTo(ms)
+            let payload = ms.ToArray()
+            let contentType = if isNull ctx.Request.ContentType then "" else ctx.Request.ContentType
+            let byteText = payload |> Array.map string |> String.concat ","
+            let responseText = ctx.Request.HttpMethod + "|" + byteText + "|" + contentType
+            let bytes = System.Text.Encoding.UTF8.GetBytes(responseText)
+            ctx.Response.ContentType <- "text/plain; charset=utf-8"
+            ctx.Response.ContentLength64 <- int64 bytes.Length
+            ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
+            ctx.Response.Close())
         server.Start()
         let echoUrl = server.BaseUrl + "/echo"
+        let echoBytesUrl = server.BaseUrl + "/echo-bytes"
         let html = ("""<html><body><script>
         try {
         var bodyStep = 'start';
         var body = 'payload-' + String.fromCharCode(0x03c0) + '-' + String.fromCharCode(0xd83d, 0xde00);
+        var left = 2;
+        var allOk = true;
+        var details = [];
+        function finish(label, ok, detail) {
+          allOk = allOk && ok;
+          details.push(label + ':' + ok + ':' + detail);
+          left = left - 1;
+          if (left === 0) {
+            details.sort();
+            __browserTestReport(1105, allOk, 'step=' + bodyStep + ' details=' + details.join('|'));
+          }
+        }
+        function fail(label) {
+          return function(err) {
+            finish(label, false, 'error=' + err);
+          };
+        }
         bodyStep = 'before-fetch';
         fetch('__ECHO_URL__', { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: body }).then(function(resp) {
-          bodyStep = 'response';
+          bodyStep = 'string-response';
           return resp.text();
         }).then(function(text) {
           var passed = text.indexOf('POST|' + body + '|') === 0 && text.indexOf('text/plain') >= 0;
-          __browserTestReport(1105, passed, 'step=' + bodyStep + ' text=' + text);
-        }, function(err) {
-          __browserTestReport(1105, false, 'step=' + bodyStep + ' error=' + err);
-        });
+          finish('string', passed, 'text=' + text);
+        }, fail('string'));
+        bodyStep = 'before-bytes';
+        var bytes = new Uint8Array([0, 65, 127, 128, 255]);
+        fetch('__ECHO_BYTES_URL__', { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: bytes.subarray(1, 4) }).then(function(resp) {
+          bodyStep = 'bytes-response';
+          return resp.text();
+        }).then(function(text) {
+          var passed = text.indexOf('POST|65,127,128|') === 0 && text.indexOf('application/octet-stream') >= 0;
+          finish('bytes', passed, 'text=' + text);
+        }, fail('bytes'));
         } catch (e) {
           __browserTestReport(1105, false, 'step=' + bodyStep + ' error=' + (e && e.name) + ':' + (e && e.message));
         }
-        </script></body></html>""").Replace("__ECHO_URL__", echoUrl)
+        </script></body></html>""").Replace("__ECHO_URL__", echoUrl).Replace("__ECHO_BYTES_URL__", echoBytesUrl)
         let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/fetch-post" html
         let tab = TestHelpers.getActiveTab state
         waitForTestReport tab 1105 200
@@ -9316,6 +9353,7 @@ let runCallbackSurfaceOnly (name: string) =
         | "readable-stream" -> testReadableStreamResponseBodySurfaceOnly()
         | "abort-controller" -> testAbortControllerSurfaceOnly()
         | "fetch-relative-urls" -> testFetchRelativeUrlResolutionSurfaceOnly()
+        | "fetch-request-body" -> testFetchRequestBodyChainSurface()
         | "fetch-lazy-body" -> testFetchLazyBodySurfaceOnly()
         | "fetch-await-player" -> testFetchAwaitPlayerBodySurfaceOnly()
         | "fetch-host-chain-decode" -> testFetchHostChainDecodeSurfaceOnly()
