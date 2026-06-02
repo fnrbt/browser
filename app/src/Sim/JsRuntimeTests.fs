@@ -547,6 +547,59 @@ let private testFunctionComputedStaticsUseMapShapeBudget () =
         results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
         printfn "ERROR: %s" ex.Message
 
+let private testDynMapDefinePropertyDescriptorShapeBudget () =
+    let name = "dyn-map defineProperty descriptors do not churn shapes"
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    try
+        ignore (Js.Program.runPageScriptToString "0")
+        let code = """
+            var o = {};
+            o['seed' + 0] = 1;
+            for (var i = 0; i < 20; i++) {
+                Object.defineProperty(o, 'p' + i, {
+                    value: i,
+                    enumerable: false,
+                    writable: true,
+                    configurable: true
+                });
+            }
+            var d = Object.getOwnPropertyDescriptor(o, 'p19');
+            var names = Object.getOwnPropertyNames(o);
+            var entries = Object.entries(o).map(function(e) { return e[0] + '=' + e[1]; }).sort();
+            var copy = Object.assign({}, o);
+            globalThis.__dynMapDefinePropertyResult = [
+                Object.keys(o).join(','),
+                String(names.length),
+                String(names.indexOf('p19') >= 0),
+                String(d.value),
+                String(d.enumerable),
+                String(d.writable),
+                String(d.configurable),
+                Object.values(o).join(','),
+                entries.join(','),
+                String(copy.p19),
+                String(copy.seed0)
+            ].join(':');
+        """
+        let timing = Js.Program.runPageScriptForEffectsTimed code
+        let resultStr = Js.Program.globalPropertyToString "__dynMapDefinePropertyResult"
+        let shapeExecDelta = timing.ShapeAfterExec - timing.ShapeAfterCompile
+        if resultStr = "seed0:21:true:19:false:true:true:1:seed0=1:undefined:1" && shapeExecDelta <= 64L then
+            results <- results @ [{ Name = name; Passed = true; Message = "" }]
+            printfn "PASS"
+        else
+            let msg =
+                sprintf
+                    "expected descriptors/enumeration result and exec shapes<=64; got result=%s shapes=%d"
+                    resultStr
+                    shapeExecDelta
+            results <- results @ [{ Name = name; Passed = false; Message = msg }]
+            printfn "FAIL: %s" msg
+    with ex ->
+        results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+        printfn "ERROR: %s" ex.Message
+
 let private testHighOffsetAfterMinorGc () =
     let name = "high-offset heap refs work after minor GC"
     printf "  %-50s " name
@@ -3185,6 +3238,7 @@ let runAll () =
 
     testRuntimeShapeTransitionCacheReuse()
     testNamedParentFanoutAddsUseMap()
+    testDynMapDefinePropertyDescriptorShapeBudget()
 
     printfn ""
     printfn "--- Baseline function escape analysis ---"
