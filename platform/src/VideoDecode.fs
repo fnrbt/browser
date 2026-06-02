@@ -193,6 +193,7 @@ type VideoSession = {
     mutable PlayStartPtsUs: int64
     mutable Eof: bool
     mutable HasFirstFrame: bool        // true after first frame decoded
+    mutable FirstDecodeQueued: bool    // true while an async first-frame decode is pending
     mutable NextSlot: int              // round-robin slot index
     mutable LastDecodeWaitBytes: int64 // stream offset that last returned WAIT
     mutable DataBuf: DataBuffer option // for streaming sessions
@@ -459,6 +460,22 @@ let private tickSession (s: VideoSession) =
                 s.State <- ErrorState
                 debugErrors <- debugErrors + 1
 
+let private queueFirstDecodeIfReady (s: VideoSession) =
+    if initialized
+       && s.State = Playing
+       && s.Width > 0
+       && not s.HasFirstFrame
+       && not s.Eof
+       && not s.FirstDecodeQueued then
+        s.FirstDecodeQueued <- true
+        System.Threading.Tasks.Task.Run(fun () ->
+            try
+                tickSession s
+                if s.HasFirstFrame then onReady()
+            finally
+                s.FirstDecodeQueued <- false
+        ) |> ignore
+
 // ============================================================================
 // Public API
 // ============================================================================
@@ -473,6 +490,7 @@ let private openVideoFileInternal (s: VideoSession) =
             s.DurationUs <- resp.PtsUs
             if s.State = Loading then s.State <- Paused
             onReady()
+            queueFirstDecodeIfReady s
         else
             s.State <- ErrorState
     with ex ->
@@ -497,6 +515,7 @@ let private openVideoStreamInternal (s: VideoSession) (dataBuf: DataBuffer) =
             traceDecode (sprintf "metadata node=%d size=%dx%d duration=%d metadata=%d" s.NodeId s.Width s.Height s.DurationUs debugStreamMetadata)
             if s.State = Loading then s.State <- Paused
             onReady()
+            queueFirstDecodeIfReady s
             true
         elif resp.Resp = VID_RESP_WAIT then
             traceDecode (sprintf "open-stream-wait node=%d bytes=%d" s.NodeId dataBuf.WriteOffset)
@@ -571,7 +590,7 @@ let openVideo (sessionId: int) (nodeId: int) (filePath: string) =
     let s = {
         State = Loading; Width = 0; Height = 0; DurationUs = 0L
         CurrentPtsUs = 0L; PlayStartWallUs = 0L; PlayStartPtsUs = 0L
-        Eof = false; HasFirstFrame = false; NextSlot = 0; LastDecodeWaitBytes = -1L; DataBuf = None
+        Eof = false; HasFirstFrame = false; FirstDecodeQueued = false; NextSlot = 0; LastDecodeWaitBytes = -1L; DataBuf = None
         NodeId = nodeId; FilePath = filePath
     }
     sessions.[sessionId] <- s
@@ -583,7 +602,7 @@ let openVideoStream (sessionId: int) (nodeId: int) (dataBuf: DataBuffer) =
     let s = {
         State = Loading; Width = 0; Height = 0; DurationUs = 0L
         CurrentPtsUs = 0L; PlayStartWallUs = 0L; PlayStartPtsUs = 0L
-        Eof = false; HasFirstFrame = false; NextSlot = 0; LastDecodeWaitBytes = -1L; DataBuf = Some dataBuf
+        Eof = false; HasFirstFrame = false; FirstDecodeQueued = false; NextSlot = 0; LastDecodeWaitBytes = -1L; DataBuf = Some dataBuf
         NodeId = nodeId; FilePath = StreamPlaceholder
     }
     sessions.[sessionId] <- s
@@ -596,7 +615,7 @@ let openVideoDeferred (sessionId: int) (nodeId: int) (dataBuf: DataBuffer) =
     let s = {
         State = Loading; Width = 0; Height = 0; DurationUs = 0L
         CurrentPtsUs = 0L; PlayStartWallUs = 0L; PlayStartPtsUs = 0L
-        Eof = false; HasFirstFrame = false; NextSlot = 0; LastDecodeWaitBytes = -1L; DataBuf = Some dataBuf
+        Eof = false; HasFirstFrame = false; FirstDecodeQueued = false; NextSlot = 0; LastDecodeWaitBytes = -1L; DataBuf = Some dataBuf
         NodeId = nodeId; FilePath = StreamPlaceholder
     }
     sessions.[sessionId] <- s
@@ -636,13 +655,15 @@ let triggerDeferredOpen (sessionId: int) =
         | None -> ()
     | _ -> ()
 
-/// Start playback. Render callback drives frame decode via tick().
+/// Start playback. The first frame is kicked immediately when metadata is ready;
+/// later pacing is driven by render ticks.
 let play (sessionId: int) =
     match sessions.TryGetValue(sessionId) with
     | true, s ->
         s.PlayStartWallUs <- wallClockUs()
         s.PlayStartPtsUs <- s.CurrentPtsUs
         s.State <- Playing
+        queueFirstDecodeIfReady s
     | _ -> ()
 
 /// Pause playback.
@@ -823,7 +844,7 @@ let openVideoWebRtc (sessionId: int) (nodeId: int) =
     let s = {
         State = Loading; Width = 0; Height = 0; DurationUs = 0L
         CurrentPtsUs = 0L; PlayStartWallUs = 0L; PlayStartPtsUs = 0L
-        Eof = false; HasFirstFrame = false; NextSlot = 0; LastDecodeWaitBytes = -1L
+        Eof = false; HasFirstFrame = false; FirstDecodeQueued = false; NextSlot = 0; LastDecodeWaitBytes = -1L
         DataBuf = Some dataBuf; NodeId = nodeId; FilePath = StreamPlaceholder
     }
     sessions.[sessionId] <- s
