@@ -15,6 +15,12 @@ open App.BrowserDomBridge
 
 let private asyncDebugEnabled = Environment.GetEnvironmentVariable("JS_ASYNC_DEBUG") = "1"
 let private browseDomSummaryDebugEnabled = Environment.GetEnvironmentVariable("BROWSER_DEBUG_DOM_SUMMARY") = "1"
+let mutable private dirtySourceTraceCount = 0
+
+let private traceDirtySource (message: string) =
+    if Environment.GetEnvironmentVariable("BROWSER_TRACE_DIRTY_SOURCE") = "1" && dirtySourceTraceCount < 120 then
+        dirtySourceTraceCount <- dirtySourceTraceCount + 1
+        eprintfn "[dirty-source] %s" message
 
 // =============================================================================
 // Display server detection
@@ -1302,6 +1308,35 @@ let private markBridgeMutation (state: BrowserState) =
     tab.ContentDirty <- true
     if not prevStyles.IsEmpty then
         tab.PendingTransitionSnapshot <- Some prevStyles
+
+let private hasDirtyDom (tab: TabState) =
+    match tab.DomRoot with
+    | Some root -> root.dirty || root.subtreeDirty
+    | None -> false
+
+let private markDirtyFromDomFlags (tab: TabState) =
+    if hasDirtyDom tab then
+        tab.ContentDirty <- true
+
+let private consumeBridgeMutationDirty (tab: TabState) =
+    let changed = BrowserDomBridge.consumeDomMutationDirty()
+    if changed then
+        traceDirtySource (sprintf "consumeDomMutationDirty changed=true domDirty=%b" (hasDirtyDom tab))
+        markDirtyFromDomFlags tab
+    changed
+
+let private processBridgeMessages (tab: TabState) =
+    let mutable processed = false
+    match tab.PageJsBridge with
+    | Some bridge ->
+        try
+            processed <- Browser.NativeBridge.processMessages bridge.Region bridge.Handles > 0
+        with _ -> ()
+    | None -> ()
+    if processed then
+        traceDirtySource (sprintf "processBridgeMessages processed=true domDirty=%b" (hasDirtyDom tab))
+        markDirtyFromDomFlags tab
+    processed
 
 let private dispatchClickToJs (state: BrowserState) (targetNode: Browser.MutableDom.DomNode) (x: float) (y: float) : bool option =
     let tab = getActiveTab state
@@ -2936,15 +2971,8 @@ let run (argv: string array) =
                     asyncChanged <- true
                 BrowserDomBridge.runTick()
                 let tab = getActiveTab state
-                if BrowserDomBridge.consumeDomMutationDirty() then
-                    tab.ContentDirty <- true
-                match tab.PageJsBridge with
-                | Some bridge ->
-                    try
-                        if Browser.NativeBridge.processMessages bridge.Region bridge.Handles > 0 then
-                            tab.ContentDirty <- true
-                    with _ -> ()
-                | None -> ()
+                consumeBridgeMutationDirty tab |> ignore
+                processBridgeMessages tab |> ignore
                 syncDevTools state
                 if Platform.VideoDecode.hasPlayingSession() then
                     markContentRepaintDirty tab
@@ -3002,22 +3030,10 @@ let run (argv: string array) =
                 let pumpBrowseWaitOnce () =
                     let tab = getActiveTab state
                     let asyncChanged = BrowserDomBridge.sweepAsyncToRing()
-                    if asyncChanged then
-                        tab.ContentDirty <- true
                     BrowserDomBridge.runTickWithBudget waitEventLoopBudgetMs
                     BrowserDomBridge.flushAndCollectConsole() |> ignore
-                    let domMutated = BrowserDomBridge.consumeDomMutationDirty()
-                    if domMutated then
-                        tab.ContentDirty <- true
-                    let mutable bridgeProcessed = false
-                    match tab.PageJsBridge with
-                    | Some bridge ->
-                        try
-                            if Browser.NativeBridge.processMessages bridge.Region bridge.Handles > 0 then
-                                bridgeProcessed <- true
-                                tab.ContentDirty <- true
-                        with _ -> ()
-                    | None -> ()
+                    let domMutated = consumeBridgeMutationDirty tab
+                    let bridgeProcessed = processBridgeMessages tab
                     asyncChanged || domMutated || bridgeProcessed
                 let sw = System.Diagnostics.Stopwatch.StartNew()
                 while sw.ElapsedMilliseconds < int64 waitMs do
@@ -3416,15 +3432,8 @@ let run (argv: string array) =
                 BrowserDomBridge.runTick()
                 BrowserDomBridge.flushAndCollectConsole() |> ignore
                 let tab = getActiveTab state
-                if BrowserDomBridge.consumeDomMutationDirty() then
-                    tab.ContentDirty <- true
-                match tab.PageJsBridge with
-                | Some bridge ->
-                    try
-                        if Browser.NativeBridge.processMessages bridge.Region bridge.Handles > 0 then
-                            tab.ContentDirty <- true
-                    with _ -> ()
-                | None -> ()
+                consumeBridgeMutationDirty tab |> ignore
+                processBridgeMessages tab |> ignore
                 syncDevTools state
             // Tick CSS animations/transitions
             let animNow = animClock.Elapsed.TotalMilliseconds
