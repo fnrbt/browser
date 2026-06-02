@@ -3074,6 +3074,49 @@ let private testMediaCapabilitiesTimerMicrotaskOnly () =
         waitForTestReport tab 1270 80
     )
 
+let private testMediaElementPrototypeSplitOnly () =
+    test "Media element prototypes do not leak onto generic elements" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><div id="d"></div><video id="v"></video><script>
+        (function() {
+          try {
+            var div = document.getElementById('d');
+            var video = document.getElementById('v');
+            var audio = document.createElement('audio');
+            var constructed = new Audio();
+            var value = [
+              String(div instanceof HTMLElement),
+              String(div instanceof HTMLMediaElement),
+              typeof div.play,
+              typeof div.canPlayType,
+              String(Object.prototype.hasOwnProperty.call(div, 'readyState')),
+              String(video instanceof HTMLVideoElement),
+              String(video instanceof HTMLMediaElement),
+              String(video instanceof HTMLElement),
+              typeof video.play,
+              typeof video.canPlayType,
+              typeof video.getVideoPlaybackQuality,
+              String(audio instanceof HTMLAudioElement),
+              String(audio instanceof HTMLMediaElement),
+              String(audio instanceof HTMLVideoElement),
+              typeof audio.play,
+              typeof audio.getVideoPlaybackQuality,
+              String(constructed instanceof HTMLAudioElement),
+              String(constructed instanceof Audio),
+              typeof constructed.canPlayType
+            ].join('|');
+            var expected = 'true|false|undefined|undefined|false|true|true|true|function|function|function|true|true|false|function|undefined|true|true|function';
+            __browserTestReport(1272, value === expected, 'expected ' + expected + ', got ' + value);
+          } catch (e) {
+            __browserTestReport(1272, false, 'error=' + (e && e.name) + ':' + (e && e.message));
+          }
+        })();
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/media-prototype-split" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1272 40
+    )
+
 let private testMediaSourceSourceBufferOnly () =
     test "MediaSource SourceBuffer event surface works" (fun () ->
         resetBrowserTestReports()
@@ -9024,6 +9067,7 @@ let runCallbackSurfaceOnly (name: string) =
         | "media-autoplay-bridge" -> testMediaElementAutoplayBridgeSurfaceOnly()
         | "mse-sourcebuffer" -> testMediaSourceSourceBufferOnly()
         | "mse-youtube-capabilities" -> testMediaSourceYoutubeCapabilityMatrixOnly()
+        | "media-prototype-split" -> testMediaElementPrototypeSplitOnly()
         | "mse-control-surface" -> testMediaSourceControlSurfaceOnly()
         | "mse-blob-video" -> testMediaSourceBlobVideoAttachOnly()
         | "dom-exception" -> testDomExceptionSurfaceOnly()
