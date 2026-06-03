@@ -1,0 +1,137 @@
+Situation report - YouTube playback / latency goal
+
+Current objective:
+- Get the real YouTube watch page to decoded video frames visible and reduce snapshot-load/page-load-to-first-frame latency.
+- Keep the correctness loop fast enough to evaluate in live/headful flows.
+- Fix generic browser/runtime behavior, not YouTube-specific shortcuts.
+- Commit each contained fix after verification.
+
+Good stop point:
+- Stop at commit `ab6915e Inline strict immediate comparisons in B4`.
+- There is no in-progress source edit from the latest work.
+- Real YouTube video frames are still decoded and visible in the latest run.
+- The next likely lever is bigger than a small checkpoint fix, so this is a clean boundary.
+
+Committed since the last handoff:
+- `bd65a89 Fast path safe rest argument reads`
+  - Safe `arguments`/rest aliases can read `a.length` and constant indexes directly from the frame.
+  - Verified with build, rest smokes, and a YouTube warm run.
+- `f9de42a Skip safe rest argument materialization`
+  - Skips rest-array materialization when the alias is only used by safe direct frame reads.
+  - Keeps materialization when child functions reference the alias.
+  - Verified with build, expanded rest smoke, and a YouTube warm run.
+- `a22e46c Elide empty args arrays for B4 calls`
+  - Zero-argument B4 calls now synthesize `undefined` for the args array and reuse the existing apply path.
+  - Avoids allocating/copying empty args arrays for normal calls.
+  - Constructor calls were left unchanged.
+  - Verified with build, zero-arg smoke, and a YouTube warm run.
+- `ab6915e Inline strict immediate comparisons in B4`
+  - B4 now recognizes `x === undefined/null/true/false`, reversed operands, `!==`, and `void literal` undefined checks.
+  - Emits an inline tagged-value compare against the existing stack-cache top instead of calling the generic strict equality word.
+  - Verified with build, targeted strict-immediate smoke, object/function/string safety smoke, and a YouTube timing run.
+
+Latest post-fix YouTube perf run:
+- Artifacts:
+  - `.tmp/yt-post-callfix-perf.data`
+  - `.tmp/yt-post-callfix-perf.script`
+  - `.tmp/yt-post-callfix-perf.stderr`
+  - `.tmp/yt-post-callfix-perf.stdout`
+  - `.tmp/yt-post-callfix-perf/browse-initial.png`
+  - perf map `/tmp/perf-629134.map`
+- Timing:
+  - script #36 `compile=4014ms exec=36109ms total=40123ms`
+  - summary `compile=9778ms exec=42418ms scriptTotal=52218ms totalApply=56394ms`
+  - `navigate.done=58353ms`
+  - `renderFrame.renderSingle=5326ms`
+  - `browse.renderFrameInitial=63811ms`
+- Screenshot confirms a decoded Rick Astley video frame.
+
+Current perf picture:
+- Mapped runtime leaf hotspots remain broad:
+  - `B_strictEqual`
+  - `B_js_add_slow`
+  - `B_arr_get_index`
+  - `B_to_string`
+  - `B_has_own_property_lookup`
+  - dynamic/named property helpers
+- All-frame samples are still dominated by `JS_b4_ft1032`, `JS_b4_ft1034`, and `B_fn_apply`.
+- Some large `memfd:doublemapper` and `/memfd:jit` buckets are .NET/coreclr-side unresolved regions, not B4 perf-map symbols.
+- Shape churn is much lower than the pathological earlier state, but still non-trivial:
+  - `shapeDelta=18546`
+  - `shapesExec=17436`
+  - `lazyShapes=2122`
+  - `transitions=9425`
+
+Next hypothesis:
+- The next large JS-runtime lever is likely a direct B4-to-B4 fixed-arity call path that bypasses `B_fn_apply` and args-array plumbing for ordinary calls.
+- That is a larger codegen/rooting change, not a quick stop-point edit.
+- If staying smaller, profile-guided helper work would target the current broad leaf set, but previous branchy micro-fast-paths have regressed full YouTube timing, so measure before editing.
+
+Current worktree caution:
+- Known unrelated tracked dirty files remain:
+  - `app/src/BrowserDomBridge.fs`
+  - `engine/HttpFetch.fs`
+  - `js/Compile/Compile.fs`
+  - `perf.data`
+- Do not stage `.tmp/*`, `sit.txt`, `status`, or other scratch/untracked files unless explicitly requested.
+
+Update at stop:
+- Tried a direct zero-arg B4 call path in `js/Compile/BaselineV4.fs`.
+- Targeted smokes passed, including a GC/rooting smoke, but YouTube regressed badly:
+  - unconditional guard/root version timed out during the large player script;
+  - precheck-before-root version still hit `[baseline-timeout] label=page-script/effects len=2480022 timeout=5000ms`.
+- Reverted the experiment fully; `git diff -- js/Compile/BaselineV4.fs` is empty.
+- No commit was made for the failed experiment.
+- Conclusion: do not retry a generic zero-arg guard in the shared call word. If direct calls are still pursued, use a real callsite IC or a much narrower compile-time path so misses do not tax every zero-arg call.
+
+Update at new stop:
+- Committed `ab6915e Inline strict immediate comparisons in B4`.
+- Verification:
+  - `dotnet build app/App.fsproj` succeeded.
+  - `.tmp/strict-immediate-compare-smoke.js` returned `true,true,true,true,true,true,31,32,true,true,3`.
+  - `/tmp/strict-immediate-safety.js` returned `false,true,false,true,false,true,false,true,false,true,false,true,true,true`.
+  - Full `--jsruntime-test` is still red in pre-existing areas seen in older logs: spread receiver, dyn-map descriptor/prototype accessor GC, and a counter expectation.
+- YouTube timing artifacts:
+  - `.tmp/browser-youtube-strict-immediate-current.stderr`
+  - `.tmp/browser-youtube-strict-immediate-current.stdout`
+  - `.tmp/yt-strict-immediate-current/browse-initial.png`
+- YouTube timing vs prior post-callfix checkpoint:
+  - script #36 total `38702ms` vs `40123ms`; exec `34995ms` vs `36109ms`.
+  - summary scriptTotal `50349ms` vs `52218ms`; totalApply `55569ms` vs `56394ms`.
+  - navigate.done `57798ms` vs `58353ms`.
+  - renderFrameInitial was noisier/worse, `65952ms` vs `63811ms`, driven by renderFrame.renderSingle `8016ms` vs `5326ms`.
+- Worktree source state:
+  - No uncommitted `js/Compile/BaselineV4.fs` diff remains.
+  - Unrelated tracked dirty files still remain: `app/src/BrowserDomBridge.fs`, `engine/HttpFetch.fs`, `js/Compile/Compile.fs`, `perf.data`.
+
+Update at handoff commit - 2026-06-03:
+- User interrupted the next direct-call investigation and asked to write a handoff and commit.
+- I had only added three scaffold lines for a possible direct function-call word:
+  - `JS_BASELINE_V4_DIRECT_FUNCTION_CALL` flag,
+  - `wordDirectKnownNoThisB4CallAddr`,
+  - reset of that word cache.
+- That scaffold was incomplete and unverified, so I removed it before this checkpoint.
+- `git diff -- js/Compile/BaselineV4.fs` is empty again.
+- No new latency fix was committed after `ab6915e`; this commit is just the handoff artifact.
+
+Recommended next restart:
+- Stay on the YouTube watch-page latency goal.
+- Do not retry the broad shared zero-arg call guard; it already regressed/timed out.
+- If pursuing calls, implement a narrow direct path first:
+  - plain `ECall(EFunction fn, None, args, Plain, false)` only;
+  - still allocate the closure object so `name`, self-binding, env capture, and GC behavior remain normal;
+  - call the known FuncTable slot directly using B4's existing JS call-frame convention;
+  - root the B4 eval stack before entering the callee and refresh `R12` from context after return;
+  - verify with a GC/rooting smoke before YouTube.
+- Keep misses out of the shared call word. Any IC-style call path should be per-site and cheap on miss.
+- Alternative smaller lever: profile current runtime helper loops (`B_arr_get_index`, `B_to_string`, `B_js_add_slow`, named/dynamic property helpers) before editing, because previous branchy add/string helper experiments regressed full YouTube timing.
+
+Current checkpoint state:
+- Last code fix commit remains `ab6915e Inline strict immediate comparisons in B4`.
+- Handoff commit should include only `sit.txt`.
+- Known unrelated tracked dirty files remain outside this handoff:
+  - `app/src/BrowserDomBridge.fs`
+  - `engine/HttpFetch.fs`
+  - `js/Compile/Compile.fs`
+  - `perf.data`
+- Do not stage `.tmp/*`, `status`, or other scratch files for this checkpoint.
