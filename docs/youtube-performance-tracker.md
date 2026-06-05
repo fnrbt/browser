@@ -39,6 +39,9 @@ Correctness proof needed:
 Last committed source fix:
 - DOM event-listener exception isolation.
 
+Latest verified source fix:
+- Batch QuoteLang runtime-extension snapshot saves after compiling missing browser thunks.
+
 Current uncommitted source experiments:
 - Opt-in `--wait-video-frame` browse flag plumbing.
 - MediaSource instance tracing/debug hooks. Debug only; do not commit as a fix.
@@ -137,6 +140,36 @@ Rejected shortcut:
 - Do not special-case YouTube URLs or player code.
 
 ## Investigated, Kept As Fixes
+
+### F4. Batch browser QuoteLang runtime-extension snapshot saves
+
+Status: verified locally.
+
+Files:
+- `app/src/BrowserDomBridge.fs`
+
+Hypothesis:
+- Stale snapshots and source-change runs were paying a large setup penalty because each newly compiled browser QuoteLang thunk saved the full runtime-extension snapshot immediately.
+- The snapshot is roughly 383 MB, so repeated synchronous writes are a high-leverage iteration-loop and first-run-after-change problem.
+
+Change:
+- In `prepareAllBrowserQuoteLangRuntimeThunks`, record whether any thunk compiled during the loop.
+- Recapture and save the runtime extension once after the loop instead of once per thunk plus once after the loop.
+
+Validation:
+- `dotnet build app/App.fsproj` passed.
+- A stale-snapshot run after the source change compiled missing thunks and emitted only one `[snapshot] wrote QuoteLang runtime extension (13 thunks, 383042028 bytes)` line.
+- A true warm run loaded the refreshed snapshot with no extension writes:
+  - `/usr/bin/time`: `elapsed=77.21`
+  - `applyInlineScripts.newWorld=1727ms`
+  - `applyInlineScripts.installModernDomCore=1841ms`
+  - `applyInlineScripts.done=67333ms`
+  - `browse.performNavigate=69645ms`
+  - `browse.renderFrameInitial=76771ms`
+
+Read:
+- This is a real high-leverage setup/iteration-loop fix.
+- It does not reduce steady-state `script#36` execution; latest true warm run still had `script#36 total=41523ms`, `compile=4579ms`, `exec=36943ms`, `lazyCompile=5497ms`.
 
 ### F1. Skip no-map dyn-map helper calls on named property paths
 
@@ -238,9 +271,9 @@ Read:
 
 ## Hypotheses Investigated And Discarded
 
-### D1. The 125s setup class timing is a YouTube setup regression
+### D1. Warm setup is the steady-state YouTube bottleneck
 
-Status: discarded.
+Status: discarded, with a follow-up source fix kept as F4.
 
 Experiment:
 - Used `.tmp/current/setup-probe.html`, a tiny page with one inline script.
@@ -259,7 +292,8 @@ Warm result:
 
 Conclusion:
 - The scary setup number was cold snapshot/runtime-extension generation after cache deletion.
-- Warm YouTube setup is around 1.3s, so setup is not the next source-level lever.
+- Warm YouTube setup is around 1.3-1.8s once the snapshot is current, so setup is not the next steady-state page-latency lever.
+- A related stale-snapshot source-change issue was real: repeated full snapshot saves during missing-thunk compilation. That was fixed in F4.
 
 ### D2. Fixed-wait screenshot alone proves decoded YouTube playback
 

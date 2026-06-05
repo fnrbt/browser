@@ -5,6 +5,43 @@ Goal:
 - Keep changes generic; no YouTube-specific shortcuts.
 - Commit each verified fix separately.
 
+Latest high-leverage answer:
+- Yes. A concrete setup/iteration-loop bug was found and fixed:
+  - `prepareAllBrowserQuoteLangRuntimeThunks` was saving the full runtime snapshot once per newly compiled thunk, then saving it again after the loop.
+  - The snapshot is about 383 MB, so a stale snapshot with a few missing thunks could add tens of seconds to navigation.
+  - Fix: batch missing thunk compilation and recapture/save the runtime extension once after the loop.
+- Validation:
+  - `dotnet build app/App.fsproj` passed.
+  - Stale-snapshot run after source change compiled missing thunks and emitted only one `[snapshot] wrote QuoteLang runtime extension (13 thunks, 383042028 bytes)` line.
+  - True warm run loaded the refreshed snapshot with no extension writes: `installModernDomCore=1841ms`, `applyInlineScripts.done=67333ms`, `browse.renderFrameInitial=76771ms`.
+- This improves the iteration loop and first-run-after-change latency. It does not solve the main steady-state YouTube page latency.
+- Remaining high-leverage steady-state target:
+  - Main Kevlar bundle `script#36` still dominates: latest true warm run `script#36 total=41523ms`, `compile=4579ms`, `exec=36943ms`, `lazyCompile=5497ms`.
+  - Builtin-counter run showed `script#36`: `dynGet calls=539841`, `dynSet calls=131018`, `icSlow=87521`, `flags=48107`, `computedSet=19599`, `DataView.getUint8=0`.
+  - DataView/binary parsing is not the current latency source before append/decode; the next lever is still generic JS runtime property/call execution in `script#36`.
+
+Latest direct answer:
+- Yes, there is promising signal, but not from the small MSE tracing itself.
+- Correctness signal:
+  - After `3bca51a`, live YouTube reaches MSE source-buffer creation and real `googlevideo/videoplayback` fetches.
+  - The responses are `application/vnd.yt-ump`, so YouTube is on its SABR/UMP path, not a plain media-byte append path.
+  - QoE requests report `bwm`, `bwe`, and `vfs`, which means the player believes it is progressing through streaming/format state.
+  - Even with SourceBuffer instance tracing, no `appendBuffer` call has been observed yet. That is still the video correctness gap.
+- Latency signal:
+  - The high-leverage problem is still the JS/runtime path, not MSE dispatch.
+  - Warm traced run: `applyInlineScripts.done=71822ms`, `scriptTotal=58896ms`, `compile=10118ms`, `exec=48752ms`.
+  - The main Kevlar bundle (`script#36`, about 9.8 MB) took `46056ms` by itself: `compile=4017ms`, `exec=42039ms`, `lazyCompile=4757ms`.
+  - Render/layout can also be huge: same run had `browse.wait=84132ms` then `browse.renderFrameInitial=110298ms`, with layout around `25s`. A previous lighter trace had layout around `4s`, so instrumentation and page state affect that tail.
+- Read:
+  - Chasing individual media events is useful for playback correctness, but it is not the big latency lever.
+  - The next high-leverage work should profile and reduce the big JS execution path for `script#36`, then separately confirm append/decode.
+  - Avoid heavy `JS_BROWSER_TRACE_YT_APP_CREATE`/primitive tracing for latency numbers; it perturbs both script timing and cold runtime-extension setup.
+
+High-leverage next hypotheses:
+- H1: `script#36` is dominated by a small set of runtime helpers or call/property access paths. Run a clean warm `--wait 0` profiling pass with builtin/call-site counters and no media monkeypatching, then fix the biggest hot helper.
+- H2: The iteration loop is too slow because we still run full render/wait when investigating JS. Use clean warm timing runs focused on `applyInlineScripts`/`script#36`; reserve full render/video waits for correctness gates.
+- H3: The UMP body path is active but not appending. For playback correctness, add a targeted non-invasive trace around response body consumption and UMP parser output; do not mistake that for the main latency lever unless it exposes a very hot parser/runtime path.
+
 Latest source fix:
 - DOM event-listener exception isolation.
 
