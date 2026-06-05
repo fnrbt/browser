@@ -3996,6 +3996,12 @@ let runAll () =
         "(function(){var o={}; var k='dyn'+'Key'; o[k]=1; function r(){return o.dynKey;} var a=r(); delete o[k]; var b=r(); o[k]=3; var c=r(); return String(a)+':'+String(b)+':'+String(c);})()"
         "1:undefined:3"
 
+    testStrictBaselineV4PerfMaxGet "strict v4 named read IC caches prototype dynamic-map fields"
+        "(function(){var proto={base:1}; var k='dyn'+'Proto'; proto[k]=2; var o={own:1}; Object.setPrototypeOf(o, proto); function r(){return o.dynProto;} var s=0; for(var i=0;i<4000;i=i+1){s=s+r();} proto.dynProto=3; for(var j=0;j<4000;j=j+1){s=s+r();} proto[k]=4; for(var n=0;n<4000;n=n+1){s=s+r();} return s+':'+Object.keys(proto).sort().join(',');})()"
+        "36000:base,dynProto"
+        (Some 64L)
+        (Some 64L)
+
     testStrictBaselineV4PerfMaxGet "strict v4 global IC caches dynamic-map bindings"
         "(function(){globalThis['dynGlobalICField']=3; var s=0; for(var i=0;i<4000;i=i+1){s=s+dynGlobalICField;} return s;})()"
         "12000"
