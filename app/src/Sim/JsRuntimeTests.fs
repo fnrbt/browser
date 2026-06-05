@@ -135,6 +135,42 @@ let private testStrictBaselineV4 (name: string) (code: string) (expected: string
         Js.Compile.Compile.useBaselineJIT <- prevBaseline
         Js.Program.resetEngineForTesting()
 
+let private testStrictBaselineV4StackCache (name: string) (code: string) (expected: string) =
+    printf "  %-50s " name
+    System.Console.Out.Flush()
+    let keys =
+        [| "JS_MANAGED_BOUNDARY_STRICT"
+           "JS_BASELINE_V4"
+           "JS_BASELINE_USE_JSIR"
+           "JS_BASELINE_V4_FAIL_UNSUPPORTED"
+           "JS_BASELINE_V4_STACK_CACHE" |]
+    let saved = keys |> Array.map (fun k -> k, System.Environment.GetEnvironmentVariable k)
+    let prevBaseline = Js.Compile.Compile.useBaselineJIT
+    try
+        try
+            System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_USE_JSIR", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_FAIL_UNSUPPORTED", "1")
+            System.Environment.SetEnvironmentVariable("JS_BASELINE_V4_STACK_CACHE", "1")
+            Js.Compile.Compile.useBaselineJIT <- true
+            Js.Program.resetEngineForTesting()
+            let resultStr = Js.Program.runToString code
+            if resultStr = expected then
+                results <- results @ [{ Name = name; Passed = true; Message = "" }]
+                printfn "PASS"
+            else
+                results <- results @ [{ Name = name; Passed = false; Message = sprintf "expected %s, got %s" expected resultStr }]
+                printfn "FAIL: expected %s, got %s" expected resultStr
+        with ex ->
+            results <- results @ [{ Name = name; Passed = false; Message = ex.Message }]
+            printfn "ERROR: %s" ex.Message
+    finally
+        for (key, value) in saved do
+            System.Environment.SetEnvironmentVariable(key, value)
+        Js.Compile.Compile.useBaselineJIT <- prevBaseline
+        Js.Program.resetEngineForTesting()
+
 let private testStrictBaselineV4RestoresActiveFunctionDiagnostic () =
     let name = "strict v4 active function diagnostic restores caller"
     printf "  %-50s " name
@@ -2712,6 +2748,14 @@ let runAll () =
     testStrictBaselineV4 "strict v4 JS conditions treat zero as false"
         "var out = ''; for (var mi = 0; mi < 3; mi = mi + 1) { out = out + (mi ? ',' : '') + mi; } out"
         "0,1,2"
+
+    testStrictBaselineV4StackCache "strict v4 stack cache preserves heap logical results"
+        "function fParam(q){return q||7} function fLocal(){var q=function q(){}; return q||7} function sParam(q){return q||7} var fn=function fn(){}; var obj={x:1}; [typeof fParam(fn), fParam(fn)===fn, typeof fParam(obj), fParam(obj)===obj, typeof fLocal(), fLocal()!==7, typeof sParam('x'), sParam('x')].join(':')"
+        "function:true:object:true:function:true:string:x"
+
+    testStrictBaselineV4StackCache "strict v4 stack cache preserves setPrototypeOf polyfill value"
+        "var called=false,bad=false,root={Object:{setPrototypeOf:function nativeSetProto(){}}},oN=root.Object.setPrototypeOf; function Fk4(obj,key,desc){called=true; bad=desc.value!==oN; obj[key]=desc.value} function ScH(q,D){var V=root; q=q.split('.'); for(var m=0;m<q.length-1;m++){var b=q[m]; if(!(b in V))return; V=V[b]} q=q[q.length-1]; m=V[q]; D=D(m); D!=m&&D!=null&&Fk4(V,q,{configurable:!0,writable:!0,value:D})} ScH('Object.setPrototypeOf',function(q){return q||oN}); (called?'called':'ok')+':'+typeof root.Object.setPrototypeOf+':'+String(root.Object.setPrototypeOf===oN)+':'+String(bad)"
+        "ok:function:true:false"
 
     testStrictBaselineV4 "strict v4 postfix decrement returns previous value"
         "var out=[]; var w=10,c=0; for(; w--; ) c++; out.push(c+'|'+w); w=1; c=0; for(; w--; ) c++; out.push(c+'|'+w); w=0; c=0; for(; w--; ) c++; out.push(c+'|'+w); out.join(',')"
