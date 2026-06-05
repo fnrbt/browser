@@ -2935,6 +2935,10 @@ let runAll () =
         "'use strict'; class H{ constructor(){ this.key='Iq'; this.state={A:{tag:'inner', Iq:function(name,value){ return this.tag + ':' + name + ':' + value; }}}; } run(name,...args){ return this.state.A[this.key](name, ...args); } } var c0=compiledCountNative(); var h=new H; var c1=compiledCountNative(); var out=h.run('ready','a'); var c2=compiledCountNative(); [String(c1>c0), String(c2>c1), out].join(':')"
         "true:true:inner:ready:a"
 
+    testStrictBaselineV4DeferredBodies "deferred v4 rest materializes for grandchild spread helper"
+        "'use strict'; function Iq(name,value){ return name + ':' + value; } function run(name,...args){ return (function(){ return Reflect.apply(Iq, null, [name, ...args]); })(); } var c0=compiledCountNative(); var out=run('ready','a'); var c1=compiledCountNative(); [String(c1>c0), out].join(':')"
+        "true:ready:a"
+
     testStrictBaselineV4DeferredBodies "deferred v4 rest cleanup array survives forced gc before forEach"
         "'use strict'; var eh=function(a,...b){ __forceMinorGC(); b.forEach(c=>{ delete a.D[c]; a.order.push(c); }); }; var s={D:Object.create(null),order:[]}; s.D.base=true; var c0=compiledCountNative(); eh(s,'base'); var c1=compiledCountNative(); [String(c1>c0), s.order.join('|'), String(s.D.base)].join(':')"
         "true:base:undefined"
