@@ -52,6 +52,11 @@ type IndexedRule = {
     RuleIndex: int
 }
 
+type IndexedStyleSheetItem = {
+    Item: CssParser.StyleSheetItem
+    ItemIndex: int
+}
+
 /// Container query context for @container evaluation
 type ContainerInfo = {
     Name: string option
@@ -65,8 +70,9 @@ type IndexedStylesheet = {
     ByClass: Map<string, IndexedRule list>
     ByTag: Map<string, IndexedRule list>
     Universal: IndexedRule list
-    MediaRules: CssParser.StyleSheetItem list  // Media rules need runtime evaluation
-    ContainerRules: CssParser.StyleSheetItem list  // Container rules need per-element evaluation
+    MediaRules: IndexedStyleSheetItem list  // Media rules need runtime evaluation
+    ContainerRules: IndexedStyleSheetItem list  // Container rules need per-element evaluation
+    OtherRules: IndexedStyleSheetItem list  // @supports/@layer and other nested rules
 }
 
 /// Extract the key selector (rightmost simple selector) from a selector
@@ -103,6 +109,7 @@ let indexStylesheet (stylesheet: StyleSheet) : IndexedStylesheet =
     let mutable universal = []
     let mutable mediaRules = []
     let mutable containerRules = []
+    let mutable otherRules = []
     let mutable ruleIndex = 0
 
     for cssRule in stylesheet do
@@ -130,10 +137,16 @@ let indexStylesheet (stylesheet: StyleSheet) : IndexedStylesheet =
                         universal <- indexedRule :: universal
             ruleIndex <- ruleIndex + 1
         | CssParser.MediaRule _ as mr ->
-            mediaRules <- mr :: mediaRules
+            mediaRules <- { Item = mr; ItemIndex = ruleIndex } :: mediaRules
             ruleIndex <- ruleIndex + 1
         | CssParser.ContainerRule _ as cr ->
-            containerRules <- cr :: containerRules
+            containerRules <- { Item = cr; ItemIndex = ruleIndex } :: containerRules
+            ruleIndex <- ruleIndex + 1
+        | (CssParser.SupportsRule _ as item)
+        | (CssParser.LayerRule _ as item) ->
+            // These can expand to normal rules, but may require runtime feature/query
+            // evaluation. Keep them as a source-ordered fallback bucket.
+            otherRules <- { Item = item; ItemIndex = ruleIndex } :: otherRules
             ruleIndex <- ruleIndex + 1
         | _ ->
             ruleIndex <- ruleIndex + 1
@@ -145,6 +158,7 @@ let indexStylesheet (stylesheet: StyleSheet) : IndexedStylesheet =
         Universal = List.rev universal
         MediaRules = List.rev mediaRules
         ContainerRules = List.rev containerRules
+        OtherRules = List.rev otherRules
     }
 
 /// Descriptor for an @font-face rule
@@ -238,31 +252,22 @@ let extractKeyframes (stylesheet: CssParser.StyleSheet) : Map<string, (float * C
 // Style Sharing - Cache identical styles to reduce memory
 // ============================================================================
 
-/// Compute a hash key from computed style properties for cache lookup
-let private computeStyleKey (computed: Map<string, Value>) : int =
-    // Simple hash combining property names and values
-    computed
-    |> Map.fold (fun acc key value ->
-        acc ^^^ (hash key * 31) ^^^ (hash (sprintf "%A" value) * 17)
-    ) 0
-
 /// Style cache for sharing identical Style records
 type StyleCache() =
-    let cache = System.Collections.Generic.Dictionary<int, Style.Style>()
+    let cache = System.Collections.Generic.Dictionary<Map<string, Value>, Style.Style>()
     let mutable hits = 0
     let mutable misses = 0
 
     /// Try to get a cached style, or compute and cache a new one
     member _.GetOrAdd(computed: Map<string, Value>, compute: unit -> Style.Style) : Style.Style =
-        let key = computeStyleKey computed
-        match cache.TryGetValue(key) with
+        match cache.TryGetValue(computed) with
         | true, style ->
             hits <- hits + 1
             style
         | false, _ ->
             misses <- misses + 1
             let style = compute()
-            cache.[key] <- style
+            cache.[computed] <- style
             style
 
     /// Get cache statistics
@@ -1041,6 +1046,28 @@ let matchRules (stylesheet: StyleSheet) (elem: Element) (interactiveState: Mutab
 
 /// Match indexed stylesheet rules against element (optimized version)
 let matchRulesIndexed (indexed: IndexedStylesheet) (elem: Element) (interactiveState: MutableDom.InteractiveState option) (siblingCtx: SiblingContext option) (matchCtx: MatchContext option) (viewportWidth: float) (viewportHeight: float) (containers: ContainerInfo list) : MatchedDecl list =
+    let itemOrderStride = 100000
+    let ruleOrderStride = 1000
+    let collectRuleDecls orderBase (rule: CssParser.Rule) =
+        let matched = rule.Selectors |> List.tryFind (matches elem interactiveState siblingCtx matchCtx)
+        match matched with
+        | Some selector ->
+            let spec = specificity selector
+            rule.Declarations
+            |> List.mapi (fun declIdx decl ->
+                {
+                    Property = decl.Property
+                    Value = decl.Value
+                    Specificity = spec
+                    Order = orderBase + declIdx
+                    Important = decl.Important
+                })
+        | None -> []
+    let collectItemDecls (indexedItem: IndexedStyleSheetItem) =
+        flattenRules viewportWidth viewportHeight [indexedItem.Item]
+        |> List.mapi (fun nestedIdx rule -> indexedItem.ItemIndex * itemOrderStride + nestedIdx * ruleOrderStride, rule)
+        |> List.collect (fun (orderBase, rule) -> collectRuleDecls orderBase rule)
+
     // Get element's id, classes, and tag for lookup
     let elemId = Dom.Node.attr "id" elem
     let elemClasses =
@@ -1085,43 +1112,17 @@ let matchRulesIndexed (indexed: IndexedStylesheet) (elem: Element) (interactiveS
     // Process media rules (need runtime evaluation)
     let mediaDecls =
         indexed.MediaRules
-        |> List.collect (fun item ->
-            flattenRules viewportWidth viewportHeight [item])
-        |> List.collect (fun rule ->
-            let matched = rule.Selectors |> List.tryFind (matches elem interactiveState siblingCtx matchCtx)
-            match matched with
-            | Some selector ->
-                let spec = specificity selector
-                rule.Declarations
-                |> List.mapi (fun declIdx decl ->
-                    {
-                        Property = decl.Property
-                        Value = decl.Value
-                        Specificity = spec
-                        Order = 100000 + declIdx  // Media rules come after normal rules
-                        Important = decl.Important
-                    })
-            | None -> [])
+        |> List.collect collectItemDecls
+
+    let otherDecls =
+        indexed.OtherRules
+        |> List.collect collectItemDecls
 
     // Match candidate rules against element
     let normalDecls =
         candidates
         |> Seq.collect (fun indexed ->
-            let rule = indexed.Rule
-            let matched = rule.Selectors |> List.tryFind (matches elem interactiveState siblingCtx matchCtx)
-            match matched with
-            | Some selector ->
-                let spec = specificity selector
-                rule.Declarations
-                |> List.mapi (fun declIdx decl ->
-                    {
-                        Property = decl.Property
-                        Value = decl.Value
-                        Specificity = spec
-                        Order = indexed.RuleIndex * 1000 + declIdx
-                        Important = decl.Important
-                    })
-            | None -> [])
+            collectRuleDecls (indexed.RuleIndex * itemOrderStride) indexed.Rule)
         |> Seq.toList
 
     // Process container rules (evaluated against ancestor container context)
@@ -1129,30 +1130,17 @@ let matchRulesIndexed (indexed: IndexedStylesheet) (elem: Element) (interactiveS
         if containers.IsEmpty then []
         else
             indexed.ContainerRules
-            |> List.collect (fun item ->
-                match item with
+            |> List.collect (fun indexedItem ->
+                match indexedItem.Item with
                 | CssParser.ContainerRule cr ->
                     if evaluateContainerQuery cr.Query containers then
                         flattenRules viewportWidth viewportHeight cr.Items
+                        |> List.mapi (fun nestedIdx rule -> indexedItem.ItemIndex * itemOrderStride + nestedIdx * ruleOrderStride, rule)
                     else []
                 | _ -> [])
-            |> List.collect (fun rule ->
-                let matched = rule.Selectors |> List.tryFind (matches elem interactiveState siblingCtx matchCtx)
-                match matched with
-                | Some selector ->
-                    let spec = specificity selector
-                    rule.Declarations
-                    |> List.mapi (fun declIdx decl ->
-                        {
-                            Property = decl.Property
-                            Value = decl.Value
-                            Specificity = spec
-                            Order = 200000 + declIdx  // Container rules come after media rules
-                            Important = decl.Important
-                        })
-                | None -> [])
+            |> List.collect (fun (orderBase, rule) -> collectRuleDecls orderBase rule)
 
-    normalDecls @ mediaDecls @ containerDecls
+    normalDecls @ mediaDecls @ otherDecls @ containerDecls
 
 /// Expand CSS shorthand properties
 let expandShorthand (decl: MatchedDecl) : MatchedDecl list =

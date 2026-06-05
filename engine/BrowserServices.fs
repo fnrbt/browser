@@ -487,6 +487,7 @@ module LayoutService =
     let createStats = Browser.IncrementalLayout.createStats
     let setAnimStyleOverrides = Browser.IncrementalLayout.setAnimStyleOverrides
     let layoutRoot = Browser.IncrementalLayout.layoutRoot
+    let layoutRootOptimized = Browser.IncrementalLayout.layoutRootOptimized
     let layoutIncremental = Browser.IncrementalLayout.layoutIncremental
 
 module RenderService =

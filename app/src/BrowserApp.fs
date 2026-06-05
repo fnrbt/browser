@@ -1189,8 +1189,8 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
             let preOverrides = Browser.TransitionService.buildStyleOverrides tab.ActiveAnimations tab.ActiveTransitions now
             Browser.LayoutService.setAnimStyleOverrides preOverrides
 
-            let (layoutBox, newCache) =
-                Browser.LayoutService.layoutRoot
+            let (layoutBox, newCache, _, _) =
+                Browser.LayoutService.layoutRootOptimized
                     domRoot layoutWidth (float height) tab.Stylesheet ctx tab.LayoutCache stats
             logStage "layout"
             tab.LayoutRoot <- Some layoutBox
@@ -2905,14 +2905,23 @@ let run (argv: string array) =
                 updateContent state width height
             elif tab.ContentRepaintDirty then
                 paintExistingLayout state height
+            logStage "contentReady"
             let scrollY = tab.ContentScrollY.Peek()
             let zoom = state.ZoomLevel
+            let renderSw = if traceBrowseTiming then Some (System.Diagnostics.Stopwatch.StartNew()) else None
             let fb = window.RenderSingle(fun w h ->
                 let m = Matrix3x2.multiply (Matrix3x2.scale zoom zoom) (Matrix3x2.translate 0.0 (-scrollY))
                 [ Clear Color.white; Group(m, 1.0, tab.ContentCmds) ])
+            match renderSw with
+            | Some sw -> eprintfn "[browse-timing] renderFrame.renderSingleOnly=%dms" sw.ElapsedMilliseconds
+            | None -> ()
             logStage "renderSingle"
             let path = IO.Path.Combine(outDir, sprintf "browse-%s.png" label)
+            let pngSw = if traceBrowseTiming then Some (System.Diagnostics.Stopwatch.StartNew()) else None
             App.Sim.ImageCompare.writePng path fb
+            match pngSw with
+            | Some sw -> eprintfn "[browse-timing] renderFrame.writePngOnly=%dms" sw.ElapsedMilliseconds
+            | None -> ()
             logStage "writePng"
             printfn "Wrote %s (%dx%d, content height=%.0f)" path width height tab.ContentHeight
             fb
