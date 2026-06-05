@@ -39,6 +39,15 @@ let private isIdentStart c =
 let private isIdentChar c =
     System.Char.IsLetterOrDigit c || c = '-' || c = ':' || c = '_'
 
+let private isAttrNameChar c =
+    not (isWhitespace c)
+    && c <> '/'
+    && c <> '>'
+    && c <> '='
+    && c <> '"'
+    && c <> '\''
+    && c <> '<'
+
 let private skipWhitespace state =
     while not (atEnd state) && isWhitespace (peek state) do
         advance state |> ignore
@@ -176,7 +185,7 @@ let private parseAttrValue state =
 
 let private parseAttr state =
     skipWhitespace state
-    let name = readWhile isIdentChar state
+    let name = readWhile isAttrNameChar state
     skipWhitespace state
     if peek state = '=' then
         advance state |> ignore
@@ -190,7 +199,8 @@ let private parseAttrs state =
     while not (atEnd state) && peek state <> '>' && peek state <> '/' do
         let posBefore = state.Pos
         let attr = parseAttr state
-        attrs <- attr :: attrs
+        if fst attr <> "" then
+            attrs <- attr :: attrs
         skipWhitespace state
         if state.Pos = posBefore then
             // No progress — skip unrecognized character to avoid infinite loop

@@ -2022,6 +2022,13 @@ let private testModernDomMutationBufferChainPayloadsOnly () =
                 var tplClone = document.importNode(tpl.content, true);
                 tplClone.firstChild.id = 'tpl-clone';
                 root.appendChild(tplClone);
+
+                var polymerTpl = document.createElement('template');
+                polymerTpl.innerHTML = '<div id="scrim" on-click="close"></div><div id="contentContainer" opened$="[[opened]]" persistent$="[[persistent]]" position$="[[position]]" swipe-open$="[[swipeOpen]]"><slot></slot></div>';
+                if (polymerTpl.content.children.length !== 2 || !polymerTpl.content.querySelector('#contentContainer')) throw new Error('polymer template attrs');
+                var polymerClone = document.importNode(polymerTpl.content, true);
+                polymerClone.querySelector('#contentContainer').id = 'polymer-content';
+                root.appendChild(polymerClone);
             """
         finally
             System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", prevStrict)
@@ -2038,13 +2045,15 @@ let private testModernDomMutationBufferChainPayloadsOnly () =
 
         let expectedLen = 40001
         let expectedUtf8Bytes = 80001
-        match findById "chain-attr" mutableRoot, findById "chain-text" mutableRoot, findById "chain-inner" mutableRoot, findById "chain-adj" mutableRoot, findById "chain-mal-after" mutableRoot, findById "chain-mal-insert-after" mutableRoot, findById "tpl-clone" mutableRoot with
-        | Some attrTarget, Some textTarget, Some innerNode, Some adjNode, Some malformedAfter, Some malformedInsertAfter, Some templateNode ->
+        match findById "chain-attr" mutableRoot, findById "chain-text" mutableRoot, findById "chain-inner" mutableRoot, findById "chain-adj" mutableRoot, findById "chain-mal-after" mutableRoot, findById "chain-mal-insert-after" mutableRoot, findById "tpl-clone" mutableRoot, findById "polymer-content" mutableRoot with
+        | Some attrTarget, Some textTarget, Some innerNode, Some adjNode, Some malformedAfter, Some malformedInsertAfter, Some templateNode, Some polymerContentNode ->
             let dataLarge = attr "data-large" attrTarget |> Option.defaultValue ""
             let removed = attr "data-remove" attrTarget
             let className = attr "class" attrTarget |> Option.defaultValue ""
             let toggle = attr "data-toggle" attrTarget |> Option.defaultValue ""
             let style = attr "style" attrTarget |> Option.defaultValue ""
+            let polymerOpened = attr "opened$" polymerContentNode |> Option.defaultValue ""
+            let polymerSwipeOpen = attr "swipe-open$" polymerContentNode |> Option.defaultValue ""
             let freshWrapper = attr "data-fresh-wrapper" innerNode |> Option.defaultValue ""
             let staleWrite = attr "data-stale-write" innerNode
             let text = Browser.MutableDomService.getTextContent textTarget
@@ -2074,11 +2083,13 @@ let private testModernDomMutationBufferChainPayloadsOnly () =
                 && malformedText = "After"
                 && malformedInsertText = "B"
                 && templateText = "Template"
+                && polymerOpened = "[[opened]]"
+                && polymerSwipeOpen = "[[swipeOpen]]"
             ok,
-                sprintf "attrLen=%d attrBytes=%d textLen=%d textBytes=%d class=%s toggle=%s style=%s removed=%A inner=%s fresh=%s stale=%A adj=%s malformed=%s malformedInsert=%s template=%s"
-                    dataLarge.Length dataLargeUtf8Bytes text.Length textUtf8Bytes className toggle style removed innerText freshWrapper staleWrite adjText malformedText malformedInsertText templateText
-        | attrNode, textNode, innerNode, adjNode, malformedAfter, malformedInsertAfter, templateNode ->
-            false, sprintf "missing nodes attr=%b text=%b inner=%b adj=%b malformedAfter=%b malformedInsertAfter=%b template=%b" attrNode.IsSome textNode.IsSome innerNode.IsSome adjNode.IsSome malformedAfter.IsSome malformedInsertAfter.IsSome templateNode.IsSome)
+                sprintf "attrLen=%d attrBytes=%d textLen=%d textBytes=%d class=%s toggle=%s style=%s removed=%A inner=%s fresh=%s stale=%A adj=%s malformed=%s malformedInsert=%s template=%s polymerOpened=%s polymerSwipeOpen=%s"
+                    dataLarge.Length dataLargeUtf8Bytes text.Length textUtf8Bytes className toggle style removed innerText freshWrapper staleWrite adjText malformedText malformedInsertText templateText polymerOpened polymerSwipeOpen
+        | attrNode, textNode, innerNode, adjNode, malformedAfter, malformedInsertAfter, templateNode, polymerContentNode ->
+            false, sprintf "missing nodes attr=%b text=%b inner=%b adj=%b malformedAfter=%b malformedInsertAfter=%b template=%b polymerContent=%b" attrNode.IsSome textNode.IsSome innerNode.IsSome adjNode.IsSome malformedAfter.IsSome malformedInsertAfter.IsSome templateNode.IsSome polymerContentNode.IsSome)
 
 let private testCustomElementDisableUpgradeTemplateSurfaceOnly () =
     test "QuoteLang custom element disable-upgrade template resume" (fun () ->
