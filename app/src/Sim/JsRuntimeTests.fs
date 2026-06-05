@@ -2757,6 +2757,10 @@ let runAll () =
         "var called=false,bad=false,root={Object:{setPrototypeOf:function nativeSetProto(){}}},oN=root.Object.setPrototypeOf; function Fk4(obj,key,desc){called=true; bad=desc.value!==oN; obj[key]=desc.value} function ScH(q,D){var V=root; q=q.split('.'); for(var m=0;m<q.length-1;m++){var b=q[m]; if(!(b in V))return; V=V[b]} q=q[q.length-1]; m=V[q]; D=D(m); D!=m&&D!=null&&Fk4(V,q,{configurable:!0,writable:!0,value:D})} ScH('Object.setPrototypeOf',function(q){return q||oN}); (called?'called':'ok')+':'+typeof root.Object.setPrototypeOf+':'+String(root.Object.setPrototypeOf===oN)+':'+String(bad)"
         "ok:function:true:false"
 
+    testStrictBaselineV4StackCache "strict v4 stack cache returns assignment expression from call"
+        "var X9; function e5D(){ return Promise.resolve(true); } function IpD(){ if (X9 !== void 0) return X9; return X9 = e5D().then(function(R){ return R; }); } var p = IpD().then(function(K){ return K ? 'ok' : 'bad'; }); typeof p.then + ':' + String(X9 && typeof X9.then)"
+        "function:function"
+
     testStrictBaselineV4 "strict v4 postfix decrement returns previous value"
         "var out=[]; var w=10,c=0; for(; w--; ) c++; out.push(c+'|'+w); w=1; c=0; for(; w--; ) c++; out.push(c+'|'+w); w=0; c=0; for(; w--; ) c++; out.push(c+'|'+w); out.join(',')"
         "10|-1,1|-1,0|-1"
