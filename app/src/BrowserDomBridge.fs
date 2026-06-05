@@ -3355,6 +3355,7 @@ let mutable private perfBuiltinsRegistered = false
 let private perfStopwatch = System.Diagnostics.Stopwatch()
 
 type private ModernDomContext = {
+    ContextId: int
     Region: Browser.SharedMemory.SharedRegion
     Handles: Browser.NativeBridge.HandleTable
     Root: Browser.MutableDom.DomNode
@@ -3374,6 +3375,7 @@ and ModernDomLocation = {
 }
 
 let mutable private modernDomContext : ModernDomContext option = None
+let mutable private nextModernDomContextId = 1
 let mutable private modernDomCurrentScriptHandle = 0
 let mutable private modernDomReadyState = 0
 let mutable private modernDomMutatedSinceLastPump = false
@@ -3402,7 +3404,9 @@ let private traceScriptDomEnabled () =
     | _ -> true
 
 let private setModernDomContext (region: Browser.SharedMemory.SharedRegion) (handles: Browser.NativeBridge.HandleTable) (root: Browser.MutableDom.DomNode) (location: ModernDomLocation) =
-    modernDomContext <- Some { Region = region; Handles = handles; Root = root; Location = location }
+    let contextId = nextModernDomContextId
+    nextModernDomContextId <- nextModernDomContextId + 1
+    modernDomContext <- Some { ContextId = contextId; Region = region; Handles = handles; Root = root; Location = location }
     fetchBaseUrl <- location.Href
     modernDomCurrentScriptHandle <- 0
     modernDomReadyState <- 0
@@ -3702,20 +3706,42 @@ let private modernDomRootNode (ctx: ModernDomContext) (rootHandle: int) =
     if rootHandle > 0 then ctx.Handles.TryGetNode rootHandle
     else Some ctx.Root
 
-let private modernDomQueryNodes (rootHandle: int) (selector: string) =
+let private modernDomNodeListSnapshotCache =
+    Dictionary<int * int * int * string, Browser.MutableDom.DomNode list>()
+
+let private modernDomCachedNodeList kind rootHandle key forceRefresh compute =
     withModernDomContext [] (fun ctx ->
+        let cacheKey = (ctx.ContextId, kind, rootHandle, key)
+        if not forceRefresh then
+            match modernDomNodeListSnapshotCache.TryGetValue cacheKey with
+            | true, nodes -> nodes
+            | false, _ ->
+                let nodes = compute ctx
+                if modernDomNodeListSnapshotCache.Count > 256 then
+                    modernDomNodeListSnapshotCache.Clear()
+                modernDomNodeListSnapshotCache.[cacheKey] <- nodes
+                nodes
+        else
+            let nodes = compute ctx
+            if modernDomNodeListSnapshotCache.Count > 256 then
+                modernDomNodeListSnapshotCache.Clear()
+            modernDomNodeListSnapshotCache.[cacheKey] <- nodes
+            nodes)
+
+let private modernDomQueryNodes (rootHandle: int) (selector: string) forceRefresh =
+    modernDomCachedNodeList 1 rootHandle selector forceRefresh (fun ctx ->
         match modernDomRootNode ctx rootHandle with
         | Some root -> Browser.QueryService.querySelectorAll root selector
         | None -> [])
 
-let private modernDomClassNodes (rootHandle: int) (className: string) =
-    withModernDomContext [] (fun ctx ->
+let private modernDomClassNodes (rootHandle: int) (className: string) forceRefresh =
+    modernDomCachedNodeList 2 rootHandle className forceRefresh (fun ctx ->
         match modernDomRootNode ctx rootHandle with
         | Some root -> Browser.QueryService.getElementsByClassName root className
         | None -> [])
 
-let private modernDomTagNodes (rootHandle: int) (tagName: string) =
-    withModernDomContext [] (fun ctx ->
+let private modernDomTagNodes (rootHandle: int) (tagName: string) forceRefresh =
+    modernDomCachedNodeList 3 rootHandle tagName forceRefresh (fun ctx ->
         match modernDomRootNode ctx rootHandle with
         | Some root -> Browser.QueryService.getElementsByTagName root tagName
         | None -> [])
@@ -3729,27 +3755,27 @@ let private modernDomNodeListNth (nodes: Browser.MutableDom.DomNode list) (index
 
 let private modernDomQuerySelectorAllCount (rootHandle: int) (selectorChainId: int) =
     let selector = takeUtf8ChainString selectorChainId
-    modernDomQueryNodes rootHandle selector |> modernDomNodeListCount
+    modernDomQueryNodes rootHandle selector true |> modernDomNodeListCount
 
 let private modernDomQuerySelectorAllNth (rootHandle: int) (selectorChainId: int) (index: int) =
     let selector = takeUtf8ChainString selectorChainId
-    modernDomNodeListNth (modernDomQueryNodes rootHandle selector) index
+    modernDomNodeListNth (modernDomQueryNodes rootHandle selector false) index
 
 let private modernDomGetElementsByClassNameCount (rootHandle: int) (classChainId: int) =
     let className = takeUtf8ChainString classChainId
-    modernDomClassNodes rootHandle className |> modernDomNodeListCount
+    modernDomClassNodes rootHandle className true |> modernDomNodeListCount
 
 let private modernDomGetElementsByClassNameNth (rootHandle: int) (classChainId: int) (index: int) =
     let className = takeUtf8ChainString classChainId
-    modernDomNodeListNth (modernDomClassNodes rootHandle className) index
+    modernDomNodeListNth (modernDomClassNodes rootHandle className false) index
 
 let private modernDomGetElementsByTagNameCount (rootHandle: int) (tagChainId: int) =
     let tagName = takeUtf8ChainString tagChainId
-    modernDomTagNodes rootHandle tagName |> modernDomNodeListCount
+    modernDomTagNodes rootHandle tagName true |> modernDomNodeListCount
 
 let private modernDomGetElementsByTagNameNth (rootHandle: int) (tagChainId: int) (index: int) =
     let tagName = takeUtf8ChainString tagChainId
-    modernDomNodeListNth (modernDomTagNodes rootHandle tagName) index
+    modernDomNodeListNth (modernDomTagNodes rootHandle tagName false) index
 
 let private modernDomChildNodes (nodeHandle: int) =
     withModernDomContext [] (fun ctx ->
