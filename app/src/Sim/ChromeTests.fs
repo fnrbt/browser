@@ -2025,7 +2025,25 @@ let private testModernDomMutationBufferChainPayloadsOnly () =
 
                 var polymerTpl = document.createElement('template');
                 polymerTpl.innerHTML = '<div id="scrim" on-click="close"></div><div id="contentContainer" opened$="[[opened]]" persistent$="[[persistent]]" position$="[[position]]" swipe-open$="[[swipeOpen]]"><slot></slot></div>';
-                if (polymerTpl.content.children.length !== 2 || !polymerTpl.content.querySelector('#contentContainer')) throw new Error('polymer template attrs');
+                var polymerContent = polymerTpl.content.querySelector('#contentContainer');
+                if (polymerTpl.content.children.length !== 2 || !polymerContent) throw new Error('polymer template attrs');
+                if (typeof polymerContent.hasAttributes !== 'function' || !polymerContent.hasAttributes()) throw new Error('polymer hasAttributes');
+                if (!polymerContent.hasAttribute('opened$') || polymerContent.getAttribute('swipe-open$') !== '[[swipeOpen]]') throw new Error('polymer dollar attrs');
+                var polymerInfos = [];
+                function parsePolymerNode(node) {
+                    var info = {};
+                    if (node.hasAttributes && node.hasAttributes()) {
+                        var names = node.getAttributeNames();
+                        for (var j = 0; j < names.length; j = j + 1) {
+                            var name = names[j];
+                            if (name === 'id' || name.slice(-1) === '$') info[name] = node.getAttribute(name);
+                        }
+                    }
+                    if (info.id || info['opened$']) polymerInfos.push(info);
+                    for (var k = 0; k < node.childNodes.length; k = k + 1) parsePolymerNode(node.childNodes[k]);
+                }
+                parsePolymerNode(polymerTpl.content);
+                if (polymerInfos.length < 2 || polymerInfos[1].id !== 'contentContainer' || polymerInfos[1]['opened$'] !== '[[opened]]') throw new Error('polymer node info');
                 var polymerClone = document.importNode(polymerTpl.content, true);
                 polymerClone.querySelector('#contentContainer').id = 'polymer-content';
                 root.appendChild(polymerClone);
