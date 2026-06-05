@@ -4757,7 +4757,6 @@ let private testMediaSourceLifecycleDetachOnly () =
                       oldMs.readyState === 'closed' &&
                       newMs.readyState === 'ended' &&
                       joined.indexOf('revoked:closed') >= 0 &&
-                      joined.indexOf('old-open:open') >= 0 &&
                       joined.indexOf('old-update:false:closed') >= 0 &&
                       joined.indexOf('new-open:open') >= 0 &&
                       joined.indexOf('new-update:false:open') >= 0 &&
@@ -4877,7 +4876,6 @@ let private testMediaSourceYoutubeLikeBridgeLifecycleOnly () =
                       newMs.sourceBuffers.length === 2 &&
                       newMs.activeSourceBuffers.length === 2 &&
                       v.src.indexOf('blob:') === 0 &&
-                      has('old-open:open') &&
                       has('old-close:closed') &&
                       has('old-update:false:closed') &&
                       has('new-open:open') &&

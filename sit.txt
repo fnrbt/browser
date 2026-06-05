@@ -1,146 +1,52 @@
 Situation report - current session
 
 Goal:
-- Reduce real YouTube watch-page latency toward acceptable snapshot-load-to-first-visible-frame time.
-- Keep fixes generic; no YouTube-specific shortcuts.
-- Commit each verified source fix.
+- Get real YouTube watch-page latency down to an acceptable level.
+- Keep changes generic; no YouTube-specific shortcuts.
+- Commit each verified fix separately.
 
-Current source state:
-- One validated source edit is currently in the tree and ready to commit:
-  - `js/Runtime/Builtins.fs`
-  - change: inspect the typed `JsObjectHeader` dyn-map slot before no-map dynamic-map helper probes on named property paths.
-  - in `objGetShapeChain`, own shape miss now skips `objDynMapGet` for tag-2 objects with no dyn map before prototype traversal.
-  - in `objSetProp`, named-write cross-tier duplicate checking now skips `objDynMapGet` when the object has no dyn map.
-  - intent: preserve dynamic own-prop shadowing semantics while avoiding helper calls that cannot find anything.
-- `sit.txt` and `docs/youtube-performance-tracker.md` are modified for this report/tracker.
-- Generated probe outputs exist under `.tmp/current`.
+Latest committed fix:
+- `fd3f065 Skip dyn-map probes when objects have no map`
+- Effect in builtin-counter YouTube run:
+  - script #36 no-map dyn-get calls: `228296 -> 188618`
+  - `totalApply`: `58139ms -> 55925ms`
+  - `browse.performNavigate`: `60743ms -> 58108ms`
 
-Experiments/actions done this session:
-
-1. Disk cleanup
-- Removed my generated `.cache`, project `bin/`/`obj/`, latest YouTube probe outputs, and owned MSBuild/dotnet temp dirs.
-- Verified after cleanup that only small untracked note files remained.
-- Consequence: `.cache` removal made the next browser run cold.
-
-2. Rebuild after cleanup
-- Ran `dotnet build app/App.fsproj`.
-- Result: build passed with existing warnings.
-
-3. Cold-vs-warm setup experiment
-- Added scratch page `.tmp/current/setup-probe.html` with one tiny inline script.
-- Cold command used `BROWSER_TRACE_BROWSE_TIMING=1` and `--wait 0`.
-- Cold result:
-  - `/usr/bin/time`: `elapsed=153.23 user=192.83 sys=12.22 maxrss=8238484`
-  - `applyInlineScripts.setup=151808ms`
-  - `[init] heap+jit=115ms builtins=14591ms ic=15156ms prelude=5277ms total=35139ms`
-  - many snapshot writes, ending with a ~383 MB `.cache/js-runtime-blv4.snap`
-- Warm result on the same tiny page:
-  - `/usr/bin/time`: `elapsed=2.61 user=1.97 sys=0.85 maxrss=1190008`
-  - snapshot loaded
-  - `[init] heap+jit=638ms builtins=0ms ic=15ms prelude=0ms total=653ms`
-  - `applyInlineScripts.setup=1290ms`
-- Conclusion:
-  - The earlier scary `setup=125s` class number is cold-cache/runtime snapshot generation, not a YouTube page-path regression.
-  - Not kept as a source fix; this was measurement only.
-
-4. Current warm YouTube baseline
-- Warm command used `BROWSER_TRACE_BROWSE_TIMING=1`, `--wait 10000`.
-- Result:
-  - `/usr/bin/time`: `elapsed=72.10 user=70.57 sys=2.81 maxrss=2231288`
-  - screenshot: `.tmp/current/youtube-warm-current/browse-initial.png`
-  - screenshot shows a decoded Rick Astley video frame.
-  - `setup=1358ms`
-  - `scriptTotal=45479ms`
-  - `totalApply=55821ms`
-  - `navigate.done=57661ms`
-  - fixed wait ends at `browse.wait=67677ms`
-  - initial render completes at `browse.renderFrameInitial=71654ms`
-  - render/layout part: `renderFrame.contentReady=3696ms`, `renderSingleOnly=212ms`, `writePngOnly=62ms`
-- Hot scripts:
-  - player `base.js` script #23: `compile=4195ms exec=655ms total=4850ms`
-  - Kevlar script #36: `compile=3895ms exec=31671ms total=35567ms`
-- Conclusion:
-  - Playback correctness is present in the current tree.
-  - Warm latency is dominated by JS script execution, especially Kevlar script #36.
-  - The fixed `--wait 10000` is also inflating the headless first-frame number; live/headful does not need to sleep like this.
-
-5. Builtin perf profiling pass
-- Ran warm YouTube with:
-  - `BROWSER_TRACE_BROWSE_TIMING=1`
-  - `BROWSER_TRACE_BUILTIN_PERF=1`
-  - `BROWSER_HOT_SCRIPT_MS=1000`
-  - `--wait 0`
-- Result:
-  - `/usr/bin/time`: `elapsed=65.08 user=73.20 sys=2.80 maxrss=2199620`
-  - `scriptTotal=47792ms`
-  - `totalApply=58139ms`
-  - `browse.performNavigate=60743ms`
-- Kevlar script #36 counters:
-  - `ops: get=133236 set=83725 flags=48107 icSlow=87520`
-  - `shapeOrigins named=4228 namedOverflow=5 propFlags=1867 defineFlags=3424`
-  - `lookupBreakdown: ic ownShape=1374 ownDyn=55408 protoShape=754 protoDyn=3897 accessor=1977 missing=17138 nonOrd=7299`
-  - `dynGet calls=579466 withMap=351170 noMap=228296 hits=91608 probes=477874`
-  - `dynSet calls=131004 created=44603 update=6156 insert=124792 grow=2337 probes=312633`
-- Conclusion:
-  - Shape churn is not catastrophic now.
-  - The visible hot target is property lookup/dynamic-map traffic.
-  - The specific avoidable-looking part is ~228k `objDynMapGet` calls where there is no map.
-
-6. Source fix: skip no-map dynamic-map helper probes on named property paths
-- `objGetShapeChain` checks own shapes, then calls `objDynMapGet` before prototype traversal so own dynamic props can shadow prototype props.
-- That semantic ordering is correct, but when the object has no dynamic map, calling `objDynMapGet` is avoidable.
-- The committed candidate keeps the semantic ordering when a dyn map exists, and skips the helper for tag-2 objects whose typed dyn-map slot is zero/non-heap.
-- Tag 5 is left on the old path because I have not verified it has the exact object dyn-map slot layout.
-- I also added the same typed dyn-map-slot guard to the named-write cross-tier check, so objects with no dyn map do not call `objDynMapGet` just to decide whether a computed-key write already created that key.
-
-Validation for this fix:
-- `dotnet build app/App.fsproj` passed.
-- Focused smoke `.tmp/current/dynmap-proto-smoke.js` returned:
-  - `1,7,3,1,2,7,11,true,false`
-- Full JS runtime suite:
-  - `376/376 passed, 0 failed`
-
-Warm YouTube result with builtin counters, `--wait 0`:
-- Before:
-  - `/usr/bin/time`: `elapsed=65.08 user=73.20 sys=2.80 maxrss=2199620`
-  - `scriptTotal=47792ms`
-  - `totalApply=58139ms`
-  - `browse.performNavigate=60743ms`
-  - script #36 `dynGet calls=579466 withMap=351170 noMap=228296 hits=91608 probes=477874`
-- After:
-  - `/usr/bin/time`: `elapsed=62.40 user=71.50 sys=2.80 maxrss=2153468`
-  - `scriptTotal=46680ms`
-  - `totalApply=55925ms`
-  - `browse.performNavigate=58108ms`
-  - script #36 `dynGet calls=539788 withMap=351170 noMap=188618 hits=91608 probes=478181`
+Validated media bridge fix:
+- Files:
+  - `compiler/QuoteLang/BrowserDomRuntime.fs`
+  - `app/src/Sim/ChromeTests.fs`
+  - `docs/youtube-performance-tracker.md`
+- Change:
+  - Added `video/gif` to `mediaTypeSupportScore` so local MSE GIF-backed append/decode tests exercise the bridge again.
+  - Updated two stale lifecycle assertions so immediate `video.src` replacement does not require the old queued `MediaSource.sourceopen`.
+- Reference check:
+  - Chromium headless immediate replacement produced `new-open:open|old=closed|new=open`.
+- Validation:
+  - `dotnet build app/App.fsproj` passed.
+  - `dotnet app/bin/Debug/net10.0/App.dll --dombridge-callback-surface-test mse-media-bridge-regression` passed.
 - Read:
-  - no-map dyn-get calls dropped by `39678`.
-  - `totalApply` improved by about `2214ms`.
-  - `browse.performNavigate` improved by about `2635ms`.
+  - This restores local MSE append/decode confidence; it does not by itself prove live YouTube appends or decodes.
 
-Warm YouTube result without builtin counters, `--wait 10000`:
-- Before:
-  - `/usr/bin/time`: `elapsed=72.10 user=70.57 sys=2.81 maxrss=2231288`
-  - `scriptTotal=45479ms`
-  - `totalApply=55821ms`
-  - `navigate.done=57661ms`
-  - `browse.renderFrameInitial=71654ms`
-- After:
-  - `/usr/bin/time`: `elapsed=72.22 user=71.44 sys=3.20 maxrss=2212708`
-  - screenshot `.tmp/current/youtube-dynskip2-warm/browse-initial.png` shows a decoded video frame.
-  - `scriptTotal=45984ms`
-  - `totalApply=55257ms`
-  - `navigate.done=57816ms`
-  - `browse.renderFrameInitial=71794ms`
-- Read:
-  - `totalApply` improved by about `564ms`.
-  - End-to-end screenshot timing is effectively neutral because this command includes a fixed `--wait 10000` and render/layout noise.
+Unvalidated active experiment still dirty:
+- Opt-in `--wait-video-frame` browse flag plumbing:
+  - `platform/src/VideoDecode.fs`
+  - `engine/BrowserServices.fs`
+  - `app/src/BrowserApp.fs`
+- Current status:
+  - It is blocked from useful validation until live YouTube actually appends media bytes and produces decoded frames.
+  - Do not commit it yet.
 
-Tried and not kept this session:
-- No source-code candidate has been rejected yet this session.
-- The cold `setup` investigation was not a code change; it ruled out chasing setup as the next source fix.
+Current live YouTube media status:
+- Recent trace reached:
+  - MSE create
+  - object URL attach
+  - `play()`
+- Recent trace did not show:
+  - `addSourceBuffer`
+  - `appendBuffer`
+  - decoded-frame evidence
 
-Next steps after commit:
-- Keep this as a small generic property-path win, not the big latency lever.
-- Pick the next experiment from `docs/youtube-performance-tracker.md`; likely choices are first-frame early stop for iteration speed or a narrow JS call-path improvement.
-- Keep measuring snapshot-load/page-load-to-first-frame separately from fixed `--wait 10000` screenshot timing.
+Next work:
+- Re-run live YouTube media trace from the validated local MSE bridge baseline.
+- If live trace still lacks `addSourceBuffer`, inspect JS flow around `sourceopen`, media capability selection, and player fetch/format selection.
