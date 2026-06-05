@@ -37,16 +37,20 @@ Correctness proof needed:
 ## Current Situation
 
 Last committed source fix:
-- `fd3f065 Skip dyn-map probes when objects have no map`
+- DOM event-listener exception isolation.
 
 Current uncommitted source experiments:
 - Opt-in `--wait-video-frame` browse flag plumbing.
+- MediaSource instance tracing/debug hooks. Debug only; do not commit as a fix.
 
 Current media/playback status:
-- Recent YouTube trace reaches MSE creation, object URL attach, and `play()`.
-- The same trace did not show `addSourceBuffer` or `appendBuffer`.
+- Recent corrected YouTube trace reaches MSE creation, object URL attach, `play()`, and `addSourceBuffer`.
+- Earlier "no addSourceBuffer" reads were caused by tracing the prototype; this bridge installs MediaSource methods as own instance methods.
+- YouTube creates WebM audio/video source buffers.
+- Unsupported AV1 `addSourceBuffer` attempts still throw `NotSupportedError`; DOM event dispatch now keeps later listeners/tasks from being aborted by those throws.
 - Local MSE bridge append/decode regression now passes again.
-- Treat current live YouTube as blocked upstream of actual decode until a fresh live trace shows append/decoder-frame evidence.
+- Live YouTube still has no current evidence of `googlevideo`/`videoplayback` segment fetch, `appendBuffer`, `mse-append`, or decoded-frame output.
+- Treat current live YouTube as blocked between source-buffer setup and media segment request/append until a fresh live trace proves otherwise.
 
 Latest fixed-wait YouTube probe after restoring the decoder binary:
 - Command shape: `BROWSER_TRACE_BROWSE_TIMING=1 --browse youtube --wait 10000`
@@ -58,17 +62,24 @@ Latest fixed-wait YouTube probe after restoring the decoder binary:
 - Read: screenshot shows player UI/image, but decoded video is not proven.
 
 Latest media trace:
-- `/usr/bin/time`: `elapsed=73.63`
-- `navigate.done=59002ms`
-- `browse.wait=69008ms`
-- `browse.renderFrameInitial=73147ms`
+- Command shape: `BROWSER_TRACE_BROWSE_TIMING=1 JS_BASELINE_EXEC_TIMEOUT_MS=120000 JS_BROWSER_TRACE_YT_APP_CREATE=1 JS_TRACE_MEDIA=1 --browse youtube --wait 10000`
+- `/usr/bin/time`: `elapsed=82.02`
+- `applyInlineScripts.done=62265ms`
+- `navigate.done=65231ms`
+- `browse.wait=75240ms`
+- `browse.renderFrameInitial=81567ms`
 - Trace showed:
   - `[media] mse-create`
   - `[media] mse-attach`
   - `[media] play`
+  - MediaSource `sourceopen` dispatch
+  - WebM `addSourceBuffer` for audio and video
 - Trace did not show:
-  - `addSourceBuffer`
+  - `googlevideo`
+  - `videoplayback`
   - `appendBuffer`
+  - `mse-append`
+  - decoded video frame
 
 ## Active Experiments
 
@@ -107,7 +118,23 @@ Validation target:
 - Warm YouTube with `--wait-video-frame 20000 --wait 0` reaches a decoder frame and renders it.
 - Compare against fixed `--wait 10000` on `elapsed` and `browse.renderFrameInitial`.
 
-No other source experiment is active. The next live YouTube trace should start from the committed local MSE bridge baseline.
+The next live YouTube trace should start from the committed local MSE bridge baseline plus only the specific fix under test. Keep debug tracing temporary unless it becomes a generic diagnostic flag worth committing.
+
+### A3. Find the media segment request trigger after source-buffer setup
+
+Status: active investigation, no source fix yet.
+
+Hypothesis:
+- After `sourceopen` and source-buffer creation, YouTube should schedule player/network work that requests media segments and eventually calls `appendBuffer`.
+- Since the current trace has source buffers but no `googlevideo`/`videoplayback` requests, the next blocking bug is probably in async scheduling, fetch/XHR flow, player state progression, or an exception after source-buffer setup.
+
+Useful next probes:
+- Run live YouTube with async-throw tracing enabled.
+- Add temporary generic tracing around fetch/XHR open/send/complete for media URLs.
+- Trace `SourceBuffer.appendBuffer` on returned source-buffer instances, but do not treat missing appends as the root cause until media URL fetches are understood.
+
+Rejected shortcut:
+- Do not special-case YouTube URLs or player code.
 
 ## Investigated, Kept As Fixes
 
@@ -155,7 +182,7 @@ Read:
 
 ### F2. Restore GIF-backed local MSE append/decode coverage
 
-Status: validated.
+Status: committed as `f536dc2`.
 
 Files:
 - `compiler/QuoteLang/BrowserDomRuntime.fs`
@@ -180,6 +207,34 @@ Validation:
 Read:
 - This does not prove live YouTube playback by itself.
 - It restores the focused local bridge suite so the next YouTube trace can be interpreted against a passing append/decode baseline.
+
+### F3. Isolate DOM event-listener exceptions during dispatch
+
+Status: committed source fix.
+
+Files:
+- `compiler/QuoteLang/BrowserDomRuntime.fs`
+- `app/src/Sim/ChromeTests.fs`
+
+Hypothesis:
+- Browser event dispatch must isolate listener exceptions. A throwing listener should be reported but should not abort the rest of the dispatch/task.
+- YouTube tries unsupported AV1 `addSourceBuffer` during `sourceopen`; if that exception aborts the host dispatch, later player work can be skipped.
+
+Change:
+- Dispatch `addEventListener` listeners through `JsHeap.call1Protected`.
+- If a listener object has `handleEvent`, dispatch that through `call1Protected` with the listener object as `this`.
+- Dispatch inline `on<event>` handlers through `call1Protected`.
+- Current short-term behavior consumes the exception after `takeException`; browser-grade reporting to `window.onerror` can be a follow-up.
+
+Validation:
+- `dotnet build app/App.fsproj` passed.
+- `--dombridge-callback-surface-test event-listener-exception-isolation` passed warm.
+- `--dombridge-callback-surface-test mse-media-bridge-regression` passed.
+- Live YouTube instance trace then showed `sourceopen` completion and WebM audio/video source buffers.
+
+Read:
+- This is a real generic correctness fix.
+- It does not complete playback by itself: the latest trace still lacks media segment fetches/appends.
 
 ## Hypotheses Investigated And Discarded
 
@@ -211,8 +266,9 @@ Conclusion:
 Status: discarded as proof.
 
 Reason:
-- Recent fixed-wait screenshots show the YouTube player image/UI, but the media trace only proves MSE attach and `play()`.
-- There is no current trace evidence for `addSourceBuffer`, `appendBuffer`, or a decoded frame during live YouTube.
+- Recent fixed-wait screenshots show the YouTube player image/UI, but screenshots do not distinguish decoded video from poster/player UI.
+- Current corrected media traces prove MSE attach, `play()`, and source-buffer creation.
+- They still do not prove `appendBuffer`, `mse-append`, or a decoded frame during live YouTube.
 
 Conclusion:
 - Continue using screenshots as visual sanity checks, but require append/decode trace evidence for playback correctness.
@@ -228,16 +284,50 @@ Reason:
 Conclusion:
 - Resume A2 after A3 proves local and live append/decode progress.
 
+### D4. Prototype-level MediaSource tracing proves `addSourceBuffer` is absent
+
+Status: discarded.
+
+Experiment:
+- Added temporary tracing around MediaSource prototype methods while running live YouTube.
+- The trace showed MSE create/attach/play but no `addSourceBuffer`.
+
+Bug in the experiment:
+- This DOM bridge installs MediaSource methods as own methods on each MediaSource instance.
+- Prototype wrappers missed the real calls.
+
+Corrected result:
+- Instance-level tracing around the MediaSource object passed to `URL.createObjectURL` showed `sourceopen` dispatch and WebM audio/video `addSourceBuffer` calls.
+
+Conclusion:
+- Do not use prototype-only MediaSource tracing to infer missing player behavior in this runtime.
+
+### D5. Broad timer budget pumping unlocks YouTube media fetches cheaply
+
+Status: discarded as a near-term lever.
+
+Experiment:
+- Ran live YouTube with `BROWSER_WAIT_EVENT_LOOP_BUDGET_MS=50 --wait 10000`.
+- Ran live YouTube with `BROWSER_WAIT_EVENT_LOOP_BUDGET_MS=5 --wait 5000`.
+
+Results:
+- 50 ms budget: no media URL fetch/appends; `browse.wait=161357ms`; elapsed about 169s.
+- 5 ms budget: no media URL fetch/appends; `browse.wait=124155ms`; elapsed about 132s.
+
+Conclusion:
+- Broad page timer pumping makes the iteration loop much slower and did not unlock media append/decode.
+- Prefer targeted async/fetch/player-state tracing over larger generic timer budgets.
+
 ## Candidate Backlog
 
-### B1. Complete MSE lifecycle repair
+### B1. Complete the live MSE/network path
 
 Rationale:
-- YouTube currently gets to MSE attach/play but not append/decode.
-- Local bridge tests now mostly pass after `video/gif` support, but source replacement ordering still fails.
+- YouTube currently gets to MSE attach/play/source-buffer creation but not media URL fetch, append, or decode.
+- Local bridge append/decode tests pass after `video/gif` support.
 
 Risk:
-- Sourceopen/sourceclose ordering can affect page scripts. Validate with focused bridge tests and a live YouTube media trace.
+- Sourceopen/sourceclose ordering and async exception behavior can affect page scripts. Validate with focused bridge tests and a live YouTube media trace.
 
 ### B2. Stop headless wait on first decoded frame
 

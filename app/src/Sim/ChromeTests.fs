@@ -2919,6 +2919,42 @@ let private testLiveEventListenerAfterGcOnly () =
         waitForTestReport tab 1203 40
     )
 
+let private testEventListenerExceptionIsolationOnly () =
+    test "DOM event listener exceptions do not abort dispatch" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        (function() {
+          var log = [];
+          try {
+            document.addEventListener('yt-probe', function() {
+              log.push('first');
+              throw new Error('listener');
+            });
+            document.addEventListener('yt-probe', function() {
+              log.push('second');
+            });
+          } catch (_) {}
+          try {
+            document['onyt-probe'] = function() {
+              log.push('inline');
+              throw new Error('inline');
+            };
+            var result = document.dispatchEvent(new Event('yt-probe'));
+            log.push('ret:' + String(result));
+            log.push('continued');
+            var value = log.join(',');
+            var expected = 'first,second,inline,ret:true,continued';
+            __browserTestReport(1285, value === expected, 'expected ' + expected + ', got ' + value);
+          } catch (e) {
+            __browserTestReport(1285, false, 'threw=' + (e && e.name) + ':' + (e && e.message) + ' log=' + log.join(','));
+          }
+        })();
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/event-listener-exception-isolation" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1285 80
+    )
+
 let private testDomWrapperAfterGcRelocationOnly () =
     test "Cached DOM wrappers survive minor GC relocation" (fun () ->
         resetBrowserTestReports()
@@ -9566,6 +9602,7 @@ let runCallbackSurfaceOnly (name: string) =
         | "parser-microtask" -> testParserMicrotaskBeforeNextScriptOnly()
         | "promise-arrow-this" -> testPromiseExecutorArrowThisDeferredOnly()
         | "media-autoplay-bridge" -> testMediaElementAutoplayBridgeSurfaceOnly()
+        | "event-listener-exception-isolation" -> testEventListenerExceptionIsolationOnly()
         | "mse-sourcebuffer" -> testMediaSourceSourceBufferOnly()
         | "mse-youtube-capabilities" -> testMediaSourceYoutubeCapabilityMatrixOnly()
         | "media-prototype-split" -> testMediaElementPrototypeSplitOnly()
@@ -9590,6 +9627,7 @@ let runCallbackSurfaceOnly (name: string) =
         | "mse-youtube-like-bridge" -> testMediaSourceYoutubeLikeBridgeLifecycleOnly()
         | "mse-media-bridge-regression" ->
             testDomExceptionSurfaceOnly()
+            testEventListenerExceptionIsolationOnly()
             testMediaSourceSourceBufferOnly()
             testMediaElementAutoplayBridgeSurfaceOnly()
             testMediaSourceYoutubeCapabilityMatrixOnly()
