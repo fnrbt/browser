@@ -3954,6 +3954,12 @@ let runAll () =
         "var m={}; m.a=1; m['b'+1]=2; JSON.stringify(m)"
         "{\"a\":1,\"b1\":2}"
 
+    testStrictBaselineV4PerfMaxGet "strict v4 computed length avoids generic name lookup"
+        "(function(){var a=[1,2,3,4]; var t='abcd'; var k='len'+'gth'; var s=0; for(var i=0;i<4000;i=i+1){s=s+a[k]+t[k];} return s;})()"
+        "32000"
+        (Some 16L)
+        (Some 16L)
+
     testStrictBaselineV4 "strict v4 dynamic map for-in iterates map keys"
         "var m={}; m['p'+1]=1; m['p'+2]=2; var ks=[]; for(var k in m) ks.push(k); ks.sort(); var s=''; for(var i=0;i<ks.length;i++) s+=ks[i]+'='+m[ks[i]]+';'; s"
         "p1=1;p2=2;"
