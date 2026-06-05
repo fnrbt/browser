@@ -4261,6 +4261,14 @@ let runAll () =
         "var a = Array.from([1,2,3], function(x){ return x * 2; }); a.join(',')"
         "2,4,6"
 
+    testStrictBaselineV4 "strict v4 Array.from copies sparse array holes as undefined"
+        "var a = [1,,3]; var b = Array.from(a); [b.length, b[0], b[1] === undefined, b[2], 1 in b].join(':')"
+        "3:1:true:3:true"
+
+    testStrictBaselineV4 "strict v4 Array.from honors Array prototype iterator override"
+        "Array.prototype[Symbol.iterator] = function(){ var done = false; return { next: function(){ if (done) return { done: true }; done = true; return { value: 99, done: false }; } }; }; Array.from([1,2,3]).join(',')"
+        "99"
+
     testStrictBaselineV4 "strict v4 Array.from copies array-like objects"
         "var a = Array.from({0:'a',1:'b',length:2}); a.join('')"
         "ab"
