@@ -498,6 +498,17 @@ let private elementChildren (node: DomNode) =
 let private getTag (node: DomNode) =
     match node.kind with ElementNode (tag, _, _, _) -> Some tag | _ -> None
 
+let private isElement (node: DomNode) =
+    match node.kind with
+    | ElementNode _ -> true
+    | _ -> false
+
+let private collectPreOrder (predicate: DomNode -> bool) (root: DomNode) =
+    let rec collect acc (node: DomNode) =
+        let acc = if predicate node then node :: acc else acc
+        node.children |> List.fold collect acc
+    collect [] root |> List.rev
+
 let rec private matchesPseudo (node: DomNode) (pseudo: PseudoClass) : bool =
     match pseudo with
     | FirstChild ->
@@ -676,45 +687,51 @@ let matchesSelectorList (node: DomNode) (selectors: Selector list) : bool =
 // --- Traversal ---
 
 let querySelector (root: DomNode) (selectorString: string) : DomNode option =
-    let selectors = parseList selectorString
-    if selectors.IsEmpty then None
-    else
+    if selectorString.Trim() = "*" then
         let rec search (node: DomNode) =
-            if matchesSelectorList node selectors then
-                Some node
-            else
-                node.children |> List.tryPick search
+            if isElement node then Some node
+            else node.children |> List.tryPick search
         search root
+    else
+        let selectors = parseList selectorString
+        if selectors.IsEmpty then None
+        else
+            let rec search (node: DomNode) =
+                if matchesSelectorList node selectors then
+                    Some node
+                else
+                    node.children |> List.tryPick search
+            search root
 
 let querySelectorAll (root: DomNode) (selectorString: string) : DomNode list =
-    let selectors = parseList selectorString
-    if selectors.IsEmpty then []
+    if selectorString.Trim() = "*" then
+        collectPreOrder isElement root
     else
-        let rec collect (node: DomNode) =
-            let current = if matchesSelectorList node selectors then [node] else []
-            let descendants = node.children |> List.collect collect
-            current @ descendants
-        collect root
+        let selectors = parseList selectorString
+        if selectors.IsEmpty then []
+        else collectPreOrder (fun node -> matchesSelectorList node selectors) root
 
 let getElementsByTagName (root: DomNode) (tagName: string) : DomNode list =
     let tag = tagName.ToLowerInvariant()
-    let rec collect (node: DomNode) =
-        let hit = match node.kind with
-                  | ElementNode (t, _, _, _) when t = tag || tag = "*" -> [node]
-                  | _ -> []
-        hit @ (node.children |> List.collect collect)
-    collect root
+    collectPreOrder
+        (fun node ->
+            match node.kind with
+            | ElementNode (t, _, _, _) -> t = tag || tag = "*"
+            | _ -> false)
+        root
 
 let getElementsByClassName (root: DomNode) (className: string) : DomNode list =
-    let rec collect (node: DomNode) =
-        let hit = match node.kind with
-                  | ElementNode (_, attrs, _, _) ->
-                      match Map.tryFind "class" attrs with
-                      | Some cls when cls.Split([|' '; '\n'; '\r'; '\t'|], System.StringSplitOptions.RemoveEmptyEntries) |> Array.contains className -> [node]
-                      | _ -> []
-                  | _ -> []
-        hit @ (node.children |> List.collect collect)
-    collect root
+    collectPreOrder
+        (fun node ->
+            match node.kind with
+            | ElementNode (_, attrs, _, _) ->
+                match Map.tryFind "class" attrs with
+                | Some cls ->
+                    cls.Split([|' '; '\n'; '\r'; '\t'|], System.StringSplitOptions.RemoveEmptyEntries)
+                    |> Array.contains className
+                | _ -> false
+            | _ -> false)
+        root
 
 let closest (node: DomNode) (selectorString: string) : DomNode option =
     let selectors = parseList selectorString

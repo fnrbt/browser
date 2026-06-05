@@ -401,6 +401,12 @@ setTimeout(function() {
     first.setAttribute('class', 'item first');
     first.setAttribute('data-kind', 'alpha');
     first.setAttribute('title', 'temporary');
+    check('universal selector elements only', function() {
+      var all = root.querySelectorAll('*');
+      if (!all.length || all[0] !== root) return false;
+      for (var ui = 0; ui < all.length; ui++) if (all[ui].nodeType !== 1) return false;
+      return true;
+    });
     check('set/get/hasAttribute', function() { return first.getAttribute('data-kind') === 'alpha' && first.hasAttribute('title'); });
     first.removeAttribute('title');
     check('removeAttribute', function() { return !first.hasAttribute('title'); });
@@ -1218,6 +1224,12 @@ surfaceOk(attrNames.length === 5 && sawDataKind && child.attributes.length === 5
 
 surfaceOk(document.querySelector('#modern-surface-child') === child, 'document query child identity');
 surfaceOk(root.querySelector('.nested') === nested, 'element query nested identity');
+var universalNodes = root.querySelectorAll('*');
+var universalElementsOnly = universalNodes.length > 0 && universalNodes[0] === root;
+for (var universalIndex = 0; universalIndex < universalNodes.length; universalIndex = universalIndex + 1) {
+  if (universalNodes[universalIndex].nodeType !== 1) universalElementsOnly = false;
+}
+surfaceOk(universalElementsOnly, 'universal selector elements only');
 surfaceOk(root.getElementsByClassName('query-target').length === 2, 'element class query count before fragment');
 surfaceOk(root.getElementsByTagName('span').length === 2, 'element tag query count before fragment');
 
