@@ -37,14 +37,21 @@ Correctness proof needed:
 ## Current Situation
 
 Last committed source fix:
-- DOM event-listener exception isolation.
+- Add a WeakMap object-key index for Polymer/custom-element metadata caches.
 
 Latest verified source fix:
-- Batch QuoteLang runtime-extension snapshot saves after compiling missing browser thunks.
+- Add a WeakMap object-key index for Polymer/custom-element metadata caches.
 
 Current uncommitted source experiments:
 - Opt-in `--wait-video-frame` browse flag plumbing.
 - MediaSource instance tracing/debug hooks. Debug only; do not commit as a fix.
+- Hot-script activation/property diagnostics. Debug only unless promoted to a generic diagnostic flag.
+
+Current high-leverage latency read:
+- Warm YouTube is still dominated by main JS execution in `script#36`, not media decode, but the first large steady-state reduction landed.
+- Hot function dumps showed Polymer/custom-element metadata caches using a global WeakMap. WeakMap was linear for object keys.
+- Adding a hidden object-key index to WeakMap moved warm `script#36 exec` from about `32.7-33.1s` down to `22.7s`, and initial render from about `62.6-63.2s` down to `53.2s`.
+- The next large lever should again come from hot generated-function attribution, not count-only property-helper shaving.
 
 Current media/playback status:
 - Recent corrected YouTube trace reaches MSE creation, object URL attach, `play()`, and `addSourceBuffer`.
@@ -140,6 +147,58 @@ Rejected shortcut:
 - Do not special-case YouTube URLs or player code.
 
 ## Investigated, Kept As Fixes
+
+### F5. Add WeakMap object-key index for Polymer metadata caches
+
+Status: verified locally.
+
+Files:
+- `compiler/QuoteLang/CollectionRuntime.fs`
+- `compiler/QuoteLang/JsHeap.fs`
+- `app/src/Sim/JsRuntimeTests.fs`
+
+Hypothesis:
+- YouTube `script#36` spends a large fraction of execution in Polymer/custom-element setup.
+- Hot JIT samples concentrated in `ft24987 D`, `ft19092`, and `ft1418`.
+- Dumped `ft24987 D` is a two-level metadata cache:
+  - outer `H.get(l)` / `H.set(l, new h)`
+  - inner `B.get(t)` / `B.set(t, new h)`
+- `Map` already had a string-key index, but `WeakMap` object-key lookup was a linear scan over hidden key/value arrays. A global metadata WeakMap keyed by prototypes/classes can become quadratic during custom-element registration.
+
+Change:
+- Add hidden per-object WeakMap identity keys.
+- Add a hidden null-prototype object index table on WeakMap instances after the collection crosses the same small threshold used by Map/Set string indexes.
+- Keep the existing key/value arrays as storage and rebuild the index on delete when needed.
+
+Validation:
+- `dotnet build app/App.fsproj` passed.
+- Standalone smoke returned `v95:false:y25:true`.
+- Full JS runtime suite: `377/377 passed`, `/usr/bin/time elapsed=58.82`.
+- First YouTube run after the source change paid a one-time browser runtime-extension save:
+  - `installModernDomCore=64000ms`
+  - `script#36 exec=22253ms`
+  - not end-to-end comparable because of the snapshot write.
+- True warm YouTube `--wait 0` after snapshot refresh:
+  - `/usr/bin/time`: `elapsed=53.56`
+  - `installModernDomCore=1303ms`
+  - `script#36 compile=3937ms`, `exec=22730ms`, `total=26668ms`
+  - `applyInlineScripts.done=46511ms`
+  - `browse.performNavigate=49139ms`
+  - `browse.renderFrameInitial=53202ms`
+
+Comparison:
+- Previous comparable warm baselines:
+  - `youtube-dynmap-detail-warm`: `script#36 exec=33091ms`, `applyInlineScripts.done=56344ms`, `renderFrameInitial=63186ms`
+  - `youtube-getflags-nomap-warm`: `script#36 exec=32699ms`, `applyInlineScripts.done=56109ms`, `renderFrameInitial=62649ms`
+- WeakMap index warm:
+  - `script#36 exec=22730ms`
+  - `applyInlineScripts.done=46511ms`
+  - `renderFrameInitial=53202ms`
+
+Read:
+- This is the first confirmed large steady-state YouTube JS execution win in this session.
+- It also explains the Polymer/shape confusion: the hot work was not just shape creation count; it was runtime metadata lookup during custom-element/property registration.
+- Remaining latency is still large enough for another high-leverage pass, but this fix moved about `9.5-10s` on the important path.
 
 ### F4. Batch browser QuoteLang runtime-extension snapshot saves
 
@@ -270,6 +329,121 @@ Read:
 - It does not complete playback by itself: the latest trace still lacks media segment fetches/appends.
 
 ## Hypotheses Investigated And Discarded
+
+### D8. Hot `objDynMapLiveCount` helper calls are the main `script#36` wall
+
+Status: investigated; not a high-leverage fix. Source currently still dirty as an experiment.
+
+Hypothesis:
+- `script#36` had `objDynMapLiveCount` around `237045` calls.
+- Named-write and defineProperty paths only needed a boolean "does this object already have dynamic-map entries?", so direct dyn-map slot reads might remove a large helper-call bucket.
+
+Change tested:
+- Replaced hot `objDynMapLiveCount liveObjOff > 0L` checks in named-write/defineProperty paths with direct `JsObject` dyn-map slot reads and `JsDynMapHeader.Reserved0` live-count checks.
+
+Validation:
+- `dotnet build app/App.fsproj` passed.
+- Focused `.tmp/current/dynmap-counter-smoke.js` returned `417`.
+
+Warm YouTube result:
+- `script#36 liveCount` dropped from `237045` to `6789`.
+- `script#36 exec=32836ms`, versus counter-baseline `33091ms`.
+- `applyInlineScripts.done=56192ms`, versus counter-baseline `56344ms`.
+- `browse.performNavigate=58502ms`, versus counter-baseline `59185ms`.
+- `browse.renderFrameInitial=62829ms`, versus counter-baseline `63186ms`.
+
+Conclusion:
+- This removed a large call count but did not materially move latency.
+- Live-count helper calls are not the current high-leverage wall.
+
+### D9. `objDynMapGetFlags` no-map nested lookup is the main `script#36` wall
+
+Status: investigated; not a high-leverage fix. Source currently still dirty as an experiment.
+
+Hypothesis:
+- `script#36` had about `277979` dyn-map flag lookups and about `188626` dyn-map no-map gets.
+- `objDynMapGetFlags` called `objDynMapGet` before proving a dyn map exists, so skipping the nested lookup on no-map objects might cut a meaningful chunk of runtime.
+
+Change tested:
+- Added a central no-map guard inside `objDynMapGetFlags`.
+- If the receiver has no valid dyn-map ref, the helper clears `PropertyLookupFound` and returns `-1` without calling `objDynMapGet`.
+
+Validation:
+- `dotnet build app/App.fsproj` passed.
+- Focused `.tmp/current/dynmap-counter-smoke.js` returned `417`.
+- Smoke counters moved as intended: `dynGet` fell from `13` to `7`, `dynGetNoMap` to `0`.
+
+Warm YouTube result:
+- `script#36 dynGet calls` dropped from about `539839` to `414235`.
+- `script#36 dynGet noMap` dropped from about `188626` to `63065`.
+- `script#36 exec=32699ms`, versus counter-baseline `33091ms`.
+- `applyInlineScripts.done=56109ms`, versus counter-baseline `56344ms`.
+- `browse.performNavigate=58642ms`, versus counter-baseline `59185ms`.
+- `browse.renderFrameInitial=62649ms`, versus counter-baseline `63186ms`.
+
+Conclusion:
+- This is a small generic cleanup at best, not the big latency lever.
+- Large helper-count reductions in this path are not explaining the remaining roughly `33s` `script#36` execution.
+
+### D6. DefineProperty data-descriptor fanout guard fixes YouTube shape churn
+
+Status: discarded; source reverted.
+
+Hypothesis:
+- `Object.defineProperty` with runtime-looking data-descriptor names might bypass the existing shape/dynamic-map split and create many shape transitions.
+- A per-parent fanout guard could route high-fanout descriptor-defined fields to the dynamic map with descriptor flags.
+
+Validation:
+- Focused smoke passed:
+  - result `1780`
+  - `shapeDelta=35`
+  - `defineFlags=32`
+  - `dynSet=8`
+- Full JS runtime suite passed: `376/376 passed`.
+
+YouTube result:
+- Cold shape-profile pass: `script#36 shapes=+14446`, `transitions=+7630`, `shapeOrigins named=4220 propFlags=1867 defineFlags=3410`.
+- Warm pass: `elapsed=64.30`, `script#36 total=37481ms`, `exec=33586ms`.
+
+Conclusion:
+- This did not materially reduce YouTube shape creation or improve latency.
+- The defineProperty descriptor path is not the main source of the current `script#36` wall.
+
+### D7. Name-fanout guard for ordinary named writes reduces latency
+
+Status: discarded; source reverted.
+
+Hypothesis:
+- A name such as `superClass_` appearing on thousands of distinct parent shapes could be causing combinatorial shape growth.
+- Once the same name is added to many distinct parent shapes, route later writes for that name to the dynamic map.
+
+Validation:
+- Focused smoke passed:
+  - result `2415`
+  - `named=65`
+  - `dynSet=6`
+
+YouTube result:
+- Shape counts improved structurally:
+  - `script#36 shapes=+10488`, down from about `+14502`.
+  - `transitions=+3727`, down from about `+7680`.
+  - `superClass_` capped at `64` shape transitions.
+- Latency got much worse on true warm YouTube:
+  - `elapsed=83.29`
+  - `script#36 total=45046ms`
+  - `exec=41059ms`
+  - `applyInlineScripts.done=67500ms`
+  - `browse.performNavigate=70206ms`
+  - `browse.renderFrameInitial=82659ms`
+- Dynamic-map traffic increased:
+  - `dynGet` about `635725`
+  - `dynSet` about `141053`
+  - `icSlow` about `103365`
+
+Conclusion:
+- Shape count alone is not the latency lever.
+- Moving hot field-like properties from shapes to the dynamic map is actively bad with the current dynamic-map/property access cost.
+- The next promising direction is optimizing or precisely measuring the dynamic-map/property helper path, not adding broader demotion heuristics.
 
 ### D1. Warm setup is the steady-state YouTube bottleneck
 
