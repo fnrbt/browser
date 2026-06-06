@@ -1,3 +1,24 @@
+Current answer - host-backed DataView.getUint8 is fixed, but YouTube still does not append
+- Verified source fix:
+  - `DataView.getUint8` now reads from host-backed immutable ArrayBuffer chains via `browser_buffer_u8` when `__arrayBufferData` is absent.
+  - This closes a real zero-copy correctness hole: fetch stream chunks were visible through `Uint8Array` indexing and `DataView.getUint32`, but `DataView.getUint8` could fall through to a zero result.
+  - YouTube's player bundle has media parser code using `DataView(...).getUint8(...)` around chunk/box parsing, so this was a plausible SABR/UMP blocker.
+- Validation:
+  - `dotnet build app/App.fsproj` passed.
+  - `--dombridge-callback-surface-test fetch-host-backed-uint8array` passed with new `getUint8` assertions before and after materialization-on-mutation.
+  - `--chrome-render-jsruntime-test` passed: `378/378`, elapsed `157.18s`.
+- Live YouTube probe after the fix:
+  - artifact `.tmp/current/youtube-getuint8-media.*`
+  - command used media/fetch tracing plus wait-loop pumping.
+  - It reached repeated `googlevideo.com/videoplayback` SABR/UMP fetch responses (`application/vnd.yt-ump`) and repeated MSE create/attach/play cycles.
+  - It still showed no `appendBuffer`, no `[media] mse-append`, and no decoded-frame proof.
+  - The process eventually exited with signal 11 after about `150.79s`.
+  - The run is not a clean latency number; source/snapshot state and tracing made `applyInlineScripts.done=126091ms`.
+- Read:
+  - This was a real generic correctness fix and moved/confirmed the failure point.
+  - The next blocker is later than "fetch stream bytes are invisible to DataView": likely SABR parser semantics after byte reads, format/AV1 selection/reset behavior, or an unsafe runtime/bridge path hit during repeated media retries.
+  - Do not claim video playback is working yet.
+
 Current answer - bulk JS string copy is a real high-leverage win
 - New generic fix under test:
   - `Str.copy` lowering no longer emits a W16 per-code-unit loop.

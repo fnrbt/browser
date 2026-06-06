@@ -36,24 +36,21 @@ Correctness proof needed:
 
 ## Current Situation
 
-Latest verified source fix in progress:
-- Bulk `Str.copy` lowering through a generic LowCodeGen `MemCopy` builtin is verified for this commit.
-  - perf reason: `B_js_add_slow` was the largest native/JS self bucket at `9.06%`; slow string concat calls `Str.copy` twice.
-  - focused concat smoke: `append-small 1967ms -> 64ms`; hot run elapsed `1.45s`.
-  - warm YouTube after the fix:
-    - artifact `.tmp/current/youtube-memcopy-warm2.*`
-    - `elapsed=33.18`
-    - `applyInlineScripts.done=28119ms`
-    - `browse.renderFrameInitial=32747ms`
-    - `script#36 compile=1308ms`, `exec=13521ms`, `total=14830ms`, `lazyCompile=1991ms`.
-  - recent low-overhead warm comparison after Map fix was `renderFrameInitial=38644-38879ms`, `applyInlineScripts.done=32223-32990ms`, and `script#36 exec=16939-17264ms`.
-  - caveat: first run after the source change rewrote the QuoteLang runtime extension and is not comparable end-to-end.
-  - validation: `dotnet build app/App.fsproj`; focused concat smoke; warm YouTube; current-tree full app test `378/378`, elapsed `183.96s`.
+Latest verified source fix:
+- Host-backed `DataView.getUint8` reads immutable ArrayBuffer chains.
+  - reason: YouTube SABR/UMP parser code uses `DataView(...).getUint8(...)`; host-backed fetch chunks already worked through `Uint8Array` indexing and `DataView.getUint32`, but `getUint8` could fall through to zero when `__arrayBufferData` was absent.
+  - implementation: the `js_dataview_get_uint8` builtin now reads host metadata (`__arrayBufferHostChainId`, `__arrayBufferHostOffset`, `__arrayBufferHostLength`) and calls `browser_buffer_u8` before falling back to the slow zero path.
+  - validation: `dotnet build app/App.fsproj`; `--dombridge-callback-surface-test fetch-host-backed-uint8array`; `--chrome-render-jsruntime-test` passed `378/378`, elapsed `157.18s`.
+  - live YouTube artifact `.tmp/current/youtube-getuint8-media.*`: repeated `googlevideo.com/videoplayback` UMP fetch responses and MSE create/attach/play cycles, but still no `appendBuffer`, no `[media] mse-append`, no decoded frame; process exited signal 11 after `150.79s`.
+  - caveat: this live run is not a latency number (`applyInlineScripts.done=126091ms`) because source/snapshot state and tracing made it heavily perturbed.
 
-Last committed source fix:
+Previous committed source fix:
+- `134ad18 Use bulk copy for JS strings`.
+
+Previous committed source fixes:
 - `a14cb5e Index pseudo-element style matching`.
 
-Latest verified source fix:
+Earlier pseudo-element fix:
 - Indexed pseudo-element style lookup is committed as `a14cb5e`.
   - before: `rootOptimized total=3932ms`, `pseudoMs=2642ms`, `styleMs=1023ms`, `renderFrameInitial=38503ms`.
   - after: `rootOptimized total=2029ms`, `pseudoMs=781ms`, `styleMs=1021ms`, `renderFrameInitial=37205ms`.
@@ -175,6 +172,38 @@ Latest media trace:
   - decoded video frame
 
 ## Active Experiments
+
+### A11. Host-backed `DataView.getUint8`
+
+Status: verified source fix, playback still blocked later.
+
+Hypothesis:
+- The zero-copy fetch path wraps immutable host buffer chains in ArrayBuffers.
+- YouTube's SABR/UMP media parser uses byte-level `DataView.getUint8` reads.
+- `Uint8Array` indexing and `DataView.getUint32` already handled host-backed chunks, but `DataView.getUint8` did not; it could read missing `__arrayBufferData` and return zero.
+
+Implementation:
+- Updated `createJsDataViewGetUint8Builtin` so both fast slot layouts and the slow fallback read `__arrayBufferHostChainId`, `__arrayBufferHostOffset`, and `__arrayBufferHostLength`.
+- When host metadata is valid and the byte index is in range, the builtin reads the byte through `browser_buffer_u8`.
+- Preserved materialization-on-mutation behavior; this only fixes immutable reads before mutation.
+
+Validation:
+- `dotnet build app/App.fsproj` passed.
+- Focused guard passed: `--dombridge-callback-surface-test fetch-host-backed-uint8array`.
+  - The test now asserts `DataView.getUint8` on the original host-backed chunk and on a subarray-offset view, before and after indexed mutation materializes backing data.
+- Broader suite passed: `--chrome-render-jsruntime-test`, `378/378`, elapsed `157.18s`.
+
+Live YouTube result:
+- Artifact: `.tmp/current/youtube-getuint8-media.*`
+- Reached repeated `googlevideo.com/videoplayback` SABR/UMP fetch responses (`application/vnd.yt-ump`, including 771257-byte and 331086-byte bodies).
+- Repeated MSE create/attach/play cycles continued.
+- Still no observed `appendBuffer`, no `[media] mse-append`, and no decoded frame.
+- Process exited with signal 11 after `150.79s`.
+- This run is not a latency comparison: `applyInlineScripts.done=126091ms` due source/snapshot/tracing perturbation.
+
+Read:
+- This was a real generic zero-copy correctness fix and moves the suspected failure point later.
+- Next playback work should instrument parser/reset behavior after host-backed chunk reads, with minimal tracing, and separately chase the signal-11 crash.
 
 ### A10. Bulk `Str.copy` lowering with LowCodeGen `MemCopy`
 
