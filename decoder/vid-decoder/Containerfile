@@ -1,11 +1,25 @@
 FROM alpine:3.22 AS builder
 
 ARG FFMPEG_VERSION=7.1.1
+ARG DAV1D_VERSION=1.5.1
 
 RUN apk add --no-cache \
-    zig musl-dev gcc make pkgconf perl nasm tar xz curl zlib-dev zlib-static
+    zig musl-dev gcc make pkgconf perl nasm tar xz curl \
+    zlib-dev zlib-static meson ninja python3
 
 WORKDIR /build
+
+RUN curl -fsSL "https://code.videolan.org/videolan/dav1d/-/archive/${DAV1D_VERSION}/dav1d-${DAV1D_VERSION}.tar.gz" -o dav1d.tar.gz && \
+    tar -xf dav1d.tar.gz && \
+    cd "dav1d-${DAV1D_VERSION}" && \
+    meson setup build \
+      --prefix=/usr \
+      --libdir=lib \
+      --default-library=static \
+      --buildtype=release \
+      -Denable_tools=false \
+      -Denable_tests=false && \
+    ninja -C build install
 
 # Build a small static FFmpeg: demux/decode/scale only, no network stack.
 # The browser downloads bytes itself and feeds FFmpeg through custom AVIO.
@@ -27,10 +41,11 @@ RUN curl -fsSL "https://ffmpeg.org/releases/ffmpeg-${FFMPEG_VERSION}.tar.xz" -o 
       --enable-avcodec \
       --enable-avutil \
       --enable-swscale \
+      --enable-libdav1d \
       --enable-protocol=file \
       --enable-demuxer=mov,matroska,webm,mpegts,hls,aac,mp3,ogg,wav,gif \
       --enable-parser=h264,hevc,vp8,vp9,av1,aac,mpegaudio,opus,vorbis \
-      --enable-decoder=h264,hevc,vp8,vp9,av1,aac,mp3,opus,vorbis,pcm_s16le,gif \
+      --enable-decoder=h264,hevc,vp8,vp9,av1,libdav1d,aac,mp3,opus,vorbis,pcm_s16le,gif \
       --enable-bsf=h264_mp4toannexb,hevc_mp4toannexb,av1_frame_merge \
       --enable-zlib && \
     make -j"$(nproc)" && \
@@ -47,7 +62,7 @@ RUN zig build-exe main.zig \
       -L/opt/ffmpeg/lib \
       -L/usr/lib \
       -static \
-      -lavformat -lavcodec -lswscale -lswresample -lavutil -lz -lm -lpthread -lc \
+      -lavformat -lavcodec -lswscale -lswresample -lavutil -ldav1d -lz -lm -lpthread -lc \
       --name vid-decoder && \
     strip vid-decoder
 

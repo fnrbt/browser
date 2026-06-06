@@ -232,7 +232,13 @@ fn openCodec() !void {
     const stream = fc.*.streams[@intCast(codec.video_idx)];
     codec.time_base = stream.*.time_base;
 
-    const dec = c.avcodec_find_decoder(stream.*.codecpar.*.codec_id) orelse return error.NoDecoder;
+    const codec_id = stream.*.codecpar.*.codec_id;
+    const preferred_dec =
+        if (codec_id == c.AV_CODEC_ID_AV1)
+            c.avcodec_find_decoder_by_name("libdav1d")
+        else
+            null;
+    const dec = preferred_dec orelse c.avcodec_find_decoder(codec_id) orelse return error.NoDecoder;
     codec.codec_ctx = c.avcodec_alloc_context3(dec) orelse return error.AllocCodec;
     _ = c.avcodec_parameters_to_context(codec.codec_ctx.?, stream.*.codecpar);
     codec.codec_ctx.?.*.thread_count = 2;
