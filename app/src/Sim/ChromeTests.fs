@@ -7865,7 +7865,8 @@ let private testFetchHostChainDecodeSurfaceOnly () =
         }).then(function(buf) {
           var view = new Uint8Array(buf);
           var last = view.length > 0 ? view[view.length - 1] : -1;
-          check('responseBlobArrayBuffer', new TextDecoder().decode(buf), view[0] === 123 && view[1] === 34 && last === 125, 'bytes=' + buf.byteLength + ',first=' + view[0] + ',second=' + view[1] + ',last=' + last);
+          var hostBacked = typeof buf.__arrayBufferData === 'undefined' && buf.__arrayBufferHostChainId > 0;
+          check('responseBlobArrayBuffer', new TextDecoder().decode(buf), hostBacked && view[0] === 123 && view[1] === 34 && last === 125, 'bytes=' + buf.byteLength + ',host=' + hostBacked + ',first=' + view[0] + ',second=' + view[1] + ',last=' + last);
         }, fail('responseBlobArrayBuffer', 'fetch'));
         } catch (e) {
           __browserTestReport(1260, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
@@ -7900,6 +7901,8 @@ let private testFetchHostBackedUint8ArraySurfaceOnly () =
                 var sub = chunk.subarray(1, 4);
                 var copied = new Uint8Array(chunk);
                 var sliced = chunk.slice(1, 4);
+                var blob = new Blob([sub, sliced]);
+                var blobRange = blob.slice(2, 5);
                 var view = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength);
                 var before = [
                   first.done,
@@ -7963,7 +7966,37 @@ let private testFetchHostBackedUint8ArraySurfaceOnly () =
                 ].join(':');
                 var expectedBefore = 'false:true:5:undefined:true:10:40:169090600:673059850:337520690:10:40:20:2580:5130:7720:5150:true:1:3:20:40:true:undefined:true:5:20:true:undefined:true:3:20:40:undefined';
                 var expectedAfter = 'true:10:99:30:99:174267944:99:99:2659:25354:25374:99:10:20:77:20:40:true:false';
-                __browserTestReport(1115, before === expectedBefore && after === expectedAfter, 'before=' + before + ' after=' + after + ' step=' + step);
+                step = 'blob-arraybuffer';
+                return Promise.all([blob.arrayBuffer(), blobRange.arrayBuffer()]).then(function(results) {
+                  var blobBuf = results[0];
+                  var rangeBuf = results[1];
+                  var blobView = new Uint8Array(blobBuf);
+                  var rangeView = new Uint8Array(rangeBuf);
+                  var blobDetail = [
+                    blob.size,
+                    blobBuf.byteLength,
+                    typeof blobBuf.__arrayBufferData,
+                    blobBuf.__arrayBufferHostChainId > 0,
+                    blobView.length,
+                    blobView[0],
+                    blobView[1],
+                    blobView[2],
+                    blobView[3],
+                    blobView[4],
+                    blobView[5],
+                    blobRange.size,
+                    rangeBuf.byteLength,
+                    typeof rangeBuf.__arrayBufferData,
+                    rangeBuf.__arrayBufferHostChainId > 0,
+                    rangeView[0],
+                    rangeView[1],
+                    rangeView[2]
+                  ].join(':');
+                  var expectedBlob = '6:6:undefined:true:6:20:30:40:20:30:40:3:3:undefined:true:40:20:30';
+                  __browserTestReport(1115, before === expectedBefore && after === expectedAfter && blobDetail === expectedBlob, 'before=' + before + ' after=' + after + ' blob=' + blobDetail + ' step=' + step);
+                }, function(e) {
+                  __browserTestReport(1115, false, 'blob-error step=' + step + ' ' + (e && e.name) + ':' + (e && e.message));
+                });
               });
             }, function(e) {
               __browserTestReport(1115, false, 'fetch-error step=' + step + ' ' + (e && e.name) + ':' + (e && e.message));

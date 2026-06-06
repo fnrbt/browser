@@ -459,12 +459,60 @@ let createImmutableBufferChain (segments: int seq) : int =
         for segmentId in segmentArray do releaseImmutableBuffer segmentId |> ignore
         id
 
+let private createImmutableBufferChainFromBorrowedSegments (segments: int[]) : int =
+    let validSegments = ResizeArray<int>()
+    let addedRefs = ResizeArray<int>()
+    let mutable total = 0
+    let mutable ok = true
+    let mutable index = 0
+    while index < segments.Length && ok do
+        let id = segments.[index]
+        if id > 0 then
+            match immutableBufferLength id with
+            | Some len when len > 0 ->
+                if addImmutableBufferRef id then
+                    validSegments.Add(id)
+                    addedRefs.Add(id)
+                    total <- total + len
+                else
+                    ok <- false
+            | Some _ -> ()
+            | None -> ok <- false
+        index <- index + 1
+    if not ok then
+        for id in addedRefs do releaseImmutableBuffer id |> ignore
+        0
+    elif total = 0 then
+        for id in addedRefs do releaseImmutableBuffer id |> ignore
+        0
+    else
+        let id = Interlocked.Increment(&nextImmutableBufferChainId)
+        immutableBufferChains.[id] <- {
+            Segments = validSegments.ToArray()
+            Length = total
+            RefCount = 1
+        }
+        id
+
 let addImmutableBufferChainRef (id: int) : bool =
     match immutableBufferChains.TryGetValue(id) with
     | true, entry ->
         Interlocked.Increment(&entry.RefCount) |> ignore
         true
     | false, _ -> false
+
+let appendImmutableBufferChains (leftId: int) (rightId: int) : int =
+    match immutableBufferChains.TryGetValue(leftId), immutableBufferChains.TryGetValue(rightId) with
+    | (true, left), (true, right) when left.Length > 0 && right.Length > 0 ->
+        let segments = Array.zeroCreate<int> (left.Segments.Length + right.Segments.Length)
+        Array.Copy(left.Segments, 0, segments, 0, left.Segments.Length)
+        Array.Copy(right.Segments, 0, segments, left.Segments.Length, right.Segments.Length)
+        createImmutableBufferChainFromBorrowedSegments segments
+    | (true, left), _ when left.Length > 0 ->
+        if addImmutableBufferChainRef leftId then leftId else 0
+    | _, (true, right) when right.Length > 0 ->
+        if addImmutableBufferChainRef rightId then rightId else 0
+    | _ -> 0
 
 let createImmutableBufferChainSlice (id: int) (offset: int) (length: int) : int =
     match immutableBufferChains.TryGetValue(id) with
