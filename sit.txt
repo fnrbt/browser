@@ -1,3 +1,40 @@
+Current answer - host immutable buffers now keep a zero-copy append/slice graph
+- Fix made:
+  - Replaced flat immutable host-chain entries with graph nodes in `engine/SharedMemory.fs`.
+  - Chain nodes are now `SegmentList`, `SliceView`, and `AppendView`.
+  - `slice` retains the source chain and records an offset/length instead of creating new slice segment entries.
+  - `append` retains left/right child chains and records a non-destructive append node instead of flattening child segment ids into a new chain.
+  - `byteAt`, `immutableBufferChainSegments`, `readImmutableBufferChain`, and `releaseImmutableBufferChain` now traverse/release the graph.
+- Why it matters:
+  - This matches the intended zero-copy model: fetch/host bytes can stay as immutable chain views through `ArrayBuffer.slice`, typed-array `subarray`, Blob append, Blob slice, and MSE append.
+  - JS mutation remains the materialization boundary through the existing typed-array/DataView copy-on-write path.
+  - Public `__arrayBufferData` remains absent; backing state is still hidden-slot based.
+- Validation:
+  - `dotnet build app/App.fsproj --no-restore` passed.
+  - `JS_SNAPSHOT_AUTO=0 dotnet app/bin/Debug/net10.0/App.dll --dombridge-callback-surface-test fetch-host-backed-arraybuffer-slice-append` passed.
+  - `JS_SNAPSHOT_AUTO=0 dotnet app/bin/Debug/net10.0/App.dll --dombridge-callback-surface-test fetch-host-backed-uint8array` passed.
+  - `JS_SNAPSHOT_AUTO=0 dotnet app/bin/Debug/net10.0/App.dll --dombridge-callback-surface-test fetch-host-chain-decode` passed.
+  - `JS_SNAPSHOT_AUTO=0 dotnet app/bin/Debug/net10.0/App.dll --dombridge-callback-surface-test fetch-arraybuffer-mse` passed.
+- Next YouTube work:
+  - This is infrastructure, not first-frame proof.
+  - Resume at the current playback boundary: media UMP bytes reach the YouTube parser/buckets, but no `SourceBuffer.appendBuffer` / `[media] mse-append` has been observed yet.
+
+Current answer - YouTube now reaches UMP media fetches, but still never calls appendBuffer
+- Latest live playback artifact:
+  - `.tmp/current/youtube-arraybuffer-slice-media.*`
+  - `/usr/bin/time` ended `Command terminated by signal 11`, `elapsed=183.32`.
+  - Page reached `MediaSource` setup repeatedly: object URLs attached, `play()` called, audio `audio/webm; codecs="opus"` SourceBuffers added, video `video/webm; codecs="vp09.00.51.08.01.01.01.01.00"` SourceBuffers added, `sourceopen` dispatched.
+  - Browser bridge fetched repeated `googlevideo.com/videoplayback` responses with content type `application/vnd.yt-ump` and body sizes around `331086`, `570352`, and `771257` bytes.
+  - No trace line for `SourceBuffer.appendBuffer`, no `[media] mse-append`, and no decoded frame before the crash.
+- Current failure boundary:
+  - We are past player creation, MSE capability probing, SourceBuffer creation, and media fetch.
+  - The missing transition is response stream bytes -> YouTube byte queue / UMP parser -> SourceBuffer append.
+- Active short-loop probe:
+  - Added a focused DOM callback surface case `fetch-stream-youtube-byte-queue`.
+  - It mimics the player loader loop: `fetch(...).body.getReader().read()` until EOF, append host-backed chunks to a YouTube-style `JQ` queue, widen adjacent views with `new Uint8Array(buffer, byteOffset, length + next.length)`, split, and parse one-byte/five-byte KAI values.
+  - If this fails, fix the generic stream/typed-array/DataView path before another full YouTube run.
+  - If it passes, the next target is actual UMP message handling or player error/reporting around the parser.
+
 Current answer - ArrayBuffer.prototype.slice now preserves host-backed ranges and Blob appendability
 - Fix made:
   - Added `ArrayBuffer.prototype.slice(start, end)`.

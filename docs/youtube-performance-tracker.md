@@ -36,14 +36,37 @@ Correctness proof needed:
 
 ## Current Situation
 
+Latest live playback boundary:
+- Artifact `.tmp/current/youtube-arraybuffer-slice-media.*`.
+- Command ended with signal 11 after `elapsed=183.32`.
+- The page repeatedly reached player/MSE setup: MediaSource object URLs attached, `play()` called, audio/video SourceBuffers created, `sourceopen` dispatched, and WebM VP9 media capabilities accepted.
+- The bridge repeatedly fetched `googlevideo.com/videoplayback` responses with `application/vnd.yt-ump` bodies around `331086`, `570352`, and `771257` bytes.
+- There was still no `SourceBuffer.appendBuffer`, no `[media] mse-append`, and no decoded frame.
+- Current failure boundary is therefore response stream bytes -> YouTube byte queue / UMP parser -> append, not SourceBuffer creation/decode entry.
+
+Active probe:
+- `fetch-stream-youtube-byte-queue` is a focused DOM callback surface test for the player-style path:
+  - `fetch(...).body.getReader().read()` loop to EOF.
+  - append host-backed `Uint8Array` chunks to a YouTube-style `JQ` queue.
+  - widen adjacent views with `new Uint8Array(buffer, byteOffset, length + next.length)`.
+  - split host-backed views and parse one-byte/five-byte KAI values through indexed reads and `DataView`.
+- If this probe fails, fix the generic stream/typed-array/DataView path before another full YouTube run.
+- If it passes, continue into actual UMP message handling and player error/reporting.
+
 Latest verified source fix:
+- Host immutable buffer chains now preserve append/slice structure as graph nodes.
+  - reason: the intended zero-copy path is host immutable buffer chain -> ArrayBuffer hidden host backing -> subarray/slice/range views -> non-destructive append -> materialize only on mutation or explicit native byte-array read.
+  - implementation: `SharedMemory` chain entries are now `SegmentList`, `SliceView`, or `AppendView`; `append` retains child chains, `slice` retains the source chain with a range, and native consumers can still flatten to `ArraySegment<byte>` lists without copying bytes.
+  - validation: `dotnet build app/App.fsproj --no-restore`; `--dombridge-callback-surface-test fetch-host-backed-arraybuffer-slice-append`; `fetch-host-backed-uint8array`; `fetch-host-chain-decode`; `fetch-arraybuffer-mse`.
+
+Previous verified source fix:
 - `ArrayBuffer.prototype.slice` preserves host-backed immutable buffer-chain ranges.
   - reason: YouTube/media code can slice raw ArrayBuffers, not only typed arrays; before this, raw `ArrayBuffer.slice` was missing, so a zero-copy host chain could not reliably pass through ArrayBuffer range operations before Blob/MSE append.
   - implementation: added `js_array_buffer_slice`; mutable buffers copy into a fresh backing Arr, while host-backed immutable buffers call `browser_buffer_slice` and create a new hidden host-chain backed ArrayBuffer.
   - bug found/fixed: the first install used `JsEntityDef.methodBuiltin2`, which creates a plain function adapter and does not pass the receiver. The builtin received `start` as `thisArg` and returned `undefined`. The method is now installed with `defineNativeBuiltinMethodProperty2`, matching typed-array/DataView prototype methods.
   - validation: `dotnet build app/App.fsproj --no-restore`; focused JS smoke returned `4:4:99:4:2:[object ArrayBuffer]:false`; `--dombridge-callback-surface-test fetch-host-backed-arraybuffer-slice-append` passed.
 
-Previous verified source fix:
+Earlier verified source fix:
 - Host-backed `DataView.getUint8` reads immutable ArrayBuffer chains.
   - reason: YouTube SABR/UMP parser code uses `DataView(...).getUint8(...)`; host-backed fetch chunks already worked through `Uint8Array` indexing and `DataView.getUint32`, but `getUint8` could fall through to zero when backing data was still host-backed.
   - validation: `dotnet build app/App.fsproj`; `--dombridge-callback-surface-test fetch-host-backed-uint8array`; `--chrome-render-jsruntime-test` passed `378/378`, elapsed `157.18s`.
@@ -178,6 +201,36 @@ Latest media trace:
   - decoded video frame
 
 ## Active Experiments
+
+### A13. Host immutable buffer chain graph
+
+Status: verified source fix; no fresh live YouTube playback proof yet.
+
+Hypothesis:
+- The zero-copy byte path should be a graph of immutable host buffers, range views, and appends.
+- The previous host chain avoided byte copies, but `slice` created new segment descriptors and `append` flattened child segment lists into a new flat chain.
+- Keeping `SliceView` and `AppendView` nodes should preserve non-destructive composition through Blob/MSE paths until JS mutation explicitly materializes an ArrayBuffer.
+
+Implementation:
+- Replaced flat host-chain entries in `engine/SharedMemory.fs` with immutable graph nodes:
+  - `SegmentList` for original host-owned immutable byte segments.
+  - `SliceView` for range views over an existing chain.
+  - `AppendView` for non-destructive concatenation of two retained child chains.
+- `releaseImmutableBufferChain` now releases child chain references recursively.
+- `immutableBufferChainByteAt`, `immutableBufferChainSegments`, and `readImmutableBufferChain` now traverse the graph.
+- Native consumers such as MSE still receive `ArraySegment<byte>` lists and only copy when they explicitly request a byte array.
+
+Validation:
+- `dotnet build app/App.fsproj --no-restore` passed.
+- `JS_SNAPSHOT_AUTO=0 dotnet app/bin/Debug/net10.0/App.dll --dombridge-callback-surface-test fetch-host-backed-arraybuffer-slice-append` passed.
+- `JS_SNAPSHOT_AUTO=0 dotnet app/bin/Debug/net10.0/App.dll --dombridge-callback-surface-test fetch-host-backed-uint8array` passed.
+- `JS_SNAPSHOT_AUTO=0 dotnet app/bin/Debug/net10.0/App.dll --dombridge-callback-surface-test fetch-host-chain-decode` passed.
+- `JS_SNAPSHOT_AUTO=0 dotnet app/bin/Debug/net10.0/App.dll --dombridge-callback-surface-test fetch-arraybuffer-mse` passed.
+
+Read:
+- This implements the requested append/subarray/slice graph at the host immutable-buffer layer.
+- JS-visible ArrayBuffer state still uses hidden `arrayBufferHostChain/Offset/Length` metadata; mutation still goes through the existing materialize-on-write path.
+- This is a generic zero-copy infrastructure fix, not proof that YouTube reaches `SourceBuffer.appendBuffer`.
 
 ### A12. Zero-copy `ArrayBuffer.prototype.slice`
 
