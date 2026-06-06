@@ -4193,9 +4193,9 @@ let runAll () =
         "var a = new Uint8Array(4); a[2] = 5; a[0] + ':' + a[2] + ':' + a.length"
         "0:5:4"
 
-    testStrictBaselineV4 "strict v4 typed array metadata fallback writes backing bytes"
-        "var buf = new ArrayBuffer(4); var fake = {}; fake.buffer = buf; fake.length = 4; fake.byteOffset = 0; fake.__typedArrayBytesPerElement = 1; fake[0] = 7; var view = new Uint8Array(buf); [fake[0], view[0], Object.prototype.hasOwnProperty.call(fake, '0')].join(':')"
-        "7:7:false"
+    testStrictBaselineV4 "strict v4 typed array metadata names are not internal surface"
+        "var buf = new ArrayBuffer(4); var fake = {}; fake.buffer = buf; fake.length = 4; fake.byteOffset = 0; fake.__typedArrayBytesPerElement = 1; fake[0] = 7; var view = new Uint8Array(buf); [fake[0], view[0], Object.prototype.hasOwnProperty.call(fake, '0'), ('__typedArrayBytesPerElement' in view), ('__typedArrayCtorName' in view), ('__typedArrayToStringTag' in view), Object.prototype.toString.call(view)].join(':')"
+        "7:0:true:false:false:false:[object Uint8Array]"
 
     testStrictBaselineV4 "strict v4 Uint8Array set copies source values"
         "var a = new Uint8Array(3); a.set([7,8,9]); a[0] + ':' + a[1] + ':' + a[2]"
