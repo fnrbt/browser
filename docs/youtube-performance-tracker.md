@@ -532,6 +532,15 @@ Correctness requirements:
 - Numeric writes must materialize a mutable JS byte array before mutating.
 - Existing host-chain metadata must keep working for `byteBodyChain`, `SourceBuffer.appendBuffer`, fetch clone/arrayBuffer, and outgoing network/body paths.
 
+Zero-copy view-graph target:
+- Treat all immutable byte movement as views over a buffer graph, not as flat copied JS byte arrays.
+- Base nodes are immutable host buffer chains.
+- `subarray` is a range/view over the same ArrayBuffer identity and must alias the original.
+- `slice` creates a new ArrayBuffer identity, but can physically be a range over the immutable backing until that new buffer is mutated.
+- Append/concat is a non-destructive node over existing chains/ranges; it should not flatten unless a consumer requires contiguous mutable bytes.
+- Reads should resolve through the graph; writes, DataView setters, or indexed mutation should materialize only the affected ArrayBuffer.
+- `SourceBuffer.appendBuffer` should preserve chains/ranges through the JS/DOM boundary; long term, the decoder/MSE side should accept chain segments directly instead of copying into an intermediate `DataBuffer`.
+
 Implemented first pass:
 - `chainBackedArrayBuffer` no longer eagerly fills `__arrayBufferData`.
 - Typed-array indexed reads can read host-backed buffers.

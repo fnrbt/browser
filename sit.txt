@@ -1,3 +1,21 @@
+Current answer - zero-copy byte path is a view graph, and we need to keep tracking it
+- Desired invariant:
+  - Treat immutable byte movement as a buffer graph, not as flat JS byte arrays.
+  - Base nodes are immutable host buffer chains.
+  - `subarray` is an aliasing range/view over the same ArrayBuffer identity.
+  - `slice` is a new ArrayBuffer identity but can physically be a range over immutable backing until mutation.
+  - append/concat is a non-destructive node over existing chains/ranges.
+  - reads resolve through the graph; writes/DataView setters/indexed mutation materialize only the affected ArrayBuffer.
+  - MSE append should preserve chains/ranges through JS/DOM; long term the decoder should accept chain segments instead of copying into `DataBuffer`.
+- Current implementation is partial:
+  - `subarray`, host-backed `slice`, same-typed-array construction, and indexed typed-array copy-on-write mostly match this.
+  - `SourceBuffer.appendBuffer`/`byteChain` can retain or slice host-backed typed-array buffers.
+  - The bridge still copies into `VideoDecode.DataBuffer`; DataView setters and remaining getters need audit.
+- Tracker update:
+  - Added this as the "Zero-copy view-graph target" under A4 in `docs/youtube-performance-tracker.md`.
+- Work mode:
+  - Continue the current YouTube playback/latency experiment now, but return to this 0-copy track at the next suitable point instead of losing it in media/debug work.
+
 Current answer - host-backed DataView.getUint8 is fixed, but YouTube still does not append
 - Verified source fix:
   - `DataView.getUint8` now reads from host-backed immutable ArrayBuffer chains via `browser_buffer_u8` when `__arrayBufferData` is absent.
