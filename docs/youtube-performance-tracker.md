@@ -1451,3 +1451,29 @@ YouTube evidence:
 Conclusion:
 - This fixes a real pathological descriptor/dyn-map lookup case.
 - It does not materially reduce current YouTube latency, so the next lever is still elsewhere in the `script#36` execution path.
+
+## 2026-06-06 Shape Descriptor Hash Scan
+
+Status: fixed as a generic descriptor/flags helper cleanup; not a material YouTube latency lever by itself.
+
+Change:
+- Removed backwards full string-compare fallbacks from shape descriptor scans in property flags / descriptor helpers.
+- `Object.getOwnPropertyDescriptor` now hashes the lookup name and checks descriptor `NameHash` instead of comparing every descriptor name string on misses.
+- This matches the rest of the runtime's shape lookup contract, where descriptor hashes are the primary property identity key.
+
+Focused evidence:
+- Reproducer: object literal with 30 fixed shape properties, then 200k missing `Object.getOwnPropertyDescriptor` calls.
+- Before: warm `elapsed=5.33`.
+- After: warm `elapsed=2.28`.
+
+Validation:
+- `dotnet build app/App.fsproj --no-restore` passed.
+- Descriptor/defineProperty smoke returned `2:true:true:true:2:false:false:false:true:2`, preserving existing flag behavior.
+- `--dombridge-callback-surface-test fetch-stream-youtube-byte-queue` passed; warm browser snapshot loop returned to `elapsed=2.92`.
+
+YouTube evidence:
+- Previous comparable after dyn-map key canonicalization: `script#36 total=15236ms`, `exec=13996ms`, `navigate.done=31291ms`.
+- After this fix: `script#36 total=15228ms`, `exec=14003ms`, `navigate.done=30863ms`.
+
+Conclusion:
+- Good focused cleanup, but current YouTube startup latency remains dominated by other `script#36` execution work.
