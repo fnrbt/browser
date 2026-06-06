@@ -1,4 +1,36 @@
+Current answer - promising/high leverage status
+- Yes. The custom-element registry lead was real and is a generic multi-second win, not small property-count cleanup.
+- Cause:
+  - Post-DataView sampling put a large `script#36` share in Polymer/custom-element registration:
+    - `ft1417` about `20.7%`, the registration wrapper ending in `customElements.define`.
+    - `ft19091` about `25%`, a huge top-level setup body that includes registration/setup work.
+  - `customElementRegisteredName` linearly scanned all registered custom-element names for direct registry lookups/defines.
+  - Polymer registers many elements, so this made the registry do repeated O(N) name scans during a hot registration phase.
+- Fix:
+  - Use the definitions object directly by normalized custom-element name in `customElementCtorForName`, `customElementNameForCtor`, and `customElementRegistryDefine`.
+  - Remove the now-unused linear `customElementRegisteredName` helper.
+  - This is generic CustomElementRegistry behavior, not a YouTube-specific shortcut.
+- Measurements:
+  - Post-DataView staged warm baseline: `script#36 exec=23003ms`, `applyInlineScripts.done=42297ms`, `browse.renderFrameInitial=48443ms`.
+  - Confirming runs before dead-code cleanup:
+    - run 1: `script#36 exec=20523ms`, `applyInlineScripts.done=39877ms`, `renderFrameInitial=46069ms`, `elapsed=46.47`.
+    - run 2: `script#36 exec=20288ms`, `applyInlineScripts.done=39215ms`, `renderFrameInitial=45677ms`, `elapsed=46.17`.
+  - Cleaned final run: `script#36 exec=20270ms`, `applyInlineScripts.done=39761ms`, `browse.renderFrameInitial=46351ms`, `elapsed=46.76`.
+- Validation:
+  - `dotnet build app/App.fsproj` passed.
+  - Focused custom-element surface test passed after snapshot refresh:
+    - `--dombridge-callback-surface-test custom-element-disable-template`
+  - Broader render/runtime suite passed before the dead-code cleanup:
+    - `--chrome-render-jsruntime-test`
+    - `377/377 passed`
+- Current read:
+  - This is worth committing.
+  - The remaining high-leverage target is still `script#36` execution/lazy-compile attribution, especially broad top-level setup (`ft19091`), not more dyn-map helper count shaving.
+
 Current answer - what is promising/high leverage?
+- Yes. The promising/high-leverage item found this session was real: lazy host-backed ArrayBuffers exposed a `DataView.getUint32` bug that made YouTube's media-box parser scan byte-by-byte instead of jumping by parsed box size.
+- That fix is committed as `b6faf7a Fix host-backed DataView reads`.
+- It is not enough to make overall latency good yet; it removes a 50s-scale fetch-completion/parser wall and leaves the main Kevlar bundle as the dominant remaining bucket.
 - Current result after the focused fix:
   - Implemented host-backed `DataView.getUint32` over lazy ArrayBuffers and removed the per-byte metadata lookup inside that builtin.
   - Focused tests passed:
@@ -13,11 +45,12 @@ Current answer - what is promising/high leverage?
     - Staged-state rerun without the diagnostic bridge tracing: `script#25.readyAsync=1187ms`, `script#26.readyAsync=289ms`, `script#27.readyAsync=284ms`, `browse.renderFrameInitial=48443ms`.
   - Remaining high-leverage bucket is back to main Kevlar JS:
     - `script#36 compile=4010ms`, `exec=22396ms`, `total=26407ms`, `lazyCompile=4147ms`.
+    - Staged-state rerun: `script#36 compile=3932ms`, `exec=23003ms`, `total=26935ms`.
     - Overall `applyInlineScripts.done=42307ms`.
   - Full staged-state JS runtime suite passed: `377/377`.
 - Interpretation:
   - This confirms the huge regression was not small byte-buffer churn. It was a correctness/perf bug in DataView reading lazy host-backed ArrayBuffers, causing YouTube's media box scan to degrade to byte-by-byte progress.
-  - Next big lever should be `script#36` execution/lazy-compile attribution again, not fetch-completion dispatch.
+  - Next big lever should be `script#36` execution/lazy-compile attribution again, not fetch-completion dispatch or more byte-buffer micro-optimization.
 
 Previous update before the fix:
 - Updated answer: yes, the promising lever is now much clearer and it is high leverage.

@@ -1,7 +1,7 @@
 # YouTube Performance Tracker
 
 Started: 2026-06-05
-Last updated: 2026-06-05
+Last updated: 2026-06-06
 
 Objective:
 - Reduce real YouTube watch-page latency from snapshot load to first decoded visible video frame.
@@ -37,10 +37,10 @@ Correctness proof needed:
 ## Current Situation
 
 Last committed source fix:
-- Add a WeakMap object-key index for Polymer/custom-element metadata caches.
+- Direct custom-element registry lookup/define path for Polymer-heavy pages.
 
 Latest verified source fix:
-- Add a WeakMap object-key index for Polymer/custom-element metadata caches.
+- Removed the custom-element registry's linear registered-name canonicalization from direct `define`/`get` paths.
 
 Current uncommitted source experiments:
 - Opt-in `--wait-video-frame` browse flag plumbing.
@@ -48,14 +48,17 @@ Current uncommitted source experiments:
 - Hot-script activation/property diagnostics. Debug only unless promoted to a generic diagnostic flag.
 
 Current high-leverage latency read:
-- Warm YouTube is still dominated by main JS execution in `script#36`, not media decode, but the first large steady-state reduction landed.
-- Hot function dumps showed Polymer/custom-element metadata caches using a global WeakMap. WeakMap was linear for object keys.
-- Adding a hidden object-key index to WeakMap moved warm `script#36 exec` from about `32.7-33.1s` down to `22.7s`, and initial render from about `62.6-63.2s` down to `53.2s`.
-- Follow-up probes ruled out immediate custom-element document queries and Array.sort comparator argument-array allocation as the next large lever.
-- The next large lead from function-slot attribution is the fetch/ReadableStream buffer path:
-  - Warm sampler: `script#25.readyAsync` / `browser-ring-event` about `3.0s`, `script#27.readyAsync` about `1.7s`, dominated by a stream-pump function (`reader.read().then(onChunk, onError)`).
-  - `chainBackedArrayBuffer` in `BrowserNetworkRuntime.fs` still calls `hostChainByteArray`, which copies every byte from the immutable host chain into JS array storage before returning a `Uint8Array`.
-  - This is a direct violation of the intended zero-copy host-chain path and should be investigated before more small property-helper cleanup.
+- Warm YouTube is still dominated by main JS execution in `script#36`, not media decode.
+- The WeakMap object-key index was the first large steady-state reduction: warm `script#36 exec` moved from about `32.7-33.1s` down to `22.7s`, and initial render from about `62.6-63.2s` down to `53.2s`.
+- The host-chain/DataView fix removed a later 50s-scale fetch-completion regression from the zero-copy path:
+  - bad lazy-host-chain runs had `script#25`/`26`/`27.readyAsync` around `49-53s` and often timed out before `script#36`.
+  - after the fix, staged warm run has `script#25.readyAsync=1187ms`, `script#26.readyAsync=289ms`, `script#27.readyAsync=284ms`, and reaches `script#36`.
+  - full staged-state JS runtime suite passed: `377/377`.
+- The custom-element registry fix removed another generic Polymer-heavy registration cost:
+  - post-DataView staged warm baseline: `script#36 exec=23003ms`, `applyInlineScripts.done=42297ms`, `browse.renderFrameInitial=48443ms`.
+  - cleaned final warm run: `script#36 exec=20270ms`, `applyInlineScripts.done=39761ms`, `browse.renderFrameInitial=46351ms`.
+  - two earlier confirming runs before dead-code cleanup were in the same range: `script#36 exec=20523ms/20288ms`, `applyInlineScripts.done=39877ms/39215ms`, `renderFrameInitial=46069ms/45677ms`.
+- The next high-leverage target is still `script#36` execution/lazy-compile attribution, not fetch-completion dispatch or more small byte-buffer cleanup.
 
 Current media/playback status:
 - Recent corrected YouTube trace reaches MSE creation, object URL attach, `play()`, and `addSourceBuffer`.
@@ -99,7 +102,7 @@ Latest media trace:
 
 ### A4. Lazy host-chain-backed ArrayBuffer / typed-array path
 
-Status: fix validated for the fetch-completion regression; not committed yet in this worktree.
+Status: committed as `b6faf7a Fix host-backed DataView reads`.
 
 Hypothesis:
 - Fetch response streams already arrive as immutable host buffer chains, and consumers often wrap/slice/append those chunks before mutating them.
@@ -266,6 +269,56 @@ Rejected shortcut:
 - Do not special-case YouTube URLs or player code.
 
 ## Investigated, Kept As Fixes
+
+### F6. Direct custom-element registry lookup/define path
+
+Status: verified locally.
+
+Files:
+- `compiler/QuoteLang/BrowserDomRuntime.fs`
+
+Hypothesis:
+- Post-DataView JIT sampling put a large `script#36` share in Polymer/custom-element registration:
+  - `ft1417` about `20.7%`, the custom-element registration wrapper ending in `customElements.define`.
+  - `ft19091` about `25%`, a huge Kevlar top-level init body that includes registration/setup work.
+- `customElementRegisteredName` linearly scanned all registered custom-element names on direct registry lookups/defines.
+- YouTube/Polymer registers many custom elements, so a per-define/per-get name scan can become O(N^2) string equality work inside the sampled registration path.
+
+Change:
+- Use the definitions object directly by normalized custom-element name for `customElementCtorForName`, `customElementNameForCtor`, and `customElementRegistryDefine`.
+- Remove the now-unused `customElementRegisteredName` linear scan helper.
+- This is generic CustomElementRegistry behavior, not a YouTube-specific shortcut.
+
+Validation:
+- `dotnet build app/App.fsproj` passed.
+- Focused custom-element surface test passed after the source cleanup and snapshot refresh:
+  - `--dombridge-callback-surface-test custom-element-disable-template`
+- Broader render/runtime suite passed before the final dead-code removal:
+  - `--chrome-render-jsruntime-test`
+  - `377/377 passed`
+- Final cleaned warm YouTube run:
+  - `script#25.readyAsync=1121ms`
+  - `script#26.readyAsync=293ms`
+  - `script#27.readyAsync=282ms`
+  - `script#36 compile=3866ms`, `exec=20270ms`, `total=24136ms`, `lazyCompile=4209ms`
+  - `applyInlineScripts.done=39761ms`
+  - `browse.performNavigate=42210ms`
+  - `browse.renderFrameInitial=46351ms`
+  - `/usr/bin/time elapsed=46.76`
+
+Comparison:
+- Post-DataView staged warm baseline:
+  - `script#36 exec=23003ms`
+  - `applyInlineScripts.done=42297ms`
+  - `browse.renderFrameInitial=48443ms`
+- Confirming runs with the same source change before dead-code cleanup:
+  - run 1: `script#36 exec=20523ms`, `applyInlineScripts.done=39877ms`, `renderFrameInitial=46069ms`, `elapsed=46.47`
+  - run 2: `script#36 exec=20288ms`, `applyInlineScripts.done=39215ms`, `renderFrameInitial=45677ms`, `elapsed=46.17`
+
+Read:
+- This is a real multi-second steady-state win in the main YouTube JS path.
+- It also gives a concrete explanation for the Polymer registration bucket that is not shape-count speculation: the registry itself was doing repeated linear name canonicalization while Polymer registered many elements.
+- Remaining latency is still large; the next high-leverage work needs finer attribution inside `script#36` and lazy compile, especially the broad `ft19091` top-level setup bucket.
 
 ### F5. Add WeakMap object-key index for Polymer metadata caches
 
