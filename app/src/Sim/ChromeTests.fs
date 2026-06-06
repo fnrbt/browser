@@ -7865,8 +7865,8 @@ let private testFetchHostChainDecodeSurfaceOnly () =
         }).then(function(buf) {
           var view = new Uint8Array(buf);
           var last = view.length > 0 ? view[view.length - 1] : -1;
-          var hostBacked = typeof buf.__arrayBufferData === 'undefined' && buf.__arrayBufferHostChainId > 0;
-          check('responseBlobArrayBuffer', new TextDecoder().decode(buf), hostBacked && view[0] === 123 && view[1] === 34 && last === 125, 'bytes=' + buf.byteLength + ',host=' + hostBacked + ',first=' + view[0] + ',second=' + view[1] + ',last=' + last);
+          var internalsHidden = !('__arrayBufferData' in buf) && !('__arrayBufferHostChainId' in buf);
+          check('responseBlobArrayBuffer', new TextDecoder().decode(buf), internalsHidden && view[0] === 123 && view[1] === 34 && last === 125, 'bytes=' + buf.byteLength + ',hidden=' + internalsHidden + ',first=' + view[0] + ',second=' + view[1] + ',last=' + last);
         }, fail('responseBlobArrayBuffer', 'fetch'));
         } catch (e) {
           __browserTestReport(1260, false, 'step=' + step + ' error=' + (e && e.name) + ':' + (e && e.message));
@@ -7908,8 +7908,8 @@ let private testFetchHostBackedUint8ArraySurfaceOnly () =
                   first.done,
                   chunk instanceof Uint8Array,
                   chunk.length,
-                  typeof chunk.buffer.__arrayBufferData,
-                  chunk.buffer.__arrayBufferHostChainId > 0,
+                  !('__arrayBufferData' in chunk.buffer),
+                  !('__arrayBufferHostChainId' in chunk.buffer),
                   chunk[0],
                   chunk[3],
                   view.getUint32(0),
@@ -7928,23 +7928,23 @@ let private testFetchHostBackedUint8ArraySurfaceOnly () =
                   sub[0],
                   sub[2],
                   copied.buffer !== chunk.buffer,
-                  typeof copied.buffer.__arrayBufferData,
-                  copied.buffer.__arrayBufferHostChainId > 0,
+                  !('__arrayBufferData' in copied.buffer),
+                  !('__arrayBufferHostChainId' in copied.buffer),
                   copied.length,
                   copied[1],
                   sliced.buffer !== chunk.buffer,
-                  typeof sliced.buffer.__arrayBufferData,
-                  sliced.buffer.__arrayBufferHostChainId > 0,
+                  !('__arrayBufferData' in sliced.buffer),
+                  !('__arrayBufferHostChainId' in sliced.buffer),
                   sliced.length,
                   sliced[0],
                   sliced[2],
-                  typeof chunk.buffer.__arrayBufferData
+                  !('__arrayBufferData' in chunk.buffer)
                 ].join(':');
                 step = 'mutate';
                 chunk[1] = 99;
                 copied[2] = 77;
                 var after = [
-                  Array.isArray(chunk.buffer.__arrayBufferData),
+                  !('__arrayBufferData' in chunk.buffer),
                   chunk[0],
                   chunk[1],
                   chunk[2],
@@ -7961,11 +7961,11 @@ let private testFetchHostBackedUint8ArraySurfaceOnly () =
                   copied[2],
                   sliced[0],
                   sliced[2],
-                  Array.isArray(copied.buffer.__arrayBufferData),
-                  Array.isArray(sliced.buffer.__arrayBufferData)
+                  !('__arrayBufferData' in copied.buffer),
+                  !('__arrayBufferData' in sliced.buffer)
                 ].join(':');
-                var expectedBefore = 'false:true:5:undefined:true:10:40:169090600:673059850:337520690:10:40:20:2580:5130:7720:5150:true:1:3:20:40:true:undefined:true:5:20:true:undefined:true:3:20:40:undefined';
-                var expectedAfter = 'true:10:99:30:99:174267944:99:99:2659:25354:25374:99:10:20:77:20:40:true:false';
+                var expectedBefore = 'false:true:5:true:true:10:40:169090600:673059850:337520690:10:40:20:2580:5130:7720:5150:true:1:3:20:40:true:true:true:5:20:true:true:true:3:20:40:true';
+                var expectedAfter = 'true:10:99:30:99:174267944:99:99:2659:25354:25374:99:10:20:77:20:40:true:true';
                 step = 'blob-arraybuffer';
                 return Promise.all([blob.arrayBuffer(), blobRange.arrayBuffer()]).then(function(results) {
                   var blobBuf = results[0];
@@ -7975,8 +7975,8 @@ let private testFetchHostBackedUint8ArraySurfaceOnly () =
                   var blobDetail = [
                     blob.size,
                     blobBuf.byteLength,
-                    typeof blobBuf.__arrayBufferData,
-                    blobBuf.__arrayBufferHostChainId > 0,
+                    !('__arrayBufferData' in blobBuf),
+                    !('__arrayBufferHostChainId' in blobBuf),
                     blobView.length,
                     blobView[0],
                     blobView[1],
@@ -7986,13 +7986,13 @@ let private testFetchHostBackedUint8ArraySurfaceOnly () =
                     blobView[5],
                     blobRange.size,
                     rangeBuf.byteLength,
-                    typeof rangeBuf.__arrayBufferData,
-                    rangeBuf.__arrayBufferHostChainId > 0,
+                    !('__arrayBufferData' in rangeBuf),
+                    !('__arrayBufferHostChainId' in rangeBuf),
                     rangeView[0],
                     rangeView[1],
                     rangeView[2]
                   ].join(':');
-                  var expectedBlob = '6:6:undefined:true:6:20:30:40:20:30:40:3:3:undefined:true:40:20:30';
+                  var expectedBlob = '6:6:true:true:6:20:30:40:20:30:40:3:3:true:true:40:20:30';
                   __browserTestReport(1115, before === expectedBefore && after === expectedAfter && blobDetail === expectedBlob, 'before=' + before + ' after=' + after + ' blob=' + blobDetail + ' step=' + step);
                 }, function(e) {
                   __browserTestReport(1115, false, 'blob-error step=' + step + ' ' + (e && e.name) + ':' + (e && e.message));
@@ -8044,8 +8044,8 @@ let private testFetchHostBackedDataViewReadsSurfaceOnly () =
               var sub = chunk.subarray(1);
               var subView = new DataView(sub.buffer, sub.byteOffset, sub.byteLength);
               var actual = [
-                typeof chunk.buffer.__arrayBufferData,
-                chunk.buffer.__arrayBufferHostChainId > 0,
+                !('__arrayBufferData' in chunk.buffer),
+                !('__arrayBufferHostChainId' in chunk.buffer),
                 view.getInt8(0),
                 view.getInt8(1),
                 view.getInt16(0),
@@ -8059,7 +8059,7 @@ let private testFetchHostBackedDataViewReadsSurfaceOnly () =
                 subView.getInt16(1, true),
                 subView.getFloat32(3, true)
               ].join(':');
-              var expected = 'undefined:true:-1:-128:-128:-32513:4660:1065353216:-2147483648:1:1:-128:4660:1';
+              var expected = 'true:true:-1:-128:-128:-32513:4660:1065353216:-2147483648:1:1:-128:4660:1';
               __browserTestReport(1267, actual === expected, 'actual=' + actual + ' expected=' + expected + ' done=' + first.done + ' step=' + step);
             }, function(e) {
               __browserTestReport(1267, false, 'fetch-error step=' + step + ' ' + (e && e.name) + ':' + (e && e.message));
@@ -8110,11 +8110,11 @@ let private testFetchHostBackedCopyOnWriteSurfaceOnly () =
               var copied = chunk.slice(1, 4);
               var sub = chunk.subarray(1, 4);
               var before = [
-                chunk.buffer.__arrayBufferHostChainId > 0,
-                typeof chunk.buffer.__arrayBufferData,
+                !('__arrayBufferHostChainId' in chunk.buffer),
+                !('__arrayBufferData' in chunk.buffer),
                 copied.buffer !== chunk.buffer,
-                copied.buffer.__arrayBufferHostChainId > 0,
-                typeof copied.buffer.__arrayBufferData,
+                !('__arrayBufferHostChainId' in copied.buffer),
+                !('__arrayBufferData' in copied.buffer),
                 sub.buffer === chunk.buffer
               ].join(':');
               chunk[2] = 90;
@@ -8147,7 +8147,7 @@ let private testFetchHostBackedCopyOnWriteSurfaceOnly () =
                   copied[0],
                   copied[1]
                 ].join('|');
-                var expected = 'true:undefined:true:true:undefined:true|65,77,90,68,69|88,67,68|65,81,82,83,69|77|90|77|90|88|67';
+                var expected = 'true:true:true:true:true:true|65,77,90,68,69|88,67,68|65,81,82,83,69|77|90|77|90|88|67';
                 __browserTestReport(1268, actual === expected, 'actual=' + actual + ' expected=' + expected + ' step=' + step);
               });
             }).catch(function(e) {

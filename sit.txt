@@ -1,3 +1,20 @@
+Current answer - ArrayBuffer backing metadata is hidden-only in runtime-created buffers
+- Fix made in this turn:
+  - Removed runtime-created public `__arrayBufferData`, `__arrayBufferHostChainId`, `__arrayBufferHostOffset`, and `__arrayBufferHostLength` properties from DOM/fetch ArrayBuffer creation and typed-array/slice ArrayBuffer creation.
+  - Removed public-name fallback from DOM/network byte extraction and the copy-on-write materializer.
+  - Updated typed-array indexed get/set, DataView getters/setters, typed-array construction, and typed-array slice to use `HiddenSlot.arrayBufferData` / hidden host-chain slots.
+  - Converted the touched `DataView.getUint8` fast path to read hidden backing data directly so hiding the public field does not force every byte read through the slow path.
+- Tests now assert namespace hygiene by checking the internal names are absent while byte reads, host-backed slices, Blob conversion, and copy-on-write mutation still work.
+- Validation:
+  - `dotnet build app/App.fsproj` passed.
+  - `--dombridge-callback-surface-test fetch-host-backed-uint8array` passed.
+  - `--dombridge-callback-surface-test fetch-host-backed-dataview-reads` passed.
+  - `--dombridge-callback-surface-test fetch-host-backed-copy-on-write` passed.
+  - `--dombridge-callback-surface-test fetch-host-chain-decode` passed.
+- Remaining caveat:
+  - A diagnostic helper in `BrowserDomBridge.fs` still mentions the old names for logging, but runtime-created ArrayBuffer objects should no longer expose those properties.
+  - This is still not proof of live YouTube append/decode; next step is a warm YouTube timing/media-flow sample.
+
 Current answer - `__arrayBufferData` is an internal backing-store leak, and the current fix makes hidden data authoritative
 - Direct answer:
   - `__arrayBufferData` is not just debugging. It is the JS-visible Arr backing store for ArrayBuffer bytes in this runtime.
