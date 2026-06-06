@@ -1429,3 +1429,25 @@ Possible targets:
 
 Risk:
 - Previous branchy micro-fast-paths reportedly regressed full YouTube timing, so each candidate needs a warm watch-page comparison.
+
+## 2026-06-06 Dyn-Map Key Canonicalization
+
+Status: fixed as a small generic cleanup; not the next big YouTube lever.
+
+Change:
+- On a successful `objDynMapGet` live-entry hit, if the stored bucket key is string-equal but not pointer-equal to the lookup string, rewrite the bucket key to the lookup string and record that canonical key as the last hit.
+- This matches the existing own-dyn-map IC cache behavior and preserves JS semantics because object property keys are compared by string value, not string object identity.
+
+Focused evidence:
+- Reproducer: dynamic write with `String.fromCharCode(102, 111, 111)`, then repeated `Object.getOwnPropertyDescriptor(o, "foo")`.
+- Before: `dynGet=20012`, `stringEq=20004`.
+- After: `dynGet=20012`, `stringEq=3`.
+- Warm loop stayed fast after refreshing the snapshot: `elapsed=1.48`.
+
+YouTube evidence:
+- Previous comparable hot-script run: `script#36 total=15074ms`, `exec=13753ms`, `stringEq=128770`, `navigate.done=30235ms`.
+- After this fix: `script#36 total=15236ms`, `exec=13996ms`, `stringEq=128310`, `navigate.done=31291ms`.
+
+Conclusion:
+- This fixes a real pathological descriptor/dyn-map lookup case.
+- It does not materially reduce current YouTube latency, so the next lever is still elsewhere in the `script#36` execution path.
