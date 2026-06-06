@@ -37,12 +37,17 @@ Correctness proof needed:
 ## Current Situation
 
 Latest live playback boundary:
-- Artifact `.tmp/current/youtube-arraybuffer-slice-media.*`.
-- Command ended with signal 11 after `elapsed=183.32`.
-- The page repeatedly reached player/MSE setup: MediaSource object URLs attached, `play()` called, audio/video SourceBuffers created, `sourceopen` dispatched, and WebM VP9 media capabilities accepted.
-- The bridge repeatedly fetched `googlevideo.com/videoplayback` responses with `application/vnd.yt-ump` bodies around `331086`, `570352`, and `771257` bytes.
-- There was still no `SourceBuffer.appendBuffer`, no `[media] mse-append`, and no decoded frame.
-- Current failure boundary is therefore response stream bytes -> YouTube byte queue / UMP parser -> append, not SourceBuffer creation/decode entry.
+- Artifact `.tmp/current/youtube-relcmp-fix.*`.
+- Command ended with signal 11 after `elapsed=126.23`.
+- Generic relational fix is verified:
+  - `undefined >= 0` is now false.
+  - YouTube's omitted `AN(..., A=undefined)` media-slice length now falls back to `range.length`.
+  - `indexInfo` slices now have real lengths: audio `len_371 range_259-629`, video `len_488 range_700-1187`.
+- The old `len_undefined` / zero-length `indexInfo` failure is gone.
+- Current blocker is later in UMP index parsing:
+  - audio index parsing still throws `RangeError: Offset is outside the bounds of the DataView` with the real 371-byte slice.
+  - no `SourceBuffer.appendBuffer`, no `[media] mse-append`, and no decoded frame before the signal 11 exit.
+- Current failure boundary is therefore valid-length `indexInfo` DataView parsing -> queue drain / append, not omitted slice length.
 
 Active probe:
 - `fetch-stream-youtube-byte-queue` is a focused DOM callback surface test for the player-style path:
@@ -54,6 +59,12 @@ Active probe:
 - If it passes, continue into actual UMP message handling and player error/reporting.
 
 Latest verified source fix:
+- BaselineV4 ordered relational comparisons now preserve the unordered `NaN`/`undefined` case for `<=` and `>=`.
+  - reason: the player uses `A >= 0 ? A : range.length`; omitted `A` must not satisfy `>= 0`.
+  - implementation: added `jsLessOrEqual`; BaselineV4 maps `<=` to it and `>=` to operand-swapped `jsLessOrEqual`; Smi/Smi comparisons keep direct fast paths.
+  - validation: `dotnet build app/App.fsproj --no-restore`; focused probe returned `false:true:false:630:630`; `--jsruntime-test` passed `381/381`, elapsed `59.10s`.
+
+Previous verified source fix:
 - Host immutable buffer chains now preserve append/slice structure as graph nodes.
   - reason: the intended zero-copy path is host immutable buffer chain -> ArrayBuffer hidden host backing -> subarray/slice/range views -> non-destructive append -> materialize only on mutation or explicit native byte-array read.
   - implementation: `SharedMemory` chain entries are now `SegmentList`, `SliceView`, or `AppendView`; `append` retains child chains, `slice` retains the source chain with a range, and native consumers can still flatten to `ArraySegment<byte>` lists without copying bytes.

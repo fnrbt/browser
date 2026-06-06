@@ -3420,6 +3420,14 @@ let runAll () =
         "var a = Date.now(); var b = a + 13.666667; var c = a + 1; [a < b, a <= b, c < b, c >= b, (a + 100) >= b, (b - a) > 13, (b - a) < 14].join(':')"
         "true:true:true:false:true:true:true"
 
+    testStrictBaselineV4 "strict v4 relational unordered comparisons are false"
+        "[undefined >= 0, undefined <= 0, NaN >= 0, NaN <= 0, NaN < 0, NaN > 0, null >= 0, null <= 0].join(':')"
+        "false:false:false:false:false:false:true:true"
+
+    testStrictBaselineV4 "strict v4 omitted media slice length falls back to range length"
+        "class Rz{constructor(R,K){this.start=R;this.end=K;this.length=K-R+1}} class AN{constructor(x,A){this.range=x;this.A=A>=0?A:this.range?this.range.length:NaN}} var r=new Rz(0,629); var a=new AN(r, void 0); a.A + ':' + r.length"
+        "630:630"
+
     testStrictBaselineV4RestoresActiveFunctionDiagnostic()
 
     testStrictBaselineV4 "strict v4 YouTube scheduler deadline drain loop"

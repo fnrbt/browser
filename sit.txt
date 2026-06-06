@@ -1,3 +1,26 @@
+Current answer - fixed BaselineV4 unordered >=/<= semantics; YouTube indexInfo length now survives
+- Fix made:
+  - Added a real `jsLessOrEqual` builtin instead of implementing `<=`/`>=` as inverted `<`.
+  - Rewired BaselineV4 so `<=` calls `jsLessOrEqual(a,b)` and `>=` calls operand-swapped `jsLessOrEqual(b,a)`.
+  - Kept Smi/Smi fast paths direct with `emitSmiSmiLeFastPath`.
+- Actual YouTube bug:
+  - The player constructs media slice descriptors with `this.A = A >= 0 ? A : this.range ? this.range.length : NaN`.
+  - `A` is omitted for `initInfo` / `indexInfo`.
+  - Before the fix, `undefined >= 0` returned true, so `this.A` became `undefined`; `QEs(..., x=undefined)` produced zero-length `indexInfo` slices.
+- Validation:
+  - Focused BaselineV4 probe now returns `false:true:false:630:630` for `[void 0 >= 0, null >= 0, NaN >= 0, a.A, r.length]`.
+  - `dotnet build app/App.fsproj --no-restore` passed.
+  - `--jsruntime-test` passed `381/381`, elapsed `59.10s`.
+- Latest live YouTube trace:
+  - Artifact `.tmp/current/youtube-relcmp-fix.*`.
+  - Exited with signal 11 after `elapsed=126.23`.
+  - The old `len_undefined` marker is gone.
+  - `indexInfo` now has real lengths: audio `len_371 range_259-629`, video `len_488 range_700-1187`.
+  - New blocker: audio index parsing still throws `RangeError: Offset is outside the bounds of the DataView` with the real 371-byte slice; still no `SourceBuffer.appendBuffer`, no `[media] mse-append`, and no decoded frame.
+- Next work:
+  - Commit this generic fix by staging only the comparison hunks, `SpecBuiltins.fs`, the focused tests, and notes.
+  - Continue at the DataView/index parser boundary, not the omitted-length relational bug.
+
 Current answer - host immutable buffers now keep a zero-copy append/slice graph
 - Fix made:
   - Replaced flat immutable host-chain entries with graph nodes in `engine/SharedMemory.fs`.
