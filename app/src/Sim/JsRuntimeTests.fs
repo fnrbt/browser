@@ -2983,6 +2983,10 @@ let runAll () =
         "function churn(){var junk=[]; for(var i=0;i<4096;i=i+1) junk.push({v:i}); return junk.length;} var wm=new WeakMap(); var keys=[]; for(var i=0;i<96;i=i+1){keys[i]={i:i}; wm.set(keys[i],'v'+i);} wm.set(keys[25],'x25'); wm.delete(keys[2]); wm.delete(keys[25]); wm.set(keys[25],'y25'); __forceMinorGC(); churn(); __forceMinorGC(); [wm.get(keys[95]), wm.has(keys[2]), wm.get(keys[25]), wm.get({}) === undefined].join(':')"
         "v95:false:y25:true"
 
+    testStrictBaselineV4 "strict v4 Map and Set object indexes track overwrite delete and GC"
+        "function churn(){var junk=[]; for(var i=0;i<4096;i=i+1) junk.push({v:i}); return junk.length;} var keys=[]; var m=new Map(); var s=new Set(); for(var i=0;i<96;i=i+1){keys[i]={i:i}; m.set(keys[i],'v'+i); s.add(keys[i]);} m.set(keys[25],'x25'); m.delete(keys[2]); m.delete(keys[25]); m.set(keys[25],'y25'); s.delete(keys[2]); s.delete(keys[25]); s.add(keys[25]); __forceMinorGC(); churn(); __forceMinorGC(); [m.get(keys[95]), m.has(keys[2]), m.get(keys[25]), m.get({}) === undefined, s.has(keys[95]), s.has(keys[2]), s.has(keys[25]), s.has({}), m.size, s.size].join(':')"
+        "v95:false:y25:true:true:false:true:false:95:95"
+
     testPageScript "Reflect-style metadata has/get survives shared has IC"
         "var s=new Set(); s.add('design:type'); s.has.name; var store=new WeakMap(); function setMeta(k,v,target,prop){var targetMap=store.get(target); if(!targetMap){targetMap=new Map(); store.set(target,targetMap);} var propMap=targetMap.get(prop); if(!propMap){propMap=new Map(); targetMap.set(prop,propMap);} propMap.set(k,v);} function getMeta(k,target,prop){var targetMap=store.get(target); var propMap=targetMap&&targetMap.get(prop); return propMap&&propMap.has(k)?propMap.get(k):void 0;} var proto={}; function Type(){} setMeta('design:type',Type,proto,'field'); var got=getMeta('design:type',proto,'field'); [got===Type,typeof got].join(':')"
         "true:function"
