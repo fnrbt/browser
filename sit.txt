@@ -1,3 +1,21 @@
+Current answer - `__arrayBufferData` is an internal backing-store leak, and the current fix makes hidden data authoritative
+- Direct answer:
+  - `__arrayBufferData` is not just debugging. It is the JS-visible Arr backing store for ArrayBuffer bytes in this runtime.
+  - That is a namespace hygiene violation: page JS can observe or potentially collide with a runtime implementation detail.
+  - This fix does not fully remove the public property yet; it adds `HiddenSlot.arrayBufferData` and moves touched internal byte paths to prefer the hidden slot, with public fallback retained for compatibility.
+- Kept fix:
+  - Added `js_array_buffer_materialize_host_data` so typed-array indexed writes and DataView setters copy host-backed immutable chains into a mutable Arr only on write.
+  - Materialization records the Arr in the hidden slot, updates the old public field for compatibility, clears host-chain metadata, and releases the host buffer chain.
+  - DOM/fetch byte-chain conversion now prefers materialized hidden/public data over host-chain metadata, so Blob/fetch reads see mutations instead of stale immutable bytes.
+  - Fresh ArrayBuffer/typed-array/slice buffers mirror mutable data into the hidden slot; host-backed buffers mark hidden data undefined until materialized.
+- Validation:
+  - Main worktree before commit: `dotnet build app/App.fsproj` passed; focused host-backed fetch/DataView tests passed; `--chrome-render-jsruntime-test` passed `378/378`.
+  - Staged-only sibling worktree: `dotnet build app/App.fsproj` passed, and `--dombridge-callback-surface-test fetch-host-backed-copy-on-write` passed.
+- Remaining zero-copy/hygiene work:
+  - Public `__arrayBufferData` / `__arrayBufferHost*` probes still exist and are still used by older compatibility paths/tests.
+  - Next cleanup should move remaining reads to hidden slots, then remove or hide the public namespace surface.
+  - This still is not proof of YouTube video playback; next step is rerun the YouTube playback page and check whether media append/decode advances.
+
 Current answer - zero-copy byte path is a view graph, and we need to keep tracking it
 - Desired invariant:
   - Treat immutable byte movement as a buffer graph, not as flat JS byte arrays.

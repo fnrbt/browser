@@ -8076,6 +8076,93 @@ let private testFetchHostBackedDataViewReadsSurfaceOnly () =
         waitForTestReport tab 1267 300
     )
 
+let private testFetchHostBackedCopyOnWriteSurfaceOnly () =
+    test "DOM bridge host-backed typed array views materialize on write" (fun () ->
+        resetBrowserTestReports()
+        use server = new App.Sim.SimTests.TestHttpServer()
+        let bytes = [| 65uy; 66uy; 67uy; 68uy; 69uy |]
+        server.AddHandler("/bytes", fun ctx ->
+            ctx.Response.ContentType <- "application/octet-stream"
+            ctx.Response.ContentLength64 <- int64 bytes.Length
+            ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
+            ctx.Response.Close())
+        server.Start()
+        let bytesUrl = server.BaseUrl + "/bytes"
+        let html = ("""<html><body><script>
+        (function() {
+          function bytesOf(buffer) {
+            var view = new Uint8Array(buffer);
+            var out = [];
+            for (var i = 0; i < view.length; i++) out.push(view[i]);
+            return out.join(',');
+          }
+          function readChunk() {
+            return fetch('__BYTES_URL__').then(function(resp) {
+              return resp.body.getReader().read();
+            }).then(function(first) {
+              return first.value;
+            });
+          }
+          var step = 'start';
+          try {
+            readChunk().then(function(chunk) {
+              step = 'first';
+              var copied = chunk.slice(1, 4);
+              var sub = chunk.subarray(1, 4);
+              var before = [
+                chunk.buffer.__arrayBufferHostChainId > 0,
+                typeof chunk.buffer.__arrayBufferData,
+                copied.buffer !== chunk.buffer,
+                copied.buffer.__arrayBufferHostChainId > 0,
+                typeof copied.buffer.__arrayBufferData,
+                sub.buffer === chunk.buffer
+              ].join(':');
+              chunk[2] = 90;
+              sub[0] = 77;
+              copied[0] = 88;
+              step = 'second';
+              var secondPromise = readChunk().then(function(second) {
+                var view = new DataView(second.buffer, second.byteOffset, second.byteLength);
+                view.setUint8(1, 81);
+                view.setUint16(2, 0x5253);
+                return new Blob([second]).arrayBuffer().then(function(buf) {
+                  return bytesOf(buf);
+                });
+              });
+              step = 'blob';
+              return Promise.all([
+                new Blob([chunk]).arrayBuffer(),
+                new Blob([copied]).arrayBuffer(),
+                secondPromise
+              ]).then(function(results) {
+                var actual = [
+                  before,
+                  bytesOf(results[0]),
+                  bytesOf(results[1]),
+                  results[2],
+                  chunk[1],
+                  chunk[2],
+                  sub[0],
+                  sub[1],
+                  copied[0],
+                  copied[1]
+                ].join('|');
+                var expected = 'true:undefined:true:true:undefined:true|65,77,90,68,69|88,67,68|65,81,82,83,69|77|90|77|90|88|67';
+                __browserTestReport(1268, actual === expected, 'actual=' + actual + ' expected=' + expected + ' step=' + step);
+              });
+            }).catch(function(e) {
+              __browserTestReport(1268, false, 'catch step=' + step + ' ' + (e && e.name) + ':' + (e && e.message));
+            });
+          } catch (e) {
+            __browserTestReport(1268, false, 'throw step=' + step + ' ' + (e && e.name) + ':' + (e && e.message));
+          }
+        })();
+        </script></body></html>""").Replace("__BYTES_URL__", bytesUrl)
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/fetch-host-backed-copy-on-write" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1268 300
+    )
+
 let private testFetchCompletionMicrotasksBeforeTimersSurfaceOnly () =
     test "DOM bridge fetch completion microtasks run before due retry timers" (fun () ->
         resetBrowserTestReports()
@@ -9865,6 +9952,7 @@ let runCallbackSurfaceOnly (name: string) =
         | "fetch-host-chain-decode" -> testFetchHostChainDecodeSurfaceOnly()
         | "fetch-host-backed-uint8array" -> testFetchHostBackedUint8ArraySurfaceOnly()
         | "fetch-host-backed-dataview-reads" -> testFetchHostBackedDataViewReadsSurfaceOnly()
+        | "fetch-host-backed-copy-on-write" -> testFetchHostBackedCopyOnWriteSurfaceOnly()
         | "fetch-completion-before-timer" -> testFetchCompletionMicrotasksBeforeTimersSurfaceOnly()
         | "parser-ready-fetch-lifecycle" -> testParserReadyFetchBeforeLifecycleSurfaceOnly()
         | "timer-loop-ready-fetch" -> testTimerLoopYieldsToReadyFetchSurfaceOnly()
