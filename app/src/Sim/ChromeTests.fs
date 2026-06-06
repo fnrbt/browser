@@ -7915,6 +7915,10 @@ let private testFetchHostBackedUint8ArraySurfaceOnly () =
                   view.getUint8(0),
                   view.getUint8(3),
                   new DataView(sub.buffer, sub.byteOffset, sub.byteLength).getUint8(0),
+                  view.getUint16(0),
+                  view.getUint16(0, true),
+                  view.getUint16(2),
+                  new DataView(sub.buffer, sub.byteOffset, sub.byteLength).getUint16(0),
                   sub.buffer === chunk.buffer,
                   sub.byteOffset,
                   sub.length,
@@ -7945,6 +7949,9 @@ let private testFetchHostBackedUint8ArraySurfaceOnly () =
                   view.getUint32(0),
                   view.getUint8(1),
                   new DataView(sub.buffer, sub.byteOffset, sub.byteLength).getUint8(0),
+                  view.getUint16(0),
+                  view.getUint16(0, true),
+                  new DataView(sub.buffer, sub.byteOffset, sub.byteLength).getUint16(0),
                   new Uint8Array(chunk.buffer)[1],
                   copied[0],
                   copied[1],
@@ -7954,8 +7961,8 @@ let private testFetchHostBackedUint8ArraySurfaceOnly () =
                   Array.isArray(copied.buffer.__arrayBufferData),
                   Array.isArray(sliced.buffer.__arrayBufferData)
                 ].join(':');
-                var expectedBefore = 'false:true:5:undefined:true:10:40:169090600:673059850:337520690:10:40:20:true:1:3:20:40:true:undefined:true:5:20:true:undefined:true:3:20:40:undefined';
-                var expectedAfter = 'true:10:99:30:99:174267944:99:99:99:10:20:77:20:40:true:false';
+                var expectedBefore = 'false:true:5:undefined:true:10:40:169090600:673059850:337520690:10:40:20:2580:5130:7720:5150:true:1:3:20:40:true:undefined:true:5:20:true:undefined:true:3:20:40:undefined';
+                var expectedAfter = 'true:10:99:30:99:174267944:99:99:2659:25354:25374:99:10:20:77:20:40:true:false';
                 __browserTestReport(1115, before === expectedBefore && after === expectedAfter, 'before=' + before + ' after=' + after + ' step=' + step);
               });
             }, function(e) {
