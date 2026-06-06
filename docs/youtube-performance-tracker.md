@@ -36,16 +36,65 @@ Correctness proof needed:
 
 ## Current Situation
 
+Latest verified source fix in progress:
+- Bulk `Str.copy` lowering through a generic LowCodeGen `MemCopy` builtin is verified for this commit.
+  - perf reason: `B_js_add_slow` was the largest native/JS self bucket at `9.06%`; slow string concat calls `Str.copy` twice.
+  - focused concat smoke: `append-small 1967ms -> 64ms`; hot run elapsed `1.45s`.
+  - warm YouTube after the fix:
+    - artifact `.tmp/current/youtube-memcopy-warm2.*`
+    - `elapsed=33.18`
+    - `applyInlineScripts.done=28119ms`
+    - `browse.renderFrameInitial=32747ms`
+    - `script#36 compile=1308ms`, `exec=13521ms`, `total=14830ms`, `lazyCompile=1991ms`.
+  - recent low-overhead warm comparison after Map fix was `renderFrameInitial=38644-38879ms`, `applyInlineScripts.done=32223-32990ms`, and `script#36 exec=16939-17264ms`.
+  - caveat: first run after the source change rewrote the QuoteLang runtime extension and is not comparable end-to-end.
+  - validation: `dotnet build app/App.fsproj`; focused concat smoke; warm YouTube; current-tree full app test `378/378`, elapsed `183.96s`.
+
 Last committed source fix:
-- Direct custom-element registry lookup/define path for Polymer-heavy pages.
+- `a14cb5e Index pseudo-element style matching`.
 
 Latest verified source fix:
-- Removed the custom-element registry's linear registered-name canonicalization from direct `define`/`get` paths.
+- Indexed pseudo-element style lookup is committed as `a14cb5e`.
+  - before: `rootOptimized total=3932ms`, `pseudoMs=2642ms`, `styleMs=1023ms`, `renderFrameInitial=38503ms`.
+  - after: `rootOptimized total=2029ms`, `pseudoMs=781ms`, `styleMs=1021ms`, `renderFrameInitial=37205ms`.
+  - current later run: first layout about `2042ms`.
+  - cause: optimized layout used indexed matching for normal element styles but still full-scanned the full ~20k-rule stylesheet twice per element for `::before`/`::after`.
+  - validation: `dotnet build app/App.fsproj`; `--test` passed including new indexed/full-scan pseudo equivalence coverage.
+- Map/Set object-key indexes are committed as `29ae0bb`.
+
+Current high-leverage answer:
+- Do not chase more small helper cleanup without new proof. The remaining latency is dominated by `script#36` execution, not layout or repeated-helper cache misses.
+- Latest site-marker run after the pseudo fix:
+  - artifact: `.tmp/current/youtube-current-site-markers-10ms.*`
+  - `/usr/bin/time elapsed=40.97`
+  - `applyInlineScripts.done=35864ms`
+  - `browse.renderFrameInitial=40511ms`
+  - `script#36 compile=1277ms`, `exec=18618ms`, `total=19895ms`, `lazyCompile=2950ms`.
+- Largest concrete sampled regions:
+  - top-level/default_kevlar_base setup: about `28%` function samples.
+  - main/unknown top-level write: `13.6%`.
+  - generated RegExp/table setup: `new RegExp(...)` `10.7%`; `Object.keys(...).join(...)` `9.3%`.
+  - Polymer/custom-element metadata/class setup cluster: visible but split across bodies.
+- Already discarded under these labels:
+  - repeated RegExp cache: hits were real, no material page movement.
+  - Object.keys one-pass: no win/slightly worse.
+  - Array.join/sort/helper cleanup: noise.
+  - dyn-map helper count shaving: not justified without wall-time proof.
+- Next high-leverage step:
+  - add coarse wall attribution inside `script#36` hot generated bodies/sites to separate one huge generated setup algorithm from broad BaselineV4/property/call overhead.
+  - only implement the next fix after that attribution names a multi-second bucket.
+
+Previous pseudo-element fix notes:
+  - before: `rootOptimized total=3932ms`, `pseudoMs=2642ms`, `styleMs=1023ms`, `renderFrameInitial=38503ms`.
+  - after: `rootOptimized total=2029ms`, `pseudoMs=781ms`, `styleMs=1021ms`, `renderFrameInitial=37205ms`.
+  - cause: optimized layout used indexed matching for normal element styles but still full-scanned the full ~20k-rule stylesheet twice per element for `::before`/`::after`.
+  - validation: `dotnet build app/App.fsproj`; `--test` passed including new indexed/full-scan pseudo equivalence coverage.
 
 Current uncommitted source experiments:
 - Opt-in `--wait-video-frame` browse flag plumbing.
 - MediaSource instance tracing/debug hooks. Debug only; do not commit as a fix.
 - Hot-script activation/property diagnostics. Debug only unless promoted to a generic diagnostic flag.
+- `BROWSER_TRACE_LAYOUT_PROFILE=1` layout timing is generic and currently useful for the first-render bucket.
 
 Current high-leverage latency read:
 - Warm YouTube is still dominated by main JS execution in `script#36`, not media decode.
@@ -58,7 +107,34 @@ Current high-leverage latency read:
   - post-DataView staged warm baseline: `script#36 exec=23003ms`, `applyInlineScripts.done=42297ms`, `browse.renderFrameInitial=48443ms`.
   - cleaned final warm run: `script#36 exec=20270ms`, `applyInlineScripts.done=39761ms`, `browse.renderFrameInitial=46351ms`.
   - two earlier confirming runs before dead-code cleanup were in the same range: `script#36 exec=20523ms/20288ms`, `applyInlineScripts.done=39877ms/39215ms`, `renderFrameInitial=46069ms/45677ms`.
-- The next high-leverage target is still `script#36` execution/lazy-compile attribution, not fetch-completion dispatch or more small byte-buffer cleanup.
+- Page-script parse-ahead is the next measured seconds-scale win:
+  - same-build warm control with preparse disabled: `elapsed=48.27`, `applyInlineScripts.done=41225ms`, `browse.renderFrameInitial=47824ms`.
+  - preparse enabled/no trace: `elapsed=43.97`, `applyInlineScripts.done=37281ms`, `browse.renderFrameInitial=43498ms`.
+  - `script#36 compile` dropped from `4048ms` to `1287ms`; `script#36 total` dropped from `25070ms` to `22142ms`.
+  - `script#23 compile` dropped from `4405ms` to `3226ms`.
+- Incremental lazy shape-table sync is another measured seconds-scale win:
+  - before: post-preparse/default warm had `applyInlineScripts.done=37129-37281ms`, `browse.renderFrameInitial=43498-43499ms`, `script#36 lazyCompile=4209-4243ms`.
+  - after: final exact-source warm run has `applyInlineScripts.done=33360ms`, `browse.renderFrameInitial=41827ms`, `script#36 lazyCompile=2034ms`.
+  - lazy split proved the problem was shape sync, not child-stub installation: sync time dropped from `3390ms` to `19ms` in traced callbacks.
+- After incremental lazy shape sync, the next high-leverage target is still `script#36` execution attribution or the remaining `~1.6s` large lazy body compile, not fetch-completion dispatch or more small byte-buffer cleanup.
+- First-render layout had one real generic win:
+  - pseudo-element matching bypassed the stylesheet index and repeatedly scanned the full YouTube stylesheet.
+  - indexed pseudo matching reduced pseudo work from `2642ms` to `781ms` and first layout from `3932ms` to `2029ms`.
+  - remaining first layout is now about `2s`, so the larger lever is again `script#36` execution, not more layout micro work unless profiling names another seconds-scale sub-bucket.
+- Current-source 10ms JIT attribution after the indexed pseudo fix:
+  - artifact: `.tmp/current/youtube-current-jit-site-10ms.*`
+  - `script#36 compile=1115ms`, `exec=17595ms`, `total=18710ms`.
+  - function-level samples still cluster in top-level/default_kevlar_base setup (`ft=19093`, `28.3%`), generated RegExp/table setup (`ft=25350`, `12.2%`), and Polymer/custom-element metadata/class setup (`ft=1416`, `ft=24988 D`, `ft=20371`, `ft=45141`).
+  - This run missed `JS_BASELINE_V4_TRACE_SITE_MARKERS=1`, so use the earlier site-marker run for concrete source-site names and include that flag in the next attribution pass.
+  - The repeated-RegExp cache and Object.keys/Array.join experiments remain discarded; the unresolved question is whether the one huge unique alternation compile is seconds-scale, or whether the larger fix is metadata/call/property dispatch in Polymer setup.
+- The latest committed generic runtime fix attacks a sampled `Map.set`/Polymer setup bucket:
+  - Existing `Map`/`Set` had string-key indexes but object/function/array keys still used linear backing-array scans.
+  - `WeakMap` already had an object-key index; the fix adds equivalent hidden object-index tables for ordinary `Map` and `Set`.
+  - Validation passed: `dotnet build app/App.fsproj`, `--chrome-render-jsruntime-test` `378/378`.
+  - Warm YouTube after the fix:
+    - run 1: `elapsed=39.58`, `applyInlineScripts.done=32302ms`, `browse.renderFrameInitial=39131ms`, `script#36 exec=16546ms`.
+    - run 2: `elapsed=39.07`, `applyInlineScripts.done=32223ms`, `browse.renderFrameInitial=38644ms`, `script#36 exec=16939ms`.
+  - Caveat: live YouTube served different Kevlar bundle variants, so exact deltas are not a perfect A/B; still, this is a generic algorithmic fix tied to a sampled hot bucket and movement is seconds-scale.
 
 Current media/playback status:
 - Recent corrected YouTube trace reaches MSE creation, object URL attach, `play()`, and `addSourceBuffer`.
@@ -99,6 +175,304 @@ Latest media trace:
   - decoded video frame
 
 ## Active Experiments
+
+### A10. Bulk `Str.copy` lowering with LowCodeGen `MemCopy`
+
+Status: verified for this commit.
+
+Hypothesis:
+- YouTube still spends most time executing `script#36`.
+- Native perf with `JS_PERFMAP=1` showed `B_js_add_slow` as the top self bucket at `9.06%`.
+- `js_add_slow` string concat allocates a flat destination string and calls `Str.copy` twice.
+- The old `Str.copy` lowering emitted a W16 per-code-unit loop, so generic string concat/copy was much slower than necessary.
+
+Implementation:
+- Added LowCodeGen `LowBuiltin "MemCopy"` lowering to `rep movsb`.
+- Preserves `RDI`/`RSI`; uses `RCX` as byte count and returns zero in `RAX`.
+- Replaced `Str.copy` W16 loop lowering with UTF-16 payload byte address calculation:
+  - `src + 4 + (srcOff << 1)`
+  - `dst + 4 + (dstOff << 1)`
+  - `byteLen = len << 1`
+- Existing `Str.copy` call sites copy into newly allocated destination strings, so the non-overlap memcpy path matches current use.
+
+Focused benchmark:
+- before:
+  - `append-small dt=1967ms`
+  - `pair-concat dt=65ms`
+  - `build-url-ish dt=41ms`
+- after, hot, with discarded regex split-chain behavior removed:
+  - `append-small dt=64ms`
+  - `pair-concat dt=41ms`
+  - `build-url-ish dt=31ms`
+  - `/usr/bin/time elapsed=1.45`
+
+YouTube result:
+- First run after source change rewrote the QuoteLang runtime extension and is not end-to-end comparable:
+  - artifact `.tmp/current/youtube-memcopy-warm.*`
+  - `elapsed=96.68`
+  - `setup=63127ms`
+  - `applyInlineScripts.done=90733ms`
+  - `browse.renderFrameInitial=95997ms`
+  - `script#36 exec=13478ms`
+- Comparable warm run:
+  - artifact `.tmp/current/youtube-memcopy-warm2.*`
+  - `elapsed=33.18`
+  - `applyInlineScripts.done=28119ms`
+  - `browse.performNavigate=30258ms`
+  - `updateContent.layout=2078ms`
+  - `browse.renderFrameInitial=32747ms`
+  - `script#36 compile=1308ms`, `exec=13521ms`, `total=14830ms`, `lazyCompile=1991ms`
+- Recent low-overhead warm comparisons:
+  - `.tmp/current/youtube-map-object-index-warm2.*`: `elapsed=39.07`, `applyInlineScripts.done=32223ms`, `browse.renderFrameInitial=38644ms`, `script#36 exec=16939ms`.
+  - `.tmp/current/youtube-perfmap-native.*`: `elapsed=40.16`, `applyInlineScripts.done=32990ms`, `browse.renderFrameInitial=38879ms`, `script#36 exec=17264ms`.
+
+Validation:
+- `dotnet build app/App.fsproj` passed after removing the discarded regex split-chain behavior.
+- Focused concat smoke passed after removing the regex behavior experiment.
+- Current-tree full app test passed `378/378`, elapsed `183.96s`.
+
+Conclusion:
+- This is a real generic seconds-scale improvement on the path from snapshot load to first render.
+- This fix is scoped to `compiler/CodeGen/LowCodeGen.fs`, `compiler/QuoteLang/Compile.fs`, and notes.
+- The dirty regex trace diagnostics and `.tmp` artifacts are not part of this fix.
+
+### A9. Large alternation regex VM split-chain skip
+
+Status: investigated; not a YouTube latency fix. Behavior experiment has been removed from source.
+
+Hypothesis:
+- The 10ms site-marker sampler repeatedly pointed at generated HTML entity setup in `script#36`, especially `Object.keys(...).join(...)` and `new RegExp(...)`.
+- YouTube's huge entity alternation might be spending seconds either compiling or executing the regex.
+
+Evidence:
+- Exact extracted entity pattern:
+  - length `18390`
+  - pipes `2126`
+  - exact `new RegExp(p, "g").test("&amp;")`: `183ms`
+- Full isolated decoder before the VM experiment:
+  - setup `344ms`
+  - plain no-entity replace loop `205ms`
+  - encoded replace loop `33331ms` for 100 calls
+- Split benchmark before the VM experiment:
+  - `testBig=13309ms`
+  - `bigString=8095ms`
+  - `bigCb=8099ms`
+
+Experiment:
+- In the regex VM `SPLIT` instruction, skip chained alternation branches whose first branch starts with consecutive literal `CHR` bytecode that cannot match the current string position.
+- This preserves alternation order because it only skips branches proven impossible by their literal prefix.
+
+Validation:
+- `dotnet build app/App.fsproj` passed.
+- Regex smoke passed for the exact large entity regex plus ordinary alternation, `?`, and `*` cases.
+- Full app test passed: `378/378`.
+
+Microbench result:
+- Split benchmark:
+  - `testBig=13309ms -> 2623ms`
+  - `bigString=8095ms -> 1505ms`
+  - `bigCb=8099ms -> 1516ms`
+- Full decoder:
+  - encoded replace loop `33331ms -> 7279ms`
+
+YouTube result:
+- Baseline artifact `.tmp/current/youtube-current-site-markers-10ms.*`:
+  - `elapsed=40.97`
+  - `applyInlineScripts.done=35864ms`
+  - `browse.renderFrameInitial=40511ms`
+  - `script#36 compile=1277ms`, `exec=18618ms`, `total=19895ms`, `lazyCompile=2950ms`
+- Experiment artifact `.tmp/current/youtube-regex-splitchain-site-10ms.*`:
+  - `elapsed=41.67`
+  - `applyInlineScripts.done=36405ms`
+  - `browse.renderFrameInitial=41168ms`
+  - `script#36 compile=1356ms`, `exec=19177ms`, `total=20534ms`, `lazyCompile=3244ms`
+
+Conclusion:
+- The regex VM path is a real isolated pathology, but it does not materially move the current YouTube watch-page latency.
+- Do not keep chasing generated HTML entity regex execution as the next YouTube lever without new evidence.
+- The remaining high-leverage target is still coarse/native wall attribution inside `script#36` top-level/default_kevlar_base and Polymer/custom-element setup.
+
+### A8. Map/Set object-key indexes
+
+Status: committed as `29ae0bb Index Map and Set object keys`.
+
+Hypothesis:
+- The 10ms `script#36` sampler showed `Map.set`/Polymer setup as a concrete hot site.
+- The collection runtime indexed string keys for `Map`/`Set`, but object/function/array keys still used linear scans over backing arrays.
+- YouTube/Polymer setup commonly uses object/function keys in collection metadata, so ordinary `Map`/`Set` object keys need the same indexed path as `WeakMap`.
+
+Implementation:
+- Added hidden slots for `mapObjectIndex` and `setObjectIndex`.
+- Reused `weakCollectionObjectKey` to assign stable hidden string keys to object-like values.
+- `Map.get/has/set/delete` and `Set.has/add/delete` consult object-index tables after the existing threshold.
+- Delete/clear rebuild or clear the object indexes like the existing string indexes.
+
+Validation:
+- `dotnet build app/App.fsproj` passed.
+- `--chrome-render-jsruntime-test` passed `378/378`, elapsed `97.85s`.
+- Added regression: `strict v4 Map and Set object indexes track overwrite delete and GC`.
+
+Measurements:
+- First run after the source change rebuilt/saved the QuoteLang runtime extension, so end-to-end timing was not comparable:
+  - `elapsed=102.65`, `setup=63312ms`, `applyInlineScripts.done=95015ms`, `script#36 exec=17187ms`.
+- Comparable warm run 1:
+  - `elapsed=39.58`, `applyInlineScripts.done=32302ms`, `browse.renderFrameInitial=39131ms`.
+  - `script#36 compile=1249ms`, `exec=16546ms`, `total=17795ms`, `lazyCompile=1888ms`.
+- Comparable warm run 2:
+  - `elapsed=39.07`, `applyInlineScripts.done=32223ms`, `browse.renderFrameInitial=38644ms`.
+  - `script#36 compile=1351ms`, `exec=16939ms`, `total=18290ms`, `lazyCompile=1932ms`.
+- Baseline before this fix, after incremental lazy shape sync:
+  - `elapsed=42.29`, `applyInlineScripts.done=33360ms`, `browse.renderFrameInitial=41827ms`.
+  - `script#36 compile=1255ms`, `exec=18199ms`, `total=19454ms`, `lazyCompile=2034ms`.
+
+Caveat:
+- Live YouTube served different Kevlar bundle variants across these runs. Treat the exact delta as directional, not a perfect A/B.
+- The fix is still worth keeping because it removes a clear O(N) object-key collection path and the measured warm page movement is seconds-scale.
+
+### A7. Incremental BaselineV4 lazy shape-table sync
+
+Status: committed as `ef83f92 Sync only new compile-time shapes`.
+
+Hypothesis:
+- BaselineV4 lazy callbacks compile small function bodies but repeatedly call `syncShapeTable`.
+- `syncShapeTable` rewrites all managed shape descriptors in the compile registry on every sync.
+- For YouTube, many lazy callbacks create only one new shape, so full-registry resync makes callback cost grow with total managed shapes.
+
+Evidence:
+- Warm split trace before the fix:
+  - `script#36 lazyCompile=4299ms`
+  - page lazy compile total `5559ms`
+  - traced callbacks total `elapsed_ms=5394`, `compile_ms=1807`, `sync_ms=3390`, `install_ms=11`
+  - largest callback `ft=19091`: `elapsed=1641ms`, `compile=1609ms`, `sync=20ms`, `install=11ms`, `childStubs=25254`
+- Read:
+  - Child-stub installation is not the big cost.
+  - The repeated shape sync is the seconds-scale bucket.
+
+Implementation:
+- In `syncShapeTable`, compute `currentCount` from runtime `ShapeCount` at sync entry.
+- Filter to `shapesToSync` where `shape.Id >>> 8 >= currentCount`.
+- Assign overflow blocks and write descriptors only for `shapesToSync`.
+- Keep `newCount = max nextCounter (max totalEntries currentCount)` so runtime allocation remains above managed shapes and existing overflow blocks remain retained.
+
+Measurements:
+- Refresh run with temporary split trace after the fix:
+  - `script#36 compile=1181ms`, `exec=18252ms`, `total=19433ms`, `lazyCompile=1908ms`
+  - page lazy compile total `2410ms`
+  - traced callbacks total `elapsed_ms=1891`, `compile_ms=1766`, `sync_ms=19`, `install_ms=94`
+- Warm no-trace run:
+  - `/usr/bin/time elapsed=40.56`
+  - `applyInlineScripts.done=33347ms`
+  - `browse.renderFrameInitial=40157ms`
+  - `script#36 compile=1327ms`, `exec=18082ms`, `total=19410ms`, `lazyCompile=1912ms`
+  - page lazy compile total `2445ms`
+- Final exact-source warm run after removing temporary split trace:
+  - `/usr/bin/time elapsed=42.29`
+  - `applyInlineScripts.done=33360ms`
+  - `browse.renderFrameInitial=41827ms`
+  - `script#36 compile=1255ms`, `exec=18199ms`, `total=19454ms`, `lazyCompile=2034ms`
+  - page lazy compile total `2530ms`
+
+Validation:
+- `dotnet build app/App.fsproj` passed.
+- `--chrome-render-jsruntime-test` passed: `377/377`, `/usr/bin/time elapsed=162.56`.
+
+Next:
+- Do not keep the temporary lazy split trace in source; the proof is captured here.
+- Remaining candidates: the `~1.6s` `ft=19091` body compile and better attribution inside the remaining `script#36 exec`.
+- Post-fix site-marker attribution still shows generated regex setup (`new RegExp(...)` and `Object.keys(...).join(...)`) as the largest concrete source region, but the one-pass `Object.keys` experiment in D18 did not move timing.
+
+### A6. Large page-script parse-ahead for BaselineV4
+
+Status: committed as `7d965c6 Preparse large page scripts`.
+
+Hypothesis:
+- YouTube's main page load still pays several seconds parsing very large classic scripts on the critical script-application path.
+- The browser fetches all parser-blocking scripts before DOM/bridge setup, so large script parsing can be overlapped with other page setup and runtime snapshot load.
+- The normal compiler can consume the exact same source string's parsed AST later, preserving script behavior.
+
+Implementation:
+- `BrowserApp.loadContent` clears any previous preparse map after script fetch, then schedules large non-module scripts.
+- `Compile.preparsePageScripts` stores `Task<Result<Program, exn>>` by exact source string in a concurrent dictionary.
+- `compileWithFunctionsCore` and browser `compilePageScriptCore` both call `parseWithPreparseCache`.
+- Parser mutable temp/private-field state is now thread-local so concurrent parser tasks do not share counters/maps.
+- Gate is default-on for large scripts with `JS_BASELINE_V4_PREPARSE=0` as the opt-out; default size threshold is `500000` chars via `JS_BASELINE_V4_PREPARSE_MIN_LENGTH`.
+
+Measurements:
+- Initial refresh after wiring page-script consumption rebuilt the runtime snapshot and is not end-to-end comparable, but proved cache consumption:
+  - `b4-preparse consume len=2480425 wait=0ms completed=true`
+  - `b4-preparse consume len=9807833 wait=0ms completed=true`
+  - `script#23 compile=2676ms`, `total=3356ms`
+  - `script#36 compile=1100ms`, `total=21896ms`
+- Same-build warm A/B:
+  - preparse disabled: `/usr/bin/time elapsed=48.27`, `applyInlineScripts.done=41225ms`, `browse.renderFrameInitial=47824ms`.
+  - preparse enabled, no trace: `/usr/bin/time elapsed=43.97`, `applyInlineScripts.done=37281ms`, `browse.renderFrameInitial=43498ms`.
+  - delta: about `3.9s` off inline script application and about `4.3s` off first render.
+- Default-on warm run after snapshot refresh, without explicitly setting `JS_BASELINE_V4_PREPARSE`:
+  - `/usr/bin/time elapsed=43.97`, `applyInlineScripts.done=37129ms`, `browse.renderFrameInitial=43499ms`.
+  - `script#36 compile=1288ms`, `exec=20969ms`, `total=22258ms`, `lazyCompile=4243ms`.
+- Main bundle:
+  - disabled `script#36 compile=4048ms`, `exec=21021ms`, `total=25070ms`, `lazyCompile=4359ms`.
+  - enabled `script#36 compile=1287ms`, `exec=20854ms`, `total=22142ms`, `lazyCompile=4209ms`.
+- Player bundle:
+  - disabled `script#23 compile=4405ms`, `total=5085ms`.
+  - enabled `script#23 compile=3226ms`, `total=3917ms`.
+
+False starts / caveats:
+- First implementation only wired `compileWithFunctionsCore`; browser page scripts use `compilePageScriptCore`, so scheduled parses finished but were never consumed.
+- `JS_BASELINE_V4_DEFER_BODIES=0` is not a substitute: it broke the player bundle with `push_catch references unknown handler continuation: K_B214$1` and only moved lazy cost into compile.
+- This is not a complete page-load solution; `script#36 exec` remains around `20-21s` and lazy compile remains around `4-5s`.
+
+Validation:
+- `dotnet build app/App.fsproj` passed.
+- Default-on warm YouTube run completed with no script error.
+- `--chrome-render-jsruntime-test` passed: `377/377`, `/usr/bin/time elapsed=159.51`.
+
+Next:
+- Use remaining attribution/code-cache work for the next lever; parse-ahead does not address the remaining `20-21s` `script#36 exec` or `4-5s` lazy-compile cost.
+
+### A5. RegExp construction/compile attribution in `script#36`
+
+Status: investigated; cache implementation reverted. See D13.
+
+Hypothesis:
+- The remaining warm latency is still dominated by YouTube's main Kevlar bundle.
+- Site-marker attribution points at `new RegExp(...)` in the main setup path strongly enough to justify direct regex-compile measurement before any more small runtime cleanup.
+
+Evidence:
+- Latest clean source baseline after the custom-element registry fix:
+  - `script#36 compile=3866ms`, `exec=20270ms`, `total=24136ms`, `lazyCompile=4209ms`
+  - `applyInlineScripts.done=39761ms`
+  - `browse.renderFrameInitial=46351ms`
+- Opt-in site-marker run is not end-to-end comparable because marker/snapshot overhead was large, but it split `script#36` into concrete sites:
+  - `script#36 compile=3745ms`, `exec=22204ms`, `total=25950ms`, `lazyCompile=5382ms`
+  - top concrete site: `ft=25350 site=10`, `VarDecl[x=Call(Construct,false,Var(RegExp),2)]`, `20 samples / 9.1%`
+  - nearby broad setup site: `Object.keys(...).join(...)`, `17 samples / 7.7%`
+- The matching body dump builds a large entity-style regex:
+  - `Object.keys(b7s).sort(...)`
+  - `Object.keys(WjS).sort(...)`
+  - appends `;` / `;?`
+  - `new RegExp("&(?:" + V.join("|") + "|#[xX][\\da-fA-F]+;?|#\\d+;?)", "g")`
+- Direct `regex_compile` trace on a warm YouTube run:
+  - `/usr/bin/time`: `elapsed=47.47`, `user=55.97`, `sys=2.83`, `maxrss=2195132`
+  - `script#36 compile=3811ms`, `exec=20737ms`, `total=24549ms`, `lazyCompile=4099ms`
+  - `applyInlineScripts.done=40581ms`
+  - `browse.renderFrameInitial=47019ms`
+  - `script#36` regex compiles: `count=1462`, `repeat=1092`, `unique=370`, `totalLen=48679`, `maxLen=18390`, `maxPipes=2126`, `maxBcLen=49848`, `failed=1`, `probes=1552`
+  - top repeated `script#36` patterns:
+    - `count=494 len=6 flags=1 pipes=0 hash=0x6F63845230A9F146`
+    - `count=347 len=7 flags=1 pipes=0 hash=0xFFEBCA46E0C204FC`
+    - `count=94 len=17 flags=0 pipes=0 hash=0xBBF9A1DDBD9E7A15`
+    - `count=44 len=4 flags=0 pipes=0 hash=0xD943FFFE2858E7DC`
+
+Read:
+- The hot `join` site is probably setup for a regex constructor, not the fix target itself.
+- The direct counters made a generic RegExp compiled-bytecode cache worth testing, but that experiment did not move YouTube latency enough to keep.
+- Repeated same pattern/flags are common, but the repeats are mostly small and cheap in aggregate.
+- One/few huge unique alternation patterns are present, but the cache result makes RegExp less likely to be the next seconds-scale lever unless a separate timing probe proves the huge unique compile dominates.
+
+Next probe:
+- Do not pursue more RegExp work without direct timing for the huge unique compile.
+- Prefer page-script compile/lazy-compile/code-cache work or better attribution inside the remaining `script#36` top-level setup.
 
 ### A4. Lazy host-chain-backed ArrayBuffer / typed-array path
 
@@ -501,6 +875,116 @@ Read:
 - It does not complete playback by itself: the latest trace still lacks media segment fetches/appends.
 
 ## Hypotheses Investigated And Discarded
+
+### D18. One-pass `Object.keys` for ordinary objects removes the generated-regex setup cost
+
+Status: discarded; source reverted.
+
+Hypothesis:
+- Post-`ef83f92` attribution still shows `Object.keys(...).join(...)` near the top of `script#36`.
+- `obj_keys` currently scans shape properties once to count keys and again to fill the result array.
+- For ordinary non-function objects, allocating `propCount + mapCount`, filling in one pass, and trimming length might remove enough work from YouTube's generated-regex setup to matter.
+
+Evidence:
+- Post-sync site-marker attribution:
+  - instrumented run: `elapsed=44.77`, `applyInlineScripts.done=37119ms`, `browse.renderFrameInitial=44288ms`
+  - `script#36 compile=1329ms`, `exec=20021ms`, `total=21351ms`, `lazyCompile=3136ms`
+  - top concrete sites included `new RegExp(...)` at `10.1%`, `Object.keys(...).join(...)` at `8.9%`, and `Map.set` at `3.8%`.
+
+Experiment:
+- Added an ordinary-object fast path in `obj_keys`:
+  - skip the count pass for non-function objects.
+  - allocate an upper-bound array with `propCount + mapCount`.
+  - fill eligible shape keys and dynamic-map keys once.
+  - trim with `Arr.setLength`.
+- Build passed.
+
+Measurements:
+- Warm run 1:
+  - `/usr/bin/time elapsed=41.09`
+  - `applyInlineScripts.done=33818ms`
+  - `browse.renderFrameInitial=40678ms`
+  - `script#36 compile=1412ms`, `exec=18237ms`, `total=19650ms`, `lazyCompile=1882ms`
+- Warm run 2:
+  - `/usr/bin/time elapsed=41.26`
+  - `applyInlineScripts.done=33935ms`
+  - `browse.renderFrameInitial=40783ms`
+  - `script#36 compile=1284ms`, `exec=18369ms`, `total=19653ms`, `lazyCompile=1993ms`
+- Committed incremental-sync baseline for comparison:
+  - final warm `applyInlineScripts.done=33360ms`
+  - `browse.renderFrameInitial=41827ms`
+  - `script#36 total=19454ms`
+
+Read:
+- No clear win; script application and `script#36 total` were slightly worse.
+- The first-render improvement is within page/load variance and not supported by the script-level timing.
+- Do not chase `Object.keys` enumeration further without stronger timing proof.
+- Source experiment was reverted and `dotnet build app/App.fsproj` passed afterward.
+
+### D13. Generic RegExp compiled-bytecode cache removes a seconds-scale `script#36` cost
+
+Status: investigated; source reverted.
+
+Hypothesis:
+- `script#36` compiled 1462 regexes, with 1092 repeated pattern/flag pairs.
+- A generic cache of compiled RegExp bytecode could skip repeated `regex_compile` work while still allocating a fresh RegExp object per construction.
+
+Change tested:
+- Added a native bounded cache keyed by pattern code units plus parsed flags.
+- Cache entries stored copied pattern code units and copied regex bytecode outside the JS heap.
+- Cache hits allocated a fresh heap RegExp object and copied bytecode into it, preserving identity, `lastIndex`, source/flags, and expando behavior.
+
+Validation:
+- Build passed.
+- Focused smoke passed repeated RegExp construction, object identity, independent `lastIndex`, source/flags, expandos, and repeated alternation matching.
+
+Measurements:
+- Pre-cache warm regex trace:
+  - `script#36 compile=3811ms`, `exec=20737ms`, `total=24549ms`, `lazyCompile=4099ms`
+  - `applyInlineScripts.done=40581ms`
+  - `browse.renderFrameInitial=47019ms`
+  - `regexCompile count=1462 repeat=1092 unique=370 maxLen=18390 maxPipes=2126 maxBcLen=49848 failed=1`
+- Cache-enabled warm run after browser-extension snapshot was warm:
+  - `/usr/bin/time elapsed=47.66`, `user=54.77`, `sys=2.74`, `maxrss=2198476`
+  - `script#36 compile=3843ms`, `exec=21015ms`, `total=24859ms`, `lazyCompile=4308ms`
+  - `applyInlineScripts.done=40165ms`
+  - `browse.renderFrameInitial=47183ms`
+  - `script#36 cache calls=1462 hit=1094 miss=368 insert=368 tableFull=0 arenaFull=0`
+- Cache-disabled comparison on the same wrapper source:
+  - `/usr/bin/time elapsed=48.57`, `user=56.33`, `sys=2.95`, `maxrss=2251788`
+  - `script#36 compile=3910ms`, `exec=20881ms`, `total=24791ms`, `lazyCompile=4204ms`
+  - `applyInlineScripts.done=41489ms`
+  - `browse.renderFrameInitial=48107ms`
+
+Read:
+- The cache got real hits but did not reduce warm latency materially.
+- Repeated regex compiles are not the next high-leverage fix.
+- Reverted the cache implementation; keep only the attribution result.
+
+### D12. `Array.prototype.join` fast path for dense string arrays fixes the hot regex setup site
+
+Status: investigated; source reverted.
+
+Hypothesis:
+- Site-marker attribution showed a hot `Object.keys(...).join("|")` site feeding a large generated regex.
+- A direct dense-string `Array.prototype.join` path might avoid enough temporary allocation/conversion to move `script#36`.
+
+Change tested:
+- Added a fast path to `method_arr_join` for dense arrays containing strings/nullish values after separator conversion.
+- Kept generic behavior as fallback.
+
+Validation:
+- Build passed.
+- Focused smoke matched current engine behavior.
+- True warm YouTube after snapshot refresh:
+  - `/usr/bin/time elapsed=46.87`
+  - `script#36 compile=3896ms`, `exec=20361ms`, `total=24258ms`, `lazyCompile=4297ms`
+  - `applyInlineScripts.done=39679ms`
+  - `renderFrameInitial=46450ms`
+
+Read:
+- This is baseline/noise against the clean custom-element run (`script#36 exec=20270ms`, `renderFrameInitial=46351ms`).
+- Reverted. The stronger lead is the following `new RegExp(...)` compile, not `join` itself.
 
 ### D11. Array.sort comparator calls are slow because each compare allocates a fresh args array
 
