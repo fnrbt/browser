@@ -1078,3 +1078,30 @@ Validated source fix:
 - Follow-up hygiene:
   - The old public-ish `__arrayBufferToStringTag` marker is still used by the JIT `Object.prototype.toString` classifier.
   - Moving that marker hidden needs a separate toString classifier patch, not a cosmetic rename.
+
+Validated zero-copy mutation-boundary fix:
+- `TypedArray.prototype.set` now has a guarded host-backed full-buffer same-type fast path.
+- Covered shape:
+  - `source = hostBackedChunk.subarray(...)`
+  - `target = new Uint8Array(source.length)`
+  - `target.set(source)`
+- Instead of copying through per-index `obj_get_by_val`/`obj_set_by_val`, the target ArrayBuffer adopts a retained `browser_buffer_slice` of the immutable source chain when:
+  - source/target constructor markers and element widths match,
+  - target offset is zero,
+  - target view covers the full target buffer,
+  - source buffer is still an unmaterialized host chain,
+  - target buffer already has real ArrayBuffer backing.
+- Later target writes still materialize through the existing copy-on-write path.
+- Validation:
+  - `dotnet build app/App.fsproj --no-restore` passed.
+  - `--dombridge-callback-surface-test fetch-host-backed-typedarray-set-compact` passed.
+  - `--dombridge-callback-surface-test fetch-stream-youtube-byte-queue` passed.
+- YouTube warm smoke after the fix:
+  - elapsed `33.55s`
+  - `script#36 total=15380ms`, `exec=14068ms`
+  - `navigate.done=30670ms`
+  - `browse.renderFrameInitial=33088ms`
+  - host ready-async byte reads: `script#25 u8=3403`, `script#26 u8=1304`.
+- Read:
+  - Real generic zero-copy fix and early host-byte read reduction.
+  - Not a material improvement to the main startup latency; keep looking for a larger `script#36` lever.

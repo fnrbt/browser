@@ -59,6 +59,21 @@ Active probe:
 - If it passes, continue into actual UMP message handling and player error/reporting.
 
 Latest verified source fix:
+- `TypedArray.prototype.set` now preserves host-backed immutable bytes for the safe full-buffer same-type case.
+  - shape covered: `target = new Uint8Array(source.length); target.set(hostBackedSource.subarray(...))`.
+  - implementation: when source/target constructors and element widths match, target offset is zero, target view covers the whole target buffer, and the source buffer is an unmaterialized host chain, `set` installs a retained `browser_buffer_slice` on the target ArrayBuffer instead of looping through `obj_get_by_val`/`obj_set_by_val` per byte.
+  - mutation boundary remains copy-on-write: later indexed writes/DataView setters materialize the target ArrayBuffer through the existing materializer.
+  - validation:
+    - `dotnet build app/App.fsproj --no-restore` passed.
+    - `--dombridge-callback-surface-test fetch-host-backed-typedarray-set-compact` passed.
+    - `--dombridge-callback-surface-test fetch-stream-youtube-byte-queue` passed.
+  - YouTube warm timing:
+    - `script#36 total=15380ms`, `exec=14068ms`.
+    - `navigate.done=30670ms`, `browse.renderFrameInitial=33088ms`.
+    - early ready-async host byte reads dropped to `script#25 u8=3403`, `script#26 u8=1304`, from earlier notes around `4188`/`2079`.
+  - Read: this is a real zero-copy/mutation-boundary fix, but not the main startup-latency lever.
+
+Previous verified source fix:
 - BaselineV4 ordered relational comparisons now preserve the unordered `NaN`/`undefined` case for `<=` and `>=`.
   - reason: the player uses `A >= 0 ? A : range.length`; omitted `A` must not satisfy `>= 0`.
   - implementation: added `jsLessOrEqual`; BaselineV4 maps `<=` to it and `>=` to operand-swapped `jsLessOrEqual`; Smi/Smi comparisons keep direct fast paths.

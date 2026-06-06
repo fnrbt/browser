@@ -8244,6 +8244,276 @@ let private testFetchHostBackedArrayBufferSliceAppendSurfaceOnly () =
         waitForTestReport tab 1269 300
     )
 
+let private testFetchHostBackedTypedArraySetCompactSurfaceOnly () =
+    test "DOM bridge host-backed typed array set copies into compact target" (fun () ->
+        resetBrowserTestReports()
+        use server = new App.Sim.SimTests.TestHttpServer()
+        let bytes = [| 10uy; 20uy; 30uy; 40uy; 50uy |]
+        server.AddHandler("/bytes", fun ctx ->
+            ctx.Response.ContentType <- "application/octet-stream"
+            ctx.Response.ContentLength64 <- int64 bytes.Length
+            ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
+            ctx.Response.Close())
+        server.Start()
+        let bytesUrl = server.BaseUrl + "/bytes"
+        let html = ("""<html><body><script>
+        (function() {
+          var step = 'start';
+          try {
+            fetch('__BYTES_URL__').then(function(resp) {
+              step = 'read';
+              return resp.body.getReader().read();
+            }).then(function(first) {
+              step = 'copy';
+              var chunk = first.value;
+              var source = chunk.subarray(1, 4);
+              var compact = new Uint8Array(source.length);
+              compact.set(source);
+              var offsetCompact = new Uint8Array(5);
+              offsetCompact.set(source, 1);
+              var view = new DataView(compact.buffer);
+              var before = [
+                source.byteOffset,
+                source.length,
+                source.buffer === chunk.buffer,
+                compact.byteOffset,
+                compact.byteLength,
+                compact.buffer.byteLength,
+                compact.buffer !== chunk.buffer,
+                !('__arrayBufferData' in compact.buffer) && !('__arrayBufferToStringTag' in compact.buffer),
+                compact[0],
+                compact[1],
+                compact[2],
+                view.byteLength,
+                view.getUint8(0),
+                view.getUint8(2),
+                offsetCompact[0],
+                offsetCompact[1],
+                offsetCompact[3],
+                offsetCompact[4]
+              ].join(':');
+              step = 'mutate';
+              chunk[2] = 90;
+              compact[0] = 88;
+              offsetCompact[2] = 77;
+              var after = [
+                chunk[1],
+                chunk[2],
+                source[0],
+                source[1],
+                compact[0],
+                compact[1],
+                compact[2],
+                offsetCompact[1],
+                offsetCompact[2],
+                offsetCompact[3],
+                view.getUint8(0),
+                view.getUint8(1)
+              ].join(':');
+              var expectedBefore = '1:3:true:0:3:3:true:true:20:30:40:3:20:40:0:20:40:0';
+              var expectedAfter = '20:90:20:90:88:30:40:20:77:40:88:30';
+              __browserTestReport(1271, before === expectedBefore && after === expectedAfter, 'before=' + before + ' after=' + after + ' step=' + step + ' done=' + first.done);
+            }).catch(function(e) {
+              __browserTestReport(1271, false, 'catch step=' + step + ' ' + (e && e.name) + ':' + (e && e.message));
+            });
+          } catch (e) {
+            __browserTestReport(1271, false, 'throw step=' + step + ' ' + (e && e.name) + ':' + (e && e.message));
+          }
+        })();
+        </script></body></html>""").Replace("__BYTES_URL__", bytesUrl)
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/fetch-host-backed-typedarray-set-compact" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1271 300
+    )
+
+let private testFetchStreamYoutubeByteQueueSurfaceOnly () =
+    test "DOM bridge host-backed fetch stream supports YouTube byte queue view widening" (fun () ->
+        resetBrowserTestReports()
+        use server = new App.Sim.SimTests.TestHttpServer()
+        let bytes =
+            [| 0x15uy; 0x03uy; 0x05uy; 0x06uy; 0x07uy
+               0x16uy; 0x01uy; 0x09uy
+               0xF0uy; 0x78uy; 0x56uy; 0x34uy; 0x12uy |]
+        server.AddHandler("/ump", fun ctx ->
+            ctx.Response.ContentType <- "application/vnd.yt-ump"
+            ctx.Response.ContentLength64 <- int64 bytes.Length
+            ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
+            ctx.Response.Close())
+        server.Start()
+        let bytesUrl = server.BaseUrl + "/ump"
+        let html = ("""<html><body><script>
+        (function() {
+          function JQ(parts) {
+            this.S = [];
+            this.V = 0;
+            this.A = 0;
+            this.W = void 0;
+            this.totalLength = 0;
+            parts = parts || [];
+            for (var i = 0; i < parts.length; i++) this.append(parts[i]);
+          }
+          function reset(q) {
+            q.W = void 0;
+            q.A = 0;
+            q.V = 0;
+          }
+          function canWiden(q, part) {
+            if (!q.S.length) return false;
+            var prev = q.S[q.S.length - 1];
+            return prev && prev.buffer === part.buffer && prev.byteOffset + prev.length === part.byteOffset;
+          }
+          JQ.prototype.append = function(part) {
+            if (canWiden(this, part)) {
+              var prev = this.S[this.S.length - 1];
+              this.S[this.S.length - 1] = new Uint8Array(prev.buffer, prev.byteOffset, prev.length + part.length);
+              reset(this);
+            } else {
+              this.S.push(part);
+            }
+            this.totalLength += part.length;
+          };
+          JQ.prototype.isFocused = function(offset) {
+            return offset >= this.V && offset < this.V + this.S[this.A].length;
+          };
+          JQ.prototype.focus = function(offset) {
+            if (!this.isFocused(offset)) {
+              if (offset < this.V) reset(this);
+              while (this.V + this.S[this.A].length <= offset && this.A < this.S.length) {
+                this.V += this.S[this.A].length;
+                this.A += 1;
+              }
+              this.W = void 0;
+            }
+          };
+          JQ.prototype.split = function(count) {
+            var left = new JQ();
+            var right = new JQ();
+            for (var i = 0; i < this.S.length; i++) {
+              var part = this.S[i];
+              if (count >= part.length) {
+                left.append(part);
+                count -= part.length;
+              } else if (count) {
+                left.append(new Uint8Array(part.buffer, part.byteOffset, count));
+                right.append(new Uint8Array(part.buffer, part.byteOffset + count, part.length - count));
+                count = 0;
+              } else {
+                right.append(part);
+              }
+            }
+            return { z6: left, nX: right };
+          };
+          function ar(q, offset) {
+            q.focus(offset);
+            return q.S[q.A][offset - q.V];
+          }
+          function gc(q, offset, count) {
+            q.isFocused(offset);
+            return offset - q.V + count <= q.S[q.A].length;
+          }
+          function view(q) {
+            if (!q.W) {
+              var part = q.S[q.A];
+              q.W = new DataView(part.buffer, part.byteOffset, part.length);
+            }
+            return q.W;
+          }
+          function kai(q, offset) {
+            var width = 0;
+            if (offset + 1 <= q.totalLength) {
+              var first = ar(q, offset);
+              width = first < 128 ? 1 : first < 192 ? 2 : first < 224 ? 3 : first < 240 ? 4 : 5;
+            }
+            if (width < 1 || !(offset + width <= q.totalLength)) return [-1, offset];
+            var value;
+            if (width === 1) {
+              value = ar(q, offset++);
+            } else if (width === 5) {
+              var dataOffset = offset + 1;
+              q.focus(dataOffset);
+              if (gc(q, dataOffset, 4)) value = view(q).getUint32(dataOffset - q.V, true);
+              else value = ar(q, dataOffset) + 256 * (ar(q, dataOffset + 1) + 256 * (ar(q, dataOffset + 2) + 256 * ar(q, dataOffset + 3)));
+              offset += 5;
+            } else {
+              throw new Error('test only needs one-byte and five-byte values');
+            }
+            return [value, offset];
+          }
+          function parse(q) {
+            var out = [];
+            var offset = 0;
+            function byteList(part) {
+              var bytes = [];
+              for (var i = 0; i < part.length; i++) bytes.push(part[i]);
+              return bytes.join(',');
+            }
+            while (offset < q.totalLength) {
+              var idAndOffset = kai(q, offset);
+              var id = idAndOffset[0];
+              offset = idAndOffset[1];
+              var lenAndOffset = kai(q, offset);
+              var len = lenAndOffset[0];
+              offset = lenAndOffset[1];
+              if (id < 0 || len < 0 || offset + len > q.totalLength) break;
+              var split = q.split(offset).nX.split(len);
+              var part = split.z6.S[0];
+              out.push(id + ':' + len + ':' + byteList(part));
+              offset += len;
+            }
+            return out.join('|');
+          }
+          var step = 'start';
+          try {
+            fetch('__BYTES_URL__').then(function(resp) {
+              step = 'reader';
+              return resp.body.getReader();
+            }).then(function(reader) {
+              var queue = new JQ();
+              var reads = [];
+              function pump() {
+                return reader.read().then(function(result) {
+                  reads.push(result.done + ':' + (result.value ? result.value.length : 0));
+                  if (result.done) return queue;
+                  queue.append(result.value);
+                  return pump();
+                });
+              }
+              return pump().then(function(queue) {
+                step = 'inspect';
+                var chunk = queue.S[0];
+                var head = chunk.subarray(0, 5);
+                var tail = chunk.subarray(5);
+                var widened = new JQ([head]);
+                widened.append(tail);
+                var big = kai(new JQ([chunk.subarray(8, 9), chunk.subarray(9, 13)]), 0)[0];
+                var actual = [
+                  reads.join(','),
+                  queue.totalLength,
+                  queue.S.length,
+                  chunk instanceof Uint8Array,
+                  !('__arrayBufferData' in chunk.buffer),
+                  widened.S.length,
+                  widened.S[0].length,
+                  widened.S[0].buffer === chunk.buffer,
+                  parse(widened),
+                  big
+                ].join('|');
+                var expected = 'false:13,true:0|13|1|true|true|1|13|true|21:3:5,6,7|22:1:9|305419896';
+                __browserTestReport(1270, actual === expected, 'actual=' + actual + ' expected=' + expected + ' step=' + step);
+              });
+            }).catch(function(e) {
+              __browserTestReport(1270, false, 'catch step=' + step + ' ' + (e && e.name) + ':' + (e && e.message));
+            });
+          } catch (e) {
+            __browserTestReport(1270, false, 'throw step=' + step + ' ' + (e && e.name) + ':' + (e && e.message));
+          }
+        })();
+        </script></body></html>""").Replace("__BYTES_URL__", bytesUrl)
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/fetch-stream-youtube-byte-queue" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1270 300
+    )
+
 let private testFetchCompletionMicrotasksBeforeTimersSurfaceOnly () =
     test "DOM bridge fetch completion microtasks run before due retry timers" (fun () ->
         resetBrowserTestReports()
@@ -10035,6 +10305,8 @@ let runCallbackSurfaceOnly (name: string) =
         | "fetch-host-backed-dataview-reads" -> testFetchHostBackedDataViewReadsSurfaceOnly()
         | "fetch-host-backed-copy-on-write" -> testFetchHostBackedCopyOnWriteSurfaceOnly()
         | "fetch-host-backed-arraybuffer-slice-append" -> testFetchHostBackedArrayBufferSliceAppendSurfaceOnly()
+        | "fetch-host-backed-typedarray-set-compact" -> testFetchHostBackedTypedArraySetCompactSurfaceOnly()
+        | "fetch-stream-youtube-byte-queue" -> testFetchStreamYoutubeByteQueueSurfaceOnly()
         | "fetch-completion-before-timer" -> testFetchCompletionMicrotasksBeforeTimersSurfaceOnly()
         | "parser-ready-fetch-lifecycle" -> testParserReadyFetchBeforeLifecycleSurfaceOnly()
         | "timer-loop-ready-fetch" -> testTimerLoopYieldsToReadyFetchSurfaceOnly()
