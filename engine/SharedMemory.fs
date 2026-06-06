@@ -4,6 +4,7 @@ module Browser.SharedMemory
 
 open System
 open System.Collections.Concurrent
+open System.Collections.Generic
 open System.Threading
 open System.Runtime.InteropServices
 
@@ -375,6 +376,8 @@ type private ImmutableBufferChainEntry = {
     Node: ImmutableBufferChainNode
     Length: int
     mutable RefCount: int
+    mutable SegmentCache: ArraySegment<byte>[] option
+    mutable SegmentPrefixCache: int[] option
 }
 
 let private immutableBufferChains = ConcurrentDictionary<int, ImmutableBufferChainEntry>()
@@ -443,7 +446,14 @@ let private createImmutableBufferChainEntry (node: ImmutableBufferChainNode) (le
         0
     else
         let id = Interlocked.Increment(&nextImmutableBufferChainId)
-        immutableBufferChains.[id] <- { Node = node; Length = length; RefCount = 1 }
+        immutableBufferChains.[id] <-
+            {
+                Node = node
+                Length = length
+                RefCount = 1
+                SegmentCache = None
+                SegmentPrefixCache = None
+            }
         id
 
 let private createImmutableBufferChainFromBorrowedSegments (segments: int[]) : int =
@@ -491,22 +501,28 @@ let addImmutableBufferChainRef (id: int) : bool =
         true
     | false, _ -> false
 
-let rec releaseImmutableBufferChain (id: int) : bool =
-    match immutableBufferChains.TryGetValue(id) with
-    | true, entry ->
-        if Interlocked.Decrement(&entry.RefCount) <= 0 then
-            let mutable removed = Unchecked.defaultof<ImmutableBufferChainEntry>
-            if immutableBufferChains.TryRemove(id, &removed) then
-                match removed.Node with
-                | SegmentList segments ->
-                    for segmentId in segments do releaseImmutableBuffer segmentId |> ignore
-                | SliceView (sourceId, _, _) ->
-                    releaseImmutableBufferChain sourceId |> ignore
-                | AppendView (leftId, rightId) ->
-                    releaseImmutableBufferChain leftId |> ignore
-                    releaseImmutableBufferChain rightId |> ignore
-        true
-    | false, _ -> false
+let releaseImmutableBufferChain (id: int) : bool =
+    let pending = Stack<int>()
+    let mutable foundRoot = false
+    pending.Push(id)
+    while pending.Count > 0 do
+        let currentId = pending.Pop()
+        match immutableBufferChains.TryGetValue(currentId) with
+        | true, entry ->
+            if currentId = id then foundRoot <- true
+            if Interlocked.Decrement(&entry.RefCount) <= 0 then
+                let mutable removed = Unchecked.defaultof<ImmutableBufferChainEntry>
+                if immutableBufferChains.TryRemove(currentId, &removed) then
+                    match removed.Node with
+                    | SegmentList segments ->
+                        for segmentId in segments do releaseImmutableBuffer segmentId |> ignore
+                    | SliceView (sourceId, _, _) ->
+                        pending.Push(sourceId)
+                    | AppendView (leftId, rightId) ->
+                        pending.Push(leftId)
+                        pending.Push(rightId)
+        | false, _ -> ()
+    foundRoot
 
 let appendImmutableBufferChains (leftId: int) (rightId: int) : int =
     match immutableBufferChains.TryGetValue(leftId), immutableBufferChains.TryGetValue(rightId) with
@@ -545,86 +561,103 @@ let immutableBufferChainLength (id: int) : int option =
     | true, entry -> Some entry.Length
     | false, _ -> None
 
-let immutableBufferChainByteAt (id: int) (offset: int) : int option =
+let private immutableBufferChainSegmentIndex (id: int) : (ArraySegment<byte>[] * int[]) option =
     match immutableBufferChains.TryGetValue(id) with
-    | true, entry when offset >= 0 && offset < entry.Length ->
-        let rec byteAtChain chainId off =
-            match immutableBufferChains.TryGetValue(chainId) with
-            | true, chainEntry when off >= 0 && off < chainEntry.Length ->
-                match chainEntry.Node with
-                | SegmentList segments ->
-                    let mutable remaining = off
-                    let mutable found = None
-                    let mutable index = 0
-                    while index < segments.Length && found.IsNone do
-                        let segmentId = segments.[index]
-                        match immutableBufferLength segmentId with
-                        | Some len when remaining < len ->
-                            found <- immutableBufferByteAt segmentId remaining
-                        | Some len ->
-                            remaining <- remaining - len
-                        | None ->
-                            found <- Some 0
-                        index <- index + 1
-                    found
-                | SliceView (sourceId, sourceOffset, _) ->
-                    byteAtChain sourceId (sourceOffset + off)
-                | AppendView (leftId, rightId) ->
-                    match immutableBufferChains.TryGetValue(leftId) with
-                    | true, left when off < left.Length -> byteAtChain leftId off
-                    | true, left -> byteAtChain rightId (off - left.Length)
-                    | false, _ -> Some 0
-            | _ -> None
-        byteAtChain id offset
+    | true, entry ->
+        match entry.SegmentCache, entry.SegmentPrefixCache with
+        | Some segments, Some prefixes -> Some (segments, prefixes)
+        | _ ->
+            let segments = ResizeArray<ArraySegment<byte>>()
+            let pending = Stack<int * int * int>()
+            let mutable ok = true
+            pending.Push((id, 0, entry.Length))
+            while pending.Count > 0 && ok do
+                let (chainId, offset, length) = pending.Pop()
+                if length > 0 then
+                    match immutableBufferChains.TryGetValue(chainId) with
+                    | true, chainEntry when offset >= 0 && length >= 0 && offset <= chainEntry.Length && length <= chainEntry.Length - offset ->
+                        match chainEntry.Node with
+                        | SegmentList segmentIds ->
+                            let mutable skip = offset
+                            let mutable remaining = length
+                            let mutable index = 0
+                            while index < segmentIds.Length && remaining > 0 && ok do
+                                match immutableBufferSegment segmentIds.[index] with
+                                | Some segment when skip >= segment.Count ->
+                                    skip <- skip - segment.Count
+                                | Some segment ->
+                                    let sliceOffset = segment.Offset + skip
+                                    let sliceLength = min (segment.Count - skip) remaining
+                                    if sliceLength > 0 then
+                                        segments.Add(ArraySegment<byte>(segment.Array, sliceOffset, sliceLength))
+                                    remaining <- remaining - sliceLength
+                                    skip <- 0
+                                | None ->
+                                    ok <- false
+                                index <- index + 1
+                            if remaining <> 0 then ok <- false
+                        | SliceView (sourceId, sourceOffset, _) ->
+                            pending.Push((sourceId, sourceOffset + offset, length))
+                        | AppendView (leftId, rightId) ->
+                            match immutableBufferChains.TryGetValue(leftId) with
+                            | true, left ->
+                                if offset < left.Length then
+                                    let leftLength = min length (left.Length - offset)
+                                    let rightLength = length - leftLength
+                                    if rightLength > 0 then
+                                        pending.Push((rightId, 0, rightLength))
+                                    if leftLength > 0 then
+                                        pending.Push((leftId, offset, leftLength))
+                                else
+                                    pending.Push((rightId, offset - left.Length, length))
+                            | false, _ ->
+                                ok <- false
+                    | _ ->
+                        ok <- false
+            if ok then
+                let segmentArray = segments.ToArray()
+                let prefixes = Array.zeroCreate<int> segmentArray.Length
+                let mutable total = 0
+                for i in 0 .. segmentArray.Length - 1 do
+                    total <- total + segmentArray.[i].Count
+                    prefixes.[i] <- total
+                if total = entry.Length then
+                    entry.SegmentCache <- Some segmentArray
+                    entry.SegmentPrefixCache <- Some prefixes
+                    Some (segmentArray, prefixes)
+                else
+                    None
+            else
+                None
+    | _ -> None
+
+let immutableBufferChainByteAt (id: int) (offset: int) : int option =
+    match immutableBufferChains.TryGetValue(id), immutableBufferChainSegmentIndex id with
+    | (true, entry), Some (segments, prefixes) when offset >= 0 && offset < entry.Length && segments.Length > 0 ->
+        let mutable lo = 0
+        let mutable hi = prefixes.Length - 1
+        let mutable found = -1
+        while lo <= hi && found < 0 do
+            let mid = lo + ((hi - lo) / 2)
+            if offset < prefixes.[mid] then
+                if mid = 0 || offset >= prefixes.[mid - 1] then
+                    found <- mid
+                else
+                    hi <- mid - 1
+            else
+                lo <- mid + 1
+        if found >= 0 then
+            let previous = if found = 0 then 0 else prefixes.[found - 1]
+            let segment = segments.[found]
+            Some (int segment.Array.[segment.Offset + offset - previous])
+        else
+            None
     | _ -> None
 
 let immutableBufferChainSegments (id: int) : ArraySegment<byte> list option =
-    match immutableBufferChains.TryGetValue(id) with
-    | true, entry ->
-        let segments = ResizeArray<ArraySegment<byte>>()
-        let rec collect chainId offset length =
-            if length = 0 then
-                true
-            else
-                match immutableBufferChains.TryGetValue(chainId) with
-                | true, chainEntry when offset >= 0 && length >= 0 && offset <= chainEntry.Length && length <= chainEntry.Length - offset ->
-                    match chainEntry.Node with
-                    | SegmentList segmentIds ->
-                        let mutable skip = offset
-                        let mutable remaining = length
-                        let mutable index = 0
-                        let mutable ok = true
-                        while index < segmentIds.Length && remaining > 0 && ok do
-                            match immutableBufferSegment segmentIds.[index] with
-                            | Some segment when skip >= segment.Count ->
-                                skip <- skip - segment.Count
-                            | Some segment ->
-                                let sliceOffset = segment.Offset + skip
-                                let sliceLength = min (segment.Count - skip) remaining
-                                if sliceLength > 0 then
-                                    segments.Add(ArraySegment<byte>(segment.Array, sliceOffset, sliceLength))
-                                remaining <- remaining - sliceLength
-                                skip <- 0
-                            | None ->
-                                ok <- false
-                            index <- index + 1
-                        ok && remaining = 0
-                    | SliceView (sourceId, sourceOffset, _) ->
-                        collect sourceId (sourceOffset + offset) length
-                    | AppendView (leftId, rightId) ->
-                        match immutableBufferChains.TryGetValue(leftId) with
-                        | true, left ->
-                            if offset < left.Length then
-                                let leftLength = min length (left.Length - offset)
-                                collect leftId offset leftLength
-                                && collect rightId 0 (length - leftLength)
-                            else
-                                collect rightId (offset - left.Length) length
-                        | false, _ -> false
-                | _ -> false
-        let ok = collect id 0 entry.Length
-        if ok then Some (segments |> Seq.toList) else None
-    | false, _ -> None
+    match immutableBufferChainSegmentIndex id with
+    | Some (segments, _) -> Some (segments |> Array.toList)
+    | None -> None
 
 let readImmutableBufferChain (id: int) : byte[] option =
     match immutableBufferChains.TryGetValue(id), immutableBufferChainSegments id with
