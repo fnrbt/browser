@@ -8013,6 +8013,69 @@ let private testFetchHostBackedUint8ArraySurfaceOnly () =
         waitForTestReport tab 1115 200
     )
 
+let private testFetchHostBackedDataViewReadsSurfaceOnly () =
+    test "DOM bridge host-backed DataView signed and float reads work without materializing" (fun () ->
+        resetBrowserTestReports()
+        use server = new App.Sim.SimTests.TestHttpServer()
+        let bytes =
+            [| 0xFFuy; 0x80uy; 0x34uy; 0x12uy
+               0x00uy; 0x00uy; 0x80uy; 0x3Fuy
+               0x00uy; 0x00uy; 0x00uy; 0x00uy
+               0x00uy; 0x00uy; 0xF0uy; 0x3Fuy
+               0x00uy; 0x00uy; 0x00uy; 0x80uy |]
+        server.AddHandler("/bytes", fun ctx ->
+            ctx.Response.ContentType <- "application/octet-stream"
+            ctx.Response.ContentLength64 <- int64 bytes.Length
+            ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
+            ctx.Response.Close())
+        server.Start()
+        let bytesUrl = server.BaseUrl + "/bytes"
+        let html = ("""<html><body><script>
+        (function() {
+          var step = 'start';
+          try {
+            fetch('__BYTES_URL__').then(function(resp) {
+              step = 'read';
+              return resp.body.getReader().read();
+            }).then(function(first) {
+              step = 'inspect';
+              var chunk = first.value;
+              var view = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+              var sub = chunk.subarray(1);
+              var subView = new DataView(sub.buffer, sub.byteOffset, sub.byteLength);
+              var actual = [
+                typeof chunk.buffer.__arrayBufferData,
+                chunk.buffer.__arrayBufferHostChainId > 0,
+                view.getInt8(0),
+                view.getInt8(1),
+                view.getInt16(0),
+                view.getInt16(0, true),
+                view.getInt16(2, true),
+                view.getInt32(4, true),
+                view.getInt32(16, true),
+                view.getFloat32(4, true),
+                view.getFloat64(8, true),
+                subView.getInt8(0),
+                subView.getInt16(1, true),
+                subView.getFloat32(3, true)
+              ].join(':');
+              var expected = 'undefined:true:-1:-128:-128:-32513:4660:1065353216:-2147483648:1:1:-128:4660:1';
+              __browserTestReport(1267, actual === expected, 'actual=' + actual + ' expected=' + expected + ' done=' + first.done + ' step=' + step);
+            }, function(e) {
+              __browserTestReport(1267, false, 'fetch-error step=' + step + ' ' + (e && e.name) + ':' + (e && e.message));
+            }).catch(function(e) {
+              __browserTestReport(1267, false, 'catch step=' + step + ' ' + (e && e.name) + ':' + (e && e.message));
+            });
+          } catch (e) {
+            __browserTestReport(1267, false, 'throw step=' + step + ' ' + (e && e.name) + ':' + (e && e.message));
+          }
+        })();
+        </script></body></html>""").Replace("__BYTES_URL__", bytesUrl)
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/fetch-host-backed-dataview-reads" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1267 300
+    )
+
 let private testFetchCompletionMicrotasksBeforeTimersSurfaceOnly () =
     test "DOM bridge fetch completion microtasks run before due retry timers" (fun () ->
         resetBrowserTestReports()
@@ -9801,6 +9864,7 @@ let runCallbackSurfaceOnly (name: string) =
         | "fetch-await-player" -> testFetchAwaitPlayerBodySurfaceOnly()
         | "fetch-host-chain-decode" -> testFetchHostChainDecodeSurfaceOnly()
         | "fetch-host-backed-uint8array" -> testFetchHostBackedUint8ArraySurfaceOnly()
+        | "fetch-host-backed-dataview-reads" -> testFetchHostBackedDataViewReadsSurfaceOnly()
         | "fetch-completion-before-timer" -> testFetchCompletionMicrotasksBeforeTimersSurfaceOnly()
         | "parser-ready-fetch-lifecycle" -> testParserReadyFetchBeforeLifecycleSurfaceOnly()
         | "timer-loop-ready-fetch" -> testTimerLoopYieldsToReadyFetchSurfaceOnly()
