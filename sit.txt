@@ -1,3 +1,36 @@
+Current answer - ArrayBuffer metadata cleanup is committed; hasOwn rewrite was discarded
+- Commits made:
+  - `c11f6d1 Hide ArrayBuffer backing metadata`
+  - `3723dc0 Fix ArrayBuffer toString with hidden backing slots`
+  - `540fac1 Keep ArrayBuffer toString tag lookup cheap`
+- `__arrayBufferData` answer:
+  - It was not debugging; it was a JS-visible ArrayBuffer backing-store implementation detail.
+  - That was a namespace hygiene violation. Runtime-created ArrayBuffer backing metadata is now hidden-slot based.
+- Correctness fallout and fix:
+  - Hiding the backing data initially broke `Object.prototype.toString.call(new ArrayBuffer(...))`, returning `[object Object]`.
+  - Fixed by recognizing ArrayBuffer's existing `__arrayBufferToStringTag` through the object shape while keeping backing data hidden.
+  - First recognizer version was too expensive because it walked hidden storage on hot toString traffic.
+  - Follow-up now uses a cheap string-slot candidate and only scans the public shape to confirm the tag property's slot/name.
+- Validation:
+  - `dotnet build app/App.fsproj` passed after the final toString follow-up.
+  - `dotnet app/bin/Debug/net10.0/App.dll --chrome-render-jsruntime-test` passed `378/378`.
+  - Focused tag smoke returns `[object ArrayBuffer]:[object Uint16Array]:[object DataView]`.
+  - Focused hidden metadata surface tests for fetch/host-backed typed arrays/DataView/copy-on-write passed before the commits.
+- YouTube timing after the final toString follow-up:
+  - Cold run after source changes rebuilt the QuoteLang DOM extension and timed out at 90s; not comparable.
+  - Warm run after extension snapshot rebuild: artifact `.tmp/current/youtube-arraybuffer-slotstring-warm2.*`
+  - `elapsed=46.87`, `applyInlineScripts.done=27678ms`, `browse.performNavigate=30547ms`, `browse.renderFrameInitial=46347ms`.
+  - `script#36 compile=1312ms`, `exec=13392ms`, `total=14704ms`, `lazyCompile=2004ms`.
+  - This is back in the recent hidden-buffer baseline band, not a latency win.
+- Discarded experiment:
+  - Rewrote `has_own_property_lookup` from recursive raw address math into an iterative struct/ptr scan.
+  - Correctness smoke passed, but YouTube runs after the change were not useful because they coincided with a cold QuoteLang extension rebuild.
+  - After isolating the cold rebuild, this is still not a proven win and has been reverted/uncommitted.
+  - Native perf had shown `B_has_own_property_lookup` hot, but this rewrite was not the right fix; if returning to it, measure warm native perf first and avoid changing the builtin shape until the cost is re-proven.
+- Next high-leverage direction:
+  - Continue from the warm YouTube state. The main remaining pre-first-frame path is still `script#36` execution (~13-15s) plus later event-loop/media flow.
+  - Need proof of actual append/decode progress; current warm timing does not show decoded frames.
+
 Current answer - ArrayBuffer backing metadata is hidden-only in runtime-created buffers
 - Fix made in this turn:
   - Removed runtime-created public `__arrayBufferData`, `__arrayBufferHostChainId`, `__arrayBufferHostOffset`, and `__arrayBufferHostLength` properties from DOM/fetch ArrayBuffer creation and typed-array/slice ArrayBuffer creation.
