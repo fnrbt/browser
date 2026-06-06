@@ -7907,7 +7907,14 @@ let private testFetchHostBackedUint8ArraySurfaceOnly () =
                 var before = [
                   first.done,
                   chunk instanceof Uint8Array,
+                  Object.prototype.toString.call(chunk),
+                  typeof chunk.constructor,
+                  chunk.constructor === Uint8Array,
                   chunk.length,
+                  Object.prototype.toString.call(chunk.buffer),
+                  chunk.buffer instanceof ArrayBuffer,
+                  typeof chunk.buffer.constructor,
+                  chunk.buffer.constructor === ArrayBuffer,
                   !('__arrayBufferData' in chunk.buffer),
                   !('__arrayBufferHostChainId' in chunk.buffer),
                   chunk[0],
@@ -7964,7 +7971,7 @@ let private testFetchHostBackedUint8ArraySurfaceOnly () =
                   !('__arrayBufferData' in copied.buffer),
                   !('__arrayBufferData' in sliced.buffer)
                 ].join(':');
-                var expectedBefore = 'false:true:5:true:true:10:40:169090600:673059850:337520690:10:40:20:2580:5130:7720:5150:true:1:3:20:40:true:true:true:5:20:true:true:true:3:20:40:true';
+                var expectedBefore = 'false:true:[object Uint8Array]:function:true:5:[object ArrayBuffer]:true:function:true:true:true:10:40:169090600:673059850:337520690:10:40:20:2580:5130:7720:5150:true:1:3:20:40:true:true:true:5:20:true:true:true:3:20:40:true';
                 var expectedAfter = 'true:10:99:30:99:174267944:99:99:2659:25354:25374:99:10:20:77:20:40:true:true';
                 step = 'blob-arraybuffer';
                 return Promise.all([blob.arrayBuffer(), blobRange.arrayBuffer()]).then(function(results) {

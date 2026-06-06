@@ -957,3 +957,25 @@ Current live YouTube media status:
 Next work:
 - Continue from source-buffer setup to find why media segment fetch/append does not start.
 - Prefer targeted async/fetch/player-state tracing; broad timer-budget pumping was slow and did not unlock appends.
+
+Validated source fix:
+- Host-backed ArrayBuffer JS surface:
+  - `compiler/QuoteLang/BrowserNetworkRuntime.fs`
+  - `compiler/QuoteLang/BrowserDomRuntime.fs`
+  - `app/src/Sim/ChromeTests.fs`
+- Reason:
+  - YouTube SABR fetch chunks were `Uint8Array`s, but `chunk.buffer` was still `[object Object]` and `instanceof ArrayBuffer` was false.
+  - This was a real JS surface mismatch on the media byte path.
+- Change:
+  - Host-backed fetch/Blob ArrayBuffers now attach `ArrayBuffer.prototype` and the same toString tag surface as normal ArrayBuffers.
+  - `__arrayBufferData` remains hidden backing metadata, not a public JS property.
+- Validation:
+  - `dotnet build app/App.fsproj` passed.
+  - `--dombridge-callback-surface-test fetch-host-backed-uint8array` passed with stricter checks for `Object.prototype.toString.call(chunk.buffer)` and `chunk.buffer instanceof ArrayBuffer`.
+  - YouTube probe `youtube-chunk-probe-after-buffer-surface` now reports `bufferTag=[object ArrayBuffer] bufferInst=true` for all observed SABR chunks.
+- Current YouTube result:
+  - Still no `SourceBuffer.appendBuffer` or host `mse-append` trace.
+  - This removes one correctness mismatch; the remaining playback blocker is still before append, likely in UMP/SABR parsing or player state.
+- Follow-up hygiene:
+  - The old public-ish `__arrayBufferToStringTag` marker is still used by the JIT `Object.prototype.toString` classifier.
+  - Moving that marker hidden needs a separate toString classifier patch, not a cosmetic rename.
