@@ -7865,7 +7865,7 @@ let private testFetchHostChainDecodeSurfaceOnly () =
         }).then(function(buf) {
           var view = new Uint8Array(buf);
           var last = view.length > 0 ? view[view.length - 1] : -1;
-          var internalsHidden = !('__arrayBufferData' in buf) && !('__arrayBufferHostChainId' in buf);
+          var internalsHidden = !('__arrayBufferData' in buf) && !('__arrayBufferHostChainId' in buf) && !('__arrayBufferToStringTag' in buf);
           check('responseBlobArrayBuffer', new TextDecoder().decode(buf), internalsHidden && view[0] === 123 && view[1] === 34 && last === 125, 'bytes=' + buf.byteLength + ',hidden=' + internalsHidden + ',first=' + view[0] + ',second=' + view[1] + ',last=' + last);
         }, fail('responseBlobArrayBuffer', 'fetch'));
         } catch (e) {
@@ -7915,7 +7915,7 @@ let private testFetchHostBackedUint8ArraySurfaceOnly () =
                   chunk.buffer instanceof ArrayBuffer,
                   typeof chunk.buffer.constructor,
                   chunk.buffer.constructor === ArrayBuffer,
-                  !('__arrayBufferData' in chunk.buffer),
+                  !('__arrayBufferData' in chunk.buffer) && !('__arrayBufferToStringTag' in chunk.buffer),
                   !('__arrayBufferHostChainId' in chunk.buffer),
                   chunk[0],
                   chunk[3],
@@ -7935,23 +7935,23 @@ let private testFetchHostBackedUint8ArraySurfaceOnly () =
                   sub[0],
                   sub[2],
                   copied.buffer !== chunk.buffer,
-                  !('__arrayBufferData' in copied.buffer),
+                  !('__arrayBufferData' in copied.buffer) && !('__arrayBufferToStringTag' in copied.buffer),
                   !('__arrayBufferHostChainId' in copied.buffer),
                   copied.length,
                   copied[1],
                   sliced.buffer !== chunk.buffer,
-                  !('__arrayBufferData' in sliced.buffer),
+                  !('__arrayBufferData' in sliced.buffer) && !('__arrayBufferToStringTag' in sliced.buffer),
                   !('__arrayBufferHostChainId' in sliced.buffer),
                   sliced.length,
                   sliced[0],
                   sliced[2],
-                  !('__arrayBufferData' in chunk.buffer)
+                  !('__arrayBufferData' in chunk.buffer) && !('__arrayBufferToStringTag' in chunk.buffer)
                 ].join(':');
                 step = 'mutate';
                 chunk[1] = 99;
                 copied[2] = 77;
                 var after = [
-                  !('__arrayBufferData' in chunk.buffer),
+                  !('__arrayBufferData' in chunk.buffer) && !('__arrayBufferToStringTag' in chunk.buffer),
                   chunk[0],
                   chunk[1],
                   chunk[2],
@@ -7968,8 +7968,8 @@ let private testFetchHostBackedUint8ArraySurfaceOnly () =
                   copied[2],
                   sliced[0],
                   sliced[2],
-                  !('__arrayBufferData' in copied.buffer),
-                  !('__arrayBufferData' in sliced.buffer)
+                  !('__arrayBufferData' in copied.buffer) && !('__arrayBufferToStringTag' in copied.buffer),
+                  !('__arrayBufferData' in sliced.buffer) && !('__arrayBufferToStringTag' in sliced.buffer)
                 ].join(':');
                 var expectedBefore = 'false:true:[object Uint8Array]:function:true:5:[object ArrayBuffer]:true:function:true:true:true:10:40:169090600:673059850:337520690:10:40:20:2580:5130:7720:5150:true:1:3:20:40:true:true:true:5:20:true:true:true:3:20:40:true';
                 var expectedAfter = 'true:10:99:30:99:174267944:99:99:2659:25354:25374:99:10:20:77:20:40:true:true';
@@ -7982,7 +7982,7 @@ let private testFetchHostBackedUint8ArraySurfaceOnly () =
                   var blobDetail = [
                     blob.size,
                     blobBuf.byteLength,
-                    !('__arrayBufferData' in blobBuf),
+                    !('__arrayBufferData' in blobBuf) && !('__arrayBufferToStringTag' in blobBuf),
                     !('__arrayBufferHostChainId' in blobBuf),
                     blobView.length,
                     blobView[0],
@@ -7993,7 +7993,7 @@ let private testFetchHostBackedUint8ArraySurfaceOnly () =
                     blobView[5],
                     blobRange.size,
                     rangeBuf.byteLength,
-                    !('__arrayBufferData' in rangeBuf),
+                    !('__arrayBufferData' in rangeBuf) && !('__arrayBufferToStringTag' in rangeBuf),
                     !('__arrayBufferHostChainId' in rangeBuf),
                     rangeView[0],
                     rangeView[1],
@@ -8051,7 +8051,7 @@ let private testFetchHostBackedDataViewReadsSurfaceOnly () =
               var sub = chunk.subarray(1);
               var subView = new DataView(sub.buffer, sub.byteOffset, sub.byteLength);
               var actual = [
-                !('__arrayBufferData' in chunk.buffer),
+                !('__arrayBufferData' in chunk.buffer) && !('__arrayBufferToStringTag' in chunk.buffer),
                 !('__arrayBufferHostChainId' in chunk.buffer),
                 view.getInt8(0),
                 view.getInt8(1),
@@ -8118,10 +8118,10 @@ let private testFetchHostBackedCopyOnWriteSurfaceOnly () =
               var sub = chunk.subarray(1, 4);
               var before = [
                 !('__arrayBufferHostChainId' in chunk.buffer),
-                !('__arrayBufferData' in chunk.buffer),
+                !('__arrayBufferData' in chunk.buffer) && !('__arrayBufferToStringTag' in chunk.buffer),
                 copied.buffer !== chunk.buffer,
                 !('__arrayBufferHostChainId' in copied.buffer),
-                !('__arrayBufferData' in copied.buffer),
+                !('__arrayBufferData' in copied.buffer) && !('__arrayBufferToStringTag' in copied.buffer),
                 sub.buffer === chunk.buffer
               ].join(':');
               chunk[2] = 90;

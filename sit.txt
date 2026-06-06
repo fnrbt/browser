@@ -1,3 +1,21 @@
+Current answer - `__arrayBufferData` was a namespace leak, not debugging
+- Direct answer:
+  - `__arrayBufferData` was the runtime's JS-visible ArrayBuffer byte backing store.
+  - It was not debugging. Exposing it as a normal property was a namespace hygiene violation because page JS could observe or collide with an implementation detail.
+- Current fix:
+  - Authoritative ArrayBuffer backing metadata now lives in hidden slots: `arrayBufferData`, `arrayBufferHostChain`, `arrayBufferHostOffset`, and `arrayBufferHostLength`.
+  - Removed the remaining runtime-created `__arrayBufferToStringTag` own property from ArrayBuffer instances.
+  - `Object.prototype.toString` / tag lookup now brands ArrayBuffer by checking those hidden backing slots, so `Object.prototype.toString.call(new ArrayBuffer(...))` still returns `[object ArrayBuffer]` without exposing a public marker.
+- Validation:
+  - `dotnet build app/App.fsproj --no-restore` passed with 0 warnings. Note: `dotnet build Browser.slnx` did not refresh `app/bin/Debug/net10.0/App.dll` dependencies during this investigation, so app-command validation needs the app project build.
+  - `JS_SNAPSHOT_AUTO=0 dotnet app/bin/Debug/net10.0/App.dll --run .tmp/current/arraybuffer-ownnames-probe.js` ended with `byteLength:byteLength:undefined:false:false`.
+  - `JS_SNAPSHOT_AUTO=0 dotnet app/bin/Debug/net10.0/App.dll --run .tmp/current/arraybuffer-tag-hidden-smoke.js` ended with `[object ArrayBuffer]:false`.
+  - `JS_SNAPSHOT_AUTO=0 dotnet app/bin/Debug/net10.0/App.dll --dombridge-callback-surface-test fetch-host-backed-uint8array` passed.
+  - A full no-snapshot `--jsruntime-test` was started but stopped because it recompiles the runtime per case and was too slow for this fix; targeted no-snapshot probes cover this specific surface.
+- Commit staging note:
+  - Stage only the ArrayBuffer marker removals, hidden-slot toString branding, tests, and this note.
+  - Leave unrelated dirty regex tracing, dyn-map perf counters, XHR media tracing, and zero-copy/subarray experiments unstaged.
+
 Current answer - ArrayBuffer metadata cleanup is committed; hasOwn rewrite was discarded
 - Commits made:
   - `c11f6d1 Hide ArrayBuffer backing metadata`
