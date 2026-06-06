@@ -37,9 +37,15 @@ Correctness proof needed:
 ## Current Situation
 
 Latest verified source fix:
+- `ArrayBuffer.prototype.slice` preserves host-backed immutable buffer-chain ranges.
+  - reason: YouTube/media code can slice raw ArrayBuffers, not only typed arrays; before this, raw `ArrayBuffer.slice` was missing, so a zero-copy host chain could not reliably pass through ArrayBuffer range operations before Blob/MSE append.
+  - implementation: added `js_array_buffer_slice`; mutable buffers copy into a fresh backing Arr, while host-backed immutable buffers call `browser_buffer_slice` and create a new hidden host-chain backed ArrayBuffer.
+  - bug found/fixed: the first install used `JsEntityDef.methodBuiltin2`, which creates a plain function adapter and does not pass the receiver. The builtin received `start` as `thisArg` and returned `undefined`. The method is now installed with `defineNativeBuiltinMethodProperty2`, matching typed-array/DataView prototype methods.
+  - validation: `dotnet build app/App.fsproj --no-restore`; focused JS smoke returned `4:4:99:4:2:[object ArrayBuffer]:false`; `--dombridge-callback-surface-test fetch-host-backed-arraybuffer-slice-append` passed.
+
+Previous verified source fix:
 - Host-backed `DataView.getUint8` reads immutable ArrayBuffer chains.
-  - reason: YouTube SABR/UMP parser code uses `DataView(...).getUint8(...)`; host-backed fetch chunks already worked through `Uint8Array` indexing and `DataView.getUint32`, but `getUint8` could fall through to zero when `__arrayBufferData` was absent.
-  - implementation: the `js_dataview_get_uint8` builtin now reads host metadata (`__arrayBufferHostChainId`, `__arrayBufferHostOffset`, `__arrayBufferHostLength`) and calls `browser_buffer_u8` before falling back to the slow zero path.
+  - reason: YouTube SABR/UMP parser code uses `DataView(...).getUint8(...)`; host-backed fetch chunks already worked through `Uint8Array` indexing and `DataView.getUint32`, but `getUint8` could fall through to zero when backing data was still host-backed.
   - validation: `dotnet build app/App.fsproj`; `--dombridge-callback-surface-test fetch-host-backed-uint8array`; `--chrome-render-jsruntime-test` passed `378/378`, elapsed `157.18s`.
   - live YouTube artifact `.tmp/current/youtube-getuint8-media.*`: repeated `googlevideo.com/videoplayback` UMP fetch responses and MSE create/attach/play cycles, but still no `appendBuffer`, no `[media] mse-append`, no decoded frame; process exited signal 11 after `150.79s`.
   - caveat: this live run is not a latency number (`applyInlineScripts.done=126091ms`) because source/snapshot state and tracing made it heavily perturbed.
@@ -172,6 +178,37 @@ Latest media trace:
   - decoded video frame
 
 ## Active Experiments
+
+### A12. Zero-copy `ArrayBuffer.prototype.slice`
+
+Status: verified source fix; no fresh live YouTube playback proof yet.
+
+Hypothesis:
+- The zero-copy byte path must be a graph of immutable host chains, ranges, and appends.
+- Typed-array `subarray`/`slice` already had partial host-chain support, but raw `ArrayBuffer.prototype.slice` was missing.
+- Media parsers or Blob/MSE plumbing that slice raw ArrayBuffers could either fail outright or force flattening before append.
+
+Implementation:
+- Added `createJsArrayBufferSliceBuiltin`.
+- Mutable backing Arr source:
+  - clamps `start`/`end` and copies bytes into a fresh ArrayBuffer.
+- Host-backed immutable source:
+  - validates hidden `arrayBufferHostChain`, offset, and length metadata.
+  - creates a new host-chain range with `browser_buffer_slice`.
+  - stores the new chain metadata in hidden slots and leaves mutable `arrayBufferData` undefined until mutation.
+- Installed the prototype method with `defineNativeBuiltinMethodProperty2`.
+  - The first implementation used `JsEntityDef.methodBuiltin2`; that was wrong because it creates a plain function adapter and drops the receiver.
+
+Validation:
+- `dotnet build app/App.fsproj --no-restore` passed.
+- `JS_SNAPSHOT_AUTO=0 dotnet app/bin/Debug/net10.0/App.dll --run .tmp/current/arraybuffer-slice-smoke.js` returned:
+  - `4:4:99:4:2:[object ArrayBuffer]:false`
+- `JS_SNAPSHOT_AUTO=0 dotnet app/bin/Debug/net10.0/App.dll --dombridge-callback-surface-test fetch-host-backed-arraybuffer-slice-append` passed.
+  - The test fetches host-backed bytes, slices the raw chunk buffer into head/raw/tail ranges, mutates the original and a slice, and verifies `Blob([head, raw, tail]).arrayBuffer()` sees the expected copy-on-write bytes while public implementation names stay absent.
+
+Read:
+- This closes a real zero-copy graph gap: raw ArrayBuffer ranges can now stay as host-chain views until mutation.
+- This still is not proof of YouTube first decoded frame; next live work needs to rerun the watch page/media trace from this faster, cleaner byte path.
 
 ### A11. Host-backed `DataView.getUint8`
 

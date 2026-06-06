@@ -4233,6 +4233,10 @@ let runAll () =
         "var a = new Uint8Array([1, 2, 3, 4]); var s = a.slice(1, 3); s[0] = 99; [s.length, s.byteOffset, s.byteLength, s[0], a[1], s.buffer === a.buffer].join(':')"
         "2:0:2:99:2:false"
 
+    testStrictBaselineV4 "strict v4 ArrayBuffer slice copies backing"
+        "var b = new ArrayBuffer(6); var a = new Uint8Array(b); for (var i = 0; i < a.length; i++) a[i] = i + 1; var s = b.slice(1, -1); var v = new Uint8Array(s); v[0] = 99; [s.byteLength, v.length, v[0], v[2], a[1], Object.prototype.toString.call(s), s === b].join(':')"
+        "4:4:99:4:2:[object ArrayBuffer]:false"
+
     testStrictBaselineV4 "strict v4 typed array set honors offset and overlap"
         "var a = new Uint8Array([1, 2, 3, 4]); var b = new Uint8Array(6); b.set(a.subarray(1, 3), 2); a.set(a.subarray(0, 3), 1); [b[0], b[2], b[3], a[0], a[1], a[2], a[3]].join(':')"
         "0:2:3:1:1:2:3"

@@ -8170,6 +8170,80 @@ let private testFetchHostBackedCopyOnWriteSurfaceOnly () =
         waitForTestReport tab 1268 300
     )
 
+let private testFetchHostBackedArrayBufferSliceAppendSurfaceOnly () =
+    test "DOM bridge host-backed ArrayBuffer slice stays appendable and copy-on-write" (fun () ->
+        resetBrowserTestReports()
+        use server = new App.Sim.SimTests.TestHttpServer()
+        let bytes = [| 10uy; 20uy; 30uy; 40uy; 50uy |]
+        server.AddHandler("/bytes", fun ctx ->
+            ctx.Response.ContentType <- "application/octet-stream"
+            ctx.Response.ContentLength64 <- int64 bytes.Length
+            ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
+            ctx.Response.Close())
+        server.Start()
+        let bytesUrl = server.BaseUrl + "/bytes"
+        let html = ("""<html><body><script>
+        (function() {
+          function bytesOf(buffer) {
+            var view = new Uint8Array(buffer);
+            var out = [];
+            for (var i = 0; i < view.length; i++) out.push(view[i]);
+            return out.join(',');
+          }
+          var step = 'start';
+          try {
+            fetch('__BYTES_URL__').then(function(resp) {
+              step = 'read';
+              return resp.body.getReader().read();
+            }).then(function(first) {
+              step = 'slice';
+              var chunk = first.value;
+              var head = chunk.buffer.slice(0, 2);
+              var raw = chunk.buffer.slice(1, 4);
+              var tail = chunk.buffer.slice(3);
+              var rawView = new Uint8Array(raw);
+              var before = [
+                typeof chunk.buffer.slice,
+                raw.byteLength,
+                rawView[0],
+                rawView[2],
+                !('__arrayBufferData' in raw) && !('__arrayBufferToStringTag' in raw),
+                !('__arrayBufferHostChainId' in raw),
+                Object.prototype.toString.call(raw)
+              ].join(':');
+              step = 'mutate';
+              chunk[2] = 90;
+              rawView[0] = 88;
+              step = 'append';
+              return new Blob([head, raw, tail]).arrayBuffer().then(function(joined) {
+                var actual = [
+                  before,
+                  rawView[0],
+                  rawView[1],
+                  rawView[2],
+                  chunk[1],
+                  chunk[2],
+                  joined.byteLength,
+                  bytesOf(joined),
+                  !('__arrayBufferData' in joined) && !('__arrayBufferToStringTag' in joined),
+                  !('__arrayBufferHostChainId' in joined)
+                ].join(':');
+                var expected = 'function:3:20:40:true:true:[object ArrayBuffer]:88:30:40:20:90:7:10,20,88,30,40,40,50:true:true';
+                __browserTestReport(1269, actual === expected, 'actual=' + actual + ' expected=' + expected + ' step=' + step + ' done=' + first.done);
+              });
+            }).catch(function(e) {
+              __browserTestReport(1269, false, 'catch step=' + step + ' ' + (e && e.name) + ':' + (e && e.message));
+            });
+          } catch (e) {
+            __browserTestReport(1269, false, 'throw step=' + step + ' ' + (e && e.name) + ':' + (e && e.message));
+          }
+        })();
+        </script></body></html>""").Replace("__BYTES_URL__", bytesUrl)
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/fetch-host-backed-arraybuffer-slice-append" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1269 300
+    )
+
 let private testFetchCompletionMicrotasksBeforeTimersSurfaceOnly () =
     test "DOM bridge fetch completion microtasks run before due retry timers" (fun () ->
         resetBrowserTestReports()
@@ -9960,6 +10034,7 @@ let runCallbackSurfaceOnly (name: string) =
         | "fetch-host-backed-uint8array" -> testFetchHostBackedUint8ArraySurfaceOnly()
         | "fetch-host-backed-dataview-reads" -> testFetchHostBackedDataViewReadsSurfaceOnly()
         | "fetch-host-backed-copy-on-write" -> testFetchHostBackedCopyOnWriteSurfaceOnly()
+        | "fetch-host-backed-arraybuffer-slice-append" -> testFetchHostBackedArrayBufferSliceAppendSurfaceOnly()
         | "fetch-completion-before-timer" -> testFetchCompletionMicrotasksBeforeTimersSurfaceOnly()
         | "parser-ready-fetch-lifecycle" -> testParserReadyFetchBeforeLifecycleSurfaceOnly()
         | "timer-loop-ready-fetch" -> testTimerLoopYieldsToReadyFetchSurfaceOnly()

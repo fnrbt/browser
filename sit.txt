@@ -1,3 +1,24 @@
+Current answer - ArrayBuffer.prototype.slice now preserves host-backed ranges and Blob appendability
+- Fix made:
+  - Added `ArrayBuffer.prototype.slice(start, end)`.
+  - Mutable ArrayBuffers copy bytes into a fresh ArrayBuffer as expected.
+  - Host-backed immutable ArrayBuffers create a new hidden host-chain range through `browser_buffer_slice` instead of flattening bytes.
+  - Mutation still materializes on write through the existing typed-array/DataView copy-on-write path.
+- Actual bug found while testing:
+  - I first installed `slice` with `JsEntityDef.methodBuiltin2`, which creates a plain function adapter.
+  - That adapter does not pass the receiver as `thisArg`; the builtin received `start` as `thisArg` and returned `undefined`.
+  - Fixed by installing the prototype method with `defineNativeBuiltinMethodProperty2`, matching typed-array/DataView prototype methods.
+- Validation:
+  - `dotnet build app/App.fsproj --no-restore` passed.
+  - `JS_SNAPSHOT_AUTO=0 dotnet app/bin/Debug/net10.0/App.dll --run .tmp/current/arraybuffer-slice-smoke.js` returned `4:4:99:4:2:[object ArrayBuffer]:false`.
+  - `JS_SNAPSHOT_AUTO=0 dotnet app/bin/Debug/net10.0/App.dll --dombridge-callback-surface-test fetch-host-backed-arraybuffer-slice-append` passed.
+- Why it matters for YouTube:
+  - Keeps `Response`/stream host bytes as immutable buffer-chain ranges through raw `ArrayBuffer.slice`.
+  - `Blob([head, raw, tail]).arrayBuffer()` can append those views non-destructively until a JS write forces materialization.
+- Staging note:
+  - Stage only the new ArrayBuffer slice builtin/registration/prototype install, the two focused tests, and these notes.
+  - Leave unrelated tracing/perf instrumentation in `js/Compile/Compile.fs` and other dirty files unstaged.
+
 Current answer - `__arrayBufferData` was a namespace leak, not debugging
 - Direct answer:
   - `__arrayBufferData` was the runtime's JS-visible ArrayBuffer byte backing store.
