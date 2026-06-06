@@ -51,7 +51,11 @@ Current high-leverage latency read:
 - Warm YouTube is still dominated by main JS execution in `script#36`, not media decode, but the first large steady-state reduction landed.
 - Hot function dumps showed Polymer/custom-element metadata caches using a global WeakMap. WeakMap was linear for object keys.
 - Adding a hidden object-key index to WeakMap moved warm `script#36 exec` from about `32.7-33.1s` down to `22.7s`, and initial render from about `62.6-63.2s` down to `53.2s`.
-- The next large lever should again come from hot generated-function attribution, not count-only property-helper shaving.
+- Follow-up probes ruled out immediate custom-element document queries and Array.sort comparator argument-array allocation as the next large lever.
+- The next large lead from function-slot attribution is the fetch/ReadableStream buffer path:
+  - Warm sampler: `script#25.readyAsync` / `browser-ring-event` about `3.0s`, `script#27.readyAsync` about `1.7s`, dominated by a stream-pump function (`reader.read().then(onChunk, onError)`).
+  - `chainBackedArrayBuffer` in `BrowserNetworkRuntime.fs` still calls `hostChainByteArray`, which copies every byte from the immutable host chain into JS array storage before returning a `Uint8Array`.
+  - This is a direct violation of the intended zero-copy host-chain path and should be investigated before more small property-helper cleanup.
 
 Current media/playback status:
 - Recent corrected YouTube trace reaches MSE creation, object URL attach, `play()`, and `addSourceBuffer`.
@@ -92,6 +96,121 @@ Latest media trace:
   - decoded video frame
 
 ## Active Experiments
+
+### A4. Lazy host-chain-backed ArrayBuffer / typed-array path
+
+Status: fix validated for the fetch-completion regression; not committed yet in this worktree.
+
+Hypothesis:
+- Fetch response streams already arrive as immutable host buffer chains, and consumers often wrap/slice/append those chunks before mutating them.
+- The current `chainBackedArrayBuffer` path defeats this by copying every byte into `__arrayBufferData` immediately.
+- Keeping the host chain attached and materializing JS byte storage only on first destructive write, or when an operation truly needs mutable indexed storage, should reduce async stream latency and help the eventual media append path.
+
+Evidence:
+- Warm function-slot sampler after the WeakMap fix:
+  - `/usr/bin/time elapsed=54.56`
+  - `script#36 compile=3931ms`, `exec=23427ms`, `total=27359ms`
+  - `applyInlineScripts.done=47524ms`
+  - `browse.renderFrameInitial=54187ms`
+- Stream-related async buckets:
+  - `script#25.readyAsync` / `browser-ring-event` about `3.0s`
+  - `script#27.readyAsync` about `1.7s`
+  - top sampled body is the player stream pump, equivalent to `reader.read().then(onChunk, onError).then(...)`.
+- Current implementation:
+  - `chainBackedArrayBuffer` calls `hostChainByteArray`.
+  - `hostChainByteArray` loops over the full chain with `HostBuffer.byteAt` and writes each byte into a JS array.
+  - Host-chain metadata is still stored afterward, so the object is both copied and host-backed.
+
+Correctness requirements:
+- Numeric reads from `Uint8Array`/friends and `DataView` must read from host-chain storage when JS byte storage is not materialized.
+- Numeric writes must materialize a mutable JS byte array before mutating.
+- Existing host-chain metadata must keep working for `byteBodyChain`, `SourceBuffer.appendBuffer`, fetch clone/arrayBuffer, and outgoing network/body paths.
+
+Implemented first pass:
+- `chainBackedArrayBuffer` no longer eagerly fills `__arrayBufferData`.
+- Typed-array indexed reads can read host-backed buffers.
+- Typed-array indexed writes materialize/copy-on-write before mutation.
+- Snapshot guard: generic no-op `browser_buffer_*` stubs are not installed over loaded browser QuoteLang extension placeholders; BrowserDomBridge patches those to real callbacks.
+
+Implemented second pass:
+- `new Uint8Array(hostBackedUint8Array)` now creates an independent host-buffer slice when the source typed array is the same constructor and the source buffer has not materialized.
+- `TypedArray.prototype.slice` now creates an independent host-buffer slice for unmaterialized host-backed sources.
+- Both paths fall back to the old element-copy behavior once `__arrayBufferData` is materialized, preserving copy semantics after indexed mutation.
+
+Validation passed:
+- `fetch-host-backed-uint8array`
+  - now covers host-backed `new Uint8Array(chunk)` and `chunk.slice(...)`, plus source/copy mutation isolation.
+- `fetch-host-chain-decode`
+- `fetch-lazy-body`
+- Full JS runtime suite from regenerated browser-extension snapshot: `377/377`, `elapsed=162.61`.
+
+Negative YouTube result:
+- Warm YouTube `--wait 0` timed out at 180s before reaching the main Kevlar `script#36`.
+- Partial timing:
+  - `script#25.run` about `3386ms`
+  - `script#25.readyAsync` about `52310ms`
+  - `script#26.readyAsync` about `50818ms`
+  - `script#27.readyAsync` about `49729ms`
+- Previous warm readyAsync buckets were low single-digit seconds.
+- After the constructor/slice fast paths, warm YouTube still timed out at 180s:
+  - `script#25.run` `3391ms`
+  - `script#25.readyAsync` `53242ms`
+  - `script#26.readyAsync` `50871ms`
+  - `script#27.readyAsync` `48742ms`
+  - no `script#36` before timeout
+  - process CPU was saturated: `/usr/bin/time elapsed=180.32 user=181.97 sys=2.56`
+
+Follow-up attribution:
+- Host-buffer primitive counters during the 50s readyAsync drains were far too small to explain the wall:
+  - after `script#25`: `length=188`, `u8=4188`, `slice=12`, `sliceBytes=163`, release/build calls in the low thousands
+  - after `script#26`: `length=168`, `u8=2079`, `slice=12`, `sliceBytes=163`
+- Tick splitting showed the wall is not sweep or the final microtask checkpoint:
+  - `post-script#25-ready-async.sweep-async` about `2ms`
+  - `post-script#25-ready-async.drain-browser-events` about `51107ms`
+  - `post-script#25-ready-async.microtask-checkpoint` about `0ms`
+- The long drain begins with one completed fetch waiting (`fetch=0/1/1/1`) and ends after new fetch work has been spawned (`fetch=4/0/5/1`).
+- Per-event timing confirms this is individual fetch-completion dispatch, not broad ring-drain overhead:
+  - `fetchId=1`, `type=96/FetchResponse`, payload `38`, elapsed `49592ms`
+  - `fetchId=2`, `3`, `4`, and `6` take only `5-10ms`
+  - `fetchId=5`, payload `38`, elapsed `50466ms`
+
+JIT/body-dump attribution:
+- `browser-ring-event` `func.Invoke` returned in about `3ms`, then draining 13 microtasks took about `69245ms`.
+- 100% of samples during that drain were `ft=3679`, a YouTube uint32 parser helper:
+  - `uM4=function(R,H){R.focus(H);return qn(R,H,4)?rr4(R).getUint32(H-R.Y):256*(256*(256*xo(R,H)+xo(R,H+1))+xo(R,H+2))+xo(R,H+3)}`
+- The repeated hot names were `buffer`, `byteOffset`, `__arrayBufferData`, and `__typedArrayBytesPerElement`, with about 140k named gets and 23k numeric gets per 2s sample.
+- The surrounding YouTube media scan advances with `b += T || 1`; if `DataView.getUint32` reads zero from lazy host-backed data, the scan degrades from media-box jumps to byte-by-byte scanning.
+
+Updated likely cause:
+- `TextDecoder.decode` already has a host-chain-aware `byteChain`, so the obvious decoder path is not the missing piece.
+- Constructor, slice, typed-array `.set`, and generic fetch dispatch are no longer enough to explain the regression.
+- The high-leverage bug is that DataView reads still assume materialized `__arrayBufferData`; lazy host-backed ArrayBuffers intentionally leave that slot `undefined`.
+- `DataView.getUint32` also rereads `buffer`, `byteOffset`, and `__arrayBufferData` once per byte, which amplifies the parser path.
+- Next fix `DataView.getUint32` and adjacent DataView reads to read host-backed ArrayBuffers directly, then remeasure the warm YouTube fetch-completion path.
+
+Conclusion:
+- Implemented host-backed `DataView.getUint32` over lazy ArrayBuffers and removed the per-byte metadata lookup inside that builtin.
+- Focused tests passed:
+  - `fetch-host-backed-uint8array`
+  - `fetch-host-chain-decode`
+  - `fetch-lazy-body`
+- Warm YouTube result after the fix:
+  - `script#25.readyAsync=1196ms`, with `FetchResponse fetchId=1 elapsed=1141ms`
+  - `script#26.readyAsync=276ms`
+  - `script#27.readyAsync=293ms`
+  - `script#36 compile=4010ms`, `exec=22396ms`, `total=26407ms`
+  - `applyInlineScripts.done=42307ms`
+  - `browse.renderFrameInitial=48884ms`
+- Staged-state validation without diagnostic bridge tracing:
+  - `script#25.readyAsync=1187ms`
+  - `script#26.readyAsync=289ms`
+  - `script#27.readyAsync=284ms`
+  - `script#36 compile=3932ms`, `exec=23003ms`, `total=26935ms`
+  - `applyInlineScripts.done=42297ms`
+  - `browse.renderFrameInitial=48443ms`
+  - full JS runtime suite: `377/377`
+- Before this fix, the bad lazy-host-chain runs spent about `49-53s` in each of the early readyAsync/fetch-completion buckets and often timed out before `script#36`.
+- The next high-leverage target is back to `script#36` execution/lazy-compile attribution.
 
 ### A2. Opt-in headless wait-until-video-frame mode
 
@@ -329,6 +448,71 @@ Read:
 - It does not complete playback by itself: the latest trace still lacks media segment fetches/appends.
 
 ## Hypotheses Investigated And Discarded
+
+### D11. Array.sort comparator calls are slow because each compare allocates a fresh args array
+
+Status: investigated; source reverted.
+
+Hypothesis:
+- Post-WeakMap JIT samples showed `ft25349` spending about two seconds around:
+  - `Object.keys(b7s).sort(UEL)`
+  - `Object.keys(WjS).sort(UEL)`
+  - `V.join("|")`
+- The comparator is simple minified code: `UEL=function(q,D){return q<D?1:-1}`.
+- `JsHeap.call2` currently lowers to `HL.JsNewArray [arg0; arg1]` plus generic `fn_apply`, so a sort comparator can allocate one transient array per comparison.
+
+Change tested:
+- In QuoteLang `Array.prototype.sort`, allocate one internal two-slot `compareArgs` array per sort and reuse it for comparator dispatch via `JsHeap.call`.
+
+Validation:
+- `dotnet build app/App.fsproj` passed.
+- Full JS runtime suite passed: `377/377`, `/usr/bin/time elapsed=94.22`.
+
+Warm YouTube result:
+- First browser run after the source change paid a runtime-extension save and was ignored for end-to-end comparison.
+- True warm run:
+  - `/usr/bin/time`: `elapsed=53.52`
+  - `script#36 compile=3860ms`, `exec=22688ms`, `total=26548ms`
+  - `applyInlineScripts.done=46443ms`
+  - `browse.performNavigate=48650ms`
+  - `browse.renderFrameInitial=53137ms`
+- Comparable post-WeakMap warm baseline:
+  - `script#36 exec=22730ms`
+  - `applyInlineScripts.done=46511ms`
+  - `browse.renderFrameInitial=53202ms`
+
+Conclusion:
+- This is noise-level improvement, not a high-leverage fix.
+- Avoiding comparator argument-array allocation alone does not explain the remaining warm latency.
+
+### D10. Immediate customElements.define document queries are the next large wall
+
+Status: investigated; source still has temporary diagnostics in `app/src/BrowserDomBridge.fs`.
+
+Hypothesis:
+- Post-WeakMap hot samples shifted toward Polymer/custom-element registration (`ft1418`, `ft19092`).
+- Our `customElements.define` immediately calls `customElementUpgradeRootByName`, which runs `querySelectorAll` for the just-defined tag.
+- If Polymer registers many elements before the DOM needs upgrading, one document query per definition could cost seconds.
+
+Probe:
+- Added env-gated host timing around `browser_dom_query_selector_all_count` and `browser_dom_query_selector_all_nth`.
+- Ran live YouTube with `JS_TRACE_DOM_QUERY_TIMING=1`.
+
+Result:
+- The run paid a stale runtime snapshot setup and was not end-to-end comparable.
+- The actual query totals were small:
+  - `qsaCount calls=1168`
+  - `qsaCount ms=99`
+  - `qsaCount rows=1671`
+  - `qsaNth calls=1671`
+  - `qsaNth ms=5`
+  - `selectors=1126`
+- Hot custom-element tag selectors were effectively `0ms`.
+- The same run's `script#36` stayed in the normal post-WeakMap range: `exec=22831ms`.
+
+Conclusion:
+- Immediate custom-element document queries are not the remaining high-leverage wall.
+- The Polymer/custom-element hot time is inside JS/runtime registration work, not host DOM selector scans.
 
 ### D8. Hot `objDynMapLiveCount` helper calls are the main `script#36` wall
 

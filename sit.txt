@@ -1,9 +1,267 @@
+Current answer - what is promising/high leverage?
+- Current result after the focused fix:
+  - Implemented host-backed `DataView.getUint32` over lazy ArrayBuffers and removed the per-byte metadata lookup inside that builtin.
+  - Focused tests passed:
+    - `fetch-host-backed-uint8array` now asserts `DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength).getUint32(...)` on an unmaterialized host-backed fetch chunk.
+    - `fetch-host-chain-decode`
+    - `fetch-lazy-body`
+  - Warm YouTube no longer stalls in fetch completion:
+    - Before: `script#25.readyAsync` about `49-53s`; `script#26`/`27.readyAsync` also about `49-51s` in bad runs.
+    - After: `script#25.readyAsync=1196ms`, `script#26.readyAsync=276ms`, `script#27.readyAsync=293ms`.
+    - The pathological `FetchResponse fetchId=1` event is now `1141ms` instead of about `49-69s`.
+    - The run reaches `script#36`; total warm `browse.renderFrameInitial=48884ms`.
+    - Staged-state rerun without the diagnostic bridge tracing: `script#25.readyAsync=1187ms`, `script#26.readyAsync=289ms`, `script#27.readyAsync=284ms`, `browse.renderFrameInitial=48443ms`.
+  - Remaining high-leverage bucket is back to main Kevlar JS:
+    - `script#36 compile=4010ms`, `exec=22396ms`, `total=26407ms`, `lazyCompile=4147ms`.
+    - Overall `applyInlineScripts.done=42307ms`.
+  - Full staged-state JS runtime suite passed: `377/377`.
+- Interpretation:
+  - This confirms the huge regression was not small byte-buffer churn. It was a correctness/perf bug in DataView reading lazy host-backed ArrayBuffers, causing YouTube's media box scan to degrade to byte-by-byte progress.
+  - Next big lever should be `script#36` execution/lazy-compile attribution again, not fetch-completion dispatch.
+
+Previous update before the fix:
+- Updated answer: yes, the promising lever is now much clearer and it is high leverage.
+- The 50-70s wall is not generic fetch dispatch and not host-buffer primitive callback volume. JIT sampling shows the fetch-completion promise reaction immediately enters YouTube's media-box parser helper:
+  - `browser-ring-event` `func.Invoke` returned in about `3ms`, then draining 13 microtasks took about `69245ms`.
+  - 100% of samples during that drain were `ft=3679`, which dumps to YouTube's uint32 parser:
+    - `uM4=function(R,H){R.focus(H);return qn(R,H,4)?rr4(R).getUint32(H-R.Y):256*(256*(256*xo(R,H)+xo(R,H+1))+xo(R,H+2))+xo(R,H+3)}`
+  - The hot operation counters during the drain are huge named/numeric property reads, with hot names `buffer`, `byteOffset`, `__arrayBufferData`, and `__typedArrayBytesPerElement`.
+  - Host-buffer primitive counts are only in the low thousands, so the wall is not one managed callback per byte.
+- The likely bug is in lazy host-backed ArrayBuffer correctness/perf:
+  - YouTube's parser uses `DataView.getUint32` over `Uint8Array` chunks when four bytes are contiguous.
+  - Our `DataView.getUint32` reads `buffer.__arrayBufferData` and then numeric indexes that array. With the new lazy host-backed path, `__arrayBufferData` is intentionally `undefined`.
+  - That can make the parser see zero sizes from host-backed media chunks.
+  - YouTube's outer scan does `b += T || 1`; if box size `T` reads as zero, it scans byte-by-byte instead of jumping by media-box size. That explains a seconds-to-minutes wall and is a real correctness bug, not small counter noise.
+- Next fix:
+  - Make `DataView.getUint32` and adjacent DataView reads understand host-backed ArrayBuffers directly.
+  - Also stop `getUint32` from re-reading `buffer`, `byteOffset`, and `__arrayBufferData` four times per call.
+  - Add focused coverage using a fetch stream `Uint8Array` chunk and `new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength).getUint32(...)`.
+- Do not commit the lazy host-chain path until this passes focused tests and the YouTube warm path no longer stalls before `script#36`.
+
+Previous answer before the JIT/body-dump attribution:
+- The latest evidence says the high-leverage area is not the small byte-buffer work I was about to chase.
+- The lazy host-chain ArrayBuffer path is correct in focused tests, but it makes YouTube hit a 50s `readyAsync` wall before the main Kevlar `script#36`. The important part is where that wall actually is:
+  - host-buffer primitive counts during the 50s drain are tiny, not per-byte:
+    - after `script#25`: `length=188`, `u8=4188`, `slice=12`, `sliceBytes=163`, builder byte/code-unit calls in the low thousands
+    - after `script#26`: `length=168`, `u8=2079`, `slice=12`, `sliceBytes=163`
+  - so the remaining wall is not `Uint8Array.set` doing millions of `browser_buffer_u8` callbacks.
+  - tick splitting shows `sweep-async` is about `2ms`, microtask checkpoint is `0ms`, and `drain-browser-events` alone is about `51107ms`.
+  - pending state entering that drain has one completed fetch waiting: `fetch=0/1/1/1`.
+  - pending state after the drain has new fetch work spawned: `fetch=4/0/5/1`.
+- Read:
+  - The promising high-leverage target is fetch-completion event dispatch / promise reaction scheduling / response construction, not byte-copy micro-optimizing.
+  - Something inside dispatching a completed fetch is synchronously running a huge amount of JS/browser work, or doing an expensive completion path that is accounted to `drainBrowserEventsImpl`.
+  - This also explains why the apparent "async stream pump" bucket was misleading: the 50s is owned by browser-event dispatch, not host buffer access.
+- Next concrete probe:
+  - Confirmed. A warm event-level probe shows the pathological events are individual fetch completions:
+    - `fetchId=1`, `type=96/FetchResponse`, payload `38`, elapsed `49592ms`.
+    - nearby `fetchId=2`, `3`, `4`, and `6` completions take only `5-10ms`.
+    - `fetchId=5`, also payload `38`, elapsed `50466ms`.
+  - So this is not broad ring-drain overhead and not all fetch completions. Specific successful fetches synchronously execute about 50s of JS/browser work when their promises are resolved.
+  - Next target is the fetch completion path: `browserFetchComplete` / `makeResponseFromCompletion` / Promise settle and reaction scheduling.
+- Current commit status:
+  - Do not commit the lazy host-chain path as a fix yet. It passes focused tests but regresses live YouTube badly.
+  - Do not spend more time on low-level host-byte bulk paths until the fetch-completion dispatch wall is explained.
+
+Current answer update - host-chain lead after measurement
+- The fetch/ReadableStream host-chain path is still the most promising high-leverage area, but the first lazy ArrayBuffer implementation is not shippable as-is.
+- What worked:
+  - `chainBackedArrayBuffer` was changed to stop eagerly copying host chains into `__arrayBufferData`.
+  - Typed-array indexed reads can read host-backed buffers.
+  - Typed-array indexed writes materialize/copy-on-write before mutation.
+  - Focused browser tests passed:
+    - `fetch-host-backed-uint8array`
+    - `fetch-host-chain-decode`
+    - `fetch-lazy-body`
+  - Full JS runtime suite passed from a regenerated browser-extension snapshot: `377/377`, `elapsed=162.61`.
+  - A snapshot bug was fixed locally: default `browser_buffer_*` no-op stubs must not overwrite loaded browser QuoteLang extension placeholders; BrowserDomBridge patches those to real callbacks.
+- What failed:
+  - Warm YouTube `--wait 0` with this lazy path timed out at 180s before reaching the main Kevlar `script#36`.
+  - The bad partial timing was:
+    - `script#25.run` about `3386ms`
+    - `script#25.readyAsync` about `52310ms`
+    - `script#26.readyAsync` about `50818ms`
+    - `script#27.readyAsync` about `49729ms`
+  - Previous warm runs had these readyAsync buckets in the low single-digit seconds, so this is a real regression or an exposed missing bulk path.
+- Likely cause:
+  - `TextDecoder.decode` already has a host-chain-aware `byteChain` path, so the obvious decoder path is not the missing piece.
+  - YouTube has hot byte-buffer code that does `new Uint8Array(source)`, `subarray`, and especially `Uint8Array.set`.
+  - Current `js_typed_array_set` copies by looping through `obj_get_by_val(source, i)`, which means host-backed chunks become one `browser_buffer_u8` managed callback per byte.
+  - Current typed-array constructor also copies typed-array sources by looping per element unless the input is an ArrayBuffer.
+  - That explains how an intended zero-copy change can make the stream pump much slower: we avoided the initial copy but forced later JS bulk operations through per-byte host callbacks.
+- Current decision:
+  - Do not commit the lazy host-chain path as a performance fix yet.
+  - The next high-leverage fix should be a real host-backed bulk/append path for typed-array constructor/set/slice, or an equivalent immutable-chain append representation.
+  - Reverting to eager stream chunk materialization is safer than landing the current lazy version, but it gives up the zero-copy direction.
+
+Current answer - anything promising/high leverage?
+- Yes. The most promising new high-leverage lead is the fetch/ReadableStream buffer path, because it contradicts the intended zero-copy design.
+- Evidence from the new warm function-slot sampler:
+  - Warm post-WeakMap run: `elapsed=54.56`, `script#36 exec=23427ms`, `applyInlineScripts.done=47524ms`, `browse.renderFrameInitial=54187ms`.
+  - Main `script#36` is still big, but the hot samples are broad Polymer/top-level setup buckets (`ft19091` about `19%`, `ft1417` about `18%`) rather than one obvious helper like the previous WeakMap bug.
+  - A separate async bucket is very concrete: `script#25.readyAsync` / `browser-ring-event` spend about `3.0s`, and `script#27.readyAsync` about `1.7s`, dominated by `ft4972`.
+  - Dumped `ft4972` is YouTube's stream pump: `reader.read().then(onChunk, onError)...`.
+  - The player source appends each fetched `Uint8Array` chunk into an internal buffer-chain object without needing a destructive copy up front.
+- The bug/lead:
+  - `compiler/QuoteLang/BrowserNetworkRuntime.fs` names the path `chainBackedArrayBuffer`, but it immediately calls `hostChainByteArray`.
+  - `hostChainByteArray` allocates a JS array and copies every byte from the immutable host buffer chain with `HostBuffer.byteAt`.
+  - It then also stores the host-chain metadata on the ArrayBuffer.
+  - So response stream chunks currently pay the full byte copy even when the consumer only wraps/slices/appends the immutable chain.
+- Why this is higher leverage than the small property-counter work:
+  - It is a direct violation of the stated zero-copy path.
+  - It is generic browser/runtime behavior, not a YouTube shortcut.
+  - It sits on the real YouTube fetch stream path, already measured in multi-second async buckets.
+  - If fixed correctly, it should also help the later media `appendBuffer`/decoded-frame path because `byteBodyChain` already knows how to retain/slice host-backed typed arrays.
+- Caveat:
+  - This is not committed yet. Correctness needs lazy materialization: typed-array/DataView reads must be able to read host-backed ArrayBuffers, and typed-array writes must copy into mutable JS storage before mutation.
+  - If every consumer immediately indexes every byte, this may turn into lazy copy rather than no-copy. But the current eager full copy is definitely the wrong baseline.
+
+What I ruled out after the WeakMap fix:
+- `customElements.define` immediate document queries:
+  - `qsaCount calls=1168`, `qsaCount ms=99`, `qsaNth calls=1671`, `qsaNth ms=5`.
+  - Not a seconds-scale wall.
+- `Array.sort` comparator argument-array allocation:
+  - Reused one internal two-slot args array per sort instead of allocating per comparator call.
+  - Full JS runtime suite passed: `377/377`, `elapsed=94.22`.
+  - True warm YouTube was noise-level: `script#36 exec=22688ms` vs post-WeakMap `22730ms`, `renderFrameInitial=53137ms` vs `53202ms`.
+  - Reverted; not worth committing.
+- Dynamic-map helper-count shaving:
+  - `objDynMapLiveCount` count dropped from `237045` to `6789` with little timing movement.
+  - `dynGet` count dropped from about `539839` to `414235` with little timing movement.
+  - Shape-demotion/fanout rules either barely helped counts or made YouTube slower by pushing hot fields into dynamic maps.
+
+Most promising next big levers:
+- `script#36` still has about `22-23s` execution after the WeakMap fix. The next fix needs to come from function-slot/runtime-helper elapsed-time attribution, not operation counts.
+- Page-script compile/lazy-compile is also still material: about `9s` total compile across scripts plus about `4s` lazy compile in the main bundle. A real script code cache could be a large iteration and repeated-load lever, but it is bigger scope than a single runtime helper fix.
+- Playback correctness is still blocked after source-buffer setup; no current proof of live `appendBuffer`/decoded frame. That matters for the goal, but it is not the dominant page-load latency lever until main JS execution comes down.
+
+Next concrete action:
+- Rebuild back to source-consistent state after the reverted sort experiment.
+- Add/use function-table elapsed attribution for `script#36` at a finer interval, aggregate top hot slots, and dump only those bodies.
+- Do not make another source fix until a measured bucket is seconds-scale.
+
 Situation report - current session
+
+Direct answer - anything promising/high leverage?
+- Yes. The high-leverage lead was Polymer metadata using a global WeakMap with our linear object-key lookup. A generic WeakMap object-key index fix is now implemented and validated.
+- Cause found:
+  - Hot JIT samples in YouTube `script#36` concentrated in `ft24987 D`, `ft19092`, and `ft1418`.
+  - Dumped body for `ft24987 D` is a two-level metadata cache: `H.get(l)`, maybe `H.set(l, new h)`, then `B.get(t)`, maybe `B.set(t, new h)`.
+  - Surrounding hot bodies are Polymer/custom-element registration: `Object.keys(q.prototype.properties)`, `customElements.define`, descriptor/options construction, and `__data*` initialization.
+  - `compiler/QuoteLang/CollectionRuntime.fs` had `WeakMap` backed only by linear key/value arrays. `Map` already had a string-key index, but WeakMap object keys did not.
+- Fix:
+  - Added hidden per-object WeakMap identity keys and a hidden null-prototype object index table for WeakMap once it crosses the same small threshold used by Map/Set string indexes.
+  - This keeps JS-visible behavior unchanged and avoids repeated linear scans for object-key metadata maps.
+- Validation:
+  - `dotnet build app/App.fsproj` passed.
+  - Standalone smoke returned `v95:false:y25:true`.
+  - Full JS runtime suite: `377/377 passed`, `elapsed=58.82`.
+  - First YouTube run after the change paid a one-time browser runtime-extension save, so it was not end-to-end comparable.
+  - True warm YouTube `--wait 0` after snapshot refresh:
+    - `elapsed=53.56`
+    - `script#36 compile=3937ms exec=22730ms total=26668ms`
+    - `applyInlineScripts.done=46511ms`
+    - `browse.performNavigate=49139ms`
+    - `browse.renderFrameInitial=53202ms`
+- Comparison to previous warm baselines:
+  - `script#36 exec` improved from about `32699-33091ms` to `22730ms`, roughly `10s` faster.
+  - `applyInlineScripts.done` improved from about `56109-56344ms` to `46511ms`, roughly `9.6s` faster.
+  - Initial render improved from about `62649-63186ms` to `53202ms`, roughly `9.4-10.0s` faster.
+- Commit status:
+  - Committed as `b68e8ac` (`Index WeakMap object keys`).
+  - The commit included only `compiler/QuoteLang/CollectionRuntime.fs`, `compiler/QuoteLang/JsHeap.fs`, the focused JS runtime test, and `docs/youtube-performance-tracker.md`.
+  - Unrelated dirty diagnostics/experiments remain outside the commit.
+- Still true:
+  - The recent dynamic-map helper reductions are not promising as a main lever:
+  - cutting `objDynMapLiveCount` calls from `237045` to `6789` barely moved warm `script#36`
+  - cutting `dynGet` calls from about `539839` to `414235` barely moved warm `script#36`
+- Native `perf` is currently blocked on this machine by `/proc/sys/kernel/perf_event_paranoid=4`, so the practical next move is internal attribution:
+  - use body dumps / internal attribution for the next big bucket.
+- Current source state caveat:
+  - The live-count direct-read and get-flags no-map changes are dirty experiments. They should not be committed as the next fix unless we decide to keep them as small generic cleanup.
+
+Latest measurement update - property helper count was not the big lever:
+- I added temporary counters to split the dynamic-map/property path:
+  - computed string get IC calls/cache/fallbacks
+  - `objDynMapGetFlags`
+  - `objDynMapLiveCount`
+  - `objDynMapEntryAt`
+  - dyn-map hashing via name-symbol hash vs full string hash
+- Clean warm baseline with those counters:
+  - `elapsed=63.55`
+  - `script#36 total=36897ms`, `exec=33091ms`, `compile=3805ms`
+  - `applyInlineScripts.done=56344ms`
+  - `browse.performNavigate=59185ms`
+  - `browse.renderFrameInitial=63186ms`
+  - `script#36 dynMapDetails: computedGet=19256 cacheHit=2182 ownShape=2035 ownDynFallback=4698 genericFallback=10341 flags get=277979 set=3322 liveCount=237045 entryAt=21172 hash name=293215 string=57998 stringEq=129127`
+- Experiment: replace hot `objDynMapLiveCount > 0` calls in named-write/defineProperty paths with direct dyn-map slot reads:
+  - `script#36 liveCount` dropped from `237045` to `6789`.
+  - Warm timing barely moved: `script#36 exec=32836ms`, `applyInlineScripts.done=56192ms`, `browse.performNavigate=58502ms`, `renderFrameInitial=62829ms`.
+  - Conclusion: live-count helper calls were numerous but not the latency wall.
+- Experiment: make `objDynMapGetFlags` skip the nested `objDynMapGet` when the object has no dynamic map:
+  - `script#36 dynGet calls` dropped from about `539839` to `414235`.
+  - `dynGet noMap` dropped from about `188626` to `63065`.
+  - Warm timing still barely moved: `script#36 exec=32699ms`, `applyInlineScripts.done=56109ms`, `browse.performNavigate=58642ms`, `renderFrameInitial=62649ms`.
+  - Conclusion: this is a small cleanup, not a high-leverage fix.
+- Updated read:
+  - The dynamic-map/property helper path is hot, but reducing hundreds of thousands of these helper calls only moved the wall by roughly noise-to-subsecond scale.
+  - That means the remaining 33s `script#36` execution is probably dominated by generated baseline code volume/quality, emitted property/shape scanning code, function body execution, or a smaller number of very expensive paths not captured by these counts.
+  - Next high-leverage move should be native/JIT-side sampling or explicit elapsed-time attribution around major generated/runtime regions, not another count-only micro-optimization.
+- Current source status:
+  - The live-count direct read and get-flags no-map guard are still dirty experiments, not committed.
+  - They are validated by the focused smoke and warm YouTube runs, but they are not worth committing as the next "big lever" unless we decide to keep small generic cleanup.
+
+Latest answer - anything promising enough to be high leverage?
+- Yes, but not another small media trace and not a shape-count-only tweak.
+- The best current high-leverage candidate is generic dynamic-map/property access cost inside YouTube `script#36`.
+- Evidence:
+  - Baseline warm `script#36` is still the main wall: roughly `36-37s` execution, with compile only around `4-5s`.
+  - Shape churn is real, but the direct shape-reduction experiments were not performance fixes.
+  - The name-fanout experiment cut `script#36` shapes from about `14502` to `10488` and transitions from about `7680` to `3727`, but made the true warm run much worse: `script#36 total=45046ms`, `exec=41059ms`, `browse.renderFrameInitial=82659ms`.
+  - That same experiment increased dynamic-map traffic (`dynGet` about `636k`, `dynSet` about `141k`, `icSlow` about `103k`), which strongly suggests demoting hot fields into the dynamic map is expensive.
+  - The defineProperty fanout guard barely changed YouTube shape counts (`14502` -> `14446`) and did not improve latency.
+- Read:
+  - The promising lever is not "make fewer shapes by pushing fields into dyn map".
+  - The promising lever is making the generic property/dynamic-map path fast enough, or proving the next larger runtime bucket with targeted counters.
+  - If dynamic-map reads/sets are costing multiple microseconds each in generated/runtime helper paths, the existing `~540k dynGet + ~131k dynSet + ~48k flag checks + ~87k IC slow paths` in `script#36` is large enough to matter.
+  - If they are not that expensive, then the next high-leverage bucket is runtime call/helper dispatch inside `script#36`; activation count was only `1373`, so it is not millions of lazy activations.
+- What is not promising right now:
+  - More broad MSE/media tracing for latency. It is needed for playback correctness, but the page is still dominated by main JS execution before append/decode matters.
+  - Shape demotion heuristics based on name fanout or defineProperty fanout. Both were tested and reverted.
+  - DataView/binary parser work for the current pre-append latency: `DataView.getUint8` stayed at `0` in the hot bundle summary.
+- Next concrete move:
+  - Rebuild from clean reverted source so measurements are not using the discarded name-fanout binary.
+  - Add focused counters around dynamic-map IC hits/misses, `objDynMapGetFlags`, computed-string get/set, and fallback helper calls.
+  - Then optimize the largest measured generic property bucket, commit only if it improves a warm YouTube run.
 
 Goal:
 - Get real YouTube watch-page latency down to an acceptable level.
 - Keep changes generic; no YouTube-specific shortcuts.
 - Commit each verified fix separately.
+
+Direct answer - is anything promising/high leverage?
+- Yes, but only one thing is proven so far:
+  - The repeated 383 MB QuoteLang runtime-extension snapshot write was a real high-leverage iteration-loop bug and is now fixed/committed.
+  - That was worth fixing because source-change/stale-snapshot runs could burn tens of seconds before the page even got to the real JS workload.
+- For the remaining huge warm-page latency, the promising target is not the current MSE/media tracing.
+  - Latest true warm run still spends `41523ms` in YouTube `script#36`.
+  - Of that, `36943ms` is execution and only `4579ms` is compile.
+  - So the next high-leverage lever has to be generic JS runtime execution inside the main Kevlar bundle.
+- The strongest current read:
+  - Dynamic map/property helpers are hot enough to matter, but the existing counts do not yet explain 36-42s by themselves if each operation is merely a normal hash probe.
+  - `script#36` counters: `dynGet=539841`, `dynSet=131018`, `icSlow=87521`, `flags=48107`, `computedSet=19599`.
+  - `DataView.getUint8=0`, so binary/media parsing is not the current pre-append latency source.
+  - This points at either call/activation/runtime dispatch overhead, computed-property helper overhead, or a very expensive property path hiding behind those counters.
+- What I should do next, instead of chasing small media traces:
+  - Measure where `script#36` execution time is really going at the runtime-helper/call level.
+  - First look for an existing activation/call counter path and expose it in the hot-script summary if possible.
+  - If activation/call count is huge, optimize the generic call path.
+  - If not, add one focused counter/timer around computed string property get/set and dyn-map get/set to prove whether the property path is actually expensive enough.
+  - Only after a measured big bucket is identified should I make the next source fix.
+- Media correctness is still needed for playback, but it is not the latency lever right now.
+  - We have MSE/source-buffer creation.
+  - We still do not have live append/decode evidence.
+  - Keep that path targeted and low-noise; do not let it drive latency work until the main JS bundle is no longer dominating.
 
 Latest high-leverage answer:
 - Yes. A concrete setup/iteration-loop bug was found and fixed:

@@ -7876,6 +7876,98 @@ let private testFetchHostChainDecodeSurfaceOnly () =
         waitForTestReport tab 1260 500
     )
 
+let private testFetchHostBackedUint8ArraySurfaceOnly () =
+    test "DOM bridge fetch stream chunks stay host-backed until indexed mutation" (fun () ->
+        resetBrowserTestReports()
+        use server = new App.Sim.SimTests.TestHttpServer()
+        let bytes = [| 10uy; 20uy; 30uy; 40uy; 50uy |]
+        server.AddHandler("/bytes", fun ctx ->
+            ctx.Response.ContentType <- "application/octet-stream"
+            ctx.Response.ContentLength64 <- int64 bytes.Length
+            ctx.Response.OutputStream.Write(bytes, 0, bytes.Length)
+            ctx.Response.Close())
+        server.Start()
+        let bytesUrl = server.BaseUrl + "/bytes"
+        let html = ("""<html><body><script>
+        (function() {
+          var step = 'start';
+          try {
+            fetch('__BYTES_URL__').then(function(resp) {
+              step = 'get-reader';
+              return resp.body.getReader().read().then(function(first) {
+                step = 'inspect';
+                var chunk = first.value;
+                var sub = chunk.subarray(1, 4);
+                var copied = new Uint8Array(chunk);
+                var sliced = chunk.slice(1, 4);
+                var view = new DataView(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+                var before = [
+                  first.done,
+                  chunk instanceof Uint8Array,
+                  chunk.length,
+                  typeof chunk.buffer.__arrayBufferData,
+                  chunk.buffer.__arrayBufferHostChainId > 0,
+                  chunk[0],
+                  chunk[3],
+                  view.getUint32(0),
+                  view.getUint32(0, true),
+                  view.getUint32(1),
+                  sub.buffer === chunk.buffer,
+                  sub.byteOffset,
+                  sub.length,
+                  sub[0],
+                  sub[2],
+                  copied.buffer !== chunk.buffer,
+                  typeof copied.buffer.__arrayBufferData,
+                  copied.buffer.__arrayBufferHostChainId > 0,
+                  copied.length,
+                  copied[1],
+                  sliced.buffer !== chunk.buffer,
+                  typeof sliced.buffer.__arrayBufferData,
+                  sliced.buffer.__arrayBufferHostChainId > 0,
+                  sliced.length,
+                  sliced[0],
+                  sliced[2],
+                  typeof chunk.buffer.__arrayBufferData
+                ].join(':');
+                step = 'mutate';
+                chunk[1] = 99;
+                copied[2] = 77;
+                var after = [
+                  Array.isArray(chunk.buffer.__arrayBufferData),
+                  chunk[0],
+                  chunk[1],
+                  chunk[2],
+                  sub[0],
+                  view.getUint32(0),
+                  new Uint8Array(chunk.buffer)[1],
+                  copied[0],
+                  copied[1],
+                  copied[2],
+                  sliced[0],
+                  sliced[2],
+                  Array.isArray(copied.buffer.__arrayBufferData),
+                  Array.isArray(sliced.buffer.__arrayBufferData)
+                ].join(':');
+                var expectedBefore = 'false:true:5:undefined:true:10:40:169090600:673059850:337520690:true:1:3:20:40:true:undefined:true:5:20:true:undefined:true:3:20:40:undefined';
+                var expectedAfter = 'true:10:99:30:99:174267944:99:10:20:77:20:40:true:false';
+                __browserTestReport(1115, before === expectedBefore && after === expectedAfter, 'before=' + before + ' after=' + after + ' step=' + step);
+              });
+            }, function(e) {
+              __browserTestReport(1115, false, 'fetch-error step=' + step + ' ' + (e && e.name) + ':' + (e && e.message));
+            }).catch(function(e) {
+              __browserTestReport(1115, false, 'catch step=' + step + ' ' + (e && e.name) + ':' + (e && e.message));
+            });
+          } catch (e) {
+            __browserTestReport(1115, false, 'throw step=' + step + ' ' + (e && e.name) + ':' + (e && e.message));
+          }
+        })();
+        </script></body></html>""").Replace("__BYTES_URL__", bytesUrl)
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/fetch-host-backed-uint8array" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 1115 200
+    )
+
 let private testFetchCompletionMicrotasksBeforeTimersSurfaceOnly () =
     test "DOM bridge fetch completion microtasks run before due retry timers" (fun () ->
         resetBrowserTestReports()
@@ -9663,6 +9755,7 @@ let runCallbackSurfaceOnly (name: string) =
         | "fetch-lazy-body" -> testFetchLazyBodySurfaceOnly()
         | "fetch-await-player" -> testFetchAwaitPlayerBodySurfaceOnly()
         | "fetch-host-chain-decode" -> testFetchHostChainDecodeSurfaceOnly()
+        | "fetch-host-backed-uint8array" -> testFetchHostBackedUint8ArraySurfaceOnly()
         | "fetch-completion-before-timer" -> testFetchCompletionMicrotasksBeforeTimersSurfaceOnly()
         | "parser-ready-fetch-lifecycle" -> testParserReadyFetchBeforeLifecycleSurfaceOnly()
         | "timer-loop-ready-fetch" -> testTimerLoopYieldsToReadyFetchSurfaceOnly()
