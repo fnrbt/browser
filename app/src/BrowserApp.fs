@@ -674,6 +674,12 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                 eprintfn "[script] Post script file missing: %s" path
                 pageScripts
         logLoadStage "fetchScripts"
+        Js.Compile.Compile.clearPreparsedPageScripts()
+        Js.Compile.Compile.preparsePageScripts(
+            scripts
+            |> Seq.choose (fun (script, isModule, _sourceUrl, _attrs) ->
+                if isModule then None else Some script))
+        logLoadStage "preparseScripts"
         if System.Environment.GetEnvironmentVariable("JS_BRIDGE_DEBUG") = "1" then
             eprintfn "[js-bridge] scripts found: %d (from %d entries)" scripts.Length scriptEntries.Length
         let dom = Browser.DomService.parseHtml html
