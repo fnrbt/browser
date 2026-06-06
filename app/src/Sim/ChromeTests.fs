@@ -497,6 +497,39 @@ let private testDomInternalSlotsAreHiddenOnly () =
         value = expected, sprintf "expected %s, got %s" expected value
     )
 
+let private testElementTagNameLocalNameSurfaceOnly () =
+    test "DOM bridge element tagName and localName are stable" (fun () ->
+        let html = """<html><body><div id="target"></div>
+        <script>
+        var target = document.getElementById('target');
+        var made = document.createElement('div');
+        var custom = document.createElement('ytd-app');
+        var seen = [];
+        for (var i = 0; i < 1000; i++) {
+          seen.push(made.tagName, made.localName, custom.tagName, custom.localName);
+        }
+        made.setAttribute('data-x', '1');
+        target.appendChild(made);
+        window.__tagNameLocalName = [
+          made.tagName,
+          made.localName,
+          made.nodeName,
+          custom.tagName,
+          custom.localName,
+          target.localName,
+          String(document.createTextNode('x').localName),
+          String(seen.length),
+          String(seen[0] === 'DIV' && seen[1] === 'div' && seen[2] === 'YTD-APP' && seen[3] === 'ytd-app'),
+          String(seen[seen.length - 4] === 'DIV' && seen[seen.length - 3] === 'div' && seen[seen.length - 2] === 'YTD-APP' && seen[seen.length - 1] === 'ytd-app')
+        ].join('|');
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowser 400 300 html
+        let _ = TestHelpers.getActiveTab state
+        let value = globalString "__tagNameLocalName"
+        let expected = "DIV|div|DIV|YTD-APP|ytd-app|div|undefined|4000|true|true"
+        value = expected, sprintf "expected %s, got %s" expected value
+    )
+
 let private testDynamicScriptDomOnly () =
     test "DOM bridge dynamic scripts fire and mutate DOM" (fun () ->
         resetBrowserTestReports()
@@ -10236,6 +10269,7 @@ let runCallbackSurfaceOnly (name: string) =
         | "post-message" -> testPostMessageSurfaceOnly()
         | "visibility-raf-io" -> testVisibilityIntersectionRafOnly()
         | "intersection-observer" -> testIntersectionObserverNativeSurfaceOnly()
+        | "element-tagname-localname" -> testElementTagNameLocalNameSurfaceOnly()
         | "web-animations" -> testWebAnimationsNativeSurfaceOnly()
         | "parser-microtask" -> testParserMicrotaskBeforeNextScriptOnly()
         | "promise-arrow-this" -> testPromiseExecutorArrowThisDeferredOnly()
