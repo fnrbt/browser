@@ -4253,6 +4253,14 @@ let runAll () =
         "var a = new Uint16Array(2); var d = new DataView(a.buffer); [Object.prototype.toString.call(a.buffer), Object.prototype.toString.call(a), Object.prototype.toString.call(d), '__arrayBufferToStringTag' in a.buffer].join(':')"
         "[object ArrayBuffer]:[object Uint16Array]:[object DataView]:false"
 
+    testStrictBaselineV4 "strict v4 postincrement returns old numeric value"
+        "(function(){var x='2'; var y=x++; var log=[]; var obj={p:'3'}; function base(){ log.push('base'); return obj; } var a=base().p++; var b=obj.p; var arr=[10,20]; var keyObj={v:0}; function key(){ log.push('key'); return keyObj.v++; } var c=arr[key()]++; return [y,x,typeof y,a,b,c,arr[0],arr[1],keyObj.v,log.join(',')].join(':');})()"
+        "2:3:number:3:4:10:11:20:1:base,key"
+
+    testStrictBaselineV4 "strict v4 DataView reader uses old property postincrement offset"
+        "(function(){var u=new Uint8Array([26,69,223,163]); var d=new DataView(u.buffer); var R={S:d,pos:0}; function QR(R){return R.S.getUint8(R.pos++);} var a=QR(R), b=QR(R), c=QR(R); return [a,b,c,R.pos].join(':');})()"
+        "26:69:223:3"
+
     testStrictBaselineV4 "strict v4 ArrayBuffer DataView uint storage"
         "var b = new ArrayBuffer(12); var d = new DataView(b); d.setUint8(0, 18); d.setUint32(1, 0x3456789a, true); d.setUint32(5, 0x01020304); [typeof ArrayBuffer, typeof DataView, b.byteLength, d.byteLength, d.getUint8(0), d.getUint32(1, true), d.getUint32(5), d instanceof DataView, ArrayBuffer.isView(d)].join(':')"
         "function:function:12:12:18:878082202:16909060:true:true"
