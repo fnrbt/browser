@@ -3893,6 +3893,87 @@ let computePseudoElementStyle (ctx: Units.Context) (stylesheet: StyleSheet) (ele
         | Some Style.ContentNone | None -> None
         | Some _ -> Some style
 
+let computePseudoElementStyleIndexed (ctx: Units.Context) (indexed: IndexedStylesheet) (elem: Element) (parentComputed: Map<string, Value>) (pseudoElem: CssParser.PseudoElement) : Style.Style option =
+    let itemOrderStride = 100000
+    let ruleOrderStride = 1000
+    let collectRuleDecls orderBase (rule: CssParser.Rule) =
+        let matched =
+            rule.Selectors
+            |> List.tryFind (function
+                | WithPseudoElement (baseSelector, pe) when pe = pseudoElem && baseMatches elem baseSelector -> true
+                | _ -> false)
+        match matched with
+        | Some selector ->
+            let spec = specificity selector
+            rule.Declarations
+            |> List.mapi (fun declIdx decl ->
+                {
+                    Property = decl.Property
+                    Value = decl.Value
+                    Specificity = spec
+                    Order = orderBase + declIdx
+                    Important = decl.Important
+                })
+        | None -> []
+    let collectItemDecls (indexedItem: IndexedStyleSheetItem) =
+        flattenRules ctx.ViewportWidth ctx.ViewportHeight [indexedItem.Item]
+        |> List.mapi (fun nestedIdx rule -> indexedItem.ItemIndex * itemOrderStride + nestedIdx * ruleOrderStride, rule)
+        |> List.collect (fun (orderBase, rule) -> collectRuleDecls orderBase rule)
+
+    let elemId = Dom.Node.attr "id" elem
+    let elemClasses =
+        Dom.Node.attr "class" elem
+        |> Option.map (fun s -> s.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries) |> Array.toList)
+        |> Option.defaultValue []
+    let elemTag = Dom.Node.tagName elem
+
+    let seen = System.Collections.Generic.HashSet<int>()
+    let candidates = ResizeArray<IndexedRule>()
+
+    match elemId with
+    | Some id ->
+        match Map.tryFind id indexed.ById with
+        | Some rules ->
+            for r in rules do
+                if seen.Add(r.RuleIndex) then candidates.Add(r)
+        | None -> ()
+    | None -> ()
+
+    for cls in elemClasses do
+        match Map.tryFind cls indexed.ByClass with
+        | Some rules ->
+            for r in rules do
+                if seen.Add(r.RuleIndex) then candidates.Add(r)
+        | None -> ()
+
+    match Map.tryFind elemTag indexed.ByTag with
+    | Some rules ->
+        for r in rules do
+            if seen.Add(r.RuleIndex) then candidates.Add(r)
+    | None -> ()
+
+    for r in indexed.Universal do
+        if seen.Add(r.RuleIndex) then candidates.Add(r)
+
+    let normalDecls =
+        candidates
+        |> Seq.collect (fun indexedRule ->
+            collectRuleDecls (indexedRule.RuleIndex * itemOrderStride) indexedRule.Rule)
+        |> Seq.toList
+    let mediaDecls = indexed.MediaRules |> List.collect collectItemDecls
+    let otherDecls = indexed.OtherRules |> List.collect collectItemDecls
+    let pseudoDecls = normalDecls @ mediaDecls @ otherDecls
+
+    if List.isEmpty pseudoDecls then
+        None
+    else
+        let cascaded = cascade pseudoDecls
+        let computed = computeStyle cascaded parentComputed "span" None
+        let style = valueToStyle ctx computed
+        match style.Content with
+        | Some Style.ContentNone | None -> None
+        | Some _ -> Some style
+
 // ============================================================================
 // Indexed Style Computation (uses pre-built index for faster matching)
 // ============================================================================

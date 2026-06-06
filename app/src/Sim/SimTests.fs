@@ -1259,6 +1259,42 @@ let private testComputedStyleDeepInheritance () =
         passed, sprintf "color=%s font-size=%s (expect inherited green 24px)" c fs
     )
 
+let private testIndexedPseudoElementStyleMatchesFullScan () =
+    test "Indexed pseudo style matches full scan" (fun () ->
+        let css = """
+            .unused0 { color: white; }
+            .unused1::before { content: "no"; color: white; }
+            div::before { content: "tag"; color: blue; }
+            .target::before { content: "class"; color: green; }
+            #probe::before { content: "id"; font-weight: 700; }
+            @media screen { .target::after { content: "after"; color: rgb(10, 20, 30); } }
+            @supports (display: flex) { .target::before { background-color: #112233; } }
+            @layer components { .target::after { font-size: 22px; } }
+            [data-kind]::after { font-weight: 700; }
+        """
+        let stylesheet = Browser.CssParser.parse css
+        let indexed = Browser.Cascade.indexStylesheet stylesheet
+        let ctx = { Browser.Units.Context.defaults with ViewportWidth = 1280.0; ViewportHeight = 720.0 }
+        let elem = Browser.Dom.Element("div", Browser.Dom.HTML, [("id", "probe"); ("class", "target"); ("data-kind", "x")], [])
+        let parentComputed = Map.empty
+        let fullBefore = Browser.Cascade.computePseudoElementStyle ctx stylesheet elem parentComputed Browser.CssParser.Before
+        let indexedBefore = Browser.Cascade.computePseudoElementStyleIndexed ctx indexed elem parentComputed Browser.CssParser.Before
+        let fullAfter = Browser.Cascade.computePseudoElementStyle ctx stylesheet elem parentComputed Browser.CssParser.After
+        let indexedAfter = Browser.Cascade.computePseudoElementStyleIndexed ctx indexed elem parentComputed Browser.CssParser.After
+        let samePseudo (left: Browser.Style.Style option) (right: Browser.Style.Style option) =
+            match left, right with
+            | Some a, Some b ->
+                a.Content = b.Content &&
+                a.Color = b.Color &&
+                a.BackgroundColor = b.BackgroundColor &&
+                a.FontSize = b.FontSize &&
+                a.FontWeight = b.FontWeight
+            | None, None -> true
+            | _ -> false
+        let passed = samePseudo fullBefore indexedBefore && samePseudo fullAfter indexedAfter
+        passed, sprintf "before full=%A indexed=%A after full=%A indexed=%A" fullBefore indexedBefore fullAfter indexedAfter
+    )
+
 // =============================================================================
 // CSS Feature Tests (new @-rules, shorthand, transitions, grid-template-areas, transforms)
 // =============================================================================
@@ -3282,6 +3318,7 @@ let runAll () =
     testComputedStyleInlineOverride()
     testComputedStyleMultipleRules()
     testComputedStyleDeepInheritance()
+    testIndexedPseudoElementStyleMatchesFullScan()
 
     printfn ""
     printfn "--- CSS Features ---"

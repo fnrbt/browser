@@ -1,6 +1,8 @@
 /// Incremental layout engine: caches layout by node ID, skips clean subtrees
 module Browser.IncrementalLayout
 
+open System
+open System.Diagnostics
 open Browser.MutableDom
 open Browser.Style
 open Browser.DrawOp
@@ -24,6 +26,20 @@ let mutable private containerStack: Cascade.ContainerInfo list = []
 /// Animation/transition style overrides: applied during layout for layout-affecting properties
 let mutable private animStyleOverrides: Map<MutableDom.NodeId, Style.Style> = Map.empty
 let setAnimStyleOverrides (s: Map<MutableDom.NodeId, Style.Style>) = animStyleOverrides <- s
+
+let private envFlag name =
+    match Environment.GetEnvironmentVariable(name) with
+    | "1"
+    | "true"
+    | "True"
+    | "TRUE" -> true
+    | _ -> false
+
+let private elapsedTicks startTicks =
+    Stopwatch.GetTimestamp() - startTicks
+
+let private ticksToMs ticks =
+    int64 ((float ticks * 1000.0) / float Stopwatch.Frequency)
 
 /// Measure text and return (width, height)
 let measureText (style: Style.Style) (text: string) (availWidth: float) : float * float =
@@ -127,9 +143,21 @@ let private toShallowElement (node: DomNode) : Dom.Node =
 type LayoutStats = {
     mutable cacheHits: int
     mutable layoutsComputed: int
+    traceProfile: bool
+    mutable styleTicks: int64
+    mutable pseudoTicks: int64
+    mutable shadowIndexTicks: int64
 }
 
-let createStats () = { cacheHits = 0; layoutsComputed = 0 }
+let createStats () =
+    {
+        cacheHits = 0
+        layoutsComputed = 0
+        traceProfile = envFlag "BROWSER_TRACE_LAYOUT_PROFILE"
+        styleTicks = 0L
+        pseudoTicks = 0L
+        shadowIndexTicks = 0L
+    }
 
 /// Clear recomputed flags on entire tree (call before storing as prevRoot)
 let rec clearRecomputed (box: MLayoutBox) : MLayoutBox =
@@ -779,6 +807,7 @@ let rec layoutIncremental
         }
         // Update context with containing width for percentage resolution
         let ctxWithContaining = { ctx with ContainingWidth = Some availWidth }
+        let styleStart = if stats.traceProfile then Stopwatch.GetTimestamp() else 0L
         let (style, computedMap) =
             if isComment then
                 (Style.Style.defaults, parentComputed)
@@ -791,6 +820,8 @@ let rec layoutIncremental
                 | _ ->
                     // Standard path: full cascade
                     Cascade.computeElementStyleResolved ctxWithContaining stylesheet elem parentComputed (Some node.interactiveState) siblingCtx matchCtx
+        if stats.traceProfile then
+            stats.styleTicks <- stats.styleTicks + elapsedTicks styleStart
 
         // Apply :host styles from shadow stylesheet if this element has a shadow root
         let (style, computedMap) =
@@ -1010,7 +1041,10 @@ let rec layoutIncremental
                                 |> List.collect (fun css -> CssParser.parse css)
                             sr.shadowStyles <- Some (box sheet)
                             sheet
+                    let shadowIndexStart = if stats.traceProfile then Stopwatch.GetTimestamp() else 0L
                     let shadowIndexed = Cascade.indexStylesheet shadowSheet
+                    if stats.traceProfile then
+                        stats.shadowIndexTicks <- stats.shadowIndexTicks + elapsedTicks shadowIndexStart
                     (shadowSheet, Some shadowIndexed, Some (Cascade.StyleCache()))
                 | None -> (stylesheet, indexed, styleCache)
 
@@ -1071,8 +1105,16 @@ let rec layoutIncremental
                 if isElement then elementIdx <- elementIdx + 1
 
             // Generate ::before and ::after pseudo-elements if they have content
+            let pseudoStart = if stats.traceProfile then Stopwatch.GetTimestamp() else 0L
+            let computePseudoStyle pseudoElem =
+                match indexed with
+                | Some indexedStylesheet ->
+                    Cascade.computePseudoElementStyleIndexed ctx indexedStylesheet elem computedMap pseudoElem
+                | None ->
+                    Cascade.computePseudoElementStyle ctx stylesheet elem computedMap pseudoElem
+
             let beforeBox =
-                match Cascade.computePseudoElementStyle ctx stylesheet elem computedMap CssParser.Before with
+                match computePseudoStyle CssParser.Before with
                 | Some pseudoStyle ->
                     match pseudoStyle.Content with
                     | Some content ->
@@ -1082,7 +1124,7 @@ let rec layoutIncremental
                 | None -> None
 
             let afterBox =
-                match Cascade.computePseudoElementStyle ctx stylesheet elem computedMap CssParser.After with
+                match computePseudoStyle CssParser.After with
                 | Some pseudoStyle ->
                     match pseudoStyle.Content with
                     | Some content ->
@@ -1090,6 +1132,8 @@ let rec layoutIncremental
                         createPseudoElementBox pseudoStyle text childAvailWidth (-node.id - 2000)
                     | None -> None
                 | None -> None
+            if stats.traceProfile then
+                stats.pseudoTicks <- stats.pseudoTicks + elapsedTicks pseudoStart
 
             // Combine: ::before + children + ::after
             let allChildBoxes =
@@ -3102,9 +3146,22 @@ let layoutRootOptimized
     (layoutCache: LayoutCache)
     (stats: LayoutStats) : MLayoutBox * LayoutCache * Cascade.IndexedStylesheet * Cascade.StyleCache =
 
+    let traceProfile = envFlag "BROWSER_TRACE_LAYOUT_PROFILE"
+    let sw = if traceProfile then Stopwatch.StartNew() else null
+    let mutable lastMs = 0L
+    let phase () =
+        if traceProfile then
+            let now = sw.ElapsedMilliseconds
+            let delta = now - lastMs
+            lastMs <- now
+            delta
+        else 0L
+
     // Index the stylesheet for faster matching (can be reused across frames)
     let indexed = Cascade.indexStylesheet stylesheet
+    let indexMs = phase()
     let styleCache = Cascade.StyleCache()
+    let cacheCreateMs = phase()
 
     // First pass: normal flow layout with indexed matching and style caching
     let rootCtx =
@@ -3113,11 +3170,34 @@ let layoutRootOptimized
             ViewportHeight = viewportHeight
             ContainingHeight = Some viewportHeight }
     let (layoutBox, newLayoutCache) = layoutIncremental root viewportWidth Map.empty stylesheet rootCtx layoutCache stats None (Some indexed) (Some styleCache) [] []
+    let flowMs = phase()
 
     // Second pass: position absolute/fixed elements
     let rootContainingBlock = ContainingBlock.viewport viewportWidth viewportHeight
     let finalBox = positionAbsoluteElements layoutBox rootContainingBlock 0.0 0.0 viewportWidth viewportHeight
     let finalBox = { finalBox with height = max finalBox.height viewportHeight }
+    let absMs = phase()
     animStyleOverrides <- Map.empty
+
+    if traceProfile then
+        let hits, misses, count = styleCache.Stats
+        eprintfn
+            "[layout-profile] rootOptimized total=%dms index=%dms cacheCreate=%dms flow=%dms absolute=%dms nodes=%d cacheHits=%d styleMs=%d pseudoMs=%d shadowIndexMs=%d styleHits=%d styleMisses=%d styleCount=%d stylesheetRules=%d layoutCacheIn=%d layoutCacheOut=%d"
+            sw.ElapsedMilliseconds
+            indexMs
+            cacheCreateMs
+            flowMs
+            absMs
+            stats.layoutsComputed
+            stats.cacheHits
+            (ticksToMs stats.styleTicks)
+            (ticksToMs stats.pseudoTicks)
+            (ticksToMs stats.shadowIndexTicks)
+            hits
+            misses
+            count
+            stylesheet.Length
+            layoutCache.Count
+            newLayoutCache.Count
 
     (finalBox, newLayoutCache, indexed, styleCache)
