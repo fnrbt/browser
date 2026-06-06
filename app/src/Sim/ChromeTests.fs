@@ -8304,6 +8304,11 @@ let private testFetchHostBackedTypedArraySetCompactSurfaceOnly () =
               compact.set(source);
               var offsetCompact = new Uint8Array(5);
               offsetCompact.set(source, 1);
+              var appended = new Uint8Array(5);
+              appended.set(chunk.subarray(0, 2), 0);
+              var appendedView = new DataView(appended.buffer);
+              var partialAppend = [appended[0], appended[2], appendedView.getUint8(4)].join(',');
+              appended.set(chunk.subarray(2, 5), 2);
               var view = new DataView(compact.buffer);
               var before = [
                 source.byteOffset,
@@ -8323,12 +8328,18 @@ let private testFetchHostBackedTypedArraySetCompactSurfaceOnly () =
                 offsetCompact[0],
                 offsetCompact[1],
                 offsetCompact[3],
-                offsetCompact[4]
+                offsetCompact[4],
+                partialAppend,
+                appended[0],
+                appended[2],
+                appended[4],
+                !('__arrayBufferData' in appended.buffer) && !('__arrayBufferToStringTag' in appended.buffer)
               ].join(':');
               step = 'mutate';
               chunk[2] = 90;
               compact[0] = 88;
               offsetCompact[2] = 77;
+              appended[4] = 99;
               var after = [
                 chunk[1],
                 chunk[2],
@@ -8341,10 +8352,14 @@ let private testFetchHostBackedTypedArraySetCompactSurfaceOnly () =
                 offsetCompact[2],
                 offsetCompact[3],
                 view.getUint8(0),
-                view.getUint8(1)
+                view.getUint8(1),
+                appended[2],
+                appended[4],
+                chunk[4],
+                appendedView.getUint8(4)
               ].join(':');
-              var expectedBefore = '1:3:true:0:3:3:true:true:20:30:40:3:20:40:0:20:40:0';
-              var expectedAfter = '20:90:20:90:88:30:40:20:77:40:88:30';
+              var expectedBefore = '1:3:true:0:3:3:true:true:20:30:40:3:20:40:0:20:40:0:10,0,0:10:30:50:true';
+              var expectedAfter = '20:90:20:90:88:30:40:20:77:40:88:30:30:99:50:99';
               __browserTestReport(1271, before === expectedBefore && after === expectedAfter, 'before=' + before + ' after=' + after + ' step=' + step + ' done=' + first.done);
             }).catch(function(e) {
               __browserTestReport(1271, false, 'catch step=' + step + ' ' + (e && e.name) + ':' + (e && e.message));
