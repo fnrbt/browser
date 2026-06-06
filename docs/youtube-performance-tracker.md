@@ -1477,3 +1477,30 @@ YouTube evidence:
 
 Conclusion:
 - Good focused cleanup, but current YouTube startup latency remains dominated by other `script#36` execution work.
+
+## 2026-06-06 Descriptor No-Map Fallback Guard
+
+Status: fixed as a generic descriptor/flags helper guard; focused win, not a material YouTube latency lever.
+
+Change:
+- `obj_get_prop_flags` now checks whether the object actually has a valid dynamic-map header before calling `objDynMapGetFlags` after a shape miss.
+- `Object.getOwnPropertyDescriptor` now performs the same map-ref/tag guard before probing the dynamic map fallback.
+- This keeps descriptor/flags misses on fixed-shape objects from doing a guaranteed-failing dynamic-map lookup.
+
+Focused evidence:
+- Reproducer: object literal with 30 fixed shape properties, then 200k missing `Object.getOwnPropertyDescriptor` calls.
+- Before this guard, after the descriptor hash-scan fix: warm `elapsed=2.28`, with `dynGet=200007` and `dynGetNoMap=200000`.
+- After: warm `elapsed=2.12`, with `dynGet=7`, `dynGetWithMap=7`, `dynGetNoMap=0`.
+
+Validation:
+- `dotnet build app/App.fsproj --no-restore` passed.
+- Descriptor/defineProperty smoke returned `2:true:true:true:2:false:false:false:true:2`.
+- `--dombridge-callback-surface-test fetch-stream-youtube-byte-queue` passed; warm browser snapshot loop returned `elapsed=2.79`.
+
+YouTube evidence:
+- Previous comparable after descriptor hash scan: `script#36 total=15228ms`, `exec=14003ms`, `navigate.done=30863ms`, `flags get=277892`, `dynGet noMap=62790`.
+- After this guard: `script#36 total=15190ms`, `exec=13826ms`, `navigate.done=30925ms`, `flags get=265430`, `dynGet noMap=62780`.
+
+Conclusion:
+- This removes a real local descriptor miss pathology.
+- Current YouTube latency barely moves, so the next fix still needs to target a larger `script#36` execution bucket.
