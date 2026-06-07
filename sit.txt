@@ -1,3 +1,49 @@
+2026-06-07 verified CSS supports allocation fix
+- Source fix: moved the known `@supports` property set in `engine/Cascade.fs` out of `evaluateSupportsCondition` so it is built once instead of once per recursive/supports evaluation.
+- Prediction before measuring:
+  - Reduce `Browser.Cascade.evaluateSupportsCondition` allocation and whole-page `SetTreeNode<string>` allocation.
+  - Improve the post-video render/layout slice.
+  - Do not materially move JS apply, because this is not in the `script#36` execution gate.
+- Build verification: `dotnet build app/App.fsproj --no-restore` passed in `.tmp/current/build-cascade-knownsupports-static.*` with the existing warnings only.
+- Warm YouTube verification:
+  - Comparable before trace: `updateContent.layout=2200ms`, `renderFrame.contentReady=2368ms`, `totalApply` around `21.5s`.
+  - After run 1 `.tmp/current/youtube-cascade-knownsupports-static.*`: `updateContent.layout=1859ms`, `contentReady=1975ms`, `totalApply=21473ms`, `renderFrameInitial=26793ms`.
+  - After run 2 `.tmp/current/youtube-cascade-knownsupports-static-warm2.*`: `updateContent.layout=1883ms`, `contentReady=1998ms`, `totalApply=21226ms`, `renderFrameInitial=25812ms`.
+- EventPipe allocation verification:
+  - Before `.tmp/current/youtube-layout-hashset-gcverbose-alloc-stacks.txt`: sampled bytes `5391705992`; `SetTreeNode<string>=755415544`; `Browser.Cascade.evaluateSupportsCondition=455697600`; `SetTreeNode<string>` under supports `383530936`.
+  - After `.tmp/current/youtube-cascade-knownsupports-static-gcverbose-alloc-stacks.txt`: sampled bytes `5017280224`; `SetTreeNode<string>=361544592`; `evaluateSupportsCondition` disappeared from top app frames.
+- Read:
+  - This fix is real and verified, but it is not the main latency lever. It cuts a CSS/render allocation pathology and improves content-ready/layout by roughly `300-400ms`; JS apply remains around `21s`.
+  - The next work should stay on the dominant measured path: JS apply -> `script#36` -> broad property runtime, with compile/allocation/GC as the secondary bucket.
+
+2026-06-07 current no-speculation re-anchor
+- User concern: latency is still very long and the investigation was becoming too speculative. Current response was measurement-only; no runtime source edits were made.
+- Fresh current run `.tmp/current/youtube-rigorous-current3.*` was **not** a valid warm latency baseline:
+  - It hit `Snapshot stale: source files changed since save`, rebuilt runtime setup, and took `elapsed=116.37s`.
+  - Setup dominated: `applyInlineScripts.newWorld=37769ms`, `applyInlineScripts.installModernDomCore=91147ms`, `setup=91159ms`.
+  - This explains the apparent 100s latency in that run; it is cold snapshot rebuild/iteration cost, not the target snapshot-load-to-frame path.
+- Valid immediate warm rerun: `.tmp/current/youtube-rigorous-current4-warm.*`.
+  - `elapsed=27.98s`, `applyInlineScripts.done=21657ms`, `navigate.done=24889ms`, `browse.waitVideoFrame=24902ms`, `browse.renderFrameInitial=27501ms`.
+  - Page summary: `setup=1370ms`, `compile=2942ms`, `exec=14700ms`, `lazyCompile=1286ms`, `scriptTotal=17671ms`, `totalApply=21642ms`, `allocTotal=1771772912`.
+  - Top scripts: `script#36 total=11887ms exec=10785ms`, `script#25 total=2715ms`, `script#23 total=1647ms`.
+  - Video wait after navigation was `9ms`; media decode/display is not the current long pole.
+- Current solid attribution, combining the warm run with the latest valid perf/counter artifacts:
+  - Wall gate: JS apply dominates first frame (`~21.6s` of `~27.5s` render-frame path).
+  - Single-script gate: `script#36` remains the largest bucket (`~11.9s` total, `~10.8s` exec).
+  - CPU gate: property runtime is the largest resolved main-thread CPU bucket in the latest valid perf (`~33.8%` of the main `App` thread), but it is broad: shape/proto scan, named-set semantics, dyn-map get/set probes/inserts, enumeration, and defineProperty.
+  - Secondary gate: compile/lazy/allocation/GC is real but less directly actionable: current warm page allocation is `~1.77GB`, compile+lazy is `~4.2s`, and prior perf had GC/compiler worker threads as material all-thread buckets.
+- Direct `script#36` counters in the warm run still show the same property shape:
+  - `dynGet calls=317113 probes=344759`; `dynSet calls=136854 insert=125071 probes=325193`.
+  - `flags get=53351`, `entryAt=21186`, `objFlags shapeSteps=134193`, `setExisting scanSteps=121970`, `crossDyn probes=42166`.
+  - IC pressure is not the obvious next lever: `ownData insert=1254 evict=175`, `ownDyn insert=27 evict=0`; prior own-dyn IC fixes moved counters much more than wall time.
+- Allocation trace read from existing artifacts after the layout-hashset fix:
+  - Whole-page sampled allocation remains broad parser/CSS/compiler data (`System.String`, `SetTreeNode<string>`, `Byte[]`, `String[]`, CSS parser/cascade lists/maps).
+  - Script#36 sampled allocation is mostly compiler/lazy structures (`Byte[]`, `SetTreeNode<string>`, `HashSet<string>`, `Int32[]`, `BinaryBuilder`, JS IR/lower/layout objects), not a single transient call-args array.
+- Current conclusion:
+  - Yes, there are solid leads: JS apply -> script#36 -> broad property runtime, with compile/allocation/GC secondary.
+  - No, there is not currently a justified tiny property/IC micro-fix. Previous property IC fixes were valid but only modest wall wins.
+  - Next accepted source edit needs a measurable target before coding: either a broad property-runtime mechanism with predicted movement in `script#36 exec`/`totalApply`/direct counters, or a compile/allocation fix with predicted movement in `compile`, `lazyCompile`, `allocTotal`, and GC counts.
+
 2026-06-07 current rigorous attribution checkpoint - latest source of truth
 - User concern: latency work was getting speculative. Current response is to stop optimizing until the cost split is defensible.
 - Runtime behavior status: no latency optimization was made in this checkpoint. Source edits in scope are profiler attribution only: generated-code perf-map ranges now cover more BaselineV4 helper words/lazy stubs and Compile.fs adapter/thunk code, so perf samples are less likely to collapse into `N_memfd_jit_unknown`.

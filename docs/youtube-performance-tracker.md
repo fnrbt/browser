@@ -38,6 +38,64 @@ Correctness proof needed:
 
 Status: profiling/attribution source fix only. No runtime latency optimization was retained in this checkpoint.
 
+## 2026-06-07 CSS Supports Allocation Fix
+
+Status: verified source fix. This improves the render/layout slice, not the dominant JS apply gate.
+
+Change:
+- Moved the known CSS `@supports` property set out of `evaluateSupportsCondition` in `engine/Cascade.fs`.
+- Before the fix, each supports evaluation rebuilt a persistent `Set<string>`.
+
+Prediction:
+- `Browser.Cascade.evaluateSupportsCondition` allocation should drop sharply.
+- Whole-page `SetTreeNode<string>` allocation should drop.
+- `updateContent.layout` / `renderFrame.contentReady` should improve.
+- `totalApply` should not move materially.
+
+Validation:
+- Build passed: `.tmp/current/build-cascade-knownsupports-static.*`.
+- Comparable before trace: `updateContent.layout=2200ms`, `renderFrame.contentReady=2368ms`, `totalApply` around `21.5s`.
+- After run 1 `.tmp/current/youtube-cascade-knownsupports-static.*`: `updateContent.layout=1859ms`, `contentReady=1975ms`, `totalApply=21473ms`, `renderFrameInitial=26793ms`.
+- After run 2 `.tmp/current/youtube-cascade-knownsupports-static-warm2.*`: `updateContent.layout=1883ms`, `contentReady=1998ms`, `totalApply=21226ms`, `renderFrameInitial=25812ms`.
+
+Allocation trace:
+- Before `.tmp/current/youtube-layout-hashset-gcverbose-alloc-stacks.txt`: sampled bytes `5391705992`; `SetTreeNode<string>=755415544`; `Browser.Cascade.evaluateSupportsCondition=455697600`; `SetTreeNode<string>` under supports `383530936`.
+- After `.tmp/current/youtube-cascade-knownsupports-static-gcverbose-alloc-stacks.txt`: sampled bytes `5017280224`; `SetTreeNode<string>=361544592`; `evaluateSupportsCondition` is no longer a top app allocation frame.
+
+Read:
+- This is a real and correctly predicted fix, but only a secondary one for first-frame latency.
+- It removes roughly `370MB` sampled allocation and about `300-400ms` from the layout/content-ready slice.
+- The remaining long pole is still JS apply, especially `script#36` execution and broad property runtime.
+
+## 2026-06-07 No-Speculation Re-Anchor
+
+Status: measurement-only response to the concern that the work was becoming speculative.
+
+Fresh current run:
+- Artifact: `.tmp/current/youtube-rigorous-current3.*`.
+- Not a valid warm latency baseline. It hit `Snapshot stale: source files changed since save`, rebuilt runtime setup, and took `elapsed=116.37s`.
+- Setup dominated: `applyInlineScripts.newWorld=37769ms`, `applyInlineScripts.installModernDomCore=91147ms`, `setup=91159ms`.
+- Read: this explains the apparent 100s path as cold snapshot rebuild/iteration cost, not the target snapshot-load-to-first-frame path.
+
+Valid immediate warm rerun:
+- Artifact: `.tmp/current/youtube-rigorous-current4-warm.*`.
+- `elapsed=27.98s`, `applyInlineScripts.done=21657ms`, `navigate.done=24889ms`, `browse.waitVideoFrame=24902ms`, `browse.renderFrameInitial=27501ms`.
+- Page summary: `setup=1370ms`, `compile=2942ms`, `exec=14700ms`, `lazyCompile=1286ms`, `scriptTotal=17671ms`, `totalApply=21642ms`, `allocTotal=1771772912`.
+- Top scripts: `script#36 total=11887ms exec=10785ms`; `script#25 total=2715ms`; `script#23 total=1647ms`.
+- Video-frame wait after navigation was `9ms`; media decode/display remains behind JS startup latency.
+
+Current solid attribution:
+- Wall gate: JS apply dominates first frame, about `21.6s` of the `27.5s` first rendered frame path.
+- Single-script gate: `script#36` remains the largest bucket, about `11.9s` total and `10.8s` exec.
+- CPU gate: latest valid perf still points to broad property runtime as the largest resolved main-thread bucket, about one third of the main `App` thread.
+- Direct property counters still match that read: `script#36 dynGet=317113/probes=344759`, `dynSet=136854/insert=125071/probes=325193`, `flags get=53351`, `entryAt=21186`, `objFlags shapeSteps=134193`, `setExisting scanSteps=121970`.
+- Secondary bucket: compile/lazy/allocation/GC remains real (`compile+lazy ~= 4.2s`, `allocTotal ~= 1.77GB`), but existing allocation traces show broad parser/CSS/compiler/lazy structures rather than one obvious runtime object.
+
+Current discipline:
+- Do not chase the cold snapshot rebuild as page latency.
+- Do not implement another narrow own-dyn/property IC tweak without a specific counter and wall prediction; prior IC fixes moved counters more than wall time.
+- The next retained source edit must predict movement in `script#36 exec`, `totalApply`, and either a broad property-runtime counter group or compile/lazy/allocation/GC metrics.
+
 Reason:
 - The work was drifting toward speculative micro-fixes.
 - This checkpoint makes the cost split defensible before choosing the next runtime or compiler change.

@@ -864,9 +864,8 @@ let evaluateMediaQuery (query: string) (viewportWidth: float) (viewportHeight: f
     let branches = query.Split(',')
     branches |> Array.exists evalSingle
 
-/// Evaluate @supports condition: checks if (property: value) pairs reference known CSS properties
-let rec evaluateSupportsCondition (condition: string) : bool =
-    let knownProperties = Set.ofList [
+let private knownSupportsProperties =
+    Set.ofList [
         "display"; "color"; "background-color"; "background"; "width"; "height"; "margin"; "padding"
         "font-size"; "font-family"; "font-weight"; "font-style"; "line-height"; "text-align"
         "position"; "top"; "right"; "bottom"; "left"; "z-index"; "overflow"; "opacity"
@@ -881,6 +880,9 @@ let rec evaluateSupportsCondition (condition: string) : bool =
         "border-collapse"; "table-layout"; "vertical-align"; "column-count"; "column-width"
         "resize"; "user-select"; "will-change"; "backface-visibility"; "color-scheme"; "appearance"
     ]
+
+/// Evaluate @supports condition: checks if (property: value) pairs reference known CSS properties
+let rec evaluateSupportsCondition (condition: string) : bool =
     let c = condition.Trim()
     // Handle "not (...)"
     if c.StartsWith("not ") || c.StartsWith("not(") then
@@ -901,7 +903,7 @@ let rec evaluateSupportsCondition (condition: string) : bool =
             // Check for vendor-prefixed properties (always say no) or known properties
             if prop.StartsWith("-") then false
             elif prop.StartsWith("--") then true  // CSS custom properties always supported
-            else knownProperties.Contains(prop)
+            else knownSupportsProperties.Contains(prop)
         else
             false  // Can't parse, don't match
 
