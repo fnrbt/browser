@@ -34,6 +34,626 @@ Correctness proof needed:
   - `JS_TRACE_MEDIA=1`
   - `JS_BROWSER_TRACE_YT_APP_CREATE=1`
 
+## 2026-06-07 Current Attribution Checkpoint
+
+Status: profiling/attribution source fix only. No runtime latency optimization was retained in this checkpoint.
+
+Reason:
+- The work was drifting toward speculative micro-fixes.
+- This checkpoint makes the cost split defensible before choosing the next runtime or compiler change.
+
+Profiler attribution fix:
+- Added generated-code perf-map ranges for BaselineV4 helper words, BaselineV4 lazy stubs, activation stubs, and Compile.fs adapter/thunk code.
+- Latest build passed with `dotnet build app/App.fsproj --no-restore`.
+- Effect on generated-code attribution:
+  - Before helper labels: `N_memfd_jit_unknown=8.54%`, `js-code=0.10%`.
+  - After BaselineV4 helper/lazy labels: `N_memfd_jit_unknown=5.69%`, `js-code=2.35%`.
+  - After Compile adapter/thunk labels: `N_memfd_jit_unknown=5.12%`, `js-code=2.12%`.
+- Remaining gap-only unknowns are mostly adjacent to known helpers:
+  - `B_obj_get_by_name -> B_computed_string_dynmap_get_ic`: `1.99%`.
+  - `B_obj_set_prop -> B_obj_assign`: `1.25%`.
+  - `B_regex_compile -> B_regex_find_all_pos`: `1.16%`.
+  - Smaller gaps near `B_dynamic_import` and one page function/GC boundary.
+
+Latest valid warm perf run:
+- Artifact: `.tmp/current/youtube-compile-adapter-perfmap-warm-perf.*`.
+- Perf map: `/tmp/perf-2534356.map`, `51110` symbols.
+- Wall:
+  - `elapsed=31.07s`
+  - `applyInlineScripts.done=22754ms`
+  - `loadContent.done=24322ms`
+  - `navigate.done=26041ms`
+  - `browse.waitVideoFrame=26051ms`
+  - `browse.renderFrameInitial=28550ms`
+- Page JS:
+  - `setup=1661ms`
+  - `compile=3417ms`
+  - `exec=14768ms`
+  - `lazyCompile=1523ms`
+  - `scriptTotal=18212ms`
+  - `totalApply=22731ms`
+  - `allocTotal=1759213248`
+- `script#36` remains the largest script; `script#36.run elapsed=12166ms`.
+- Video wait after navigation was `6ms`; video decode/display is not the current startup long pole.
+
+Latest CPU attribution:
+- All-thread leaf buckets:
+  - `native-coreclr=32.55%`
+  - `property-runtime=19.92%`
+  - `managed-app=15.88%`
+  - `native/other=12.08%`
+  - `compile-managed=9.39%`
+  - `other-js-builtin=5.61%`
+  - `js-code=2.12%`
+  - `regex-runtime=1.26%`
+- Main `App` thread:
+  - `property-runtime=33.84%`
+  - `managed-app=18.58%`
+  - `native/other=14.21%`
+  - `native-coreclr=11.04%`
+  - `other-js-builtin=9.53%`
+  - `compile-managed=5.64%`
+  - `js-code=3.59%`
+- Property mechanism leaf split:
+  - `shape-proto-scan=4.14%`
+  - `named-set-semantics=3.76%`
+  - `dynmap-get-probe=2.69%`
+  - `dynmap-set-insert=2.47%`
+  - `dynmap-enumeration=1.42%`
+  - `define-property=1.02%`
+- Call/apply is mostly inclusive stack ownership, but it is pervasive:
+  - `B_fn_apply` inclusive `317.66%`
+  - `JS_b4_compileCallFromStackWord` inclusive `162.19%`
+  - `JS_b4_compileCallNoThisFromStackWord` inclusive `122.84%`
+
+Current solid leads:
+- Wall lead: first-frame latency is dominated by JS apply, not media.
+- Single-script lead: `script#36` remains the largest wall bucket.
+- CPU lead: the strongest resolved main-thread bucket is broad JS property runtime.
+- Property-runtime shape: cost is distributed across named writes, dyn-map get/set probes and inserts, shape/proto scans, dyn-map enumeration, and defineProperty.
+- Secondary buckets: compile/lazy/JIT and allocation/GC remain seconds-scale, but need a stronger prediction before a source edit.
+
+Not current leads:
+- Do not optimize video decode/display first.
+- Do not special-case `ytcfg` or any one nearest-JS generated frame.
+- Do not treat the remaining `N_memfd_jit_unknown` as an optimization target; it is mostly an address labeling gap adjacent to property/regex helpers.
+
+Next source edit gate:
+- Before editing runtime/compiler code, name the predicted movement in `script#36 exec`, `totalApply`, and one direct bucket.
+- Acceptable target buckets: `property-runtime`, `named-set`, `dynGet/dynSet probes`, `shape/proto`, `entryAt/enumeration`, `call/apply`, or compile/lazy/allocation.
+- Best-supported high-leverage candidates are generic call/apply lowering around BaselineV4 call words, or a property-runtime fix that attacks named-write/dyn-map/proto work with direct counter/timer evidence.
+
+## 2026-06-07 Call/Allocation Lead Check
+
+Status: measurement-only. No source edits were made.
+
+Corrected call-count run:
+- Artifact: `.tmp/current/youtube-rigor-callcounts-url.*`.
+- Timing: `applyInlineScripts.done=22956ms`, `navigate.done=25982ms`, `browse.waitVideoFrame=25991ms`, `browse.renderFrameInitial=28451ms`.
+- Page summary: `compile=3062ms`, `exec=15188ms`, `lazyCompile=1730ms`, `scriptTotal=18274ms`, `totalApply=22949ms`, `allocCompile=1130166712`, `allocExec=660702424`, `allocTotal=1790869136`.
+- `script#36`: `total=12476ms`, `exec=11268ms`, `lazyCompile=1218ms`, `allocTotal=790681608`.
+- `script#36` top call buckets account for about `520810` calls; nonzero-argument top buckets account for about `476813`.
+- Hottest callsites are generic abstraction paths: `String`, two `Map/WeakMap get` sites, iterator `.next`, `Number`, `Reflect.metadata`, decorator helpers, `Reflect.decorate`, and `Map/WeakMap set`.
+
+Important read:
+- Transient args-array allocation is not the large managed-allocation source. The minimum JS-heap bytes for those top nonzero call buckets is only about `8.3MB`.
+- Call dispatch may still be meaningful CPU/control overhead, but it is not the explanation for the `~1.8GB` managed allocation.
+- Compile/lazy/allocation/GC remain a separate solid bucket: the corrected run allocated `~1.13GB` during compile and `~661MB` during exec, with GC counts in both phases.
+
+Managed EventPipe sample:
+- Artifact: `.tmp/current/youtube-rigor-dotnettrace-now/trace.nettrace`.
+- Attribution-only because tracing overhead is heavy: `applyInlineScripts.done=35424ms`.
+- It confirms the same shape: actual JS/builtin work is mostly `UNMANAGED_CODE_TIME`, while managed lazy-compile profiles include `BaselineV4.emitExprBody`, `emitStmtBody`, `compileFunctionBodyIntoSlot`, and `withStackCacheSuppressed`.
+- `Environment.GetEnvironmentVariableCore` appears inside hot lazy-compile profiles; this is a plausible small compile-side cleanup, not currently the main seconds-scale runtime lever.
+
+Discarded diagnostic:
+- `.tmp/current/youtube-rigor-callcounts-now.*` used `--browse youtube`, which is not a URL alias. It tried to load a local file and timed out waiting for video; ignore that run.
+
+Current conclusion:
+- Solid lead 1: JS application is still the wall gate; media frame wait after navigation is negligible.
+- Solid lead 2: `script#36` runtime is broad generic property/call/bootstrap work, especially collection/decorator/iterator abstractions.
+- Solid lead 3: compile/lazy/allocation/GC are real secondary buckets and should be measured with `compile`, `lazyCompile`, `allocCompile`, and GC counts.
+- Not yet justified: redoing the direct-call fast path. A prior attempt stack-overflowed; retry only with correct JS-call-frame/root-frame design and predicted wall movement.
+
+## 2026-06-07 Rigorous Latency Reset
+
+Status: measurement-only reset after user concern that the work was getting speculative. No source edits were made.
+
+Fresh low-overhead live YouTube run:
+- Artifact: `.tmp/current/youtube-rigor-reset-warm.*`.
+- `elapsed=26.83s`, `applyInlineScripts.done=21259ms`, `navigate.done=24101ms`, `browse.waitVideoFrame=24112ms`, `browse.renderFrameInitial=26433ms`.
+- Page summary: `setup=1814ms`, `compile=2893ms`, `exec=13905ms`, `lazyCompile=1332ms`, `scriptTotal=16823ms`, `lifecycle=407ms`, `totalApply=21243ms`, `allocTotal=1637350160`.
+- Top scripts:
+  - `script#36 total=11497ms exec=10340ms compile=1156ms lazyCompile=967ms allocTotal=676329056`.
+  - `script#25 total=2455ms exec=2453ms`.
+  - `script#23 total=1574ms compile=1045ms exec=528ms`.
+- Video-frame wait after navigation was `11ms`; `.tmp/current/youtube-rigor-reset-warm/browse-initial.png` shows decoded video painted.
+
+Fresh perf attribution:
+- Artifact: `.tmp/current/youtube-rigor-reset-perf.*`, perf map `/tmp/perf-2382269.map`.
+- Comparable timing: `totalApply=22069ms`, `script#36 total=12048ms`, `renderFrameInitial=27505ms`.
+- Bucket summary: `.tmp/current/youtube-rigor-reset-perf.mapped-dso.txt`.
+- Leaf buckets: `native-coreclr=29.39%`, `property-runtime=21.73%`, `managed-app=18.05%`, `native/other=10.32%`, `compile-managed=9.30%`, `other-js-builtin=6.83%`, `js-code=1.60%`, `managed-runtime=1.53%`, `regex-runtime=1.25%`.
+- Main `dotnet` thread: `property-runtime=34.03%`, `managed-app=19.40%`, `native/other=13.27%`, `native-coreclr=10.74%`, `other-js-builtin=10.69%`, `compile-managed=5.73%`.
+- GC threads: `.NET Server GC=12.01%`, `.NET BGC=4.42%` of all samples.
+- Compiler threads: `.NET TP Worker=13.93%`, `.NET Tiered Com=5.22%` of all samples.
+- Property helper leaves are broad: `B_objDictInsert=2.62%`, `B_objGetShapeChain=1.74%`, `B_objDynMapGet=1.58%`, `B_obj_get_by_name=1.57%`, `B_objSetNamedObjectPropProtoSetter=1.38%`, `B_objDynMapEntryAt=1.35%`, `B_obj_set_prop=1.32%`.
+
+Fresh direct counters:
+- Artifact: `.tmp/current/youtube-rigor-reset-counters.*`.
+- Comparable timing: `totalApply=21997ms`, `script#36 total=12100ms`, `exec=10936ms`.
+- `script#36`: `get=131219`, `set=90369`, `computedSet=19579`, `flags=48095`, `icSlow=32339`.
+- Dyn map: `dynGet calls=316006 withMap=253225 hits=90543 probes=343570`; `dynSet calls=136355 created=44605 update=11512 insert=124787 grow=2337 probes=324241`.
+- Shape/flags/set-existing: `shapeOrigins named=4163 namedOverflow=5 propFlags=1791 defineFlags=3427`; `objFlags shapeSteps=134193 shapeMisses=21638`; `setExisting calls=95236 scanSteps=111875 preExisting=58221 crossDyn probes=41999 hits=10110`.
+- IC cache pressure is not the obvious issue: `ownData insert=1221 evict=175`, `ownDyn insert=26 evict=0`.
+
+Current solid leads:
+- First-frame latency is dominated by JS application, not media decode.
+- `script#36` is the largest single wall bucket.
+- The largest resolved main-thread CPU bucket is broad property runtime, tied by direct counters to dyn-map probes/inserts, named get/set, shape/proto checks, defineProperty/property flags, and set-existing scans.
+- Allocation/GC and compile/JIT remain real secondary buckets: page allocation is still about `1.6GB`, GC threads are about `16%` of samples in the fresh perf run, and compile/lazy wall is about `4.2s`.
+
+Not solid leads:
+- Do not chase `ytcfg`/`ft1034` as a direct script#36 fix. Inclusive perf stacks point there, but filtered direct call counters did not.
+- Do not chase one perf leaf such as `B_has_own_property_lookup` without direct counters; script#36 direct counters still show `hasOwn calls=0`.
+- Do not chase video decode/display first; frames are decoded and painted after navigation with an `~11ms` wait.
+
+Next acceptable source fix:
+- Must be a generic shared runtime/compiler path with expected movement in `script#36 exec`, `totalApply`, and one direct counter group or perf bucket.
+- The strongest candidates are property-runtime family work or allocation/GC reduction. A small helper fast path is not acceptable unless direct attribution predicts page-level movement.
+
+### Rigor Follow-Up
+
+Status: no source edits. This is the working interpretation of the fresh attribution.
+
+Solid leads:
+- The long pole is still JS page application, not media. In the fresh warm run, `applyInlineScripts.done=21259ms`; after navigation, `browse.waitVideoFrame` took only `11ms`.
+- The biggest single wall bucket is `script#36`: `total=11497-12100ms`, `exec=10340-10936ms`, with about `676MB` allocation in the direct-counter run.
+- The largest resolved main-thread CPU bucket is generic property runtime: `34.03%` of the main `dotnet` thread in `.tmp/current/youtube-rigor-reset-perf.mapped-dso.txt`.
+- The property-runtime lead is backed by direct `script#36` counters, not just inclusive perf stacks:
+  - `dynGet calls=316006`, `probes=343570`.
+  - `dynSet calls=136355`, `insert=124787`, `probes=324241`.
+  - `flags get=53150`, mostly `setFront=33625`, `protoSetter=10381`, `objGetPropFlags=9144`.
+  - `objFlags shapeSteps=134193`, `shapeMisses=21638`.
+  - `setExisting calls=95236`, `scanSteps=111875`, `crossDyn probes=41999`.
+
+Source mechanisms matching the counters:
+- `objDynMapGetFlags` / `objDynMapSetFlags` first call `objDynMapGet`, so descriptor/flags checks pay a full dynamic-map hash lookup.
+- `objDynMapEntryAt` scans buckets from the start to find the nth live entry; `obj_keys_enum`, `obj_keys_enum_proto`, `Object.values`, `Object.entries`, and `Object.assign` call it repeatedly.
+- Named writes route new properties to `objDynMapSet` once an object already has live dynamic-map entries, explaining the remaining broad `objDictInsert`/`dynSet` cost without implying a new shape explosion.
+
+Current discipline:
+- Do not chase `ytcfg`, `ft1034`, or one helper leaf as a standalone target.
+- Do not treat `B_has_own_property_lookup` as a lead without matching direct counters.
+- Do not optimize video decode/display first.
+- Before an optimization, split or otherwise directly attribute the property-runtime cost enough to predict movement in `script#36 exec`, `totalApply`, and a specific counter bucket.
+
+### Current Re-Anchor
+
+Status: measurement-only response to the concern that the work was becoming too speculative. No source edits were made.
+
+Fresh site-marker/cost attribution:
+- Artifact: `.tmp/current/youtube-rigor-site-20260607-continue.*`.
+- This run is **not** a latency baseline. Tracing distorted setup heavily: `elapsed=149.98s`, `applyInlineScripts.installModernDomCore=119564ms`.
+- Use it only for distribution. Page-script timing was still informative: `scriptTotal=21544ms`; `script#36 total=14362ms`, `exec=13297ms`, `lazyCompile=3168ms`.
+- Top `script#36` active function/property-cost rows:
+  - `ft=19104`: `samples=73`, `propOps=51761`, `dynProbes=111593`, `flagShapeSteps=24501`.
+  - `ft=24999 D`: `samples=34`, `propOps=27154`, `dynProbes=56614`, `flagShapeSteps=16195`.
+  - `ft=1417`: `samples=31`, `propOps=24031`, `dynProbes=50017`.
+  - `ft=20382`: `samples=26`, `propOps=20363`, `dynProbes=44306`.
+- Read: this repeats the prior owner set: generated wrapper/setup, Map get/set helper, Polymer/custom-element setup, iterator paths, and defineProperty/property registration.
+
+Fresh low-overhead timing:
+- Artifact: `.tmp/current/youtube-rigor-lowoverhead-20260607-continue.*`.
+- `elapsed=35.06s`, `applyInlineScripts.done=28868ms`, `navigate.done=31931ms`, `browse.waitVideoFrame=31939ms`, `browse.renderFrameInitial=34659ms`.
+- Summary: `setup=2218ms`, `compile=3388ms`, `exec=20061ms`, `lazyCompile=2203ms`, `scriptTotal=23470ms`, `totalApply=28857ms`.
+- `script#36 total=15369ms`, `exec=14093ms`, `compile=1276ms`, `lazyCompile=1547ms`.
+- Video-frame wait after navigation was about `8ms`; media decode/display is still not the startup latency gate.
+
+Fresh native perf cross-check:
+- Artifact: `.tmp/current/youtube-rigor-perf-20260607-continue.*`, perf map `/tmp/perf-2409091.map`.
+- Cleaner timing point: `elapsed=29.08s`, `applyInlineScripts.done=22378ms`, `navigate.done=25508ms`, `browse.waitVideoFrame=25519ms`, `browse.renderFrameInitial=28026ms`.
+- `script#36 total=11979ms`, `exec=10714ms`, `lazyCompile=1004ms`.
+- Main `dotnet` thread: `property-runtime=33.25%`, `managed-app=17.98%`, `native/other=15.20%`, `native-coreclr=11.34%`, `other-js-builtin=9.88%`, `compile-managed=5.62%`, `js-code=3.08%`.
+- All-thread secondary buckets: `.NET Server GC=15.89%`, `.NET BGC=2.76%`, `.NET TP Worker=13.78%`, `.NET Tiered Com=5.02%`.
+- Property mechanism leaf split: `shape-proto-scan=4.38%`, `named-set-semantics=3.48%`, `dynmap-get-probe=3.16%`, `dynmap-set-insert=2.85%`, `dynmap-enumeration=1.42%`, `define-property=1.03%`.
+
+Current read:
+- Solid lead: YouTube latency is still dominated by JS apply, with `script#36` as the largest single script.
+- Solid lead: the largest resolved main-thread CPU bucket is generic property runtime, corroborated by direct counters, intrusive site-cost attribution, and low-overhead perf.
+- Not solid: `ytcfg.d/get/set` appears as a nearest-JS perf caller again, but filtered call-count checks did not support treating it as the direct cause. Do not special-case `ytcfg`.
+- Next source edit must name the bucket expected to move before implementation: `script#36 exec`, `totalApply`, and one of `property-runtime`, `dynGet/dynSet probes`, `named-set/shape-proto`, `entryAt/enumeration`, or allocation/GC.
+
+### Current Profiling Check
+
+Status: profiling-only response to the concern that latency work was becoming speculative. No source edits were made.
+
+Fresh low-overhead counter run:
+- Artifact: `.tmp/current/youtube-rigor-now-hotcounters.*`.
+- Summary: `.tmp/current/youtube-rigor-now-hotcounters.summary.txt`.
+- `elapsed=28.52s`, `applyInlineScripts.done=22167ms`, `navigate.done=25042ms`, `browse.waitVideoFrame=25054ms`, `browse.renderFrameInitial=27484ms`.
+- Video-frame wait after navigation was only about `11ms`; media decode/display is not the current latency gate.
+- Initial render/layout/write after video readiness was about `2.43s`.
+- Page JS summary: `setup=1298ms`, `compile=3333ms`, `exec=14668ms`, `lazyCompile=1260ms`, `scriptTotal=18024ms`, `totalApply=22152ms`, `allocTotal=1737214048`.
+- `script#36`: `total=12326ms`, `exec=11044ms`, `compile=1282ms`, `lazyCompile=892ms`, `allocTotal=676498200`.
+- `script#36` direct counters: `get=131216`, `set=90379`, `computedSet=19577`, `flags=48095`, `icSlow=32368`.
+- `script#36` property counters: `dynGet calls=316078 probes=343590`, `dynSet calls=136369 insert=124801 probes=324180`, `flags get=53152`, `objFlags shapeSteps=134193`, `setExisting calls=95250 scanSteps=111875`, `entryAt=21172`.
+
+Fresh native perf cross-check:
+- Artifact: `.tmp/current/youtube-rigor-now-perf.*`.
+- Perf map: `/tmp/perf-2412653.map`.
+- Summaries: `.tmp/current/youtube-rigor-now-perf.bucket.txt`, `.tmp/current/youtube-rigor-now-perf.property-mechanisms.txt`.
+- Comparable timing: `totalApply=21869ms`, `script#36 total=11841ms`, `script#36 exec=10556ms`, `renderFrameInitial=26811ms`.
+- All-thread leaf buckets: `native-coreclr=27.28%`, `property-runtime=22.53%`, `managed-app=17.53%`, `native/other=11.87%`, `compile-managed=10.10%`, `other-js-builtin=6.69%`, `js-code=1.52%`, `regex-runtime=1.42%`.
+- Main `App` thread: `property-runtime=34.95%`, `managed-app=19.01%`, `native/other=14.23%`, `other-js-builtin=10.39%`, `native-coreclr=9.87%`, `compile-managed=5.72%`.
+- Secondary all-thread buckets remain material: `.NET TP Worker=14.97%`, `.NET Server GC=9.55%`, `.NET Tiered Com=5.34%`, `.NET BGC=3.75%`.
+- Property mechanism leaf split: `shape-proto-scan=5.06%`, `named-set-semantics=4.18%`, `dynmap-get-probe=2.89%`, `dynmap-set-insert=2.60%`, `dynmap-enumeration=1.60%`, `define-property=1.26%`, `dynmap-flags-descriptor=0.51%`.
+
+Current read:
+- Solid: the wall gate is JS application, especially `script#36`; video decode/display is not the blocker.
+- Solid: generic property runtime is the largest resolved main-thread CPU bucket, corroborated by direct counters and native perf.
+- Solid secondary leads: compile/lazy/JIT and allocation/GC are seconds-scale, but need stronger attribution before a source edit.
+- Not solid: chasing `ytcfg` or one nearest-JS helper name.
+- Next edit gate: name expected movement in `script#36 exec`, `totalApply`, and one direct bucket before implementation. The best-supported next diagnostic is a tighter split inside property runtime, especially named-set/shape-proto versus dyn-map get/set/enumeration.
+
+## 2026-06-07 Post-HashSet Rigorous Checkpoint
+
+Status: one retained source fix plus fresh attribution.
+
+Committed fix:
+- `b6cb409 Reduce BaselineV4 layout set allocation`.
+- BaselineV4 layout analysis now keeps transient name sets as `HashSet<string>` instead of converting to F# `Set<string>` trees.
+
+Validation:
+- `dotnet build app/App.fsproj --no-restore` passed before commit.
+- `.tmp/current/layout-hashset-smoke.*` returned `72|100`.
+- `.tmp/current/function-call-layout-hashset.*` returned `3|42|7|true|T:1:2:3:4|ok:true|true`.
+
+Measured allocation effect:
+- Before: `.tmp/current/youtube-rigor-restored-gcverbose2.*`.
+  - Page sampled allocation `5606536800`, page metric `allocTotal=1885607360`.
+  - Script#36 exec-heavy sampled allocation `984394584`.
+  - Script#36 `allocCompile=480375032`.
+- After: `.tmp/current/youtube-layout-hashset-gcverbose.*`.
+  - Page sampled allocation `5391705992`, page metric `allocTotal=1657016568`.
+  - Script#36 exec-heavy sampled allocation `861296360`.
+  - Script#36 `allocCompile=368436352`.
+- Read: the fix is real and generic, but mostly allocation/GC pressure. It does not explain the remaining long wall latency by itself.
+
+Fresh low-overhead timing:
+- Artifact: `.tmp/current/youtube-current-posthashset-warm.*`.
+- Current worktree still has env-gated diagnostics, so this is a current-worktree measurement, not a clean-HEAD benchmark.
+- `elapsed=27.20s`, `applyInlineScripts.done=21317ms`, `navigate.done=24338ms`, `browse.waitVideoFrame=24348ms`, `browse.renderFrameInitial=26833ms`.
+- Summary: `setup=1553ms`, `compile=2925ms`, `exec=14116ms`, `lazyCompile=1233ms`, `scriptTotal=17065ms`, `totalApply=21301ms`, `allocTotal=1639421792`.
+- `script#23`: `compile=1182ms`, `exec=456ms`, `total=1638ms`.
+- `script#25`: `exec=2638ms`, `lazyCompile=326ms`, `total=2640ms`.
+- `script#36`: `compile=1063ms`, `exec=10415ms`, `lazyCompile=860ms`, `total=11478ms`.
+- Video frame wait after navigation was `6ms`; media decode/display is not the startup gate. Initial render/layout after the frame is still about `2.48s`.
+
+Fresh post-fix perf:
+- Artifact: `.tmp/current/youtube-current-posthashset-perf.*`.
+- Perf map: `/tmp/perf-2377154.map`.
+- Comparable timing: `elapsed=28.08s`, `totalApply=21595ms`, `script#36 exec=10643ms`, `browse.renderFrameInitial=26583ms`.
+- DSO-aware summary: `.tmp/current/youtube-current-posthashset-perf.mapped-dso.txt`.
+- Leaf buckets:
+  - `native-coreclr=26.95%`
+  - `property-runtime=22.28%`
+  - `managed-app=16.83%`
+  - `native/other=11.82%`
+  - `compile-managed=10.39%`
+  - `other-js-builtin=6.70%`
+  - `js-code=2.42%`
+  - `regex-runtime=1.40%`
+- Thread split:
+  - Main `dotnet` thread: `property-runtime=33.83%` of main-thread samples.
+  - `.NET TP Worker=14.72%` of all samples; `compile-managed=43.78%` of that worker.
+  - `.NET Tiered Com=5.30%`.
+  - `.NET Server GC=9.99%`, `.NET BGC=3.57%`.
+- Top property/helper leaves are broad: `B_objDictInsert`, `B_objDynMapGet`, `B_objDynMapEntryAt`, `B_obj_get_by_name`, `B_objGetShapeChain`, `B_obj_set_prop`, and `B_objSetNamedObjectPropProtoSetter`.
+
+Hot function identity check:
+- Helper aggregation pointed at `JS_b4_ft1034` and `JS_b4_ft1036`, but old notes warned generated-frame caller attribution can drift.
+- Targeted body dump for identification only: `.tmp/current/youtube-current-posthashset-ftdump.*`, bodies in `.tmp/current/yt-ft-posthashset/`.
+- Current identities:
+  - `ft1034`: `ytcfg.d`.
+  - `ft1035`: `ytcfg.get(k,o)`.
+  - `ft1036`: `ytcfg.set(...)`.
+  - `ft1042`: `handlePolymerError`.
+  - `ft19021`: larger Object.defineProperty/polyfill-style body.
+- Read: the current hot region is tiny helper calls plus broad property/dyn-map work around config/property registration. This is a generic runtime/compiler problem; do not special-case `ytcfg`.
+
+Current solid leads:
+- Lead A: JS apply is still the wall gate, about `21.3-21.6s` of a `26.6-26.8s` first rendered frame.
+- Lead B: `script#36` execution is the largest single wall bucket: `~10.4-10.6s` exec plus `~0.9-1.0s` lazy compile.
+- Lead C: property runtime is the largest resolved main-thread CPU bucket, about one-third of main-thread samples, spread across dyn-map/name/shape/define-property work.
+- Lead D: compile/lazy/JIT and allocation/GC remain seconds-scale secondary buckets.
+- Lead E: render/layout after decoded video is about `2.5s`, but not the first target while JS apply dominates.
+
+Next non-speculative step:
+- Do not implement another property fast path from a single perf leaf.
+- Measure one falsifiable split first: hot tiny-helper call/arguments/no-inline cost versus generic computed/named dynamic-map property cost.
+- A retained fix should move `script#36 exec`, `property-runtime` main-thread share, and a direct counter/timer bucket together.
+
+## 2026-06-07 Restored-Tree Attribution Checkpoint
+
+Status: measurement only; no source fix retained from this checkpoint.
+
+Reason:
+- The latency work was drifting toward speculative fixes.
+- A direct BaselineV4 closure-call fast path was attempted from the call-count lead, but the focused call smoke stack-overflowed. That edit was reverted and not committed.
+
+Restored-source validation:
+- Build passed after the revert.
+- Focused call smoke `.tmp/current/function-call-baseline-restored.*` returned `3|42|7|true|T:1:2:3:4|ok:true|true`.
+
+Fresh warm timing:
+- First restored run `.tmp/current/youtube-rigor-restored-warm1.*` was cache setup (`installModernDomCore=54690ms`) and is not latency data.
+- Valid warm run: `.tmp/current/youtube-rigor-restored-warm2.*`.
+- `elapsed=26.66s`, `applyInlineScripts.done=21254ms`, `navigate.done=23821ms`, `browse.waitVideoFrame=23832ms`, `browse.renderFrameInitial=26220ms`.
+- Page summary: `setup=1516ms`, `compile=3084ms`, `exec=14082ms`, `lazyCompile=1608ms`, `scriptTotal=17187ms`, `totalApply=21237ms`, `allocTotal=1853850208`.
+- `script#36`: `total=11616ms`, `compile=1276ms`, `exec=10339ms`, `lazyCompile=1025ms`.
+- Video-frame wait after navigation was `11ms`; media decode/display is still not the startup long pole.
+
+Fresh perf:
+- Artifact: `.tmp/current/youtube-rigor-restored-perf.*`.
+- Perf map: `/tmp/perf-2337711.map`.
+- Comparable timing: `elapsed=29.09s`, `applyInlineScripts.done=22083ms`, `script#36 total=12024ms`, `exec=10690ms`, `browse.renderFrameInitial=27565ms`.
+- Mapped summary: `.tmp/current/youtube-rigor-restored-perf.mapped-dso.txt`.
+- Leaf buckets:
+  - `native-coreclr=26.53%`
+  - `property-runtime=22.95%`
+  - `managed-app=18.16%`
+  - `native/other=11.22%`
+  - `compile-managed=10.48%`
+  - `other-js-builtin=6.44%`
+- First-mapped buckets:
+  - `native-coreclr=27.80%`
+  - `property-runtime=24.39%`
+  - `managed-app=20.75%`
+  - `compile-managed=12.43%`
+  - `other-js-builtin=10.02%`
+- Thread split:
+  - Main `dotnet` thread: `property-runtime=34.97%` of main-thread samples.
+  - `.NET Server GC + .NET BGC = 13.02%` of all sampled cycles.
+  - `.NET TP Worker compile-managed = 6.64%` of all samples / `43.13%` of that worker.
+  - `.NET Tiered Com = 5.36%` of all sampled cycles.
+
+Call-dispatch read:
+- Call-count artifact `.tmp/current/youtube-callcounts-current.*` shows `script#36` has hundreds of thousands of ordinary calls:
+  - `plain/1=160052`
+  - `method/1=119274`
+  - `method/2=87145`
+  - `plain/3=49180`
+- Top sites include `String`, `Map.get`, iterator `.next`, `Number`, `Reflect.metadata`, `Reflect.decorate`, and `q.apply`.
+- Perf still shows `B_fn_apply` mostly as inclusive stack ownership: first-mapped `B_fn_apply=3.97%`, inclusive `65.52%`.
+- Read: call lowering is plausible because of frequency, but not a proven seconds-scale lever until a narrow timer/counter isolates args-array materialization plus `fn_apply`, or a correct minimal fast path is proven.
+
+Current solid leads:
+- JS apply remains the wall gate; `script#36` is the largest single script.
+- Property runtime remains the largest resolved main-thread CPU bucket, but previous own-dyn IC fixes moved counters much more than wall time, so another property micro-fix needs a specific expected counter movement before editing.
+- Compile/lazy/JIT is seconds-scale by wall time and visible on TP/tiered compiler threads.
+- Allocation/GC is still material: `~13%` sampled cycles and `~1.85GB` page allocation in the valid warm run.
+
+Next non-speculative work:
+- Do not optimize from a single helper name.
+- Either add low-overhead timing around call args-array creation/`fn_apply`, collect allocation/GC attribution for the remaining page allocation, or split compile/lazy timing enough to name a source fix.
+
+## 2026-06-07 Write-IC Failed-Populate Skip
+
+Status: retained source fix, committed as `5eae9a1`.
+
+Measured lead:
+- Valid warm baseline immediately before fix: `.tmp/current/youtube-rigorous-a760e3e-warm2.*`.
+- `elapsed=28.94s`, `applyInlineScripts.done=23242ms`, `script#36 exec=11900ms`, `browse.waitVideoFrame=26115ms`, `browse.renderFrameInitial=28508ms`.
+- Fresh perf: `.tmp/current/youtube-rigorous-a760e3e-perf.*`, map `/tmp/perf-2259618.map`.
+- `B_has_own_property_lookup` was `7.70%` leaf, mostly `B_has_own_property_lookup <- B_ic_populate_own_data`; this was a write-populate failure path, not direct user `hasOwnProperty`.
+
+Fix:
+- Successful write-IC populate still installs a fast path.
+- Failed populate attempts now mark the write IC state as attempted/uncacheable and poison entry0 through typed IC payload fields.
+- The generated named-write slow path checks IC `State`, not just `EntryCount`, before calling `ic_populate_own_data` again.
+
+Verification:
+- Build: `.tmp/current/build-writeic-negative-populate-final.*`.
+- Smoke: `.tmp/current/write-ic-negative-populate-final-smoke.*`, including repeated prototype setter writes.
+- Final warm YouTube: `.tmp/current/youtube-writeic-negative-populate-final-refresh.*` loaded the snapshot, so it is valid warm data.
+- Result: `elapsed=26.44s`, `applyInlineScripts.done=21620ms`, `script#36 exec=10553ms`, `scriptTotal=17318ms`, `browse.waitVideoFrame=23619ms`, `browse.renderFrameInitial=26028ms`.
+- Video frame wait hit in `8ms`.
+- Post-fix perf: `.tmp/current/youtube-writeic-negative-populate-perf.*`, map `/tmp/perf-2278942.map`; `B_has_own_property_lookup` fell to `1.46%` leaf and the old `B_ic_populate_own_data` immediate-caller stack disappeared from the top list.
+
+Read:
+- This was a solid high-leverage property-runtime fix: about `1.6-1.9s` off JS apply and about `2.4-2.5s` off first decoded frame versus the immediate pre-fix warm sample.
+- Remaining measured buckets are generic property runtime (`~35%` leaf in post-fix perf), compile/JIT, regex, and layout/render after navigation.
+
+## 2026-06-07 Write-IC Populate-Once Fix
+
+Status: retained source fix.
+
+Measured lead:
+- Fresh perf on current build: `.tmp/current/youtube-rigorous-current-perf2.*`, map `/tmp/perf-2201572.map`.
+- Before fix: `applyInlineScripts.done=24244ms`, `script#36 total=13851ms`, `exec=12455ms`, `browse.renderFrameInitial=29571ms`.
+- Perf repeatedly pointed at named-write/property runtime around `ic_populate_own_data`; direct counters showed the raw `hasOwn` perf label was not a reliable semantic target.
+
+Fix:
+- Named write IC slots now start empty.
+- `ic_populate_own_data` marks the slot initialized on successful cache population.
+- Named-write slow path populates only empty write ICs, avoiding repeated full cache-population scans and monomorphic cache churn at polymorphic write sites.
+
+Verification:
+- Build: `.tmp/current/build-writeic-populate-once.*`.
+- Smoke: `.tmp/current/write-ic-populate-once-smoke.*`.
+- Warm YouTube after snapshot refresh: `.tmp/current/youtube-writeic-populate-once-warm.*`.
+- Result: `elapsed=28.86s`, `applyInlineScripts.done=23146ms`, `script#36 total=13302ms`, `exec=11978ms`, `scriptTotal=19000ms`, `browse.waitVideoFrame=25974ms`, `browse.renderFrameInitial=28430ms`.
+- Video frame wait hit in `4ms`, so playback still reaches decoded frame display.
+
+Read:
+- Warm improvement is real but modest: roughly `1.1s` off JS apply and `0.5-0.7s` off the largest script in this run.
+- Remaining high-leverage buckets are still `script#36` property/runtime, compile/lazy/JIT, and allocation/GC.
+
+## 2026-06-07 Post-Debug-Gate Rigorous Attribution Refresh
+
+Status: measurement only; no source fix.
+
+Purpose:
+- Re-anchor the latency investigation after the committed debug-format allocation fix.
+- Avoid selecting the next source target from a single perf leaf or a stale counter.
+
+Valid warm baseline:
+- Artifact: `.tmp/current/youtube-rigorous-post-debug-warm2.*`
+- `elapsed=28.52s`, `applyInlineScripts.done=23525ms`, `navigate.done=25645ms`, `browse.waitVideoFrame=25656ms`, `browse.renderFrameInitial=28101ms`.
+- Summary: `setup=1583ms`, `compile=3278ms`, `exec=15945ms`, `lazyCompile=1397ms`, `scriptTotal=19250ms`, `totalApply=23509ms`, `allocTotal=1827227952`.
+- Top scripts:
+  - `script#36`: `total=13380ms`, `compile=1315ms`, `exec=12064ms`, `lazyCompile=1023ms`, `allocExec=309216400`.
+  - `script#25`: `total=2583ms`, `exec=2581ms`, `lazyCompile=326ms`.
+  - `script#23`: `total=1843ms`, `compile=1278ms`, `exec=565ms`.
+- Read: video wait after navigation was `11ms`; the current gate remains JS startup/apply, not media decode.
+
+Direct counter run:
+- Artifact: `.tmp/current/youtube-rigorous-post-debug-counters.*`
+- `script#36`: `get=131217`, `set=83702`, `computedSet=19577`, `flags=48095`, `icSlow=32330`.
+- Dyn-map work: `dynGet calls=310617 probes=331743`, `dynSet calls=130974 probes=312399`, `stringEq=84901`.
+- Shape/flags/write work: `objFlags shapeSteps=134193`, `shapeMisses=21638`, `setExisting calls=88569`, `scanSteps=84331`, `crossDyn probes=36620`.
+- IC cache pressure: `ownData insert=1220 evict=175`, `ownDyn insert=26 evict=0`.
+
+CPU perf sample:
+- Artifact: `.tmp/current/youtube-rigorous-post-debug-perf.*`
+- Perf map: `/tmp/perf-2194666.map`; summary: `.tmp/current/youtube-rigorous-post-debug-perf.mapped-dso.txt`.
+- Comparable timing: `elapsed=31.08s`, `totalApply=24382ms`, `script#36 total=13849ms`, `renderFrameInitial=29382ms`.
+- First-mapped buckets: `native-coreclr=31.32%`, `property-runtime=26.41%`, `managed-app=18.29%`, `compile-managed=10.45%`, `other-js-builtin=8.81%`.
+- Main `dotnet` thread: `property-runtime=39.55%` of main-thread samples.
+- GC threads: Server GC `14.83%`, BGC `3.03%`.
+
+Perf/counter reconciliation:
+- Artifact: `.tmp/current/youtube-rigorous-post-debug-perf-counters.*`
+- Same-run counters still showed `script#36 hasOwn calls=0`, while perf still labeled `B_has_own_property_lookup` at `5.93%` leaf.
+- Source inspection found `ic_populate_own_data` does not call `has_own_property_lookup`; their perf-map ranges are adjacent.
+- Read: do not target `B_has_own_property_lookup` by name. The reliable lead is broader property runtime around IC population/prototype/dyn-map/shape work, plus the known counter blind spot for post-script/microtask/message/lifecycle execution.
+
+Current solid leads:
+- Wall gate: JS apply, `23.5-24.8s` of the `28-29s` first-frame path.
+- Largest single wall bucket: `script#36`, about `13.4-14.2s`.
+- Largest resolved main-thread CPU bucket: property runtime, about `37-40%` of main-thread samples, backed by direct named/dyn-map counters.
+- Secondary real buckets: compile/lazy/JIT (`compile=3.1-3.5s`, `lazyCompile=1.4-1.5s`) and GC/allocation (`~18%` GC-thread samples in the non-counter perf run).
+- Next non-speculative measurement: close the counter blind spot across post-script/microtask/processMessages/lifecycle work, or collect allocation/GC attribution for the remaining `~1.8GB` page allocation.
+
+## 2026-06-07 Current Rigorous Latency Checkpoint
+
+Status: measurement only; no source fix retained from this checkpoint.
+
+Purpose:
+- Reset from speculative experiments to concrete wall-time attribution after the lazy child-ref allocation fix.
+- Recheck current warm latency, direct `script#36` counters, active source-site ownership, and native perf buckets.
+
+Clean warm baseline:
+- Artifact: `.tmp/current/youtube-rigorous-current-warm.*`
+- `elapsed=30.20s`, `applyInlineScripts.done=25219ms`, `navigate.done=27353ms`, `browse.waitVideoFrame=27364ms`, `browse.renderFrameInitial=29781ms`.
+- Summary: `setup=1658ms`, `compile=3988ms`, `exec=16865ms`, `lazyCompile=2275ms`, `scriptTotal=20875ms`, `totalApply=25203ms`.
+- `script#36`: `compile=1296ms`, `exec=12950ms`, `total=14247ms`, `lazyCompile=1824ms`, `allocExec=719375192`.
+- Read: media/decode is not the long pole here; video-frame wait after navigation was about `10ms`. The gate is still JS apply, especially `script#36`.
+
+Direct counter run:
+- Artifact: `.tmp/current/youtube-rigorous-current-builtin.*`
+- `elapsed=31.27s`, `totalApply=25793ms`, `script#36 total=14751ms`, `exec=13487ms`, `lazyCompile=1855ms`.
+- `script#36` ops: `get=131653`, `set=83839`, `computedSet=19578`, `flags=48095`, `icSlow=32466`.
+- `script#36` dyn-map: `dynGet calls=311650`, `dynGet probes=332962`, `dynSet calls=131401`, `dynSet probes=313437`, `stringEq=85167`.
+- `script#36` flags/shape: `flags get=53351`, `protoSetter=10381`, `setFront=33826`, `objGetPropFlags=9144`, `objFlags shapeSteps=134193`.
+- `script#36` named-write duplication: `setExisting calls=88910`, `scanSteps=94426`, `preExisting=51691`, `crossDyn probes=36713`, `hits=4735`.
+- `hasOwn calls=0`; `icPopulate calls=0` remains **not trustworthy**, because the `ic_populate_own_data` counter slots exist but that builtin currently does not increment them.
+
+Active site-cost run:
+- Artifact: `.tmp/current/youtube-rigorous-current-sitecost.*`
+- Diagnostic overhead: `elapsed=33.75s`, `totalApply=28301ms`, `script#36 exec=14665ms`, `lazyCompile=3091ms`.
+- `script#36` totals: `obj_get_by_name=131217`, `obj_set_prop=83702`, `obj_get_prop_flags=48095`, `ic_slow_get=32330`.
+- Top active samples:
+  - `ft=19102` wrapper body: `59 samples`, `20.3%`.
+  - `ft=-1` top-level `Write(This.default_kevlar_base,true)`: `53 samples`, `18.2%`.
+  - `ft=24997 D`: `16 samples`, `5.5%`.
+  - `ft=20380` iterator helper: `16 samples`, `5.5%`.
+  - `ft=1415` Polymer/custom-element wrapper: `15 samples`, `5.2%`.
+- Top active property-cost functions:
+  - `ft=19102`: `propOps=56167`, `dynProbes=140891`, `flagShapeSteps=19144`.
+  - `ft=20380`: `propOps=23459`, `dynProbes=46713`, `flagShapeSteps=13787`.
+  - `ft=24997`: `propOps=22986`, `dynProbes=50501`, `flagShapeSteps=12894`.
+  - `ft=1415`: `propOps=21580`, `dynProbes=43466`, `flagShapeSteps=11227`.
+- Read: ownership is broad but stable: wrapper/bootstrap, iterator helpers, Map/cache helpers, Polymer/custom-element paths, and `Object.defineProperty`/property registration. This argues for a shared runtime/compiler path, not a YouTube-specific shortcut.
+
+Current native perf:
+- Artifact: `.tmp/current/youtube-rigorous-current-perf.*`
+- Warm validity: `elapsed=32.07s`, `totalApply=25640ms`, `script#36 total=14482ms`, `exec=13169ms`, `lazyCompile=1920ms`.
+- DSO-aware buckets from `.tmp/current/youtube-rigorous-current-perf.mapped-dso.txt`:
+  - leaf: `native/other=30.78%`, `native-coreclr=27.84%`, `property-runtime=23.68%`, `managed-app=8.08%`, `other-js-builtin=6.10%`, `js-code=2.02%`, `regex-runtime=1.42%`.
+  - first mapped: `native-coreclr=29.60%`, `property-runtime=25.29%`, `managed-app=24.13%`, `other-js-builtin=9.97%`, `js-code=4.97%`.
+  - main `dotnet` thread: `property-runtime=23.68%` of all samples / `35.34%` of main-thread samples.
+  - GC threads: `.NET Server GC=10.55%`, `.NET BGC=3.50%`.
+- Read: property runtime is still the largest resolved main-thread bucket and is backed by direct counters. GC remains meaningful but smaller than before the allocation fix. Native/CoreCLR/doublemapper remains partly unresolved and needs direct timers or better symbolization before it can drive a source edit.
+
+Discarded instrumentation attempt:
+- Tried to add direct counters inside `ic_populate_own_data` using the existing counter slots.
+- Smoke did not exercise the path; full YouTube run `.tmp/current/youtube-icpopulate-counters.*` segfaulted after stale snapshot rebuild and at script execution start (`exit=139`).
+- The patch was reverted; build passed in `.tmp/current/build-after-icpopulate-revert.*`.
+- Snapshot/iteration loop was restored after the revert:
+  - `.tmp/current/youtube-after-icpopulate-revert-refresh.*` was the expected stale-snapshot rebuild (`setup=89311ms`) and is not latency data.
+  - `.tmp/current/youtube-after-icpopulate-revert-warm.*` returned to the warm range: `elapsed=30.45s`, `totalApply=25115ms`, `script#36 total=14189ms`, `exec=12920ms`, `lazyCompile=1897ms`, `browse.renderFrameInitial=30055ms`.
+- Do not repeat that low-level instrumentation as-is. If the IC-populate/`has_own_property_lookup` perf lead matters, use a safer attribution route first.
+
+Solid current leads:
+- The wall gate is JS apply, not media: `~25-26s` to finish scripts, first video frame available almost immediately after navigation.
+- `script#36` is still the largest script: `~14.2-14.8s`.
+- Within `script#36`, property runtime remains the strongest resolved CPU/counter bucket: `~35%` of main-thread samples plus hundreds of thousands of named/dyn-map operations.
+- Lazy compile is real but smaller: `~1.8-1.9s` in the low-overhead runs.
+- GC is still measurable: about `14%` of perf samples across server/background GC threads in the current perf run.
+
+Next measured path:
+- Do not chase another narrow helper from a perf leaf alone.
+- Pick one of these measurable buckets before editing:
+  - shared property runtime: reduce `script#36 exec`, direct named/dyn-map counters, and perf `property-runtime`;
+  - allocation/GC: collect a post-child-ref EventPipe allocation/GC attribution and reduce a named allocation source;
+  - unresolved native/CoreCLR: add direct timers around the suspected managed/JIT/native transition rather than interpreting `doublemapper` symbols.
+
+## 2026-06-07 Verified Fix: Gate BaselineV4 Function Debug Formatting
+
+Status: retained and committed.
+
+Measured cause:
+- Post-child-ref EventPipe allocation showed the previous child-ref sequence allocation was gone.
+- Remaining `script#36` window allocation was dominated by compiler/lazy-compile machinery: `System.Byte[]`, F# `SetTreeNode<string>` / lists / sets, `Int32[]`, and reflection-heavy types such as `CustomAttributeRecord[]`, `RuntimeMethodInfoStub`, `CompilationMappingAttribute`, and `UnionCaseInfo`.
+- `compileBaselineV4` always installed `recordBaselineV4FuncTableDebugInfo` as `OnFunctionCompiled`, even in normal non-tracing runs. That formatted function debug strings for every compiled/lazy-compiled function, including `%A` formatting of F# union values.
+
+Change:
+- `OnFunctionCompiled` now records formatted function-table debug info only when a relevant tracing/debug env is enabled:
+  - `JS_BASELINE_RUNTIME_EXEC_TRACE_JIT_EXEC=1`
+  - `JS_BASELINE_V4_TRACE_FUNC_MAP=1`
+  - `JS_BASELINE_V4_TRACE_FUNC_BODY=1`
+  - `JS_BASELINE_V4_TRACE_FUNC_BODY_IDS`
+  - `JS_BASELINE_V4_TRACE_FUNC_BODY_DUMP_DIR`
+
+Validation:
+- Build: `.tmp/current/build-gate-b4-ft-debug.*`
+- Smoke: `.tmp/current/gate-b4-ft-debug-smoke.*`, result `52`.
+- Snapshot refresh: `.tmp/current/youtube-gate-b4-ft-debug-refresh.*` was expectedly cold and not used for latency.
+
+Warm before:
+- `.tmp/current/youtube-after-icpopulate-revert-warm.*`
+- `elapsed=30.45s`, `totalApply=25115ms`, `browse.renderFrameInitial=30055ms`.
+- Summary: `compile=3898ms`, `exec=16798ms`, `lazyCompile=2342ms`, `allocCompile=1568242184`, `allocExec=940041112`, `allocTotal=2508283296`.
+- `script#36`: `total=14189ms`, `exec=12920ms`, `lazyCompile=1897ms`, `allocExec=719540904`.
+
+Warm after:
+- `.tmp/current/youtube-gate-b4-ft-debug-warm.*`
+  - `elapsed=28.77s`, `totalApply=23630ms`, `browse.renderFrameInitial=28364ms`.
+  - Summary: `compile=3294ms`, `exec=15756ms`, `lazyCompile=1249ms`, `allocCompile=1327949928`, `allocExec=504056656`, `allocTotal=1832006584`.
+  - `script#36`: `total=13196ms`, `exec=11915ms`, `lazyCompile=868ms`, `allocExec=309291040`.
+- `.tmp/current/youtube-gate-b4-ft-debug-warm2.*`
+  - `elapsed=28.51s`, `totalApply=23530ms`, `browse.renderFrameInitial=28094ms`.
+  - Summary: `compile=3209ms`, `exec=16061ms`, `lazyCompile=1454ms`, `allocCompile=1321446776`, `allocExec=504656200`, `allocTotal=1826102976`.
+  - `script#36`: `total=13478ms`, `exec=12173ms`, `lazyCompile=1053ms`, `allocExec=309248392`.
+
+Read:
+- This is a real generic latency/allocation fix.
+- It reduces first-frame path by roughly `1.7-2.0s` versus the adjacent warm baseline.
+- It cuts `script#36` exec allocation by about `410MB` and page exec allocation by about `435MB`.
+- It also reduces measured lazy-compile wall time by avoiding always-on debug metadata formatting during lazy body compilation.
+
 ## 2026-06-07 Verified Fix: Cold Own Dyn-Map Read Probe
 
 Status: retained and verified; small win, not the main lever.
@@ -82,6 +702,232 @@ Read:
 ## 2026-06-07 Current Latency Attribution
 
 Status: one small source fix retained; remaining lead still needs deeper attribution before another source edit.
+
+### Perf-Leaf Correction: `has_own_property_lookup` Discarded
+
+Status: measurement only; no source fix.
+
+Why:
+- The post-proto-setter perf-map run ranked `B_has_own_property_lookup` as the largest helper leaf, but source search did not show a plausible active call path.
+- Added temporary direct counters before using that symbol as a fix target.
+
+Artifacts:
+- Invalid:
+  - `.tmp/current/youtube-property-attrib.*`: low-level counter used `load64i`, causing JS bridge setup failure.
+  - `.tmp/current/youtube-property-attrib2.*`: low-level IC-populate counter increments segfaulted during cold setup/script start.
+  - `.tmp/current/property-attrib-smoke.*`: tiny property smoke also segfaulted with those low-level increments.
+- Valid:
+  - `.tmp/current/property-attrib-smoke3.*`: tiny property smoke passed after removing low-level IC-populate increments.
+  - `.tmp/current/youtube-property-attrib3.*`: counter attribution only; wall time polluted by snapshot rebuild.
+  - `.tmp/current/youtube-rigorous-warm-after-attrib.*`: clean warmed timing after attribution.
+
+Direct counter result for `script#36`:
+- `hasOwn calls=0`, `hasOwn shapeSteps=0`.
+- `objFlags shapeSteps=134193`, `objFlags shapeMisses=21638`.
+- Other direct counters: `flags=48095`, `icSlow=68051`, `dynGet calls=338904/probes=376456`, `dynSet calls=130979/probes=312726`, `dynMap stringEq=101324`.
+
+Read:
+- The mapped `B_has_own_property_lookup` perf leaf is not a reliable fix lead for the YouTube warm path.
+- `obj_get_prop_flags` does real shape scanning, but the count is moderate relative to the remaining `script#36` wall time.
+- The retained lead remains broad warm JS bootstrap property work: named writes/shape transitions, dyn-map get/set/probes, IC slow paths, plus the separate lazy compile bucket.
+
+Clean warmed timing:
+- `elapsed=30.47s`, `totalApply=25333ms`, `navigate.done=27676ms`, `browse.waitVideoFrame=27688ms`, `browse.renderFrameInitial=30077ms`.
+- `script#36`: `compile=1304ms`, `exec=13192ms`, `total=14496ms`, `lazyCompile=1919ms`.
+- Media is still not the long pole; video wait hit `8ms` after navigation.
+
+Next attribution gate:
+- Split `script#36` property work by source site or by runtime path using direct counters.
+- Prioritize named write/new-property/dyn-set probes and dyn-get/IC slow paths.
+- Do not use the old `B_has_own_property_lookup` leaf as justification for a source edit.
+
+### Site-Cost Attribution For `script#36`
+
+Status: diagnostic instrumentation only; no source fix.
+
+Change:
+- Added temporary sampled site-cost aggregation in the JIT runner.
+- It attributes existing counter deltas to the active function/site:
+  - `propOps = obj_get_by_name + obj_set_prop + obj_get_prop_flags + ic_slow_get`
+  - `dynProbes = dynMapGetProbes + dynMapSetProbes`
+
+Artifact:
+- `.tmp/current/youtube-site-cost-attrib.*`
+- Attribution-only: wall time was polluted by site markers and snapshot rebuild (`elapsed=133.64s`, `setup=97027ms`).
+
+`script#36` totals:
+- `jit-exec completed in 15092ms`.
+- `get=131215`, `set=83702`, `flags=48095`, `icSlow=68050`.
+- `dynGet probes=376428`, `dynSet probes=312703`, `dynMap stringEq=101306`.
+- `hasOwn calls=0`.
+
+Top active functions by sampled property/probe cost:
+- `ft=19105` wrapper: `propOps=65140`, `dynProbes=151149`, `samples=120`.
+- `ft=1417` Polymer/custom-element wrapper: `propOps=37679`, `dynProbes=69383`, `samples=45`.
+- `ft=25000 D` Map cache helper: `propOps=25032`, `dynProbes=46358`, `samples=30`.
+- `ft=20383` iterator wrapper: `propOps=19826`, `dynProbes=34591`, `samples=23`.
+- `ft=22245` `Object.defineProperty`/decorator path: `propOps=14697`, `dynProbes=25189`, `samples=17`.
+- `ft=45153` Polymer property registration: `propOps=13014`, `dynProbes=25380`, `samples=16`.
+
+Top active positions by sampled property/probe cost:
+- `ft=1417 site=11`: `Call(Read(Var(m).call),3)`, `propOps=18550`, `dynProbes=33470`.
+- `ft=20383 site=4`: iterator/sequence branch, `propOps=17861`, `dynProbes=31673`.
+- `ft=22245 site=15`: `Object.defineProperty`, `propOps=11221`, `dynProbes=18991`.
+- `ft=25000 site=12`: construct cache/map object, `propOps=8493`, `dynProbes=14861`.
+- `ft=25000 site=7`: `Map.get`, `propOps=8336`, `dynProbes=15291`.
+- `ft=45152 site=14`: return path, `propOps=8190`, `dynProbes=15248`.
+
+Read:
+- The measured ownership split is broad but concrete: wrapper/bootstrap, Polymer/custom elements, Map cache helper, iterator helper, and defineProperty/property registration.
+- `ft=-1` `Write(This.default_kevlar_base,true)` remains high by active-position samples, but the direct property/probe deltas are mostly inside `ft=19105` and the helper functions. Do not use active-position samples alone as the fix target.
+- Next source fix should target a generic first-execution property path used across these sites: named write/new-property/dyn-map set/get/IC population, not a YouTube-specific or single-helper shortcut.
+
+### Split-Cost Attribution Checkpoint
+
+Status: measurement only; no source fix.
+
+Why:
+- The previous sampled site-cost rows identified owner functions but combined property reads, writes, descriptor/flag checks, IC slow path, and dyn-map probes into broad buckets.
+- Added split buckets to the JIT sampler so each hot row now reports `get`, `set`, `flags`, `ic`, `dynGetProbes`, `dynSetProbes`, and prop-flags shape scan counters.
+
+Fresh warm baseline before the split trace:
+- Artifact: `.tmp/current/youtube-rigorous-warm-current.*`
+- `elapsed=31.48s`, `applyInlineScripts.done=26157ms`, `navigate.done=28570ms`, `browse.waitVideoFrame=28581ms`, `browse.renderFrameInitial=31109ms`.
+- Summary: `setup=1596ms`, `compile=3879ms`, `exec=17833ms`, `lazyCompile=2369ms`, `scriptTotal=21728ms`, `totalApply=26144ms`.
+- `script#36`: `compile=1269ms`, `exec=13687ms`, `total=14957ms`, `lazyCompile=1917ms`.
+- Video wait hit `9ms` after navigation; media/decode remains behind JS apply.
+
+Split attribution artifact:
+- `.tmp/current/youtube-cost-split-attrib.*`
+- Attribution-only: snapshot stale after instrumentation (`setup=96976ms`, `elapsed=130.57s`), so use script-internal counters rather than total wall time.
+
+`script#36` totals:
+- `jit-exec completed in 16268ms`.
+- `get=131243`, `set=83702`, `flags=48095`, `icSlow=68051`.
+- `dynGet probes=376316`, `dynSet probes=312481`.
+- `objFlags shapeSteps=134193`, `objFlags shapeMisses=21638`.
+- `hasOwn calls=0`.
+
+Top active functions by sampled property/probe cost:
+- `ft=19104` wrapper: `propOps=84636` (`get=30102`, `set=27136`, `flags=11014`, `ic=16384`), `dynProbes=193254`, `samples=158` (`24.7%`).
+- `ft=1417` Polymer/custom-element wrapper: `propOps=29667`, `dynProbes=57280`, `samples=42` (`6.6%`).
+- `ft=24999 D` Map cache helper: `propOps=22841`, `dynProbes=42570`, `samples=32` (`5.0%`).
+- `ft=20382` iterator wrapper: `propOps=14118`, `dynProbes=26542`, `samples=20` (`3.1%`).
+- `ft=45182` `Object.defineProperty` path: `propOps=8626`, `dynProbes=17027`, `samples=12`.
+- `ft=19959` helper read/assign path: `propOps=8273`, `dynProbes=13389`, `flagShapeSteps=6328`, `samples=12`.
+
+Read:
+- We now have solid leads, but they are not a single tiny helper. The long pole is still warm JS apply, especially `script#36` first execution.
+- The property bucket is broad and concrete: wrapper/bootstrap, Polymer/custom element registration, Map cache helpers, iterator helpers, and defineProperty/decorator/property registration.
+- The direct bucket is roughly `331k` named/flag/IC ops and `689k` dyn-map probes in `script#36`.
+- `obj_get_prop_flags` shape scanning is measurable but not by itself enough to explain the full wall bucket; `hasOwn` remains discarded.
+- Treat `ft=-1 Write(This.default_kevlar_base,true)` as a wrapper/bootstrap ownership marker unless direct counters say otherwise.
+
+Next gate:
+- Before a source fix, name the direct bucket expected to move: named write/set-front work, dyn-map get/set probes, IC slow hits, or lazy compile.
+- Verify with `script#36`, `totalApply`, and the direct counter bucket. Do not accept a change that only improves an isolated microbench or an ambiguous perf leaf.
+
+### Named-Write Duplicate-Path Validation
+
+Status: measurement only; no source fix.
+
+Hypothesis:
+- The plain-object named-write path in `obj_set_prop` does an own-shape existing check, then may do a cross-tier dyn-map probe, then calls back into the full named-write front path, which can repeat own-shape/dyn-map checks before adding a new shape property.
+
+Artifact:
+- `.tmp/current/youtube-write-dup-attrib.*`
+- Attribution-only: source instrumentation made the snapshot stale (`elapsed=126.31s`, `setup=97003ms`), so use script-internal counters.
+
+`script#36` result:
+- `setExisting calls=135124`, `scanSteps=109186`.
+- `preExisting=51556`.
+- `crossDyn probes=36620`, `crossDyn hits=4731`.
+- Stable surrounding counters: `get=131217`, `set=83702`, `flags=48095`, `icSlow=68050`, `dynGet probes=376305`, `dynSet probes=312474`.
+
+Read:
+- The duplicate path is real and generic.
+- It is likely a medium lever, not the whole latency answer. The duplicated work is meaningful but smaller than the full `script#36` property bucket.
+- A possible fix is an "after own-miss" named-write path that preserves `__proto__`, proxy, inherited setter, and shape-add semantics while skipping duplicate own-shape/dyn-map checks.
+- Acceptance gate: move `script#36 exec`, `totalApply`, `setExisting calls/scanSteps`, `crossDyn probes`, and ideally `dynGet probes` or `flags setFront`.
+
+### Post-IC Rigor Checkpoint
+
+Artifacts:
+- `.tmp/current/youtube-rigorous-post-ic-clean.*`
+- `.tmp/current/youtube-rigorous-post-ic-builtin.*`
+- `.tmp/current/youtube-after-ic-probe-perf.*`
+- `.tmp/current/youtube-after-ic-probe-perf.mapped.txt`
+- `.tmp/current/youtube-after-ic-probe-perf.helper-callers.txt`
+- `.tmp/current/youtube-rigorous-fresh.*`
+
+Dirty-state caveat:
+- Current runs are against the current runnable worktree, not a pristine checkout: `13` tracked source files remain dirty from earlier instrumentation/experiments.
+
+Fresh low-overhead timing:
+- `applyInlineScripts.done=25746ms`, `navigate.done=28153ms`, `browse.waitVideoFrame=28171ms`, `browse.renderFrameInitial=30570ms`.
+- Page summary: `setup=1410ms`, `compile=4039ms`, `exec=17521ms`, `lazyCompile=2385ms`, `totalApply=25732ms`.
+- `script#36` Kevlar remains the main bucket: `compile=1298ms`, `exec=13285ms`, `total=14584ms`, `lazyCompile=1884ms`.
+- `script#25`: `exec=2845ms`, `lazyCompile=441ms`, `readyAsync=637ms`.
+- `script#23` player: `compile=1981ms`, `exec=628ms`, `total=2609ms`.
+- Video-frame wait is still not the long pole: it hit in `11ms` after navigation.
+
+Fresh counter-enabled timing:
+- `applyInlineScripts.done=26709ms`, `navigate.done=29771ms`, `browse.waitVideoFrame=29781ms`, `browse.renderFrameInitial=32156ms`.
+- `script#36`: `compile=1252ms`, `exec=13768ms`, `total=15021ms`, `lazyCompile=1904ms`.
+- `script#36` counters after the retained own-dyn IC probe:
+  - `get=131216`, `set=83714`, `computedSet=19577`, `flags=48095`, `icSlow=68086`.
+  - `dynGet calls=419797`, `probes=487062`, `dynSet calls=130990`, `probes=312572`.
+  - `dynMap stringEq=131039`, name-hash calls `303409`, string-hash calls `53608`.
+- The read-IC probe reduced `icSlow`, but broad dyn-map lookup/insert/probe work remains.
+
+Post-fix perf-map read:
+- Perf timing: `totalApply=26644ms`, `script#36 exec=13842ms`, `browse.renderFrameInitial=32056ms`.
+- Leaf categories: `js-builtin=48.12%`, `managed-runtime=23.11%`, `native=16.96%`, `managed-js=6.40%`, `managed-app=2.95%`, `js-code=2.46%`.
+- Top helper leaves remain property-heavy:
+  - `B_has_own_property_lookup=9.02%`
+  - `B_objDynMapGet=3.59%`
+  - `B_objDictInsert=2.96%`
+  - `B_obj_get_by_name=2.21%`
+  - `B_objSetNamedObjectPropProtoSetter=2.16%`
+  - `B_objGetShapeChain=2.13%`
+  - `B_regexVmRun=1.99%`
+  - `B_objDynMapEntryAt=1.59%`
+
+Current read:
+- The solid lead is first-run JS framework bootstrap through generic object/property machinery, not video decode and not a narrow helper.
+- Any next source edit should target one named generic runtime path and must move `script#36 exec`, `totalApply`, and at least one direct counter group: dyn-map probes/string equality, `icSlow`, or property-helper perf share.
+- If more attribution is needed first, add per-source-site counters for dyn-map get/set/probes/string equality and `hasOwnProperty`; perf unwinding alone is too noisy to identify every helper call site.
+
+### Fresh Low-Overhead Recheck
+
+Status: measurement only; no source edits.
+
+Artifact:
+- `.tmp/current/youtube-rigorous-fresh.*`
+
+End-to-end:
+- `elapsed=30.76s`, `applyInlineScripts.done=25812ms`, `navigate.done=28035ms`, `browse.waitVideoFrame=28046ms`, `browse.renderFrameInitial=30378ms`.
+- Video wait hit in `7ms` after navigation, so media decode/frame availability is not the current long pole.
+- Render after navigation costs about `2332ms`: `updateContent.layout=1928ms`, `renderSingleOnly=217ms`, `writePngOnly=65ms`.
+
+Script budget:
+- Summary: `setup=1612ms`, `compile=4093ms`, `exec=17297ms`, `lazyCompile=2378ms`, `scriptTotal=21411ms`, `totalApply=25798ms`.
+- `script#36` Kevlar: `compile=1310ms`, `exec=13236ms`, `total=14547ms`, `lazyCompile=1910ms`.
+- `script#25`: `exec=2744ms`, `lazyCompile=407ms`, plus `readyAsync=636ms`.
+- `script#23`: `compile=1972ms`, `exec=646ms`, `total=2618ms`.
+
+Current rigorous answer:
+- The solid lead is JS apply, especially first-run `script#36` framework/bootstrap execution.
+- Two measured levers remain:
+  - wrapper/lazy compile/register cost around `ft=19105`, with one lazy body previously measured at `1742ms` and `25254` child stubs;
+  - shared generic property machinery, visible in helper leaves and counters (`hasOwnProperty`, dyn-map lookup/insert/probes/string equality, named get/set, prop flags, prototype/accessor checks).
+- Do not drive the next source edit from the old `ytcfg` attribution, raw `String`/`Number` counts, regex repeat counts, shape explosion, or video/decode path unless a fresh measurement links one of those to `script#36` wall time.
+
+Lazy-wrapper code-read note:
+- `baselineV4LazyCompile` compiles the pending function body, collects child lazy stubs, installs them, and removes the pending function.
+- The dominant detail artifact split `ft=19105` as `compile=1596ms`, `shapeSync=20ms`, `installStubs=13ms`, so the seconds-scale cost is body compile/emitter work, not the stub-install write.
+- The child refs are lexical children of the generated wrapper body, not an obvious transitive-recursion bug.
+- Previous discarded checks already covered the simple wrong fixes: disabling deferral, eager `.call`/`.apply` IIFE compilation, and larger code buffers. A real fix here is likely a generic script/lazy-body code cache or a cheaper wrapper representation/emitter.
 
 ### Fresh Summary-Site Check
 
@@ -3156,3 +4002,366 @@ Read:
   - about `11s+` of actual script#36 runtime after subtracting lazy compile, spread across wrapper setup, Map/iterator sites, Polymer/custom-element setup, and property helpers.
 - Do not choose the next source change from raw helper counts alone.
 - A next retained fix should either reduce the wrapper lazy child-function/stub work generically or target a property/call mechanism shared across the sampled runtime sites and then remeasure against the clean lazy-trace baseline.
+
+## 2026-06-07 Prototype Setter Dyn-Map Guard
+
+Status: source fix committed as `30b8ea5 Skip prototype dyn-map setter probes without flags`.
+
+Why this was investigated:
+- User concern: the latency work was becoming speculative.
+- Fresh attribution was added for the four direct callers of `objDynMapGetFlags` before changing behavior.
+
+Attribution before fix:
+- Artifact: `.tmp/current/youtube-flags-attrib2.*`
+- `script#36 dynMapDetails`:
+  - `flags get=265276`
+  - `byCaller protoSetter=175954`
+  - `setFront=80178`
+  - `objGetPropFlags=9144`
+  - `descriptorRaw=0`
+- Read: the large flag count was mostly named-property writes repeatedly walking prototypes to prove there was no inherited setter.
+
+Fix:
+- In `objSetNamedObjectPropProtoSetter`, check the prototype dyn-map header first.
+- If the prototype map has no descriptor/flags side table, skip `objDynMapGetFlags`.
+- This is generic and matches current semantics: this caller only acts on accessor setters, and this runtime represents dyn-map accessors through descriptor flags.
+
+Verification:
+- `dotnet build app/App.fsproj` succeeded.
+- Focused smoke `.tmp/current/proto-dyn-setter-guard-smoke.js` returned `true:true`, covering:
+  - data property on prototype dyn map still creates an own property on assignment;
+  - dynamic-map inherited setter still fires.
+
+Measured effect:
+- Counter run after fix: `.tmp/current/youtube-protosetter-guard-builtin.*`
+- `script#36`:
+  - `flags get=99705` vs `265276` before
+  - `protoSetter=10381` vs `175954` before
+  - `dynGet calls=338898` vs `419735` before
+  - `dynGet probes=376315` vs `486990` before
+- Low-overhead run after snapshot warmup: `.tmp/current/youtube-protosetter-guard-fresh.*`
+  - `elapsed=31.16s`
+  - `totalApply=25451ms`
+  - `applyInlineScripts.done=25464ms`
+  - `navigate.done=28356ms`
+  - `browse.waitVideoFrame=28366ms`
+  - `browse.renderFrameInitial=30777ms`
+  - `script#36 total=14509ms`
+
+Read:
+- This removed a lot of unnecessary generic property work, but it is not the big latency lever.
+- Compared with `.tmp/current/youtube-rigorous-fresh.*`, `totalApply` only moved `25798ms -> 25451ms`, and `script#36 total` only moved `14547ms -> 14509ms`.
+- Next step should be a fresh perf sample after `30b8ea5`; do not keep chasing dynamic-map flag micro-fixes unless the new profile still puts them near the top.
+
+## 2026-06-07 Top-Down Attribution Refresh
+
+Status: measurement only; no source changes in this pass.
+
+Caveat:
+- Current runnable worktree includes committed `14c2b8a` (the generic after-own-miss named-write helper) and older diagnostic dirty files. These numbers are current-worktree numbers, not a pristine `30b8ea5` checkout.
+
+Artifacts:
+- `.tmp/current/youtube-topdown-current1.*`
+- `.tmp/current/youtube-topdown-current-builtin.*`
+- `.tmp/current/youtube-topdown-current-perf-user.*`
+- `.tmp/current/youtube-topdown-current-perf-user.mapped-dso.txt`
+
+Fresh low-overhead timing:
+- `elapsed=30.33s`
+- `applyInlineScripts.done=25341ms`
+- `navigate.done=27563ms`
+- `browse.waitVideoFrame=27574ms`
+- `browse.renderFrameInitial=29947ms`
+
+Counter-enabled timing:
+- `elapsed=31.83s`
+- `totalApply=26526ms`
+- Page summary: `setup=1922ms`, `compile=3806ms`, `exec=17948ms`, `lazyCompile=2417ms`, `scriptTotal=21778ms`.
+- Top scripts:
+  - `script#36`: `total=14978ms`, `exec=13657ms`, `compile=1321ms`, `lazyCompile=1952ms`.
+  - `script#25`: `total=2814ms`, `exec=2813ms`, `lazyCompile=398ms`.
+  - `script#23`: `total=2395ms`, `compile=1782ms`, `exec=613ms`.
+- Top three scripts are `20187ms` of `21778ms` script total.
+
+Current `script#36` counters:
+- `get=131217`, `set=83702`, `computedSet=19577`, `flags=48095`, `icSlow=68050`.
+- `dynGet probes=325456`, `dynSet probes=312414`, `dynMap stringEq=82223`.
+- `hasOwn calls=0`.
+- `objFlags shapeSteps=134193`.
+- `setExisting calls=88569`, `scanSteps=84331`, `crossDyn probes=36620`.
+
+User-space perf, DSO-aware first-mapped view:
+- `js-builtin=38.32%`
+- `native-coreclr=30.55%`
+- `managed-runtime=9.63%`
+- `managed-compile=9.60%`
+- `native/other=6.10%`
+- Buckets:
+  - `property-runtime=26.41%`
+  - `compile-managed=9.60%`
+  - `other-js-builtin=8.83%`
+  - `array-buffer-runtime=1.80%`
+  - `regex-runtime=1.28%`
+
+Read:
+- JS apply is the wall-time gate: about `25-26.5s` before navigation can finish.
+- `script#36` remains the largest single wall bucket at `14-15s`.
+- Media/decode is not the current gate; video-frame wait is only about `9-12ms` after navigation.
+- Property runtime is real but broad. It should be treated as a bucket, not as a single helper selected from a perf leaf.
+- The large `native-coreclr` perf bucket is a symbolization/runtime/JIT bucket, not currently an actionable helper name. It needs better CoreCLR symbols or direct wall timers around BaselineV4/lazy/JIT transitions.
+- Keep `B_has_own_property_lookup` discarded as a source-fix target unless direct counters change; direct counters still show `hasOwn calls=0`.
+
+Next gate:
+- Before another source edit, name the measured bucket expected to move and verify it after:
+  - compile/lazy/JIT wall: `script#36` lazy wrapper compile, BaselineV4 lowering/analysis, or CoreCLR/JIT/native transition time; or
+  - property runtime wall: `script#36 exec` plus direct counters such as `icSlow`, dyn-map probes/stringEq, named get/set/flags, or shape/flag scans.
+
+## 2026-06-07 Snapshot Relocation Integrity Fix
+
+Status: source fix staged for commit.
+
+Why this was investigated:
+- After `14c2b8a`, the current warm snapshot path crashed before any YouTube script executed.
+- Crash artifact: `.tmp/current/youtube-post-14c2b8a-warm.*`
+  - `exit=139`, `elapsed=4.16s`.
+  - Last timing was `applyInlineScripts.newWorld=1402ms`.
+- GDB/label-trace artifacts: `.tmp/current/youtube-snapshot-crash-gdb*.{stdout,stderr}` and `.tmp/current/youtube-snapshot-crash-label.*`.
+  - Last entered JIT label before SIGSEGV was `quotelang-dom-install`.
+  - `quotelang-timer-install` and `quotelang-promise-install` returned normally.
+
+Cause:
+- Snapshot relocation discovery scanned every 8-byte window of generated code and patched any value that looked like an address inside a saved JIT segment.
+- The rebuilt snapshot is about `368M`, and `quotelang-dom-install` is a very large generated thunk, so false-positive relocation can corrupt instruction bytes.
+- This is an iteration-loop correctness bug, not a YouTube JS latency bucket.
+
+Fix:
+- `js/Runtime/Snapshot.fs` now only relocates x64 `mov r64, imm64` immediates (`REX.W B8-BF`), which is the form this code generator uses for embedded absolute JIT addresses.
+- Snapshot version bumped `11 -> 12` so the bad cache is ignored.
+
+Verification:
+- Build: `.tmp/current/build-snapshot-movabs-reloc.*`
+  - `dotnet build app/App.fsproj --no-restore` passed, warnings only.
+- Rebuild run: `.tmp/current/youtube-snapshot-movabs-rebuild.*`
+  - Expected polluted setup because version `11` was rejected and the large DOM thunk was recompiled.
+  - `exit=0`, `elapsed=120.30s`.
+  - Wrote version-12 QuoteLang runtime extension.
+- Warm verification: `.tmp/current/youtube-snapshot-movabs-warm.*`
+  - `exit=0`, `elapsed=31.65s`.
+  - Snapshot restored 13 thunks and `installModernDomCore=1786ms`.
+  - `applyInlineScripts.done=25877ms`, `navigate.done=28791ms`, `browse.waitVideoFrame=28801ms`, `browse.renderFrameInitial=31202ms`.
+  - `script#36 total=14469ms`, `exec=13155ms`, `lazyCompile=1981ms`.
+
+Read:
+- This restores the fast warm/live iteration loop. It does not materially reduce current YouTube first-frame latency; the measured gate remains JS apply, especially `script#36`.
+- Next latency work should return to top-down attribution inside `script#36` execution/lazy compile or a directly measured shared property/call bucket.
+
+## 2026-06-07 Rigorous Warm YouTube Latency Baseline
+
+Purpose: reset from speculative optimization to top-down attribution. No source changes were made.
+
+Artifacts:
+- `.tmp/current/build-rigor-current.*`
+- `.tmp/current/youtube-rigor-sourcecheck.*`
+- `.tmp/current/youtube-rigor-warm-baseline.*`
+- `.tmp/current/youtube-rigor-warm-perf.*`
+- `.tmp/current/youtube-rigor-warm-perf.mapped-dso.txt`
+- `.tmp/current/youtube-rigor-warm-perf.by-comm.txt`
+- `.tmp/current/youtube-rigor-warm-perf.by-comm-bucket.txt`
+- `.tmp/current/youtube-rigor-warm-counters.*`
+
+Snapshot/setup:
+- The first source-check run was not valid latency data because it rebuilt the stale snapshot: `Snapshot stale: source files changed since save (sha256 mismatch)`.
+- That run took `elapsed=119.11s`, with `applyInlineScripts.installModernDomCore=90776ms`.
+
+Clean warm baseline:
+- `elapsed=31.25s`, `user=42.62s`, `sys=2.58s`, `maxrss=2323956`.
+- Snapshot loaded cleanly and restored `13` QuoteLang thunks.
+- `applyInlineScripts.newWorld=1323ms`, `installModernDomCore=1448ms`.
+- `applyInlineScripts.done=25569ms`, `browse.waitVideoFrame=28411ms`, `browse.renderFrameInitial=30784ms`.
+- Top scripts:
+  - `script#36`: `total=14423ms`, `compile=1397ms`, `exec=13026ms`, `lazyCompile=1926ms`.
+  - `script#25`: `total=2824ms`, `exec=2824ms`, `lazyCompile=513ms`.
+  - `script#23`: `total=2453ms`, `compile=1866ms`, `exec=586ms`.
+
+Perf sample:
+- Comparable wall timing: `elapsed=31.80s`, `applyInlineScripts.done=26024ms`, `script#36 total=14566ms`.
+- Captured `6022` samples.
+- First mapped buckets:
+  - `native-coreclr=30.89%`
+  - `property-runtime=25.94%`
+  - `native/other=22.16%` (partly unresolved JIT/native code; do not over-interpret)
+  - `compile-managed=10.64%`
+- Thread split:
+  - `dotnet=65.93%`
+  - `.NET Server GC=14.36%`
+  - `.NET TP Worker=12.37%`
+  - `.NET Tiered Com=4.44%`
+  - `.NET BGC=2.47%`
+- Cross-tab:
+  - Main `dotnet` thread: `property-runtime=25.94%` of all sampled cycles and `39.34%` of main-thread cycles.
+  - GC threads: `.NET Server GC + .NET BGC = 16.83%` of all sampled cycles.
+  - TP worker: `compile-managed=6.11%` of all sampled cycles and `49.41%` of worker cycles.
+
+Counter-enabled warm run:
+- `elapsed=31.17s`, `applyInlineScripts.done=25897ms`, `renderFrameInitial=30680ms`.
+- Page summary: `setup=1600ms`, `compile=3895ms`, `exec=17672ms`, `lazyCompile=2371ms`, `scriptTotal=21598ms`, `totalApply=25891ms`.
+- `script#36`: `total=14862ms`, `exec=13586ms`, `lazyCompile=1923ms`.
+- `script#36` direct counters:
+  - ops: `get=131217`, `set=83702`, `computedSet=19577`, `flags=48095`, `icSlow=68050`.
+  - dyn-map: `dynGet calls=307009 probes=325492`, `dynSet calls=130974 probes=312456`, `dynSet created=44603`.
+  - details: `hash name=190796`, `hash string=53433`, `stringEq=82257`.
+  - shapes/flags: `objFlags shapeSteps=134193`, `shapeMisses=21638`, `shapeOrigins named=4163 namedOverflow=5 propFlags=1791 defineFlags=3427`.
+  - `hasOwn calls=0`, so raw `B_has_own_property_lookup` remains an unwind/symbolization artifact, not a literal next target.
+
+Solid leads:
+- JS apply is the wall gate: about `25.6-26.0s` of the `31s` first-frame path.
+- `script#36` is the largest single wall gate: about `14.4-14.9s`.
+- Main-thread property runtime is the strongest resolved CPU lead and is backed by direct counters.
+- GC is also real: server/background GC threads consumed `16.83%` sampled cycles. We do not yet have pause/allocation attribution because `dotnet-trace` and `dotnet-counters` are not installed.
+- Compile/lazy work remains seconds-scale: page `compile=3.9s`, `lazyCompile=2.37s`, and perf shows compile-managed work on TP workers.
+
+Next non-speculative source work should target one measured bucket and define its expected movement before editing:
+- property runtime: reduce main-thread `script#36` `icSlow`, dyn-map probes/string equality, or shape/flag steps; or
+- allocation/GC: add lightweight in-process GC/allocation counters or inspect obvious allocation-heavy property/compile paths; or
+- compile/lazy: split parser/lowering/lazy compile time enough to name a fix.
+
+## 2026-06-07 Property Site-Cost Trace
+
+Purpose: narrow the measured property-runtime lead without guessing at a helper. No source changes were made.
+
+Artifact:
+- `.tmp/current/youtube-rigor-sitecost.*`
+
+Diagnostic env:
+- `JS_BASELINE_RUNTIME_EXEC_TRACE_JIT_EXEC=1`
+- `JS_BASELINE_RUNTIME_EXEC_TRACE_JIT_SUMMARY_ONLY=1`
+- `JS_BASELINE_RUNTIME_EXEC_TRACE_JIT_INTERVAL_MS=50`
+- `JS_BASELINE_V4_TRACE_SITE_MARKERS=1`
+
+Caveats:
+- This run perturbs timing.
+- It fetched a `kevlar_base_cow_tracing` script variant, so use it for attribution shape, not exact latency comparison.
+
+Timing:
+- `elapsed=34.47s`.
+- `applyInlineScripts.done=29243ms`, `renderFrameInitial=34003ms`.
+- `script#36 len=9823602 total=16176ms`, `exec=14821ms`, `lazyCompile=3101ms`.
+
+`script#36` top active samples:
+- `ft=19124 <anonymous@ft19124> body=222`: `64` samples / `21.8%`.
+- `ft=-1` top-level wrapper/default export: `54` samples / `18.4%`.
+- `ft=20417`: `19` samples / `6.5%`.
+- `ft=25075 D`: `19` samples / `6.5%`.
+
+`script#36` top active property-cost functions:
+- `ft=19124`: `propOps=76144`, `get=27148`, `set=23565`, `flags=10178`, `ic=15253`, `dynProbes=150206`, `samples=64`.
+- `ft=20417`: `propOps=31955`, `dynProbes=56770`, `samples=19`.
+- `ft=25075`: `propOps=31275`, `dynProbes=59320`, `samples=19`.
+- `ft=45251`: `propOps=14660`, `dynProbes=24614`, `samples=9`.
+- `ft=44834`: `propOps=12956`, `dynProbes=30809`, `samples=9`.
+
+`script#36` top active property-cost sites:
+- `ft=20417 site=4`: `If Sequence(2)`, `propOps=23244`, `dynProbes=42275`, `samples=14`.
+- `ft=45281 site=2`: `Object.defineProperty(...)`, `propOps=11993`, `dynProbes=21213`, `samples=7`.
+- `ft=25075 site=12`: `Assign(l, new h())`, `propOps=9665`, `dynProbes=20231`, `samples=6`.
+- `ft=20417 site=3`: iterator `.next()`, `propOps=8711`, `dynProbes=14495`, `samples=5`.
+- `ft=25075 site=13`: `B.set(...)`, `propOps=7891`, `dynProbes=15011`, `samples=5`.
+- `ft=22292 site=15`: includes `Object.defineProperty(...)`, `propOps=7078`, `dynProbes=12372`, `samples=4`.
+
+Read:
+- The property cost is not one narrow named helper. It is spread through a small set of generic abstraction sites: iterator loops, `Map`/collection operations, constructor/helper calls, and `Object.defineProperty`.
+- The current named-read/write ICs already have own-shape and own-dyn-map paths, but each site has only four entries. The trace is consistent with polymorphic churn, but we have not yet counted IC overflow/eviction, so changing capacity would still be speculative.
+- Next rigorous step for the property lead: add or enable a direct IC-entry overflow/eviction counter, then only change IC capacity/policy if that counter is high and moves after the change.
+
+## 2026-06-07 Method Named-Read Own Dyn-Map Probe
+
+Artifacts:
+- `.tmp/current/build-method-own-dyn-probe-debug.*`
+- `.tmp/current/method-own-dyn-probe-smoke.*`
+- `.tmp/current/youtube-method-own-dyn-probe-warm.*`
+- `.tmp/current/youtube-method-own-dyn-probe-warm2.*`
+
+Measured cause:
+- IC saturation was not the main issue: previous `script#36` had only `ownData evict=175` and `ownDyn evict=0`.
+- Plain named reads had the cold `ic_try_get_own_dynmap` probe; method named reads did not, so `o.m()` on dynamic-map methods went through full `ic_slow_get` on cold misses.
+
+Fix:
+- `compileMethodNamedReadICWord` now tries the own dynamic-map probe before full `ic_slow_get`, preserving the method-call stack shape.
+
+Validation:
+- Debug app build passed.
+- Focused dynamically written method smoke returned `840`, with `icOwnDyn=0` and `ownDyn insert=0`.
+- First YouTube run was a snapshot-extension refresh and not valid latency data: `installModernDomCore=55419ms`.
+- Clean warm run:
+  - `elapsed=31.25s`
+  - `applyInlineScripts.done=25712ms`
+  - `browse.waitVideoFrame=28384ms`
+  - `browse.renderFrameInitial=30856ms`
+  - `script#36 total=14769ms`, `exec=13450ms`, `lazyCompile=1850ms`
+  - `script#36 icSlow 68050 -> 32330`
+  - `script#36 ic ownDyn 35776 -> 56`
+  - `script#36 ownDyn insert 35746 -> 26`
+
+Read:
+- Counter movement is strong, but wall-clock movement is only noise/modest. First-frame remains around `31s`.
+- Run a fresh post-fix perf sample before more property work; the old `property-runtime=25.94%` bucket may have changed shape after this fix.
+
+## 2026-06-07 Post-Fix Perf Sample
+
+Artifact:
+- `.tmp/current/youtube-method-own-dyn-probe-perf.*`
+- `.tmp/current/youtube-method-own-dyn-probe-perf.mapped-dso.txt`
+
+Timing:
+- `applyInlineScripts.done=26081ms`
+- `browse.waitVideoFrame=28519ms`
+- `browse.renderFrameInitial=31097ms`
+- `script#36 total=14750ms`, `exec=13404ms`, `lazyCompile=1949ms`
+
+Perf buckets:
+- `6147` samples.
+- Leaf buckets:
+  - `native/other=31.14%`
+  - `native-coreclr=28.76%`
+  - `property-runtime=23.29%`
+  - `managed-app=7.66%`
+  - `other-js-builtin=6.07%`
+- Main `dotnet` thread:
+  - `property-runtime=23.29%` of all samples / `36.09%` of main-thread samples.
+  - Previous rigorous perf: `25.94%` of all samples / `39.34%` of main-thread samples.
+- GC threads:
+  - `.NET Server GC=11.58%`
+  - `.NET BGC=3.77%`
+  - combined `15.35%`, close to previous `16.83%`.
+
+Read:
+- The method own-dyn probe fix reduced direct IC slow counters but did not materially reduce first-frame latency.
+- Next work should not be another own-dyn IC policy tweak. Stronger measured leads are allocation/GC attribution, unresolved native/managed execution attribution, and compile/lazy wall time.
+
+## 2026-06-07 `js_in` Attribution Check
+
+Purpose: test a concrete ambiguity in the property-runtime lead. `ytcfg.get` uses `k in ytcfg.d()`, and current `js_in` routes through `obj_get_by_name`, so `in` could have been hiding inside the broad property-get bucket.
+
+Change:
+- Added env-gated builtin counters for `js_in` calls, target kind, found/missing outcome, and key kind.
+- This is diagnostics only; it does not change lookup behavior.
+
+Validation:
+- Build passed: `.tmp/current/build-jsin-counters2.*`.
+- Smoke `.tmp/current/jsin-counter-smoke.js` returned `true:true:false:true`.
+- Smoke counters: `calls=4 object=4 found=3 missing=1 key smi=1 string=3`.
+
+Artifacts:
+- Invalid first pass: `.tmp/current/youtube-jsin-counters-current.*`.
+  - Not a latency baseline because it compiled/wrote the QuoteLang DOM runtime extension: `installModernDomCore=55526ms`.
+- Valid warm pass: `.tmp/current/youtube-jsin-counters-warm.*`.
+  - `elapsed=28.00s`, `applyInlineScripts.done=21978ms`, `navigate.done=25013ms`, `browse.waitVideoFrame=25027ms`, `browse.renderFrameInitial=27487ms`.
+  - Page summary: `setup=1622ms`, `compile=3012ms`, `exec=14638ms`, `lazyCompile=1373ms`, `allocTotal=1550889168`, `totalApply=21970ms`.
+  - `script#36 total=12027ms`, `exec=10870ms`, `lazyCompile=978ms`, `allocTotal=651314136`.
+  - `script#36 jsIn: calls=3222 object=3222 found=2132 missing=1090 key string=3222`.
+  - Same script comparison: `dynGet calls=316607 probes=343601`, `dynSet calls=135156 probes=319566`, `flags get=54772`, `objFlags shapeSteps=134193`, `setExisting scanSteps=217461`.
+
+Read:
+- `js_in` is not a big hidden cause of the hot property-runtime bucket. It is only about `3.2k` calls in `script#36`, while dynamic-map and shape/flag paths are one to two orders of magnitude larger.
+- Do not prioritize an `in` fast path next. It may be a cleanup later, but current data does not support it as a latency lever.
+- The measured hot path is still broad generic property/runtime plus allocation/GC/compile-lazy work, not a `ytcfg` special case.
