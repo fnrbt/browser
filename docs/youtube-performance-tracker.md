@@ -1,7 +1,7 @@
 # YouTube Performance Tracker
 
 Started: 2026-06-05
-Last updated: 2026-06-06
+Last updated: 2026-06-07
 
 Objective:
 - Reduce real YouTube watch-page latency from snapshot load to first decoded visible video frame.
@@ -34,6 +34,278 @@ Correctness proof needed:
   - `JS_TRACE_MEDIA=1`
   - `JS_BROWSER_TRACE_YT_APP_CREATE=1`
 
+## 2026-06-07 Current Latency Attribution
+
+Status: measurement pass only; no source fix from this pass yet.
+
+Artifact:
+- `.tmp/current/youtube-attribution-minperf.*`
+- Run under `perf record -F 99 -g --call-graph fp` with `BROWSER_TRACE_BROWSE_TIMING=1`, `JS_PERFMAP=1`, `.NET perf maps`, and `JS_BASELINE_EXEC_TIMEOUT_MS=180000`.
+- Process time: `elapsed=35.08s`, `user=45.01s`, `sys=3.41s`, `maxrss=2299592`.
+- Perf captured `5792` samples; JS map `/tmp/perf-1576316.map` had `9139` symbols.
+
+End-to-end timing:
+- Fetch/decode before content: `loadUrlIntoState.fetchBytes=1652ms`.
+- Parse-ahead scheduling: `loadContent.preparseScripts=291ms`.
+- JS world setup: `applyInlineScripts.newWorld=1527ms`, `installModernDomCore=1612ms`.
+- `script#23` player: `compile=3347ms`, `exec=663ms`, `total=4010ms`, `lazyCompile=39ms`.
+- `script#25`: `compile=2ms`, `exec=2900ms`, `total=2902ms`, `lazyCompile=438ms`.
+- `script#36` Kevlar: `compile=1267ms`, `exec=13760ms`, `total=15028ms`, `lazyCompile=2045ms`.
+- Summary: `setup=1633ms`, `compile=5445ms`, `exec=18018ms`, `lazyCompile=2551ms`, `totalApply=28019ms`.
+- Navigation/media/render: `navigate.done=31102ms`, `browse.waitVideoFrame=31112ms`, `browse.renderFrameInitial=33584ms`.
+- Initial render after navigation also costs about `2465ms`.
+
+Compile attribution:
+- The previous preparse fix is still doing parser work ahead of time; the current large-script compile cost is BaselineV4 generation, not a parser cache miss.
+- `script#23` compile: `lower=2370ms`, `emit=951ms`, `nodes=750232`, `deferBodies=true`.
+- `script#36` compile: `lower=853ms`, `emit=340ms`, `nodes=3652785`, `deferBodies=true`.
+- This makes BaselineV4 deferred-body lowering/analysis/emission a measured multi-second first-load target.
+
+Perf read:
+- Leaf categories: `js-builtin=31.27% cycles`, `unmapped=28.28%`, `managed-js=10.46%`, `managed-runtime=9.48%`, `kernel=6.10%`, `js-code=1.76%`.
+- Compile path is visible inclusively: `compilePageScriptCore` about `11.96% cycles`, `compileBaselineV4` about `11.32%`, `compileFunctionBodyIntoSlot` about `8.26%`, `emitExpr/emitStmt` about `7.35%`.
+- Top concrete helper leaf is `B_has_own_property_lookup=6.17% cycles`; property helpers collectively matter, but prior narrow helper experiments did not move page timing.
+
+Current ranked leads:
+- First: make deferred BaselineV4 actually avoid initial work over deferred bodies. The check is whether we can reduce the `script#23`/`script#36` initial `lower+emit` numbers without breaking lazy execution.
+- Second: improve attribution inside `script#36 exec` before another helper fast path. The bucket is still `13-15s`, but previous narrow experiments were not high leverage.
+- Third: render/layout after decoded frame is a later target. It is real at about `2.5s`, but JS apply is still the dominant first-frame gate.
+
+## 2026-06-07 Guarded Global Constructor Calls
+
+Status: investigated and reverted; no source fix retained.
+
+Hypothesis:
+- Warm call-site counts showed hot `script#36` plain one-arg calls to `Var(String)` (`24127`) and `Var(Number)` (`11699`).
+- A guarded BaselineV4 fast word might avoid the no-this generic `fn_apply`/args-array path for unchanged global constructors.
+
+Experiment:
+- Temporarily added runtime-context slots for the bootstrapped `String` and `Number` constructor objects.
+- Lowered only global `EVar "String"` / `EVar "Number"` one-arg plain calls, after `bindingRef` proved the name was global.
+- Guard hit called `js_string_constructor` / `js_number_constructor_bootstrap` directly; guard failure used the existing generic fallback.
+
+Validation while present:
+- `dotnet build app/App.fsproj --no-restore` passed.
+- `.tmp/current/global-ctor-fastpath-smoke.js` returned `true|true|true|true|true|true|true`, covering fast cases, zero-arg generic behavior, replaced globals, and local shadows.
+
+YouTube evidence:
+- First artifact `.tmp/current/youtube-global-ctor-fastpath.*` was polluted by QuoteLang runtime-extension rebuild:
+  - `elapsed=94.93s`
+  - `installModernDomCore=63714ms`
+  - `totalApply=89776ms`
+  - not comparable for first-frame latency.
+- Comparable warm artifact `.tmp/current/youtube-global-ctor-fastpath-warm2.*`:
+  - `elapsed=34.87s`
+  - `script#36 compile=1235ms`, `exec=14231ms`, `total=15466ms`
+  - `totalApply=28635ms`
+  - `navigate.done=31969ms`
+  - `browse.waitVideoFrame=31983ms`
+  - `browse.renderFrameInitial=34485ms`
+- Current warm baselines remain better/noise-band better, with `script#36 exec` about `13909-14019ms`, `totalApply` about `28000-28402ms`, and first rendered frame about `32633-33379ms`.
+
+Conclusion:
+- No page-level win; reverted and rebuilt successfully (`.tmp/current/build-after-global-ctor-fastpath-revert.*`).
+- Do not re-chase narrow global `String(x)` / `Number(x)` direct calls without a new profile and explicit guard-hit/fallback counters.
+
+## 2026-06-06 Current Preparse Health And Own-Dyn IC Probe
+
+Status: investigated; no source fix retained from these diagnostics.
+
+Preparse health check:
+- Artifact: `.tmp/current/youtube-preparse-trace-current.*`.
+- This run was cold/polluted by runtime setup (`elapsed=129.12s`, `setup=97187ms`), so do not use it as a latency comparison.
+- The large-script preparse cache is healthy on the current YouTube bundle:
+  - scheduled lengths: `618961`, `2480425`, `9807816`, `669933`
+  - player `base.js` consumed with `wait=0ms completed=true`
+  - Kevlar consumed with `wait=0ms completed=true`
+- Compile profile after cache consumption:
+  - `script#23`: parse `43us`, baseline `2768396us`, compile `2769ms`, exec `657ms`
+  - `script#36`: parse `43us`, baseline `1113800us`, compile `1117ms`, exec `14091ms`, lazyCompile `1938ms`
+- Read: the previous preparse fix still works. Remaining `script#23 compile` is BaselineV4 generation, not parse/cache miss. The dominant current target remains `script#36 exec`.
+
+Named own-dyn IC fast-hit probe:
+- Hypothesis: `script#36` still reports many `icSlow ownDyn` hits, so the named dynamic-map IC might be failing to hit.
+- Temporary instrumentation counted two inline fast returns in the BaselineV4 named-read own-dyn path:
+  - direct cached bucket pair hit
+  - hash-probe hit after the cached pair index missed
+- Artifact: `.tmp/current/youtube-own-dyn-ic-fast-probe.*`.
+- This run was also cold (`elapsed=131.46s`, `setup=99819ms`), but the per-script counts are useful:
+  - `script#36`: slow ownDyn `54557`, fast pair `113821`, fast hash `21751`
+  - `script#25`: slow ownDyn `7880`, fast pair `46512`, fast hash `4383`
+  - `script#23`: slow ownDyn `1161`, fast pair `517`, fast hash `0`
+- Read:
+  - The named own-dyn IC is working; there are more fast inline own-dyn returns than slow populations.
+  - Residual `ownDyn` slow count is not proof of a broken cache.
+  - Updating the cached pair index after hash-probe hits might save some probes, but `~22k` hash hits in `script#36` is unlikely to be a seconds-scale first-frame lever.
+- The temporary probe was removed and `dotnet build app/App.fsproj --no-restore` passed.
+
+## 2026-06-06 Script36 Profiling Follow-Up
+
+Status: active direction; no source fix retained from these probes.
+
+Expression-marker probe:
+- Scoped the expression marker to the coarse top site from `.tmp/current/youtube-current-site-1ms.*`:
+  - `JS_BASELINE_V4_TRACE_EXPR_FT=-1`
+  - `JS_BASELINE_V4_TRACE_EXPR_STMT_SITE=1`
+- Artifact: `.tmp/current/youtube-expr-top-stmt1.*`.
+- The run was cold/polluted by stale snapshot rebuild work (`elapsed=135.35s`, `installModernDomCore=97398ms`), so it is not a timing comparison.
+- Attribution did not split into a useful operation. The top-level `Write(This.default_kevlar_base,true)` bucket mostly became `ft=-1 site=22 kind=ExprDone detail=ExprDone`, still about `17.9%`.
+- Read: `ExprDone` is an instrumentation boundary, not an optimization target. Do not optimize from this bucket without better nested attribution.
+
+Managed/native perf probe:
+- Ran warm YouTube with .NET perf maps:
+  - `DOTNET_PerfMapEnabled=1`
+  - `COMPlus_PerfMapEnabled=1`
+- Artifact: `.tmp/current/youtube-dotnet-perf.*`.
+- Warm timing:
+  - `elapsed=35.10s`
+  - `script#36 total=15185ms`, `exec=13807ms`, `lazyCompile=1974ms`
+  - `applyInlineScripts.done=28353ms`
+  - `navigate.done=30841ms`
+  - `browse.waitVideoFrame=30852ms`
+  - `browse.renderFrameInitial=33397ms`
+- `perf report` still did not automatically symbolize `memfd:doublemapper`, but manual mapping against `/tmp/perf-1060857.map` mapped `988/1122` samples (`88.1%`).
+- Top mapped managed buckets were diffuse:
+  - `FSharpList.appendToFreshConsTail` about `2.3%`
+  - `Js.Lang.Parser::peek` about `2.0%`
+  - `Js.Lang.Lexer::atEnd` about `1.8%`
+  - `Js.Lang.Lexer::nextToken` about `1.7%`
+  - `Js.Lang.Ast+Expr::get_Tag` about `1.6%`
+  - `Browser.Cascade+evalSingle` about `1.5%`
+  - `Js.Compile.JsIR+Expr::get_Tag` and `JsAstToJsIR::lowerExpr` about `1.4%` each
+  - `Js.Lang.Parser::binaryOp` about `1.3%`
+- Read: managed/parser/CSS/render cost is present, but there is no single managed seconds-scale target. Continue with hot-script builtin/property breakdown before another source experiment.
+
+Next diagnostic:
+- Warm browse with:
+  - `BROWSER_TRACE_BROWSE_TIMING=1`
+  - `BROWSER_TRACE_BUILTIN_PERF=1`
+  - `BROWSER_HOT_SCRIPT_MS=250`
+- Goal: split `script#36` IC/property cost into own shape, own dyn-map, proto shape, proto dyn-map, accessor, missing, non-ordinary, dyn-map details, shape origins, and regex top buckets.
+
+## 2026-06-06 Negative IC And Raw Site Sampling
+
+Status: investigated and discarded negative/missing named-property IC for now; kept raw site sampling as a useful attribution method.
+
+Negative IC result:
+- A broad negative named-property IC is unsafe with the current one-cell IC layout.
+- A negative result needs to guard all state that could make the miss become a hit:
+  - receiver own shape for named fields,
+  - receiver own dynamic map for computed/dyn-map inserts,
+  - every prototype shape/dyn-map consulted during the miss.
+- Receiver shape alone is insufficient because own dynamic-map inserts invalidate the receiver validity cell but do not change shape.
+- The existing positive proto hit path caches the supplier/shape path differently; it does not provide enough guard slots for a general negative-chain cache.
+- Conclusion: do not add a broad negative IC without a chain-validity or multi-guard IC representation. Narrow no-prototype/no-dyn-map cases are probably too small to be a YouTube latency lever.
+
+Expression-marker result:
+- Scoped probes:
+  - `.tmp/current/youtube-ft19105-expr-site2.*`
+  - `.tmp/current/youtube-ft191xx-expr-site2-samples.*`
+- Result: still reported the wrapper/giant try body instead of nested actionable sites.
+- Reason: the hot site is a `Try body=22175`; current expression markers do not split nested statements inside that body usefully.
+
+Raw site sampling result:
+- Artifact: `.tmp/current/youtube-rawsite-5ms.*`.
+- Timing:
+  - elapsed `36.73s`
+  - `script#36 compile=1318ms`, `exec=15515ms`, `total=16834ms`, `lazyCompile=3107ms`
+  - `applyInlineScripts.done=31646ms`
+  - `browse.waitVideoFrame=33892ms`
+  - `browse.renderFrameInitial=36353ms`
+- Top raw positions in `script#36`:
+  - `490` samples: `ft=-1 site=1 Expr Write(This.default_kevlar_base,true)`, mostly zero helper deltas.
+  - `106` samples: `ft=20380 site=4 If Sequence(2)`.
+  - `77` samples: `ft=1416 site=11 Call(Method,false,Read(Var(m).call,false),3)`.
+  - `53` samples: `ft=24997 site=12 Assign(Var(l),Call(Construct,false,Var(h),0))`.
+  - `51` samples: `ft=19102 site=2 Try body=22175`.
+  - defineProperty, RegExp, Map/WeakMap helper, and Polymer-looking setup sites are present but individually sub-second at this sampling rate.
+
+Read:
+- This did not name one narrow helper with seconds-scale upside.
+- The remaining `script#36` cost appears broad, with wrapper/lazy/call activation plus many sub-second framework setup sites.
+- Next high-leverage work should either improve coarse wall attribution for the giant wrapper/body path or attack a generic mechanism shared across many sites, such as call dispatch/lazy dispatch, rather than adding another narrow helper fast path.
+
+## 2026-06-06 Ordinary Call Stack-Args Trampoline
+
+Status: investigated and reverted; no source fix retained.
+
+Hypothesis:
+- BaselineV4 ordinary calls build a transient JS args array and immediately unpack it in `fn_apply`.
+- If that packaging cost was broad across the YouTube bundle, a framed direct stack-args trampoline could remove work from many call sites.
+
+Experiment:
+- Added a native `fn_apply_stack(fn, thisArg, argBasePtr, argCount)` trampoline.
+- The trampoline decoded closures using the same rules as `fn_apply`, then pushed args directly from the Baseline value stack.
+- Routed `compileCallFromStackWord` and `compileCallNoThisFromStackWord` through it.
+- Constructors and `Function.apply` stayed on the existing array-based paths.
+
+Validation while present:
+- `dotnet build app/App.fsproj --no-restore` passed.
+- Focused ordinary-call smoke returned `3|0:true|13|60|T:1:2:3:4|9:true|true`.
+- Existing Function.prototype.call smoke returned `3|42|7|true|T:1:2:3:4|ok:true|true`.
+- Full JS runtime suite passed `383/383`.
+
+YouTube evidence:
+- Warmup `.tmp/current/youtube-stackargs-warmup.*` was not comparable:
+  - elapsed `94.24s`
+  - `installModernDomCore=62761ms`
+  - wrote the QuoteLang runtime extension.
+- Comparable warm run `.tmp/current/youtube-stackargs-warm.*`:
+  - elapsed `33.58s`
+  - `script#36 total=15300ms`, `exec=13913ms`, `lazyCompile=1830ms`
+  - `applyInlineScripts.done=28167ms`
+  - `browse.waitVideoFrame=30724ms`
+  - `browse.renderFrameInitial=33145ms`
+- Previous post-canonical-key baselines:
+  - `.tmp/current/youtube-dynmap-set-canonical-warm.*`: elapsed `33.15s`, `script#36 total=15202ms`, `exec=13916ms`, `applyInlineScripts.done=28000ms`, `renderFrameInitial=32633ms`.
+  - `.tmp/current/youtube-dynmap-set-canonical-warm2.*`: elapsed `33.85s`, `script#36 total=15189ms`, `exec=13909ms`, `applyInlineScripts.done=28377ms`, `renderFrameInitial=33373ms`.
+
+Conclusion:
+- The trampoline passed correctness checks, but it did not improve `script#36 exec` or first-frame latency.
+- Source was reverted and rebuilt successfully.
+- Do not re-chase ordinary call args-array removal for YouTube without new evidence that packaging itself is a seconds-scale bucket.
+
+## 2026-06-06 Dyn-Map Insert Canonical Keys
+
+Status: retained as a small generic IC/dyn-map cleanup; not the main latency lever.
+
+Change:
+- `objDictInsert` now canonicalizes a dynamic-map key at insert/update time when `CurrentNameSymbol` proves the runtime string equals a registered named property.
+- The map stores the name-table string and hash in that case; otherwise behavior is unchanged.
+- Existing live entries that match by string are rewritten to the canonical string on update.
+
+Validation:
+- `dotnet build app/App.fsproj --no-restore` passed.
+- Focused smokes passed:
+  - `dynmap-canonical-key-smoke.js` -> `20000`
+  - `dynmap-proto-smoke.js` -> `1,7,3,1,2,7,11,true,false`
+  - `descriptor-shape-semantics-smoke.js` -> `2:true:true:true:2:false:false:false:true:2`
+- `--dombridge-callback-surface-test fetch-stream-youtube-byte-queue` passed.
+
+YouTube evidence:
+- Baseline `.tmp/current/youtube-builtin-breakdown-warm.*`:
+  - `elapsed=33.85s`
+  - `script#36 total=15259ms`, `exec=14019ms`
+  - `icSlow=87682`, `ownDyn=55430`
+  - `dynMapGet string=56631`, `stringEq=128099`
+  - `browse.renderFrameInitial=33379ms`
+- After patch warm 1 `.tmp/current/youtube-dynmap-set-canonical-warm.*`:
+  - `elapsed=33.15s`
+  - `script#36 total=15202ms`, `exec=13916ms`
+  - `icSlow=86809`, `ownDyn=54557`
+  - `dynMapGet string=49521`, `stringEq=127626`
+  - `browse.renderFrameInitial=32633ms`
+- After patch warm 2 `.tmp/current/youtube-dynmap-set-canonical-warm2.*`:
+  - `elapsed=33.85s`
+  - `script#36 total=15189ms`, `exec=13909ms`
+  - `icSlow=86809`, `ownDyn=54557`
+  - `dynMapGet string=49521`, `stringEq=127627`
+  - `browse.renderFrameInitial=33373ms`
+
+Read:
+- This consistently removes about `873` own-dyn slow hits and about `7k` dynamic string-hash calls in `script#36`.
+- First-frame/render timing is noise-level, so the next optimization still needs a larger `script#36` execution lever.
+
 ## Current Situation
 
 Latest live playback boundary:
@@ -59,7 +331,21 @@ Active probe:
 - If it passes, continue into actual UMP message handling and player error/reporting.
 
 Latest verified source fix:
-- `TypedArray.prototype.set` now preserves host-backed immutable bytes for the safe full-buffer same-type case.
+- Guarded DOM `tagName` / `localName` hidden cache for host-backed elements.
+  - reason: current active-function sampling found a hot YouTube startup body repeatedly evaluating `c.href && c.tagName.toLowerCase() !== "img"`, and the old getter rebuilt tag-name JS strings from host chains on every read.
+  - implementation: added hidden slots `domTagName=128` and `domLocalName=129`; positive host element handles cache immutable tag text and lowercase localName, while non-host objects keep the old uncached fallback.
+  - validation:
+    - `dotnet build app/App.fsproj --no-restore` passed.
+    - `--dombridge-callback-surface-test element-tagname-localname` passed.
+    - `--dombridge-surface-test` still reports the same known dirty-tree failures as before this change: created-elements `Element.append(...)`, buffer-backed fetch report 1102, Request internal slots, and network Request/Response/XHR.
+  - warm YouTube measurement:
+    - previous comparable current runs: `youtube-current-ftdump` `renderFrameInitial=32806ms`, `script#36 total=14812ms`; `youtube-current-jit-summary` `renderFrameInitial=33024ms`, `script#36 total=15252ms`.
+    - new warm run 1 `youtube-dom-tagname-cache-guarded-warmup`: `elapsed=33.15`, `script#36 total=14523ms`, `applyInlineScripts.done=27326ms`, `navigate.done=30365ms`, `renderFrameInitial=32677ms`.
+    - new warm run 2 `youtube-dom-tagname-cache-guarded-warm2`: `elapsed=32.95`, `script#36 total=14678ms`, `applyInlineScripts.done=27151ms`, `navigate.done=30131ms`, `renderFrameInitial=32519ms`.
+  - read: small repeatable generic startup win, not the main solution; playback still needs decoded-frame proof and a bigger remaining latency lever.
+
+Latest active validation:
+- `TypedArray.prototype.set` now preserves host-backed immutable bytes for the safe full-buffer same-type case:
   - shape covered: `target = new Uint8Array(source.length); target.set(hostBackedSource.subarray(...))`.
   - implementation: when source/target constructors and element widths match, target offset is zero, target view covers the whole target buffer, and the source buffer is an unmaterialized host chain, `set` installs a retained `browser_buffer_slice` on the target ArrayBuffer instead of looping through `obj_get_by_val`/`obj_set_by_val` per byte.
   - mutation boundary remains copy-on-write: later indexed writes/DataView setters materialize the target ArrayBuffer through the existing materializer.
@@ -73,7 +359,104 @@ Latest verified source fix:
     - early ready-async host byte reads dropped to `script#25 u8=3403`, `script#26 u8=1304`, from earlier notes around `4188`/`2079`.
   - Read: this is a real zero-copy/mutation-boundary fix, but not the main startup-latency lever.
 
-Previous verified source fix:
+Latest discarded experiment:
+- Tried adding receiver-shape identity to own dyn-map IC de-duping.
+- Reason:
+  - `cacheOwnDynMap` de-duped entries by guard id, cached property key, and bucket pair index.
+  - It did not include receiver shape, so different shapes with the same key and same pair index could overwrite each other in the four-entry polymorphic IC.
+- Focused measurement:
+  - Temporary polymorphic dyn-map named-read bench returned the same result (`2500000`).
+  - Before: `elapsed=2.91s`.
+  - After warm snapshot refresh: `elapsed=2.41s`.
+- YouTube measurement:
+  - First full run was cold/polluted by QuoteLang runtime-extension snapshot refresh and is not comparable.
+  - True warm run `.tmp/current/youtube-own-dynmap-polyic-shape-warm2.*`: `elapsed=34.37s`, `script#36 total=15189ms`, `exec=13905ms`, `applyInlineScripts.done=28139ms`, `navigate.done=31169ms`, `browse.renderFrameInitial=33844ms`.
+  - `script#36 icSlow ownDyn` stayed at `55432`, effectively unchanged from the previous hot path.
+  - Previous comparable typed-array-set warm: `script#36 total=15380ms`, `exec=14068ms`, `navigate.done=30670ms`, `browse.renderFrameInitial=33088ms`.
+- Read:
+  - This can help an artificial collision pattern, but it does not move the YouTube IC counter or first-render latency.
+  - Reverted; do not re-chase for YouTube without evidence that the page has this exact polymorphic bucket collision.
+
+Previous discarded experiment:
+- Tried rewriting the `has_own_property_lookup` builtin from recursive raw-address descriptor scanning to typed `Shape`/`JsObject` accessors with an iterative loop.
+- Reason:
+  - Native `perf` attribution after the previous revert showed mapped self samples led by `B_has_own_property_lookup` (`238` self samples, about `3.89%` of all samples).
+  - The change was generic and targeted the runtime descriptor lookup path, not YouTube-specific code.
+- Correctness validation:
+  - `dotnet build app/App.fsproj --no-restore` passed before timing.
+  - `.tmp/current/hasown-typed-scan-smoke.js` returned `false:true:false:true:false:true:true`.
+  - `.tmp/current/hasown-lookup-smoke.js` returned `true:false:true:false:true:true:true`.
+  - `.tmp/current/dynmap-proto-smoke.js` returned `1,7,3,1,2,7,11,true,false`.
+- Measurement:
+  - First run was cold because the runtime snapshot was stale after source edits; it timed out after `elapsed=120.54s` and is not comparable.
+  - Warm run 1 `.tmp/current/youtube-hasown-typed-scan-warm2.*`: `elapsed=33.37s`, `script#36 total=15246ms`, `applyInlineScripts.done=27879ms`, `navigate.done=30540ms`, `browse.renderFrameInitial=32950ms`.
+  - Warm run 2 `.tmp/current/youtube-hasown-typed-scan-warm3.*`: `elapsed=33.66s`, `script#36 total=15435ms`, `applyInlineScripts.done=28418ms`, `navigate.done=30842ms`, `browse.renderFrameInitial=33210ms`.
+  - Previous comparable typed-array-set run: `script#36 total=15380ms`, `applyInlineScripts.done=28193ms`, `navigate.done=30670ms`, `browse.renderFrameInitial=33088ms`.
+- Read:
+  - Result is noise-level at best and regresses on the repeat.
+  - Reverted; do not re-chase `hasOwnProperty` descriptor scan rewrites without stronger evidence or a materially different algorithm.
+
+Previous discarded experiment:
+- Tried compiling literal function expressions eagerly when invoked through immediate `.call` / `.apply`.
+- Reason:
+  - The 10ms site-marker run showed `script#36` top-level `Write(This.default_kevlar_base,true)` at `17.4%` of samples.
+  - That bucket lined up with `script#36 lazyCompile=3080ms`, suggesting the large immediately-invoked Closure/YouTube wrapper was being compiled in the first-call lazy path.
+- Focused smoke:
+  - temporary `.call`/`.apply` smoke returned `pab:qcd:0:0:0:5`.
+  - Immediate `.call` / `.apply` functions no longer triggered lazy compilation in the smoke, while an escaping returned function still behaved correctly.
+- Measurement:
+  - Warm artifact `.tmp/current/youtube-eager-call-iife-warm2.*`, elapsed `33.66s`.
+  - `script#36 compile=3038ms`, `exec=12342ms`, `total=15380ms`, `lazyCompile=180ms`.
+  - `applyInlineScripts.done=28545ms`, `browse.renderFrameInitial=33186ms`.
+  - Previous comparable typed-array-set run had `script#36 total=15380ms`, `exec=14068ms`, `browse.renderFrameInitial=33088ms`.
+- Read:
+  - This mostly moved work from first-call lazy compilation into initial script compilation.
+  - It did not improve script total or first render in a reliable way.
+  - Reverted; do not re-chase eager `.call` / `.apply` IIFE compilation unless compile can be overlapped or otherwise reduced, not merely shifted.
+
+Earlier discarded experiment:
+- Tried using `CurrentNameSymbol` in `obj_get_prop_flags` to reuse the name-table hash instead of rehashing the lookup string.
+- Correctness smokes passed:
+  - `hasown-lookup-smoke.js` -> `true:false:true:false:true:true:true`.
+  - `descriptor-shape-semantics-smoke.js` -> `2:true:true:true:2:false:false:false:true:2`.
+  - `dynmap-proto-smoke.js` -> `1,7,3,1,2,7,11,true,false`.
+- Measurement notes:
+  - First two YouTube attempts were cold snapshot/QuoteLang extension rebuilds and timed out, so they are not comparable.
+  - Comparable warm artifact: `.tmp/current/youtube-propflags-namehash-warm2.*`, elapsed `33.85s`.
+  - Result: `script#36 total=15254ms`, `exec=13935ms`, `navigate.done=30851ms`, `browse.renderFrameInitial=33396ms`.
+  - Previous comparable typed-array-set run: `script#36 total=15380ms`, `exec=14068ms`, `navigate.done=30670ms`, `browse.renderFrameInitial=33088ms`.
+- Read:
+  - The script#36 delta is only about 0.13s and overall page timing did not improve.
+  - Reverted; do not re-chase property-flags string hashing without stronger attribution that it is multi-second.
+
+- Fixed BaselineV4 JSIR post-increment/post-decrement lowering for property/index lvalues.
+  - Root cause: `R.pos++` in the YouTube WebM byte reader was lowered like pre-increment for property lvalues, so `DataView.getUint8(R.pos++)` read the incremented offset and corrupted EBML parser state.
+  - Generic fix: evaluate base/key once, convert the old value once, write `old +/- 1`, and return old numeric value.
+  - Focused validation:
+    - `dotnet build app/App.fsproj --no-restore` passed.
+    - `--baseline-run .tmp/current/postupdate-smoke.js` returned `2:3:number:3:4:10:11:20:1:base,key`.
+    - `--baseline-run .tmp/current/dataview-postupdate-smoke.js` returned `26:69:223:3`.
+  - Full `--jsruntime-test` was stopped before reaching the new tests because it was still advancing through unrelated tests after several minutes; use the checked-in regression tests for the next full run.
+  - YouTube validation:
+    - Previous trace: `QR catch pos=-562949949987557 ... RangeError`.
+    - After fix: no `QR catch`/`RangeError`; audio index parsing reaches repeated `iN view` entries and queues audio/video media slices through `old.Nn push-entry`.
+    - Probe elapsed `131.81s`.
+  - Current blocker moved downstream: queued media exists, but this run still did not show `SourceBuffer.appendBuffer`, host `mse-append`, or decoded-frame evidence.
+
+- Added `fetch-host-backed-typedarray-set-compact`, covering the YouTube `HU` helper shape:
+  - `source = hostBackedChunk.subarray(1, 4)`
+  - `target = new Uint8Array(source.length)`
+  - `target.set(source)`
+  - assert `target.byteOffset === 0`, `target.buffer.byteLength === target.length`, copied bytes are correct, and source/target mutations remain independent.
+- Results:
+  - `dotnet build app/App.fsproj --no-restore` passed.
+  - `--dombridge-callback-surface-test fetch-host-backed-typedarray-set-compact` passed, warm elapsed `2.81s`.
+  - `--dombridge-callback-surface-test fetch-stream-youtube-byte-queue` passed, warm elapsed `2.91s`.
+- Read:
+  - The host-chain append/slice graph and `TypedArray.set(hostBackedView)` compact-copy path are not currently explaining the YouTube audio `RangeError`.
+  - The next full trace should inspect `HU` return values and the WebM `EE.jN` parser state directly; QEs-only logs prove only that the pre-copy DataView view is valid.
+
+Latest verified source fix:
 - BaselineV4 ordered relational comparisons now preserve the unordered `NaN`/`undefined` case for `<=` and `>=`.
   - reason: the player uses `A >= 0 ? A : range.length`; omitted `A` must not satisfy `>= 0`.
   - implementation: added `jsLessOrEqual`; BaselineV4 maps `<=` to it and `>=` to operand-swapped `jsLessOrEqual`; Smi/Smi comparisons keep direct fast paths.
@@ -1519,3 +1902,973 @@ YouTube evidence:
 Conclusion:
 - This removes a real local descriptor miss pathology.
 - Current YouTube latency barely moves, so the next fix still needs to target a larger `script#36` execution bucket.
+
+## 2026-06-06 Direct Function.prototype.call Adapter
+
+Status: fixed as a generic call-path cleanup; not a material YouTube latency lever.
+
+Change:
+- Replaced the `Function.prototype.call` method adapter's intermediate args-array allocation with direct JsCall frame dispatch.
+- The adapter now validates/forwards the target closure, decodes closure call metadata, uses `.call` user arg 0 as target `this`, and pushes the remaining user args directly from the current adapter frame.
+- Non-callable targets keep the existing TypeError behavior.
+
+Validation:
+- `dotnet build app/App.fsproj --no-restore` passed.
+- Focused call smoke returned `3|42|7|true|T:1:2:3:4|ok:true|true`.
+- `timeout 140s dotnet app/bin/Debug/net10.0/App.dll --jsruntime-test` passed `383/383`, elapsed `95.76s`.
+
+YouTube evidence:
+- First live run rebuilt the QuoteLang runtime extension snapshot, so it was not comparable.
+- Warm comparable run: `.tmp/current/youtube-function-call-direct-warm2.*`, elapsed `33.74s`.
+- `script#36 total=15249ms`, `exec=14000ms`, `applyInlineScripts.done=28163ms`, `navigate.done=30932ms`, `browse.renderFrameInitial=33272ms`.
+- Best previous DOM tag cache warm run: `script#36 total=14678ms`, `exec=13311ms`, `applyInlineScripts.done=27151ms`, `navigate.done=30131ms`, `browse.renderFrameInitial=32519ms`.
+
+Conclusion:
+- This removes a real generic args-array round trip, but YouTube does not use `Function.prototype.call` enough for this narrow adapter to move the page.
+- The hot script reported roughly 479 `.call` named accesses. A larger call-path lever would need to target ordinary BaselineV4 call lowering / `fn_apply` args-array creation for normal calls.
+
+## 2026-06-06 Host-Backed TypedArray.set Append
+
+Status: fixed as a generic zero-copy media-byte path improvement; not yet a live YouTube playback unlock.
+
+Change:
+- Extended `TypedArray.prototype.set` for same-constructor, same-element-width host-backed sources.
+- The target ArrayBuffer can now adopt a host-chain slice on the first offset-0 write into a zero/materialized target, leaving unwritten tail bytes as implicit zeroes.
+- Later writes at the current contiguous byte end append the existing target host chain and the new source slice using `browser_buffer_append`.
+- Materializing a partial host-backed ArrayBuffer now allocates the public `byteLength`, filling bytes past current host length with zero.
+- `DataView.getUint8` no longer treats host-chain tail bytes inside the view but beyond current host length as a bounds error.
+
+Focused evidence:
+- `fetch-host-backed-typedarray-set-compact` now covers the UMP-like shape:
+  - `target = new Uint8Array(total)`
+  - `target.set(chunk0, 0)`
+  - read implicit zero tail
+  - `target.set(chunk1, chunk0.length)`
+  - later indexed mutation materializes without changing the source chunks.
+
+Validation:
+- `dotnet build app/App.fsproj --no-restore` passed.
+- `--dombridge-callback-surface-test fetch-host-backed-typedarray-set-compact` passed cold and warm.
+- Neighboring host-backed tests passed warm:
+  - `fetch-host-backed-copy-on-write`
+  - `fetch-host-backed-arraybuffer-slice-append`
+  - `fetch-host-backed-dataview-reads`
+- Full JS runtime suite passed `383/383`, elapsed `165.93s`.
+
+YouTube evidence:
+- Low-noise warm browse: elapsed `33.35s`.
+- `script#36 total=14656ms`, `exec=13370ms`.
+- `applyInlineScripts.done=27477ms`, `navigate.done=30443ms`, `browse.renderFrameInitial=32885ms`.
+- Longer media wait with `--wait-video-frame 80000` timed out at the app level:
+  - `browse.waitVideoFrame=109297ms`
+  - `browse.renderFrameInitial=113345ms`
+  - media trace reached MSE create/attach/play, but no `mse-append` and no decoded frame.
+
+Conclusion:
+- This completes the intended append/subarray/slice host-chain graph for the common contiguous typed-array compaction case.
+- It does not move startup script latency, and the measured YouTube playback path still stops before SourceBuffer append. The next playback lever is upstream: media/player scheduling or media segment fetch progression.
+
+## 2026-06-06 AV1 MSE Capability
+
+Status: fixed as a generic media capability unlock; moves YouTube from SourceBuffer construction failure to actual MSE append, but not to first frame yet.
+
+Cause:
+- The post-zero-copy media-flow run still had no `SourceBuffer.appendBuffer`.
+- The second YouTube playback cycle selected `video/mp4; codecs="av01.0.01M.08"`.
+- Runtime capability logic blanket-rejected `av01`, so `MediaSource.addSourceBuffer` threw before any selected AV1 video segment could be appended.
+
+Change:
+- Removed the blanket `av01` invalid-shape rejection.
+- Added `av01` to the supported `video/mp4` codec list.
+- Existing malformed AV1 checks still reject strings such as `av01.0.99M.99`.
+
+Validation:
+- `dotnet build app/App.fsproj --no-restore` passed.
+- `--dombridge-callback-surface-test mse-youtube-capabilities` passed, elapsed `2.80s`.
+
+YouTube evidence:
+- Post-fix run: `.tmp/current/youtube-av1-capability-rerun.*`, outer timeout `120.38s`.
+- Capability path now reports AV1 as supported:
+  - `MediaSource.isTypeSupported video/mp4; codecs=av01.0.05M.08 => true`
+  - `MediaSource.isTypeSupported video/mp4; codecs="av01.0.12M.08"; width=3840; height=2160; framerate=25 => true`
+- SourceBuffer construction now succeeds:
+  - `mse.addSourceBuffer after mime=video/mp4; codecs="av01.0.01M.08"`
+- Append now happens:
+  - JS trace shows AV1 `sb.appendBuffer` for a 700-byte init segment and 113973-byte media chunks.
+  - Native media bridge logs `mse-append mse=2` with totals `700`, `114673`, and `228646`.
+  - Native media bridge also logs `mse-loadedmetadata` and `mse-canplay`.
+
+Remaining blocker:
+- No decoded frame yet.
+- No `[browse-video-wait] hit`.
+- No decoder frame markers in this run.
+- Next investigation should start at the bridge between accumulated MSE bytes and `Platform.VideoDecode`: either decoder open is not being triggered for MSE appended bytes, the selected fragmented MP4/AV1 byte stream is not being fed in a decoder-compatible form, or the playback loop is not pumping the decoder after `canplay`.
+
+## 2026-06-06 AV1 Decode With dav1d
+
+Status: fixed as the first verified YouTube video playback path; AV1 MSE bytes now decode to frames.
+
+Cause:
+- After AV1 MSE support, the media bridge appended video bytes and `OPEN_STREAM` returned metadata.
+- The static worker still used FFmpeg's native AV1 decoder.
+- The native decoder emitted repeated `Get current frame error` messages and returned `decode-wait`; adding another 113973-byte media chunk still did not produce a frame.
+
+Discarded experiment:
+- Tried clearing custom AVIO EOF/error before every live-stream `av_read_frame`.
+- Result was unchanged:
+  - `open-stream` returned metadata,
+  - native AV1 decode emitted the same frame errors,
+  - the session returned `decode-wait`.
+- That patch was removed before the retained fix.
+
+Change:
+- The decoder Containerfile now builds static dav1d before FFmpeg.
+- FFmpeg is configured with `--enable-libdav1d` and `--enable-decoder=libdav1d`.
+- The worker now prefers `avcodec_find_decoder_by_name("libdav1d")` for `AV_CODEC_ID_AV1`, falling back to the generic decoder lookup if unavailable.
+
+Validation:
+- `decoder/vid-decoder/build.sh` succeeded.
+- `decoder/vid-decoder/vid-decoder` is statically linked and contains dav1d symbols.
+- `--dombridge-callback-surface-test mse-decode-frame` passed with the rebuilt worker.
+
+YouTube evidence:
+- Trace: `.tmp/current/youtube-av1-dav1d.*`, elapsed `52.07s`.
+- Native media/decode sequence:
+  - `mse-append mse=2 ... bytes=700 total=700`
+  - `mse-append mse=2 ... bytes=113973 total=114673`
+  - `open-stream node=822 bytes=114673 done=false`
+  - `metadata node=822 size=640x360 duration=213040000`
+  - `frame node=822 slot=0 size=640x360 pts=0 frames=1`
+  - later frames at `pts=40000`, `80000`, and `120000`
+  - `[browse-video-wait] hit elapsed=6ms timeout=30000ms`
+- Lower-noise timing: `.tmp/current/youtube-first-frame-dav1d-lowtrace.*`, elapsed `51.98s`.
+- `script#36 total=14588ms`, `exec=13265ms`.
+- `applyInlineScripts.done=35466ms`, `navigate.done=38414ms`.
+- `[browse-video-wait] hit elapsed=5ms timeout=45000ms`.
+- `browse.waitVideoFrame=38423ms`, `browse.renderFrameInitial=51514ms`.
+
+Conclusion:
+- YouTube video playback now reaches decoded frames.
+- The remaining gap is latency: in the traced run, first frame availability is gated mainly by page/script startup before the media pipeline reaches append/decode.
+
+## 2026-06-06 Host Chain Offset Append And Segment Index
+
+Status: fixed as a generic zero-copy append/read performance bug; this is the largest YouTube latency win in the current JS/media path.
+
+Cause:
+- `TypedArray.prototype.set` had a stale `offset = 0` guard around the host-backed fast path.
+- The later code already had bounds and contiguity checks for nonzero offsets, but it was unreachable.
+- YouTube's UMP compaction shape repeatedly does `target.set(chunk, offset)` for contiguous chunk offsets, so most appends fell back through the slow materialized path.
+- Removing the guard exposed the intended append graph but also made repeated appends create a deep host-chain tree; recursive byte/segment traversal could crash or make reads O(depth) per byte.
+
+Change:
+- Let same-type host-backed `TypedArray.set(source, offset)` enter the host-chain path for nonzero offsets.
+- Kept the existing safety checks: target view starts at byte offset 0, write is in bounds, first write can adopt a source slice, later writes append only at the current contiguous host length.
+- Added an iterative cached segment index for immutable host buffer chains.
+- `immutableBufferChainByteAt`, `immutableBufferChainSegments`, and chain release no longer recursively walk deep append trees.
+- The byte storage remains zero-copy: the cache stores `ArraySegment<byte>` views over retained immutable buffers.
+
+Validation:
+- `dotnet build app/App.fsproj --no-restore` passed.
+- Direct SharedMemory probe appended 20,000 one-byte chains, read first/middle/last bytes, flattened to 20,000 segments, read the full chain, and released it in `elapsed=1.71s`.
+- Focused DOM tests passed:
+  - `fetch-host-backed-typedarray-set-compact`
+  - `fetch-host-backed-copy-on-write`
+  - `fetch-host-backed-arraybuffer-slice-append`
+  - `fetch-host-backed-dataview-reads`
+
+YouTube evidence:
+- Previous comparable low-noise run `.tmp/current/youtube-current-jit-summary-rerun.*`:
+  - elapsed `58.99s`
+  - `applyInlineScripts.done=53350ms`
+  - `navigate.done=56063ms`
+  - `browse.renderFrameInitial=58476ms`
+  - `script#27.browserTasks elapsed=9823ms`, `ft=3676`
+  - `script#28.readyAsync elapsed=9686ms`, `ft=3676`
+- Post-fix warm run `.tmp/current/youtube-host-chain-index-warm.*`:
+  - elapsed `30.65s`
+  - `applyInlineScripts.done=25508ms`
+  - `navigate.done=28610ms`
+  - `browse.renderFrameInitial=30240ms`
+  - `script#26.readyAsync elapsed=18ms`
+  - `script#27` is now ordinary `spf.js`, `total=128ms`
+  - `script#28 total=1ms`
+  - no `ft=3676` multi-second drain bucket in the run
+
+Conclusion:
+- This removes about 28s from the low-noise initial-render path and eliminates the prior UMP chunk-compaction drain.
+- Remaining latency is now mostly the normal large YouTube script path, especially `script#36` around 15.4s total, plus layout/render work.
+
+## 2026-06-06 Typed-Array Metadata Hidden Slots
+
+Status: fixed as a namespace hygiene bug with a modest startup improvement.
+
+Cause:
+- `ArrayBuffer` backing data is already stored in `JsHeap.HiddenSlot.arrayBufferData`; `__arrayBufferData` only appears in tests that assert it is not JS-visible.
+- Typed arrays still used public metadata names:
+  - `__typedArrayBytesPerElement`
+  - `__typedArrayCtorName`
+  - `__typedArrayToStringTag`
+- That let ordinary objects spoof typed-array internals and added named-property traffic to a hot runtime surface.
+
+Change:
+- Added hidden slots for typed-array bytes-per-element, constructor name, and toString tag.
+- Updated construction, indexed get/set, `subarray`, `slice`, `set`, and `Object.prototype.toString` branding to use hidden slots.
+- Kept host-backed typed-array numeric reads correct by preventing the ordinary numeric miss fast path from bypassing typed-array fallback when hidden typed-array metadata is present.
+
+Validation:
+- `dotnet build app/App.fsproj --no-restore` passed.
+- Focused smoke passed:
+  - fake public `__typedArrayBytesPerElement` remains an ordinary property,
+  - real typed arrays do not expose the three `__typedArray*` names,
+  - typed-array reads/writes, `subarray`, `slice`, copy construction, `set`, and branding still work.
+- Full JS runtime suite passed `383/383`, elapsed `99.16s`.
+- Focused DOM tests passed:
+  - `fetch-host-backed-typedarray-set-compact`
+  - `fetch-stream-youtube-byte-queue`
+  - `fetch-host-backed-uint8array`
+  - `fetch-arraybuffer-mse`
+
+YouTube evidence:
+- Current fresh pre-fix baseline `.tmp/current/youtube-current-fresh.*`:
+  - `browse.waitVideoFrame=38223ms`
+  - `browse.renderFrameInitial=40654ms`
+- Post-fix warm run `.tmp/current/youtube-typedarray-hidden-metadata-fixed-warm.*`:
+  - `browse.waitVideoFrame=36917ms`
+  - `browse.renderFrameInitial=39341ms`
+  - `script#36 total=14938ms`, `exec=13693ms`
+
+Conclusion:
+- This fixes the typed-array namespace leak and removes some public named-property work.
+- The measured page-level win is modest, around 1.3s in this comparison; the next high-leverage work remains attribution and optimization inside the normal YouTube script startup path.
+
+## 2026-06-06 TypedArray.set Constructor Name Value Compare
+
+Status: fixed as a generic host-chain fast-path miss; restores the current YouTube media compaction path from byte-copy rebuild to host-chain slices/appends.
+
+Cause:
+- `TypedArray.prototype.set` compared hidden typed-array constructor-name metadata by raw heap-string identity.
+- The constructor bootstrap already uses string-value comparison for this metadata, because the same constructor name can appear as distinct heap string objects.
+- In the YouTube playback path, this made same-type `Uint8Array.set(source, offset)` miss the zero-copy host-chain path and fall back to indexed JS reads/writes.
+- The fallback then rebuilt a host buffer from materialized bytes; the bad counter matched the media chunk size exactly: `builderByte=113973`.
+
+Change:
+- Added a local `stringEquals` helper to `js_typed_array_set`, matching the constructor bootstrap logic.
+- Replaced the raw `targetCtorBits = sourceCtorBits` guard with value comparison.
+- Existing safety checks remain in place: same element width, typed-array metadata present, target bounds, host-backed source, contiguous append/adopt rules, and copy-on-write materialization on mutation.
+
+Validation:
+- `dotnet build app/App.fsproj --no-restore` passed.
+- Focused DOM tests passed:
+  - `fetch-host-backed-typedarray-set-compact`
+  - `fetch-host-backed-dataview-reads`
+  - `fetch-stream-youtube-byte-queue`
+  - `fetch-arraybuffer-mse`
+
+YouTube evidence:
+- Before `.tmp/current/youtube-rebuilt-hostlength.*`:
+  - elapsed `40.02s`
+  - `script#26.readyAsync elapsed=6544ms`
+  - `u8=115377`
+  - `builderByte=113973`
+  - `browse.waitVideoFrame=37190ms`
+  - `browse.renderFrameInitial=39623ms`
+- After `.tmp/current/youtube-typedarray-set-stringequals.*`:
+  - elapsed `36.55s`
+  - `script#26.readyAsync elapsed=302ms`
+  - `u8=1378`
+  - `builderByte=0`
+  - `browse.waitVideoFrame=33654ms`
+  - `browse.renderFrameInitial=36123ms`
+- Screenshot `.tmp/current/youtube-typedarray-set-stringequals/browse-initial.png` shows a decoded YouTube frame rendered in the page.
+
+Conclusion:
+- This removes the current 113973-byte media materialization regression.
+- The page still takes about 36s to first render in this dirty worktree, so the remaining high-leverage work is back in normal YouTube startup/script execution, not this media compaction copy.
+
+## 2026-06-06 Current Script#36 Attribution And Discarded Direct-Call Attempt
+
+Status: profiling update plus discarded experiment; no fix kept.
+
+Current measurement:
+- Run `.tmp/current/youtube-current-site-1ms.*`:
+  - elapsed `36.40s`
+  - setup `1640ms`
+  - compile `6256ms`
+  - exec `19915ms`
+  - lazyCompile `4016ms`
+  - scriptTotal `26197ms`
+  - totalApply `31167ms`
+  - `script#36 total=16576ms`, `exec=15223ms`, `lazyCompile=3096ms`
+  - `browse.waitVideoFrame=33631ms`
+  - `browse.renderFrameInitial=36008ms`
+- Top `script#36` active-ft samples:
+  - `ft19105` about `22.7%`
+  - main/unknown `ft=-1` about `17.6%`
+  - `ft1418` about `6.2%`
+  - `ft25000` about `5.4%`
+  - `ft20383` about `3.7%`
+  - `ft45153` about `2.8%`
+  - `ft25362` about `2.3%`
+- `script#36` counters:
+  - `get=131216`
+  - `set=83702`
+  - `computedSet=19577`
+  - `icSlow=87682`
+  - `dynGet=412730`
+  - `dynSet=130974`
+  - `defineProperty=150`
+  - `defineProperties=380`
+  - `regexCompile count=1462`, repeat `1094`, unique `368`
+
+Checked lead:
+- `ft25000` is a two-level collection cache helper.
+- Current runtime already has WeakMap object indexes and Map/Set object indexes from earlier commits, so there was no missing generic object-key collection-index fix to apply.
+
+Discarded experiment:
+- Attempted a direct explicit-this call fast path in `compileCallFromStackWord`.
+- Goal was to avoid building a transient args array and then immediately unpacking it in `fn_apply`.
+- Build passed, but a small call smoke aborted with `Stack overflow`.
+- Likely cause is JS call-frame ABI/root-frame mismatch: the existing direct `Function.prototype.call` adapter constructs a full RBP-anchored dynamic call frame, while the attempted threaded word fast path pushed a dynamic JS frame directly on the word stack.
+- The experiment was removed; after rebuild the smoke exits normally again.
+
+Conclusion:
+- Ordinary call dispatch may still be a large lever, but a correct version should reuse the existing dynamic-call frame discipline instead of the removed word-stack shortcut.
+- Next work should keep using current `script#36` attribution to find a lower-risk high-leverage path.
+
+## 2026-06-06 Perf Map Attribution And Discarded hasOwnProperty.call Fast Path
+
+Status: profiling update plus discarded experiment; no source fix kept.
+
+Perf attribution:
+- Latest native perf artifact `.tmp/current/youtube-perf-script36-native.*` was missing `JS_PERFMAP=1`, so it only showed raw JIT offsets.
+- Older artifact `.tmp/current/youtube-perf-current-stringequals.*` did have `JS_PERFMAP=1` and `/tmp/perf-964098.map`.
+- `perf report` did not apply the custom map automatically, but manual map lookup works:
+  - `0x738644d00d7a` -> `B_obj_get_by_name +0x2e5`
+  - `0x738645578122` -> `B_obj_set_prop +0x2e5`
+  - `0x738644a09b73` -> `B_objDynMapGet +0x7d`
+- Aggregating `memfd:jit` samples through that map put the leading named helpers at roughly:
+  - `B_has_own_property_lookup` `5.13%` self
+  - `B_objDynMapGet` `1.90%`
+  - `B_objDictInsert` `1.63%`
+  - `B_objGetShapeChain` `1.32%`
+  - `B_obj_get_by_name` `1.32%`
+  - `B_jsLessOrEqual` `1.15%`
+  - `B_objSetNamedObjectPropProtoSetter` `1.14%`
+  - `B_regexVmRun` `1.13%`
+  - `B_objDynMapEntryAt` `1.01%`
+  - `B_obj_set_prop` `0.89%`
+- `memfd:doublemapper` remains .NET managed JIT code and is still not symbolicated. If we enable `DOTNET_PerfMapEnabled=1` together with `JS_PERFMAP=1`, the current JS perf-map writer may need merge support because both want `/tmp/perf-<pid>.map`.
+
+Discarded experiment:
+- Tried a guarded fast path inside the existing `Function.prototype.call` adapter for the common generic pattern `Object.prototype.hasOwnProperty.call(obj, key)`.
+- The guard compared the decoded target function code pointer against the built-in `Object.prototype.hasOwnProperty` adapter, so replacement of either `hasOwnProperty` or `.call` should fall back to normal dispatch.
+- During review, caught and fixed an experiment bug where the recorded code pointer was initially attached to the generic 3-arg method adapter instead of the actual hasOwnProperty adapter.
+- Focused smoke passed with observable fallback behavior:
+  - `true|false|false|replaced:a:1|callreplaced:a|true`
+- First YouTube run `.tmp/current/youtube-hasown-call-fastpath.*` was polluted by a QuoteLang runtime-extension rebuild:
+  - `applyInlineScripts.installModernDomCore=63425ms`
+  - wrote `QuoteLang runtime extension (13 thunks, 384923882 bytes)`
+  - not comparable for page latency.
+- Warm run `.tmp/current/youtube-hasown-call-fastpath-warm.*`:
+  - elapsed `36.66s`
+  - `script#36 total=16529ms`, `exec=15256ms`
+  - `applyInlineScripts.done=30889ms`
+  - `navigate.done=33796ms`
+  - `browse.waitVideoFrame=33810ms`
+  - `browse.renderFrameInitial=36236ms`
+- Baseline `.tmp/current/youtube-current-site-1ms.*`:
+  - elapsed `36.40s`
+  - `script#36 total=16576ms`, `exec=15223ms`
+  - `applyInlineScripts.done=31167ms`
+  - `navigate.done` around `33600ms`
+  - `browse.waitVideoFrame=33631ms`
+  - `browse.renderFrameInitial=36008ms`
+
+Conclusion:
+- The fast path is semantically plausible but does not improve first-frame latency or script#36 exec in the current YouTube flow.
+- Reverted the experiment. Do not re-chase `Object.prototype.hasOwnProperty.call` as a narrow adapter fast path without new evidence that this exact call shape is a seconds-scale cost.
+- The next lever should come from the top concrete script#36 active positions or from native/managed attribution, not another helper-level guess based only on sample counts.
+
+## 2026-06-07 Discarded Map-Backed Named-Write Route
+
+Status: discarded experiment; no source fix kept.
+
+Hypothesis:
+- The 5ms site sampler showed hot `ft19102` intervals doing sequential named writes into a wide namespace-like object.
+- Existing `objSetNamedObjectPropNewShape` routes new named fields to the dynamic map once an object already has live dynamic-map entries, but `objSetNamedObjectPropCachedChild` runs before that fallback.
+- Experiment: in `obj_set_prop`, when a named write misses own shape and the object already has a dynamic map, route a dyn-map miss through `objSetComputedKey` instead of `objSetNamedObjectProp`. This preserves the semantic front half and then inserts new data into the dynamic map, skipping cached-child shape transitions for already map-backed objects.
+
+Validation:
+- `dotnet build app/App.fsproj --no-restore` passed.
+- Focused smoke `.tmp/current/wide-dyn-named-smoke.js` returned:
+  - `1|false|1|1|5|true|6|7|0|true|set:2,own:9`
+- Existing smokes still passed:
+  - `.tmp/current/dynmap-proto-smoke.js` -> `1,7,3,1,2,7,11,true,false`
+  - `.tmp/current/descriptor-shape-semantics-smoke.js` -> `2:true:true:true:2:false:false:false:true:2`
+
+YouTube result:
+- First run `.tmp/current/youtube-wide-dyn-named-warm.*` was setup-polluted:
+  - elapsed `94.83s`
+  - `applyInlineScripts.installModernDomCore=63046ms`
+  - wrote `QuoteLang runtime extension (13 thunks, 384973959 bytes)`
+- Warm comparison `.tmp/current/youtube-wide-dyn-named-warm2.*`:
+  - elapsed `33.96s`
+  - `script#36 compile=1398ms`, `exec=13829ms`, `total=15227ms`
+  - `script#36 shapes=+14329`, `transitions=+7590`
+  - `applyInlineScripts.done=28158ms`
+  - `navigate.done=31096ms`
+  - `browse.waitVideoFrame=31107ms`
+  - `browse.renderFrameInitial=33560ms`
+- Previous warm baseline `.tmp/current/youtube-dynmap-set-canonical-warm2.*`:
+  - elapsed `33.85s`
+  - `script#36 total=15189ms`, `exec=13909ms`
+  - `script#36 shapes=+14329`, `transitions=+7590`
+  - `applyInlineScripts.done=28368ms`
+  - `browse.renderFrameInitial=33373ms`
+
+Conclusion:
+- The route is semantically plausible, but it does not change shape creation/transition counts and does not improve first-frame latency.
+- Reverted the experiment. The hot named writes are not explained by cached-child shape transitions on already map-backed objects.
+
+## 2026-06-07 Discarded Deferred-Body-Off Knob
+
+Status: discarded runtime knob; no source change.
+
+Hypothesis:
+- Warm YouTube still spends `~2.3s` in BaselineV4 lazy compilation.
+- If lazy callback overhead is worse than compiling executed functions in the main compile phase, disabling deferred function bodies might reduce total page latency despite increasing initial compile time.
+
+Experiment:
+- Ran YouTube with `JS_BASELINE_V4_DEFER_BODIES=0` plus normal browse/script metrics:
+  - artifact prefix `.tmp/current/youtube-defer-off-warm.*`
+
+Result:
+- The run was manually terminated after roughly 150s.
+- It had only reached `script#23` (`player_es6...base.js`, `len=2480425`) and was eagerly compiling nested functions:
+  - trace showed `deferBodies=false`
+  - `linearity-func '<b4-fn-2>$1' linearized in 441ms`
+- It had not reached the main Kevlar bundle.
+
+Conclusion:
+- Eagerly compiling all function bodies is a clear loss for YouTube and for the iteration loop.
+- Keep deferral. The viable target is overhead/codegen for the actually executed lazy functions, not disabling lazy compilation globally.
+
+## 2026-06-07 Discarded BaselineV4 Function CodeBuffer Sizing
+
+Status: discarded experiment; source reverted.
+
+Observation:
+- Lazy trace `.tmp/current/youtube-lazy-trace-current.*` showed nearly all lazy compile time coming from one huge function:
+  - `ftIdx=19105 name=<b4-lazy-1> elapsed=1624ms childStubs=25254 shapes=+1649`
+  - total lazy trace summary: `count=4909 sumMs=1817 ge10=3 ge25=1 ge50=1 ge100=1`
+- This matches the giant immediately executed wrapper body; previous eager `.call`/`.apply` IIFE work only moved this cost into initial compile.
+
+Hypothesis:
+- `compileFunctionBodyIntoSlot` starts every function body with `CodeBuffer(1024)`.
+- Huge generated functions may pay repeated buffer growth/copy cost while emitting code.
+
+Experiment:
+- Temporarily sized the function `CodeBuffer` from body length, parameter count, and child-function count, capped at 4MB.
+- `dotnet build app/App.fsproj --no-restore` passed.
+
+Result:
+- YouTube lazy trace `.tmp/current/youtube-codebuffer-sizing-lazy.*` regressed badly:
+  - elapsed `83.92s`
+  - `script#23 total=8096ms` vs usual `~3.9s`
+  - `script#36 compile=2672ms`, `exec=33857ms`, `total=36529ms`
+  - `script#36 lazyCompile=4743ms`
+  - total lazy trace summary: `count=4911 sumMs=5309 ge10=14 ge25=4 ge50=1 ge100=1`
+  - top lazy compile worsened to `ftIdx=19106 name=<b4-lazy-1> elapsed=4232ms childStubs=25254`
+- Reverted and rebuilt successfully.
+
+Conclusion:
+- Naive over-allocation for huge function emit buffers is worse, likely due memory/GC/cache effects.
+- Do not re-try body-size-based buffer preallocation without direct buffer-growth instrumentation proving copy growth dominates.
+
+## 2026-06-07 Discarded Lazy-Stub Batch CodeBuffer Sizing
+
+Status: discarded experiment; source reverted.
+
+Hypothesis:
+- The dominant lazy compile installs `25254` child stubs.
+- `compileBaselineV4LazyStubs` knows the entry count but starts from a default `CodeBuffer()`, so repeated growth while emitting the stub table might contribute to the `~1.6s` lazy compile.
+
+Experiment:
+- Temporarily changed the lazy-stub batch buffer to:
+  - `CodeBuffer(max 256 (entries.Length * 12 + 128))`
+- Build passed.
+
+Result:
+- YouTube lazy trace `.tmp/current/youtube-lazystub-buffer-lazy.*` was a negative signal:
+  - elapsed `82.39s`
+  - `script#36 compile=2499ms`, `exec=34090ms`, `total=36589ms`
+  - `script#36 lazyCompile=4160ms`
+  - top lazy compile: `ftIdx=19106 name=<b4-lazy-1> elapsed=3544ms childStubs=25254`
+  - total lazy trace summary: `count=4934 sumMs=4645 ge10=6 ge25=3 ge50=2 ge100=1`
+- The run also showed inflated initial shape counts compared with the normal warm trace, so not every field is cleanly attributable to this one-line change. Still, there is no positive signal.
+- Reverted and rebuilt successfully.
+
+Conclusion:
+- Lazy-stub `CodeBuffer` growth is not a proven win and the measured result regressed.
+- Do not keep or re-try stub-buffer pre-sizing without a direct breakdown showing `installLazyStubsImpl` itself dominates.
+
+## 2026-06-07 Discarded Function-Local Var No-Op Skip
+
+Status: discarded experiment; source reverted.
+
+Hypothesis:
+- The huge immediately executed wrapper has many `var` declarations without initializers.
+- Inside functions these bindings are already handled by the function prologue, but the statement emitter still called the top-level/global declaration helper for local `var` declarations before emitting nothing.
+- Skipping that helper for function-local no-initializer `var` declarations might reduce the dominant lazy body compile.
+
+Validation:
+- `dotnet build app/App.fsproj --no-restore` passed with the experiment.
+- Focused smoke `.tmp/current/local-var-decl-noop-smoke.js` returned:
+  - `undefined|true|undefined:false|number:7|3`
+- Descriptor smoke still passed.
+
+YouTube result:
+- With temporary lazy-detail instrumentation still present:
+  - `.tmp/current/youtube-local-var-noop-lazy.*`
+  - elapsed `33.27s`
+  - `script#36 compile=1394ms`, `exec=14037ms`, `total=15432ms`, `lazyCompile=1835ms`
+  - top lazy detail: `ftIdx=19105 compile=1596ms shapeSync=20ms installStubs=13ms post=0ms total=1630ms childStubs=25254`
+- Clean warm run with the var-skip experiment but without lazy-detail instrumentation:
+  - `.tmp/current/youtube-local-var-noop-warm.*`
+  - elapsed `34.08s`
+  - `script#36 compile=1225ms`, `exec=14014ms`, `total=15240ms`, `lazyCompile=1932ms`
+  - summary `setup=1557ms compile=5376ms exec=18359ms lazyCompile=2463ms totalApply=28251ms`
+  - `browse.renderFrameInitial=33687ms`
+
+Baseline comparison:
+- Previous warm baseline `.tmp/current/youtube-dynmap-set-canonical-warm2.*`:
+  - elapsed `33.85s`
+  - `script#36 total=15189ms`, `exec=13909ms`
+  - `summary totalApply=28368ms`
+  - `browse.renderFrameInitial=33373ms`
+
+Conclusion:
+- No meaningful first-frame improvement; the warm result is slightly worse/noisy.
+- The temporary lazy-detail split remains useful: on the giant lazy body, `shapeSync` was only `~20ms` and child-stub install only `~10-13ms`; the body emitter/codegen path itself is the expensive part.
+- Reverted the source and rebuilt successfully in `.tmp/current/build-b4-local-var-revert.*`.
+
+## 2026-06-07 Discarded Small RegExp Compile Cache
+
+Status: discarded experiment; source reverted.
+
+Hypothesis:
+- Current `script#36` reports many repeated RegExp compilations:
+  - `count=1462`, `repeat=1092`, `unique=370`
+  - top repeated patterns include short `len=6 flags=1 count=494` and `len=7 flags=1 count=347`
+- Caching compiled bytecode for exact small `(pattern, flags)` pairs could skip repeated parser/codegen work while still returning a fresh RegExp object.
+
+Experiment:
+- Added a bounded native cache for patterns up to `64` UTF-16 code units and bytecode up to `512` bytes.
+- Cache hits copied cached bytecode into a fresh RegExp allocation and reset `lastIndex`; misses used the existing parser/emitter path.
+- Hash collisions were guarded by exact pattern-character comparison.
+
+Validation:
+- `dotnet build app/App.fsproj --no-restore` passed.
+- Focused smoke `.tmp/current/regex-small-cache-smoke.js` returned:
+  - `true|true|0|0|true|2|0|0|true|0`
+- This verified distinct RegExp objects, fresh `lastIndex`, no expando leakage, and repeated cached construction/match correctness.
+
+YouTube result:
+- Fresh reverted baseline `.tmp/current/youtube-current-after-reverts.*`:
+  - elapsed `33.56s`
+  - `script#36 compile=1401ms`, `exec=13954ms`, `total=15356ms`, `lazyCompile=1838ms`
+  - summary `setup=1599ms compile=5634ms exec=18223ms lazyCompile=2312ms totalApply=28402ms`
+  - `browse.renderFrameInitial=33137ms`
+- First cache run `.tmp/current/youtube-regex-small-cache-warm.*` was polluted by runtime extension write:
+  - elapsed `100.39s`
+  - `applyInlineScripts.installModernDomCore=63943ms`
+  - wrote `QuoteLang runtime extension (13 thunks, 385000774 bytes)`
+  - `script#36 total=15212ms`, `exec=13885ms`
+  - `browse.renderFrameInitial=99718ms`
+- True warm cache run `.tmp/current/youtube-regex-small-cache-warm2.*`:
+  - elapsed `34.39s`
+  - `script#36 compile=1307ms`, `exec=14045ms`, `total=15352ms`, `lazyCompile=2015ms`
+  - summary `setup=1843ms compile=5358ms exec=18280ms lazyCompile=2483ms totalApply=28351ms`
+  - `browse.renderFrameInitial=33967ms`
+
+Conclusion:
+- No meaningful first-frame improvement; warm first render regressed by about `830ms`.
+- `script#36 total` was essentially unchanged, with exec/lazy noise offsetting any compile change.
+- Reverted the source and rebuilt successfully in `.tmp/current/build-regex-small-cache-revert.*`.
+- Do not re-chase RegExp compile caching as a startup lever without direct wall-time evidence inside `regex_compile`; the repeated-count signal alone is not enough.
+
+## 2026-06-07 ft19105 Call-Site Map Diagnostic
+
+Status: diagnostic only; no source fix kept.
+
+Context:
+- After reverting the RegExp cache experiment, a small smoke refreshed the stale base runtime snapshot.
+- The subsequent call-site-map YouTube run rebuilt the QuoteLang DOM runtime extension and had tracing overhead, so it is not a latency comparison.
+
+Artifact:
+- `.tmp/current/youtube-ft19105-callsite-map.*`
+- elapsed `106.27s`
+- `applyInlineScripts.installModernDomCore=63408ms`
+- `script#36 lazyCompile=14198ms` with call-site tracing enabled.
+
+Static call-site distribution for `ft=19105`:
+- total call sites: `38747`
+- by kind:
+  - `method=36119`
+  - `construct=1566`
+  - `plain=1062`
+- by argc:
+  - `0=2577`
+  - `1=10775`
+  - `2=15656`
+  - `3=485`
+  - `4=9217`
+  - `5=24`
+  - `6=7`
+  - `7=2`
+  - `9=3`
+  - `12=1`
+- top kind/argc buckets:
+  - `method/2=15048`
+  - `method/4=9166`
+  - `method/1=9140`
+  - `method/0=2290`
+  - `construct/1=962`
+  - `plain/1=673`
+  - `method/3=456`
+  - `construct/2=444`
+
+Conclusion:
+- This is static source shape, not dynamic execution frequency.
+- A no-this/plain direct-call fast path is unlikely to move the giant wrapper much by itself because the wrapper's call surface is overwhelmingly method calls.
+- The next call-dispatch diagnostic should count dynamic call executions by kind/argc in a warm run.
+- Any retained direct-call optimization should preserve the existing dynamic JS call-frame and root-frame discipline; the earlier word-stack shortcut failed this and overflowed.
+
+## 2026-06-07 Warm Dynamic Call Counts
+
+Status: diagnostic instrumentation only; no source fix retained from the count yet.
+
+Instrumentation:
+- Added opt-in BaselineV4 call counters behind `JS_BASELINE_V4_TRACE_CALL_COUNTS=1`.
+- Aggregate counters are cheap enough for warm timing.
+- Per-site counters add about `1s` overhead, so use them for attribution only.
+
+Aggregate warm artifact:
+- `.tmp/current/youtube-call-counts-warm.*`
+- elapsed `33.55s`
+- `script#36 compile=1333ms`, `exec=14026ms`, `total=15360ms`, `lazyCompile=1972ms`
+- summary `totalApply=28363ms`
+- `browse.waitVideoFrame=30686ms`
+- `browse.renderFrameInitial=33139ms`
+
+Top dynamic `script#36` call buckets:
+- `plain/1=160046`
+- `method/1=119259`
+- `method/2=87135`
+- `plain/3=49179`
+- `method/0=28927`
+- `plain/2=21340`
+- `method/4=18824`
+- `method/3=14106`
+- `construct/0=10058`
+
+Per-site warm artifact:
+- `.tmp/current/youtube-callsite-counts-warm.*`
+- elapsed `34.60s`
+- `script#36 compile=1320ms`, `exec=14407ms`, `total=15728ms`, `lazyCompile=2104ms`
+- `browse.renderFrameInitial=34201ms`
+
+Top dynamic `script#36` sites:
+- `24127`: `ft=25010 site=0 kind=plain argc=1 target=Var(String)`
+- `19900`: `ft=25000 site=3 kind=method argc=1 target=Read(Var(B).get,false)`
+- `19900`: `ft=25000 site=0 kind=method argc=1 target=Read(Var(H).get,false)`
+- `14962`: `ft=20383 site=2 kind=method argc=0 target=Read(Var(D).next,false)`
+- `12613`: `ft=25015 site=15 kind=plain argc=2 target=Sequence(2)`
+- `11699`: `ft=22147 site=0 kind=plain argc=1 target=Var(Number)`
+- `11628`: `ft=22246 site=0 kind=method argc=2 target=Read(Var(Reflect).metadata,false)`
+- `11628`: `ft=45152 site=0 kind=plain argc=1 target=Var(e)`
+
+Conclusion:
+- The remaining hot path is broad, but the top dynamic sites are concrete.
+- A plain-call-only shortcut is still too narrow for the wrapper overall.
+- The next generic optimization attempt should be guarded global `String`/`Number` conversion or guarded method dispatch for hot builtins such as `Map`/`WeakMap.get`, measured against `.tmp/current/youtube-current-after-reverts.*`.
+
+## 2026-06-07 Native Map/WeakMap.get Helper
+
+Status: discarded; source reverted.
+
+Attempt:
+- Added QuoteLang markers for `JsHeap.collectionMapGet` and `JsHeap.collectionWeakMapGet`.
+- Lowered those markers to standalone native builtins, `js_collection_map_get` and `js_collection_weakmap_get`.
+- Replaced QuoteLang `mapGet` / `weakMapGet` bodies with calls into the native helpers.
+
+Validation:
+- Build passed before smoke testing.
+- The minimal smoke `new Map().get("missing")` segfaulted with `JS_SNAPSHOT_AUTO=0`.
+- GDB mapped the crash into `js_collection_map_get`, entry-relative `0x629`.
+- The crash was a generated heap store through `rax=0xa000000137e8` with `heapBase=0x500000000590`, which looks like a double-added heap base.
+
+Conclusion:
+- The failure happens before any real collection lookup, in generated helper-internal allocation/closure code.
+- The likely problem is the large standalone helper body with many nested local functions, not Map indexing semantics.
+- Reverted all source changes from the experiment and rebuilt successfully in `.tmp/current/build-after-collection-get-revert.*`.
+- Future collection work should avoid a large local-function-heavy native helper; prefer a smaller helper with straight-line loops or a method-call dispatch optimization that keeps the existing QuoteLang implementation.
+
+## 2026-06-07 Combined JS/CoreCLR Perf Attribution
+
+Status: diagnostic/instrumentation fix retained; no latency optimization yet.
+
+Reason:
+- Recent implementation attempts were too speculative relative to the remaining `~33-34s` first-frame latency.
+- Switched back to attribution first: wall-time phase split, then sampled stacks with both generated-JS and managed .NET symbols.
+
+Instrumentation fix:
+- `dumpPerfMap` now preserves existing CoreCLR `/tmp/perf-<pid>.map` lines and rewrites only browser-owned `B_`/`BR_`/`JS_` symbols.
+- This lets `DOTNET_PerfMapEnabled=1` and `JS_PERFMAP=1` work in the same run instead of one clobbering the other.
+- Build passed in `.tmp/current/build-perfmap-merge.*`.
+
+Warm combined artifact:
+- `.tmp/current/youtube-perf-combined-symbols-warm.*`
+- elapsed `34.08s`
+- `applyInlineScripts.installModernDomCore=1507ms`
+- `script#23 compile=3566ms`, `exec=646ms`, `total=4212ms`
+- `script#36 compile=1301ms`, `exec=13790ms`, `total=15092ms`, `lazyCompile=1965ms`
+- summary `setup=1526ms`, `compile=5730ms`, `exec=18056ms`, `lazyCompile=2525ms`, `totalApply=28205ms`
+- `navigate.done=30537ms`
+- `browse.waitVideoFrame=30549ms`
+- `browse.renderFrameInitial=33161ms`
+
+Raw leaf DSO split:
+- `memfd:jit=30.07%`
+- `libcoreclr=24.07%`
+- `memfd:doublemapper=19.46%`
+- `[unknown]/kernel=15.73%`
+- `libclrjit=5.94%`
+
+Top mapped leaf symbols:
+- `B_has_own_property_lookup=4.65%`
+- `B_objDynMapGet=1.64%`
+- `B_objDictInsert=1.45%`
+- `B_objGetShapeChain=1.28%`
+- `B_obj_get_by_name=0.99%`
+- `B_objDynMapEntryAt=0.92%`
+- `B_regexVmRun=0.91%`
+- `B_objSetNamedObjectPropProtoSetter=0.89%`
+- `B_obj_set_prop=0.81%`
+
+Grouped leaf buckets:
+- property/shape/dyn-map helpers: `19.91%`
+- managed parse/compile: `7.73%`
+- browser/dom/render/media: `2.12%`
+- conversion/string/op: `1.31%`
+- array: `1.20%`
+- regex: `1.01%`
+- call/construct dispatch self: `0.11%`
+
+Inclusive stack notes:
+- `B_fn_apply=36.18%` and `B_js_construct_apply=9.47%` appear high inclusively, but their self time is low. They are ubiquitous call-stack frames, not automatic seconds-scale wins by themselves.
+- Compile path is real: `compilePageScriptCore`/BaselineV4 around `10%` inclusive, parser around `6%`, lazy compile around `4.8%`.
+
+Current read:
+- The remaining latency is mostly JS startup: page scripts plus runtime property work.
+- Media decode is not the startup blocker in this profile.
+- No single helper is a smoking gun. The strongest runtime lead is the broad property/shape/dyn-map cluster.
+- Compile is also material (`5.7s` compile plus `2.5s` lazy compile), so a script/code cache or parser/AST allocation reduction may be a larger lever than another one-off builtin fast path.
+
+## 2026-06-07 Property Helper Source Attribution
+
+Status: attribution attempt; initial `ytcfg` source read was downgraded after a filtered call-counter check.
+
+Reason:
+- The previous `property/shape/dyn-map helpers ~= 20%` bucket was too broad to justify another speculative helper rewrite.
+- Resolved the current hot JS caller labels before choosing another fix.
+
+Findings:
+- Existing body dumps in `.tmp/current/yt-ft-current-perf/` resolve the main property-helper callers:
+  - `ft=1036`: `ytcfg.d`, `return window.yt && yt.config_ || ytcfg.data_ || (ytcfg.data_ = {})`
+  - `ft=1037`: `ytcfg.get(k,o)`, `return k in ytcfg.d() ? ytcfg.d()[k] : o`
+  - `ft=1038`: `ytcfg.set(...)`, including `ytcfg.d()[key] = value` and object-copy `for-in` writes.
+- Aggregated helper leaf callers from `.tmp/current/youtube-perf-combined-symbols-warm.property-callers.txt`:
+  - property-helper leaf total in that file: `1882 / 11072` samples (`17.0%`).
+  - `ytcfg.d` (`JS_b4_ft1036`): `1281` samples.
+  - `ytcfg.set` (`JS_b4_ft1038`): `408` samples.
+  - `ytcfg.get` (`JS_b4_ft1037`): `144` samples.
+  - Combined `ytcfg.d/get/set`: `1833 / 1882`, or `97.4%` of attributed property-helper leaf samples.
+- This is runtime execution of functions defined by the tiny early `script#1`, not time spent running `script#1` itself. Later large scripts repeatedly call those helpers.
+
+Follow-up check:
+- Added diagnostic-only dynamic call-counter report knobs:
+  - `JS_BASELINE_V4_TRACE_CALL_COUNTS_TOP`
+  - `JS_BASELINE_V4_TRACE_CALL_COUNTS_FILTER`
+- Build passed: `.tmp/current/build-callcounter-filter.*`.
+- Filtered run: `.tmp/current/youtube-ytcfg-callcounts.*`.
+  - Not a latency baseline: the snapshot was stale, so setup fell back to slow init (`setup=99074ms`, elapsed `175.62s`).
+  - Script execution still looked comparable: `script#36 total=14764ms`, `exec=13629ms`.
+- Filtered dynamic call sites do not support high `ytcfg.get/set` activity in `script#36`:
+  - `script#36` filtered sites for `ft=1036/1037/1038`: `<none>`.
+  - Exact `ytcfg.d()` internal call sites appear only in early/small scripts, e.g. `script#11` has `84 + 2` filtered calls and later inline `ytcfg.set` snippets have tiny counts.
+  - Static search of saved large bundles found no direct `ytcfg.d/get/set` calls outside inline setup snippets.
+- Raw stack audit also showed suspicious generated-code range attribution around these ids:
+  - `/tmp/perf-1540642.map` places `B_browser_rtc_dc_send` immediately before `JS_b4_ft1036`, inside the same generated page-code neighborhood.
+  - Many helper samples have no reliable intermediate JS frame.
+
+Revised read:
+- The property/shape/dyn-map leaf bucket is real and still a strong runtime lead.
+- The `ytcfg` source-owner claim is not proven and should not drive an optimization.
+- The next rigorous step is source-site/function attribution for property helpers using current BaselineV4 site markers or explicit per-site counters, not post-hoc perf caller labels.
+- Compile/code-cache remains the other measured seconds-scale lead: the same warm run had `compile=5730ms` and `lazyCompile=2525ms` page-wide.
+
+## 2026-06-07 Fresh Site/Counter Attribution
+
+Status: current measured baseline; no source change.
+
+Command shape:
+- `BROWSER_TRACE_BROWSE_TIMING=1`
+- `BROWSER_TRACE_SCRIPT_METRICS=1`
+- `JS_BASELINE_RUNTIME_EXEC_TRACE_JIT_EXEC=1`
+- `JS_BASELINE_RUNTIME_EXEC_TRACE_JIT_INTERVAL_MS=5`
+- `JS_BASELINE_V4_TRACE_SITE_MARKERS=1`
+- `--browse https://www.youtube.com/watch?v=dQw4w9WgXcQ --wait-video-frame 45000 --wait 0`
+
+Artifact:
+- `.tmp/current/youtube-rigorous-site-current.*`
+- Process time: `elapsed=36.08s`, `user=48.65s`, `sys=3.54s`, `maxrss=2286456`.
+
+Wall-time breakdown:
+- `installModernDomCore=1626ms`
+- `script#23 compile=3690ms`, `exec=713ms`, `total=4403ms`
+- `script#36 compile=1307ms`, `exec=15110ms`, `total=16418ms`, `lazyCompile=3074ms`
+- Page summary: `setup=1647ms`, `compile=6023ms`, `exec=20118ms`, `lazyCompile=3995ms`, `totalApply=31050ms`
+- `applyInlineScripts.done=31056ms`
+- `navigate.done=33281ms`
+- `browse.waitVideoFrame=33291ms`
+- `browse.renderFrameInitial=35676ms`, including `renderFrame.contentReady=2097ms`
+
+Main bundle aggregation:
+- Parsed `2787` 5ms samples for `page-script/effects len=9807829`, covering `15106ms`.
+- Counter totals over those samples:
+  - `obj_get_by_name=131213`
+  - `obj_set_prop=83691`
+  - `obj_get_prop_flags=48095`
+  - `ic_slow_get=86792`
+  - `defineProperty=150`
+  - `defineProperties=380`
+  - `call=478`
+  - `apply=405`
+  - `length get/set=25768/285`
+
+Top sampled wall buckets:
+- `ft=-1 site=1 Expr Write(This.default_kevlar_base,true)`: `2749ms`, `18.2%`, almost zero property-counter deltas. This matches the `script#36 lazyCompile=3074ms` bucket.
+- `ft=19105`: `3406ms`, `22.5%`, broad wrapper/top-level generated setup.
+- `ft=1418`: `918ms`, `6.1%`, Polymer/custom-element style setup.
+- `ft=25000`: `793ms`, `5.2%`, Map/iterator-style `get`/`set` loop sites.
+- `ft=20383`: `548ms`, `3.6%`, iterator loop site.
+- `ft=45153`: `519ms`, `3.4%`, Polymer properties/object setup.
+
+Top individual property-counter sites:
+- `ft=20383 site=4 If Sequence(2)`: `411ms`, `get=5519`, `set=2535`, `ic=3779`
+- `ft=1418 site=11 Call(Method, Read(Var(m).call), 3)`: `369ms`, `get=4530`, `set=2949`, `ic=3215`
+- `ft=25000 site=12 new h()`: `249ms`, `get=3088`, `set=1696`, `ic=2501`
+- `ft=22245 site=15 Object.defineProperty-shaped expression`: `204ms`, `get=2986`, `set=975`, `ic=1918`
+
+Read:
+- The two solid current leads are compile/lazy compile and broad runtime property/setup work.
+- The property work is real but diffuse; it does not currently justify another narrow helper guess.
+- `defineProperty` is not a dominant counter in this run.
+- The most direct seconds-scale latency lever is likely code-cache or faster lazy-compile/codegen for the wrapper path. Runtime work needs lower-overhead per-site helper timing or a demonstrably shared property-path fix across the Polymer/setup sites.
+
+## 2026-06-07 Lazy/Wrapper Attribution Refinement
+
+Status: stronger lead found from existing lazy-detail artifact; no source change.
+
+Artifact:
+- `.tmp/current/youtube-local-var-noop-lazy.stderr`
+
+Lazy aggregate:
+- `compiledEvents=4908`
+- `totalElapsedMs=1799`
+- `childStubs=27319`
+- `shapes=2567`
+
+Dominant body:
+- `ftIdx=19105 name=<b4-lazy-1>`
+- `elapsed=1630ms`
+- `childStubs=25254`
+- `shapes=+1649`
+- Detailed split: `compile=1596ms`, `shapeSync=20ms`, `installStubs=13ms`, `post=0ms`
+
+Stub install aggregate:
+- `installEvents=874`
+- `totalStubs=40984`
+- `totalBytes=487626`
+- Large volume, but not the wall-time driver for the dominant body.
+
+Fresh-run cross-check:
+- In `.tmp/current/youtube-rigorous-site-current.stderr`, the main bundle reports:
+  - `ft=19105`: `631` active-function samples / `22.6%`
+  - `ft=-1 site=1 Write(This.default_kevlar_base,true)`: `497` active-position samples / `17.8%`
+- The `ft=-1` bucket has almost no property-counter deltas and matches the lazy/wrapper pause.
+- The `ft=19105` samples are generated setup writes/assignments such as `Write(Var(_).name,true)` and `Assign(Var(...),Function(...))`, not a single helper call.
+
+Read:
+- The strongest current lead is the generated wrapper/lazy function path, not a narrow builtin/helper.
+- Questions to answer before optimizing:
+  - Why does the wrapper/root compile carry about `3.65M` nodes while producing tiny root code?
+  - Why does lazy body `ft=19105` lower/compile a body with about `25k` child stubs on first execution?
+  - Can that wrapper/lazy body be represented, cached, or compiled in a cheaper way without changing JS semantics?
+- Runtime property work remains real, but it is currently the second target and needs either lower-overhead per-site timing or a shared generic property-path fix.
+
+## 2026-06-07 Await Safepoint Analysis Gate
+
+Status: source fix retained.
+
+Problem:
+- Focused player compile profiling showed `BaselineOsr.seedJsIrAwaitSites` / `JsIRFrameState.collectAwaitSites` taking about `2042ms`.
+- `collectAwaitSites` walked and canonicalized every nested function body, even when that body had no direct `await` or `yield`.
+- That made `deferBodies=true` much less effective: the machine-code body could be deferred while await/OSR metadata still analyzed many bodies that cannot produce await sites.
+
+Source change:
+- `js/Compile/JsIRFrameState.fs`
+- Added a cheap JSIR direct safepoint scan for expressions/statements.
+- `collectAwaitSites` and `collectFunctionFrameMetadataScopesForCps` now run the expensive canonical frame-state walk only when the script/function body directly contains `await` or `yield`.
+- Nested functions are still traversed, so nested async/generator bodies are still discovered; bodies with no direct safepoint just contribute zero sites without canonical analysis.
+
+Validation:
+- Build passed: `.tmp/current/build-jsir-safepoint-gate.*`.
+- Await OSR lazy tests passed: `.tmp/current/await-osr-lazy-after-safepoint-gate.*`.
+- Await OSR scaffold tests passed: `.tmp/current/await-osr-scaffold-after-safepoint-gate.*`.
+
+Focused player harness:
+- Before: `.tmp/current/player-compile-node-profile.*`
+  - `osrSeed=2041666us`
+  - `compile-baseline-v4 lower=2476ms emit=1336ms total=3812ms`
+- After: `.tmp/current/player-compile-node-profile-safepoint-gate.*` / `.tmp/current/player-compile-profile-safepoint-gate.*`
+  - `osrSeed=449577-467055us`
+
+Full YouTube comparison:
+- Before: `.tmp/current/youtube-attribution-minperf.*`
+  - `script#23 compile=3347ms`
+  - `totalApply=28019ms`
+  - `navigate.done=31102ms`
+  - `browse.waitVideoFrame=31112ms`
+  - `browse.renderFrameInitial=33584ms`
+- After run 1: `.tmp/current/youtube-safepoint-gate.*`
+  - `script#23 compile=1690ms`
+  - `script#36 compile=1263ms exec=13801ms total=15064ms lazyCompile=2486ms`
+  - `totalApply=25969ms`
+  - `navigate.done=28187ms`
+  - `browse.waitVideoFrame=28198ms`
+  - `browse.renderFrameInitial=30741ms`
+- After run 2: `.tmp/current/youtube-safepoint-gate-warm2.*`
+  - `script#23 compile=1882ms`
+  - `script#36 compile=1150ms exec=13619ms total=14769ms lazyCompile=2361ms`
+  - `totalApply=25798ms`
+  - `navigate.done=27994ms`
+  - `browse.waitVideoFrame=28010ms`
+  - `browse.renderFrameInitial=30530ms`
+
+Read:
+- Retained generic win: about `2s` less JS apply time and about `2.8-2.9s` less observed first-frame latency in these runs.
+- Remaining dominant measured bucket is still script#36 execution/lazy work, not player compile.
+- Next pass should attribute the `ft=19105` wrapper/lazy path and script#36 execution in more detail before trying another narrow helper optimization.
