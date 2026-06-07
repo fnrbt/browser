@@ -1,3 +1,203 @@
+2026-06-07 verified small fix - cold own dyn-map read probe
+- Source change:
+  - Added `ic_try_get_own_dynmap` as a cold named-read probe before full `ic_slow_get` for ordinary objects with an own dynamic map.
+  - The helper handles only own dynamic-map data properties and returns the normal miss sentinel for inherited/accessor/missing cases, so the existing full semantic path remains the fallback.
+  - Fixed the initial probe call frame after smoke testing: root-frame pop clobbered `RDI`, so misses restored the IC slot and symbol but not the receiver. The probe now saves/restores receiver, IC slot, and symbol in a 32-byte aligned save area.
+  - Replaced the new helper's raw `load64i` read with `ptr<int64> ... |> deref`.
+- Correctness:
+  - `.tmp/current/ic-own-dyn-probe-smoke-save-rdi.*` passed. It covers own dyn-map read, inherited getter fallback, and mixed shape/dyn reads.
+  - `.tmp/current/app-test-ic-own-dyn-probe-save-rdi.*`: `383/383 passed`, elapsed `2:41.10`.
+- YouTube comparison:
+  - First run after source change was not comparable end-to-end because runtime setup rebuilt state: `.tmp/current/youtube-ic-own-dyn-probe.*`, `setup=63331ms`.
+  - Warm comparable artifact: `.tmp/current/youtube-ic-own-dyn-probe-warm.*`.
+  - Compared to `.tmp/current/youtube-rigorous-builtin-perf.*`:
+    - `totalApply`: `26677ms -> 26140ms`.
+    - `script#36 exec`: `13974ms -> 13711ms`.
+    - `script#36 icSlow`: `86835 -> 68050`.
+    - `script#36 lookup ownDyn`: `54558 -> 35776`.
+    - `script#36 dynGet probes`: `475713 -> 486692` and `dynMap stringEq`: `127571 -> 130732`, so the win is from bypassing full IC slow semantics, not from reducing hash/probe work.
+  - End-to-end warm path stayed in the same broad range: `navigate.done=28381ms`, `browse.waitVideoFrame=28391ms`, `browse.renderFrameInitial=30733ms`.
+- Read:
+  - This is a real but modest generic fix, worth keeping because it directly reduces measured `script#36` IC slow-path pressure and moves comparable `totalApply` by about `0.5s`.
+  - It is not the high-leverage latency answer. The remaining lead is still broad `script#36` framework/bootstrap runtime work plus the smaller lazy compile bucket.
+
+2026-06-07 fresh rigor pass - no source edits
+- User concern accepted: the work needs to stay anchored to measured wall-time buckets, not helper speculation.
+- Fresh summary-only site attribution artifact:
+  - `.tmp/current/youtube-rigorous-site25-summary.*`
+  - Env: `BROWSER_TRACE_BROWSE_TIMING=1`, `BROWSER_TRACE_SCRIPT_METRICS=1`, `BROWSER_TRACE_BUILTIN_PERF=1`, `JS_BASELINE_RUNTIME_EXEC_TRACE_JIT_EXEC=1`, `JS_BASELINE_RUNTIME_EXEC_TRACE_JIT_SUMMARY_ONLY=1`, `JS_BASELINE_RUNTIME_EXEC_TRACE_JIT_INTERVAL_MS=25`, `JS_BASELINE_V4_TRACE_SITE_MARKERS=1`, `JS_BASELINE_EXEC_TIMEOUT_MS=180000`.
+  - Attribution run overhead is still visible: `elapsed=34.64s`, `totalApply=29507ms`, `navigate.done=31826ms`, `browse.waitVideoFrame=31835ms`, `browse.renderFrameInitial=34236ms`.
+  - The media wait is still not the long pole: video frame wait hit in `5ms` after navigation.
+- Fresh `script#36` read:
+  - `compile=1264ms`, `exec=14920ms`, `total=16184ms`, `lazyCompile=3049ms` in this attribution run.
+  - Counters remain aligned with the clean run: `get=131217`, `set=83702`, `computedSet=19577`, `flags=48095`, `icSlow=86809`.
+  - Dynamic maps remain central: `dynGet=411858/probes=475710`, `dynSet=130974/probes=312464`, `dynMap stringEq=127627`.
+  - Shape churn is present but bounded by current guards: `shapeOrigins named=4163`, `namedOverflow=5`, `propFlags=1791`, `defineFlags=3427`; not a 100k-shape problem anymore.
+- Fresh source-site attribution for `script#36`:
+  - Top active function samples:
+    - `ft=19105` module wrapper: `136 samples`, `23.1%`.
+    - `ft=-1` main/unknown: `106 samples`, `18.0%`.
+    - `ft=1418` custom-elements/Polymer registration wrapper: `39 samples`, `6.6%`.
+    - `ft=25000 D` Map cache helper: `33 samples`, `5.6%`.
+    - `ft=20383` iterator wrapper: `22 samples`, `3.7%`.
+    - `ft=45153` Polymer property registration: `14 samples`, `2.4%`.
+  - Top active positions include `Write(This.default_kevlar_base,true)`, `Call(Read(Var(m).call),3)`, iterator `Sequence(2)`, `Object.defineProperty`, `Map.get`/`Map.set`, and `Write(Read(Var(D).properties)[...])`.
+- Current conclusion:
+  - There is a solid lead: generic object/property behavior during first-run framework bootstrap.
+  - There is not yet a justified one-line fix. The source samples are spread across module wrapper setup, Polymer/custom-elements, Map helpers, iterators, and defineProperty/property registration, while the counters all converge on named get/set, IC slow get, dyn-map get/set/probes, and property flags.
+  - The next source edit should target an exact generic runtime path with before/after movement in `script#36 exec`, `totalApply`, and dyn-map/IC counters. If that cannot be named, add targeted attribution rather than optimize a helper on intuition.
+
+2026-06-07 latency rigor checkpoint - no source edits
+- User concern accepted: the current loop should stop speculative helper experiments and work from wall-time attribution.
+- Current clean low-overhead run still says first visible decoded frame is gated by JS, not media:
+  - `.tmp/current/youtube-rigorous-current.*`
+  - `applyInlineScripts.done=25870ms`, `navigate.done=28369ms`, `browse.waitVideoFrame=28379ms`, `browse.renderFrameInitial=30752ms`.
+  - Page script budget: `compile=4101ms`, `exec=17305ms`, `lazyCompile=2345ms`, `totalApply=25859ms`.
+  - `script#36` Kevlar is the largest single bucket: `compile=1366ms`, `exec=13331ms`, `lazyCompile=1882ms`, `total=14698ms`.
+- Solid leads, in measured order:
+  1. `script#36` execution is the main wall-clock bucket. The site-marker run attributes a large share to generic framework/bootstrap property work, especially `ft=19105` top-level namespace-style writes and the Polymer/Map/iterator helpers (`ft=1418`, `ft=25000`, `ft=20383`, `ft=45153`).
+  2. The runtime counters for `script#36` are broad and concrete: `obj_get_by_name=131216`, `obj_set_prop=83714`, `obj_get_prop_flags=48095`, `icSlow=86835`, `dynGet=411916/probes=475713`, `dynSet=130990/probes=312532`, `dynMap stringEq=127571`.
+  3. Initial compilation/lazy compilation is also seconds-scale: `compile=4101ms` and `lazyCompile=2345ms` page-wide, with `script#36 lazyCompile=1882ms`.
+- More precise current read:
+  - The old `ytcfg`/`ft1036` caller attribution is not solid enough to guide a fix.
+  - The high-confidence runtime lead is not "one helper"; it is first-run framework bootstrap through property set/get/enumeration paths.
+  - The top-level Kevlar wrapper shows long runs of unique named writes (`_.foo = ...`). ICs cannot help first execution of thousands of distinct write sites, so the target must be the generic first-time named-write/new-property path or dynamic-map insertion/lookup path, with before/after counters.
+- Gate for next source edit:
+  - Must name the intended measured bucket before editing.
+  - Must have a before/after YouTube run comparing at least `script#36 exec`, `totalApply`, and one direct counter group (`obj_set_prop`, `dynSet`, `dynGet`, `icSlow`, `shapeOrigins`, or helper perf share).
+  - If it only wins a small synthetic benchmark and does not move those numbers, revert/document it.
+
+2026-06-07 rigorous attribution follow-up - no source edits
+- User concern accepted: the next source change needs to come from measured seconds-scale buckets, not another speculative helper experiment.
+- Existing clean timing still says the wall clock is dominated by JS apply:
+  - `.tmp/current/youtube-rigorous-current.*`
+  - `applyInlineScripts.done=25870ms`, `navigate.done=28369ms`, `browse.waitVideoFrame=28379ms`, `browse.renderFrameInitial=30752ms`.
+  - Summary: `compile=4101ms`, `exec=17305ms`, `lazyCompile=2345ms`, `totalApply=25859ms`.
+  - `script#36` Kevlar is the main bucket: `compile=1366ms`, `exec=13331ms`, `lazyCompile=1882ms`, `total=14698ms`.
+- Existing perf and builtin counters identify the current runtime center:
+  - `.tmp/current/youtube-rigorous-current-perf.*`: leaf categories include `js-builtin=47.90%`; top helper leaves are `B_has_own_property_lookup=9.17%`, `B_objDictInsert=3.01%`, `B_objDynMapGet=2.75%`, `B_obj_get_by_name=2.47%`, `B_objSetNamedObjectPropProtoSetter=1.91%`.
+  - `.tmp/current/youtube-rigorous-builtin-perf.*`: `script#36 exec=13974ms`, `icSlow=86835`, `get=131216`, `set=83714`, `dynGet calls=411916/probes=475713`, `dynSet calls=130990/probes=312532`, `dynMap stringEq=127571`.
+  - Media is not the long pole in these runs; `waitVideoFrame` is only about `6-10ms` after navigation.
+- Corrected attribution:
+  - The old `ytcfg`/`ft1036` helper-caller read is not solid. Filtered call counters and static search did not show enough `ytcfg` calls in `script#36`; perf unwinding through generated JIT frames is too noisy to name that as the source owner.
+  - The hard lead is the generic object/property path under framework bootstrap code.
+- Site-marker follow-up:
+  - Artifact mined: `.tmp/current/youtube-rigorous-site-current.*`; attribution-only because site markers raise wall time.
+  - `script#36` in that run: `exec=15110ms`, `lazyCompile=3074ms`; totals during that script were `obj_get_by_name=131217`, `obj_set_prop=83702`, `obj_get_prop_flags=48095`, `ic_slow_get=86809`.
+  - Top interval-sampled functions by combined property counter pressure:
+    - `ft=19105`: `631` samples, `get=23473`, `set=24582`, `flags=9126`, `ic=20873`; top-level Kevlar wrapper / namespace writes.
+    - `ft=1418`: `169` samples, `get=11413`, `set=7208`, `flags=5611`, `ic=8042`; custom-element registration wrapper, `Object.setPrototypeOf`, `Map.set`, `customElements.define.call`.
+    - `ft=25000`: `148` samples, `get=10069`, `set=5135`, `flags=4886`, `ic=7955`; `Map.get`/`Map.set` cache helper.
+    - `ft=20383`: `101` samples, `get=7308`, `set=3387`, `flags=2875`, `ic=5163`; iterator wrapper using `.next`, `.done`, `.value`.
+    - `ft=45153`: `95` samples, `get=6798`, `set=3334`, `flags=2894`, `ic=4999`; Polymer property registration and `Object.assign`.
+  - Top dynamic call-count sites from `.tmp/current/youtube-callsite-counts-warm.*` line up with this instead of `ytcfg`: `String` conversion (`24k` calls), `Map.get` (`2 x 19.9k`), iterator `.next` (`14.9k`), `Number` conversion (`11.7k`), `Reflect.metadata`/decorator path (`11.6k`).
+- Current solid read:
+  - The big lever should be generic property/call behavior for framework bootstrap: named/global read IC quality, dyn-map probing/flags, Map/iterator/builtin method dispatch, or a compile/code cache.
+  - A kept source fix needs to reduce `script#36 exec`, `totalApply`, and at least one of `icSlow`, dyn-map probes, or property-helper perf share. Do not pursue a narrow helper without that proof.
+
+2026-06-07 rigorous latency pass - no source edits
+- User correction accepted: stop speculative helper experiments until the seconds-scale wall-time buckets are measured.
+- Current clean timing artifact:
+  - `.tmp/current/youtube-rigorous-current.*`
+  - Command used only `BROWSER_TRACE_BROWSE_TIMING=1`, `BROWSER_TRACE_SCRIPT_METRICS=1`, `JS_BASELINE_EXEC_TIMEOUT_MS=180000`.
+  - Process: `elapsed=31.13s`, `user=42.56s`, `sys=2.44s`, `maxrss=2172328`.
+  - `applyInlineScripts.done=25870ms`, `navigate.done=28369ms`, `browse.waitVideoFrame=28379ms`, `browse.renderFrameInitial=30752ms`.
+  - Script summary: `compile=4101ms`, `exec=17305ms`, `lazyCompile=2345ms`, `scriptTotal=21431ms`, `totalApply=25859ms`.
+  - Dominant scripts:
+    - `script#36` Kevlar: `compile=1366ms`, `exec=13331ms`, `total=14698ms`, `lazyCompile=1882ms`.
+    - `script#25`: `compile=1ms`, `exec=2758ms`, `total=2760ms`, `lazyCompile=402ms`.
+    - `script#23` player: `compile=1851ms`, `exec=625ms`, `total=2476ms`, `lazyCompile=34ms`.
+- Current CPU profile artifact:
+  - `.tmp/current/youtube-rigorous-current-perf.*`, `/tmp/perf-1603016.map`.
+  - Perf is attribution-only: `elapsed=34.08s`, `script#36 total=15211ms`, `exec=13848ms`, `lazyCompile=1892ms`, `totalApply=26699ms`.
+  - Manual map aggregation:
+    - leaf categories: `js-builtin=47.90%`, `unmapped=26.64%`, `managed-runtime=10.24%`, `managed-js=6.29%`, `managed-app=3.16%`, `js-code=2.47%`.
+    - top helper leaves: `B_has_own_property_lookup=9.17%`, `B_objDictInsert=3.01%`, `B_objDynMapGet=2.75%`, `B_obj_get_by_name=2.47%`, `B_objSetNamedObjectPropProtoSetter=1.91%`, `B_objDynMapEntryAt=1.87%`, `B_objGetShapeChain=1.81%`, `B_regexVmRun=1.63%`.
+    - helper caller aggregation tentatively attributes most helper samples to generated JS callers:
+      - `JS_b4_ft1036_<b4-fn-1>`: `34.39%` of total sample weight in helper leaves.
+      - `JS_b4_ft1038_<b4-fn-3>`: `9.59%`.
+      - `JS_b4_ft1037_<b4-fn-2>`: `2.97%`.
+    - Existing body dump for `ft1036` is the tiny `ytcfg.data_` getter:
+      - returns `(window.yt && yt.config_) || ytcfg.data_ || (ytcfg.data_ = {})`.
+      - Caveat: this caller attribution depends on unwinding generated JIT frames and may include stale/nearby return addresses. Treat `ft1036` as a candidate, not proof.
+    - Top `B_has_own_property_lookup` callers:
+      - `ft1036`: `7.21%` of total sample weight.
+      - `ft1038`: `1.96%`.
+    - Code read correction:
+      - `B_has_own_property_lookup` is the JS `hasOwnProperty` intrinsic helper, not the named-read IC helper.
+      - The hard perf fact is high property-helper CPU. The exact JS call site for `hasOwnProperty` still needs direct counter/site validation before a fix.
+- Current builtin-counter artifact:
+  - `.tmp/current/youtube-rigorous-builtin-perf.*`
+  - Attribution-only, low overhead relative to site sampling: `elapsed=32.43s`, `navigate.done=29587ms`, `waitVideoFrame=29597ms`, `renderFrameInitial=32050ms`.
+  - `script#36`: `exec=13974ms`, `icSlow=86835`, `get=131216`, `set=83714`, `computedSet=19577`, `dynGet calls=411916`, `dynGet probes=475713`, `dynSet calls=130990`, `dynSet probes=312532`, `dynMap stringEq=127571`.
+  - `script#25`: `exec=2890ms`, `icSlow=24315`, `dynGet calls=103455`, `dynGet probes=126701`, `dynSet calls=16384`, `dynSet probes=41442`, `dynMap stringEq=41993`.
+  - `script#23`: `exec=689ms`, `icSlow=2393`, much smaller than script#25/#36.
+- Current solid leads:
+  - Lead 1: property helpers, JS `hasOwnProperty`, named lookup, and dyn-map probing are the measured CPU center, not a random micro-helper. The `ft1036`/`ytcfg.data_` caller attribution is only a candidate because perf unwinding through generated JIT frames may be imperfect.
+  - Lead 2: Kevlar execution remains the main wall bucket; its counters show broad dyn-map/name lookup pressure (`411k` dyn gets, `475k` dyn-get probes, `86.8k` IC slow gets), so the next fix should target the generic IC/property lookup path and must show movement in both perf helper share and script#36 exec.
+  - Lead 3: lazy compile is still a real but smaller bucket (`~1.9s` for script#36); do not chase it before the property/IC evidence is resolved unless the IC lead collapses.
+- Not a current lead:
+  - Media decode: `waitVideoFrame` hits about `6-10ms` after navigation in these runs.
+  - Render/layout: still about `2.3-2.5s` after video frame, but it is behind `25-27s` of JS apply.
+  - Another narrow `String`, `Number`, call trampoline, regex cache, shape demotion, or JS-method `hasOwnProperty.call` experiment. If `hasOwnProperty` is revisited, first add/enable direct call-site counts and prove it is the same helper bucket shown by perf.
+
+Post-safepoint remaining latency attribution - no source edits
+- Commit made before this pass:
+  - `62f8b71 Avoid await analysis for bodies without safepoints`
+- Lazy trace artifact:
+  - `.tmp/current/youtube-post-safepoint-lazy-trace.*`
+  - Process time: `elapsed=31.49s`, `user=46.64s`, `sys=2.68s`, `maxrss=2452792`.
+  - Headline: `totalApply=26293ms`, `navigate.done=28683ms`, `browse.waitVideoFrame=28694ms`, `browse.renderFrameInitial=31116ms`.
+  - `script#23` player: `compile=1907ms`, `exec=665ms`, `total=2572ms`, `lazyCompile=54ms`.
+  - `script#36` Kevlar: `compile=1271ms`, `exec=13430ms`, `total=14701ms`, `lazyCompile=1924ms`.
+  - Page summary: `compile=3931ms`, `exec=17812ms`, `lazyCompile=2424ms`, `scriptTotal=21771ms`.
+- Lazy distribution:
+  - Parsed `4912` `[baseline-v4-lazy] compiled` lines.
+  - Aggregate from trace lines: `totalElapsedMs=1915`, `positiveElapsed=89`, `childStubs=27322`, `shapes=2567`.
+  - Dominant body: `ftIdx=19105 name=<b4-lazy-1> elapsed=1742ms childStubs=25254 shapes=+1649`.
+  - This means the remaining lazy bucket is not broad. One generated wrapper body accounts for most of it.
+- Site/counter artifact:
+  - `.tmp/current/youtube-post-safepoint-site10.*`
+  - This run is attribution-only. The 10ms JIT sampler is intrusive:
+    - `elapsed=37.77s`
+    - `script#36 exec=15292ms`, `lazyCompile=3108ms`
+    - `totalApply=31836ms`, `browse.renderFrameInitial=37401ms`
+  - Do not use these wall times as baseline numbers.
+- Script#36 sampled distribution from site10:
+  - Totals during script#36:
+    - `obj_get_by_name=131217`
+    - `obj_set_prop=83702`
+    - `obj_get_prop_flags=48095`
+    - `ic_slow_get=86809`
+    - `length get/set=25768/285`
+    - `prototype=16186`
+    - `call=479`, `apply=405`
+    - `defineProperty=150`, `defineProperties=380`
+    - `value=3794`
+  - Top active functions:
+    - `ft=19146` wrapper body: `331 samples`, `22.0%`.
+    - `ft=-1 site=1 Write(This.default_kevlar_base,true)`: `266 samples`, `17.7%`, matching the lazy wrapper compile pause.
+    - `ft=25041 D`: `83 samples`, `5.5%`, Map/iterator-style `get`/`set` loop.
+    - `ft=1418`: `76 samples`, `5.1%`, Polymer/custom-element style callback/property setup.
+    - `ft=20424`: `59 samples`, `3.9%`.
+    - `ft=45194`: `51 samples`, `3.4%`, Polymer property/object setup.
+  - Top positions after the lazy top-level pause:
+    - `ft=20424 site=4 If Sequence(2)`: `3.1%`.
+    - `ft=1418 site=11 Call(Method, Read(Var(m).call), 3)`: `2.7%`.
+    - `ft=22286 site=15 Object.defineProperty-shaped expression`: `1.5%`.
+    - `ft=25041 site=13 B.set(...)`: `1.5%`.
+    - `ft=25041 site=12 new h()`: `1.4%`.
+    - `ft=25403 site=10 new RegExp(...)`: `1.3%`.
+    - `ft=25041 site=7 B.get(...)`: `1.3%`.
+- Current rigorous read:
+  - The safepoint fix solved the player compile regression but not total latency.
+  - Remaining high-confidence buckets:
+    - `~1.7-1.9s`: lazy compile/register/install path for one generated wrapper body, mainly `ftIdx=19105/<b4-lazy-1>` with about `25k` child stubs.
+    - `~11s+`: actual script#36 execution after subtracting lazy compile; this is broad, not one helper.
+  - The next fix should be chosen from these measured buckets, not from a narrow helper guess:
+    - Lazy-wrapper path: avoid doing per-child lazy function/stub work up front when compiling the wrapper, or introduce a cheaper generic lazy function-object representation.
+    - Runtime path: target a generic property/call mechanism shared by the wrapper/Polymer/Map sites, and require another site/counter comparison before keeping it.
+
 Current verified fix - skip await/OSR analysis for bodies with no direct safepoint
 - Problem found by measurement, not guesswork:
   - Focused player compile profiling showed `BaselineOsr.seedJsIrAwaitSites` / `JsIRFrameState.collectAwaitSites` taking about `2042ms` before the fix.
