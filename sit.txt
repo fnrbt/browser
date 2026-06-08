@@ -1,3 +1,45 @@
+2026-06-07 fresh post-CSS latency attribution
+- Purpose: answer the user's concern directly with a fresh measurement instead of another speculative edit.
+- Command: warm YouTube watch page under `perf record -F 99 -g --call-graph fp` with `DOTNET_PerfMapEnabled=1`, `COMPlus_PerfMapEnabled=1`, `JS_PERFMAP=1`, `BROWSER_TRACE_BROWSE_TIMING=1`, `BROWSER_TRACE_SCRIPT_METRICS=1`, and `JS_BASELINE_EXEC_TIMEOUT_MS=180000`.
+- Artifacts:
+  - `.tmp/current/youtube-post-css-current-perf.*`
+  - Perf map `/tmp/perf-2573119.map`
+  - Parsed summaries:
+    - `.tmp/current/youtube-post-css-current-perf.bucket.txt`
+    - `.tmp/current/youtube-post-css-current-perf.property-mechanisms.txt`
+    - `.tmp/current/youtube-post-css-current-perf.property-callpaths.txt`
+- Warm wall split:
+  - `elapsed=28.09s`, `applyInlineScripts.done=21917ms`, `browse.performNavigate=24240ms`, `browse.waitVideoFrame=24249ms`, `browse.renderFrameInitial=26564ms`.
+  - `script#36 total=11902ms`, `compile=1264ms`, `exec=10638ms`, `lazyCompile=1054ms`, `allocTotal=704071728`.
+  - Page summary: `setup=1739ms`, `compile=3202ms`, `exec=14304ms`, `lazyCompile=1459ms`, `totalApply=21904ms`, `allocTotal=1685375336`.
+  - Layout/render after video is now smaller: `updateContent.layout=1899ms`, `renderFrame.contentReady=2026ms`; video wait itself was `9ms`.
+- Perf top-level split:
+  - App/dotnet thread was `66.22%` of all sampled CPU.
+  - On the App thread: `property-runtime=34.37%`, `managed-app=18.36%`, `native/other=14.75%`, `native-coreclr=10.88%`, `other-js-builtin=8.72%`, `compile-managed=6.27%`, `js-code=3.27%`, `regex-runtime=2.21%`.
+  - Background costs are real: `.NET TP Worker=13.96%` all-sample CPU, `.NET Server GC=11.48%`, `.NET BGC=2.46%`, `.NET Tiered Compilation=5.08%`. They are not all serial wall time, but they confirm allocation/compile/JIT pressure.
+- Property-runtime split by first mechanism:
+  - `named-set-semantics=5.98%` all samples.
+  - `shape-proto-scan=5.10%`.
+  - `dynmap-set-insert=3.33%`.
+  - `dynmap-get-probe=3.24%`.
+  - `dynmap-enumeration=1.69%`.
+  - `define-property=1.62%`.
+  - `dynmap-flags-descriptor=0.32%`.
+- Top property paths:
+  - Named write miss/proto setter path via `JS_b4_compileNamedWriteICWord`.
+  - Dynamic-map inserts via `B_objDictInsert -> B_objDynMapSet`, mostly named writes and call/from-stack object setup.
+  - Prototype/shape reads via `B_objGetShapeChain -> B_objGetProtoByName`, mostly property reads/calls.
+  - Dynamic-map read probes via named reads, method named reads, property reads/writes.
+  - Enumeration is mostly `obj_keys_enum` / `ForInKeys`.
+- Current read:
+  - We do have solid leads. The dominant wall gate is still JS application, especially `script#36` execution.
+  - The largest resolved CPU gate is broad property runtime. It is not one helper; the largest single property family is only roughly a low-single-digit share of total CPU and about `~1s` scale of App-thread time.
+  - A narrow IC tweak is not justified unless it attacks named-write/property-runtime family behavior broadly and predicts movement in `script#36 exec`, `totalApply`, and the direct counters.
+  - The other solid, non-speculative lever is allocation/compile/JIT: page allocation is still `~1.69GB`, compile+lazy is `~4.66s`, GC threads are `~13.94%` of all sampled CPU, and compiler/tiered/JIT threads are material.
+- Next rigorous step:
+  - Do not edit a runtime fast path yet.
+  - Either add low-overhead wall timers/counters for property families (`named write miss/proto setter`, `dynmap insert`, `shape/proto read`, `dynmap read`, `enumeration`) or choose an allocation/compile target from EventPipe stacks where the predicted movement is measured in `compile`, `lazyCompile`, `allocTotal`, and GC samples.
+
 2026-06-07 verified CSS supports allocation fix
 - Source fix: moved the known `@supports` property set in `engine/Cascade.fs` out of `evaluateSupportsCondition` so it is built once instead of once per recursive/supports evaluation.
 - Prediction before measuring:

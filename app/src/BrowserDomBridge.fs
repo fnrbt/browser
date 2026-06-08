@@ -72,6 +72,227 @@ let private envFlag name =
     | "FALSE" -> false
     | _ -> true
 
+let private instrumentYoutubeUmpPlayerScript (sourceSummary: string) (script: string) =
+    let mutable applied = 0
+    let replace (label: string) (before: string) (after: string) (text: string) =
+        if text.Contains(before, StringComparison.Ordinal) then
+            applied <- applied + 1
+            text.Replace(before, after, StringComparison.Ordinal)
+        else
+            eprintfn "[yt-ump-source] missing rewrite %s url=%s" label sourceSummary
+            text
+
+    let script =
+        script
+        |> replace
+            "qes-view"
+            """QEs=function(R,K=0,x=-1){if(!R.totalLength||!x)return new DataView(new ArrayBuffer(0));x<0&&(x=R.totalLength-K);R.focus(K);if(!GC(R,K,x)){var X=R.A,Z=R.V;R.focus(K+x-1);Z=new Uint8Array(R.V+R.S[R.A].length-Z);let e=0;for(let I=X;I<=R.A;I++)Z.set(R.S[I],e),e+=R.S[I].length;R.S.splice(X,R.A-X+1,Z);Cq(R);R.focus(K)}X=R.S[R.A];return new DataView(X.buffer,X.byteOffset+K-R.V,x)};"""
+            """QEs=function(R,K=0,x=-1){try{if(R&&R.totalLength<1000)console.log("[yt-ump-src] QEs entry total="+R.totalLength+" K="+K+" x="+x+" chunks="+(R.S&&R.S.length)+" A="+R.A+" V="+R.V);}catch($e){}if(!R.totalLength||!x)return new DataView(new ArrayBuffer(0));x<0&&(x=R.totalLength-K);R.focus(K);try{if(R&&R.totalLength<1000)console.log("[yt-ump-src] QEs after-focus total="+R.totalLength+" K="+K+" x="+x+" chunks="+(R.S&&R.S.length)+" A="+R.A+" V="+R.V+" chunkLen="+(R.S&&R.S[R.A]&&R.S[R.A].length)+" chunkOff="+(R.S&&R.S[R.A]&&R.S[R.A].byteOffset)+" bufLen="+(R.S&&R.S[R.A]&&R.S[R.A].buffer&&R.S[R.A].buffer.byteLength));}catch($e){}var X;if(!GC(R,K,x)){X=R.A;var Z=R.V;R.focus(K+x-1);Z=new Uint8Array(R.V+R.S[R.A].length-Z);let e=0;for(let I=X;I<=R.A;I++)Z.set(R.S[I],e),e+=R.S[I].length;R.S.splice(X,R.A-X+1,Z);Cq(R);R.focus(K);try{if(R&&R.totalLength<1000)console.log("[yt-ump-src] QEs merged total="+R.totalLength+" K="+K+" x="+x+" chunks="+(R.S&&R.S.length)+" A="+R.A+" V="+R.V+" chunkLen="+(R.S&&R.S[R.A]&&R.S[R.A].length)+" chunkOff="+(R.S&&R.S[R.A]&&R.S[R.A].byteOffset)+" bufLen="+(R.S&&R.S[R.A]&&R.S[R.A].buffer&&R.S[R.A].buffer.byteLength));}catch($e){}}X=R.S[R.A];let $off=X.byteOffset+K-R.V;try{if(R&&R.totalLength<1000)console.log("[yt-ump-src] QEs view total="+R.totalLength+" K="+K+" x="+x+" A="+R.A+" V="+R.V+" off="+$off+" chunkLen="+(X&&X.length)+" chunkOff="+(X&&X.byteOffset)+" bufLen="+(X&&X.buffer&&X.buffer.byteLength));}catch($e){}try{return new DataView(X.buffer,$off,x)}catch($e){try{console.log("[yt-ump-src] QEs view catch total="+(R&&R.totalLength)+" K="+K+" x="+x+" A="+(R&&R.A)+" V="+(R&&R.V)+" off="+$off+" chunkLen="+(X&&X.length)+" chunkOff="+(X&&X.byteOffset)+" bufLen="+(X&&X.buffer&&X.buffer.byteLength)+" name="+($e&&$e.name)+" msg="+($e&&$e.message));}catch($e2){}throw $e}};"""
+        |> replace
+            "hu-compact-copy"
+            """HU=function(R,K=0,x=-1){R=Ok(R,K,x);K=new Uint8Array(R.length);try{K.set(R)}catch(X){for(x=0;x<R.length;x++)K[x]=R[x]}return K};"""
+            """HU=function(R,K=0,x=-1){R=Ok(R,K,x);try{if(R&&R.length<1000)console.log("[yt-ump-src] HU source len="+R.length+" off="+R.byteOffset+" buf="+(R.buffer&&R.buffer.byteLength)+" first="+R[0]+" last="+R[R.length-1]);}catch($e){}K=new Uint8Array(R.length);try{K.set(R)}catch(X){try{console.log("[yt-ump-src] HU set catch name="+(X&&X.name)+" msg="+(X&&X.message));}catch($e){}for(x=0;x<R.length;x++)K[x]=R[x]}try{if(K&&K.length<1000)console.log("[yt-ump-src] HU out len="+K.length+" off="+K.byteOffset+" buf="+(K.buffer&&K.buffer.byteLength)+" first="+K[0]+" last="+K[K.length-1]);}catch($e){}return K};"""
+        |> replace
+            "ee-webm-index-state"
+            """else this.j=g.OE(R)}if(this.info.Rx()&&this.A&&this.j){R=new DataView(this.A.buffer);K=this.index;Z=this.j;x=this.indexRange.end;"""
+            """else this.j=g.OE(R)}if(this.info.Rx()&&this.A&&this.j){try{console.log("[yt-ump-src] EE.jN ready id="+(this.info&&this.info.id)+" initLen="+(this.A&&this.A.length)+" initOff="+(this.A&&this.A.byteOffset)+" initBuf="+(this.A&&this.A.buffer&&this.A.buffer.byteLength)+" idxLen="+(this.j&&this.j.length)+" idxOff="+(this.j&&this.j.byteOffset)+" idxBuf="+(this.j&&this.j.buffer&&this.j.buffer.byteLength)+" indexEnd="+(this.indexRange&&this.indexRange.end));}catch($e){}try{R=new DataView(this.A.buffer)}catch($e){try{console.log("[yt-ump-src] EE.jN init DataView catch name="+($e&&$e.name)+" msg="+($e&&$e.message)+" initLen="+(this.A&&this.A.length)+" initOff="+(this.A&&this.A.byteOffset)+" initBuf="+(this.A&&this.A.buffer&&this.A.buffer.byteLength));}catch($e2){}throw $e}K=this.index;Z=this.j;x=this.indexRange.end;"""
+        |> replace
+            "webm-child-view"
+            """iN=function(R){var K=Jl(R,!0),x=R.S.byteOffset+R.pos;x=new DataView(R.S.buffer,x,Math.min(K,R.S.buffer.byteLength-x));x=new Ym(x,R.start+R.pos);R.pos+=K;return x};"""
+            """iN=function(R){var K=Jl(R,!0),x=R.S.byteOffset+R.pos,$len=Math.min(K,R.S.buffer.byteLength-x);try{if(R&&R.S&&R.S.byteLength<2000)console.log("[yt-ump-src] iN view parentLen="+(R.S&&R.S.byteLength)+" parentOff="+(R.S&&R.S.byteOffset)+" parentBuf="+(R.S&&R.S.buffer&&R.S.buffer.byteLength)+" pos="+R.pos+" K="+K+" childOff="+x+" childLen="+$len+" start="+R.start);}catch($e){}try{x=new DataView(R.S.buffer,x,$len)}catch($e){try{console.log("[yt-ump-src] iN DataView catch parentLen="+(R.S&&R.S.byteLength)+" parentOff="+(R.S&&R.S.byteOffset)+" parentBuf="+(R.S&&R.S.buffer&&R.S.buffer.byteLength)+" pos="+R.pos+" K="+K+" childOff="+x+" childLen="+$len+" name="+($e&&$e.name)+" msg="+($e&&$e.message));}catch($e2){}throw $e}x=new Ym(x,R.start+R.pos);R.pos+=K;return x};"""
+        |> replace
+            "webm-byte-read"
+            """QR=function(R){return R.S.getUint8(R.pos++)};"""
+            """QR=function(R){var $p=R.pos++;try{return R.S.getUint8($p)}catch($e){try{console.log("[yt-ump-src] QR catch pos="+$p+" next="+R.pos+" len="+(R.S&&R.S.byteLength)+" off="+(R.S&&R.S.byteOffset)+" buf="+(R.S&&R.S.buffer&&R.S.buffer.byteLength)+" start="+R.start+" name="+($e&&$e.name)+" msg="+($e&&$e.message));}catch($e2){}throw $e}};"""
+        |> replace
+            "v6-feed"
+            """V6=class{constructor(R){this.eN=R;this.S=new JQ}feed(R){lJ(this.S,R);this.WI()}WI(){"""
+            """V6=class{constructor(R){this.eN=R;this.S=new JQ}feed(R){try{console.log("[yt-ump-src] V6.feed chunk="+(R&&R.totalLength)+" bufferedBefore="+(this.S&&this.S.totalLength)+" eN="+(this.eN&&this.eN.constructor&&this.eN.constructor.name));}catch($e){}lJ(this.S,R);try{console.log("[yt-ump-src] V6.feed bufferedAfter="+(this.S&&this.S.totalLength));}catch($e){}this.WI()}WI(){"""
+        |> replace
+            "v6-n9"
+            """this.eN.N9(K,X);this.S=Z"""
+            """try{console.log("[yt-ump-src] V6.N9 id="+K+" len="+(X&&X.totalLength)+" remaining="+(Z&&Z.totalLength)+" eN="+(this.eN&&this.eN.constructor&&this.eN.constructor.name));}catch($e){}this.eN.N9(K,X);this.S=Z"""
+        |> replace
+            "onesie-header"
+            """this.A[K]=t;this.N[K]=q;G||(this.S[t]={videoId:q,L0:!1,H7:b,headers:[]});this.S[t].headers.push(R);this.eN.wH(q,"""
+            """try{console.log("[yt-ump-src] MSh.U header hid="+K+" itag="+R.itag+" format="+t+" video="+q+" enc="+x+" cH="+T+" Ny="+e+" start="+I+" dur="+u+" existed="+G+" hasSK="+!!this.eN.SK);}catch($e){}this.A[K]=t;this.N[K]=q;G||(this.S[t]={videoId:q,L0:!1,H7:b,headers:[]});this.S[t].headers.push(R);this.eN.wH(q,"""
+        |> replace
+            "onesie-data"
+            """var X=this.A[x]||null,Z=this.N[x]||"";X&&(this.rA(this.S[X].H7?"oafs_r":"ovfs_r"),this.queue.enqueue(Z,x,X,R,K))"""
+            """var X=this.A[x]||null,Z=this.N[x]||"";try{console.log("[yt-ump-src] MSh.D data kind="+(K?12:21)+" hid="+x+" len="+R.totalLength+" mapped="+X+" video="+Z+" qlen="+(this.queue&&this.queue.S&&this.queue.S.length));}catch($e){}X&&(this.rA(this.S[X].H7?"oafs_r":"ovfs_r"),this.queue.enqueue(Z,x,X,R,K))"""
+        |> replace
+            "onesie-pi"
+            """if(e)R.i_.eN.SK?.get(x)?.S(X,Z,e);else if(I)"""
+            """if(e){try{var $sk=R.i_&&R.i_.eN&&R.i_.eN.SK,$entry=$sk&&$sk.get(x);console.log("[yt-ump-src] PI data video="+x+" hid="+X+" fmt="+Z+" len="+(e&&e.totalLength)+" hasSK="+!!$sk+" hasEntry="+!!$entry+" entryKS="+($entry&&$entry.KS&&$entry.KS(Z)));}catch($e){}R.i_.eN.SK?.get(x)?.S(X,Z,e)}else if(I)"""
+        |> replace
+            "vsu-s"
+            """S(R,K,x){(K=this.B9.get(K))&&!K.u7&&(bP?(K.e2.has(R)||K.e2.set(R,{data:new JQ,rD:0,tT:!1}),lJ(K.e2.get(R).data,x)):lJ(K.Tj,x),K.bytesReceived+=x.totalLength,K.AF=!0)}"""
+            """S(R,K,x){try{var $k=this.B9.get(K);console.log("[yt-ump-src] VSu.S hid="+R+" fmt="+K+" len="+(x&&x.totalLength)+" hasTrack="+!!$k+" u7="+($k&&$k.u7)+" bP="+bP);}catch($e){}(K=this.B9.get(K))&&!K.u7&&(bP?(K.e2.has(R)||K.e2.set(R,{data:new JQ,rD:0,tT:!1}),lJ(K.e2.get(R).data,x)):lJ(K.Tj,x),K.bytesReceived+=x.totalLength,K.AF=!0)}"""
+        |> replace
+            "vsu-bz"
+            """bZ(){for(let R of this.B9.values())if(R.AF){if(R.onProgress)R.onProgress();R.AF="""
+            """bZ(){try{console.log("[yt-ump-src] VSu.bZ tracks="+Array.from(this.B9.keys()).join("|"));}catch($e){}for(let R of this.B9.values())if(R.AF){try{console.log("[yt-ump-src] VSu.bZ progress bytes="+R.bytesReceived+" rb="+R.rb+" e2="+(R.e2&&R.e2.size)+" yZ="+(R.yZ&&R.yZ.length)+" hasOnProgress="+!!R.onProgress);}catch($e){}if(R.onProgress)R.onProgress();R.AF="""
+        |> replace
+            "nf-new-progress"
+            """this.formatId=K;this.Zi=X;this.lastError=null;this.onProgress=()=>{this.dQ()||("""
+            """this.formatId=K;this.Zi=X;this.lastError=null;try{console.log("[yt-ump-src] nF.new fmt="+K+" rc="+(x&&x.length)+" state="+this.state);}catch($e){}this.onProgress=()=>{try{console.log("[yt-ump-src] nF.onProgress fmt="+this.formatId+" state="+this.state+" complete="+this.isComplete()+" zf="+this.Zi.zF(this.formatId)+" u7="+this.Zi.u7(this.formatId)+" sp="+JSON.stringify(this.Sp()));}catch($e){}this.dQ()||("""
+        |> replace
+            "px-entry"
+            """pX=function(R,K){if(K.dQ()||R.dQ())"""
+            """pX=function(R,K){try{var $fv=R.fV&&R.fV(),$qw=K.qw&&K.qw($fv);console.log("[yt-ump-src] pX state="+K.state+" complete="+K.isComplete()+" class="+(K&&K.constructor&&K.constructor.name)+" fV="+$fv+" qw="+($qw&&$qw.join&&$qw.join("|")));}catch($e){}if(K.dQ()||R.dQ())"""
+        |> replace
+            "tk-entry"
+            """Tk=function(R){for(;R.S.length&&R.S[0].Ol(R.fV());){let K=R.S.shift();zxx(R,K)}R.S.length&&zxx(R,R.S[0])}"""
+            """Tk=function(R){try{console.log("[yt-ump-src] Tk queue="+R.S.length+" fV="+(R.fV&&R.fV()));}catch($e){}for(;R.S.length&&R.S[0].Ol(R.fV());){let K=R.S.shift();zxx(R,K)}R.S.length&&zxx(R,R.S[0])}"""
+        |> replace
+            "zxx-entry"
+            """zxx=function(R,K){K instanceof jR&&(R.jN=K);var x=new Set(K.qw(R.fV()));for(let I of x){"""
+            """zxx=function(R,K){K instanceof jR&&(R.jN=K);var $q=K.qw(R.fV());try{console.log("[yt-ump-src] zxx entry class="+(K&&K.constructor&&K.constructor.name)+" state="+K.state+" fV="+R.fV()+" qw="+($q&&$q.join&&$q.join("|")));}catch($e){}var x=new Set($q);for(let I of x){"""
+        |> replace
+            "zxx-zf-wx"
+            """if(!K.zF(I,R.fV()))continue;Z=K.WX(I,R.fV());for(let u of Z){"""
+            """var $zf=K.zF(I,R.fV());try{console.log("[yt-ump-src] zxx fmt="+I+" zF="+$zf+" C5="+(x&&x.length)+" isSd="+(K instanceof Sd));}catch($e){}if(!$zf)continue;Z=K.WX(I,R.fV());try{console.log("[yt-ump-src] zxx WX fmt="+I+" slices="+(Z&&Z.length));}catch($e){}for(let u of Z){"""
+        |> replace
+            "zxx-pm"
+            """try{pM(e,x,u)}catch(T){"""
+            """try{console.log("[yt-ump-src] zxx pM fmt="+I+" track="+(Z?"audio":"video")+" slice="+(u&&u.info&&u.info.W9&&u.info.W9()));}catch($e){}try{pM(e,x,u)}catch(T){"""
+        |> replace
+            "gg-box-scan"
+            """g.GG=function(R,K,x){for(;Ca(R,K);){let X=lN(R,K);if(X.type===x)return X;K=j4(X.type)?K+8:K+X.size}return null};"""
+            """g.GG=function(R,K,x){try{if(x===1936286840)console.log("[yt-ump-src] GG entry target="+x+" K="+K+" len="+(R&&R.byteLength)+" off="+(R&&R.byteOffset)+" buf="+(R&&R.buffer&&R.buffer.byteLength));}catch($e){}for(;;){let $ok;try{$ok=Ca(R,K)}catch($e){try{console.log("[yt-ump-src] GG Ca catch target="+x+" K="+K+" len="+(R&&R.byteLength)+" off="+(R&&R.byteOffset)+" buf="+(R&&R.buffer&&R.buffer.byteLength)+" name="+($e&&$e.name)+" msg="+($e&&$e.message));}catch($e2){}throw $e}if(!$ok)break;let X;try{X=lN(R,K)}catch($e){try{console.log("[yt-ump-src] GG lN catch target="+x+" K="+K+" len="+(R&&R.byteLength)+" off="+(R&&R.byteOffset)+" buf="+(R&&R.buffer&&R.buffer.byteLength)+" name="+($e&&$e.name)+" msg="+($e&&$e.message));}catch($e2){}throw $e}try{if(x===1936286840)console.log("[yt-ump-src] GG box target="+x+" K="+K+" size="+(X&&X.size)+" type="+(X&&X.type)+" len="+(R&&R.byteLength));}catch($e){}if(X.type===x)return X;K=j4(X.type)?K+8:K+X.size}try{if(x===1936286840)console.log("[yt-ump-src] GG miss target="+x+" K="+K+" len="+(R&&R.byteLength));}catch($e){}return null};"""
+        |> replace
+            "wb2-trace"
+            """WB2=function(R){R=new v9$(R.data,R.offset,R.size,R.type,R.A);var K=uN(R);R.skip(7);var x=S4(R);if(K===0){K=S4(R);var X=S4(R)}else K=pa(R),X=pa(R);R.skip(2);var Z=Al(R),e=[],I=[];for(let u=0;u<Z;u++){let A=S4(R);e.push(A);I.push(S4(R));R.skip(4)}return{timescale:x,n2:K,vr:X,Bv:e,cq:I}};"""
+            """WB2=function(R){try{console.log("[yt-ump-src] WB2 entry boxSize="+(R&&R.size)+" boxOffset="+(R&&R.offset)+" dataLen="+(R&&R.data&&R.data.byteLength)+" dataOffset="+(R&&R.dataOffset)+" type="+(R&&R.type));}catch($e){}R=new v9$(R.data,R.offset,R.size,R.type,R.A);var K=uN(R);R.skip(7);var x=S4(R);try{console.log("[yt-ump-src] WB2 header version="+K+" pos="+R.S+" size="+R.size+" timescale="+x);}catch($e){}if(K===0){K=S4(R);var X=S4(R)}else K=pa(R),X=pa(R);R.skip(2);var Z=Al(R),e=[],I=[];try{console.log("[yt-ump-src] WB2 refs count="+Z+" pos="+R.S+" size="+R.size+" first="+K+" offset="+X);}catch($e){}for(let u=0;u<Z;u++){try{console.log("[yt-ump-src] WB2 ref index="+u+" pos="+R.S+" size="+R.size+" dataLen="+(R.data&&R.data.byteLength));}catch($e){}let A=S4(R);e.push(A);I.push(S4(R));R.skip(4)}return{timescale:x,n2:K,vr:X,Bv:e,cq:I}};"""
+        |> replace
+            "old-zxx-pm-catch"
+            """catch(T){Z=PV(T),R.loader.handleError(Z.errorCode,Z.details,
+Z.severity),e.Y_(),R.md(!1,"pushSlice"),Ad(R.loader)}}}};"""
+            """catch(T){try{console.log("[yt-ump-src] old.zxx pM catch name="+(T&&T.name)+" msg="+(T&&T.message)+" stack="+(T&&T.stack));}catch($e){}Z=PV(T),R.loader.handleError(Z.errorCode,Z.details,
+Z.severity),e.Y_(),R.md(!1,"pushSlice"),Ad(R.loader)}}}};"""
+        |> replace
+            "old-pm"
+            """pM=function(R,K,x,X=0){isNaN(R.s3)||("""
+            """pM=function(R,K,x,X=0){try{console.log("[yt-ump-src] old.pM entry track="+(R&&R.V1&&R.V1.info&&R.V1.info.id)+" slice="+(x&&x.info&&x.info.W9&&x.info.W9())+" type="+(x&&x.info&&x.info.type)+" part="+(x&&x.info&&x.info.S)+" len="+(x&&x.A&&x.A.totalLength)+" pending="+(R&&R.A&&R.A.info&&R.A.info.W9&&R.A.info.W9())+" q="+(R&&R.V&&R.V.S&&R.V.S.length));}catch($e){}isNaN(R.s3)||("""
+        |> replace
+            "old-ko"
+            """Ko_=function(R,K,x,X=0){if(R.W){"""
+            """Ko_=function(R,K,x,X=0){try{console.log("[yt-ump-src] old.Ko entry track="+(R&&R.V1&&R.V1.info&&R.V1.info.id)+" slice="+(x&&x.info&&x.info.W9&&x.info.W9())+" type="+(x&&x.info&&x.info.type)+" part="+(x&&x.info&&x.info.S)+" len="+(x&&x.A&&x.A.totalLength)+" pending="+(R&&R.A&&R.A.info&&R.A.info.W9&&R.A.info.W9())+" queued="+(R&&R.S&&R.S.length));}catch($e){}if(R.W){"""
+        |> replace
+            "old-nn"
+            """Nn=function(R,K){if(K.info.Ff){"""
+            """Nn=function(R,K){try{console.log("[yt-ump-src] old.Nn push-entry track="+(R&&R.V1&&R.V1.info&&R.V1.info.id)+" seg="+(K&&K.info&&K.info.W9&&K.info.W9())+" type="+(K&&K.info&&K.info.type)+" before="+(R&&R.S&&R.S.length));}catch($e){}if(K.info.Ff){"""
+        |> replace
+            "old-sk"
+            """Sk=function(R,K){isNaN(R.s3)||R.E3("aswr",{sq:K.info.Rc[0].bP,id:K.info.Rc[0].V1.info.itag,xtag:K.info.Rc[0].V1.info.A,ep:Date.now()-R.s3});R.A.push(K);R.S=g.ny(K.info.Rc);R.wQ.push(K.W9());R.wQ.length>4&&R.wQ.shift()};"""
+            """Sk=function(R,K){try{console.log("[yt-ump-src] old.Sk enqueue track="+(R&&R.V1&&R.V1.info&&R.V1.info.id)+" seg="+(K&&K.W9&&K.W9())+" before="+(R.A&&R.A.length)+" wq="+(R.wQ&&R.wQ.length));}catch($e){}isNaN(R.s3)||R.E3("aswr",{sq:K.info.Rc[0].bP,id:K.info.Rc[0].V1.info.itag,xtag:K.info.Rc[0].V1.info.A,ep:Date.now()-R.s3});R.A.push(K);R.S=g.ny(K.info.Rc);R.wQ.push(K.W9());try{console.log("[yt-ump-src] old.Sk pushed after="+(R.A&&R.A.length)+" s="+(R.S&&R.S.W9&&R.S.W9())+" wq="+(R.wQ&&R.wQ.join&&R.wQ.join("|")));}catch($e){}R.wQ.length>4&&R.wQ.shift()};"""
+        |> replace
+            "old-ix"
+            """ix_=function(R,K,x){if(R.policy.oc&&MH(K)?.isLocked)return!1;"""
+            """ix_=function(R,K,x){try{console.log("[yt-ump-src] old.ix entry track="+(K===R.videoTrack?"video":K===R.audioTrack?"audio":"unknown")+" queued="+(K&&K.A&&K.A.length)+" head="+(MH(K)&&MH(K).info&&MH(K).info.W9&&MH(K).info.W9())+" sb="+!!x+" updating="+(x&&x.MC&&x.MC())+" f0="+(x&&x.F0&&x.F0())+" nx="+!!R.Nx+" seeking="+(R.Vo&&R.Vo.isSeeking&&R.Vo.isSeeking()));}catch($e){}if(R.policy.oc&&MH(K)?.isLocked)return!1;"""
+        |> replace
+            "old-dxx"
+            """Dxx=function(R,K,x,X){if(R.Pj.Z().ta().S.U3(oB_)&&x.info.S&&!K.v3())return R.E3("drop_chunk",{sq:x.info.bP,
+st:x.info.V}),!0;var Z=R.policy.iN?"""
+            """Dxx=function(R,K,x,X){try{console.log("[yt-ump-src] old.Dxx entry len="+(x&&x.A&&x.A.totalLength)+" seg="+(x&&x.info&&x.info.W9&&x.info.W9())+" sbUpdating="+(K&&K.MC&&K.MC())+" track="+(X===R.videoTrack?"video":X===R.audioTrack?"audio":"unknown"));}catch($e){}if(R.Pj.Z().ta().S.U3(oB_)&&x.info.S&&!K.v3())return R.E3("drop_chunk",{sq:x.info.bP,
+st:x.info.V}),!0;var Z=R.policy.iN?"""
+        |> replace
+            "old-qbd"
+            """qbD=function(R,K,x,X,Z){var e=R.iP||R.Nx;
+try{let I=K===e.S?R.audioTrack:R.videoTrack;if(R.policy.oc&&X?.j()){"""
+            """qbD=function(R,K,x,X,Z){var e=R.iP||R.Nx;try{console.log("[yt-ump-src] old.qbD entry len="+(x&&x.length)+" seg="+(X&&X.W9&&X.W9())+" sb="+(K&&K.constructor&&K.constructor.name)+" nx="+(e&&e.constructor&&e.constructor.name)+" track="+(e&&(K===e.S?"audio":K===e.A?"video":"unknown")));}catch($e){}
+try{let I=K===e.S?R.audioTrack:R.videoTrack;if(R.policy.oc&&X?.j()){"""
+        |> replace
+            "old-loader-az"
+            """aZ(){this.WI()}IK(){"""
+            """aZ(){try{console.log("[yt-ump-src] old.loader.aZ nx="+!!this.Nx+" aq="+(this.audioTrack&&this.audioTrack.A&&this.audioTrack.A.length)+" vq="+(this.videoTrack&&this.videoTrack.A&&this.videoTrack.A.length)+" suspended="+this.isSuspended);}catch($e){}this.WI()}IK(){"""
+        |> replace
+            "old-loader-wi"
+            """WI(){yU(this);if(this.Nx&&Qn(this.Nx)&&"""
+            """WI(){try{console.log("[yt-ump-src] old.loader.WI entry nx="+!!this.Nx+" nxD="+(this.Nx&&this.Nx.D&&this.Nx.D())+" nxMC="+(this.Nx&&this.Nx.MC&&this.Nx.MC())+" aq="+(this.audioTrack&&this.audioTrack.A&&this.audioTrack.A.length)+" ah="+(MH(this.audioTrack)&&MH(this.audioTrack).info&&MH(this.audioTrack).info.W9&&MH(this.audioTrack).info.W9())+" vq="+(this.videoTrack&&this.videoTrack.A&&this.videoTrack.A.length)+" vh="+(MH(this.videoTrack)&&MH(this.videoTrack).info&&MH(this.videoTrack).info.W9&&MH(this.videoTrack).info.W9())+" policyS="+(this.policy&&this.policy.S)+" suspended="+this.isSuspended);}catch($e){}yU(this);if(this.Nx&&Qn(this.Nx)&&"""
+        |> replace
+            "old-loader-xq"
+            """Xq(){if(this.o2()&&Ah(this.videoTrack)&&Ah(this.audioTrack)&&this.Pj.S2()&&!this.Pj.XF())"""
+            """Xq(){try{console.log("[yt-ump-src] old.loader.Xq entry nx="+!!this.Nx+" aq="+(this.audioTrack&&this.audioTrack.A&&this.audioTrack.A.length)+" ah="+(MH(this.audioTrack)&&MH(this.audioTrack).info&&MH(this.audioTrack).info.W9&&MH(this.audioTrack).info.W9())+" vq="+(this.videoTrack&&this.videoTrack.A&&this.videoTrack.A.length)+" vh="+(MH(this.videoTrack)&&MH(this.videoTrack).info&&MH(this.videoTrack).info.W9&&MH(this.videoTrack).info.W9()));}catch($e){}if(this.o2()&&Ah(this.videoTrack)&&Ah(this.audioTrack)&&this.Pj.S2()&&!this.Pj.XF())"""
+        |> replace
+            "tce-wev"
+            """wEv=function(R,K){var x=new fB_(0,R.L$.Y,R);R.A.Y=!1;R.policy.CC&&R.loader.E3("sabrcsc",{to:R.policy.i7,rl:R.policy.tE,sbt:R.policy.rQ?1:0},!0);return rvc(R,x,K)};"""
+            """wEv=function(R,K){try{console.log("[yt-ump-src] tce.wEv entry queue="+(R.S&&R.S.length)+" y="+R.Y+" l$="+(R.L$&&R.L$.Y));}catch($e){}var x=new fB_(0,R.L$.Y,R);R.A.Y=!1;R.policy.CC&&R.loader.E3("sabrcsc",{to:R.policy.i7,rl:R.policy.tE,sbt:R.policy.rQ?1:0},!0);var $r=rvc(R,x,K);try{console.log("[yt-ump-src] tce.wEv out class="+($r&&$r.constructor&&$r.constructor.name)+" zF="+($r&&$r.zF&&$r.zF())+" wx="+($r&&$r.WX&&$r.WX().length)+" w9="+($r&&$r.W9&&$r.W9()));}catch($e){}return $r};"""
+        |> replace
+            "tce-zxx"
+            """zxx=function(R,K){hxs(R)&&(K=wEv(R,K),R.S.push(K),R.iP?.S(R.L$.Y),R.Y>0&&R.SN.Mk++)};"""
+            """zxx=function(R,K){try{console.log("[yt-ump-src] tce.zxx entry queue="+(R.S&&R.S.length)+" y="+R.Y+" class="+(K&&K.constructor&&K.constructor.name));}catch($e){}if(hxs(R)){K=wEv(R,K);try{console.log("[yt-ump-src] tce.zxx push class="+(K&&K.constructor&&K.constructor.name)+" zF="+(K&&K.zF&&K.zF())+" wx="+(K&&K.WX&&K.WX().length)+" w9="+(K&&K.W9&&K.W9()));}catch($e){}R.S.push(K);try{console.log("[yt-ump-src] tce.zxx pushed queue="+(R.S&&R.S.length));}catch($e){}R.iP?.S(R.L$.Y);R.Y>0&&R.SN.Mk++}};"""
+        |> replace
+            "tce-ci"
+            """cI=function(R,K){isNaN(R.s3)||R.E3("aswr",{sq:K.info.Rc[0].bP,
+id:K.info.Rc[0].V1.info.itag,xtag:K.info.Rc[0].V1.info.A,ep:Date.now()-R.s3});R.A.push(K);R.S=g.RR(K.info.Rc);R.wQ.push(K.W9());R.wQ.length>4&&R.wQ.shift()}"""
+            """cI=function(R,K){try{console.log("[yt-ump-src] tce.cI entry track="+(R&&R.V1&&R.V1.info&&R.V1.info.id)+" seg="+(K&&K.W9&&K.W9())+" type="+(K&&K.info&&K.info.Rc&&K.info.Rc[0]&&K.info.Rc[0].type)+" aBefore="+(R.A&&R.A.length)+" wqBefore="+(R.wQ&&R.wQ.length));}catch($e){}isNaN(R.s3)||R.E3("aswr",{sq:K.info.Rc[0].bP,
+id:K.info.Rc[0].V1.info.itag,xtag:K.info.Rc[0].V1.info.A,ep:Date.now()-R.s3});R.A.push(K);R.S=g.RR(K.info.Rc);R.wQ.push(K.W9());try{console.log("[yt-ump-src] tce.cI pushed aAfter="+(R.A&&R.A.length)+" s="+(R.S&&R.S.W9&&R.S.W9())+" wq="+(R.wQ&&R.wQ.join&&R.wQ.join("|")));}catch($e){}R.wQ.length>4&&R.wQ.shift()}"""
+        |> replace
+            "tce-u2p"
+            """u2p=function(R,K){if(K.zF()){let x=K.WX();
+for(let X of x)R.policy.V&&K instanceof ye&&R.E3("omblss",{s:X.info.W9()}),mD(R,K.info.Rc,X,K.H1())}}"""
+            """u2p=function(R,K){try{console.log("[yt-ump-src] tce.u2p entry zF="+(K&&K.zF&&K.zF())+" wx="+(K&&K.WX&&K.WX().length)+" rc="+(K&&K.info&&K.info.Rc&&K.info.Rc.length));}catch($e){}if(K.zF()){let x=K.WX();try{console.log("[yt-ump-src] tce.u2p slices="+(x&&x.length));}catch($e){}
+for(let X of x)R.policy.V&&K instanceof ye&&R.E3("omblss",{s:X.info.W9()}),mD(R,K.info.Rc,X,K.H1())}}"""
+        |> replace
+            "tce-md"
+            """mD=function(R,K,x,X=0){isNaN(R.s3)||(R.E3("aswm",{sq:K[0].bP,
+id:K[0].V1.info.itag,xtag:K[0].V1.info.A,ep:Date.now()-R.s3}),R.s3=NaN);switch(x.info.type){"""
+            """mD=function(R,K,x,X=0){try{console.log("[yt-ump-src] tce.mD type="+(x&&x.info&&x.info.type)+" seg="+(x&&x.info&&x.info.W9&&x.info.W9())+" rc0="+(K&&K[0]&&K[0].W9&&K[0].W9()));}catch($e){}isNaN(R.s3)||(R.E3("aswm",{sq:K[0].bP,
+id:K[0].V1.info.itag,xtag:K[0].V1.info.A,ep:Date.now()-R.s3}),R.s3=NaN);switch(x.info.type){"""
+        |> replace
+            "tce-jrs-append"
+            """K.appendBuffer(x,X,Z)}catch(I){"""
+            """try{console.log("[yt-ump-src] tce.Jrs append len="+(x&&x.length)+" seg="+(X&&X.W9&&X.W9())+" track="+(K===e.S?"audio":K===e.A?"video":"unknown")+" sb="+(K&&K.constructor&&K.constructor.name));}catch($e){}K.appendBuffer(x,X,Z);try{console.log("[yt-ump-src] tce.Jrs append returned seg="+(X&&X.W9&&X.W9()));}catch($e){}}catch(I){"""
+        |> replace
+            "tce-pfc-append"
+            """appendBuffer(R,K,x){this.XP=!1;x&&(this.Lj=x);R.length&&("""
+            """appendBuffer(R,K,x){try{console.log("[yt-ump-src] tce.PFc.appendBuffer len="+(R&&R.length)+" seg="+(K&&K.W9&&K.W9())+" native="+!!(this.Jh&&this.Jh.appendBuffer)+" id="+this.id);}catch($e){}this.XP=!1;x&&(this.Lj=x);R.length&&("""
+
+    if applied > 0 then
+        eprintfn "[yt-ump-source] applied rewrites=%d url=%s" applied sourceSummary
+    script
+
+type private HostBufferPrimitiveSnapshot = {
+    LengthCalls: int64
+    U8Calls: int64
+    RetainCalls: int64
+    SliceCalls: int64
+    SliceBytes: int64
+    ReleaseCalls: int64
+    BuilderBeginCalls: int64
+    BuilderCodeUnitCalls: int64
+    BuilderByteCalls: int64
+    BuilderCommitCalls: int64
+    BuilderAbortCalls: int64
+}
+
+let mutable private hostBufferLengthCalls = 0L
+let mutable private hostBufferU8Calls = 0L
+let mutable private hostBufferRetainCalls = 0L
+let mutable private hostBufferSliceCalls = 0L
+let mutable private hostBufferSliceBytes = 0L
+let mutable private hostBufferReleaseCalls = 0L
+let mutable private hostBufferBuilderBeginCalls = 0L
+let mutable private hostBufferBuilderCodeUnitCalls = 0L
+let mutable private hostBufferBuilderByteCalls = 0L
+let mutable private hostBufferBuilderCommitCalls = 0L
+let mutable private hostBufferBuilderAbortCalls = 0L
+
+let private readHostBufferPrimitiveSnapshot () = {
+    LengthCalls = System.Threading.Interlocked.Read(&hostBufferLengthCalls)
+    U8Calls = System.Threading.Interlocked.Read(&hostBufferU8Calls)
+    RetainCalls = System.Threading.Interlocked.Read(&hostBufferRetainCalls)
+    SliceCalls = System.Threading.Interlocked.Read(&hostBufferSliceCalls)
+    SliceBytes = System.Threading.Interlocked.Read(&hostBufferSliceBytes)
+    ReleaseCalls = System.Threading.Interlocked.Read(&hostBufferReleaseCalls)
+    BuilderBeginCalls = System.Threading.Interlocked.Read(&hostBufferBuilderBeginCalls)
+    BuilderCodeUnitCalls = System.Threading.Interlocked.Read(&hostBufferBuilderCodeUnitCalls)
+    BuilderByteCalls = System.Threading.Interlocked.Read(&hostBufferBuilderByteCalls)
+    BuilderCommitCalls = System.Threading.Interlocked.Read(&hostBufferBuilderCommitCalls)
+    BuilderAbortCalls = System.Threading.Interlocked.Read(&hostBufferBuilderAbortCalls)
+}
+
 let private modernDomTraceCounts = Dictionary<string, int64>(StringComparer.Ordinal)
 
 let private modernDomTraceStatsEnabled () =
@@ -1331,6 +1552,7 @@ let tryGetTestReport (id: int) : BrowserTestReport option =
 let private registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_length"
         (Js.Compile.Compile.DomUnaryDelegate(fun chainId ->
+            System.Threading.Interlocked.Increment(&hostBufferLengthCalls) |> ignore
             let id = int chainId
             let len = Browser.SharedMemory.immutableBufferChainLength id |> Option.defaultValue 0
             if System.Environment.GetEnvironmentVariable("JS_TRACE_FETCH_PRIMITIVES") = "1" then
@@ -1338,33 +1560,44 @@ let private registerSharedBufferPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) 
             int64 len))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_buffer_u8"
         (Js.Compile.Compile.DomBinaryDelegate(fun chainId offset ->
+            System.Threading.Interlocked.Increment(&hostBufferU8Calls) |> ignore
             int64 (Browser.SharedMemory.immutableBufferChainByteAt (int chainId) (int offset) |> Option.defaultValue 0)))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_retain"
         (Js.Compile.Compile.DomUnaryDelegate(fun chainId ->
+            System.Threading.Interlocked.Increment(&hostBufferRetainCalls) |> ignore
             if Browser.SharedMemory.addImmutableBufferChainRef (int chainId) then 1L else 0L))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin3 jit "browser_buffer_slice"
         (Js.Compile.Compile.DomTernaryDelegate(fun chainId offset length ->
+            System.Threading.Interlocked.Increment(&hostBufferSliceCalls) |> ignore
+            if length > 0L then
+                System.Threading.Interlocked.Add(&hostBufferSliceBytes, length) |> ignore
             int64 (Browser.SharedMemory.createImmutableBufferChainSlice (int chainId) (int offset) (int length))))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_buffer_append"
         (Js.Compile.Compile.DomBinaryDelegate(fun leftChainId rightChainId ->
             int64 (Browser.SharedMemory.appendImmutableBufferChains (int leftChainId) (int rightChainId))))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_release"
         (Js.Compile.Compile.DomUnaryDelegate(fun chainId ->
+            System.Threading.Interlocked.Increment(&hostBufferReleaseCalls) |> ignore
             if Browser.SharedMemory.releaseImmutableBufferChain (int chainId) then 1L else 0L))
     Js.Compile.Compile.registerManagedPrimitiveI32ResultBuiltin0 jit "browser_buffer_builder_begin"
         (Js.Compile.Compile.DomNullaryDelegate(fun () ->
+            System.Threading.Interlocked.Increment(&hostBufferBuilderBeginCalls) |> ignore
             int64 (bufferBuilderBeginFromPrimitives())))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_buffer_builder_code_unit"
         (Js.Compile.Compile.DomBinaryDelegate(fun builderId codeUnit ->
+            System.Threading.Interlocked.Increment(&hostBufferBuilderCodeUnitCalls) |> ignore
             int64 (bufferBuilderAppendCodeUnitFromPrimitives (int builderId) (int codeUnit))))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin2 jit "browser_buffer_builder_byte"
         (Js.Compile.Compile.DomBinaryDelegate(fun builderId value ->
+            System.Threading.Interlocked.Increment(&hostBufferBuilderByteCalls) |> ignore
             int64 (bufferBuilderAppendByteFromPrimitives (int builderId) (int value))))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_builder_commit"
         (Js.Compile.Compile.DomUnaryDelegate(fun builderId ->
+            System.Threading.Interlocked.Increment(&hostBufferBuilderCommitCalls) |> ignore
             int64 (bufferBuilderCommitFromPrimitives (int builderId))))
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_buffer_builder_abort"
         (Js.Compile.Compile.DomUnaryDelegate(fun builderId ->
+            System.Threading.Interlocked.Increment(&hostBufferBuilderAbortCalls) |> ignore
             int64 (bufferBuilderAbortFromPrimitives (int builderId))))
 
 let private compileQuoteLangThunk
@@ -2664,6 +2897,9 @@ let private eventLoopPerfThresholdMs () =
         | true, value -> value
         | _ -> 250L
 
+let private eventLoopPerfTraceEnabled () =
+    envFlag "BROWSER_TRACE_EVENT_LOOP_PERF" || envFlag "BROWSER_TRACE_BUILTIN_PERF"
+
 let private formatEventLoopHotName bits count =
     if bits = 0L || count = 0L then "<empty>"
     else
@@ -2723,23 +2959,120 @@ let private logHotEventLoopRuntimeSummary
         (formatEventLoopHotName perfEnd.HotName1Bits perfEnd.HotName1Count)
         (formatEventLoopHotName perfEnd.HotName2Bits perfEnd.HotName2Count)
         (formatEventLoopHotName perfEnd.HotName3Bits perfEnd.HotName3Count)
+    eprintfn
+        "[hot-event-loop] %s lookupBreakdown: ic ownShape=%d ownDyn=%d protoShape=%d protoDyn=%d accessor=%d missing=%d nonOrd=%d dynGet calls=%d withMap=%d noMap=%d hits=%d probes=%d dynSet calls=%d created=%d update=%d insert=%d grow=%d probes=%d"
+        label
+        (perfEnd.IcSlowOwnShapeHit - perfStart.IcSlowOwnShapeHit)
+        (perfEnd.IcSlowOwnDynHit - perfStart.IcSlowOwnDynHit)
+        (perfEnd.IcSlowProtoShapeHit - perfStart.IcSlowProtoShapeHit)
+        (perfEnd.IcSlowProtoDynHit - perfStart.IcSlowProtoDynHit)
+        (perfEnd.IcSlowAccessorHit - perfStart.IcSlowAccessorHit)
+        (perfEnd.IcSlowMissing - perfStart.IcSlowMissing)
+        (perfEnd.IcSlowNonOrdinary - perfStart.IcSlowNonOrdinary)
+        (perfEnd.DynMapGet - perfStart.DynMapGet)
+        (perfEnd.DynMapGetWithMap - perfStart.DynMapGetWithMap)
+        (perfEnd.DynMapGetNoMap - perfStart.DynMapGetNoMap)
+        (perfEnd.DynMapGetHit - perfStart.DynMapGetHit)
+        (perfEnd.DynMapGetProbes - perfStart.DynMapGetProbes)
+        (perfEnd.DynMapSet - perfStart.DynMapSet)
+        (perfEnd.DynMapSetCreated - perfStart.DynMapSetCreated)
+        (perfEnd.DynMapSetUpdate - perfStart.DynMapSetUpdate)
+        (perfEnd.DynMapSetInsert - perfStart.DynMapSetInsert)
+        (perfEnd.DynMapSetGrow - perfStart.DynMapSetGrow)
+        (perfEnd.DynMapSetProbes - perfStart.DynMapSetProbes)
+    eprintfn
+        "[hot-event-loop] %s dynMapDetails: computedGet calls=%d cacheHit=%d ownShape=%d ownDynFallback=%d genericFallback=%d flags get=%d byCaller protoSetter=%d setFront=%d objGetPropFlags=%d descriptorRaw=%d set=%d liveCount=%d entryAt=%d hash name=%d string=%d stringEq=%d"
+        label
+        (perfEnd.ComputedDynMapGetCall - perfStart.ComputedDynMapGetCall)
+        (perfEnd.ComputedDynMapGetCacheHit - perfStart.ComputedDynMapGetCacheHit)
+        (perfEnd.ComputedDynMapGetOwnShapeHit - perfStart.ComputedDynMapGetOwnShapeHit)
+        (perfEnd.ComputedDynMapGetOwnDynFallbackHit - perfStart.ComputedDynMapGetOwnDynFallbackHit)
+        (perfEnd.ComputedDynMapGetGenericFallback - perfStart.ComputedDynMapGetGenericFallback)
+        (perfEnd.DynMapGetFlags - perfStart.DynMapGetFlags)
+        (perfEnd.DynMapGetFlagsProtoSetter - perfStart.DynMapGetFlagsProtoSetter)
+        (perfEnd.DynMapGetFlagsSetFront - perfStart.DynMapGetFlagsSetFront)
+        (perfEnd.DynMapGetFlagsObjGetPropFlags - perfStart.DynMapGetFlagsObjGetPropFlags)
+        (perfEnd.DynMapGetFlagsDescriptorRaw - perfStart.DynMapGetFlagsDescriptorRaw)
+        (perfEnd.DynMapSetFlags - perfStart.DynMapSetFlags)
+        (perfEnd.DynMapLiveCount - perfStart.DynMapLiveCount)
+        (perfEnd.DynMapEntryAt - perfStart.DynMapEntryAt)
+        (perfEnd.DynMapGetNameHash - perfStart.DynMapGetNameHash)
+        (perfEnd.DynMapGetStringHash - perfStart.DynMapGetStringHash)
+        (perfEnd.DynMapGetStringEq - perfStart.DynMapGetStringEq)
+    eprintfn
+        "[hot-event-loop] %s propertyAttrib: hasOwn calls=%d shapeSteps=%d objFlags shapeSteps=%d shapeMisses=%d icPopulate calls=%d shapeSteps=%d dynAttempts=%d dynProbes=%d setExisting calls=%d scanSteps=%d preExisting=%d crossDyn probes=%d hits=%d"
+        label
+        (perfEnd.HasOwnLookupCalls - perfStart.HasOwnLookupCalls)
+        (perfEnd.HasOwnLookupShapeScanSteps - perfStart.HasOwnLookupShapeScanSteps)
+        (perfEnd.ObjGetPropFlagsShapeScanSteps - perfStart.ObjGetPropFlagsShapeScanSteps)
+        (perfEnd.ObjGetPropFlagsShapeMisses - perfStart.ObjGetPropFlagsShapeMisses)
+        (perfEnd.ICPopulateOwnDataCalls - perfStart.ICPopulateOwnDataCalls)
+        (perfEnd.ICPopulateOwnDataShapeScanSteps - perfStart.ICPopulateOwnDataShapeScanSteps)
+        (perfEnd.ICPopulateOwnDataDynAttempts - perfStart.ICPopulateOwnDataDynAttempts)
+        (perfEnd.ICPopulateOwnDataDynProbes - perfStart.ICPopulateOwnDataDynProbes)
+        (perfEnd.ObjSetNamedExistingCalls - perfStart.ObjSetNamedExistingCalls)
+        (perfEnd.ObjSetNamedExistingShapeScanSteps - perfStart.ObjSetNamedExistingShapeScanSteps)
+        (perfEnd.ObjSetPropNamedPreExistingCalls - perfStart.ObjSetPropNamedPreExistingCalls)
+        (perfEnd.ObjSetPropNamedCrossDynProbes - perfStart.ObjSetPropNamedCrossDynProbes)
+        (perfEnd.ObjSetPropNamedCrossDynHits - perfStart.ObjSetPropNamedCrossDynHits)
+    eprintfn
+        "[hot-event-loop] %s icCache: ownData insert=%d evict=%d ownDyn insert=%d evict=%d"
+        label
+        (perfEnd.ICReadOwnDataInsert - perfStart.ICReadOwnDataInsert)
+        (perfEnd.ICReadOwnDataEvict - perfStart.ICReadOwnDataEvict)
+        (perfEnd.ICReadOwnDynInsert - perfStart.ICReadOwnDynInsert)
+        (perfEnd.ICReadOwnDynEvict - perfStart.ICReadOwnDynEvict)
+    eprintfn
+        "[hot-event-loop] %s jsIn: calls=%d object=%d nonObject=%d found=%d missing=%d key smi=%d string=%d symbol=%d other=%d"
+        label
+        (perfEnd.JsInCalls - perfStart.JsInCalls)
+        (perfEnd.JsInObject - perfStart.JsInObject)
+        (perfEnd.JsInNonObject - perfStart.JsInNonObject)
+        (perfEnd.JsInFound - perfStart.JsInFound)
+        (perfEnd.JsInMissing - perfStart.JsInMissing)
+        (perfEnd.JsInSmiKey - perfStart.JsInSmiKey)
+        (perfEnd.JsInStringKey - perfStart.JsInStringKey)
+        (perfEnd.JsInSymbolKey - perfStart.JsInSymbolKey)
+        (perfEnd.JsInOtherKey - perfStart.JsInOtherKey)
 
-let private runRuntimeEventLoopWithPerfSummary label maxMs =
-    if envFlag "BROWSER_TRACE_EVENT_LOOP_PERF" || envFlag "BROWSER_TRACE_BUILTIN_PERF" then
+let private eventLoopPerfHasPropertyActivity
+    (perfStart: Js.Runtime.Builtins.BuiltinPerfSnapshot)
+    (perfEnd: Js.Runtime.Builtins.BuiltinPerfSnapshot)
+    =
+    perfEnd.ObjGetByName <> perfStart.ObjGetByName
+    || perfEnd.ObjSetProp <> perfStart.ObjSetProp
+    || perfEnd.ObjGetPropFlags <> perfStart.ObjGetPropFlags
+    || perfEnd.IcSlowGet <> perfStart.IcSlowGet
+    || perfEnd.DynMapGet <> perfStart.DynMapGet
+    || perfEnd.DynMapSet <> perfStart.DynMapSet
+    || perfEnd.ComputedDynMapGetCall <> perfStart.ComputedDynMapGetCall
+    || perfEnd.JsInCalls <> perfStart.JsInCalls
+    || perfEnd.HasOwnLookupCalls <> perfStart.HasOwnLookupCalls
+    || perfEnd.ObjGetPropFlagsShapeScanSteps <> perfStart.ObjGetPropFlagsShapeScanSteps
+    || perfEnd.ObjSetNamedExistingCalls <> perfStart.ObjSetNamedExistingCalls
+    || perfEnd.ObjSetPropNamedPreExistingCalls <> perfStart.ObjSetPropNamedPreExistingCalls
+    || perfEnd.ICReadOwnDataInsert <> perfStart.ICReadOwnDataInsert
+    || perfEnd.ICReadOwnDynInsert <> perfStart.ICReadOwnDynInsert
+
+let private runWithEventLoopPerfSummary label (action: unit -> 'T) : 'T =
+    if eventLoopPerfTraceEnabled() then
         let previous = Js.Runtime.Builtins.builtinPerfCountersEnabled()
         Js.Runtime.Builtins.setBuiltinPerfCountersEnabled true
         let perfStart = Js.Runtime.Builtins.readBuiltinPerfCounters()
         let start = timestamp()
         try
-            runRuntimeEventLoopImpl maxMs
+            action()
         finally
             let elapsed = elapsedMs start
             let perfEnd = Js.Runtime.Builtins.readBuiltinPerfCounters()
             Js.Runtime.Builtins.setBuiltinPerfCountersEnabled previous
-            if elapsed >= eventLoopPerfThresholdMs() then
+            if elapsed >= eventLoopPerfThresholdMs() || eventLoopPerfHasPropertyActivity perfStart perfEnd then
                 logHotEventLoopRuntimeSummary label elapsed perfStart perfEnd
     else
-        runRuntimeEventLoopImpl maxMs
+        action()
+
+let private runRuntimeEventLoopWithPerfSummary label maxMs =
+    runWithEventLoopPerfSummary label (fun () -> runRuntimeEventLoopImpl maxMs)
 
 let private drainBrowserTaskTimersWithoutPageTimers (label: string) : bool =
     if hasDueTimerKind 3 then
@@ -2824,6 +3157,23 @@ let private readCurrentPayloadF32 (offset: int) =
 
 let private readCurrentPayloadU8 (offset: int) =
     if offset >= 0 && offset < currentPayload.Length then int currentPayload.[offset] else 0
+
+let private browserToJsEventName eventType =
+    match eventType with
+    | 16 -> "MouseEvent"
+    | 17 -> "KeyboardEvent"
+    | 18 -> "FocusEvent"
+    | 19 -> "InputEvent"
+    | 20 -> "WheelEvent"
+    | 21 -> "ResizeEvent"
+    | 22 -> "ScrollEvent"
+    | 23 -> "TimerFired"
+    | 24 -> "CustomEvent"
+    | 25 -> "LifecycleEvent"
+    | 96 -> "FetchResponse"
+    | 98 -> "WsEvent"
+    | 100 -> "MediaEvent"
+    | _ -> "Unknown"
 
 let private registerRingEventPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
     if not ringBuiltinsRegistered then
@@ -2930,10 +3280,44 @@ let private registerRingEventBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
                         0
             let mutable evType = nextEventType ()
             let mutable rounds = 0
+            let traceEvents = envFlag "JS_TRACE_BRIDGE_EVENT_PERF" || envFlag "JS_TRACE_BRIDGE_TICK"
+            let eventHotMs = eventLoopPerfThresholdMs()
             while evType > 0 && rounds < 500 do
                 rounds <- rounds + 1
                 match evType with
-                | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24 | 25 | 96 | 98 | 100 -> dispatchCurrentEventType evType
+                | 16 | 17 | 18 | 19 | 20 | 21 | 22 | 23 | 24 | 25 | 96 | 98 | 100 ->
+                    if traceEvents then
+                        let payloadLen = currentPayload.Length
+                        let fetchId = if evType = 96 && payloadLen >= 4 then readCurrentPayloadI32 0 else 0
+                        let pendingBefore = pendingWorkSummary()
+                        let eventStart = timestamp()
+                        try
+                            dispatchCurrentEventType evType
+                            let eventElapsed = elapsedMs eventStart
+                            if evType = 96 || eventElapsed >= eventHotMs then
+                                eprintfn
+                                    "[bridge-event] round=%d type=%d/%s fetchId=%d payload=%d elapsed=%dms pendingBefore=%s pendingAfter=%s"
+                                    rounds
+                                    evType
+                                    (browserToJsEventName evType)
+                                    fetchId
+                                    payloadLen
+                                    eventElapsed
+                                    pendingBefore
+                                    (pendingWorkSummary())
+                        with ex ->
+                            eprintfn
+                                "[bridge-event] round=%d type=%d/%s failed elapsed=%dms error=%s pendingBefore=%s pendingAfter=%s"
+                                rounds
+                                evType
+                                (browserToJsEventName evType)
+                                (elapsedMs eventStart)
+                                ex.Message
+                                pendingBefore
+                                (pendingWorkSummary())
+                            reraise()
+                    else
+                        dispatchCurrentEventType evType
                 | _ -> ()
                 evType <- nextEventType ()
         )
@@ -3710,6 +4094,60 @@ let private modernDomRootNode (ctx: ModernDomContext) (rootHandle: int) =
 let private modernDomNodeListSnapshotCache =
     Dictionary<int * int * int * string, Browser.MutableDom.DomNode list>()
 
+let mutable private domQueryTimingExitRegistered = false
+let mutable private domQuerySelectorAllCountCalls = 0L
+let mutable private domQuerySelectorAllCountTicks = 0L
+let mutable private domQuerySelectorAllCountRows = 0L
+let mutable private domQuerySelectorAllNthCalls = 0L
+let mutable private domQuerySelectorAllNthTicks = 0L
+let private domQuerySelectorAllBySelector = Dictionary<string, int64 * int64 * int64>(StringComparer.Ordinal)
+
+let private domQueryTimingEnabled () =
+    envFlag "JS_TRACE_DOM_QUERY_TIMING"
+
+let private printDomQueryTiming (label: string) =
+    if domQueryTimingEnabled() then
+        let countMs = domQuerySelectorAllCountTicks * 1000L / System.Diagnostics.Stopwatch.Frequency
+        let nthMs = domQuerySelectorAllNthTicks * 1000L / System.Diagnostics.Stopwatch.Frequency
+        eprintfn
+            "[dom-query-timing] %s qsaCount calls=%d ms=%d rows=%d qsaNth calls=%d ms=%d selectors=%d"
+            label
+            domQuerySelectorAllCountCalls
+            countMs
+            domQuerySelectorAllCountRows
+            domQuerySelectorAllNthCalls
+            nthMs
+            domQuerySelectorAllBySelector.Count
+        domQuerySelectorAllBySelector
+        |> Seq.map (fun pair ->
+            let calls, ticks, rows = pair.Value
+            pair.Key, calls, ticks * 1000L / System.Diagnostics.Stopwatch.Frequency, rows)
+        |> Seq.sortByDescending (fun (_, _, ms, _) -> ms)
+        |> Seq.truncate 12
+        |> Seq.iter (fun (selector, calls, ms, rows) ->
+            eprintfn "[dom-query-timing] selector calls=%d ms=%d rows=%d selector=%s" calls ms rows selector)
+
+let private ensureDomQueryTimingExit () =
+    if domQueryTimingEnabled() && not domQueryTimingExitRegistered then
+        domQueryTimingExitRegistered <- true
+        AppDomain.CurrentDomain.ProcessExit.Add(fun _ -> printDomQueryTiming "exit")
+
+let private recordDomQuerySelectorAllCount selector elapsedTicks rows =
+    ensureDomQueryTimingExit()
+    domQuerySelectorAllCountCalls <- domQuerySelectorAllCountCalls + 1L
+    domQuerySelectorAllCountTicks <- domQuerySelectorAllCountTicks + elapsedTicks
+    domQuerySelectorAllCountRows <- domQuerySelectorAllCountRows + int64 rows
+    let oldCalls, oldTicks, oldRows =
+        match domQuerySelectorAllBySelector.TryGetValue selector with
+        | true, value -> value
+        | false, _ -> 0L, 0L, 0L
+    domQuerySelectorAllBySelector.[selector] <- oldCalls + 1L, oldTicks + elapsedTicks, oldRows + int64 rows
+
+let private recordDomQuerySelectorAllNth elapsedTicks =
+    ensureDomQueryTimingExit()
+    domQuerySelectorAllNthCalls <- domQuerySelectorAllNthCalls + 1L
+    domQuerySelectorAllNthTicks <- domQuerySelectorAllNthTicks + elapsedTicks
+
 let private modernDomCachedNodeList kind rootHandle key forceRefresh compute =
     withModernDomContext [] (fun ctx ->
         let cacheKey = (ctx.ContextId, kind, rootHandle, key)
@@ -3755,12 +4193,27 @@ let private modernDomNodeListNth (nodes: Browser.MutableDom.DomNode list) (index
         else ctx.Handles.GetOrAllocate nodes.[index])
 
 let private modernDomQuerySelectorAllCount (rootHandle: int) (selectorChainId: int) =
-    let selector = takeUtf8ChainString selectorChainId
-    modernDomQueryNodes rootHandle selector true |> modernDomNodeListCount
+    if domQueryTimingEnabled() then
+        let start = timestamp()
+        let selector = takeUtf8ChainString selectorChainId
+        let nodes = modernDomQueryNodes rootHandle selector true
+        let count = modernDomNodeListCount nodes
+        recordDomQuerySelectorAllCount selector (timestamp() - start) count
+        count
+    else
+        let selector = takeUtf8ChainString selectorChainId
+        modernDomQueryNodes rootHandle selector true |> modernDomNodeListCount
 
 let private modernDomQuerySelectorAllNth (rootHandle: int) (selectorChainId: int) (index: int) =
-    let selector = takeUtf8ChainString selectorChainId
-    modernDomNodeListNth (modernDomQueryNodes rootHandle selector false) index
+    if domQueryTimingEnabled() then
+        let start = timestamp()
+        let selector = takeUtf8ChainString selectorChainId
+        let handle = modernDomNodeListNth (modernDomQueryNodes rootHandle selector false) index
+        recordDomQuerySelectorAllNth (timestamp() - start)
+        handle
+    else
+        let selector = takeUtf8ChainString selectorChainId
+        modernDomNodeListNth (modernDomQueryNodes rootHandle selector false) index
 
 let private modernDomGetElementsByClassNameCount (rootHandle: int) (classChainId: int) =
     let className = takeUtf8ChainString classChainId
@@ -4725,6 +5178,8 @@ let private logHotScriptRuntimeSummary
     (sourceSummary: string)
     (scriptLength: int)
     (elapsedMs: int64)
+    (activationStart: int64)
+    (activationEnd: int64)
     (perfStart: Js.Runtime.Builtins.BuiltinPerfSnapshot)
     (perfEnd: Js.Runtime.Builtins.BuiltinPerfSnapshot)
     (throwStart: int64)
@@ -4738,10 +5193,12 @@ let private logHotScriptRuntimeSummary
         if sourceSummary.Length <= 160 then sourceSummary
         else sourceSummary.Substring(0, 160) + "..."
     eprintfn
-        "[browse-hot-script] script#%d kind=%s elapsed=%dms len=%d url=%s ops: get=%d set=%d flags=%d icSlow=%d throws=%d typeErrors=%d typeErrorAborts=%d"
+        "[browse-hot-script] script#%d kind=%s elapsed=%dms len=%d url=%s ops: activations=%d get=%d set=%d computedSet=%d flags=%d icSlow=%d throws=%d typeErrors=%d typeErrorAborts=%d"
         scriptIndex sourceKind elapsedMs scriptLength source
+        (activationEnd - activationStart)
         (perfEnd.ObjGetByName - perfStart.ObjGetByName)
         (perfEnd.ObjSetProp - perfStart.ObjSetProp)
+        (perfEnd.ObjSetPropComputed - perfStart.ObjSetPropComputed)
         (perfEnd.ObjGetPropFlags - perfStart.ObjGetPropFlags)
         (perfEnd.IcSlowGet - perfStart.IcSlowGet)
         (throwEnd - throwStart)
@@ -4807,12 +5264,96 @@ let private logHotScriptRuntimeSummary
         (perfEnd.DynMapSetGrow - perfStart.DynMapSetGrow)
         (perfEnd.DynMapSetProbes - perfStart.DynMapSetProbes)
     eprintfn
+        "[browse-hot-script] script#%d dynMapDetails: computedGet calls=%d cacheHit=%d ownShape=%d ownDynFallback=%d genericFallback=%d flags get=%d byCaller protoSetter=%d setFront=%d objGetPropFlags=%d descriptorRaw=%d set=%d liveCount=%d entryAt=%d hash name=%d string=%d stringEq=%d"
+        scriptIndex
+        (perfEnd.ComputedDynMapGetCall - perfStart.ComputedDynMapGetCall)
+        (perfEnd.ComputedDynMapGetCacheHit - perfStart.ComputedDynMapGetCacheHit)
+        (perfEnd.ComputedDynMapGetOwnShapeHit - perfStart.ComputedDynMapGetOwnShapeHit)
+        (perfEnd.ComputedDynMapGetOwnDynFallbackHit - perfStart.ComputedDynMapGetOwnDynFallbackHit)
+        (perfEnd.ComputedDynMapGetGenericFallback - perfStart.ComputedDynMapGetGenericFallback)
+        (perfEnd.DynMapGetFlags - perfStart.DynMapGetFlags)
+        (perfEnd.DynMapGetFlagsProtoSetter - perfStart.DynMapGetFlagsProtoSetter)
+        (perfEnd.DynMapGetFlagsSetFront - perfStart.DynMapGetFlagsSetFront)
+        (perfEnd.DynMapGetFlagsObjGetPropFlags - perfStart.DynMapGetFlagsObjGetPropFlags)
+        (perfEnd.DynMapGetFlagsDescriptorRaw - perfStart.DynMapGetFlagsDescriptorRaw)
+        (perfEnd.DynMapSetFlags - perfStart.DynMapSetFlags)
+        (perfEnd.DynMapLiveCount - perfStart.DynMapLiveCount)
+        (perfEnd.DynMapEntryAt - perfStart.DynMapEntryAt)
+        (perfEnd.DynMapGetNameHash - perfStart.DynMapGetNameHash)
+        (perfEnd.DynMapGetStringHash - perfStart.DynMapGetStringHash)
+        (perfEnd.DynMapGetStringEq - perfStart.DynMapGetStringEq)
+    eprintfn
+        "[browse-hot-script] script#%d propertyAttrib: hasOwn calls=%d shapeSteps=%d objFlags shapeSteps=%d shapeMisses=%d icPopulate calls=%d shapeSteps=%d dynAttempts=%d dynProbes=%d setExisting calls=%d scanSteps=%d preExisting=%d crossDyn probes=%d hits=%d"
+        scriptIndex
+        (perfEnd.HasOwnLookupCalls - perfStart.HasOwnLookupCalls)
+        (perfEnd.HasOwnLookupShapeScanSteps - perfStart.HasOwnLookupShapeScanSteps)
+        (perfEnd.ObjGetPropFlagsShapeScanSteps - perfStart.ObjGetPropFlagsShapeScanSteps)
+        (perfEnd.ObjGetPropFlagsShapeMisses - perfStart.ObjGetPropFlagsShapeMisses)
+        (perfEnd.ICPopulateOwnDataCalls - perfStart.ICPopulateOwnDataCalls)
+        (perfEnd.ICPopulateOwnDataShapeScanSteps - perfStart.ICPopulateOwnDataShapeScanSteps)
+        (perfEnd.ICPopulateOwnDataDynAttempts - perfStart.ICPopulateOwnDataDynAttempts)
+        (perfEnd.ICPopulateOwnDataDynProbes - perfStart.ICPopulateOwnDataDynProbes)
+        (perfEnd.ObjSetNamedExistingCalls - perfStart.ObjSetNamedExistingCalls)
+        (perfEnd.ObjSetNamedExistingShapeScanSteps - perfStart.ObjSetNamedExistingShapeScanSteps)
+        (perfEnd.ObjSetPropNamedPreExistingCalls - perfStart.ObjSetPropNamedPreExistingCalls)
+        (perfEnd.ObjSetPropNamedCrossDynProbes - perfStart.ObjSetPropNamedCrossDynProbes)
+        (perfEnd.ObjSetPropNamedCrossDynHits - perfStart.ObjSetPropNamedCrossDynHits)
+    eprintfn
+        "[browse-hot-script] script#%d icCache: ownData insert=%d evict=%d ownDyn insert=%d evict=%d"
+        scriptIndex
+        (perfEnd.ICReadOwnDataInsert - perfStart.ICReadOwnDataInsert)
+        (perfEnd.ICReadOwnDataEvict - perfStart.ICReadOwnDataEvict)
+        (perfEnd.ICReadOwnDynInsert - perfStart.ICReadOwnDynInsert)
+        (perfEnd.ICReadOwnDynEvict - perfStart.ICReadOwnDynEvict)
+    eprintfn
+        "[browse-hot-script] script#%d jsIn: calls=%d object=%d nonObject=%d found=%d missing=%d key smi=%d string=%d symbol=%d other=%d"
+        scriptIndex
+        (perfEnd.JsInCalls - perfStart.JsInCalls)
+        (perfEnd.JsInObject - perfStart.JsInObject)
+        (perfEnd.JsInNonObject - perfStart.JsInNonObject)
+        (perfEnd.JsInFound - perfStart.JsInFound)
+        (perfEnd.JsInMissing - perfStart.JsInMissing)
+        (perfEnd.JsInSmiKey - perfStart.JsInSmiKey)
+        (perfEnd.JsInStringKey - perfStart.JsInStringKey)
+        (perfEnd.JsInSymbolKey - perfStart.JsInSymbolKey)
+        (perfEnd.JsInOtherKey - perfStart.JsInOtherKey)
+    eprintfn
         "[browse-hot-script] script#%d flagCloneKeys: hot=[%s | %s | %s | %s]"
         scriptIndex
         (formatHotNameWithFt perfEnd.FlagHotName0Bits perfEnd.FlagHotName0Count perfEnd.FlagHotName0FtIdx)
         (formatHotNameWithFt perfEnd.FlagHotName1Bits perfEnd.FlagHotName1Count perfEnd.FlagHotName1FtIdx)
         (formatHotNameWithFt perfEnd.FlagHotName2Bits perfEnd.FlagHotName2Count perfEnd.FlagHotName2FtIdx)
         (formatHotNameWithFt perfEnd.FlagHotName3Bits perfEnd.FlagHotName3Count perfEnd.FlagHotName3FtIdx)
+    eprintfn
+        "[browse-hot-script] script#%d dataview: getUint8 fast=%d slow=%d missThis=%d missViewSlots=%d missBuffer=%d missBufferSlots=%d missData=%d missBounds=%d lastBase=%d lastIndex=%d lastByteIndex=%d lastDataLength=%d"
+        scriptIndex
+        (perfEnd.DataViewGetUint8Fast - perfStart.DataViewGetUint8Fast)
+        (perfEnd.DataViewGetUint8Slow - perfStart.DataViewGetUint8Slow)
+        (perfEnd.DataViewGetUint8MissThis - perfStart.DataViewGetUint8MissThis)
+        (perfEnd.DataViewGetUint8MissViewSlots - perfStart.DataViewGetUint8MissViewSlots)
+        (perfEnd.DataViewGetUint8MissBuffer - perfStart.DataViewGetUint8MissBuffer)
+        (perfEnd.DataViewGetUint8MissBufferSlots - perfStart.DataViewGetUint8MissBufferSlots)
+        (perfEnd.DataViewGetUint8MissData - perfStart.DataViewGetUint8MissData)
+        (perfEnd.DataViewGetUint8MissBounds - perfStart.DataViewGetUint8MissBounds)
+        perfEnd.DataViewGetUint8LastBase
+        perfEnd.DataViewGetUint8LastIndex
+        perfEnd.DataViewGetUint8LastByteIndex
+        perfEnd.DataViewGetUint8LastDataLength
+    eprintfn
+        "[browse-hot-script] script#%d regexCompile: count=%d repeat=%d unique=%d totalLen=%d maxLen=%d maxHash=0x%X maxFlags=%d maxPipes=%d maxBcLen=%d failed=%d probes=%d top=[%s]"
+        scriptIndex
+        (perfEnd.RegexCompileCount - perfStart.RegexCompileCount)
+        (perfEnd.RegexCompileRepeatCount - perfStart.RegexCompileRepeatCount)
+        (perfEnd.RegexCompileUniqueCount - perfStart.RegexCompileUniqueCount)
+        (perfEnd.RegexCompileTotalPatternLen - perfStart.RegexCompileTotalPatternLen)
+        perfEnd.RegexCompileMaxPatternLen
+        (uint64 perfEnd.RegexCompileMaxPatternHash)
+        perfEnd.RegexCompileMaxPatternFlags
+        perfEnd.RegexCompileMaxPatternPipes
+        perfEnd.RegexCompileMaxBytecodeLen
+        (perfEnd.RegexCompileFailedCount - perfStart.RegexCompileFailedCount)
+        (perfEnd.RegexCompileProbeCount - perfStart.RegexCompileProbeCount)
+        (Js.Runtime.BuiltinRegistry.formatRegexCompileTraceTop 4)
 
 let applyInlineScripts
     (mutableRoot: Browser.MutableDom.DomNode)
@@ -4840,6 +5381,7 @@ let applyInlineScripts
         let traceShapeTransitions = envEnabled "JS_BROWSER_TRACE_SHAPE_TRANSITIONS"
         let traceJsMetrics = traceBrowseTiming || traceShapeTransitions || envEnabled "BROWSER_TRACE_JS_METRICS"
         let traceBuiltinPerf = traceBrowseTiming && envEnabled "BROWSER_TRACE_BUILTIN_PERF"
+        let traceCallCounts = Js.Compile.BaselineV4.callCounterTracingEnabled()
         let traceGlobalNames =
             match System.Environment.GetEnvironmentVariable("JS_BROWSER_TRACE_GLOBALS") with
             | null | "" -> [||]
@@ -5101,6 +5643,15 @@ let applyInlineScripts
             let mutable jsExecMs = 0L
             let mutable jsLazyCompileMs = 0L
             let mutable jsLazyCompileCount = 0L
+            let mutable jsAllocCompileBytes = 0L
+            let mutable jsAllocExecBytes = 0L
+            let mutable jsAllocTotalBytes = 0L
+            let mutable jsGC0CompileCount = 0
+            let mutable jsGC1CompileCount = 0
+            let mutable jsGC2CompileCount = 0
+            let mutable jsGC0ExecCount = 0
+            let mutable jsGC1ExecCount = 0
+            let mutable jsGC2ExecCount = 0
             let mutable jsLazyShapeDelta = 0L
             let mutable jsLazyShapeTransitionDelta = 0L
             let mutable jsModuleTotalMs = 0L
@@ -5167,6 +5718,9 @@ let applyInlineScripts
                 let sourceKind = if isModule then "module" else "script"
                 let sourceSummary = if String.IsNullOrEmpty sourceUrl then "<inline>" else sourceUrl
                 try
+                    if traceCallCounts then
+                        Js.Compile.BaselineV4.resetCallCounters()
+                        Js.Compile.BaselineV4.resetDynamicCallCounters()
                     setBridgeCurrentScript (Some (i, script, scriptAttrs))
                     Js.IR.LowCodeGen.resetTypeErrorDiagnostics()
                     if traceGlobalNames.Length > 0 then
@@ -5191,6 +5745,9 @@ let applyInlineScripts
                     let perfStart =
                         if traceHotScript then Js.Runtime.Builtins.readBuiltinPerfCounters()
                         else Unchecked.defaultof<Js.Runtime.Builtins.BuiltinPerfSnapshot>
+                    let activationStart =
+                        if traceHotScript then Marshal.ReadInt64(Js.Runtime.FuncTable.activationCountAddress())
+                        else 0L
                     let throwStart = if traceHotScript then Js.IR.LowCodeGen.getThrowWithUnwindCount() else 0L
                     let typeErrorStart = if traceHotScript then Js.IR.LowCodeGen.getTypeErrorDiagCountRaw() else 0L
                     let typeErrorAbortStart = if traceHotScript then Js.IR.LowCodeGen.getTypeErrorAbortCountRaw() else 0L
@@ -5221,6 +5778,10 @@ let applyInlineScripts
                         jsChars <- jsChars + int64 script.Length
                         let traceYtAppCreate =
                             System.Environment.GetEnvironmentVariable("JS_BROWSER_TRACE_YT_APP_CREATE") = "1"
+                        let traceYtFetchFlow =
+                            System.Environment.GetEnvironmentVariable("JS_BROWSER_TRACE_YT_FETCH_FLOW") = "1"
+                        let traceYtUmpSource =
+                            System.Environment.GetEnvironmentVariable("JS_BROWSER_TRACE_YT_UMP_SOURCE") = "1"
                         let forceYtMediaCapabilities =
                             System.Environment.GetEnvironmentVariable("JS_BROWSER_FORCE_YT_MEDIA_CAPABILITIES") = "1"
                         let trimmedScript = script.Trim()
@@ -5234,7 +5795,9 @@ let applyInlineScripts
                                 || script.Contains("bootstrapPlayerResponse"))
                         let script =
                             if shouldTraceYtAppCreate then
-                                (if forceYtMediaCapabilities then "window.__ytForceMediaCapabilities=true;\n" else "") + """
+                                (if forceYtMediaCapabilities then "window.__ytForceMediaCapabilities=true;\n" else "")
+                                + (if traceYtFetchFlow then "window.__ytTraceFetchFlowEnabled=true;\n" else "")
+                                + """
 (function(){
   function desc(v) {
     if (v === null) return "null";
@@ -5380,7 +5943,393 @@ let applyInlineScripts
     try { out.push("buffer=" + desc(data && data.buffer)); } catch (_) {}
     try { out.push("hostChain=" + String(data && data.__arrayBufferHostChainId)); } catch (_) {}
     try { out.push("bufferHostChain=" + String(data && data.buffer && data.buffer.__arrayBufferHostChainId)); } catch (_) {}
+    try {
+      var ump = umpSummary(data);
+      if (ump) out.push("ump=" + ump);
+    } catch (_) {}
     return out.join(" ");
+  }
+  function byteLengthOf(data) {
+    try {
+      if (!data) return 0;
+      if (typeof data.byteLength === "number") return data.byteLength;
+      if (typeof data.length === "number") return data.length;
+    } catch (_) {}
+    return 0;
+  }
+  function byteAt(data, offset) {
+    try {
+      if (!data || offset < 0) return -1;
+      if (data.buffer && typeof data.byteOffset === "number") {
+        if (offset >= data.byteLength) return -1;
+        return data[offset] & 255;
+      }
+      if (typeof ArrayBuffer !== "undefined" && data instanceof ArrayBuffer) {
+        var view = new Uint8Array(data);
+        if (offset >= view.length) return -1;
+        return view[offset] & 255;
+      }
+      if (typeof data.length === "number") {
+        if (offset >= data.length) return -1;
+        return data[offset] & 255;
+      }
+    } catch (_) {}
+    return -1;
+  }
+  function kaiValue(data, offset, total) {
+    var first = byteAt(data, offset);
+    if (first < 0) return { value: -1, next: offset };
+    var width = first < 128 ? 1 : first < 192 ? 2 : first < 224 ? 3 : first < 240 ? 4 : 5;
+    if (offset + width > total) return { value: -1, next: offset };
+    var value = -1;
+    if (width === 1) {
+      value = first;
+    } else if (width === 2) {
+      value = (first & 63) + 64 * byteAt(data, offset + 1);
+    } else if (width === 3) {
+      value = (first & 31) + 32 * (byteAt(data, offset + 1) + 256 * byteAt(data, offset + 2));
+    } else if (width === 4) {
+      value = (first & 15) + 16 * (byteAt(data, offset + 1) + 256 * (byteAt(data, offset + 2) + 256 * byteAt(data, offset + 3)));
+    } else {
+      value = byteAt(data, offset + 1) + 256 * (byteAt(data, offset + 2) + 256 * (byteAt(data, offset + 3) + 256 * byteAt(data, offset + 4)));
+    }
+    return { value: value, next: offset + width };
+  }
+  function umpSummary(data) {
+    var total = byteLengthOf(data);
+    if (!total) return "";
+    var prefix = [];
+    for (var i = 0; i < total && i < 16; i++) prefix.push(byteAt(data, i).toString(16));
+    var messages = [];
+    var offset = 0;
+    for (var count = 0; count < 10 && offset < total; count++) {
+      var idPart = kaiValue(data, offset, total);
+      if (idPart.value < 0 || idPart.next <= offset) break;
+      var lenPart = kaiValue(data, idPart.next, total);
+      if (lenPart.value < 0 || lenPart.next <= idPart.next) break;
+      messages.push(String(idPart.value) + ":" + String(lenPart.value));
+      offset = lenPart.next + lenPart.value;
+      if (offset > total) break;
+    }
+    return "prefix=" + prefix.join(".") + ";msgs=" + messages.join(",") + ";at=" + String(offset) + "/" + String(total);
+  }
+  function isMediaUrl(v) {
+    try {
+      var s = String(v == null ? "" : v);
+      return s.indexOf("googlevideo.com/videoplayback") >= 0 || s.indexOf("/videoplayback") >= 0 || s.indexOf("application/vnd.yt-ump") >= 0;
+    } catch (_) {
+      return false;
+    }
+  }
+  function responseDetail(resp) {
+    var out = [];
+    try { out.push("resp=" + desc(resp)); } catch (_) {}
+    try { out.push("url=" + longText(resp && resp.url, 600)); } catch (_) {}
+    try { out.push("status=" + String(resp && resp.status)); } catch (_) {}
+    try { out.push("ok=" + String(resp && resp.ok)); } catch (_) {}
+    try { out.push("bodyUsed=" + String(resp && resp.bodyUsed)); } catch (_) {}
+    try { out.push("body=" + desc(resp && resp.body)); } catch (_) {}
+    try { out.push("bodyKeys=" + keys(resp && resp.body)); } catch (_) {}
+    try { out.push("bodyLocked=" + String(resp && resp.body && resp.body.locked)); } catch (_) {}
+    try {
+      var h = resp && resp.headers;
+      var ct = h && typeof h.get === "function" ? h.get("content-type") : "";
+      out.push("ct=" + short(ct));
+    } catch (_) {}
+    return out.join(" ");
+  }
+  function wrapResponseObject(resp, label, requestUrl) {
+    try {
+      if (!resp || resp.__ytTraceResponseObject) return resp;
+      var url = "";
+      try { url = String((resp && resp.url) || requestUrl || ""); } catch (_) {}
+      if (!isMediaUrl(url)) return resp;
+      resp.__ytTraceResponseObject = true;
+      console.log("[yt-fetch-flow] response " + label + " " + responseDetail(resp));
+      ["arrayBuffer", "text", "json", "blob", "clone"].forEach(function(name) {
+        try {
+          if (typeof resp[name] !== "function" || resp["__ytTraceResp_" + name]) return;
+          var oldFn = resp[name];
+          resp["__ytTraceResp_" + name] = true;
+          resp[name] = function() {
+            console.log("[yt-fetch-flow] response." + name + " before " + responseDetail(this));
+            var result = oldFn.apply(this, arguments);
+            console.log("[yt-fetch-flow] response." + name + " after result=" + desc(result) + " " + responseDetail(this));
+            if (result && typeof result.then === "function") {
+              return result.then(function(value) {
+                try { console.log("[yt-fetch-flow] response." + name + " resolved " + bufferDetail(value)); } catch (_) {}
+                return value;
+              }, function(e) {
+                console.log("[yt-fetch-flow] response." + name + " rejected " + err(e));
+                throw e;
+              });
+            }
+            return result;
+          };
+        } catch (e) {
+          console.log("[yt-fetch-flow] response." + name + " wrap failed " + err(e));
+        }
+      });
+      wrapReadableStreamObject(resp.body, "response.body", url);
+    } catch (e) {
+      console.log("[yt-fetch-flow] response wrap failed " + err(e));
+    }
+    return resp;
+  }
+  function wrapReadableStreamObject(stream, label, url) {
+    try {
+      if (!stream || stream.__ytTraceReadableStreamObject || !isMediaUrl(url)) return stream;
+      stream.__ytTraceReadableStreamObject = true;
+      console.log("[yt-fetch-flow] stream " + short(label) + " " + desc(stream) + " keys=" + keys(stream) + " locked=" + short(stream && stream.locked));
+      if (typeof stream.getReader === "function" && !stream.__ytTraceGetReader) {
+        var oldGetReader = stream.getReader;
+        stream.__ytTraceGetReader = true;
+        stream.getReader = function() {
+          console.log("[yt-fetch-flow] stream.getReader before " + short(label) + " args=" + String(arguments.length) + " locked=" + short(this && this.locked));
+          var reader = oldGetReader.apply(this, arguments);
+          console.log("[yt-fetch-flow] stream.getReader after reader=" + desc(reader) + " keys=" + keys(reader) + " locked=" + short(this && this.locked));
+          return wrapReadableStreamReaderObject(reader, label + ".reader", url);
+        };
+      }
+    } catch (e) {
+      console.log("[yt-fetch-flow] stream wrap failed " + err(e));
+    }
+    return stream;
+  }
+  function wrapReadableStreamReaderObject(reader, label, url) {
+    try {
+      if (!reader || reader.__ytTraceReaderObject || !isMediaUrl(url)) return reader;
+      reader.__ytTraceReaderObject = true;
+      if (typeof reader.read === "function") {
+        var oldRead = reader.read;
+        reader.read = function() {
+          console.log("[yt-fetch-flow] reader.read before " + short(label));
+          var result = oldRead.apply(this, arguments);
+          console.log("[yt-fetch-flow] reader.read after result=" + desc(result));
+          if (result && typeof result.then === "function") {
+            return result.then(function(value) {
+              try { console.log("[yt-fetch-flow] reader.read resolved done=" + short(value && value.done) + " " + bufferDetail(value && value.value)); } catch (_) {}
+              return value;
+            }, function(e) {
+              console.log("[yt-fetch-flow] reader.read rejected " + err(e));
+              throw e;
+            });
+          }
+          return result;
+        };
+      }
+    } catch (e) {
+      console.log("[yt-fetch-flow] reader wrap failed " + err(e));
+    }
+    return reader;
+  }
+  function wrapFetchFlowTrace() {
+    try {
+      var responseProto = window.Response && Response.prototype;
+      if (responseProto && !responseProto.__ytTraceResponsePrototype) {
+        responseProto.__ytTraceResponsePrototype = true;
+        ["arrayBuffer", "text", "json", "blob", "clone"].forEach(function(name) {
+          try {
+            if (typeof responseProto[name] !== "function" || responseProto["__ytTraceProto_" + name]) return;
+            var oldFn = responseProto[name];
+            responseProto["__ytTraceProto_" + name] = true;
+            responseProto[name] = function() {
+              var media = false;
+              try { media = isMediaUrl(this && this.url); } catch (_) {}
+              if (media) console.log("[yt-fetch-flow] proto.response." + name + " before " + responseDetail(this));
+              var result = oldFn.apply(this, arguments);
+              if (media) console.log("[yt-fetch-flow] proto.response." + name + " after result=" + desc(result) + " " + responseDetail(this));
+              if (media && result && typeof result.then === "function") {
+                return result.then(function(value) {
+                  try { console.log("[yt-fetch-flow] proto.response." + name + " resolved " + bufferDetail(value)); } catch (_) {}
+                  return value;
+                }, function(e) {
+                  console.log("[yt-fetch-flow] proto.response." + name + " rejected " + err(e));
+                  throw e;
+                });
+              }
+              return result;
+            };
+          } catch (e) {
+            console.log("[yt-fetch-flow] proto.response." + name + " wrap failed " + err(e));
+          }
+        });
+      }
+    } catch (e) {
+      console.log("[yt-fetch-flow] response prototype wrap failed " + err(e));
+    }
+    try {
+      var streamProto = window.ReadableStream && ReadableStream.prototype;
+      if (streamProto && typeof streamProto.getReader === "function" && !streamProto.__ytTraceGetReader) {
+        var oldGetReader = streamProto.getReader;
+        streamProto.__ytTraceGetReader = true;
+        streamProto.getReader = function() {
+          console.log("[yt-fetch-flow] proto.stream.getReader before stream=" + desc(this) + " keys=" + keys(this) + " locked=" + short(this && this.locked));
+          var reader = oldGetReader.apply(this, arguments);
+          console.log("[yt-fetch-flow] proto.stream.getReader after reader=" + desc(reader) + " keys=" + keys(reader));
+          return reader;
+        };
+      }
+    } catch (e) {
+      console.log("[yt-fetch-flow] stream prototype wrap failed " + err(e));
+    }
+    try {
+      var readerProto = window.ReadableStreamDefaultReader && ReadableStreamDefaultReader.prototype;
+      if (readerProto && typeof readerProto.read === "function" && !readerProto.__ytTraceRead) {
+        var oldRead = readerProto.read;
+        readerProto.__ytTraceRead = true;
+        readerProto.read = function() {
+          console.log("[yt-fetch-flow] proto.reader.read before reader=" + desc(this) + " keys=" + keys(this));
+          var result = oldRead.apply(this, arguments);
+          console.log("[yt-fetch-flow] proto.reader.read after result=" + desc(result));
+          if (result && typeof result.then === "function") {
+            return result.then(function(value) {
+              try { console.log("[yt-fetch-flow] proto.reader.read resolved done=" + short(value && value.done) + " " + bufferDetail(value && value.value)); } catch (_) {}
+              return value;
+            }, function(e) {
+              console.log("[yt-fetch-flow] proto.reader.read rejected " + err(e));
+              throw e;
+            });
+          }
+          return result;
+        };
+      }
+    } catch (e) {
+      console.log("[yt-fetch-flow] reader prototype wrap failed " + err(e));
+    }
+    try {
+      if (typeof window.fetch === "function" && !window.fetch.__ytTraceFetch) {
+        var oldFetch = window.fetch;
+        var wrappedFetch = function(input, init) {
+          var requestUrl = "";
+          try { requestUrl = String(input && input.url ? input.url : input); } catch (_) {}
+          if (isMediaUrl(requestUrl)) console.log("[yt-fetch-flow] fetch before url=" + longText(requestUrl, 700) + " init=" + desc(init));
+          var result = oldFetch.apply(this, arguments);
+          if (result && typeof result.then === "function") {
+            return result.then(function(resp) {
+              try {
+                if (isMediaUrl(requestUrl) || isMediaUrl(resp && resp.url)) {
+                  console.log("[yt-fetch-flow] fetch resolved request=" + longText(requestUrl, 500) + " " + responseDetail(resp));
+                }
+                wrapResponseObject(resp, "fetch", requestUrl);
+              } catch (e) {
+                console.log("[yt-fetch-flow] fetch resolved trace failed " + err(e));
+              }
+              return resp;
+            }, function(e) {
+              if (isMediaUrl(requestUrl)) console.log("[yt-fetch-flow] fetch rejected url=" + longText(requestUrl, 700) + " " + err(e));
+              throw e;
+            });
+          }
+          return result;
+        };
+        wrappedFetch.__ytTraceFetch = true;
+        window.fetch = wrappedFetch;
+        console.log("[yt-fetch-flow] fetch installed");
+      }
+    } catch (e) {
+      console.log("[yt-fetch-flow] fetch wrap failed " + err(e));
+    }
+  }
+  function wrapSourceBufferInstance(sb, label) {
+    try {
+      if (!sb || sb.__ytTraceSourceBufferInstance) return;
+      sb.__ytTraceSourceBufferInstance = true;
+      function wrapMethod(name, fn) {
+        try {
+          if (typeof sb[name] !== "function" || sb["__ytTraceSb_" + name]) return;
+          var oldFn = sb[name];
+          sb["__ytTraceSb_" + name] = true;
+          sb[name] = function() {
+            try { fn.call(this, "before", arguments); } catch (e) { console.log("[yt-media-flow] sb." + name + " before trace failed " + err(e)); }
+            var result = oldFn.apply(this, arguments);
+            try { fn.call(this, "after", arguments, result); } catch (e) { console.log("[yt-media-flow] sb." + name + " after trace failed " + err(e)); }
+            return result;
+          };
+        } catch (e) {
+          console.log("[yt-media-flow] sb." + name + " wrap failed " + err(e));
+        }
+      }
+      wrapMethod("appendBuffer", function(phase, args) {
+        console.log("[yt-media-flow] sb.appendBuffer " + phase + " sb=" + desc(this) + " updating=" + short(this && this.updating) + " " + bufferDetail(args && args[0]));
+      });
+      wrapMethod("addEventListener", function(phase, args) {
+        var typeText = short(args && args[0]);
+        if (typeText === "update" || typeText === "updateend" || typeText === "error" || typeText === "abort") {
+          console.log("[yt-media-flow] sb.addEventListener " + phase + " type=" + typeText + " sb=" + desc(this) + " updating=" + short(this && this.updating) + " listener=" + desc(args && args[1]));
+        }
+      });
+      wrapMethod("dispatchEvent", function(phase, args, result) {
+        var event = args && args[0];
+        var typeText = short(event && event.type);
+        if (typeText === "update" || typeText === "updateend" || typeText === "error" || typeText === "abort") {
+          console.log("[yt-media-flow] sb.dispatchEvent " + phase + " type=" + typeText + " sb=" + desc(this) + " updating=" + short(this && this.updating) + " result=" + short(result));
+        }
+      });
+      console.log("[yt-media-flow] sb.instance wrapped label=" + short(label) + " sb=" + desc(sb) + " updating=" + short(sb && sb.updating) + " keys=" + keys(sb));
+    } catch (e) {
+      console.log("[yt-media-flow] sb.instance wrap failed " + err(e));
+    }
+  }
+  function wrapMediaSourceInstance(ms, label) {
+    try {
+      if (!ms || ms.__ytTraceMseInstance) return;
+      ms.__ytTraceMseInstance = true;
+      function wrapMethod(name, fn) {
+        try {
+          if (typeof ms[name] !== "function" || ms["__ytTraceMse_" + name]) return;
+          var oldFn = ms[name];
+          ms["__ytTraceMse_" + name] = true;
+          ms[name] = function() {
+            try { fn.call(this, "before", arguments); } catch (e) { console.log("[yt-media-flow] mse." + name + " before trace failed " + err(e)); }
+            var result = oldFn.apply(this, arguments);
+            try { fn.call(this, "after", arguments, result); } catch (e) { console.log("[yt-media-flow] mse." + name + " after trace failed " + err(e)); }
+            return result;
+          };
+        } catch (e) {
+          console.log("[yt-media-flow] mse." + name + " wrap failed " + err(e));
+        }
+      }
+      wrapMethod("addEventListener", function(phase, args) {
+        var typeText = short(args && args[0]);
+        if (typeText === "sourceopen" || typeText === "sourceclose" || typeText === "sourceended") {
+          console.log("[yt-media-flow] mse.addEventListener " + phase + " type=" + typeText + " ms=" + desc(this) + " readyState=" + short(this && this.readyState) + " listener=" + desc(args && args[1]));
+        }
+      });
+      wrapMethod("dispatchEvent", function(phase, args, result) {
+        var event = args && args[0];
+        var typeText = short(event && event.type);
+        if (typeText === "sourceopen" || typeText === "sourceclose" || typeText === "sourceended") {
+          console.log("[yt-media-flow] mse.dispatchEvent " + phase + " type=" + typeText + " ms=" + desc(this) + " readyState=" + short(this && this.readyState) + " result=" + short(result));
+        }
+      });
+      wrapMethod("addSourceBuffer", function(phase, args, result) {
+        console.log("[yt-media-flow] mse.addSourceBuffer " + phase + " mime=" + short(args && args[0]) + " ms=" + desc(this) + " readyState=" + short(this && this.readyState) + " result=" + desc(result) + " buffers=" + short(this && this.sourceBuffers && this.sourceBuffers.length));
+        if (phase === "after") wrapSourceBufferInstance(result, "addSourceBuffer");
+      });
+      wrapMethod("endOfStream", function(phase) {
+        console.log("[yt-media-flow] mse.endOfStream " + phase + " ms=" + desc(this) + " readyState=" + short(this && this.readyState));
+      });
+      ["onsourceopen", "onsourceclose", "onsourceended"].forEach(function(prop) {
+        try {
+          var stored = ms[prop];
+          Object.defineProperty(ms, prop, {
+            get: function() { return stored; },
+            set: function(v) {
+              console.log("[yt-media-flow] mse." + prop + " set ms=" + desc(this) + " readyState=" + short(this && this.readyState) + " value=" + desc(v));
+              stored = v;
+            },
+            enumerable: true,
+            configurable: true
+          });
+        } catch (e) {
+          console.log("[yt-media-flow] mse." + prop + " wrap failed " + err(e));
+        }
+      });
+      console.log("[yt-media-flow] mse.instance wrapped label=" + short(label) + " ms=" + desc(ms) + " readyState=" + short(ms && ms.readyState) + " keys=" + keys(ms));
+    } catch (e) {
+      console.log("[yt-media-flow] mse.instance wrap failed " + err(e));
+    }
   }
   function wrapMediaFlowTrace() {
     try {
@@ -5405,6 +6354,7 @@ let applyInlineScripts
         var oldCreateObjectURL = urlObj.createObjectURL;
         urlObj.__ytTraceCreateObjectURL = true;
         urlObj.createObjectURL = function(obj) {
+          wrapMediaSourceInstance(obj, "createObjectURL");
           console.log("[yt-media-flow] createObjectURL arg=" + desc(obj) + " readyState=" + short(obj && obj.readyState) + " keys=" + keys(obj));
           var result = oldCreateObjectURL.apply(this, arguments);
           console.log("[yt-media-flow] createObjectURL result=" + short(result));
@@ -5416,6 +6366,38 @@ let applyInlineScripts
     }
     try {
       var msProto = window.MediaSource && MediaSource.prototype;
+      if (msProto && typeof msProto.addEventListener === "function" && !msProto.__ytTraceMediaSourceAddEventListener) {
+        var oldMsAddEventListener = msProto.addEventListener;
+        msProto.__ytTraceMediaSourceAddEventListener = true;
+        msProto.addEventListener = function(type, listener, options) {
+          try {
+            var typeText = String(type);
+            if (typeText === "sourceopen" || typeText === "sourceclose" || typeText === "sourceended") {
+              var stack = "";
+              try { stack = longText((new Error("mse-listener")).stack, 700); } catch (_) {}
+              console.log("[yt-media-flow] ms.addEventListener type=" + typeText + " ms=" + desc(this) + " readyState=" + short(this && this.readyState) + " listener=" + desc(listener) + " stack=" + stack);
+            }
+          } catch (e) {
+            console.log("[yt-media-flow] ms.addEventListener trace failed " + err(e));
+          }
+          return oldMsAddEventListener.apply(this, arguments);
+        };
+      }
+      if (msProto && typeof msProto.dispatchEvent === "function" && !msProto.__ytTraceMediaSourceDispatchEvent) {
+        var oldMsDispatchEvent = msProto.dispatchEvent;
+        msProto.__ytTraceMediaSourceDispatchEvent = true;
+        msProto.dispatchEvent = function(event) {
+          try {
+            var typeText = String(event && event.type);
+            if (typeText === "sourceopen" || typeText === "sourceclose" || typeText === "sourceended") {
+              console.log("[yt-media-flow] ms.dispatchEvent type=" + typeText + " ms=" + desc(this) + " readyState=" + short(this && this.readyState));
+            }
+          } catch (e) {
+            console.log("[yt-media-flow] ms.dispatchEvent trace failed " + err(e));
+          }
+          return oldMsDispatchEvent.apply(this, arguments);
+        };
+      }
       if (msProto && typeof msProto.addSourceBuffer === "function" && !msProto.__ytTraceAddSourceBuffer) {
         var oldAddSourceBuffer = msProto.addSourceBuffer;
         msProto.__ytTraceAddSourceBuffer = true;
@@ -5840,6 +6822,7 @@ let applyInlineScripts
     }
   }
   wrapCapabilityProbes();
+  if (window.__ytTraceFetchFlowEnabled) wrapFetchFlowTrace();
   wrapMediaFlowTrace();
   wrapFdTrace();
   wrapCtor("_yt_player.A9");
@@ -5860,11 +6843,27 @@ let applyInlineScripts
                                 """ + "\n" + script
                             else
                                 script
+                        let script =
+                            if traceYtUmpSource
+                                && sourceSummary.Contains("/player/", StringComparison.Ordinal)
+                                && sourceSummary.Contains("/base.js", StringComparison.Ordinal) then
+                                instrumentYoutubeUmpPlayerScript sourceSummary script
+                            else
+                                script
                         let timing = Js.Program.runPageScriptForEffectsTimed script
                         jsCompileMs <- jsCompileMs + timing.CompileMs
                         jsExecMs <- jsExecMs + timing.ExecMs
                         jsLazyCompileMs <- jsLazyCompileMs + timing.LazyCompileMs
                         jsLazyCompileCount <- jsLazyCompileCount + timing.LazyCompileCount
+                        jsAllocCompileBytes <- jsAllocCompileBytes + timing.ManagedAllocCompileBytes
+                        jsAllocExecBytes <- jsAllocExecBytes + timing.ManagedAllocExecBytes
+                        jsAllocTotalBytes <- jsAllocTotalBytes + timing.ManagedAllocTotalBytes
+                        jsGC0CompileCount <- jsGC0CompileCount + timing.GC0CompileCount
+                        jsGC1CompileCount <- jsGC1CompileCount + timing.GC1CompileCount
+                        jsGC2CompileCount <- jsGC2CompileCount + timing.GC2CompileCount
+                        jsGC0ExecCount <- jsGC0ExecCount + timing.GC0ExecCount
+                        jsGC1ExecCount <- jsGC1ExecCount + timing.GC1ExecCount
+                        jsGC2ExecCount <- jsGC2ExecCount + timing.GC2ExecCount
                         jsLazyShapeDelta <- jsLazyShapeDelta + timing.LazyShapeCountDelta
                         jsLazyShapeTransitionDelta <- jsLazyShapeTransitionDelta + timing.LazyShapeTransitionDelta
                         jsScriptTotalMs <- jsScriptTotalMs + timing.TotalMs
@@ -5879,7 +6878,7 @@ let applyInlineScripts
                             jsShapeCompileDelta <- jsShapeCompileDelta + shapeCompileDelta
                             jsShapeExecDelta <- jsShapeExecDelta + shapeExecDelta
                             jsShapeTransitionDelta <- jsShapeTransitionDelta + transitionDelta
-                            eprintfn "[js-metrics] script#%d kind=%s len=%d compile=%dms exec=%dms total=%dms lazyCompiles=%d lazyCompile=%dms lazyShapes=+%d lazyTransitions=+%d shapes=+%d shapesCompile=+%d shapesExec=+%d shapeCount=%d transitions=+%d transitionsCompile=+%d transitionsExec=+%d transitionCount=%d url=%s" i sourceKind script.Length timing.CompileMs timing.ExecMs timing.TotalMs timing.LazyCompileCount timing.LazyCompileMs timing.LazyShapeCountDelta timing.LazyShapeTransitionDelta shapeDelta shapeCompileDelta shapeExecDelta timing.ShapeAfterExec transitionDelta transitionCompileDelta transitionExecDelta timing.ShapeTransitionsAfterExec sourceSummary
+                            eprintfn "[js-metrics] script#%d kind=%s len=%d compile=%dms exec=%dms total=%dms lazyCompiles=%d lazyCompile=%dms allocCompile=%d allocExec=%d allocTotal=%d gcCompile=%d/%d/%d gcExec=%d/%d/%d lazyShapes=+%d lazyTransitions=+%d shapes=+%d shapesCompile=+%d shapesExec=+%d shapeCount=%d transitions=+%d transitionsCompile=+%d transitionsExec=+%d transitionCount=%d url=%s" i sourceKind script.Length timing.CompileMs timing.ExecMs timing.TotalMs timing.LazyCompileCount timing.LazyCompileMs timing.ManagedAllocCompileBytes timing.ManagedAllocExecBytes timing.ManagedAllocTotalBytes timing.GC0CompileCount timing.GC1CompileCount timing.GC2CompileCount timing.GC0ExecCount timing.GC1ExecCount timing.GC2ExecCount timing.LazyShapeCountDelta timing.LazyShapeTransitionDelta shapeDelta shapeCompileDelta shapeExecDelta timing.ShapeAfterExec transitionDelta transitionCompileDelta transitionExecDelta timing.ShapeTransitionsAfterExec sourceSummary
                             if traceShapeTransitions then
                                 logShapeTransitionProfile i sourceKind sourceSummary timing.ShapeBefore timing.ShapeAfterExec timing.ShapeTransitionsBefore timing.ShapeTransitionsAfterExec
                     if traceGlobalNames.Length > 0 then
@@ -5896,6 +6895,8 @@ let applyInlineScripts
                                 sourceSummary
                                 script.Length
                                 runElapsedMs
+                                activationStart
+                                (Marshal.ReadInt64(Js.Runtime.FuncTable.activationCountAddress()))
                                 perfStart
                                 (Js.Runtime.Builtins.readBuiltinPerfCounters())
                                 throwStart
@@ -5904,34 +6905,78 @@ let applyInlineScripts
                                 (Js.IR.LowCodeGen.getTypeErrorDiagCountRaw())
                                 typeErrorAbortStart
                                 (Js.IR.LowCodeGen.getTypeErrorAbortCountRaw())
+                    if traceCallCounts then
+                        let runElapsedMs = elapsedMs scriptRunStart
+                        if (not traceHotScript) || runElapsedMs >= hotScriptThresholdMs then
+                            eprintfn
+                                "[browse-call-counts] script#%d kind=%s elapsed=%dms top=[%s] sites=[%s] url=%s"
+                                i
+                                sourceKind
+                                runElapsedMs
+                                (Js.Compile.BaselineV4.formatCallCountersTop 16)
+                                (Js.Compile.BaselineV4.formatDynamicCallCountersTop 12)
+                                sourceSummary
                     logTypeErrorDiag i sourceKind sourceSummary
                     if System.Environment.GetEnvironmentVariable("JS_BROWSER_PRINT_PROBES") = "1"
                         && sourceSummary.Contains("ytmainappweb.kevlar", StringComparison.Ordinal) then
                         emitJsDomStateProbe (sprintf "after-script#%d" i)
                     restoreBuiltinPerf()
                     eprintfn "[run-script#%d] done" i
-                    flushAndCollectConsole() |> ignore
+                    runWithEventLoopPerfSummary (sprintf "post-script#%d.console1" i) (fun () ->
+                        flushAndCollectConsole() |> ignore)
                     let microtaskStart = timestamp()
-                    performBridgeMicrotaskCheckpoint 1000
+                    runWithEventLoopPerfSummary (sprintf "post-script#%d.microtasks" i) (fun () ->
+                        performBridgeMicrotaskCheckpoint 1000)
                     let microtaskElapsed = elapsedMs microtaskStart
                     if traceBrowseTiming then
                         eprintfn "[browse-timing] applyInlineScripts.script#%d.microtasks elapsed=%dms" i microtaskElapsed
                     let browserTaskStart = timestamp()
                     let browserTasksDrained =
-                        drainBrowserTaskTimersWithoutPageTimers (sprintf "post-script#%d-browser-tasks" i)
+                        runWithEventLoopPerfSummary (sprintf "post-script#%d.browserTasks" i) (fun () ->
+                            drainBrowserTaskTimersWithoutPageTimers (sprintf "post-script#%d-browser-tasks" i))
                     if traceBrowseTiming && browserTasksDrained then
                         eprintfn "[browse-timing] applyInlineScripts.script#%d.browserTasks elapsed=%dms" i (elapsedMs browserTaskStart)
+                    let traceReadyAsyncHostBuffer =
+                        envFlag "BROWSER_TRACE_EVENT_LOOP_PERF" || envFlag "BROWSER_TRACE_BUILTIN_PERF"
+                    let readyAsyncHostStart =
+                        if traceReadyAsyncHostBuffer then Some (readHostBufferPrimitiveSnapshot()) else None
                     let readyAsyncStart = timestamp()
-                    let readyAsyncDrained = drainReadyAsyncEventsWithoutTimers (sprintf "post-script#%d-ready-async" i)
+                    let readyAsyncDrained =
+                        runWithEventLoopPerfSummary (sprintf "post-script#%d.readyAsync" i) (fun () ->
+                            drainReadyAsyncEventsWithoutTimers (sprintf "post-script#%d-ready-async" i))
+                    let readyAsyncElapsed = elapsedMs readyAsyncStart
                     if traceBrowseTiming && readyAsyncDrained then
-                        eprintfn "[browse-timing] applyInlineScripts.script#%d.readyAsync elapsed=%dms" i (elapsedMs readyAsyncStart)
+                        eprintfn "[browse-timing] applyInlineScripts.script#%d.readyAsync elapsed=%dms" i readyAsyncElapsed
+                    match readyAsyncHostStart with
+                    | Some hostStart when readyAsyncDrained && readyAsyncElapsed >= eventLoopPerfThresholdMs() ->
+                        let hostEnd = readHostBufferPrimitiveSnapshot()
+                        eprintfn
+                            "[host-buffer-perf] post-script#%d-ready-async elapsed=%dms length=%d u8=%d retain=%d slice=%d sliceBytes=%d release=%d builderBegin=%d builderCodeUnit=%d builderByte=%d builderCommit=%d builderAbort=%d"
+                            i
+                            readyAsyncElapsed
+                            (hostEnd.LengthCalls - hostStart.LengthCalls)
+                            (hostEnd.U8Calls - hostStart.U8Calls)
+                            (hostEnd.RetainCalls - hostStart.RetainCalls)
+                            (hostEnd.SliceCalls - hostStart.SliceCalls)
+                            (hostEnd.SliceBytes - hostStart.SliceBytes)
+                            (hostEnd.ReleaseCalls - hostStart.ReleaseCalls)
+                            (hostEnd.BuilderBeginCalls - hostStart.BuilderBeginCalls)
+                            (hostEnd.BuilderCodeUnitCalls - hostStart.BuilderCodeUnitCalls)
+                            (hostEnd.BuilderByteCalls - hostStart.BuilderByteCalls)
+                            (hostEnd.BuilderCommitCalls - hostStart.BuilderCommitCalls)
+                            (hostEnd.BuilderAbortCalls - hostStart.BuilderAbortCalls)
+                    | _ -> ()
                     let processStart = timestamp()
-                    let processed = Browser.NativeBridge.processMessages region handles
+                    let processed =
+                        runWithEventLoopPerfSummary (sprintf "post-script#%d.processMessages1" i) (fun () ->
+                            Browser.NativeBridge.processMessages region handles)
                     let processElapsed = elapsedMs processStart
                     jsProcessMessagesMs <- jsProcessMessagesMs + processElapsed
                     if traceBrowseTiming then
                         eprintfn "[browse-timing] applyInlineScripts.script#%d.processMessages1 count=%d elapsed=%dms" i processed processElapsed
-                    let dynamicScriptCount = drainQueuedDynamicScripts region handles effectivePageUrl
+                    let dynamicScriptCount =
+                        runWithEventLoopPerfSummary (sprintf "post-script#%d.dynamicScripts" i) (fun () ->
+                            drainQueuedDynamicScripts region handles effectivePageUrl)
                     if traceBrowseTiming && dynamicScriptCount > 0 then
                         eprintfn "[browse-timing] applyInlineScripts.script#%d.dynamicScripts count=%d" i dynamicScriptCount
                     if drainAsyncAfterEachScript then
@@ -5942,13 +6987,17 @@ let applyInlineScripts
                             sweepAsyncToRing() |> ignore
                             runTick()
                             let drainProcessStart = timestamp()
-                            Browser.NativeBridge.processMessages region handles |> ignore
+                            runWithEventLoopPerfSummary (sprintf "post-script#%d.drainAsync.round%d.processMessages" i rounds) (fun () ->
+                                Browser.NativeBridge.processMessages region handles |> ignore)
                             jsProcessMessagesMs <- jsProcessMessagesMs + elapsedMs drainProcessStart
                             if not (hasPendingFetches()) && not (hasPendingWebSocketEvents()) then
                                 keepFiring <- false
-                    flushAndCollectConsole() |> ignore
+                    runWithEventLoopPerfSummary (sprintf "post-script#%d.console2" i) (fun () ->
+                        flushAndCollectConsole() |> ignore)
                     let processStart = timestamp()
-                    let processed = Browser.NativeBridge.processMessages region handles
+                    let processed =
+                        runWithEventLoopPerfSummary (sprintf "post-script#%d.processMessages2" i) (fun () ->
+                            Browser.NativeBridge.processMessages region handles)
                     let processElapsed = elapsedMs processStart
                     jsProcessMessagesMs <- jsProcessMessagesMs + processElapsed
                     if traceBrowseTiming then
@@ -5987,11 +7036,13 @@ let applyInlineScripts
                 if dispatchLifecycle then
                     let dispatchLifecyclePrimitive targetKind eventCode bubbles cancelable =
                         dispatchLifecycleEventPrimitive targetKind eventCode bubbles cancelable
-                        performBridgeMicrotaskCheckpoint 1000
+                        runWithEventLoopPerfSummary (sprintf "lifecycle.event%d.microtasks" eventCode) (fun () ->
+                            performBridgeMicrotaskCheckpoint 1000)
                     let runLifecycleStep (label: string) (dispatch: unit -> unit) =
-                        drainReadyAsyncEventsWithoutTimers (sprintf "lifecycle.%s.ready-async" label) |> ignore
+                        runWithEventLoopPerfSummary (sprintf "lifecycle.%s.readyAsync" label) (fun () ->
+                            drainReadyAsyncEventsWithoutTimers (sprintf "lifecycle.%s.ready-async" label) |> ignore)
                         if traceLifecycle || baselineJit then eprintfn "[bridge-lifecycle] step %s start" label
-                        dispatch()
+                        runWithEventLoopPerfSummary (sprintf "lifecycle.%s.dispatch" label) dispatch
                         if traceLifecycle || baselineJit then eprintfn "[bridge-lifecycle] step %s done" label
                     if traceLifecycle then eprintfn "[bridge-lifecycle] dispatch start"
                     runLifecycleStep "script-load-dpj" (fun () -> dispatchLifecyclePrimitive 2 1 false false)
@@ -6005,9 +7056,12 @@ let applyInlineScripts
                 else
                     setBridgeDocumentReadyState "interactive"
                     setBridgeDocumentReadyState "complete"
-                flushAndCollectConsole() |> ignore
+                runWithEventLoopPerfSummary "lifecycle.console1" (fun () ->
+                    flushAndCollectConsole() |> ignore)
                 let processStart = timestamp()
-                let processed = Browser.NativeBridge.processMessages region handles
+                let processed =
+                    runWithEventLoopPerfSummary "lifecycle.processMessages" (fun () ->
+                        Browser.NativeBridge.processMessages region handles)
                 let processElapsed = elapsedMs processStart
                 jsProcessMessagesMs <- jsProcessMessagesMs + processElapsed
                 if traceBrowseTiming then
@@ -6035,19 +7089,25 @@ let applyInlineScripts
                         sweepAsyncToRing() |> ignore
                         if traceLifecycle then eprintfn "[bridge-lifecycle] drain round %d sweep done pending=%s" rounds (pendingWorkSummary())
                         if traceLifecycle then eprintfn "[bridge-lifecycle] drain round %d tick start pending=%s" rounds (pendingWorkSummary())
-                        runTick()
+                        runWithEventLoopPerfSummary (sprintf "lifecycle.round%d.tick" rounds) (fun () ->
+                            runTick())
                         if traceLifecycle then eprintfn "[bridge-lifecycle] drain round %d tick done pending=%s" rounds (pendingWorkSummary())
                         let processStart = timestamp()
-                        let processed = Browser.NativeBridge.processMessages region handles
+                        let processed =
+                            runWithEventLoopPerfSummary (sprintf "lifecycle.round%d.processMessages" rounds) (fun () ->
+                                Browser.NativeBridge.processMessages region handles)
                         let processElapsed = elapsedMs processStart
                         jsProcessMessagesMs <- jsProcessMessagesMs + processElapsed
                         if traceBrowseTiming then
                             eprintfn "[browse-timing] applyInlineScripts.lifecycle.round%d.processMessages count=%d elapsed=%dms" rounds processed processElapsed
                         if not (hasPendingFetches()) && not (hasPendingWebSocketEvents()) && not (hasDueTimers()) then
                             keepFiring <- false
-                flushAndCollectConsole() |> ignore
+                runWithEventLoopPerfSummary "lifecycle.console2" (fun () ->
+                    flushAndCollectConsole() |> ignore)
                 let processStart = timestamp()
-                let processed = Browser.NativeBridge.processMessages region handles
+                let processed =
+                    runWithEventLoopPerfSummary "lifecycle.final.processMessages" (fun () ->
+                        Browser.NativeBridge.processMessages region handles)
                 let processElapsed = elapsedMs processStart
                 jsProcessMessagesMs <- jsProcessMessagesMs + processElapsed
                 jsLifecycleMs <- elapsedMs lifecycleStart
@@ -6063,7 +7123,7 @@ let applyInlineScripts
                     | Some sw -> sw.ElapsedMilliseconds
                     | None -> elapsedMs jsApplyStart
                 eprintfn
-                    "[js-metrics] summary classicScripts=%d modules=%d chars=%d setup=%dms compile=%dms exec=%dms lazyCompiles=%d lazyCompile=%dms lazyShapes=%d lazyTransitions=%d moduleTotal=%dms scriptTotal=%dms processMessages=%dms lifecycle=%dms shapeDelta=%d shapesCompile=%d shapesExec=%d shapeCount=%d transitions=%d transitionCount=%d totalApply=%dms"
+                    "[js-metrics] summary classicScripts=%d modules=%d chars=%d setup=%dms compile=%dms exec=%dms lazyCompiles=%d lazyCompile=%dms allocCompile=%d allocExec=%d allocTotal=%d gcCompile=%d/%d/%d gcExec=%d/%d/%d lazyShapes=%d lazyTransitions=%d moduleTotal=%dms scriptTotal=%dms processMessages=%dms lifecycle=%dms shapeDelta=%d shapesCompile=%d shapesExec=%d shapeCount=%d transitions=%d transitionCount=%d totalApply=%dms"
                     jsScriptCount
                     jsModuleCount
                     jsChars
@@ -6072,6 +7132,15 @@ let applyInlineScripts
                     jsExecMs
                     jsLazyCompileCount
                     jsLazyCompileMs
+                    jsAllocCompileBytes
+                    jsAllocExecBytes
+                    jsAllocTotalBytes
+                    jsGC0CompileCount
+                    jsGC1CompileCount
+                    jsGC2CompileCount
+                    jsGC0ExecCount
+                    jsGC1ExecCount
+                    jsGC2ExecCount
                     jsLazyShapeDelta
                     jsLazyShapeTransitionDelta
                     jsModuleTotalMs

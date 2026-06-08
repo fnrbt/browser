@@ -2847,7 +2847,7 @@ let run (argv: string array) =
         App.Sim.WebTest.runAll()
         0
 
-    // Headless browse: --browse URL [--out dir] [--scroll N] [--click X,Y]
+    // Headless browse: --browse URL [--out dir] [--wait N] [--wait-video-frame N] [--scroll N] [--click X,Y]
     // Fetches URL using the browser's full pipeline (HTTP, external CSS, URL rewriting),
     // renders to PNG, optionally scrolls and captures additional frames
     elif argv.Length > 1 && argv.[0] = "--browse" then
@@ -3017,24 +3017,62 @@ let run (argv: string array) =
             performNavigate url
             logStage "performNavigate"
 
+            let tryParseIntArg flag =
+                match argv |> Array.tryFindIndex (fun a -> a = flag) with
+                | Some i when i + 1 < argv.Length ->
+                    match System.Int32.TryParse(argv.[i + 1]) with
+                    | true, value -> Some value
+                    | _ -> None
+                | _ -> None
+
+            let waitEventLoopBudgetMs =
+                match System.Environment.GetEnvironmentVariable("BROWSER_WAIT_EVENT_LOOP_BUDGET_MS") with
+                | null
+                | "" -> 0
+                | raw ->
+                    match System.Int32.TryParse(raw) with
+                    | true, value -> max 0 value
+                    | _ -> 0
+            let waitSoonTimerMs =
+                match System.Environment.GetEnvironmentVariable("BROWSER_WAIT_SOON_TIMER_MS") with
+                | null
+                | "" -> 1000
+                | raw ->
+                    match System.Int32.TryParse(raw) with
+                    | true, value -> max 0 value
+                    | _ -> 1000
+            let pumpBrowseWaitOnce () =
+                let tab = getActiveTab state
+                let asyncChanged = BrowserDomBridge.sweepAsyncToRing()
+                BrowserDomBridge.runTickWithBudget waitEventLoopBudgetMs
+                BrowserDomBridge.flushAndCollectConsole() |> ignore
+                let domMutated = consumeBridgeMutationDirty tab
+                let bridgeProcessed = processBridgeMessages tab
+                asyncChanged || domMutated || bridgeProcessed
+
+            let videoFrameReady () =
+                match Browser.VideoService.getFramebuffers() with
+                | Some frames when frames.Count > 0 -> true
+                | _ -> Browser.VideoService.hasDecodedFrame()
+
+            match tryParseIntArg "--wait-video-frame" with
+            | Some videoWaitMs when videoWaitMs > 0 ->
+                let videoSw = System.Diagnostics.Stopwatch.StartNew()
+                while videoSw.ElapsedMilliseconds < int64 videoWaitMs
+                      && not (videoFrameReady()) do
+                    pumpBrowseWaitOnce() |> ignore
+                    Threading.Thread.Sleep(10)
+                let status = if videoFrameReady() then "hit" else "timeout"
+                eprintfn "[browse-video-wait] %s elapsed=%dms timeout=%dms" status videoSw.ElapsedMilliseconds videoWaitMs
+                logStage "waitVideoFrame"
+            | _ -> ()
+
             // Optional wait for ready host async events before rendering. Page timer
             // callbacks are opt-in via BROWSER_WAIT_EVENT_LOOP_BUDGET_MS.
             let waitMs =
-                match argv |> Array.tryFindIndex (fun a -> a = "--wait") with
-                | Some i when i + 1 < argv.Length ->
-                    match System.Int32.TryParse(argv.[i + 1]) with
-                    | true, ms -> ms
-                    | _ -> 50
-                | _ -> 50
+                tryParseIntArg "--wait"
+                |> Option.defaultValue 50
             if waitMs > 0 then
-                let waitEventLoopBudgetMs =
-                    match System.Environment.GetEnvironmentVariable("BROWSER_WAIT_EVENT_LOOP_BUDGET_MS") with
-                    | null
-                    | "" -> 0
-                    | raw ->
-                        match System.Int32.TryParse(raw) with
-                        | true, value -> max 0 value
-                        | _ -> 0
                 let waitSettleTicks =
                     match System.Environment.GetEnvironmentVariable("BROWSER_WAIT_SETTLE_TICKS") with
                     | null
@@ -3043,22 +3081,6 @@ let run (argv: string array) =
                         match System.Int32.TryParse(raw) with
                         | true, value -> max 0 value
                         | _ -> 8
-                let waitSoonTimerMs =
-                    match System.Environment.GetEnvironmentVariable("BROWSER_WAIT_SOON_TIMER_MS") with
-                    | null
-                    | "" -> 1000
-                    | raw ->
-                        match System.Int32.TryParse(raw) with
-                        | true, value -> max 0 value
-                        | _ -> 1000
-                let pumpBrowseWaitOnce () =
-                    let tab = getActiveTab state
-                    let asyncChanged = BrowserDomBridge.sweepAsyncToRing()
-                    BrowserDomBridge.runTickWithBudget waitEventLoopBudgetMs
-                    BrowserDomBridge.flushAndCollectConsole() |> ignore
-                    let domMutated = consumeBridgeMutationDirty tab
-                    let bridgeProcessed = processBridgeMessages tab
-                    asyncChanged || domMutated || bridgeProcessed
                 let sw = System.Diagnostics.Stopwatch.StartNew()
                 while sw.ElapsedMilliseconds < int64 waitMs do
                     pumpBrowseWaitOnce() |> ignore

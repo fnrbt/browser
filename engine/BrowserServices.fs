@@ -514,6 +514,7 @@ module ImageService =
 
 module VideoService =
     let getFramebuffers = Platform.VideoDecode.getFramebuffers
+    let hasDecodedFrame = Platform.VideoDecode.hasDecodedFrame
 
 module SelectionUiService =
     let startSelectionAt nodeId charOffset =

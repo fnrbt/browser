@@ -735,6 +735,16 @@ let hasPlayingSession () : bool =
             if s.State = Playing && s.Width > 0 then found <- true
         found
 
+/// Returns true once any active video session has produced a decoded frame.
+let hasDecodedFrame () : bool =
+    if not initialized then false
+    else
+        let mutable found = false
+        for kvp in sessions do
+            let s = kvp.Value
+            if s.HasFirstFrame && s.Width > 0 && s.Height > 0 && s.State <> ErrorState then found <- true
+        found
+
 /// Read the latest frame from the pool for a session.
 let private getLatestFrame (session: VideoSession) : Framebuffer option =
     if poolPtr = 0n || not session.HasFirstFrame then None
