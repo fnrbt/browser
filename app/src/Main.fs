@@ -11,6 +11,9 @@ let main argv =
         if simPassed && chromePassed && domFixturePassed && storagePassed && jsRtPassed then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--jsruntime-test" then
         if App.Sim.JsRuntimeTests.runAll() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--thin-dom-diag" then
+        // Fast loop for thin-DOM gap hunting: run ONLY the polyfill diag fixture.
+        if App.Sim.DomFixtureTests.runThinDomPolyfillDiagOnly() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--snapshot-relocation-test" then
         if App.Sim.JsRuntimeTests.runSnapshotRelocationOnly() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--await-osr-lazy-test" then

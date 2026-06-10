@@ -13,6 +13,9 @@ open Composit.Ui.Menu
 open App.Chrome
 open App.BrowserDomBridge
 
+[<System.Runtime.InteropServices.DllImport("libc", EntryPoint = "prctl", SetLastError = true)>]
+extern int prctl(int option, unativeint arg2, unativeint arg3, unativeint arg4, unativeint arg5)
+
 let private asyncDebugEnabled = Environment.GetEnvironmentVariable("JS_ASYNC_DEBUG") = "1"
 let private browseDomSummaryDebugEnabled = Environment.GetEnvironmentVariable("BROWSER_DEBUG_DOM_SUMMARY") = "1"
 let mutable private dirtySourceTraceCount = 0
@@ -1194,6 +1197,10 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
             // so that layout-affecting properties (width, height, margin, padding) take effect
             let preOverrides = Browser.TransitionService.buildStyleOverrides tab.ActiveAnimations tab.ActiveTransitions now
             Browser.LayoutService.setAnimStyleOverrides preOverrides
+
+            // Thin-DOM: apply any pending command-ring mutations before layout
+            // reads the tree (cheap two-word gate when idle).
+            Browser.DomCommandRing.flushIfPending ()
 
             let (layoutBox, newCache, _, _) =
                 Browser.LayoutService.layoutRootOptimized
@@ -2799,7 +2806,8 @@ let private installJsProfilingHooks () =
                 System.Threading.Thread(System.Threading.ThreadStart(fun () ->
                     while true do
                         System.Threading.Thread.Sleep(ms)
-                        try Js.Runtime.BuiltinRegistry.dumpPerfMap() with _ -> ()))
+                        try Js.Runtime.BuiltinRegistry.dumpPerfMap() with _ -> ()
+                        try eprintfn "[gc-minor-count] %d" (Js.Runtime.Builtins.gcMinorCount()) with _ -> ()))
             dumper.IsBackground <- true
             dumper.Name <- "js-perfmap-dumper"
             dumper.Start()
@@ -2818,6 +2826,14 @@ let private installJsProfilingHooks () =
             with _ -> ())
 
 let run (argv: string array) =
+    // JS_ALLOW_PTRACE=1: allow any process to ptrace-attach (Yama scope 1
+    // otherwise restricts attach to ancestors). Diagnostic-only — lets an
+    // external gdb babysitter catch crash signals live with full state.
+    if System.Environment.GetEnvironmentVariable("JS_ALLOW_PTRACE") = "1" then
+        try
+            // PR_SET_PTRACER = 0x59616d61, PR_SET_PTRACER_ANY = (unsigned long)-1
+            prctl(0x59616d61, unativeint 0xFFFFFFFFFFFFFFFFUL, 0un, 0un, 0un) |> ignore
+        with _ -> ()
     let argv =
         argv
         |> Array.collect (fun a ->

@@ -1623,8 +1623,14 @@ let private quoteLangThunkCache =
 let mutable private quoteLangThunkCacheJit: Js.Asm.Jit.JitCompiler option = None
 let mutable private quoteLangThunkCacheHydrated = false
 
-let private shouldPersistQuoteLangThunk label =
+let private shouldPersistQuoteLangThunk (label: string) =
     label <> "quotelang-test-report-install"
+    // Thin-DOM thunks mint NEW global names; a cached thunk reused after
+    // newWorldFromRuntimeImage carries name ids from its compile world, so its
+    // new-name globals land under dead ids (page compiles mint fresh ids and
+    // miss). Pre-existing names survive via the snapshot name table, which is
+    // why only new names broke. Compile these fresh per install.
+    && not (label.StartsWith "quotelang-thin-dom")
 
 let private ensureQuoteLangThunkCacheForJit (jit: Js.Asm.Jit.JitCompiler) =
     match quoteLangThunkCacheJit with
@@ -1759,6 +1765,19 @@ let private installDomQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) : un
     let thunk, _ = getQuoteLangThunk jit "quotelang-dom-install" Js.QuoteLang.BrowserDomRuntime.domGlobalsQuotation
     Js.Compile.Compile.runWithHeapNamed "quotelang-dom-install" thunk |> ignore
     Js.Compile.BridgeClass.syncAllocPtr()
+
+/// P1 thin-DOM probe: install the native-enqueue globals (ThinDomRuntime), reset
+/// the command ring, seed the body root id, and bind the applier factory. This is
+/// the JS-driven proof of the ring -> applier pipe; not part of the default
+/// install. See docs/DOM-BATCHED-BOUNDARY-DESIGN.md.
+let installThinDomProbe (root: Browser.MutableDom.DomNode) (factory: Browser.MutableDom.NodeFactory) : unit =
+    let jit = Js.Program.ensureJitInitialized()
+    let thunk, _ = getQuoteLangThunk jit "quotelang-thin-dom-probe" Js.QuoteLang.ThinDomRuntime.thinDomProbeQuotation
+    Js.Compile.Compile.runWithHeapNamed "quotelang-thin-dom-probe" thunk |> ignore
+    Js.Compile.BridgeClass.syncAllocPtr()
+    Browser.DomCommandRing.reset ()
+    Browser.DomCommandRing.seedBody root |> ignore
+    Browser.DomCommandRing.setFactory factory
 
 let private installTestReportQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) : unit =
     runQuoteLangInstaller jit "quotelang-test-report-install" Js.QuoteLang.BrowserTestRuntime.testReportGlobalsQuotation
@@ -3130,6 +3149,8 @@ let runTickWithBudget (runtimeEventLoopBudgetMs: int) =
         elif traceTick then
             eprintfn "[bridge-tick] skip microtask-checkpoint for timer fetch yield pending=%s" (pendingWorkSummary())
         logAsyncTypeErrorDiagIfChanged "runTick"
+        // Thin-DOM: turn boundary — apply pending command-ring mutations + drops.
+        Browser.DomCommandRing.flushIfPending ()
         if traceTick then
             eprintfn "[bridge-tick] run done elapsed=%dms pending=%s" (elapsedMs tickStart) (pendingWorkSummary())
     with ex ->
@@ -5057,6 +5078,112 @@ let private registerModernDomPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) =
     Js.Compile.Compile.registerManagedPrimitiveI32ArgI32ResultBuiltin1 jit "browser_media_pause"
         (Js.Compile.Compile.DomUnaryDelegate(fun node -> int64 (mediaPauseFromPrimitive (int node))))
 
+/// Thin-DOM sync-read primitives: managed crossings whose handlers flush the
+/// pending mutation ring before querying (Browser.DomCommandRing). Raw int64.
+let private registerThinDomPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : unit =
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin1 jit "dom_thin_get_element_by_id"
+        (Js.Compile.Compile.DomUnaryDelegate(fun chain -> Browser.DomCommandRing.getElementByIdFlush chain))
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin1 jit "dom_thin_query_selector"
+        (Js.Compile.Compile.DomUnaryDelegate(fun chain -> Browser.DomCommandRing.querySelectorFlush chain))
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin2 jit "dom_thin_get_attribute"
+        (Js.Compile.Compile.DomBinaryDelegate(fun node chain -> Browser.DomCommandRing.getAttributeFlush node chain))
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin1 jit "dom_thin_text_content"
+        (Js.Compile.Compile.DomUnaryDelegate(fun node -> Browser.DomCommandRing.textContentFlush node))
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin1 jit "dom_thin_parent"
+        (Js.Compile.Compile.DomUnaryDelegate(fun node -> Browser.DomCommandRing.parentFlush node))
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin1 jit "dom_thin_child_count"
+        (Js.Compile.Compile.DomUnaryDelegate(fun node -> Browser.DomCommandRing.childCountFlush node))
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin2 jit "dom_thin_child_at"
+        (Js.Compile.Compile.DomBinaryDelegate(fun node idx -> Browser.DomCommandRing.childAtFlush node idx))
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin2 jit "dom_thin_query_scoped"
+        (Js.Compile.Compile.DomBinaryDelegate(fun node chain -> Browser.DomCommandRing.queryScopedFlush node chain))
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin3 jit "dom_thin_query_all_count"
+        (Js.Compile.Compile.DomTernaryDelegate(fun node mode chain -> Browser.DomCommandRing.queryAllCountFlush node mode chain))
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin1 jit "dom_thin_query_all_nth"
+        (Js.Compile.Compile.DomUnaryDelegate(fun idx -> Browser.DomCommandRing.queryAllNthFlush idx))
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin1 jit "dom_thin_inner_html_get"
+        (Js.Compile.Compile.DomUnaryDelegate(fun node -> Browser.DomCommandRing.innerHtmlGetFlush node))
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin2 jit "dom_thin_inner_html_set"
+        (Js.Compile.Compile.DomBinaryDelegate(fun node chain -> Browser.DomCommandRing.innerHtmlSetFlush node chain))
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin2 jit "dom_thin_has_class"
+        (Js.Compile.Compile.DomBinaryDelegate(fun node chain -> Browser.DomCommandRing.hasClassFlush node chain))
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin2 jit "dom_thin_toggle_class"
+        (Js.Compile.Compile.DomBinaryDelegate(fun node chain -> Browser.DomCommandRing.toggleClassFlush node chain))
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin2 jit "dom_thin_style_get"
+        (Js.Compile.Compile.DomBinaryDelegate(fun node chain -> Browser.DomCommandRing.styleGetFlush node chain))
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin1 jit "dom_thin_node_kind"
+        (Js.Compile.Compile.DomUnaryDelegate(fun node -> Browser.DomCommandRing.nodeKindFlush node))
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin1 jit "dom_thin_tag_name"
+        (Js.Compile.Compile.DomUnaryDelegate(fun node -> Browser.DomCommandRing.tagNameFlush node))
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin1 jit "dom_thin_next_sibling"
+        (Js.Compile.Compile.DomUnaryDelegate(fun node -> Browser.DomCommandRing.nextSiblingFlush node))
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin1 jit "dom_thin_prev_sibling"
+        (Js.Compile.Compile.DomUnaryDelegate(fun node -> Browser.DomCommandRing.prevSiblingFlush node))
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin2 jit "dom_thin_clone_node"
+        (Js.Compile.Compile.DomBinaryDelegate(fun node deep -> Browser.DomCommandRing.cloneNodeFlush node deep))
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin1 jit "dom_thin_template_content"
+        (Js.Compile.Compile.DomUnaryDelegate(fun node -> Browser.DomCommandRing.templateContentFlush node))
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin2 jit "dom_thin_contains"
+        (Js.Compile.Compile.DomBinaryDelegate(fun node other -> Browser.DomCommandRing.containsFlush node other))
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin1 jit "dom_thin_is_connected"
+        (Js.Compile.Compile.DomUnaryDelegate(fun node -> Browser.DomCommandRing.isConnectedFlush node))
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin2 jit "dom_thin_has_attribute"
+        (Js.Compile.Compile.DomBinaryDelegate(fun node chain -> Browser.DomCommandRing.hasAttributeFlush node chain))
+    // Reverse of handleToId: registry id -> HandleTable handle, so LEGACY
+    // handle-based machinery (computed style, CE upgrade, observers, rects)
+    // can operate on thin wrappers via the thin-aware handleOf.
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin1 jit "dom_thin_id_to_handle"
+        (Js.Compile.Compile.DomUnaryDelegate(fun id ->
+            match Browser.DomCommandRing.tryGet id with
+            | Some node -> withModernDomContext 0L (fun ctx -> int64 (ctx.Handles.GetOrAllocate node))
+            | None -> 0L))
+    // Ring-event target resolution: HandleTable handle (as carried in event
+    // payloads) -> registry id, so the thin nodeForHandle callback can wrap it.
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin1 jit "dom_thin_handle_to_id"
+        (Js.Compile.Compile.DomUnaryDelegate(fun handle ->
+            let id =
+                withModernDomContext 0L (fun ctx ->
+                    match ctx.Handles.TryGetNode (int handle) with
+                    | Some node -> Browser.DomCommandRing.idForNode node
+                    | None -> 0L)
+            if System.Environment.GetEnvironmentVariable("JS_DOM_RING_TRACE") = "1" then
+                eprintfn "[dom-ring] handle_to_id handle=%d -> id=%x" handle id
+            id))
+
+/// Install the thin DOM surface (ThinDomRuntime): replaces the `document` global
+/// with the command-ring-backed one, resets the ring, binds the applier to this
+/// page's root/factory, and seeds document.body's registry id. Must run AFTER the
+/// legacy DOM install so its `document` wins. Flag-gated (JS_THIN_DOM=1) in the
+/// browser path; tests call it directly. See docs/DOM-BATCHED-BOUNDARY-DESIGN.md.
+let installThinDomSurface (root: Browser.MutableDom.DomNode) (factory: Browser.MutableDom.NodeFactory) : unit =
+    let jit = Js.Program.ensureJitInitialized()
+    registerThinDomPrimitiveBuiltins jit
+    let thunk, _ = getQuoteLangThunk jit "quotelang-thin-dom-install" Js.QuoteLang.ThinDomRuntime.thinDomGlobalsQuotation
+    Js.Compile.Compile.runWithHeapNamed "quotelang-thin-dom-install" thunk |> ignore
+    Js.Compile.BridgeClass.syncAllocPtr()
+    Browser.DomCommandRing.reset ()
+    Browser.DomCommandRing.setRoot root
+    Browser.DomCommandRing.setFactory factory
+    match findFirstElementByTag "body" root with
+    | Some body -> Browser.DomCommandRing.seedBody body |> ignore
+    | None -> Browser.DomCommandRing.seedBody root |> ignore
+    match findFirstElementByTag "html" root with
+    | Some html -> Browser.DomCommandRing.seedDocumentElement html |> ignore
+    | None -> Browser.DomCommandRing.seedDocumentElement root |> ignore
+    match findFirstElementByTag "head" root with
+    | Some head -> Browser.DomCommandRing.seedHead head |> ignore
+    | None -> ()
+    // Ring-attached <script> elements must still reach dynamic-script execution
+    // (the applier bypasses modernDomAppendChild, which normally queues them).
+    Browser.DomCommandRing.setScriptAttachedHook (fun node ->
+        withModernDomContext () (fun ctx ->
+            queueDynamicScript ctx (ctx.Handles.GetOrAllocate node)))
+    // Enable the collector's weak-table cleaner pass for this page.
+    Browser.DomCommandRing.activate ()
+
+let private thinDomEnabled () =
+    System.Environment.GetEnvironmentVariable("JS_THIN_DOM") = "1"
+
 let installModernDomCore
     (region: Browser.SharedMemory.SharedRegion)
     (handles: Browser.NativeBridge.HandleTable)
@@ -5081,6 +5208,8 @@ let installModernDomCore
     installDomQuoteLangRuntimeGlobals jit
     registerRingEventBuiltins jit
     installCoreQuoteLangRuntimeGlobals jit
+    if thinDomEnabled () then
+        installThinDomSurface root handles.Factory
     Js.Compile.BaselineV4.invalidateAllICSlots()
 
 let installModernDomCoreForTest (root: Browser.MutableDom.DomNode) : PageJsBridge =
@@ -5396,6 +5525,10 @@ let applyInlineScripts
         let timestamp () = System.Diagnostics.Stopwatch.GetTimestamp()
         let elapsedMs start = (timestamp() - start) * 1000L / System.Diagnostics.Stopwatch.Frequency
         let jsApplyStart = timestamp()
+        let dynMapStats = System.Environment.GetEnvironmentVariable("JS_DYNMAP_STATS") = "1"
+        if dynMapStats then
+            Js.Runtime.Builtins.resetBuiltinPerfCounters()
+            Js.Runtime.Builtins.setBuiltinPerfCountersEnabled true
         let baselineJit = Js.Compile.Compile.useBaselineJIT || (System.Environment.GetEnvironmentVariable("JS_BASELINE_V4") = "1")
         let quoteLangFullBrowserDom = quoteLangFullBrowserDomEnabled baselineJit
         if not quoteLangFullBrowserDom then
@@ -6974,6 +7107,9 @@ let applyInlineScripts
                     jsProcessMessagesMs <- jsProcessMessagesMs + processElapsed
                     if traceBrowseTiming then
                         eprintfn "[browse-timing] applyInlineScripts.script#%d.processMessages1 count=%d elapsed=%dms" i processed processElapsed
+                    // Thin-DOM: per-script turn end — materialize ring mutations
+                    // before dynamic-script discovery and downstream consumers.
+                    Browser.DomCommandRing.flushIfPending ()
                     let dynamicScriptCount =
                         runWithEventLoopPerfSummary (sprintf "post-script#%d.dynamicScripts" i) (fun () ->
                             drainQueuedDynamicScripts region handles effectivePageUrl)
@@ -7117,6 +7253,45 @@ let applyInlineScripts
                     emitJsDomStateProbe "after-lifecycle"
             with ex ->
                 eprintfn "[js-bridge] lifecycle dispatch error: %s" ex.Message
+            if dynMapStats then
+                try
+                    let c = Js.Runtime.Builtins.readBuiltinPerfCounters()
+                    let r (a: int64) (b: int64) = if b = 0L then 0.0 else float a / float b
+                    eprintfn "[dynmap-stats] created=%d totalInserts=%d grows=%d | avgSize=%.2f growsPerMap=%.3f || gets=%d hits=%d hitRate=%.3f probesPerGet=%.2f || internFrac=%.3f (nameHash=%d strHash=%d) strEqPerGet=%.3f (strEq=%d) || enumEntryAt=%d liveCountCalls=%d"
+                        c.DynMapSetCreated c.DynMapSetInsert c.DynMapSetGrow
+                        (r c.DynMapSetInsert c.DynMapSetCreated) (r c.DynMapSetGrow c.DynMapSetCreated)
+                        c.DynMapGet c.DynMapGetHit (r c.DynMapGetHit c.DynMapGet) (r c.DynMapGetProbes c.DynMapGet)
+                        (r c.DynMapGetNameHash (c.DynMapGetNameHash + c.DynMapGetStringHash)) c.DynMapGetNameHash c.DynMapGetStringHash
+                        (r c.DynMapGetStringEq c.DynMapGet) c.DynMapGetStringEq
+                        c.DynMapEntryAt c.DynMapLiveCount
+                    // Clustering: how many distinct object classes are these maps really?
+                    eprintfn "[dynmap-cluster] distinctKeysets=%d distinctKeys(universe)=%d | keysetsPerMap=%.4f keysPerInsert=%.4f mapsPerKeyset=%.1f"
+                        c.DynDistinctKeysets c.DynDistinctKeys
+                        (r c.DynDistinctKeysets c.DynMapSetCreated) (r c.DynDistinctKeys c.DynMapSetInsert)
+                        (r c.DynMapSetCreated c.DynDistinctKeysets)
+                    // Reuse on the non-canonical (stringHash) get path: object-reuse
+                    // (memoize-on-string pays) vs content-reuse-via-fresh-objects
+                    // (canonicalize-on-write pays). Denominator = DynMapGetStringHash.
+                    eprintfn "[dynmap-reuse] stringHashGets=%d | objReuse(ref)=%d rate=%.3f | contentReuse(hash)=%d rate=%.3f"
+                        c.DynMapGetStringHash
+                        c.DynGetKeyRefRepeat (r c.DynGetKeyRefRepeat c.DynMapGetStringHash)
+                        c.DynGetKeyContentRepeat (r c.DynGetKeyContentRepeat c.DynMapGetStringHash)
+                    // Insert-traffic key-length histogram: short=minified app/component,
+                    // long=framework/config/DOM. Weighted by write volume.
+                    let lenTot = c.DynInsLen2 + c.DynInsLen4 + c.DynInsLen8 + c.DynInsLen16 + c.DynInsLen17
+                    eprintfn "[dynmap-keylen] inserts=%d | len<=2=%d(%.2f) 3-4=%d(%.2f) 5-8=%d(%.2f) 9-16=%d(%.2f) >=17=%d(%.2f)"
+                        lenTot
+                        c.DynInsLen2 (r c.DynInsLen2 lenTot) c.DynInsLen4 (r c.DynInsLen4 lenTot)
+                        c.DynInsLen8 (r c.DynInsLen8 lenTot) c.DynInsLen16 (r c.DynInsLen16 lenTot)
+                        c.DynInsLen17 (r c.DynInsLen17 lenTot)
+                    Js.Runtime.Builtins.measureShapeBloat()
+                    // Traffic-weighted key sample (every 640th insert) — populations in
+                    // proportion to write volume (repeats = dominance).
+                    let sample = Js.Runtime.Builtins.readDynKeySampleStrings()
+                    eprintfn "[dynmap-keysample] n=%d :: %s"
+                        (List.length sample)
+                        (String.concat " | " (sample |> List.truncate 160))
+                with ex -> eprintfn "[dynmap-stats-ERROR] %s" ex.Message
             if traceJsMetrics then
                 let totalMs =
                     match applyTiming with
