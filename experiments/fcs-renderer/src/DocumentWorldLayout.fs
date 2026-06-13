@@ -15,6 +15,7 @@ type DomNode = {
     mutable kind: NodeKind
     mutable parent: DomNode
     mutable firstChild: DomNode
+    mutable lastChild: DomNode
     mutable nextSibling: DomNode
     mutable text: string
     mutable x: int64
@@ -37,23 +38,41 @@ let emitRect index x y w h r g b =
     writeSlot index 6L g
     writeSlot index 7L b
 
+let rec layoutChildren node index y =
+    if index = 2L then
+        index
+    else
+        let label = node.text
+        node.x <- 24L
+        node.y <- y
+        node.width <- if index = 0L then 96L else 88L
+        node.height <- if index = 0L then 32L else 28L
+        node.dirty <- 0L
+        if index = 0L then
+            emitRect (index + 1L) node.x node.y node.width node.height 63L 131L 248L
+        else
+            emitRect (index + 1L) node.x node.y node.width node.height 16L 185L 129L
+        if node.text = label then
+            layoutChildren node.nextSibling (index + 1L) (y + 44L)
+        else
+            index
+
 let layout body =
     match body.kind with
     | ElementNode _ ->
-        let child = body.firstChild
-        let label = child.text
-        child.x <- 24L
-        child.y <- 24L
-        child.width <- 96L
-        child.height <- 32L
-        child.dirty <- 0L
         body.x <- 0L
         body.y <- 0L
         body.width <- 320L
-        body.height <- 120L
+        body.height <- 160L
         body.dirty <- 0L
         emitRect 0L body.x body.y body.width body.height 241L 245L 249L
-        emitRect 1L child.x child.y child.width child.height 63L 131L 248L
-        if child.text = label then 2L else 0L
+        let count = layoutChildren body.firstChild 0L 24L
+        count + 1L
     | TextNode _ ->
         0L
+
+let documentTick body =
+    if body.dirty = 0L then
+        0L
+    else
+        layout body

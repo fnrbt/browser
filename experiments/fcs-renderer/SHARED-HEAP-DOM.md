@@ -160,39 +160,51 @@ This is still only a narrow DOM API method smoke. The next step is installing
 the methods/accessors on a minimal `Window`/`Document`/`Element` surface instead
 of hand-building one object in the harness.
 
-## Current Document-World Skeleton Smoke
+## Current Document-World Prototype Smoke
 
 `FcsLayoutCompiler --run-document-world experiments/fcs-renderer/src/DocumentWorldLayout.fs`
-now runs the first end-to-end skeleton for the proposed browser boundary:
+now runs a wider end-to-end prototype for the proposed browser boundary:
 
-- JS creates a minimal `document`, `document.body`, and `document.createElement`
-  surface.
-- The compiler harness installs the hidden F# `DomNode`/`NodeKind` view on
-  `document.body`.
-- JS creates an element, writes `textContent`, and calls
-  `document.body.appendChild(el)`.
-- `appendChild` is a JS-visible function object, but its implementation is
-  runtime/compiler-owned code that attaches the F# hidden representation view to
-  the child and links it from the parent. JS source sees no hidden-slot ids.
-- Compiled F# layout receives `document.body` as a `DomNode`, reads
-  `body.firstChild` and `child.text`, writes layout fields on both objects, and
-  emits a two-rect display list.
-- JS verifies that `document.body`, `globalThis.__domSame`, and the appended
-  element are still the same objects and reads the layout result through methods
-  on those same objects.
+- The harness installs `Window`, `Document`, `Node`, and `Element` prototype
+  objects in the JS heap. DOM API methods/accessors live on those prototypes,
+  not as per-object smoke methods.
+- JS creates `window`, `document`, `document.body`, and elements through the
+  prototype-backed surface.
+- The compiler-owned `appendChild` implementation attaches the hidden F#
+  `DomNode`/`NodeKind` view to the same child object, maintains parent,
+  first-child, last-child, next-sibling, and dirty hidden fields, and returns
+  the child. JS source sees no hidden-slot ids.
+- JS appends two element children and writes their `textContent` through a
+  prototype accessor backed by the hidden text slot.
+- Compiled F# runs `documentTick document.body`. The first tick recursively
+  walks the sibling chain, writes layout fields on the same objects, and emits
+  three display-list rects. The second tick observes the clean dirty flag and
+  returns zero.
+- JS verifies object identity, sibling/parent links, prototype identity,
+  textContent accessors, and layout reads through JS-visible methods on the
+  same heap objects.
+- The smoke injects deterministic input and fetch completion hooks. The input
+  event points at the same `document.body` object. The fake fetch response body
+  is a host buffer-chain view descriptor (`chainId`, `offset`, `byteLength`);
+  no response bytes are copied into the GC heap.
 
 Observed result:
 
 ```text
 document-world setup=0x9 expected=0x9
+document-world bodyInit=0x136F0 object=globalThis.__domRoot
 document-world mutate=0x9 expected=0x9
-document-world layoutResult=2 expected=2 rects=2
+document-world layoutResult=3 expected=3 rects=3
+document-world cleanTickResult=0 expected=0
 document-world jsVerify=0x9 expected=0x9
+document-world prototypes window=0x12CC8 document=0x12C08 node=0x12BA8 element=0x12C68
 document-world displayBase=0x560000000000 displayBytes=65536 svg=experiments/fcs-renderer/out/document-world.svg
 document-world=ok input=experiments/fcs-renderer/src/DocumentWorldLayout.fs
 ```
 
-The emitted SVG currently contains a 320x120 root rect and a 96x32 child rect.
-This is still a skeleton, not real layout: the DOM API is installed by the
-smoke harness rather than by prototype constructors in a base heap image, and
-the F# layout is a direct one-child layout rather than recursive engine code.
+The emitted SVG currently contains a 320x160 root rect plus two child rects.
+This is still a prototype, not real layout: the DOM prototypes are installed by
+the smoke harness rather than baked into a base heap image, `document.createTextNode`
+is not implemented, child traversal is still bounded by the deterministic smoke
+shape, script/microtask draining is outside the compiled F# tick, and the real
+engine files still require much broader FCS lowering.
