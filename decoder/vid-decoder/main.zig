@@ -15,6 +15,8 @@ const stderr = std.io.getStdErr().writer();
 const AVERROR_EAGAIN: c_int = -11;
 const STREAM_READ_IDLE_SLEEP_NS: u64 = 2_000_000;
 const STREAM_READ_IDLE_SPINS: u32 = 25;
+const STREAM_PROBE_TIMEOUT_NS: i128 = 500_000_000;
+const STREAM_MAP_SIZE: usize = 128 * 1024 * 1024;
 
 // ============================================================================
 // Codec state (one source at a time)
@@ -38,6 +40,7 @@ const Codec = struct {
     stream_read_pos: usize = 0,
     stream_probe_mode: bool = false,
     stream_hit_idle: bool = false,
+    stream_probe_deadline_ns: i128 = 0,
 
     fn close(self: *Codec) void {
         if (self.sws_ctx) |s| c.sws_freeContext(s);
@@ -101,6 +104,18 @@ fn streamRead(ctx_ptr: ?*anyopaque, buf: [*c]u8, buf_size: c_int) callconv(.c) c
         idle_spins += 1;
         std.time.sleep(STREAM_READ_IDLE_SLEEP_NS);
     }
+}
+
+fn streamInterrupt(ctx_ptr: ?*anyopaque) callconv(.c) c_int {
+    _ = ctx_ptr;
+    if (!codec.stream_probe_mode) return 0;
+    const deadline = codec.stream_probe_deadline_ns;
+    if (deadline == 0) return 0;
+    if (codec.stream_hit_idle or std.time.nanoTimestamp() >= deadline) {
+        codec.stream_hit_idle = true;
+        return 1;
+    }
+    return 0;
 }
 
 fn streamSeek(ctx_ptr: ?*anyopaque, offset: i64, whence: c_int) callconv(.c) i64 {
@@ -185,11 +200,14 @@ fn openSource(fmt_ctx_ptr: *?*c.AVFormatContext, path: ?[*:0]const u8, is_stream
 
         const fc = c.avformat_alloc_context() orelse return error.FormatAlloc;
         fc.*.pb = avio;
-        fc.*.flags |= c.AVFMT_FLAG_CUSTOM_IO;
+        fc.*.flags |= c.AVFMT_FLAG_CUSTOM_IO | c.AVFMT_FLAG_NONBLOCK;
+        fc.*.interrupt_callback.callback = streamInterrupt;
+        fc.*.interrupt_callback.@"opaque" = null;
         fmt_ctx_ptr.* = fc;
 
         codec.stream_probe_mode = true;
         codec.stream_hit_idle = false;
+        codec.stream_probe_deadline_ns = std.time.nanoTimestamp() + STREAM_PROBE_TIMEOUT_NS;
         stream_probe_enabled = true;
 
         const open_ret = c.avformat_open_input(fmt_ctx_ptr, null, null, null);
@@ -204,6 +222,9 @@ fn openSource(fmt_ctx_ptr: *?*c.AVFormatContext, path: ?[*:0]const u8, is_stream
 
     if (!is_stream or fmt_ctx_ptr.*.?.*.nb_streams == 0) {
         codec.stream_hit_idle = false;
+        if (is_stream) {
+            codec.stream_probe_deadline_ns = std.time.nanoTimestamp() + STREAM_PROBE_TIMEOUT_NS;
+        }
         const info_ret = c.avformat_find_stream_info(fmt_ctx_ptr.*.?, null);
         if (info_ret < 0) {
             if (is_stream and codec.stream_hit_idle) return error.StreamNeedData;
@@ -441,9 +462,7 @@ pub fn main() !void {
                     sendError(sock_fd, "failed to receive data fd");
                     continue;
                 };
-                // mmap the data memfd — start with 64MB mapping
-                const map_size: usize = 64 * 1024 * 1024;
-                const data_ptr = std.posix.mmap(null, map_size, std.posix.PROT.READ, .{ .TYPE = .SHARED }, data_fd, 0) catch {
+                const data_ptr = std.posix.mmap(null, STREAM_MAP_SIZE, std.posix.PROT.READ, .{ .TYPE = .SHARED }, data_fd, 0) catch {
                     std.posix.close(data_fd);
                     sendError(sock_fd, "failed to mmap data fd");
                     continue;

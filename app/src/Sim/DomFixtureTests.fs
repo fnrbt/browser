@@ -1735,15 +1735,51 @@ let private thinDomSurfaceFixture =
             + "list.setAttribute('data-cl2', li2.classList.contains('nope') ? 'y' : 'n');\n"
             + "list.setAttribute('data-de', document.documentElement !== null ? 'y' : 'n');\n"
             + "list.setAttribute('data-head', document.head !== null ? 'y' : 'n');\n"
+            + "var docLoc = document.location;\n"
+            + "var locOk = docLoc === location && docLoc === window.location\n"
+            + "  && typeof docLoc.hostname === 'string'\n"
+            + "  && document.URL === location.href && document.documentURI === location.href;\n"
+            + "var docNodeOk = document.nodeType === 9 && document.nodeName === '#document'\n"
+            + "  && document.ownerDocument === null && document.parentNode === null && document.parentElement === null;\n"
+            + "var docVisibilityOk = document.hidden === false && document.visibilityState === 'visible';\n"
+            + "var locDiag = (docLoc === location ? 'L' : 'l') + (docLoc === window.location ? 'W' : 'w')\n"
+            + "  + ':' + typeof docLoc + ':' + typeof location + ':' + typeof window.location\n"
+            + "  + ':' + (docLoc ? typeof docLoc.hostname : 'none')\n"
+            + "  + ':' + (document.URL === location.href ? 'U' : 'u')\n"
+            + "  + ':' + (document.documentURI === location.href ? 'D' : 'd');\n"
+            + "list.setAttribute('data-loc', locOk ? 'y' : locDiag);\n"
+            + "list.setAttribute('data-docnode', docNodeOk ? 'y' : 'n');\n"
+            + "list.setAttribute('data-vis', docVisibilityOk ? 'y' : 'n');\n"
             + "list.setAttribute('data-id0', li1.id === '' ? 'y' : 'n');\n"
             + "li1.id = 'x1';\n"
             + "list.setAttribute('data-id1', li1.id === 'x1' ? 'y' : 'n');\n"
             + "list.setAttribute('data-cn', li1.className === 'item' ? 'y' : 'n');\n"
+            + "var matchOk = li1.matches('.item') && li1.matchesSelector('#x1') && li1.webkitMatchesSelector('li') && !li1.msMatchesSelector('.missing');\n"
+            + "list.setAttribute('data-match', matchOk ? 'y' : 'n');\n"
+            + "var srcProbe = document.createElement('script');\n"
+            + "var srcOk = srcProbe.src === '';\n"
+            + "srcProbe.src = '/thin-dom-fixture.js?x=1';\n"
+            + "srcOk = srcOk && srcProbe.src === '/thin-dom-fixture.js?x=1' && srcProbe.getAttribute('src') === '/thin-dom-fixture.js?x=1';\n"
+            + "list.setAttribute('data-src', srcOk ? 'y' : 'n');\n"
+            + "var svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');\n"
+            + "var use = document.createElementNS('http://www.w3.org/2000/svg', 'use');\n"
+            + "use.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', '#thin-shape');\n"
+            + "var nsOk = svg.namespaceURI === 'http://www.w3.org/2000/svg'\n"
+            + "  && svg.localName === 'svg' && svg.prefix === null\n"
+            + "  && use.getAttribute('href') === '#thin-shape'\n"
+            + "  && use.getAttributeNS('http://www.w3.org/1999/xlink', 'href') === '#thin-shape'\n"
+            + "  && use.hasAttributeNS('http://www.w3.org/1999/xlink', 'href')\n"
+            + "  && use.setAttributeNS === Element.prototype.setAttributeNS;\n"
+            + "list.setAttribute('data-ns', nsOk ? 'y' : 'n');\n"
             + "var ok2 = list.getAttribute('data-qsa') === '2' && list.getAttribute('data-tags') === '2'\n"
             + "  && list.getAttribute('data-qsid') === 'y' && list.getAttribute('data-cl1') === 'y'\n"
             + "  && list.getAttribute('data-cl2') === 'n' && list.getAttribute('data-de') === 'y'\n"
             + "  && list.getAttribute('data-head') === 'y' && list.getAttribute('data-id0') === 'y'\n"
-            + "  && list.getAttribute('data-id1') === 'y' && list.getAttribute('data-cn') === 'y';\n"
+            + "  && list.getAttribute('data-id1') === 'y' && list.getAttribute('data-cn') === 'y'\n"
+            + "  && list.getAttribute('data-match') === 'y'\n"
+            + "  && list.getAttribute('data-loc') === 'y' && list.getAttribute('data-src') === 'y'\n"
+            + "  && list.getAttribute('data-ns') === 'y' && list.getAttribute('data-docnode') === 'y'\n"
+            + "  && list.getAttribute('data-vis') === 'y';\n"
             + "list.setAttribute('data-batch2', ok2 ? 'yes' : 'no');\n"
             + "var box = document.createElement('div'); box.setAttribute('id', 'box');\n"
             + "box.innerHTML = '<span class=\"inner\">hi</span><b>bold</b>';\n"
@@ -1752,10 +1788,16 @@ let private thinDomSurfaceFixture =
             // Batch 3: style proxy (write->read coherence), node basics, removeChild.
             + "var sbox = document.createElement('div'); sbox.setAttribute('id', 'sbox');\n"
             + "sbox.style.backgroundColor = 'red';\n"
+            + "sbox.style.setProperty('border-left-width', '3px');\n"
+            + "var oldBorder = sbox.style.removeProperty('border-left-width');\n"
             + "document.body.appendChild(sbox);\n"
             + "var ok3 = sbox.style.backgroundColor === 'red'\n"
+            + "  && oldBorder === '3px' && sbox.style.getPropertyValue('border-left-width') === ''\n"
             + "  && sbox.nodeType === 1 && sbox.tagName === 'DIV'\n"
-            + "  && list.firstChild === li1 && list.lastChild === li2 && li1.nextSibling === li2;\n"
+            + "  && list.firstChild === li1 && list.lastChild === li2 && li1.nextSibling === li2\n"
+            + "  && list.children.length === 2 && list.childElementCount === 2\n"
+            + "  && list.firstElementChild === li1 && list.lastElementChild === li2\n"
+            + "  && li1.nextElementSibling === li2 && li2.previousElementSibling === li1;\n"
             + "list.removeChild(li2);\n"
             + "ok3 = ok3 && list.childNodes.length === 1;\n"
             + "sbox.setAttribute('data-batch3', ok3 ? 'yes' : 'no');\n"
@@ -1771,7 +1813,24 @@ let private thinDomSurfaceFixture =
             + "Node.prototype.appendChild = function (c) { sawPatch = 'yes'; return origAppend.call(this, c); };\n"
             + "sbox.appendChild(document.createTextNode('patched-append'));\n"
             + "Node.prototype.appendChild = origAppend;\n"
+            + "sbox.setAttribute('data-proto-detail', 'inst=' + inst + ',patched=' + patched + ',saw=' + sawPatch);\n"
             + "sbox.setAttribute('data-proto', (inst && patched && sawPatch === 'yes') ? 'yes' : 'no');\n"
+            // Batch 5: shadow roots through the thin wrappers (Polymer selector
+            // decorators query these roots for stamped template refs).
+            + "var shost = document.createElement('div'); shost.setAttribute('id', 'thin-shadow-host'); document.body.appendChild(shost);\n"
+            + "var sroot = shost.attachShadow({mode: 'open'});\n"
+            + "var schild = document.createElement('span'); schild.setAttribute('id', 'thin-shadow-child'); sroot.appendChild(schild);\n"
+            + "var shInstDf = sroot instanceof DocumentFragment;\n"
+            + "var shInstSr = sroot instanceof ShadowRoot;\n"
+            + "var shProtoSr = Object.getPrototypeOf(sroot) === ShadowRoot.prototype;\n"
+            + "var shInst = shInstDf && shInstSr;\n"
+            + "var shHost = sroot.host === shost && sroot.mode === 'open' && shost.shadowRoot === sroot;\n"
+            + "var shParentNode = schild.parentNode === sroot;\n"
+            + "var shRootNode = schild.getRootNode() === sroot;\n"
+            + "var shParent = shParentNode && shRootNode;\n"
+            + "var shQuery = sroot.querySelector('#thin-shadow-child') === schild && shost.querySelector('#thin-shadow-child') === null;\n"
+            + "sbox.setAttribute('data-shadow-detail', 'df=' + shInstDf + ',sr=' + shInstSr + ',proto=' + shProtoSr + ',host=' + shHost + ',parentNode=' + shParentNode + ',rootNode=' + shRootNode + ',query=' + shQuery);\n"
+            + "sbox.setAttribute('data-shadow', (shInst && shHost && shParent && shQuery) ? 'yes' : 'no');\n"
             // Polyfill-prerequisite probe (diagnostic, reported not asserted):
             // y=ok, n=falsy, e=threw.
             + "function __p(fn) { try { return fn() ? 'y' : 'n'; } catch (e) { return 'e'; } }\n"
@@ -1823,9 +1882,10 @@ let private thinDomSurfaceFixture =
                           | Browser.MutableDom.ElementNode(_, attrs, _, _) ->
                               if Map.tryFind "data-batch2" attrs <> Some "yes" then
                                   let probe k = Map.tryFind k attrs |> Option.defaultValue "?"
-                                  failwithf "thin surface: batch2 broken (qsa=%s tags=%s qsid=%s cl1=%s cl2=%s de=%s head=%s id0=%s id1=%s cn=%s)"
+                                  failwithf "thin surface: batch2 broken (qsa=%s tags=%s qsid=%s cl1=%s cl2=%s de=%s head=%s loc=%s docnode=%s vis=%s id0=%s id1=%s cn=%s match=%s src=%s ns=%s)"
                                       (probe "data-qsa") (probe "data-tags") (probe "data-qsid") (probe "data-cl1") (probe "data-cl2")
-                                      (probe "data-de") (probe "data-head") (probe "data-id0") (probe "data-id1") (probe "data-cn")
+                                      (probe "data-de") (probe "data-head") (probe "data-loc") (probe "data-docnode") (probe "data-vis") (probe "data-id0") (probe "data-id1") (probe "data-cn")
+                                      (probe "data-match") (probe "data-src") (probe "data-ns")
                               if list.children.Length <> 1 then
                                   failwithf "thin surface: fragment/removeChild broken (li count=%d, expected 1 after removeChild)" list.children.Length
                           | _ -> failwith "thin surface: #list not an element")
@@ -1847,7 +1907,9 @@ let private thinDomSurfaceFixture =
                               if Map.tryFind "background-color" styles <> Some "red" then
                                   failwithf "thin surface: style not applied managed-side (styles=%A)" (Map.toList styles)
                               if Map.tryFind "data-proto" attrs <> Some "yes" then
-                                  failwithf "thin surface: ctor globals / prototype chain broken (data-proto=%A)" (Map.tryFind "data-proto" attrs)
+                                  failwithf "thin surface: ctor globals / prototype chain broken (data-proto=%A detail=%A)" (Map.tryFind "data-proto" attrs) (Map.tryFind "data-proto-detail" attrs)
+                              if Map.tryFind "data-shadow" attrs <> Some "yes" then
+                                  failwithf "thin surface: shadow root surface broken (data-shadow=%A detail=%A)" (Map.tryFind "data-shadow" attrs) (Map.tryFind "data-shadow-detail" attrs)
                               eprintfn "[thin-probes] %s" (Map.tryFind "data-probes" attrs |> Option.defaultValue "?")
                               let textOk =
                                   sbox.children |> List.exists (fun c ->
@@ -1990,6 +2052,127 @@ let private thinDomEventsFixture =
       Pixels = []
       Reports = [] }
 
+/// P3 custom-elements interop: the legacy CustomElementRegistry walks managed
+/// handles, but thin-DOM page code sees ring-cached wrappers. Defining a custom
+/// element must upgrade that SAME thin wrapper rather than a parallel legacy
+/// wrapper, or parsed YouTube shells (`ytd-app`) never become component
+/// instances.
+let private thinDomCustomElementsFixture =
+    let rec findById (idVal: string) (node: Browser.MutableDom.DomNode) =
+        let here =
+            match node.kind with
+            | Browser.MutableDom.ElementNode(_, attrs, _, _) when Map.tryFind "id" attrs = Some idVal -> Some node
+            | _ -> None
+        match here with
+        | Some n -> Some n
+        | None -> node.children |> List.tryPick (findById idVal)
+    { Name = "thin dom custom elements upgrade parsed wrapper"
+      Html = "<html><body><x-thin-ce id='thin-ce'></x-thin-ce><x-thin-disabled-ce id='thin-disabled-ce' disable-upgrade data-watch='before'></x-thin-disabled-ce></body></html>"
+      Url = "https://example.test/thin-dom-custom-elements"
+      Width = 200
+      Height = 120
+      Mode =
+        ThinDomSurface(
+            "var before = document.getElementById('thin-ce');\n"
+            + "function XThinCe() {\n"
+            + "  this.setAttribute('data-ctor', 'yes');\n"
+            + "  this.setAttribute('data-same', this === before ? 'yes' : 'no');\n"
+            + "  return this;\n"
+            + "}\n"
+            + "XThinCe.prototype = Object.create(HTMLElement.prototype);\n"
+            + "XThinCe.prototype.constructor = XThinCe;\n"
+            + "XThinCe.prototype.connectedCallback = function () { this.setAttribute('data-connected', String(this.isConnected)); };\n"
+            + "customElements.define('x-thin-ce', XThinCe);\n"
+            + "var after = document.getElementById('thin-ce');\n"
+            + "after.setAttribute('data-inst', after instanceof XThinCe ? 'yes' : 'no');\n"
+            + "after.setAttribute('data-same-wrapper', after === before ? 'yes' : 'no');\n"
+            + "var made = document.createElement('x-thin-ce');\n"
+            + "made.id = 'made-ce';\n"
+            + "document.body.appendChild(made);\n"
+            + "made.setAttribute('data-made-inst', made instanceof XThinCe ? 'yes' : 'no');\n"
+            + "var htmlHost = document.createElement('div');\n"
+            + "htmlHost.id = 'html-host';\n"
+            + "document.body.appendChild(htmlHost);\n"
+            + "htmlHost.innerHTML = '<x-thin-ce id=\"html-ce\"></x-thin-ce>';\n"
+            + "var htmlCe = document.getElementById('html-ce');\n"
+            + "htmlCe.setAttribute('data-html-inst', htmlCe instanceof XThinCe ? 'yes' : 'no');\n"
+            + "function XThinDisabledCe() {\n"
+            + "  this.__isUpgradeDisabled = this.hasAttribute('disable-upgrade');\n"
+            + "  this.__needsAttributesAtConnected = true;\n"
+            + "  this.setAttribute('data-disabled-ctor', 'yes');\n"
+            + "}\n"
+            + "XThinDisabledCe.observedAttributes = ['disable-upgrade', 'data-watch'];\n"
+            + "XThinDisabledCe.prototype = Object.create(HTMLElement.prototype);\n"
+            + "XThinDisabledCe.prototype.constructor = XThinDisabledCe;\n"
+            + "XThinDisabledCe.prototype.created = function () {\n"
+            + "  this.hostElement = this;\n"
+            + "  this.polymerController = this;\n"
+            + "  this.setAttribute('data-created', 'yes');\n"
+            + "};\n"
+            + "XThinDisabledCe.prototype._takeAttributes = function () {\n"
+            + "  this.setAttribute('data-take', String(this.hostElement.attributes.length));\n"
+            + "};\n"
+            + "XThinDisabledCe.prototype.connectedCallback = function () {\n"
+            + "  if (this.__needsAttributesAtConnected) this._takeAttributes();\n"
+            + "  if (this.__isUpgradeDisabled) { this.setAttribute('data-disabled-connected', 'bad'); return; }\n"
+            + "  this.setAttribute('data-disabled-connected', 'yes');\n"
+            + "};\n"
+            + "XThinDisabledCe.prototype.attributeChangedCallback = function (name, oldValue, newValue) {\n"
+            + "  if (name === 'disable-upgrade' && this.__isUpgradeDisabled && newValue === null) {\n"
+            + "    this.created();\n"
+            + "    this.__isUpgradeDisabled = false;\n"
+            + "    if (this.isConnected) this.connectedCallback();\n"
+            + "  }\n"
+            + "};\n"
+            + "customElements.define('x-thin-disabled-ce', XThinDisabledCe);\n"
+            + "var disabledCe = document.getElementById('thin-disabled-ce');\n"
+            + "disabledCe.setAttribute('data-disabled-before', disabledCe.hasAttribute('data-disabled-connected') ? 'bad' : 'yes');\n"
+            + "disabledCe.removeAttribute('disable-upgrade');\n"
+            + "disabledCe.setAttribute('data-disabled-inst', disabledCe instanceof XThinDisabledCe ? 'yes' : 'no');\n",
+            fun _bridge root ->
+                Browser.DomCommandRing.flush () |> ignore
+                let assertElement id check =
+                    match findById id root with
+                    | Some host ->
+                        match host.kind with
+                        | Browser.MutableDom.ElementNode(_, attrs, _, _) -> check attrs
+                        | _ -> failwithf "thin custom-elements: #%s not an element" id
+                    | None -> failwithf "thin custom-elements: #%s missing" id
+                assertElement "thin-ce" (fun attrs ->
+                    let attr name = Map.tryFind name attrs
+                    if attr "data-inst" <> Some "yes"
+                       || attr "data-ctor" <> Some "yes"
+                       || attr "data-connected" <> Some "true"
+                       || attr "data-same" <> Some "yes"
+                       || attr "data-same-wrapper" <> Some "yes" then
+                        failwithf "thin custom-elements parsed upgrade broken attrs=%A" (Map.toList attrs))
+                assertElement "made-ce" (fun attrs ->
+                    let attr name = Map.tryFind name attrs
+                    if attr "data-made-inst" <> Some "yes"
+                       || attr "data-ctor" <> Some "yes"
+                       || attr "data-connected" <> Some "true" then
+                        failwithf "thin custom-elements append upgrade broken attrs=%A" (Map.toList attrs))
+                assertElement "html-ce" (fun attrs ->
+                    let attr name = Map.tryFind name attrs
+                    if attr "data-html-inst" <> Some "yes"
+                       || attr "data-ctor" <> Some "yes"
+                       || attr "data-connected" <> Some "true" then
+                        failwithf "thin custom-elements innerHTML upgrade broken attrs=%A" (Map.toList attrs))
+                assertElement "thin-disabled-ce" (fun attrs ->
+                    let attr name = Map.tryFind name attrs
+                    if attr "data-disabled-inst" <> Some "yes"
+                       || attr "data-disabled-ctor" <> Some "yes"
+                       || attr "data-disabled-before" <> Some "yes"
+                       || attr "data-created" <> Some "yes"
+                       || attr "data-disabled-connected" <> Some "yes"
+                       || Option.isNone (attr "data-take")
+                       || Option.isSome (attr "disable-upgrade") then
+                        failwithf "thin custom-elements disable-upgrade deferral broken attrs=%A" (Map.toList attrs)))
+      PumpIterations = 0
+      Queries = []
+      Pixels = []
+      Reports = [] }
+
 /// TEMPORARY diagnostic: run the real webcomponents-sd polyfill (or a bisected
 /// prefix at /tmp/webcomponents-sd.js) inside the thin DOM to localize the YT
 /// polyfill failure. Reports; never fails the suite. Delete when YT boots.
@@ -2050,6 +2233,7 @@ let private fixtures =
       thinDomSurfaceFixture
       thinDomLifecycleFixture
       thinDomEventsFixture
+      thinDomCustomElementsFixture
       thinDomPolyfillDiagFixture ]
 
 /// P1 tracer bullet: write commands into the DOM command ring (via the managed

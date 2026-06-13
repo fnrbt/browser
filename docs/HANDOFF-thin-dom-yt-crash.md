@@ -1,27 +1,90 @@
-# Handoff: thin-DOM YouTube playback crash hunt (WIP)
+# Handoff: thin-DOM YouTube playback (thin DOM + MSE)
 
 **Date:** 2026-06-10. **Branch:** `wip-thin-dom` (WIP commit at HEAD; linear extension of local `master`, no divergence).
-**Active goal:** get YouTube playback working under `JS_THIN_DOM=1` — confirm video
-frames decode + display visually (headed run + `dotnet fsi tools/browser-ctl.fsx
-screenshot`), then summarize performance. Blocked on one remaining crash (§3).
+**Current status:** YouTube playback works under `JS_THIN_DOM=1` in headless
+`--browse`: MSE appends, the persistent decoder returns metadata, decoded frames
+are produced, and `--wait-video-frame` hits. Thin mode no longer prepares,
+installs, or persists the old `quotelang-dom-install` thunk; the rebuilt browser
+runtime snapshot is 118M with the thin-DOM CPS thunk included, still far below
+the previous hundreds-of-MB snapshot. The old crash hunt below is historical
+context, not the current blocker.
 
 ---
 
 ## 1. Where things stand
 
-The thin batched-boundary DOM (`docs/DOM-BATCHED-BOUNDARY-DESIGN.md`) is at full YT
-script parity: all 50 watch-page scripts execute under `JS_THIN_DOM=1`, the app
-boots, the player bootstraps, timers fire, the `vid-decoder` process spawns
-(`[vid-decoder] ready (slots=4)` in logs). **One nondeterministic SIGSEGV remains**:
-~40-60% of runs, ~3-5 min in, during the player's promise/await polling loop.
-Surviving runs grind on without frames progressing to display confirmation (frame
-display was never reached/verified this session — that's the remaining goal work
-after the crash fix).
+The thin batched-boundary DOM (`docs/DOM-BATCHED-BOUNDARY-DESIGN.md`) now gets the
+YouTube watch page through script execution, Polymer/custom-elements setup, MSE
+source-buffer appends, and video decode/display. This is still the thin-DOM path:
+events, media/MSE, custom elements, URL/search params, observers, platform
+globals, and document/element constructors live in `ThinDomRuntime.fs`. The old
+9k-line `BrowserDomRuntime.fs` still exists for the non-thin path only.
 
-Task ladder: P1 (ring+applier) and P2 (lifecycle/reclaim) done. P3 (YT parity) is
-this crash. P4 (delete legacy QuoteLang DOM) is blocked on porting events/media/
-customElements/URL/observers/getComputedStyle/NodeFilter out of the legacy thunk.
-P5 (delete HostDom markers + flag) after P4.
+The zero-copy media path is preserved. `SourceBuffer.appendBuffer` converts the
+JS value with `byteChain`; when the value carries an `arrayBufferHostChain`,
+subarray/slice retain or slice that immutable host chain and hand it to
+`HostDom.mediaMseAppend`. The builder/copy fallback only applies to JS-created
+byte arrays without a host chain.
+
+Snapshot facts from the latest cold run:
+
+- `.cache/js-runtime-blv4.snap`: 118M
+- `[snapshot] wrote QuoteLang runtime extension (13 thunks, 122897393 bytes) ...`
+- Includes `quotelang-thin-dom-install`; excludes `quotelang-dom-install`.
+- Line counts: `ThinDomRuntime.fs` 4123 lines; `BrowserDomRuntime.fs` 9808 lines.
+
+Warm snapshot timing after including thin DOM:
+
+- `[snapshot] restored QuoteLang runtime extension thunks=13`
+- `[init] heap+jit=722ms builtins=0ms ic=9ms prelude=0ms total=731ms`
+- `[browse-timing] applyInlineScripts.installModernDomCore=1191ms`
+- `[browse-timing] applyInlineScripts.done=7623ms`
+- `[browse-timing] browse.waitVideoFrame=15119ms`
+- No warm `quotelang-thin-dom-install` compile log.
+
+Deterministic HTTP trace replay is now available for CPU/idle timing without
+network/cache policy noise:
+
+- Record: `BROWSER_HTTP_TRACE_MODE=record BROWSER_HTTP_TRACE_DIR=.tmp/http-trace-yt-thin`
+- Replay: `BROWSER_HTTP_TRACE_MODE=replay BROWSER_HTTP_TRACE_DIR=.tmp/http-trace-yt-thin`
+- The trace records exact served response bytes. `googlevideo.com/videoplayback`
+  is keyed by media request occurrence rather than SABR body bytes, because the
+  body carries volatile client state. Duplicate GET resources can replay
+  occurrence #1 if a later identical occurrence was not recorded.
+- Latest replay trace: 25 responses / 18M, no `HTTP trace miss`, frame hit.
+  `loadUrlIntoState.fetchBytes=224ms`, `installModernDomCore=1336ms`,
+  `applyInlineScripts.done=7561ms`, `navigate.done=8288ms`,
+  `browse.waitVideoFrame=8293ms`.
+
+Verified command:
+
+```sh
+env JS_THIN_DOM=1 VID_TRACE_DECODE=1 JS_TRACE_MEDIA=1 BROWSER_TRACE_BROWSE_TIMING=1 \
+  BROWSER_WAIT_EVENT_LOOP_BUDGET_MS=25 \
+  timeout 260 systemd-run --user --scope -p MemoryMax=24G \
+  dotnet run --project app/App.fsproj --no-build -- \
+  --browse "https://www.youtube.com/watch?v=dQw4w9WgXcQ" \
+  --wait-video-frame 10000 --wait 0 --out .tmp/yt-thin-snapinc-warm-render
+```
+
+Observed in the warm run:
+
+- `[media] mse-append mse=2 chain=5950 bytes=700 total=700`
+- `[media] mse-append mse=2 chain=6055 bytes=43248 total=43948`
+- `[media] mse-append mse=2 chain=6058 bytes=42613 total=86561`
+- `[vid-decode] frame node=815 slot=0 size=256x144 pts=0 frames=1`, then more frames
+- `[browse-video-wait] hit elapsed=2ms timeout=10000ms`
+- `Wrote .tmp/yt-thin-snapinc-warm-render/browse-initial.png`
+
+Important: include `--browse`. Passing the URL as argv[0] starts the headful path;
+that path ignores `--wait-video-frame`, which made earlier timeout logs look like
+the frame wait was failing even after decode was already working.
+
+Task ladder: P1/P2 done. P3 YT playback is headless-verified. P4's thin-mode
+goal is done: the legacy QuoteLang DOM is not part of thin startup or the thin
+snapshot. Remaining cleanup is optional/non-thin-path work: delete or quarantine
+`BrowserDomRuntime.fs` after deciding whether the legacy mode still needs to
+exist. P5 (delete HostDom markers + flag) follows that compatibility decision.
 
 ## 2. Test/run commands
 
@@ -31,17 +94,104 @@ P5 (delete HostDom markers + flag) after P4.
   PRE-EXISTING (toStringTag surface, FileReader readAsArrayBuffer fixture, two
   IC-counter expectation tests). `JIT snapshot reload relocates occupied exec
   base` fails with ENOSPC if /tmp (1GB tmpfs) is full — clean dumps out of /tmp.
-- Repro: `JS_THIN_DOM=1 timeout 420 systemd-run --user --scope -p MemoryMax=24G
-  dotnet run --project app/App.fsproj --no-build -- "https://www.youtube.com/watch?v=dQw4w9WgXcQ"`
+- Repro/verification: use the `--browse` command from §1. Do not omit `--browse`
+  when checking `--wait-video-frame`; otherwise the wait flag is ignored.
   ALWAYS background + time/memory limits (CLAUDE.md rule — runs have OOM-killed the VM).
-- Hunt loop pattern: see `/tmp/crash-hunt*.sh` (v9 = ring recorder; v12 = gdb
-  babysitter). These live in /tmp and die with the VM — recreate from §6 if gone.
+- Historical crash-hunt scripts were `/tmp/crash-hunt*.sh` (v9 = ring recorder;
+  v12 = gdb babysitter). They live in /tmp and die with the VM; recreate only if
+  investigating a new crash, not for the verified thin-DOM playback path.
 - Snapshot: `.cache/js-runtime-blv4.snap`, auto-invalidated by content hash over
   `js/Runtime/Builtins.fs` + `compiler/` (incl. LowCodeGen.fs, RuntimeContextLayout
   via IR). Any edit there ⇒ next run cold-compiles (~8 min in --test) and re-saves.
+  The latest thin browser extension cold compile logged
+  `quotelang-thin-dom-install` at ~41s and saved a 118M snapshot. Warm runs
+  restore that thunk from the runtime extension instead of compiling it.
   `js/Compile/BaselineV4.fs` is NOT hashed (per-script runtime compiler).
 
-## 3. The remaining crash — everything known
+## 3. Historical crash notes
+
+The notes below describe the earlier nondeterministic crash hunt. The current
+thin-DOM YouTube path no longer appears blocked there; the verified failure mode
+after the DOM fixes was the MSE stream open parking inside FFmpeg probing.
+
+### 2026-06-10 Codex thin-standalone update
+- Removed the old DOM thunk from thin startup/snapshot persistence. In
+  `JS_THIN_DOM=1`, `BrowserDomBridge` filters out `quotelang-dom-install`, runs
+  the event loop/core/browser thunks, then installs `ThinDomRuntime` as the DOM
+  surface.
+- Added `quotelang-thin-dom-install` to the thin runtime-extension thunk set and
+  registered thin DOM primitive builtins before thunk preparation, so thin DOM is
+  CPS-compiled once into the snapshot and restored on warm startup.
+- Moved the remaining YouTube-required browser surface into the thin runtime:
+  event classes/dispatch, media/MSE, custom elements, URL/search params,
+  observers, `getComputedStyle`, `NodeFilter`, document constructors, and common
+  platform globals (`navigator`, `location`, storage, crypto, trustedTypes,
+  matchMedia, etc.).
+- Preserved host-chain media buffers: `byteChain` retains/slices
+  `arrayBufferHostChain` for subarray/slice and `appendBuffer`, so MSE receives
+  the same immutable host buffer chain produced by fetch/scatter-gather. Only
+  JS-only fallback data is copied into a builder chain.
+- Adjusted runtime-extension snapshot saving so a loaded snapshot with stale or
+  missing thunks is replaced by the requested thunk set; this is what let thin
+  mode both drop the old 9k DOM thunk and include the thin DOM thunk correctly.
+- Verification:
+  `dotnet build app/App.fsproj --no-restore` passes.
+  The headless YouTube command above hits `--wait-video-frame`; warm end-to-end
+  browse start to video frame is 15119ms in the latest run.
+  MSE appends arrived as host chains and the decoder produced metadata plus
+  decoded frames.
+- Residual nonfatal page errors remain in YouTube webcomponents/kevlar chunks:
+  `TypeError: Cannot read properties of undefined` around `.prototype` access.
+  They did not block MSE append, decode, or the frame wait.
+
+### 2026-06-10 Codex continuation update
+- Added thin `ShadowRoot`/`DocumentFragment` wrappers and shadow-root traversal
+  so Polymer's shadow-root probes and selectors see the expected wrapper
+  identities.
+- Added thin `Element.matches` plus `matchesSelector`/vendor aliases. This fixed
+  the YouTube/Polymer path where `Faw = Element.prototype.matches || ...` became
+  undefined and later threw on `.call`.
+- Fixed the decoder/MSE blocker in `decoder/vid-decoder/main.zig`: bounded stream
+  probing with an FFmpeg interrupt callback and mapped the same 128 MiB size as
+  the browser-side MSE data buffer. Before this, MSE appended bytes but
+  `open-stream` could park without returning metadata/wait/error.
+- Rebuilt the static `decoder/vid-decoder/vid-decoder` with `./build.sh`.
+- Verification:
+  `dotnet build app/App.fsproj --no-restore` passes.
+  `dotnet run --project app/App.fsproj --no-build -- --dom-fixture-test` remains
+  at the known baseline: 12/13 passed; only pre-existing
+  `FileReader readAsArrayBuffer` fails. Thin DOM fixtures pass.
+  Correct headless YouTube `--browse` command hits `--wait-video-frame` and
+  writes a screenshot containing the decoded video frame.
+
+### 2026-06-10 continuation update
+- A B4 stack-depth guard caught the current failure inside
+  `JS_b4_compileCallNoThisFromStackWord`: the outer one-arg call had only one
+  live value. The surviving value was the already-concatenated error-message
+  argument, so the missing slot is the callee for the outer call.
+- The failing body was identified as `ft=18834`, an iterator helper:
+  `if (Symbol.iterator && d[Symbol.iterator]) return A.call(d); if (typeof d.length == "number") return { next: n0V(d) }; throw Error("c`" + String(d));`
+  The failing byte stream is the final `Error("c`" + String(d))` path:
+  `GlobalBindingReadIC(Error)`, literal push, `GlobalBindingReadIC(String)`,
+  `LoadLocal d`, inner `CallNoThis(String,1)`, `Add`, outer
+  `CallNoThis(Error,1)`, `Throw`.
+- Added an improved local GDB catcher (`.tmp/gdb-catch.py`) that decodes B4
+  threaded streams and, when the process is live, resolves name-symbol operands.
+- Added an env-gated B4 effect checker in `js/Compile/BaselineV4.fs`:
+  `JS_B4_EFFECT_CHECK=1`. It checks selected word stack deltas
+  (global read `+1`, add `-1`, call net deltas). It is default-off; the extra
+  scratch slot is reserved only when the flag is enabled.
+- Reduced probes for the exact helper shape were added under `.tmp/`:
+  `ft18834_iterator_error_probe.js`,
+  `ft18834_iterator_error_custom_to_string_probe.js`, and
+  `ft18834_iterator_error_stress_probe.js`. All pass with
+  `JS_B4_STACK_CHECK=1`, including with `JS_B4_EFFECT_CHECK=1`; the page-level
+  state/corruption is still required to trigger the bug.
+- Verification from this continuation:
+  `dotnet build app/App.fsproj` succeeds; the three reduced probes pass.
+  Three bounded YT hunts with the effect checker and another bounded normal
+  hunt with the improved GDB decoder did not reproduce after the earlier
+  `ft18834` crash.
 
 ### Symptoms (three observed signatures, one underlying bug presumed)
 1. **rip=3 / rax=3 / cr2=3** (instruction fetch at 3 = jump/call/ret to the
@@ -191,27 +341,18 @@ Diagnostics added (env-gated, zero default overhead):
 
 ## 6. Recommended next steps (in order)
 
-1. **Run the gdb babysitter to conclusion**: `/tmp/crash-hunt12.sh` (or recreate:
-   loop { launch YT with JS_THIN_DOM=1 JS_ALLOW_PTRACE=1 JS_FNAPPLY_TRACE=1
-   JS_PERFMAP=1 JS_PERFMAP_INTERVAL_MS=5000; sleep 60; gdb -p $pid -batch -x
-   /tmp/gdb-catch.py; }). Expect 1-3 attempts per catch. The `disasm at [rsp]-64`
-   in the catch log is the answer: it shows the instruction sequence that
-   transferred control to 3.
-2. From the caller bytes, classify: B4 word tail (`mov [r13],rax; add r13,8; ret`
-   right before — value-stack underflow in that word ⇒ find which word via the
-   preceding `movabs r11,<word>; call r11` in the JS function body and audit its
-   emitter's net stack effect on all paths), vs QuoteLang `call rax/rsi` with a
-   runtime-loaded target (audit that loader), vs async/OSR resume (audit
-   `emitBuildAwaitResumeClosure` / `runReaction`'s OSR branch — the loop IS
-   promise/await-driven, `BrowserPromiseRuntime.fs:212-283`).
-3. After the fix: suite + 6×420s YT runs crash-free, then the GOAL work: headed
-   run, watch for vid-decoder frame activity, browser-ctl screenshot to visually
-   confirm frames, write the perf summary (thin thunk ~1-2s vs legacy 33-40s
-   compile; snapshot 385MB story; crossings batched; churn fix shapeDelta
-   49790→32).
-4. Cleanups queued behind the fix: perf-map entries for QuoteLang closures
-   (the §5 gap); remove/flag-off the temporary thinDomPolyfillDiag fixture;
-   P4/P5 per task list.
+1. Run the broader suite when convenient:
+   `dotnet run --project app/App.fsproj -- --test`. Expect the known baseline
+   failures listed in §2 unless they have been fixed separately.
+2. Do several bounded YouTube runs with the §1 command to catch any remaining
+   timing-sensitive startup issues. The single verified run already hit MSE,
+   metadata, decoded frames, and `--wait-video-frame`.
+3. Decide whether non-thin/legacy mode still needs to exist. If not, delete or
+   quarantine `BrowserDomRuntime.fs` and the non-thin install path. If yes, keep
+   it explicitly as compatibility code and leave thin mode filtering in place.
+4. Clean up temporary diagnostics and compatibility markers once the compatibility
+   decision is made: thin DOM flag plumbing, HostDom transitional markers, and
+   any stale crash-hunt scripts/docs that no longer describe active work.
 
 ## 7. Gotchas that cost time (don't repeat)
 

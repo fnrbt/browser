@@ -125,6 +125,7 @@ let tryParseAbstractHttpRequestMessage (message: string) : AbstractHttpRequestMe
 
 type CacheEntry = {
     Url: string
+    StatusCode: int
     ContentType: string option
     ETag: string option
     LastModified: string option
@@ -150,6 +151,7 @@ let private serializeEntry (e: CacheEntry) : string =
     let sb = StringBuilder()
     sb.Append("{") |> ignore
     sb.AppendFormat("\"Url\":\"{0}\"", escapeJson e.Url) |> ignore
+    sb.AppendFormat(",\"StatusCode\":{0}", e.StatusCode) |> ignore
     match e.ContentType with
     | Some ct -> sb.AppendFormat(",\"ContentType\":\"{0}\"", escapeJson ct) |> ignore
     | None -> ()
@@ -243,6 +245,7 @@ let private deserializeEntry (json: string) : CacheEntry option =
             | None -> dateCached
         Some {
             Url = url
+            StatusCode = jsonInt json "StatusCode" |> Option.defaultValue 200
             ContentType = jsonString json "ContentType"
             ETag = jsonString json "ETag"
             LastModified = jsonString json "LastModified"
@@ -279,6 +282,41 @@ let private hashUrl (url: string) : string =
 
 let private dataPath (hash: string) = Path.Combine(cacheDir, hash + ".data")
 let private metaPath (hash: string) = Path.Combine(cacheDir, hash + ".meta")
+
+let private envText name =
+    match Environment.GetEnvironmentVariable(name) with
+    | null
+    | "" -> None
+    | value -> Some value
+
+let private envFlag name =
+    match envText name with
+    | Some value when value = "1"
+                    || value.Equals("true", StringComparison.OrdinalIgnoreCase)
+                    || value.Equals("yes", StringComparison.OrdinalIgnoreCase)
+                    || value.Equals("on", StringComparison.OrdinalIgnoreCase) -> true
+    | _ -> false
+
+let private cacheMode () =
+    envText "BROWSER_HTTP_CACHE_MODE"
+    |> Option.map (fun value -> value.Trim().ToLowerInvariant())
+    |> Option.defaultValue ""
+
+let private forceCacheReads () =
+    match cacheMode () with
+    | "force"
+    | "offline"
+    | "replay" -> true
+    | _ -> false
+
+let private cacheOfflineOnly () =
+    match cacheMode () with
+    | "offline"
+    | "replay" -> true
+    | _ -> false
+
+let private traceCacheEnabled () =
+    envFlag "BROWSER_HTTP_CACHE_TRACE"
 
 // =============================================================================
 // Cache read/write
@@ -386,8 +424,25 @@ let private isFresh (entry: CacheEntry) : bool =
 // LRU eviction
 // =============================================================================
 
-let private maxCacheBytes = 100L * 1024L * 1024L  // 100 MB
-let private targetCacheBytes = 80L * 1024L * 1024L  // 80 MB
+let private envInt64 name =
+    match envText name with
+    | Some value ->
+        match Int64.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture) with
+        | true, parsed when parsed > 0L -> Some parsed
+        | _ -> None
+    | None -> None
+
+let private maxCacheBytes () =
+    match envInt64 "BROWSER_HTTP_CACHE_MAX_MB" with
+    | Some mb -> mb * 1024L * 1024L
+    | None when forceCacheReads() -> 2048L * 1024L * 1024L
+    | None -> 100L * 1024L * 1024L
+
+let private targetCacheBytes () =
+    match envInt64 "BROWSER_HTTP_CACHE_TARGET_MB" with
+    | Some mb -> mb * 1024L * 1024L
+    | None when forceCacheReads() -> 1800L * 1024L * 1024L
+    | None -> 80L * 1024L * 1024L
 
 let private evictIfNeeded () =
     try
@@ -406,12 +461,14 @@ let private evictIfNeeded () =
                     | None -> fi.LastWriteTimeUtc
                 entries.Add((hash, fi.Length, accessed))
 
-            if totalSize > maxCacheBytes then
+            let maxBytes = maxCacheBytes()
+            let targetBytes = targetCacheBytes()
+            if totalSize > maxBytes then
                 // Sort by LastAccessed ascending (oldest first)
                 entries.Sort(fun (_, _, a) (_, _, b) -> compare a b)
                 let mutable current = totalSize
                 let mutable i = 0
-                while current > targetCacheBytes && i < entries.Count do
+                while current > targetBytes && i < entries.Count do
                     let (hash, size, _) = entries.[i]
                     try File.Delete(dataPath hash) with _ -> ()
                     try File.Delete(metaPath hash) with _ -> ()
@@ -615,6 +672,362 @@ let private readFileSegments path : ArraySegment<byte> list =
     use stream = File.OpenRead(path)
     readStreamSegments stream
 
+let private traceCache event url =
+    if traceCacheEnabled() then
+        eprintfn "[cache] %s %s" event url
+
+let private tryReadCachedBytes (hash: string) (url: string) (allowStale: bool) : (int * byte[] * string option) option =
+    match readMeta hash with
+    | Some entry when File.Exists(dataPath hash) && (allowStale || isFresh entry) ->
+        touchAccess hash entry
+        contentTypeCache.[url] <- entry.ContentType
+        traceCache (if allowStale && not (isFresh entry) then "stale-hit" else "hit") url
+        Some (entry.StatusCode, File.ReadAllBytes(dataPath hash), entry.ContentType)
+    | _ -> None
+
+let private tryReadCachedSegments (hash: string) (url: string) (allowStale: bool) : (int * ArraySegment<byte> list * string option) option =
+    match readMeta hash with
+    | Some entry when File.Exists(dataPath hash) && (allowStale || isFresh entry) ->
+        touchAccess hash entry
+        contentTypeCache.[url] <- entry.ContentType
+        traceCache (if allowStale && not (isFresh entry) then "stale-hit" else "hit") url
+        Some (entry.StatusCode, readFileSegments (dataPath hash), entry.ContentType)
+    | _ -> None
+
+let private cacheMissOffline url =
+    invalidOp (sprintf "HTTP cache miss in BROWSER_HTTP_CACHE_MODE=%s for %s" (cacheMode()) url)
+
+let private cacheControlForResponse (response: HttpResponseMessage) =
+    if response.Headers.CacheControl <> null then
+        parseCacheControl (response.Headers.CacheControl.ToString())
+    else
+        { MaxAge = None; NoStore = false; NoCache = false; MustRevalidate = false; Immutable = false }
+
+let private responseContentType (response: HttpResponseMessage) =
+    if response.Content.Headers.ContentType <> null then
+        Some response.Content.Headers.ContentType.MediaType
+    else None
+
+let private cacheEntryFromResponse (url: string) (statusCode: int) (contentType: string option) (bytesLength: int) (response: HttpResponseMessage) (cc: CacheDirectives) =
+    let etag =
+        if response.Headers.ETag <> null then Some (response.Headers.ETag.ToString())
+        else None
+    let lastModified =
+        if response.Content.Headers.LastModified.HasValue then
+            Some (response.Content.Headers.LastModified.Value.ToString("R"))
+        else None
+    let expires =
+        if response.Content.Headers.Expires.HasValue then
+            Some (response.Content.Headers.Expires.Value.ToString("R"))
+        else None
+    let responseDate =
+        if response.Headers.Date.HasValue then Some (response.Headers.Date.Value.ToString("R"))
+        else None
+    { Url = url
+      StatusCode = statusCode
+      ContentType = contentType
+      ETag = etag
+      LastModified = lastModified
+      MaxAge = cc.MaxAge
+      NoStore = cc.NoStore
+      NoCache = cc.NoCache
+      Immutable = cc.Immutable
+      Expires = expires
+      DateCached = DateTime.UtcNow
+      ResponseDate = responseDate
+      Size = int64 bytesLength
+      LastAccessed = DateTime.UtcNow }
+
+let private writeCachedBytes (hash: string) (bytes: byte[]) (entry: CacheEntry) (cc: CacheDirectives) =
+    if not cc.NoStore || forceCacheReads() then
+        File.WriteAllBytes(dataPath hash, bytes)
+        writeMeta hash entry
+        evictIfNeeded()
+
+let private canUseForcedRequestCache (url: string) =
+    forceCacheReads() && isHttpUrl url
+
+let private requestCacheHash (url: string) (httpMethod: string) (headers: (string * string) list) (body: RequestBody option) =
+    if headers.IsEmpty && body.IsNone && httpMethod.Equals("GET", StringComparison.OrdinalIgnoreCase) then
+        hashUrl url
+    else
+        use sha = SHA256.Create()
+        let addBytes (bytes: byte[]) =
+            if bytes.Length > 0 then
+                sha.TransformBlock(bytes, 0, bytes.Length, null, 0) |> ignore
+        let addText (text: string) =
+            addBytes (Encoding.UTF8.GetBytes text)
+        let addSegment (segment: ArraySegment<byte>) =
+            if not (isNull segment.Array) && segment.Count > 0 then
+                sha.TransformBlock(segment.Array, segment.Offset, segment.Count, null, 0) |> ignore
+        let headerText =
+            headers
+            |> List.map (fun (k, v) -> k.Trim().ToLowerInvariant(), v.Trim())
+            |> List.sort
+            |> List.map (fun (k, v) -> k + ":" + v)
+            |> String.concat "\n"
+        addText "BRHTTP-CACHE-REQUEST\n"
+        addText (httpMethod.ToUpperInvariant())
+        addText "\n"
+        addText url
+        addText "\n"
+        addText headerText
+        addText "\n"
+        match body with
+        | None ->
+            addText "body:none\n"
+        | Some (TextRequestBody text) ->
+            addText "body:text\n"
+            addText text
+        | Some (SegmentedRequestBody segments) ->
+            addText "body:segments\n"
+            for segment in segments do
+                addSegment segment
+        sha.TransformFinalBlock(Array.empty<byte>, 0, 0) |> ignore
+        let digest = sha.Hash
+        let sb = StringBuilder(digest.Length * 2)
+        for b in digest do
+            sb.AppendFormat("{0:x2}", b) |> ignore
+        sb.ToString()
+
+let private isGoogleVideoPlaybackUrl (url: string) =
+    url.IndexOf("googlevideo.com/videoplayback", StringComparison.OrdinalIgnoreCase) >= 0
+
+let private isYoutubeStatsUrl (url: string) =
+    url.IndexOf("youtube.com/api/stats/", StringComparison.OrdinalIgnoreCase) >= 0
+
+let private distinctHashes (hashes: string list) =
+    let seen = System.Collections.Generic.HashSet<string>(StringComparer.Ordinal)
+    hashes |> List.filter (fun hash -> seen.Add(hash))
+
+let private requestCacheHashes (url: string) (httpMethod: string) (headers: (string * string) list) (body: RequestBody option) =
+    let exact = requestCacheHash url httpMethod headers body
+    let aliases =
+        if httpMethod.Equals("POST", StringComparison.OrdinalIgnoreCase) && isGoogleVideoPlaybackUrl url then
+            // YouTube's SABR request body carries volatile client-side state. For replay
+            // timing we keep the exact body key, plus a bodyless media alias captured
+            // during BROWSER_HTTP_CACHE_MODE=force.
+            [ requestCacheHash url httpMethod headers None ]
+        else
+            []
+    distinctHashes (exact :: aliases)
+
+let private tryReadCachedBytesFromHashes (hashes: string list) (url: string) (allowStale: bool) =
+    hashes |> List.tryPick (fun hash -> tryReadCachedBytes hash url allowStale)
+
+let private tryReadCachedSegmentsFromHashes (hashes: string list) (url: string) (allowStale: bool) =
+    hashes |> List.tryPick (fun hash -> tryReadCachedSegments hash url allowStale)
+
+// =============================================================================
+// Deterministic HTTP trace record/replay
+// =============================================================================
+
+type private HttpTraceRequest = {
+    Key: string
+    Occurrence: int
+    Url: string
+    Method: string
+}
+
+type private HttpTraceEntry = {
+    StatusCode: int
+    DataPath: string
+    ContentType: string option
+}
+
+let private httpTraceMode () =
+    envText "BROWSER_HTTP_TRACE_MODE"
+    |> Option.map (fun value -> value.Trim().ToLowerInvariant())
+    |> Option.defaultValue ""
+
+let private httpTraceRecordEnabled () = httpTraceMode() = "record"
+let private httpTraceReplayEnabled () = httpTraceMode() = "replay"
+let private httpTraceActive () = httpTraceRecordEnabled() || httpTraceReplayEnabled()
+
+let private httpTraceDir () =
+    envText "BROWSER_HTTP_TRACE_DIR"
+    |> Option.defaultValue (Path.Combine(cacheDir, "trace-replay"))
+
+let private ensureHttpTraceDir () =
+    let dir = httpTraceDir()
+    if not (Directory.Exists dir) then
+        Directory.CreateDirectory(dir) |> ignore
+
+let private httpTraceLogEnabled () =
+    envFlag "BROWSER_HTTP_TRACE_LOG" || traceCacheEnabled()
+
+let private httpTraceCounters = System.Collections.Generic.Dictionary<string, int>()
+let private httpTraceCounterLock = obj()
+
+let private nextHttpTraceOccurrence key =
+    lock httpTraceCounterLock (fun () ->
+        let next =
+            match httpTraceCounters.TryGetValue(key) with
+            | true, value -> value + 1
+            | false, _ -> 1
+        httpTraceCounters.[key] <- next
+        next)
+
+let private b64 (text: string) =
+    if String.IsNullOrEmpty text then ""
+    else Convert.ToBase64String(Encoding.UTF8.GetBytes(text))
+
+let private unb64 (text: string) =
+    if String.IsNullOrEmpty text then ""
+    else Encoding.UTF8.GetString(Convert.FromBase64String(text))
+
+let private httpTraceRequestKey (url: string) (httpMethod: string) =
+    let methodText =
+        if String.IsNullOrWhiteSpace httpMethod then "GET"
+        else httpMethod.Trim().ToUpperInvariant()
+    if isGoogleVideoPlaybackUrl url then
+        "youtube-media\n" + methodText
+    elif isYoutubeStatsUrl url then
+        "youtube-stats\n" + methodText
+    else
+        "http\n" + methodText + "\n" + url
+
+let private beginHttpTraceRequest (url: string) (httpMethod: string) =
+    if httpTraceActive() && isHttpUrl url then
+        let key = httpTraceRequestKey url httpMethod
+        Some {
+            Key = key
+            Occurrence = nextHttpTraceOccurrence key
+            Url = url
+            Method = if String.IsNullOrWhiteSpace httpMethod then "GET" else httpMethod.Trim().ToUpperInvariant()
+        }
+    else
+        None
+
+let private httpTraceStem (request: HttpTraceRequest) =
+    let hash = hashUrl ("BRHTTP-TRACE\n" + request.Key)
+    Path.Combine(httpTraceDir(), sprintf "%s-%06d" hash request.Occurrence)
+
+let private httpTraceDataPath request = httpTraceStem request + ".data"
+let private httpTraceMetaPath request = httpTraceStem request + ".meta"
+
+let private httpTraceLog event (request: HttpTraceRequest) =
+    if httpTraceLogEnabled() then
+        eprintfn "[http-trace] %s #%d method=%s url=%s" event request.Occurrence request.Method request.Url
+
+let private segmentsToBytes (segments: ArraySegment<byte> list) =
+    let total = segments |> List.sumBy (fun segment -> segment.Count)
+    let bytes = Array.zeroCreate<byte> total
+    let mutable offset = 0
+    for segment in segments do
+        if not (isNull segment.Array) && segment.Count > 0 then
+            Array.Copy(segment.Array, segment.Offset, bytes, offset, segment.Count)
+            offset <- offset + segment.Count
+    bytes
+
+let private writeHttpTraceBytes (request: HttpTraceRequest option) (statusCode: int) (bytes: byte[]) (contentType: string option) =
+    match request with
+    | Some request when httpTraceRecordEnabled() ->
+        ensureHttpTraceDir()
+        File.WriteAllBytes(httpTraceDataPath request, bytes)
+        let meta =
+            String.concat "\n" [
+                sprintf "status=%d" statusCode
+                "contentType=" + b64 (contentType |> Option.defaultValue "")
+                "url=" + b64 request.Url
+                "method=" + b64 request.Method
+                "key=" + b64 request.Key
+            ] + "\n"
+        File.WriteAllText(httpTraceMetaPath request, meta)
+        httpTraceLog "record" request
+    | _ -> ()
+
+let private readHttpTraceMeta (request: HttpTraceRequest) =
+    let path = httpTraceMetaPath request
+    if not (File.Exists path) then None
+    else
+        try
+            let values =
+                File.ReadAllLines(path)
+                |> Array.choose (fun line ->
+                    let idx = line.IndexOf('=')
+                    if idx <= 0 then None
+                    else Some (line.Substring(0, idx), line.Substring(idx + 1)))
+                |> Map.ofArray
+            let status =
+                match values.TryFind "status" with
+                | Some text ->
+                    match Int32.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture) with
+                    | true, value -> value
+                    | _ -> 200
+                | None -> 200
+            let contentType =
+                match values.TryFind "contentType" with
+                | Some text ->
+                    let decoded = unb64 text
+                    if String.IsNullOrWhiteSpace decoded then None else Some decoded
+                | None -> None
+            Some { StatusCode = status; DataPath = httpTraceDataPath request; ContentType = contentType }
+        with _ -> None
+
+let private readHttpTraceEntry (request: HttpTraceRequest) =
+    match readHttpTraceMeta request with
+    | Some entry when File.Exists entry.DataPath -> Some entry
+    | _ -> None
+
+let private readHttpTraceEntryWithFallback (request: HttpTraceRequest) =
+    match readHttpTraceEntry request with
+    | Some entry -> Some (request, entry)
+    | None when request.Method = "GET" && request.Occurrence > 1 ->
+        let fallback = { request with Occurrence = 1 }
+        match readHttpTraceEntry fallback with
+        | Some entry -> Some (fallback, entry)
+        | None -> None
+    | None -> None
+
+let private syntheticHttpTraceBytes (request: HttpTraceRequest) =
+    if isYoutubeStatsUrl request.Url then
+        httpTraceLog "synthetic" request
+        Some (204, Array.empty<byte>, Some "text/plain")
+    else
+        None
+
+let private tryReplayHttpTraceBytes (request: HttpTraceRequest option) =
+    match request with
+    | Some request when httpTraceReplayEnabled() ->
+        match readHttpTraceEntryWithFallback request with
+        | Some (servedRequest, entry) ->
+            contentTypeCache.[request.Url] <- entry.ContentType
+            httpTraceLog (if servedRequest.Occurrence = request.Occurrence then "replay" else "replay-fallback") servedRequest
+            Some (entry.StatusCode, File.ReadAllBytes(entry.DataPath), entry.ContentType)
+        | _ ->
+            match syntheticHttpTraceBytes request with
+            | Some response -> Some response
+            | None -> invalidOp (sprintf "HTTP trace miss in BROWSER_HTTP_TRACE_MODE=replay for #%d %s" request.Occurrence request.Url)
+    | _ -> None
+
+let private tryReplayHttpTraceSegments (request: HttpTraceRequest option) =
+    match request with
+    | Some request when httpTraceReplayEnabled() ->
+        match readHttpTraceEntryWithFallback request with
+        | Some (servedRequest, entry) ->
+            contentTypeCache.[request.Url] <- entry.ContentType
+            httpTraceLog (if servedRequest.Occurrence = request.Occurrence then "replay" else "replay-fallback") servedRequest
+            Some (entry.StatusCode, readFileSegments entry.DataPath, entry.ContentType)
+        | _ ->
+            match syntheticHttpTraceBytes request with
+            | Some (status, bytes, contentType) -> Some (status, [ ArraySegment<byte>(bytes) ], contentType)
+            | None -> invalidOp (sprintf "HTTP trace miss in BROWSER_HTTP_TRACE_MODE=replay for #%d %s" request.Occurrence request.Url)
+    | _ -> None
+
+let private tryReplayHttpTraceFile (url: string) =
+    if not (httpTraceReplayEnabled()) then None
+    else
+    match beginHttpTraceRequest url "GET" with
+    | Some request ->
+        match readHttpTraceEntryWithFallback request with
+        | Some (servedRequest, entry) ->
+            contentTypeCache.[url] <- entry.ContentType
+            httpTraceLog (if servedRequest.Occurrence = request.Occurrence then "replay" else "replay-fallback") servedRequest
+            Some entry.DataPath
+        | _ -> invalidOp (sprintf "HTTP trace miss in BROWSER_HTTP_TRACE_MODE=replay for #%d %s" request.Occurrence url)
+    | _ -> None
+
 // =============================================================================
 // Core fetch logic (with caching for HTTP)
 // =============================================================================
@@ -623,157 +1036,86 @@ let private readFileSegments path : ArraySegment<byte> list =
 /// Returns (bodyBytes, contentType option).
 let private httpFetch (url: string) : byte[] * string option =
     eprintfn "[fetch] %s" url
+    let traceRequest = beginHttpTraceRequest url "GET"
+    let finish status bytes contentType =
+        writeHttpTraceBytes traceRequest status bytes contentType
+        (bytes, contentType)
     let hash = hashUrl url
     ensureCacheDir()
-
-    // Check cache
-    match readMeta hash with
-    | Some entry when File.Exists(dataPath hash) ->
-        if isFresh entry then
-            // Cache hit: fresh
-            touchAccess hash entry
-            contentTypeCache.[url] <- entry.ContentType
-            (File.ReadAllBytes(dataPath hash), entry.ContentType)
-        else
-            // Stale: try conditional request if we have validators
-            let request = new HttpRequestMessage(HttpMethod.Get, url)
-            addCookieHeader request url
-            match entry.ETag with
-            | Some etag -> request.Headers.TryAddWithoutValidation("If-None-Match", etag) |> ignore
-            | None -> ()
-            match entry.LastModified with
-            | Some lm -> request.Headers.TryAddWithoutValidation("If-Modified-Since", lm) |> ignore
-            | None -> ()
-
-            try
-                let response = getHttpClient().SendAsync(request).Result
+    match tryReplayHttpTraceBytes traceRequest with
+    | Some (status, bytes, contentType) ->
+        finish status bytes contentType
+    | None ->
+        match tryReadCachedBytes hash url (forceCacheReads()) with
+        | Some (status, bytes, contentType) ->
+            finish status bytes contentType
+        | None when cacheOfflineOnly() ->
+            cacheMissOffline url
+        | None ->
+            let fetchAndStore (request: HttpRequestMessage) =
+                use response = getHttpClient().SendAsync(request).Result
                 processSetCookieHeaders response url
-                if response.StatusCode = Net.HttpStatusCode.NotModified then
-                    // 304: update freshness, return cached body
-                    let cc =
-                        if response.Headers.CacheControl <> null then
-                            parseCacheControl (response.Headers.CacheControl.ToString())
-                        else { MaxAge = None; NoStore = false; NoCache = false; MustRevalidate = false; Immutable = false }
-                    let responseDate =
-                        if response.Headers.Date.HasValue then Some (response.Headers.Date.Value.ToString("R"))
-                        else entry.ResponseDate
-                    let updated = {
-                        entry with
-                            MaxAge = cc.MaxAge |> Option.orElse entry.MaxAge
-                            NoStore = cc.NoStore
-                            NoCache = cc.NoCache
-                            Immutable = cc.Immutable
-                            DateCached = DateTime.UtcNow
-                            ResponseDate = responseDate
-                            LastAccessed = DateTime.UtcNow
-                    }
-                    writeMeta hash updated
-                    contentTypeCache.[url] <- updated.ContentType
-                    (File.ReadAllBytes(dataPath hash), updated.ContentType)
-                else
-                    // New response: store it
-                    response.EnsureSuccessStatusCode() |> ignore
-                    let bytes = response.Content.ReadAsByteArrayAsync().Result
-                    let ct =
-                        if response.Content.Headers.ContentType <> null then
-                            Some (response.Content.Headers.ContentType.MediaType)
-                        else None
-                    let cc =
-                        if response.Headers.CacheControl <> null then
-                            parseCacheControl (response.Headers.CacheControl.ToString())
-                        else { MaxAge = None; NoStore = false; NoCache = false; MustRevalidate = false; Immutable = false }
-                    let etag =
-                        if response.Headers.ETag <> null then Some (response.Headers.ETag.ToString())
-                        else None
-                    let lastModified =
-                        if response.Content.Headers.LastModified.HasValue then
-                            Some (response.Content.Headers.LastModified.Value.ToString("R"))
-                        else None
-                    let expires =
-                        if response.Content.Headers.Expires.HasValue then
-                            Some (response.Content.Headers.Expires.Value.ToString("R"))
-                        else None
-                    let responseDate =
-                        if response.Headers.Date.HasValue then Some (response.Headers.Date.Value.ToString("R"))
-                        else None
-                    let newEntry = {
-                        Url = url
-                        ContentType = ct
-                        ETag = etag
-                        LastModified = lastModified
-                        MaxAge = cc.MaxAge
-                        NoStore = cc.NoStore
-                        NoCache = cc.NoCache
-                        Immutable = cc.Immutable
-                        Expires = expires
-                        DateCached = DateTime.UtcNow
-                        ResponseDate = responseDate
-                        Size = int64 bytes.Length
-                        LastAccessed = DateTime.UtcNow
-                    }
-                    File.WriteAllBytes(dataPath hash, bytes)
-                    writeMeta hash newEntry
-                    evictIfNeeded()
-                    contentTypeCache.[url] <- ct
-                    (bytes, ct)
-            with ex ->
-                // Network error on revalidation: serve stale cache
-                eprintfn "[cache] Revalidation failed for %s: %s — serving stale" url ex.Message
+                response.EnsureSuccessStatusCode() |> ignore
+                let bytes = response.Content.ReadAsByteArrayAsync().Result
+                let ct = responseContentType response
+                let cc = cacheControlForResponse response
+                let entry = cacheEntryFromResponse url (int response.StatusCode) ct bytes.Length response cc
+                writeCachedBytes hash bytes entry cc
+                contentTypeCache.[url] <- ct
+                finish (int response.StatusCode) bytes ct
+
+            match readMeta hash with
+            | Some entry when File.Exists(dataPath hash) && isFresh entry ->
                 touchAccess hash entry
                 contentTypeCache.[url] <- entry.ContentType
-                (File.ReadAllBytes(dataPath hash), entry.ContentType)
-
-    | _ ->
-        // No cache: full fetch
-        let request = new HttpRequestMessage(HttpMethod.Get, url)
-        addCookieHeader request url
-        let response = getHttpClient().SendAsync(request).Result
-        processSetCookieHeaders response url
-        response.EnsureSuccessStatusCode() |> ignore
-        let bytes = response.Content.ReadAsByteArrayAsync().Result
-        let ct =
-            if response.Content.Headers.ContentType <> null then
-                Some (response.Content.Headers.ContentType.MediaType)
-            else None
-        let cc =
-            if response.Headers.CacheControl <> null then
-                parseCacheControl (response.Headers.CacheControl.ToString())
-            else { MaxAge = None; NoStore = false; NoCache = false; MustRevalidate = false; Immutable = false }
-        let etag =
-            if response.Headers.ETag <> null then Some (response.Headers.ETag.ToString())
-            else None
-        let lastModified =
-            if response.Content.Headers.LastModified.HasValue then
-                Some (response.Content.Headers.LastModified.Value.ToString("R"))
-            else None
-        let expires =
-            if response.Content.Headers.Expires.HasValue then
-                Some (response.Content.Headers.Expires.Value.ToString("R"))
-            else None
-        let responseDate =
-            if response.Headers.Date.HasValue then Some (response.Headers.Date.Value.ToString("R"))
-            else None
-        let newEntry = {
-            Url = url
-            ContentType = ct
-            ETag = etag
-            LastModified = lastModified
-            MaxAge = cc.MaxAge
-            NoStore = cc.NoStore
-            NoCache = cc.NoCache
-            Immutable = cc.Immutable
-            Expires = expires
-            DateCached = DateTime.UtcNow
-            ResponseDate = responseDate
-            Size = int64 bytes.Length
-            LastAccessed = DateTime.UtcNow
-        }
-        if not cc.NoStore then
-            File.WriteAllBytes(dataPath hash, bytes)
-            writeMeta hash newEntry
-            evictIfNeeded()
-        contentTypeCache.[url] <- ct
-        (bytes, ct)
+                finish entry.StatusCode (File.ReadAllBytes(dataPath hash)) entry.ContentType
+            | Some entry when File.Exists(dataPath hash) ->
+                use request = new HttpRequestMessage(HttpMethod.Get, url)
+                addCookieHeader request url
+                match entry.ETag with
+                | Some etag -> request.Headers.TryAddWithoutValidation("If-None-Match", etag) |> ignore
+                | None -> ()
+                match entry.LastModified with
+                | Some lm -> request.Headers.TryAddWithoutValidation("If-Modified-Since", lm) |> ignore
+                | None -> ()
+                try
+                    use response = getHttpClient().SendAsync(request).Result
+                    processSetCookieHeaders response url
+                    if response.StatusCode = Net.HttpStatusCode.NotModified then
+                        let cc = cacheControlForResponse response
+                        let responseDate =
+                            if response.Headers.Date.HasValue then Some (response.Headers.Date.Value.ToString("R"))
+                            else entry.ResponseDate
+                        let updated =
+                            { entry with
+                                MaxAge = cc.MaxAge |> Option.orElse entry.MaxAge
+                                NoStore = cc.NoStore
+                                NoCache = cc.NoCache
+                                Immutable = cc.Immutable
+                                DateCached = DateTime.UtcNow
+                                ResponseDate = responseDate
+                                LastAccessed = DateTime.UtcNow }
+                        writeMeta hash updated
+                        contentTypeCache.[url] <- updated.ContentType
+                        finish updated.StatusCode (File.ReadAllBytes(dataPath hash)) updated.ContentType
+                    else
+                        response.EnsureSuccessStatusCode() |> ignore
+                        let bytes = response.Content.ReadAsByteArrayAsync().Result
+                        let ct = responseContentType response
+                        let cc = cacheControlForResponse response
+                        let newEntry = cacheEntryFromResponse url (int response.StatusCode) ct bytes.Length response cc
+                        writeCachedBytes hash bytes newEntry cc
+                        contentTypeCache.[url] <- ct
+                        finish (int response.StatusCode) bytes ct
+                with ex ->
+                    eprintfn "[cache] Revalidation failed for %s: %s — serving stale" url ex.Message
+                    touchAccess hash entry
+                    contentTypeCache.[url] <- entry.ContentType
+                    finish entry.StatusCode (File.ReadAllBytes(dataPath hash)) entry.ContentType
+            | _ ->
+                use request = new HttpRequestMessage(HttpMethod.Get, url)
+                addCookieHeader request url
+                fetchAndStore request
 
 // =============================================================================
 // Public API
@@ -918,14 +1260,46 @@ let private fetchBytesWithRequestBody (url: string) (httpMethod: string) (header
         contentTypeCache.[url] <- contentType
         (200, bytes, contentType)
     | None ->
-        use request = createRequestWithBody url httpMethod headers body
-        use response = getHttpClient().Send(request)
-        processSetCookieHeaders response url
-        let bytes = response.Content.ReadAsByteArrayAsync().Result
-        let contentType =
-            if isNull response.Content.Headers.ContentType then None
-            else Some response.Content.Headers.ContentType.MediaType
-        (int response.StatusCode, bytes, contentType)
+        let traceRequest = beginHttpTraceRequest url httpMethod
+        let finish status bytes contentType =
+            writeHttpTraceBytes traceRequest status bytes contentType
+            (status, bytes, contentType)
+        match tryReplayHttpTraceBytes traceRequest with
+        | Some (status, bytes, contentType) ->
+            finish status bytes contentType
+        | None ->
+            let forcedCacheHashes =
+                if canUseForcedRequestCache url then requestCacheHashes url httpMethod headers body
+                else []
+            match forcedCacheHashes with
+            | _ :: _ ->
+                ensureCacheDir()
+                match tryReadCachedBytesFromHashes forcedCacheHashes url true with
+                | Some (status, bytes, contentType) -> finish status bytes contentType
+                | None when cacheOfflineOnly() && isYoutubeStatsUrl url ->
+                    traceCache "synthetic-hit" url
+                    finish 204 Array.empty<byte> (Some "text/plain")
+                | None when cacheOfflineOnly() -> cacheMissOffline url
+                | None ->
+                    use request = createRequestWithBody url httpMethod headers body
+                    use response = getHttpClient().Send(request)
+                    processSetCookieHeaders response url
+                    let bytes = response.Content.ReadAsByteArrayAsync().Result
+                    let contentType = responseContentType response
+                    let cc = cacheControlForResponse response
+                    let status = int response.StatusCode
+                    if status >= 200 && status < 400 then
+                        let entry = cacheEntryFromResponse url status contentType bytes.Length response cc
+                        for cacheHash in forcedCacheHashes do
+                            writeCachedBytes cacheHash bytes entry cc
+                    finish status bytes contentType
+            | [] ->
+                use request = createRequestWithBody url httpMethod headers body
+                use response = getHttpClient().Send(request)
+                processSetCookieHeaders response url
+                let bytes = response.Content.ReadAsByteArrayAsync().Result
+                let contentType = responseContentType response
+                finish (int response.StatusCode) bytes contentType
 
 let private fetchByteSegmentsWithRequestBody (url: string) (httpMethod: string) (headers: (string*string) list) (body: RequestBody option) : int * ArraySegment<byte> list * string option =
     match dataUrlToSegments url with
@@ -937,14 +1311,56 @@ let private fetchByteSegmentsWithRequestBody (url: string) (httpMethod: string) 
             let path = toLocalPath url
             (200, readFileSegments path, None)
         else
-            use request = createRequestWithBody url httpMethod headers body
-            use response = getHttpClient().Send(request, HttpCompletionOption.ResponseHeadersRead)
-            processSetCookieHeaders response url
-            let contentType =
-                if isNull response.Content.Headers.ContentType then None
-                else Some response.Content.Headers.ContentType.MediaType
-            use stream = response.Content.ReadAsStreamAsync().Result
-            (int response.StatusCode, readStreamSegments stream, contentType)
+            let traceRequest = beginHttpTraceRequest url httpMethod
+            let finish status segments contentType =
+                writeHttpTraceBytes traceRequest status (segmentsToBytes segments) contentType
+                (status, segments, contentType)
+            match tryReplayHttpTraceSegments traceRequest with
+            | Some (status, segments, contentType) ->
+                finish status segments contentType
+            | None ->
+                let forcedCacheHashes =
+                    if canUseForcedRequestCache url then requestCacheHashes url httpMethod headers body
+                    else []
+                match forcedCacheHashes with
+                | _ :: _ ->
+                    ensureCacheDir()
+                    match tryReadCachedSegmentsFromHashes forcedCacheHashes url true with
+                    | Some (status, segments, contentType) -> finish status segments contentType
+                    | None when cacheOfflineOnly() && isYoutubeStatsUrl url ->
+                        traceCache "synthetic-hit" url
+                        finish 204 [] (Some "text/plain")
+                    | None when cacheOfflineOnly() -> cacheMissOffline url
+                    | None ->
+                        use request = createRequestWithBody url httpMethod headers body
+                        use response = getHttpClient().Send(request, HttpCompletionOption.ResponseHeadersRead)
+                        processSetCookieHeaders response url
+                        let contentType = responseContentType response
+                        use stream = response.Content.ReadAsStreamAsync().Result
+                        let segments = readStreamSegments stream
+                        let bytes =
+                            let total = segments |> List.sumBy (fun segment -> segment.Count)
+                            let bytes = Array.zeroCreate<byte> total
+                            let mutable offset = 0
+                            for segment in segments do
+                                if segment.Count > 0 then
+                                    Array.Copy(segment.Array, segment.Offset, bytes, offset, segment.Count)
+                                    offset <- offset + segment.Count
+                            bytes
+                        let cc = cacheControlForResponse response
+                        let status = int response.StatusCode
+                        if status >= 200 && status < 400 then
+                            let entry = cacheEntryFromResponse url status contentType bytes.Length response cc
+                            for cacheHash in forcedCacheHashes do
+                                writeCachedBytes cacheHash bytes entry cc
+                        finish status segments contentType
+                | [] ->
+                    use request = createRequestWithBody url httpMethod headers body
+                    use response = getHttpClient().Send(request, HttpCompletionOption.ResponseHeadersRead)
+                    processSetCookieHeaders response url
+                    let contentType = responseContentType response
+                    use stream = response.Content.ReadAsStreamAsync().Result
+                    finish (int response.StatusCode) (readStreamSegments stream) contentType
 
 /// Fetch URL with HTTP method, custom headers, and optional body.
 /// Returns (statusCode, responseBodyBytes, contentType). Does not use cache.
@@ -1037,16 +1453,19 @@ let fetchByteSegmentsWithContentType (url: string) : ArraySegment<byte> list * s
         (segments, contentType)
     | None ->
         if isHttpUrl url then
-            let hash = hashUrl url
-            let path = dataPath hash
-            match readMeta hash with
-            | Some entry when File.Exists(path) && isFresh entry ->
-                touchAccess hash entry
-                contentTypeCache.[url] <- entry.ContentType
-                (readFileSegments path, entry.ContentType)
-            | _ ->
-                let (bytes, contentType) = httpFetch url
-                ([ ArraySegment<byte>(bytes) ], contentType)
+            if httpTraceActive() then
+                let (_status, segments, contentType) = fetchByteSegmentsWithRequestBody url "GET" [] None
+                (segments, contentType)
+            else
+                let hash = hashUrl url
+                match tryReadCachedSegments hash url (forceCacheReads()) with
+                | Some (_status, segments, contentType) ->
+                    (segments, contentType)
+                | None when cacheOfflineOnly() ->
+                    cacheMissOffline url
+                | None ->
+                    let (bytes, contentType) = httpFetch url
+                    ([ ArraySegment<byte>(bytes) ], contentType)
         elif url.StartsWith("file://") then
             (readFileSegments (toLocalPath url), None)
         else
@@ -1061,16 +1480,23 @@ let fetchToFile (url: string) : string =
         if isHttpUrl url then
             let hash = hashUrl url
             let dp = dataPath hash
-            // If cached and fresh, return path directly
-            match readMeta hash with
-            | Some entry when File.Exists(dp) && isFresh entry ->
-                touchAccess hash entry
-                contentTypeCache.[url] <- entry.ContentType
-                dp
-            | _ ->
-                // Fetch (will write to cache)
+            match tryReplayHttpTraceFile url with
+            | Some path -> path
+            | None when httpTraceRecordEnabled() ->
                 let (_bytes, _ct) = httpFetch url
                 dp
+            | None ->
+                match readMeta hash with
+                | Some entry when File.Exists(dp) && (forceCacheReads() || isFresh entry) ->
+                    touchAccess hash entry
+                    contentTypeCache.[url] <- entry.ContentType
+                    traceCache (if forceCacheReads() && not (isFresh entry) then "stale-hit" else "hit") url
+                    dp
+                | _ when cacheOfflineOnly() ->
+                    cacheMissOffline url
+                | _ ->
+                    let (_bytes, _ct) = httpFetch url
+                    dp
         elif url.StartsWith("file://") then
             toLocalPath url
         else
@@ -1085,9 +1511,10 @@ let tryGetCachedFile (url: string) : string option =
             let hash = hashUrl url
             let dp = dataPath hash
             match readMeta hash with
-            | Some entry when File.Exists(dp) && isFresh entry ->
+            | Some entry when File.Exists(dp) && (forceCacheReads() || isFresh entry) ->
                 touchAccess hash entry
                 contentTypeCache.[url] <- entry.ContentType
+                traceCache (if forceCacheReads() && not (isFresh entry) then "stale-hit" else "hit") url
                 Some dp
             | _ -> None
         elif url.StartsWith("file://") then

@@ -1623,14 +1623,12 @@ let private quoteLangThunkCache =
 let mutable private quoteLangThunkCacheJit: Js.Asm.Jit.JitCompiler option = None
 let mutable private quoteLangThunkCacheHydrated = false
 
+let private thinDomEnabledFromEnv () =
+    envFlag "JS_THIN_DOM"
+
 let private shouldPersistQuoteLangThunk (label: string) =
     label <> "quotelang-test-report-install"
-    // Thin-DOM thunks mint NEW global names; a cached thunk reused after
-    // newWorldFromRuntimeImage carries name ids from its compile world, so its
-    // new-name globals land under dead ids (page compiles mint fresh ids and
-    // miss). Pre-existing names survive via the snapshot name table, which is
-    // why only new names broke. Compile these fresh per install.
-    && not (label.StartsWith "quotelang-thin-dom")
+    && not (thinDomEnabledFromEnv () && label = "quotelang-dom-install")
 
 let private ensureQuoteLangThunkCacheForJit (jit: Js.Asm.Jit.JitCompiler) =
     match quoteLangThunkCacheJit with
@@ -1671,14 +1669,6 @@ let private getQuoteLangThunk
             quoteLangThunkCache.[label] <- (jit, addr, thunk)
             thunk, true
 
-let private cachedQuoteLangThunkAddresses (jit: Js.Asm.Jit.JitCompiler) =
-    quoteLangThunkCache
-    |> Seq.choose (fun kv ->
-        let label = kv.Key
-        let (cachedJit, addr, _) = kv.Value
-        if System.Object.ReferenceEquals(cachedJit, jit) && shouldPersistQuoteLangThunk label then Some (label, addr) else None)
-    |> Seq.toArray
-
 let private allBrowserQuoteLangRuntimeThunks =
     [| "quotelang-core-install", Js.QuoteLang.BrowserCoreRuntime.coreGlobalsQuotation
        "quotelang-fetch-xhr-install", Js.QuoteLang.BrowserNetworkRuntime.fetchXhrGlobalsQuotation
@@ -1694,6 +1684,29 @@ let private allBrowserQuoteLangRuntimeThunks =
        "quotelang-timer-browser-task-tick", Js.QuoteLang.BrowserTimerRuntime.timerBrowserTaskTickQuotation
        "browser-ring-event", Js.QuoteLang.BrowserNetworkRuntime.ringEventDispatchQuotation |]
 
+let private thinDomQuoteLangRuntimeThunks =
+    [| "quotelang-thin-dom-install", Js.QuoteLang.ThinDomRuntime.thinDomGlobalsQuotation |]
+
+let private browserQuoteLangRuntimeThunks () =
+    if thinDomEnabledFromEnv () then
+        allBrowserQuoteLangRuntimeThunks
+        |> Array.filter (fun (label, _) -> label <> "quotelang-dom-install")
+        |> Array.append thinDomQuoteLangRuntimeThunks
+    else
+        allBrowserQuoteLangRuntimeThunks
+
+let private cachedQuoteLangThunkAddresses (jit: Js.Asm.Jit.JitCompiler) =
+    let activeLabels =
+        HashSet<string>(browserQuoteLangRuntimeThunks () |> Array.map fst)
+    quoteLangThunkCache
+    |> Seq.choose (fun kv ->
+        let label = kv.Key
+        let (cachedJit, addr, _) = kv.Value
+        if System.Object.ReferenceEquals(cachedJit, jit)
+           && activeLabels.Contains label
+           && shouldPersistQuoteLangThunk label then Some (label, addr) else None)
+    |> Seq.toArray
+
 let private prepareDomQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) : unit =
     let _, compiledNow =
         getQuoteLangThunk jit "quotelang-dom-install" Js.QuoteLang.BrowserDomRuntime.domGlobalsQuotation
@@ -1702,7 +1715,7 @@ let private prepareDomQuoteLangRuntimeGlobals (jit: Js.Asm.Jit.JitCompiler) : un
 
 let private prepareAllBrowserQuoteLangRuntimeThunks (jit: Js.Asm.Jit.JitCompiler) : unit =
     let mutable compiledAny = false
-    for (label, quotation) in allBrowserQuoteLangRuntimeThunks do
+    for (label, quotation) in browserQuoteLangRuntimeThunks () do
         let _, compiledNow = getQuoteLangThunk jit label quotation
         if compiledNow then
             compiledAny <- true
@@ -5097,6 +5110,8 @@ let private registerThinDomPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : uni
         (Js.Compile.Compile.DomBinaryDelegate(fun node idx -> Browser.DomCommandRing.childAtFlush node idx))
     Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin2 jit "dom_thin_query_scoped"
         (Js.Compile.Compile.DomBinaryDelegate(fun node chain -> Browser.DomCommandRing.queryScopedFlush node chain))
+    Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin2 jit "dom_thin_matches"
+        (Js.Compile.Compile.DomBinaryDelegate(fun node chain -> Browser.DomCommandRing.matchesFlush node chain))
     Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin3 jit "dom_thin_query_all_count"
         (Js.Compile.Compile.DomTernaryDelegate(fun node mode chain -> Browser.DomCommandRing.queryAllCountFlush node mode chain))
     Js.Compile.Compile.registerManagedPrimitiveI64ArgI64ResultBuiltin1 jit "dom_thin_query_all_nth"
@@ -5152,12 +5167,14 @@ let private registerThinDomPrimitiveBuiltins (jit: Js.Asm.Jit.JitCompiler) : uni
 
 /// Install the thin DOM surface (ThinDomRuntime): replaces the `document` global
 /// with the command-ring-backed one, resets the ring, binds the applier to this
-/// page's root/factory, and seeds document.body's registry id. Must run AFTER the
-/// legacy DOM install so its `document` wins. Flag-gated (JS_THIN_DOM=1) in the
-/// browser path; tests call it directly. See docs/DOM-BATCHED-BOUNDARY-DESIGN.md.
-let installThinDomSurface (root: Browser.MutableDom.DomNode) (factory: Browser.MutableDom.NodeFactory) : unit =
+/// page's root/factory, and seeds document/body/head registry ids. In thin mode
+/// this is the DOM install; the legacy DOM thunk is not prepared or run.
+/// See docs/DOM-BATCHED-BOUNDARY-DESIGN.md.
+let private installThinDomSurfaceWithRegisteredBuiltins
+    (root: Browser.MutableDom.DomNode)
+    (factory: Browser.MutableDom.NodeFactory)
+    : unit =
     let jit = Js.Program.ensureJitInitialized()
-    registerThinDomPrimitiveBuiltins jit
     let thunk, _ = getQuoteLangThunk jit "quotelang-thin-dom-install" Js.QuoteLang.ThinDomRuntime.thinDomGlobalsQuotation
     Js.Compile.Compile.runWithHeapNamed "quotelang-thin-dom-install" thunk |> ignore
     Js.Compile.BridgeClass.syncAllocPtr()
@@ -5181,8 +5198,13 @@ let installThinDomSurface (root: Browser.MutableDom.DomNode) (factory: Browser.M
     // Enable the collector's weak-table cleaner pass for this page.
     Browser.DomCommandRing.activate ()
 
+let installThinDomSurface (root: Browser.MutableDom.DomNode) (factory: Browser.MutableDom.NodeFactory) : unit =
+    let jit = Js.Program.ensureJitInitialized()
+    registerThinDomPrimitiveBuiltins jit
+    installThinDomSurfaceWithRegisteredBuiltins root factory
+
 let private thinDomEnabled () =
-    System.Environment.GetEnvironmentVariable("JS_THIN_DOM") = "1"
+    thinDomEnabledFromEnv ()
 
 let installModernDomCore
     (region: Browser.SharedMemory.SharedRegion)
@@ -5203,13 +5225,19 @@ let installModernDomCore
     if enableTestReportRuntime then
         registerTestReportPrimitiveBuiltins jit
     registerRingEventPrimitiveBuiltins jit
+    let useThinDom = thinDomEnabled ()
+    if useThinDom then
+        registerThinDomPrimitiveBuiltins jit
     prepareAllBrowserQuoteLangRuntimeThunks jit
     installEventLoopQuoteLangRuntimeGlobals jit
-    installDomQuoteLangRuntimeGlobals jit
-    registerRingEventBuiltins jit
-    installCoreQuoteLangRuntimeGlobals jit
-    if thinDomEnabled () then
-        installThinDomSurface root handles.Factory
+    if useThinDom then
+        registerRingEventBuiltins jit
+        installCoreQuoteLangRuntimeGlobals jit
+        installThinDomSurfaceWithRegisteredBuiltins root handles.Factory
+    else
+        installDomQuoteLangRuntimeGlobals jit
+        registerRingEventBuiltins jit
+        installCoreQuoteLangRuntimeGlobals jit
     Js.Compile.BaselineV4.invalidateAllICSlots()
 
 let installModernDomCoreForTest (root: Browser.MutableDom.DomNode) : PageJsBridge =
@@ -5243,11 +5271,19 @@ let installModernDomCoreForTest (root: Browser.MutableDom.DomNode) : PageJsBridg
     registerWebRtcPrimitiveBuiltins jit
     registerTestReportPrimitiveBuiltins jit
     registerRingEventPrimitiveBuiltins jit
+    let useThinDom = thinDomEnabled ()
+    if useThinDom then
+        registerThinDomPrimitiveBuiltins jit
     prepareAllBrowserQuoteLangRuntimeThunks jit
     installEventLoopQuoteLangRuntimeGlobals jit
-    installDomQuoteLangRuntimeGlobals jit
-    registerRingEventBuiltins jit
-    installCoreQuoteLangRuntimeGlobals jit
+    if useThinDom then
+        registerRingEventBuiltins jit
+        installCoreQuoteLangRuntimeGlobals jit
+        installThinDomSurfaceWithRegisteredBuiltins root handles.Factory
+    else
+        installDomQuoteLangRuntimeGlobals jit
+        registerRingEventBuiltins jit
+        installCoreQuoteLangRuntimeGlobals jit
     installTestReportRuntimeSurface jit
     Js.Compile.BaselineV4.invalidateAllICSlots()
     { Region = region; Handles = handles; Context = context }

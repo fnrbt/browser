@@ -472,6 +472,14 @@ let queryScopedFlush (nodeId: int64) (selectorChain: int64) : int64 =
         | None -> 0L
     | None -> 0L
 
+/// Element.matches (1/0); consumes the selector chain.
+let matchesFlush (nodeId: int64) (selectorChain: int64) : int64 =
+    flushIfDirty ()
+    let selector = takeChainString selectorChain
+    match nodeOf nodeId with
+    | Some n when Browser.QueryService.matches n selector -> 1L
+    | _ -> 0L
+
 // Multi-result queries: the count call runs the query and parks the result;
 // the nth calls read from it. Single-threaded and consumed immediately by the
 // shell, so a single slot suffices. Modes: 0=querySelectorAll,
@@ -525,6 +533,7 @@ let nodeKindFlush (nodeId: int64) : int64 =
     | Some n ->
         match n.kind with
         | ElementNode("#fragment", _, _, _) -> 11L
+        | ElementNode("#shadow-root", _, _, _) -> 11L
         | ElementNode _ -> 1L
         | TextNode _ -> 3L
         | CommentNode _ -> 8L
