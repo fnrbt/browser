@@ -3,6 +3,7 @@ module LayoutRunner.Program
 open System
 open System.IO
 open System.Runtime.InteropServices
+open Renderer
 open Js.Asm
 open Js.Asm.Backend
 open Js.Asm.BackendInterface
@@ -280,6 +281,59 @@ let private writeSvg path (rects: Rect list) =
                 rect.X rect.Y rect.W rect.H rect.R rect.G rect.B)
     sw.WriteLine("</svg>")
 
+let private rectOutputSize (rects: Rect list) =
+    let toDimension value =
+        if value <= 0L then 1
+        elif value > int64 Int32.MaxValue then
+            failwithf "Display output dimension is too large: %d" value
+        else int value
+
+    let width =
+        rects
+        |> List.map (fun r -> r.X + r.W)
+        |> List.fold max 1L
+        |> toDimension
+    let height =
+        rects
+        |> List.map (fun r -> r.Y + r.H)
+        |> List.fold max 1L
+        |> toDimension
+    width, height
+
+let private colorByte value =
+    byte (min 255L (max 0L value))
+
+let private displayRectsToRendererCommands (rects: Rect list) =
+    Cmd.Clear Color.white
+    :: (rects
+        |> List.map (fun r ->
+            Cmd.FillRect(
+                rect (float r.X) (float r.Y) (float r.W) (float r.H),
+                Color.rgb (colorByte r.R) (colorByte r.G) (colorByte r.B))))
+
+let private renderRectsWithRenderer (rects: Rect list) =
+    let width, height = rectOutputSize rects
+    let backend = Raster.create()
+    backend.Init width height
+    backend.Submit (displayRectsToRendererCommands rects)
+    backend.Finish()
+
+let private writePpm path (fb: Framebuffer) =
+    Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))) |> ignore
+    use fs = File.Create(path)
+    let header = System.Text.Encoding.ASCII.GetBytes(sprintf "P6\n%d %d\n255\n" fb.W fb.H)
+    fs.Write(header, 0, header.Length)
+    let pixels = fb.Px.Span
+    let row = Array.zeroCreate<byte> (fb.W * 3)
+    for y in 0 .. fb.H - 1 do
+        for x in 0 .. fb.W - 1 do
+            let pixel = pixels.[y * fb.W + x]
+            let offset = x * 3
+            row.[offset] <- Pixel.r pixel
+            row.[offset + 1] <- Pixel.g pixel
+            row.[offset + 2] <- Pixel.b pixel
+        fs.Write(row, 0, row.Length)
+
 let private usage () =
     eprintfn "usage: LayoutRunner <input.mc> [output.svg]"
     eprintfn "       LayoutRunner --dual-rep"
@@ -305,9 +359,19 @@ let main argv =
             let opCount = render.Invoke(ctx)
             let rects = readRects displayPtr (int opCount)
             writeSvg svgPath rects
+            let rendererPath = Path.ChangeExtension(svgPath, ".renderer.ppm")
+            let rendererFramebuffer = renderRectsWithRenderer rects
+            writePpm rendererPath rendererFramebuffer
             printfn "loaded %s" artifactPath
-            printfn "entry=0x%X display=0x%X ops=%d rects=%d svg=%s"
-                entryPtr artifact.DisplayBase opCount rects.Length svgPath
+            printfn "entry=0x%X display=0x%X ops=%d rects=%d svg=%s rendererPpm=%s size=%dx%d"
+                entryPtr
+                artifact.DisplayBase
+                opCount
+                rects.Length
+                svgPath
+                rendererPath
+                rendererFramebuffer.W
+                rendererFramebuffer.H
             0
         | _ -> usage ()
     with ex ->

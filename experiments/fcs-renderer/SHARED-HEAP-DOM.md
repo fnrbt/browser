@@ -182,6 +182,9 @@ now runs a wider end-to-end prototype for the proposed browser boundary:
   counters from hidden slots, writes layout fields on the same objects, and
   emits four display-list rects. The second tick observes the clean dirty flag
   and returns zero.
+- The emitted rect display list is translated to `Renderer.Cmd` values, rendered
+  through `../renderer`'s `Raster` backend, written as a PPM framebuffer, and
+  checked at representative pixels.
 - JS verifies object identity, sibling/parent links, prototype identity,
   textContent accessors, remove/reappend ordering, hook counters, and layout
   reads through JS-visible methods on the same heap objects.
@@ -201,12 +204,14 @@ document-world cleanTickResult=0 expected=0
 document-world jsVerify=0x9 expected=0x9
 document-world prototypes window=0x12D28 document=0x12C08 node=0x12BA8 element=0x12C68 text=0x12CC8
 document-world displayBase=0x560000000000 displayBytes=65536 svg=experiments/fcs-renderer/out/document-world.svg
+document-world rendererVerify=true rendererPpm=experiments/fcs-renderer/out/document-world.renderer.ppm size=320x204
 document-world=ok input=experiments/fcs-renderer/src/DocumentWorldLayout.fs
 ```
 
-The emitted SVG currently contains a 320x204 root rect plus three child rects.
-This is still a prototype, not real layout: the DOM prototypes are installed by
-the smoke harness rather than baked into a base heap image, scripts and
-microtasks are still driven by the harness before layout, the deterministic
-input/fetch hooks are counters rather than real scheduler rings, and the real
-engine files still require much broader FCS lowering.
+The emitted SVG and renderer-backed PPM currently contain a 320x204 root rect
+plus three child rects. This is still a prototype, not real layout: the DOM
+prototypes are installed by the smoke harness rather than baked into a base heap
+image, scripts and microtasks are still driven by the harness before layout, the
+deterministic input/fetch hooks are counters rather than real scheduler rings,
+the renderer leg is not yet wired into the real browser app/window loop, and the
+real engine files still require much broader FCS lowering.

@@ -23,6 +23,7 @@
 - [x] Run a JS script that mutates the shared DOM before compiled F# layout.
 - [x] Compile a natural recursive F# layout over the shared DOM object graph.
 - [x] Emit a display list from the document-world layout smoke.
+- [x] Route the document-world display list through `../renderer`'s raster backend and assert framebuffer pixels.
 - [x] Add document-world skeleton smoke: JS-created `document.body`, compiler-owned `appendChild`, F# layout over same heap objects, JS verification, SVG output.
 - [ ] Add JS-callable F# exports and F#-callable JS callbacks for behavior, not field access.
 - [x] Add deterministic fake input/fetch hook skeletons after the document skeleton works.
@@ -51,5 +52,7 @@
 - [x] Add deterministic fake input hook: inject one click event record and dispatch it through document-local heap state.
 - [x] Add deterministic fake fetch hook: deliver one immutable host buffer-chain view handle into a JS-visible response object.
 - [x] Keep host byte buffers outside the GC heap; JS/F# heap objects hold handles/views only.
-- [x] Add one command that runs the expanded document-world smoke end to end and writes an SVG.
+- [x] Add one command that runs the expanded document-world smoke end to end and writes SVG plus renderer-backed PPM output.
+- [x] Route the no-FCS `LayoutRunner` artifact path through `../renderer` after loading compiled machine code.
 - [x] Document the measured scope: which document-world parts are real, which are still harnessed, and which are next.
+- [ ] Hook the compiled document-world display-list sink into the real browser app/window render loop.

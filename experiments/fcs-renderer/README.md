@@ -3,7 +3,7 @@
 This branch keeps FCS out of the browser/runtime path.
 
 - `FcsLayoutCompiler` is an offline compiler. It parses normal F# source with FCS, lowers the currently supported syntax into HighLang, runs HighLang optimization plus the existing CPS/LowIR/codegen pipeline, and writes a machine-code artifact.
-- `LayoutRunner` is a runtime-side loader. It has no FCS package dependency. It maps the temporary display-list page, loads the artifact bytes into the existing JIT allocator, calls the compiled `render` entrypoint, and writes an SVG from the display list.
+- `LayoutRunner` is a runtime-side loader. It has no FCS package dependency. It maps the temporary display-list page, loads the artifact bytes into the existing JIT allocator, calls the compiled `render` entrypoint, writes an SVG from the display list, and also submits the display list through `../renderer`'s raster backend as a PPM framebuffer.
 
 There is no DOM command ring and no fixed shared-DOM arena in this experiment. The intended path is a single JS heap object graph that compiled F# and JS both operate on directly. Public DOM/Web API behavior stays on normal JS properties/prototypes; F# representation details use hidden slots on the same objects.
 
@@ -86,6 +86,10 @@ hidden-slot builtins directly.
   display-list rects, then returns zero on a clean second tick.
 - The smoke also injects deterministic input/fetch hook objects. The fake fetch
   body is a host-chain view descriptor, not copied response bytes in the GC heap.
+- The document-world smoke translates its display-list rects to `Renderer.Cmd`,
+  renders them with `../renderer`'s raster backend, writes
+  `out/document-world.renderer.ppm`, and asserts representative framebuffer
+  pixels. This does not yet run inside the real browser app/window loop.
 
 The compiler also has a scan mode that reports which FCS syntax cases the real engine uses:
 

@@ -111,8 +111,11 @@ provides host resources and scheduling.
 
 5. Emit a display list from F# layout. Expanded smoke done.
 
-   The first version can write to the existing fixed display-list ABI. The next
-   version should route through the real document world's display-list sink.
+   The current smoke writes to the existing fixed display-list ABI, translates
+   that output to `Renderer.Cmd`, and verifies a `../renderer` raster
+   framebuffer. The next version should replace the temporary ABI with the real
+   document world's display-list sink and wire that sink into the browser
+   app/window render loop.
 
 6. Add JS/F# callable exports only where behavior requires them.
 

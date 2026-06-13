@@ -8,6 +8,7 @@ open System.Runtime.InteropServices
 open Microsoft.FSharp.Reflection
 open FSharp.Compiler.CodeAnalysis
 open FSharp.Compiler.Text
+open Renderer
 open Js.Asm.Backend
 open Js.Asm.BackendInterface
 open Js.IR
@@ -162,6 +163,73 @@ let private writeSvg path (rects: Rect list) =
                 "  <rect x=\"%d\" y=\"%d\" width=\"%d\" height=\"%d\" fill=\"rgb(%d,%d,%d)\" />"
                 rect.X rect.Y rect.W rect.H rect.R rect.G rect.B)
     sw.WriteLine("</svg>")
+
+let private rectOutputSize (rects: Rect list) =
+    let toDimension value =
+        if value <= 0L then 1
+        elif value > int64 Int32.MaxValue then
+            failwithf "Display output dimension is too large: %d" value
+        else int value
+
+    let width =
+        rects
+        |> List.map (fun r -> r.X + r.W)
+        |> List.fold max 1L
+        |> toDimension
+    let height =
+        rects
+        |> List.map (fun r -> r.Y + r.H)
+        |> List.fold max 1L
+        |> toDimension
+    width, height
+
+let private colorByte value =
+    byte (min 255L (max 0L value))
+
+let private displayRectsToRendererCommands (rects: Rect list) =
+    Cmd.Clear Color.white
+    :: (rects
+        |> List.map (fun r ->
+            Cmd.FillRect(
+                rect (float r.X) (float r.Y) (float r.W) (float r.H),
+                Color.rgb (colorByte r.R) (colorByte r.G) (colorByte r.B))))
+
+let private renderRectsWithRenderer (rects: Rect list) =
+    let width, height = rectOutputSize rects
+    let backend = Raster.create()
+    backend.Init width height
+    backend.Submit (displayRectsToRendererCommands rects)
+    backend.Finish()
+
+let private writePpm path (fb: Framebuffer) =
+    Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))) |> ignore
+    use fs = File.Create(path)
+    let header = System.Text.Encoding.ASCII.GetBytes(sprintf "P6\n%d %d\n255\n" fb.W fb.H)
+    fs.Write(header, 0, header.Length)
+    let pixels = fb.Px.Span
+    let row = Array.zeroCreate<byte> (fb.W * 3)
+    for y in 0 .. fb.H - 1 do
+        for x in 0 .. fb.W - 1 do
+            let pixel = pixels.[y * fb.W + x]
+            let offset = x * 3
+            row.[offset] <- Pixel.r pixel
+            row.[offset + 1] <- Pixel.g pixel
+            row.[offset + 2] <- Pixel.b pixel
+        fs.Write(row, 0, row.Length)
+
+let private rendererPixelEquals (fb: Framebuffer) x y r g b =
+    if x >= 0 && y >= 0 && x < fb.W && y < fb.H then
+        let pixel = fb.Px.Span.[y * fb.W + x]
+        Pixel.r pixel = byte r && Pixel.g pixel = byte g && Pixel.b pixel = byte b
+    else
+        false
+
+let private verifyDocumentWorldRendererPixels (fb: Framebuffer) =
+    fb.W >= 320 && fb.H >= 204 &&
+    rendererPixelEquals fb 2 2 241 245 249 &&
+    rendererPixelEquals fb 25 25 63 131 248 &&
+    rendererPixelEquals fb 25 69 16 185 129 &&
+    rendererPixelEquals fb 33 113 234 179 8
 
 let private isCompilerNode (value: obj) =
     let t = value.GetType()
@@ -2005,6 +2073,10 @@ document.%s.%s(textNode);
         if opCount > 0 then readRects displayPtr opCount
         else []
     writeSvg outputSvg rects
+    let rendererOutput = Path.ChangeExtension(outputSvg, ".renderer.ppm")
+    let rendererFramebuffer = renderRectsWithRenderer rects
+    writePpm rendererOutput rendererFramebuffer
+    let rendererVerify = verifyDocumentWorldRendererPixels rendererFramebuffer
 
     let verifySource =
         sprintf """
@@ -2183,8 +2255,13 @@ var fetchRing = globalThis.%s;
         surface.ElementPrototype
         surface.TextPrototype
     printfn "document-world displayBase=0x%X displayBytes=%d svg=%s" displayBase displayBytes outputSvg
+    printfn "document-world rendererVerify=%b rendererPpm=%s size=%dx%d"
+        rendererVerify
+        rendererOutput
+        rendererFramebuffer.W
+        rendererFramebuffer.H
 
-    if setupResult = jsOne && mutateResult = jsOne && layoutResult = 4L && cleanTickResult = 0L && verifyResult = jsOne && rects.Length = 4 then
+    if setupResult = jsOne && mutateResult = jsOne && layoutResult = 4L && cleanTickResult = 0L && verifyResult = jsOne && rects.Length = 4 && rendererVerify then
         printfn "document-world=ok input=%s" input
         0
     else
