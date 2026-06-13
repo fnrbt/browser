@@ -87,9 +87,10 @@ provides host resources and scheduling.
    Current support covers `window`, `document`, `document.body`,
    `document.createElement`, `document.createTextNode`, `appendChild`,
    `removeChild`, `firstChild`, `lastChild`, `nextSibling`, `parentNode`,
-   `textContent`, and layout/hook verification methods. It is installed by the
-   smoke harness as prototype state, not yet by real constructors or a base heap
-   image.
+   `textContent`, `classList.add`/`contains`/`remove`/`toggle`, a same-object
+   `style` view for public inline style properties, and layout/hook verification
+   methods. It is installed by the smoke harness as prototype state, not yet by
+   real constructors or a base heap image.
 
 4. Compile a natural F# layout function over that object graph. Initial
    recursive sibling traversal done.
@@ -130,11 +131,20 @@ provides host resources and scheduling.
    - input event injection
    - fetch completion injection
    - immutable host buffer-chain handles
+   - trace-backed main-resource HTML delivery
+   - document-world toy HTML/CSS parsing for one trace fixture
 
    The fake fetch body is a JS-visible view object containing only host-chain
    metadata. It intentionally does not copy bytes into the shared GC heap. The
-   compiled F# tick drains hidden hook counters; real scheduler rings and
-   fetch/body stream integration remain future work.
+   trace smoke decodes fixture HTML from immutable host segments, executes the
+   fetched script, then runs compiled F# layout over the mutated shared DOM. The
+   CSS trace now also has compiled F# parse a tiny text/style/script grammar,
+   return a one-script `NeedScript` pause, resume after the harness executes
+   the parsed script-node source, apply one CSS rule shape in document-world,
+   and consume JS `classList` plus inline `style` mutations from the same heap
+   objects. Real scheduler rings, streaming fetch/body integration, a working
+   body-level pending-script queue, full parser-blocking scheduling, full CSSOM
+   objects, and full HTML/CSS grammar coverage remain future work.
 
 ## Success Criteria
 

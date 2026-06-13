@@ -24,6 +24,11 @@
 - [x] Compile a natural recursive F# layout over the shared DOM object graph.
 - [x] Emit a display list from the document-world layout smoke.
 - [x] Route the document-world display list through `../renderer`'s raster backend and assert framebuffer pixels.
+- [x] Add trace-backed main-resource vertical: immutable host byte-chain descriptor, parsed HTML text, fetched script execution, F# layout, renderer PPM.
+- [x] Add document-world HTML/CSS parser prototype: compiled F# parses trace `<style>`/text/script nodes, JS mutates `classList` and same-object `style` properties, F# cascade/layout consumes computed CSS.
+- [x] Add minimal document-world CSSOM/class mutation vertical: `classList.add` plus `style.width`/`style.height`/`style.backgroundColor` override a parsed `.card` rule on the same heap object.
+- [x] Add parser-blocking script pause smoke: compiled F# parsing returns `NeedScript`, the harness executes script source read from the parsed script node, then resumes F# layout.
+- [ ] Fix body-level `pendingScript` queue slot; the prototype field/method exists, but the CSS smoke currently falls back to parsed script-node text because the body slot reads back `undefined`.
 - [x] Add document-world skeleton smoke: JS-created `document.body`, compiler-owned `appendChild`, F# layout over same heap objects, JS verification, SVG output.
 - [ ] Add JS-callable F# exports and F#-callable JS callbacks for behavior, not field access.
 - [x] Add deterministic fake input/fetch hook skeletons after the document skeleton works.
@@ -48,11 +53,14 @@
 - [x] Emit a display list whose rect count and positions depend on the traversed DOM tree.
 - [x] Add a minimal F# document tick: run layout when dirty, emit display list, then return zero on a clean tick.
 - [x] Drain deterministic input/fetch hook counters from the compiled F# document tick.
-- [ ] Drain scripts/microtasks from the compiled F# document tick; scripts are still run by the harness before layout.
+- [ ] Drain scripts/microtasks from the compiled F# document tick; the CSS trace now has a one-script `NeedScript` pause/resume, but execution is still run by the harness and microtasks are not drained by F#.
 - [x] Add deterministic fake input hook: inject one click event record and dispatch it through document-local heap state.
 - [x] Add deterministic fake fetch hook: deliver one immutable host buffer-chain view handle into a JS-visible response object.
 - [x] Keep host byte buffers outside the GC heap; JS/F# heap objects hold handles/views only.
 - [x] Add one command that runs the expanded document-world smoke end to end and writes SVG plus renderer-backed PPM output.
+- [x] Add a trace-based full vertical smoke that fake-fetches HTML, executes the fetched script, lays out the shared DOM, and renders output.
+- [x] Add CSS trace vertical with document-world parsing and cascade feeding renderer output.
+- [x] Expand CSS trace with `classList` and same-object `style` public-property mutation.
 - [x] Route the no-FCS `LayoutRunner` artifact path through `../renderer` after loading compiled machine code.
 - [x] Document the measured scope: which document-world parts are real, which are still harnessed, and which are next.
 - [ ] Hook the compiled document-world display-list sink into the real browser app/window render loop.

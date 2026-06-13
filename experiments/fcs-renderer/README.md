@@ -90,6 +90,21 @@ hidden-slot builtins directly.
   renders them with `../renderer`'s raster backend, writes
   `out/document-world.renderer.ppm`, and asserts representative framebuffer
   pixels. This does not yet run inside the real browser app/window loop.
+- `--run-document-world-trace` adds a trace-backed main-resource vertical: the
+  harness stores fixture HTML as immutable host byte segments, passes only a
+  host-chain view descriptor through the fetch hook, parses text plus one script
+  from that trace resource, executes the fetched script in the same JS heap, then
+  runs compiled F# layout and renderer raster verification.
+- `--run-document-world-css-trace` moves the toy HTML/CSS parsing into compiled
+  document-world F#: the trace HTML source is installed on `document.body`, F#
+  parses body text, one `<style>`, and one `<script>` node into the shared heap,
+  returns a `NeedScript` pause, the harness executes the parsed script-node
+  source in the same JS heap, and then F# cascade/layout resumes. JS mutates
+  `classList` and same-object `style` public properties, and F# reads those
+  properties from the shared object. Inline style overrides the parsed `.card`
+  rule in the rendered card size/color. The body-level `pendingScript` slot is
+  present but currently reads back `undefined`, so this smoke uses the parsed
+  script node's `textContent` as the script queue source.
 
 The compiler also has a scan mode that reports which FCS syntax cases the real engine uses:
 
@@ -129,4 +144,14 @@ dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompile
   --run-document-world \
   experiments/fcs-renderer/src/DocumentWorldLayout.fs \
   experiments/fcs-renderer/out/document-world.svg
+
+dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- \
+  --run-document-world-trace \
+  experiments/fcs-renderer/src/DocumentWorldLayout.fs \
+  experiments/fcs-renderer/out/document-world-trace.svg
+
+dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- \
+  --run-document-world-css-trace \
+  experiments/fcs-renderer/src/DocumentWorldLayout.fs \
+  experiments/fcs-renderer/out/document-world-css-trace.svg
 ```

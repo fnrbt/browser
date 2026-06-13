@@ -215,3 +215,58 @@ image, scripts and microtasks are still driven by the harness before layout, the
 deterministic input/fetch hooks are counters rather than real scheduler rings,
 the renderer leg is not yet wired into the real browser app/window loop, and the
 real engine files still require much broader FCS lowering.
+
+## Trace-Backed Document Vertical
+
+`FcsLayoutCompiler --run-document-world-trace experiments/fcs-renderer/src/DocumentWorldLayout.fs`
+extends the same prototype with a deterministic main-resource fetch trace:
+
+- The harness stores fixture HTML in two immutable host byte segments and gives
+  document-world only a JS-visible `{ kind, chainId, offset, byteLength,
+  immutable }` body descriptor. The bytes are not copied into the JS/F# GC heap.
+- A tiny trace parser in the harness decodes that host chain, extracts body text
+  and one `<script>`, appends the text and parsed script node through the DOM
+  API, then executes the fetched script with the existing JS compiler/runtime.
+- The fetched script creates more DOM nodes through `document.createElement`,
+  `document.createTextNode`, and `document.body.appendChild`. Those nodes are
+  the same dual-representation heap objects read by compiled F# layout.
+- The compiled F# `documentTick` drains the deterministic hook counters, walks
+  the resulting four-child DOM tree, emits five display-list rects, and the
+  harness renders that display list through `../renderer` to a PPM framebuffer.
+
+This is deliberately still trace/harness driven. It proves the vertical shape
+from fetched bytes to JS mutation to F# layout to renderer output, but not a real
+HTML parser, scheduler ring, streaming fetch body, or browser window render loop.
+
+## Document-World HTML/CSS Parser Prototype
+
+`FcsLayoutCompiler --run-document-world-css-trace experiments/fcs-renderer/src/DocumentWorldLayout.fs`
+keeps JS compilation managed but moves the toy HTML/CSS parsing step into
+compiled document-world F#:
+
+- The trace fixture contains body text, one `<style>` block, and one `<script>`.
+  The harness still supplies the source string from the immutable host chain,
+  but compiled F# does the toy parsing with document-world string intrinsics.
+- The F# parser allocates the parsed text/style/script nodes directly as shared
+  JS/F# heap objects with the normal `Element`/`Text` prototypes and hidden
+  `DomNode` slots.
+- After parsing, compiled F# returns `NeedScript` (`7001`). The harness reads
+  the parsed script node's hidden `text` slot, executes that source in the same
+  JS heap, clears/resumes, then calls F# layout. The intended body-level
+  `pendingScript` queue slot is present but currently reads back `undefined`,
+  so it is tracked as a follow-up bug.
+- The F# CSS parser recognizes one `.card` rule shape and stores computed rule
+  values in shared hidden slots. After managed JS compilation/execution, the
+  script-created `article` is matched through `classList.add("card")`.
+- `style` is currently a same-object view: `scriptBox.style === scriptBox`, and
+  `style.width`/`style.height`/`style.backgroundColor` are ordinary public
+  properties on that heap object. Compiled F# reads those public properties
+  during cascade/layout and applies them as inline style over the parsed class
+  rule.
+- The renderer output verifies that the script-created card receives the inline
+  CSS width/height/background color.
+
+This is intentionally not full grammar coverage. It now exercises a single
+parser-blocking pause/resume, but still uses the harness for JS execution and
+does not drain microtasks from compiled F#; full parser scheduling, CSSOM
+objects, `insertRule`, and incremental invalidation remain future work.

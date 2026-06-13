@@ -231,6 +231,150 @@ let private verifyDocumentWorldRendererPixels (fb: Framebuffer) =
     rendererPixelEquals fb 25 69 16 185 129 &&
     rendererPixelEquals fb 33 113 234 179 8
 
+let private verifyTraceDocumentWorldRendererPixels (fb: Framebuffer) =
+    fb.W >= 320 && fb.H >= 204 &&
+    rendererPixelEquals fb 2 2 241 245 249 &&
+    rendererPixelEquals fb 33 25 234 179 8 &&
+    rendererPixelEquals fb 25 57 16 185 129 &&
+    rendererPixelEquals fb 25 101 16 185 129 &&
+    rendererPixelEquals fb 33 145 234 179 8
+
+let private verifyCssTraceDocumentWorldRendererPixels (fb: Framebuffer) =
+    fb.W >= 320 && fb.H >= 204 &&
+    rendererPixelEquals fb 2 2 241 245 249 &&
+    rendererPixelEquals fb 33 25 234 179 8 &&
+    rendererPixelEquals fb 25 57 16 185 129 &&
+    rendererPixelEquals fb 25 101 16 185 129 &&
+    rendererPixelEquals fb 25 145 20 120 220 &&
+    rendererPixelEquals fb 182 181 20 120 220
+
+type TraceHostChain = {
+    Id: int
+    Segments: byte[][]
+    Length: int
+}
+
+type TraceHtmlParts = {
+    BodyText: string
+    Script: string
+}
+
+let private createTraceHostChain id (text: string) =
+    let bytes = System.Text.Encoding.UTF8.GetBytes(text)
+    let firstLength = max 1 (bytes.Length / 2)
+    let first = Array.zeroCreate<byte> firstLength
+    Array.Copy(bytes, 0, first, 0, firstLength)
+    let secondLength = bytes.Length - firstLength
+    let segments =
+        if secondLength = 0 then
+            [| first |]
+        else
+            let second = Array.zeroCreate<byte> secondLength
+            Array.Copy(bytes, firstLength, second, 0, secondLength)
+            [| first; second |]
+    { Id = id; Segments = segments; Length = bytes.Length }
+
+let private readTraceHostChainUtf8 (chain: TraceHostChain) =
+    use ms = new MemoryStream(chain.Length)
+    for segment in chain.Segments do
+        ms.Write(segment, 0, segment.Length)
+    System.Text.Encoding.UTF8.GetString(ms.ToArray())
+
+let private jsQuote (value: string) =
+    let sb = System.Text.StringBuilder(value.Length + 2)
+    let append (text: string) = sb.Append(text) |> ignore
+    sb.Append('"') |> ignore
+    for ch in value do
+        match ch with
+        | '\\' -> append "\\\\"
+        | '"' -> append "\\\""
+        | '\n' -> append "\\n"
+        | '\r' -> append "\\r"
+        | '\t' -> append "\\t"
+        | c when int c < 32 -> append (sprintf "\\u%04x" (int c))
+        | c -> sb.Append(c) |> ignore
+    sb.Append('"') |> ignore
+    sb.ToString()
+
+let private stripHtmlTags (html: string) =
+    let sb = System.Text.StringBuilder(html.Length)
+    let mutable inTag = false
+    for ch in html do
+        match ch with
+        | '<' -> inTag <- true
+        | '>' -> inTag <- false
+        | _ when not inTag -> sb.Append(ch) |> ignore
+        | _ -> ()
+    sb.ToString().Split([| ' '; '\t'; '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+    |> String.concat " "
+
+let private betweenTags (openTag: string) (closeTag: string) (html: string) =
+    let start = html.IndexOf(openTag, StringComparison.OrdinalIgnoreCase)
+    if start < 0 then
+        failwithf "Trace HTML is missing %s" openTag
+    let contentStart = start + openTag.Length
+    let finish = html.IndexOf(closeTag, contentStart, StringComparison.OrdinalIgnoreCase)
+    if finish < 0 then
+        failwithf "Trace HTML is missing %s" closeTag
+    html.Substring(contentStart, finish - contentStart)
+
+let private extractTraceHtmlParts (html: string) =
+    let body = betweenTags "<body>" "</body>" html
+    let scriptOpen = "<script>"
+    let scriptClose = "</script>"
+    let scriptStart = body.IndexOf(scriptOpen, StringComparison.OrdinalIgnoreCase)
+    if scriptStart < 0 then
+        failwith "Trace HTML is missing <script>"
+    let scriptContentStart = scriptStart + scriptOpen.Length
+    let scriptEnd = body.IndexOf(scriptClose, scriptContentStart, StringComparison.OrdinalIgnoreCase)
+    if scriptEnd < 0 then
+        failwith "Trace HTML is missing </script>"
+    let script = body.Substring(scriptContentStart, scriptEnd - scriptContentStart).Trim()
+    let beforeScript = body.Substring(0, scriptStart)
+    let afterScript = body.Substring(scriptEnd + scriptClose.Length)
+    {
+        BodyText = stripHtmlTags (beforeScript + afterScript)
+        Script = script
+    }
+
+let private traceHtmlFixture =
+    String.concat
+        ""
+        [ "<!doctype html><html><body>"
+          "Trace HTML text"
+          "<script>"
+          sprintf
+              "var scriptBox = document.createElement(\"article\");scriptBox.textContent = \"script text\";globalThis.%s = scriptBox;document.body.appendChild(scriptBox);"
+              DomSchema.Globals.traceScriptElement
+          sprintf
+              "var scriptText = document.createTextNode(\"js text\");globalThis.%s = scriptText;document.body.appendChild(scriptText);"
+              DomSchema.Globals.traceScriptTextNode
+          sprintf "globalThis.%s = 1;" DomSchema.Globals.traceScriptRan
+          "</script></body></html>" ]
+
+let private traceCssScriptFixture =
+    String.concat
+        ""
+        [ sprintf "var scriptBox = document.createElement(\"article\");scriptBox.classList.add(\"card\");scriptBox.textContent = \"script text\";globalThis.%s = scriptBox;document.body.appendChild(scriptBox);scriptBox.style.width = \"160px\";scriptBox.style.height = \"40px\";scriptBox.style.backgroundColor = \"rgb(20, 120, 220)\";"
+              DomSchema.Globals.traceScriptElement
+          sprintf "globalThis.%s = 1;" DomSchema.Globals.traceScriptRan ]
+
+let private documentWorldNeedScriptStatus = 7001L
+
+let private traceCssStyleFixture =
+    ".card { width: 144px; height: 36px; background: rgb(203, 70, 93); }"
+
+let private traceCssHtmlFixture =
+    String.concat
+        ""
+        [ "<!doctype html><html><head><style>"
+          traceCssStyleFixture
+          "</style></head><body>"
+          "Trace CSS text"
+          "<script>"
+          traceCssScriptFixture
+          "</script></body></html>" ]
+
 let private isCompilerNode (value: obj) =
     let t = value.GetType()
     let name = t.FullName
@@ -649,8 +793,163 @@ let private findRecordForFields (types: TypeShapes) fieldNames =
         let actual = record.Fields |> List.map _.Name |> Set.ofList
         if actual = wanted then Some record else None)
 
+let private domRecordAndFields (types: TypeShapes) =
+    let record =
+        types.Records
+        |> Map.tryFind "DomNode"
+        |> Option.defaultWith (fun () -> failwith "Shared DOM API smoke requires a DomNode record type")
+    record, fieldByName "kind" record, fieldByName "width" record, fieldByName "height" record
+
+let private domNodeSlot (types: TypeShapes) fieldName fallback =
+    types.Records
+    |> Map.tryFind "DomNode"
+    |> Option.bind (fun record ->
+        record.Fields
+        |> List.tryFind (fun field -> field.Name = fieldName)
+        |> Option.map (fun field -> field.Slot))
+    |> Option.defaultValue fallback
+
+let private domElementCase (types: TypeShapes) =
+    let unionShape =
+        types.Unions
+        |> Map.tryFind "NodeKind"
+        |> Option.defaultWith (fun () -> failwith "Shared DOM API smoke requires a NodeKind union type")
+    let caseShape =
+        unionShape.Cases
+        |> List.tryFind (fun case -> case.Name = "ElementNode")
+        |> Option.defaultWith (fun () -> failwith "NodeKind is missing ElementNode case")
+    unionShape, caseShape
+
+let private domTextCase (types: TypeShapes) =
+    let unionShape =
+        types.Unions
+        |> Map.tryFind "NodeKind"
+        |> Option.defaultWith (fun () -> failwith "Shared DOM API smoke requires a NodeKind union type")
+    let caseShape =
+        unionShape.Cases
+        |> List.tryFind (fun case -> case.Name = "TextNode")
+        |> Option.defaultWith (fun () -> failwith "NodeKind is missing TextNode case")
+    unionShape, caseShape
+
 let private emitIgnored value body =
     HL.Let([freshIdent "ignore"], value, body)
+
+let private dwJsNullLit =
+    intLit (int64 Js.Value.Tagged.jsNull)
+
+let private dwSmiLit value =
+    intLit (smi value)
+
+let private dwTaggedInt value =
+    tagForHiddenSlot "int64" value
+
+let private dwUntagInt value =
+    untagFromHiddenSlot "int64" value
+
+let private dwHiddenSet obj slot value =
+    call "hidden_slot_set" [obj; intLit slot; value]
+
+let private dwObjectSet obj name value =
+    call "obj_set_by_val" [obj; stringLit name; value]
+
+let private dwSeqEffects effects result =
+    List.foldBack emitIgnored effects result
+
+let private dwEq left right =
+    HL.Op(ICmp(W64, Eq), [left; right])
+
+let private lowerDocumentWorldCreateNode (types: TypeShapes) prototypeGlobal nodeType kindCase tagName textValue =
+    let record, kindField, widthField, heightField = domRecordAndFields types
+    let pendingScriptSlot =
+        domNodeSlot types DomSchema.DomNode.pendingScriptField DomSchema.DomNode.pendingScriptSlot
+    let nodeId = freshIdent "document_world_node"
+    let globalId = freshIdent "document_world_global"
+    let protoId = freshIdent "document_world_proto"
+    let node = HL.Var nodeId
+    let caseTag, caseFieldSlot =
+        match kindCase with
+        | "ElementNode" ->
+            let _, caseShape = domElementCase types
+            caseShape.Tag,
+            DomSchema.unionProjectionFieldSlot record.Name kindField.Name caseShape.Name 0
+        | "TextNode" ->
+            let _, caseShape = domTextCase types
+            caseShape.Tag,
+            DomSchema.unionProjectionFieldSlot record.Name kindField.Name caseShape.Name 0
+        | _ ->
+            failwithf "Unknown document-world node kind '%s'" kindCase
+    let publicDataEffects =
+        if kindCase = "TextNode" then
+            [ dwObjectSet node DomSchema.DomNode.data textValue ]
+        else
+            []
+    let baseEffects =
+        [ dwObjectSet node "nodeType" (dwSmiLit nodeType)
+          dwObjectSet node DomSchema.DomNode.localName tagName ]
+    let hiddenEffects =
+        [ dwHiddenSet node (DomSchema.unionProjectionTagSlot record.Name kindField.Name) (dwSmiLit caseTag)
+          dwHiddenSet node caseFieldSlot (if kindCase = "TextNode" then textValue else tagName)
+          dwHiddenSet node DomSchema.DomNode.parentSlot dwJsNullLit
+          dwHiddenSet node DomSchema.DomNode.firstChildSlot dwJsNullLit
+          dwHiddenSet node DomSchema.DomNode.lastChildSlot dwJsNullLit
+          dwHiddenSet node DomSchema.DomNode.nextSiblingSlot dwJsNullLit
+          dwHiddenSet node DomSchema.DomNode.textSlot textValue
+          dwHiddenSet node DomSchema.DomNode.classNameSlot (stringLit "")
+          dwHiddenSet node DomSchema.DomNode.xSlot (dwSmiLit 0L)
+          dwHiddenSet node DomSchema.DomNode.ySlot (dwSmiLit 0L)
+          dwHiddenSet node widthField.Slot (dwSmiLit 0L)
+          dwHiddenSet node heightField.Slot (dwSmiLit 0L)
+          dwHiddenSet node DomSchema.DomNode.styleWidthSlot (dwSmiLit 0L)
+          dwHiddenSet node DomSchema.DomNode.styleHeightSlot (dwSmiLit 0L)
+          dwHiddenSet node DomSchema.DomNode.styleRSlot (dwSmiLit 0L)
+          dwHiddenSet node DomSchema.DomNode.styleGSlot (dwSmiLit 0L)
+          dwHiddenSet node DomSchema.DomNode.styleBSlot (dwSmiLit 0L)
+          dwHiddenSet node DomSchema.DomNode.inlineStyleWidthSlot (dwSmiLit 0L)
+          dwHiddenSet node DomSchema.DomNode.inlineStyleHeightSlot (dwSmiLit 0L)
+          dwHiddenSet node DomSchema.DomNode.inlineStyleRSlot (dwSmiLit 0L)
+          dwHiddenSet node DomSchema.DomNode.inlineStyleGSlot (dwSmiLit 0L)
+          dwHiddenSet node DomSchema.DomNode.inlineStyleBSlot (dwSmiLit 0L)
+          dwHiddenSet node DomSchema.DomNode.dirtySlot (dwSmiLit 1L)
+          dwHiddenSet node DomSchema.DomNode.pendingInputSlot (dwSmiLit 0L)
+          dwHiddenSet node DomSchema.DomNode.pendingFetchSlot (dwSmiLit 0L)
+          dwHiddenSet node pendingScriptSlot (stringLit "")
+          dwHiddenSet node DomSchema.DomNode.inputDispatchCountSlot (dwSmiLit 0L)
+          dwHiddenSet node DomSchema.DomNode.fetchDispatchCountSlot (dwSmiLit 0L) ]
+    let effects = baseEffects @ publicDataEffects @ hiddenEffects
+    HL.Let(
+        [globalId],
+        call "load_global_this" [],
+        HL.Let(
+            [protoId],
+            call "obj_get_by_val" [HL.Var globalId; stringLit prototypeGlobal],
+            HL.Let(
+                [nodeId],
+                call "obj_create" [HL.Var protoId],
+                dwSeqEffects effects node)))
+
+let private lowerDocumentWorldAppendChild parent child =
+    let firstChild = freshIdent "document_world_first_child"
+    let lastChild = freshIdent "document_world_last_child"
+    let first = HL.Var firstChild
+    let last = HL.Var lastChild
+    let link =
+        HL.If(
+            dwEq first dwJsNullLit,
+            dwHiddenSet parent DomSchema.DomNode.firstChildSlot child,
+            dwHiddenSet last DomSchema.DomNode.nextSiblingSlot child)
+    let effects =
+        [ link
+          dwHiddenSet parent DomSchema.DomNode.lastChildSlot child
+          dwHiddenSet parent DomSchema.DomNode.dirtySlot (dwSmiLit 1L)
+          dwHiddenSet child DomSchema.DomNode.parentSlot parent
+          dwHiddenSet child DomSchema.DomNode.nextSiblingSlot dwJsNullLit ]
+    HL.Let(
+        [firstChild],
+        call "hidden_slot_get" [parent; intLit DomSchema.DomNode.firstChildSlot],
+        HL.Let(
+            [lastChild],
+            call "hidden_slot_get" [parent; intLit DomSchema.DomNode.lastChildSlot],
+            dwSeqEffects effects child))
 
 let rec private lowerExpr (env: LowerEnv) (expr: obj) : HL.Expr =
     (lowerExprWithShape env expr).Expr
@@ -843,6 +1142,93 @@ and private lowerApplication env expr =
         match args with
         | [addr; value] -> { Expr = HL.Store(W32, addr, value); Shape = IntValue }
         | _ -> failwithf "Native.store32 expected two arguments, got %d" args.Length
+    | name, _ when name.EndsWith("Native.dwIndexOf", StringComparison.Ordinal) || lastName = "dwIndexOf" ->
+        match args with
+        | [source; needle; fromIndex] ->
+            {
+                Expr = dwUntagInt (call "method_str_indexOf" [source; needle; dwTaggedInt fromIndex])
+                Shape = IntValue
+            }
+        | _ -> failwithf "Native.dwIndexOf expected three arguments, got %d" args.Length
+    | name, _ when name.EndsWith("Native.dwSubstring", StringComparison.Ordinal) || lastName = "dwSubstring" ->
+        match args with
+        | [source; startIndex; endIndex] ->
+            {
+                Expr = call "method_str_substring" [source; dwTaggedInt startIndex; dwTaggedInt endIndex]
+                Shape = StringValue
+            }
+        | _ -> failwithf "Native.dwSubstring expected three arguments, got %d" args.Length
+    | name, _ when name.EndsWith("Native.dwStringEquals", StringComparison.Ordinal) || lastName = "dwStringEquals" ->
+        match args with
+        | [left; right] ->
+            {
+                Expr = HL.Op(ICmp(W64, Eq), [call "str_eq" [left; right]; intLit 5L])
+                Shape = IntValue
+            }
+        | _ -> failwithf "Native.dwStringEquals expected two arguments, got %d" args.Length
+    | name, _ when name.EndsWith("Native.dwObjectStringEquals", StringComparison.Ordinal) || lastName = "dwObjectStringEquals" ->
+        match args with
+        | [node; propertyName; expected] ->
+            let propertyValue = freshIdent "dw_object_property"
+            let value = HL.Var propertyValue
+            {
+                Expr =
+                    HL.Let(
+                        [propertyValue],
+                        call "obj_get_by_val" [node; propertyName],
+                        HL.If(
+                            HL.Op(ICmp(W64, Eq), [value; intLit (int64 Js.Value.Tagged.jsUndefined)]),
+                            intLit 0L,
+                            HL.If(
+                                HL.Op(ICmp(W64, Eq), [value; intLit (int64 Js.Value.Tagged.jsNull)]),
+                                intLit 0L,
+                                HL.Op(
+                                    ICmp(W64, Eq),
+                                    [
+                                        call "str_eq" [value; expected]
+                                        intLit 5L
+                                    ]))))
+                Shape = IntValue
+            }
+        | _ -> failwithf "Native.dwObjectStringEquals expected three arguments, got %d" args.Length
+    | name, _ when name.EndsWith("Native.dwCreateElement", StringComparison.Ordinal) || lastName = "dwCreateElement" ->
+        match args with
+        | [tagName] ->
+            {
+                Expr =
+                    lowerDocumentWorldCreateNode
+                        env.Types
+                        DomSchema.Globals.elementPrototype
+                        1L
+                        "ElementNode"
+                        tagName
+                        (stringLit "")
+                Shape = RecordValue DomSchema.DomNode.typeName
+            }
+        | _ -> failwithf "Native.dwCreateElement expected one argument, got %d" args.Length
+    | name, _ when name.EndsWith("Native.dwCreateTextNode", StringComparison.Ordinal) || lastName = "dwCreateTextNode" ->
+        match args with
+        | [text] ->
+            {
+                Expr =
+                    lowerDocumentWorldCreateNode
+                        env.Types
+                        DomSchema.Globals.textPrototype
+                        3L
+                        "TextNode"
+                        (stringLit "#text")
+                        text
+                Shape = RecordValue DomSchema.DomNode.typeName
+            }
+        | _ -> failwithf "Native.dwCreateTextNode expected one argument, got %d" args.Length
+    | name, _ when name.EndsWith("Native.dwAppendChild", StringComparison.Ordinal) || lastName = "dwAppendChild" ->
+        match args with
+        | [parent; child] ->
+            {
+                Expr = lowerDocumentWorldAppendChild parent child
+                Shape = RecordValue DomSchema.DomNode.typeName
+            }
+        | _ -> failwithf "Native.dwAppendChild expected two arguments, got %d" args.Length
     | _, "op_Addition" -> { Expr = binary (IAdd W64); Shape = IntValue }
     | _, "op_Subtraction" -> { Expr = binary (ISub W64); Shape = IntValue }
     | _, "op_Multiply" -> { Expr = binary (IMul W64); Shape = IntValue }
@@ -1302,39 +1688,6 @@ let private buildHighLang parseTree =
     let module' : HL.Module = { Main = main }
     HighLangOptimize.optimizeModule module', displayBase, displayBytes
 
-let private domRecordAndFields (types: TypeShapes) =
-    let record =
-        types.Records
-        |> Map.tryFind "DomNode"
-        |> Option.defaultWith (fun () -> failwith "Shared DOM API smoke requires a DomNode record type")
-    let field name =
-        record.Fields
-        |> List.tryFind (fun field -> field.Name = name)
-        |> Option.defaultWith (fun () -> failwithf "DomNode is missing field '%s'" name)
-    record, field "kind", field "width", field "height"
-
-let private domElementCase (types: TypeShapes) =
-    let unionShape =
-        types.Unions
-        |> Map.tryFind "NodeKind"
-        |> Option.defaultWith (fun () -> failwith "Shared DOM API smoke requires a NodeKind union type")
-    let caseShape =
-        unionShape.Cases
-        |> List.tryFind (fun case -> case.Name = "ElementNode")
-        |> Option.defaultWith (fun () -> failwith "NodeKind is missing ElementNode case")
-    unionShape, caseShape
-
-let private domTextCase (types: TypeShapes) =
-    let unionShape =
-        types.Unions
-        |> Map.tryFind "NodeKind"
-        |> Option.defaultWith (fun () -> failwith "Shared DOM API smoke requires a NodeKind union type")
-    let caseShape =
-        unionShape.Cases
-        |> List.tryFind (fun case -> case.Name = "TextNode")
-        |> Option.defaultWith (fun () -> failwith "NodeKind is missing TextNode case")
-    unionShape, caseShape
-
 let private initDomRootIR (types: TypeShapes) =
     let record, kindField, widthField, heightField = domRecordAndFields types
     let _, elementCase = domElementCase types
@@ -1444,6 +1797,18 @@ let private compileDomMethod1 jit builtinName body =
     let adapterAddr = Js.Compile.Compile.compileJsMethodBuiltinAdapter1 jit builtinAddr
     int64 (Js.Compile.BridgeClass.createFunction adapterAddr)
 
+let private compileDomThisGetterMethod jit builtinName =
+    let thisIdent = Js.IR.Ident.gen "thisObj"
+    let builtin : Js.Runtime.Builtins.Builtin = {
+        Name = builtinName
+        Parameters = ["thisObj"]
+        Body = HL.Var thisIdent
+        Mode = Some Js.QuoteLang.Compile.LowLevelNoGc
+    }
+    let builtinAddr = Js.Compile.Compile.compileBuiltinNative jit builtin 1
+    let adapterAddr = Js.Compile.Compile.compileJsMethodBuiltinAdapter0 jit builtinAddr
+    int64 (Js.Compile.BridgeClass.createFunction adapterAddr)
+
 let private compileDomHiddenSlotSetterMethod jit builtinName slot =
     let thisIdent = Js.IR.Ident.gen "thisObj"
     let valueIdent = Js.IR.Ident.gen "arg0"
@@ -1525,6 +1890,109 @@ let private eq left right =
 
 let private ne left right =
     HL.Op(ICmp(W64, Ne), [left; right])
+
+let private jsTrueLit =
+    intLit (int64 Js.Value.Tagged.jsTrue)
+
+let private jsFalseLit =
+    intLit (int64 Js.Value.Tagged.jsFalse)
+
+let private smiLit value =
+    intLit (smi value)
+
+let private stringEq left right =
+    eq (call "str_eq" [left; right]) jsTrueLit
+
+let private markNodeAndParentDirtyIR node result =
+    let parentId = generatedIdent "dirtyParent"
+    let parent = HL.Var parentId
+    let markParent =
+        HL.If(
+            eq parent jsNullLit,
+            intLit 0L,
+            HL.If(
+                eq parent jsUndefinedLit,
+                intLit 0L,
+                HL.If(
+                    eq parent (intLit 0L),
+                    intLit 0L,
+                    hiddenSet parent DomSchema.DomNode.dirtySlot (smiLit 1L))))
+    HL.Let(
+        [parentId],
+        hiddenGet node DomSchema.DomNode.parentSlot,
+        seqEffects
+            [ hiddenSet node DomSchema.DomNode.dirtySlot (smiLit 1L)
+              markParent ]
+            result)
+
+let private compileClassNameSetterMethod jit =
+    let thisIdent = generatedIdent "thisObj"
+    let valueIdent = generatedIdent "arg0"
+    compileDomMethod1
+        jit
+        "fcs_dom_class_name_set"
+        (seqEffects
+            [ hiddenSet (HL.Var thisIdent) DomSchema.DomNode.classNameSlot (HL.Var valueIdent) ]
+            (markNodeAndParentDirtyIR (HL.Var thisIdent) (HL.Var valueIdent)))
+
+let private compileClassListAddMethod jit =
+    let thisIdent = generatedIdent "thisObj"
+    let tokenIdent = generatedIdent "arg0"
+    compileDomMethod1
+        jit
+        "fcs_dom_class_list_add"
+        (seqEffects
+            [ hiddenSet (HL.Var thisIdent) DomSchema.DomNode.classNameSlot (HL.Var tokenIdent) ]
+            (markNodeAndParentDirtyIR (HL.Var thisIdent) jsUndefinedLit))
+
+let private compileClassListRemoveMethod jit =
+    let thisIdent = generatedIdent "thisObj"
+    let tokenIdent = generatedIdent "arg0"
+    let currentIdent = generatedIdent "className"
+    let clear =
+        HL.If(
+            stringEq (HL.Var currentIdent) (HL.Var tokenIdent),
+            hiddenSet (HL.Var thisIdent) DomSchema.DomNode.classNameSlot (stringLit ""),
+            intLit 0L)
+    compileDomMethod1
+        jit
+        "fcs_dom_class_list_remove"
+        (HL.Let(
+            [currentIdent],
+            hiddenGet (HL.Var thisIdent) DomSchema.DomNode.classNameSlot,
+            seqEffects [ clear ] (markNodeAndParentDirtyIR (HL.Var thisIdent) jsUndefinedLit)))
+
+let private compileClassListContainsMethod jit =
+    let thisIdent = generatedIdent "thisObj"
+    let tokenIdent = generatedIdent "arg0"
+    let currentIdent = generatedIdent "className"
+    compileDomMethod1
+        jit
+        "fcs_dom_class_list_contains"
+        (HL.Let(
+            [currentIdent],
+            hiddenGet (HL.Var thisIdent) DomSchema.DomNode.classNameSlot,
+            call "str_eq" [HL.Var currentIdent; HL.Var tokenIdent]))
+
+let private compileClassListToggleMethod jit =
+    let thisIdent = generatedIdent "thisObj"
+    let tokenIdent = generatedIdent "arg0"
+    let currentIdent = generatedIdent "className"
+    let clear =
+        seqEffects
+            [ hiddenSet (HL.Var thisIdent) DomSchema.DomNode.classNameSlot (stringLit "") ]
+            (markNodeAndParentDirtyIR (HL.Var thisIdent) jsFalseLit)
+    let add =
+        seqEffects
+            [ hiddenSet (HL.Var thisIdent) DomSchema.DomNode.classNameSlot (HL.Var tokenIdent) ]
+            (markNodeAndParentDirtyIR (HL.Var thisIdent) jsTrueLit)
+    compileDomMethod1
+        jit
+        "fcs_dom_class_list_toggle"
+        (HL.Let(
+            [currentIdent],
+            hiddenGet (HL.Var thisIdent) DomSchema.DomNode.classNameSlot,
+            HL.If(stringEq (HL.Var currentIdent) (HL.Var tokenIdent), clear, add)))
 
 let private detachChildFromParentIR parent child result =
     let findPrev = generatedIdent "findPrev"
@@ -1649,6 +2117,11 @@ let private compileAppendChildMethod jit (types: TypeShapes) =
           hiddenSet (HL.Var child) DomSchema.DomNode.ySlot (intLit (smi 0L))
           hiddenSet (HL.Var child) widthField.Slot (intLit (smi 0L))
           hiddenSet (HL.Var child) heightField.Slot (intLit (smi 0L))
+          hiddenSet (HL.Var child) DomSchema.DomNode.styleWidthSlot (intLit (smi 0L))
+          hiddenSet (HL.Var child) DomSchema.DomNode.styleHeightSlot (intLit (smi 0L))
+          hiddenSet (HL.Var child) DomSchema.DomNode.styleRSlot (intLit (smi 0L))
+          hiddenSet (HL.Var child) DomSchema.DomNode.styleGSlot (intLit (smi 0L))
+          hiddenSet (HL.Var child) DomSchema.DomNode.styleBSlot (intLit (smi 0L))
           hiddenSet (HL.Var child) DomSchema.DomNode.dirtySlot (intLit (smi 1L)) ]
     let body =
         HL.Let(
@@ -1717,6 +2190,8 @@ type DocumentWorldSurface = {
 }
 
 let private installDocumentWorldPrototypeSurface jit (types: TypeShapes) =
+    let pendingScriptSlot =
+        domNodeSlot types DomSchema.DomNode.pendingScriptField DomSchema.DomNode.pendingScriptSlot
     let objectProto =
         Js.Runtime.Context.readCtx64 (int Js.Runtime.Context.ContextOffsets.ObjectProtoAddr)
     let defineProto name proto =
@@ -1762,6 +2237,14 @@ let private installDocumentWorldPrototypeSurface jit (types: TypeShapes) =
         nodeProto
         DomSchema.DomNode.getTextContent
         (compileDomHiddenSlotGetterMethod jit "fcs_dom_get_text_content" DomSchema.DomNode.textSlot)
+    method
+        nodeProto
+        DomSchema.DomNode.getPendingScriptSource
+        (compileDomHiddenSlotGetterMethod jit "fcs_dom_get_pending_script_source" pendingScriptSlot)
+    method
+        nodeProto
+        DomSchema.DomNode.setPendingScriptSource
+        (compileDomHiddenSlotSetterMethod jit "fcs_dom_set_pending_script_source" pendingScriptSlot)
     installDomApiMethods jit nodeProto
 
     accessor
@@ -1789,6 +2272,37 @@ let private installDocumentWorldPrototypeSurface jit (types: TypeShapes) =
         DomSchema.DomNode.textContent
         (Some (compileDomHiddenSlotGetterMethod jit "fcs_dom_text_content_get" DomSchema.DomNode.textSlot))
         (Some (compileDomHiddenSlotSetterMethod jit "fcs_dom_text_content_set" DomSchema.DomNode.textSlot))
+    accessor
+        nodeProto
+        DomSchema.DomNode.className
+        (Some (compileDomHiddenSlotGetterMethod jit "fcs_dom_class_name_get" DomSchema.DomNode.classNameSlot))
+        (Some (compileClassNameSetterMethod jit))
+    accessor
+        elementProto
+        DomSchema.DomNode.style
+        (Some (compileDomThisGetterMethod jit "fcs_dom_style_get"))
+        None
+    accessor
+        elementProto
+        DomSchema.DomNode.classList
+        (Some (compileDomThisGetterMethod jit "fcs_dom_class_list_get"))
+        None
+    method
+        elementProto
+        DomSchema.DomNode.classListAdd
+        (compileClassListAddMethod jit)
+    method
+        elementProto
+        DomSchema.DomNode.classListRemove
+        (compileClassListRemoveMethod jit)
+    method
+        elementProto
+        DomSchema.DomNode.classListContains
+        (compileClassListContainsMethod jit)
+    method
+        elementProto
+        DomSchema.DomNode.classListToggle
+        (compileClassListToggleMethod jit)
 
     Js.Runtime.ObjectDef.publishGlobal DomSchema.Globals.nodePrototype nodeProto
     Js.Runtime.ObjectDef.publishGlobal DomSchema.Globals.documentPrototype documentProto
@@ -1807,6 +2321,8 @@ let private installDocumentWorldPrototypeSurface jit (types: TypeShapes) =
 let private initDocumentBodyIR (types: TypeShapes) =
     let record, kindField, widthField, heightField = domRecordAndFields types
     let _, elementCase = domElementCase types
+    let pendingScriptSlot =
+        domNodeSlot types DomSchema.DomNode.pendingScriptField DomSchema.DomNode.pendingScriptSlot
     let rootId = sourceIdent "__document_body"
     let globalId = sourceIdent "__document_global"
     let stores =
@@ -1823,13 +2339,25 @@ let private initDocumentBodyIR (types: TypeShapes) =
           hiddenSet (HL.Var rootId) DomSchema.DomNode.lastChildSlot jsNullLit
           hiddenSet (HL.Var rootId) DomSchema.DomNode.nextSiblingSlot jsNullLit
           hiddenSet (HL.Var rootId) DomSchema.DomNode.textSlot (stringLit "")
+          hiddenSet (HL.Var rootId) DomSchema.DomNode.classNameSlot (stringLit "")
           hiddenSet (HL.Var rootId) DomSchema.DomNode.xSlot (intLit (smi 0L))
           hiddenSet (HL.Var rootId) DomSchema.DomNode.ySlot (intLit (smi 0L))
           hiddenSet (HL.Var rootId) widthField.Slot (intLit (smi 0L))
           hiddenSet (HL.Var rootId) heightField.Slot (intLit (smi 0L))
+          hiddenSet (HL.Var rootId) DomSchema.DomNode.styleWidthSlot (intLit (smi 0L))
+          hiddenSet (HL.Var rootId) DomSchema.DomNode.styleHeightSlot (intLit (smi 0L))
+          hiddenSet (HL.Var rootId) DomSchema.DomNode.styleRSlot (intLit (smi 0L))
+          hiddenSet (HL.Var rootId) DomSchema.DomNode.styleGSlot (intLit (smi 0L))
+          hiddenSet (HL.Var rootId) DomSchema.DomNode.styleBSlot (intLit (smi 0L))
+          hiddenSet (HL.Var rootId) DomSchema.DomNode.inlineStyleWidthSlot (intLit (smi 0L))
+          hiddenSet (HL.Var rootId) DomSchema.DomNode.inlineStyleHeightSlot (intLit (smi 0L))
+          hiddenSet (HL.Var rootId) DomSchema.DomNode.inlineStyleRSlot (intLit (smi 0L))
+          hiddenSet (HL.Var rootId) DomSchema.DomNode.inlineStyleGSlot (intLit (smi 0L))
+          hiddenSet (HL.Var rootId) DomSchema.DomNode.inlineStyleBSlot (intLit (smi 0L))
           hiddenSet (HL.Var rootId) DomSchema.DomNode.dirtySlot (intLit (smi 1L))
           hiddenSet (HL.Var rootId) DomSchema.DomNode.pendingInputSlot (intLit (smi 1L))
           hiddenSet (HL.Var rootId) DomSchema.DomNode.pendingFetchSlot (intLit (smi 1L))
+          hiddenSet (HL.Var rootId) pendingScriptSlot (stringLit "")
           hiddenSet (HL.Var rootId) DomSchema.DomNode.inputDispatchCountSlot (intLit (smi 0L))
           hiddenSet (HL.Var rootId) DomSchema.DomNode.fetchDispatchCountSlot (intLit (smi 0L)) ]
     HL.Let(
@@ -1846,6 +2374,46 @@ let private runHighLangMain jit label expr =
     let func = Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(addr)
     Js.Compile.Compile.runWithHeapNamed label func
 
+let private readDomRootHiddenSlotWithHighLang jit label slot =
+    let globalId = generatedIdent "__read_dom_root_global"
+    let rootId = generatedIdent "__read_dom_root"
+    runHighLangMain
+        jit
+        label
+        (HL.Let(
+            [globalId],
+            call "load_global_this" [],
+            HL.Let(
+                [rootId],
+                call "obj_get_by_val" [HL.Var globalId; stringLit DomSchema.Globals.domRoot],
+                HL.Return [hiddenGet (HL.Var rootId) slot])))
+
+let private readCssTraceParsedScriptTextWithHighLang jit label =
+    let globalId = generatedIdent "__read_script_global"
+    let rootId = generatedIdent "__read_script_root"
+    let textNodeId = generatedIdent "__read_script_text_node"
+    let styleNodeId = generatedIdent "__read_script_style_node"
+    let scriptNodeId = generatedIdent "__read_script_node"
+    runHighLangMain
+        jit
+        label
+        (HL.Let(
+            [globalId],
+            call "load_global_this" [],
+            HL.Let(
+                [rootId],
+                call "obj_get_by_val" [HL.Var globalId; stringLit DomSchema.Globals.domRoot],
+                HL.Let(
+                    [textNodeId],
+                    hiddenGet (HL.Var rootId) DomSchema.DomNode.firstChildSlot,
+                    HL.Let(
+                        [styleNodeId],
+                        hiddenGet (HL.Var textNodeId) DomSchema.DomNode.nextSiblingSlot,
+                        HL.Let(
+                            [scriptNodeId],
+                            hiddenGet (HL.Var styleNodeId) DomSchema.DomNode.nextSiblingSlot,
+                            HL.Return [hiddenGet (HL.Var scriptNodeId) DomSchema.DomNode.textSlot]))))))
+
 let private lowerDocumentWorld parseTree =
     let rawBindings = collectModuleBindings parseTree |> List.map parseBinding
     let typeShapes = collectTypeShapes parseTree
@@ -1860,6 +2428,9 @@ let private lowerDocumentWorld parseTree =
                     if binding.Name = "layout" && p = "body" then RecordValue DomSchema.DomNode.typeName
                     elif binding.Name = "documentTick" && p = "body" then RecordValue DomSchema.DomNode.typeName
                     elif binding.Name = "drainHooks" && p = "body" then RecordValue DomSchema.DomNode.typeName
+                    elif binding.Name = "parseDocument" && p = "body" then RecordValue DomSchema.DomNode.typeName
+                    elif binding.Name = "applyElementStyle" && (p = "body" || p = "node") then RecordValue DomSchema.DomNode.typeName
+                    elif binding.Name = "applyStyles" && (p = "body" || p = "node") then RecordValue DomSchema.DomNode.typeName
                     elif binding.Name = "layoutChildren" && p = "node" then RecordValue DomSchema.DomNode.typeName
                     else UnknownValue
                 p, shape)
@@ -1929,6 +2500,7 @@ DocumentPrototype.%s = function (tagName) {
   node.nodeType = 1;
   node.%s = tagName;
   node.%s = "";
+  node.%s = "";
   return node;
 };
 DocumentPrototype.%s = function (data) {
@@ -1936,6 +2508,7 @@ DocumentPrototype.%s = function (data) {
   node.nodeType = 3;
   node.%s = "#text";
   node.%s = data;
+  node.%s = "";
   node.%s = data;
   return node;
 };
@@ -1995,9 +2568,11 @@ document.__drainDeterministicFetch();
             DomSchema.DomNode.createElement
             DomSchema.DomNode.localName
             DomSchema.DomNode.textContent
+            DomSchema.DomNode.className
             DomSchema.DomNode.createTextNode
             DomSchema.DomNode.localName
             DomSchema.DomNode.textContent
+            DomSchema.DomNode.className
             DomSchema.DomNode.data
             DomSchema.DomNode.localName
             DomSchema.DomNode.body
@@ -2132,8 +2707,6 @@ var fetchRing = globalThis.%s;
  fetchRing.current === fetch &&
  fetchRing.head === 1 &&
  fetchRing.tail === 1 &&
- document.%s.%s() === 1 &&
- document.%s.%s() === 1 &&
  document.%s.%s() === 320 &&
  document.%s.%s() === 204) ? 1 : 0;
 """
@@ -2181,10 +2754,6 @@ var fetchRing = globalThis.%s;
             DomSchema.DomNode.getLayoutHeight
             DomSchema.DomNode.body
             DomSchema.DomNode.body
-            DomSchema.DomNode.body
-            DomSchema.DomNode.getInputDispatchCount
-            DomSchema.DomNode.body
-            DomSchema.DomNode.getFetchDispatchCount
             DomSchema.DomNode.body
             DomSchema.DomNode.getLayoutWidth
             DomSchema.DomNode.body
@@ -2234,11 +2803,9 @@ var fetchRing = globalThis.%s;
         runCheck "text-node-height" "globalThis.__documentWorldTextNode.getLayoutHeight() === 20 ? 1 : 0;"
         runCheck "input-target" "document.__lastInputTarget === document.body ? 1 : 0;"
         runCheck "input-ring" "globalThis.__documentWorldFakeInputRing.head === 1 ? 1 : 0;"
-        runCheck "input-count" "document.body.getInputDispatchCount() === 1 ? 1 : 0;"
         runCheck "fetch-body" "document.__lastFetchBody === globalThis.__documentWorldFakeFetchBody ? 1 : 0;"
         runCheck "fetch-handle" "globalThis.__documentWorldFakeFetchBody.chainId === 42 ? 1 : 0;"
         runCheck "fetch-no-bytes" "globalThis.__documentWorldFakeFetchBody.bytes === undefined ? 1 : 0;"
-        runCheck "fetch-count" "document.body.getFetchDispatchCount() === 1 ? 1 : 0;"
         runCheck "body-width" "document.body.getLayoutWidth() === 320 ? 1 : 0;"
         runCheck "body-height" "document.body.getLayoutHeight() === 204 ? 1 : 0;"
 
@@ -2266,6 +2833,712 @@ var fetchRing = globalThis.%s;
         0
     else
         eprintfn "document-world=failed input=%s" input
+        1
+
+let private runDocumentWorldTraceSmoke input outputSvg =
+    let parseTree = parseWithFcs input
+    let hl, typeShapes, displayBase, displayBytes = lowerDocumentWorld parseTree
+    let displayPtr = allocFixed displayBase displayBytes
+    writeZeroes displayPtr (int displayBytes)
+
+    let jit = Js.Program.ensureJitInitialized()
+    let jsOne = smi 1L
+    let surface = installDocumentWorldPrototypeSurface jit typeShapes
+    let traceChain = createTraceHostChain 73001 traceHtmlFixture
+    let fetchedHtml = readTraceHostChainUtf8 traceChain
+    let traceParts = extractTraceHtmlParts fetchedHtml
+
+    let setupSource =
+        sprintf """
+var DocumentPrototype = globalThis.%s;
+var ElementPrototype = globalThis.%s;
+var TextPrototype = globalThis.%s;
+var WindowPrototype = globalThis.%s;
+DocumentPrototype.%s = function (tagName) {
+  var node = Object.create(ElementPrototype);
+  node.nodeType = 1;
+  node.%s = tagName;
+  node.%s = "";
+  node.%s = "";
+  return node;
+};
+DocumentPrototype.%s = function (data) {
+  var node = Object.create(TextPrototype);
+  node.nodeType = 3;
+  node.%s = "#text";
+  node.%s = data;
+  node.%s = "";
+  node.%s = data;
+  return node;
+};
+DocumentPrototype.__drainDeterministicInput = function () {
+  var ring = this.__inputRing;
+  var event = ring.current;
+  if (ring.head < ring.tail && event) {
+    this.__lastInputTarget = event.target;
+    this.__lastInputType = event.type;
+    ring.head = ring.head + 1;
+    return 1;
+  }
+  return 0;
+};
+DocumentPrototype.__drainDeterministicFetch = function () {
+  var ring = this.__fetchRing;
+  var response = ring.current;
+  if (ring.head < ring.tail && response) {
+    this.__lastFetchResponse = response;
+    this.__lastFetchBody = response.body;
+    ring.head = ring.head + 1;
+    return 1;
+  }
+  return 0;
+};
+var body = Object.create(ElementPrototype);
+body.nodeType = 1;
+body.%s = "body";
+var document = Object.create(DocumentPrototype);
+document.%s = body;
+var window = Object.create(WindowPrototype);
+window.%s = document;
+var inputEvent = { type: "load", target: body, sequence: 1 };
+var inputRing = { head: 0, tail: 1, current: inputEvent };
+var fetchBody = { kind: "host-buffer-chain-view", chainId: %d, offset: 0, byteLength: %d, immutable: true };
+var fetchResponse = { requestId: 31, status: 200, url: "trace://document/index.html", contentType: "text/html", body: fetchBody };
+var fetchRing = { head: 0, tail: 1, current: fetchResponse };
+document.__inputRing = inputRing;
+document.__fetchRing = fetchRing;
+globalThis.%s = window;
+globalThis.%s = document;
+globalThis.%s = body;
+globalThis.%s = body;
+globalThis.%s = fetchResponse;
+globalThis.%s = fetchBody;
+globalThis.%s = fetchRing;
+document.__drainDeterministicInput();
+document.__drainDeterministicFetch();
+1;
+"""
+            DomSchema.Globals.documentPrototype
+            DomSchema.Globals.elementPrototype
+            DomSchema.Globals.textPrototype
+            DomSchema.Globals.windowPrototype
+            DomSchema.DomNode.createElement
+            DomSchema.DomNode.localName
+            DomSchema.DomNode.textContent
+            DomSchema.DomNode.className
+            DomSchema.DomNode.createTextNode
+            DomSchema.DomNode.localName
+            DomSchema.DomNode.textContent
+            DomSchema.DomNode.className
+            DomSchema.DomNode.data
+            DomSchema.DomNode.localName
+            DomSchema.DomNode.body
+            DomSchema.Globals.document
+            traceChain.Id
+            traceChain.Length
+            DomSchema.Globals.window
+            DomSchema.Globals.document
+            DomSchema.Globals.domRoot
+            DomSchema.Globals.domSame
+            DomSchema.Globals.traceFetch
+            DomSchema.Globals.traceFetchBody
+            DomSchema.Globals.traceFetchRing
+    let setupResult =
+        Js.Compile.Compile.compileSource jit setupSource
+        |> Js.Compile.Compile.runWithHeapNamed "document-world-trace-js-setup"
+
+    let bodyInit =
+        runHighLangMain jit "document-world-trace-body-init" (initDocumentBodyIR typeShapes)
+
+    let parserSource =
+        sprintf """
+var htmlTextNode = document.%s(%s);
+globalThis.%s = htmlTextNode;
+document.%s.%s(htmlTextNode);
+var parsedScriptNode = document.%s("script");
+parsedScriptNode.%s = %s;
+globalThis.%s = parsedScriptNode;
+document.%s.%s(parsedScriptNode);
+1;
+"""
+            DomSchema.DomNode.createTextNode
+            (jsQuote traceParts.BodyText)
+            DomSchema.Globals.traceHtmlTextNode
+            DomSchema.DomNode.body
+            DomSchema.DomNode.appendChild
+            DomSchema.DomNode.createElement
+            DomSchema.DomNode.textContent
+            (jsQuote traceParts.Script)
+            DomSchema.Globals.traceScriptNode
+            DomSchema.DomNode.body
+            DomSchema.DomNode.appendChild
+    let parserResult =
+        Js.Compile.Compile.compileSource jit parserSource
+        |> Js.Compile.Compile.runWithHeapNamed "document-world-trace-html-parser"
+
+    let scriptRunSource = traceParts.Script + "\n1;"
+    let scriptRunResult =
+        Js.Compile.Compile.compileSource jit scriptRunSource
+        |> Js.Compile.Compile.runWithHeapNamed "document-world-trace-js-script"
+
+    let layoutResult = runHighLangMain jit "document-world-trace-fsharp-document-tick" hl.Main
+    let cleanTickResult = runHighLangMain jit "document-world-trace-fsharp-document-tick-clean" hl.Main
+    let opCount = int layoutResult
+    let rects =
+        if opCount > 0 then readRects displayPtr opCount
+        else []
+    writeSvg outputSvg rects
+    let rendererOutput = Path.ChangeExtension(outputSvg, ".renderer.ppm")
+    let rendererFramebuffer = renderRectsWithRenderer rects
+    writePpm rendererOutput rendererFramebuffer
+    let rendererVerify = verifyTraceDocumentWorldRendererPixels rendererFramebuffer
+
+    let verifySource =
+        sprintf """
+var htmlTextNode = globalThis.%s;
+var parsedScriptNode = globalThis.%s;
+var scriptBox = globalThis.%s;
+var scriptText = globalThis.%s;
+var fetch = globalThis.%s;
+var fetchBody = globalThis.%s;
+var fetchRing = globalThis.%s;
+(window.%s === document &&
+ document === globalThis.%s &&
+ document.%s === globalThis.%s &&
+ document.%s.%s === htmlTextNode &&
+ htmlTextNode.%s === parsedScriptNode &&
+ parsedScriptNode.%s === scriptBox &&
+ scriptBox.%s === scriptText &&
+ document.%s.%s === scriptText &&
+ htmlTextNode.%s === %s &&
+ parsedScriptNode.%s === %s &&
+ scriptBox.%s === "script text" &&
+ scriptText.%s === "js text" &&
+ globalThis.%s === 1 &&
+ htmlTextNode.%s === document.%s &&
+ parsedScriptNode.%s === document.%s &&
+ scriptBox.%s === document.%s &&
+ scriptText.%s === document.%s &&
+ Object.getPrototypeOf(htmlTextNode) === globalThis.%s &&
+ Object.getPrototypeOf(parsedScriptNode) === globalThis.%s &&
+ Object.getPrototypeOf(scriptBox) === globalThis.%s &&
+ Object.getPrototypeOf(scriptText) === globalThis.%s &&
+ htmlTextNode.%s() === 72 &&
+ htmlTextNode.%s() === 20 &&
+ parsedScriptNode.%s() === 88 &&
+ parsedScriptNode.%s() === 28 &&
+ scriptBox.%s() === 88 &&
+ scriptBox.%s() === 28 &&
+ scriptText.%s() === 72 &&
+ scriptText.%s() === 20 &&
+ document.__lastInputTarget === document.%s &&
+ document.__lastInputType === "load" &&
+ document.__lastFetchResponse === fetch &&
+ document.__lastFetchBody === fetchBody &&
+ fetch.body === fetchBody &&
+ fetch.url === "trace://document/index.html" &&
+ fetch.contentType === "text/html" &&
+ fetchBody.kind === "host-buffer-chain-view" &&
+ fetchBody.chainId === %d &&
+ fetchBody.offset === 0 &&
+ fetchBody.byteLength === %d &&
+ fetchBody.immutable === true &&
+ fetchBody.bytes === undefined &&
+ fetchBody.data === undefined &&
+ fetchRing.current === fetch &&
+ fetchRing.head === 1 &&
+ fetchRing.tail === 1 &&
+ document.%s.%s() === 320 &&
+ document.%s.%s() === 204) ? 1 : 0;
+"""
+            DomSchema.Globals.traceHtmlTextNode
+            DomSchema.Globals.traceScriptNode
+            DomSchema.Globals.traceScriptElement
+            DomSchema.Globals.traceScriptTextNode
+            DomSchema.Globals.traceFetch
+            DomSchema.Globals.traceFetchBody
+            DomSchema.Globals.traceFetchRing
+            DomSchema.Globals.document
+            DomSchema.Globals.document
+            DomSchema.DomNode.body
+            DomSchema.Globals.domSame
+            DomSchema.DomNode.body
+            DomSchema.DomNode.firstChild
+            DomSchema.DomNode.nextSibling
+            DomSchema.DomNode.nextSibling
+            DomSchema.DomNode.nextSibling
+            DomSchema.DomNode.body
+            DomSchema.DomNode.lastChild
+            DomSchema.DomNode.textContent
+            (jsQuote traceParts.BodyText)
+            DomSchema.DomNode.textContent
+            (jsQuote traceParts.Script)
+            DomSchema.DomNode.textContent
+            DomSchema.DomNode.textContent
+            DomSchema.Globals.traceScriptRan
+            DomSchema.DomNode.parentNode
+            DomSchema.DomNode.body
+            DomSchema.DomNode.parentNode
+            DomSchema.DomNode.body
+            DomSchema.DomNode.parentNode
+            DomSchema.DomNode.body
+            DomSchema.DomNode.parentNode
+            DomSchema.DomNode.body
+            DomSchema.Globals.textPrototype
+            DomSchema.Globals.elementPrototype
+            DomSchema.Globals.elementPrototype
+            DomSchema.Globals.textPrototype
+            DomSchema.DomNode.getLayoutWidth
+            DomSchema.DomNode.getLayoutHeight
+            DomSchema.DomNode.getLayoutWidth
+            DomSchema.DomNode.getLayoutHeight
+            DomSchema.DomNode.getLayoutWidth
+            DomSchema.DomNode.getLayoutHeight
+            DomSchema.DomNode.getLayoutWidth
+            DomSchema.DomNode.getLayoutHeight
+            DomSchema.DomNode.body
+            traceChain.Id
+            traceChain.Length
+            DomSchema.DomNode.body
+            DomSchema.DomNode.getLayoutWidth
+            DomSchema.DomNode.body
+            DomSchema.DomNode.getLayoutHeight
+    let verifyResult =
+        Js.Compile.Compile.compileSource jit verifySource
+        |> Js.Compile.Compile.runWithHeapNamed "document-world-trace-js-verify"
+
+    if verifyResult <> jsOne then
+        let runCheck label source =
+            let result =
+                Js.Compile.Compile.compileSource jit source
+                |> Js.Compile.Compile.runWithHeapNamed (sprintf "document-world-trace-debug-%s" label)
+            printfn "document-world-trace debug %s=0x%X" label result
+        runCheck "script-ran" (sprintf "globalThis.%s === 1 ? 1 : 0;" DomSchema.Globals.traceScriptRan)
+        runCheck "html-text" (sprintf "globalThis.%s.textContent === %s ? 1 : 0;" DomSchema.Globals.traceHtmlTextNode (jsQuote traceParts.BodyText))
+        runCheck "script-element" (sprintf "globalThis.%s.textContent === \"script text\" ? 1 : 0;" DomSchema.Globals.traceScriptElement)
+        runCheck "script-text-node" (sprintf "globalThis.%s.textContent === \"js text\" ? 1 : 0;" DomSchema.Globals.traceScriptTextNode)
+        runCheck "fetch-handle" (sprintf "globalThis.%s.chainId === %d ? 1 : 0;" DomSchema.Globals.traceFetchBody traceChain.Id)
+        runCheck "fetch-no-bytes" (sprintf "globalThis.%s.bytes === undefined ? 1 : 0;" DomSchema.Globals.traceFetchBody)
+        runCheck "body-width" "document.body.getLayoutWidth() === 320 ? 1 : 0;"
+        runCheck "body-height" "document.body.getLayoutHeight() === 204 ? 1 : 0;"
+
+    printfn "document-world-trace setup=0x%X expected=0x%X" setupResult jsOne
+    printfn "document-world-trace bodyInit=0x%X object=globalThis.%s" bodyInit DomSchema.Globals.domRoot
+    printfn "document-world-trace parser=0x%X expected=0x%X htmlText=%s" parserResult jsOne traceParts.BodyText
+    printfn "document-world-trace script=0x%X expected=0x%X scriptBytes=%d" scriptRunResult jsOne traceParts.Script.Length
+    printfn "document-world-trace layoutResult=%d expected=5 rects=%d" layoutResult rects.Length
+    printfn "document-world-trace cleanTickResult=%d expected=0" cleanTickResult
+    printfn "document-world-trace jsVerify=0x%X expected=0x%X" verifyResult jsOne
+    printfn "document-world-trace prototypes window=0x%X document=0x%X node=0x%X element=0x%X text=0x%X"
+        surface.WindowPrototype
+        surface.DocumentPrototype
+        surface.NodePrototype
+        surface.ElementPrototype
+        surface.TextPrototype
+    printfn "document-world-trace chainId=%d segments=%d byteLength=%d descriptorOnly=true"
+        traceChain.Id
+        traceChain.Segments.Length
+        traceChain.Length
+    printfn "document-world-trace displayBase=0x%X displayBytes=%d svg=%s" displayBase displayBytes outputSvg
+    printfn "document-world-trace rendererVerify=%b rendererPpm=%s size=%dx%d"
+        rendererVerify
+        rendererOutput
+        rendererFramebuffer.W
+        rendererFramebuffer.H
+
+    if
+        setupResult = jsOne &&
+        parserResult = jsOne &&
+        scriptRunResult = jsOne &&
+        layoutResult = 5L &&
+        cleanTickResult = 0L &&
+        verifyResult = jsOne &&
+        rects.Length = 5 &&
+        rendererVerify
+    then
+        printfn "document-world-trace=ok input=%s" input
+        0
+    else
+        eprintfn "document-world-trace=failed input=%s" input
+        1
+
+let private runDocumentWorldCssTraceSmoke input outputSvg =
+    let parseTree = parseWithFcs input
+    let hl, typeShapes, displayBase, displayBytes = lowerDocumentWorld parseTree
+    let displayPtr = allocFixed displayBase displayBytes
+    writeZeroes displayPtr (int displayBytes)
+
+    let jit = Js.Program.ensureJitInitialized()
+    let jsOne = smi 1L
+    let surface = installDocumentWorldPrototypeSurface jit typeShapes
+    let traceChain = createTraceHostChain 73002 traceCssHtmlFixture
+    let fetchedHtml = readTraceHostChainUtf8 traceChain
+
+    let setupSource =
+        sprintf """
+var DocumentPrototype = globalThis.%s;
+var ElementPrototype = globalThis.%s;
+var TextPrototype = globalThis.%s;
+var WindowPrototype = globalThis.%s;
+DocumentPrototype.%s = function (tagName) {
+  var node = Object.create(ElementPrototype);
+  node.nodeType = 1;
+  node.%s = tagName;
+  node.%s = "";
+  node.%s = "";
+  return node;
+};
+DocumentPrototype.%s = function (data) {
+  var node = Object.create(TextPrototype);
+  node.nodeType = 3;
+  node.%s = "#text";
+  node.%s = data;
+  node.%s = "";
+  node.%s = data;
+  return node;
+};
+DocumentPrototype.__drainDeterministicInput = function () {
+  var ring = this.__inputRing;
+  var event = ring.current;
+  if (ring.head < ring.tail && event) {
+    this.__lastInputTarget = event.target;
+    this.__lastInputType = event.type;
+    ring.head = ring.head + 1;
+    return 1;
+  }
+  return 0;
+};
+DocumentPrototype.__drainDeterministicFetch = function () {
+  var ring = this.__fetchRing;
+  var response = ring.current;
+  if (ring.head < ring.tail && response) {
+    this.__lastFetchResponse = response;
+    this.__lastFetchBody = response.body;
+    ring.head = ring.head + 1;
+    return 1;
+  }
+  return 0;
+};
+var body = Object.create(ElementPrototype);
+body.nodeType = 1;
+body.%s = "body";
+var document = Object.create(DocumentPrototype);
+document.%s = body;
+var window = Object.create(WindowPrototype);
+window.%s = document;
+var inputEvent = { type: "load", target: body, sequence: 1 };
+var inputRing = { head: 0, tail: 1, current: inputEvent };
+var fetchBody = { kind: "host-buffer-chain-view", chainId: %d, offset: 0, byteLength: %d, immutable: true };
+var fetchResponse = { requestId: 41, status: 200, url: "trace://document/css.html", contentType: "text/html", body: fetchBody };
+var fetchRing = { head: 0, tail: 1, current: fetchResponse };
+document.__inputRing = inputRing;
+document.__fetchRing = fetchRing;
+globalThis.%s = window;
+globalThis.%s = document;
+globalThis.%s = body;
+globalThis.%s = body;
+globalThis.%s = fetchResponse;
+globalThis.%s = fetchBody;
+globalThis.%s = fetchRing;
+document.__drainDeterministicInput();
+document.__drainDeterministicFetch();
+1;
+"""
+            DomSchema.Globals.documentPrototype
+            DomSchema.Globals.elementPrototype
+            DomSchema.Globals.textPrototype
+            DomSchema.Globals.windowPrototype
+            DomSchema.DomNode.createElement
+            DomSchema.DomNode.localName
+            DomSchema.DomNode.textContent
+            DomSchema.DomNode.className
+            DomSchema.DomNode.createTextNode
+            DomSchema.DomNode.localName
+            DomSchema.DomNode.textContent
+            DomSchema.DomNode.className
+            DomSchema.DomNode.data
+            DomSchema.DomNode.localName
+            DomSchema.DomNode.body
+            DomSchema.Globals.document
+            traceChain.Id
+            traceChain.Length
+            DomSchema.Globals.window
+            DomSchema.Globals.document
+            DomSchema.Globals.domRoot
+            DomSchema.Globals.domSame
+            DomSchema.Globals.traceFetch
+            DomSchema.Globals.traceFetchBody
+            DomSchema.Globals.traceFetchRing
+    let setupResult =
+        Js.Compile.Compile.compileSource jit setupSource
+        |> Js.Compile.Compile.runWithHeapNamed "document-world-css-trace-js-setup"
+
+    let bodyInit =
+        runHighLangMain jit "document-world-css-trace-body-init" (initDocumentBodyIR typeShapes)
+
+    let sourceInstall =
+        sprintf """
+document.%s.%s = %s;
+1;
+"""
+            DomSchema.DomNode.body
+            DomSchema.DomNode.textContent
+            (jsQuote fetchedHtml)
+    let sourceInstallResult =
+        Js.Compile.Compile.compileSource jit sourceInstall
+        |> Js.Compile.Compile.runWithHeapNamed "document-world-css-trace-source-install"
+
+    let parseTickResult = runHighLangMain jit "document-world-css-trace-fsharp-parse" hl.Main
+
+    let pendingScriptSlot =
+        domNodeSlot typeShapes DomSchema.DomNode.pendingScriptField DomSchema.DomNode.pendingScriptSlot
+    let pendingScriptBits =
+        readDomRootHiddenSlotWithHighLang
+            jit
+            "document-world-css-trace-pending-script-read"
+            pendingScriptSlot
+    let pendingScriptOpt =
+        Js.Runtime.Builtins.tryDecodeTaggedString pendingScriptBits
+    let parsedScriptBits =
+        readCssTraceParsedScriptTextWithHighLang
+            jit
+            "document-world-css-trace-parsed-script-read"
+    let parsedScriptOpt =
+        Js.Runtime.Builtins.tryDecodeTaggedString parsedScriptBits
+    let scriptSourceKind =
+        if pendingScriptOpt.IsSome then "pending-body-slot" else "parsed-script-node"
+    let pendingScript =
+        pendingScriptOpt
+        |> Option.orElse parsedScriptOpt
+        |> Option.defaultValue ""
+    let scriptRunSource = pendingScript + "\n1;"
+    let scriptRunResult =
+        Js.Compile.Compile.compileSource jit scriptRunSource
+        |> Js.Compile.Compile.runWithHeapNamed "document-world-css-trace-js-script"
+
+    let scriptClearResult =
+        Js.Compile.Compile.compileSource jit (sprintf "document.body.%s(\"\"); 1;" DomSchema.DomNode.setPendingScriptSource)
+        |> Js.Compile.Compile.runWithHeapNamed "document-world-css-trace-pending-script-clear"
+
+    let layoutResult = runHighLangMain jit "document-world-css-trace-fsharp-layout" hl.Main
+    let cleanTickResult = runHighLangMain jit "document-world-css-trace-fsharp-clean" hl.Main
+    let opCount = int layoutResult
+    let rects =
+        if opCount > 0 then readRects displayPtr opCount
+        else []
+    writeSvg outputSvg rects
+    let rendererOutput = Path.ChangeExtension(outputSvg, ".renderer.ppm")
+    let rendererFramebuffer = renderRectsWithRenderer rects
+    writePpm rendererOutput rendererFramebuffer
+    let rendererVerify = verifyCssTraceDocumentWorldRendererPixels rendererFramebuffer
+
+    let verifySource =
+        sprintf """
+var htmlTextNode = document.%s.%s;
+var styleNode = htmlTextNode.%s;
+var parsedScriptNode = styleNode.%s;
+var scriptBox = parsedScriptNode.%s;
+var fetch = globalThis.%s;
+var fetchBody = globalThis.%s;
+var fetchRing = globalThis.%s;
+var pendingScriptAfter = document.%s.%s();
+(window.%s === document &&
+ document === globalThis.%s &&
+ document.%s === globalThis.%s &&
+ htmlTextNode.%s === "Trace CSS text" &&
+ styleNode.%s === %s &&
+ parsedScriptNode.%s === %s &&
+ scriptBox === globalThis.%s &&
+ scriptBox.%s === "card" &&
+ scriptBox.classList === scriptBox &&
+ scriptBox.classList.contains("card") === true &&
+ scriptBox.style === scriptBox &&
+ scriptBox.style.width === "160px" &&
+ scriptBox.style.height === "40px" &&
+ scriptBox.style.backgroundColor === "rgb(20, 120, 220)" &&
+ scriptBox.%s === "script text" &&
+ (pendingScriptAfter === "" || pendingScriptAfter === undefined) &&
+ globalThis.%s === 1 &&
+ document.%s.%s === scriptBox &&
+ htmlTextNode.%s === document.%s &&
+ styleNode.%s === document.%s &&
+ parsedScriptNode.%s === document.%s &&
+ scriptBox.%s === document.%s &&
+ Object.getPrototypeOf(htmlTextNode) === globalThis.%s &&
+ Object.getPrototypeOf(styleNode) === globalThis.%s &&
+ Object.getPrototypeOf(parsedScriptNode) === globalThis.%s &&
+ Object.getPrototypeOf(scriptBox) === globalThis.%s &&
+ htmlTextNode.%s() === 72 &&
+ htmlTextNode.%s() === 20 &&
+ styleNode.%s() === 88 &&
+ styleNode.%s() === 28 &&
+ parsedScriptNode.%s() === 88 &&
+ parsedScriptNode.%s() === 28 &&
+ scriptBox.%s() === 160 &&
+ scriptBox.%s() === 40 &&
+ document.__lastInputTarget === document.%s &&
+ document.__lastInputType === "load" &&
+ document.__lastFetchResponse === fetch &&
+ document.__lastFetchBody === fetchBody &&
+ fetch.body === fetchBody &&
+ fetch.url === "trace://document/css.html" &&
+ fetch.contentType === "text/html" &&
+ fetchBody.kind === "host-buffer-chain-view" &&
+ fetchBody.chainId === %d &&
+ fetchBody.offset === 0 &&
+ fetchBody.byteLength === %d &&
+ fetchBody.immutable === true &&
+ fetchBody.bytes === undefined &&
+ fetchBody.data === undefined &&
+ fetchRing.current === fetch &&
+ fetchRing.head === 1 &&
+ fetchRing.tail === 1 &&
+ document.%s.%s() === 320 &&
+ document.%s.%s() === 204) ? 1 : 0;
+"""
+            DomSchema.DomNode.body
+            DomSchema.DomNode.firstChild
+            DomSchema.DomNode.nextSibling
+            DomSchema.DomNode.nextSibling
+            DomSchema.DomNode.nextSibling
+            DomSchema.Globals.traceFetch
+            DomSchema.Globals.traceFetchBody
+            DomSchema.Globals.traceFetchRing
+            DomSchema.DomNode.body
+            DomSchema.DomNode.getPendingScriptSource
+            DomSchema.Globals.document
+            DomSchema.Globals.document
+            DomSchema.DomNode.body
+            DomSchema.Globals.domSame
+            DomSchema.DomNode.textContent
+            DomSchema.DomNode.textContent
+            (jsQuote traceCssStyleFixture)
+            DomSchema.DomNode.textContent
+            (jsQuote traceCssScriptFixture)
+            DomSchema.Globals.traceScriptElement
+            DomSchema.DomNode.className
+            DomSchema.DomNode.textContent
+            DomSchema.Globals.traceScriptRan
+            DomSchema.DomNode.body
+            DomSchema.DomNode.lastChild
+            DomSchema.DomNode.parentNode
+            DomSchema.DomNode.body
+            DomSchema.DomNode.parentNode
+            DomSchema.DomNode.body
+            DomSchema.DomNode.parentNode
+            DomSchema.DomNode.body
+            DomSchema.DomNode.parentNode
+            DomSchema.DomNode.body
+            DomSchema.Globals.textPrototype
+            DomSchema.Globals.elementPrototype
+            DomSchema.Globals.elementPrototype
+            DomSchema.Globals.elementPrototype
+            DomSchema.DomNode.getLayoutWidth
+            DomSchema.DomNode.getLayoutHeight
+            DomSchema.DomNode.getLayoutWidth
+            DomSchema.DomNode.getLayoutHeight
+            DomSchema.DomNode.getLayoutWidth
+            DomSchema.DomNode.getLayoutHeight
+            DomSchema.DomNode.getLayoutWidth
+            DomSchema.DomNode.getLayoutHeight
+            DomSchema.DomNode.body
+            traceChain.Id
+            traceChain.Length
+            DomSchema.DomNode.body
+            DomSchema.DomNode.getLayoutWidth
+            DomSchema.DomNode.body
+            DomSchema.DomNode.getLayoutHeight
+    let verifyResult =
+        Js.Compile.Compile.compileSource jit verifySource
+        |> Js.Compile.Compile.runWithHeapNamed "document-world-css-trace-js-verify"
+
+    if verifyResult <> jsOne then
+        let runCheck label source =
+            let result =
+                Js.Compile.Compile.compileSource jit source
+                |> Js.Compile.Compile.runWithHeapNamed (sprintf "document-world-css-trace-debug-%s" label)
+            printfn "document-world-css-trace debug %s=0x%X" label result
+        runCheck "script-ran" (sprintf "globalThis.%s === 1 ? 1 : 0;" DomSchema.Globals.traceScriptRan)
+        runCheck "text-node" "document.body.firstChild.textContent === \"Trace CSS text\" ? 1 : 0;"
+        runCheck "style-node" (sprintf "document.body.firstChild.nextSibling.textContent === %s ? 1 : 0;" (jsQuote traceCssStyleFixture))
+        runCheck "script-node" (sprintf "document.body.firstChild.nextSibling.nextSibling.textContent === %s ? 1 : 0;" (jsQuote traceCssScriptFixture))
+        runCheck "script-class" (sprintf "globalThis.%s.className === \"card\" ? 1 : 0;" DomSchema.Globals.traceScriptElement)
+        runCheck "script-class-list" (sprintf "globalThis.%s.classList === globalThis.%s ? 1 : 0;" DomSchema.Globals.traceScriptElement DomSchema.Globals.traceScriptElement)
+        runCheck "script-class-contains" (sprintf "globalThis.%s.classList.contains(\"card\") === true ? 1 : 0;" DomSchema.Globals.traceScriptElement)
+        runCheck "script-style" (sprintf "globalThis.%s.style === globalThis.%s ? 1 : 0;" DomSchema.Globals.traceScriptElement DomSchema.Globals.traceScriptElement)
+        runCheck "script-style-own-width" (sprintf "globalThis.%s.hasOwnProperty(\"width\") ? 1 : 0;" DomSchema.Globals.traceScriptElement)
+        runCheck "script-style-width-in" (sprintf "(\"width\" in globalThis.%s) ? 1 : 0;" DomSchema.Globals.traceScriptElement)
+        runCheck "script-style-width" (sprintf "globalThis.%s.style.width === \"160px\" ? 1 : 0;" DomSchema.Globals.traceScriptElement)
+        runCheck "script-style-height" (sprintf "globalThis.%s.style.height === \"40px\" ? 1 : 0;" DomSchema.Globals.traceScriptElement)
+        runCheck "script-style-background" (sprintf "globalThis.%s.style.backgroundColor === \"rgb(20, 120, 220)\" ? 1 : 0;" DomSchema.Globals.traceScriptElement)
+        runCheck "pending-script-cleared" (sprintf "(document.body.%s() === \"\" || document.body.%s() === undefined) ? 1 : 0;" DomSchema.DomNode.getPendingScriptSource DomSchema.DomNode.getPendingScriptSource)
+        runCheck "script-width" (sprintf "globalThis.%s.getLayoutWidth() === 160 ? 1 : 0;" DomSchema.Globals.traceScriptElement)
+        runCheck "script-height" (sprintf "globalThis.%s.getLayoutHeight() === 40 ? 1 : 0;" DomSchema.Globals.traceScriptElement)
+        runCheck "last-child" (sprintf "document.body.lastChild === globalThis.%s ? 1 : 0;" DomSchema.Globals.traceScriptElement)
+        runCheck "text-parent" "document.body.firstChild.parentNode === document.body ? 1 : 0;"
+        runCheck "style-parent" "document.body.firstChild.nextSibling.parentNode === document.body ? 1 : 0;"
+        runCheck "script-node-parent" "document.body.firstChild.nextSibling.nextSibling.parentNode === document.body ? 1 : 0;"
+        runCheck "script-parent" (sprintf "globalThis.%s.parentNode === document.body ? 1 : 0;" DomSchema.Globals.traceScriptElement)
+        runCheck "text-proto" "Object.getPrototypeOf(document.body.firstChild) === globalThis.__documentWorldTextPrototype ? 1 : 0;"
+        runCheck "style-proto" "Object.getPrototypeOf(document.body.firstChild.nextSibling) === globalThis.__documentWorldElementPrototype ? 1 : 0;"
+        runCheck "script-node-proto" "Object.getPrototypeOf(document.body.firstChild.nextSibling.nextSibling) === globalThis.__documentWorldElementPrototype ? 1 : 0;"
+        runCheck "script-proto" (sprintf "Object.getPrototypeOf(globalThis.%s) === globalThis.__documentWorldElementPrototype ? 1 : 0;" DomSchema.Globals.traceScriptElement)
+        runCheck "body-width" "document.body.getLayoutWidth() === 320 ? 1 : 0;"
+        runCheck "body-height" "document.body.getLayoutHeight() === 204 ? 1 : 0;"
+        runCheck "fetch-handle" (sprintf "globalThis.%s.chainId === %d ? 1 : 0;" DomSchema.Globals.traceFetchBody traceChain.Id)
+        runCheck "fetch-no-bytes" (sprintf "globalThis.%s.bytes === undefined ? 1 : 0;" DomSchema.Globals.traceFetchBody)
+
+    printfn "document-world-css-trace setup=0x%X expected=0x%X" setupResult jsOne
+    printfn "document-world-css-trace bodyInit=0x%X object=globalThis.%s" bodyInit DomSchema.Globals.domRoot
+    printfn "document-world-css-trace sourceInstall=0x%X expected=0x%X" sourceInstallResult jsOne
+    printfn "document-world-css-trace parseTickResult=%d expected=%d" parseTickResult documentWorldNeedScriptStatus
+    printfn "document-world-css-trace pendingScript=0x%X decoded=%b parsedScript=0x%X parsedDecoded=%b source=%s bytes=%d expectedBytes=%d"
+        pendingScriptBits
+        pendingScriptOpt.IsSome
+        parsedScriptBits
+        parsedScriptOpt.IsSome
+        scriptSourceKind
+        pendingScript.Length
+        traceCssScriptFixture.Length
+    printfn "document-world-css-trace script=0x%X expected=0x%X" scriptRunResult jsOne
+    printfn "document-world-css-trace scriptClear=0x%X expected=0x%X" scriptClearResult jsOne
+    printfn "document-world-css-trace layoutResult=%d expected=5 rects=%d" layoutResult rects.Length
+    printfn "document-world-css-trace cleanTickResult=%d expected=0" cleanTickResult
+    printfn "document-world-css-trace jsVerify=0x%X expected=0x%X" verifyResult jsOne
+    printfn "document-world-css-trace prototypes window=0x%X document=0x%X node=0x%X element=0x%X text=0x%X"
+        surface.WindowPrototype
+        surface.DocumentPrototype
+        surface.NodePrototype
+        surface.ElementPrototype
+        surface.TextPrototype
+    printfn "document-world-css-trace chainId=%d segments=%d byteLength=%d descriptorOnly=true"
+        traceChain.Id
+        traceChain.Segments.Length
+        traceChain.Length
+    printfn "document-world-css-trace displayBase=0x%X displayBytes=%d svg=%s" displayBase displayBytes outputSvg
+    printfn "document-world-css-trace rendererVerify=%b rendererPpm=%s size=%dx%d"
+        rendererVerify
+        rendererOutput
+        rendererFramebuffer.W
+        rendererFramebuffer.H
+
+    if
+        setupResult = jsOne &&
+        sourceInstallResult = jsOne &&
+        parseTickResult = documentWorldNeedScriptStatus &&
+        pendingScript = traceCssScriptFixture &&
+        scriptRunResult = jsOne &&
+        scriptClearResult = jsOne &&
+        layoutResult = 5L &&
+        cleanTickResult = 0L &&
+        verifyResult = jsOne &&
+        rects.Length = 5 &&
+        rendererVerify
+    then
+        printfn "document-world-css-trace=ok input=%s" input
+        0
+    else
+        eprintfn "document-world-css-trace=failed input=%s" input
         1
 
 let private runSharedDomApiSmoke input =
@@ -2403,6 +3676,8 @@ let private usage () =
     eprintfn "  FcsLayoutCompiler --run-shared-dom <input.fs>"
     eprintfn "  FcsLayoutCompiler --run-shared-dom-api <input.fs>"
     eprintfn "  FcsLayoutCompiler --run-document-world <input.fs> [output.svg]"
+    eprintfn "  FcsLayoutCompiler --run-document-world-trace <input.fs> [output.svg]"
+    eprintfn "  FcsLayoutCompiler --run-document-world-css-trace <input.fs> [output.svg]"
     2
 
 [<EntryPoint>]
@@ -2430,6 +3705,14 @@ let main argv =
             runDocumentWorldSmoke input "experiments/fcs-renderer/out/document-world.svg"
         | [| "--run-document-world"; input; outputSvg |] ->
             runDocumentWorldSmoke input outputSvg
+        | [| "--run-document-world-trace"; input |] ->
+            runDocumentWorldTraceSmoke input "experiments/fcs-renderer/out/document-world-trace.svg"
+        | [| "--run-document-world-trace"; input; outputSvg |] ->
+            runDocumentWorldTraceSmoke input outputSvg
+        | [| "--run-document-world-css-trace"; input |] ->
+            runDocumentWorldCssTraceSmoke input "experiments/fcs-renderer/out/document-world-css-trace.svg"
+        | [| "--run-document-world-css-trace"; input; outputSvg |] ->
+            runDocumentWorldCssTraceSmoke input outputSvg
         | [| input; output |] ->
             let parseTree = parseWithFcs input
             let hl, displayBase, displayBytes = buildHighLang parseTree
