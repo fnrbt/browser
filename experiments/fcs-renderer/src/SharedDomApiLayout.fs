@@ -1,0 +1,20 @@
+module SharedDomApiLayout
+
+type NodeKind =
+    | ElementNode of tagName: string
+    | TextNode of text: string
+
+type DomNode = {
+    mutable kind: NodeKind
+    mutable width: int64
+    mutable height: int64
+}
+
+let layout node =
+    match node.kind with
+    | ElementNode _ ->
+        node.width <- 641L
+        node.height <- 360L
+        if node.width = 641L && node.height = 360L then 1L else 0L
+    | TextNode _ ->
+        0L

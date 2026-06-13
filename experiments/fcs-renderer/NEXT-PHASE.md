@@ -1,0 +1,148 @@
+# Next Phase: Document World Skeleton
+
+Goal: move from isolated shared-object smokes to a minimal document world where
+the F# browser kernel owns the document driver, JS scripts run in that world,
+both languages mutate the same DOM objects, and layout emits a display list.
+
+Status: the first skeleton command exists and passes:
+
+```bash
+dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- \
+  --run-document-world \
+  experiments/fcs-renderer/src/DocumentWorldLayout.fs \
+  experiments/fcs-renderer/out/document-world.svg
+```
+
+It proves one JS-created document/body/element graph, compiler-owned DOM
+methods, F# hidden representation fields on the same objects, JS mutation before
+layout, F# layout mutation, and display-list output. The remaining phase work is
+turning this harness-installed object-literal surface into prototype-installed
+browser world state and expanding the FCS lowering enough for natural recursive
+layout and then the real engine files.
+
+## Phase Outcome
+
+The next phase should end with one command that:
+
+1. Hydrates the real JS heap/JIT runtime.
+2. Installs a minimal `Window`/`Document`/`Element` API surface.
+3. Creates one document world root in the shared heap.
+4. Runs a JS script in that world, for example:
+
+   ```js
+   document.body.appendChild(document.createElement("div"));
+   document.body.firstChild.textContent = "hello";
+   ```
+
+5. Runs compiled F# layout over the same DOM objects.
+6. Emits a small display list.
+7. Verifies from JS that DOM identity is unchanged and DOM API methods read the
+   same representation that F# layout used.
+
+This should prove the real boundary: JS and F# share document state; .NET only
+provides host resources and scheduling.
+
+## Work Items
+
+1. Move DOM schema out of ad hoc smoke code. Initial slice done.
+
+   Create a small shared descriptor for `DomNode`, `NodeKind`, children,
+   parent, text, layout box fields, dirty flags, and public DOM API names.
+   The FCS lowerer and DOM API installation code must use the same descriptor.
+   The current descriptor covers the smoke's `DomNode.width`/`height` slots,
+   global object names, and method names; it still needs the full document
+   fields.
+
+2. Replace public-property mirroring with DOM API accessors/methods. Initial
+   slice done.
+
+   The previous smoke mirrored `width`/`height` hidden slots into
+   `layoutWidth`/`layoutHeight` properties. Replace this with JS-visible
+   methods/accessors whose implementation reads hidden slots internally on the
+   same object.
+   The current smoke now installs JS-visible function objects whose
+   runtime/compiler-owned bodies read hidden slots internally; the remaining
+   work is installing that pattern on prototypes/accessors for the minimal DOM
+   API surface.
+
+3. Add a minimal DOM factory/API surface. Initial skeleton done.
+
+   Implement enough of:
+
+   - `document`
+   - `document.body`
+   - `document.createElement`
+   - `appendChild`
+   - `firstChild`
+   - `textContent`
+   - simple layout box accessors for verification
+
+   These methods should allocate or mutate the shared heap DOM objects, not a
+   host-side tree.
+
+   Current skeleton support covers `document`, `document.body`,
+   `document.createElement`, `appendChild`, `firstChild`, `textContent`, and
+   layout box verification methods. It is installed directly by the smoke
+   harness on objects, not yet by real constructors/prototypes in a base heap
+   image.
+
+4. Compile a natural F# layout function over that object graph.
+
+   Use normal F# style:
+
+   ```fsharp
+   let rec layout node =
+       match node.kind with
+       | ElementNode tag ->
+           ...
+       | TextNode text ->
+           ...
+   ```
+
+   Add only the minimum FCS lowering needed for this source: recursion, simple
+   child traversal, and direct field get/set.
+
+5. Emit a display list from F# layout. Initial skeleton done.
+
+   The first version can write to the existing fixed display-list ABI. The next
+   version should route through the real document world's display-list sink.
+
+6. Add JS/F# callable exports only where behavior requires them.
+
+   JS should be able to call exported compiled F# functions through real JS
+   function objects. F# should be able to call JS callbacks through the JS call
+   protocol. Do not use cross calls for hot DOM field access.
+
+7. Add fake host rings after the document skeleton works.
+
+   Use deterministic in-process rings for:
+
+   - input event injection
+   - fetch completion injection
+   - immutable host buffer-chain handles
+
+   This keeps the phase focused on document-world behavior before real network
+   timing enters the measurement.
+
+## Success Criteria
+
+- One JS-created DOM object graph is the only DOM graph.
+- F# layout sees the same objects as records/DUs.
+- JS DOM API methods/accessors read fields written by F# without mirror
+  properties or wrapper objects.
+- JS mutating DOM before layout changes what F# layout reads.
+- F# layout dirtying layout state changes what JS API methods read afterward.
+- The command emits a visible display-list/SVG smoke output.
+- FCS is used only by the offline compiler path. The runtime path loads heap
+  images and machine code.
+
+## Non-Goals For This Phase
+
+- Full HTML parsing.
+- Full CSS cascade/layout.
+- Real network scheduling.
+- Media decode.
+- Complete F# language lowering.
+- Production snapshot format changes.
+
+Those come after the document-world skeleton proves that the boundary is correct.

@@ -1,0 +1,119 @@
+# FCS HighLang Renderer Experiment
+
+This branch keeps FCS out of the browser/runtime path.
+
+- `FcsLayoutCompiler` is an offline compiler. It parses normal F# source with FCS, lowers the currently supported syntax into HighLang, runs HighLang optimization plus the existing CPS/LowIR/codegen pipeline, and writes a machine-code artifact.
+- `LayoutRunner` is a runtime-side loader. It has no FCS package dependency. It maps the temporary display-list page, loads the artifact bytes into the existing JIT allocator, calls the compiled `render` entrypoint, and writes an SVG from the display list.
+
+There is no DOM command ring and no fixed shared-DOM arena in this experiment. The intended path is a single JS heap object graph that compiled F# and JS both operate on directly. Public DOM/Web API behavior stays on normal JS properties/prototypes; F# representation details use hidden slots on the same objects.
+
+See `SHARED-HEAP-DOM.md` for the shared object contract,
+`DOCUMENT-WORLD-DESIGN.md` for the target browser/document architecture, and
+`NEXT-PHASE.md` for the next experiment phase.
+
+`LayoutRunner --dual-rep` is a runtime smoke test for that contract. It boots the
+real JS heap/JIT, creates one ordinary JS object, then runs a compiled HighLang
+fragment that treats the same pointer as the F# representation view:
+
+- JS creates `globalThis.__dualNode` as a normal object and keeps an identity alias.
+- HighLang reads that JS object with `obj_get_by_val`.
+- HighLang writes F#-style representation metadata into hidden slots on that same object.
+- HighLang writes normal JS-visible layout properties with `obj_set_by_val`.
+- JS later reads identity and public properties from the same object.
+
+This is not yet FCS-lowered real layout code, but it exercises the key no-wrapper
+representation shape against the actual JS heap and builtin registry.
+
+Current artifact/display ABI:
+
+- Artifact magic: `FCSRND3\0`
+- Header: `displayBase:int64`, `displayBytes:int64`, `codeLength:int64`
+- Code payload: raw native bytes for the generated `render` program entry
+- Display op size: 64 bytes
+- Rect op slots: `kind, x, y, w, h, r, g, b`
+
+`src/DemoLayout.fs` exercises FCS parsing, HighLang/CPS/codegen, and display-list output. It intentionally does not model DOM data. The real work is compiling the existing engine files and lowering their F# records/DUs/options/lists onto the shared JS heap shape.
+
+`src/SharedDomLowering.fs` is the first normal-F# shared-heap lowering smoke. It
+uses a mutable `DomNode` record with a `NodeKind` DU field:
+
+- record construction allocates one ordinary JS heap object with `obj_create_default`
+- scalar F# fields store JS Smis in hidden slots and untag on field reads
+- a DU-valued record field projects the DU tag/case fields onto that same object
+- `node.width <- ...` lowers to hidden-slot mutation
+- `match node.kind with ...` lowers to hidden tag reads and branch checks
+
+This is still a narrow slice: record type selection is field-name based, DU field
+projection handles direct case construction, and match lowering currently targets
+union-valued record fields. It is enough to prove the compiler can own the
+representation instead of hand-written HighLang doing it.
+
+`src/SharedDomApiLayout.fs` is the next smoke for the intended browser shape:
+
+- JS creates `globalThis.__domRoot` as the DOM/API object and keeps an identity alias.
+- The compiler harness attaches the hidden `DomNode`/`NodeKind` representation
+  view to that same object.
+- Compiled F# runs `layout node` with that object pointer as the `DomNode`.
+- F# reads `node.kind` and writes `node.width`/`node.height` as hidden-slot
+  representation fields.
+- JS verifies object identity and reads the layout result through methods on
+  the same object. Those methods read the hidden representation slots directly;
+  there is no public `layoutWidth`/`layoutHeight` mirror in this smoke.
+
+`FcsLayoutCompiler/DomSchema.fs` owns the experiment's shared slot/name
+descriptor. JS-visible DOM methods are installed as function objects backed by
+runtime/compiler-owned code; JS source does not receive hidden-slot ids or call
+hidden-slot builtins directly.
+
+`src/DocumentWorldLayout.fs` is the current end-to-end document-world skeleton:
+
+- JS installs a minimal `document` object with `document.body` and
+  `document.createElement`.
+- The compiler harness attaches the F# `DomNode`/`NodeKind` view to the same
+  JS heap objects with hidden representation slots.
+- JS mutates the document through ordinary-looking DOM calls:
+  `document.body.appendChild(el)` and `el.textContent = "hello"`.
+- Compiled F# layout reads `body.firstChild`, reads `child.text`, writes layout
+  fields on the same objects, and emits two display-list rects.
+- JS verifies the original object identity and reads the F# layout result
+  through JS-visible methods. JS source never reads hidden slots or slot ids.
+
+The compiler also has a scan mode that reports which FCS syntax cases the real engine uses:
+
+```bash
+dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- \
+  --scan \
+  engine/MutableDom.fs \
+  engine/Style.fs \
+  engine/CssParser.fs \
+  engine/Cascade.fs \
+  engine/IncrementalLayout.fs
+```
+
+Example:
+
+```bash
+dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- \
+  experiments/fcs-renderer/src/DemoLayout.fs \
+  experiments/fcs-renderer/out/smoke-layout.mc
+
+dotnet run --project experiments/fcs-renderer/LayoutRunner/LayoutRunner.fsproj -- \
+  experiments/fcs-renderer/out/smoke-layout.mc \
+  experiments/fcs-renderer/out/smoke-layout.svg
+
+dotnet run --project experiments/fcs-renderer/LayoutRunner/LayoutRunner.fsproj -- \
+  --dual-rep
+
+dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- \
+  --run-shared-dom \
+  experiments/fcs-renderer/src/SharedDomLowering.fs
+
+dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- \
+  --run-shared-dom-api \
+  experiments/fcs-renderer/src/SharedDomApiLayout.fs
+
+dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- \
+  --run-document-world \
+  experiments/fcs-renderer/src/DocumentWorldLayout.fs \
+  experiments/fcs-renderer/out/document-world.svg
+```

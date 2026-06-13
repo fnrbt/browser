@@ -1,0 +1,32 @@
+# Tracker
+
+- [x] Create separate offline FCS compiler project.
+- [x] Create separate runtime artifact loader with no FCS package reference.
+- [x] Add first HighLang simplification pass outside the FCS frontend.
+- [x] Add a normal-F# renderer source file and display-list ABI.
+- [x] Remove the fixed shared-DOM arena prototype; it was the wrong abstraction.
+- [x] Document the shared JS/F# heap object model target.
+- [x] Document the target document-world architecture and process/heap/resource boundary.
+- [x] Write the next phase plan for a minimal document-world skeleton.
+- [x] Add FCS scan mode for the current engine/layout source surface.
+- [x] Add a dual-representation runtime smoke: one JS heap object, public JS properties, hidden F#/DU slots, no wrapper/membrane.
+- [x] Add compiler-owned record/DU lowering smoke from normal F# syntax to hidden slots on real JS heap objects.
+- [x] Add JS-created DOM object smoke: JS creates the object/API surface, F# layout receives that same object as `DomNode`, JS reads layout result back.
+- [ ] Expand FCS lowering beyond the first syntax slice.
+- [ ] Expand F# record construction/field get/set lowering beyond the first exact-field smoke.
+- [ ] Expand F# DU construction/pattern matching beyond projected record fields.
+- [x] Replace public-property mirroring in the DOM API smoke with accessor/method code that reads hidden representation slots directly.
+- [x] Move DOM slot/schema descriptors out of smoke-specific compiler code into a shared experiment descriptor.
+- [x] Keep hidden-slot ids out of JS source; DOM API methods are JS-visible function objects backed by runtime/compiler-owned hidden-slot reads.
+- [x] Expand the shared DOM schema descriptor to cover children, parent, text, dirty flags, and the minimal document fields.
+- [ ] Add minimal `Window`/`Document`/`Element` API surface backed by shared heap objects.
+- [x] Run a JS script that mutates the shared DOM before compiled F# layout.
+- [ ] Compile a natural recursive F# layout over the shared DOM object graph.
+- [x] Emit a display list from the document-world layout smoke.
+- [x] Add document-world skeleton smoke: JS-created `document.body`, compiler-owned `appendChild`, F# layout over same heap objects, JS verification, SVG output.
+- [ ] Add JS-callable F# exports and F#-callable JS callbacks for behavior, not field access.
+- [ ] Add deterministic fake input/fetch rings after the document skeleton works.
+- [ ] Lower F# option/list/array/map usage enough for `MutableDom`, `Cascade`, and `IncrementalLayout`.
+- [ ] Run FCS-lowered real layout code through the real JS heap/builtin-registry path, not the fake-context display-list smoke path.
+- [ ] Hook compiled layout to the real browser document path by sharing DOM objects, not by handles/rings/native arenas.
+- [ ] Use this experiment to measure CPS/codegen bloat before and after stronger optimization passes.

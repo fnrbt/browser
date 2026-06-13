@@ -1,0 +1,1846 @@
+module FcsLayoutCompiler.Program
+
+open System
+open System.Collections
+open System.IO
+open System.Reflection
+open System.Runtime.InteropServices
+open Microsoft.FSharp.Reflection
+open FSharp.Compiler.CodeAnalysis
+open FSharp.Compiler.Text
+open Js.Asm.Backend
+open Js.Asm.BackendInterface
+open Js.IR
+open Js.IR.Types
+
+module HL = Js.IR.HighLang
+
+type FieldShape = {
+    Name: string
+    TypeName: string
+    Slot: int64
+    IsMutable: bool
+}
+
+type UnionCaseShape = {
+    Name: string
+    Tag: int64
+    Fields: FieldShape list
+}
+
+type RecordShape = {
+    Name: string
+    Fields: FieldShape list
+}
+
+type UnionShape = {
+    Name: string
+    TagSlot: int64
+    Cases: UnionCaseShape list
+}
+
+type TypeShapes = {
+    Records: Map<string, RecordShape>
+    Unions: Map<string, UnionShape>
+    UnionCases: Map<string, string>
+}
+
+type ValueShape =
+    | UnknownValue
+    | RecordValue of string
+    | UnionValue of string
+    | IntValue
+    | StringValue
+
+type LowerEnv = {
+    Constants: Map<string, int64>
+    Locals: Set<string>
+    Values: Map<string, ValueShape>
+    Types: TypeShapes
+}
+
+type Binding = {
+    Name: string
+    Params: string list
+    Body: obj
+}
+
+module Artifact =
+    let magic = [| byte 'F'; byte 'C'; byte 'S'; byte 'R'; byte 'N'; byte 'D'; byte '3'; 0uy |]
+
+    let write (path: string) (displayBase: int64) (displayBytes: int64) (code: byte[]) =
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))) |> ignore
+        use fs = File.Create(path)
+        use bw = new BinaryWriter(fs)
+        bw.Write(magic)
+        bw.Write(displayBase)
+        bw.Write(displayBytes)
+        bw.Write(int64 code.Length)
+        bw.Write(code)
+
+type Rect = {
+    X: int64
+    Y: int64
+    W: int64
+    H: int64
+    R: int64
+    G: int64
+    B: int64
+}
+
+let private writeZeroes (ptr: nativeint) (byteCount: int) =
+    let zeroes = Array.zeroCreate<byte> byteCount
+    Marshal.Copy(zeroes, 0, ptr, byteCount)
+
+let private allocFixed (addr: int64) (byteCount: int64) =
+    if byteCount <= 0L || byteCount > int64 Int32.MaxValue then
+        failwithf "Unsupported display buffer size: %d" byteCount
+
+    let requested = nativeint addr
+    let size = unativeint byteCount
+    if Js.Asm.Memory.isWindows then
+        let ptr =
+            Js.Asm.Memory.Windows.VirtualAlloc(
+                requested,
+                size,
+                Js.Asm.Memory.Windows.MEM_COMMIT ||| Js.Asm.Memory.Windows.MEM_RESERVE,
+                Js.Asm.Memory.Windows.PAGE_READWRITE)
+        if ptr = nativeint 0 then
+            failwithf "VirtualAlloc display buffer at 0x%X failed: %d" addr (Marshal.GetLastWin32Error())
+        ptr
+    else
+        let fixedFlag =
+            if Js.Asm.Memory.isLinux then Js.Asm.Memory.Unix.MAP_FIXED_NOREPLACE
+            else Js.Asm.Memory.Unix.MAP_FIXED
+        let ptr =
+            Js.Asm.Memory.Unix.mmap(
+                requested,
+                size,
+                Js.Asm.Memory.Unix.PROT_READ ||| Js.Asm.Memory.Unix.PROT_WRITE,
+                Js.Asm.Memory.Unix.MAP_PRIVATE ||| Js.Asm.Memory.Unix.MAP_ANON_FLAG ||| fixedFlag,
+                -1,
+                0L)
+        if ptr = nativeint -1 || ptr <> requested then
+            failwithf "mmap display buffer at 0x%X failed: %d" addr (Marshal.GetLastWin32Error())
+        ptr
+
+let private readRects (displayPtr: nativeint) opCount =
+    let readQword index slot =
+        Marshal.ReadInt64(displayPtr + nativeint (index * 64 + slot * 8))
+
+    [0 .. opCount - 1]
+    |> List.choose (fun i ->
+        match readQword i 0 with
+        | 1L ->
+            Some {
+                X = readQword i 1
+                Y = readQword i 2
+                W = readQword i 3
+                H = readQword i 4
+                R = readQword i 5
+                G = readQword i 6
+                B = readQword i 7
+            }
+        | _ -> None)
+
+let private writeSvg path (rects: Rect list) =
+    Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))) |> ignore
+    let width =
+        rects
+        |> List.map (fun r -> r.X + r.W)
+        |> List.fold max 1L
+    let height =
+        rects
+        |> List.map (fun r -> r.Y + r.H)
+        |> List.fold max 1L
+
+    use sw = new StreamWriter(path, false)
+    sw.WriteLine(sprintf "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"%d\" height=\"%d\" viewBox=\"0 0 %d %d\">" width height width height)
+    for rect in rects do
+        sw.WriteLine(
+            sprintf
+                "  <rect x=\"%d\" y=\"%d\" width=\"%d\" height=\"%d\" fill=\"rgb(%d,%d,%d)\" />"
+                rect.X rect.Y rect.W rect.H rect.R rect.G rect.B)
+    sw.WriteLine("</svg>")
+
+let private isCompilerNode (value: obj) =
+    let t = value.GetType()
+    let name = t.FullName
+    not (isNull name) && name.StartsWith("FSharp.Compiler.", StringComparison.Ordinal)
+
+let private isPrimitiveLike (value: obj) =
+    isNull value
+    || value :? string
+    || value.GetType().IsPrimitive
+    || value.GetType().IsEnum
+    || value.GetType().FullName = "FSharp.Compiler.Text.Range"
+
+let private fullName (value: obj) =
+    if isNull value then "" else value.GetType().FullName
+
+let private isUnion (value: obj) =
+    not (isNull value) && FSharpType.IsUnion(value.GetType(), true)
+
+let private unionCaseAndFields (value: obj) =
+    let case, fields = FSharpValue.GetUnionFields(value, value.GetType(), true)
+    let props = case.GetFields()
+    case.Name, Array.zip props fields |> Array.map (fun (p, v) -> p.Name, v) |> Array.toList
+
+let private tryField name fields =
+    fields
+    |> List.tryFind (fun (n, _) -> String.Equals(n, name, StringComparison.OrdinalIgnoreCase))
+    |> Option.map snd
+
+let private tryAsOption (value: obj) =
+    if isNull value then
+        None
+    else
+        let t = value.GetType()
+        if t.IsGenericType && t.GetGenericTypeDefinition() = typedefof<option<_>> then
+            let case, fields = unionCaseAndFields value
+            if case = "Some" then Some(fields.[0] |> snd) else Some null
+        else
+            None
+
+let private tryAsList (value: obj) =
+    if isNull value then
+        None
+    else
+        let t = value.GetType()
+        if t.IsGenericType && t.GetGenericTypeDefinition() = typedefof<list<_>> then
+            let items = value :?> IEnumerable |> Seq.cast<obj> |> Seq.toList
+            Some items
+        else
+            None
+
+let private childrenOf (value: obj) =
+    if isPrimitiveLike value then
+        []
+    else
+        match tryAsOption value with
+        | Some null -> []
+        | Some child -> [child]
+        | None ->
+            match tryAsList value with
+            | Some xs -> xs
+            | None when value.GetType().IsArray ->
+                value :?> IEnumerable |> Seq.cast<obj> |> Seq.toList
+            | None when isUnion value ->
+                unionCaseAndFields value |> snd |> List.map snd
+            | None when isCompilerNode value ->
+                value.GetType().GetProperties(BindingFlags.Public ||| BindingFlags.Instance)
+                |> Array.filter (fun p -> p.GetIndexParameters().Length = 0)
+                |> Array.choose (fun p ->
+                    try Some(p.GetValue(value))
+                    with _ -> None)
+                |> Array.toList
+            | None -> []
+
+let rec private tryFindProperty name (value: obj) =
+    if isNull value || isPrimitiveLike value then
+        None
+    else
+        let prop =
+            value.GetType().GetProperty(name, BindingFlags.Public ||| BindingFlags.Instance ||| BindingFlags.IgnoreCase)
+        if not (isNull prop) && prop.GetIndexParameters().Length = 0 then
+            try Some(prop.GetValue(value))
+            with _ -> None
+        else
+            childrenOf value |> List.tryPick (tryFindProperty name)
+
+let private tryIdentText (value: obj) =
+    if isNull value then
+        None
+    else
+        let prop =
+            value.GetType().GetProperty("idText", BindingFlags.Public ||| BindingFlags.Instance ||| BindingFlags.IgnoreCase)
+        if isNull prop || prop.PropertyType <> typeof<string> then
+            None
+        else
+            Some(prop.GetValue(value) :?> string)
+
+let private collectIdentTexts (value: obj) =
+    let rec loop depth value =
+        if depth > 80 || isNull value || isPrimitiveLike value then
+            []
+        else
+            match tryIdentText value with
+            | Some text -> [text]
+            | None ->
+                childrenOf value
+                |> List.collect (loop (depth + 1))
+    loop 0 value
+
+let private caseName value =
+    if isUnion value then
+        unionCaseAndFields value |> fst
+    else
+        value.GetType().Name
+
+let private exprChildFields value =
+    unionCaseAndFields value
+    |> snd
+    |> List.filter (fun (_, v) -> not (isNull v) && v.GetType().FullName.Contains("SynExpr", StringComparison.Ordinal))
+
+let private describeFields fields =
+    fields
+    |> List.map (fun (name, value) ->
+        let typ = if isNull value then "<null>" else value.GetType().FullName
+        sprintf "%s:%s" name typ)
+    |> String.concat "; "
+
+let private isSynBinding (value: obj) =
+    not (isNull value)
+    && value.GetType().FullName.Contains("SynBinding", StringComparison.Ordinal)
+
+let rec private findSynBindingList (value: obj) =
+    if isNull value || isPrimitiveLike value then
+        None
+    else
+        match tryAsList value with
+        | Some xs when xs |> List.exists isSynBinding -> Some xs
+        | Some xs -> xs |> List.tryPick findSynBindingList
+        | None when isUnion value ->
+            unionCaseAndFields value
+            |> snd
+            |> List.tryPick (snd >> findSynBindingList)
+        | None -> childrenOf value |> List.tryPick findSynBindingList
+
+let private firstExprField value =
+    match exprChildFields value with
+    | (_, v) :: _ -> v
+    | [] -> failwithf "Expected expression child in %s" (caseName value)
+
+let private lastExprField value =
+    match exprChildFields value |> List.rev with
+    | (_, v) :: _ -> v
+    | [] -> failwithf "Expected expression child in %s" (caseName value)
+
+let private literalOfConst (value: obj) =
+    let case, fields = unionCaseAndFields value
+    let first = fields |> List.tryHead |> Option.map snd
+    match case, first with
+    | "Int32", Some (:? int as n) -> HL.Lit(HL.LInt(int64 n))
+    | "Int64", Some (:? int64 as n) -> HL.Lit(HL.LInt n)
+    | "UInt32", Some (:? uint32 as n) -> HL.Lit(HL.LInt(int64 n))
+    | "UInt64", Some (:? uint64 as n) -> HL.Lit(HL.LInt(int64 n))
+    | "Byte", Some (:? byte as n) -> HL.Lit(HL.LInt(int64 n))
+    | "SByte", Some (:? sbyte as n) -> HL.Lit(HL.LInt(int64 n))
+    | "Int16", Some (:? int16 as n) -> HL.Lit(HL.LInt(int64 n))
+    | "UInt16", Some (:? uint16 as n) -> HL.Lit(HL.LInt(int64 n))
+    | "Bool", Some (:? bool as b) -> HL.Lit(HL.LBool b)
+    | "String", Some (:? string as s) -> HL.Lit(HL.LString s)
+    | "Unit", _ -> HL.Lit(HL.LInt 0L)
+    | _ -> failwithf "Unsupported F# constant: %s" case
+
+let private sourceIdent name = Js.IR.Ident.src name
+
+let private emptyTypeShapes = {
+    Records = Map.empty
+    Unions = Map.empty
+    UnionCases = Map.empty
+}
+
+let private smi (value: int64) =
+    (value <<< 3) ||| Js.IR.Types.Tag.Smi
+
+let private intLit value =
+    HL.Lit(HL.LInt value)
+
+let private stringLit value =
+    HL.Lit(HL.LString value)
+
+let private call name args =
+    HL.Builtin(name, args)
+
+let private tupleItem index (value: obj) =
+    if isNull value then None
+    else
+        let prop = value.GetType().GetProperty(sprintf "Item%d" index, BindingFlags.Public ||| BindingFlags.Instance)
+        if isNull prop then None else Some(prop.GetValue(value))
+
+let private optionValue value =
+    match tryAsOption value with
+    | Some null -> None
+    | Some v -> Some v
+    | None -> None
+
+let private typeNameOfSynType value =
+    collectIdentTexts value
+    |> List.tryLast
+    |> Option.defaultValue "obj"
+
+let private parseSynField (slotForField: string -> int64) (fallbackName: string) (value: obj) =
+    let _, fields = unionCaseAndFields value
+    let fieldName =
+        tryField "idOpt" fields
+        |> Option.bind optionValue
+        |> Option.bind (collectIdentTexts >> List.tryHead)
+        |> Option.defaultValue fallbackName
+    let typeName =
+        tryField "fieldType" fields
+        |> Option.map typeNameOfSynType
+        |> Option.defaultValue "obj"
+    let isMutable =
+        tryField "isMutable" fields
+        |> Option.bind (function :? bool as b -> Some b | _ -> None)
+        |> Option.defaultValue false
+    {
+        Name = fieldName
+        TypeName = typeName
+        Slot = slotForField fieldName
+        IsMutable = isMutable
+    }
+
+let private collectTypeShapes parseTree =
+    let addTypeDefn (types: TypeShapes) value =
+        let _, fields = unionCaseAndFields value
+        let typeName =
+            tryField "typeInfo" fields
+            |> Option.map collectIdentTexts
+            |> Option.bind List.tryHead
+            |> Option.defaultValue "<anonymous>"
+        let simpleRepr =
+            tryField "typeRepr" fields
+            |> Option.bind (fun repr ->
+                if caseName repr = "Simple" then
+                    unionCaseAndFields repr
+                    |> snd
+                    |> tryField "simpleRepr"
+                else
+                    None)
+        match simpleRepr with
+        | Some repr when caseName repr = "Record" ->
+            let recordFields =
+                unionCaseAndFields repr
+                |> snd
+                |> tryField "recordFields"
+                |> Option.bind tryAsList
+                |> Option.defaultValue []
+                |> List.mapi (fun i field -> parseSynField (DomSchema.recordFieldSlot typeName) (sprintf "field%d" i) field)
+            let record = { Name = typeName; Fields = recordFields }
+            { types with Records = Map.add typeName record types.Records }
+        | Some repr when caseName repr = "Union" ->
+            let cases =
+                unionCaseAndFields repr
+                |> snd
+                |> tryField "unionCases"
+                |> Option.bind tryAsList
+                |> Option.defaultValue []
+                |> List.mapi (fun tag caseValue ->
+                    let _, caseFields = unionCaseAndFields caseValue
+                    let caseIdent =
+                        tryField "ident" caseFields
+                        |> Option.map collectIdentTexts
+                        |> Option.bind List.tryHead
+                        |> Option.defaultValue (sprintf "Case%d" tag)
+                    let fields =
+                        tryField "caseType" caseFields
+                        |> Option.bind (fun caseType ->
+                            if caseName caseType = "Fields" then
+                                unionCaseAndFields caseType
+                                |> snd
+                                |> tryField "cases"
+                                |> Option.bind tryAsList
+                            else
+                                Some [])
+                        |> Option.defaultValue []
+                            |> List.mapi (fun i field ->
+                                parseSynField
+                                    (fun fieldName -> DomSchema.unionFieldSlot typeName caseIdent fieldName)
+                                    (sprintf "field%d" i)
+                                    field)
+                    { Name = caseIdent; Tag = int64 tag; Fields = fields })
+            let union = {
+                Name = typeName
+                TagSlot = DomSchema.unionTagSlot typeName
+                Cases = cases
+            }
+            let unionCases =
+                cases
+                |> List.fold (fun acc case -> Map.add case.Name typeName acc) types.UnionCases
+            { types with
+                Unions = Map.add typeName union types.Unions
+                UnionCases = unionCases }
+        | _ ->
+            types
+
+    let rec walk types value =
+        if isNull value || isPrimitiveLike value then
+            types
+        else
+            let types =
+                if isUnion value && (fullName value).Contains("SynTypeDefn", StringComparison.Ordinal) && caseName value = "SynTypeDefn" then
+                    addTypeDefn types value
+                else
+                    types
+            match tryAsList value with
+            | Some xs -> xs |> List.fold walk types
+            | None when value.GetType().IsArray ->
+                value :?> IEnumerable |> Seq.cast<obj> |> Seq.fold walk types
+            | None when isUnion value ->
+                unionCaseAndFields value |> snd |> List.fold (fun acc (_, child) -> walk acc child) types
+            | None ->
+                childrenOf value |> List.fold walk types
+    walk emptyTypeShapes parseTree
+
+let private isIntType typeName =
+    typeName = "int64" || typeName = "int" || typeName = "int32"
+
+let private shapeOfType (types: TypeShapes) typeName =
+    if isIntType typeName then IntValue
+    elif typeName = "string" then StringValue
+    elif Map.containsKey typeName types.Records then RecordValue typeName
+    elif Map.containsKey typeName types.Unions then UnionValue typeName
+    else UnknownValue
+
+let private tagForHiddenSlot typeName value =
+    if isIntType typeName then
+        HL.Op(IOr W64, [
+            HL.Op(IShl W64, [value; intLit 3L])
+            intLit Js.IR.Types.Tag.Smi
+        ])
+    else
+        value
+
+let private untagFromHiddenSlot typeName value =
+    if isIntType typeName then
+        HL.Op(IShr W64, [value; intLit 3L])
+    else
+        value
+
+type LoweredExpr = {
+    Expr: HL.Expr
+    Shape: ValueShape
+}
+
+let mutable private freshCounter = 0
+
+let private freshIdent prefix =
+    freshCounter <- freshCounter + 1
+    sourceIdent (sprintf "__fcs_%s_%d" prefix freshCounter)
+
+let private unitConst expr =
+    caseName expr = "Const"
+    && (unionCaseAndFields expr |> snd |> List.head |> snd |> caseName) = "Unit"
+
+let private tryLongIdentParts expr =
+    match caseName expr with
+    | "Ident" ->
+        collectIdentTexts expr
+        |> function
+           | [] -> None
+           | names -> Some names
+    | "LongIdent" ->
+        let _, fields = unionCaseAndFields expr
+        tryField "longDotId" fields
+        |> Option.map collectIdentTexts
+    | _ -> None
+
+let private tryFieldAccess (env: LowerEnv) expr =
+    match tryLongIdentParts expr with
+    | Some [baseName; fieldName] ->
+        match Map.tryFind baseName env.Values with
+        | Some(RecordValue recordName) ->
+            env.Types.Records
+            |> Map.tryFind recordName
+            |> Option.bind (fun record ->
+                record.Fields
+                |> List.tryFind (fun field -> field.Name = fieldName)
+                |> Option.map (fun field -> baseName, record, field))
+        | _ -> None
+    | _ -> None
+
+let private parseRecordExprField value =
+    let _, fields = unionCaseAndFields value
+    let fieldName =
+        tryField "fieldName" fields
+        |> Option.bind (tupleItem 1)
+        |> Option.map collectIdentTexts
+        |> Option.bind List.tryLast
+        |> Option.defaultWith (fun () -> failwithf "Record field had no field name; fields=%s" (describeFields fields))
+    let fieldExpr =
+        tryField "expr" fields
+        |> Option.bind optionValue
+        |> Option.defaultWith (fun () -> failwithf "Record field '%s' had no expression" fieldName)
+    fieldName, fieldExpr
+
+let private fieldByName name (record: RecordShape) =
+    record.Fields
+    |> List.tryFind (fun field -> field.Name = name)
+    |> Option.defaultWith (fun () -> failwithf "Unknown field '%s' on record '%s'" name record.Name)
+
+let private findRecordForFields (types: TypeShapes) fieldNames =
+    let wanted = Set.ofList fieldNames
+    types.Records
+    |> Map.toSeq
+    |> Seq.tryPick (fun (_, record) ->
+        let actual = record.Fields |> List.map _.Name |> Set.ofList
+        if actual = wanted then Some record else None)
+
+let private emitIgnored value body =
+    HL.Let([freshIdent "ignore"], value, body)
+
+let rec private lowerExpr (env: LowerEnv) (expr: obj) : HL.Expr =
+    (lowerExprWithShape env expr).Expr
+
+and private lowerExprWithShape (env: LowerEnv) (expr: obj) : LoweredExpr =
+    let lower = lowerExpr env
+    let cname = caseName expr
+    match cname with
+    | "Const" ->
+        let _, fields = unionCaseAndFields expr
+        let lit = literalOfConst (fields.[0] |> snd)
+        let shape =
+            match lit with
+            | HL.Lit(HL.LInt _) -> IntValue
+            | HL.Lit(HL.LString _) -> StringValue
+            | _ -> UnknownValue
+        { Expr = lit; Shape = shape }
+    | "Ident" ->
+        match collectIdentTexts expr with
+        | name :: _ when not (Set.contains name env.Locals) && Map.containsKey name env.Constants ->
+            { Expr = HL.Lit(HL.LInt env.Constants.[name]); Shape = IntValue }
+        | name :: _ ->
+            { Expr = HL.Var(sourceIdent name); Shape = Map.tryFind name env.Values |> Option.defaultValue UnknownValue }
+        | [] -> failwith "Identifier expression had no identifier text"
+    | "LongIdent" ->
+        match tryFieldAccess env expr with
+        | Some(baseName, _record, field) when Map.containsKey field.TypeName env.Types.Unions ->
+            failwithf "Union-valued field '%s.%s' can only be lowered as a projected match/set in this spike" baseName field.Name
+        | Some(baseName, _record, field) ->
+            let raw = call "hidden_slot_get" [HL.Var(sourceIdent baseName); intLit field.Slot]
+            {
+                Expr = untagFromHiddenSlot field.TypeName raw
+                Shape = shapeOfType env.Types field.TypeName
+            }
+        | None ->
+            let name = collectIdentTexts expr |> List.tryLast |> Option.defaultWith (fun () -> failwith "LongIdent had no identifiers")
+            if not (Set.contains name env.Locals) && Map.containsKey name env.Constants then
+                { Expr = HL.Lit(HL.LInt env.Constants.[name]); Shape = IntValue }
+            else
+                { Expr = HL.Var(sourceIdent name); Shape = Map.tryFind name env.Values |> Option.defaultValue UnknownValue }
+    | "Paren"
+    | "Typed" ->
+        lowerExprWithShape env (firstExprField expr)
+    | "LetOrUse" ->
+        { Expr = lowerLetOrUse env expr; Shape = UnknownValue }
+    | "Sequential" ->
+        let _, fields = unionCaseAndFields expr
+        let exprs = exprChildFields expr |> List.map snd
+        let a =
+            tryField "expr1" fields
+            |> Option.defaultWith (fun () -> exprs |> List.tryItem 0 |> Option.defaultWith (fun () -> failwith "Sequential had no expr1"))
+        let b =
+            tryField "expr2" fields
+            |> Option.defaultWith (fun () -> exprs |> List.tryItem 1 |> Option.defaultWith (fun () -> failwith "Sequential had no expr2"))
+        let b' = lowerExprWithShape env b
+        { Expr = HL.Seq(lower a, b'.Expr); Shape = b'.Shape }
+    | "IfThenElse" ->
+        let _, fields = unionCaseAndFields expr
+        let cond = tryField "ifExpr" fields |> Option.defaultValue (exprChildFields expr |> List.item 0 |> snd)
+        let thn = tryField "thenExpr" fields |> Option.defaultValue (exprChildFields expr |> List.item 1 |> snd)
+        let els =
+            match tryField "elseExpr" fields |> Option.bind tryAsOption with
+            | Some null -> HL.Lit(HL.LInt 0L)
+            | Some e -> lower e
+            | None ->
+                match exprChildFields expr |> List.tryItem 2 with
+                | Some(_, e) -> lower e
+                | None -> HL.Lit(HL.LInt 0L)
+        { Expr = HL.If(lower cond, lower thn, els); Shape = UnknownValue }
+    | "App" ->
+        lowerApplication env expr
+    | "Record" ->
+        lowerRecordConstruction env expr
+    | "LongIdentSet" ->
+        { Expr = lowerLongIdentSet env expr; Shape = UnknownValue }
+    | "Match" ->
+        { Expr = lowerMatch env expr; Shape = UnknownValue }
+    | _ ->
+        failwithf "Unsupported F# expression case '%s'. This is a frontend gap, not a source-language restriction." cname
+
+and private lowerLetOrUse env expr =
+    let _, fields = unionCaseAndFields expr
+    let bindings =
+        tryField "bindings" fields
+        |> Option.bind tryAsList
+        |> Option.orElseWith (fun () -> tryFindProperty "bindings" expr |> Option.bind tryAsList)
+        |> Option.orElseWith (fun () -> fields |> List.tryPick (snd >> findSynBindingList))
+        |> Option.defaultWith (fun () -> failwith "LetOrUse had no binding list")
+    let body =
+        tryField "body" fields
+        |> Option.orElseWith (fun () -> tryFindProperty "body" expr)
+        |> Option.defaultWith (fun () ->
+            match exprChildFields expr |> List.rev with
+            | (_, v) :: _ -> v
+            | [] -> failwithf "LetOrUse had no body expression; fields=%s" (describeFields fields))
+    let rec lowerBindings env bindings =
+        match bindings with
+        | [] -> lowerExpr env body
+        | binding :: rest ->
+            let b = parseBinding binding
+            match b.Params with
+            | [] ->
+                let value = lowerExprWithShape env b.Body
+                let env' = {
+                    env with
+                        Locals = Set.add b.Name env.Locals
+                        Values = Map.add b.Name value.Shape env.Values
+                }
+                HL.Let([sourceIdent b.Name], value.Expr, lowerBindings env' rest)
+            | _ ->
+                failwithf "Local function '%s' is not lowered yet; keep helpers top-level for this spike" b.Name
+    lowerBindings env bindings
+
+and private flattenApplication expr =
+    match caseName expr with
+    | "Paren"
+    | "Typed" -> flattenApplication (firstExprField expr)
+    | "App" ->
+        let _, fields = unionCaseAndFields expr
+        let exprs = exprChildFields expr |> List.map snd
+        let funcExpr =
+            tryField "funcExpr" fields
+            |> Option.defaultWith (fun () ->
+                if exprs.Length >= 2 then exprs.[exprs.Length - 2] else failwith "App had no funcExpr")
+        let argExpr =
+            tryField "argExpr" fields
+            |> Option.defaultWith (fun () ->
+                if exprs.Length >= 1 then exprs.[exprs.Length - 1] else failwith "App had no argExpr")
+        let f, args = flattenApplication funcExpr
+        f, args @ [argExpr]
+    | _ -> expr, []
+
+and private expressionName expr =
+    let rec go expr =
+        match caseName expr with
+        | "Paren"
+        | "Typed" -> go (firstExprField expr)
+        | _ ->
+            collectIdentTexts expr
+            |> function
+               | [] -> None
+               | names -> Some(String.concat "." names)
+    go expr
+
+and private tryUnionConstruction (env: LowerEnv) expr =
+    let funcExpr, argExprs = flattenApplication expr
+    let funcName = expressionName funcExpr |> Option.defaultValue "<unknown>"
+    let lastName =
+        let pieces = funcName.Split('.', StringSplitOptions.RemoveEmptyEntries)
+        if pieces.Length = 0 then funcName else pieces.[pieces.Length - 1]
+    env.Types.UnionCases
+    |> Map.tryFind lastName
+    |> Option.bind (fun unionName ->
+        env.Types.Unions
+        |> Map.tryFind unionName
+        |> Option.bind (fun unionShape ->
+            unionShape.Cases
+            |> List.tryFind (fun case -> case.Name = lastName)
+            |> Option.map (fun caseShape -> unionShape, caseShape, argExprs)))
+
+and private lowerApplication env expr =
+    let funcExpr, argExprs = flattenApplication expr
+    let loweredArgs =
+        argExprs
+        |> List.filter (unitConst >> not)
+        |> List.map (lowerExprWithShape env)
+    let args = loweredArgs |> List.map _.Expr
+    let funcName = expressionName funcExpr |> Option.defaultValue "<unknown>"
+    let lastName =
+        let pieces = funcName.Split('.', StringSplitOptions.RemoveEmptyEntries)
+        if pieces.Length = 0 then funcName else pieces.[pieces.Length - 1]
+
+    let binary op =
+        match args with
+        | [a; b] -> HL.Op(op, [a; b])
+        | _ -> failwithf "Operator %s expected two arguments, got %d" funcName args.Length
+
+    match funcName, lastName with
+    | _, caseName when Map.containsKey caseName env.Types.UnionCases ->
+        lowerStandaloneUnionConstruction env caseName argExprs
+    | name, _ when name.EndsWith("Native.load64", StringComparison.Ordinal) || name = "load64" ->
+        failwith "Native.load64 is intentionally unsupported: DOM/layout data must live in the shared JS/F# heap representation"
+    | name, _ when name.EndsWith("Native.store64", StringComparison.Ordinal) || name = "store64" ->
+        match args with
+        | [addr; value] -> { Expr = HL.Store(W64, addr, value); Shape = IntValue }
+        | _ -> failwithf "Native.store64 expected two arguments, got %d" args.Length
+    | name, _ when name.EndsWith("Native.store32", StringComparison.Ordinal) || name = "store32" ->
+        match args with
+        | [addr; value] -> { Expr = HL.Store(W32, addr, value); Shape = IntValue }
+        | _ -> failwithf "Native.store32 expected two arguments, got %d" args.Length
+    | _, "op_Addition" -> { Expr = binary (IAdd W64); Shape = IntValue }
+    | _, "op_Subtraction" -> { Expr = binary (ISub W64); Shape = IntValue }
+    | _, "op_Multiply" -> { Expr = binary (IMul W64); Shape = IntValue }
+    | _, "op_Division" -> { Expr = binary (IDiv W64); Shape = IntValue }
+    | _, "op_Modulus" -> { Expr = binary (IRem W64); Shape = IntValue }
+    | _, "op_Equality" -> { Expr = binary (ICmp(W64, Eq)); Shape = IntValue }
+    | _, "op_Inequality" -> { Expr = binary (ICmp(W64, Ne)); Shape = IntValue }
+    | _, "op_LessThan" -> { Expr = binary (ICmp(W64, Lt)); Shape = IntValue }
+    | _, "op_LessThanOrEqual" -> { Expr = binary (ICmp(W64, Le)); Shape = IntValue }
+    | _, "op_GreaterThan" -> { Expr = binary (ICmp(W64, Gt)); Shape = IntValue }
+    | _, "op_GreaterThanOrEqual" -> { Expr = binary (ICmp(W64, Ge)); Shape = IntValue }
+    | _, "op_BooleanAnd" -> { Expr = binary (IAnd W64); Shape = IntValue }
+    | _, "op_BooleanOr" -> { Expr = binary (IOr W64); Shape = IntValue }
+    | _ ->
+        { Expr = HL.Call(HL.Var(sourceIdent lastName), args); Shape = UnknownValue }
+
+and private lowerStandaloneUnionConstruction env caseName argExprs =
+    let unionName =
+        env.Types.UnionCases
+        |> Map.find caseName
+    let unionShape = env.Types.Unions |> Map.find unionName
+    let caseShape: UnionCaseShape =
+        unionShape.Cases
+        |> List.find (fun case -> case.Name = caseName)
+    let objId = freshIdent "union"
+    let argValues = argExprs |> List.filter (unitConst >> not) |> List.map (lowerExprWithShape env)
+    if argValues.Length <> caseShape.Fields.Length then
+        failwithf "Union case '%s' expected %d fields, got %d" caseName caseShape.Fields.Length argValues.Length
+    let sets =
+        [ yield (call "hidden_slot_set" [HL.Var objId; intLit unionShape.TagSlot; intLit (smi caseShape.Tag)])
+          for field, value in List.zip caseShape.Fields argValues do
+              yield (call "hidden_slot_set" [HL.Var objId; intLit field.Slot; tagForHiddenSlot field.TypeName value.Expr]) ]
+    let body =
+        List.foldBack emitIgnored sets (HL.Var objId)
+    {
+        Expr = HL.Let([objId], call "obj_create_default" [intLit 0L], body)
+        Shape = UnionValue unionName
+    }
+
+and private lowerRecordConstruction env expr =
+    let _, fields = unionCaseAndFields expr
+    let recordFields =
+        tryField "recordFields" fields
+        |> Option.bind tryAsList
+        |> Option.defaultWith (fun () -> failwith "Record expression had no recordFields")
+        |> List.map parseRecordExprField
+    let record =
+        recordFields
+        |> List.map fst
+        |> findRecordForFields env.Types
+        |> Option.defaultWith (fun () ->
+            failwithf "No record type matches fields {%s}" (recordFields |> List.map fst |> String.concat ", "))
+    let objId = freshIdent "record"
+    let lowerFieldSet (fieldName, fieldExpr) =
+        let field = fieldByName fieldName record
+        match Map.tryFind field.TypeName env.Types.Unions, tryUnionConstruction env fieldExpr with
+        | Some unionShape, Some(_, caseShape, argExprs) ->
+            let argValues = argExprs |> List.filter (unitConst >> not) |> List.map (lowerExprWithShape env)
+            if argValues.Length <> caseShape.Fields.Length then
+                failwithf "Union case '%s' expected %d fields, got %d" caseShape.Name caseShape.Fields.Length argValues.Length
+            [ yield (call "hidden_slot_set" [
+                    HL.Var objId
+                    intLit (DomSchema.unionProjectionTagSlot record.Name field.Name)
+                    intLit (smi caseShape.Tag)
+                ])
+              for i, (caseField, value) in List.zip caseShape.Fields argValues |> List.indexed do
+                  yield (call "hidden_slot_set" [
+                      HL.Var objId
+                      intLit (DomSchema.unionProjectionFieldSlot record.Name field.Name caseShape.Name i)
+                      tagForHiddenSlot caseField.TypeName value.Expr
+                  ]) ]
+        | Some _, _ ->
+            failwithf "Record field '%s.%s' is union-valued; this spike only lowers direct union case construction for that field" record.Name field.Name
+        | None, _ ->
+            let value = lowerExprWithShape env fieldExpr
+            let tagged = tagForHiddenSlot field.TypeName value.Expr
+            [ yield call "hidden_slot_set" [HL.Var objId; intLit field.Slot; tagged] ]
+    let sets = recordFields |> List.collect lowerFieldSet
+    let body = List.foldBack emitIgnored sets (HL.Var objId)
+    {
+        Expr = HL.Let([objId], call "obj_create_default" [intLit 0L], body)
+        Shape = RecordValue record.Name
+    }
+
+and private lowerLongIdentSet env expr =
+    let _, fields = unionCaseAndFields expr
+    let names =
+        tryField "longDotId" fields
+        |> Option.map collectIdentTexts
+        |> Option.defaultWith (fun () -> failwith "LongIdentSet had no longDotId")
+    let rhs =
+        tryField "expr" fields
+        |> Option.defaultWith (fun () -> failwith "LongIdentSet had no rhs expression")
+    match names with
+    | [baseName; fieldName] ->
+        match Map.tryFind baseName env.Values with
+        | Some(RecordValue recordName) ->
+            let record = env.Types.Records |> Map.find recordName
+            let field = fieldByName fieldName record
+            match Map.tryFind field.TypeName env.Types.Unions, tryUnionConstruction env rhs with
+            | Some _unionShape, Some(_, caseShape, argExprs) ->
+                let argValues = argExprs |> List.filter (unitConst >> not) |> List.map (lowerExprWithShape env)
+                let sets =
+                    [ yield (call "hidden_slot_set" [
+                            HL.Var(sourceIdent baseName)
+                            intLit (DomSchema.unionProjectionTagSlot record.Name field.Name)
+                            intLit (smi caseShape.Tag)
+                        ])
+                      for i, (caseField, value) in List.zip caseShape.Fields argValues |> List.indexed do
+                          yield (call "hidden_slot_set" [
+                              HL.Var(sourceIdent baseName)
+                              intLit (DomSchema.unionProjectionFieldSlot record.Name field.Name caseShape.Name i)
+                              tagForHiddenSlot caseField.TypeName value.Expr
+                          ]) ]
+                List.foldBack emitIgnored sets (intLit 0L)
+            | Some _, _ ->
+                failwithf "Assignment to union-valued field '%s.%s' needs a direct union case in this spike" record.Name field.Name
+            | None, _ ->
+                let value = lowerExprWithShape env rhs
+                let taggedId = freshIdent "field_value"
+                let stores =
+                    [ yield call "hidden_slot_set" [
+                            HL.Var(sourceIdent baseName)
+                            intLit field.Slot
+                            HL.Var taggedId
+                        ] ]
+                HL.Let(
+                    [taggedId],
+                    tagForHiddenSlot field.TypeName value.Expr,
+                    List.foldBack emitIgnored stores (intLit 0L))
+        | _ -> failwithf "LongIdentSet target '%s' is not a known record local" baseName
+    | _ ->
+        failwithf "Unsupported LongIdentSet target '%s'" (String.concat "." names)
+
+and private lowerMatch env expr =
+    let _, fields = unionCaseAndFields expr
+    let matchExpr =
+        tryField "expr" fields
+        |> Option.defaultWith (fun () -> failwith "Match had no expr")
+    let clauses =
+        tryField "clauses" fields
+        |> Option.bind tryAsList
+        |> Option.defaultWith (fun () -> failwith "Match had no clauses")
+    match tryFieldAccess env matchExpr with
+    | Some(baseName, record, field) ->
+        let unionShape =
+            env.Types.Unions
+            |> Map.tryFind field.TypeName
+            |> Option.defaultWith (fun () -> failwithf "Matched field '%s.%s' is not union-valued" record.Name field.Name)
+        let tagId = freshIdent "du_tag"
+        let parseClause clause =
+            let _, clauseFields = unionCaseAndFields clause
+            let pat = tryField "pat" clauseFields |> Option.defaultWith (fun () -> failwith "Match clause had no pat")
+            let result = tryField "resultExpr" clauseFields |> Option.defaultWith (fun () -> failwith "Match clause had no resultExpr")
+            let names = collectIdentTexts pat
+            match names with
+            | caseName :: binders ->
+                let caseShape =
+                    unionShape.Cases
+                    |> List.tryFind (fun case -> case.Name = caseName)
+                    |> Option.defaultWith (fun () -> failwithf "Unknown union case '%s' in match on '%s.%s'" caseName record.Name field.Name)
+                Some(caseShape, binders, result)
+            | [] when caseName pat = "Wild" ->
+                None
+            | [] ->
+                failwithf "Unsupported match pattern '%s'" (caseName pat)
+        let bindCaseFields (caseShape: UnionCaseShape) binders resultExpr =
+            let binders =
+                binders
+                |> List.filter (fun name -> name <> "_")
+            let binderFields =
+                binders
+                |> List.mapi (fun i name ->
+                    match caseShape.Fields |> List.tryItem i with
+                    | Some field -> name, i, field
+                    | None -> failwithf "Pattern for case '%s' binds too many fields" caseShape.Name)
+            let envWithBinders =
+                (env, binderFields)
+                ||> List.fold (fun acc (name, _, field) ->
+                    {
+                        acc with
+                            Locals = Set.add name acc.Locals
+                            Values = Map.add name (shapeOfType env.Types field.TypeName) acc.Values
+                    })
+            let result = lowerExpr envWithBinders resultExpr
+            let fieldLoads =
+                binderFields
+                |> List.map (fun (name, i, caseField) ->
+                    name,
+                    untagFromHiddenSlot
+                        caseField.TypeName
+                        (call "hidden_slot_get" [
+                            HL.Var(sourceIdent baseName)
+                            intLit (DomSchema.unionProjectionFieldSlot record.Name field.Name caseShape.Name i)
+                        ]))
+            List.foldBack (fun (name, value) body -> HL.Let([sourceIdent name], value, body)) fieldLoads result
+        let rec build clauses =
+            match clauses with
+            | [] -> intLit 0L
+            | clause :: rest ->
+                match parseClause clause with
+                | None -> lowerExpr env (tryField "resultExpr" (unionCaseAndFields clause |> snd) |> Option.defaultWith (fun () -> failwith "Wildcard clause had no resultExpr"))
+                | Some(caseShape, binders, resultExpr) ->
+                    HL.If(
+                        HL.Op(ICmp(W64, Eq), [HL.Var tagId; intLit (smi caseShape.Tag)]),
+                        bindCaseFields caseShape binders resultExpr,
+                        build rest)
+        HL.Let(
+            [tagId],
+            call "hidden_slot_get" [
+                HL.Var(sourceIdent baseName)
+                intLit (DomSchema.unionProjectionTagSlot record.Name field.Name)
+            ],
+            build clauses)
+    | None ->
+        failwith "This spike only lowers match expressions over union-valued record fields"
+
+and private parseBinding (value: obj) : Binding =
+    let _, fields = unionCaseAndFields value
+    let headPat =
+        tryField "headPat" fields
+        |> Option.defaultWith (fun () ->
+            fields
+            |> List.tryPick (fun (_, v) ->
+                if not (isNull v) && v.GetType().FullName.Contains("SynPat", StringComparison.Ordinal) then Some v else None)
+            |> Option.defaultWith (fun () -> failwith "SynBinding had no head pattern"))
+    let expr = tryField "expr" fields |> Option.defaultValue (lastExprField value)
+    let names = collectIdentTexts headPat
+    match names with
+    | [] -> failwith "Binding had no identifier name"
+    | name :: args -> { Name = name; Params = args; Body = expr }
+
+let private isConstantExpr (expr: HL.Expr) =
+    match expr with
+    | HL.Lit(HL.LInt n) -> Some n
+    | _ -> None
+
+let private collectModuleBindings parseTree =
+    let rec walk value =
+        if isNull value || isPrimitiveLike value then
+            []
+        else
+            match tryAsList value with
+            | Some xs -> xs |> List.collect walk
+            | None when isUnion value ->
+                let fullName = value.GetType().FullName
+                let cname, fields = unionCaseAndFields value
+                if fullName.Contains("SynModuleDecl", StringComparison.Ordinal) then
+                    match cname with
+                    | "Let" ->
+                        fields
+                        |> List.choose (snd >> tryAsList)
+                        |> List.tryFind (fun xs -> xs |> List.exists (fun x -> not (isNull x) && x.GetType().FullName.Contains("SynBinding", StringComparison.Ordinal)))
+                        |> Option.defaultValue []
+                    | "NestedModule" ->
+                        let names = collectIdentTexts value
+                        if names |> List.exists ((=) "Native") then []
+                        else fields |> List.collect (snd >> walk)
+                    | _ -> fields |> List.collect (snd >> walk)
+                else
+                    fields |> List.collect (snd >> walk)
+            | None -> childrenOf value |> List.collect walk
+    walk parseTree
+
+let private parseWithFcs path =
+    let fullPath = Path.GetFullPath path
+    let source = File.ReadAllText fullPath
+    let checker = FSharpChecker.Create(projectCacheSize = 16)
+    let text = SourceText.ofString source
+    let opts, _ = checker.GetProjectOptionsFromScript(fullPath, text) |> Async.RunSynchronously
+    let parseOpts, _ = checker.GetParsingOptionsFromProjectOptions opts
+    let parseResults = checker.ParseFile(fullPath, text, parseOpts) |> Async.RunSynchronously
+    if parseResults.Diagnostics.Length > 0 then
+        for d in parseResults.Diagnostics do
+            eprintfn "%s(%d,%d): %s FS%04d: %s" fullPath d.StartLine d.StartColumn (string d.Severity) d.ErrorNumber d.Message
+        if parseResults.Diagnostics |> Array.exists (fun d -> string d.Severity = "Error") then
+            failwith "FCS parse failed"
+    parseResults.ParseTree :> obj
+
+module Scan =
+    let private supportedExprCases =
+        set [
+            "App"
+            "Const"
+            "Ident"
+            "IfThenElse"
+            "LetOrUse"
+            "LongIdent"
+            "LongIdentSet"
+            "Match"
+            "Paren"
+            "Record"
+            "Sequential"
+            "SynExprRecordField"
+            "Typed"
+        ]
+
+    type FileReport = {
+        Path: string
+        ExprCases: Map<string, int>
+        UnsupportedExprCases: Map<string, int>
+        PatternCases: Map<string, int>
+        TypeDeclCases: Map<string, int>
+    }
+
+    let private inc key (map: Map<string, int>) =
+        map |> Map.change key (function Some n -> Some(n + 1) | None -> Some 1)
+
+    let private fullName (value: obj) =
+        if isNull value then "" else value.GetType().FullName
+
+    let private collect parseTree =
+        let mutable exprCases = Map.empty
+        let mutable patternCases = Map.empty
+        let mutable typeDeclCases = Map.empty
+
+        let rec walk value =
+            if isNull value || isPrimitiveLike value then
+                ()
+            else
+                let name = fullName value
+                if isUnion value then
+                    let cname, fields = unionCaseAndFields value
+                    if name.StartsWith("FSharp.Compiler.Syntax.SynExpr", StringComparison.Ordinal) then
+                        exprCases <- inc cname exprCases
+                    elif name.StartsWith("FSharp.Compiler.Syntax.SynPat", StringComparison.Ordinal) then
+                        patternCases <- inc cname patternCases
+                    elif name.StartsWith("FSharp.Compiler.Syntax.SynTypeDefn", StringComparison.Ordinal) then
+                        typeDeclCases <- inc cname typeDeclCases
+                    fields |> List.iter (snd >> walk)
+                else
+                    match tryAsList value with
+                    | Some xs -> xs |> List.iter walk
+                    | None when value.GetType().IsArray ->
+                        value :?> IEnumerable |> Seq.cast<obj> |> Seq.iter walk
+                    | None -> childrenOf value |> List.iter walk
+
+        walk parseTree
+        exprCases, patternCases, typeDeclCases
+
+    let reportFile path =
+        let parseTree = parseWithFcs path
+        let exprCases, patternCases, typeDeclCases = collect parseTree
+        let unsupported =
+            exprCases
+            |> Map.filter (fun case _ -> not (Set.contains case supportedExprCases))
+        {
+            Path = Path.GetFullPath path
+            ExprCases = exprCases
+            UnsupportedExprCases = unsupported
+            PatternCases = patternCases
+            TypeDeclCases = typeDeclCases
+        }
+
+    let private printTop (title: string) (items: Map<string, int>) =
+        printfn ""
+        printfn "## %s" title
+        if Map.isEmpty items then
+            printfn ""
+            printfn "- none"
+        else
+            items
+            |> Map.toList
+            |> List.sortByDescending snd
+            |> List.truncate 32
+            |> List.iter (fun (name, count) -> printfn "- `%s`: %d" name count)
+
+    let print reports =
+        printfn "# FCS Layout Source Scan"
+        printfn ""
+        printfn "This is a frontend gap scan only. It parses the current engine F# with FCS and compares expression cases against the tiny syntax slice the prototype lowerer can compile today."
+        for report in reports do
+            printfn ""
+            printfn "# File: `%s`" report.Path
+            printTop "Unsupported Expression Cases" report.UnsupportedExprCases
+            printTop "All Expression Cases" report.ExprCases
+            printTop "Pattern Cases" report.PatternCases
+            printTop "Type Declaration Cases" report.TypeDeclCases
+
+module Dump =
+    let private fullName (value: obj) =
+        if isNull value then "" else value.GetType().FullName
+
+    let private interestingNode (value: obj) =
+        let name = fullName value
+        if isUnion value then
+            let cname = caseName value
+            (name.Contains("SynExpr", StringComparison.Ordinal)
+             && Set.contains cname (set ["Record"; "SynExprRecordField"; "LongIdentSet"; "Match"; "DotGet"; "App"; "LongIdent"]))
+            || name.Contains("SynTypeDefn", StringComparison.Ordinal)
+            || name.Contains("SynTypeDefnRepr", StringComparison.Ordinal)
+            || name.Contains("SynField", StringComparison.Ordinal)
+            || name.Contains("SynUnionCase", StringComparison.Ordinal)
+            || name.Contains("SynMatchClause", StringComparison.Ordinal)
+        else
+            false
+
+    let print path =
+        let parseTree = parseWithFcs path
+        let rec walk depth value =
+            if depth > 40 || isNull value || isPrimitiveLike value then
+                ()
+            else
+                if interestingNode value then
+                    let names = collectIdentTexts value |> String.concat "."
+                    printfn "%s%s %s names=[%s] fields={%s}"
+                        (String.replicate depth "  ")
+                        (fullName value)
+                        (caseName value)
+                        names
+                        (if isUnion value then unionCaseAndFields value |> snd |> describeFields else "")
+                match tryAsList value with
+                | Some xs -> xs |> List.iter (walk (depth + 1))
+                | None when value.GetType().IsArray ->
+                    value :?> IEnumerable |> Seq.cast<obj> |> Seq.iter (walk (depth + 1))
+                | None when isUnion value ->
+                    unionCaseAndFields value |> snd |> List.iter (snd >> walk (depth + 1))
+                | None -> childrenOf value |> List.iter (walk (depth + 1))
+        walk 0 parseTree
+
+let private buildHighLang parseTree =
+    let rawBindings = collectModuleBindings parseTree |> List.map parseBinding
+    let typeShapes = collectTypeShapes parseTree
+    let mutable constants = Map.empty
+    let functions = ResizeArray<_>()
+
+    for binding in rawBindings do
+        let env = {
+            Constants = constants
+            Locals = Set.ofList binding.Params
+            Values = binding.Params |> List.map (fun p -> p, UnknownValue) |> Map.ofList
+            Types = typeShapes
+        }
+        let body = lowerExpr env binding.Body |> HighLangOptimize.optimizeExpr
+        match binding.Params, isConstantExpr body with
+        | [], Some n ->
+            constants <- Map.add binding.Name n constants
+        | _ ->
+            let paramIds = binding.Params |> List.map sourceIdent
+            functions.Add(sourceIdent binding.Name, paramIds, None, body)
+
+    let displayBase =
+        constants
+        |> Map.tryFind "displayBase"
+        |> Option.defaultValue 0x560000000000L
+    let displayBytes =
+        constants
+        |> Map.tryFind "displayBytes"
+        |> Option.defaultValue 65536L
+    if not (functions |> Seq.exists (fun (name, _, _, _) -> Js.IR.Ident.name name = "render")) then
+        failwith "No top-level render function was lowered"
+
+    let main =
+        HL.LetRec(
+            functions |> Seq.toList,
+            HL.Return [HL.Call(HL.Var(sourceIdent "render"), [])])
+    let module' : HL.Module = { Main = main }
+    HighLangOptimize.optimizeModule module', displayBase, displayBytes
+
+let private domRecordAndFields (types: TypeShapes) =
+    let record =
+        types.Records
+        |> Map.tryFind "DomNode"
+        |> Option.defaultWith (fun () -> failwith "Shared DOM API smoke requires a DomNode record type")
+    let field name =
+        record.Fields
+        |> List.tryFind (fun field -> field.Name = name)
+        |> Option.defaultWith (fun () -> failwithf "DomNode is missing field '%s'" name)
+    record, field "kind", field "width", field "height"
+
+let private domElementCase (types: TypeShapes) =
+    let unionShape =
+        types.Unions
+        |> Map.tryFind "NodeKind"
+        |> Option.defaultWith (fun () -> failwith "Shared DOM API smoke requires a NodeKind union type")
+    let caseShape =
+        unionShape.Cases
+        |> List.tryFind (fun case -> case.Name = "ElementNode")
+        |> Option.defaultWith (fun () -> failwith "NodeKind is missing ElementNode case")
+    unionShape, caseShape
+
+let private initDomRootIR (types: TypeShapes) =
+    let record, kindField, widthField, heightField = domRecordAndFields types
+    let _, elementCase = domElementCase types
+    let rootId = sourceIdent "__dom_root"
+    let globalId = sourceIdent "__dom_global"
+    let stores =
+        [ yield call "hidden_slot_set" [
+                HL.Var rootId
+                intLit (DomSchema.unionProjectionTagSlot record.Name kindField.Name)
+                intLit (smi elementCase.Tag)
+            ]
+          match elementCase.Fields with
+          | tagField :: _ ->
+              yield call "hidden_slot_set" [
+                  HL.Var rootId
+                  intLit (DomSchema.unionProjectionFieldSlot record.Name kindField.Name elementCase.Name 0)
+                  tagForHiddenSlot tagField.TypeName (stringLit "div")
+              ]
+          | [] -> ()
+          yield call "hidden_slot_set" [HL.Var rootId; intLit widthField.Slot; intLit (smi 0L)]
+          yield call "hidden_slot_set" [HL.Var rootId; intLit heightField.Slot; intLit (smi 0L)] ]
+    HL.Let(
+        [globalId],
+        call "load_global_this" [],
+        HL.Let(
+            [rootId],
+            call "obj_get_by_val" [HL.Var globalId; stringLit DomSchema.Globals.domRoot],
+            List.foldBack emitIgnored stores (HL.Var rootId)))
+
+let private buildSharedDomApiHighLang parseTree =
+    let rawBindings = collectModuleBindings parseTree |> List.map parseBinding
+    let typeShapes = collectTypeShapes parseTree
+    let mutable constants = Map.empty
+    let functions = ResizeArray<_>()
+
+    for binding in rawBindings do
+        let values =
+            binding.Params
+            |> List.map (fun p ->
+                let shape =
+                    if binding.Name = "layout" && p = "node" then RecordValue "DomNode"
+                    else UnknownValue
+                p, shape)
+            |> Map.ofList
+        let env = {
+            Constants = constants
+            Locals = Set.ofList binding.Params
+            Values = values
+            Types = typeShapes
+        }
+        let body = lowerExpr env binding.Body |> HighLangOptimize.optimizeExpr
+        match binding.Params, isConstantExpr body with
+        | [], Some n ->
+            constants <- Map.add binding.Name n constants
+        | _ ->
+            let paramIds = binding.Params |> List.map sourceIdent
+            functions.Add(sourceIdent binding.Name, paramIds, None, body)
+
+    if not (functions |> Seq.exists (fun (name, _, _, _) -> Js.IR.Ident.name name = "layout")) then
+        failwith "Shared DOM API smoke requires a top-level layout function"
+
+    let rootId = sourceIdent "__dom_layout_root"
+    let main =
+        HL.LetRec(
+            functions |> Seq.toList,
+            HL.Let(
+                [rootId],
+                initDomRootIR typeShapes,
+                HL.Return [HL.Call(HL.Var(sourceIdent "layout"), [HL.Var rootId])]))
+    let module' : HL.Module = { Main = main }
+    HighLangOptimize.optimizeModule module'
+
+let private compileMachineCode (m: HL.Module) =
+    let backend = X64Backend() :> IBackend
+    let cps = Pipeline.compile m
+    let linear = Linearity.linearizeProgram cps
+    let low = LowerToLowIR.lowerProgram linear false false
+    LowCodeGen.compileProgramToBytes backend BuiltinRegistry.empty low false
+
+let private runWithRealJsRuntime (label: string) (m: HL.Module) =
+    let jit = Js.Program.ensureJitInitialized()
+    let backend = X64Backend() :> IBackend
+    let addr = Js.Compile.Compile.compileIRToMachineCode backend jit m.Main
+    let func = Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(addr)
+    Js.Compile.Compile.runWithHeapNamed label func
+
+let private compileDomHiddenSlotGetterMethod jit builtinName slot =
+    let thisIdent = Js.IR.Ident.gen "thisObj"
+    let builtin : Js.Runtime.Builtins.Builtin = {
+        Name = builtinName
+        Parameters = ["thisObj"]
+        Body = call "hidden_slot_get" [HL.Var thisIdent; intLit slot]
+        Mode = Some Js.QuoteLang.Compile.LowLevelNoGc
+    }
+    let builtinAddr = Js.Compile.Compile.compileBuiltinNative jit builtin 1
+    let adapterAddr = Js.Compile.Compile.compileJsMethodBuiltinAdapter0 jit builtinAddr
+    int64 (Js.Compile.BridgeClass.createFunction adapterAddr)
+
+let private compileDomMethod1 jit builtinName body =
+    let builtin : Js.Runtime.Builtins.Builtin = {
+        Name = builtinName
+        Parameters = ["thisObj"; "arg0"]
+        Body = body
+        Mode = None
+    }
+    let builtinAddr = Js.Compile.Compile.compileBuiltinNative jit builtin 2
+    let adapterAddr = Js.Compile.Compile.compileJsMethodBuiltinAdapter1 jit builtinAddr
+    int64 (Js.Compile.BridgeClass.createFunction adapterAddr)
+
+let private generatedIdent name =
+    Js.IR.Ident.gen name
+
+let private seqEffects effects result =
+    List.foldBack (fun effect body -> HL.Let([generatedIdent "__effect"], effect, body)) effects result
+
+let private readGlobalPropertyWithHighLang jit name =
+    let backend = X64Backend() :> IBackend
+    let globalId = sourceIdent "__read_global"
+    let m : HL.Module = {
+        Main =
+            HL.Let(
+                [globalId],
+                call "load_global_this" [],
+                HL.Return [call "obj_get_by_val" [HL.Var globalId; stringLit name]])
+    }
+    let addr = Js.Compile.Compile.compileIRToMachineCode backend jit m.Main
+    let func = Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(addr)
+    Js.Compile.Compile.runWithHeapNamed (sprintf "fcs-renderer-read-global:%s" name) func
+
+let private installDomApiMethods jit rootBits =
+    let install name builtinName slot =
+        let methodBits = compileDomHiddenSlotGetterMethod jit builtinName slot
+        Js.Runtime.ObjectDef.defineProperty
+            rootBits
+            {
+                Name = name
+                Value = methodBits
+                Flags = Js.Runtime.ObjectDef.PropertyFlags.method_
+            }
+
+    install
+        DomSchema.DomNode.getLayoutWidth
+        "fcs_dom_get_layout_width"
+        DomSchema.DomNode.widthSlot
+    install
+        DomSchema.DomNode.getLayoutHeight
+        "fcs_dom_get_layout_height"
+        DomSchema.DomNode.heightSlot
+
+let private hiddenSet obj slot value =
+    call "hidden_slot_set" [obj; intLit slot; value]
+
+let private objectGet obj name =
+    call "obj_get_by_val" [obj; stringLit name]
+
+let private objectSet obj name value =
+    call "obj_set_by_val" [obj; stringLit name; value]
+
+let private compileAppendChildMethod jit (types: TypeShapes) =
+    let record, kindField, widthField, heightField = domRecordAndFields types
+    let _, elementCase = domElementCase types
+    let parent = generatedIdent "thisObj"
+    let child = generatedIdent "arg0"
+    let tagName = generatedIdent "tagName"
+    let text = generatedIdent "text"
+    let zero = intLit 0L
+    let effects =
+        [ hiddenSet (HL.Var parent) DomSchema.DomNode.firstChildSlot (HL.Var child)
+          objectSet (HL.Var parent) "firstChild" (HL.Var child)
+          hiddenSet (HL.Var child) DomSchema.DomNode.parentSlot (HL.Var parent)
+          hiddenSet (HL.Var child) DomSchema.DomNode.nextSiblingSlot zero
+          hiddenSet (HL.Var child) (DomSchema.unionProjectionTagSlot record.Name kindField.Name) (intLit (smi elementCase.Tag))
+          hiddenSet
+              (HL.Var child)
+              (DomSchema.unionProjectionFieldSlot record.Name kindField.Name elementCase.Name 0)
+              (HL.Var tagName)
+          hiddenSet (HL.Var child) DomSchema.DomNode.textSlot (HL.Var text)
+          hiddenSet (HL.Var child) DomSchema.DomNode.xSlot (intLit (smi 0L))
+          hiddenSet (HL.Var child) DomSchema.DomNode.ySlot (intLit (smi 0L))
+          hiddenSet (HL.Var child) widthField.Slot (intLit (smi 0L))
+          hiddenSet (HL.Var child) heightField.Slot (intLit (smi 0L))
+          hiddenSet (HL.Var child) DomSchema.DomNode.dirtySlot (intLit (smi 1L)) ]
+    let body =
+        HL.Let(
+            [tagName],
+            objectGet (HL.Var child) "localName",
+            HL.Let(
+                [text],
+                objectGet (HL.Var child) "textContent",
+                seqEffects effects (HL.Var child)))
+    compileDomMethod1 jit "fcs_dom_append_child" body
+
+let private installDocumentWorldMethods jit (types: TypeShapes) bodyBits childBitsOpt =
+    let installMethod targetBits name methodBits =
+        Js.Runtime.ObjectDef.defineProperty
+            targetBits
+            {
+                Name = name
+                Value = methodBits
+                Flags = Js.Runtime.ObjectDef.PropertyFlags.method_
+            }
+
+    installMethod
+        bodyBits
+        DomSchema.DomNode.appendChild
+        (compileAppendChildMethod jit types)
+    installMethod
+        bodyBits
+        DomSchema.DomNode.getFirstChild
+        (compileDomHiddenSlotGetterMethod jit "fcs_dom_get_first_child" DomSchema.DomNode.firstChildSlot)
+    installDomApiMethods jit bodyBits
+
+    match childBitsOpt with
+    | Some childBits ->
+        installMethod
+            childBits
+            DomSchema.DomNode.getTextContent
+            (compileDomHiddenSlotGetterMethod jit "fcs_dom_get_text_content" DomSchema.DomNode.textSlot)
+        installDomApiMethods jit childBits
+    | None -> ()
+
+let private initDocumentBodyIR (types: TypeShapes) =
+    let record, kindField, widthField, heightField = domRecordAndFields types
+    let _, elementCase = domElementCase types
+    let rootId = sourceIdent "__document_body"
+    let globalId = sourceIdent "__document_global"
+    let stores =
+        [ hiddenSet
+              (HL.Var rootId)
+              (DomSchema.unionProjectionTagSlot record.Name kindField.Name)
+              (intLit (smi elementCase.Tag))
+          hiddenSet
+              (HL.Var rootId)
+              (DomSchema.unionProjectionFieldSlot record.Name kindField.Name elementCase.Name 0)
+              (stringLit "body")
+          hiddenSet (HL.Var rootId) DomSchema.DomNode.parentSlot (intLit 0L)
+          hiddenSet (HL.Var rootId) DomSchema.DomNode.firstChildSlot (intLit 0L)
+          hiddenSet (HL.Var rootId) DomSchema.DomNode.nextSiblingSlot (intLit 0L)
+          hiddenSet (HL.Var rootId) DomSchema.DomNode.textSlot (stringLit "")
+          hiddenSet (HL.Var rootId) DomSchema.DomNode.xSlot (intLit (smi 0L))
+          hiddenSet (HL.Var rootId) DomSchema.DomNode.ySlot (intLit (smi 0L))
+          hiddenSet (HL.Var rootId) widthField.Slot (intLit (smi 0L))
+          hiddenSet (HL.Var rootId) heightField.Slot (intLit (smi 0L))
+          hiddenSet (HL.Var rootId) DomSchema.DomNode.dirtySlot (intLit (smi 1L)) ]
+    HL.Let(
+        [globalId],
+        call "load_global_this" [],
+        HL.Let(
+            [rootId],
+            call "obj_get_by_val" [HL.Var globalId; stringLit DomSchema.Globals.domRoot],
+            seqEffects stores (HL.Var rootId)))
+
+let private runHighLangMain jit label expr =
+    let backend = X64Backend() :> IBackend
+    let addr = Js.Compile.Compile.compileIRToMachineCode backend jit expr
+    let func = Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(addr)
+    Js.Compile.Compile.runWithHeapNamed label func
+
+let private lowerDocumentWorld parseTree =
+    let rawBindings = collectModuleBindings parseTree |> List.map parseBinding
+    let typeShapes = collectTypeShapes parseTree
+    let mutable constants = Map.empty
+    let functions = ResizeArray<_>()
+
+    for binding in rawBindings do
+        let values =
+            binding.Params
+            |> List.map (fun p ->
+                let shape =
+                    if binding.Name = "layout" && p = "body" then RecordValue DomSchema.DomNode.typeName
+                    else UnknownValue
+                p, shape)
+            |> Map.ofList
+        let env = {
+            Constants = constants
+            Locals = Set.ofList binding.Params
+            Values = values
+            Types = typeShapes
+        }
+        let body = lowerExpr env binding.Body |> HighLangOptimize.optimizeExpr
+        match binding.Params, isConstantExpr body with
+        | [], Some n ->
+            constants <- Map.add binding.Name n constants
+        | _ ->
+            let paramIds = binding.Params |> List.map sourceIdent
+            functions.Add(sourceIdent binding.Name, paramIds, None, body)
+
+    if not (functions |> Seq.exists (fun (name, _, _, _) -> Js.IR.Ident.name name = "layout")) then
+        failwith "Document-world smoke requires a top-level layout function"
+
+    let rootId = sourceIdent "__document_layout_root"
+    let globalId = sourceIdent "__document_layout_global"
+    let main =
+        HL.LetRec(
+            functions |> Seq.toList,
+            HL.Let(
+                [globalId],
+                call "load_global_this" [],
+                HL.Let(
+                    [rootId],
+                    call "obj_get_by_val" [HL.Var globalId; stringLit DomSchema.Globals.domRoot],
+                    HL.Return [HL.Call(HL.Var(sourceIdent "layout"), [HL.Var rootId])])))
+    let displayBase =
+        constants
+        |> Map.tryFind "displayBase"
+        |> Option.defaultValue 0x560000000000L
+    let displayBytes =
+        constants
+        |> Map.tryFind "displayBytes"
+        |> Option.defaultValue 65536L
+    HighLangOptimize.optimizeModule { Main = main }, typeShapes, displayBase, displayBytes
+
+let private runDocumentWorldSmoke input outputSvg =
+    let parseTree = parseWithFcs input
+    let hl, typeShapes, displayBase, displayBytes = lowerDocumentWorld parseTree
+    let displayPtr = allocFixed displayBase displayBytes
+    writeZeroes displayPtr (int displayBytes)
+
+    let jit = Js.Program.ensureJitInitialized()
+    let jsOne = smi 1L
+
+    let setupSource =
+        sprintf """
+var body = {
+  nodeType: 1,
+  localName: "body",
+  firstChild: null
+};
+var document = {
+  body: body,
+  createElement: function (tagName) {
+    return {
+      nodeType: 1,
+      localName: tagName,
+      textContent: ""
+    };
+  }
+};
+globalThis.%s = document;
+globalThis.%s = body;
+globalThis.%s = body;
+1;
+"""
+            DomSchema.Globals.document
+            DomSchema.Globals.domRoot
+            DomSchema.Globals.domSame
+    let setupResult =
+        Js.Compile.Compile.compileSource jit setupSource
+        |> Js.Compile.Compile.runWithHeapNamed "document-world-js-setup"
+
+    let bodyInit =
+        runHighLangMain jit "document-world-body-init" (initDocumentBodyIR typeShapes)
+    let bodyBits = readGlobalPropertyWithHighLang jit DomSchema.Globals.domRoot
+    installDocumentWorldMethods jit typeShapes bodyBits None
+
+    let mutateSource =
+        sprintf """
+var el = document.createElement("div");
+globalThis.%s = el;
+el.textContent = "hello";
+document.body.appendChild(el);
+1;
+"""
+            DomSchema.Globals.scriptElement
+    let mutateResult =
+        Js.Compile.Compile.compileSource jit mutateSource
+        |> Js.Compile.Compile.runWithHeapNamed "document-world-js-mutate"
+
+    let childBits = readGlobalPropertyWithHighLang jit DomSchema.Globals.scriptElement
+    installDocumentWorldMethods jit typeShapes bodyBits (Some childBits)
+
+    let layoutResult = runHighLangMain jit "document-world-fsharp-layout" hl.Main
+    let opCount = int layoutResult
+    let rects =
+        if opCount > 0 then readRects displayPtr opCount
+        else []
+    writeSvg outputSvg rects
+
+    let verifySource =
+        sprintf """
+var child = document.body.%s();
+(document === globalThis.%s &&
+ document.body === globalThis.%s &&
+ child === globalThis.%s &&
+ child.%s() === "hello" &&
+ child.%s() === 96 &&
+ child.%s() === 32 &&
+ document.body.%s() === 320 &&
+ document.body.%s() === 120 &&
+ document.body.firstChild === child) ? 1 : 0;
+"""
+            DomSchema.DomNode.getFirstChild
+            DomSchema.Globals.document
+            DomSchema.Globals.domSame
+            DomSchema.Globals.scriptElement
+            DomSchema.DomNode.getTextContent
+            DomSchema.DomNode.getLayoutWidth
+            DomSchema.DomNode.getLayoutHeight
+            DomSchema.DomNode.getLayoutWidth
+            DomSchema.DomNode.getLayoutHeight
+    let verifyResult =
+        Js.Compile.Compile.compileSource jit verifySource
+        |> Js.Compile.Compile.runWithHeapNamed "document-world-js-verify"
+
+    printfn "document-world setup=0x%X expected=0x%X" setupResult jsOne
+    printfn "document-world bodyInit=0x%X object=globalThis.%s" bodyInit DomSchema.Globals.domRoot
+    printfn "document-world mutate=0x%X expected=0x%X" mutateResult jsOne
+    printfn "document-world layoutResult=%d expected=2 rects=%d" layoutResult rects.Length
+    printfn "document-world jsVerify=0x%X expected=0x%X" verifyResult jsOne
+    printfn "document-world displayBase=0x%X displayBytes=%d svg=%s" displayBase displayBytes outputSvg
+
+    if setupResult = jsOne && mutateResult = jsOne && layoutResult = 2L && verifyResult = jsOne && rects.Length = 2 then
+        printfn "document-world=ok input=%s" input
+        0
+    else
+        eprintfn "document-world=failed input=%s" input
+        1
+
+let private runSharedDomApiSmoke input =
+    let parseTree = parseWithFcs input
+    let hl = buildSharedDomApiHighLang parseTree
+    let jit = Js.Program.ensureJitInitialized()
+    let jsOne = smi 1L
+
+    let setupSource =
+        sprintf """
+function createElement(tagName) {
+  var node = {
+    nodeType: 1,
+    localName: tagName
+  };
+  return node;
+}
+globalThis.%s = createElement("div");
+globalThis.%s = globalThis.%s;
+1;
+"""
+            DomSchema.Globals.domRoot
+            DomSchema.Globals.domSame
+            DomSchema.Globals.domRoot
+    let setup = Js.Compile.Compile.compileSource jit setupSource
+    let setupResult = Js.Compile.Compile.runWithHeapNamed "shared-dom-api-js-setup" setup
+    let domRoot = readGlobalPropertyWithHighLang jit DomSchema.Globals.domRoot
+    installDomApiMethods jit domRoot
+
+    let backend = X64Backend() :> IBackend
+    let addr = Js.Compile.Compile.compileIRToMachineCode backend jit hl.Main
+    let layoutFunc = Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(addr)
+    let layoutResult = Js.Compile.Compile.runWithHeapNamed "shared-dom-api-fsharp-layout" layoutFunc
+
+    let verifySource =
+        sprintf """
+var node = globalThis.%s;
+(node === globalThis.%s &&
+ node.%s() === 641 &&
+ node.%s() === 360) ? 1 : 0;
+"""
+            DomSchema.Globals.domRoot
+            DomSchema.Globals.domSame
+            DomSchema.DomNode.getLayoutWidth
+            DomSchema.DomNode.getLayoutHeight
+    let verify = Js.Compile.Compile.compileSource jit verifySource
+    let verifyResult = Js.Compile.Compile.runWithHeapNamed "shared-dom-api-js-verify" verify
+    if verifyResult <> jsOne then
+        let methodWidthSource =
+            sprintf "globalThis.%s.%s();"
+                DomSchema.Globals.domRoot
+                DomSchema.DomNode.getLayoutWidth
+        let methodHeightSource =
+            sprintf "globalThis.%s.%s();"
+                DomSchema.Globals.domRoot
+                DomSchema.DomNode.getLayoutHeight
+        let identitySource =
+            sprintf "globalThis.%s === globalThis.%s ? 1 : 0;"
+                DomSchema.Globals.domRoot
+                DomSchema.Globals.domSame
+        let localNameSource =
+            sprintf "globalThis.%s.localName === \"div\" ? 1 : 0;"
+                DomSchema.Globals.domRoot
+        let widthCompareSource =
+            sprintf "globalThis.%s.%s() === 641 ? 1 : 0;"
+                DomSchema.Globals.domRoot
+                DomSchema.DomNode.getLayoutWidth
+        let heightCompareSource =
+            sprintf "globalThis.%s.%s() === 360 ? 1 : 0;"
+                DomSchema.Globals.domRoot
+                DomSchema.DomNode.getLayoutHeight
+        let methodWidth =
+            Js.Compile.Compile.compileSource jit methodWidthSource
+            |> Js.Compile.Compile.runWithHeapNamed "shared-dom-api-debug-method-width"
+        let methodHeight =
+            Js.Compile.Compile.compileSource jit methodHeightSource
+            |> Js.Compile.Compile.runWithHeapNamed "shared-dom-api-debug-method-height"
+        let identity =
+            Js.Compile.Compile.compileSource jit identitySource
+            |> Js.Compile.Compile.runWithHeapNamed "shared-dom-api-debug-identity"
+        let localName =
+            Js.Compile.Compile.compileSource jit localNameSource
+            |> Js.Compile.Compile.runWithHeapNamed "shared-dom-api-debug-local-name"
+        let widthCompare =
+            Js.Compile.Compile.compileSource jit widthCompareSource
+            |> Js.Compile.Compile.runWithHeapNamed "shared-dom-api-debug-width-compare"
+        let heightCompare =
+            Js.Compile.Compile.compileSource jit heightCompareSource
+            |> Js.Compile.Compile.runWithHeapNamed "shared-dom-api-debug-height-compare"
+        let runRawHiddenRead label slot =
+            let globalId = sourceIdent (sprintf "__debug_%s_global" label)
+            let rootId = sourceIdent (sprintf "__debug_%s_root" label)
+            let m : HL.Module = {
+                Main =
+                    HL.Let(
+                        [globalId],
+                        call "load_global_this" [],
+                        HL.Let(
+                            [rootId],
+                            call "obj_get_by_val" [HL.Var globalId; stringLit DomSchema.Globals.domRoot],
+                            HL.Return [call "hidden_slot_get" [HL.Var rootId; intLit slot]]))
+            }
+            let addr = Js.Compile.Compile.compileIRToMachineCode backend jit m.Main
+            let func = Marshal.GetDelegateForFunctionPointer<Js.Compile.Compile.CompiledFuncWithHeap>(addr)
+            Js.Compile.Compile.runWithHeapNamed (sprintf "shared-dom-api-debug-raw-%s" label) func
+        let rawWidth = runRawHiddenRead "width" DomSchema.DomNode.widthSlot
+        let rawHeight = runRawHiddenRead "height" DomSchema.DomNode.heightSlot
+        printfn "shared-dom-api debug methodWidth=0x%X methodHeight=0x%X rawWidth=0x%X rawHeight=0x%X identity=0x%X localName=0x%X widthCompare=0x%X heightCompare=0x%X"
+            methodWidth
+            methodHeight
+            rawWidth
+            rawHeight
+            identity
+            localName
+            widthCompare
+            heightCompare
+
+    printfn "shared-dom-api setup=0x%X expected=0x%X" setupResult jsOne
+    printfn "shared-dom-api layoutResult=%d expected=1" layoutResult
+    printfn "shared-dom-api jsVerify=0x%X expected=0x%X" verifyResult jsOne
+    if setupResult = jsOne && layoutResult = 1L && verifyResult = jsOne then
+        printfn "shared-dom-api=ok input=%s object=globalThis.%s"
+            input
+            DomSchema.Globals.domRoot
+        0
+    else
+        eprintfn "shared-dom-api=failed input=%s" input
+        1
+
+let private usage () =
+    eprintfn "usage:"
+    eprintfn "  FcsLayoutCompiler <input.fs> <output.mc>"
+    eprintfn "  FcsLayoutCompiler --scan <input1.fs> [input2.fs ...]"
+    eprintfn "  FcsLayoutCompiler --dump-shapes <input.fs>"
+    eprintfn "  FcsLayoutCompiler --run-shared-dom <input.fs>"
+    eprintfn "  FcsLayoutCompiler --run-shared-dom-api <input.fs>"
+    eprintfn "  FcsLayoutCompiler --run-document-world <input.fs> [output.svg]"
+    2
+
+[<EntryPoint>]
+let main argv =
+    try
+        match argv with
+        | args when args.Length >= 2 && args.[0] = "--scan" ->
+            args.[1..]
+            |> Array.map Scan.reportFile
+            |> Array.toList
+            |> Scan.print
+            0
+        | [| "--dump-shapes"; input |] ->
+            Dump.print input
+            0
+        | [| "--run-shared-dom"; input |] ->
+            let parseTree = parseWithFcs input
+            let hl, _, _ = buildHighLang parseTree
+            let result = runWithRealJsRuntime "fcs-shared-dom-lowering" hl
+            printfn "shared-dom-lowering input=%s result=%d 0x%X" input result result
+            if result = 1L then 0 else 1
+        | [| "--run-shared-dom-api"; input |] ->
+            runSharedDomApiSmoke input
+        | [| "--run-document-world"; input |] ->
+            runDocumentWorldSmoke input "experiments/fcs-renderer/out/document-world.svg"
+        | [| "--run-document-world"; input; outputSvg |] ->
+            runDocumentWorldSmoke input outputSvg
+        | [| input; output |] ->
+            let parseTree = parseWithFcs input
+            let hl, displayBase, displayBytes = buildHighLang parseTree
+            let code = compileMachineCode hl
+            Artifact.write output displayBase displayBytes code
+            printfn "compiled %s -> %s" input output
+            printfn "displayBase=0x%X displayBytes=%d codeBytes=%d"
+                displayBase displayBytes code.Length
+            0
+        | _ -> usage ()
+    with ex ->
+        eprintfn "FcsLayoutCompiler failed: %s" ex.Message
+        1
