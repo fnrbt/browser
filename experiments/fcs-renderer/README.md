@@ -67,20 +67,23 @@ hidden-slot builtins directly.
 
 `src/DocumentWorldLayout.fs` is the current end-to-end document-world prototype:
 
-- JS installs minimal `Window`, `Document`, `Node`, and `Element` prototypes
-  with `document.body` and `document.createElement`.
+- JS installs minimal `Window`, `Document`, `Node`, `Element`, and `Text`
+  prototypes with `document.body`, `document.createElement`, and
+  `document.createTextNode`.
 - The compiler harness attaches the F# `DomNode`/`NodeKind` view to the same
   JS heap objects with hidden representation slots.
 - JS mutates the document through ordinary-looking DOM calls:
-  `document.body.appendChild(el)` and `el.textContent = "hello"`. The current
-  smoke appends two element children.
+  `document.body.appendChild(el)`, `document.body.removeChild(el)`, and
+  `el.textContent = "hello"`. The current smoke appends two elements plus a
+  text node, removes/reappends one child, and reappends an existing child to
+  test same-parent reparenting.
 - DOM child, parent, sibling, text, and dirty state lives in hidden slots on the
   same objects. JS reads through prototype accessors/methods; JS source never
   reads hidden slots or slot ids.
-- Compiled F# runs `documentTick document.body`, recursively walks the sibling
-  chain for the deterministic two-child tree, writes layout fields on the same
-  objects, emits three display-list rects, then returns zero on a clean second
-  tick.
+- Compiled F# runs `documentTick document.body`, drains deterministic
+  input/fetch counters from hidden slots, recursively walks the null-terminated
+  sibling chain, writes layout fields on the same objects, emits four
+  display-list rects, then returns zero on a clean second tick.
 - The smoke also injects deterministic input/fetch hook objects. The fake fetch
   body is a host-chain view descriptor, not copied response bytes in the GC heap.
 

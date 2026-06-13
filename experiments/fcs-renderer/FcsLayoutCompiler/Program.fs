@@ -280,7 +280,9 @@ let private caseName value =
 let private exprChildFields value =
     unionCaseAndFields value
     |> snd
-    |> List.filter (fun (_, v) -> not (isNull v) && v.GetType().FullName.Contains("SynExpr", StringComparison.Ordinal))
+    |> List.filter (fun (_, v) ->
+        not (isNull v)
+        && v.GetType().FullName.StartsWith("FSharp.Compiler.Syntax.SynExpr", StringComparison.Ordinal))
 
 let private describeFields fields =
     fields
@@ -330,6 +332,7 @@ let private literalOfConst (value: obj) =
     | "UInt16", Some (:? uint16 as n) -> HL.Lit(HL.LInt(int64 n))
     | "Bool", Some (:? bool as b) -> HL.Lit(HL.LBool b)
     | "String", Some (:? string as s) -> HL.Lit(HL.LString s)
+    | "Null", _ -> HL.Lit(HL.LInt(int64 Js.Value.Tagged.jsNull))
     | "Unit", _ -> HL.Lit(HL.LInt 0L)
     | _ -> failwithf "Unsupported F# constant: %s" case
 
@@ -597,6 +600,8 @@ and private lowerExprWithShape (env: LowerEnv) (expr: obj) : LoweredExpr =
             | HL.Lit(HL.LString _) -> StringValue
             | _ -> UnknownValue
         { Expr = lit; Shape = shape }
+    | "Null" ->
+        { Expr = intLit (int64 Js.Value.Tagged.jsNull); Shape = UnknownValue }
     | "Ident" ->
         match collectIdentTexts expr with
         | name :: _ when not (Set.contains name env.Locals) && Map.containsKey name env.Constants ->
@@ -1251,6 +1256,17 @@ let private domElementCase (types: TypeShapes) =
         |> Option.defaultWith (fun () -> failwith "NodeKind is missing ElementNode case")
     unionShape, caseShape
 
+let private domTextCase (types: TypeShapes) =
+    let unionShape =
+        types.Unions
+        |> Map.tryFind "NodeKind"
+        |> Option.defaultWith (fun () -> failwith "Shared DOM API smoke requires a NodeKind union type")
+    let caseShape =
+        unionShape.Cases
+        |> List.tryFind (fun case -> case.Name = "TextNode")
+        |> Option.defaultWith (fun () -> failwith "NodeKind is missing TextNode case")
+    unionShape, caseShape
+
 let private initDomRootIR (types: TypeShapes) =
     let record, kindField, widthField, heightField = domRecordAndFields types
     let _, elementCase = domElementCase types
@@ -1378,6 +1394,10 @@ let private jsNullBits = int64 Js.Value.Tagged.jsNull
 
 let private jsNullLit = intLit jsNullBits
 
+let private jsUndefinedBits = int64 Js.Value.Tagged.jsUndefined
+
+let private jsUndefinedLit = intLit jsUndefinedBits
+
 let private readGlobalPropertyWithHighLang jit name =
     let backend = X64Backend() :> IBackend
     let globalId = sourceIdent "__read_global"
@@ -1411,6 +1431,14 @@ let private installDomApiMethods jit rootBits =
         DomSchema.DomNode.getLayoutHeight
         "fcs_dom_get_layout_height"
         DomSchema.DomNode.heightSlot
+    install
+        DomSchema.DomNode.getInputDispatchCount
+        "fcs_dom_get_input_dispatch_count"
+        DomSchema.DomNode.inputDispatchCountSlot
+    install
+        DomSchema.DomNode.getFetchDispatchCount
+        "fcs_dom_get_fetch_dispatch_count"
+        DomSchema.DomNode.fetchDispatchCountSlot
 
 let private hiddenSet obj slot value =
     call "hidden_slot_set" [obj; intLit slot; value]
@@ -1424,19 +1452,122 @@ let private objectGet obj name =
 let private objectSet obj name value =
     call "obj_set_by_val" [obj; stringLit name; value]
 
+let private eq left right =
+    HL.Op(ICmp(W64, Eq), [left; right])
+
+let private ne left right =
+    HL.Op(ICmp(W64, Ne), [left; right])
+
+let private detachChildFromParentIR parent child result =
+    let findPrev = generatedIdent "findPrev"
+    let current = generatedIdent "current"
+    let currentNext = generatedIdent "currentNext"
+    let firstChild = generatedIdent "detachFirstChild"
+    let nextChild = generatedIdent "detachNextChild"
+    let prevChild = generatedIdent "detachPrevChild"
+    let lastChild = generatedIdent "detachLastChild"
+    let findPrevBody =
+        HL.If(
+            eq (HL.Var current) jsNullLit,
+            jsNullLit,
+            HL.Let(
+                [currentNext],
+                hiddenGet (HL.Var current) DomSchema.DomNode.nextSiblingSlot,
+                HL.If(
+                    eq (HL.Var currentNext) child,
+                    HL.Var current,
+                    HL.Call(HL.Var findPrev, [HL.Var currentNext]))))
+    let unlinkEffects =
+        [ HL.If(
+              eq (HL.Var firstChild) child,
+              hiddenSet parent DomSchema.DomNode.firstChildSlot (HL.Var nextChild),
+              HL.If(
+                  ne (HL.Var prevChild) jsNullLit,
+                  hiddenSet (HL.Var prevChild) DomSchema.DomNode.nextSiblingSlot (HL.Var nextChild),
+                  intLit 0L))
+          HL.If(
+              eq (HL.Var lastChild) child,
+              hiddenSet parent DomSchema.DomNode.lastChildSlot (HL.Var prevChild),
+              intLit 0L)
+          hiddenSet child DomSchema.DomNode.parentSlot jsNullLit
+          hiddenSet child DomSchema.DomNode.nextSiblingSlot jsNullLit
+          hiddenSet parent DomSchema.DomNode.dirtySlot (intLit (smi 1L)) ]
+    let unlink =
+        HL.Let(
+            [nextChild],
+            hiddenGet child DomSchema.DomNode.nextSiblingSlot,
+            HL.Let(
+                [firstChild],
+                hiddenGet parent DomSchema.DomNode.firstChildSlot,
+                HL.Let(
+                    [prevChild],
+                    HL.If(
+                        eq (HL.Var firstChild) child,
+                        jsNullLit,
+                        HL.Call(HL.Var findPrev, [HL.Var firstChild])),
+                    HL.Let(
+                        [lastChild],
+                        hiddenGet parent DomSchema.DomNode.lastChildSlot,
+                        seqEffects unlinkEffects result))))
+    HL.If(
+        eq parent jsNullLit,
+        result,
+        HL.If(
+            eq parent jsUndefinedLit,
+            result,
+            HL.If(
+                eq parent (intLit 0L),
+                result,
+                HL.LetRec([findPrev, [current], None, findPrevBody], unlink))))
+
+let private compileRemoveChildMethod jit =
+    let parent = generatedIdent "thisObj"
+    let child = generatedIdent "arg0"
+    let actualParent = generatedIdent "actualParent"
+    let body =
+        HL.Let(
+            [actualParent],
+            hiddenGet (HL.Var child) DomSchema.DomNode.parentSlot,
+            HL.If(
+                eq (HL.Var actualParent) (HL.Var parent),
+                detachChildFromParentIR (HL.Var parent) (HL.Var child) (HL.Var child),
+                HL.Var child))
+    compileDomMethod1 jit "fcs_dom_remove_child" body
+
 let private compileAppendChildMethod jit (types: TypeShapes) =
     let record, kindField, widthField, heightField = domRecordAndFields types
     let _, elementCase = domElementCase types
+    let _, textCase = domTextCase types
     let parent = generatedIdent "thisObj"
     let child = generatedIdent "arg0"
+    let nodeType = generatedIdent "nodeType"
     let tagName = generatedIdent "tagName"
+    let text = generatedIdent "text"
+    let oldParent = generatedIdent "oldParent"
     let firstChild = generatedIdent "firstChild"
     let lastChild = generatedIdent "lastChild"
     let linkChild =
         HL.If(
-            HL.Op(ICmp(W64, Eq), [HL.Var firstChild; jsNullLit]),
+            eq (HL.Var firstChild) jsNullLit,
             hiddenSet (HL.Var parent) DomSchema.DomNode.firstChildSlot (HL.Var child),
             hiddenSet (HL.Var lastChild) DomSchema.DomNode.nextSiblingSlot (HL.Var child))
+    let initKind =
+        HL.If(
+            eq (HL.Var nodeType) (intLit (smi 3L)),
+            seqEffects
+                [ hiddenSet (HL.Var child) (DomSchema.unionProjectionTagSlot record.Name kindField.Name) (intLit (smi textCase.Tag))
+                  hiddenSet
+                      (HL.Var child)
+                      (DomSchema.unionProjectionFieldSlot record.Name kindField.Name textCase.Name 0)
+                      (HL.Var text) ]
+                (intLit 0L),
+            seqEffects
+                [ hiddenSet (HL.Var child) (DomSchema.unionProjectionTagSlot record.Name kindField.Name) (intLit (smi elementCase.Tag))
+                  hiddenSet
+                      (HL.Var child)
+                      (DomSchema.unionProjectionFieldSlot record.Name kindField.Name elementCase.Name 0)
+                      (HL.Var tagName) ]
+                (intLit 0L))
     let effects =
         [ linkChild
           hiddenSet (HL.Var parent) DomSchema.DomNode.lastChildSlot (HL.Var child)
@@ -1445,11 +1576,7 @@ let private compileAppendChildMethod jit (types: TypeShapes) =
           hiddenSet (HL.Var child) DomSchema.DomNode.firstChildSlot jsNullLit
           hiddenSet (HL.Var child) DomSchema.DomNode.lastChildSlot jsNullLit
           hiddenSet (HL.Var child) DomSchema.DomNode.nextSiblingSlot jsNullLit
-          hiddenSet (HL.Var child) (DomSchema.unionProjectionTagSlot record.Name kindField.Name) (intLit (smi elementCase.Tag))
-          hiddenSet
-              (HL.Var child)
-              (DomSchema.unionProjectionFieldSlot record.Name kindField.Name elementCase.Name 0)
-              (HL.Var tagName)
+          initKind
           hiddenSet (HL.Var child) DomSchema.DomNode.xSlot (intLit (smi 0L))
           hiddenSet (HL.Var child) DomSchema.DomNode.ySlot (intLit (smi 0L))
           hiddenSet (HL.Var child) widthField.Slot (intLit (smi 0L))
@@ -1457,15 +1584,27 @@ let private compileAppendChildMethod jit (types: TypeShapes) =
           hiddenSet (HL.Var child) DomSchema.DomNode.dirtySlot (intLit (smi 1L)) ]
     let body =
         HL.Let(
-            [tagName],
-            objectGet (HL.Var child) DomSchema.DomNode.localName,
+            [nodeType],
+            objectGet (HL.Var child) "nodeType",
             HL.Let(
-                [firstChild],
-                hiddenGet (HL.Var parent) DomSchema.DomNode.firstChildSlot,
+                [tagName],
+                objectGet (HL.Var child) DomSchema.DomNode.localName,
                 HL.Let(
-                    [lastChild],
-                    hiddenGet (HL.Var parent) DomSchema.DomNode.lastChildSlot,
-                    seqEffects effects (HL.Var child))))
+                    [text],
+                    hiddenGet (HL.Var child) DomSchema.DomNode.textSlot,
+                    HL.Let(
+                        [oldParent],
+                        hiddenGet (HL.Var child) DomSchema.DomNode.parentSlot,
+                        detachChildFromParentIR
+                            (HL.Var oldParent)
+                            (HL.Var child)
+                            (HL.Let(
+                                [firstChild],
+                                hiddenGet (HL.Var parent) DomSchema.DomNode.firstChildSlot,
+                                HL.Let(
+                                    [lastChild],
+                                    hiddenGet (HL.Var parent) DomSchema.DomNode.lastChildSlot,
+                                    seqEffects effects (HL.Var child))))))))
     compileDomMethod1 jit "fcs_dom_append_child" body
 
 let private installDocumentWorldMethods jit (types: TypeShapes) bodyBits childBitsOpt =
@@ -1482,6 +1621,10 @@ let private installDocumentWorldMethods jit (types: TypeShapes) bodyBits childBi
         bodyBits
         DomSchema.DomNode.appendChild
         (compileAppendChildMethod jit types)
+    installMethod
+        bodyBits
+        DomSchema.DomNode.removeChild
+        (compileRemoveChildMethod jit)
     installMethod
         bodyBits
         DomSchema.DomNode.getFirstChild
@@ -1502,6 +1645,7 @@ type DocumentWorldSurface = {
     DocumentPrototype: int64
     NodePrototype: int64
     ElementPrototype: int64
+    TextPrototype: int64
 }
 
 let private installDocumentWorldPrototypeSurface jit (types: TypeShapes) =
@@ -1518,6 +1662,7 @@ let private installDocumentWorldPrototypeSurface jit (types: TypeShapes) =
     let nodeProto = defineProto "DocumentWorld.Node.prototype" objectProto
     let documentProto = defineProto "DocumentWorld.Document.prototype" nodeProto
     let elementProto = defineProto "DocumentWorld.Element.prototype" nodeProto
+    let textProto = defineProto "DocumentWorld.Text.prototype" nodeProto
     let windowProto = defineProto "DocumentWorld.Window.prototype" objectProto
 
     let method targetBits name methodBits =
@@ -1537,6 +1682,10 @@ let private installDocumentWorldPrototypeSurface jit (types: TypeShapes) =
         nodeProto
         DomSchema.DomNode.appendChild
         (compileAppendChildMethod jit types)
+    method
+        nodeProto
+        DomSchema.DomNode.removeChild
+        (compileRemoveChildMethod jit)
     method
         nodeProto
         DomSchema.DomNode.getFirstChild
@@ -1576,6 +1725,7 @@ let private installDocumentWorldPrototypeSurface jit (types: TypeShapes) =
     Js.Runtime.ObjectDef.publishGlobal DomSchema.Globals.nodePrototype nodeProto
     Js.Runtime.ObjectDef.publishGlobal DomSchema.Globals.documentPrototype documentProto
     Js.Runtime.ObjectDef.publishGlobal DomSchema.Globals.elementPrototype elementProto
+    Js.Runtime.ObjectDef.publishGlobal DomSchema.Globals.textPrototype textProto
     Js.Runtime.ObjectDef.publishGlobal DomSchema.Globals.windowPrototype windowProto
 
     {
@@ -1583,6 +1733,7 @@ let private installDocumentWorldPrototypeSurface jit (types: TypeShapes) =
         DocumentPrototype = documentProto
         NodePrototype = nodeProto
         ElementPrototype = elementProto
+        TextPrototype = textProto
     }
 
 let private initDocumentBodyIR (types: TypeShapes) =
@@ -1608,7 +1759,11 @@ let private initDocumentBodyIR (types: TypeShapes) =
           hiddenSet (HL.Var rootId) DomSchema.DomNode.ySlot (intLit (smi 0L))
           hiddenSet (HL.Var rootId) widthField.Slot (intLit (smi 0L))
           hiddenSet (HL.Var rootId) heightField.Slot (intLit (smi 0L))
-          hiddenSet (HL.Var rootId) DomSchema.DomNode.dirtySlot (intLit (smi 1L)) ]
+          hiddenSet (HL.Var rootId) DomSchema.DomNode.dirtySlot (intLit (smi 1L))
+          hiddenSet (HL.Var rootId) DomSchema.DomNode.pendingInputSlot (intLit (smi 1L))
+          hiddenSet (HL.Var rootId) DomSchema.DomNode.pendingFetchSlot (intLit (smi 1L))
+          hiddenSet (HL.Var rootId) DomSchema.DomNode.inputDispatchCountSlot (intLit (smi 0L))
+          hiddenSet (HL.Var rootId) DomSchema.DomNode.fetchDispatchCountSlot (intLit (smi 0L)) ]
     HL.Let(
         [globalId],
         call "load_global_this" [],
@@ -1636,6 +1791,7 @@ let private lowerDocumentWorld parseTree =
                 let shape =
                     if binding.Name = "layout" && p = "body" then RecordValue DomSchema.DomNode.typeName
                     elif binding.Name = "documentTick" && p = "body" then RecordValue DomSchema.DomNode.typeName
+                    elif binding.Name = "drainHooks" && p = "body" then RecordValue DomSchema.DomNode.typeName
                     elif binding.Name = "layoutChildren" && p = "node" then RecordValue DomSchema.DomNode.typeName
                     else UnknownValue
                 p, shape)
@@ -1698,12 +1854,21 @@ let private runDocumentWorldSmoke input outputSvg =
         sprintf """
 var DocumentPrototype = globalThis.%s;
 var ElementPrototype = globalThis.%s;
+var TextPrototype = globalThis.%s;
 var WindowPrototype = globalThis.%s;
 DocumentPrototype.%s = function (tagName) {
   var node = Object.create(ElementPrototype);
   node.nodeType = 1;
   node.%s = tagName;
   node.%s = "";
+  return node;
+};
+DocumentPrototype.%s = function (data) {
+  var node = Object.create(TextPrototype);
+  node.nodeType = 3;
+  node.%s = "#text";
+  node.%s = data;
+  node.%s = data;
   return node;
 };
 DocumentPrototype.__drainDeterministicInput = function () {
@@ -1757,10 +1922,15 @@ document.__drainDeterministicFetch();
 """
             DomSchema.Globals.documentPrototype
             DomSchema.Globals.elementPrototype
+            DomSchema.Globals.textPrototype
             DomSchema.Globals.windowPrototype
             DomSchema.DomNode.createElement
             DomSchema.DomNode.localName
             DomSchema.DomNode.textContent
+            DomSchema.DomNode.createTextNode
+            DomSchema.DomNode.localName
+            DomSchema.DomNode.textContent
+            DomSchema.DomNode.data
             DomSchema.DomNode.localName
             DomSchema.DomNode.body
             DomSchema.Globals.document
@@ -1786,24 +1956,40 @@ var el = document.%s("div");
 var text = "hello";
 var second = document.%s("span");
 var secondText = "world";
+var textNode = document.%s("copy");
 globalThis.%s = el;
 globalThis.%s = text;
 globalThis.%s = second;
 globalThis.%s = secondText;
+globalThis.%s = textNode;
 el.%s = text;
 second.%s = secondText;
 document.%s.%s(el);
 document.%s.%s(second);
+document.%s.%s(textNode);
+document.%s.%s(second);
+document.%s.%s(second);
+document.%s.%s(textNode);
 1;
 """
             DomSchema.DomNode.createElement
             DomSchema.DomNode.createElement
+            DomSchema.DomNode.createTextNode
             DomSchema.Globals.scriptElement
             DomSchema.Globals.scriptText
             DomSchema.Globals.scriptSecondElement
             DomSchema.Globals.scriptSecondText
+            DomSchema.Globals.scriptTextNode
             DomSchema.DomNode.textContent
             DomSchema.DomNode.textContent
+            DomSchema.DomNode.body
+            DomSchema.DomNode.appendChild
+            DomSchema.DomNode.body
+            DomSchema.DomNode.appendChild
+            DomSchema.DomNode.body
+            DomSchema.DomNode.appendChild
+            DomSchema.DomNode.body
+            DomSchema.DomNode.removeChild
             DomSchema.DomNode.body
             DomSchema.DomNode.appendChild
             DomSchema.DomNode.body
@@ -1824,6 +2010,7 @@ document.%s.%s(second);
         sprintf """
 var child = document.%s.%s;
 var second = child.%s;
+var textNode = second.%s;
 var input = globalThis.%s;
 var inputRing = globalThis.%s;
 var fetch = globalThis.%s;
@@ -1834,18 +2021,26 @@ var fetchRing = globalThis.%s;
  document.%s === globalThis.%s &&
  child === globalThis.%s &&
  second === globalThis.%s &&
- document.%s.%s === second &&
+ textNode === globalThis.%s &&
+ document.%s.%s === textNode &&
+ second.%s === textNode &&
+ textNode.%s === null &&
  child.%s === globalThis.%s &&
  second.%s === globalThis.%s &&
+ textNode.%s === "copy" &&
  child.%s === document.%s &&
  second.%s === document.%s &&
+ textNode.%s === document.%s &&
  Object.getPrototypeOf(document.%s) === globalThis.%s &&
  Object.getPrototypeOf(child) === globalThis.%s &&
  Object.getPrototypeOf(second) === globalThis.%s &&
+ Object.getPrototypeOf(textNode) === globalThis.%s &&
  child.%s() === 96 &&
  child.%s() === 32 &&
  second.%s() === 88 &&
  second.%s() === 28 &&
+ textNode.%s() === 72 &&
+ textNode.%s() === 20 &&
  document.__lastInputTarget === document.%s &&
  document.__lastInputType === "click" &&
  input.target === document.%s &&
@@ -1865,11 +2060,14 @@ var fetchRing = globalThis.%s;
  fetchRing.current === fetch &&
  fetchRing.head === 1 &&
  fetchRing.tail === 1 &&
+ document.%s.%s() === 1 &&
+ document.%s.%s() === 1 &&
  document.%s.%s() === 320 &&
- document.%s.%s() === 160) ? 1 : 0;
+ document.%s.%s() === 204) ? 1 : 0;
 """
             DomSchema.DomNode.body
             DomSchema.DomNode.firstChild
+            DomSchema.DomNode.nextSibling
             DomSchema.DomNode.nextSibling
             DomSchema.Globals.fakeInput
             DomSchema.Globals.fakeInputRing
@@ -1882,26 +2080,39 @@ var fetchRing = globalThis.%s;
             DomSchema.Globals.domSame
             DomSchema.Globals.scriptElement
             DomSchema.Globals.scriptSecondElement
+            DomSchema.Globals.scriptTextNode
             DomSchema.DomNode.body
             DomSchema.DomNode.lastChild
+            DomSchema.DomNode.nextSibling
+            DomSchema.DomNode.nextSibling
             DomSchema.DomNode.textContent
             DomSchema.Globals.scriptText
             DomSchema.DomNode.textContent
             DomSchema.Globals.scriptSecondText
+            DomSchema.DomNode.textContent
             DomSchema.DomNode.parentNode
             DomSchema.DomNode.body
             DomSchema.DomNode.parentNode
             DomSchema.DomNode.body
+            DomSchema.DomNode.parentNode
+            DomSchema.DomNode.body
             DomSchema.DomNode.body
             DomSchema.Globals.elementPrototype
             DomSchema.Globals.elementPrototype
             DomSchema.Globals.elementPrototype
+            DomSchema.Globals.textPrototype
             DomSchema.DomNode.getLayoutWidth
             DomSchema.DomNode.getLayoutHeight
             DomSchema.DomNode.getLayoutWidth
             DomSchema.DomNode.getLayoutHeight
+            DomSchema.DomNode.getLayoutWidth
+            DomSchema.DomNode.getLayoutHeight
             DomSchema.DomNode.body
             DomSchema.DomNode.body
+            DomSchema.DomNode.body
+            DomSchema.DomNode.getInputDispatchCount
+            DomSchema.DomNode.body
+            DomSchema.DomNode.getFetchDispatchCount
             DomSchema.DomNode.body
             DomSchema.DomNode.getLayoutWidth
             DomSchema.DomNode.body
@@ -1921,10 +2132,12 @@ var fetchRing = globalThis.%s;
         runCheck "body-identity" "document.body === globalThis.__domSame ? 1 : 0;"
         runCheck "child-identity" "document.body.firstChild === globalThis.__documentWorldElement ? 1 : 0;"
         runCheck "second-identity" "document.body.firstChild.nextSibling === globalThis.__documentWorldSecondElement ? 1 : 0;"
-        runCheck "last-child" "document.body.lastChild === globalThis.__documentWorldSecondElement ? 1 : 0;"
+        runCheck "text-node-identity" "document.body.firstChild.nextSibling.nextSibling === globalThis.__documentWorldTextNode ? 1 : 0;"
+        runCheck "last-child" "document.body.lastChild === globalThis.__documentWorldTextNode ? 1 : 0;"
         runCheck "text-content" "globalThis.__documentWorldElement.textContent === \"hello\" ? 1 : 0;"
         runCheck "text-saved" "globalThis.__documentWorldElement.textContent === globalThis.__documentWorldText ? 1 : 0;"
         runCheck "second-text-saved" "globalThis.__documentWorldSecondElement.textContent === globalThis.__documentWorldSecondText ? 1 : 0;"
+        runCheck "text-node-content" "globalThis.__documentWorldTextNode.textContent === \"copy\" ? 1 : 0;"
         runCheck "text-hidden-saved" "globalThis.__documentWorldElement.getTextContent() === globalThis.__documentWorldText ? 1 : 0;"
         runCheck "text-accessor-hidden" "globalThis.__documentWorldElement.textContent === globalThis.__documentWorldElement.getTextContent() ? 1 : 0;"
         runCheck "text-own" "globalThis.__documentWorldElement.hasOwnProperty(\"textContent\") ? 1 : 0;"
@@ -1936,34 +2149,42 @@ var fetchRing = globalThis.%s;
         runCheck "text-c0" "globalThis.__documentWorldElement.textContent.charCodeAt(0) === 104 ? 1 : 0;"
         runCheck "text-c4" "globalThis.__documentWorldElement.textContent.charCodeAt(4) === 111 ? 1 : 0;"
         runCheck "parent-node" "globalThis.__documentWorldElement.parentNode === document.body ? 1 : 0;"
+        runCheck "second-parent-node" "globalThis.__documentWorldSecondElement.parentNode === document.body ? 1 : 0;"
+        runCheck "text-node-parent" "globalThis.__documentWorldTextNode.parentNode === document.body ? 1 : 0;"
         runCheck "body-proto" "Object.getPrototypeOf(document.body) === globalThis.__documentWorldElementPrototype ? 1 : 0;"
         runCheck "child-proto" "Object.getPrototypeOf(globalThis.__documentWorldElement) === globalThis.__documentWorldElementPrototype ? 1 : 0;"
+        runCheck "text-node-proto" "Object.getPrototypeOf(globalThis.__documentWorldTextNode) === globalThis.__documentWorldTextPrototype ? 1 : 0;"
         runCheck "child-width" "globalThis.__documentWorldElement.getLayoutWidth() === 96 ? 1 : 0;"
         runCheck "child-height" "globalThis.__documentWorldElement.getLayoutHeight() === 32 ? 1 : 0;"
         runCheck "second-width" "globalThis.__documentWorldSecondElement.getLayoutWidth() === 88 ? 1 : 0;"
         runCheck "second-height" "globalThis.__documentWorldSecondElement.getLayoutHeight() === 28 ? 1 : 0;"
+        runCheck "text-node-width" "globalThis.__documentWorldTextNode.getLayoutWidth() === 72 ? 1 : 0;"
+        runCheck "text-node-height" "globalThis.__documentWorldTextNode.getLayoutHeight() === 20 ? 1 : 0;"
         runCheck "input-target" "document.__lastInputTarget === document.body ? 1 : 0;"
         runCheck "input-ring" "globalThis.__documentWorldFakeInputRing.head === 1 ? 1 : 0;"
+        runCheck "input-count" "document.body.getInputDispatchCount() === 1 ? 1 : 0;"
         runCheck "fetch-body" "document.__lastFetchBody === globalThis.__documentWorldFakeFetchBody ? 1 : 0;"
         runCheck "fetch-handle" "globalThis.__documentWorldFakeFetchBody.chainId === 42 ? 1 : 0;"
         runCheck "fetch-no-bytes" "globalThis.__documentWorldFakeFetchBody.bytes === undefined ? 1 : 0;"
+        runCheck "fetch-count" "document.body.getFetchDispatchCount() === 1 ? 1 : 0;"
         runCheck "body-width" "document.body.getLayoutWidth() === 320 ? 1 : 0;"
-        runCheck "body-height" "document.body.getLayoutHeight() === 160 ? 1 : 0;"
+        runCheck "body-height" "document.body.getLayoutHeight() === 204 ? 1 : 0;"
 
     printfn "document-world setup=0x%X expected=0x%X" setupResult jsOne
     printfn "document-world bodyInit=0x%X object=globalThis.%s" bodyInit DomSchema.Globals.domRoot
     printfn "document-world mutate=0x%X expected=0x%X" mutateResult jsOne
-    printfn "document-world layoutResult=%d expected=3 rects=%d" layoutResult rects.Length
+    printfn "document-world layoutResult=%d expected=4 rects=%d" layoutResult rects.Length
     printfn "document-world cleanTickResult=%d expected=0" cleanTickResult
     printfn "document-world jsVerify=0x%X expected=0x%X" verifyResult jsOne
-    printfn "document-world prototypes window=0x%X document=0x%X node=0x%X element=0x%X"
+    printfn "document-world prototypes window=0x%X document=0x%X node=0x%X element=0x%X text=0x%X"
         surface.WindowPrototype
         surface.DocumentPrototype
         surface.NodePrototype
         surface.ElementPrototype
+        surface.TextPrototype
     printfn "document-world displayBase=0x%X displayBytes=%d svg=%s" displayBase displayBytes outputSvg
 
-    if setupResult = jsOne && mutateResult = jsOne && layoutResult = 3L && cleanTickResult = 0L && verifyResult = jsOne && rects.Length = 3 then
+    if setupResult = jsOne && mutateResult = jsOne && layoutResult = 4L && cleanTickResult = 0L && verifyResult = jsOne && rects.Length = 4 then
         printfn "document-world=ok input=%s" input
         0
     else

@@ -19,7 +19,7 @@
 - [x] Move DOM slot/schema descriptors out of smoke-specific compiler code into a shared experiment descriptor.
 - [x] Keep hidden-slot ids out of JS source; DOM API methods are JS-visible function objects backed by runtime/compiler-owned hidden-slot reads.
 - [x] Expand the shared DOM schema descriptor to cover children, parent, text, dirty flags, and the minimal document fields.
-- [x] Add minimal `Window`/`Document`/`Element` API surface backed by shared heap objects.
+- [x] Add minimal `Window`/`Document`/`Element`/`Text` API surface backed by shared heap objects.
 - [x] Run a JS script that mutates the shared DOM before compiled F# layout.
 - [x] Compile a natural recursive F# layout over the shared DOM object graph.
 - [x] Emit a display list from the document-world layout smoke.
@@ -38,14 +38,15 @@
 - [x] Keep `nodeType` public and layout box reads behind JS-visible verification methods for this smoke.
 - [x] Ensure JS source never receives hidden-slot ids and never calls hidden-slot builtins.
 - [x] Create DOM nodes through `document.createElement` as ordinary JS heap objects with F# views attached to the same pointers.
-- [ ] Add `document.createTextNode` and real text-node child objects; the current smoke uses `textContent`.
+- [x] Add `document.createTextNode` and real text-node child objects.
 - [x] Support `appendChild` for multiple children: parent link, first-child link, last-child link, sibling chain, dirtying, and return value.
-- [ ] Support enough reparent/removal semantics for the smoke to catch stale sibling/parent bugs.
+- [x] Support enough reparent/removal semantics for the smoke to catch stale sibling/parent bugs.
 - [x] Expand FCS lowering for the next natural F# surface: `let rec`, direct recursive calls, and child traversal.
-- [ ] Add real null/end checks for unbounded child traversal; the current recursive smoke is bounded to the two injected children.
+- [x] Add real null/end checks for unbounded child traversal.
 - [x] Compile a natural recursive layout over the shared DOM tree, not a one-child special case.
 - [x] Emit a display list whose rect count and positions depend on the traversed DOM tree.
 - [x] Add a minimal F# document tick: run layout when dirty, emit display list, then return zero on a clean tick.
+- [x] Drain deterministic input/fetch hook counters from the compiled F# document tick.
 - [ ] Drain scripts/microtasks from the compiled F# document tick; scripts are still run by the harness before layout.
 - [x] Add deterministic fake input hook: inject one click event record and dispatch it through document-local heap state.
 - [x] Add deterministic fake fetch hook: deliver one immutable host buffer-chain view handle into a JS-visible response object.

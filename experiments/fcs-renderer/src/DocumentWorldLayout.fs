@@ -23,6 +23,10 @@ type DomNode = {
     mutable width: int64
     mutable height: int64
     mutable dirty: int64
+    mutable pendingInput: int64
+    mutable pendingFetch: int64
+    mutable inputDispatchCount: int64
+    mutable fetchDispatchCount: int64
 }
 
 let writeSlot index slot value =
@@ -39,23 +43,29 @@ let emitRect index x y w h r g b =
     writeSlot index 7L b
 
 let rec layoutChildren node index y =
-    if index = 2L then
+    if node = null then
         index
     else
-        let label = node.text
-        node.x <- 24L
-        node.y <- y
-        node.width <- if index = 0L then 96L else 88L
-        node.height <- if index = 0L then 32L else 28L
-        node.dirty <- 0L
-        if index = 0L then
-            emitRect (index + 1L) node.x node.y node.width node.height 63L 131L 248L
-        else
-            emitRect (index + 1L) node.x node.y node.width node.height 16L 185L 129L
-        if node.text = label then
+        match node.kind with
+        | ElementNode _ ->
+            node.x <- 24L
+            node.y <- y
+            node.width <- if index = 0L then 96L else 88L
+            node.height <- if index = 0L then 32L else 28L
+            node.dirty <- 0L
+            if index = 0L then
+                emitRect (index + 1L) node.x node.y node.width node.height 63L 131L 248L
+            else
+                emitRect (index + 1L) node.x node.y node.width node.height 16L 185L 129L
             layoutChildren node.nextSibling (index + 1L) (y + 44L)
-        else
-            index
+        | TextNode _ ->
+            node.x <- 32L
+            node.y <- y
+            node.width <- 72L
+            node.height <- 20L
+            node.dirty <- 0L
+            emitRect (index + 1L) node.x node.y node.width node.height 234L 179L 8L
+            layoutChildren node.nextSibling (index + 1L) (y + 32L)
 
 let layout body =
     match body.kind with
@@ -63,7 +73,7 @@ let layout body =
         body.x <- 0L
         body.y <- 0L
         body.width <- 320L
-        body.height <- 160L
+        body.height <- 204L
         body.dirty <- 0L
         emitRect 0L body.x body.y body.width body.height 241L 245L 249L
         let count = layoutChildren body.firstChild 0L 24L
@@ -71,8 +81,18 @@ let layout body =
     | TextNode _ ->
         0L
 
+let drainHooks body =
+    if body.pendingInput <> 0L then
+        body.pendingInput <- 0L
+        body.inputDispatchCount <- body.inputDispatchCount + 1L
+    if body.pendingFetch <> 0L then
+        body.pendingFetch <- 0L
+        body.fetchDispatchCount <- body.fetchDispatchCount + 1L
+    0L
+
 let documentTick body =
-    if body.dirty = 0L then
+    let drained = drainHooks body
+    if body.dirty = drained then
         0L
     else
         layout body

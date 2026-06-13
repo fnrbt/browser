@@ -165,24 +165,26 @@ of hand-building one object in the harness.
 `FcsLayoutCompiler --run-document-world experiments/fcs-renderer/src/DocumentWorldLayout.fs`
 now runs a wider end-to-end prototype for the proposed browser boundary:
 
-- The harness installs `Window`, `Document`, `Node`, and `Element` prototype
-  objects in the JS heap. DOM API methods/accessors live on those prototypes,
-  not as per-object smoke methods.
-- JS creates `window`, `document`, `document.body`, and elements through the
-  prototype-backed surface.
+- The harness installs `Window`, `Document`, `Node`, `Element`, and `Text`
+  prototype objects in the JS heap. DOM API methods/accessors live on those
+  prototypes, not as per-object smoke methods.
+- JS creates `window`, `document`, `document.body`, elements, and a text node
+  through the prototype-backed surface.
 - The compiler-owned `appendChild` implementation attaches the hidden F#
   `DomNode`/`NodeKind` view to the same child object, maintains parent,
   first-child, last-child, next-sibling, and dirty hidden fields, and returns
   the child. JS source sees no hidden-slot ids.
-- JS appends two element children and writes their `textContent` through a
-  prototype accessor backed by the hidden text slot.
+- JS appends two element children and one text node, writes `textContent`
+  through a prototype accessor backed by the hidden text slot, removes/reappends
+  one child, and reappends an existing child to test same-parent reparenting.
 - Compiled F# runs `documentTick document.body`. The first tick recursively
-  walks the sibling chain, writes layout fields on the same objects, and emits
-  three display-list rects. The second tick observes the clean dirty flag and
-  returns zero.
+  walks the null-terminated sibling chain, drains deterministic input/fetch
+  counters from hidden slots, writes layout fields on the same objects, and
+  emits four display-list rects. The second tick observes the clean dirty flag
+  and returns zero.
 - JS verifies object identity, sibling/parent links, prototype identity,
-  textContent accessors, and layout reads through JS-visible methods on the
-  same heap objects.
+  textContent accessors, remove/reappend ordering, hook counters, and layout
+  reads through JS-visible methods on the same heap objects.
 - The smoke injects deterministic input and fetch completion hooks. The input
   event points at the same `document.body` object. The fake fetch response body
   is a host buffer-chain view descriptor (`chainId`, `offset`, `byteLength`);
@@ -192,19 +194,19 @@ Observed result:
 
 ```text
 document-world setup=0x9 expected=0x9
-document-world bodyInit=0x136F0 object=globalThis.__domRoot
+document-world bodyInit=0x137B0 object=globalThis.__domRoot
 document-world mutate=0x9 expected=0x9
-document-world layoutResult=3 expected=3 rects=3
+document-world layoutResult=4 expected=4 rects=4
 document-world cleanTickResult=0 expected=0
 document-world jsVerify=0x9 expected=0x9
-document-world prototypes window=0x12CC8 document=0x12C08 node=0x12BA8 element=0x12C68
+document-world prototypes window=0x12D28 document=0x12C08 node=0x12BA8 element=0x12C68 text=0x12CC8
 document-world displayBase=0x560000000000 displayBytes=65536 svg=experiments/fcs-renderer/out/document-world.svg
 document-world=ok input=experiments/fcs-renderer/src/DocumentWorldLayout.fs
 ```
 
-The emitted SVG currently contains a 320x160 root rect plus two child rects.
+The emitted SVG currently contains a 320x204 root rect plus three child rects.
 This is still a prototype, not real layout: the DOM prototypes are installed by
-the smoke harness rather than baked into a base heap image, `document.createTextNode`
-is not implemented, child traversal is still bounded by the deterministic smoke
-shape, script/microtask draining is outside the compiled F# tick, and the real
+the smoke harness rather than baked into a base heap image, scripts and
+microtasks are still driven by the harness before layout, the deterministic
+input/fetch hooks are counters rather than real scheduler rings, and the real
 engine files still require much broader FCS lowering.

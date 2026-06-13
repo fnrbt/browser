@@ -13,21 +13,23 @@ dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompile
   experiments/fcs-renderer/out/document-world.svg
 ```
 
-It proves one JS-created window/document/body/element graph, prototype-installed
-compiler-owned DOM methods/accessors, F# hidden representation fields on the
-same objects, JS mutation before layout, recursive sibling traversal, F# layout
-mutation, dirty clean-tick behavior, display-list output, and deterministic
-input/fetch hook skeletons. The remaining phase work is moving the prototype
-surface into a base heap image, adding real text-node/reparent/removal semantics,
-moving script/microtask draining into the compiled F# document tick, and
-expanding FCS lowering enough for the real engine files.
+It proves one JS-created window/document/body/element/text-node graph,
+prototype-installed compiler-owned DOM methods/accessors, F# hidden
+representation fields on the same objects, JS mutation before layout,
+null-terminated recursive sibling traversal, remove/reappend ordering, F#
+layout mutation, dirty clean-tick behavior, display-list output, and
+deterministic input/fetch hook counters drained by the compiled F# tick. The
+remaining phase work is moving the prototype surface into a base heap image,
+moving script/microtask draining into the compiled F# document tick, replacing
+fake hook counters with real scheduler rings, and expanding FCS lowering enough
+for the real engine files.
 
 ## Phase Outcome
 
 The next phase should end with one command that:
 
 1. Hydrates the real JS heap/JIT runtime.
-2. Installs a minimal `Window`/`Document`/`Element` API surface.
+2. Installs a minimal `Window`/`Document`/`Element`/`Text` API surface.
 3. Creates one document world root in the shared heap.
 4. Runs a JS script in that world, for example:
 
@@ -83,10 +85,11 @@ provides host resources and scheduling.
    host-side tree.
 
    Current support covers `window`, `document`, `document.body`,
-   `document.createElement`, `appendChild`, `firstChild`, `lastChild`,
-   `nextSibling`, `parentNode`, `textContent`, and layout box verification
-   methods. It is installed by the smoke harness as prototype state, not yet
-   by real constructors or a base heap image.
+   `document.createElement`, `document.createTextNode`, `appendChild`,
+   `removeChild`, `firstChild`, `lastChild`, `nextSibling`, `parentNode`,
+   `textContent`, and layout/hook verification methods. It is installed by the
+   smoke harness as prototype state, not yet by real constructors or a base heap
+   image.
 
 4. Compile a natural F# layout function over that object graph. Initial
    recursive sibling traversal done.
@@ -103,9 +106,8 @@ provides host resources and scheduling.
    ```
 
    The current source uses normal `let rec`, direct recursive calls, child
-   traversal through `nextSibling`, and direct field get/set. It is still
-   bounded to the deterministic two-child smoke instead of using a true null/end
-   traversal.
+   traversal through `nextSibling`, a real `node = null` end check, direct field
+   get/set, and pattern matching for both element and text node cases.
 
 5. Emit a display list from F# layout. Expanded smoke done.
 
@@ -120,15 +122,16 @@ provides host resources and scheduling.
 
 7. Add fake host hooks after the document skeleton works. Prototype skeleton done.
 
-   The current smoke uses deterministic in-process hook objects for:
+   The current smoke uses deterministic in-process hook objects/counters for:
 
    - input event injection
    - fetch completion injection
    - immutable host buffer-chain handles
 
    The fake fetch body is a JS-visible view object containing only host-chain
-   metadata. It intentionally does not copy bytes into the shared GC heap. Real
-   scheduler rings and fetch/body stream integration remain future work.
+   metadata. It intentionally does not copy bytes into the shared GC heap. The
+   compiled F# tick drains hidden hook counters; real scheduler rings and
+   fetch/body stream integration remain future work.
 
 ## Success Criteria
 
