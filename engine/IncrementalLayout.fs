@@ -1051,7 +1051,16 @@ let rec layoutIncremental
             let ctx =
                 match style.Height with
                 | Some h -> { ctx with ContainingHeight = Some h }
-                | None -> ctx
+                | None ->
+                    // Height is auto, but if it's fixed by aspect-ratio the box still
+                    // has a definite height — propagate it so percentage-height children
+                    // (e.g. an object-fit:cover img with height:100% inside an
+                    // aspect-ratio thumbnail) resolve against this box instead of a
+                    // distant ancestor (which would make the image hugely over-tall).
+                    match style.AspectRatio with
+                    | Some (rw, rh) when rw > 0.0 && rh > 0.0 ->
+                        { ctx with ContainingHeight = Some (ownWidth * rh / rw) }
+                    | _ -> ctx
 
             // Layout children incrementally (each child may hit its own cache)
             let mutable cache = cache
@@ -1190,8 +1199,10 @@ let rec layoutIncremental
             // Determine layout mode
             let (contentWidth, contentHeight, positionedBoxes) =
                 match style.Display with
-                | Flex ->
-                    // Use flexbox layout with wrap support
+                | Flex | InlineFlex ->
+                    // Use flexbox layout with wrap support (inline-flex lays out its
+                    // children identically to flex; it only differs in outer display,
+                    // which is handled by the shrink-to-fit width path above).
                     let flexDir = style.FlexDirection |> Option.defaultValue Row
                     let isRow = match flexDir with Row | RowReverse -> true | Column | ColumnReverse -> false
                     let isReverse = match flexDir with RowReverse | ColumnReverse -> true | _ -> false
@@ -3095,15 +3106,30 @@ let rec layoutIncremental
                         let selectHeight = style.FontSize * 1.5 + 4.0
                         selectHeight + padding.Top + padding.Bottom + borderV
                 elif tag = "svg" then
-                    // CSS height first, then HTML attribute, then 150 default.
-                    // (see SVG sizing note above — don't measure children).
+                    // CSS height first, then derive from the intrinsic aspect ratio
+                    // applied to the used width (so a square-viewBox SVG sized by
+                    // width alone stays square instead of stretching to the 150
+                    // default). Ratio: width+height attrs if both present, else the
+                    // viewBox dimensions. (see SVG sizing note above — don't measure children).
                     match style.Height with
                     | Some h ->
                         match style.BoxModel.BoxSizing with
                         | ContentBox -> h + padding.Top + padding.Bottom + borderV
                         | BorderBox -> h
                     | None ->
-                        parseAttrFloat "height" |> Option.defaultValue 150.0
+                        let contentW = width - padding.Left - padding.Right - borderH
+                        let ratio =
+                            match parseAttrFloat "width", parseAttrFloat "height" with
+                            | Some aw, Some ah when aw > 0.0 && ah > 0.0 -> Some (aw, ah)
+                            | _ ->
+                                match attrs.TryFind "viewBox" |> Option.bind Browser.Svg.parseViewBox with
+                                | Some vb when vb.Width > 0.0 && vb.Height > 0.0 -> Some (vb.Width, vb.Height)
+                                | _ -> None
+                        let contentH =
+                            match ratio with
+                            | Some (rw, rh) -> contentW * rh / rw
+                            | None -> parseAttrFloat "height" |> Option.defaultValue 150.0
+                        contentH + padding.Top + padding.Bottom + borderV
                 elif tag = "iframe" then
                     // HTML5 spec default for iframe: 300x150
                     // Check CSS height first, then attribute, then default
@@ -3123,25 +3149,30 @@ let rec layoutIncremental
                         | ContentBox -> h + padding.Top + padding.Bottom + borderV
                         | BorderBox -> h
                     | None ->
-                        let attrHeight =
-                            match parseAttrFloat "height" with
-                            | Some h -> h
-                            | None ->
-                                // Try to derive height from intrinsic aspect ratio
-                                let fromBitmap =
-                                    match attrs.TryFind "src", imageSizeLookup with
-                                    | Some url, Some lookup ->
-                                        match lookup url with
-                                        | Some (imgW, imgH) when imgW > 0 && imgH > 0 ->
-                                            let contentW = width - padding.Left - padding.Right - borderH
-                                            Some (contentW * float imgH / float imgW)
-                                        | _ -> None
+                        // height:auto — derive the height from the aspect ratio applied
+                        // to the *used* width, NOT from the raw height attribute. The
+                        // width/height attributes only establish the intrinsic ratio;
+                        // using the height attribute as the used height stretches the
+                        // image whenever CSS constrains the width (e.g. a square photo
+                        // with width:min(300px,100%) and height:auto). Ratio source:
+                        // the width+height attributes when both are present, else the
+                        // decoded bitmap's intrinsic size.
+                        let contentW = width - padding.Left - padding.Right - borderH
+                        let ratio =
+                            match parseAttrFloat "width", parseAttrFloat "height" with
+                            | Some aw, Some ah when aw > 0.0 && ah > 0.0 -> Some (aw, ah)
+                            | _ ->
+                                match attrs.TryFind "src", imageSizeLookup with
+                                | Some url, Some lookup ->
+                                    match lookup url with
+                                    | Some (imgW, imgH) when imgW > 0 && imgH > 0 -> Some (float imgW, float imgH)
                                     | _ -> None
-                                match fromBitmap with
-                                | Some h -> h
-                                | None ->
-                                    parseAttrFloat "width" |> Option.defaultValue 150.0
-                        attrHeight + padding.Top + padding.Bottom + borderV
+                                | _ -> None
+                        let contentH =
+                            match ratio with
+                            | Some (rw, rh) -> contentW * rh / rw
+                            | None -> parseAttrFloat "height" |> Option.defaultValue (parseAttrFloat "width" |> Option.defaultValue 150.0)
+                        contentH + padding.Top + padding.Bottom + borderV
                 elif tag = "math" then
                     match style.Height with
                     | Some h ->

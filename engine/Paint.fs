@@ -59,9 +59,10 @@ let rec private domToLayoutBox (node: Browser.Dom.Node) : MLayoutBox option =
     | _ -> None
 
 /// Parse SVG color value (basic support for named colors, hex, rgb)
-let parseSvgColor (s: string) : Color =
+let parseSvgColor (currentColor: Color) (s: string) : Color =
     let s = s.Trim().ToLowerInvariant()
     match s with
+    | "currentcolor" -> currentColor
     | "black" -> Color.rgb 0uy 0uy 0uy
     | "white" -> Color.rgb 255uy 255uy 255uy
     | "red" -> Color.rgb 255uy 0uy 0uy
@@ -1430,14 +1431,14 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             let stroke = getSvgAttr box.attrs "stroke"
             let strokeWidth = getF "stroke-width" 1.0
             if fill <> "none" then
-                ops.Add(SetFillColor (parseSvgColor fill))
+                ops.Add(SetFillColor (parseSvgColor box.style.Color fill))
                 if cornerR > 0.0 then
                     ops.Add(FillRoundRect(lx + rectX, ly + rectY, rw, rh, cornerR))
                 else
                     ops.Add(FillRect(lx + rectX, ly + rectY, rw, rh))
             match stroke with
             | Some s when s <> "none" ->
-                ops.Add(SetStrokeColor (parseSvgColor s))
+                ops.Add(SetStrokeColor (parseSvgColor box.style.Color s))
                 ops.Add(SetLineWidth strokeWidth)
                 emitStrokeProps ops box.attrs svgCtx
                 if cornerR > 0.0 then
@@ -1465,11 +1466,11 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             let stroke = getSvgAttr box.attrs "stroke"
             let strokeWidth = getF "stroke-width" 1.0
             if fill <> "none" then
-                ops.Add(SetFillColor (parseSvgColor fill))
+                ops.Add(SetFillColor (parseSvgColor box.style.Color fill))
                 ops.Add(FillCircle(lx + cx, ly + cy, r))
             match stroke with
             | Some s when s <> "none" ->
-                ops.Add(SetStrokeColor (parseSvgColor s))
+                ops.Add(SetStrokeColor (parseSvgColor box.style.Color s))
                 ops.Add(SetLineWidth strokeWidth)
                 emitStrokeProps ops box.attrs svgCtx
                 ops.Add(StrokeCircle(lx + cx, ly + cy, r))
@@ -1495,11 +1496,11 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             let stroke = getSvgAttr box.attrs "stroke"
             let strokeWidth = getF "stroke-width" 1.0
             if fill <> "none" then
-                ops.Add(SetFillColor (parseSvgColor fill))
+                ops.Add(SetFillColor (parseSvgColor box.style.Color fill))
                 ops.Add(FillEllipse(lx + cx, ly + cy, rx, ry))
             match stroke with
             | Some s when s <> "none" ->
-                ops.Add(SetStrokeColor (parseSvgColor s))
+                ops.Add(SetStrokeColor (parseSvgColor box.style.Color s))
                 ops.Add(SetLineWidth strokeWidth)
                 emitStrokeProps ops box.attrs svgCtx
                 ops.Add(StrokeEllipse(lx + cx, ly + cy, rx, ry))
@@ -1523,7 +1524,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             let y2 = getF "y2" box.height
             let stroke = getSvgAttr box.attrs "stroke" |> Option.defaultValue "black"
             let strokeWidth = getF "stroke-width" 1.0
-            ops.Add(SetStrokeColor (parseSvgColor stroke))
+            ops.Add(SetStrokeColor (parseSvgColor box.style.Color stroke))
             ops.Add(SetLineWidth strokeWidth)
             emitStrokeProps ops box.attrs svgCtx
             ops.Add(DrawLine(lx + x1, ly + y1, lx + x2, ly + y2, DrawOp.Solid))
@@ -1545,7 +1546,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 let points = parseSvgPoints pointsStr |> List.map (fun (px, py) -> (lx + px, ly + py))
                 let stroke = getSvgAttr box.attrs "stroke" |> Option.defaultValue "black"
                 let strokeWidth = getF "stroke-width" 1.0
-                ops.Add(SetStrokeColor (parseSvgColor stroke))
+                ops.Add(SetStrokeColor (parseSvgColor box.style.Color stroke))
                 ops.Add(SetLineWidth strokeWidth)
                 emitStrokeProps ops box.attrs svgCtx
                 ops.Add(StrokePolyline points)
@@ -1570,11 +1571,11 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 let stroke = getSvgAttr box.attrs "stroke"
                 let strokeWidth = getF "stroke-width" 1.0
                 if fill <> "none" then
-                    ops.Add(SetFillColor (parseSvgColor fill))
+                    ops.Add(SetFillColor (parseSvgColor box.style.Color fill))
                     ops.Add(FillPolygon points)
                 match stroke with
                 | Some s when s <> "none" ->
-                    ops.Add(SetStrokeColor (parseSvgColor s))
+                    ops.Add(SetStrokeColor (parseSvgColor box.style.Color s))
                     ops.Add(SetLineWidth strokeWidth)
                     emitStrokeProps ops box.attrs svgCtx
                     ops.Add(StrokePolygon points)
@@ -1649,13 +1650,13 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                                 ops.Add(FillPath (pathData, fillRule))
                     | None ->
                         // Regular solid color fill
-                        let c = parseSvgColor fill
+                        let c = parseSvgColor box.style.Color fill
                         let c = if fillOpacity < 1.0 then Color.rgba c.R c.G c.B (byte (float c.A * fillOpacity)) else c
                         ops.Add(SetFillColor c)
                         ops.Add(FillPath (pathData, fillRule))
                 match stroke with
                 | Some s when s <> "none" ->
-                    ops.Add(SetStrokeColor (parseSvgColor s))
+                    ops.Add(SetStrokeColor (parseSvgColor box.style.Color s))
                     ops.Add(SetLineWidth strokeWidth)
                     emitStrokeProps ops box.attrs svgCtx
                     ops.Add(StrokePath pathData)
@@ -1692,7 +1693,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 |> List.tryPick (fun c -> c.text)
                 |> Option.defaultValue ""
             if textContent.Length > 0 && fill <> "none" then
-                ops.Add(SetFillColor (parseSvgColor fill))
+                ops.Add(SetFillColor (parseSvgColor box.style.Color fill))
                 emitShapedText ops textContent (x + tx) (y + ty) fontFamily fontSize 400 false 0.0
 
         // SVG root - set up viewBox transform and viewport clip

@@ -594,6 +594,10 @@ let private shouldFetchResource (state: BrowserState) (url: string) (pageUrl: st
 /// Module-level adblock ref for ImageLoader access
 let mutable private adblockRef : Browser.AdblockEngine.AdblockState option = None
 let mutable private currentPageUrl : string = ""
+/// Count of in-flight @font-face downloads. Headless capture waits on this so the
+/// final screenshot reliably reflects loaded webfonts — the async network loads
+/// otherwise race the render and the page falls back to default fonts.
+let private pendingWebFontLoads = ref 0
 
 /// Parse HTML and set up live DOM + stylesheet
 let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
@@ -828,9 +832,22 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                             Some (resolved, ff.Family, ff.Weight, ff.Style = "italic")
                     | [] -> None)
                 |> List.distinct
+            // A family|weight|italic is often split across several @font-face blocks
+            // by unicode-range (e.g. Google Fonts "latin" vs "latin-ext" vs "cyrillic"),
+            // each shipping ONLY its subset's glyphs. We register one font per face, so
+            // pick the variant most likely to cover common text: prefer the basic-latin
+            // subset over extended-only ones (which lack basic-latin glyphs and would
+            // make ordinary body text fall back entirely). We don't parse unicode-range,
+            // so use the conventional "-ext"/"latin-ext" subset marker in the URL.
+            let subsetRank (url: string) =
+                let u = url.ToLowerInvariant()
+                if u.Contains("latin-ext") || u.Contains("-ext-") || u.Contains("-ext.") then 2
+                elif u.Contains("latin") then 0
+                else 1
             let seenFaces = System.Collections.Generic.HashSet<string>(System.StringComparer.OrdinalIgnoreCase)
             let queued =
                 candidates
+                |> List.sortBy (fun (resolved, _, _, _) -> subsetRank resolved)
                 |> List.choose (fun (resolved, family, weight, italic) ->
                     let faceKey = sprintf "%s|%d|%b" family weight italic
                     if seenFaces.Add(faceKey) then
@@ -838,17 +855,21 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                     else
                         None)
             for (resolved, family, weight, italic) in queued do
+                System.Threading.Interlocked.Increment(&pendingWebFontLoads.contents) |> ignore
                 Threading.Tasks.Task.Run(fun () ->
                     try
-                        let (bytes, _) = Browser.NetworkService.fetchBytesWithContentType resolved
-                        Browser.RenderService.registerWebFont family weight italic bytes
-                        if state.LoadGeneration = loadGeneration && Object.ReferenceEquals(getActiveTab state, tab) then
-                            tab.LayoutCache <- Map.empty
-                            tab.LayoutRoot <- None
-                            tab.ContentDirty <- true
-                    with ex ->
-                        if traceBrowseTiming then
-                            eprintfn "[font-face] async load failed %s: %s" resolved ex.Message) |> ignore
+                        try
+                            let (bytes, _) = Browser.NetworkService.fetchBytesWithContentType resolved
+                            Browser.RenderService.registerWebFont family weight italic bytes
+                            if state.LoadGeneration = loadGeneration && Object.ReferenceEquals(getActiveTab state, tab) then
+                                tab.LayoutCache <- Map.empty
+                                tab.LayoutRoot <- None
+                                tab.ContentDirty <- true
+                        with ex ->
+                            if traceBrowseTiming then
+                                eprintfn "[font-face] async load failed %s: %s" resolved ex.Message
+                    finally
+                        System.Threading.Interlocked.Decrement(&pendingWebFontLoads.contents) |> ignore) |> ignore
             queued.Length
 
         tab.DomRoot <- Some mutableRoot
@@ -3255,6 +3276,19 @@ let run (argv: string array) =
                     pumpBrowseWaitOnce() |> ignore
                     settleTicks <- settleTicks + 1
                     sleepForSoonTimer()
+                // Wait for in-flight @font-face downloads so the screenshot reflects
+                // them rather than the fallback font (async loads race the render).
+                let fontWaitSw = System.Diagnostics.Stopwatch.StartNew()
+                while System.Threading.Volatile.Read(&pendingWebFontLoads.contents) > 0
+                      && fontWaitSw.ElapsedMilliseconds < 5000L do
+                    pumpBrowseWaitOnce() |> ignore
+                    Threading.Thread.Sleep(15)
+                // Final relayout so the render reflects late-loaded webfonts. The async
+                // font registration sets ContentDirty + clears the layout cache, but that
+                // can land just as the wait loop exits — renderFrame only paints the
+                // cached ContentCmds, so without this the screenshot keeps the fallback
+                // font that was measured before the webfont arrived.
+                updateContent state width height
             logStage "wait"
             if System.Environment.GetEnvironmentVariable("JS_BROWSER_PRINT_PROBES") = "1" then
                 BrowserDomBridge.printDomStateProbe "after-browse-wait"

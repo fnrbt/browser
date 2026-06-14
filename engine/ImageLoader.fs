@@ -146,9 +146,6 @@ let getImageSize (url: string) : (int * int) option =
         | Some (Ok fb) -> Some (fb.W, fb.H)
         | _ -> None
 
-// Wire up image size lookup for layout's aspect ratio calculation
-do Browser.IncrementalLayout.imageSizeLookup <- Some getImageSize
-
 /// Optional filter function — set by BrowserApp to check adblock before image fetch
 let mutable imageFilter : (string -> bool) option = None
 
@@ -209,3 +206,52 @@ let loadImage (url: string) : Result<Framebuffer, string> =
                     Error "loading"
             | _ ->
                 Error "download failed"
+
+/// Extract an SVG's intrinsic pixel size from its root <svg> tag: the width and
+/// height attributes when both are unit-less/px, otherwise the viewBox extent.
+/// Used so an <img src="*.svg"> derives its auto dimension from the SVG's aspect
+/// ratio (the raster bitmap cache knows nothing about SVGs).
+let private svgIntrinsicSize (svgText: string) : (int * int) option =
+    let rx pat input =
+        let m = System.Text.RegularExpressions.Regex.Match(input, pat, System.Text.RegularExpressions.RegexOptions.IgnoreCase)
+        if m.Success then Some m.Groups.[1].Value else None
+    match rx "<svg\\b([^>]*)>" svgText with
+    | None -> None
+    | Some attrStr ->
+        let px name =
+            rx (name + "\\s*=\\s*[\"']([^\"']*)[\"']") attrStr
+            |> Option.bind (fun v ->
+                match System.Double.TryParse(v.Trim().Replace("px", "")) with
+                | true, n when n > 0.0 -> Some n
+                | _ -> None)
+        match px "width", px "height" with
+        | Some w, Some h -> Some (int (round w), int (round h))
+        | _ ->
+            rx "viewBox\\s*=\\s*[\"']([^\"']*)[\"']" attrStr
+            |> Option.bind Browser.Svg.parseViewBox
+            |> Option.bind (fun vb ->
+                if vb.Width > 0.0 && vb.Height > 0.0 then Some (int (round vb.Width), int (round vb.Height)) else None)
+
+/// Intrinsic-size lookup used by layout to derive an <img>'s auto dimension from
+/// its aspect ratio. SVGs resolve their ratio from the SVG markup (viewBox /
+/// width / height). For raster images in synchronous (headless) mode there is no
+/// second layout pass after decode, so force the (cached) decode here — otherwise
+/// the first and only layout sees no intrinsic size, falls back to a default
+/// height, and paint stretches the bitmap to fill the wrong-aspect box. In async
+/// mode this stays non-blocking; a relayout fires when the decode completes.
+let getImageSizeForLayout (url: string) : (int * int) option =
+    match getImageSize url with
+    | Some sz -> Some sz
+    | None ->
+        if isSvgUrl url then
+            match loadSvgContent url with
+            | Ok text -> svgIntrinsicSize text
+            | Error _ -> None
+        elif syncMode then
+            match loadImage url with
+            | Ok fb -> Some (fb.W, fb.H)
+            | Error _ -> None
+        else None
+
+// Wire up image size lookup for layout's aspect ratio calculation
+do Browser.IncrementalLayout.imageSizeLookup <- Some getImageSizeForLayout
