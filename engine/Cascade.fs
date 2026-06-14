@@ -1822,8 +1822,10 @@ let getElementDefaultDisplay (tagName: string) : Value =
     | "span" | "a" | "strong" | "em" | "b" | "i" | "u" | "s" | "code" | "small"
     | "sub" | "sup" | "label" | "abbr" | "cite" | "q" | "mark" | "time" | "data"
     | "var" | "samp" | "kbd" | "dfn" | "bdo" | "bdi" -> Keyword "inline"
-    // Inline-block elements
-    | "img" | "button" | "input" | "select" | "textarea" -> Keyword "inline-block"
+    // Inline-block elements (replaced / inline-level by default).
+    // svg is an inline replaced element — defaulting it to block made inline
+    // icons in text break onto their own line.
+    | "img" | "svg" | "button" | "input" | "select" | "textarea" -> Keyword "inline-block"
     // List items
     | "li" -> Keyword "list-item"
     // Table elements
