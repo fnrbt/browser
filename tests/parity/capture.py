@@ -135,7 +135,23 @@ def capture_ours(cases, base_url):
             r = subprocess.run(cmd, cwd=str(PROJECT), capture_output=True, text=True, timeout=240)
             if browse_png.exists():
                 shutil.copy2(browse_png, out)
-                print(f"  ours     #{c['id']:03d} ok  {target}")
+                # Parse the browser's RENDER-COMPLETE completion symbol and flag a
+                # capture that finished with webfonts requested but not applied —
+                # that screenshot is showing fallback fonts and should not be trusted.
+                comp = next((ln for ln in (r.stdout or "").splitlines()
+                             if ln.startswith("RENDER-COMPLETE")), None)
+                note = ""
+                if comp:
+                    fields = dict(tok.split("=", 1) for tok in comp.split()[1:] if "=" in tok)
+                    faces = int(fields.get("facesRequested", 0))
+                    fams = int(fields.get("familiesApplied", 0))
+                    if faces > 0 and fams == 0:
+                        note = f"  !! WEBFONTS NOT APPLIED (facesRequested={faces}, familiesApplied=0) — fallback fonts in shot"
+                    elif faces > 0:
+                        note = f"  (webfonts: {fams} family/families applied from {faces} face(s))"
+                else:
+                    note = "  (no RENDER-COMPLETE marker — old binary?)"
+                print(f"  ours     #{c['id']:03d} ok  {target}{note}")
             else:
                 tail = (r.stderr or r.stdout)[-400:]
                 print(f"  ours     #{c['id']:03d} FAIL exit={r.returncode}\n{tail}")

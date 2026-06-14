@@ -598,6 +598,8 @@ let mutable private currentPageUrl : string = ""
 /// final screenshot reliably reflects loaded webfonts — the async network loads
 /// otherwise race the render and the page falls back to default fonts.
 let private pendingWebFontLoads = ref 0
+/// Total @font-face faces queued for download this run (for the completion report).
+let private webFontsRequested = ref 0
 
 /// Parse HTML and set up live DOM + stylesheet
 let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
@@ -856,6 +858,7 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                         None)
             for (resolved, family, weight, italic) in queued do
                 System.Threading.Interlocked.Increment(&pendingWebFontLoads.contents) |> ignore
+                System.Threading.Interlocked.Increment(&webFontsRequested.contents) |> ignore
                 Threading.Tasks.Task.Run(fun () ->
                     try
                         try
@@ -3323,6 +3326,19 @@ let run (argv: string array) =
             // Render (sync mode ensures images are loaded during paint)
             let _fb0 = renderFrame "initial"
             logStage "renderFrameInitial"
+
+            // Completion symbol: a single deterministic line emitted once the
+            // screenshot is final. Reports webfont readiness so a caller (e.g. the
+            // parity harness) can tell the capture is complete AND that requested
+            // webfonts actually applied — applied=0 with requested>0 means the
+            // render is showing system fallbacks, not the page's fonts.
+            let facesRequested = System.Threading.Volatile.Read(&webFontsRequested.contents)
+            let wfPending = System.Threading.Volatile.Read(&pendingWebFontLoads.contents)
+            let facesRegistered, familiesApplied = Browser.FontCache.getWebFontStats()
+            printfn "RENDER-COMPLETE webfonts facesRequested=%d facesRegistered=%d familiesApplied=%d pending=%d"
+                facesRequested facesRegistered familiesApplied wfPending
+            if facesRequested > 0 && familiesApplied = 0 then
+                eprintfn "[browse] WARNING: %d webfont face(s) requested but no family applied — screenshot is using fallback fonts" facesRequested
 
             // Process optional scroll commands
             let mutable scrollSteps = 0
