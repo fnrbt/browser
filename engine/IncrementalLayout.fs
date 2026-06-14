@@ -1224,6 +1224,12 @@ let rec layoutIncremental
                     let childList =
                         allChildBoxes
                         |> List.filter (fun c -> not (isWhitespaceOnly c))
+                        // display:none children are not flex items. They can still reach
+                        // here as zero-size boxes; counting them (even at width 0) adds a
+                        // phantom item that justify-content distributes space around —
+                        // e.g. a hidden mobile-nav <details> stealing the flush-right slot
+                        // and shoving the real nav list to the middle.
+                        |> List.filter (fun c -> c.style.Display <> DisplayNone)
                         |> List.filter (fun c ->
                             not (c.style.Position = Absolute || c.style.Position = Fixed))
                         |> List.sortBy (fun c -> c.style.Order |> Option.defaultValue 0)
@@ -1380,7 +1386,13 @@ let rec layoutIncremental
                                     | true, idx when idx < nodeChildren.Length ->
                                         let domChild = nodeChildren.[idx]
                                         let childAncestors = elem :: ancestors
-                                        let (newBox, nc) = layoutIncremental domChild mainSize computedMap stylesheet ctx cache stats None indexed styleCache childAncestors []
+                                        // Re-layout at the assigned main size, plus a 1px cushion: the
+                                        // intrinsic measuring pass (at 100000px) can under-measure a
+                                        // child's content width by a sub-pixel, so re-laying out at
+                                        // exactly that width makes a nested flex-wrap child spuriously
+                                        // wrap. The cushion only affects available width, not the box.
+                                        let relayoutWidth = if box.style.FlexWrap = Some Wrap then mainSize + 1.0 else mainSize
+                                        let (newBox, nc) = layoutIncremental domChild relayoutWidth computedMap stylesheet ctx cache stats None indexed styleCache childAncestors []
                                         cache <- nc
                                         (newBox, mainSize)
                                     | _ -> (box, mainSize))
