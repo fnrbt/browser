@@ -1296,11 +1296,20 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
             { decl with Property = "left" }
         ]
     | "gap" ->
-        // gap: 10px expands to row-gap and column-gap
-        [
-            { decl with Property = "row-gap" }
-            { decl with Property = "column-gap" }
-        ]
+        // gap: <row-gap> [<column-gap>]. Two values map row then column; one
+        // value applies to both. Two lengths parse to Keyword "a b" (no single
+        // Value holds both), so split it here.
+        match decl.Value with
+        | Keyword s when s.Trim().Contains(" ") ->
+            let parts = s.Trim().Split([| ' '; '\t' |], System.StringSplitOptions.RemoveEmptyEntries)
+            if parts.Length >= 2 then
+                [ { decl with Property = "row-gap"; Value = parseValue parts.[0] }
+                  { decl with Property = "column-gap"; Value = parseValue parts.[1] } ]
+            else
+                [ { decl with Property = "row-gap" }; { decl with Property = "column-gap" } ]
+        | _ ->
+            [ { decl with Property = "row-gap" }
+              { decl with Property = "column-gap" } ]
     | "columns" ->
         // columns shorthand: columns: <width> <count> or <count> <width>
         match decl.Value with

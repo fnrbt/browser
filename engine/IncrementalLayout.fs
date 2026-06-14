@@ -1206,7 +1206,13 @@ let rec layoutIncremental
                     let flexDir = style.FlexDirection |> Option.defaultValue Row
                     let isRow = match flexDir with Row | RowReverse -> true | Column | ColumnReverse -> false
                     let isReverse = match flexDir with RowReverse | ColumnReverse -> true | _ -> false
-                    let gap = style.Gap |> Option.defaultValue 0.0
+                    // gap shorthand splits into row-gap/column-gap. The main-axis
+                    // (between items) uses column-gap for a row, row-gap for a column;
+                    // the cross-axis (between wrapped lines) is the reverse. Fall back
+                    // to the legacy single Gap.
+                    let mainGap = (if isRow then style.ColumnGap else style.RowGap) |> Option.orElse style.Gap |> Option.defaultValue 0.0
+                    let crossGap = (if isRow then style.RowGap else style.ColumnGap) |> Option.orElse style.Gap |> Option.defaultValue 0.0
+                    let gap = mainGap
                     let justifyContent = style.JustifyContent |> Option.defaultValue JustifyFlexStart
                     let alignItems = style.AlignItems |> Option.defaultValue AlignStretch
                     let alignContent = style.AlignContent |> Option.defaultValue AlignContentStretch
@@ -1401,7 +1407,7 @@ let rec layoutIncremental
                         else laidOutLines
 
                     let lineCrossSizes = laidOutLines |> List.map snd
-                    let totalCrossSize = (lineCrossSizes |> List.sum) + gap * float (max 0 (lines.Length - 1))
+                    let totalCrossSize = (lineCrossSizes |> List.sum) + crossGap * float (max 0 (lines.Length - 1))
 
                     // Calculate cross-axis start position based on align-content
                     let containerCrossSize =
@@ -1411,16 +1417,16 @@ let rec layoutIncremental
 
                     let (crossStartOffset, crossLineSpacing) =
                         match alignContent with
-                        | AlignContentFlexStart -> (0.0, gap)
-                        | AlignContentFlexEnd -> (crossFreeSpace, gap)
-                        | AlignContentCenter -> (crossFreeSpace / 2.0, gap)
+                        | AlignContentFlexStart -> (0.0, crossGap)
+                        | AlignContentFlexEnd -> (crossFreeSpace, crossGap)
+                        | AlignContentCenter -> (crossFreeSpace / 2.0, crossGap)
                         | AlignContentSpaceBetween ->
-                            if lines.Length > 1 then (0.0, gap + crossFreeSpace / float (lines.Length - 1))
-                            else (0.0, gap)
+                            if lines.Length > 1 then (0.0, crossGap + crossFreeSpace / float (lines.Length - 1))
+                            else (0.0, crossGap)
                         | AlignContentSpaceAround ->
                             let space = crossFreeSpace / float lines.Length
-                            (space / 2.0, gap + space)
-                        | AlignContentStretch -> (0.0, gap)
+                            (space / 2.0, crossGap + space)
+                        | AlignContentStretch -> (0.0, crossGap)
 
                     // Position items in each line
                     let positionedItems = ResizeArray<MLayoutBox>()
