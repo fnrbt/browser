@@ -411,10 +411,22 @@ let rec translate (ops: DrawOp list) : Renderer.Cmd list =
             emit (Renderer.Cmd.StrokePath(segs, makeStrokeStyle state))
 
         | FillText(text, x, y) ->
-            let font = getFont()
             let color = applyOpacity state.Opacity state.FillColor
-            let runs = Renderer.Text.layout font state.FontSize text
+            // Lay out over the full webfont subset chain (+ system fallback) so text
+            // that spans subsets — e.g. a name with "ł" where the latin face lacks
+            // that glyph — falls back per glyph to a sibling face (the latin-ext
+            // Quando) instead of rendering the whole run in an unrelated system font.
+            let chain =
+                match Browser.FontCache.getFontChainForRendering state.FontFamilies state.FontWeight state.FontItalic with
+                | [] -> [getFont()]
+                | c -> c
+            let runs = Renderer.Text.layoutWithFallback chain state.FontSize text
             emit (Renderer.Cmd.DrawGlyphs(R.vec2 x y, runs, R.Solid color))
+            // Faux-bold: bold requested but only a lighter face exists. Re-draw the
+            // run a pixel over so stems thicken, matching the DrawGlyphs path.
+            if Browser.FontCache.needsSyntheticBold state.FontFamilies state.FontWeight state.FontItalic then
+                let dx = max 1.0 (state.FontSize * 0.04)
+                emit (Renderer.Cmd.DrawGlyphs(R.vec2 (x + dx) y, runs, R.Solid color))
 
         | DrawOp.DrawGlyphs(glyphIds, positions, families, fontSize, weight, italic, _fallback) ->
             let font = Browser.FontCache.getFontForRendering families weight italic |> Option.defaultWith getFont

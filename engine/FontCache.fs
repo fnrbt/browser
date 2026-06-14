@@ -30,6 +30,17 @@ let private webFontKeys = System.Collections.Generic.HashSet<string>()
 // system fallback). Powers the post-render completion report: if a page requested
 // webfonts but none ended up applied, the screenshot is showing fallbacks.
 let private webFontAppliedFamilies = System.Collections.Generic.HashSet<string>(System.StringComparer.OrdinalIgnoreCase)
+// Cache keys whose entry is a lighter face standing in for a requested bold weight
+// (faux-bold). The nearest-variant result is cached under the exact key, so without
+// this, only the first (cache-miss) resolve would know to synthesize bold.
+let private syntheticBoldKeys = System.Collections.Generic.HashSet<string>()
+// All webfont faces registered under a key, in registration order. A single CSS
+// family|weight is often split across subset files (latin, latin-ext, cyrillic…),
+// each carrying ONLY its subset's glyphs. fontCache holds one primary per key (for
+// the fast single-font path), but rendering text that spans subsets (e.g. a name
+// with the Polish "ł") needs the whole chain so per-glyph fallback can find every
+// glyph in some sibling face rather than dropping to an unrelated system font.
+let private webFontChains = System.Collections.Generic.Dictionary<string, ResizeArray<Renderer.Text.FontData>>()
 let private fontLock = obj()
 
 /// (registered webfont faces, distinct families actually applied to text)
@@ -84,8 +95,12 @@ let private getDefaultFont () : Renderer.Text.FontData option =
                 Some f
             | None -> None)
 
-/// Resolve a font-family list + weight/italic to a loaded font, with caching
-let private resolveFont (families: string list) (weight: int) (italic: bool) : Renderer.Text.FontData option =
+/// Resolve a font-family list + weight/italic to a loaded font, with caching.
+/// Returns the font plus a synthetic-bold flag: true when a bold weight was
+/// requested but the family only has a lighter face, so the caller must faux-bold
+/// (thicken the strokes) to match what a real browser does for single-weight fonts.
+let private resolveFont (families: string list) (weight: int) (italic: bool) : (Renderer.Text.FontData * bool) option =
+    let noSynth = Option.map (fun f -> (f, false))
     let rec tryFamilies fams =
         match fams with
         | [] ->
@@ -93,16 +108,16 @@ let private resolveFont (families: string list) (weight: int) (italic: bool) : R
             let defaultSpec = buildFcSpec "sans-serif" weight italic
             let key = defaultSpec.ToLowerInvariant()
             match lock fontLock (fun () -> fontCache.TryGetValue(key)) with
-            | true, font -> Some font
+            | true, font -> Some (font, false)
             | false, _ ->
                 match fcMatch defaultSpec with
                 | Some path ->
                     try
                         let font = Renderer.Text.loadFontFile path
                         lock fontLock (fun () -> fontCache.[key] <- font)
-                        Some font
-                    with _ -> getDefaultFont()
-                | None -> getDefaultFont()
+                        Some (font, false)
+                    with _ -> getDefaultFont() |> noSynth
+                | None -> getDefaultFont() |> noSynth
         | family :: rest ->
             let spec = buildFcSpec family weight italic
             let key = spec.ToLowerInvariant()
@@ -114,7 +129,7 @@ let private resolveFont (families: string list) (weight: int) (italic: bool) : R
             | true, font ->
                 if lock fontLock (fun () -> webFontKeys.Contains key) then
                     lock fontLock (fun () -> webFontAppliedFamilies.Add(family) |> ignore)
-                Some font
+                Some (font, lock fontLock (fun () -> syntheticBoldKeys.Contains key))
             | false, _ ->
                 // No exact (weight,italic) face for this family. If we registered
                 // THIS family as a webfont at some other weight/style, use the
@@ -135,25 +150,29 @@ let private resolveFont (families: string list) (weight: int) (italic: bool) : R
                         |> List.tryPick (fun k ->
                             if webFontKeys.Contains k then
                                 match fontCache.TryGetValue k with
-                                | true, f -> Some f
+                                | true, f -> Some (f, k)
                                 | _ -> None
                             else None))
                 match webVariant with
-                | Some font ->
+                | Some (font, matchedKey) ->
+                    // We wanted bold but only a lighter face exists -> faux-bold.
+                    let syntheticBold = weight >= 600 && not (matchedKey.Contains ":bold")
                     // Cache under the exact key for speed, but DON'T mark it a
                     // webfont, so a later exact-weight @font-face can still replace it.
+                    // Remember the faux-bold so later cache hits also synthesize.
                     lock fontLock (fun () ->
                         fontCache.[key] <- font
-                        webFontAppliedFamilies.Add(family) |> ignore)
-                    fdbg (sprintf "resolve key=%s -> nearest webfont variant for '%s'" key family)
-                    Some font
+                        webFontAppliedFamilies.Add(family) |> ignore
+                        if syntheticBold then syntheticBoldKeys.Add(key) |> ignore)
+                    fdbg (sprintf "resolve key=%s -> nearest webfont variant for '%s' (matched %s, fauxBold=%b)" key family matchedKey syntheticBold)
+                    Some (font, syntheticBold)
                 | None ->
                 match fcMatch spec with
                 | Some path ->
                     try
                         let font = Renderer.Text.loadFontFile path
                         lock fontLock (fun () -> fontCache.[key] <- font)
-                        Some font
+                        Some (font, false)
                     with _ -> tryFamilies rest
                 | None -> tryFamilies rest
     tryFamilies families
@@ -161,9 +180,50 @@ let private resolveFont (families: string list) (weight: int) (italic: bool) : R
 /// Get a font for rendering, using the family list from CSS
 let private getFont () : Renderer.Text.FontData option = getDefaultFont()
 let getFontForRendering (families: string list) (weight: int) (italic: bool) : Renderer.Text.FontData option =
-    resolveFont families weight italic
+    resolveFont families weight italic |> Option.map fst
 let private getFontForFamilies (families: string list) (weight: int) (italic: bool) : Renderer.Text.FontData option =
-    resolveFont families weight italic
+    resolveFont families weight italic |> Option.map fst
+
+/// Full per-glyph fallback chain for a family list: the matching webfont's subset
+/// faces (latin, latin-ext, …) followed by the system default, so text spanning
+/// subsets resolves every glyph to a real face instead of dropping to a system
+/// font. Used by the renderer's text path; falls back to the single resolved font.
+let getFontChainForRendering (families: string list) (weight: int) (italic: bool) : Renderer.Text.FontData list =
+    let snap = if weight >= 700 then 700 else 400
+    let other = if snap = 700 then 400 else 700
+    let chainForFamily family =
+        // Same key order resolveFont uses: exact, then nearest weight within family.
+        [ buildFcSpec family weight italic
+          buildFcSpec family snap false
+          buildFcSpec family snap true
+          buildFcSpec family other italic
+          buildFcSpec family 400 false
+          buildFcSpec family 700 false ]
+        |> List.map (fun s -> s.ToLowerInvariant())
+        |> List.tryPick (fun k ->
+            match lock fontLock (fun () ->
+                      match webFontChains.TryGetValue(k) with
+                      | true, c -> Some (List.ofSeq c)
+                      | _ -> None) with
+            | Some c when not (List.isEmpty c) -> Some c
+            | _ -> None)
+    let webChain = families |> List.tryPick chainForFamily |> Option.defaultValue []
+    // Always append a fully-covering fallback so any glyph missing from every
+    // webfont subset still renders (rather than as .notdef tofu).
+    let fallback =
+        match resolveFont families weight italic |> Option.map fst, getDefaultFont() with
+        | Some f, Some d -> [f; d]
+        | Some f, None -> [f]
+        | None, Some d -> [d]
+        | None, None -> []
+    let webIds = webChain |> List.map (fun (c: Renderer.Text.FontData) -> c.Id) |> Set.ofList
+    webChain @ (fallback |> List.filter (fun (f: Renderer.Text.FontData) -> not (webIds.Contains f.Id)))
+
+/// True when a bold weight was requested but the family only has a lighter face, so
+/// the renderer should faux-bold. Mirrors the flag shapeForRendering reports, for
+/// the FillText (multi-font fallback) path which doesn't carry the shaped run.
+let needsSyntheticBold (families: string list) (weight: int) (italic: bool) : bool =
+    resolveFont families weight italic |> Option.map snd |> Option.defaultValue false
 
 /// Helper: resolve Style to weight int
 let styleWeight (weight: Browser.Style.FontWeight) : int =
@@ -230,12 +290,14 @@ type ShapedGlyphRun = {
     Positions: (float * float)[]
     TotalAdvance: float
     UsedFontFamily: string
+    /// Bold was requested but only a lighter face exists; caller should faux-bold.
+    SyntheticBold: bool
 }
 
 /// Shape text for rendering: returns glyph IDs + absolute pixel positions
 let shapeForRendering (families: string list) (size: float) (weight: int) (italic: bool) (text: string) (x: float) (y: float) : ShapedGlyphRun option =
-    match getFontForFamilies families weight italic with
-    | Some font ->
+    match resolveFont families weight italic with
+    | Some (font, syntheticBold) ->
         let runs = Renderer.Text.layout font size text
         let glyphIds = ResizeArray<uint16>()
         let positions = ResizeArray<float * float>()
@@ -250,6 +312,7 @@ let shapeForRendering (families: string list) (size: float) (weight: int) (itali
             Positions = positions.ToArray()
             TotalAdvance = totalAdv
             UsedFontFamily = families |> List.tryHead |> Option.defaultValue "sans-serif"
+            SyntheticBold = syntheticBold
         }
     | None -> None
 
@@ -260,21 +323,44 @@ let shapeForRendering (families: string list) (size: float) (weight: int) (itali
 /// and we don't need to do anything format-specific here.
 let registerWebFont (family: string) (weight: int) (italic: bool) (fontBytes: byte[]) =
     let key = (buildFcSpec family weight italic).ToLowerInvariant()
-    // Skip only if we already hold a *real* webfont here. We must still overwrite
-    // a system-fallback entry that resolveFont may have cached under this family
-    // name during the pre-webfont layout pass: the initial layout runs before the
-    // @font-face download completes, so it fc-matches "Quando" to a system font and
-    // caches that. Without overwriting, the late webfont is silently dropped and the
-    // fallback wins forever (headings/body never switch to the webfont).
-    if not (lock fontLock (fun () -> webFontKeys.Contains(key))) then
-        try
-            let font = Renderer.Text.loadFont fontBytes
-            lock fontLock (fun () ->
+    let alreadyPrimary = lock fontLock (fun () -> webFontKeys.Contains(key))
+    try
+        let font = Renderer.Text.loadFont fontBytes
+        lock fontLock (fun () ->
+            // Accumulate every subset face under this key for per-glyph fallback.
+            match webFontChains.TryGetValue(key) with
+            | true, chain -> chain.Add(font)
+            | _ -> webFontChains.[key] <- ResizeArray([font])
+            // The first face registered for this key becomes the single-font primary.
+            // (queueFontFaceLoads orders the basic-latin subset first, so ordinary
+            // text keeps hitting a face that has its glyphs.) We must still overwrite
+            // a system fallback that resolveFont cached under this family name during
+            // the pre-download layout — otherwise the late webfont is silently dropped.
+            if not alreadyPrimary then
                 fontCache.[key] <- font
-                webFontKeys.Add(key) |> ignore)
-            fdbg (sprintf "registerWebFont OK key=%s bytes=%d (family=%s w=%d i=%b)" key fontBytes.Length family weight italic)
-        with ex ->
-            eprintfn "[font-face] Failed to load %s: %s" family ex.Message
+                webFontKeys.Add(key) |> ignore
+                // This is now a real face under this key, not a faux-bold stand-in.
+                syntheticBoldKeys.Remove(key) |> ignore
+                // Drop any system-fallback entries cached for OTHER weights/styles of
+                // this same family during the pre-webfont layout (e.g. a bold heading
+                // in "Quando" fc-matched to a system serif and cached under
+                // "quando:bold"). Those stay cache HITS, so the nearest-variant path
+                // (which only runs on a miss) never replaces them and the text keeps
+                // the unrelated fallback. Removing them forces re-resolution, which
+                // now snaps to this webfont. Only purge non-webfont entries.
+                let famPrefix = family.ToLowerInvariant()
+                let stale =
+                    fontCache.Keys
+                    |> Seq.filter (fun k ->
+                        not (webFontKeys.Contains k)
+                        && (k = famPrefix || k.StartsWith(famPrefix + ":")))
+                    |> Seq.toList
+                for k in stale do
+                    fontCache.Remove(k) |> ignore
+                    syntheticBoldKeys.Remove(k) |> ignore)
+        fdbg (sprintf "registerWebFont OK key=%s bytes=%d (family=%s w=%d i=%b) chain=%d" key fontBytes.Length family weight italic (lock fontLock (fun () -> webFontChains.[key].Count)))
+    with ex ->
+        eprintfn "[font-face] Failed to load %s: %s" family ex.Message
 
 /// Clear the font cache
 let clearCache () =
@@ -282,7 +368,9 @@ let clearCache () =
         defaultFont <- None
         fontCache.Clear()
         webFontKeys.Clear()
-        webFontAppliedFamilies.Clear())
+        webFontAppliedFamilies.Clear()
+        syntheticBoldKeys.Clear()
+        webFontChains.Clear())
 
 #else
 

@@ -589,6 +589,16 @@ let private emitShapedText (ops: ResizeArray<DrawOp>) (text: string) (x: float) 
         // Use the font that was actually used for shaping to ensure glyph IDs match
         let positions = applyLetterSpacing run.Positions letterSpacing
         ops.Add(DrawGlyphs(run.GlyphIds, positions, [run.UsedFontFamily], fontSize, weight, italic, text))
+        // Faux-bold: bold was requested but the family only ships a lighter face
+        // (e.g. single-weight webfonts like Quando). Re-draw the run nudged ~3% of
+        // the em sideways so the stems thicken, matching a real browser's synthesis.
+        if run.SyntheticBold then
+            // The glyph rasterizer snaps positions to whole pixels, so a sub-pixel
+            // nudge is lost. Offset by at least a full pixel so the re-draw lands one
+            // column over and the stems actually thicken.
+            let dx = max 1.0 (fontSize * 0.04)
+            let bolded = positions |> Array.map (fun (px, py) -> (px + dx, py))
+            ops.Add(DrawGlyphs(run.GlyphIds, bolded, [run.UsedFontFamily], fontSize, weight, italic, text))
     | _ ->
         // Shaping returned missing glyphs or failed - fall back to native rendering
         ops.Add(SetFont(families, fontSize, weight, italic))

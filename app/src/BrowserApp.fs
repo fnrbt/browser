@@ -836,11 +836,12 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                 |> List.distinct
             // A family|weight|italic is often split across several @font-face blocks
             // by unicode-range (e.g. Google Fonts "latin" vs "latin-ext" vs "cyrillic"),
-            // each shipping ONLY its subset's glyphs. We register one font per face, so
-            // pick the variant most likely to cover common text: prefer the basic-latin
-            // subset over extended-only ones (which lack basic-latin glyphs and would
-            // make ordinary body text fall back entirely). We don't parse unicode-range,
-            // so use the conventional "-ext"/"latin-ext" subset marker in the URL.
+            // each shipping ONLY its subset's glyphs. We register one face per subset
+            // class and chain them for per-glyph fallback (FontCache.registerWebFont),
+            // ordering basic-latin first so it becomes the single-font primary for
+            // ordinary text while latin-ext still covers chars like "ł". We don't parse
+            // unicode-range, so use the conventional "-ext"/"latin"/… URL markers, and
+            // cap to latin + latin-ext + one "other" to avoid pulling every subset.
             let subsetRank (url: string) =
                 let u = url.ToLowerInvariant()
                 if u.Contains("latin-ext") || u.Contains("-ext-") || u.Contains("-ext.") then 2
@@ -851,7 +852,9 @@ let private loadContent (state: BrowserState) (baseUrl: string) (html: string) =
                 candidates
                 |> List.sortBy (fun (resolved, _, _, _) -> subsetRank resolved)
                 |> List.choose (fun (resolved, family, weight, italic) ->
-                    let faceKey = sprintf "%s|%d|%b" family weight italic
+                    // One face per (family|weight|italic, subset class): latin first,
+                    // then latin-ext, then a single non-latin subset as a last resort.
+                    let faceKey = sprintf "%s|%d|%b|%d" family weight italic (subsetRank resolved)
                     if seenFaces.Add(faceKey) then
                         Some (resolved, family, weight, italic)
                     else
