@@ -1144,7 +1144,12 @@ let rec private applyStickyFixup (scrollY: float) (viewportH: float) (box: Brows
     let fixedChildren =
         box.children |> List.map (fun child ->
             let child = applyStickyFixup scrollY viewportH child
-            if child.style.Position = Browser.Style.Sticky then
+            // At rest (not scrolled) a sticky element sits at its natural flow
+            // position — it only "sticks" once scrolling would carry it past the
+            // threshold. Without this, an element whose natural position is above
+            // its top inset (e.g. a sticky sidebar with top:nav-offset) gets pushed
+            // down at scroll 0, breaking alignment with its siblings.
+            if child.style.Position = Browser.Style.Sticky && scrollY > 0.0 then
                 let stickyTop = child.style.Top |> Option.defaultValue 0.0
                 let stickyBottom = child.style.Bottom
                 // The child's normal-flow y is child.y (relative to page root)

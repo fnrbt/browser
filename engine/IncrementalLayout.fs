@@ -646,7 +646,7 @@ let layoutInlineFormattingContextWithFloats
                 // Apply position: relative offsets
                 let (relX, relY) =
                     match child.style.Position with
-                    | Relative | Sticky ->
+                    | Relative ->  // sticky handled below (natural pos at rest)
                         let l = child.style.Left |> Option.defaultValue 0.0
                         let t = child.style.Top |> Option.defaultValue 0.0
                         (l, t)
@@ -1472,7 +1472,7 @@ let rec layoutIncremental
                             // Apply relative/sticky positioning offset
                             let (xOffset, yOffset) =
                                 match childBox.style.Position with
-                                | Relative | Sticky ->
+                                | Relative ->  // sticky handled below (natural pos at rest)
                                     let left = childBox.style.Left |> Option.defaultValue 0.0
                                     let top = childBox.style.Top |> Option.defaultValue 0.0
                                     (left, top)
@@ -2816,7 +2816,7 @@ let rec layoutIncremental
                                 // Apply relative/sticky positioning offset
                                 let (xOffset, yOffset) =
                                     match childBox.style.Position with
-                                    | Relative | Sticky ->
+                                    | Relative ->  // sticky handled below (natural pos at rest)
                                         let left = childBox.style.Left |> Option.defaultValue 0.0
                                         let top = childBox.style.Top |> Option.defaultValue 0.0
                                         (left, top)
