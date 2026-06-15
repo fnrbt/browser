@@ -84,7 +84,8 @@ type DrawOp =
     | DrawTextShadow of text: string * x: float * y: float * offsetX: float * offsetY: float * blur: float * color: Color
     | DrawTextShadowGlyphs of glyphIds: uint16[] * positions: (float * float)[] * fontFamilies: string list * fontSize: float * fontWeight: int * italic: bool * offsetX: float * offsetY: float * blur: float * color: Color
     | FillLinearGradient of x: float * y: float * w: float * h: float * angle: float * stops: (float * Color) list * radius: float option * repeating: bool
-    | FillRadialGradient of x: float * y: float * w: float * h: float * stops: (float * Color) list * radius: float option * repeating: bool
+    // cx/cy/r are the gradient geometry (center + outer radius, in px); radius is the box border-radius for clipping.
+    | FillRadialGradient of x: float * y: float * w: float * h: float * cx: float * cy: float * r: float * stops: (float * Color) list * radius: float option * repeating: bool
     | FillConicGradient of x: float * y: float * w: float * h: float * fromAngle: float * atX: float * atY: float * stops: (float * Color) list * radius: float option * repeating: bool
     | SaveLayerWithFilters of x: float * y: float * w: float * h: float * filters: Filter list
     // SVG-specific operations

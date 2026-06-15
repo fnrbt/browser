@@ -8,7 +8,10 @@ module Browser.CssParser
 type GradientStop = { Color: byte * byte * byte * byte; Position: float option }
 type GradientValue =
     | LinearGradientValue of angle: float * stops: GradientStop list * repeating: bool
-    | RadialGradientValue of stops: GradientStop list * repeating: bool
+    // isCircle; atX/atY are position percentages; sizeKeyword is the ending-shape
+    // size ("farthest-corner" default); radiusPx is an explicit px extent (from a
+    // length color-stop or explicit length size) when one is given.
+    | RadialGradientValue of isCircle: bool * atX: float * atY: float * sizeKeyword: string * radiusPx: float option * stops: GradientStop list * repeating: bool
     | ConicGradientValue of fromAngle: float * atX: float * atY: float * stops: GradientStop list * repeating: bool
 
 /// Calc expression AST
@@ -29,6 +32,7 @@ type Value =
     | Color of byte * byte * byte * byte
     | CurrentColor                          // Special keyword: use element's computed color
     | Gradient of GradientValue
+    | Gradients of GradientValue list       // Multi-layer background (first layer paints on top)
     | Calc of CalcExpr
     | Var of name: string * fallback: Value option
 
@@ -1277,6 +1281,12 @@ let parseColorValue (s: string) : (byte * byte * byte * byte) option =
                   System.Convert.ToByte(string hex.[1] + string hex.[1], 16),
                   System.Convert.ToByte(string hex.[2] + string hex.[2], 16),
                   255uy)
+        | 4 ->
+            // #RGBA shorthand: each nibble doubled, including alpha (e.g. #0000 = transparent).
+            Some (System.Convert.ToByte(string hex.[0] + string hex.[0], 16),
+                  System.Convert.ToByte(string hex.[1] + string hex.[1], 16),
+                  System.Convert.ToByte(string hex.[2] + string hex.[2], 16),
+                  System.Convert.ToByte(string hex.[3] + string hex.[3], 16))
         | 6 ->
             Some (System.Convert.ToByte(hex.Substring(0, 2), 16),
                   System.Convert.ToByte(hex.Substring(2, 2), 16),
@@ -1332,36 +1342,52 @@ let private splitTopLevelCommas (s: string) =
     parts.Add(s.Substring(start).Trim())
     parts |> Seq.toArray
 
+/// Split a single gradient color-stop into (colorString, positionString).
+/// Handles functional colors like "rgb(17, 16, 11)" whose internal spaces/commas
+/// must not be mistaken for the color/position boundary.
+let private splitStopColorPos (part: string) : string * string =
+    let part = part.Trim()
+    if part.Length = 0 then ("", "")
+    elif part.[0] = '#' || not (part.Contains("(")) then
+        // Hex or named color, optionally followed by a position token.
+        match part.IndexOf(' ') with
+        | -1 -> (part, "")
+        | sp -> (part.Substring(0, sp).Trim(), part.Substring(sp + 1).Trim())
+    else
+        // Functional color: the color spans up to its matching close paren.
+        let mutable depth = 0
+        let mutable i = 0
+        let mutable endParen = -1
+        while i < part.Length && endParen < 0 do
+            if part.[i] = '(' then depth <- depth + 1
+            elif part.[i] = ')' then
+                depth <- depth - 1
+                if depth = 0 then endParen <- i
+            i <- i + 1
+        if endParen < 0 then (part, "")
+        else (part.Substring(0, endParen + 1).Trim(), part.Substring(endParen + 1).Trim())
+
 /// Parse gradient color stops from content string
 let parseGradientStops (content: string) : GradientStop list =
     let parts = splitTopLevelCommas content
-    let stops = ResizeArray()
-    let mutable idx = 0
-    while idx < parts.Length do
-        let part = parts.[idx]
-        // Each part can be "color" or "color position%"
-        let rawWords = part.Split(' ')
-        let mutable wordCount = 0
-        let mutable firstWord = ""
-        let mutable secondWord = ""
-        let mutable wordIdx = 0
-        while wordIdx < rawWords.Length do
-            let word = rawWords.[wordIdx]
-            if word.Length > 0 then
-                if wordCount = 0 then
-                    firstWord <- word
-                elif wordCount = 1 then
-                    secondWord <- word
-                wordCount <- wordCount + 1
-            wordIdx <- wordIdx + 1
-        if wordCount >= 1 then
-            match parseColorValue firstWord with
+    let mutable stops = []
+    for part in parts do
+        let (colorStr, posStr) = splitStopColorPos part
+        if colorStr.Length > 0 then
+            match parseColorValue colorStr with
             | Some (r, g, b, a) ->
-                let pos = None
-                stops.Add({ Color = (r, g, b, a); Position = pos })
+                let pos =
+                    if posStr.Length > 0 then
+                        // Only percentage positions become a fraction here; length
+                        // positions (e.g. 34rem) are recovered by the radial parser.
+                        let p = posStr.Replace("%", "").Trim()
+                        match System.Double.TryParse(p) with
+                        | (true, v) -> Some (v / 100.0)
+                        | _ -> None
+                    else None
+                stops <- { Color = (r, g, b, a); Position = pos } :: stops
             | None -> ()
-        idx <- idx + 1
-    List.ofSeq stops
+    List.rev stops
 
 /// Parse a linear-gradient() or repeating-linear-gradient() value
 let parseLinearGradient (s: string) (repeating: bool) : GradientValue option =
@@ -1384,14 +1410,109 @@ let parseLinearGradient (s: string) (repeating: bool) : GradientValue option =
             Some (LinearGradientValue (angle, stops, repeating))
         else None
 
-/// Parse a radial-gradient() or repeating-radial-gradient() value
+/// Convert a CSS length token (px/rem/em) to px. rem/em use a 16px base.
+let private lengthTokenToPx (tok: string) : float option =
+    let t = tok.Trim().ToLower()
+    let tryNum (unit: string) (perUnit: float) =
+        match System.Double.TryParse(t.Substring(0, t.Length - unit.Length)) with
+        | (true, v) -> Some (v * perUnit)
+        | _ -> None
+    if t.EndsWith("rem") then tryNum "rem" 16.0
+    elif t.EndsWith("em") then tryNum "em" 16.0
+    elif t.EndsWith("px") then tryNum "px" 1.0
+    else None
+
+/// Map a single position keyword to a percentage (x: left/center/right, y: top/center/bottom).
+let private positionKeywordPct (kw: string) : float option =
+    match kw.Trim().ToLower() with
+    | "left" | "top" -> Some 0.0
+    | "center" -> Some 50.0
+    | "right" | "bottom" -> Some 100.0
+    | s when s.EndsWith("%") ->
+        match System.Double.TryParse(s.Substring(0, s.Length - 1)) with
+        | (true, v) -> Some v
+        | _ -> None
+    | _ -> None
+
+/// Parse a radial-gradient() or repeating-radial-gradient() value.
+/// Format: radial-gradient([<shape>|<size>|at <position>]?, color-stop1, color-stop2, ...)
 let parseRadialGradient (s: string) (repeating: bool) : GradientValue option =
-    // Format: radial-gradient(color1, color2, ...)
     let prefix = if repeating then "repeating-radial-gradient(" else "radial-gradient("
     let inner = s.Substring(prefix.Length, s.Length - prefix.Length - 1).Trim()
-    let stops = parseGradientStops inner
+    let parts = splitTopLevelCommas inner |> Array.toList
+    // The first part is the config (shape/size/position) only if it has no parseable color.
+    let (configPart, stopParts) =
+        match parts with
+        | first :: rest ->
+            let firstWord = (first.Split(' ') |> Array.filter (fun w -> w.Length > 0) |> Array.tryHead) |> Option.defaultValue ""
+            match parseColorValue firstWord with
+            | Some _ -> ("", parts)        // first part is a color stop, no config
+            | None -> (first, rest)
+        | [] -> ("", parts)
+
+    // Defaults
+    let mutable isCircle = false
+    let mutable atX = 50.0
+    let mutable atY = 50.0
+    let mutable sizeKeyword = "farthest-corner"
+    let mutable explicitRadiusPx : float option = None
+
+    if configPart.Length > 0 then
+        let cfg = configPart.Trim()
+        // Split off the "at <position>" clause if present.
+        let (shapeSize, posStr) =
+            let idx = cfg.ToLower().IndexOf(" at ")
+            if cfg.ToLower().StartsWith("at ") then ("", cfg.Substring(3))
+            elif idx >= 0 then (cfg.Substring(0, idx), cfg.Substring(idx + 4))
+            else (cfg, "")
+        // Shape / size keywords / explicit length radius
+        for tok in shapeSize.Split(' ') |> Array.filter (fun w -> w.Length > 0) do
+            match tok.ToLower() with
+            | "circle" -> isCircle <- true
+            | "ellipse" -> ()
+            | "closest-side" | "closest-corner" | "farthest-side" | "farthest-corner" ->
+                sizeKeyword <- tok.ToLower()
+            | _ ->
+                match lengthTokenToPx tok with
+                | Some px -> explicitRadiusPx <- Some px
+                | None -> ()
+        // Position
+        if posStr.Length > 0 then
+            let posTokens = posStr.Split(' ') |> Array.filter (fun w -> w.Length > 0)
+            if posTokens.Length >= 1 then
+                match positionKeywordPct posTokens.[0] with Some v -> atX <- v | None -> ()
+            if posTokens.Length >= 2 then
+                match positionKeywordPct posTokens.[1] with Some v -> atY <- v | None -> ()
+
+    // Parse color stops. A stop may carry a length position (e.g. "transparent 34rem")
+    // which percentage-based parseGradientStops drops; recover it as an explicit radius.
+    let stops = parseGradientStops (String.concat ", " stopParts)
+    let stopLengthPx (part: string) = lengthTokenToPx (snd (splitStopColorPos part))
+    let lengthStopPxs = stopParts |> List.choose stopLengthPx
+    let radiusPx =
+        match explicitRadiusPx with
+        | Some _ -> explicitRadiusPx
+        | None -> match lengthStopPxs with [] -> None | xs -> Some (List.max xs)
+
+    // When a length stop defines the extent, re-map stops with length positions to
+    // fractions of that radius so the gradient renders over [0, radiusPx].
+    let stops =
+        match radiusPx, explicitRadiusPx with
+        | Some r, None when r > 0.0 ->
+            let stopArr = List.toArray stops
+            stopParts
+            |> List.mapi (fun i part ->
+                let basePos = if i < stopArr.Length then stopArr.[i].Position else None
+                let pos =
+                    match stopLengthPx part with
+                    | Some px -> Some (px / r)
+                    | None -> basePos
+                let color = if i < stopArr.Length then stopArr.[i].Color else (0uy,0uy,0uy,0uy)
+                { Color = color; Position = pos })
+        | _ -> stops
+
     if stops.Length >= 2 then
-        Some (RadialGradientValue (stops, repeating))
+        Some (RadialGradientValue (isCircle, atX, atY, sizeKeyword, radiusPx, stops, repeating))
     else None
 
 /// Parse a conic-gradient() or repeating-conic-gradient() value
@@ -1663,64 +1784,54 @@ let parseClamp (s: string) : CalcExpr option =
     let args = inner.Split(',') |> Array.toList |> List.choose (fun arg -> parseMathExpr (arg.Trim()))
     if args.Length = 3 then Some (CalcClamp (args.[0], args.[1], args.[2])) else None
 
+/// True if a value token is one of the CSS gradient functions.
+let isGradientFn (p: string) : bool =
+    let pl = p.Trim().ToLower()
+    (pl.StartsWith("linear-gradient(") || pl.StartsWith("repeating-linear-gradient(") ||
+     pl.StartsWith("radial-gradient(") || pl.StartsWith("repeating-radial-gradient(") ||
+     pl.StartsWith("conic-gradient(") || pl.StartsWith("repeating-conic-gradient(")) &&
+    p.Trim().EndsWith(")")
+
+/// Parse a single gradient-function layer into a GradientValue.
+let parseGradientLayer (p: string) : GradientValue option =
+    let pl = p.Trim().ToLower()
+    if pl.StartsWith("repeating-linear-gradient(") then parseLinearGradient p true
+    elif pl.StartsWith("linear-gradient(") then parseLinearGradient p false
+    elif pl.StartsWith("repeating-radial-gradient(") then parseRadialGradient p true
+    elif pl.StartsWith("radial-gradient(") then parseRadialGradient p false
+    elif pl.StartsWith("repeating-conic-gradient(") then parseConicGradient p true
+    elif pl.StartsWith("conic-gradient(") then parseConicGradient p false
+    else None
+
+/// True when the whole value is a single complete var(...), as opposed to a var()
+/// embedded inside a larger value (calc()/a gradient/rgb(var(...))/a value list).
+let private isWholeVar (s: string) : bool =
+    let s = s.Trim()
+    if not (s.ToLowerInvariant().StartsWith("var(")) then false
+    else
+        let mutable depth = 0
+        let mutable i = 3            // the '(' of var(
+        let mutable closeIdx = -1
+        while i < s.Length && closeIdx < 0 do
+            (if s.[i] = '(' then depth <- depth + 1
+             elif s.[i] = ')' then
+                depth <- depth - 1
+                if depth = 0 then closeIdx <- i)
+            i <- i + 1
+        closeIdx = s.Length - 1
+
 let rec parseValue (s: string) : Value =
     let s = s.Trim()
     let sLower = s.ToLower()
-    // calc()/min()/max()/clamp() that contain var() must defer parsing —
-    // the calc grammar doesn't know var() as a factor so it would partially
-    // parse (e.g. `2 * var(--x)` silently becomes just `2`). Keep the raw
-    // string so resolveVar will substitute var()s and re-parse later.
+    // var() handling, in ONE place. Structured parsers (calc/gradient/rgb/...) can't
+    // see a var() buried inside them and would mis-parse, so we resolve var() centrally:
+    //   * a whole value that is exactly one var(...) -> Var (resolver handles it, with fallback)
+    //   * a var() embedded in a larger value        -> defer to Keyword; resolveVar
+    //     substitutes the var()s and re-parses the now-concrete value.
+    // Downstream branches below therefore never need their own var() checks.
     let containsVar = s.IndexOf("var(", System.StringComparison.OrdinalIgnoreCase) >= 0
     if s.Length = 0 then Keyword ""
-    elif sLower.StartsWith("calc(") && s.EndsWith(")") then
-        if containsVar then Keyword s
-        else
-            match parseCalc s with
-            | Some expr -> Calc expr
-            | None -> Keyword s
-    elif sLower.StartsWith("min(") && s.EndsWith(")") then
-        if containsVar then Keyword s
-        else
-            match parseMin s with
-            | Some expr -> Calc expr
-            | None -> Keyword s
-    elif sLower.StartsWith("max(") && s.EndsWith(")") then
-        if containsVar then Keyword s
-        else
-            match parseMax s with
-            | Some expr -> Calc expr
-            | None -> Keyword s
-    elif sLower.StartsWith("clamp(") && s.EndsWith(")") then
-        if containsVar then Keyword s
-        else
-            match parseClamp s with
-            | Some expr -> Calc expr
-            | None -> Keyword s
-    elif sLower.StartsWith("repeating-linear-gradient(") && s.EndsWith(")") then
-        match parseLinearGradient s true with
-        | Some g -> Gradient g
-        | None -> Keyword s
-    elif sLower.StartsWith("linear-gradient(") && s.EndsWith(")") then
-        match parseLinearGradient s false with
-        | Some g -> Gradient g
-        | None -> Keyword s
-    elif sLower.StartsWith("repeating-radial-gradient(") && s.EndsWith(")") then
-        match parseRadialGradient s true with
-        | Some g -> Gradient g
-        | None -> Keyword s
-    elif sLower.StartsWith("radial-gradient(") && s.EndsWith(")") then
-        match parseRadialGradient s false with
-        | Some g -> Gradient g
-        | None -> Keyword s
-    elif sLower.StartsWith("repeating-conic-gradient(") && s.EndsWith(")") then
-        match parseConicGradient s true with
-        | Some g -> Gradient g
-        | None -> Keyword s
-    elif sLower.StartsWith("conic-gradient(") && s.EndsWith(")") then
-        match parseConicGradient s false with
-        | Some g -> Gradient g
-        | None -> Keyword s
-    elif sLower.StartsWith("var(") && s.EndsWith(")") then
+    elif containsVar && isWholeVar s then
         let inner = s.Substring(4, s.Length - 5).Trim()
         match inner.IndexOf(',') with
         | -1 -> Var(inner.Trim(), None)
@@ -1728,6 +1839,30 @@ let rec parseValue (s: string) : Value =
             let name = inner.Substring(0, commaIdx).Trim()
             let fallback = inner.Substring(commaIdx + 1).Trim()
             Var(name, Some (parseValue fallback))
+    elif containsVar then Keyword s
+    elif sLower.StartsWith("calc(") && s.EndsWith(")") then
+        match parseCalc s with
+        | Some expr -> Calc expr
+        | None -> Keyword s
+    elif sLower.StartsWith("min(") && s.EndsWith(")") then
+        match parseMin s with
+        | Some expr -> Calc expr
+        | None -> Keyword s
+    elif sLower.StartsWith("max(") && s.EndsWith(")") then
+        match parseMax s with
+        | Some expr -> Calc expr
+        | None -> Keyword s
+    elif sLower.StartsWith("clamp(") && s.EndsWith(")") then
+        match parseClamp s with
+        | Some expr -> Calc expr
+        | None -> Keyword s
+    elif isGradientFn (splitTopLevelCommas s |> Array.tryHead |> Option.defaultValue "") then
+        // One or more comma-separated gradient layers (e.g. a layered background).
+        let layers = splitTopLevelCommas s |> Array.choose parseGradientLayer |> Array.toList
+        match layers with
+        | [] -> Keyword s
+        | [single] -> Gradient single
+        | many -> Gradients many
     elif sLower.StartsWith("rgb(") || sLower.StartsWith("rgba(") ||
          sLower.StartsWith("hsl(") || sLower.StartsWith("hsla(") then
         match parseColorValue sLower with

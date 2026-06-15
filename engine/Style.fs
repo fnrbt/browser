@@ -53,7 +53,9 @@ type BorderSpacing = {
     Vertical: float
 }
 type TableLayout = TableAuto | TableFixed
-type VerticalAlign = Top | Middle | Bottom | Baseline
+/// Vertical alignment of an inline-level box. VLength is an explicit baseline
+/// offset (value, unit) — positive raises, negative lowers; e.g. "-0.16em".
+type VerticalAlign = Top | Middle | Bottom | Baseline | VLength of float * string
 type EmptyCells = Show | Hide
 type CaptionSide = CaptionTop | CaptionBottom
 
@@ -178,7 +180,9 @@ type RadialSize =
 
 type Gradient =
     | LinearGradient of direction: GradientDirection * stops: GradientColorStop list * repeating: bool
-    | RadialGradient of shape: RadialShape * size: RadialSize * stops: GradientColorStop list * repeating: bool
+    // position is (atX%, atY%) of the box; radiusPx, when set, is an explicit
+    // gradient extent in px (from a length color-stop or explicit size length).
+    | RadialGradient of shape: RadialShape * size: RadialSize * position: (float * float) option * radiusPx: float option * stops: GradientColorStop list * repeating: bool
     | ConicGradient of fromAngle: float * atX: float * atY: float * stops: GradientColorStop list * repeating: bool
 
 // CSS Transitions
@@ -214,6 +218,21 @@ type AnimationPlayState =
     | AnimationRunning
     | AnimationPaused
 
+// Scroll-driven animations: animation-timeline / animation-range.
+type TimelineAxis = AxisBlock | AxisInline | AxisX | AxisY
+type TimelineScroller = ScrollerNearest | ScrollerRoot | ScrollerSelf
+type AnimationTimeline =
+    | TimelineAuto                                       // default: document/time timeline
+    | TimelineNone
+    | TimelineScroll of TimelineScroller * TimelineAxis  // scroll(<scroller> <axis>)
+    | TimelineView of TimelineAxis                       // view(<axis>) — element's progress through scrollport
+    | TimelineNamed of string                            // a named scroll/view timeline
+// A single endpoint of animation-range (resolved against the scroll range later).
+type RangeBound =
+    | RangeNormal
+    | RangeLengthPx of float
+    | RangePercent of float
+
 type Animation = {
     Name: string
     Duration: float   // milliseconds
@@ -223,6 +242,9 @@ type Animation = {
     Direction: AnimationDirection
     FillMode: AnimationFillMode
     PlayState: AnimationPlayState
+    Timeline: AnimationTimeline
+    RangeStart: RangeBound
+    RangeEnd: RangeBound
 }
 
 // Pseudo-element content
@@ -245,7 +267,8 @@ type Style = {
     Color: Color
     BackgroundColor: Color option
     BackgroundImage: string option
-    BackgroundGradient: Gradient option
+    // Background gradient layers, in CSS source order (first layer paints on top).
+    BackgroundGradients: Gradient list
     BackgroundSize: BackgroundSize option
     BackgroundPosition: (float * float) option  // (x%, y%)
     BackgroundRepeat: BackgroundRepeat option
@@ -278,6 +301,8 @@ type Style = {
     FlexWrap: FlexWrap option
     JustifyContent: JustifyContent option
     AlignItems: AlignItems option
+    // Grid inline-axis item alignment (reuses the AlignItems enum). Default stretch.
+    JustifyItems: AlignItems option
     AlignContent: AlignContent option
     Gap: float option
     RowGap: float option
@@ -288,6 +313,7 @@ type Style = {
     FlexShrink: float option
     FlexBasis: float option
     AlignSelf: AlignItems option
+    JustifySelf: AlignItems option
     Order: int option
 
     // Grid container properties
@@ -435,7 +461,7 @@ module Style =
         Color = Color.black
         BackgroundColor = None
         BackgroundImage = None
-        BackgroundGradient = None
+        BackgroundGradients = []
         BackgroundSize = None
         BackgroundPosition = None
         BackgroundRepeat = None
@@ -466,6 +492,7 @@ module Style =
         FlexWrap = None
         JustifyContent = None
         AlignItems = None
+        JustifyItems = None
         AlignContent = None
         Gap = None
         RowGap = None
@@ -473,6 +500,7 @@ module Style =
         FlexGrow = None
         FlexShrink = None
         FlexBasis = None
+        JustifySelf = None
         AlignSelf = None
         Order = None
         GridTemplateColumns = None

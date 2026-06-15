@@ -165,9 +165,15 @@ let rec clearRecomputed (box: MLayoutBox) : MLayoutBox =
 
 /// Check if a layout box should participate in inline formatting
 let isInlineLevel (box: MLayoutBox) : bool =
-    match box.style.Display with
-    | Inline | InlineBlock | InlineFlex -> true
-    | _ -> box.tag = "text"  // Text nodes are always inline
+    // Out-of-flow boxes (absolute/fixed) are never inline-level: they must not be
+    // placed in line boxes (which would advance the inline pen / inflate the line's
+    // height). They are positioned separately by positionAbsoluteElements.
+    match box.style.Position with
+    | Absolute | Fixed -> false
+    | _ ->
+        match box.style.Display with
+        | Inline | InlineBlock | InlineFlex -> true
+        | _ -> box.tag = "text"  // Text nodes are always inline
 
 /// Check if a text node contains only whitespace
 let isWhitespaceOnly (box: MLayoutBox) : bool =
@@ -342,15 +348,34 @@ let rec contentValueToString (content: Style.ContentValue) (attrs: Map<string, s
         parts |> List.map (fun p -> contentValueToString p attrs) |> String.concat ""
 
 /// Create a pseudo-element layout box for ::before or ::after content
+/// A `content:""` pseudo generates a box only if it actually paints something or is
+/// positioned (e.g. a decorative `position:absolute; background:...` overlay). Empty
+/// pseudos with no visual (clearfix-style `content:"";display:table`) generate nothing,
+/// so we don't bloat layout with phantom zero-size boxes.
+let private pseudoIsVisible (style: Style.Style) : bool =
+    // Require something that actually paints. A bare positioned-but-transparent pseudo
+    // (e.g. a `position:absolute` hover hit-area with no background) paints nothing, so
+    // generating a box for it is pointless and risks perturbing layout.
+    (match style.BackgroundColor with Some c when c.A > 0uy -> true | _ -> false)
+    || style.BackgroundImage.IsSome
+    || not style.BackgroundGradients.IsEmpty
+    || style.BoxModel.Border.Top.Width > 0.0 || style.BoxModel.Border.Right.Width > 0.0
+    || style.BoxModel.Border.Bottom.Width > 0.0 || style.BoxModel.Border.Left.Width > 0.0
+
 let createPseudoElementBox (pseudoStyle: Style.Style) (text: string) (availWidth: float) (nodeId: int) : MLayoutBox option =
-    if System.String.IsNullOrEmpty(text) then
+    let isEmpty = System.String.IsNullOrEmpty(text)
+    if isEmpty && not (pseudoIsVisible pseudoStyle) then
         None
     else
-        let (textWidth, textHeight) = measureText pseudoStyle text availWidth
+        let (textWidth, textHeight) =
+            if isEmpty then
+                (pseudoStyle.Width |> Option.defaultValue 0.0,
+                 pseudoStyle.Height |> Option.defaultValue 0.0)
+            else measureText pseudoStyle text availWidth
         Some {
             nodeId = nodeId
             tag = "pseudo"
-            text = Some text
+            text = if isEmpty then None else Some text
             attrs = Map.empty
             style = pseudoStyle
             x = 0.0
@@ -361,10 +386,33 @@ let createPseudoElementBox (pseudoStyle: Style.Style) (text: string) (availWidth
             recomputed = true
         }
 
-/// Calculate baseline for a text box (distance from top to baseline)
+/// Calculate baseline for a text box (distance from line-box top to baseline).
+/// The font's ascent+descent box is centred within the line height (leading is
+/// split half above the ascent and half below the descent), so the baseline sits
+/// half a leading below the top — matching Paint's text baseline. Half-leading is
+/// negative when the font is taller than the line height.
 let textBaseline (style: Style.Style) : float =
     let metrics = Browser.FontCache.metricsForStyle style
-    metrics.Ascender
+    let fontHeight = metrics.Ascender + abs metrics.Descender
+    let lineHeight = style.FontSize * (style.LineHeight |> Option.defaultValue 1.15)
+    metrics.Ascender + (lineHeight - fontHeight) / 2.0
+
+/// Replaced (atomic) inline tags: they carry intrinsic content and have no text
+/// baseline of their own — their baseline is the bottom margin edge.
+let isReplacedTag (tag: string) =
+    tag = "img" || tag = "svg" || tag = "input" || tag = "iframe"
+    || tag = "canvas" || tag = "video" || tag = "math"
+    || tag = "picture" || tag = "object" || tag = "embed"
+
+/// Resolve a `vertical-align: <length>` offset to pixels. Positive raises the
+/// box above the baseline, negative lowers it. em/rem resolve against font-size;
+/// % is relative to the line height.
+let verticalAlignOffsetPx (style: Style.Style) (v: float) (unit: string) : float =
+    match unit with
+    | "em" -> v * style.FontSize
+    | "rem" -> v * 16.0
+    | "%" -> v / 100.0 * (style.FontSize * (style.LineHeight |> Option.defaultValue 1.15))
+    | _ -> v  // px / unitless
 
 /// Line box with position info (for float wrapping)
 type LineBoxWithPosition = {
@@ -386,21 +434,26 @@ let buildLineBoxesWithFloats
     let mutable lines = []
     let mutable currentLine = []
     let mutable currentX = 0.0
-    let mutable lineMaxHeight = 0.0
-    let mutable lineBaseline = 0.0
+    // Track the line's extent above and below the baseline separately, instead of
+    // a single max-height. Non-baseline-aligned boxes (vertical-align:middle, a
+    // replaced element resting on the baseline, …) contribute different amounts
+    // above vs below, so the baseline is not simply max-height. The line's
+    // baseline = max ascent; its height = max ascent + max descent.
+    let mutable lineAscent = 0.0
+    let mutable lineDescent = 0.0
     let mutable currentY = startY
+
+    let currentLineHeight () = if lineAscent + lineDescent > 0.0 then lineAscent + lineDescent else 20.0
 
     // Get available width at current Y position
     let getLineWidth () =
-        let estimatedHeight = if lineMaxHeight > 0.0 then lineMaxHeight else 20.0  // Default line height
-        let active = activeFloatsAt floats currentY estimatedHeight
+        let active = activeFloatsAt floats currentY (currentLineHeight ())
         let (availW, _) = availableWidthWithFloats active containerWidth
         availW
 
     // Get left offset at current Y position
     let getLeftOffset () =
-        let estimatedHeight = if lineMaxHeight > 0.0 then lineMaxHeight else 20.0
-        let active = activeFloatsAt floats currentY estimatedHeight
+        let active = activeFloatsAt floats currentY (currentLineHeight ())
         let (_, leftOff) = availableWidthWithFloats active containerWidth
         leftOff
 
@@ -429,19 +482,20 @@ let buildLineBoxesWithFloats
                 |> List.rev
                 |> List.map (fun (box, x) -> (box, x + xOffset))
 
+            let lineHeight = lineAscent + lineDescent
             let lineBox = {
                 Boxes = alignedBoxes
                 Width = lineWidth
-                Height = lineMaxHeight
-                Baseline = lineBaseline
+                Height = lineHeight
+                Baseline = lineAscent
             }
             lines <- { LineBox = lineBox; Y = currentY; LeftOffset = leftOffset } :: lines
 
-            currentY <- currentY + lineMaxHeight
+            currentY <- currentY + lineHeight
             currentLine <- []
             currentX <- 0.0
-            lineMaxHeight <- 0.0
-            lineBaseline <- 0.0
+            lineAscent <- 0.0
+            lineDescent <- 0.0
 
     // Track pending inter-element whitespace
     // In normal whitespace mode, spaces at text node boundaries represent
@@ -454,18 +508,43 @@ let buildLineBoxesWithFloats
 
         let childWidth = child.width
         let childHeight = child.height
-        let childBaseline =
-            if child.tag = "text" then textBaseline child.style
-            elif child.style.Display = Inline then
-                // For inline elements (e.g., <a> wrapping text), use the first text
-                // descendant's baseline so links align with surrounding text
+        // An atomic inline-level box (replaced element, or an inline-block/empty
+        // inline with no text inside) has no text baseline of its own — its
+        // baseline is the bottom margin edge. An inline box wrapping text (e.g.
+        // <a>) aligns by its inner text baseline so it sits with the surrounding
+        // text. img/svg are display:inline, so distinguish on tag + text content,
+        // not on Display alone.
+        let innerText =
+            if child.tag = "text" then None
+            else
                 let rec findFirstText (box: MLayoutBox) =
                     if box.tag = "text" then Some box
                     else box.children |> List.tryPick findFirstText
-                match findFirstText child with
-                | Some textNode -> textBaseline textNode.style
-                | None -> childHeight * 0.8
-            else childHeight * 0.8  // Default baseline for inline-block
+                findFirstText child
+        // A box carrying its own text directly (e.g. ::before/::after pseudo
+        // boxes, tag="pseudo") aligns on the text baseline like a text node.
+        let hasOwnText = child.tag <> "text" && (child.text |> Option.exists (fun t -> t <> ""))
+        let isAtomic = child.tag <> "text" && (isReplacedTag child.tag || (innerText.IsNone && not hasOwnText))
+        let childBaseline =
+            if child.tag = "text" then textBaseline child.style
+            elif isAtomic then childHeight  // bottom margin edge rests on the baseline
+            else match innerText with Some textNode -> textBaseline textNode.style | None -> textBaseline child.style
+        // How far this child extends above and below the line's baseline.
+        let (baseAbove, baseBelow) =
+            if isAtomic then (childHeight, 0.0)  // baseline/top/bottom: rests on the baseline
+            else (childBaseline, max 0.0 (childHeight - childBaseline))
+        let (childAbove, childBelow) =
+            match child.style.VerticalAlign with
+            | Some Browser.Style.Middle when isAtomic ->
+                // Center the box at baseline + x-height/2 of the parent font
+                // (font-size inherits onto replaced elements). x-height ≈ 0.5em.
+                let xh = 0.5 * child.style.FontSize
+                (childHeight / 2.0 + xh / 2.0, max 0.0 (childHeight / 2.0 - xh / 2.0))
+            | Some (Browser.Style.VLength (v, u)) ->
+                // Explicit baseline offset: raise (positive) shifts both edges up.
+                let off = verticalAlignOffsetPx child.style v u
+                (max 0.0 (baseAbove + off), max 0.0 (baseBelow - off))
+            | _ -> (baseAbove, baseBelow)
 
         // Inline elements have horizontal margins
         let marginLeft = if child.tag <> "text" then child.style.BoxModel.Margin.Left else 0.0
@@ -539,7 +618,11 @@ let buildLineBoxesWithFloats
         // Handle <br> — force a line break
         if child.tag = "br" then
             let defaultH = child.style.FontSize * (child.style.LineHeight |> Option.defaultValue 1.15)
-            if currentLine.IsEmpty then lineMaxHeight <- max lineMaxHeight defaultH
+            // An empty line still occupies a line-height's worth of space.
+            if currentLine.IsEmpty then
+                let asc = textBaseline child.style
+                lineAscent <- max lineAscent asc
+                lineDescent <- max lineDescent (max 0.0 (defaultH - asc))
             finishLine ()
             pendingSpace <- 0.0
         else
@@ -582,8 +665,18 @@ let buildLineBoxesWithFloats
 
         currentLine <- (inlineBox, currentX) :: currentLine
         currentX <- currentX + childWidth + marginRight
-        lineMaxHeight <- max lineMaxHeight childHeight
-        lineBaseline <- max lineBaseline childBaseline
+        lineAscent <- max lineAscent childAbove
+        lineDescent <- max lineDescent childBelow
+        // Every line box reserves the font "strut" — the inherited font's
+        // ascent/descent over the line-height. Text already contributes it, but a
+        // line whose only content is a baseline-resting replaced element (e.g. an
+        // icon-only <a>) otherwise gets zero descent, so the element sits too low
+        // in an align-items:end flex. Fold the strut in for atomic boxes.
+        if isAtomic then
+            let strutH = child.style.FontSize * (child.style.LineHeight |> Option.defaultValue 1.15)
+            let strutAsc = textBaseline child.style
+            lineAscent <- max lineAscent strutAsc
+            lineDescent <- max lineDescent (max 0.0 (strutH - strutAsc))
 
         // Set pending space for the next element
         pendingSpace <- trailingSpace
@@ -636,13 +729,20 @@ let layoutInlineFormattingContextWithFloats
                 }
                 positionedItems.Add(box)
             | InlineElement (child, baseline) ->
-                // Align inline-block to baseline
+                // Vertical alignment relative to the line's baseline (line.Baseline
+                // is the distance from line top to the baseline).
                 let yOffset =
                     match child.style.VerticalAlign with
                     | Some va when va = Browser.Style.Top -> 0.0
                     | Some va when va = Browser.Style.Bottom -> line.Height - child.height
-                    | Some va when va = Browser.Style.Middle -> (line.Height - child.height) / 2.0
-                    | _ -> line.Baseline - baseline  // Baseline alignment (default)
+                    | Some va when va = Browser.Style.Middle ->
+                        // Center the box at baseline + x-height/2 of the parent font.
+                        let xh = 0.5 * child.style.FontSize
+                        line.Baseline - xh / 2.0 - child.height / 2.0
+                    | Some (Browser.Style.VLength (v, u)) ->
+                        // Baseline-aligned, then raised (positive) / lowered (negative).
+                        (line.Baseline - baseline) - verticalAlignOffsetPx child.style v u
+                    | _ -> line.Baseline - baseline  // Baseline: top = baseline - box baseline
                 // Apply position: relative offsets
                 let (relX, relY) =
                     match child.style.Position with
@@ -1369,10 +1469,16 @@ let rec layoutIncremental
                                     let sz = match c.style.BoxModel.MaxHeight with Some maxH -> min maxH sz | None -> sz
                                     (c, sz))
 
-                        // Calculate line cross size (max height/width in line)
+                        // Calculate line cross size (max outer cross size in line).
+                        // The cross size must include each item's cross-axis margins
+                        // (e.g. an h2 with margin-bottom inside an align-items:end row):
+                        // otherwise the container is too short and swallows the margin.
                         let lineCrossSize =
                             if lineItems.IsEmpty then 0.0
-                            else lineItems |> List.map (fun c -> if isRow then c.height else c.width) |> List.max
+                            else lineItems |> List.map (fun c ->
+                                let m = c.style.BoxModel.Margin
+                                let crossMargin = if isRow then m.Top + m.Bottom else m.Left + m.Right
+                                (if isRow then c.height else c.width) + crossMargin) |> List.max
                         (clampedItems, lineCrossSize)
 
                     let laidOutLines = lines |> List.map layoutLine
@@ -1402,7 +1508,12 @@ let rec layoutIncremental
                                         cache <- nc
                                         (newBox, mainSize)
                                     | _ -> (box, mainSize))
-                                let newCrossSize = newItems |> List.map (fun (c, _) -> c.height) |> List.fold max 0.0
+                                // Include cross-axis margins (isRow here), matching layoutLine —
+                                // otherwise an item's margin (e.g. an h2's margin-bottom) is dropped
+                                // from the container height after re-layout.
+                                let newCrossSize = newItems |> List.map (fun (c, _) ->
+                                    let m = c.style.BoxModel.Margin
+                                    c.height + m.Top + m.Bottom) |> List.fold max 0.0
                                 (newItems, newCrossSize))
                         else laidOutLines
 
@@ -1477,13 +1588,18 @@ let rec layoutIncremental
                         for (childBox, mainSize) in lineItemsWithSize do
                             let childMargin = childBox.style.BoxModel.Margin
 
-                            // Apply align-items for cross axis positioning
+                            // Apply align-items for cross axis positioning. crossOffset is
+                            // the offset of the item's MARGIN box within the line cross size;
+                            // the border box then sits crossMarginStart inside it (added below).
                             let childCrossSize = if isRow then childBox.height else childBox.width
+                            let childCrossMargin =
+                                if isRow then childMargin.Top + childMargin.Bottom else childMargin.Left + childMargin.Right
+                            let childOuterCross = childCrossSize + childCrossMargin
                             let crossOffset =
                                 match childBox.style.AlignSelf |> Option.defaultValue alignItems with
                                 | AlignFlexStart -> 0.0
-                                | AlignFlexEnd -> lineCrossSize - childCrossSize
-                                | AlignCenter -> (lineCrossSize - childCrossSize) / 2.0
+                                | AlignFlexEnd -> lineCrossSize - childOuterCross
+                                | AlignCenter -> (lineCrossSize - childOuterCross) / 2.0
                                 | AlignBaseline -> 0.0  // TODO: proper baseline alignment
                                 | AlignStretch -> 0.0
 
@@ -1506,13 +1622,13 @@ let rec layoutIncremental
                                 if isRow then
                                     let stretchedHeight =
                                         match childBox.style.AlignSelf |> Option.defaultValue alignItems with
-                                        | AlignStretch when childBox.style.Height.IsNone -> lineCrossSize
+                                        | AlignStretch when childBox.style.Height.IsNone -> lineCrossSize - childCrossMargin
                                         | _ -> childBox.height
                                     { childBox with x = mainPos + xOffset; y = crossPos + crossOffset + crossMarginStart + yOffset; width = mainSize; height = stretchedHeight }
                                 else
                                     let stretchedWidth =
                                         match childBox.style.AlignSelf |> Option.defaultValue alignItems with
-                                        | AlignStretch when childBox.style.Width.IsNone -> lineCrossSize
+                                        | AlignStretch when childBox.style.Width.IsNone -> lineCrossSize - childCrossMargin
                                         | _ -> childBox.width
                                     { childBox with x = crossPos + crossOffset + crossMarginStart + xOffset; y = mainPos + yOffset; width = stretchedWidth; height = mainSize }
 
@@ -1798,9 +1914,16 @@ let rec layoutIncremental
                             (columnWidths |> Array.skip colIdx |> Array.take (endCol - colIdx) |> Array.sum) +
                             gap * float (max 0 (colSpan - 1))
 
-                        // Re-layout child if grid cell width differs from initial layout width
+                        // Inline-axis (column) alignment: justify-items / justify-self.
+                        // Default stretch fills the cell width; any other value keeps the
+                        // item's own (definite/content) width and offsets it in the cell.
+                        let gridJustify = style.JustifyItems |> Option.defaultValue AlignStretch
+                        let itemJustify = childBox.style.JustifySelf |> Option.defaultValue gridJustify
+
+                        // Re-layout child to the cell width only when stretching (the default)
+                        // and the width actually changed. Non-stretch items keep their size.
                         let childBox =
-                            if abs (spanWidth - childBox.width) > 1.0 then
+                            if itemJustify = AlignStretch && abs (spanWidth - childBox.width) > 1.0 then
                                 let childNode = nodeChildren |> List.find (fun c -> c.id = childBox.nodeId)
                                 // Must include current element in ancestors so descendant selectors
                                 // (e.g. .grid-areas .sidebar) match during re-layout
@@ -1824,7 +1947,19 @@ let rec layoutIncremental
                                    (rowHeights |> Seq.take rowIdx |> Seq.sum) +
                                    gap * float rowIdx
 
-                        let positioned = { childBox with x = xPos; y = yPos; width = spanWidth }
+                        let (itemWidth, xOffset) =
+                            match itemJustify with
+                            | AlignStretch -> (spanWidth, 0.0)
+                            | _ ->
+                                let w = min childBox.width spanWidth
+                                let off =
+                                    match itemJustify with
+                                    | AlignCenter -> max 0.0 ((spanWidth - w) / 2.0)
+                                    | AlignFlexEnd -> max 0.0 (spanWidth - w)
+                                    | _ -> 0.0  // start / baseline / flex-start
+                                (w, off)
+
+                        let positioned = { childBox with x = xPos + xOffset; y = yPos; width = itemWidth }
                         positionedItems.Add(positioned)
 
                         // Update auto-placement cursor
@@ -1854,6 +1989,32 @@ let rec layoutIncremental
                                         if i < rowHeights.Count then
                                             rowHeights.[i] <- max rowHeights.[i] (f * frUnit)
                                     | _ -> ())
+
+                    // When the container is taller than its content — because it has a
+                    // definite height or an aspect-ratio-derived height — distribute the
+                    // extra space across the rows (align-content's default is stretch).
+                    // Without this, items stay packed at the top (e.g. a 35×39 logo in a
+                    // 60×60 aspect-ratio badge would sit at the top instead of centred).
+                    do
+                        let alignContent = style.AlignContent |> Option.defaultValue AlignContentStretch
+                        if (alignContent = AlignContentStretch) && rowHeights.Count > 0 && not useSubgridRows then
+                            let contentBoxW = (columnWidths |> Array.sum) + colGapsTotal
+                            let targetContentH =
+                                match style.Height with
+                                | Some h -> Some (h - inset.Top - inset.Bottom)
+                                | None ->
+                                    match style.AspectRatio with
+                                    | Some (rw, rh) when rw > 0.0 -> Some (contentBoxW * rh / rw)
+                                    | _ -> None
+                            match targetContentH with
+                            | Some target when target > 0.0 ->
+                                let rowGapsTotal = gap * float (max 0 (rowHeights.Count - 1))
+                                let curSum = (rowHeights |> Seq.sum) + rowGapsTotal
+                                if target > curSum + 0.5 then
+                                    let extra = (target - curSum) / float rowHeights.Count
+                                    for i in 0 .. rowHeights.Count - 1 do
+                                        rowHeights.[i] <- rowHeights.[i] + extra
+                            | _ -> ()
 
                     // Re-layout subgrid row children: now that rowHeights are known,
                     // any child with SubgridRows gets parent row heights injected
@@ -1904,7 +2065,23 @@ let rec layoutIncremental
                             | Some va when va = Style.VerticalAlign.Bottom -> cellHeight - item.height
                             | _ -> 0.0  // Top or Baseline defaults to top
 
-                        finalItems.Add({ item with y = yPos + verticalOffset; height = cellHeight })
+                        // align-items / align-self on the block (row) axis. Default is
+                        // stretch (fill the row height). For start/center/end, the item
+                        // keeps its own height (e.g. an aspect-ratio thumbnail stays 4:3
+                        // instead of being stretched to a tall content row) and is aligned
+                        // within the cell.
+                        let gridAlign = style.AlignItems |> Option.defaultValue AlignStretch
+                        let itemAlign = childList.[idx].style.AlignSelf |> Option.defaultValue gridAlign
+                        match itemAlign with
+                        | AlignStretch ->
+                            finalItems.Add({ item with y = yPos + verticalOffset; height = cellHeight })
+                        | _ ->
+                            let alignOff =
+                                match itemAlign with
+                                | AlignFlexEnd -> max 0.0 (cellHeight - item.height)
+                                | AlignCenter -> max 0.0 ((cellHeight - item.height) / 2.0)
+                                | _ -> 0.0  // start / baseline: top of the cell
+                            finalItems.Add({ item with y = yPos + alignOff })
 
                     let totalWidth = (columnWidths |> Array.sum) + colGapsTotal + inset.Left + inset.Right
                     let totalHeight = (rowHeights |> Seq.sum) + gap * float (max 0 (rowHeights.Count - 1)) + inset.Top + inset.Bottom

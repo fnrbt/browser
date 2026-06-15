@@ -28,6 +28,26 @@ type ActiveAnimation = {
     Direction: AnimationDirection
     FillMode: AnimationFillMode
     StartTime: float
+    // Scroll-driven animations (animation-timeline). Auto = ordinary time-based.
+    Timeline: AnimationTimeline
+    RangeStart: RangeBound
+    RangeEnd: RangeBound
+    ElementTop: float      // absolute top (for view() timelines)
+    ElementHeight: float
+    // CSS property names the keyframes explicitly declare. Needed because a
+    // resolved style can't distinguish "declared transparent" from "not set"
+    // (both become BackgroundColor=None), yet a keyframe declaring transparent
+    // must override the base.
+    AnimatedProps: Set<string>
+}
+
+/// Scroll position context for resolving scroll/view-driven animations.
+type ScrollProgressCtx = {
+    ScrollY: float
+    MaxScrollY: float    // max(0, contentHeight - viewportHeight)
+    ScrollX: float
+    MaxScrollX: float
+    ViewportH: float
 }
 
 /// Cubic bezier easing function
@@ -428,16 +448,92 @@ let animateStyle (anim: ActiveAnimation) (now: float) : Style option =
             let eased = applyEasing anim.Timing local
             Some (interpolateStyle bStyle aStyle "all" eased Linear)
 
-/// Build style overrides map from active animations and transitions
-let buildStyleOverrides
+/// Resolve a scroll/view-driven animation's timeline progress (0..1), or None if
+/// it's an ordinary time-based animation.
+let scrollProgress (anim: ActiveAnimation) (ctx: ScrollProgressCtx) : float option =
+    let resolveBound (b: RangeBound) (maxScroll: float) (deflt: float) =
+        match b with
+        | RangeNormal -> deflt
+        | RangeLengthPx px -> px
+        | RangePercent p -> p / 100.0 * maxScroll
+    match anim.Timeline with
+    | TimelineAuto | TimelineNone -> None
+    | TimelineScroll(_scroller, axis) ->
+        let (scroll, maxScroll) =
+            match axis with
+            | AxisInline | AxisX -> (ctx.ScrollX, ctx.MaxScrollX)
+            | _ -> (ctx.ScrollY, ctx.MaxScrollY)
+        let startPx = resolveBound anim.RangeStart maxScroll 0.0
+        let endPx = resolveBound anim.RangeEnd maxScroll maxScroll
+        let p =
+            if endPx > startPx then (scroll - startPx) / (endPx - startPx)
+            elif scroll >= startPx then 1.0 else 0.0
+        Some (max 0.0 (min 1.0 p))
+    | TimelineView _axis ->
+        // Element progress through the scrollport ("cover" range): 0% when the
+        // element's top edge sits at the viewport bottom, 100% when its bottom
+        // edge passes the viewport top.
+        if ctx.ViewportH <= 0.0 then Some 0.0
+        else
+            let topInViewport = anim.ElementTop - ctx.ScrollY
+            let total = ctx.ViewportH + anim.ElementHeight
+            let p = if total > 0.0 then (ctx.ViewportH - topInViewport) / total else 0.0
+            Some (max 0.0 (min 1.0 p))
+
+/// Compute the style for a scroll/view-driven animation at a given progress.
+/// Keyframes carry only the properties they declare, so we interpolate them and
+/// overlay just the animated (option-typed) fields onto the base style. Implicit
+/// endpoints (a from-only @keyframes) interpolate toward the base style.
+let scrollAnimatedStyle (anim: ActiveAnimation) (progress: float) : Style =
+    let baseS = anim.BaseStyle
+    let kfs =
+        let raw = anim.Keyframes
+        if raw.IsEmpty then [(0.0, baseS); (100.0, baseS)]
+        else
+            let withStart = if fst (List.head raw) > 0.0 then (0.0, baseS) :: raw else raw
+            if fst (List.last withStart) < 100.0 then withStart @ [(100.0, baseS)] else withStart
+    let pct0 = progress * 100.0
+    let pct =
+        match anim.Direction with
+        | AnimationReverse | AnimationAlternateReverse -> 100.0 - pct0
+        | _ -> pct0
+    let (bPct, bStyle), (aPct, aStyle) = findBoundingKeyframes pct kfs
+    let local = if aPct = bPct then 1.0 else (pct - bPct) / (aPct - bPct)
+    let eased = applyEasing anim.Timing local
+    let interp = interpolateStyle bStyle aStyle "all" eased Linear
+    // Overlay a field only when the keyframes explicitly declare its property.
+    // A keyframe value that resolves to None (e.g. transparent background) still
+    // overrides the base — that's why we key off declared property names, not
+    // whether the resolved option is Some.
+    let pick prop sel = if anim.AnimatedProps.Contains prop then sel interp else sel baseS
+    { baseS with
+        BackgroundColor = pick "background-color" (fun s -> s.BackgroundColor)
+        Opacity = pick "opacity" (fun s -> s.Opacity)
+        Transform = pick "transform" (fun s -> s.Transform)
+        Filter = pick "filter" (fun s -> s.Filter)
+        BackdropFilter = pick "backdrop-filter" (fun s -> s.BackdropFilter)
+        Width = pick "width" (fun s -> s.Width)
+        Height = pick "height" (fun s -> s.Height)
+        BorderRadius = pick "border-radius" (fun s -> s.BorderRadius) }
+
+/// Build style overrides map from active animations and transitions.
+/// scrollCtx resolves scroll/view-driven animations (animation-timeline).
+let buildStyleOverridesWithScroll
     (activeAnimations: ResizeArray<ActiveAnimation>)
     (activeTransitions: ResizeArray<ActiveTransition>)
-    (now: float) : Map<NodeId, Style> =
+    (now: float)
+    (scrollCtx: ScrollProgressCtx) : Map<NodeId, Style> =
     let mutable overrides = Map.empty
     for anim in activeAnimations do
-        match animateStyle anim now with
-        | Some s -> overrides <- Map.add anim.NodeId s overrides
-        | None -> ()
+        match anim.Timeline with
+        | TimelineAuto | TimelineNone ->
+            match animateStyle anim now with
+            | Some s -> overrides <- Map.add anim.NodeId s overrides
+            | None -> ()
+        | _ ->
+            match scrollProgress anim scrollCtx with
+            | Some p -> overrides <- Map.add anim.NodeId (scrollAnimatedStyle anim p) overrides
+            | None -> ()
     for t in activeTransitions do
         let elapsed = now - t.StartTime
         let interpolated = interpolateAtTime t.StartStyle t.EndStyle elapsed
@@ -591,6 +687,15 @@ let activeEffectsRequireLayout
     activeTransitions |> Seq.exists transitionRequiresLayout
     || activeAnimations |> Seq.exists (fun a -> a.RequiresLayout)
 
+/// Back-compat: build overrides with no scroll context (scroll-driven animations
+/// resolve at scroll position 0).
+let buildStyleOverrides
+    (activeAnimations: ResizeArray<ActiveAnimation>)
+    (activeTransitions: ResizeArray<ActiveTransition>)
+    (now: float) : Map<NodeId, Style> =
+    buildStyleOverridesWithScroll activeAnimations activeTransitions now
+        { ScrollY = 0.0; MaxScrollY = 0.0; ScrollX = 0.0; MaxScrollX = 0.0; ViewportH = 0.0 }
+
 /// Tick animations: remove completed ones, return whether any are still active
 let tickAnimations
     (activeTransitions: ResizeArray<ActiveTransition>)
@@ -609,13 +714,17 @@ let tickAnimations
     activeTransitions.RemoveAll(fun t ->
         completedTransitions |> List.exists (fun c -> c.NodeId = t.NodeId && c.StartTime = t.StartTime)) |> ignore
 
-    // Find completed animations (only finite ones can complete)
+    // Find completed animations (only finite, time-based ones can complete;
+    // scroll/view-driven animations persist and re-resolve on every scroll).
     let isAnimComplete (a: ActiveAnimation) =
-        match a.IterationCount with
-        | Some count ->
-            let totalDur = a.Duration * count + a.Delay
-            now - a.StartTime >= totalDur
-        | None -> false
+        match a.Timeline with
+        | TimelineAuto | TimelineNone ->
+            match a.IterationCount with
+            | Some count ->
+                let totalDur = a.Duration * count + a.Delay
+                now - a.StartTime >= totalDur
+            | None -> false
+        | _ -> false
     let completedAnimations = activeAnimations |> Seq.filter isAnimComplete |> Seq.toList
     let completedAnimNames = completedAnimations |> List.map (fun a -> (a.NodeId, a.AnimationName))
     activeAnimations.RemoveAll(fun a ->

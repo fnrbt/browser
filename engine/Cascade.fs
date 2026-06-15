@@ -261,12 +261,21 @@ let extractImports (stylesheet: CssParser.StyleSheet) : (string * string option)
         | CssParser.ImportRule ir -> Some (ir.Url, ir.MediaQuery)
         | _ -> None)
 
-/// Extract @keyframes rules into a lookup map: name -> sorted (percentage, declarations) list
+/// Extract @keyframes rules into a lookup map: name -> sorted (percentage, declarations) list.
+/// Recurses into nested at-rules (@media/@supports/@layer/@container/@scope) so that
+/// keyframes declared inside e.g. an @supports block (common for scroll-driven
+/// animations) are still found.
 let extractKeyframes (stylesheet: CssParser.StyleSheet) : Map<string, (float * CssParser.Declaration list) list> =
-    stylesheet
-    |> List.choose (function
-        | CssParser.KeyframesRule kr -> Some kr
-        | _ -> None)
+    let rec collect (items: CssParser.StyleSheetItem list) : CssParser.KeyframesRule list =
+        items |> List.collect (function
+            | CssParser.KeyframesRule kr -> [kr]
+            | CssParser.MediaRule mr -> collect mr.Items
+            | CssParser.SupportsRule sr -> collect sr.Items
+            | CssParser.LayerRule lr -> collect lr.Items
+            | CssParser.ContainerRule cr -> collect cr.Items
+            | CssParser.ScopeRule sc -> collect sc.Items
+            | _ -> [])
+    collect stylesheet
     |> List.fold (fun acc kr ->
         let frames =
             kr.Keyframes
@@ -949,6 +958,8 @@ let private knownSupportsProperties =
         "flex-grow"; "flex-shrink"; "flex-basis"; "order"; "align-self"
         "grid-template-columns"; "grid-template-rows"; "grid-auto-flow"; "grid-column"; "grid-row"; "gap"
         "border"; "border-radius"; "box-shadow"; "text-shadow"; "transform"; "transition"; "animation"
+        "animation-timeline"; "animation-range"; "scroll-timeline"; "view-timeline"
+        "scroll-timeline-name"; "scroll-timeline-axis"; "view-timeline-name"; "view-timeline-axis"
         "filter"; "backdrop-filter"; "mix-blend-mode"; "visibility"; "cursor"; "pointer-events"
         "white-space"; "word-break"; "overflow-wrap"; "text-overflow"; "text-transform"; "text-decoration"
         "letter-spacing"; "word-spacing"; "box-sizing"; "min-width"; "max-width"; "min-height"; "max-height"
@@ -1226,7 +1237,11 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
     | "background" ->
         // background shorthand: detect url(), gradient, or color
         match decl.Value with
-        | Gradient _ -> [{ decl with Property = "background-image" }]
+        | Gradient _ | Gradients _ -> [{ decl with Property = "background-image" }]
+        | Keyword s when s.Contains("gradient(") ->
+            // Gradient value deferred as a raw string (contains var()); resolveVar
+            // will substitute and re-parse it as a gradient at compute time.
+            [{ decl with Property = "background-image" }]
         | Keyword s when s.Contains("url(") ->
             // Extract just the first url() value for background-image
             let urlStart = s.IndexOf("url(")
@@ -1431,24 +1446,28 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
             let mutable width = None
             let mutable style = None
             let mutable color = None
-
+            // A var() can't be classified as width/style/color until it's substituted,
+            // so classify the concrete parts first, then fill the still-empty slots with
+            // the var()s by elimination. Each var stays a Keyword so the central resolver
+            // (resolveVar) substitutes it later — no var handling is done here.
+            let varParts = ResizeArray<string>()
             for part in parts do
-                if part.StartsWith("var(") then
-                    // CSS variable reference - preserve as Keyword for later var() resolution
-                    color <- Some (Keyword part)
+                if part.Contains("var(") then varParts.Add(part)
                 else
-                // Try parsing as length
-                match parseLengthFromString part with
-                | Some len -> width <- Some len
-                | None ->
-                    // Try parsing as color
-                    match parseColorFromString part with
-                    | Some col -> color <- Some col
+                    match parseLengthFromString part with
+                    | Some len -> width <- Some len
                     | None ->
-                        // Try parsing as border style keyword
-                        match part with
-                        | "solid" | "dashed" | "dotted" | "double" | "none" | "hidden" | "groove" | "ridge" | "inset" | "outset" -> style <- Some (Keyword part)
-                        | _ -> ()
+                        match parseColorFromString part with
+                        | Some col -> color <- Some col
+                        | None ->
+                            match part with
+                            | "solid" | "dashed" | "dotted" | "double" | "none" | "hidden" | "groove" | "ridge" | "inset" | "outset" -> style <- Some (Keyword part)
+                            | _ -> ()
+            // Fill empty slots, preferring color (the most common var in a border).
+            for v in varParts do
+                if color.IsNone then color <- Some (Keyword v)
+                elif width.IsNone then width <- Some (Keyword v)
+                elif style.IsNone then style <- Some (Keyword v)
 
             (width, style, color)
 
@@ -1583,13 +1602,17 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
                     results.Add({ decl with Property = "animation-delay"; Value = Keyword part })
                 elif isTimingFn part then
                     results.Add({ decl with Property = "animation-timing-function"; Value = Keyword part })
-                elif isDirection part && nameFound then
+                elif isDirection part then
+                    // direction/fill-mode/iteration keywords are matched by category
+                    // regardless of position; the name is whatever isn't a keyword.
+                    // (CSS allows e.g. `animation: linear both reveal` where the name
+                    // follows the fill-mode.)
                     results.Add({ decl with Property = "animation-direction"; Value = Keyword part })
-                elif isFillMode part && nameFound then
+                elif isFillMode part then
                     results.Add({ decl with Property = "animation-fill-mode"; Value = Keyword part })
                 elif isPlayState part then
                     results.Add({ decl with Property = "animation-play-state"; Value = Keyword part })
-                elif isIterCount part && nameFound then
+                elif isIterCount part then
                     results.Add({ decl with Property = "animation-iteration-count"; Value = Keyword part })
                 elif not nameFound then
                     results.Add({ decl with Property = "animation-name"; Value = Keyword part })
@@ -2315,6 +2338,62 @@ let private parseGridTrackList (s: string) : Style.GridTrackSize list =
                     result.Add(parseGridTrack token)
     result |> Seq.toList
 
+/// Parse `animation-timeline`: auto | none | scroll([scroller] [axis]) | view([axis] [inset]) | <name>
+let private parseAnimationTimeline (raw: string) : Style.AnimationTimeline =
+    let s = raw.Trim().ToLowerInvariant()
+    let parseAxis (toks: string list) =
+        toks |> List.tryPick (function
+            | "block" -> Some Style.AxisBlock
+            | "inline" -> Some Style.AxisInline
+            | "x" -> Some Style.AxisX
+            | "y" -> Some Style.AxisY
+            | _ -> None)
+        |> Option.defaultValue Style.AxisBlock
+    if s = "auto" then Style.TimelineAuto
+    elif s = "none" then Style.TimelineNone
+    elif s.StartsWith("scroll(") && s.EndsWith(")") then
+        let toks = s.Substring(7, s.Length - 8).Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries) |> Array.toList
+        let scroller =
+            toks |> List.tryPick (function
+                | "root" -> Some Style.ScrollerRoot
+                | "nearest" -> Some Style.ScrollerNearest
+                | "self" -> Some Style.ScrollerSelf
+                | _ -> None)
+            |> Option.defaultValue Style.ScrollerNearest
+        Style.TimelineScroll(scroller, parseAxis toks)
+    elif s.StartsWith("view(") && s.EndsWith(")") then
+        let toks = s.Substring(5, s.Length - 6).Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries) |> Array.toList
+        Style.TimelineView(parseAxis toks)
+    elif s.Length > 0 then Style.TimelineNamed (raw.Trim())
+    else Style.TimelineAuto
+
+/// Parse one animation-range endpoint (a length, percentage, or normal).
+let private parseRangeBound (tok: string) : Style.RangeBound =
+    let t = tok.Trim().ToLowerInvariant()
+    if t = "normal" || t = "" then Style.RangeNormal
+    elif t.EndsWith("%") then
+        match System.Double.TryParse(t.Substring(0, t.Length - 1)) with
+        | (true, v) -> Style.RangePercent v | _ -> Style.RangeNormal
+    elif t.EndsWith("px") then
+        match System.Double.TryParse(t.Substring(0, t.Length - 2)) with
+        | (true, v) -> Style.RangeLengthPx v | _ -> Style.RangeNormal
+    else
+        match System.Double.TryParse(t) with
+        | (true, v) -> Style.RangeLengthPx v | _ -> Style.RangeNormal
+
+/// Parse `animation-range: <start> [<end>]`. Named-range keywords (entry/exit/…)
+/// are dropped, keeping the length/percentage parts (best-effort).
+let private parseAnimationRange (raw: string) : Style.RangeBound * Style.RangeBound =
+    let isNamed (t: string) = List.contains t ["cover";"contain";"entry";"exit";"entry-crossing";"exit-crossing"]
+    let bounds =
+        raw.Trim().Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
+        |> Array.filter (fun t -> not (isNamed (t.ToLowerInvariant())))
+        |> Array.toList
+    match bounds with
+    | [] -> (Style.RangeNormal, Style.RangeNormal)
+    | [a] -> (parseRangeBound a, Style.RangeNormal)
+    | a :: b :: _ -> (parseRangeBound a, parseRangeBound b)
+
 /// Convert CSS Value to Style properties with unit resolution
 let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Style =
     let get key =
@@ -2562,21 +2641,29 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                 else
                     None
             | _ -> None
-        BackgroundGradient =
-            match get "background-image", get "background" with
-            | Some (Gradient g), _ | _, Some (Gradient g) ->
-                // Convert CssParser gradient to Style gradient
-                let convertStop (s: GradientStop) : Style.GradientColorStop =
-                    let (r, g, b, a) = s.Color
-                    { Color = DrawOp.Color.rgba r g b a; Position = s.Position }
+        BackgroundGradients =
+            // Convert a CssParser gradient layer to a Style gradient.
+            let convertStop (s: GradientStop) : Style.GradientColorStop =
+                let (r, g, b, a) = s.Color
+                { Color = DrawOp.Color.rgba r g b a; Position = s.Position }
+            let sizeOfKeyword = function
+                | "closest-side" -> Style.ClosestSide
+                | "closest-corner" -> Style.ClosestCorner
+                | "farthest-side" -> Style.FarthestSide
+                | _ -> Style.FarthestCorner
+            let convertLayer (g: GradientValue) : Style.Gradient =
                 match g with
                 | LinearGradientValue (angle, stops, repeating) ->
-                    Some (Style.LinearGradient (Style.Angle angle, stops |> List.map convertStop, repeating))
-                | RadialGradientValue (stops, repeating) ->
-                    Some (Style.RadialGradient (Style.Ellipse, Style.FarthestCorner, stops |> List.map convertStop, repeating))
+                    Style.LinearGradient (Style.Angle angle, stops |> List.map convertStop, repeating)
+                | RadialGradientValue (isCircle, atX, atY, sizeKw, radiusPx, stops, repeating) ->
+                    let shape : Style.RadialShape = if isCircle then Style.RadialShape.Circle else Style.RadialShape.Ellipse
+                    Style.RadialGradient (shape, sizeOfKeyword sizeKw, Some (atX, atY), radiusPx, stops |> List.map convertStop, repeating)
                 | ConicGradientValue (fromAngle, atX, atY, stops, repeating) ->
-                    Some (Style.ConicGradient (fromAngle, atX, atY, stops |> List.map convertStop, repeating))
-            | _ -> None
+                    Style.ConicGradient (fromAngle, atX, atY, stops |> List.map convertStop, repeating)
+            match get "background-image", get "background" with
+            | Some (Gradients gs), _ | _, Some (Gradients gs) -> gs |> List.map convertLayer
+            | Some (Gradient g), _ | _, Some (Gradient g) -> [convertLayer g]
+            | _ -> []
         BackgroundSize =
             match get "background-size" with
             | Some (Keyword "cover") -> Some Style.Cover
@@ -2767,8 +2854,10 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | _ -> None
         JustifyContent =
             match get "justify-content" with
-            | Some (Keyword "flex-start") -> Some Style.JustifyFlexStart
-            | Some (Keyword "flex-end") -> Some Style.JustifyFlexEnd
+            // CSS Box Alignment allows bare `start`/`end` (and self-/safe- variants);
+            // map them to the flex-relative values for our row/column resolution.
+            | Some (Keyword ("flex-start" | "start" | "self-start" | "left")) -> Some Style.JustifyFlexStart
+            | Some (Keyword ("flex-end" | "end" | "self-end" | "right")) -> Some Style.JustifyFlexEnd
             | Some (Keyword "center") -> Some Style.JustifyCenter
             | Some (Keyword "space-between") -> Some Style.SpaceBetween
             | Some (Keyword "space-around") -> Some Style.SpaceAround
@@ -2776,11 +2865,18 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | _ -> None
         AlignItems =
             match get "align-items" with
-            | Some (Keyword "flex-start") -> Some Style.AlignFlexStart
-            | Some (Keyword "flex-end") -> Some Style.AlignFlexEnd
+            | Some (Keyword ("flex-start" | "start" | "self-start")) -> Some Style.AlignFlexStart
+            | Some (Keyword ("flex-end" | "end" | "self-end")) -> Some Style.AlignFlexEnd
             | Some (Keyword "center") -> Some Style.AlignCenter
             | Some (Keyword "stretch") -> Some Style.AlignStretch
             | Some (Keyword "baseline") -> Some Style.AlignBaseline
+            | _ -> None
+        JustifyItems =
+            match get "justify-items" with
+            | Some (Keyword ("flex-start" | "start" | "self-start" | "left")) -> Some Style.AlignFlexStart
+            | Some (Keyword ("flex-end" | "end" | "self-end" | "right")) -> Some Style.AlignFlexEnd
+            | Some (Keyword "center") -> Some Style.AlignCenter
+            | Some (Keyword "stretch") -> Some Style.AlignStretch
             | _ -> None
         AlignContent =
             match get "align-content" with
@@ -2817,11 +2913,19 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         AlignSelf =
             match get "align-self" with
             | Some (Keyword "auto") -> None
-            | Some (Keyword "flex-start") -> Some Style.AlignFlexStart
-            | Some (Keyword "flex-end") -> Some Style.AlignFlexEnd
+            | Some (Keyword ("flex-start" | "start" | "self-start")) -> Some Style.AlignFlexStart
+            | Some (Keyword ("flex-end" | "end" | "self-end")) -> Some Style.AlignFlexEnd
             | Some (Keyword "center") -> Some Style.AlignCenter
             | Some (Keyword "stretch") -> Some Style.AlignStretch
             | Some (Keyword "baseline") -> Some Style.AlignBaseline
+            | _ -> None
+        JustifySelf =
+            match get "justify-self" with
+            | Some (Keyword "auto") -> None
+            | Some (Keyword ("flex-start" | "start" | "self-start" | "left")) -> Some Style.AlignFlexStart
+            | Some (Keyword ("flex-end" | "end" | "self-end" | "right")) -> Some Style.AlignFlexEnd
+            | Some (Keyword "center") -> Some Style.AlignCenter
+            | Some (Keyword "stretch") -> Some Style.AlignStretch
             | _ -> None
         Order =
             match get "order" with
@@ -3547,6 +3651,7 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | Some (Keyword "middle") -> Some Style.Middle
             | Some (Keyword "bottom") -> Some Style.Bottom
             | Some (Keyword "baseline") -> Some Style.Baseline
+            | Some (Length (v, u)) -> Some (Style.VLength (v, u))
             | _ -> None
 
         EmptyCells =
@@ -3722,6 +3827,15 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                     | Some (Keyword "paused") -> Style.AnimationPaused
                     | _ -> Style.AnimationRunning
 
+                let timeline =
+                    match get "animation-timeline" with
+                    | Some (Keyword kw) -> parseAnimationTimeline kw
+                    | _ -> Style.TimelineAuto
+                let (rangeStart, rangeEnd) =
+                    match get "animation-range" with
+                    | Some (Keyword kw) -> parseAnimationRange kw
+                    | _ -> (Style.RangeNormal, Style.RangeNormal)
+
                 Some [{
                     Name = name
                     Duration = duration
@@ -3731,6 +3845,9 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                     Direction = direction
                     FillMode = fillMode
                     PlayState = playState
+                    Timeline = timeline
+                    RangeStart = rangeStart
+                    RangeEnd = rangeEnd
                 }]
             | _ -> None
 

@@ -33,12 +33,24 @@ def status(diff_px):
     return ("fail", "FAIL")
 
 
+def bust(rel):
+    """Append ?v=<mtime> so a re-captured image is never served from browser cache.
+    Without this, regenerating the report shows stale two-week-old screenshots."""
+    if rel is None:
+        return rel
+    p = RESULTS / rel
+    try:
+        return f"{rel}?v={int(p.stat().st_mtime)}"
+    except OSError:
+        return rel
+
+
 def img(rel, alt, full_rel=None):
     if rel is None:
         return '<div class="empty">no render</div>'
-    src = escape(rel)
+    src = escape(bust(rel))
     if full_rel:
-        return (f'<a href="{escape(full_rel)}" target="_blank" title="Open full 1920×1080 screenshot">'
+        return (f'<a href="{escape(bust(full_rel))}" target="_blank" title="Open full 1920×1080 screenshot">'
                 f'<img src="{src}" alt="{escape(alt)}"></a>')
     return f'<img src="{src}" alt="{escape(alt)}">'
 

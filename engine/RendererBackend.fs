@@ -499,12 +499,9 @@ let rec translate (ops: DrawOp list) : Renderer.Cmd list =
             let paint = R.LinearGradient(p0, p1, toGradientStops stops, spread)
             emit (Renderer.Cmd.FillPath(rectPath x y w h, paint, R.NonZero))
 
-        | FillRadialGradient(x, y, w, h, stops, _radius, repeating) ->
-            let cx = x + w / 2.0
-            let cy = y + h / 2.0
-            let r = max w h / 2.0
+        | FillRadialGradient(x, y, w, h, cx, cy, r, stops, _radius, repeating) ->
             let spread = if repeating then R.Repeat else R.Pad
-            let paint = R.RadialGradient(R.vec2 cx cy, r * 1.0<R.px>, toGradientStops stops, spread)
+            let paint = R.RadialGradient(R.vec2 cx cy, (max 0.0 r) * 1.0<R.px>, toGradientStops stops, spread)
             emit (Renderer.Cmd.FillPath(rectPath x y w h, paint, R.NonZero))
 
         | FillConicGradient(x, y, w, h, fromAngle, atXPct, atYPct, stops, _radius, _repeating) ->

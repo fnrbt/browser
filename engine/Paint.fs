@@ -218,6 +218,28 @@ let getCornerRadii (style: Style.Style) : (float * float * float * float) option
     else
         None
 
+/// SVG path data for a rounded rectangle (per-corner radii). Used to clip an
+/// overflow:hidden container with border-radius (e.g. a rounded image thumbnail).
+let roundedRectPathData (x: float) (y: float) (w: float) (h: float) (tl: float) (tr: float) (br: float) (bl: float) : string =
+    let m = min (w / 2.0) (h / 2.0)
+    let tl = max 0.0 (min tl m)
+    let tr = max 0.0 (min tr m)
+    let br = max 0.0 (min br m)
+    let bl = max 0.0 (min bl m)
+    let p = System.Text.StringBuilder()
+    let app (s: string) = p.Append(s) |> ignore
+    sprintf "M%g %g " (x + tl) y |> app
+    sprintf "H%g " (x + w - tr) |> app
+    sprintf "A%g %g 0 0 1 %g %g " tr tr (x + w) (y + tr) |> app
+    sprintf "V%g " (y + h - br) |> app
+    sprintf "A%g %g 0 0 1 %g %g " br br (x + w - br) (y + h) |> app
+    sprintf "H%g " (x + bl) |> app
+    sprintf "A%g %g 0 0 1 %g %g " bl bl x (y + h - bl) |> app
+    sprintf "V%g " (y + tl) |> app
+    sprintf "A%g %g 0 0 1 %g %g " tl tl (x + tl) y |> app
+    app "Z"
+    p.ToString()
+
 /// Fill a rectangle with optional per-corner radii
 let fillRectWithRadius (x: float) (y: float) (w: float) (h: float) (style: Style.Style) : DrawOp =
     match getCornerRadii style with
@@ -844,46 +866,18 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                                       shadow.Color, shadow.Inset, Some radius))
         | None -> ()
 
-        // Background
-        // Priority: gradient > image > color
-        match style.BackgroundGradient with
-        | Some gradient ->
-            let radius = style.BorderRadius
-            match gradient with
-            | Style.LinearGradient (dir, stops, repeating) ->
-                let angle = match dir with
-                            | Style.ToTop -> 0.0
-                            | Style.ToBottom -> 180.0
-                            | Style.ToLeft -> 270.0
-                            | Style.ToRight -> 90.0
-                            | Style.ToTopLeft -> 315.0
-                            | Style.ToTopRight -> 45.0
-                            | Style.ToBottomLeft -> 225.0
-                            | Style.ToBottomRight -> 135.0
-                            | Style.Angle deg -> deg
-                let colorStops = stops |> List.mapi (fun i stop ->
-                    let pos = stop.Position |> Option.defaultValue (float i / float (max 1 (stops.Length - 1)))
-                    (pos, stop.Color))
-                ops.Add(FillLinearGradient(x, bgY, box.width, bgH, angle, colorStops, radius, repeating))
-            | Style.RadialGradient (_, _, stops, repeating) ->
-                let colorStops = stops |> List.mapi (fun i stop ->
-                    let pos = stop.Position |> Option.defaultValue (float i / float (max 1 (stops.Length - 1)))
-                    (pos, stop.Color))
-                ops.Add(FillRadialGradient(x, bgY, box.width, bgH, colorStops, radius, repeating))
-            | Style.ConicGradient (fromAngle, atX, atY, stops, repeating) ->
-                let colorStops = stops |> List.mapi (fun i stop ->
-                    let pos = stop.Position |> Option.defaultValue (float i / float (max 1 (stops.Length - 1)))
-                    (pos, stop.Color))
-                ops.Add(FillConicGradient(x, bgY, box.width, bgH, fromAngle, atX, atY, colorStops, radius, repeating))
-        | None ->
-            // Background-color layer (always render first, underneath image)
-            match style.BackgroundColor with
-            | Some bg ->
-                let (bx, by, bw, bh) = getBackgroundBounds x bgY box.width bgH style
-                ops.Add(SetFillColor bg)
-                ops.Add(fillRectWithRadius bx by bw bh style)
-            | None -> ()
-            // Background-image layer (on top of color)
+        // Background, painted bottom-up: color, then url image, then gradient layers.
+        // CSS paints the first-listed background layer on top, so gradient layers are
+        // emitted in reverse source order, all above any background-color/image.
+        // Background-color layer (bottom-most)
+        (match style.BackgroundColor with
+         | Some bg ->
+            let (bx, by, bw, bh) = getBackgroundBounds x bgY box.width bgH style
+            ops.Add(SetFillColor bg)
+            ops.Add(fillRectWithRadius bx by bw bh style)
+         | None -> ())
+        // Background-image (url) layer (on top of color)
+        (
             match style.BackgroundImage with
             | Some url when Browser.ImageLoader.isSvgUrl url ->
                 // SVG background image: render through our SVG pipeline
@@ -922,6 +916,59 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                         ops.Add(DrawImage(posX, posY, finalW, finalH, bitmap))
                 | Error _ -> ()
             | None -> ()
+        )
+        // Background gradient layers (above color/image; last-listed paints first)
+        let bgRadius = style.BorderRadius
+        for gradient in List.rev style.BackgroundGradients do
+            match gradient with
+            | Style.LinearGradient (dir, stops, repeating) ->
+                let angle = match dir with
+                            | Style.ToTop -> 0.0
+                            | Style.ToBottom -> 180.0
+                            | Style.ToLeft -> 270.0
+                            | Style.ToRight -> 90.0
+                            | Style.ToTopLeft -> 315.0
+                            | Style.ToTopRight -> 45.0
+                            | Style.ToBottomLeft -> 225.0
+                            | Style.ToBottomRight -> 135.0
+                            | Style.Angle deg -> deg
+                let colorStops = stops |> List.mapi (fun i stop ->
+                    let pos = stop.Position |> Option.defaultValue (float i / float (max 1 (stops.Length - 1)))
+                    (pos, stop.Color))
+                ops.Add(FillLinearGradient(x, bgY, box.width, bgH, angle, colorStops, bgRadius, repeating))
+            | Style.RadialGradient (_shape, size, position, radiusPx, stops, repeating) ->
+                let (atXpct, atYpct) = position |> Option.defaultValue (50.0, 50.0)
+                let cx = x + box.width * atXpct / 100.0
+                let cy = bgY + bgH * atYpct / 100.0
+                let r =
+                    match radiusPx with
+                    | Some rp -> rp
+                    | None ->
+                        // Distances from the gradient center to the box sides.
+                        let dl = abs (cx - x)
+                        let dr = abs ((x + box.width) - cx)
+                        let dt = abs (cy - bgY)
+                        let db = abs ((bgY + bgH) - cy)
+                        match size with
+                        | Style.ClosestSide -> List.min [dl; dr; dt; db]
+                        | Style.FarthestSide -> List.max [dl; dr; dt; db]
+                        | Style.ClosestCorner ->
+                            let mx = min dl dr
+                            let my = min dt db
+                            sqrt (mx * mx + my * my)
+                        | Style.FarthestCorner ->
+                            let mx = max dl dr
+                            let my = max dt db
+                            sqrt (mx * mx + my * my)
+                let colorStops = stops |> List.mapi (fun i stop ->
+                    let pos = stop.Position |> Option.defaultValue (float i / float (max 1 (stops.Length - 1)))
+                    (pos, stop.Color))
+                ops.Add(FillRadialGradient(x, bgY, box.width, bgH, cx, cy, max 0.0 r, colorStops, bgRadius, repeating))
+            | Style.ConicGradient (fromAngle, atX, atY, stops, repeating) ->
+                let colorStops = stops |> List.mapi (fun i stop ->
+                    let pos = stop.Position |> Option.defaultValue (float i / float (max 1 (stops.Length - 1)))
+                    (pos, stop.Color))
+                ops.Add(FillConicGradient(x, bgY, box.width, bgH, fromAngle, atX, atY, colorStops, bgRadius, repeating))
 
         // Borders
         let borders = style.BoxModel.Border
@@ -945,19 +992,32 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
         let uniformColor = borders.Top.Color = borders.Right.Color && borders.Right.Color = borders.Bottom.Color && borders.Bottom.Color = borders.Left.Color
 
         if hasRadius && allSolid && uniformWidth && uniformColor then
-            // Uniform solid border with radius: fill border area, then fill background inside
-            // This avoids anti-aliasing mismatches between FillRoundRect and StrokeRoundRect at corners
             let r = match getCornerRadii style with Some (tl, _, _, _) -> tl | None -> 0.0
-            // Fill the entire border-box with border color
-            ops.Add(SetFillColor borders.Top.Color)
-            ops.Add(FillRoundRect(x, bgY, box.width, bgH, r))
-            // Fill the padding-box on top with background color (inner radius)
-            match style.BackgroundColor with
-            | Some bg ->
-                let innerR = max 0.0 (r - bT)
-                ops.Add(SetFillColor bg)
-                ops.Add(FillRoundRect(x + bT, bgY + bT, box.width - bT * 2.0, bgH - bT * 2.0, innerR))
-            | None -> ()
+            // The "fill the whole border-box with border colour, then fill the
+            // inner padding-box with the background" technique avoids AA seams at
+            // the corners — but it only works for an OPAQUE background. For a
+            // translucent (or absent) background it composites the background over
+            // the opaque border colour instead of over what's actually behind the
+            // box, making the fill look far stronger than it should (e.g. an 8%
+            // tint reads ~45%). In that case the background was already painted
+            // over the real backdrop above, so just stroke the border ring on top.
+            let bgOpaque = match style.BackgroundColor with Some bg -> bg.A >= 255uy | None -> false
+            if bgOpaque then
+                ops.Add(SetFillColor borders.Top.Color)
+                ops.Add(FillRoundRect(x, bgY, box.width, bgH, r))
+                match style.BackgroundColor with
+                | Some bg ->
+                    let innerR = max 0.0 (r - bT)
+                    ops.Add(SetFillColor bg)
+                    ops.Add(FillRoundRect(x + bT, bgY + bT, box.width - bT * 2.0, bgH - bT * 2.0, innerR))
+                | None -> ()
+            else
+                // Stroke the border ring centred on the border path, leaving the
+                // already-painted (possibly translucent) background untouched.
+                let half = bT / 2.0
+                ops.Add(SetStrokeColor borders.Top.Color)
+                ops.Add(SetLineWidth bT)
+                ops.Add(StrokeRoundRect(x + half, bgY + half, box.width - bT, bgH - bT, max 0.0 (r - half)))
         elif hasRadius && allSolid && uniformWidth then
             // Non-uniform color border with radius: draw per-side using clip regions
             let r = match getCornerRadii style with Some (tl, _, _, _) -> tl | None -> 0.0
@@ -1121,7 +1181,13 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             let textMetrics = Browser.FontCache.metricsForStyle style
             let mutable charsSoFar = 0
             for (lineIdx, line) in lines |> List.indexed do
-                let halfLeading = (line.Height - style.FontSize) / 2.0
+                // Leading is the gap between the line height and the font's actual
+                // ascent+descent box, split half above / half below. Using FontSize
+                // here (instead of the real font height) parks the baseline too low
+                // and rides text down within its line box — which shows up as icons
+                // sitting high next to text under flex `align-items: center`.
+                let fontHeight = textMetrics.Ascender + abs textMetrics.Descender
+                let halfLeading = (line.Height - fontHeight) / 2.0
                 let baselineY = lineY + halfLeading + textMetrics.Ascender
 
                 // Handle text-indent for first line
@@ -2141,7 +2207,11 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
         | _ -> false
 
     if shouldClip then
-        ops.Add(SaveClip(x, y, box.width, box.height))
+        // Clip to the rounded border-box when the container has a border-radius
+        // (e.g. overflow:hidden thumbnail rounding the image inside); else a plain rect.
+        (match getCornerRadii style with
+         | Some (tl, tr, br, bl) -> ops.Add(SaveClipPath (roundedRectPathData x y box.width box.height tl tr br bl))
+         | None -> ops.Add(SaveClip(x, y, box.width, box.height)))
         clipWidthStack.Push(box.width)
 
     // Apply scroll offset for this box

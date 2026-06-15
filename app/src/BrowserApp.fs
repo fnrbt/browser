@@ -1185,6 +1185,7 @@ let private scanAnimations
     (layoutBoxMap: Map<Browser.MutableDom.NodeId, Browser.IncrementalLayout.MLayoutBox>)
     (activeAnimations: ResizeArray<Browser.Transition.ActiveAnimation>)
     (keyframeMap: Map<string, (float * Browser.CssParser.Declaration list) list>)
+    (layoutCache: Browser.IncrementalLayout.LayoutCache)
     (now: float) =
     let ctx = Browser.StyleService.defaultsContext
     for kv in layoutBoxMap do
@@ -1192,6 +1193,12 @@ let private scanAnimations
         let box = kv.Value
         match box.style.Animation with
         | Some anims ->
+            // The element's custom properties (--*), so var() in keyframes resolves
+            // in the element's scope (e.g. `to{background-color:var(--color-nav-surface)}`).
+            let elementVars =
+                match Map.tryFind nodeId layoutCache with
+                | Some entry -> entry.computedMap |> Map.filter (fun k _ -> k.StartsWith("--"))
+                | None -> Map.empty
             for anim in anims do
                 if anim.Name <> "" && anim.PlayState = Browser.Style.AnimationRunning &&
                    not (activeAnimations |> Seq.exists (fun a ->
@@ -1204,9 +1211,15 @@ let private scanAnimations
                                 decls
                                 |> List.exists (fun d -> Browser.Transition.isLayoutAffectingProperty d.Property))
                         let resolved = frames |> List.map (fun (pct, decls) ->
+                            // Resolve keyframe values in the element's var scope: start
+                            // from its custom properties, then layer the keyframe decls.
                             let kfComputed = decls |> List.fold (fun acc d ->
-                                Map.add d.Property d.Value acc) Map.empty
+                                Map.add d.Property d.Value acc) elementVars
                             (pct, Browser.StyleService.valueToStyle ctx kfComputed))
+                        // CSS property names the keyframes declare (for override decisions).
+                        let animatedProps =
+                            frames |> List.collect (fun (_, decls) -> decls |> List.map (fun d -> d.Property))
+                            |> Set.ofList
                         activeAnimations.Add({
                             NodeId = nodeId; AnimationName = anim.Name
                             Keyframes = resolved; BaseStyle = box.style
@@ -1216,7 +1229,13 @@ let private scanAnimations
                             IterationCount = anim.IterationCount
                             Direction = anim.Direction
                             FillMode = anim.FillMode
-                            StartTime = now })
+                            StartTime = now
+                            Timeline = anim.Timeline
+                            RangeStart = anim.RangeStart
+                            RangeEnd = anim.RangeEnd
+                            ElementTop = box.y
+                            ElementHeight = box.height
+                            AnimatedProps = animatedProps })
                     | _ -> ()
         | None -> ()
 
@@ -1315,7 +1334,11 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
 
             // Pre-layout: compute overrides from already-active animations/transitions
             // so that layout-affecting properties (width, height, margin, padding) take effect
-            let preOverrides = Browser.TransitionService.buildStyleOverrides tab.ActiveAnimations tab.ActiveTransitions now
+            let preScrollCtx =
+                Browser.TransitionService.scrollCtx
+                    (tab.ContentScrollY.Peek()) tab.ContentHeight (float height)
+                    (tab.ContentScrollX.Peek()) layoutWidth layoutWidth
+            let preOverrides = Browser.TransitionService.buildStyleOverridesWithScroll tab.ActiveAnimations tab.ActiveTransitions now preScrollCtx
             Browser.LayoutService.setAnimStyleOverrides preOverrides
 
             // Thin-DOM: apply any pending command-ring mutations before layout
@@ -1345,9 +1368,13 @@ let private updateContent (state: BrowserState) (width: int) (height: int) =
                 detectTransitions prevStyles tab.LayoutBoxMap tab.ActiveTransitions now
                 tab.PendingTransitionSnapshot <- None
             | None -> ()
-            scanAnimations tab.LayoutBoxMap tab.ActiveAnimations tab.KeyframeMap now
+            scanAnimations tab.LayoutBoxMap tab.ActiveAnimations tab.KeyframeMap tab.LayoutCache now
             logStage "animations"
-            let overrides = Browser.TransitionService.buildStyleOverrides tab.ActiveAnimations tab.ActiveTransitions now
+            let scrollCtx =
+                Browser.TransitionService.scrollCtx
+                    (tab.ContentScrollY.Peek()) layoutBox.height (float height)
+                    (tab.ContentScrollX.Peek()) layoutWidth layoutWidth
+            let overrides = Browser.TransitionService.buildStyleOverridesWithScroll tab.ActiveAnimations tab.ActiveTransitions now scrollCtx
             Browser.RenderService.setStyleOverrides overrides
 
             // Detect and apply sticky positioning fixup

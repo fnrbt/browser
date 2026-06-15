@@ -507,6 +507,14 @@ module FontService =
 
 module TransitionService =
     let buildStyleOverrides = Browser.Transition.buildStyleOverrides
+    let buildStyleOverridesWithScroll = Browser.Transition.buildStyleOverridesWithScroll
+    /// Construct a scroll context from scroll offsets and content/viewport sizes.
+    let scrollCtx scrollY contentHeight viewportH scrollX contentWidth viewportW : Browser.Transition.ScrollProgressCtx =
+        { ScrollY = scrollY
+          MaxScrollY = max 0.0 (contentHeight - viewportH)
+          ScrollX = scrollX
+          MaxScrollX = max 0.0 (contentWidth - viewportW)
+          ViewportH = viewportH }
 
 module ImageService =
     let setImageFilter filter = Browser.ImageLoader.imageFilter <- filter

@@ -2852,7 +2852,8 @@ let private testAnimateStyleMidway () =
             Duration = 1000.0; Delay = 0.0
             Timing = Browser.Style.Linear; IterationCount = Some 1.0
             Direction = Browser.Style.AnimationNormal
-            FillMode = Browser.Style.AnimationNone; StartTime = 0.0 }
+            FillMode = Browser.Style.AnimationNone; StartTime = 0.0
+            Timeline = Browser.Style.TimelineAuto; RangeStart = Browser.Style.RangeNormal; RangeEnd = Browser.Style.RangeNormal; ElementTop = 0.0; ElementHeight = 0.0; AnimatedProps = Set.empty }
         match Browser.Transition.animateStyle anim 500.0 with
         | Some s ->
             match s.Opacity with
@@ -2872,7 +2873,8 @@ let private testAnimateStyleWithDelay () =
             Duration = 1000.0; Delay = 500.0
             Timing = Browser.Style.Linear; IterationCount = Some 1.0
             Direction = Browser.Style.AnimationNormal
-            FillMode = Browser.Style.AnimationNone; StartTime = 0.0 }
+            FillMode = Browser.Style.AnimationNone; StartTime = 0.0
+            Timeline = Browser.Style.TimelineAuto; RangeStart = Browser.Style.RangeNormal; RangeEnd = Browser.Style.RangeNormal; ElementTop = 0.0; ElementHeight = 0.0; AnimatedProps = Set.empty }
         let duringDelay = Browser.Transition.animateStyle anim 250.0
         let afterDelay = Browser.Transition.animateStyle anim 1000.0
         let delayOk = duringDelay.IsNone
@@ -2891,7 +2893,8 @@ let private testAnimateStyleFillBackwards () =
             Duration = 1000.0; Delay = 500.0
             Timing = Browser.Style.Linear; IterationCount = Some 1.0
             Direction = Browser.Style.AnimationNormal
-            FillMode = Browser.Style.AnimationBackwards; StartTime = 0.0 }
+            FillMode = Browser.Style.AnimationBackwards; StartTime = 0.0
+            Timeline = Browser.Style.TimelineAuto; RangeStart = Browser.Style.RangeNormal; RangeEnd = Browser.Style.RangeNormal; ElementTop = 0.0; ElementHeight = 0.0; AnimatedProps = Set.empty }
         match Browser.Transition.animateStyle anim 250.0 with
         | Some s ->
             match s.Opacity with

@@ -242,9 +242,31 @@ let styleItalic (fontStyle: Browser.Style.FontStyle) : bool =
 let measureTextForStyle (style: Browser.Style.Style) (text: string) : float =
     let w = styleWeight style.FontWeight
     let i = styleItalic style.FontStyle
-    match getFontForFamilies style.FontFamily w i with
-    | Some font -> Renderer.Text.measureWidth font style.FontSize text
-    | None -> float text.Length * style.FontSize * 0.6
+    let fast () =
+        match getFontForFamilies style.FontFamily w i with
+        | Some font -> Renderer.Text.measureWidth font style.FontSize text
+        | None -> float text.Length * style.FontSize * 0.6
+    // When a family is served as split webfont subsets (e.g. Quando latin +
+    // latin-ext), the single primary face cached under the family key may lack
+    // some glyphs — measuring those against it yields wide .notdef advances, so
+    // text comes out too wide and wraps where it shouldn't. Measure with the
+    // same per-glyph fallback chain the renderer paints with, so each glyph's
+    // advance comes from the subset face that actually has it. Only webfont
+    // families take this path; everything else keeps the fast single-face measure.
+    if lock fontLock (fun () -> webFontKeys.Count = 0) then fast ()
+    else
+        let snap = if w >= 700 then 700 else 400
+        let other = if snap = 700 then 400 else 700
+        let familyHasWebChain family =
+            [ buildFcSpec family w i; buildFcSpec family snap false; buildFcSpec family snap true
+              buildFcSpec family other i; buildFcSpec family 400 false; buildFcSpec family 700 false ]
+            |> List.map (fun s -> s.ToLowerInvariant())
+            |> List.exists (fun k -> lock fontLock (fun () -> webFontChains.ContainsKey k))
+        if style.FontFamily |> List.exists familyHasWebChain then
+            match getFontChainForRendering style.FontFamily w i with
+            | [] -> fast ()
+            | chain -> Renderer.Text.measureWidthWithFallback chain style.FontSize text
+        else fast ()
 
 /// Get scaled metrics from a Style record
 let metricsForStyle (style: Browser.Style.Style) : ScaledMetrics =
