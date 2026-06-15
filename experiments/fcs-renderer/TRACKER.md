@@ -1,66 +1,32 @@
-# Tracker
+# Document-World Tracker
 
-- [x] Create separate offline FCS compiler project.
-- [x] Create separate runtime artifact loader with no FCS package reference.
-- [x] Add first HighLang simplification pass outside the FCS frontend.
-- [x] Add a normal-F# renderer source file and display-list ABI.
-- [x] Remove the fixed shared-DOM arena prototype; it was the wrong abstraction.
-- [x] Document the shared JS/F# heap object model target.
-- [x] Document the target document-world architecture and process/heap/resource boundary.
-- [x] Write the next phase plan for a minimal document-world skeleton.
-- [x] Add FCS scan mode for the current engine/layout source surface.
-- [x] Add a dual-representation runtime smoke: one JS heap object, public JS properties, hidden F#/DU slots, no wrapper/membrane.
-- [x] Add compiler-owned record/DU lowering smoke from normal F# syntax to hidden slots on real JS heap objects.
-- [x] Add JS-created DOM object smoke: JS creates the object/API surface, F# layout receives that same object as `DomNode`, JS reads layout result back.
-- [ ] Expand FCS lowering beyond the first syntax slice.
-- [ ] Expand F# record construction/field get/set lowering beyond the first exact-field smoke.
-- [ ] Expand F# DU construction/pattern matching beyond projected record fields.
-- [x] Replace public-property mirroring in the DOM API smoke with accessor/method code that reads hidden representation slots directly.
-- [x] Move DOM slot/schema descriptors out of smoke-specific compiler code into a shared experiment descriptor.
-- [x] Keep hidden-slot ids out of JS source; DOM API methods are JS-visible function objects backed by runtime/compiler-owned hidden-slot reads.
-- [x] Expand the shared DOM schema descriptor to cover children, parent, text, dirty flags, and the minimal document fields.
-- [x] Add minimal `Window`/`Document`/`Element`/`Text` API surface backed by shared heap objects.
-- [x] Run a JS script that mutates the shared DOM before compiled F# layout.
-- [x] Compile a natural recursive F# layout over the shared DOM object graph.
-- [x] Emit a display list from the document-world layout smoke.
-- [x] Route the document-world display list through `../renderer`'s raster backend and assert framebuffer pixels.
-- [x] Add trace-backed main-resource vertical: immutable host byte-chain descriptor, parsed HTML text, fetched script execution, F# layout, renderer PPM.
-- [x] Add document-world HTML/CSS parser prototype: compiled F# parses trace `<style>`/text/script nodes, JS mutates `classList` and same-object `style` properties, F# cascade/layout consumes computed CSS.
-- [x] Add minimal document-world CSSOM/class mutation vertical: `classList.add` plus `style.width`/`style.height`/`style.backgroundColor` override a parsed `.card` rule on the same heap object.
-- [x] Add parser-blocking script pause smoke: compiled F# parsing returns `NeedScript`, the harness executes script source read from the parsed script node, then resumes F# layout.
-- [ ] Fix body-level `pendingScript` queue slot; the prototype field/method exists, but the CSS smoke currently falls back to parsed script-node text because the body slot reads back `undefined`.
-- [x] Add document-world skeleton smoke: JS-created `document.body`, compiler-owned `appendChild`, F# layout over same heap objects, JS verification, SVG output.
-- [ ] Add JS-callable F# exports and F#-callable JS callbacks for behavior, not field access.
-- [x] Add deterministic fake input/fetch hook skeletons after the document skeleton works.
-- [ ] Lower F# option/list/array/map usage enough for `MutableDom`, `Cascade`, and `IncrementalLayout`.
-- [ ] Run FCS-lowered real layout code through the real JS heap/builtin-registry path, not the fake-context display-list smoke path.
-- [ ] Hook compiled layout to the real browser document path by sharing DOM objects, not by handles/rings/native arenas.
-- [ ] Use this experiment to measure CPS/codegen bloat before and after stronger optimization passes.
+Date: 2026-06-14
 
-## Document-World Expansion Task List
+This is the document-world current-state tracker. Completed step-by-step history belongs in git.
 
-- [x] Install minimal DOM surface through shared prototypes instead of per-object smoke methods.
-- [x] Add runtime/compiler-owned accessors for `firstChild`, `lastChild`, `nextSibling`, `parentNode`, and `textContent`.
-- [x] Keep `nodeType` public and layout box reads behind JS-visible verification methods for this smoke.
-- [x] Ensure JS source never receives hidden-slot ids and never calls hidden-slot builtins.
-- [x] Create DOM nodes through `document.createElement` as ordinary JS heap objects with F# views attached to the same pointers.
-- [x] Add `document.createTextNode` and real text-node child objects.
-- [x] Support `appendChild` for multiple children: parent link, first-child link, last-child link, sibling chain, dirtying, and return value.
-- [x] Support enough reparent/removal semantics for the smoke to catch stale sibling/parent bugs.
-- [x] Expand FCS lowering for the next natural F# surface: `let rec`, direct recursive calls, and child traversal.
-- [x] Add real null/end checks for unbounded child traversal.
-- [x] Compile a natural recursive layout over the shared DOM tree, not a one-child special case.
-- [x] Emit a display list whose rect count and positions depend on the traversed DOM tree.
-- [x] Add a minimal F# document tick: run layout when dirty, emit display list, then return zero on a clean tick.
-- [x] Drain deterministic input/fetch hook counters from the compiled F# document tick.
-- [ ] Drain scripts/microtasks from the compiled F# document tick; the CSS trace now has a one-script `NeedScript` pause/resume, but execution is still run by the harness and microtasks are not drained by F#.
-- [x] Add deterministic fake input hook: inject one click event record and dispatch it through document-local heap state.
-- [x] Add deterministic fake fetch hook: deliver one immutable host buffer-chain view handle into a JS-visible response object.
-- [x] Keep host byte buffers outside the GC heap; JS/F# heap objects hold handles/views only.
-- [x] Add one command that runs the expanded document-world smoke end to end and writes SVG plus renderer-backed PPM output.
-- [x] Add a trace-based full vertical smoke that fake-fetches HTML, executes the fetched script, lays out the shared DOM, and renders output.
-- [x] Add CSS trace vertical with document-world parsing and cascade feeding renderer output.
-- [x] Expand CSS trace with `classList` and same-object `style` public-property mutation.
-- [x] Route the no-FCS `LayoutRunner` artifact path through `../renderer` after loading compiled machine code.
-- [x] Document the measured scope: which document-world parts are real, which are still harnessed, and which are next.
-- [ ] Hook the compiled document-world display-list sink into the real browser app/window render loop.
+## Current State
+
+- Offline FCS compilation, runtime artifact loading, selected-entry parser benchmarks, and the .NET parser yardstick are in place.
+- Real HTML/CSS parser entries compile and run through CPS with stable checksums for the current fixtures.
+- The shared-heap DOM vertical exists: JS-created DOM objects can flow into compiled F# layout and back out through JS-visible state.
+- Renderer smoke coverage exists for document-world display lists and trace-backed HTML/CSS/script paths.
+- Normal F# data is split from JS arrays and DOM hidden-slot objects. Shared DOM records are the explicit JS/F# ABI boundary.
+- CPS optimization status lives in `CPS-OPTIMIZATION-TRACKER.md`; stage and representation rules live in `CPS-OPTIMIZATION-STAGES.md`.
+
+## Guardrails
+
+- Do not collapse normal F# arrays, lists, records, DUs, tuples, maps, or builders into JS arrays or DOM shared-object storage.
+- Shared DOM objects, public JS API shape, registered builtins, exported callbacks, and shared globals are pinned contracts.
+- Parser benchmarks and tiered-up JS CPS are open-world. Whole-program optimization is only for an explicitly marked private document-world slice.
+- Use the real parser/layout sources as benchmarks, not benchmark-only parser rewrites.
+
+## Active Queue
+
+- Expand FCS record, DU, object, and member coverage required by the full layout/parser surface.
+- Keep shrinking CPS/LowIR/codegen shape until parser output is no longer obviously bloated; then chase runtime against the .NET yardstick.
+- Move parser/layout state wins into compiler optimizations for private F# data while keeping shared DOM/public objects on the JS/F# ABI.
+- Add JS-callable F# exports and F#-callable JS callbacks for behavior, not direct field access.
+- Fix or replace the body-level `pendingScript` queue path.
+- Drain scripts and microtasks from the compiled F# document tick instead of from the harness.
+- Run FCS-lowered real layout code through the real JS heap and builtin registry path.
+- Hook compiled document-world layout/display-list output into the real browser app/window render loop.

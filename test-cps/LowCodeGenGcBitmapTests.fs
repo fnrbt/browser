@@ -1,0 +1,698 @@
+module TestCps.LowCodeGenGcBitmapTests
+
+open System.Runtime.InteropServices
+open Js.Asm.Backend
+open Js.Asm.BackendInterface
+open Js.IR.LowIR
+open Js.IR.Types
+open Js.Runtime.Context
+
+[<UnmanagedFunctionPointer(CallingConvention.Cdecl)>]
+type private GcTrampolineFunc = delegate of int64 * int64 -> int64
+
+type private StackMapDiag = {
+    MapsBuilt: int
+    Frames: int
+    RootSlots: int
+    BitmapWords: int
+    MaxRootSlots: int
+    MaxBitmapWords: int
+}
+
+type private RunResult = {
+    Result: int64
+    GcDelta: int64
+    CodeBytes: int
+    Diag: StackMapDiag
+}
+
+let private smi (n: int64) = (n <<< 3) ||| 1L
+
+let private readDiag () =
+    let (mapsBuilt, frames, rootSlots, bitmapWords, maxRootSlots, maxBitmapWords) =
+        Js.IR.LowCodeGen.getGcStackMapDiagnostics()
+    { MapsBuilt = mapsBuilt
+      Frames = frames
+      RootSlots = rootSlots
+      BitmapWords = bitmapWords
+      MaxRootSlots = maxRootSlots
+      MaxBitmapWords = maxBitmapWords }
+
+let private program main : Program =
+    { Functions = []
+      Main = main }
+
+let private programWithFunctions functions main : Program =
+    { Functions = functions
+      Main = main }
+
+let private fsharpAgg(v, elems, body) =
+    LetFSharpPackedAggregate(v, "fsharp_tuple_new", elems, body)
+
+let private withEnv name value f =
+    let old = System.Environment.GetEnvironmentVariable name
+    try
+        System.Environment.SetEnvironmentVariable(name, value)
+        f()
+    finally
+        System.Environment.SetEnvironmentVariable(name, old)
+
+let private setAllocEndToCurrent body =
+    LetAllocPtr(9000,
+        LetPrim(9001, LowBuiltin "CtxPtr", [],
+            LetPtrAdd(9002, Vreg 9001, Lit ContextOffsets.AllocEnd,
+                Store(W64, Vreg 9002, Vreg 9000, body))))
+
+let private require condition message =
+    if not condition then failwith message
+
+let private requireEq name expected actual =
+    if actual <> expected then
+        failwithf "%s: expected 0x%X, got 0x%X" name expected actual
+
+let private requireGc name run =
+    require (run.GcDelta > 0L) (sprintf "%s: expected at least one minor GC, delta=%d" name run.GcDelta)
+
+let private requireAllocRootSets name expected expr =
+    let actual =
+        Js.IR.LowCodeGen.computeAllocSafepointRootsForTesting expr
+        |> Array.map Set.ofArray
+        |> Array.toList
+    if actual <> expected then
+        failwithf "%s: expected alloc roots %A, got %A" name expected actual
+    printfn "  [gc-bitmap] %-34s ok roots=%A" name actual
+
+let private runLowProgram name program =
+    let jit = Js.Program.ensureJitInitialized()
+    Js.IR.LowCodeGen.resetGcStackMapDiagnostics()
+    let func, codeBytes = Js.Compile.Compile.compileLowProgramForTesting jit program
+    let diag = readDiag()
+    let beforeGc = Js.Runtime.Builtins.gcMinorCount()
+    let result = Js.Compile.Compile.runWithHeapNamed ("cps-gc-bitmap-" + name) func
+    let afterGc = Js.Runtime.Builtins.gcMinorCount()
+    let rootBase = Js.Runtime.Context.readCtx64 (int ContextOffsets.GcRootSpillBase)
+    let rootCount = Js.Runtime.Context.readCtx64 (int ContextOffsets.GcRootSpillCount)
+    require (rootBase = 0L && rootCount = 0L)
+        (sprintf "%s: leaked GC root frame base=0x%X count=%d" name rootBase rootCount)
+    { Result = result
+      GcDelta = afterGc - beforeGc
+      CodeBytes = codeBytes
+      Diag = diag }
+
+let private runLow name main =
+    runLowProgram name (program main)
+
+let private compileLowProgramBytes prog =
+    Js.Program.ensureJitInitialized() |> ignore
+    let backend = X64Backend() :> IBackend
+    Js.IR.LowCodeGen.compileProgramToBytes
+        backend
+        (Js.Compile.Compile.getBuiltinRegistry())
+        prog
+        true
+
+let private compileLowProgramWithLabels prog =
+    Js.Program.ensureJitInitialized() |> ignore
+    let backend = X64Backend() :> IBackend
+    Js.IR.LowCodeGen.compileProgramToBytesWithLabels
+        backend
+        (Js.Compile.Compile.getBuiltinRegistry())
+        prog
+        true
+
+let private containsBytes (needle: byte[]) (haystack: byte[]) =
+    haystack
+    |> Array.windowed needle.Length
+    |> Array.exists ((=) needle)
+
+let private printOk name run =
+    printfn
+        "  [gc-bitmap] %-34s ok result=0x%X gc=%d maps=%d frames=%d roots=%d maxRoots=%d maxWords=%d code=%d"
+        name
+        run.Result
+        run.GcDelta
+        run.Diag.MapsBuilt
+        run.Diag.Frames
+        run.Diag.RootSlots
+        run.Diag.MaxRootSlots
+        run.Diag.MaxBitmapWords
+        run.CodeBytes
+
+let private testEmptyRootFrame () =
+    let name = "low-limit-empty-roots"
+    let main =
+        setAllocEndToCurrent
+            (LetJsNewArray(0, [Lit (smi 1L)],
+                Return(Lit (smi 99L))))
+    let run = runLow name main
+    requireEq name (smi 99L) run.Result
+    requireGc name run
+    require (run.Diag.MapsBuilt >= 1) (sprintf "%s: expected safepoint maps to be built" name)
+    require (run.Diag.Frames = 0) (sprintf "%s: expected no emitted root frames, got %d" name run.Diag.Frames)
+    require (run.Diag.MaxRootSlots = 0) (sprintf "%s: expected zero roots, got max=%d" name run.Diag.MaxRootSlots)
+    printOk name run
+
+let private testLiveRegisterRoot () =
+    let name = "live-register-root"
+    let main =
+        LetJsNewArray(0, [Lit (smi 41L)],
+            setAllocEndToCurrent
+                (LetJsNewArray(1, [Lit (smi 7L)],
+                    LetHeapLoad(2, W32, Vreg 0, 8L,
+                        Return(Vreg 2)))))
+    let run = runLow name main
+    requireEq name (smi 41L) run.Result
+    requireGc name run
+    require (run.Diag.Frames >= 1) (sprintf "%s: expected at least one bitmap frame" name)
+    require (run.Diag.MaxRootSlots = 1) (sprintf "%s: expected exactly one live root, max=%d" name run.Diag.MaxRootSlots)
+    require (run.Diag.MaxBitmapWords = 1) (sprintf "%s: expected one bitmap word, max=%d" name run.Diag.MaxBitmapWords)
+    printOk name run
+
+let private testDeadValueNotRooted () =
+    let name = "dead-value-not-rooted"
+    let main =
+        LetJsNewArray(0, [Lit (smi 11L)],
+            LetJsNewArray(1, [Lit (smi 22L)],
+                setAllocEndToCurrent
+                    (LetJsNewArray(2, [Lit (smi 33L)],
+                        LetHeapLoad(3, W32, Vreg 1, 8L,
+                            Return(Vreg 3))))))
+    let run = runLow name main
+    requireEq name (smi 22L) run.Result
+    requireGc name run
+    require (run.Diag.Frames >= 1) (sprintf "%s: expected at least one bitmap frame" name)
+    require (run.Diag.MaxRootSlots = 1)
+        (sprintf "%s: dead array should not be rooted; max roots=%d" name run.Diag.MaxRootSlots)
+    printOk name run
+
+let private sumArrayElements (arrVRegs: int list) =
+    let rec go i acc args =
+        match args with
+        | [] -> Return acc
+        | arr :: rest ->
+            let loadV = 20000 + i * 2
+            let sumV = loadV + 1
+            LetHeapLoad(loadV, W32, Vreg arr, 8L,
+                LetPrim(sumV, LowOp (IAdd W64), [acc; Vreg loadV],
+                    go (i + 1) (Vreg sumV) rest))
+    go 0 (Lit 0L) arrVRegs
+
+let private allocateArrays count body =
+    let rec go i =
+        if i = count then body
+        else
+            LetJsNewArray(i, [Lit (smi (int64 i))], go (i + 1))
+    go 0
+
+let private testMultiwordStackBitmap () =
+    let name = "multiword-stack-bitmap"
+    let count = 70
+    let arrays = [0 .. count - 1]
+    let expected = arrays |> List.sumBy (int64 >> smi)
+    let main =
+        allocateArrays count
+            (setAllocEndToCurrent
+                (LetJsNewArray(1000, [Lit (smi 777L)],
+                    sumArrayElements arrays)))
+    let run = runLow name main
+    requireEq name expected run.Result
+    requireGc name run
+    require (run.Diag.MaxRootSlots >= count)
+        (sprintf "%s: expected at least %d live roots, max=%d" name count run.Diag.MaxRootSlots)
+    require (run.Diag.MaxBitmapWords >= 2)
+        (sprintf "%s: expected a multi-word bitmap, maxWords=%d" name run.Diag.MaxBitmapWords)
+    printOk name run
+
+let private testMayGcBuiltinCall () =
+    let name = "may-gc-builtin-call"
+    let main =
+        LetJsNewArray(0, [Lit (smi 55L)],
+            setAllocEndToCurrent
+                (LetPrim(1, LowBuiltin "arr_alloc", [Lit (smi 3L)],
+                    LetHeapLoad(2, W32, Vreg 0, 8L,
+                        Return(Vreg 2)))))
+    let run = runLow name main
+    requireEq name (smi 55L) run.Result
+    requireGc name run
+    require (run.Diag.Frames >= 1) (sprintf "%s: expected caller bitmap frame around may-GC builtin" name)
+    require (run.Diag.MaxRootSlots = 1) (sprintf "%s: expected one live root, max=%d" name run.Diag.MaxRootSlots)
+    printOk name run
+
+let private testSiblingLabelLiveRoot () =
+    let name = "sibling-label-live-root"
+    let main =
+        LetJsNewArray(0, [Lit (smi 77L)],
+            MultiLabel [
+                ("entry", [],
+                    setAllocEndToCurrent
+                        (LetPrim(1, LowBuiltin "arr_alloc", [Lit (smi 3L)],
+                            Goto "join")))
+                ("join", [],
+                    LetHeapLoad(2, W32, Vreg 0, 8L,
+                        Return(Vreg 2)))
+            ])
+    let run = runLow name main
+    requireEq name (smi 77L) run.Result
+    requireGc name run
+    require (run.Diag.Frames >= 1) (sprintf "%s: expected at least one bitmap frame" name)
+    require (run.Diag.MaxRootSlots = 1) (sprintf "%s: expected sibling-label live root, max=%d" name run.Diag.MaxRootSlots)
+    printOk name run
+
+let private branchProgram takeThen =
+    let gcAndRead =
+        setAllocEndToCurrent
+            (LetJsNewArray(1, [Lit (smi 5L)],
+                LetHeapLoad(2, W32, Vreg 0, 8L,
+                    Return(Vreg 2))))
+    LetJsNewArray(0, [Lit (smi 66L)],
+        Case(Lit (if takeThen then 1L else 0L),
+            gcAndRead,
+            gcAndRead))
+
+let private testBranchSafepoints () =
+    let runOne name takeThen =
+        let run = runLow name (branchProgram takeThen)
+        requireEq name (smi 66L) run.Result
+        requireGc name run
+        require (run.Diag.MaxRootSlots = 1) (sprintf "%s: expected one live root, max=%d" name run.Diag.MaxRootSlots)
+        printOk name run
+    runOne "branch-then-safepoint" true
+    runOne "branch-else-safepoint" false
+
+let private branchDistinctRootProgram takeThen =
+    let forceGc dummyV body =
+        setAllocEndToCurrent
+            (LetJsNewArray(dummyV, [Lit (smi 5L)], body))
+    let thenRead =
+        forceGc 1
+            (forceGc 2
+                (LetHeapLoad(3, W32, Vreg 0, 8L,
+                    Return(Vreg 3))))
+    let elseRead =
+        forceGc 4
+            (forceGc 5
+                (LetHeapLoad(6, W32, Vreg 10, 8L,
+                    Return(Vreg 6))))
+    LetJsNewArray(0, [Lit (smi 66L)],
+        LetJsNewArray(10, [Lit (smi 77L)],
+            Case(Lit (if takeThen then 1L else 0L),
+                thenRead,
+                elseRead)))
+
+let private testBranchSafepointOrderDistinctRoots () =
+    let runOne name takeThen expected =
+        let run = runLow name (branchDistinctRootProgram takeThen)
+        requireEq name expected run.Result
+        require (run.GcDelta >= 2L) (sprintf "%s: expected at least two minor GCs, delta=%d" name run.GcDelta)
+        require (run.Diag.MaxRootSlots = 1) (sprintf "%s: expected one live branch root, max=%d" name run.Diag.MaxRootSlots)
+        printOk name run
+    runOne "branch-then-distinct-root-order" true (smi 66L)
+    runOne "branch-else-distinct-root-order" false (smi 77L)
+
+let private testBranchSafepointRootAnalysisOrder () =
+    let name = "branch-root-analysis-order"
+    let thenBranch =
+        LetJsNewArray(1, [Lit (smi 5L)],
+            LetHeapLoad(2, W32, Vreg 0, 8L,
+                Return(Vreg 2)))
+    let elseBranch =
+        LetJsNewArray(11, [Lit (smi 6L)],
+            LetHeapLoad(12, W32, Vreg 10, 8L,
+                Return(Vreg 12)))
+    let main =
+        LetJsNewArray(0, [Lit (smi 66L)],
+            LetJsNewArray(10, [Lit (smi 77L)],
+                Case(Lit 1L, thenBranch, elseBranch)))
+    requireAllocRootSets name [Set.empty; Set.singleton 0; Set.singleton 0; Set.singleton 10] main
+
+let private testMultiLabelSafepointRootAnalysisOrder () =
+    let name = "multilabel-root-analysis-order"
+    let main =
+        LetJsNewArray(0, [Lit (smi 66L)],
+            LetJsNewArray(10, [Lit (smi 77L)],
+                MultiLabel [
+                    ("entry", [],
+                        LetJsNewArray(1, [Lit (smi 5L)],
+                            LetHeapLoad(2, W32, Vreg 0, 8L,
+                                Goto "second")))
+                    ("second", [],
+                        LetJsNewArray(11, [Lit (smi 6L)],
+                            LetHeapLoad(12, W32, Vreg 10, 8L,
+                                Return(Vreg 12))))
+                ]))
+    requireAllocRootSets name [Set.empty; Set.singleton 0; Set.ofList [0; 10]; Set.singleton 10] main
+
+let private testAllocPtrPrimitiveSafepointRoots () =
+    let name = "alloc-ptr-primitive-safepoint-roots"
+    let main =
+        LetJsNewArray(0, [Lit (smi 111L)],
+            LetPrim(1, LowBuiltin "AllocPtr", [],
+                LetHeapLoad(2, W32, Vreg 0, 8L,
+                    Return(Vreg 2))))
+    requireAllocRootSets name [Set.empty; Set.singleton 0] main
+
+let private testAllocPtrPrimitiveUsesBitmapFrame () =
+    let name = "alloc-ptr-primitive-bitmap-frame"
+    let main =
+        LetJsNewArray(0, [Lit (smi 112L)],
+            setAllocEndToCurrent
+                (LetPrim(1, LowBuiltin "AllocPtr", [],
+                    LetHeapLoad(2, W32, Vreg 0, 8L,
+                        Return(Vreg 2)))))
+    let run = runLow name main
+    requireEq name (smi 112L) run.Result
+    requireGc name run
+    require (run.Diag.Frames >= 1) (sprintf "%s: expected bitmap frame for AllocPtr primitive" name)
+    require (run.Diag.MaxRootSlots = 1) (sprintf "%s: expected one live root, max=%d" name run.Diag.MaxRootSlots)
+    printOk name run
+
+let private testDirectCallRootFrame () =
+    let name = "direct-call-root-frame"
+    let callee =
+        { Name = "callee_gc$1"
+          Params = 0
+          ThisParam = false
+          EnvParam = false
+          DirectCallAbi = true
+          Body =
+            setAllocEndToCurrent
+                (LetJsNewArray(10, [Lit (smi 5L)],
+                    Return(Lit (smi 1L)))) }
+    let main =
+        LetJsNewArray(0, [Lit (smi 88L)],
+            Call(1, "callee_gc$1", [],
+                LetHeapLoad(2, W32, Vreg 0, 8L,
+                    Return(Vreg 2))))
+    let run =
+        withEnv "JS_CODEGEN_CALL_ROOT_FRAMES" "" (fun () ->
+            withEnv "JS_CODEGEN_LIVE_CALLER_SAVES" "1" (fun () ->
+                runLowProgram name (programWithFunctions [callee] main)))
+    requireEq name (smi 88L) run.Result
+    requireGc name run
+    require (run.Diag.Frames >= 1) (sprintf "%s: expected a caller bitmap frame around direct call" name)
+    require (run.Diag.MaxRootSlots = 1) (sprintf "%s: expected one caller root, max=%d" name run.Diag.MaxRootSlots)
+    printOk name run
+
+let private testPureDirectCallSkipsRootFrame () =
+    let name = "pure-direct-call-skips-root-frame"
+    let callee =
+        { Name = "callee_pure$1"
+          Params = 1
+          ThisParam = false
+          EnvParam = false
+          DirectCallAbi = true
+          Body = Return(Lit (smi 7L)) }
+    let main =
+        LetJsNewArray(0, [Lit (smi 91L)],
+            Call(1, "callee_pure$1", [Lit (smi 3L)],
+                LetHeapLoad(2, W32, Vreg 0, 8L,
+                    Return(Vreg 2))))
+    let run =
+        withEnv "JS_CODEGEN_CALL_ROOT_FRAMES" "" (fun () ->
+            runLowProgram name (programWithFunctions [callee] main))
+    requireEq name (smi 91L) run.Result
+    require (run.Diag.Frames = 0)
+        (sprintf "%s: pure direct call should not emit a caller root frame, frames=%d" name run.Diag.Frames)
+    printOk name run
+
+let private testDirectCallParamRootMask () =
+    let name = "direct-call-param-root-mask"
+    let callee =
+        { Name = "callee_param_gc$1"
+          Params = 2
+          ThisParam = false
+          EnvParam = false
+          DirectCallAbi = true
+          Body =
+            setAllocEndToCurrent
+                (LetJsNewArray(10, [Lit (smi 5L)],
+                    LetHeapLoad(2, W32, Vreg 0, 8L,
+                        LetPrim(3, LowOp (IAdd W64), [Vreg 2; Vreg 1],
+                            Return(Vreg 3))))) }
+    let main =
+        LetJsNewArray(0, [Lit (smi 90L)],
+            Call(1, "callee_param_gc$1", [Vreg 0; Lit 8L],
+                Return(Vreg 1)))
+    let run = runLowProgram name (programWithFunctions [callee] main)
+    requireEq name ((smi 90L) + 8L) run.Result
+    requireGc name run
+    require (run.Diag.Frames >= 1) (sprintf "%s: expected callee bitmap frame" name)
+    require (run.Diag.MaxRootSlots = 1)
+        (sprintf "%s: expected only the heap param to be rooted, max=%d" name run.Diag.MaxRootSlots)
+    printOk name run
+
+let private testDirectCallRawLoadReturnNotRooted () =
+    let name = "direct-call-raw-load-return-not-rooted"
+    let rawSlot = Marshal.AllocHGlobal(8)
+    try
+        Marshal.WriteInt64(rawSlot, 16L)
+        let callee =
+            { Name = "callee_raw_load$1"
+              Params = 0
+              ThisParam = false
+              EnvParam = false
+              DirectCallAbi = true
+              Body =
+                LetLoad(0, W64, Lit (int64 rawSlot),
+                    Return(Vreg 0)) }
+        let main =
+            Call(1, "callee_raw_load$1", [],
+                setAllocEndToCurrent
+                    (LetJsNewArray(2, [Lit (smi 5L)],
+                        LetPrim(3, LowOp (IAdd W64), [Vreg 1; Lit 1L],
+                            Return(Vreg 3)))))
+        let run = runLowProgram name (programWithFunctions [callee] main)
+        requireEq name 17L run.Result
+        requireGc name run
+        require (run.Diag.MaxRootSlots = 0)
+            (sprintf "%s: raw W64 call result should not be rooted, max=%d" name run.Diag.MaxRootSlots)
+        printOk name run
+    finally
+        Marshal.FreeHGlobal(rawSlot)
+
+let private testCalleeAggregateParamRootBeforeFieldGet () =
+    let name = "callee-aggregate-param-root-before-field-get"
+    let callee =
+        { Name = "callee_field_after_gc$1"
+          Params = 1
+          ThisParam = false
+          EnvParam = false
+          DirectCallAbi = true
+          Body =
+            setAllocEndToCurrent
+                (LetJsNewArray(10, [Lit (smi 5L)],
+                    LetPrim(2, LowBuiltin "fsharp_private_immutable_field_get_unchecked", [Vreg 0; Lit 0L],
+                        Return(Vreg 2)))) }
+    let main =
+        fsharpAgg(0, [Lit (smi 123L)],
+            Call(1, "callee_field_after_gc$1", [Vreg 0],
+                Return(Vreg 1)))
+    let run = runLowProgram name (programWithFunctions [callee] main)
+    requireEq name (smi 123L) run.Result
+    requireGc name run
+    require (run.Diag.MaxRootSlots = 1)
+        (sprintf "%s: aggregate param must be rooted before field get, max=%d" name run.Diag.MaxRootSlots)
+    printOk name run
+
+let private testHeapRefFromAllocPtrRootedAcrossGc () =
+    let name = "heap-ref-from-alloc-ptr-rooted"
+    let arrayHeader = int64 (0x4204 ||| (1 <<< 16))
+    let main =
+        LetAllocPtr(0,
+            LetPrim(1, LowBuiltin "heap_ref_from_abs_ptr", [Vreg 0],
+                LetPtrAdd(2, Vreg 0, Lit 16L,
+                    SetAllocPtr(Vreg 2,
+                        HeapStore(W32, Vreg 1, 0L, Lit arrayHeader,
+                            HeapStore(W32, Vreg 1, 4L, Lit 0L,
+                                HeapStore(W32, Vreg 1, 8L, Lit (smi 44L),
+                                    setAllocEndToCurrent
+                                        (LetJsNewArray(3, [Lit (smi 5L)],
+                                            LetHeapLoad(4, W32, Vreg 1, 8L,
+                                                Return(Vreg 4)))))))))))
+    let run = runLow name main
+    requireEq name (smi 44L) run.Result
+    requireGc name run
+    require (run.Diag.MaxRootSlots = 1)
+        (sprintf "%s: converted heap ref must be rooted across GC, max=%d" name run.Diag.MaxRootSlots)
+    printOk name run
+
+let private testFreshHeapRefStoreSkipsDestinationGuard () =
+    let name = "fresh-heap-ref-store-shape"
+    let arrayHeader = int64 (0x4204 ||| (1 <<< 16))
+    let main =
+        LetAllocPtr(0,
+            LetPrim(1, LowBuiltin "heap_ref_from_abs_ptr", [Vreg 0],
+                LetPtrAdd(2, Vreg 0, Lit 16L,
+                    SetAllocPtr(Vreg 2,
+                        HeapStore(W32, Vreg 1, 0L, Lit arrayHeader,
+                            HeapStore(W32, Vreg 1, 4L, Lit 0L,
+                                HeapStore(W32, Vreg 1, 8L, Lit (smi 44L),
+                                    Return(Vreg 1))))))))
+    let code = compileLowProgramBytes (program main)
+    let oldHeapStoreTagGuard =
+        [| 0x48uy; 0x89uy; 0xC2uy; 0x48uy; 0x83uy; 0xE2uy; 0x07uy |]
+    require
+        (not (containsBytes oldHeapStoreTagGuard code))
+        (sprintf "%s: fresh heap-ref store still emits destination tag guard" name)
+    printfn "  [gc-bitmap] %-34s ok code=%d" name code.Length
+
+let private testSharedGcTrampolineHelperShape () =
+    let name = "shared-gc-trampoline-helper"
+    let main =
+        LetJsNewArray(0, [Lit (smi 1L)],
+            LetJsNewArray(1, [Vreg 0],
+                LetJsNewArray(2, [Vreg 1],
+                    Return(Vreg 2))))
+    let code, patches, labels = compileLowProgramWithLabels (program main)
+    let gcAddr = Js.IR.LowCodeGen.getGcTrampoline()
+    require (gcAddr <> 0L) (sprintf "%s: GC trampoline is not initialized" name)
+    require
+        (Map.containsKey "__cps_gc_trampoline_call" labels)
+        (sprintf "%s: missing shared helper label" name)
+    let gcCallSlots =
+        patches
+        |> List.filter (fun patch ->
+            patch.Target = gcAddr &&
+            match patch.Kind with
+            | Js.Asm.StructuredAsm.CallRaxSlot -> true
+            | _ -> false)
+        |> List.length
+    require (gcCallSlots = 1)
+        (sprintf "%s: expected one shared GC trampoline call slot, got %d" name gcCallSlots)
+    printfn "  [gc-bitmap] %-34s ok code=%d gcCallSlots=%d" name code.Length gcCallSlots
+
+let private testCompactBitmapFramePushShape () =
+    let name = "compact-bitmap-frame-push-shape"
+    let main =
+        LetJsNewArray(0, [Lit (smi 55L)],
+            setAllocEndToCurrent
+                (LetJsNewArray(1, [Lit (smi 7L)],
+                    LetHeapLoad(2, W32, Vreg 0, 8L,
+                        Return(Vreg 2)))))
+    let code = compileLowProgramBytes (program main)
+    let oldSubFrameHeader = [| 0x48uy; 0x83uy; 0xECuy; 0x38uy |]
+    let pushRbpThenBitmapSentinel = [| 0x55uy; 0x6Auy; 0xFFuy |]
+    require
+        (not (containsBytes oldSubFrameHeader code))
+        (sprintf "%s: bitmap frame still uses sub+store header construction" name)
+    require
+        (containsBytes pushRbpThenBitmapSentinel code)
+        (sprintf "%s: expected push-built bitmap frame header shape" name)
+    printfn "  [gc-bitmap] %-34s ok code=%d" name code.Length
+
+let private testAllocationSlowPathLiveCallerSaves () =
+    let name = "alloc-slowpath-live-caller-saves"
+    let main =
+        LetJsNewArray(0, [Lit (smi 55L)],
+            setAllocEndToCurrent
+                (LetJsNewArray(1, [Lit (smi 7L)],
+                    LetHeapLoad(2, W32, Vreg 0, 8L,
+                        Return(Vreg 2)))))
+    let run =
+        withEnv "JS_CODEGEN_LIVE_CALLER_SAVES" "1" (fun () ->
+            runLow name main)
+    requireEq name (smi 55L) run.Result
+    requireGc name run
+    require (run.Diag.Frames >= 1) (sprintf "%s: expected bitmap frame for forced allocation GC" name)
+    let defaultCode =
+        withEnv "JS_CODEGEN_LIVE_CALLER_SAVES" "1" (fun () ->
+            compileLowProgramBytes (program main))
+    let disabledCode =
+        withEnv "JS_CODEGEN_LIVE_CALLER_SAVES" "0" (fun () ->
+            compileLowProgramBytes (program main))
+    require
+        (defaultCode.Length < disabledCode.Length)
+        (sprintf "%s: expected live caller-save pruning to shrink allocation slow path, on=%d off=%d" name defaultCode.Length disabledCode.Length)
+    printfn
+        "  [gc-bitmap] %-34s ok on=%d off=%d saved=%d gc=%d"
+        name
+        defaultCode.Length
+        disabledCode.Length
+        (disabledCode.Length - defaultCode.Length)
+        run.GcDelta
+
+let private testLegacyCopiedRootFrame () =
+    let name = "legacy-copied-root-frame"
+    let allocated =
+        runLow name
+            (LetJsNewArray(0, [Lit (smi 123L)],
+                Return(Vreg 0)))
+    let originalRef = allocated.Result
+    require ((originalRef &&& 7L) = 0L)
+        (sprintf "%s: expected heap ref result, got 0x%X" name originalRef)
+
+    let gcAddr = Js.IR.LowCodeGen.getGcTrampoline()
+    require (gcAddr <> 0L) (sprintf "%s: GC trampoline is not initialized" name)
+
+    let frame = Marshal.AllocHGlobal(24)
+    try
+        Marshal.WriteInt64(frame, 0L)              // previous frame
+        Marshal.WriteInt64(frame + 8n, 1L)         // old copied-root frame count
+        Marshal.WriteInt64(frame + 16n, originalRef)
+        Js.Runtime.Context.writeCtx64 (int ContextOffsets.GcRootSpillBase) (int64 frame)
+        Js.Runtime.Context.writeCtx64 (int ContextOffsets.GcRootSpillCount) 1L
+
+        let beforeGc = Js.Runtime.Builtins.gcMinorCount()
+        Js.Runtime.Heap.syncWithJitAllocPtr (Js.Runtime.Context.readCtx (int ContextOffsets.AllocPtr))
+        let gc = Marshal.GetDelegateForFunctionPointer<GcTrampolineFunc>(nativeint gcAddr)
+        gc.Invoke(0L, 0L) |> ignore
+        Js.Runtime.Heap.get().SyncWithNativeYoungState(
+            Js.Runtime.Context.readCtx (int ContextOffsets.YoungFromBase),
+            Js.Runtime.Context.readCtx (int ContextOffsets.AllocPtr))
+        let afterGc = Js.Runtime.Builtins.gcMinorCount()
+
+        let forwardedRef = Marshal.ReadInt64(frame + 16n)
+        let heapBase = Js.Runtime.Context.readCtx64 (int ContextOffsets.HeapBase)
+        let elem0 = int64 (Marshal.ReadInt32(nativeint (heapBase + forwardedRef) + 8n))
+        require (afterGc > beforeGc) (sprintf "%s: expected direct trampoline GC to run" name)
+        require (forwardedRef <> 0L) (sprintf "%s: copied-root slot was cleared" name)
+        require (forwardedRef <> originalRef)
+            (sprintf "%s: copied-root slot was not forwarded, still 0x%X" name forwardedRef)
+        requireEq name (smi 123L) elem0
+        printfn
+            "  [gc-bitmap] %-34s ok oldRoot=0x%X newRoot=0x%X gc=%d code=%d"
+            name
+            originalRef
+            forwardedRef
+            (afterGc - beforeGc)
+            allocated.CodeBytes
+    finally
+        Js.Runtime.Context.writeCtx64 (int ContextOffsets.GcRootSpillBase) 0L
+        Js.Runtime.Context.writeCtx64 (int ContextOffsets.GcRootSpillCount) 0L
+        Marshal.FreeHGlobal(frame)
+
+let runAll () =
+    printfn ""
+    printfn "=============================================="
+    printfn "      LOWIR GC BITMAP TEST SUITE"
+    printfn "=============================================="
+    try
+        testEmptyRootFrame ()
+        testLiveRegisterRoot ()
+        testDeadValueNotRooted ()
+        testMultiwordStackBitmap ()
+        testMayGcBuiltinCall ()
+        testSiblingLabelLiveRoot ()
+        testBranchSafepoints ()
+        testBranchSafepointOrderDistinctRoots ()
+        testBranchSafepointRootAnalysisOrder ()
+        testMultiLabelSafepointRootAnalysisOrder ()
+        testAllocPtrPrimitiveSafepointRoots ()
+        testAllocPtrPrimitiveUsesBitmapFrame ()
+        testDirectCallRootFrame ()
+        testPureDirectCallSkipsRootFrame ()
+        testDirectCallParamRootMask ()
+        testDirectCallRawLoadReturnNotRooted ()
+        testCalleeAggregateParamRootBeforeFieldGet ()
+        testHeapRefFromAllocPtrRootedAcrossGc ()
+        testFreshHeapRefStoreSkipsDestinationGuard ()
+        testSharedGcTrampolineHelperShape ()
+        testCompactBitmapFramePushShape ()
+        testAllocationSlowPathLiveCallerSaves ()
+        testLegacyCopiedRootFrame ()
+        printfn "  LOWIR GC BITMAP: ALL TESTS PASSED!"
+        0
+    with ex ->
+        printfn "  LOWIR GC BITMAP TEST FAILED: %s" ex.Message
+        printfn "  %s" (ex.StackTrace.Split('\n').[0])
+        1

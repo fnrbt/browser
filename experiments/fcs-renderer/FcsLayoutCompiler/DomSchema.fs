@@ -140,3 +140,27 @@ module DomNode =
     let getFetchDispatchCount = "getFetchDispatchCount"
     let getPendingScriptSource = "__getPendingScriptSource"
     let setPendingScriptSource = "__setPendingScriptSource"
+
+module SharedContract =
+    let sharedRecordTypes =
+        Set.ofList [
+            DomNode.typeName
+        ]
+
+    let sharedGlobalNames =
+        Set.ofList [
+            Globals.domRoot
+            Globals.domSame
+            Globals.document
+            Globals.window
+            Globals.documentPrototype
+            Globals.elementPrototype
+            Globals.textPrototype
+            Globals.windowPrototype
+        ]
+
+    let isSharedRecordType recordName =
+        Set.contains recordName sharedRecordTypes
+
+    let isSharedGlobalName name =
+        Set.contains name sharedGlobalNames

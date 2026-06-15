@@ -8,6 +8,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\..\compiler\Compiler.fsproj" />
+    <ProjectReference Include="..\..\..\engine\Engine.fsproj" />
     <ProjectReference Include="..\..\..\js\Js.fsproj" />
     <ProjectReference Include="..\..\..\..\renderer\Renderer.fsproj" />
   </ItemGroup>

@@ -1,0 +1,627 @@
+module TestCps.LowCodeGenLocalRaTests
+
+open Js.Asm.Backend
+open Js.Asm.BackendInterface
+open Js.IR.LowIR
+open Js.IR.Types
+
+type private RunResult = {
+    Result: int64
+    CodeBytes: int
+}
+
+let private withEnv name value f =
+    let old = System.Environment.GetEnvironmentVariable name
+    try
+        System.Environment.SetEnvironmentVariable(name, value)
+        f()
+    finally
+        System.Environment.SetEnvironmentVariable(name, old)
+
+let private program main : Program =
+    { Functions = []
+      Main = main }
+
+let private runLowProgram name prog =
+    let jit = Js.Program.ensureJitInitialized()
+    let func, codeBytes = Js.Compile.Compile.compileLowProgramForTesting jit prog
+    let result = Js.Compile.Compile.runWithHeapNamed ("cps-codegen-" + name) func
+    { Result = result
+      CodeBytes = codeBytes }
+
+let private compileLowProgramCodeBytes prog =
+    let jit = Js.Program.ensureJitInitialized()
+    let _, codeBytes = Js.Compile.Compile.compileLowProgramForTesting jit prog
+    codeBytes
+
+let private compileLowProgramBytes prog =
+    Js.Program.ensureJitInitialized() |> ignore
+    let backend = X64Backend() :> IBackend
+    Js.IR.LowCodeGen.compileProgramToBytes
+        backend
+        (Js.Compile.Compile.getBuiltinRegistry())
+        prog
+        true
+
+let private runLow name localRa main =
+    withEnv "JS_CODEGEN_LOCAL_RA" (if localRa then "1" else "0") (fun () ->
+        let jit = Js.Program.ensureJitInitialized()
+        let func, codeBytes = Js.Compile.Compile.compileLowProgramForTesting jit (program main)
+        let result = Js.Compile.Compile.runWithHeapNamed ("cps-local-ra-" + name) func
+        { Result = result
+          CodeBytes = codeBytes })
+
+let private compileLabels main =
+    Js.Program.ensureJitInitialized() |> ignore
+    let backend = X64Backend() :> IBackend
+    let (_, _, labels) =
+        Js.IR.LowCodeGen.compileProgramToBytesWithLabels
+            backend
+            (Js.Compile.Compile.getBuiltinRegistry())
+            (program main)
+            true
+    labels
+
+let private labelSuffixExists suffix (labels: Map<string, int>) =
+    labels
+    |> Map.exists (fun name _ -> name.EndsWith(suffix, System.StringComparison.Ordinal))
+
+let private require condition message =
+    if not condition then failwith message
+
+let private requireEq name expected actual =
+    if actual <> expected then
+        failwithf "%s: expected %d, got %d" name expected actual
+
+let private containsBytes (needle: byte[]) (haystack: byte[]) =
+    haystack
+    |> Array.windowed needle.Length
+    |> Array.exists ((=) needle)
+
+let private dependentAddChain count =
+    let rec go i acc =
+        if i = count then
+            Return acc
+        else
+            LetPrim(i, LowOp(IAdd W64), [acc; Lit 1L], go (i + 1) (Vreg i))
+    go 0 (Lit 0L)
+
+let private testDependentChainShrinks () =
+    let name = "dependent-add-chain"
+    let count = 40
+    let main = dependentAddChain count
+    let withoutRa = runLow (name + "-off") false main
+    let withRa = runLow (name + "-on") true main
+    requireEq name (int64 count) withoutRa.Result
+    requireEq name (int64 count) withRa.Result
+    require (withRa.CodeBytes < withoutRa.CodeBytes)
+        (sprintf "%s: expected local RA to shrink code, off=%d on=%d" name withoutRa.CodeBytes withRa.CodeBytes)
+    printfn
+        "  [local-ra] %-34s ok off=%d on=%d saved=%d"
+        name
+        withoutRa.CodeBytes
+        withRa.CodeBytes
+        (withoutRa.CodeBytes - withRa.CodeBytes)
+
+let private testSiblingBranchKeepsOuterValue () =
+    let name = "sibling-branch-outer-live"
+    let thenBranch =
+        LetPrim(1, LowOp(IAdd W64), [Vreg 0; Lit 0L],
+            LetPrim(2, LowOp(IAdd W64), [Lit 10L; Lit 20L],
+                Return(Vreg 1)))
+    let main =
+        LetPrim(0, LowOp(IAdd W64), [Lit 40L; Lit 2L],
+            Case(Lit 0L, thenBranch, Return(Vreg 0)))
+    let run = runLow name true main
+    requireEq name 42L run.Result
+    printfn "  [local-ra] %-34s ok result=%d code=%d" name run.Result run.CodeBytes
+
+let private cmpBranch unsignedCmp cmp left right =
+    let op = if unsignedCmp then ICmpU(W64, cmp) else ICmp(W64, cmp)
+    LetPrim(0, LowOp op, [Lit left; Lit right],
+        Case(Vreg 0, Return(Lit 111L), Return(Lit 222L)))
+
+let private cmpBranchLeftLit unsignedCmp cmp left right =
+    let op = if unsignedCmp then ICmpU(W64, cmp) else ICmp(W64, cmp)
+    LetAtom(1, Lit right,
+        LetPrim(0, LowOp op, [Lit left; Vreg 1],
+            Case(Vreg 0, Return(Lit 111L), Return(Lit 222L))))
+
+let private testDirectCompareBranchOutcomes () =
+    let cases =
+        [ "cmp-eq-true", false, Eq, 7L, 7L, 111L
+          "cmp-eq-false", false, Eq, 7L, 8L, 222L
+          "cmp-lt-true", false, Lt, -2L, 3L, 111L
+          "cmp-ge-false", false, Ge, -2L, 3L, 222L
+          "ucmp-le-equal", true, Le, -1L, -1L, 111L
+          "ucmp-lt-false", true, Lt, -1L, 1L, 222L ]
+    for (name, unsignedCmp, cmp, left, right, expected) in cases do
+        let run = runLow name true (cmpBranch unsignedCmp cmp left right)
+        requireEq name expected run.Result
+    let leftLitCases =
+        [ "cmp-left-lit-lt-true", false, Lt, 7L, 9L, 111L
+          "cmp-left-lit-ge-false", false, Ge, 7L, 9L, 222L
+          "ucmp-left-lit-gt-true", true, Gt, -1L, 1L, 111L ]
+    for (name, unsignedCmp, cmp, left, right, expected) in leftLitCases do
+        let run = runLow name true (cmpBranchLeftLit unsignedCmp cmp left right)
+        requireEq name expected run.Result
+    printfn
+        "  [local-ra] %-34s ok cases=%d"
+        "direct-cmp-branch-outcomes"
+        (cases.Length + leftLitCases.Length)
+
+let private testDirectCompareBranchShrinks () =
+    let name = "direct-cmp-branch-shrinks"
+    let direct = cmpBranch false Eq 42L 42L
+    let materialized =
+        LetPrim(0, LowOp(ICmp(W64, Eq)), [Lit 42L; Lit 42L],
+            Case(Vreg 0,
+                LetPrim(1, LowOp(IAdd W64), [Vreg 0; Lit 110L], Return(Vreg 1)),
+                Return(Lit 222L)))
+    let directRun =
+        withEnv "JS_CODEGEN_DIRECT_COMPARE_BRANCH" "1" (fun () ->
+            runLow (name + "-direct") true direct)
+    let disabledRun =
+        withEnv "JS_CODEGEN_DIRECT_COMPARE_BRANCH" "0" (fun () ->
+            runLow (name + "-disabled") true direct)
+    let materializedRun = runLow (name + "-materialized") true materialized
+    requireEq (name + "-direct") 111L directRun.Result
+    requireEq (name + "-disabled") 111L disabledRun.Result
+    requireEq (name + "-materialized") 111L materializedRun.Result
+    require (directRun.CodeBytes < disabledRun.CodeBytes)
+        (sprintf "%s: expected direct branch gate to affect code size, direct=%d disabled=%d" name directRun.CodeBytes disabledRun.CodeBytes)
+    require (directRun.CodeBytes < materializedRun.CodeBytes)
+        (sprintf "%s: expected direct branch to shrink code, direct=%d materialized=%d" name directRun.CodeBytes materializedRun.CodeBytes)
+    printfn
+        "  [local-ra] %-34s ok direct=%d disabled=%d materialized=%d saved=%d"
+        name
+        directRun.CodeBytes
+        disabledRun.CodeBytes
+        materializedRun.CodeBytes
+        (disabledRun.CodeBytes - directRun.CodeBytes)
+
+let private testDirectPrimBranchShrinks () =
+    let name = "direct-prim-branch-shrinks"
+    let direct =
+        LetPrim(0, LowOp(IAdd W64), [Lit 1L; Lit 2L],
+            Case(Vreg 0, Return(Lit 111L), Return(Lit 222L)))
+    let falseCase =
+        LetPrim(0, LowOp(ISub W64), [Lit 2L; Lit 2L],
+            Case(Vreg 0, Return(Lit 111L), Return(Lit 222L)))
+    let directRun =
+        withEnv "JS_CODEGEN_DIRECT_PRIM_BRANCH" "1" (fun () ->
+            runLow (name + "-direct") true direct)
+    let disabledRun =
+        withEnv "JS_CODEGEN_DIRECT_PRIM_BRANCH" "0" (fun () ->
+            runLow (name + "-disabled") true direct)
+    let falseRun =
+        withEnv "JS_CODEGEN_DIRECT_PRIM_BRANCH" "1" (fun () ->
+            runLow (name + "-false") true falseCase)
+    requireEq (name + "-direct") 111L directRun.Result
+    requireEq (name + "-disabled") 111L disabledRun.Result
+    requireEq (name + "-false") 222L falseRun.Result
+    require (directRun.CodeBytes < disabledRun.CodeBytes)
+        (sprintf "%s: expected direct primitive branch gate to affect code size, direct=%d disabled=%d" name directRun.CodeBytes disabledRun.CodeBytes)
+    printfn
+        "  [local-ra] %-34s ok direct=%d disabled=%d saved=%d"
+        name
+        directRun.CodeBytes
+        disabledRun.CodeBytes
+        (disabledRun.CodeBytes - directRun.CodeBytes)
+
+let private shiftImmediateProgram () =
+    { Functions = []
+      Main =
+        LetPrim(0, LowOp(IShl W64), [Lit 7L; Lit 3L],
+            LetPrim(1, LowOp(IShr W64), [Vreg 0; Lit 1L],
+                LetPrim(2, LowOp(IShrU W64), [Vreg 1; Lit 1L],
+                    Return(Vreg 2)))) }
+
+let private aluImmediateProgram () =
+    { Functions = []
+      Main =
+        LetPrim(0, LowOp(IAdd W64), [Lit 10L; Lit 5L],
+            LetPrim(1, LowOp(ISub W64), [Vreg 0; Lit 2L],
+                LetPrim(2, LowOp(IOr W64), [Vreg 1; Lit 1L],
+                    LetPrim(3, LowOp(IAnd W64), [Vreg 2; Lit 15L],
+                        Return(Vreg 3))))) }
+
+let private testLiteralShiftsUseImmediateEncoding () =
+    let name = "literal-shifts-use-imm"
+    let prog = shiftImmediateProgram ()
+    let run = runLowProgram name prog
+    let code = compileLowProgramBytes prog
+    requireEq name 14L run.Result
+    require
+        (containsBytes [| 0x48uy; 0xC1uy; 0xE0uy; 0x03uy |] code)
+        (sprintf "%s: expected SHL r64, imm8 encoding" name)
+    require
+        (containsBytes [| 0x48uy; 0xC1uy; 0xF8uy; 0x01uy |] code)
+        (sprintf "%s: expected SAR r64, imm8 encoding" name)
+    require
+        (containsBytes [| 0x48uy; 0xC1uy; 0xE8uy; 0x01uy |] code)
+        (sprintf "%s: expected SHR r64, imm8 encoding" name)
+    printfn
+        "  [local-ra] %-34s ok result=%d code=%d"
+        name
+        run.Result
+        run.CodeBytes
+
+let private testLiteralAluUsesImmediateEncoding () =
+    let name = "literal-alu-use-imm"
+    let prog = aluImmediateProgram ()
+    let run = runLowProgram name prog
+    let code = compileLowProgramBytes prog
+    requireEq name 13L run.Result
+    require
+        (containsBytes [| 0x48uy; 0x83uy; 0xC0uy; 0x05uy |] code)
+        (sprintf "%s: expected ADD r64, imm8 encoding" name)
+    require
+        (containsBytes [| 0x48uy; 0x83uy; 0xE8uy; 0x02uy |] code)
+        (sprintf "%s: expected SUB r64, imm8 encoding" name)
+    require
+        (containsBytes [| 0x48uy; 0x83uy; 0xC8uy; 0x01uy |] code)
+        (sprintf "%s: expected OR r64, imm8 encoding" name)
+    require
+        (containsBytes [| 0x48uy; 0x83uy; 0xE0uy; 0x0Fuy |] code)
+        (sprintf "%s: expected AND r64, imm8 encoding" name)
+    printfn
+        "  [local-ra] %-34s ok result=%d code=%d"
+        name
+        run.Result
+        run.CodeBytes
+
+let private testUnreferencedMultiLabelEntryInlines () =
+    let name = "unreferenced-multilabel-entry-inlines"
+    let main =
+        LetAtom(10, Lit 40L,
+            LetAtom(11, Lit 2L,
+                MultiLabel [
+                    ("__body_entry", [],
+                        LetAtom(0, Vreg 10,
+                            LetAtom(1, Vreg 11,
+                                Goto "join_entry")))
+                    ("join_entry", [0; 1],
+                        LetPrim(2, LowOp(IAdd W64), [Vreg 0; Vreg 1],
+                            Return(Vreg 2)))
+                ]))
+    let inlined =
+        withEnv "JS_CODEGEN_INLINE_MULTILABEL_ENTRY" "1" (fun () ->
+            runLow (name + "-on") true main)
+    let disabled =
+        withEnv "JS_CODEGEN_INLINE_MULTILABEL_ENTRY" "0" (fun () ->
+            runLow (name + "-off") true main)
+    requireEq (name + "-on") 42L inlined.Result
+    requireEq (name + "-off") 42L disabled.Result
+    let onLabels =
+        withEnv "JS_CODEGEN_INLINE_MULTILABEL_ENTRY" "1" (fun () ->
+            compileLabels main)
+    let offLabels =
+        withEnv "JS_CODEGEN_INLINE_MULTILABEL_ENTRY" "0" (fun () ->
+            compileLabels main)
+    require (not (labelSuffixExists "__body_entry" onLabels))
+        (sprintf "%s: expected gate-on codegen to omit unreferenced __body_entry label" name)
+    require (labelSuffixExists "__body_entry" offLabels)
+        (sprintf "%s: expected gate-off codegen to keep __body_entry label" name)
+    printfn
+        "  [local-ra] %-34s ok on=%d off=%d labels=%d/%d"
+        name
+        inlined.CodeBytes
+        disabled.CodeBytes
+        onLabels.Count
+        offLabels.Count
+
+let private directHelperProgram () =
+    { Functions =
+        [{ Name = "addOne"
+           Params = 1
+           ThisParam = false
+           EnvParam = false
+           DirectCallAbi = true
+           Body = LetPrim(1, LowOp(IAdd W64), [Vreg 0; Lit 1L], Return(Vreg 1)) }]
+      Main = Call(0, "addOne", [Lit 41L], Return(Vreg 0)) }
+
+let private weightedSixParamBody () =
+    let terms =
+        [ 0, 1L
+          1, 10L
+          2, 100L
+          3, 1000L
+          4, 10000L
+          5, 100000L ]
+    let rec build next temp terms =
+        match terms with
+        | [] -> Return temp
+        | (param, scale) :: rest ->
+            LetPrim(next, LowOp(IMul W64), [Vreg param; Lit scale],
+                LetPrim(next + 1, LowOp(IAdd W64), [temp; Vreg next],
+                    build (next + 2) (Vreg(next + 1)) rest))
+    build 6 (Lit 0L) terms
+
+let private directSixArgProgram () =
+    let main =
+        [ 0, 1L
+          1, 2L
+          2, 3L
+          3, 4L
+          4, 5L
+          5, 6L ]
+        |> List.foldBack
+            (fun (vr, value) body -> LetAtom(vr, Lit value, body))
+            <| Call(20, "mixSix", [Vreg 3; Vreg 1; Vreg 2; Vreg 4; Vreg 5; Vreg 0],
+                Return(Vreg 20))
+    { Functions =
+        [{ Name = "mixSix"
+           Params = 6
+           ThisParam = false
+           EnvParam = false
+           DirectCallAbi = true
+           Body = weightedSixParamBody () }]
+      Main = main }
+
+let private testExnChainSlotPrunedForNoCatchHelpers () =
+    let name = "exn-chain-slot-pruned"
+    let enabled =
+        withEnv "JS_CODEGEN_PRUNE_EXN_CHAIN_SLOT" "1" (fun () ->
+            runLowProgram (name + "-on") (directHelperProgram ()))
+    let disabled =
+        withEnv "JS_CODEGEN_PRUNE_EXN_CHAIN_SLOT" "0" (fun () ->
+            runLowProgram (name + "-off") (directHelperProgram ()))
+    requireEq (name + "-on") 42L enabled.Result
+    requireEq (name + "-off") 42L disabled.Result
+    require (enabled.CodeBytes < disabled.CodeBytes)
+        (sprintf "%s: expected exn-chain slot pruning to shrink code, on=%d off=%d" name enabled.CodeBytes disabled.CodeBytes)
+    printfn
+        "  [local-ra] %-34s ok on=%d off=%d saved=%d"
+        name
+        enabled.CodeBytes
+        disabled.CodeBytes
+        (disabled.CodeBytes - enabled.CodeBytes)
+
+let private testDirectCallRegisterArgsOptIn () =
+    let name = "direct-call-register-args"
+    let stackAbi =
+        withEnv "JS_CODEGEN_DIRECT_CALL_REG_ARGS" "0" (fun () ->
+            runLowProgram (name + "-stack") (directHelperProgram ()))
+    let regAbi =
+        withEnv "JS_CODEGEN_DIRECT_CALL_REG_ARGS" "1" (fun () ->
+            runLowProgram (name + "-regs") (directHelperProgram ()))
+    requireEq (name + "-stack") 42L stackAbi.Result
+    requireEq (name + "-regs") 42L regAbi.Result
+    require (regAbi.CodeBytes < stackAbi.CodeBytes)
+        (sprintf "%s: expected register args to shrink code, regs=%d stack=%d" name regAbi.CodeBytes stackAbi.CodeBytes)
+    printfn
+        "  [local-ra] %-34s ok regs=%d stack=%d saved=%d"
+        name
+        regAbi.CodeBytes
+        stackAbi.CodeBytes
+        (stackAbi.CodeBytes - regAbi.CodeBytes)
+
+let private testDirectCallRegisterArgsMultiArgMove () =
+    let name = "direct-call-register-args-multi"
+    let expected = 165324L
+    let stackAbi =
+        withEnv "JS_CODEGEN_DIRECT_CALL_REG_ARGS" "0" (fun () ->
+            runLowProgram (name + "-stack") (directSixArgProgram ()))
+    let regAbi =
+        withEnv "JS_CODEGEN_DIRECT_CALL_REG_ARGS" "1" (fun () ->
+            runLowProgram (name + "-regs") (directSixArgProgram ()))
+    requireEq (name + "-stack") expected stackAbi.Result
+    requireEq (name + "-regs") expected regAbi.Result
+    printfn
+        "  [local-ra] %-34s ok regs=%d stack=%d delta=%d"
+        name
+        regAbi.CodeBytes
+        stackAbi.CodeBytes
+        (stackAbi.CodeBytes - regAbi.CodeBytes)
+
+let private callerSaveProgram () =
+    { Functions =
+        [{ Name = "addOne"
+           Params = 1
+           ThisParam = false
+           EnvParam = false
+           DirectCallAbi = true
+           Body = LetPrim(1, LowOp(IAdd W64), [Vreg 0; Lit 1L], Return(Vreg 1)) }]
+      Main =
+        LetPrim(10, LowOp(IAdd W64), [Lit 100L; Lit 1L],
+            LetPrim(11, LowOp(IAdd W64), [Lit 200L; Lit 2L],
+                LetPrim(12, LowOp(IAdd W64), [Lit 300L; Lit 3L],
+                    Call(0, "addOne", [Lit 41L],
+                        LetPrim(13, LowOp(IAdd W64), [Vreg 0; Vreg 10],
+                            Return(Vreg 13)))))) }
+
+let private testLiveCallerSavesDefaultOn () =
+    let name = "live-caller-saves-default-on"
+    let defaultRun =
+        withEnv "JS_CODEGEN_LIVE_CALLER_SAVES" null (fun () ->
+            runLowProgram (name + "-default") (callerSaveProgram ()))
+    let disabled =
+        withEnv "JS_CODEGEN_LIVE_CALLER_SAVES" "0" (fun () ->
+            runLowProgram (name + "-off") (callerSaveProgram ()))
+    requireEq (name + "-default") 143L defaultRun.Result
+    requireEq (name + "-off") 143L disabled.Result
+    require (defaultRun.CodeBytes < disabled.CodeBytes)
+        (sprintf "%s: expected live caller-save pruning to shrink code, default=%d off=%d" name defaultRun.CodeBytes disabled.CodeBytes)
+    printfn
+        "  [local-ra] %-34s ok default=%d off=%d saved=%d"
+        name
+        defaultRun.CodeBytes
+        disabled.CodeBytes
+        (disabled.CodeBytes - defaultRun.CodeBytes)
+
+let private catchProgram () =
+    { Functions = []
+      Main =
+        PushCatch(
+            "handler",
+            MultiLabel [
+                ("entry", [], ThrowWithUnwind(Lit 0L, Lit 42L))
+                ("handler", [], LetPrim(0, LowBuiltin "load_exn_value", [], Return(Vreg 0)))
+            ]) }
+
+let private testExnChainSlotKeptForCatchCode () =
+    let name = "exn-chain-slot-kept-for-catch"
+    let enabled =
+        withEnv "JS_CODEGEN_PRUNE_EXN_CHAIN_SLOT" "1" (fun () ->
+            compileLowProgramCodeBytes (catchProgram ()))
+    let disabled =
+        withEnv "JS_CODEGEN_PRUNE_EXN_CHAIN_SLOT" "0" (fun () ->
+            compileLowProgramCodeBytes (catchProgram ()))
+    requireEq name disabled enabled
+    printfn
+        "  [local-ra] %-34s ok code=%d"
+        name
+        enabled
+
+let private asciiPredicateBranchProgram ch =
+    { Functions = []
+      Main =
+        LetPrim(
+            0,
+            LowBuiltin "fsharp_char_is_digit_ascii",
+            [Lit(int64 (int ch))],
+            Case(Vreg 0, Return(Lit 11L), Return(Lit 22L))) }
+
+let private testAsciiPredicateBranchShrinks () =
+    let name = "ascii-predicate-branch"
+    let enabledTrue =
+        withEnv "JS_CODEGEN_ASCII_PRED_BRANCH" "1" (fun () ->
+            runLowProgram (name + "-on-true") (asciiPredicateBranchProgram '7'))
+    let enabledFalse =
+        withEnv "JS_CODEGEN_ASCII_PRED_BRANCH" "1" (fun () ->
+            runLowProgram (name + "-on-false") (asciiPredicateBranchProgram 'x'))
+    let disabled =
+        withEnv "JS_CODEGEN_ASCII_PRED_BRANCH" "0" (fun () ->
+            runLowProgram (name + "-off") (asciiPredicateBranchProgram '7'))
+    requireEq (name + "-true") 11L enabledTrue.Result
+    requireEq (name + "-false") 22L enabledFalse.Result
+    requireEq (name + "-off") 11L disabled.Result
+    require (enabledTrue.CodeBytes < disabled.CodeBytes)
+        (sprintf "%s: expected direct ASCII predicate branch to shrink code, on=%d off=%d" name enabledTrue.CodeBytes disabled.CodeBytes)
+    printfn
+        "  [local-ra] %-34s ok on=%d off=%d saved=%d"
+        name
+        enabledTrue.CodeBytes
+        disabled.CodeBytes
+        (disabled.CodeBytes - enabledTrue.CodeBytes)
+
+let private scalarBoolBranchProgram () =
+    { Functions = []
+      Main =
+        LetAtom(
+            0,
+            Lit 1L,
+            MultiLabel [
+                ("loop",
+                 [0],
+                 Case(
+                     Vreg 0,
+                     LetAtom(0, Lit 0L, Goto "loop"),
+                     Return(Lit 77L)))
+            ]) }
+
+let private taggedJsFalseBranchProgram () =
+    { Functions = []
+      Main =
+        LetAtom(
+            0,
+            Lit 4L,
+            Case(Vreg 0, Return(Lit 111L), Return(Lit 222L))) }
+
+let private testTaggedJsFalseKeepsGenericTruthiness () =
+    let name = "tagged-js-false-truthiness"
+    let enabled =
+        withEnv "JS_CODEGEN_SCALAR_BOOL_BRANCH" "1" (fun () ->
+            runLowProgram name (taggedJsFalseBranchProgram ()))
+    requireEq name 222L enabled.Result
+    printfn
+        "  [local-ra] %-34s ok code=%d"
+        name
+        enabled.CodeBytes
+
+let private testScalarBoolBranchShrinks () =
+    let name = "scalar-bool-branch"
+    let enabled =
+        withEnv "JS_CODEGEN_SCALAR_BOOL_BRANCH" "1" (fun () ->
+            runLowProgram (name + "-on") (scalarBoolBranchProgram ()))
+    let disabled =
+        withEnv "JS_CODEGEN_SCALAR_BOOL_BRANCH" "0" (fun () ->
+            runLowProgram (name + "-off") (scalarBoolBranchProgram ()))
+    requireEq (name + "-on") 77L enabled.Result
+    requireEq (name + "-off") 77L disabled.Result
+    require (enabled.CodeBytes < disabled.CodeBytes)
+        (sprintf "%s: expected scalar bool branch to shrink code, on=%d off=%d" name enabled.CodeBytes disabled.CodeBytes)
+    printfn
+        "  [local-ra] %-34s ok on=%d off=%d saved=%d"
+        name
+        enabled.CodeBytes
+        disabled.CodeBytes
+        (disabled.CodeBytes - enabled.CodeBytes)
+
+let private stringPredicateBranchProgram () =
+    Js.Program.ensureJitInitialized() |> ignore
+    let valueBits = int64 (Js.Runtime.Heap.get().AllocPermanentStringValue("rgb(12)").Bits)
+    let literal = "rgb("
+    let literalArgs =
+        Lit valueBits
+        :: Lit (int64 literal.Length)
+        :: (literal |> Seq.map (fun ch -> Lit (int64 (int ch))) |> Seq.toList)
+    { Functions = []
+      Main =
+        LetPrim(
+            0,
+            LowBuiltin "fsharp_string_starts_with_lit",
+            literalArgs,
+            Case(Vreg 0, Return(Lit 111L), Return(Lit 222L))) }
+
+let private testStringPredicateRaxBoolBranchShrinks () =
+    let name = "string-predicate-rax-bool"
+    let enabled =
+        withEnv "JS_CODEGEN_DIRECT_PRIM_BRANCH" "1" (fun () ->
+            runLowProgram (name + "-on") (stringPredicateBranchProgram ()))
+    let disabled =
+        withEnv "JS_CODEGEN_DIRECT_PRIM_BRANCH" "0" (fun () ->
+            runLowProgram (name + "-off") (stringPredicateBranchProgram ()))
+    requireEq (name + "-on") 111L enabled.Result
+    requireEq (name + "-off") 111L disabled.Result
+    require (enabled.CodeBytes <= 245)
+        (sprintf "%s: expected direct string-literal predicate branch, got code=%d" name enabled.CodeBytes)
+    require (enabled.CodeBytes < disabled.CodeBytes)
+        (sprintf "%s: expected string predicate raw-bool RAX branch to shrink code, on=%d off=%d" name enabled.CodeBytes disabled.CodeBytes)
+    printfn
+        "  [local-ra] %-34s ok on=%d off=%d saved=%d"
+        name
+        enabled.CodeBytes
+        disabled.CodeBytes
+        (disabled.CodeBytes - enabled.CodeBytes)
+
+let runAll () =
+    printfn ""
+    printfn "=============================================="
+    printfn "      LOWIR LOCAL RA TEST SUITE"
+    printfn "=============================================="
+    try
+        testDependentChainShrinks ()
+        testSiblingBranchKeepsOuterValue ()
+        testDirectCompareBranchOutcomes ()
+        testDirectCompareBranchShrinks ()
+        testDirectPrimBranchShrinks ()
+        testLiteralShiftsUseImmediateEncoding ()
+        testLiteralAluUsesImmediateEncoding ()
+        testUnreferencedMultiLabelEntryInlines ()
+        testExnChainSlotPrunedForNoCatchHelpers ()
+        testDirectCallRegisterArgsOptIn ()
+        testDirectCallRegisterArgsMultiArgMove ()
+        testLiveCallerSavesDefaultOn ()
+        testExnChainSlotKeptForCatchCode ()
+        testAsciiPredicateBranchShrinks ()
+        testTaggedJsFalseKeepsGenericTruthiness ()
+        testScalarBoolBranchShrinks ()
+        testStringPredicateRaxBoolBranchShrinks ()
+        printfn "  LOWIR LOCAL RA: ALL TESTS PASSED!"
+        0
+    with ex ->
+        printfn "  LOWIR LOCAL RA TEST FAILED: %s" ex.Message
+        printfn "  %s" (ex.StackTrace.Split('\n').[0])
+        1

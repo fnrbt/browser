@@ -1,0 +1,1143 @@
+# CPS Optimization Tracker
+
+Date: 2026-06-15
+
+This is the live optimization dashboard. Landed, default-on passes with tests are
+baseline; keep their details in code, tests, and git history. Stage placement,
+representation invariants, and pinned ABI rules live in
+`CPS-OPTIMIZATION-STAGES.md`. Functional CPS/join-point research and
+representation findings live in `FUNCTIONAL-CPS-OPTIMIZATION-TRACKER.md`.
+
+## Current Yardstick
+
+Parser rows use 500 sequential iterations, real parser entries, stable checksums,
+and default optimizer gates. Target: CPS at least 70% of .NET throughput.
+
+| Entry | CPS code | labels | CPS speed | .NET speed | CPS/.NET | 70% target | checksum |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| CSS `parseCssShapeBench` | 312,226 | 1,954 | 370.51/s | 203.59/s | 182.0% | 142.51/s | 934,000 |
+| HTML `parseHtmlShapeBench` | 52,478 | 332 | 1,110.09/s | 1,295.16/s | 85.7% | 906.61/s | 5,209,500 |
+| HTML `tokenizeHtmlBench` | 29,623 | 197 | 2,102.21/s | 2,931.62/s | 71.7% | 2,052.13/s | 1,806,000 |
+
+Status: all current parser rows clear the 70% .NET yardstick with stable
+checksums. The recent HTML/script regression was a backend fixed-register
+primitive bug, not a parser optimization issue: inline `MemCopy` clobbered
+allocatable `RDI`/`RSI` before all operands were staged, so dynamic
+`"</" + "script"` could become `"</"` after codegen. After staging `MemCopy`
+operands through non-allocatable scratches, default local RA register reuse is
+on again and full parser checksums hold. Focused diagnostics now read:
+`htmlScriptCloseIndexBench=30278`, `htmlStructuralCloseShapeBench html 2000=222000`,
+and `tokenizeHtmlBench html 2000=7224000`. Code shape is still not "done": CSS
+is still large enough to justify continued linear CPS, LowIR, label, stack-map,
+and disassembly inspection before chasing small runtime deltas. The latest
+default row includes
+conservative direct-call return-root inference, live caller-save pruning,
+literal-shift and literal-ALU immediate instruction selection, LowIR private SMI
+field-update folding, LowIR compare-result branch substitution, scalar raw-bool
+branch lowering, per-function exception-chain slot pruning, LowIR literal atom
+forwarding, raw private union-tag codegen, direct-call register arguments,
+compact GC stack-map/root-frame metadata materialization, exact call root frames,
+F# aggregate allocation as a non-JS LowIR node, JS Array ABI `len/get/push`
+fast paths, fresh heap-ref `HeapStore` guard elision, a shared allocation GC
+trampoline helper, literal call-value loads that avoid address-slot patches,
+direct signed-immediate GC root-frame stack stores,
+HighLang/CPS/LowIR truthiness boundary guards,
+direct F# string-literal predicate branches,
+raw string-predicate RAX branch lowering, compact string-predicate `setcc`
+materialization, fresh F# packed-aggregate field forwarding, compact F# packed
+aggregate header/root-mask stores, compact push-built exact GC bitmap frames,
+direct root-frame previous-pointer loads, push-based stack alignment padding,
+allocation slow-path live caller-save pruning, shared GC helper RBX
+preservation, and local RA stack-slot/register reuse. The tested linear
+loop-invariant string-length hoist stays opt-in because parser A/B did not show
+code-size or throughput value. The latest checkpoint also includes typed FCS
+`CharValue` lowering and tupled `Convert.ToByte(string, radix)` method-argument
+expansion; that is correctness/coverage for F# char and conversion semantics,
+not permission to treat arbitrary ints or JS values as chars or booleans.
+
+## Non-Negotiables
+
+- F# arrays, lists, tuples, records, DUs, options, and maps are normal F# data.
+  Do not lower them to JS arrays or DOM hidden-slot objects.
+- `ResizeArray<T>`/builder lowering is still representation debt: current FCS
+  lowering uses a private JS-array-backed vector path. Do not confuse that with
+  F# `T[]` or list representation, and do not expose JS array semantics through
+  normal F# data.
+- DOM/shared JS-F# objects, shared globals/prototypes, exported callbacks, and
+  registered runtime builtins are pinned ABI contracts.
+- Parser benchmarks and tiered-up JS CPS are open-world. Whole-program rewrites
+  stay off until an explicit `ProgramOptimizationContract` marks private data
+  and pinned boundaries.
+- Serious local optimization belongs in linear CPS, LowIR, and codegen unless
+  FCS has exact typed/source evidence.
+
+## Keep Tracking
+
+| Topic | Stage | Next useful signal |
+|---|---|---|
+| Hot parser code shape | Linear CPS, LowIR, codegen | Biggest CSS/HTML functions no longer show obvious branch/copy/spill bloat. |
+| Branch/control lowering | LowIR, codegen | Compare/branch chains use sane fallthrough and avoid materialized bools where possible. LowIR currently recovers 1,652 CSS and 239 HTML compare branches in default parser rows. |
+| Functional CPS/join-point shape | Linear CPS | Predicate branches and one-shot joins are normalized before LowIR instead of recovered from nested expression shape. Current linear predicate-sinking, continuation-parameter-pruning, and loop-invariant-string-length experiments stay opt-in after mixed/no-op A/B results. |
+| Private F# aggregate/state scalar replacement | Linear CPS | Parser/layout records and DUs lose redundant alloc/store/load traffic with ownership/effect proof. |
+| Private collection producer/consumer fusion | Linear CPS, runtime helpers | Short-lived builders, `ResizeArray`, `Seq.toArray`, and arrays lose unobserved copies without changing F# semantics. |
+| Collection element shapes | FCS lowering | `ArrayValue`/`ListValue` carry element shape so indexed access no longer has to pretend every non-string element is an int. |
+| Exact GC root publication | LowIR, codegen | May-GC paths use compact stack maps and publish only live GC values. |
+| FCS coverage blockers | FCS lowering | Parser/layout source compiles without benchmark-specific rewrites. |
+
+### Local RA Register Reuse and `MemCopy` Clobber
+
+Status: default-on again after fixing inline `MemCopy` operand staging. Opt out
+with `JS_CODEGEN_LOCAL_RA_REG_REUSE=0` for diagnostics.
+
+The CSS checksum regression was not a parser optimization. The first media query
+in the managed CSS fixture has length `33`; before the fix, local RA register
+reuse made the CPS path see length `6` (`"screen"` only), which dropped CSS
+shape from `934,000` to `920,500` over 500 parses. Bisection on
+`parseCssFirstMediaQueryLengthBench` found:
+
+| Variant | media query length |
+|---|---:|
+| previous default with unfixed `MemCopy` | 6 |
+| `JS_CODEGEN_LOCAL_RA=0` | 33 |
+| `JS_CODEGEN_LOCAL_RA_RELEASE=0` | 33 |
+| `JS_CODEGEN_LOCAL_RA_REG_REUSE=0` | 33 |
+| `JS_CODEGEN_LOCAL_RA_STACK_REUSE=0` | 6 |
+| `JS_CODEGEN_LOCAL_RA_COPY_COALESCE=0` | 6 |
+| `JS_LOWIR_OPTIMIZE=0` | 6 |
+| `JS_FCS_INLINE_PARSER_TOKEN_HELPERS=0` | 6 |
+
+That bisection implicated register reuse because it kept later `MemCopy`
+operands in `RDI`/`RSI`. The actual bug was the inline `MemCopy` lowering:
+`rep movsb` requires `RDI`, `RSI`, and `RCX`, and codegen loaded the destination
+into `RDI` before reading the source and length operands. Those fixed machine
+registers are allocatable homes, so the primitive clobbered live operand values.
+The fix stages all operands into non-allocatable scratches first, then moves to
+`RDI`/`RSI`/`RCX` immediately before `rep movsb`. Full CPS tests pass with
+local RA register reuse default-on, and parser checksum rows are correct again:
+CSS `934,000`, HTML parse `5,209,500`, HTML tokenize `1,806,000`.
+
+## Recent A/B Notes
+
+### `MemCopy` Operand Staging
+
+Status: default-on correctness fix and local-RA unlock.
+
+This is not a semantic parser optimization. It fixes the lowering contract for
+an inline LowIR primitive that uses fixed x64 registers. The old row with
+register reuse disabled was correct but left throughput on the table:
+
+| Entry | Before fix | After fix |
+|---|---:|---:|
+| CSS `parseCssShapeBench` | 420,707 / 1,521 / 262.70/s | 405,768 / 2,176 / 354.28/s |
+| HTML `parseHtmlShapeBench` | 69,954 / 303 / 848.79/s | 68,143 / 358 / 1,384.25/s |
+| HTML `tokenizeHtmlBench` | 37,397 / 195 / 1,959.86/s | 37,603 / 223 / 2,301.67/s |
+
+The speedup is mostly from safely re-enabling local RA register reuse. The
+important compiler rule is broader: every inline primitive that needs fixed
+machine registers is a mini calling convention. It must either stage operands
+away from allocatable homes before clobbering those registers, or make clobbers
+explicit to RA/codegen.
+
+### Fresh Heap-Ref Store Guard Elision
+
+Status: default-on code-shape keeper.
+
+Manual allocation lowerings for boxes and closures still use
+`LetAllocPtr -> heap_ref_from_abs_ptr -> HeapStore` sequences. Generic
+`HeapStore` used to guard every destination by testing `ptr & 7` before the
+store. That is correct for arbitrary heap-store pointers, but redundant for a
+heap ref freshly derived from the current absolute allocation pointer. Codegen
+now tracks those fresh heap refs as a local fact and emits direct
+`[heapBase + ref + offset]` stores for them. Root classification stays
+unchanged: the converted heap ref is still a GC root when live across a
+safepoint, and `LetHeapLoad` remains guarded.
+
+Coverage: full CPS tests passed with `JS_SNAPSHOT_AUTO=0`, including the
+existing low-limit `heap_ref_from_abs_ptr` rooting case and a new code-shape
+assertion that the old destination-tag guard is absent for fresh stores.
+
+| Entry | Before | After |
+|---|---:|---:|
+| CSS `parseCssShapeBench` | 405,768 / 2,176 / 351.48/s | 403,138 / 2,176 / 362.81/s |
+| HTML `parseHtmlShapeBench` | 68,143 / 358 / 1,326.53/s | 66,897 / 358 / 1,329.64/s |
+| HTML `tokenizeHtmlBench` | 37,603 / 223 / 2,221.00/s | 37,079 / 223 / 2,212.07/s |
+
+Checksums stayed stable: CSS `934,000`, HTML parse `5,209,500`, HTML tokenize
+`1,806,000`. Interpretation: keep for code shape. It removes obviously dead
+checks from fresh object initialization and applies to both F# and JS CPS paths
+that lower through the same LowIR allocation/store nodes.
+
+### Shared Allocation GC Trampoline Helper
+
+Status: default-on code-shape keeper, not a measured throughput win.
+
+The fused allocation nodes and explicit `LetAllocPtr` checks still need exact
+per-site root-home stores and bitmap-frame metadata. However, every taken
+allocation slow path also carried the same invariant sequence for calling the
+managed GC trampoline: save the frame stack pointer, load the entry frame, pass
+the bitmap-frame stack pointer, align `RSP`, call the trampoline, and restore
+`RSP`. The labeled CFG codegen path now emits that invariant call sequence once
+as `__cps_gc_trampoline_call`; allocation sites still publish their own exact
+stack map and then `call` the helper. Because the helper call itself pushes a
+return address above the bitmap frame, it passes `RSP + 8` to the trampoline.
+
+Coverage: `dotnet build test-cps/Test.fsproj --no-restore` passes, full
+`JS_SNAPSHOT_AUTO=0 dotnet run --no-build --project test-cps/Test.fsproj`
+passes, low-GC-limit live/dead/multiword bitmap cases pass, and a new shape
+test compiles three allocation sites and asserts one shared GC trampoline
+`CallRaxSlot`.
+
+| Entry | Before | After |
+|---|---:|---:|
+| CSS `parseCssShapeBench` | 403,138 / 2,176 / 362.81/s | 393,592 / 2,177 / 350.27/s |
+| HTML `parseHtmlShapeBench` | 66,897 / 358 / 1,329.64/s | 65,262 / 359 / 1,313.01/s |
+| HTML `tokenizeHtmlBench` | 37,079 / 223 / 2,212.07/s | 36,389 / 224 / 2,173.47/s |
+
+The CSS after row uses a second locked-snapshot sample; the first sample was
+`344.20/s` with identical `393,592` bytes and checksum. Checksums stayed
+stable: CSS `934,000`, HTML parse `5,209,500`, HTML tokenize `1,806,000`.
+Interpretation: keep for code shape while continuing to treat speed as flat to
+slightly down/noisy. It removes about 9.5 KB from CSS by factoring duplicated
+cold slow-path call code and should apply equally to F# and JS CPS allocation
+paths.
+
+### Literal Call Values Avoid Address Slots
+
+Status: default-on code-shape keeper.
+
+Generated-code inspection of `parseColorValue` showed small ordinary arguments
+to registered builtins such as substring offsets/lengths being loaded through
+`MovAddrSlot`. That path is correct for literal indirect call targets because
+the loader can patch nearby executable addresses, but it is wrong-shaped for
+ordinary values: `9` should be `mov ecx, 9`, not a 10-byte `movabs` patch slot.
+Codegen now keeps true indirect call targets on `loadCallTargetTo`, while
+registered builtin arguments and JS `this`/argument values use ordinary
+`loadAtomTo` through `loadCallValueTo`.
+
+Coverage: `dotnet build test-cps/Test.fsproj --no-restore` passes, full
+`JS_SNAPSHOT_AUTO=0 dotnet run --no-build --project test-cps/Test.fsproj`
+passes, and parser checksums stay stable.
+
+| Entry | Before | After |
+|---|---:|---:|
+| CSS `parseCssShapeBench` | 393,592 / 2,177 / 350.27/s | 391,797 / 2,177 / 365.85/s |
+| HTML `parseHtmlShapeBench` | 65,262 / 359 / 1,313.01/s | 65,147 / 359 / 1,235.12/s |
+| HTML `tokenizeHtmlBench` | 36,389 / 224 / 2,173.47/s | 36,299 / 224 / 2,370.13/s |
+
+Checksums stayed stable: CSS `934,000`, HTML parse `5,209,500`, HTML tokenize
+`1,806,000`. Interpretation: keep for code shape. Throughput is mixed/noisy,
+but the generated code is plainly more normal and the distinction applies to
+both F# and JS CPS paths without changing any F# data representation.
+
+### Direct GC Root-Frame Immediate Stores
+
+Status: default-on code-shape keeper.
+
+Generated-code inspection after literal call-value cleanup still showed the
+bitmap root-frame header materializing constants through `RDX` and then storing
+them to the temporary frame. Codegen now emits
+`mov qword [rsp+disp], imm32` for frame metadata when x64 sign-extension
+preserves the exact 64-bit value. This handles the bitmap-frame sentinel
+`-1`, negative stack base offsets, small slot counts, and small bitmap words
+without changing the stack-map format. Unsigned bitmap words above
+`Int32.MaxValue` still fall back to the old register materialization path
+because the x64 memory-immediate form sign-extends.
+
+Coverage: `dotnet build test-cps/Test.fsproj --no-restore` passes, full
+`JS_SNAPSHOT_AUTO=0 dotnet run --no-build --project test-cps/Test.fsproj`
+passes, and the low-GC-limit bitmap tests still cover empty, live/dead,
+multiword, branch, direct-call, and shared-trampoline cases. The focused shared
+GC trampoline shape test drops from `780` to `750` bytes.
+
+| Entry | Before | After |
+|---|---:|---:|
+| CSS `parseCssShapeBench` | 391,797 / 2,177 / 365.85/s | 378,439 / 2,177 / 358.98/s |
+| HTML `parseHtmlShapeBench` | 65,147 / 359 / 1,235.12/s | 62,865 / 359 / 1,188.63/s |
+| HTML `tokenizeHtmlBench` | 36,299 / 224 / 2,370.13/s | 35,018 / 224 / 2,291.39/s |
+
+Checksums stayed stable: CSS `934,000`, HTML parse `5,209,500`, HTML tokenize
+`1,806,000`. Interpretation: keep for code shape. It removes another
+`13,358` bytes from CSS (`3.4%`) and about `3.5%` from the HTML parser entries.
+Throughput moved down in this sample but remains above the 70% .NET yardstick,
+so treat speed as noisy/neutral until we have a code-shape-normal baseline.
+
+### Raw String Predicate RAX Branches
+
+Status: default-on code-shape keeper.
+
+Generated CSS around `fsharp_string_starts_with_lit` still had the caller
+branching on the raw `0/1` result through generic JS truthiness:
+`or rax, 4; cmp rax, 4`. LowCodeGen now marks F# string predicate helpers as
+raw scalar-bool producers and, for fresh primitive results in `RAX`, selects a
+zero-test branch directly. This does not change the helper result convention or
+F# string representation; it only avoids the wrong branch shape after the
+predicate.
+
+Coverage: full `test-cps` passes. The focused
+`string-predicate-rax-bool` shape test compiles a
+`fsharp_string_starts_with_lit` branch and shrinks from `278` to `274` bytes
+with the direct primitive branch path enabled. Parser disassembly now shows
+`test rax, rax; je` after the string predicate materialization instead of
+generic truthiness.
+
+| Entry | Before | After |
+|---|---:|---:|
+| CSS `parseCssShapeBench` | 378,439 / 2,177 / 358.98/s | 378,079 / 2,177 / 370.50/s |
+| HTML `parseHtmlShapeBench` | 62,865 / 359 / 1,188.63/s | 62,850 / 359 / 1,215.07/s |
+| HTML `tokenizeHtmlBench` | 35,018 / 224 / 2,291.39/s | 35,013 / 224 / 2,379.13/s |
+
+Checksums stayed stable: CSS `934,000`, HTML parse `5,209,500`, HTML tokenize
+`1,806,000`. Interpretation: keep, but do not oversell it. Code shrinks only
+`360` bytes on CSS and barely moves HTML; throughput moved up in this sample
+but is within the parser noise band. The remaining obvious opportunity is a
+direct string-predicate branch generator that avoids materializing `RAX` at all.
+
+### Compact String Predicate `setcc` Materialization
+
+Status: default-on code-shape keeper.
+
+The F# literal string predicate helpers already zero `RAX` before testing their
+comparison result and writing `AL` with `sete`. The old helper bodies then
+emitted `movzx rax, al`, which is redundant because `xor rax, rax; sete al`
+already leaves `RAX` as a canonical raw `0/1`. Codegen now omits that
+zero-extension in the literal string predicate helpers. This is still only a
+helper ABI fact for raw `0/1` predicate results; it does not turn F# values into
+JS booleans and does not change generic JS truthiness handling.
+
+Coverage: full `test-cps` passes, including GC bitmap, string builtin, F#
+aggregate, array builtin, and local RA suites. The focused
+`string-predicate-rax-bool` shape test now shrinks from `274` to `270` bytes.
+
+| Entry | Before | After |
+|---|---:|---:|
+| CSS `parseCssShapeBench` | 378,079 / 2,177 / 370.50/s | 377,815 / 2,177 / 359.82/s |
+| HTML `parseHtmlShapeBench` | 62,850 / 359 / 1,215.07/s | 62,838 / 359 / 1,159.58/s |
+| HTML `tokenizeHtmlBench` | 35,013 / 224 / 2,379.13/s | 35,009 / 224 / 2,268.56/s |
+
+Checksums stayed stable: CSS `934,000`, HTML parse `5,209,500`, HTML tokenize
+`1,806,000`. Interpretation: keep for code shape, not as a speed claim. It
+removes a plainly redundant instruction from each matching helper body, while
+this single parser sample moved down inside the current throughput noise band.
+
+### F# Packed Aggregate Field/Header Cleanup
+
+Status: default-on code-shape keeper.
+
+Generated-code inspection of `parseConicGradient` showed small F# aggregates
+being allocated with overly large header/root-mask materialization and, in one
+CSS case, an immutable private field read from a known fresh F# packed
+aggregate. LowIR now forwards immutable field reads from `LetFSharpPackedAggregate`
+only inside the current effect segment, clearing the fact across calls/stores
+and control joins. Codegen also stores the F# aggregate header and root mask
+with direct 32-bit memory-immediate stores instead of `mov imm64; mov [mem],
+eax` pairs.
+
+This is F# aggregate-specific. It uses `LetFSharpPackedAggregate` and
+`fsharp_private_immutable_field_get*`; it does not infer anything from JS
+arrays, DOM/shared objects, mutable field reads, or JS truthiness. LowIR trace
+on the current CSS parser row reports `fsharpAggFields=1` and
+`deadFsharpAggs=0`; HTML reports no aggregate field-forwarding hits. The byte
+win is therefore mostly the backend header/root-mask instruction selection.
+
+| Entry | Before | After |
+|---|---:|---:|
+| CSS `parseCssShapeBench` | 377,815 / 2,177 / 359.82/s | 372,067 / 2,177 / 360.44/s |
+| HTML `parseHtmlShapeBench` | 62,838 / 359 / 1,159.58/s | 61,920 / 359 / 1,182.56/s |
+| HTML `tokenizeHtmlBench` | 35,009 / 224 / 2,268.56/s | 34,613 / 224 / 2,277.75/s |
+
+Checksums stayed stable: CSS `934,000`, HTML parse `5,209,500`, HTML tokenize
+`1,806,000`. Interpretation: definite keep for code shape. It removes `5,748`
+CSS bytes, `918` HTML parse bytes, and `396` HTML tokenizer bytes with labels
+unchanged. Throughput moved slightly up in this sample, but treat that as noise
+until repeated after larger code-shape changes.
+
+### Compact Push-Built GC Bitmap Frames
+
+Status: default-on backend code-shape keeper.
+
+Generated-code inspection kept showing the exact-root bitmap frame header as a
+large repeated `sub rsp; mov [rsp+off], ...` sequence around may-GC calls.
+Codegen now builds the same 64-bit frame layout with reverse-order `push`
+instructions: bitmap words, word count, slot count, base offset, `RBP`, the
+bitmap sentinel `-1`, and the previous frame pointer. The collector still sees
+the same fields at the same offsets, and existing `popGcBitmapRootFrame`
+cleanup/frame-size accounting stays unchanged.
+
+This is safepoint-frame instruction selection only. It does not change root
+liveness, root bitmap semantics, value representation, F# boolean semantics, or
+JS truthiness.
+
+| Entry | Before | After |
+|---|---:|---:|
+| CSS `parseCssShapeBench` | 372,067 / 2,177 / 360.44/s | 327,600 / 2,177 / 365.47/s |
+| HTML `parseHtmlShapeBench` | 61,920 / 359 / 1,182.56/s | 54,388 / 359 / 1,207.49/s |
+| HTML `tokenizeHtmlBench` | 34,613 / 224 / 2,277.75/s | 30,363 / 224 / 2,379.24/s |
+
+Checksums stayed stable: CSS `934,000`, HTML parse `5,209,500`, HTML tokenize
+`1,806,000`. This removed `44,467` CSS bytes, `7,532` HTML parse bytes, and
+`4,250` tokenizer bytes, about 12% of each benchmark binary, with labels
+unchanged. Treat the speed movement as encouraging but secondary; the main win
+is that hot may-GC call sites now have a much more normal shape.
+
+### Root-Frame Pop and Alignment-Pad Instruction Selection
+
+Status: default-on backend code-shape keeper.
+
+Generated-code inspection after push-built bitmap frames still showed cleanup
+sequences materializing the current stack pointer in `R15` just to load the
+previous GC frame pointer, plus repeated `sub rsp, 8` alignment pads around
+calls. Codegen now loads the previous frame directly from `[rsp]` and uses
+`push 0` for one-word alignment padding, leaving the existing stack cleanup byte
+count and frame layout unchanged.
+
+This is stack-layout preserving instruction selection only. It does not change
+which roots are live, where bitmap-frame fields sit, value representation, F#
+boolean semantics, or JS truthiness.
+
+| Entry | Before | After |
+|---|---:|---:|
+| CSS `parseCssShapeBench` | 327,600 / 2,177 / 365.47/s | 325,142 / 2,177 / 362.78/s |
+| HTML `parseHtmlShapeBench` | 54,388 / 359 / 1,207.49/s | 53,944 / 359 / 1,200.91/s |
+| HTML `tokenizeHtmlBench` | 30,363 / 224 / 2,379.24/s | 30,103 / 224 / 2,320.65/s |
+
+Checksums stayed stable: CSS `934,000`, HTML parse `5,209,500`, HTML tokenize
+`1,806,000`. This removed another `2,458` CSS bytes, `444` HTML parse bytes,
+and `260` tokenizer bytes with labels unchanged. Throughput moved down in this
+sample, so count this as a definite small code-shape keeper and speed-neutral
+until repeated larger wins make runtime movement easier to attribute.
+
+### Allocation Slow-Path Live Caller-Save Pruning
+
+Status: default-on backend code-shape keeper.
+
+Generated-code inspection showed every allocation GC slow path still saving all
+allocatable registers before publishing exact root homes and calling the shared
+GC trampoline helper. Codegen now reuses the existing linear liveness machinery:
+`LetAllocPtr` saves registers live after the binding, and small-array/F# packed
+aggregate allocation saves registers live in constructor elements plus the
+continuation. It saves only live non-root caller-save registers; live roots in
+registers are stored to stack-map homes and reloaded after GC instead of also
+being pushed/popped. This pass removed habitual `RAX` saves; the following
+helper cleanup moved per-site `RBX` preservation out of JIT allocation slow
+paths and into the shared helper itself.
+
+This is not a root-liveness relaxation. Live scalar temps in caller-saved
+registers are still saved; live heap roots are still published through exact
+bitmap frames; F#/JS truthiness and value representations are unchanged.
+
+| Entry | Before | After |
+|---|---:|---:|
+| CSS `parseCssShapeBench` | 325,142 / 2,177 / 362.78/s | 315,942 / 2,177 / 372.70/s |
+| HTML `parseHtmlShapeBench` | 53,944 / 359 / 1,200.91/s | 52,356 / 359 / 1,224.87/s |
+| HTML `tokenizeHtmlBench` | 30,103 / 224 / 2,320.65/s | 29,431 / 224 / 2,346.61/s |
+
+Checksums stayed stable: CSS `934,000`, HTML parse `5,209,500`, HTML tokenize
+`1,806,000`. This removed another `9,200` CSS bytes, `1,588` HTML parse bytes,
+and `672` tokenizer bytes with labels unchanged. CSS still has `355` allocation
+GC trampoline calls, but allocatable-register push signatures dropped from
+`3,777` to `1,324`, and total CSS `RAX` push/pop signatures dropped from `821`
+to `111`. Focused low-GC-limit coverage now includes
+`alloc-slowpath-live-caller-saves on=603 off=683 saved=80 gc=1`. Treat the
+throughput movement as a sample win, but keep the justification code-shape
+first.
+
+### Shared GC Helper RBX Preservation
+
+Status: default-on backend code-shape keeper.
+
+After allocation save pruning, every JIT allocation slow path still paid
+`push rbx`/`pop rbx` solely because the shared GC trampoline helper used `RBX`
+to restore pre-alignment `RSP`. The helper now preserves `RBX` internally once,
+and adjusts the exact-root frame pointer it passes to the collector from
+`RSP + 8` to `RSP + 16` to account for its own saved `RBX`.
+
+This is ABI-preserving helper instruction selection. It does not change exact
+root frame layout, liveness, stack-map bitmaps, F#/JS truthiness, or value
+representation.
+
+| Entry | Before | After |
+|---|---:|---:|
+| CSS `parseCssShapeBench` | 315,942 / 2,177 / 372.70/s | 315,234 / 2,177 / 361.76/s |
+| HTML `parseHtmlShapeBench` | 52,356 / 359 / 1,224.87/s | 52,234 / 359 / 1,196.90/s |
+| HTML `tokenizeHtmlBench` | 29,431 / 224 / 2,346.61/s | 29,379 / 224 / 2,327.77/s |
+
+Checksums stayed stable: CSS `934,000`, HTML parse `5,209,500`, HTML tokenize
+`1,806,000`. This removed another `708` CSS bytes, `122` HTML parse bytes, and
+`52` tokenizer bytes with labels unchanged. CSS `RBX` push/pop signatures
+dropped from `710` to `2`, leaving only the helper's own preserve/restore pair.
+Throughput moved down in this sample, so count this as code-shape positive and
+speed-noisy.
+
+### HighLang/CPS/LowIR Truthiness Boundary Guards
+
+Status: default-on correctness guard; no parser code-size change measured.
+
+Generated-code review prompted a truthiness audit. `HighLangOptimize` used to
+constant-fold `HL.If(HL.LInt n, ...)` as `n <> 0`. That is unsafe in this shared
+IR if a tagged JS boolean can be represented as an integer literal: JS `false`
+is `4`, while raw F#/helper predicate booleans are `0/1`. HighLang now folds
+only `LBool`, raw integer `0`, and raw integer `1`; other integer literals stay
+as branches unless a typed lowering proves their representation.
+
+CPS cleanup and LowIR had the same bad assumption in constant branch folding.
+Both now fold only literal `0` and `1`; any other literal condition remains a
+branch so later stages apply the generic truthiness path. LowIR bool label-param
+splitting may still expose a literal call-site branch, but non-raw literals
+such as tagged JS `false` (`4`) stay as a generic `Case(Lit 4, ...)`, not a
+true-label jump.
+
+LowCodeGen keeps scalar-bool zero-test lowering behind local raw-`0/1` proofs.
+Regressions now check HighLang integer folding, CPS constant branch folding,
+LowIR literal branch folding, LowIR bool label-param splitting, and codegen
+scalar-bool branching with tagged JS `false`.
+
+| Entry | Before | After |
+|---|---:|---:|
+| CSS `parseCssShapeBench` | 315,234 / 2,177 / 361.76/s | 315,234 / 2,177 / 365.69/s |
+| HTML `parseHtmlShapeBench` | 52,234 / 359 / 1,196.90/s | 52,234 / 359 / 1,215.23/s |
+| HTML `tokenizeHtmlBench` | 29,379 / 224 / 2,327.77/s | 29,379 / 224 / 2,333.39/s |
+
+Checksums stayed stable: CSS `934,000`, HTML parse `5,209,500`, HTML tokenize
+`1,806,000`. Code bytes and labels are unchanged; speed moved inside the
+normal sample band. Count this as a semantic guard, not an optimization win.
+The later LowIR follow-up stayed size-identical to the current string-literal
+predicate branch row: CSS `314,333 / 1,981 / 372.76/s`, HTML parse
+`52,234 / 359 / 1,220.64/s`, HTML tokenize `29,379 / 224 / 2,375.66/s`, with
+stable checksums. Treat the throughput movement as sample noise; the keep is
+semantic correctness.
+
+### FCS Char Shape and `Convert.ToByte` Radix Lowering
+
+Status: default-on FCS coverage/correctness fix; CSS code-shape keeper.
+
+Generated-code inspection of `parseColorValue` showed that `string hex.[i]`
+was being lowered as an int-to-string conversion through a one-element JS array
+and `join`. The same path also exposed incomplete FCS method-argument lowering:
+`Convert.ToByte(str, 16)` kept the tupled `(str, radix)` value instead of
+expanding the method arguments and performing a radix conversion. That was an
+FCS coverage bug, not a parser-source optimization opportunity.
+
+FCS lowering now keeps `char` values as `CharValue`, treats string indexing as
+`CharValue`, converts only typed chars through `str_fromCharCode`, and expands
+tupled method arguments for known `Convert` methods. `Convert.ToByte(value,
+radix)` lowers through the radix parse helper. Generic `IntValue` still uses
+numeric string conversion, and generic JS truthiness remains separate.
+
+Focused smoke: `parseHexColorValueBench "#abc" 10` now returns checksum `8160`
+(`170 + 187 + 204 + 255` per iteration), which caught the previous tuple leak.
+
+| Entry | Before | After |
+|---|---:|---:|
+| CSS `parseCssShapeBench` | 314,333 / 1,981 / 375.53/s | 312,226 / 1,954 / 370.51/s |
+| HTML `parseHtmlShapeBench` | 52,234 / 359 / 1,225.19/s | 52,478 / 332 / 1,110.09/s |
+| HTML `tokenizeHtmlBench` | 29,379 / 224 / 2,405.28/s | 29,623 / 197 / 2,102.21/s |
+
+Checksums stayed stable: CSS `934,000`, HTML parse `5,209,500`, HTML tokenize
+`1,806,000`. CSS `parseColorValue` shrank from `7,136` bytes in its largest
+label span to `5,668`; total CSS code dropped by `2,107` bytes and `27` labels.
+HTML label counts also dropped, but throughput moved down in this sample and
+tokenize is now close to the 70% yardstick. Treat this as a working checkpoint:
+keep the semantic fix, then remeasure before drawing speed conclusions.
+
+### Direct F# String-Literal Predicate Branches
+
+Status: default-on backend code-shape keeper.
+
+F# string literal predicate helpers such as `fsharp_string_starts_with_lit` and
+`fsharp_string_ends_with_lit` already return raw `0/1`. In branch position,
+codegen now emits the same null/tag/length/char checks but branches directly
+from the accumulated comparison result instead of materializing `RAX` with
+`xor/test/sete` and then testing that raw bool. This applies only to the typed
+F# literal predicate builtins, including the lower-case variants; generic JS
+truthiness and arbitrary F# values still use their own branch paths.
+
+| Entry | Before | After |
+|---|---:|---:|
+| CSS `parseCssShapeBench` | 315,234 / 2,177 / 365.69/s | 314,333 / 1,981 / 366.56/s |
+| HTML `parseHtmlShapeBench` | 52,234 / 359 / 1,215.23/s | 52,234 / 359 / 1,216.56/s |
+| HTML `tokenizeHtmlBench` | 29,379 / 224 / 2,333.39/s | 29,379 / 224 / 2,320.81/s |
+
+Checksums stayed stable: CSS `934,000`, HTML parse `5,209,500`, HTML tokenize
+`1,806,000`. CSS removed `901` bytes and `196` labels; HTML rows were
+unchanged in code size. The focused branch test shrank from `274` to `245`
+bytes with `JS_CODEGEN_DIRECT_PRIM_BRANCH=1`. Treat throughput as neutral/noisy.
+
+### Gate A/B Notes Before Fresh-Store Guard Elision
+
+Status: keep the codegen keepers; leave parser-source helper inlining and broad
+linear field forwarding off.
+
+Historical 200-iteration CSS checks after the `MemCopy` fix and before fresh
+heap-ref `HeapStore` guard elision:
+
+| Variant | CSS code/labels/speed | Result |
+|---|---:|---|
+| default | 405,768 / 2,176 / 354-359/s | Correct baseline band. |
+| `JS_CODEGEN_INLINE_MULTILABEL_ENTRY=0` | 408,488 / 2,808 / 355.47/s | Keep default-on; it removes 632 labels and 2.7 KB even if speed is flat. |
+| `JS_CODEGEN_LOCAL_RA=0` | 409,180 / 2,176 / 337.52/s | Keep local RA on; it saves 3.4 KB and speed. |
+| `JS_CODEGEN_LOCAL_RA_RELEASE=0` | 409,180 / 2,176 / 340.61/s | Release/reuse are real keepers after the `MemCopy` fix. |
+| `JS_CODEGEN_LIVE_CALLER_SAVES=0` | 413,680 / 2,176 / 339.11/s | Keep live caller-save pruning on; it saves about 8 KB and speed. |
+| `JS_CODEGEN_DIRECT_CALL_REG_ARGS=0` | 407,244 / 2,176 / 344.85/s | Keep direct-call register args on; modest byte/speed win. |
+| `JS_CODEGEN_CALL_ROOT_FRAMES=0` | 389,408 / 2,176 / 352.08/s | Diagnostic only. Exact call root frames cost about 16 KB but are correctness machinery. |
+| `JS_FCS_INLINE_PARSER_TOKEN_HELPERS=1` | 438,273 / 2,201 / 355.96/s | Not a keeper; it clones parser helper shape and adds about 32 KB. |
+| `JS_LINEAR_FIELD_FORWARD=1` | 405,890 / 2,176 / 339.70/s | Not a keeper as implemented; it forwards too little and slows parser samples. |
+
+Interpretation: the next root-frame win needs to reduce bitmap-frame
+materialization without weakening exact roots, likely by changing metadata/frame
+encoding. The next parser-loop win should target repeated private field/string
+facts in linear CPS or LowIR without parser-specific helper cloning.
+
+### Rejected Code-Layout Experiments
+
+Status: reverted. These were useful for understanding code shape, but neither is
+a default keeper.
+
+Structured block placement was tested with `CallLabel`/`LeaLabel` block
+references separated from immediate control-flow successors. Simply dropping
+those references broke codegen because helper blocks became unreachable
+(`Call/LEA to unreachable block`). Visiting those references as out-of-line roots
+was correct, but the measured result was too small and noisy to keep:
+CSS `405,523 / 2,176 / 345.84/s`, HTML parse `68,082 / 358 / 1133.00/s`, HTML
+tokenize `37,556 / 223 / 2129.23/s`.
+
+Allocation GC checks were also tested with the slow GC path as the taken branch
+and the fast bump path as fallthrough. Full CPS tests passed under
+`JS_SNAPSHOT_AUTO=0`, and parser checksums stayed stable, but generated code
+grew and HTML/tokenize throughput moved the wrong way: CSS
+`406,892 / 2,176 / 352.90/s`, HTML parse `68,421 / 358 / 1078.43/s`, HTML
+tokenize `37,714 / 223 / 2071.11/s`.
+
+### Compare-Result Branch Substitution
+
+Status: default-on code-shape keeper through
+`JS_LOWIR_OPT_EXPOSE_COMPARE_BRANCH`; broad opt out with
+`JS_LOWIR_OPT_EXPOSE_COMPARE_BRANCH=0`.
+
+Hot parser LowIR still contained shapes like `let c = x = tag in if c then ...
+else if c then ...`, usually after primitive CSE reused a compare result through
+nested control. Codegen correctly refused to direct-branch the first compare
+when `c` was still live in a branch body, so it emitted a materialized boolean
+(`cmp; sete; movzb`) followed by generic truthiness. LowIR now substitutes
+dominated compare-result uses inside branch arms (`c = 1` on the true edge,
+`c = 0` on the false edge) and folds literal branches locally. This exposes the
+existing direct compare branch path without moving compares across effects or
+using any F#-specific representation assumptions.
+
+Focused LowIR coverage checks dominated compare-result substitution, literal
+branch folding, entry `MultiLabel` compare exposure, referenced-label
+preservation, and the opt-out. Full CPS tests passed.
+
+| Variant | CSS code/labels/speed | HTML code/labels/speed | Result |
+|---|---:|---:|---|
+| previous default before compare-result substitution | 332,877 / 1,312 / 178.56/s | 56,413 / 226 / 874.47/s | Correct; old latest tracker row. |
+| default after compare-result substitution | 332,739 / 1,312 / 170.49/s | 56,289 / 226 / 890.79/s | Correct; code shrinks, speed sample mixed/noisy. |
+| broad compare-exposure opt-out | 342,407 / 1,312 / 177.57/s | 58,030 / 226 / 900.60/s | Correct but much larger; disables the older compare exposure too. |
+
+Checksums stayed stable: CSS `934,000`, HTML `5,209,500`. Interpretation:
+keep default-on for code shape. It removes obvious hot-loop boolean
+materialization; throughput still needs larger structural cleanup.
+
+### Scalar Bool Branch Lowering
+
+Status: default-on code-shape keeper; opt out with
+`JS_CODEGEN_SCALAR_BOOL_BRANCH=0`.
+
+Parser loops still had raw `0/1` flag values flowing through label parameters
+and then branching through generic JS truthiness:
+`load; or 4; cmp 4; je`. LowCodeGen now computes a local scalar-boolean vreg
+set from `Lit 0`, `Lit 1`, `ICmp`/`ICmpU`, known F# ASCII char predicates, and
+aliases whose every definition stays in that set. Branching on those atoms uses
+a zero test instead of generic truthiness. This is not a JS truthiness rewrite:
+arbitrary values, JS booleans, calls, loads, F# aggregates, arrays, lists, and
+DOM/shared objects do not qualify.
+
+Focused LowIR/codegen coverage checks a loop flag assigned through a
+`MultiLabel` parameter and verifies both behavior and shrink (`109` bytes
+default versus `114` bytes with the gate disabled).
+
+| Variant | CSS code/labels/speed | HTML code/labels/speed | Result |
+|---|---:|---:|---|
+| scalar-bool branch default | 331,684 / 1,312 / 179.36/s | 56,154 / 226 / 926.80/s | Correct; code shrinks, speed sample slightly better. |
+| `JS_CODEGEN_SCALAR_BOOL_BRANCH=0` | 332,739 / 1,312 / 178.54/s | 56,289 / 226 / 921.22/s | Correct but keeps generic truthiness for raw bool flags. |
+
+Checksums stayed stable: CSS `934,000`, HTML `5,209,500`. Refreshed .NET
+yardstick in the same run: CSS `229.11/s`, HTML `1,371.12/s`. CSS remains over
+70%; HTML improves but still misses the 70% target (`959.78/s`) at `67.6%`.
+
+### ASCII Predicate Direct Branches
+
+Status: default-on code-shape keeper; opt out with
+`JS_CODEGEN_ASCII_PRED_BRANCH=0`.
+
+Hot parser branches often called a tiny ASCII predicate builtin, materialized
+`0/1`, then immediately branched on the boolean. LowCodeGen now recognizes the
+F# parser ASCII predicate builtins in branch position and emits direct compare
+and range branches. Value-position predicate calls still use the existing
+boolean-producing lowering, so this is branch lowering only and does not change
+F# data representation.
+
+Focused coverage checks both true/false behavior and code shrink
+(`138` bytes with direct predicate branches versus `150` bytes through the
+materialized boolean path). Parser A/B:
+
+| Variant | CSS code/labels/speed | HTML code/labels/speed | Result |
+|---|---:|---:|---|
+| opt-out before duplicate-test cleanup | 333,847 / 1,312 / 172.77/s | 56,652 / 226 / 883.06/s | Correct. |
+| default before duplicate-test cleanup | 333,162 / 1,312 / 173.65/s | 56,452 / 226 / 917.69/s | Correct; code shrinks, speed sample mixed/noisy. |
+| default rerun before duplicate-test cleanup | 333,162 / 1,312 / 179.87/s | 56,452 / 226 / 905.43/s | Correct. |
+| opt-out after duplicate-test cleanup | not rerun | 56,613 / 226 / 878.10/s | Correct; isolates duplicate cleanup plus old predicate path. |
+| default after duplicate-test cleanup | 332,877 / 1,312 / 178.56/s | 56,413 / 226 / 874.47/s | Correct; old tracker row before later codegen/root-frame work. |
+
+Checksums stayed stable: CSS `934,000`, HTML `5,209,500`. Interpretation:
+keep this as a generated-code shape fix. Throughput movement is within parser
+sample noise. This older HTML sample was below the then-current 70% .NET
+yardstick; the current parser yardstick is tracked at the top and clears it.
+
+### Duplicate Branch-Test Cleanup
+
+Status: default-on backend cleanup.
+
+Several inline codegen helpers emitted `test reg, reg` immediately before a
+LowCodeGen `Br(Cond.CZero/CNotZero reg, ...)`. The backend branch emitter
+already emits the required test for those conditions, so the helper-level test
+was duplicated. The cleanup removes adjacent helper-emitted tests in F# private
+aggregate accessors, string helpers, static string-map/pair-set helpers, list
+head/tail helpers, and CLZ/CTZ intrinsics. Tests that feed `sete` remain in
+place.
+
+The cleanup is not gated because it removes only adjacent duplicate flag
+producers whose branch condition re-materializes the same flags. Full CPS
+tests passed, including string builtins, F# aggregate fast paths, array builtin
+fast paths, GC bitmap tests, and LowIR local RA. Parser A/B on top of ASCII
+predicate direct branches:
+
+| Variant | CSS code/labels/speed | HTML code/labels/speed | Result |
+|---|---:|---:|---|
+| before duplicate-test cleanup | 333,162 / 1,312 / 179.87/s | 56,452 / 226 / 905.43/s | Correct. |
+| after duplicate-test cleanup | 332,877 / 1,312 / 178.56/s | 56,413 / 226 / 874.47/s | Correct; code shrinks, speed sample does not improve. |
+
+Interpretation: keep as a small correctness-preserving code-shape cleanup, but
+do not treat it as a speed win. The next HTML work should keep inspecting the
+hot disassembly for larger structural bloat.
+
+### GC Root-Frame Immediate Materialization
+
+Status: default-on code-shape keeper.
+
+Precise GC stack maps now publish only live roots, but every nonempty
+root-frame prologue still materialized small metadata fields with 10-byte
+`movabs` instructions: base offset, slot count, bitmap-word count, bitmap
+words, and root-slot count. Codegen now uses shorter zero-extending imm32
+loads for nonnegative signed fields and small unsigned bitmap words, while
+keeping negative stack offsets and the all-ones previous-frame sentinel as full
+64-bit values. Bitmap root-frame push also stopped writing the legacy
+`GcRootSpillCount` context field; bitmap frames carry their count in the frame
+header sentinel path, and pop still clears the legacy field for mixed
+baseline/CPS compatibility. These are backend metadata materialization
+cleanups only; they do not change the live root set, bitmap layout, or F#/JS
+data representation.
+
+| Variant | CSS code/labels/speed | HTML code/labels/speed | Result |
+|---|---:|---:|---|
+| before compact root-frame immediates | 347,732 / 1,312 / 177.45/s | 59,780 / 226 / 896.18/s | Correct baseline. |
+| compact root-frame immediates | 339,067 / 1,312 / 180.55/s | 57,840 / 226 / 921.30/s | Correct; code shrinks, speed sample improves but should be treated as noisy. |
+| plus no bitmap context root-count store | 333,847 / 1,312 / 177.34/s | 56,676 / 226 / 935.22/s | Correct; code shrinks again, CSS speed is noisy/neutral, HTML improves. |
+
+Checksums stayed stable: CSS `934,000`, HTML `5,209,500`. Focused GC bitmap
+coverage still passes low-limit, live/dead root, multiword bitmap, branch, and
+direct-call root-frame cases.
+
+### Literal ALU Immediate Instruction Selection
+
+Status: default-on code-shape keeper.
+
+Generic LowIR arithmetic/logical lowering loaded literal RHS values into a
+temporary register before simple W64 `add`, `sub`, `and`, and `or` operations.
+Hot parser code uses these operations for SMI increments, tag-bit setting, and
+masking, so this produced repeated `mov imm; add/or/and/sub reg` sequences.
+LowCodeGen now selects x64 immediate encodings when the W64 literal fits a
+signed 32-bit immediate. The rule is deliberately W64-only until W32
+zero-extension/wrap behavior is audited.
+
+Focused codegen coverage checks the emitted machine-code bytes for immediate
+`ADD`, `SUB`, `OR`, and `AND`. Full CPS tests passed. Parser A/B:
+
+| Variant | CSS code/labels/speed | HTML code/labels/speed | Result |
+|---|---:|---:|---|
+| before literal ALU immediates | 351,855 / 1,828 / 176.57/s | 60,553 / 318 / 895.33/s | Correct. |
+| literal ALU immediates | 349,882 / 1,828 / 181.40/s | 60,214 / 318 / 907.03/s | Correct. |
+
+### Raw Private Union Tag Codegen
+
+Status: default-on code-shape keeper; opt out with
+`JS_CODEGEN_RAW_PRIVATE_UNION_TAG=0`.
+
+The private F# DU tag helper used structured branch blocks for a tiny operation:
+immediate/null values return as-is, heap values load field `0` from the compact
+aggregate payload. LowCodeGen now emits this as a compact raw branch sequence for
+`fsharp_private_union_tag`. This is F# private aggregate codegen only; it does
+not change DOM/shared-object layout or imply any JS representation for F# DUs.
+
+Focused coverage checks immediates, heap values across GC, and code shape
+(`279` raw bytes / `1` label versus `285` fallback bytes / `5` labels). Parser
+A/B shows the expected label reduction but throughput-neutral/noisy behavior:
+
+| Variant | CSS code/labels/speed | HTML code/labels/speed | Result |
+|---|---:|---:|---|
+| structured private-union-tag fallback | 349,882 / 1,828 / 180.95/s | 60,214 / 318 / 912.28/s | Correct; label-heavy helper shape. |
+| raw private-union-tag default | 349,028 / 1,312 / 179.22/s | 60,061 / 226 / 902.81/s | Correct; code/labels shrink, speed roughly flat/noisy. |
+
+### Direct-Call Register Arguments
+
+Status: default-on code-shape keeper; opt out with
+`JS_CODEGEN_DIRECT_CALL_REG_ARGS=0`.
+
+LowIR `DirectCallAbi` functions are already same-program private direct-call
+candidates: lowering excludes address-taken/closure functions, `this`/env
+functions, `arguments` users, and call sites with arity mismatches. Codegen now
+passes up to six direct-call arguments in internal registers instead of pushing
+them to stack slots, and the callee prologue uses a parallel move resolver so
+incoming argument registers cannot clobber each other.
+
+This changes only the private internal transport for functions marked
+`DirectCallAbi`; exported callbacks, indirect calls, JS calls, closure calls, and
+pinned builtins keep their existing ABI. Focused tests cover one-arg shrink
+(`124` register bytes vs `134` stack bytes) and a six-arg register permutation
+that would expose caller/callee move-order bugs (`347` vs `366` bytes).
+
+| Variant | CSS code/labels/speed | HTML code/labels/speed | Result |
+|---|---:|---:|---|
+| stack direct-call args (`JS_CODEGEN_DIRECT_CALL_REG_ARGS=0`) | 349,028 / 1,312 / 179.22/s | 60,061 / 226 / 902.81/s | Correct. |
+| register args opt-in sample | 347,752 / 1,312 / 181.16/s | 59,792 / 226 / 910.13/s | Correct; earlier parser crash fixed by callee parallel moves. |
+| register args default-on fresh sample | 347,752 / 1,312 / 177.00/s | 59,792 / 226 / 898.59/s | Correct; code-shape win, throughput neutral/noisy. |
+
+### Literal Shift Immediate Instruction Selection
+
+Status: default-on code-shape keeper.
+
+Generic LowIR shift lowering used to route every shift count through `RCX/CL`,
+even for literal counts. Hot parser code uses shifts constantly for F# SMI
+tagging/untagging, so this emitted repeated `mov ecx, imm; shl/sar/shr %cl`
+sequences. LowCodeGen now uses x64 immediate-shift encodings for literal
+`IShl`, `IShr`, and `IShrU` counts and keeps the `CL` path for variable
+counts. This is backend instruction selection only; it does not change F# or JS
+numeric semantics.
+
+Focused codegen coverage checks the emitted machine-code bytes for `SHL`, `SAR`,
+and `SHR` immediate encodings. Full CPS tests passed. Parser A/B:
+
+| Variant | CSS code/labels/speed | HTML code/labels/speed | Result |
+|---|---:|---:|---|
+| before immediate shifts | 353,579 / 1,828 / 172.99/s | 61,032 / 318 / 823.64/s | Correct. |
+| immediate shifts, first sample | 351,855 / 1,828 / 178.07/s | 60,553 / 318 / 889.25/s | Correct. |
+| immediate shifts, rerun | 351,855 / 1,828 / 176.57/s | 60,553 / 318 / 895.33/s | Correct. |
+
+### Literal Atom Forwarding and Constant Label Params
+
+Status: default-on keeper; opt out with `JS_LOWIR_OPT_LITERAL_ATOMS=0` and
+`JS_LOWIR_OPT_LABEL_CONST_PARAMS=0`.
+
+LowIR now forwards non-protected `LetAtom(v, Lit n)` bindings into their uses,
+letting existing branch folding and DCE erase small constant scaffolding before
+codegen. Protected label/loop parameters are not rewritten by this rule. A
+separate local pass specializes `MultiLabel` parameters only when every incoming
+`Goto` assignment gives the same literal; this is safe in open-world code
+because it uses only explicit local `MultiLabel` edges. In the parser rows,
+literal forwarding is the meaningful win; constant label params fired only in
+the CSS combined row (`constLabelParams=3`).
+
+| Variant | CSS code/labels/speed | HTML code/labels/speed | Result |
+|---|---:|---:|---|
+| literal atom opt-out | 370,741 / 1,828 / 168.46/s | 62,830 / 318 / 812.68/s | Correct. |
+| default-on | 359,888 / 1,828 / 171.09/s | 61,908 / 318 / 823.26/s | Correct; `litAtom`: CSS 843, HTML 83. |
+
+### Exception-Chain Slot Pruning
+
+Status: default-on code-shape keeper; opt out with
+`JS_CODEGEN_PRUNE_EXN_CHAIN_SLOT=0`.
+
+Generated functions used to reserve a stack slot and save/restore
+`RuntimeContext.ExceptionHandlerChain` in every prologue/epilogue. LowCodeGen
+now reserves that slot only for bodies that actually mutate the exception
+chain (`PushCatch`, `PopCatch`, or `PushCatchFrame`). A plain
+`ThrowWithUnwind` does not need a local saved chain slot. This is a backend
+frame cleanup, not a representation change, and applies to F# and JS CPS.
+
+| Variant | CSS code/labels/speed | HTML code/labels/speed | Result |
+|---|---:|---:|---|
+| opt-out | 374,575 / 1,828 / 165.22/s | 63,830 / 318 / 824.73/s | Correct. |
+| default-on before literal forwarding | 370,741 / 1,828 / 168.62/s | 62,830 / 318 / 816.66/s | Correct; mostly code shape. |
+
+Focused codegen tests also cover both sides under the current default direct-call
+ABI: no-catch helpers shrink `176 -> 124` bytes, while catch-owning code stays
+unchanged at `401` bytes.
+
+### Private SMI Field Update Fold
+
+Status: default-on code-shape keeper so far; opt out with
+`JS_LOWIR_OPT_SMI_FIELD_UPDATE=0`.
+
+LowIR now recognizes exact private F# mutable-SMI field update chains behind the
+unchecked private-field builtins:
+`get_smi -> untag -> add/sub literal -> retag -> set_smi` on the same object
+and slot. Codegen emits an in-place tagged add on the field. This is not a
+parser source rewrite, not a representation change, and not applicable to JS
+objects, DOM/shared records, checked field accesses, or values whose
+intermediate untagged/retagged forms remain live.
+
+| Variant | CSS code/labels/speed | HTML code/labels/speed | Result |
+|---|---:|---:|---|
+| opt-out | 374,769 / 1,828 / 165.11/s | 64,551 / 318 / 811.10/s | Correct. |
+| default-on | 374,575 / 1,828 / 165.08/s | 63,830 / 318 / 816.07/s | Correct; `smiFieldUpdates`: CSS 2, HTML 11. |
+| plus live caller-save pruning | 368,183 / 1,828 / 169.03/s | 62,948 / 318 / 818.31/s | Correct; now covered by the default-on caller-save pass. |
+
+### Direct-Call Return Roots and Caller-Save Pruning
+
+Status:
+
+- Direct-call return-root inference: default-on keeper so far.
+- Live caller-save pruning: default-on keeper; opt out with
+  `JS_CODEGEN_LIVE_CALLER_SAVES=0`.
+- Exact bitmap call root frames: default-on correctness machinery; diagnostic
+  opt out with `JS_CODEGEN_CALL_ROOT_FRAMES=0`.
+
+Generated direct internal calls used to mark every result as a possible heap
+root. LowCodeGen now does a conservative fixed-point pass over direct LowIR
+functions and marks direct-call results as scalar when all returns are scalar.
+Unknown, indirect, JS, and native calls remain root-conservative. This removes
+some false roots without relying on F#-only assumptions, so it also applies to
+tiered-up JS that runs through the CPS path.
+
+The caller-save pass stops saving every allocatable caller-save register around
+generated calls; it saves only registers live after the call. This is a
+code-shape cleanup independent of root publication. Focused codegen coverage
+checks default-on behavior against the `JS_CODEGEN_LIVE_CALLER_SAVES=0` opt-out
+(`184 -> 204` bytes in the direct-call test), and parser checksums remain
+stable.
+
+Call root frames now use a transitive `FunctionMaySafepoints` fixed point.
+Generated direct calls that cannot allocate skip root frames. Known generated
+callees do not force caller-side argument root publication; callee parameter root
+masks cover those values at callee safepoints. Unknown named calls, indirect
+calls, and JS-indirect calls remain conservative and publish live-after roots
+plus possible argument/target roots around may-GC edges.
+
+| Variant | CSS code/labels/speed | HTML code/labels/speed | checksum status |
+|---|---:|---:|---|
+| previous default after raw JS array fast paths | 375,844 / 1,828 / 162.19/s | 64,551 / 318 / 800.78/s | Correct. |
+| direct-call return roots, default | 374,769 / 1,828 / 165.84/s | 64,551 / 318 / 804.06/s | Correct. |
+| plus `JS_CODEGEN_LIVE_CALLER_SAVES=1` | 368,377 / 1,828 / 166.37/s | 63,669 / 318 / 818.80/s | Correct. |
+| current default after literal forwarding | 353,579 / 1,828 / 172.99/s | 61,032 / 318 / 823.64/s | Correct. |
+| exact call root frames default, before `method_arr_push` | 382,001 / 1,423 / 180.58/s | 62,664 / 247 / 927.79/s | Correct under forced-GC/parser checks. |
+| `JS_CODEGEN_CALL_ROOT_FRAMES=0`, HTML diagnostic | not rerun | 57,126 / 247 / 930.54/s | Correct; proves root-frame byte cost is not the current HTML limiter. |
+
+Focused coverage includes default-on direct-call root frames, pure direct calls
+skipping root frames, callee parameter root masks, low-GC-limit live/dead value
+cases, multiword bitmaps, and branch cases. Raw scalar values that look like
+young-space offsets can still poison a precise bitmap collector if root
+classification is wrong, so every new scalar builtin must keep explicit result
+classification.
+
+### F# Aggregate Allocation LowIR Split
+
+Status: default-on representation cleanup.
+
+`LowerToLowIR` now lowers `fsharp_array_new`, `fsharp_tuple_new`,
+`fsharp_list_cons`, `fsharp_record_new:*`, and `fsharp_union_new:*` into
+`LetFSharpPackedAggregate` instead of leaving them as generic builtins for
+LowCodeGen to rewrite to `LetJsNewArray`. LowCodeGen still shares the current
+compact allocation sequence as a physical implementation detail, but JS array
+allocation and fixed F# aggregate allocation are no longer the same LowIR node.
+`fsharp_resize_array_new` remains separate representation debt: it is currently
+a private vector path backed by JS array ABI helpers, not a fixed F# array/list
+representation.
+
+This is not the final F# layout work. It removes semantic overloading so future
+dedicated F# array/list/record/DU/vector layouts can be implemented behind
+F#-named operations without first untangling JS array optimizer assumptions.
+
+Current corrected parser code shape is tracked in the top yardstick table.
+The old CSS `920,500` checksum row is invalid because unfixed `MemCopy`
+clobbered operands when local RA kept them in `RDI`/`RSI`. Current local RA
+register reuse is default-on after the `MemCopy` staging fix.
+Focused tests cover `LowerToLowIR` producing the dedicated node, LowCodeGen's
+defensive `LetPrim fsharp_*_new` fallback, GC movement of aggregate fields, and
+private F# aggregate fast paths.
+
+### JS Array `push` Fast Path in LowCodeGen
+
+Status: default-on speed keeper; opt out with
+`JS_CODEGEN_ARR_PUSH_FAST_PATH=0`.
+
+Parser tokenizers append heavily through `method_arr_push`. The generic runtime
+call path paid a full registered-builtin call, safepoint/root-frame handling, and
+result classification for every append. LowCodeGen now emits a narrow no-grow
+small-array fast path: verify heap array value, chase forwarding headers, reject
+large/sentinel arrays, require SMI capacity metadata, check `oldLen < capacity`,
+write the element, update the packed small-array length, and return the new SMI
+length. All other cases fall back to the registered builtin, preserving growth
+and forwarding behavior.
+
+This is a JS Array ABI fast path only. It does not justify representing fixed F#
+arrays, lists, tuples, records, or DUs as JS arrays. `ResizeArray` currently has
+a private JS-array-backed vector path, but that remains explicit representation
+debt rather than a rule for normal F# data.
+
+| Variant | CSS parse code/labels/speed | HTML parse code/labels/speed | HTML tokenize code/labels/speed | Result |
+|---|---:|---:|---:|---|
+| `JS_CODEGEN_ARR_PUSH_FAST_PATH=0` | 382,001 / 1,423 / 180.47/s | 62,664 / 247 / 921.60/s | 33,887 / 159 / 1,942.48/s | Correct; runtime-call append path. |
+| structured no-grow guards | 385,443 / 1,654 / 214.75/s | 65,573 / 445 / 1,047.75/s | 35,824 / 291 / 2,327.93/s | Correct; clear speed win, but label-heavy. |
+| compact raw guard + structured fallback | 385,795 / 1,486 / 212.43/s | 65,885 / 301 / 1,067.45/s | 36,030 / 195 / 2,375.06/s | Correct; labels shrink, speed held/improved except CSS noise. |
+
+Checksums stayed stable: CSS `934,000`, HTML parse `5,209,500`, HTML tokenize
+`1,806,000`. Focused LowCodeGen tests cover no-grow push, fallback growth, and
+the `JS_CODEGEN_ARR_PUSH_FAST_PATH=0` fallback path. The compact guard still
+increases code versus runtime calls, but it avoids most of the structured label
+growth while preserving the speed win.
+
+### JS Array ABI Fast Paths in LowCodeGen
+
+Status: default-on keeper.
+
+CSS/HTML parser diagnostics showed hot `arr_len_smi` and `arr_get_index`
+builtins still falling through the generic runtime-call path. The CPS backend
+now emits inline LowCodeGen paths for both JS array ABI builtins, including
+forwarding-header chasing, small/large array layout discrimination, hole-to-
+undefined mapping, and large-array `LargeArrayData` element offsets. This is a
+JS array ABI optimization only; it is not a reason to represent F# lists or F#
+fixed arrays as JS arrays.
+
+| Variant | CSS code/labels/speed | HTML code/labels/speed | Result |
+|---|---:|---:|---|
+| Runtime-call array builtins | 401,194 / 1,828 / 116.41/s | 66,706 / 318 / 581.73/s | Correct but too slow. |
+| Structured inline `arr_get_index` + `arr_len_smi` | 389,761 / 7,150 / 160.47/s | 65,539 / 673 / 791.11/s | Large speedup, but drastic label bloat. |
+| Raw rel8 `arr_get_index`; structured `arr_len_smi` | 377,754 / 2,696 / 160.65/s | 64,666 / 367 / 786.96/s | Removes most label/code bloat; speed roughly held. |
+| Raw rel8 `arr_get_index` + `arr_len_smi` | 375,844 / 1,828 / 162.19/s | 64,551 / 318 / 800.78/s | Keeps speedup and restores label counts. |
+
+The `7,150 -> 2,696` label-count drop is this middle-row comparison: replacing
+structured LowIR branch blocks inside the already-inlined JS array fast path
+with a compact raw codegen branch sequence. The speed win came mostly from
+inlining the array builtins versus runtime calls; the raw rel8 rewrite mainly
+fixed generated code shape.
+
+Checksums stayed stable: CSS `934,000`, HTML `5,209,500`. One CSS sample after
+adding raw `arr_len_smi` measured `143.39/s`, but an immediate rerun with the
+same bytes/labels measured `162.19/s`; treat that first number as noisy unless
+it reproduces.
+
+### `ToLower() = literal` String Fast Path
+
+Status: not a default keeper. The older FCS equality rewrite is opt-in only via
+`JS_FCS_STRING_EQ_LOWER_LIT_BUILTIN=1`; the newer HighLang literal-test rewrite
+is opt-in only via `JS_HL_LOWERCASE_LITERAL_TESTS=1`.
+
+The source-proven idea was to replace `x.ToLower() = "url"` with a
+case-insensitive literal compare so tokenizer branches do not allocate a
+lowercase string. A later HighLang peephole extended the same idea to
+`StartsWith`/`EndsWith` literal tests. These are useful research hooks, but they
+do not currently justify default code growth:
+
+| Variant | Entry | code | labels | speed | checksum | Result |
+|---|---|---:|---:|---:|---:|---|
+| runtime-call lower-lit | `tokenizeCssMediaHeaderNextTokenWindowBench css 200` | 42,278 | 116 | 318,167/s | 1,551,577,800 | Smaller than opt-out, but full CSS parse later stack-overflowed. |
+| opt-out/default | `parseCssStylesheetBench css 500` | 397,453 | 1,810 | 114.06/s | 1,000 | Correct baseline. |
+| branchless inline lower-lit opt-in | `parseCssStylesheetBench css 500` | 397,043 | 1,810 | 126.54/s | 922 | Wrong checksum. Disabling direct primitive branch and local RA still produced checksum 922. |
+| HighLang lower-lit opt-in | `parseCssShapeBench css 500` | 348,208 | 1,312 | 177.52/s | 934,000 | Correct, but 476 bytes larger than opt-out/default; speed is noise-level. |
+| HighLang lower-lit opt-out/default | `parseCssShapeBench css 500` | 347,732 | 1,312 | 177.45/s | 934,000 | Smaller default. |
+| HighLang lower-lit opt-in | `parseHtmlShapeBench html 500` | 59,816 | 226 | 907.09/s | 5,209,500 | Correct, but 36 bytes larger than opt-out/default; speed is noise-level. |
+| HighLang lower-lit opt-out/default | `parseHtmlShapeBench html 500` | 59,780 | 226 | 896.18/s | 5,209,500 | Smaller default. |
+
+Interpretation: do not enable. The failed runtime-call version suggests a
+precompiled no-GC builtin ABI/stack audit is needed before adding hot helper
+calls. The failed inline version suggests the parser needs full-entry checksum
+coverage for source-shaped string rewrites; isolated primitive tests are not
+enough. The newer HighLang rewrite is checksum-correct on the shape benches,
+but it grows code while throughput stays within sample noise, so it stays
+opt-in until it proves both semantic coverage and code-shape value.
+
+### Linear Loop-Invariant String-Length Hoist
+
+Status: implemented and tested, but opt-in/research only.
+
+A narrow linear-CPS LICM experiment hoists pure string-length builtins out of
+self-recursive one-shot continuation loops when the string argument does not
+mention the loop parameters and the outer body unconditionally enters the loop.
+This is a functional/linear CPS pass, not a parser-source rewrite. It currently
+covers `fsharp_string_length_unchecked_value`,
+`fsharp_string_length_value`, and `js_string_length_value`.
+
+Parser tracing found real opportunities in HTML `decodeEntities`
+(`stringLengthsHoisted=2`), but full parser A/B did not justify default-on:
+
+| Variant | CSS code/labels/speed | HTML code/labels/speed | Result |
+|---|---:|---:|---|
+| default/off | 333,847 / 1,312 / 176.68/s | 56,652 / 226 / 931.07/s | Current default; checksums stable. |
+| `JS_LINEAR_LOOP_INVARIANT_HOIST=1` | 333,875 / 1,312 / 177.47/s | 56,656 / 226 / 915.75/s | Correct checksums, but slightly larger and no throughput win. |
+
+Interpretation: keep the tests and the pass as a scaffold for future block-form
+code motion, but keep it off by default. The right next version should run over
+an explicit block/join graph and be able to share one hoisted binding across
+all loop entries without creating extra movement or register pressure.
+
+### Linear Field Forwarding Across Unchecked String Reads
+
+Status: keep gated. The metadata fix is correct, but the current field-forward
+combination is not a default keeper.
+
+FCS hot loops emit unchecked string length/char helpers. Linear purity metadata
+already treated the checked string helpers as pure, but omitted
+`fsharp_string_length_unchecked_value` and
+`fsharp_string_char_code_at_unchecked`. That was an optimizer metadata bug:
+unchecked F# string reads are no-GC/no-effect scalar reads. They are now listed
+as pure/fact-preserving, with focused coverage showing mutable private field
+facts survive across an unchecked string length read.
+
+The broader `JS_LINEAR_FIELD_FORWARD=1` pass still loses on parser shape after
+this fix because it interferes with the later LowIR private SMI field-update
+fold:
+
+| Variant | CSS code/labels/speed | HTML code/labels/speed | Result |
+|---|---:|---:|---|
+| default field-forward off | 339,067 / 1,312 / 180.55/s | 57,840 / 226 / 921.30/s | Current default. |
+| `JS_LINEAR_FIELD_FORWARD=1` after unchecked-string purity fix | 339,189 / 1,312 / 178.41/s | 57,895 / 226 / 898.19/s | Correct checksums, but larger/slower. CSS SMI update folds dropped `2 -> 0`; HTML dropped `11 -> 8`. |
+
+Interpretation: keep the purity metadata fix, keep field forwarding gated, and
+make future linear aggregate/field forwarding cooperate with LowIR SMI
+read-modify-write folding instead of obscuring it.
+
+## Parked
+
+| Topic | Resume when |
+|---|---|
+| Whole-program optimization | `ProgramOptimizationContract` can distinguish private F# layout data from pinned DOM/runtime/JS contracts. |
+| Broad helper/source inlining | Generated code shows it removes more branch/field traffic than it clones. |
+| Representation specialization across boundaries | Conversions are explicit at public JS/DOM/runtime edges. |
+
+## Tracker Hygiene
+
+- Remove default-on pass details once checksums, tests, and benchmark rows have
+  absorbed them.
+- Keep only active A/B results, semantic boundaries, and the next inspection
+  queue here.
+- Rerun the .NET yardstick after parser source or fixture changes.
+
+## Commands
+
+Verification before default-enabling risky optimizer work:
+
+```bash
+dotnet build test-cps/Test.fsproj --no-restore
+dotnet run --no-build --project test-cps/Test.fsproj
+dotnet build experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj --no-restore
+dotnet run --no-build --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- --check-pinned-contracts
+```
+
+Refresh parser rows by running `--benchmark-fcs-parser-entry-many` for
+`parseCssShapeBench css 500` over `engine/ParserCombinators.fs`,
+`engine/CssParser.fs`, and `experiments/fcs-renderer/src/FcsCssRealParserBench.fs`;
+`parseHtmlShapeBench html 500` and `tokenizeHtmlBench html 500` over
+`engine/Dom.fs`, `engine/ParserCombinators.fs`, `engine/HtmlParser.fs`, and
+`experiments/fcs-renderer/src/FcsHtmlRealParserBench.fs`; and
+`--benchmark-dotnet-parsers 500` for the managed yardstick. Use
+`JS_COMPILE_IR_TIMING=1`, `JS_LOWIR_OPT_TRACE=1`, and a fresh
+`JS_DUMP_IR_CODE_PREFIX` when inspecting code shape.

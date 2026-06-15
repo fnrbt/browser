@@ -154,4 +154,76 @@ dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompile
   --run-document-world-css-trace \
   experiments/fcs-renderer/src/DocumentWorldLayout.fs \
   experiments/fcs-renderer/out/document-world-css-trace.svg
+
+dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- \
+  --benchmark-render \
+  experiments/fcs-renderer/src/CpsOptimizationBench.fs \
+  3
+
+dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- \
+  --benchmark-render \
+  experiments/fcs-renderer/src/CpsOptimizationBigBench.fs \
+  3
+
+dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- \
+  --benchmark-render \
+  experiments/fcs-renderer/src/FcsHtmlParserBench.fs \
+  3
+
+dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- \
+  --benchmark-fcs-runtime \
+  experiments/fcs-renderer/src/FcsHtmlParserRuntimeBench.fs \
+  1000
+
+dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- \
+  --benchmark-document-world \
+  experiments/fcs-renderer/src/DocumentWorldLayout.fs \
+  3
+
+dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- \
+  --benchmark-dotnet-parsers \
+  100
+
+dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- \
+  --scan \
+  engine/Dom.fs \
+  engine/ParserCombinators.fs \
+  engine/HtmlParser.fs \
+  engine/CssParser.fs
+
+dotnet run --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLayoutCompiler.fsproj -- \
+  --dump-hl \
+  experiments/fcs-renderer/src/FcsHtmlParserBench.fs
 ```
+
+CPS optimization measurements and follow-up work are tracked in
+`CPS-OPTIMIZATION-TRACKER.md`. Benchmark output includes `off`,
+individual pass rows, `structural`, `cps-all`, `lowir-inline`,
+`lowir-cleanup`, and `all` so pass interactions stay visible. `lowir-inline`
+is an unsafe opt-in experiment; it is not part of `all`.
+
+`src/FcsHtmlParserBench.fs` remains a parser-shaped compile/size benchmark.
+The real parser runtime yardsticks are now `src/FcsHtmlRealParserBench.fs` and
+`src/FcsCssRealParserBench.fs`: they compile the managed parser sources through
+FCS to CPS and compare token counts / recursive DOM-CSS shape checksums against
+`--benchmark-dotnet-parsers`. HTML real-parser CPS entries should include
+`engine/Dom.fs`, `engine/ParserCombinators.fs`, and then `engine/HtmlParser.fs`
+so DOM union cases and parser state helpers are available. CSS real-parser CPS
+entries should include `engine/ParserCombinators.fs` before
+`engine/CssParser.fs` so parser state helpers are compiled instead of becoming
+free variables.
+
+`src/FcsHtmlParserRuntimeBench.fs`, `src/FcsCssParserRuntimeBench.fs`,
+`src/FcsHtmlParserFlatRuntimeBench.fs`, and
+`src/FcsCssParserFlatRuntimeBench.fs` are still useful scanner microbenchmarks.
+The real parser rows are now the primary yardstick. CPS matches the managed
+parser checksums on the full HTML/CSS fixtures. HTML real-parser CPS entries
+must include `engine/Dom.fs`, `engine/ParserCombinators.fs`, and
+`engine/HtmlParser.fs`; CSS entries must include `engine/ParserCombinators.fs`
+before `engine/CssParser.fs`. Normal F# records now lower through F# aggregate
+constructors, normal F# DUs/options lower through SMI-tagged F# aggregate
+constructors, F# arrays lower through fixed-array constructors, and F# lists
+lower as proper nil/cons cells. Shared document-world
+`DomNode` objects still use the JS/F# hidden-slot heap ABI; remaining runtime
+cost is dominated by collection conversion round trips and remaining parser hot
+loops.

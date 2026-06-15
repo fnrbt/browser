@@ -1,0 +1,440 @@
+module TestCps.LowCodeGenFSharpAggregateTests
+
+open Js.Asm.Backend
+open Js.Asm.BackendInterface
+open Js.IR.LowIR
+open Js.IR.Types
+open Js.Runtime.Context
+
+module L = Js.IR.Linearity
+module Lower = Js.IR.LowerToLowIR
+
+type private RunResult = {
+    Result: int64
+    GcDelta: int64
+}
+
+let private smi (n: int64) = (n <<< 3) ||| 1L
+
+let private fsharpAgg(v, elems, body) =
+    LetFSharpPackedAggregate(v, "fsharp_tuple_new", elems, body)
+
+let private fsharpAggWithCtor(v, ctorName, elems, body) =
+    LetFSharpPackedAggregate(v, ctorName, elems, body)
+
+let private program main : Program =
+    { Functions = []
+      Main = main }
+
+let private withEnv name value f =
+    let old = System.Environment.GetEnvironmentVariable name
+    try
+        System.Environment.SetEnvironmentVariable(name, value)
+        f()
+    finally
+        System.Environment.SetEnvironmentVariable(name, old)
+
+let private setAllocEndToCurrent body =
+    LetAllocPtr(9000,
+        LetPrim(9001, LowBuiltin "CtxPtr", [],
+            LetPtrAdd(9002, Vreg 9001, Lit ContextOffsets.AllocEnd,
+                Store(W64, Vreg 9002, Vreg 9000, body))))
+
+let private requireEq name expected actual =
+    if actual <> expected then
+        failwithf "%s: expected 0x%X, got 0x%X" name expected actual
+
+let private runLow name main =
+    let jit = Js.Program.ensureJitInitialized()
+    let func, _codeBytes = Js.Compile.Compile.compileLowProgramForTesting jit (program main)
+    let beforeGc = Js.Runtime.Builtins.gcMinorCount()
+    let result = Js.Compile.Compile.runWithHeapNamed ("cps-fsharp-agg-" + name) func
+    let afterGc = Js.Runtime.Builtins.gcMinorCount()
+    { Result = result
+      GcDelta = afterGc - beforeGc }
+
+let private compileCodeAndLabels main =
+    Js.Program.ensureJitInitialized() |> ignore
+    let backend = X64Backend() :> IBackend
+    let code, _, labels =
+        Js.IR.LowCodeGen.compileProgramToBytesWithLabels
+            backend
+            (Js.Compile.Compile.getBuiltinRegistry())
+            (program main)
+            true
+    code.Length, labels
+
+let private hasPrivateUnionTagHelperLabel (labels: Map<string, int>) =
+    labels
+    |> Map.exists (fun name _ -> name.Contains("fsharp_private_union_tag", System.StringComparison.Ordinal))
+
+let private requireGc name run =
+    if run.GcDelta <= 0L then
+        failwithf "%s: expected at least one minor GC, delta=%d" name run.GcDelta
+
+let private printOk name run =
+    printfn
+        "  [fsharp-agg] %-34s ok result=0x%X gc=%d"
+        name
+        run.Result
+        run.GcDelta
+
+let private testFSharpAggregateHeapTagIsNotArray () =
+    let name = "physical-tag-is-fsharp"
+    let main =
+        fsharpAgg(0, [Lit (smi 11L); Lit (smi 22L)],
+            LetPrim(1, LowBuiltin "heap_tag", [Vreg 0],
+                Return(Vreg 1)))
+    let run = runLow name main
+    requireEq name (smi Js.IR.Types.HeapTag.FSharpAggregate) run.Result
+    if run.Result = smi Js.IR.Types.HeapTag.Array then
+        failwithf "%s: F# aggregate still has JS Array heap tag" name
+    printOk name run
+
+let private testFSharpConstructorLowersToDedicatedLowIRNode () =
+    let name = "constructor-lowers-to-fsharp-node"
+    let x = Js.IR.Ident.gen "agg"
+    let low =
+        Lower.lowerProgram
+            { L.Functions = []
+              L.Main =
+                L.LLetPrim(
+                    x,
+                    L.LBuiltin "fsharp_tuple_new",
+                    [L.LConst(smi 11L); L.LConst(smi 22L)],
+                    L.LHalt(L.LVar x)) }
+            true
+            true
+    match low.Main with
+    | LetFSharpPackedAggregate(_, "fsharp_tuple_new", [Lit a; Lit b], Return(Vreg _))
+        when a = smi 11L && b = smi 22L ->
+        printfn "  [fsharp-agg] %-34s ok" name
+    | LetJsNewArray _ ->
+        failwithf "%s: fsharp_tuple_new lowered to LetJsNewArray" name
+    | other ->
+        failwithf "%s: unexpected LowIR shape: %A" name other
+
+let private testFSharpArrayConstructorLowersToDedicatedLowIRNode () =
+    let name = "array-constructor-lowers-to-fsharp-node"
+    let x = Js.IR.Ident.gen "arr"
+    let low =
+        Lower.lowerProgram
+            { L.Functions = []
+              L.Main =
+                L.LLetPrim(
+                    x,
+                    L.LBuiltin "fsharp_array_new:gc=0",
+                    [L.LConst(smi 11L); L.LConst(smi 22L)],
+                    L.LHalt(L.LVar x)) }
+            true
+            true
+    match low.Main with
+    | LetFSharpPackedAggregate(_, "fsharp_array_new:gc=0", [Lit a; Lit b], Return(Vreg _))
+        when a = smi 11L && b = smi 22L ->
+        printfn "  [fsharp-agg] %-34s ok" name
+    | LetJsNewArray _ ->
+        failwithf "%s: fsharp_array_new lowered to LetJsNewArray" name
+    | other ->
+        failwithf "%s: unexpected LowIR shape: %A" name other
+
+let private testFSharpConstructorCodegenFallback () =
+    let name = "constructor-codegen-fallback"
+    let main =
+        LetPrim(0, LowBuiltin "fsharp_tuple_new", [Lit (smi 11L); Lit (smi 22L)],
+            LetPrim(1, LowBuiltin "fsharp_private_immutable_field_get_smi", [Vreg 0; Lit 1L],
+                Return(Vreg 1)))
+    let run = runLow name main
+    requireEq name (smi 22L) run.Result
+    printOk name run
+
+let private testPrivateUnionTagImmediate () =
+    let name = "private-union-tag-immediate"
+    let run =
+        runLow name
+            (LetPrim(0, LowBuiltin "fsharp_private_union_tag", [Lit (smi 5L)],
+                Return(Vreg 0)))
+    requireEq name (smi 5L) run.Result
+    printOk name run
+
+let private testPrivateUnionTagHeapAfterGc () =
+    let name = "private-union-tag-heap-gc"
+    let main =
+        fsharpAgg(0, [Lit (smi 4L); Lit (smi 99L)],
+            setAllocEndToCurrent
+                (fsharpAgg(1, [Lit (smi 7L)],
+                    LetPrim(2, LowBuiltin "fsharp_private_union_tag", [Vreg 0],
+                        Return(Vreg 2)))))
+    let run = runLow name main
+    requireEq name (smi 4L) run.Result
+    requireGc name run
+    printOk name run
+
+let private testPrivateUnionTagRawCodeShape () =
+    let name = "private-union-tag-raw-shape"
+    let main =
+        fsharpAgg(0, [Lit (smi 4L); Lit (smi 99L)],
+            LetPrim(1, LowBuiltin "fsharp_private_union_tag", [Vreg 0],
+                Return(Vreg 1)))
+    let defaultBytes, defaultLabels = compileCodeAndLabels main
+    let fallbackBytes, fallbackLabels =
+        withEnv "JS_CODEGEN_RAW_PRIVATE_UNION_TAG" "0" (fun () ->
+            compileCodeAndLabels main)
+    if hasPrivateUnionTagHelperLabel defaultLabels then
+        failwithf "%s: default raw lowering still emitted private-union-tag helper labels" name
+    if not (hasPrivateUnionTagHelperLabel fallbackLabels) then
+        failwithf "%s: opt-out did not exercise structured private-union-tag fallback" name
+    if defaultBytes >= fallbackBytes then
+        failwithf "%s: expected raw bytes < fallback bytes, got %d >= %d" name defaultBytes fallbackBytes
+    printfn
+        "  [fsharp-agg] %-34s ok raw=%d fallback=%d labels=%d/%d"
+        name
+        defaultBytes
+        fallbackBytes
+        defaultLabels.Count
+        fallbackLabels.Count
+
+let private testPrivateImmutableSmiFieldAfterGc () =
+    let name = "private-immutable-smi-field-gc"
+    let main =
+        fsharpAgg(0, [Lit (smi 11L); Lit (smi 22L)],
+            setAllocEndToCurrent
+                (fsharpAgg(1, [Lit (smi 7L)],
+                    LetPrim(2, LowBuiltin "fsharp_private_immutable_field_get_smi", [Vreg 0; Lit 1L],
+                        Return(Vreg 2)))))
+    let run = runLow name main
+    requireEq name (smi 22L) run.Result
+    requireGc name run
+    printOk name run
+
+let private testPrivateImmutableStringFieldAfterGc () =
+    let name = "private-immutable-string-field-gc"
+    Js.Program.ensureJitInitialized() |> ignore
+    let left = Js.IR.LowerToLowIR.allocPermanentString "abc"
+    let right = Js.IR.LowerToLowIR.allocPermanentString "def"
+    if left = 3L || right = 3L then
+        failwith "permanent string allocator was not initialized"
+    let main =
+        LetPrim(10, LowBuiltin "str_concat", [Lit left; Lit right],
+            fsharpAgg(0, [Vreg 10],
+                setAllocEndToCurrent
+                    (fsharpAgg(1, [Lit (smi 7L)],
+                        LetPrim(2, LowBuiltin "fsharp_private_immutable_field_get_raw", [Vreg 0; Lit 0L],
+                            LetPrim(3, LowBuiltin "fsharp_string_length_value", [Vreg 2],
+                                Return(Vreg 3)))))))
+    let run = runLow name main
+    requireEq name 6L run.Result
+    requireGc name run
+    printOk name run
+
+let private testPrivateUncheckedFieldAfterGc () =
+    let name = "private-unchecked-field-gc"
+    Js.Program.ensureJitInitialized() |> ignore
+    let left = Js.IR.LowerToLowIR.allocPermanentString "xy"
+    let right = Js.IR.LowerToLowIR.allocPermanentString "z"
+    if left = 3L || right = 3L then
+        failwith "permanent string allocator was not initialized"
+    let main =
+        LetPrim(10, LowBuiltin "str_concat", [Lit left; Lit right],
+            fsharpAgg(0, [Lit (smi 1L); Vreg 10],
+                setAllocEndToCurrent
+                    (fsharpAgg(1, [Lit (smi 7L)],
+                        LetPrim(2, LowBuiltin "fsharp_private_immutable_field_get_unchecked", [Vreg 0; Lit 1L],
+                            LetPrim(3, LowBuiltin "fsharp_string_length_value", [Vreg 2],
+                                Return(Vreg 3)))))))
+    let run = runLow name main
+    requireEq name 3L run.Result
+    requireGc name run
+    printOk name run
+
+let private testFSharpArrayLengthAndGetAfterGc () =
+    let name = "array-length-get-gc"
+    let main =
+        fsharpAggWithCtor(0, "fsharp_array_new:gc=0", [Lit (smi 11L); Lit (smi 22L)],
+            setAllocEndToCurrent
+                (fsharpAgg(1, [Lit (smi 7L)],
+                    LetPrim(2, LowBuiltin "fsharp_array_len_smi", [Vreg 0],
+                        LetPrim(3, LowBuiltin "fsharp_array_get_index_raw", [Vreg 0; Lit 1L],
+                            LetPrim(4, LowOp (ICmp(W64, Eq)), [Vreg 2; Lit (smi 2L)],
+                                LetPrim(5, LowOp (ICmp(W64, Eq)), [Vreg 3; Lit (smi 22L)],
+                                    LetPrim(6, LowOp (IAnd W64), [Vreg 4; Vreg 5],
+                                        Return(Vreg 6)))))))))
+    let run = runLow name main
+    requireEq name 1L run.Result
+    requireGc name run
+    printOk name run
+
+let private testFSharpArraySetOldToYoungAfterGc () =
+    let name = "array-set-old-young-gc"
+    Js.Program.ensureJitInitialized() |> ignore
+    let left = Js.IR.LowerToLowIR.allocPermanentString "old"
+    let right = Js.IR.LowerToLowIR.allocPermanentString "young"
+    if left = 3L || right = 3L then
+        failwith "permanent string allocator was not initialized"
+    let main =
+        fsharpAggWithCtor(0, "fsharp_array_new", [Lit 0L],
+            setAllocEndToCurrent
+                (fsharpAgg(2, [Lit (smi 7L)],
+                    LetPrim(10, LowBuiltin "str_concat", [Lit left; Lit right],
+                        LetPrim(1, LowBuiltin "fsharp_array_set", [Vreg 0; Lit (smi 0L); Vreg 10],
+                            LetAtom(10, Lit 3L,
+                                setAllocEndToCurrent
+                                    (fsharpAgg(3, [Lit (smi 8L)],
+                                        LetPrim(4, LowBuiltin "fsharp_array_get_index", [Vreg 0; Lit 0L],
+                                            LetPrim(5, LowBuiltin "fsharp_string_length_value", [Vreg 4],
+                                                Return(Vreg 5)))))))))))
+    let run = runLow name main
+    requireEq name 8L run.Result
+    if run.GcDelta < 2L then
+        failwithf "%s: expected at least two minor GCs, delta=%d" name run.GcDelta
+    printOk name run
+
+let private testPrivateMutableSmiSetAfterGc () =
+    let name = "private-mutable-smi-set-gc"
+    let main =
+        fsharpAgg(0, [Lit (smi 11L)],
+            LetPrim(1, LowBuiltin "fsharp_private_field_set_smi", [Vreg 0; Lit 0L; Lit (smi 77L)],
+                setAllocEndToCurrent
+                    (fsharpAgg(2, [Lit (smi 7L)],
+                        LetPrim(3, LowBuiltin "fsharp_private_field_get_smi", [Vreg 0; Lit 0L],
+                            Return(Vreg 3))))))
+    let run = runLow name main
+    requireEq name (smi 77L) run.Result
+    requireGc name run
+    printOk name run
+
+let private testPrivateMutableRefSetAfterGc () =
+    let name = "private-mutable-ref-set-gc"
+    Js.Program.ensureJitInitialized() |> ignore
+    let left = Js.IR.LowerToLowIR.allocPermanentString "abc"
+    let right = Js.IR.LowerToLowIR.allocPermanentString "def"
+    if left = 3L || right = 3L then
+        failwith "permanent string allocator was not initialized"
+    let main =
+        fsharpAgg(0, [Lit 0L],
+            LetPrim(10, LowBuiltin "str_concat", [Lit left; Lit right],
+                LetPrim(1, LowBuiltin "fsharp_private_field_set_unchecked", [Vreg 0; Lit 0L; Vreg 10],
+                    setAllocEndToCurrent
+                        (fsharpAgg(2, [Lit (smi 7L)],
+                            LetPrim(3, LowBuiltin "fsharp_private_immutable_field_get_unchecked", [Vreg 0; Lit 0L],
+                                LetPrim(4, LowBuiltin "fsharp_string_length_value", [Vreg 3],
+                                    Return(Vreg 4))))))))
+    let run = runLow name main
+    requireEq name 6L run.Result
+    requireGc name run
+    printOk name run
+
+let private testPrivateMutableRefSetOldToYoungAfterGc () =
+    let name = "private-mutable-ref-set-old-young-gc"
+    Js.Program.ensureJitInitialized() |> ignore
+    let left = Js.IR.LowerToLowIR.allocPermanentString "old"
+    let right = Js.IR.LowerToLowIR.allocPermanentString "young"
+    if left = 3L || right = 3L then
+        failwith "permanent string allocator was not initialized"
+    let main =
+        fsharpAgg(0, [Lit 0L],
+            setAllocEndToCurrent
+                (fsharpAgg(2, [Lit (smi 7L)],
+                    LetPrim(10, LowBuiltin "str_concat", [Lit left; Lit right],
+                        LetPrim(1, LowBuiltin "fsharp_private_field_set_unchecked", [Vreg 0; Lit 0L; Vreg 10],
+                            LetAtom(10, Lit 3L,
+                                setAllocEndToCurrent
+                                    (fsharpAgg(3, [Lit (smi 8L)],
+                                        LetPrim(4, LowBuiltin "fsharp_private_immutable_field_get_unchecked", [Vreg 0; Lit 0L],
+                                            LetPrim(5, LowBuiltin "fsharp_string_length_value", [Vreg 4],
+                                                Return(Vreg 5)))))))))))
+    let run = runLow name main
+    requireEq name 8L run.Result
+    if run.GcDelta < 2L then
+        failwithf "%s: expected at least two minor GCs, delta=%d" name run.GcDelta
+    printOk name run
+
+let private testPrivateMutableSmiUncheckedGetAfterGc () =
+    let name = "private-mutable-smi-unchecked-get-gc"
+    let main =
+        fsharpAgg(0, [Lit (smi 11L); Lit (smi 44L)],
+            setAllocEndToCurrent
+                (fsharpAgg(1, [Lit (smi 7L)],
+                    LetPrim(2, LowBuiltin "fsharp_private_field_get_smi_unchecked", [Vreg 0; Lit 1L],
+                        Return(Vreg 2)))))
+    let run = runLow name main
+    requireEq name (smi 44L) run.Result
+    requireGc name run
+    printOk name run
+
+let private testPrivateMutableSmiUncheckedSetAfterGc () =
+    let name = "private-mutable-smi-unchecked-set-gc"
+    let main =
+        fsharpAgg(0, [Lit (smi 11L); Lit (smi 22L)],
+            LetPrim(1, LowBuiltin "fsharp_private_field_set_smi_unchecked", [Vreg 0; Lit 1L; Lit (smi 88L)],
+                setAllocEndToCurrent
+                    (fsharpAgg(2, [Lit (smi 7L)],
+                        LetPrim(3, LowBuiltin "fsharp_private_field_get_smi", [Vreg 0; Lit 1L],
+                            Return(Vreg 3))))))
+    let run = runLow name main
+    requireEq name (smi 88L) run.Result
+    requireGc name run
+    printOk name run
+
+let private testScalarFieldBitmapNotForwardedAfterGc () =
+    let name = "scalar-field-bitmap-not-forwarded"
+    let main =
+        LetJsNewArray(0, [Lit (smi 11L)],
+            LetPrim(1, LowOp (IAdd W64), [Vreg 0; Lit 0L],
+                fsharpAggWithCtor(2, "fsharp_tuple_new:gc=0", [Vreg 1],
+                    setAllocEndToCurrent
+                        (LetJsNewArray(3, [Lit (smi 5L)],
+                            LetPrim(4, LowBuiltin "fsharp_private_immutable_field_get_raw", [Vreg 2; Lit 0L],
+                                LetPrim(5, LowOp (ICmp(W64, Eq)), [Vreg 4; Vreg 1],
+                                    Return(Vreg 5))))))))
+    let run = runLow name main
+    requireEq name 1L run.Result
+    requireGc name run
+    printOk name run
+
+let private testFSharpArrayScalarElementNotForwardedAfterGc () =
+    let name = "array-scalar-element-not-forwarded"
+    let main =
+        LetJsNewArray(0, [Lit (smi 11L)],
+            LetPrim(1, LowOp (IAdd W64), [Vreg 0; Lit 0L],
+                fsharpAggWithCtor(2, "fsharp_array_new:gc=0", [Vreg 1],
+                    setAllocEndToCurrent
+                        (LetJsNewArray(3, [Lit (smi 5L)],
+                            LetPrim(4, LowBuiltin "fsharp_array_get_index_raw", [Vreg 2; Lit 0L],
+                                LetPrim(5, LowOp (ICmp(W64, Eq)), [Vreg 4; Vreg 1],
+                                    Return(Vreg 5))))))))
+    let run = runLow name main
+    requireEq name 1L run.Result
+    requireGc name run
+    printOk name run
+
+let runAll () =
+    printfn ""
+    printfn "=============================================="
+    printfn "  LowCodeGen F# Aggregate Fast-Path Tests"
+    printfn "=============================================="
+    try
+        testFSharpConstructorLowersToDedicatedLowIRNode ()
+        testFSharpArrayConstructorLowersToDedicatedLowIRNode ()
+        testFSharpConstructorCodegenFallback ()
+        testFSharpAggregateHeapTagIsNotArray ()
+        testPrivateUnionTagImmediate ()
+        testPrivateUnionTagHeapAfterGc ()
+        testPrivateUnionTagRawCodeShape ()
+        testPrivateImmutableSmiFieldAfterGc ()
+        testPrivateImmutableStringFieldAfterGc ()
+        testPrivateUncheckedFieldAfterGc ()
+        testFSharpArrayLengthAndGetAfterGc ()
+        testFSharpArraySetOldToYoungAfterGc ()
+        testPrivateMutableSmiSetAfterGc ()
+        testPrivateMutableRefSetAfterGc ()
+        testPrivateMutableRefSetOldToYoungAfterGc ()
+        testPrivateMutableSmiUncheckedGetAfterGc ()
+        testPrivateMutableSmiUncheckedSetAfterGc ()
+        testScalarFieldBitmapNotForwardedAfterGc ()
+        testFSharpArrayScalarElementNotForwardedAfterGc ()
+        printfn "  F# AGGREGATE FAST PATHS: ALL TESTS PASSED!"
+        0
+    with ex ->
+        printfn "  F# AGGREGATE FAST PATH TEST FAILED: %s" ex.Message
+        printfn "  %s" (ex.StackTrace.Split('\n').[0])
+        1

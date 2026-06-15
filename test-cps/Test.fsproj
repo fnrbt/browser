@@ -7,11 +7,23 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="LowCodeGenGcBitmapTests.fs" />
+    <Compile Include="LowCodeGenStringBuiltinTests.fs" />
+    <Compile Include="LowCodeGenFSharpAggregateTests.fs" />
+    <Compile Include="LowCodeGenArrayBuiltinTests.fs" />
+    <Compile Include="LowCodeGenLocalRaTests.fs" />
+    <Compile Include="HighLangOptimizeTests.fs" />
+    <Compile Include="LowIROptimizeTests.fs" />
+    <Compile Include="CpsOptimizeTests.fs" />
+    <Compile Include="LinearCpsOptimizeTests.fs" />
+    <Compile Include="ContificationTests.fs" />
+    <Compile Include="SsaDeadPhiTests.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\compiler\Compiler.fsproj" />
+    <ProjectReference Include="..\js\Js.fsproj" />
   </ItemGroup>
 
 </Project>

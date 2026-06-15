@@ -1,0 +1,144 @@
+module TestCps.HighLangOptimizeTests
+
+open Js.IR
+open Js.IR.Types
+open Js.IR.Ident
+
+module HL = Js.IR.HighLang
+
+let private expect label condition =
+    if condition then
+        printfn "  PASS: %s" label
+        0
+    else
+        printfn "  FAIL: %s" label
+        1
+
+let private strLit s = HL.Lit(HL.LString s)
+let private intLit n = HL.Lit(HL.LInt n)
+
+let private literalStringArgs value literal =
+    value
+    :: intLit (int64 (String.length literal))
+    :: (literal |> Seq.map (fun ch -> intLit (int64 (int ch))) |> Seq.toList)
+
+let rec private containsBuiltin name expr =
+    let many xs = xs |> List.exists (containsBuiltin name)
+    match expr with
+    | HL.Builtin(name', args) -> name' = name || many args
+    | HL.Lit _ | HL.Var _ | HL.Continue _ | HL.Rethrow _ -> false
+    | HL.Let(_, value, body) -> containsBuiltin name value || containsBuiltin name body
+    | HL.Set(_, value) -> containsBuiltin name value
+    | HL.LetRec(bindings, body) ->
+        containsBuiltin name body || (bindings |> List.exists (fun (_, _, _, body) -> containsBuiltin name body))
+    | HL.Lambda(_, _, body) -> containsBuiltin name body
+    | HL.Seq(a, b) -> containsBuiltin name a || containsBuiltin name b
+    | HL.If(c, t, e) -> containsBuiltin name c || containsBuiltin name t || containsBuiltin name e
+    | HL.Block body | HL.Loop body -> containsBuiltin name body
+    | HL.Break(_, values) | HL.Return values -> many values
+    | HL.Op(_, args)
+    | HL.JsOp(_, args)
+    | HL.Intrinsic(_, args) -> many args
+    | HL.Call(func, args) -> containsBuiltin name func || many args
+    | HL.Load(_, ptr) -> containsBuiltin name ptr
+    | HL.Store(_, ptr, value) -> containsBuiltin name ptr || containsBuiltin name value
+    | HL.JsPropGet(obj, _) -> containsBuiltin name obj
+    | HL.JsPropSet(obj, _, value) -> containsBuiltin name obj || containsBuiltin name value
+    | HL.JsPropGetDyn(obj, key)
+    | HL.JsArrayGet(obj, key) -> containsBuiltin name obj || containsBuiltin name key
+    | HL.JsPropSetDyn(obj, key, value)
+    | HL.JsArraySet(obj, key, value) -> containsBuiltin name obj || containsBuiltin name key || containsBuiltin name value
+    | HL.JsNewArray elems -> many elems
+    | HL.JsNewObject props -> props |> List.exists (snd >> containsBuiltin name)
+    | HL.Throw(_, payload) -> many payload
+    | HL.Try(body, catches, catchAll) ->
+        containsBuiltin name body
+        || (catches |> List.exists (fun (_, _, handler) -> containsBuiltin name handler))
+        || (catchAll |> Option.exists (containsBuiltin name))
+    | HL.ICGet(obj, _, _) -> containsBuiltin name obj
+    | HL.Await(promise, _) -> containsBuiltin name promise
+    | HL.Yield(value, _) -> containsBuiltin name value
+
+let private testShortCircuitAndWhileCondition () =
+    let a = src "a"
+    let b = src "b"
+    let x = src "x"
+    let loopStep = HL.Set(x, HL.Op(IAdd W64, [HL.Var x; HL.lit 1L]))
+    let loop =
+        HL.Loop(
+            HL.If(
+                HL.If(HL.Var a, HL.Var b, HL.lit 0L),
+                HL.Seq(loopStep, HL.Continue 0),
+                HL.Break(0, [])))
+
+    match HighLangOptimize.optimizeExpr loop with
+    | HL.Loop(
+        HL.If(
+            HL.Var a',
+            HL.If(
+                HL.Var b',
+                HL.Seq(HL.Set(x', _), HL.Continue 0),
+                HL.Break(0, [])),
+            HL.Break(0, []))) ->
+        expect
+            "while (a && b) lowers to nested branch control"
+            (a' = a && b' = b && x' = x)
+    | other ->
+        printfn "  FAIL: while (a && b) lowers to nested branch control"
+        printfn "    got: %A" other
+        1
+
+let private testLowercaseLiteralTestRewrite () =
+    let input = src "input"
+    let lower = src "lower"
+    let expr =
+        HL.Let(
+            [lower],
+            HL.Builtin("method_str_toLowerCase", [HL.Builtin("method_str_trim", [HL.Var input])]),
+            HL.If(
+                HL.Builtin("fsharp_string_starts_with_lit", literalStringArgs (HL.Var lower) "rgb("),
+                intLit 1L,
+                intLit 0L))
+
+    let oldGate = System.Environment.GetEnvironmentVariable("JS_HL_LOWERCASE_LITERAL_TESTS")
+    System.Environment.SetEnvironmentVariable("JS_HL_LOWERCASE_LITERAL_TESTS", "1")
+    let optimized =
+        try
+            HighLangOptimize.optimizeExpr expr
+        finally
+            System.Environment.SetEnvironmentVariable("JS_HL_LOWERCASE_LITERAL_TESTS", oldGate)
+    expect
+        "lowercase temp feeding literal prefix test avoids ToLower"
+        (containsBuiltin "fsharp_string_starts_with_lower_lit" optimized
+         && containsBuiltin "method_str_trim" optimized
+         && not (containsBuiltin "method_str_toLowerCase" optimized))
+
+let private testIntegerIfFoldKeepsSemanticsBounded () =
+    let foldedFalse =
+        HighLangOptimize.optimizeExpr (HL.If(intLit 0L, intLit 10L, intLit 20L))
+    let foldedTrue =
+        HighLangOptimize.optimizeExpr (HL.If(intLit 1L, intLit 10L, intLit 20L))
+    let taggedJsFalse =
+        HighLangOptimize.optimizeExpr (HL.If(intLit 4L, intLit 10L, intLit 20L))
+    let arbitraryTaggedValue =
+        HighLangOptimize.optimizeExpr (HL.If(intLit 5L, intLit 10L, intLit 20L))
+
+    let ok =
+        foldedFalse = intLit 20L
+        && foldedTrue = intLit 10L
+        && taggedJsFalse = HL.If(intLit 4L, intLit 10L, intLit 20L)
+        && arbitraryTaggedValue = HL.If(intLit 5L, intLit 10L, intLit 20L)
+
+    expect
+        "integer If folding is limited to raw 0/1 booleans"
+        ok
+
+let runAll () =
+    printfn ""
+    printfn "=========================================="
+    printfn "  HighLang Optimize Tests"
+    printfn "=========================================="
+    [ testShortCircuitAndWhileCondition
+      testLowercaseLiteralTestRewrite
+      testIntegerIfFoldKeepsSemanticsBounded ]
+    |> List.sumBy (fun test -> test ())

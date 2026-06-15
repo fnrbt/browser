@@ -18,15 +18,15 @@ type LexerState = {
     mutable Pos: int
 }
 
-let private atEnd state =
+let private lexAtEnd (state: LexerState) =
     state.Pos >= state.Input.Length
 
-let private peek state =
-    if atEnd state then '\000'
+let private lexPeek (state: LexerState) =
+    if lexAtEnd state then '\000'
     else state.Input.[state.Pos]
 
-let private advance state =
-    let c = peek state
+let private lexAdvance (state: LexerState) =
+    let c = lexPeek state
     state.Pos <- state.Pos + 1
     c
 
@@ -48,21 +48,63 @@ let private isAttrNameChar c =
     && c <> '\''
     && c <> '<'
 
-let private skipWhitespace state =
-    while not (atEnd state) && isWhitespace (peek state) do
-        advance state |> ignore
+let private skipWhitespace (state: LexerState) =
+    let input = state.Input
+    let length = input.Length
+    let mutable pos = state.Pos
+    while pos < length && isWhitespace input.[pos] do
+        pos <- pos + 1
+    state.Pos <- pos
 
-let private readWhile pred state =
+let private readWhile pred (state: LexerState) =
+    let input = state.Input
+    let length = input.Length
     let start = state.Pos
-    while not (atEnd state) && pred (peek state) do
-        advance state |> ignore
-    state.Input.Substring(start, state.Pos - start)
+    let mutable pos = start
+    while pos < length && pred input.[pos] do
+        pos <- pos + 1
+    state.Pos <- pos
+    input.Substring(start, pos - start)
 
-let private readUntil ch state =
+let private readIdent (state: LexerState) =
+    let input = state.Input
+    let length = input.Length
     let start = state.Pos
-    while not (atEnd state) && peek state <> ch do
-        advance state |> ignore
-    state.Input.Substring(start, state.Pos - start)
+    let mutable pos = start
+    while pos < length && isIdentChar input.[pos] do
+        pos <- pos + 1
+    state.Pos <- pos
+    input.Substring(start, pos - start)
+
+let private readAttrName (state: LexerState) =
+    let input = state.Input
+    let length = input.Length
+    let start = state.Pos
+    let mutable pos = start
+    while pos < length && isAttrNameChar input.[pos] do
+        pos <- pos + 1
+    state.Pos <- pos
+    input.Substring(start, pos - start)
+
+let private readUnquotedAttrValue (state: LexerState) =
+    let input = state.Input
+    let length = input.Length
+    let start = state.Pos
+    let mutable pos = start
+    while pos < length && not (isWhitespace input.[pos]) && input.[pos] <> '>' do
+        pos <- pos + 1
+    state.Pos <- pos
+    input.Substring(start, pos - start)
+
+let private readUntil ch (state: LexerState) =
+    let input = state.Input
+    let length = input.Length
+    let start = state.Pos
+    let mutable pos = start
+    while pos < length && input.[pos] <> ch do
+        pos <- pos + 1
+    state.Pos <- pos
+    input.Substring(start, pos - start)
 
 /// Look up a named HTML entity, returning the decoded string
 let private lookupEntity (entity: string) : string option =
@@ -162,114 +204,112 @@ let private decodeEntities (text: string) : string =
                 i <- i + 1
         sb.ToString()
 
-let private expect ch state =
-    if peek state <> ch then
-        failwithf "Expected '%c' but got '%c' at position %d" ch (peek state) state.Pos
-    advance state |> ignore
+let private expectChar ch (state: LexerState) =
+    if lexPeek state <> ch then
+        failwithf "Expected '%c' but got '%c' at position %d" ch (lexPeek state) state.Pos
+    lexAdvance state |> ignore
 
-let private parseAttrValue state =
+let private parseAttrValue (state: LexerState) =
     skipWhitespace state
-    match peek state with
+    match lexPeek state with
     | '"' ->
-        advance state |> ignore
+        lexAdvance state |> ignore
         let value = readUntil '"' state
-        advance state |> ignore
+        lexAdvance state |> ignore
         decodeEntities value
     | '\'' ->
-        advance state |> ignore
+        lexAdvance state |> ignore
         let value = readUntil '\'' state
-        advance state |> ignore
+        lexAdvance state |> ignore
         decodeEntities value
     | _ ->
-        decodeEntities (readWhile (fun c -> not (isWhitespace c) && c <> '>') state)
+        decodeEntities (readUnquotedAttrValue state)
 
-let private parseAttr state =
+let private parseAttr (state: LexerState) =
     skipWhitespace state
-    let name = readWhile isAttrNameChar state
+    let name = readAttrName state
     skipWhitespace state
-    if peek state = '=' then
-        advance state |> ignore
+    if lexPeek state = '=' then
+        lexAdvance state |> ignore
         let value = parseAttrValue state
         (name, value)
     else
         (name, "")
 
-let private parseAttrs state =
+let private parseAttrs (state: LexerState) =
     let mutable attrs = []
-    while not (atEnd state) && peek state <> '>' && peek state <> '/' do
-        let posBefore = state.Pos
-        let attr = parseAttr state
-        if fst attr <> "" then
-            attrs <- attr :: attrs
-        skipWhitespace state
-        if state.Pos = posBefore then
-            // No progress — skip unrecognized character to avoid infinite loop
-            advance state |> ignore
+    let mutable cont = true
+    while cont do
+        let pos = state.Pos
+        if pos >= state.Input.Length || state.Input.[pos] = '>' || state.Input.[pos] = '/' then
+            cont <- false
+        else
+            let posBefore = state.Pos
+            let attr = parseAttr state
+            if fst attr <> "" then
+                attrs <- attr :: attrs
+            skipWhitespace state
+            if state.Pos = posBefore then
+                // No progress — skip unrecognized character to avoid infinite loop
+                state.Pos <- min state.Input.Length (state.Pos + 1)
     List.rev attrs
 
-let private skipComment state =
+let private skipComment (state: LexerState) =
     // Skip past "<!--" ... "-->" or "<!DOCTYPE ...>" etc.
     // We've already consumed '<', now at '!'
-    advance state |> ignore  // skip '!'
-    if not (atEnd state) && peek state = '-' then
-        advance state |> ignore  // skip first '-'
-        if not (atEnd state) && peek state = '-' then
-            advance state |> ignore  // skip second '-', now inside comment body
-            // Scan for "-->" end marker
-            let mutable dashes = 0
-            let mutable found = false
-            while not (atEnd state) && not found do
-                let c = advance state
-                if c = '-' then dashes <- dashes + 1
-                elif c = '>' && dashes >= 2 then found <- true
-                else dashes <- 0
+    let input = state.Input
+    let length = input.Length
+    state.Pos <- min length (state.Pos + 1)  // skip '!'
+    if state.Pos < length && input.[state.Pos] = '-' then
+        state.Pos <- state.Pos + 1  // skip first '-'
+        if state.Pos < length && input.[state.Pos] = '-' then
+            state.Pos <- state.Pos + 1  // skip second '-', now inside comment body
+            let endIndex = input.IndexOf("-->", state.Pos)
+            state.Pos <- if endIndex >= 0 then endIndex + 3 else length
         else
             // "<! -" but not "<!--", skip to next '>'
-            while not (atEnd state) && peek state <> '>' do advance state |> ignore
-            if not (atEnd state) then advance state |> ignore
+            let endIndex = input.IndexOf(">", state.Pos)
+            state.Pos <- if endIndex >= 0 then endIndex + 1 else length
     else
         // "<!" followed by non-dash (e.g. <!DOCTYPE>), skip to next '>'
-        while not (atEnd state) && peek state <> '>' do advance state |> ignore
-        if not (atEnd state) then advance state |> ignore
+        let endIndex = input.IndexOf(">", state.Pos)
+        state.Pos <- if endIndex >= 0 then endIndex + 1 else length
 
-let private parseTag state =
-    expect '<' state
-    if peek state = '?' then
+let private parseTag (state: LexerState) =
+    let input = state.Input
+    let length = input.Length
+    if state.Pos >= length || input.[state.Pos] <> '<' then
+        failwithf "Expected '<' at position %d" state.Pos
+    state.Pos <- state.Pos + 1
+    if state.Pos < length && input.[state.Pos] = '?' then
         // XML processing instruction (<?xml ... ?>), skip to ?>
-        let mutable found = false
-        while not (atEnd state) && not found do
-            if peek state = '?' then
-                advance state |> ignore  // skip '?'
-                if not (atEnd state) && peek state = '>' then
-                    advance state |> ignore  // skip '>'
-                    found <- true
-            else
-                advance state |> ignore
+        let endIndex = input.IndexOf("?>", state.Pos)
+        state.Pos <- if endIndex >= 0 then endIndex + 2 else length
         TText ""  // Emit empty text (will be filtered)
-    elif peek state = '!' then
+    elif state.Pos < length && input.[state.Pos] = '!' then
         // HTML comment (<!-- ... -->) or doctype (<!DOCTYPE ...>)
         skipComment state
         TText ""  // Emit empty text (will be filtered)
-    elif peek state = '/' then
-        advance state |> ignore
-        let name = readWhile isIdentChar state
+    elif state.Pos < length && input.[state.Pos] = '/' then
+        state.Pos <- state.Pos + 1
+        let name = readIdent state
         skipWhitespace state
-        expect '>' state
+        expectChar '>' state
         TCloseTag name
     else
-        let name = readWhile isIdentChar state
+        let name = readIdent state
         let attrs = parseAttrs state
         skipWhitespace state
-        if peek state = '/' then
-            advance state |> ignore
+        if state.Pos < state.Input.Length && state.Input.[state.Pos] = '/' then
+            state.Pos <- state.Pos + 1
             skipWhitespace state
-            expect '>' state
+            expectChar '>' state
             TOpenTag (name, attrs, true)
         else
-            expect '>' state
+            expectChar '>' state
             TOpenTag (name, attrs, false)
 
-let private parseText state =
+let private parseText (state: LexerState) =
     let text = readUntil '<' state
     // Don't collapse whitespace here - let the CSS white-space property
     // in the layout engine handle it. This preserves newlines for <pre> elements.
@@ -280,20 +320,19 @@ let private rawTextElements = Set.ofList ["script"; "style"; "noscript"]
 
 /// Read raw text content until a matching close tag, returning the text
 let private readRawUntilClose (state: LexerState) (tagName: string) : string =
-    let closeTag = "</" + tagName.ToLower()
+    let closeTag = "</" + tagName.ToLowerInvariant()
     let start = state.Pos
-    let mutable found = false
-    while not (atEnd state) && not found do
-        if state.Pos + closeTag.Length <= state.Input.Length &&
-           state.Input.Substring(state.Pos, closeTag.Length).ToLower() = closeTag then
-            found <- true
-        else
-            state.Pos <- state.Pos + 1
-    state.Input.Substring(start, state.Pos - start)
+    let lowerInput = state.Input.ToLowerInvariant()
+    let closeIndex = lowerInput.IndexOf(closeTag, start)
+    let finish =
+        if closeIndex >= 0 then closeIndex
+        else state.Input.Length
+    state.Pos <- finish
+    state.Input.Substring(start, finish - start)
 
-let rec private nextToken state =
-    if atEnd state then TEof
-    elif peek state = '<' then
+let rec private nextToken (state: LexerState) =
+    if state.Pos >= state.Input.Length then TEof
+    elif state.Input.[state.Pos] = '<' then
         let start = state.Pos
         try
             let tok = parseTag state
@@ -306,43 +345,185 @@ let rec private nextToken state =
             TText "<"
     else parseText state
 
-let tokenize input =
+let private tokenizeResizeArray input =
     let state = { Input = input; Pos = 0 }
-    let rec loop acc =
+    let tokens = ResizeArray<Token>()
+    let mutable finished = false
+    while not finished do
         let tok = nextToken state
         match tok with
-        | TEof -> List.rev (tok :: acc)
+        | TEof ->
+            tokens.Add tok
+            finished <- true
         | TOpenTag (name, _, false) when Set.contains (name.ToLowerInvariant()) rawTextElements ->
             // Raw text element: read content as raw text (don't parse as HTML)
             let rawContent = readRawUntilClose state (name.ToLowerInvariant())
             // Skip past the close tag that readRawUntilClose stopped at
-            if not (atEnd state) then
+            if not (lexAtEnd state) then
                 let closeTag = "</" + name.ToLowerInvariant()
+                let lowerInput = state.Input.ToLowerInvariant()
                 if state.Pos + closeTag.Length <= state.Input.Length &&
-                   state.Input.Substring(state.Pos, closeTag.Length).ToLower() = closeTag then
+                   lowerInput.IndexOf(closeTag, state.Pos) = state.Pos then
                     state.Pos <- state.Pos + closeTag.Length
-                    while not (atEnd state) && peek state <> '>' do
-                        state.Pos <- state.Pos + 1
-                    if not (atEnd state) then
-                        state.Pos <- state.Pos + 1 // skip '>'
-            let acc = tok :: acc  // Add the open tag
+                    let endIndex = state.Input.IndexOf(">", state.Pos)
+                    state.Pos <- if endIndex >= 0 then endIndex + 1 else state.Input.Length
+            tokens.Add tok
             // For <style>, preserve content as text node; for <script>/<noscript>, discard.
             // The browser currently always runs with scripting enabled, so noscript fallback
             // markup must not become renderable or script-visible DOM content.
-            let acc =
-                if name.ToLowerInvariant() = "style" && rawContent.Trim().Length > 0 then
-                    TText rawContent :: acc
-                else
-                    acc
-            loop (TCloseTag name :: acc)
-        | _ -> loop (tok :: acc)
-    loop []
+            if name.ToLowerInvariant() = "style" && rawContent.Trim().Length > 0 then
+                tokens.Add (TText rawContent)
+            tokens.Add (TCloseTag name)
+        | _ ->
+            tokens.Add tok
+    tokens
+
+let private tokenizeArray input =
+    tokenizeResizeArray input |> Seq.toArray
+
+let tokenize input =
+    tokenizeResizeArray input |> List.ofSeq
+
+let htmlLexerProgressShape (input: string) (limit: int) =
+    let state = { Input = input; Pos = 0 }
+    let mutable checksum = 0
+    let mutable i = 0
+    while i < limit && not (lexAtEnd state) do
+        let c = lexAdvance state
+        checksum <- checksum + int c + state.Pos
+        i <- i + 1
+    checksum + state.Pos
+
+let private htmlTokenShape token =
+    match token with
+    | TEof -> 1
+    | TText text -> 10 + text.Length
+    | TCloseTag name -> 20 + name.Length
+    | TOpenTag (name, attrs, selfClosing) ->
+        30 + name.Length + attrs.Length + (if selfClosing then 1 else 0)
+
+let htmlIndexOfStartShape (input: string) =
+    let lowerInput = input.ToLowerInvariant()
+    let first = lowerInput.IndexOf("</script>", 0)
+    let second = lowerInput.IndexOf("</script>", 8)
+    first + second
+
+let htmlRawScriptManualShape (input: string) =
+    let state = { Input = input; Pos = 8 }
+    let raw = readRawUntilClose state "script"
+    raw.Length + state.Pos
+
+let htmlRawScriptShape (input: string) =
+    let state = { Input = input; Pos = 0 }
+    let token = nextToken state
+    let afterOpen = state.Pos
+    let raw = readRawUntilClose state "script"
+    htmlTokenShape token + afterOpen + raw.Length + state.Pos
+
+let htmlScriptRawStateShape (input: string) =
+    let state = { Input = input; Pos = 0 }
+    let mutable found = false
+    let mutable afterOpen = -1
+    let mutable closeIndex = -1
+    let mutable afterRead = -1
+    let mutable afterSkip = -1
+    let mutable rawLength = -1
+    while not found && not (lexAtEnd state) do
+        match nextToken state with
+        | TOpenTag (name, _, false) when name = "script" ->
+            found <- true
+            afterOpen <- state.Pos
+            let closeTag = "</" + name.ToLowerInvariant()
+            let lowerInput = state.Input.ToLowerInvariant()
+            closeIndex <- lowerInput.IndexOf(closeTag, state.Pos)
+            let raw = readRawUntilClose state (name.ToLowerInvariant())
+            rawLength <- raw.Length
+            afterRead <- state.Pos
+            if not (lexAtEnd state) then
+                if state.Pos + closeTag.Length <= state.Input.Length &&
+                   lowerInput.IndexOf(closeTag, state.Pos) = state.Pos then
+                    state.Pos <- state.Pos + closeTag.Length
+                    let endIndex = state.Input.IndexOf(">", state.Pos)
+                    state.Pos <- if endIndex >= 0 then endIndex + 1 else state.Input.Length
+            afterSkip <- state.Pos
+        | TEof ->
+            found <- true
+        | _ -> ()
+    afterOpen + closeIndex + afterRead + afterSkip + rawLength
+
+let htmlScriptRawStateComponent (input: string) (part: int) =
+    let state = { Input = input; Pos = 0 }
+    let mutable found = false
+    let mutable afterOpen = -1
+    let mutable closeIndex = -1
+    let mutable afterRead = -1
+    let mutable afterSkip = -1
+    let mutable rawLength = -1
+    while not found && not (lexAtEnd state) do
+        match nextToken state with
+        | TOpenTag (name, _, false) when name = "script" ->
+            found <- true
+            afterOpen <- state.Pos
+            let closeTag = "</" + name.ToLowerInvariant()
+            let lowerInput = state.Input.ToLowerInvariant()
+            closeIndex <- lowerInput.IndexOf(closeTag, state.Pos)
+            let raw = readRawUntilClose state (name.ToLowerInvariant())
+            rawLength <- raw.Length
+            afterRead <- state.Pos
+            if not (lexAtEnd state) then
+                if state.Pos + closeTag.Length <= state.Input.Length &&
+                   lowerInput.IndexOf(closeTag, state.Pos) = state.Pos then
+                    state.Pos <- state.Pos + closeTag.Length
+                    let endIndex = state.Input.IndexOf(">", state.Pos)
+                    state.Pos <- if endIndex >= 0 then endIndex + 1 else state.Input.Length
+            afterSkip <- state.Pos
+        | TEof ->
+            found <- true
+        | _ -> ()
+    match part with
+    | 0 -> afterOpen
+    | 1 -> closeIndex
+    | 2 -> afterRead
+    | 3 -> afterSkip
+    | 4 -> rawLength
+    | _ -> -1
+
+let tokenizePrefixShape (input: string) (limit: int) =
+    let state = { Input = input; Pos = 0 }
+    let mutable checksum = 0
+    let mutable i = 0
+    let mutable done' = false
+    while i < limit && not done' do
+        let before = state.Pos
+        let token = nextToken state
+        checksum <- checksum + htmlTokenShape token
+        i <- i + 1
+        match token with
+        | TEof -> done' <- true
+        | _ ->
+            if state.Pos = before then
+                checksum <- checksum + 1000000
+                state.Pos <- min state.Input.Length (state.Pos + 1)
+    checksum
 
 // ============================================================================
 // Parser (token-level, using ParserCombinators)
 // ============================================================================
 
 open Browser.ParserCombinators
+
+let private htmlParserAtEnd (state: ParserState<Token>) =
+    state.Pos >= state.Tokens.Length
+
+let private htmlPeekToken (state: ParserState<Token>) =
+    if htmlParserAtEnd state then TEof
+    else state.Tokens.[state.Pos]
+
+let private htmlAdvanceToken (state: ParserState<Token>) =
+    let tok = htmlPeekToken state
+    if not (htmlParserAtEnd state) then
+        state.Pos <- state.Pos + 1
+    tok
 
 /// HTML void elements (self-closing, no end tag)
 let private htmlVoidElements =
@@ -393,18 +574,18 @@ let private implicitlyCloses (parentTag: string) (childTag: string) : bool =
     | _ -> false
 
 /// Parse element with namespace context
-let rec private parseElementNs (ns: Namespace) state =
-    match peek state with
-    | Some (TText text) when text.Length > 0 ->
-        advance state |> ignore
+let rec private parseElementNs (ns: Namespace) (state: ParserState<Token>) =
+    match htmlPeekToken state with
+    | TText text when text.Length > 0 ->
+        htmlAdvanceToken state |> ignore
         Text text
-    | Some (TOpenTag (name, attrs, true)) ->
+    | TOpenTag (name, attrs, true) ->
         // Self-closing tag (explicit />) - valid in any namespace
-        advance state |> ignore
+        htmlAdvanceToken state |> ignore
         let elemNs = getNamespace name ns
         Element (name, elemNs, attrs, [])
-    | Some (TOpenTag (name, attrs, false)) ->
-        advance state |> ignore
+    | TOpenTag (name, attrs, false) ->
+        htmlAdvanceToken state |> ignore
         let elemNs = getNamespace name ns
         if isVoidElement name elemNs then
             // Void element (no closing tag needed in HTML)
@@ -413,59 +594,58 @@ let rec private parseElementNs (ns: Namespace) state =
             // Regular element with children - pass namespace to children
             let children = parseChildrenNs elemNs state (Some name)
             Element (name, elemNs, attrs, children)
-    | Some tok -> failwith (sprintf "Unexpected token: %A" tok)
-    | None -> failwith "Unexpected end of input"
+    | TEof -> failwith "Unexpected end of input"
+    | tok -> failwith (sprintf "Unexpected token: %A" tok)
 
 /// Parse children with namespace context
-and private parseChildrenNs (ns: Namespace) state stopTag =
-    let mutable children = []
+and private parseChildrenNs (ns: Namespace) (state: ParserState<Token>) stopTag =
+    let children = ResizeArray<Node>()
     let mutable cont = true
     while cont do
-        match peek state with
-        | Some TEof -> cont <- false
-        | Some (TCloseTag name) when Some name = stopTag ->
-            advance state |> ignore
+        match htmlPeekToken state with
+        | TEof -> cont <- false
+        | TCloseTag name when Some name = stopTag ->
+            htmlAdvanceToken state |> ignore
             cont <- false
-        | Some (TCloseTag _) ->
+        | TCloseTag _ ->
             // Mismatched close tag - stop parsing this level
-            advance state |> ignore
+            htmlAdvanceToken state |> ignore
             cont <- false
-        | Some (TOpenTag (childName, _, _)) when
+        | TOpenTag (childName, _, _) when
             stopTag.IsSome && implicitlyCloses stopTag.Value (childName.ToLowerInvariant()) ->
             // This child tag implicitly closes the parent - stop without consuming
             cont <- false
-        | Some (TText _) | Some (TOpenTag _) ->
-            children <- parseElementNs ns state :: children
-        | _ -> cont <- false
-    List.rev children
+        | TText _ | TOpenTag _ ->
+            children.Add (parseElementNs ns state)
+    List.ofSeq children
 
 /// Parse HTML/SVG document
 let parse html =
     try
-        let tokens = tokenize html
-        let state = create tokens
+        let state = tokenizeArray html |> createArray
         try
-            let rec parseAll acc =
-                match peek state with
-                | Some TEof -> List.rev acc
-                | Some (TText text) when text.Trim().Length = 0 ->
-                    advance state |> ignore
-                    parseAll acc
-                | Some (TCloseTag _) ->
+            let children = ResizeArray<Node>()
+            let mutable finished = false
+            while not finished do
+                match htmlPeekToken state with
+                | TEof -> finished <- true
+                | TText text when text.Trim().Length = 0 ->
+                    htmlAdvanceToken state |> ignore
+                | TCloseTag _ ->
                     // Stray close tag at top level - skip it
-                    advance state |> ignore
-                    parseAll acc
-                | _ -> parseAll (parseElementNs HTML state :: acc)
-            let children = parseAll []
+                    htmlAdvanceToken state |> ignore
+                | _ ->
+                    children.Add (parseElementNs HTML state)
+            let children = List.ofSeq children
             match children with
             | [] -> Element ("span", HTML, [], [])
             | [single] -> single
             | multiple -> Element ("div", HTML, [], multiple)
         with ex ->
             let currentTok =
-                match peek state with
-                | Some tok -> sprintf "%A" tok
-                | None -> "EOF"
+                match htmlPeekToken state with
+                | TEof -> "EOF"
+                | tok -> sprintf "%A" tok
             printfn "HTML parse error at token %d/%d (%s): %s" state.Pos state.Tokens.Length currentTok ex.Message
             eprintfn "%s" (ex.ToString())
             Element ("span", HTML, [], [])
@@ -477,22 +657,23 @@ let parse html =
 /// Parse an HTML fragment, returning a list of nodes (for innerHTML)
 let parseFragment html =
     try
-        let tokens = tokenize html
-        let state = create tokens
+        let state = tokenizeArray html |> createArray
         try
-            let rec parseAll acc =
-                match peek state with
-                | Some TEof -> List.rev acc
-                | Some (TCloseTag _) ->
-                    advance state |> ignore
-                    parseAll acc
-                | _ -> parseAll (parseElementNs HTML state :: acc)
-            parseAll []
+            let children = ResizeArray<Node>()
+            let mutable finished = false
+            while not finished do
+                match htmlPeekToken state with
+                | TEof -> finished <- true
+                | TCloseTag _ ->
+                    htmlAdvanceToken state |> ignore
+                | _ ->
+                    children.Add (parseElementNs HTML state)
+            List.ofSeq children
         with ex ->
             let currentTok =
-                match peek state with
-                | Some tok -> sprintf "%A" tok
-                | None -> "EOF"
+                match htmlPeekToken state with
+                | TEof -> "EOF"
+                | tok -> sprintf "%A" tok
             printfn "HTML parseFragment error at token %d/%d (%s): %s" state.Pos state.Tokens.Length currentTok ex.Message
             eprintfn "%s" (ex.ToString())
             []

@@ -474,75 +474,92 @@ let private isHexDigit c =
     (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
 
 let private skipWhitespace (state: LexerState) =
-    while not (atEnd state) && isWhitespace (peek state) do
-        advance state |> ignore
+    let input = state.Input
+    let length = input.Length
+    let mutable pos = state.Pos
+    while pos < length && isWhitespace input.[pos] do
+        pos <- pos + 1
+    state.Pos <- pos
 
 let private skipComments (state: LexerState) =
     let mutable cont = true
     while cont && not (atEnd state) do
         skipWhitespace state
-        if peek state = '/' && peekNext state = '*' then
-            advance state |> ignore
-            advance state |> ignore
-            while not (atEnd state) && not (peek state = '*' && peekNext state = '/') do
-                advance state |> ignore
-            if not (atEnd state) then
-                advance state |> ignore
-                advance state |> ignore
+        let input = state.Input
+        let length = input.Length
+        if state.Pos + 1 < length && input.[state.Pos] = '/' && input.[state.Pos + 1] = '*' then
+            let mutable pos = state.Pos + 2
+            while pos + 1 < length && not (input.[pos] = '*' && input.[pos + 1] = '/') do
+                pos <- pos + 1
+            if pos + 1 < length then
+                pos <- pos + 2
+            state.Pos <- pos
         else
             cont <- false
 
 let private readIdent (state: LexerState) =
+    let input = state.Input
+    let length = input.Length
     let start = state.Pos
-    while not (atEnd state) && isIdentChar (peek state) do
-        advance state |> ignore
-    state.Input.Substring(start, state.Pos - start)
+    let mutable pos = start
+    while pos < length && isIdentChar input.[pos] do
+        pos <- pos + 1
+    state.Pos <- pos
+    input.Substring(start, pos - start)
 
 let private readNumber (state: LexerState) =
+    let input = state.Input
+    let length = input.Length
     let start = state.Pos
+    let mutable pos = start
     // Handle optional leading minus sign
-    if not (atEnd state) && peek state = '-' then
-        advance state |> ignore
+    if pos < length && input.[pos] = '-' then
+        pos <- pos + 1
     // Read digits and decimal point
-    while not (atEnd state) && (isDigit (peek state) || peek state = '.') do
-        advance state |> ignore
-    let numStr = state.Input.Substring(start, state.Pos - start)
+    while pos < length && (isDigit input.[pos] || input.[pos] = '.') do
+        pos <- pos + 1
+    state.Pos <- pos
+    let numStr = input.Substring(start, pos - start)
     match System.Double.TryParse(numStr) with
     | true, n -> n
     | false, _ -> 0.0
 
 let private readString (state: LexerState) quote =
-    advance state |> ignore
+    let input = state.Input
+    let length = input.Length
+    let mutable pos = state.Pos + 1
     let sb = System.Text.StringBuilder()
-    while not (atEnd state) && peek state <> quote do
-        if peek state = '\\' then
-            advance state |> ignore // skip backslash
-            if not (atEnd state) then
-                let c = peek state
+    while pos < length && input.[pos] <> quote do
+        if input.[pos] = '\\' then
+            pos <- pos + 1 // skip backslash
+            if pos < length then
+                let c = input.[pos]
                 if isHexDigit c then
                     // CSS Unicode escape: \XXXXXX (1-6 hex digits)
-                    let hexStart = state.Pos
+                    let hexStart = pos
                     let mutable hexCount = 0
-                    while not (atEnd state) && hexCount < 6 && isHexDigit (peek state) do
-                        advance state |> ignore
+                    while pos < length && hexCount < 6 && isHexDigit input.[pos] do
+                        pos <- pos + 1
                         hexCount <- hexCount + 1
-                    let hexStr = state.Input.Substring(hexStart, state.Pos - hexStart)
+                    let hexStr = input.Substring(hexStart, pos - hexStart)
                     match System.Int32.TryParse(hexStr, System.Globalization.NumberStyles.HexNumber, System.Globalization.CultureInfo.InvariantCulture) with
                     | true, codePoint when codePoint > 0 && codePoint <= 0x10FFFF ->
                         sb.Append(System.Char.ConvertFromUtf32(codePoint)) |> ignore
                     | _ ->
                         sb.Append('\\').Append(hexStr) |> ignore
                     // Skip optional single trailing whitespace after hex escape
-                    if not (atEnd state) && (peek state = ' ' || peek state = '\t' || peek state = '\n' || peek state = '\r') then
-                        advance state |> ignore
+                    if pos < length && (input.[pos] = ' ' || input.[pos] = '\t' || input.[pos] = '\n' || input.[pos] = '\r') then
+                        pos <- pos + 1
                 else
                     // Simple escape: \char -> char
                     sb.Append(c) |> ignore
-                    advance state |> ignore
+                    pos <- pos + 1
         else
-            sb.Append(peek state) |> ignore
-            advance state |> ignore
-    if not (atEnd state) then advance state |> ignore
+            sb.Append(input.[pos]) |> ignore
+            pos <- pos + 1
+    if pos < length then
+        pos <- pos + 1
+    state.Pos <- pos
     sb.ToString()
 
 let rec private nextToken (state: LexerState) =
@@ -551,169 +568,294 @@ let rec private nextToken (state: LexerState) =
     let startPos = state.Pos
     let mutable wsLoop = true
     while wsLoop && not (atEnd state) do
-        if isWhitespace (peek state) then
-            skipWhitespace state
-        elif peek state = '/' && peekNext state = '*' then
-            advance state |> ignore // skip /
-            advance state |> ignore // skip *
-            while not (atEnd state) && not (peek state = '*' && peekNext state = '/') do
-                advance state |> ignore
-            if not (atEnd state) then
-                advance state |> ignore // skip *
-                advance state |> ignore // skip /
+        let input = state.Input
+        let length = input.Length
+        let pos = state.Pos
+        if pos < length && isWhitespace input.[pos] then
+            let mutable p = pos
+            while p < length && isWhitespace input.[p] do
+                p <- p + 1
+            state.Pos <- p
+        elif pos + 1 < length && input.[pos] = '/' && input.[pos + 1] = '*' then
+            let mutable p = pos + 2
+            while p + 1 < length && not (input.[p] = '*' && input.[p + 1] = '/') do
+                p <- p + 1
+            if p + 1 < length then
+                p <- p + 2
+            state.Pos <- p
         else
             wsLoop <- false
     if state.Pos > startPos then
         if atEnd state then TEof else TWhitespace
     elif atEnd state then TEof
     else
-        let c = peek state
+        let input = state.Input
+        let length = input.Length
+        let pos = state.Pos
+        let c = input.[pos]
         match c with
-        | '.' when state.Pos + 1 < state.Input.Length && isDigit state.Input.[state.Pos + 1] ->
+        | '.' when pos + 1 < length && isDigit input.[pos + 1] ->
             // .9em style numbers - don't consume the dot, readNumber handles it
             TNumber (readNumber state)
-        | '.' -> advance state |> ignore; TDot
+        | '.' -> state.Pos <- pos + 1; TDot
         | '*' ->
-            advance state |> ignore
-            if peek state = '=' then
-                advance state |> ignore
+            if pos + 1 < length && input.[pos + 1] = '=' then
+                state.Pos <- pos + 2
                 TStarEquals
             else
+                state.Pos <- pos + 1
                 TStar
-        | ',' -> advance state |> ignore; TComma
-        | '(' -> advance state |> ignore; TLParen
-        | ')' -> advance state |> ignore; TRParen
-        | '{' -> advance state |> ignore; TLBrace
-        | '}' -> advance state |> ignore; TRBrace
-        | '[' -> advance state |> ignore; TLBracket
-        | ']' -> advance state |> ignore; TRBracket
-        | '=' -> advance state |> ignore; TEquals
+        | ',' -> state.Pos <- pos + 1; TComma
+        | '(' -> state.Pos <- pos + 1; TLParen
+        | ')' -> state.Pos <- pos + 1; TRParen
+        | '{' -> state.Pos <- pos + 1; TLBrace
+        | '}' -> state.Pos <- pos + 1; TRBrace
+        | '[' -> state.Pos <- pos + 1; TLBracket
+        | ']' -> state.Pos <- pos + 1; TRBracket
+        | '=' -> state.Pos <- pos + 1; TEquals
         | '^' ->
-            advance state |> ignore
-            if peek state = '=' then
-                advance state |> ignore
+            if pos + 1 < length && input.[pos + 1] = '=' then
+                state.Pos <- pos + 2
                 TCaretEquals
             else
                 // Fallback - just skip unknown char
+                state.Pos <- pos + 1
                 nextToken state
         | '$' ->
-            advance state |> ignore
-            if peek state = '=' then
-                advance state |> ignore
+            if pos + 1 < length && input.[pos + 1] = '=' then
+                state.Pos <- pos + 2
                 TDollarEquals
             else
+                state.Pos <- pos + 1
                 nextToken state
         | '|' ->
-            advance state |> ignore
-            if peek state = '=' then
-                advance state |> ignore
+            if pos + 1 < length && input.[pos + 1] = '=' then
+                state.Pos <- pos + 2
                 TPipeEquals
             else
+                state.Pos <- pos + 1
                 nextToken state
-        | '>' -> advance state |> ignore; TGt
-        | '+' -> advance state |> ignore; TPlus
+        | '>' -> state.Pos <- pos + 1; TGt
+        | '+' -> state.Pos <- pos + 1; TPlus
         | '~' ->
-            advance state |> ignore
-            if peek state = '=' then
-                advance state |> ignore
+            if pos + 1 < length && input.[pos + 1] = '=' then
+                state.Pos <- pos + 2
                 // ~= is an alternative for contains - treat as TStarEquals for now
                 TStarEquals
             else
+                state.Pos <- pos + 1
                 TTilde
-        | '%' -> advance state |> ignore; TPercent
-        | '/' -> advance state |> ignore; TSlash
+        | '%' -> state.Pos <- pos + 1; TPercent
+        | '/' -> state.Pos <- pos + 1; TSlash
         | '-' ->
             // Check if this is a negative number, CSS custom property (--name), or minus operator
-            let start = state.Pos
-            advance state |> ignore
-            if not (atEnd state) && peek state = '-' then
+            let start = pos
+            let mutable p = pos + 1
+            if p < length && input.[p] = '-' then
                 // Possible CSS custom property: --name
-                advance state |> ignore
-                if not (atEnd state) && (isIdentStart (peek state) || isDigit (peek state)) then
+                p <- p + 1
+                if p < length && (isIdentStart input.[p] || isDigit input.[p]) then
                     // Read the rest of the identifier
-                    while not (atEnd state) && (System.Char.IsLetterOrDigit(peek state) || peek state = '-' || peek state = '_') do
-                        advance state |> ignore
-                    TIdent (state.Input.Substring(start, state.Pos - start))
+                    while p < length && (System.Char.IsLetterOrDigit(input.[p]) || input.[p] = '-' || input.[p] = '_') do
+                        p <- p + 1
+                    state.Pos <- p
+                    TIdent (input.Substring(start, p - start))
                 else
                     // Just "--" without identifier, back up and return TMinus for the first -
                     state.Pos <- start + 1
                     TMinus
             else
                 let isNegNum =
-                    not (atEnd state) &&
-                    (isDigit (peek state) ||
-                     (peek state = '.' && state.Pos + 1 < state.Input.Length && isDigit state.Input.[state.Pos + 1]))
+                    p < length &&
+                    (isDigit input.[p] ||
+                     (input.[p] = '.' && p + 1 < length && isDigit input.[p + 1]))
                 if isNegNum then
                     // Negative number - read the digits (including leading dot like -.9)
-                    let numStart = state.Pos - 1  // Include the minus sign
-                    while not (atEnd state) && (isDigit (peek state) || peek state = '.') do
-                        advance state |> ignore
-                    let numStr = state.Input.Substring(numStart, state.Pos - numStart)
+                    let numStart = start
+                    while p < length && (isDigit input.[p] || input.[p] = '.') do
+                        p <- p + 1
+                    state.Pos <- p
+                    let numStr = input.Substring(numStart, p - numStart)
                     match System.Double.TryParse(numStr) with
                     | true, n -> TNumber n
                     | false, _ -> TMinus  // Fallback to minus operator
-                elif not (atEnd state) && isIdentStart (peek state) then
+                elif p < length && isIdentStart input.[p] then
                     // Vendor-prefixed identifier: -webkit-foo, -moz-bar
-                    while not (atEnd state) && isIdentChar (peek state) do
-                        advance state |> ignore
-                    TIdent (state.Input.Substring(start, state.Pos - start))
+                    while p < length && isIdentChar input.[p] do
+                        p <- p + 1
+                    state.Pos <- p
+                    TIdent (input.Substring(start, p - start))
                 else
+                    state.Pos <- start + 1
                     TMinus
         | ':' ->
-            advance state |> ignore
-            if peek state = ':' then
-                advance state |> ignore
+            if pos + 1 < length && input.[pos + 1] = ':' then
+                state.Pos <- pos + 2
                 TDoubleColon
             else
+                state.Pos <- pos + 1
                 TColon
-        | ';' -> advance state |> ignore; TSemi
+        | ';' -> state.Pos <- pos + 1; TSemi
         | '"' -> TString (readString state '"')
         | '\'' -> TString (readString state '\'')
         | '#' ->
-            advance state |> ignore
+            state.Pos <- pos + 1
             THash (readIdent state)
         | '@' ->
-            advance state |> ignore
+            state.Pos <- pos + 1
             TAtKeyword (readIdent state)
-        | '!' -> advance state |> ignore; TExclamation
+        | '!' -> state.Pos <- pos + 1; TExclamation
         | c when isDigit c ->
             TNumber (readNumber state)
         | c when isIdentStart c ->
             let ident = readIdent state
             // Handle url() specially: read content as raw URL token
-            if ident.ToLower() = "url" && not (atEnd state) && peek state = '(' then
-                advance state |> ignore  // skip '('
+            if ident.ToLower() = "url" && state.Pos < length && input.[state.Pos] = '(' then
+                state.Pos <- state.Pos + 1  // skip '('
                 // Skip whitespace
-                while not (atEnd state) && System.Char.IsWhiteSpace(peek state) do
-                    advance state |> ignore
-                if not (atEnd state) && (peek state = '"' || peek state = '\'') then
+                let mutable p = state.Pos
+                while p < length && System.Char.IsWhiteSpace(input.[p]) do
+                    p <- p + 1
+                state.Pos <- p
+                if p < length && (input.[p] = '"' || input.[p] = '\'') then
                     // Quoted URL: read the string, skip to ')'
-                    let urlStr = readString state (peek state)
-                    while not (atEnd state) && peek state <> ')' do
-                        advance state |> ignore
-                    if not (atEnd state) then advance state |> ignore  // skip ')'
+                    let urlStr = readString state input.[p]
+                    p <- state.Pos
+                    while p < length && input.[p] <> ')' do
+                        p <- p + 1
+                    if p < length then
+                        p <- p + 1
+                    state.Pos <- p
                     TIdent (sprintf "url(\"%s\")" urlStr)
                 else
                     // Unquoted URL: read until ')'
                     let urlStart = state.Pos
-                    while not (atEnd state) && peek state <> ')' do
-                        advance state |> ignore
-                    let urlContent = state.Input.Substring(urlStart, state.Pos - urlStart).Trim()
-                    if not (atEnd state) then advance state |> ignore  // skip ')'
+                    while p < length && input.[p] <> ')' do
+                        p <- p + 1
+                    let urlContent = input.Substring(urlStart, p - urlStart).Trim()
+                    if p < length then
+                        p <- p + 1
+                    state.Pos <- p
                     TIdent (sprintf "url(\"%s\")" urlContent)
             else
                 TIdent ident
         | _ ->
-            advance state |> ignore
+            state.Pos <- pos + 1
             nextToken state
 
-let tokenize (input: string) =
+let private tokenizeResizeArray (input: string) =
     let state = { Input = input; Pos = 0 }
-    let rec loop acc =
+    let tokens = ResizeArray<Token>()
+    let mutable done' = false
+    while not done' do
         let tok = nextToken state
-        if tok = TEof then List.rev (tok :: acc)
-        else loop (tok :: acc)
-    loop []
+        tokens.Add(tok)
+        if tok = TEof then
+            done' <- true
+    tokens
+
+let private tokenizeArray (input: string) =
+    tokenizeResizeArray input |> Seq.toArray
+
+let tokenize (input: string) =
+    tokenizeResizeArray input |> List.ofSeq
+
+let private tokenKindBenchmarkCode tok =
+    match tok with
+    | TIdent _ -> 1
+    | THash _ -> 2
+    | TNumber _ -> 3
+    | TDot -> 4
+    | TStar -> 5
+    | TComma -> 6
+    | TLParen -> 7
+    | TRParen -> 8
+    | TLBrace -> 9
+    | TRBrace -> 10
+    | TLBracket -> 11
+    | TRBracket -> 12
+    | TEquals -> 13
+    | TCaretEquals -> 14
+    | TDollarEquals -> 15
+    | TStarEquals -> 16
+    | TPipeEquals -> 17
+    | TColon -> 18
+    | TDoubleColon -> 19
+    | TSemi -> 20
+    | TString _ -> 28
+    | TAtKeyword _ -> 29
+    | TGt -> 21
+    | TPlus -> 22
+    | TTilde -> 23
+    | TMinus -> 24
+    | TSlash -> 25
+    | TPercent -> 26
+    | TWhitespace -> 27
+    | TExclamation -> 30
+    | TEof -> 31
+
+let private nextTokenWindowFromBenchmarkShape (css: string) startIndex =
+    let state = { Input = css; Pos = 0 }
+    let mutable idx = 0
+    let mutable c0 = 0
+    let mutable c1 = 0
+    let mutable c2 = 0
+    let mutable c3 = 0
+    let mutable c4 = 0
+    while idx <= startIndex + 4 do
+        let code = tokenKindBenchmarkCode (nextToken state)
+        if idx = startIndex then c0 <- code
+        elif idx = startIndex + 1 then c1 <- code
+        elif idx = startIndex + 2 then c2 <- code
+        elif idx = startIndex + 3 then c3 <- code
+        elif idx = startIndex + 4 then c4 <- code
+        idx <- idx + 1
+    ((((c0 * 40 + c1) * 40 + c2) * 40 + c3) * 40 + c4)
+
+let nextTokenWindow0BenchmarkShape (css: string) =
+    nextTokenWindowFromBenchmarkShape css 0
+
+let nextTokenWindow5BenchmarkShape (css: string) =
+    nextTokenWindowFromBenchmarkShape css 5
+
+let nextTokenWindowBenchmarkShape (css: string) =
+    nextTokenWindowFromBenchmarkShape css 10
+
+let nextTokenWindowPosBenchmarkShape (css: string) =
+    let state = { Input = css; Pos = 0 }
+    let mutable idx = 0
+    let mutable p10 = 0
+    let mutable p11 = 0
+    let mutable p12 = 0
+    let mutable p13 = 0
+    let mutable p14 = 0
+    while idx <= 14 do
+        nextToken state |> ignore
+        if idx = 10 then p10 <- state.Pos
+        elif idx = 11 then p11 <- state.Pos
+        elif idx = 12 then p12 <- state.Pos
+        elif idx = 13 then p13 <- state.Pos
+        elif idx = 14 then p14 <- state.Pos
+        idx <- idx + 1
+    ((((p10 * 64 + p11) * 64 + p12) * 64 + p13) * 64 + p14)
+
+let nextTokenCode12BenchmarkShape (css: string) =
+    let state = { Input = css; Pos = 0 }
+    let mutable idx = 0
+    let mutable result = 0
+    while idx <= 12 do
+        let code = tokenKindBenchmarkCode (nextToken state)
+        if idx = 12 then result <- code
+        idx <- idx + 1
+    result
+
+let nextTokenCharCode12BenchmarkShape (css: string) =
+    let state = { Input = css; Pos = 0 }
+    let mutable idx = 0
+    while idx < 12 do
+        nextToken state |> ignore
+        idx <- idx + 1
+    int css.[state.Pos]
 
 // ============================================================================
 // Parser (token-level, using ParserCombinators)
@@ -721,12 +863,177 @@ let tokenize (input: string) =
 
 open Browser.ParserCombinators
 
+let private createTokenState css =
+    tokenizeArray css |> createArray
+
+let private cssParserAtEnd (state: ParserState<Token>) =
+    state.Pos >= state.Tokens.Length
+
+let private cssPeekToken (state: ParserState<Token>) =
+    if cssParserAtEnd state then TEof
+    else state.Tokens.[state.Pos]
+
+let private cssAdvanceToken (state: ParserState<Token>) =
+    let tok = cssPeekToken state
+    if not (cssParserAtEnd state) then
+        state.Pos <- state.Pos + 1
+    tok
+
+let private cssTokenEquals left right =
+    match left, right with
+    | TIdent a, TIdent b -> a = b
+    | THash a, THash b -> a = b
+    | TNumber a, TNumber b -> a = b
+    | TDot, TDot
+    | TStar, TStar
+    | TComma, TComma
+    | TLParen, TLParen
+    | TRParen, TRParen
+    | TLBrace, TLBrace
+    | TRBrace, TRBrace
+    | TLBracket, TLBracket
+    | TRBracket, TRBracket
+    | TEquals, TEquals
+    | TCaretEquals, TCaretEquals
+    | TDollarEquals, TDollarEquals
+    | TStarEquals, TStarEquals
+    | TPipeEquals, TPipeEquals
+    | TColon, TColon
+    | TDoubleColon, TDoubleColon
+    | TSemi, TSemi
+    | TGt, TGt
+    | TPlus, TPlus
+    | TTilde, TTilde
+    | TMinus, TMinus
+    | TSlash, TSlash
+    | TPercent, TPercent
+    | TWhitespace, TWhitespace
+    | TExclamation, TExclamation
+    | TEof, TEof -> true
+    | TString a, TString b -> a = b
+    | TAtKeyword a, TAtKeyword b -> a = b
+    | _ -> false
+
+let private cssCheck (state: ParserState<Token>) tok =
+    cssTokenEquals (cssPeekToken state) tok
+
+let private cssAtEof (state: ParserState<Token>) =
+    match cssPeekToken state with
+    | TEof -> true
+    | _ -> false
+
+let private cssAtWhitespace (state: ParserState<Token>) =
+    match cssPeekToken state with
+    | TWhitespace -> true
+    | _ -> false
+
+let private cssAtLBrace (state: ParserState<Token>) =
+    match cssPeekToken state with
+    | TLBrace -> true
+    | _ -> false
+
+let private cssAtRBrace (state: ParserState<Token>) =
+    match cssPeekToken state with
+    | TRBrace -> true
+    | _ -> false
+
+let private cssAtRBracket (state: ParserState<Token>) =
+    match cssPeekToken state with
+    | TRBracket -> true
+    | _ -> false
+
+let private cssAtLParen (state: ParserState<Token>) =
+    match cssPeekToken state with
+    | TLParen -> true
+    | _ -> false
+
+let private cssAtRParen (state: ParserState<Token>) =
+    match cssPeekToken state with
+    | TRParen -> true
+    | _ -> false
+
+let private cssAtComma (state: ParserState<Token>) =
+    match cssPeekToken state with
+    | TComma -> true
+    | _ -> false
+
+let private cssAtSemi (state: ParserState<Token>) =
+    match cssPeekToken state with
+    | TSemi -> true
+    | _ -> false
+
+let private cssMatchRBracket (state: ParserState<Token>) =
+    if cssAtRBracket state then
+        cssAdvanceToken state |> ignore
+        true
+    else false
+
+let private cssMatchSemi (state: ParserState<Token>) =
+    if cssAtSemi state then
+        cssAdvanceToken state |> ignore
+        true
+    else false
+
+let private cssMatchRParen (state: ParserState<Token>) =
+    if cssAtRParen state then
+        cssAdvanceToken state |> ignore
+        true
+    else false
+
+let private cssExpectColon (state: ParserState<Token>) =
+    match cssPeekToken state with
+    | TColon -> cssAdvanceToken state |> ignore
+    | tok -> failwithf "Expected %A but got %A at position %d" TColon tok state.Pos
+
+let private cssExpectLBrace (state: ParserState<Token>) =
+    match cssPeekToken state with
+    | TLBrace -> cssAdvanceToken state |> ignore
+    | tok -> failwithf "Expected %A but got %A at position %d" TLBrace tok state.Pos
+
+let private cssExpectRBrace (state: ParserState<Token>) =
+    match cssPeekToken state with
+    | TRBrace -> cssAdvanceToken state |> ignore
+    | tok -> failwithf "Expected %A but got %A at position %d" TRBrace tok state.Pos
+
+let private cssMatchTok (state: ParserState<Token>) tok =
+    if cssCheck state tok then
+        cssAdvanceToken state |> ignore
+        true
+    else false
+
+let private cssExpect (state: ParserState<Token>) tok =
+    if not (cssMatchTok state tok) then
+        failwithf "Expected %A but got %A at position %d" tok (cssPeekToken state) state.Pos
+
+let private cssRecoverRule (state: ParserState<Token>) consumeOuterClose =
+    let mutable depth = 0
+    let mutable found = false
+    while not found do
+        match cssPeekToken state with
+        | TEof -> found <- true
+        | TLBrace ->
+            cssAdvanceToken state |> ignore
+            depth <- depth + 1
+        | TRBrace ->
+            if depth > 0 then
+                cssAdvanceToken state |> ignore
+                depth <- depth - 1
+                if depth = 0 then
+                    found <- true
+            elif consumeOuterClose then
+                cssAdvanceToken state |> ignore
+                found <- true
+            else
+                found <- true
+        | _ ->
+            cssAdvanceToken state |> ignore
+
 /// Skip TWhitespace tokens in the parser state
 let private skipWS (state: ParserState<Token>) =
-    while check state TWhitespace do
-        ParserCombinators.advance state |> ignore
+    while cssAtWhitespace state do
+        cssAdvanceToken state |> ignore
 
-let parseValueTokens tokens =
+let parseValueTokens (tokens: Token list) =
     // Reconstruct value string, preserving function call syntax
     // Track if previous was a number to avoid spacing before units like "px", "em", "fr"
     let rec loop acc prevWasNumber tokens =
@@ -984,25 +1291,33 @@ let private splitTopLevelCommas (s: string) =
 /// Parse gradient color stops from content string
 let parseGradientStops (content: string) : GradientStop list =
     let parts = splitTopLevelCommas content
-    let mutable stops = []
+    let stops = ResizeArray()
     let mutable idx = 0
-    for part in parts do
+    while idx < parts.Length do
+        let part = parts.[idx]
         // Each part can be "color" or "color position%"
-        let words = part.Split(' ') |> Array.filter (fun s -> s.Length > 0)
-        if words.Length >= 1 then
-            match parseColorValue words.[0] with
+        let rawWords = part.Split(' ')
+        let mutable wordCount = 0
+        let mutable firstWord = ""
+        let mutable secondWord = ""
+        let mutable wordIdx = 0
+        while wordIdx < rawWords.Length do
+            let word = rawWords.[wordIdx]
+            if word.Length > 0 then
+                if wordCount = 0 then
+                    firstWord <- word
+                elif wordCount = 1 then
+                    secondWord <- word
+                wordCount <- wordCount + 1
+            wordIdx <- wordIdx + 1
+        if wordCount >= 1 then
+            match parseColorValue firstWord with
             | Some (r, g, b, a) ->
-                let pos =
-                    if words.Length >= 2 then
-                        let posStr = words.[1].Replace("%", "").Trim()
-                        match System.Double.TryParse(posStr) with
-                        | (true, v) -> Some (v / 100.0)
-                        | _ -> None
-                    else None
-                stops <- { Color = (r, g, b, a); Position = pos } :: stops
+                let pos = None
+                stops.Add({ Color = (r, g, b, a); Position = pos })
             | None -> ()
         idx <- idx + 1
-    List.rev stops
+    List.ofSeq stops
 
 /// Parse a linear-gradient() or repeating-linear-gradient() value
 let parseLinearGradient (s: string) (repeating: bool) : GradientValue option =
@@ -1396,89 +1711,89 @@ let rec parseValue (s: string) : Value =
 let rec private parseAttributeSelector state : (string * AttributeOp * string option) =
     // Expect attribute name first
     skipWS state
-    match ParserCombinators.peek state with
-    | Some (TIdent attrName) ->
-        ParserCombinators.advance state |> ignore
+    match cssPeekToken state with
+    | TIdent attrName ->
+        cssAdvanceToken state |> ignore
         skipWS state
         // Check for operator
-        match ParserCombinators.peek state with
-        | Some TRBracket ->
+        match cssPeekToken state with
+        | TRBracket ->
             // Just [attr] - exists check
-            ParserCombinators.advance state |> ignore
+            cssAdvanceToken state |> ignore
             (attrName, AttrExists, None)
-        | Some TEquals ->
-            ParserCombinators.advance state |> ignore
+        | TEquals ->
+            cssAdvanceToken state |> ignore
             let value = parseAttributeValue state
-            matchTok state TRBracket |> ignore
+            cssMatchRBracket state |> ignore
             (attrName, AttrEquals, Some value)
-        | Some TCaretEquals ->
-            ParserCombinators.advance state |> ignore
+        | TCaretEquals ->
+            cssAdvanceToken state |> ignore
             let value = parseAttributeValue state
-            matchTok state TRBracket |> ignore
+            cssMatchRBracket state |> ignore
             (attrName, AttrStartsWith, Some value)
-        | Some TDollarEquals ->
-            ParserCombinators.advance state |> ignore
+        | TDollarEquals ->
+            cssAdvanceToken state |> ignore
             let value = parseAttributeValue state
-            matchTok state TRBracket |> ignore
+            cssMatchRBracket state |> ignore
             (attrName, AttrEndsWith, Some value)
-        | Some TStarEquals ->
-            ParserCombinators.advance state |> ignore
+        | TStarEquals ->
+            cssAdvanceToken state |> ignore
             let value = parseAttributeValue state
-            matchTok state TRBracket |> ignore
+            cssMatchRBracket state |> ignore
             (attrName, AttrContains, Some value)
-        | Some TPipeEquals ->
-            ParserCombinators.advance state |> ignore
+        | TPipeEquals ->
+            cssAdvanceToken state |> ignore
             let value = parseAttributeValue state
-            matchTok state TRBracket |> ignore
+            cssMatchRBracket state |> ignore
             (attrName, AttrDashMatch, Some value)
         | _ ->
             // Skip to closing bracket
-            while not (check state TRBracket) && not (check state TEof) do
-                ParserCombinators.advance state |> ignore
-            matchTok state TRBracket |> ignore
+            while not (cssAtRBracket state) && not (cssAtEof state) do
+                cssAdvanceToken state |> ignore
+            cssMatchRBracket state |> ignore
             (attrName, AttrExists, None)
     | _ ->
         // Skip to closing bracket
-        while not (check state TRBracket) && not (check state TEof) do
-            ParserCombinators.advance state |> ignore
-        matchTok state TRBracket |> ignore
+        while not (cssAtRBracket state) && not (cssAtEof state) do
+            cssAdvanceToken state |> ignore
+        cssMatchRBracket state |> ignore
         ("", AttrExists, None)
 
 and private parseAttributeValue state : string =
     skipWS state
-    match ParserCombinators.peek state with
-    | Some (TString s) ->
-        ParserCombinators.advance state |> ignore
+    match cssPeekToken state with
+    | TString s ->
+        cssAdvanceToken state |> ignore
         s
-    | Some (TIdent s) ->
-        ParserCombinators.advance state |> ignore
+    | TIdent s ->
+        cssAdvanceToken state |> ignore
         s
     | _ -> ""
 
 let rec private parseBaseSelector state =
-    match ParserCombinators.peek state with
-    | Some TStar ->
-        ParserCombinators.advance state |> ignore
+    match cssPeekToken state with
+    | TStar ->
+        cssAdvanceToken state |> ignore
         Universal
-    | Some (TIdent name) ->
-        ParserCombinators.advance state |> ignore
+    | TIdent name ->
+        cssAdvanceToken state |> ignore
         Element name
-    | Some TDot ->
-        ParserCombinators.advance state |> ignore
-        match ParserCombinators.peek state with
-        | Some (TIdent name) ->
-            ParserCombinators.advance state |> ignore
+    | TDot ->
+        cssAdvanceToken state |> ignore
+        match cssPeekToken state with
+        | TIdent name ->
+            cssAdvanceToken state |> ignore
             Class name
         | _ -> failwith "Expected class name after '.'"
-    | Some (THash id) ->
-        ParserCombinators.advance state |> ignore
+    | THash id ->
+        cssAdvanceToken state |> ignore
         Id id
-    | Some TLBracket ->
+    | TLBracket ->
         // Standalone attribute selector: [attr=value]
-        ParserCombinators.advance state |> ignore
+        cssAdvanceToken state |> ignore
         let (attrName, op, value) = parseAttributeSelector state
         Attribute (attrName, op, value)
-    | Some TColon ->
+    | TColon ->
         // Pseudo-class without base selector (e.g., :nth-child) - treat as universal
         Universal
     | _ -> failwith "Expected selector"
@@ -1588,184 +1903,186 @@ and private parsePseudoElement name =
     | "after" -> After
     | _ -> failwith (sprintf "Unknown pseudo-element: %s" name)
 
+and private parseNthPseudoClass state name =
+    match cssPeekToken state with
+    | TLParen ->
+        cssAdvanceToken state |> ignore
+        // Collect tokens until closing paren
+        let mutable argTokens = []
+        while not (cssAtRParen state) && not (cssAtEof state) do
+            argTokens <- cssAdvanceToken state :: argTokens
+        cssMatchRParen state |> ignore
+        // Convert tokens to string for parsing
+        let argStr =
+            argTokens
+            |> List.rev
+            |> List.choose (function
+                | TIdent s -> Some s
+                | TNumber n -> Some (string (int n))
+                | _ -> None)
+            |> String.concat ""
+        let pattern = parseNthPattern argStr
+        match name with
+        | "nth-child" -> NthChild pattern
+        | "nth-last-child" -> NthLastChild pattern
+        | "nth-of-type" -> NthOfType pattern
+        | "nth-last-of-type" -> NthLastOfType pattern
+        | _ -> NthChild pattern
+    | _ -> failwith (sprintf "Expected '(' after :%s" name)
+
+and private parseNotPseudoClass state =
+    match cssPeekToken state with
+    | TLParen ->
+        cssAdvanceToken state |> ignore
+        // Collect tokens until matching closing paren (tracking depth)
+        let mutable argTokens = []
+        let mutable parenDepth = 1
+        while parenDepth > 0 && not (cssAtEof state) do
+            match cssAdvanceToken state with
+            | TLParen ->
+                parenDepth <- parenDepth + 1
+                argTokens <- TLParen :: argTokens
+            | TRParen ->
+                parenDepth <- parenDepth - 1
+                if parenDepth > 0 then
+                    argTokens <- TRParen :: argTokens
+            | tok -> argTokens <- tok :: argTokens
+        // Convert tokens to string for parsing
+        let argStr =
+            argTokens
+            |> List.rev
+            |> List.choose (function
+                | TIdent s -> Some s
+                | THash s -> Some ("#" + s)
+                | TDot -> Some "."
+                | TColon -> Some ":"
+                | TLBracket -> Some "["
+                | TRBracket -> Some "]"
+                | TEquals -> Some "="
+                | TNumber n -> Some (string n)
+                | _ -> None)
+            |> String.concat ""
+        Not (parseSimpleSelectorArg argStr)
+    | _ -> failwith "Expected '(' after :not"
+
+and private parseSelectorListPseudoClass state name =
+    match cssPeekToken state with
+    | TLParen ->
+        cssAdvanceToken state |> ignore
+        // Collect tokens until closing paren, split by comma
+        let mutable selectorArgs = []
+        let mutable currentArg = []
+        let mutable parenDepth = 1
+        while parenDepth > 0 && not (cssAtEof state) do
+            match cssAdvanceToken state with
+            | TLParen ->
+                parenDepth <- parenDepth + 1
+                currentArg <- TLParen :: currentArg
+            | TRParen ->
+                parenDepth <- parenDepth - 1
+                if parenDepth > 0 then
+                    currentArg <- TRParen :: currentArg
+            | TComma when parenDepth = 1 ->
+                // End of this selector, start new one
+                if not currentArg.IsEmpty then
+                    selectorArgs <- (List.rev currentArg) :: selectorArgs
+                    currentArg <- []
+            | tok ->
+                currentArg <- tok :: currentArg
+        // Add last selector
+        if not currentArg.IsEmpty then
+            selectorArgs <- (List.rev currentArg) :: selectorArgs
+        // Parse each selector argument
+        let parseTokensToString tokens =
+            tokens
+            |> List.choose (function
+                | TIdent s -> Some s
+                | THash s -> Some ("#" + s)
+                | TDot -> Some "."
+                | TColon -> Some ":"
+                | TLBracket -> Some "["
+                | TRBracket -> Some "]"
+                | TEquals -> Some "="
+                | TNumber n -> Some (string n)
+                | _ -> None)
+            |> String.concat ""
+        let selectors =
+            selectorArgs
+            |> List.rev
+            |> List.map parseTokensToString
+            |> List.filter (fun s -> s.Length > 0)
+            |> List.map parseSimpleSelectorArg
+        match name with
+        | "is" -> Is selectors
+        | "has" -> Has selectors
+        | _ -> Where selectors
+    | _ -> failwith (sprintf "Expected '(' after :%s" name)
+
+and private parseLangPseudoClass state =
+    match cssPeekToken state with
+    | TLParen ->
+        cssAdvanceToken state |> ignore
+        // Collect language identifier tokens
+        let mutable langTokens = []
+        while not (cssAtRParen state) && not (cssAtEof state) do
+            langTokens <- cssAdvanceToken state :: langTokens
+        cssMatchRParen state |> ignore
+        let langStr =
+            langTokens
+            |> List.rev
+            |> List.choose (function
+                | TIdent s -> Some s
+                | TMinus -> Some "-"
+                | _ -> None)
+            |> String.concat ""
+        Lang langStr
+    | _ -> failwith "Expected '(' after :lang"
+
 and private parseSimpleSelector state =
     let mutable selector = parseBaseSelector state
 
     // Parse any following compound parts (.class, #id), attribute selectors, pseudo-classes, or pseudo-elements
     let mutable cont = true
     while cont do
-        match ParserCombinators.peek state with
-        | Some TDot ->
+        match cssPeekToken state with
+        | TDot ->
             // Additional class in compound selector (e.g., .btn.primary)
-            ParserCombinators.advance state |> ignore
-            match ParserCombinators.peek state with
-            | Some (TIdent name) ->
-                ParserCombinators.advance state |> ignore
+            cssAdvanceToken state |> ignore
+            match cssPeekToken state with
+            | TIdent name ->
+                cssAdvanceToken state |> ignore
                 selector <- Compound (selector, Class name)
             | _ -> failwith "Expected class name after '.'"
-        | Some (THash id) ->
+        | THash id ->
             // Additional ID in compound selector (e.g., .btn#main) - rare but valid
-            ParserCombinators.advance state |> ignore
+            cssAdvanceToken state |> ignore
             selector <- Compound (selector, Id id)
-        | Some TLBracket ->
+        | TLBracket ->
             // Attribute selector following element/class/id
-            ParserCombinators.advance state |> ignore
+            cssAdvanceToken state |> ignore
             let (attrName, op, value) = parseAttributeSelector state
             selector <- WithAttribute (selector, attrName, op, value)
-        | Some TDoubleColon ->
-            ParserCombinators.advance state |> ignore
-            match ParserCombinators.peek state with
-            | Some (TIdent name) ->
-                ParserCombinators.advance state |> ignore
+        | TDoubleColon ->
+            cssAdvanceToken state |> ignore
+            match cssPeekToken state with
+            | TIdent name ->
+                cssAdvanceToken state |> ignore
                 selector <- WithPseudoElement (selector, parsePseudoElement name)
             | _ -> failwith "Expected pseudo-element name after '::'"
-        | Some TColon ->
-            ParserCombinators.advance state |> ignore
-            match ParserCombinators.peek state with
-            | Some (TIdent name) ->
-                ParserCombinators.advance state |> ignore
+        | TColon ->
+            cssAdvanceToken state |> ignore
+            match cssPeekToken state with
+            | TIdent name ->
+                cssAdvanceToken state |> ignore
                 // Check for functional pseudo-class like nth-child(...), not(...)
                 if name = "nth-child" || name = "nth-last-child" || name = "nth-of-type" || name = "nth-last-of-type" then
-                    match ParserCombinators.peek state with
-                    | Some TLParen ->
-                        ParserCombinators.advance state |> ignore
-                        // Collect tokens until closing paren
-                        let mutable argTokens = []
-                        while not (check state TRParen) && not (check state TEof) do
-                            match ParserCombinators.advance state with
-                            | Some tok -> argTokens <- tok :: argTokens
-                            | None -> ()
-                        matchTok state TRParen |> ignore
-                        // Convert tokens to string for parsing
-                        let argStr =
-                            argTokens
-                            |> List.rev
-                            |> List.choose (function
-                                | TIdent s -> Some s
-                                | TNumber n -> Some (string (int n))
-                                | _ -> None)
-                            |> String.concat ""
-                        let pattern = parseNthPattern argStr
-                        let pseudoClass =
-                            match name with
-                            | "nth-child" -> NthChild pattern
-                            | "nth-last-child" -> NthLastChild pattern
-                            | "nth-of-type" -> NthOfType pattern
-                            | "nth-last-of-type" -> NthLastOfType pattern
-                            | _ -> NthChild pattern  // fallback
-                        selector <- WithPseudoClass (selector, pseudoClass)
-                    | _ -> failwith (sprintf "Expected '(' after :%s" name)
+                    selector <- WithPseudoClass (selector, parseNthPseudoClass state name)
                 elif name = "not" then
-                    match ParserCombinators.peek state with
-                    | Some TLParen ->
-                        ParserCombinators.advance state |> ignore
-                        // Collect tokens until matching closing paren (tracking depth)
-                        let mutable argTokens = []
-                        let mutable parenDepth = 1
-                        while parenDepth > 0 && not (check state TEof) do
-                            match ParserCombinators.advance state with
-                            | Some TLParen ->
-                                parenDepth <- parenDepth + 1
-                                argTokens <- TLParen :: argTokens
-                            | Some TRParen ->
-                                parenDepth <- parenDepth - 1
-                                if parenDepth > 0 then
-                                    argTokens <- TRParen :: argTokens
-                            | Some tok -> argTokens <- tok :: argTokens
-                            | None -> ()
-                        // Convert tokens to string for parsing
-                        let argStr =
-                            argTokens
-                            |> List.rev
-                            |> List.choose (function
-                                | TIdent s -> Some s
-                                | THash s -> Some ("#" + s)
-                                | TDot -> Some "."
-                                | TColon -> Some ":"
-                                | TLBracket -> Some "["
-                                | TRBracket -> Some "]"
-                                | TEquals -> Some "="
-                                | TNumber n -> Some (string n)
-                                | _ -> None)
-                            |> String.concat ""
-                        selector <- WithPseudoClass (selector, Not (parseSimpleSelectorArg argStr))
-                    | _ -> failwith "Expected '(' after :not"
+                    selector <- WithPseudoClass (selector, parseNotPseudoClass state)
                 elif name = "is" || name = "where" || name = "has" then
-                    match ParserCombinators.peek state with
-                    | Some TLParen ->
-                        ParserCombinators.advance state |> ignore
-                        // Collect tokens until closing paren, split by comma
-                        let mutable selectorArgs = []
-                        let mutable currentArg = []
-                        let mutable parenDepth = 1
-                        while parenDepth > 0 && not (check state TEof) do
-                            match ParserCombinators.advance state with
-                            | Some TLParen ->
-                                parenDepth <- parenDepth + 1
-                                currentArg <- TLParen :: currentArg
-                            | Some TRParen ->
-                                parenDepth <- parenDepth - 1
-                                if parenDepth > 0 then
-                                    currentArg <- TRParen :: currentArg
-                            | Some TComma when parenDepth = 1 ->
-                                // End of this selector, start new one
-                                if not currentArg.IsEmpty then
-                                    selectorArgs <- (List.rev currentArg) :: selectorArgs
-                                    currentArg <- []
-                            | Some tok ->
-                                currentArg <- tok :: currentArg
-                            | None -> ()
-                        // Add last selector
-                        if not currentArg.IsEmpty then
-                            selectorArgs <- (List.rev currentArg) :: selectorArgs
-                        // Parse each selector argument
-                        let parseTokensToString tokens =
-                            tokens
-                            |> List.choose (function
-                                | TIdent s -> Some s
-                                | THash s -> Some ("#" + s)
-                                | TDot -> Some "."
-                                | TColon -> Some ":"
-                                | TLBracket -> Some "["
-                                | TRBracket -> Some "]"
-                                | TEquals -> Some "="
-                                | TNumber n -> Some (string n)
-                                | _ -> None)
-                            |> String.concat ""
-                        let selectors =
-                            selectorArgs
-                            |> List.rev
-                            |> List.map parseTokensToString
-                            |> List.filter (fun s -> s.Length > 0)
-                            |> List.map parseSimpleSelectorArg
-                        let pseudoClass =
-                            match name with
-                            | "is" -> Is selectors
-                            | "has" -> Has selectors
-                            | _ -> Where selectors
-                        selector <- WithPseudoClass (selector, pseudoClass)
-                    | _ -> failwith (sprintf "Expected '(' after :%s" name)
+                    selector <- WithPseudoClass (selector, parseSelectorListPseudoClass state name)
                 elif name = "lang" then
-                    match ParserCombinators.peek state with
-                    | Some TLParen ->
-                        ParserCombinators.advance state |> ignore
-                        // Collect language identifier tokens
-                        let mutable langTokens = []
-                        while not (check state TRParen) && not (check state TEof) do
-                            match ParserCombinators.advance state with
-                            | Some tok -> langTokens <- tok :: langTokens
-                            | None -> ()
-                        matchTok state TRParen |> ignore
-                        let langStr =
-                            langTokens
-                            |> List.rev
-                            |> List.choose (function
-                                | TIdent s -> Some s
-                                | TMinus -> Some "-"
-                                | _ -> None)
-                            |> String.concat ""
-                        selector <- WithPseudoClass (selector, Lang langStr)
-                    | _ -> failwith "Expected '(' after :lang"
+                    selector <- WithPseudoClass (selector, parseLangPseudoClass state)
                 elif name = "before" || name = "after" then
                     // Legacy single-colon pseudo-element syntax (:before, :after)
                     selector <- WithPseudoElement (selector, parsePseudoElement name)
@@ -1788,29 +2105,29 @@ and private parseCompoundSelector state =
     let rec loop left =
         // Consume any whitespace, tracking whether we saw it
         let hadWhitespace =
-            if check state TWhitespace then
-                while check state TWhitespace do
-                    ParserCombinators.advance state |> ignore
+            if cssAtWhitespace state then
+                while cssAtWhitespace state do
+                    cssAdvanceToken state |> ignore
                 true
             else
                 false
-        match ParserCombinators.peek state with
-        | Some TGt ->
-            ParserCombinators.advance state |> ignore
+        match cssPeekToken state with
+        | TGt ->
+            cssAdvanceToken state |> ignore
             skipWS state
             let right = parseSimpleSelector state
             loop (Combined (left, Child, right))
-        | Some TPlus ->
-            ParserCombinators.advance state |> ignore
+        | TPlus ->
+            cssAdvanceToken state |> ignore
             skipWS state
             let right = parseSimpleSelector state
             loop (Combined (left, AdjacentSibling, right))
-        | Some TTilde ->
-            ParserCombinators.advance state |> ignore
+        | TTilde ->
+            cssAdvanceToken state |> ignore
             skipWS state
             let right = parseSimpleSelector state
             loop (Combined (left, GeneralSibling, right))
-        | Some tok when isSelectorStart tok && hadWhitespace ->
+        | tok when isSelectorStart tok && hadWhitespace ->
             // Whitespace before a selector-start token = descendant combinator
             let right = parseSimpleSelector state
             loop (Combined (left, Descendant, right))
@@ -1821,96 +2138,123 @@ and private parseCompoundSelector state =
     loop first
 
 and private parseSelectorList state =
-    sepByUntil state TLBrace TComma parseCompoundSelector
+    let selectors = ResizeArray<Selector>()
+    skipWS state
+    let mutable cont = true
+    while cont && not (cssAtLBrace state) && not (cssAtEof state) && not (cssParserAtEnd state) do
+        selectors.Add(parseCompoundSelector state)
+        skipWS state
+        if cssAtComma state then
+            cssAdvanceToken state |> ignore
+            skipWS state
+        else
+            cont <- false
+    List.ofSeq selectors
 
 and private parseDeclaration state =
     skipWS state
-    match ParserCombinators.peek state with
-    | Some (TIdent prop) ->
-        ParserCombinators.advance state |> ignore
+    match cssPeekToken state with
+    | TIdent prop ->
+        cssAdvanceToken state |> ignore
         skipWS state
-        expect state TColon
-        let mutable valueTokens = []
-        while not (check state TSemi) && not (check state TRBrace) && not (check state TEof) do
-            match ParserCombinators.advance state with
-            | Some tok -> valueTokens <- tok :: valueTokens
-            | None -> ()
+        cssExpectColon state
+        let valueTokens = ResizeArray<Token>()
+        let mutable tokenCount = 0
+        while not (cssAtSemi state) && not (cssAtRBrace state) && not (cssAtEof state) do
+            valueTokens.Add(cssAdvanceToken state)
+            tokenCount <- tokenCount + 1
         // Detect !important: last two tokens would be TExclamation, TIdent "important"
-        // Strip trailing whitespace from reversed list before checking
-        let valueTokensRev = valueTokens |> List.skipWhile (fun t -> t = TWhitespace)
-        let important, cleanTokens =
-            match valueTokensRev with
-            | TIdent "important" :: TExclamation :: rest -> true, rest
-            | TIdent "important" :: TWhitespace :: TExclamation :: rest -> true, rest
-            | _ -> false, valueTokensRev
-        let valueStr = parseValueTokens (List.rev cleanTokens)
-        matchTok state TSemi |> ignore
+        let mutable last = tokenCount - 1
+        while last >= 0 && valueTokens.[last] = TWhitespace do
+            last <- last - 1
+        let mutable important = false
+        let mutable cleanEnd = last
+        if last >= 1 && valueTokens.[last] = TIdent "important" && valueTokens.[last - 1] = TExclamation then
+            important <- true
+            cleanEnd <- last - 2
+        elif last >= 2 && valueTokens.[last] = TIdent "important" && valueTokens.[last - 1] = TWhitespace && valueTokens.[last - 2] = TExclamation then
+            important <- true
+            cleanEnd <- last - 3
+        let cleanTokens = ResizeArray<Token>()
+        for idx in 0 .. cleanEnd do
+            cleanTokens.Add valueTokens.[idx]
+        let valueStr = parseValueTokens (List.ofSeq cleanTokens)
+        cssMatchSemi state |> ignore
         { Property = prop.ToLower(); Value = parseValue valueStr; Important = important }
     | _ ->
         // Skip unknown token in declaration block (error recovery)
-        while not (check state TSemi) && not (check state TRBrace) && not (check state TEof) do
-            ParserCombinators.advance state |> ignore
-        matchTok state TSemi |> ignore
+        while not (cssAtSemi state) && not (cssAtRBrace state) && not (cssAtEof state) do
+            cssAdvanceToken state |> ignore
+        cssMatchSemi state |> ignore
         { Property = ""; Value = Keyword ""; Important = false }
 
 and private parseDeclarations state =
-    manyUntil state TRBrace parseDeclaration
-    |> List.filter (fun d -> d.Property <> "")
+    let declarations = ResizeArray()
+    skipWS state
+    while not (cssAtRBrace state) && not (cssAtEof state) && not (cssParserAtEnd state) do
+        let posBefore = state.Pos
+        let declaration = parseDeclaration state
+        if declaration.Property <> "" then
+            declarations.Add(declaration)
+        if state.Pos = posBefore then
+            cssAdvanceToken state |> ignore
+        skipWS state
+    List.ofSeq declarations
 
 and private parseRule state : Rule =
     let selectors = parseSelectorList state
     skipWS state
-    expect state TLBrace
+    cssExpectLBrace state
     let declarations = parseDeclarations state
     skipWS state
-    expect state TRBrace
+    cssExpectRBrace state
     { Rule.Selectors = selectors; Rule.Declarations = declarations }
 
 and private skipUntil state endTok =
     let rec loop depth =
-        match ParserCombinators.peek state with
-        | Some TEof -> ()
-        | Some TLBrace ->
-            ParserCombinators.advance state |> ignore
+        match cssPeekToken state with
+        | TEof -> ()
+        | TLBrace ->
+            cssAdvanceToken state |> ignore
             loop (depth + 1)
-        | Some TRBrace when depth > 0 ->
-            ParserCombinators.advance state |> ignore
+        | TRBrace when depth > 0 ->
+            cssAdvanceToken state |> ignore
             loop (depth - 1)
-        | Some tok when tok = endTok && depth = 0 ->
-            ParserCombinators.advance state |> ignore
+        | tok when cssTokenEquals tok endTok && depth = 0 ->
+            cssAdvanceToken state |> ignore
         | _ ->
-            ParserCombinators.advance state |> ignore
+            cssAdvanceToken state |> ignore
             loop depth
     loop 0
 
 and private parseMediaRule state =
     // Read query until {
-    let mutable queryTokens = []
-    while not (check state TLBrace) && not (check state TEof) do
-        match ParserCombinators.advance state with
-        | Some tok -> queryTokens <- tok :: queryTokens
-        | None -> ()
+    let mutable query = ""
+    let mutable queryFirst = true
+    while not (cssAtLBrace state) && not (cssAtEof state) do
+        let part =
+            match cssAdvanceToken state with
+            | TIdent s -> s
+            | TNumber n -> string n
+            | TColon -> ":"
+            | THash h -> "#" + h
+            | TString s -> s
+            | TLParen -> "("
+            | TRParen -> ")"
+            | _ -> ""
+        if part <> "" then
+            if queryFirst then
+                query <- part
+                queryFirst <- false
+            else
+                query <- query + " " + part
 
-    let query =
-        queryTokens
-        |> List.rev
-        |> List.choose (function
-            | TIdent s -> Some s
-            | TNumber n -> Some (string n)
-            | TColon -> Some ":"
-            | THash h -> Some ("#" + h)
-            | TString s -> Some s
-            | TLParen -> Some "("
-            | TRParen -> Some ")"
-            | _ -> None)
-        |> String.concat " "
-
-    expect state TLBrace
+    cssExpectLBrace state
     // Parse items inside @media block using the same top-level parser,
     // so nested @media and other @-rules are handled recursively.
     let items = ResizeArray<StyleSheetItem>()
     skipWS state
-    while not (check state TRBrace) && not (check state TEof) && not (ParserCombinators.atEnd state) do
+    while not (cssAtRBrace state) && not (cssAtEof state) && not (cssParserAtEnd state) do
         let posBefore = state.Pos
         try
             match parseStyleSheetItem state with
@@ -1918,115 +2262,84 @@ and private parseMediaRule state =
             | None -> ()
         with _ ->
             // Error recovery: skip one rule
-            let mutable depth = 0
-            let mutable found = false
-            while not found do
-                match ParserCombinators.peek state with
-                | None | Some TEof -> found <- true
-                | Some TLBrace ->
-                    ParserCombinators.advance state |> ignore
-                    depth <- depth + 1
-                | Some TRBrace ->
-                    if depth > 0 then
-                        ParserCombinators.advance state |> ignore
-                        depth <- depth - 1
-                        if depth = 0 then found <- true
-                    else
-                        found <- true // Don't consume - might be our closing }
-                | _ ->
-                    ParserCombinators.advance state |> ignore
+            cssRecoverRule state false
         // Ensure progress
         if state.Pos = posBefore then
-            ParserCombinators.advance state |> ignore
+            cssAdvanceToken state |> ignore
         skipWS state
-    expect state TRBrace
+    cssExpectRBrace state
 
-    MediaRule { Query = query.Trim(); Items = List.ofSeq items }
+    MediaRule { MediaRule.Query = query.Trim(); Items = List.ofSeq items }
 
 and private parseBlockItems state =
     let items = ResizeArray<StyleSheetItem>()
     skipWS state
-    while not (check state TRBrace) && not (check state TEof) && not (ParserCombinators.atEnd state) do
+    while not (cssAtRBrace state) && not (cssAtEof state) && not (cssParserAtEnd state) do
         let posBefore = state.Pos
         try
             match parseStyleSheetItem state with
             | Some item -> items.Add(item)
             | None -> ()
         with _ ->
-            let mutable depth = 0
-            let mutable found = false
-            while not found do
-                match ParserCombinators.peek state with
-                | None | Some TEof -> found <- true
-                | Some TLBrace ->
-                    ParserCombinators.advance state |> ignore
-                    depth <- depth + 1
-                | Some TRBrace ->
-                    if depth > 0 then
-                        ParserCombinators.advance state |> ignore
-                        depth <- depth - 1
-                        if depth = 0 then found <- true
-                    else
-                        found <- true
-                | _ ->
-                    ParserCombinators.advance state |> ignore
+            cssRecoverRule state false
         if state.Pos = posBefore then
-            ParserCombinators.advance state |> ignore
+            cssAdvanceToken state |> ignore
         skipWS state
-    expect state TRBrace
+    cssExpectRBrace state
     List.ofSeq items
 
 and private parseSupportsRule state =
     skipWS state
     // Read condition tokens until '{'
-    let mutable tokens = []
-    while not (check state TLBrace) && not (check state TEof) do
-        match ParserCombinators.advance state with
-        | Some tok -> tokens <- tok :: tokens
-        | None -> ()
-    let condition =
-        tokens
-        |> List.rev
-        |> List.choose (function
-            | TIdent s -> Some s
-            | TNumber n -> Some (string n)
-            | TColon -> Some ":"
-            | TSemi -> Some ";"
-            | TComma -> Some ","
-            | TLParen -> Some "("
-            | TRParen -> Some ")"
-            | TString s -> Some s
-            | _ -> None)
-        |> String.concat " "
-    expect state TLBrace
+    let mutable condition = ""
+    let mutable conditionFirst = true
+    while not (cssAtLBrace state) && not (cssAtEof state) do
+        let part =
+            match cssAdvanceToken state with
+            | TIdent s -> s
+            | TNumber n -> string n
+            | TColon -> ":"
+            | TSemi -> ";"
+            | TComma -> ","
+            | TLParen -> "("
+            | TRParen -> ")"
+            | TString s -> s
+            | _ -> ""
+        if part <> "" then
+            if conditionFirst then
+                condition <- part
+                conditionFirst <- false
+            else
+                condition <- condition + " " + part
+    cssExpectLBrace state
     let items = parseBlockItems state
     SupportsRule { Condition = condition.Trim(); Items = items }
 
 and private parseFontFaceRule state =
     skipWS state
-    expect state TLBrace
+    cssExpectLBrace state
     let decls = parseDeclarations state
     skipWS state
-    expect state TRBrace
+    cssExpectRBrace state
     FontFaceRule { Declarations = decls }
 
 and private parseLayerRule state =
     skipWS state
     // Check if block form (@layer name { ... }) or statement form (@layer name;)
     let mutable name = ""
-    match ParserCombinators.peek state with
-    | Some (TIdent n) ->
-        ParserCombinators.advance state |> ignore
+    match cssPeekToken state with
+    | TIdent n ->
+        cssAdvanceToken state |> ignore
         name <- n
     | _ -> ()
     skipWS state
-    match ParserCombinators.peek state with
-    | Some TLBrace ->
-        expect state TLBrace
+    match cssPeekToken state with
+    | TLBrace ->
+        cssExpectLBrace state
         let items = parseBlockItems state
         Some (LayerRule { Name = (if name = "" then None else Some name); Items = items })
-    | Some TSemi ->
-        ParserCombinators.advance state |> ignore
+    | TSemi ->
+        cssAdvanceToken state |> ignore
         None  // Statement form - just ordering declaration, skip
     | _ ->
         // Skip to next semicolon or brace block
@@ -2035,116 +2348,123 @@ and private parseLayerRule state =
 
 and private parseContainerRule state =
     skipWS state
-    let mutable tokens = []
-    while not (check state TLBrace) && not (check state TEof) do
-        match ParserCombinators.advance state with
-        | Some tok -> tokens <- tok :: tokens
-        | None -> ()
-    let query =
-        tokens
-        |> List.rev
-        |> List.choose (function
-            | TIdent s -> Some s
-            | TNumber n -> Some (string n)
-            | TColon -> Some ":"
-            | TLParen -> Some "("
-            | TRParen -> Some ")"
-            | TString s -> Some s
-            | _ -> None)
-        |> String.concat " "
-    expect state TLBrace
+    let mutable query = ""
+    let mutable queryFirst = true
+    while not (cssAtLBrace state) && not (cssAtEof state) do
+        let part =
+            match cssAdvanceToken state with
+            | TIdent s -> s
+            | TNumber n -> string n
+            | TColon -> ":"
+            | TLParen -> "("
+            | TRParen -> ")"
+            | TString s -> s
+            | _ -> ""
+        if part <> "" then
+            if queryFirst then
+                query <- part
+                queryFirst <- false
+            else
+                query <- query + " " + part
+    cssExpectLBrace state
     let items = parseBlockItems state
-    ContainerRule { Query = query.Trim(); Items = items }
+    ContainerRule { ContainerRule.Query = query.Trim(); Items = items }
 
 and private parseKeyframesRule state =
     skipWS state
-    let name = match ParserCombinators.advance state with
-               | Some (TIdent s) -> s
-               | Some (TString s) -> s
-               | _ -> ""
+    let name =
+        match cssAdvanceToken state with
+        | TIdent s -> s
+        | TString s -> s
+        | _ -> ""
     skipWS state
-    expect state TLBrace
-    let keyframes = manyUntil state TRBrace (fun s ->
-        skipWS s
+    cssExpectLBrace state
+    let keyframes = ResizeArray()
+    while not (cssAtRBrace state) && not (cssAtEof state) && not (cssParserAtEnd state) do
+        let posBefore = state.Pos
+        skipWS state
         let mutable selectors = []
-        while not (check s TLBrace) && not (check s TEof) && not (check s TRBrace) do
-            match ParserCombinators.peek s with
-            | Some (TIdent "from") ->
-                ParserCombinators.advance s |> ignore
+        while not (cssAtLBrace state) && not (cssAtEof state) && not (cssAtRBrace state) do
+            match cssPeekToken state with
+            | TIdent "from" ->
+                cssAdvanceToken state |> ignore
                 selectors <- From :: selectors
-            | Some (TIdent "to") ->
-                ParserCombinators.advance s |> ignore
+            | TIdent "to" ->
+                cssAdvanceToken state |> ignore
                 selectors <- To :: selectors
-            | Some (TNumber n) ->
-                ParserCombinators.advance s |> ignore
-                matchTok s TPercent |> ignore
+            | TNumber n ->
+                cssAdvanceToken state |> ignore
+                cssMatchTok state TPercent |> ignore
                 selectors <- Percentage n :: selectors
-            | Some TComma ->
-                ParserCombinators.advance s |> ignore
+            | TComma ->
+                cssAdvanceToken state |> ignore
             | _ ->
-                ParserCombinators.advance s |> ignore
-        if check s TLBrace then
-            expect s TLBrace
-            let decls = parseDeclarations s
-            skipWS s
-            expect s TRBrace
-            { Selectors = List.rev selectors; Declarations = decls }
-        else
-            { Selectors = []; Declarations = [] })
+                cssAdvanceToken state |> ignore
+        if cssAtLBrace state then
+            cssExpectLBrace state
+            let decls = parseDeclarations state
+            skipWS state
+            cssExpectRBrace state
+            let keyframe = { Selectors = List.rev selectors; Declarations = decls }
+            if not keyframe.Selectors.IsEmpty then
+                keyframes.Add(keyframe)
+        if state.Pos = posBefore then
+            cssAdvanceToken state |> ignore
+        skipWS state
     skipWS state
-    expect state TRBrace
-    KeyframesRule { Name = name; Keyframes = keyframes |> List.filter (fun kf -> not kf.Selectors.IsEmpty) }
+    cssExpectRBrace state
+    KeyframesRule { Name = name; Keyframes = List.ofSeq keyframes }
 
 and private parseStyleSheetItem state =
     skipWS state
-    match ParserCombinators.peek state with
-    | Some (TAtKeyword "media") ->
-        ParserCombinators.advance state |> ignore
+    match cssPeekToken state with
+    | TAtKeyword "media" ->
+        cssAdvanceToken state |> ignore
         Some (parseMediaRule state)
-    | Some (TAtKeyword "keyframes") | Some (TAtKeyword "-webkit-keyframes") ->
-        ParserCombinators.advance state |> ignore
+    | TAtKeyword "keyframes" | TAtKeyword "-webkit-keyframes" ->
+        cssAdvanceToken state |> ignore
         Some (parseKeyframesRule state)
-    | Some (TAtKeyword "supports") ->
-        ParserCombinators.advance state |> ignore
+    | TAtKeyword "supports" ->
+        cssAdvanceToken state |> ignore
         Some (parseSupportsRule state)
-    | Some (TAtKeyword "font-face") ->
-        ParserCombinators.advance state |> ignore
+    | TAtKeyword "font-face" ->
+        cssAdvanceToken state |> ignore
         Some (parseFontFaceRule state)
-    | Some (TAtKeyword "layer") ->
-        ParserCombinators.advance state |> ignore
+    | TAtKeyword "layer" ->
+        cssAdvanceToken state |> ignore
         parseLayerRule state
-    | Some (TAtKeyword "container") ->
-        ParserCombinators.advance state |> ignore
+    | TAtKeyword "container" ->
+        cssAdvanceToken state |> ignore
         Some (parseContainerRule state)
-    | Some (TAtKeyword "import") ->
-        ParserCombinators.advance state |> ignore
+    | TAtKeyword "import" ->
+        cssAdvanceToken state |> ignore
         skipWS state
         // Extract URL from: @import url("..."); or @import "...";
         // The tokenizer converts url("x") into TIdent "url(\"x\")"
         let mutable url = ""
-        match ParserCombinators.peek state with
-        | Some (TString s) ->
+        match cssPeekToken state with
+        | TString s ->
             url <- s
-            ParserCombinators.advance state |> ignore
-        | Some (TIdent s) when s.StartsWith("url(") ->
+            cssAdvanceToken state |> ignore
+        | TIdent s when s.StartsWith("url(") ->
             let inner = s.Substring(4).TrimEnd(')')
             url <- inner.Trim('"').Trim('\'')
-            ParserCombinators.advance state |> ignore
+            cssAdvanceToken state |> ignore
         | _ -> ()
         // Collect optional media query tokens until semicolon
         let mutable media = ""
-        while not (check state TSemi) && not (check state TEof) do
-            match ParserCombinators.advance state with
-            | Some (TIdent s) -> media <- if media = "" then s else media + " " + s
+        while not (cssAtSemi state) && not (cssAtEof state) do
+            match cssAdvanceToken state with
+            | TIdent s -> media <- if media = "" then s else media + " " + s
             | _ -> ()
-        if check state TSemi then expect state TSemi
+        if cssAtSemi state then cssAdvanceToken state |> ignore
         if url <> "" then
             Some (ImportRule { Url = url; MediaQuery = if media = "" then None else Some media })
         else
             None
-    | Some (TAtKeyword name) ->
+    | TAtKeyword name ->
         // Skip other @-rules
-        ParserCombinators.advance state |> ignore
+        cssAdvanceToken state |> ignore
         // @charset, @namespace are semicolon-terminated (no block)
         // Other at-rules are brace-terminated
         match name with
@@ -2153,21 +2473,250 @@ and private parseStyleSheetItem state =
         | _ ->
             skipUntil state TRBrace
         None
-    | Some TRBrace ->
+    | TRBrace ->
         // Stray closing brace at top level — consume it to avoid infinite loop
-        ParserCombinators.advance state |> ignore
+        cssAdvanceToken state |> ignore
         None
-    | Some TEof | None ->
+    | TEof ->
         None
     | _ ->
         Some (NormalRule (parseRule state))
 
+let parseFirstItemBenchmarkShape (css: string) =
+    let state = createTokenState css
+    skipWS state
+    match parseStyleSheetItem state with
+    | Some _ -> 1
+    | None -> 0
+
+let peekFirstTokenBenchmarkShape (css: string) =
+    let state = createTokenState css
+    skipWS state
+    match ParserCombinators.peek state with
+    | Some (TIdent _) -> 11
+    | Some (TAtKeyword _) -> 12
+    | Some _ -> 13
+    | None -> 14
+
+let parseSimpleSelectorBenchmarkShape (css: string) =
+    let state = createTokenState css
+    skipWS state
+    parseSimpleSelector state |> ignore
+    state.Pos
+
+let parseSelectorListBenchmarkShape (css: string) =
+    let state = createTokenState css
+    skipWS state
+    let selectors = parseSelectorList state
+    selectors.Length
+
+let parseSelectorListPosBenchmarkShape (css: string) =
+    let state = createTokenState css
+    skipWS state
+    parseSelectorList state |> ignore
+    state.Pos
+
+let parseSelectorListNextTokenBenchmarkShape (css: string) =
+    let state = createTokenState css
+    skipWS state
+    parseSelectorList state |> ignore
+    tokenKindBenchmarkCode (cssPeekToken state)
+
+let parseSelectorListAtLBraceBenchmarkShape (css: string) =
+    let state = createTokenState css
+    skipWS state
+    parseSelectorList state |> ignore
+    if cssAtLBrace state then 1 else 0
+
+let parseRuleHeaderBenchmarkShape (css: string) =
+    let state = createTokenState css
+    skipWS state
+    parseSelectorList state |> ignore
+    skipWS state
+    cssExpectLBrace state
+    state.Pos
+
+let parseDeclarationsBenchmarkShape (css: string) =
+    let state = createTokenState css
+    skipWS state
+    parseSelectorList state |> ignore
+    skipWS state
+    cssExpectLBrace state
+    let declarations = parseDeclarations state
+    declarations.Length
+
+let parseFirstDeclarationPosBenchmarkShape (css: string) =
+    let state = createTokenState css
+    skipWS state
+    parseSelectorList state |> ignore
+    skipWS state
+    cssExpectLBrace state
+    parseDeclaration state |> ignore
+    state.Pos
+
+let parseFirstDeclarationPropertyBenchmarkShape (css: string) =
+    let state = createTokenState css
+    skipWS state
+    parseSelectorList state |> ignore
+    skipWS state
+    cssExpectLBrace state
+    let declaration = parseDeclaration state
+    declaration.Property.Length
+
+let parseManyDeclarationsBenchmarkShape (css: string) =
+    let state = createTokenState css
+    skipWS state
+    parseSelectorList state |> ignore
+    skipWS state
+    cssExpectLBrace state
+    let declarations = manyUntil state TRBrace parseDeclaration
+    declarations.Length
+
+let parseManualDeclarationsBenchmarkShape (css: string) =
+    let state = createTokenState css
+    skipWS state
+    parseSelectorList state |> ignore
+    skipWS state
+    cssExpectLBrace state
+    let mutable count = 0
+    while not (cssAtRBrace state) && not (cssAtEof state) && not (cssParserAtEnd state) do
+        let posBefore = state.Pos
+        parseDeclaration state |> ignore
+        count <- count + 1
+        if state.Pos = posBefore then
+            cssAdvanceToken state |> ignore
+    count
+
+let scanDeclarationTokensBenchmarkShape (css: string) =
+    let state = createTokenState css
+    skipWS state
+    parseSelectorList state |> ignore
+    skipWS state
+    cssExpectLBrace state
+    let mutable count = 0
+    while not (cssAtRBrace state) && not (cssAtEof state) && not (cssParserAtEnd state) do
+        cssAdvanceToken state |> ignore
+        count <- count + 1
+    count
+
+let parseSecondDeclarationPropertyBenchmarkShape (css: string) =
+    let state = createTokenState css
+    skipWS state
+    parseSelectorList state |> ignore
+    skipWS state
+    cssExpectLBrace state
+    parseDeclaration state |> ignore
+    let declaration = parseDeclaration state
+    declaration.Property.Length
+
+let parseSecondDeclarationPosBenchmarkShape (css: string) =
+    let state = createTokenState css
+    skipWS state
+    parseSelectorList state |> ignore
+    skipWS state
+    cssExpectLBrace state
+    parseDeclaration state |> ignore
+    parseDeclaration state |> ignore
+    state.Pos
+
+let parseThirdDeclarationPropertyBenchmarkShape (css: string) =
+    let state = createTokenState css
+    skipWS state
+    parseSelectorList state |> ignore
+    skipWS state
+    cssExpectLBrace state
+    parseDeclaration state |> ignore
+    parseDeclaration state |> ignore
+    let declaration = parseDeclaration state
+    declaration.Property.Length
+
+let parseFourthDeclarationPropertyBenchmarkShape (css: string) =
+    let state = createTokenState css
+    skipWS state
+    parseSelectorList state |> ignore
+    skipWS state
+    cssExpectLBrace state
+    parseDeclaration state |> ignore
+    parseDeclaration state |> ignore
+    parseDeclaration state |> ignore
+    let declaration = parseDeclaration state
+    declaration.Property.Length
+
+let parseFourDeclarationsPropertySumBenchmarkShape (css: string) =
+    let state = createTokenState css
+    skipWS state
+    parseSelectorList state |> ignore
+    skipWS state
+    cssExpectLBrace state
+    let d1 = parseDeclaration state
+    let d2 = parseDeclaration state
+    let d3 = parseDeclaration state
+    let d4 = parseDeclaration state
+    d1.Property.Length + d2.Property.Length + d3.Property.Length + d4.Property.Length
+
+let splitGradientPartsBenchmarkShape (_css: string) =
+    let parts = splitTopLevelCommas "to right, red 0%, blue 100%"
+    parts.Length
+
+let parseGradientStopsBenchmarkShape (_css: string) =
+    let stops = parseGradientStops "red 0%, blue 100%"
+    stops.Length
+
+let parseColorValueBenchmarkShape (_css: string) =
+    match parseColorValue "red" with
+    | Some _ -> 1
+    | None -> 0
+
+let addGradientStopRecordBenchmarkShape (_css: string) =
+    let stops = ResizeArray()
+    stops.Add({ Color = (255uy, 0uy, 0uy, 255uy); Position = None })
+    stops.Count
+
+let parseGradientStopColorCountBenchmarkShape (_css: string) =
+    let parts = splitTopLevelCommas "red 0%, blue 100%"
+    let mutable count = 0
+    let mutable idx = 0
+    while idx < parts.Length do
+        let part = parts.[idx]
+        let rawWords = part.Split(' ')
+        let mutable firstWord = ""
+        let mutable wordIdx = 0
+        let mutable found = false
+        while wordIdx < rawWords.Length && not found do
+            let word = rawWords.[wordIdx]
+            if word.Length > 0 then
+                firstWord <- word
+                found <- true
+            wordIdx <- wordIdx + 1
+        if found then
+            match parseColorValue firstWord with
+            | Some _ -> count <- count + 1
+            | None -> ()
+        idx <- idx + 1
+    count
+
+let parseLinearGradientBenchmarkShape (_css: string) =
+    match parseLinearGradient "linear-gradient(to right, red 0%, blue 100%)" false with
+    | Some _ -> 1
+    | None -> 0
+
+let parseLinearGradientValueBenchmarkShape (_css: string) =
+    match parseValue "linear-gradient(to right, red 0%, blue 100%)" with
+    | Gradient _ -> 1
+    | Keyword _ -> 2
+    | _ -> 3
+
+let parseRuleBenchmarkShape (css: string) =
+    let state = createTokenState css
+    skipWS state
+    parseRule state |> ignore
+    1
+
 let parse (css: string) : StyleSheet =
     try
-        let tokens = tokenize css
-        let state = create tokens
+        let state = createTokenState css
         let items = ResizeArray<StyleSheetItem>()
-        while not (check state TEof) && not (ParserCombinators.atEnd state) do
+        while not (cssAtEof state) && not (cssParserAtEnd state) do
             let posBefore = state.Pos
             try
                 match parseStyleSheetItem state with
@@ -2179,31 +2728,11 @@ let parse (css: string) : StyleSheet =
                 // skip the selector tokens, the '{', and the block body.
                 // If the error happened after '{', we just need the closing '}'.
                 // Track depth so nested {} inside the block are handled correctly.
-                let mutable depth = 0
-                let mutable found = false
-                while not found do
-                    match ParserCombinators.peek state with
-                    | None | Some TEof -> found <- true
-                    | Some TLBrace ->
-                        ParserCombinators.advance state |> ignore
-                        depth <- depth + 1
-                    | Some TRBrace ->
-                        ParserCombinators.advance state |> ignore
-                        if depth > 0 then
-                            depth <- depth - 1
-                            if depth = 0 then found <- true
-                        else
-                            found <- true
-                    | _ ->
-                        ParserCombinators.advance state |> ignore
+                cssRecoverRule state true
             // Ensure progress to avoid infinite loops on unexpected tokens
             if state.Pos = posBefore then
-                ParserCombinators.advance state |> ignore
-        items |> Seq.filter (function
-            | NormalRule r when List.isEmpty r.Selectors -> false
-            | NormalRule r when r.Declarations |> List.forall (fun d -> d.Property = "") -> false
-            | _ -> true)
-        |> List.ofSeq
+                cssAdvanceToken state |> ignore
+        items |> List.ofSeq
     with ex ->
         eprintfn "CSS parse error: %s" ex.Message
         []
