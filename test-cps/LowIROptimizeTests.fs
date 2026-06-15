@@ -58,7 +58,8 @@ let private countPrim prim expr =
         | LetFSharpPackedAggregate(_, _, _, body)
         | LetJsNewObject(_, _, body) ->
             go body
-        | Case(_, thn, els) ->
+        | Case(_, thn, els)
+        | CaseRawBool(_, thn, els) ->
             go thn + go els
         | MultiLabel blocks ->
             blocks |> List.sumBy (fun (_, _, body) -> go body)
@@ -109,7 +110,8 @@ let private countCall func expr =
         | LetFSharpPackedAggregate(_, _, _, body)
         | LetJsNewObject(_, _, body) ->
             go body
-        | Case(_, thn, els) ->
+        | Case(_, thn, els)
+        | CaseRawBool(_, thn, els) ->
             go thn + go els
         | MultiLabel blocks ->
             blocks |> List.sumBy (fun (_, _, body) -> go body)
@@ -160,7 +162,8 @@ let private countGoto target expr =
         | LetFSharpPackedAggregate(_, _, _, body)
         | LetJsNewObject(_, _, body) ->
             go body
-        | Case(_, thn, els) ->
+        | Case(_, thn, els)
+        | CaseRawBool(_, thn, els) ->
             go thn + go els
         | MultiLabel blocks ->
             blocks |> List.sumBy (fun (_, _, body) -> go body)
@@ -211,7 +214,8 @@ let private countMultiLabelBlock target expr =
         | LetFSharpPackedAggregate(_, _, _, body)
         | LetJsNewObject(_, _, body) ->
             go body
-        | Case(_, thn, els) ->
+        | Case(_, thn, els)
+        | CaseRawBool(_, thn, els) ->
             go thn + go els
         | Loop(_, _, _, body, after) ->
             go body + go after
@@ -260,7 +264,8 @@ let private countMultiLabels expr =
         | LetFSharpPackedAggregate(_, _, _, body)
         | LetJsNewObject(_, _, body) ->
             go body
-        | Case(_, thn, els) ->
+        | Case(_, thn, els)
+        | CaseRawBool(_, thn, els) ->
             go thn + go els
         | Loop(_, _, _, body, after) ->
             go body + go after
@@ -308,7 +313,8 @@ let private countLetAtomBinding target expr =
         | LetFSharpPackedAggregate(_, _, _, body)
         | LetJsNewObject(_, _, body) ->
             go body
-        | Case(_, thn, els) ->
+        | Case(_, thn, els)
+        | CaseRawBool(_, thn, els) ->
             go thn + go els
         | MultiLabel blocks ->
             blocks |> List.sumBy (fun (_, _, body) -> go body)
@@ -358,7 +364,8 @@ let private countFSharpPackedAggregates expr =
         | LetJsNewArray(_, _, body)
         | LetJsNewObject(_, _, body) ->
             go body
-        | Case(_, thn, els) ->
+        | Case(_, thn, els)
+        | CaseRawBool(_, thn, els) ->
             go thn + go els
         | MultiLabel blocks ->
             blocks |> List.sumBy (fun (_, _, body) -> go body)
@@ -376,9 +383,11 @@ let private countFSharpPackedAggregates expr =
 let private countCaseOn target expr =
     let rec go e =
         match e with
-        | Case(Vreg v, thn, els) ->
+        | Case(Vreg v, thn, els)
+        | CaseRawBool(Vreg v, thn, els) ->
             (if v = target then 1 else 0) + go thn + go els
-        | Case(_, thn, els) ->
+        | Case(_, thn, els)
+        | CaseRawBool(_, thn, els) ->
             go thn + go els
         | LetAtom(_, _, body)
         | LetPrim(_, _, _, body)
@@ -464,7 +473,8 @@ let private tryFindMultiLabelBlock target expr =
         | LetFSharpPackedAggregate(_, _, _, body)
         | LetJsNewObject(_, _, body) ->
             go body
-        | Case(_, thn, els) ->
+        | Case(_, thn, els)
+        | CaseRawBool(_, thn, els) ->
             match go thn with
             | Some _ as found -> found
             | None -> go els
@@ -652,6 +662,23 @@ let private testLiteralAtomForwardingKeepsTaggedJsFalseTruthiness () =
         (stats.LiteralBindingsForwarded = 1L
          && stats.BranchesFolded = 0L
          && optimized = Case(Lit 4L, Return(Lit 7L), Return(Lit 9L)))
+
+let private testLiteralAtomForwardingFoldsRawBoolBranchOnlyForCanonicalLiterals () =
+    let rawFalse, rawFalseStats =
+        optimize (LetAtom(0, Lit 0L, CaseRawBool(Vreg 0, Return(Lit 7L), Return(Lit 9L))))
+    let rawTrue, rawTrueStats =
+        optimize (LetAtom(0, Lit 1L, CaseRawBool(Vreg 0, Return(Lit 7L), Return(Lit 9L))))
+    let nonCanonical, nonCanonicalStats =
+        optimize (LetAtom(0, Lit 4L, CaseRawBool(Vreg 0, Return(Lit 7L), Return(Lit 9L))))
+
+    expect
+        "LowIR raw-bool branch folding is limited to canonical 0/1 literals"
+        (rawFalse = Return(Lit 9L)
+         && rawTrue = Return(Lit 7L)
+         && nonCanonical = CaseRawBool(Lit 4L, Return(Lit 7L), Return(Lit 9L))
+         && rawFalseStats.BranchesFolded = 1L
+         && rawTrueStats.BranchesFolded = 1L
+         && nonCanonicalStats.BranchesFolded = 0L)
 
 let private testLiteralAtomForwardingOptOut () =
     let body =
@@ -1151,6 +1178,7 @@ let runAll () =
       testEffectBoundary
       testLiteralAtomForwardingFoldsBranch
       testLiteralAtomForwardingKeepsTaggedJsFalseTruthiness
+      testLiteralAtomForwardingFoldsRawBoolBranchOnlyForCanonicalLiterals
       testLiteralAtomForwardingOptOut
       testFSharpAggregateFieldForwarding
       testFSharpAggregateFieldForwardingClearsAcrossCall

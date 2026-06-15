@@ -52,10 +52,28 @@ let private testConstantIfFoldsOnlyRawBoolLiterals () =
          && rawTrueStats.BranchesFolded = 1L
          && taggedStats.BranchesFolded = 0L)
 
+let private testConstantRawBoolIfFoldsOnlyCanonicalLiterals () =
+    let rawFalse, rawFalseStats =
+        optimizeMain (CpsIfRawBool(CpsConst 0L, intHalt 10L, intHalt 20L))
+    let rawTrue, rawTrueStats =
+        optimizeMain (CpsIfRawBool(CpsConst 1L, intHalt 10L, intHalt 20L))
+    let nonCanonical, nonCanonicalStats =
+        optimizeMain (CpsIfRawBool(CpsConst 4L, intHalt 10L, intHalt 20L))
+
+    expect
+        "CPS raw-bool If folding is limited to canonical 0/1 booleans"
+        (rawFalse = intHalt 20L
+         && rawTrue = intHalt 10L
+         && nonCanonical = CpsIfRawBool(CpsConst 4L, intHalt 10L, intHalt 20L)
+         && rawFalseStats.BranchesFolded = 1L
+         && rawTrueStats.BranchesFolded = 1L
+         && nonCanonicalStats.BranchesFolded = 0L)
+
 let runAll () =
     printfn ""
     printfn "=========================================="
     printfn "  CPS Optimize Tests"
     printfn "=========================================="
-    [ testConstantIfFoldsOnlyRawBoolLiterals ]
+    [ testConstantIfFoldsOnlyRawBoolLiterals
+      testConstantRawBoolIfFoldsOnlyCanonicalLiterals ]
     |> List.sumBy (fun test -> test ())

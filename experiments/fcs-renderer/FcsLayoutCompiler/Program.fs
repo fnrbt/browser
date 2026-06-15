@@ -1745,7 +1745,7 @@ let private lowerDocumentWorldAppendChild parent child =
     let first = HL.Var firstChild
     let last = HL.Var lastChild
     let link =
-        HL.If(
+        HL.IfRawBool(
             dwEq first dwJsNullLit,
             dwHiddenSet parent DomSchema.DomNode.firstChildSlot child,
             dwHiddenSet last DomSchema.DomNode.nextSiblingSlot child)
@@ -1964,7 +1964,7 @@ and private lowerExprWithShape (env: LowerEnv) (expr: obj) : LoweredExpr =
                 | Some(_, e) -> lowerExprWithShape env e
                 | None -> { Expr = HL.Lit(HL.LInt 0L); Shape = UnknownValue }
         let thn' = lowerExprWithShape env thn
-        { Expr = HL.If(lower cond, thn'.Expr, els.Expr); Shape = mergeBranchValueShape thn'.Shape els.Shape }
+        { Expr = HL.IfRawBool(lower cond, thn'.Expr, els.Expr); Shape = mergeBranchValueShape thn'.Shape els.Shape }
     | "While" ->
         let _, fields = unionCaseAndFields expr
         let exprs = exprChildFields expr |> List.map snd
@@ -2297,7 +2297,7 @@ and private lowerLetOrUse env expr =
             let bodyWithTest =
                 match loweredPattern.Tests with
                 | [] -> restBody
-                | tests -> HL.If(lowerPatternTest tests, restBody, intLit 0L)
+                | tests -> HL.IfRawBool(lowerPatternTest tests, restBody, intLit 0L)
             { rest with Expr = HL.Let([valueId], value.Expr, bodyWithTest) }
         | b :: rest ->
             let fnGroup, rest =
@@ -3760,7 +3760,7 @@ and private lowerArrayFilterValue env fnExpr source =
                 [itemId],
                 arrayGetForShape source.Shape (HL.Var sourceId) i,
                 HL.Seq(
-                    HL.If(applied.Expr, arrayPush (HL.Var resultId) (HL.Var itemId), intLit 0L),
+                    HL.IfRawBool(applied.Expr, arrayPush (HL.Var resultId) (HL.Var itemId), intLit 0L),
                     HL.Set(iId, HL.Op(IAdd W64, [i; intLit 1L]))))
 
         {
@@ -3798,12 +3798,12 @@ and private lowerArrayFilterToListValue env fnExpr source chooseMode =
             HL.Let(
                 [chosenId],
                 applied.Expr,
-                HL.If(
+                HL.IfRawBool(
                     privateOptionSomeTest (HL.Var chosenId),
                     HL.Set(resultId, listConsRaw (lowerOptionGetValue (HL.Var chosenId)) (HL.Var resultId)),
                     intLit 0L))
         else
-            HL.If(applied.Expr, HL.Set(resultId, listConsRaw (HL.Var itemId) (HL.Var resultId)), intLit 0L)
+            HL.IfRawBool(applied.Expr, HL.Set(resultId, listConsRaw (HL.Var itemId) (HL.Var resultId)), intLit 0L)
     let loopBody =
         HL.Let(
             [itemId],
@@ -3845,12 +3845,12 @@ and private lowerListFilterValue env fnExpr source chooseMode =
             HL.Let(
                 [chosenId],
                 applied.Expr,
-                HL.If(
+                HL.IfRawBool(
                     privateOptionSomeTest (HL.Var chosenId),
                     HL.Set(resultId, listConsRaw (lowerOptionGetValue (HL.Var chosenId)) (HL.Var resultId)),
                     intLit 0L))
         else
-            HL.If(applied.Expr, HL.Set(resultId, listConsRaw (HL.Var itemId) (HL.Var resultId)), intLit 0L)
+            HL.IfRawBool(applied.Expr, HL.Set(resultId, listConsRaw (HL.Var itemId) (HL.Var resultId)), intLit 0L)
     {
         Expr =
             HL.Let(
@@ -3894,9 +3894,9 @@ and private lowerListPredicateFoldValue env fnExpr source wantExists =
             HL.Op(IAnd W64, [listIsConsRaw cur; HL.Var resultId])
     let updateResult =
         if wantExists then
-            HL.If(applied.Expr, HL.Set(resultId, intLit 1L), intLit 0L)
+            HL.IfRawBool(applied.Expr, HL.Set(resultId, intLit 1L), intLit 0L)
         else
-            HL.If(applied.Expr, intLit 0L, HL.Set(resultId, intLit 0L))
+            HL.IfRawBool(applied.Expr, intLit 0L, HL.Set(resultId, intLit 0L))
     {
         Expr =
             HL.Let(
@@ -3962,7 +3962,7 @@ and private lowerListFindValue env fnExpr source tryFind =
                                         (HL.Seq(
                                             HL.Set(itemId, listHeadRaw cur),
                                             HL.Seq(
-                                                HL.If(
+                                                HL.IfRawBool(
                                                     applied.Expr,
                                                     HL.Seq(HL.Set(foundId, intLit 1L), HL.Set(resultId, resultValue)),
                                                     intLit 0L),
@@ -4044,7 +4044,7 @@ and private lowerStaticStringRgbaMapTryFind tableName (key: LoweredExpr) =
                 HL.Let(
                     [payloadId],
                     call (LowCodeGen.fsharpStaticStringRgbaMapTryFindPrefix + tableName) [HL.Var keyId],
-                    HL.If(
+                    HL.IfRawBool(
                         HL.Op(ICmp(W64, Eq), [payload; intLit -1L]),
                         lowerOptionNone (),
                         lowerOptionSome (fsharpTupleNewWithMask [byteAt 0L; byteAt 8L; byteAt 16L; byteAt 24L] [false; false; false; false]))))
@@ -4087,7 +4087,7 @@ and private lowerStringLiteralMapTryFind (key: LoweredExpr) (entries: (string * 
         match entries with
         | [] -> lowerOptionNone ()
         | (literal, value) :: rest ->
-            HL.If(
+            HL.IfRawBool(
                 literalStringEq literal,
                 lowerOptionSome value,
                 buildExact rest)
@@ -4096,7 +4096,7 @@ and private lowerStringLiteralMapTryFind (key: LoweredExpr) (entries: (string * 
             match groups with
             | [] -> lowerOptionNone ()
             | (len, bucket) :: rest ->
-                HL.If(
+                HL.IfRawBool(
                     HL.Op(ICmp(W64, Eq), [HL.Var lenId; intLit (int64 len)]),
                     byFirstChar bucket,
                     byLength rest)
@@ -4114,7 +4114,7 @@ and private lowerStringLiteralMapTryFind (key: LoweredExpr) (entries: (string * 
                         match groups with
                         | [] -> lowerOptionNone ()
                         | (first, bucket) :: rest ->
-                            HL.If(
+                            HL.IfRawBool(
                                 HL.Op(ICmp(W64, Eq), [HL.Var firstId; intLit first]),
                                 buildExact bucket,
                                 loop rest)
@@ -4200,7 +4200,7 @@ and private lowerMapTryFindArrayValue (key: LoweredExpr) (source: LoweredExpr) =
                                             [itemId],
                                             arrayGetForShape source.Shape (HL.Var sourceId) i,
                                             HL.Seq(
-                                                HL.If(
+                                                HL.IfRawBool(
                                                     eqExpr itemKey key,
                                                     HL.Seq(HL.Set(foundId, intLit 1L), HL.Set(resultId, lowerOptionSome itemValue)),
                                                     intLit 0L),
@@ -4228,7 +4228,7 @@ and private lowerMapTryFindListValue (key: LoweredExpr) sourceExpr =
                         [itemId],
                         listHeadRaw cur,
                         HL.Seq(
-                            HL.If(
+                            HL.IfRawBool(
                                 eqExpr itemKey key,
                                 HL.Seq(HL.Set(foundId, intLit 1L), HL.Set(resultId, lowerOptionSome itemValue)),
                                 intLit 0L),
@@ -4275,7 +4275,7 @@ and private lowerListSkipWhileValue env fnExpr source =
                                     (HL.Op(IAnd W64, [listIsConsRaw cur; HL.Var skippingId]))
                                     (HL.Seq(
                                         HL.Set(itemId, listHeadRaw cur),
-                                        HL.If(
+                                        HL.IfRawBool(
                                             applied.Expr,
                                             HL.Set(curId, listTailRaw cur),
                                             HL.Set(skippingId, intLit 0L)))),
@@ -4319,7 +4319,7 @@ and private lowerListContains env itemExpr listExpr =
                                         (HL.Seq(
                                             HL.Set(valueId, listHeadRaw cur),
                                             HL.Seq(
-                                                HL.If(eqExpr { Expr = HL.Var valueId; Shape = item.Shape } itemValue, HL.Set(resultId, intLit 1L), intLit 0L),
+                                                HL.IfRawBool(eqExpr { Expr = HL.Var valueId; Shape = item.Shape } itemValue, HL.Set(resultId, intLit 1L), intLit 0L),
                                                 HL.Set(curId, listTailRaw cur)))),
                                     HL.Var resultId))))))
         Shape = IntValue
@@ -4434,7 +4434,7 @@ and private tryLowerParserPeek env stateExpr =
                 HL.Let(
                             [stateId],
                             state.Expr,
-                            HL.If(
+                            HL.IfRawBool(
                         HL.Op(ICmp(W64, Ge), [pos; parserTokensLength tokens]),
                         lowerOptionNone (),
                         lowerOptionSome (parserTokensGet env tokens pos)))
@@ -4456,7 +4456,7 @@ and private tryLowerParserAdvance env stateExpr =
                 HL.Let(
                     [stateId],
                     state.Expr,
-                    HL.If(
+                    HL.IfRawBool(
                         atEnd,
                         lowerOptionNone (),
                         HL.Let(
@@ -4488,7 +4488,7 @@ and private tryLowerParserTokenPeekOrEofValue env (state: LoweredExpr) =
                         HL.Let(
                             [posId],
                             untagFromHiddenSlot "int64" (recordFieldRawGet stateRecord posField stateValue),
-                            HL.If(
+                            HL.IfRawBool(
                                 HL.Op(ICmp(W64, Ge), [pos; parserTokensLength tokens]),
                                 eofValue.Expr,
                                 parserTokensGet env tokens pos))))
@@ -4522,7 +4522,7 @@ and private tryLowerParserTokenAdvanceOrEofValue env (state: LoweredExpr) =
                         HL.Let(
                             [posId],
                             untagFromHiddenSlot "int64" (recordFieldRawGet stateRecord posField stateValue),
-                            HL.If(
+                            HL.IfRawBool(
                                 atEnd,
                                 eofValue.Expr,
                                 HL.Let(
@@ -4579,13 +4579,13 @@ and private tryLowerParserWhitespaceSkipBody env (binding: Binding) =
                     HL.Let(
                         [posId],
                         untagFromHiddenSlot "int64" (recordFieldRawGet stateRecord posField stateValue),
-                        HL.If(
+                        HL.IfRawBool(
                             HL.Op(ICmp(W64, Ge), [pos; len]),
                             HL.Break(0, []),
                             HL.Let(
                                 [tokId],
                                 parserTokensGet env tokens pos,
-                                HL.If(
+                                HL.IfRawBool(
                                     privateUnionCaseTest tokenUnion whitespaceCase (HL.Var tokId),
                                     HL.Seq(
                                         recordFieldSet stateRecord posField stateValue nextPos,
@@ -4636,7 +4636,7 @@ and private tryLowerParserCheckValues env (state: LoweredExpr) (expected: Lowere
                         HL.Let(
                             [expectedId],
                             expected.Expr,
-                            HL.If(atEnd, intLit 0L, sameKind)))
+                            HL.IfRawBool(atEnd, intLit 0L, sameKind)))
                 Shape = IntValue
             }
             |> Some
@@ -4726,9 +4726,9 @@ and private numericCompare intCmp floatCmp (values: LoweredExpr list) : LoweredE
 and private numericMinMax intCmp floatCmp (values: LoweredExpr list) : LoweredExpr =
     match values with
     | [a; b] when anyFloatShape values ->
-        { Expr = HL.If(call "fsharp_float_compare_raw" [intLit floatCmp; a.Expr; b.Expr], a.Expr, b.Expr); Shape = FloatValue }
+        { Expr = HL.IfRawBool(call "fsharp_float_compare_raw" [intLit floatCmp; a.Expr; b.Expr], a.Expr, b.Expr); Shape = FloatValue }
     | [a; b] ->
-        { Expr = HL.If(HL.Op(intCmp, [a.Expr; b.Expr]), a.Expr, b.Expr); Shape = UnknownValue }
+        { Expr = HL.IfRawBool(HL.Op(intCmp, [a.Expr; b.Expr]), a.Expr, b.Expr); Shape = UnknownValue }
     | _ -> failwithf "min/max expected two arguments, got %d" values.Length
 
 and private tryLowerInstanceMethod env funcExpr methodName argExprs =
@@ -4917,12 +4917,12 @@ and private lowerApplication env expr =
 
     let booleanAnd () =
         match loweredArgs with
-        | [a; b] -> HL.If(a.Expr, b.Expr, intLit 0L)
+        | [a; b] -> HL.IfRawBool(a.Expr, b.Expr, intLit 0L)
         | _ -> failwithf "Operator %s expected two arguments, got %d" funcName loweredArgs.Length
 
     let booleanOr () =
         match loweredArgs with
-        | [a; b] -> HL.If(a.Expr, intLit 1L, b.Expr)
+        | [a; b] -> HL.IfRawBool(a.Expr, intLit 1L, b.Expr)
         | _ -> failwithf "Operator %s expected two arguments, got %d" funcName loweredArgs.Length
 
     let addByShape () =
@@ -4964,7 +4964,7 @@ and private lowerApplication env expr =
                             [okId],
                             HL.Op(ICmp(W64, Eq), [isNanRaw; intLit 0L]),
                             fsharpTupleNewWithMask
-                                [ok; HL.If(ok, valueOnSuccess, valueOnFailure)]
+                                [ok; HL.IfRawBool(ok, valueOnSuccess, valueOnFailure)]
                                 [false; shapeIsGcRoot valueShape]))
                 Shape = TupleValue [IntValue; valueShape]
             }
@@ -5520,10 +5520,10 @@ and private lowerApplication env expr =
                         HL.Let(
                             [propertyValue],
                             call "obj_get_by_val" [node; propertyName],
-                            HL.If(
+                            HL.IfRawBool(
                                 HL.Op(ICmp(W64, Eq), [value; intLit (int64 Js.Value.Tagged.jsUndefined)]),
                                 intLit 0L,
-                                HL.If(
+                                HL.IfRawBool(
                                     HL.Op(ICmp(W64, Eq), [value; intLit (int64 Js.Value.Tagged.jsNull)]),
                                     intLit 0L,
                                     HL.Op(
@@ -5887,10 +5887,10 @@ and private lowerPatternTagEquals value slot tag =
         ])
 
 and private lowerPatternAnd left right =
-    HL.If(left, right, intLit 0L)
+    HL.IfRawBool(left, right, intLit 0L)
 
 and private lowerPatternOr left right =
-    HL.If(left, intLit 1L, right)
+    HL.IfRawBool(left, intLit 1L, right)
 
 and private lowerPatternTest tests =
     match tests with
@@ -6159,7 +6159,7 @@ and private tryLowerTryParseMatchValue env matchExpr clauses =
                     |> Option.defaultWith (fun () -> failwith "Match clause had no resultExpr")
                 let result = lowerExpr envForResult resultExpr
                 match tryField "whenExpr" clauseFields |> Option.bind optionValue with
-                | Some guardExpr -> HL.If(lowerExpr envForResult guardExpr, result, rest)
+                | Some guardExpr -> HL.IfRawBool(lowerExpr envForResult guardExpr, result, rest)
                 | None -> result
 
             let rec build clauses =
@@ -6184,7 +6184,7 @@ and private tryLowerTryParseMatchValue env matchExpr clauses =
                                 |> bindPatternValues bindings
                             match loweredPattern.Tests with
                             | [] -> Some branch
-                            | tests -> Some(HL.If(lowerPatternTest tests, branch, rest))
+                            | tests -> Some(HL.IfRawBool(lowerPatternTest tests, branch, rest))
 
             build clauses
             |> Option.map (fun body ->
@@ -6196,7 +6196,7 @@ and private tryLowerTryParseMatchValue env matchExpr clauses =
                         okExpr,
                         HL.Let(
                             [valueId],
-                            HL.If(ok, valueOnSuccess, valueOnFailure),
+                            HL.IfRawBool(ok, valueOnSuccess, valueOnFailure),
                             body))))
 
 and private lowerUnionMatchValue env matchValue shape clauses =
@@ -6216,7 +6216,7 @@ and private lowerUnionMatchValue env matchValue shape clauses =
             |> Option.defaultWith (fun () -> failwith "Match clause had no resultExpr")
         let result = lowerExpr envForResult resultExpr
         match tryField "whenExpr" clauseFields |> Option.bind optionValue with
-        | Some guardExpr -> HL.If(lowerExpr envForResult guardExpr, result, rest)
+        | Some guardExpr -> HL.IfRawBool(lowerExpr envForResult guardExpr, result, rest)
         | None -> result
     let rec build matchValue clauses =
         match clauses with
@@ -6235,7 +6235,7 @@ and private lowerUnionMatchValue env matchValue shape clauses =
                 |> bindPatternValues bindings
             match loweredPattern.Tests with
             | [] -> branch
-            | tests -> HL.If(lowerPatternTest tests, branch, rest)
+            | tests -> HL.IfRawBool(lowerPatternTest tests, branch, rest)
     let matchId = freshIdent "match_value"
     HL.Let([matchId], matchValue, build (HL.Var matchId) clauses)
 
@@ -6444,7 +6444,7 @@ and private tryLowerStaticStringStringOptionMatch env (loweredMatch: LoweredExpr
                         HL.Let(
                             [hitId],
                             call (LowCodeGen.fsharpStaticStringStringMapTryFindPrefix + tableName) [HL.Var keyId],
-                            HL.If(
+                            HL.IfRawBool(
                                 HL.Op(ICmp(W64, Eq), [hit; intLit 0L]),
                                 lowerOptionNone (),
                                 lowerOptionSome hit)))
@@ -6519,7 +6519,7 @@ and private tryLowerTupleMatchValue env matchExpr clauses =
                     |> Option.defaultWith (fun () -> failwith "Match clause had no resultExpr")
                 let result = lowerExpr envForResult resultExpr
                 match tryField "whenExpr" clauseFields |> Option.bind optionValue with
-                | Some guardExpr -> HL.If(lowerExpr envForResult guardExpr, result, rest)
+                | Some guardExpr -> HL.IfRawBool(lowerExpr envForResult guardExpr, result, rest)
                 | None -> result
 
             let rec build clauses =
@@ -6543,7 +6543,7 @@ and private tryLowerTupleMatchValue env matchExpr clauses =
                                 |> bindPatternValues bindings
                             match loweredPattern.Tests with
                             | [] -> Some branch
-                            | tests -> Some(HL.If(lowerPatternTest tests, branch, rest))
+                            | tests -> Some(HL.IfRawBool(lowerPatternTest tests, branch, rest))
 
             build clauses
             |> Option.map (fun body ->
@@ -6705,7 +6705,7 @@ and private lowerMatch env expr =
                 match parseClause clause with
                 | None -> lowerExpr env (tryField "resultExpr" (unionCaseAndFields clause |> snd) |> Option.defaultWith (fun () -> failwith "Wildcard clause had no resultExpr"))
                 | Some(caseShape, binders, resultExpr) ->
-                    HL.If(
+                    HL.IfRawBool(
                         HL.Op(ICmp(W64, Eq), [HL.Var tagId; intLit (smi caseShape.Tag)]),
                         bindCaseFields caseShape binders resultExpr,
                         build rest)
@@ -7405,7 +7405,8 @@ let private countLinearExpr (expr: Linearity.LExpr) =
         | Linearity.LCallIndirect(_, _, _, body)
         | Linearity.LClosureCall(_, _, _, body) ->
             work.Push body
-        | Linearity.LIf(_, thn, els) ->
+        | Linearity.LIf(_, thn, els)
+        | Linearity.LIfRawBool(_, thn, els) ->
             work.Push thn
             work.Push els
         | Linearity.LTry(body, catches, catchAll) ->
@@ -7461,7 +7462,8 @@ let private countLowExpr (expr: LowIR.Expr) =
         | LowIR.LetFSharpPackedAggregate(_, _, _, body)
         | LowIR.LetJsNewObject(_, _, body) ->
             work.Push body
-        | LowIR.Case(_, thn, els) ->
+        | LowIR.Case(_, thn, els)
+        | LowIR.CaseRawBool(_, thn, els) ->
             work.Push thn
             work.Push els
         | LowIR.MultiLabel blocks ->
@@ -7531,7 +7533,8 @@ let private countLinearBuiltinsAndCalls (program: Linearity.LProgram) =
         | Linearity.LLetCont(_, _, _, contBody, body) ->
             pushExpr body
             pushExpr contBody
-        | Linearity.LIf(_, thn, els) ->
+        | Linearity.LIf(_, thn, els)
+        | Linearity.LIfRawBool(_, thn, els) ->
             pushExpr thn
             pushExpr els
         | Linearity.LTry(body, catches, catchAll) ->
@@ -7590,7 +7593,8 @@ let private countLowBuiltinsAndCalls (program: LowIR.Program) =
         | LowIR.JsCall(_, func, _, _, body) ->
             incrementCount calls func
             pushExpr body
-        | LowIR.Case(_, thn, els) ->
+        | LowIR.Case(_, thn, els)
+        | LowIR.CaseRawBool(_, thn, els) ->
             pushExpr thn
             pushExpr els
         | LowIR.MultiLabel blocks ->
@@ -8464,13 +8468,13 @@ let private markNodeAndParentDirtyIR node result =
     let parentId = generatedIdent "dirtyParent"
     let parent = HL.Var parentId
     let markParent =
-        HL.If(
+        HL.IfRawBool(
             eq parent jsNullLit,
             intLit 0L,
-            HL.If(
+            HL.IfRawBool(
                 eq parent jsUndefinedLit,
                 intLit 0L,
-                HL.If(
+                HL.IfRawBool(
                     eq parent (intLit 0L),
                     intLit 0L,
                     hiddenSet parent DomSchema.DomNode.dirtySlot (smiLit 1L))))
@@ -8507,7 +8511,7 @@ let private compileClassListRemoveMethod jit =
     let tokenIdent = generatedIdent "arg0"
     let currentIdent = generatedIdent "className"
     let clear =
-        HL.If(
+        HL.IfRawBool(
             stringEq (HL.Var currentIdent) (HL.Var tokenIdent),
             hiddenSet (HL.Var thisIdent) DomSchema.DomNode.classNameSlot (stringLit ""),
             intLit 0L)
@@ -8549,7 +8553,7 @@ let private compileClassListToggleMethod jit =
         (HL.Let(
             [currentIdent],
             hiddenGet (HL.Var thisIdent) DomSchema.DomNode.classNameSlot,
-            HL.If(stringEq (HL.Var currentIdent) (HL.Var tokenIdent), clear, add)))
+            HL.IfRawBool(stringEq (HL.Var currentIdent) (HL.Var tokenIdent), clear, add)))
 
 let private detachChildFromParentIR parent child result =
     let findPrev = generatedIdent "findPrev"
@@ -8560,25 +8564,25 @@ let private detachChildFromParentIR parent child result =
     let prevChild = generatedIdent "detachPrevChild"
     let lastChild = generatedIdent "detachLastChild"
     let findPrevBody =
-        HL.If(
+        HL.IfRawBool(
             eq (HL.Var current) jsNullLit,
             jsNullLit,
             HL.Let(
                 [currentNext],
                 hiddenGet (HL.Var current) DomSchema.DomNode.nextSiblingSlot,
-                HL.If(
+                HL.IfRawBool(
                     eq (HL.Var currentNext) child,
                     HL.Var current,
                     HL.Call(HL.Var findPrev, [HL.Var currentNext]))))
     let unlinkEffects =
-        [ HL.If(
+        [ HL.IfRawBool(
               eq (HL.Var firstChild) child,
               hiddenSet parent DomSchema.DomNode.firstChildSlot (HL.Var nextChild),
-              HL.If(
+              HL.IfRawBool(
                   ne (HL.Var prevChild) jsNullLit,
                   hiddenSet (HL.Var prevChild) DomSchema.DomNode.nextSiblingSlot (HL.Var nextChild),
                   intLit 0L))
-          HL.If(
+          HL.IfRawBool(
               eq (HL.Var lastChild) child,
               hiddenSet parent DomSchema.DomNode.lastChildSlot (HL.Var prevChild),
               intLit 0L)
@@ -8594,7 +8598,7 @@ let private detachChildFromParentIR parent child result =
                 hiddenGet parent DomSchema.DomNode.firstChildSlot,
                 HL.Let(
                     [prevChild],
-                    HL.If(
+                    HL.IfRawBool(
                         eq (HL.Var firstChild) child,
                         jsNullLit,
                         HL.Call(HL.Var findPrev, [HL.Var firstChild])),
@@ -8602,13 +8606,13 @@ let private detachChildFromParentIR parent child result =
                         [lastChild],
                         hiddenGet parent DomSchema.DomNode.lastChildSlot,
                         seqEffects unlinkEffects result))))
-    HL.If(
+    HL.IfRawBool(
         eq parent jsNullLit,
         result,
-        HL.If(
+        HL.IfRawBool(
             eq parent jsUndefinedLit,
             result,
-            HL.If(
+            HL.IfRawBool(
                 eq parent (intLit 0L),
                 result,
                 HL.LetRec([findPrev, [current], None, findPrevBody], unlink))))
@@ -8621,7 +8625,7 @@ let private compileRemoveChildMethod jit =
         HL.Let(
             [actualParent],
             hiddenGet (HL.Var child) DomSchema.DomNode.parentSlot,
-            HL.If(
+            HL.IfRawBool(
                 eq (HL.Var actualParent) (HL.Var parent),
                 detachChildFromParentIR (HL.Var parent) (HL.Var child) (HL.Var child),
                 HL.Var child))
@@ -8640,12 +8644,12 @@ let private compileAppendChildMethod jit (types: TypeShapes) =
     let firstChild = generatedIdent "firstChild"
     let lastChild = generatedIdent "lastChild"
     let linkChild =
-        HL.If(
+        HL.IfRawBool(
             eq (HL.Var firstChild) jsNullLit,
             hiddenSet (HL.Var parent) DomSchema.DomNode.firstChildSlot (HL.Var child),
             hiddenSet (HL.Var lastChild) DomSchema.DomNode.nextSiblingSlot (HL.Var child))
     let initKind =
-        HL.If(
+        HL.IfRawBool(
             eq (HL.Var nodeType) (intLit (smi 3L)),
             seqEffects
                 [ hiddenSet (HL.Var child) (DomSchema.unionProjectionTagSlot record.Name kindField.Name) (intLit (smi textCase.Tag))

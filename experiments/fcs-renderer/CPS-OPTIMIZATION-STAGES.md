@@ -36,6 +36,12 @@ Functional CPS and join-point research details live in `FUNCTIONAL-CPS-OPTIMIZAT
   builtins such as `arr_len_smi`, `arr_get_index`, and `method_arr_push`. They
   must use the shared `TypedPtr.Offsets` layout constants and do not imply any
   F# data representation choice.
+- HighLang condition nodes carry language/representation intent. `HL.If` is the
+  legacy bool-value path for existing JS-compatible boolean values; `HL.IfRawBool`
+  is for typed F#/helper scalar booleans; `HL.IfJsTruthy` is for JavaScript
+  truthiness and must lower through explicit JS truthiness helpers. The raw-bool
+  path is preserved through Core, CFG, CPS, Linear CPS, LowIR, and codegen as
+  `*RawBool`/`CaseRawBool` nodes.
 
 ## Pinned Contracts
 
@@ -137,26 +143,30 @@ The compiler-side carrier is `Js.IR.Types.ProgramOptimizationContract`. The defa
   new builtin that returns raw ints, Smis, lengths, tags, or booleans should not
   inherit the default "maybe root" classification.
 - Keep raw scalar-bool branch lowering separate from JS truthiness. F# helper
-  predicates that return raw `0/1` should branch with a zero test, including the
-  fresh-primitive-result `RAX` path, not `or value, 4; cmp value, 4`.
+  predicates that return raw `0/1` should use `IfRawBool`/`TIfRawBool`/
+  `CpsIfRawBool`/`LIfRawBool`/`CaseRawBool` and branch with a zero test,
+  including the fresh-primitive-result `RAX` path, not `or value, 4; cmp value,
+  4`.
 - Codegen may direct-branch typed F# string literal predicates such as
   `fsharp_string_starts_with_lit` and `fsharp_string_ends_with_lit` by using
   their own null/tag/length/char checks and jumping from the compare result.
   This is a helper-specific raw predicate ABI rule, not generic JS truthiness
   and not a rule for arbitrary F# strings or values.
-- HighLang constant branch folding may fold `LBool` and source-proven raw
-  integer booleans `0`/`1`. Do not fold arbitrary `LInt` conditions as
-  `n <> 0`: tagged JS `false` is `4`, and arbitrary integer/tagged values do
-  not by themselves prove F# boolean or JS truthiness semantics.
+- HighLang constant branch folding may fold `LBool` and source-proven canonical
+  raw integer booleans `0`/`1` on all condition forms. Do not fold arbitrary
+  `LInt` conditions as `n <> 0`: tagged JS `false` is `4`, and arbitrary
+  integer/tagged values do not by themselves prove F# boolean or JS truthiness
+  semantics.
 - CPS cleanup constant branch folding follows the same rule. `CpsIf(CpsConst 0,
   ...)` and `CpsIf(CpsConst 1, ...)` may fold as raw predicate results; other
   constants must remain branches unless a typed/source proof says they are raw
   booleans.
-- LowIR branch folding follows the same rule: `Case(Lit 0, ...)` and
-  `Case(Lit 1, ...)` may fold as raw predicate results, but other literal
-  conditions must remain `Case` nodes for generic truthiness. Label-param
-  splitting may route `0`/`1` directly; non-raw literals such as tagged JS
-  `false` (`4`) must branch through `Case`, not through `lit <> 0`.
+- LowIR branch folding follows the same rule: `Case(Lit 0, ...)`,
+  `Case(Lit 1, ...)`, `CaseRawBool(Lit 0, ...)`, and
+  `CaseRawBool(Lit 1, ...)` may fold as canonical raw predicate results, but
+  other literal conditions must remain branch nodes. Label-param splitting may
+  route `0`/`1` directly; non-raw literals such as tagged JS `false` (`4`) must
+  branch through the original branch kind, not through `lit <> 0`.
 - After a helper has proven `RAX` is zeroed before `setcc al`, do not add a
   redundant `movzx rax, al`; `xor rax, rax; setcc al` already materializes a
   canonical raw `0/1`. This is the helper ABI rule for those specific raw-bool
@@ -268,11 +278,12 @@ The compiler-side carrier is `Js.IR.Types.ProgramOptimizationContract`. The defa
 ## Open Work
 
 - Extend linear-CPS private aggregate scalar replacement through safe branch/continuation segments.
-- Add explicit linear-CPS/LowIR predicate branches so compare results do not
-  need to become boolean temporaries when they feed only control flow. LowIR
-  now handles dominated compare-result branch uses by substitution, and codegen
-  can zero-test proven raw-bool label parameters, but label parameter
-  propagation and general predicate block form are still open.
+- Add explicit linear-CPS/LowIR predicate branches for compare/test expressions
+  so compare results do not need to become boolean temporaries when they feed
+  only control flow. The raw-bool branch path is now explicit, LowIR handles
+  dominated compare-result branch uses by substitution, and codegen can
+  zero-test proven raw-bool label parameters, but label parameter propagation
+  and general predicate block form are still open.
 - Normalize one-shot continuations into explicit join/block form before LowIR, then run eta/beta, parameter pruning, and dead-join removal there.
 - Move local-function contification before CoreToCFG extraction, or restore a
   correct Core/CFG inline-dispatch/block-join representation. The existing
@@ -306,7 +317,9 @@ The compiler-side carrier is `Js.IR.Types.ProgramOptimizationContract`. The defa
   repeated full CSS parse.
 - Inspect and reduce hot `LLetDup`/copy chains in parser loops. Ordinary
   duplication should become liveness/RA metadata where possible; explicit IR
-  nodes should remain only for real materialized value splits.
+  nodes should remain only for real materialized value splits. This is research
+  work and should not be mixed into value-semantics cleanup without a linear
+  ownership/liveness contract.
 - Split LowIR `Goto` from argument delivery less awkwardly. Current
   `MultiLabel` parameters are assigned by preceding `LetAtom`s because `Goto`
   carries no arguments; that keeps join facts recoverable only by shape scans.

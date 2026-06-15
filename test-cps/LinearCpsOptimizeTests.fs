@@ -52,7 +52,8 @@ let rec private countContDef target expr =
     | LCallIndirect(_, _, _, body)
     | LClosureCall(_, _, _, body) ->
         countContDef target body
-    | LIf(_, thn, els) ->
+    | LIf(_, thn, els)
+    | LIfRawBool(_, thn, els) ->
         countContDef target thn + countContDef target els
     | LTry(body, catches, catchAll) ->
         countContDef target body
@@ -96,7 +97,8 @@ let rec private countAppCont target expr =
     | LCallIndirect(_, _, _, body)
     | LClosureCall(_, _, _, body) ->
         countAppCont target body
-    | LIf(_, thn, els) ->
+    | LIf(_, thn, els)
+    | LIfRawBool(_, thn, els) ->
         countAppCont target thn + countAppCont target els
     | LTry(body, catches, catchAll) ->
         countAppCont target body
@@ -138,7 +140,8 @@ let rec private countDrop target expr =
     | LCallIndirect(_, _, _, body)
     | LClosureCall(_, _, _, body) ->
         countDrop target body
-    | LIf(_, thn, els) ->
+    | LIf(_, thn, els)
+    | LIfRawBool(_, thn, els) ->
         countDrop target thn + countDrop target els
     | LTry(body, catches, catchAll) ->
         countDrop target body
@@ -181,7 +184,8 @@ let rec private countPrim target expr =
     | LCallIndirect(_, _, _, body)
     | LClosureCall(_, _, _, body) ->
         countPrim target body
-    | LIf(_, thn, els) ->
+    | LIf(_, thn, els)
+    | LIfRawBool(_, thn, els) ->
         countPrim target thn + countPrim target els
     | LTry(body, catches, catchAll) ->
         countPrim target body
@@ -227,7 +231,8 @@ let rec private tryFindContParams target expr =
     | LCallIndirect(_, _, _, body)
     | LClosureCall(_, _, _, body) ->
         tryFindContParams target body
-    | LIf(_, thn, els) ->
+    | LIf(_, thn, els)
+    | LIfRawBool(_, thn, els) ->
         tryFindContParams target thn
         |> Option.orElseWith (fun () -> tryFindContParams target els)
     | LTry(body, catches, catchAll) ->

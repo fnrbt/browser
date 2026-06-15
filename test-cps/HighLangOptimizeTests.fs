@@ -33,7 +33,9 @@ let rec private containsBuiltin name expr =
         containsBuiltin name body || (bindings |> List.exists (fun (_, _, _, body) -> containsBuiltin name body))
     | HL.Lambda(_, _, body) -> containsBuiltin name body
     | HL.Seq(a, b) -> containsBuiltin name a || containsBuiltin name b
-    | HL.If(c, t, e) -> containsBuiltin name c || containsBuiltin name t || containsBuiltin name e
+    | HL.If(c, t, e)
+    | HL.IfRawBool(c, t, e)
+    | HL.IfJsTruthy(c, t, e) -> containsBuiltin name c || containsBuiltin name t || containsBuiltin name e
     | HL.Block body | HL.Loop body -> containsBuiltin name body
     | HL.Break(_, values) | HL.Return values -> many values
     | HL.Op(_, args)
@@ -66,16 +68,16 @@ let private testShortCircuitAndWhileCondition () =
     let loopStep = HL.Set(x, HL.Op(IAdd W64, [HL.Var x; HL.lit 1L]))
     let loop =
         HL.Loop(
-            HL.If(
-                HL.If(HL.Var a, HL.Var b, HL.lit 0L),
+            HL.IfRawBool(
+                HL.IfRawBool(HL.Var a, HL.Var b, HL.lit 0L),
                 HL.Seq(loopStep, HL.Continue 0),
                 HL.Break(0, [])))
 
     match HighLangOptimize.optimizeExpr loop with
     | HL.Loop(
-        HL.If(
+        HL.IfRawBool(
             HL.Var a',
-            HL.If(
+            HL.IfRawBool(
                 HL.Var b',
                 HL.Seq(HL.Set(x', _), HL.Continue 0),
                 HL.Break(0, [])),
@@ -95,7 +97,7 @@ let private testLowercaseLiteralTestRewrite () =
         HL.Let(
             [lower],
             HL.Builtin("method_str_toLowerCase", [HL.Builtin("method_str_trim", [HL.Var input])]),
-            HL.If(
+            HL.IfRawBool(
                 HL.Builtin("fsharp_string_starts_with_lit", literalStringArgs (HL.Var lower) "rgb("),
                 intLit 1L,
                 intLit 0L))
@@ -133,6 +135,23 @@ let private testIntegerIfFoldKeepsSemanticsBounded () =
         "integer If folding is limited to raw 0/1 booleans"
         ok
 
+let private testExplicitConditionFormsFoldOnlyCanonicalRawBoolLiterals () =
+    let rawFalse =
+        HighLangOptimize.optimizeExpr (HL.IfRawBool(intLit 0L, intLit 10L, intLit 20L))
+    let rawTrue =
+        HighLangOptimize.optimizeExpr (HL.IfRawBool(intLit 1L, intLit 10L, intLit 20L))
+    let rawTaggedJsFalse =
+        HighLangOptimize.optimizeExpr (HL.IfRawBool(intLit 4L, intLit 10L, intLit 20L))
+    let jsTruthyTaggedFalse =
+        HighLangOptimize.optimizeExpr (HL.IfJsTruthy(intLit 4L, intLit 10L, intLit 20L))
+
+    expect
+        "explicit HighLang condition forms only fold canonical raw booleans"
+        (rawFalse = intLit 20L
+         && rawTrue = intLit 10L
+         && rawTaggedJsFalse = HL.IfRawBool(intLit 4L, intLit 10L, intLit 20L)
+         && jsTruthyTaggedFalse = HL.IfJsTruthy(intLit 4L, intLit 10L, intLit 20L))
+
 let runAll () =
     printfn ""
     printfn "=========================================="
@@ -140,5 +159,6 @@ let runAll () =
     printfn "=========================================="
     [ testShortCircuitAndWhileCondition
       testLowercaseLiteralTestRewrite
-      testIntegerIfFoldKeepsSemanticsBounded ]
+      testIntegerIfFoldKeepsSemanticsBounded
+      testExplicitConditionFormsFoldOnlyCanonicalRawBoolLiterals ]
     |> List.sumBy (fun test -> test ())

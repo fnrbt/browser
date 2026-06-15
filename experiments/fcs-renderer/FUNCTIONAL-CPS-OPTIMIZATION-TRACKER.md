@@ -76,10 +76,17 @@ stable. HTML parse/tokenize also kept stable checksums but sampled slower, so
 the current stop point is a correctness/code-shape checkpoint, not a claimed
 functional-CPS throughput win.
 
+A follow-up semantics cleanup split condition forms explicitly: legacy
+bool-value branches, raw F#/helper scalar-bool branches, and JS truthiness
+branches now have separate HighLang forms, with raw-bool preserved through Core,
+CFG, CPS, Linear CPS, LowIR, and codegen. This is still not a general predicate
+branch representation for compares, but it removes one overloaded boolean
+contract from the shared IR.
+
 | Finding | Evidence | Direction |
 |---|---|---|
-| Branch predicates are materialized as boolean values too often. | Opt-in linear sinking found 830 CSS and 122 HTML compare predicates. Hot CSS code still shows `cmp; setcc; movzb; store; reload; cmp; je` patterns when a compare result is separated from `LIf`. | Add an explicit predicate-branch CPS/linear/LowIR form, or improve block lowering, instead of relying on expression-shape sinking alone. |
-| Linear CPS encodes `dup/drop` as syntax. | The linearizer inserts administrative nodes purely for value-use accounting; lowering mostly aliases variable-source `dup`, and RA/codegen should own copy pressure. | Treat linear use/liveness as analysis metadata where possible. Keep explicit duplication only when a real value split must be staged. |
+| Branch predicates are materialized as boolean values too often. | Opt-in linear sinking found 830 CSS and 122 HTML compare predicates. Raw-bool branch forms are now explicit, but compare results still often flow through `cmp; setcc; movzb; store; reload; cmp; je` when a compare result is separated from the branch. | Add an explicit predicate-branch CPS/linear/LowIR form for compare/test expressions, or improve block lowering, instead of relying on expression-shape sinking alone. |
+| Linear CPS encodes `dup/drop` as syntax. | The linearizer inserts administrative nodes purely for value-use accounting; lowering mostly aliases variable-source `dup`, and RA/codegen should own copy pressure. | Treat linear use/liveness as analysis metadata where possible. Keep explicit duplication only when a real value split must be staged; do this as a representation project, not as part of the condition-semantics split. |
 | One-shot continuations lower through nested expression shape, not a block graph. | `LLetCont` can become `MultiLabel [__body; join]`, then later LowIR/codegen tries to recover jump shape. | Normalize one-shot continuations to a join-point/block graph with block parameters before LowIR. |
 | Exception handlers are named through string builtins. | `push_catch:K` must be scanned to preserve handler continuations. | Represent catch edges with continuation identifiers directly; avoid string label coupling in functional IR. |
 | Continuation/value namespaces are not fully separated. | Optimizers must mark continuations unsafe when names are taken as closures/function addresses. | Make continuation kinding explicit: second-class one-shot continuations cannot flow as values; escaping/await continuations enter closure conversion deliberately. |
@@ -101,7 +108,7 @@ expensive.
 | `dup/drop` are linear syntax. | `LLetDup`/`LDrop` appear throughout linear CPS; lowering aliases variable-source `dup` and erases `drop`. | This is mostly use-count bookkeeping, but it pollutes optimization and duplicates liveness/RA concerns. | Move ordinary duplication/death to liveness/RA metadata; keep explicit nodes only when a real value split must be materialized. |
 | One-shot continuations are nested expressions, not block graph nodes. | LowIR lowering creates `MultiLabel` `__body`/`join` shapes and later optimizers recover jump-only labels. | Join points are second-class control-flow blocks with parameters; encoding them as scoped nested lets makes simple CFG cleanup late and shape-sensitive. | Normalize one-shot continuations to explicit block/join form before LowIR. |
 | LowIR labels have params but `Goto` has no args. | Continuation calls lower to `LetAtom param = arg; ...; Goto label`; a new LowIR pass had to recover constant label params by scanning immediate assignment chains. | Join/block arguments should be part of the control edge. Encoding edge arguments as ordinary lets makes constant propagation, parameter pruning, and copy coalescing shape-sensitive. | Give LowIR/block-form joins argument-carrying jumps, or move this representation into an explicit linear block graph before LowIR. |
-| Branch conditions are value-only. | Predicate sinking found hundreds of compare-to-branch cases; LowIR still recovers 341 CSS and 64 HTML compare branches in default parser rows. | `LIf(LValue)` forces typed compares through materialized bool values unless a later pass recognizes the pattern. | Add an explicit predicate branch form or direct compare branch lowering. |
+| Branch conditions still lack predicate payloads. | Predicate sinking found hundreds of compare-to-branch cases; LowIR still recovers 341 CSS and 64 HTML compare branches in default parser rows. Raw-bool versus bool-value branch kind is now explicit, but the condition is still a value. | `LIf`/`LIfRawBool` avoid mixing JS/F# boolean contracts, but typed compares still materialize bool values unless a later pass recognizes the producer. | Add an explicit predicate branch form or direct compare branch lowering for compare/test operations. |
 | Continuation kinding is too overloaded. | `OneShot`, `AwaitResume`, and `Escaping` share `CpsLetCont`/`LLetCont`, and optimizers must blacklist escaping/await cases. | Second-class join points and heap/lifted continuations have different invariants. Mixing them invites over-conservative or unsafe rewrites. | Split second-class joins from escaping/lifted continuations before serious join optimization. |
 | Continuation references are discovered by broad tree scans. | `continuationRefs` has to know about `LAppCont`, `LLetFuncAddr`, direct calls, closure calls, await, and catch handler encodings. It already missed address-taken continuations once. | A second-class join point should have only control-flow references; a lifted/escaping continuation should be explicitly converted to a value. | Split join references from value references and make address-taking a distinct conversion. |
 | CPS contification had a stale alpha-renamer. | `Contification.renameBody` renamed nested binders without scoped environments and did not rename `CpsAppFun`, `CpsLetFuncAddr`, or `CpsLetMakeClosure` labels. | Moving functions into continuation scope requires capture-avoiding renaming of both value binders and function/continuation labels. | Fixed with a scoped immutable-map renamer and regression tests before adding the opt-in gate. |
@@ -459,10 +466,11 @@ aggregate field reads, and string length/char builtins in loops.
 ## Next Bets
 
 1. Replace the opt-in predicate sinking experiment with an explicit predicate
-   branch form or block lowering path:
+   branch form or block lowering path for compare/test producers:
    `let c = ICmp(a,b) in ... if c ...` where `c` is only used by the branch
    should lower to a branch over the compare without depending on fragile
-   nested expression shape.
+   nested expression shape. The new raw-bool branch forms solve the
+   F#/JS-condition contract, not this compare-predicate representation problem.
 2. Move local-function contification earlier than CoreToCFG extraction, or
    revive Core/CFG inline dispatch as a correct block/join representation. The
    current `CpsLetRec` pass is too late for parser local helpers.
@@ -471,7 +479,8 @@ aggregate field reads, and string length/char builtins in loops.
 4. Replace `push_catch:*` string labels with typed catch edges to continuation
    identifiers.
 5. Audit `dup/drop` as IR syntax. Move copy pressure to liveness/RA where
-   possible, especially across mutually exclusive branches.
+   possible, especially across mutually exclusive branches. Keep this separate
+   from semantics work until linear ownership/liveness metadata is explicit.
 6. Inspect repeated F# aggregate and string builtins in the hot parser loops.
    Keep proven forwarding/CSE in linear CPS or LowIR; avoid source-shaped parser
    rewrites unless FCS has exact typed/source evidence.

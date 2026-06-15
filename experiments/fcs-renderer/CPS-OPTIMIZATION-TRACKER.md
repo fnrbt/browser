@@ -491,6 +491,17 @@ Regressions now check HighLang integer folding, CPS constant branch folding,
 LowIR literal branch folding, LowIR bool label-param splitting, and codegen
 scalar-bool branching with tagged JS `false`.
 
+Follow-up checkpoint: the branch contract is now explicit in the IR instead of
+implicit in comments and fold guards. `HL.If` remains the legacy bool-value path,
+`HL.IfRawBool` carries typed F#/helper scalar booleans, and `HL.IfJsTruthy`
+marks JavaScript truthiness. The raw-bool path is preserved through Core, CFG,
+CPS, Linear CPS, LowIR, and codegen as raw-bool branch nodes, while JS truthiness
+lowers through explicit `js_not(js_not value)` normalization. QuoteLang/FCS raw
+helper branches and `HighLang.whileLoop` now emit the raw-bool form. New
+regressions cover HighLang, CPS, LowIR, linear-helper traversals, and the
+LowerToLowIR raw branch crash found by the GC/string tests. Full
+`dotnet run --no-build --project test-cps/Test.fsproj` passed.
+
 | Entry | Before | After |
 |---|---:|---:|
 | CSS `parseCssShapeBench` | 315,234 / 2,177 / 361.76/s | 315,234 / 2,177 / 365.69/s |

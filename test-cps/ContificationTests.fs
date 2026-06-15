@@ -37,7 +37,8 @@ let rec private countContDef target expr =
     | CpsLetFuncAddr(_, _, body)
     | CpsLetICGet(_, _, _, _, body) ->
         countContDef target body
-    | CpsIf(_, thn, els) ->
+    | CpsIf(_, thn, els)
+    | CpsIfRawBool(_, thn, els) ->
         countContDef target thn + countContDef target els
     | CpsTry(body, catches, catchAll) ->
         countContDef target body
@@ -80,7 +81,8 @@ let rec private countAppCont target expr =
     | CpsLetFuncAddr(_, _, body)
     | CpsLetICGet(_, _, _, _, body) ->
         countAppCont target body
-    | CpsIf(_, thn, els) ->
+    | CpsIf(_, thn, els)
+    | CpsIfRawBool(_, thn, els) ->
         countAppCont target thn + countAppCont target els
     | CpsTry(body, catches, catchAll) ->
         countAppCont target body
@@ -122,7 +124,8 @@ let rec private countAppFun target expr =
     | CpsLetFuncAddr(_, _, body)
     | CpsLetICGet(_, _, _, _, body) ->
         countAppFun target body
-    | CpsIf(_, thn, els) ->
+    | CpsIf(_, thn, els)
+    | CpsIfRawBool(_, thn, els) ->
         countAppFun target thn + countAppFun target els
     | CpsTry(body, catches, catchAll) ->
         countAppFun target body
@@ -166,7 +169,8 @@ let rec private countLetRecFun target expr =
     | CpsLetFuncAddr(_, _, body)
     | CpsLetICGet(_, _, _, _, body) ->
         countLetRecFun target body
-    | CpsIf(_, thn, els) ->
+    | CpsIf(_, thn, els)
+    | CpsIfRawBool(_, thn, els) ->
         countLetRecFun target thn + countLetRecFun target els
     | CpsTry(body, catches, catchAll) ->
         countLetRecFun target body
