@@ -28,13 +28,8 @@ let private test (name: string) (f: unit -> bool * string) =
         results <- results @ [result]
         printfn "ERROR: %s" ex.Message
 
-let private withFullQuoteLangDom (f: unit -> 'T) =
-    let prev = System.Environment.GetEnvironmentVariable("JS_QUOTELANG_DOM_FULL_BROWSER")
-    try
-        System.Environment.SetEnvironmentVariable("JS_QUOTELANG_DOM_FULL_BROWSER", "1")
-        f()
-    finally
-        System.Environment.SetEnvironmentVariable("JS_QUOTELANG_DOM_FULL_BROWSER", prev)
+let private withBrowserQuoteLangDom (f: unit -> 'T) =
+    f()
 
 let private pumpBridgeAsync (tab: App.BrowserApp.TabState) iterations =
     for _ in 1 .. iterations do
@@ -1844,7 +1839,7 @@ let private testPromiseExecutorArrowThisDeferredOnly () =
     )
 
 let private testYoutubeAtResolverLargePayloadOnly () =
-    withFullQuoteLangDom (fun () ->
+    withBrowserQuoteLangDom (fun () ->
         test "YouTube ytAtN resolver keeps globals and appends DOM" (fun () ->
             resetBrowserTestReports()
             let payload = System.String('x', 39999)
@@ -2083,6 +2078,8 @@ let private testModernDomMutationBufferChainPayloadsOnly () =
             """
         finally
             System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", prevStrict)
+
+        Browser.DomCommandRing.flushIfPending ()
 
         let rec findById id (node: Browser.MutableDom.DomNode) =
             match node.kind with
@@ -2428,7 +2425,7 @@ let private testModernDomSyncTextBufferChainsOnly () =
 
 let private testQuoteLangDomFullBrowserBootstrapOnly () =
     test "QuoteLang DOM full-browser bootstrap uses primitive document state" (fun () ->
-        withFullQuoteLangDom (fun () ->
+        withBrowserQuoteLangDom (fun () ->
             resetBrowserTestReports()
             let html = """<html><head><script id="s1">
 try {
@@ -2461,7 +2458,7 @@ try {
 
 let private testQuoteLangDomDocumentRootsRefreshOnly () =
     test "QuoteLang DOM document roots refresh for each page" (fun () ->
-        withFullQuoteLangDom (fun () ->
+        withBrowserQuoteLangDom (fun () ->
             let rec findByTag tag (node: Browser.MutableDom.DomNode) =
                 match node.kind with
                 | Browser.MutableDom.ElementNode(name, _, _, _) when name.Equals(tag, System.StringComparison.OrdinalIgnoreCase) ->
@@ -2518,7 +2515,7 @@ try {{
 
 let private testQuoteLangDomFullBrowserLifecycleOnly () =
     test "QuoteLang DOM full-browser lifecycle runs on QuoteLang EventTarget" (fun () ->
-        withFullQuoteLangDom (fun () ->
+        withBrowserQuoteLangDom (fun () ->
             resetBrowserTestReports()
             let html = """<html><body><script>
 try {
@@ -2599,7 +2596,7 @@ try {
 
 let private testQuoteLangDomFullBrowserPlatformOnly () =
     test "QuoteLang DOM full-browser platform objects are runtime owned" (fun () ->
-        withFullQuoteLangDom (fun () ->
+        withBrowserQuoteLangDom (fun () ->
             let prevStrict = System.Environment.GetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT")
             try
                 System.Environment.SetEnvironmentVariable("JS_MANAGED_BOUNDARY_STRICT", "1")
@@ -2775,7 +2772,7 @@ try {
 
 let private testTreeWalkerDomSurfaceOnly () =
     test "DOM TreeWalker supports WebComponents traversal patterns" (fun () ->
-        withFullQuoteLangDom (fun () ->
+        withBrowserQuoteLangDom (fun () ->
             resetBrowserTestReports()
             let html = """<html><body><script>
 try {
@@ -6672,7 +6669,7 @@ let private testJsIrCanonicalAwaitSitesOnly () =
     )
 
 let private testPromiseUnhandledRejectionSurfaceOnly () =
-    withFullQuoteLangDom (fun () ->
+    withBrowserQuoteLangDom (fun () ->
         test "Promise unhandledrejection event is dispatched" (fun () ->
             resetBrowserTestReports()
             let html = """<html><body><script>
@@ -6688,7 +6685,7 @@ let private testPromiseUnhandledRejectionSurfaceOnly () =
             waitForTestReport tab 1208 60))
 
 let private testPromiseHandledRejectionSurfaceOnly () =
-    withFullQuoteLangDom (fun () ->
+    withBrowserQuoteLangDom (fun () ->
         test "Promise handled rejection does not dispatch unhandledrejection" (fun () ->
             resetBrowserTestReports()
             let html = """<html><body><script>
@@ -6706,7 +6703,7 @@ let private testPromiseHandledRejectionSurfaceOnly () =
             waitForTestReport tab 1209 60))
 
 let private testPromiseLateThenParserSurfaceOnly () =
-    withFullQuoteLangDom (fun () ->
+    withBrowserQuoteLangDom (fun () ->
         test "Parser script runs late then on already-resolved promise" (fun () ->
             resetBrowserTestReports()
             let html = """<html><body><script>
@@ -10131,7 +10128,7 @@ let runYoutubeFirstInlineGuardOnly () =
     results |> List.forall (fun r -> r.Passed)
 
 let runTimerCallbackDomOnly () =
-    withFullQuoteLangDom (fun () ->
+    withBrowserQuoteLangDom (fun () ->
         results <- []
         printfn ""
         printfn "Browser DOM Timer and Microtask Test"
@@ -10167,7 +10164,7 @@ let runDomWrapperGcOnly () =
     results |> List.forall (fun r -> r.Passed)
 
 let runMediaElementBootstrapSurfaceOnly () =
-    withFullQuoteLangDom (fun () ->
+    withBrowserQuoteLangDom (fun () ->
         results <- []
         printfn ""
         printfn "Browser DOM Media Bootstrap Test"
@@ -10179,7 +10176,7 @@ let runMediaElementBootstrapSurfaceOnly () =
         results |> List.forall (fun r -> r.Passed))
 
 let runYoutubeBootstrapApiSurfaceOnly () =
-    withFullQuoteLangDom (fun () ->
+    withBrowserQuoteLangDom (fun () ->
         results <- []
         printfn ""
         printfn "Browser DOM YouTube Bootstrap API Surface Test"
@@ -10217,7 +10214,7 @@ let runYoutubeBootstrapApiSurfaceOnly () =
         results |> List.forall (fun r -> r.Passed))
 
 let runYoutubeCallbackSurfaceBatteryOnly () =
-    withFullQuoteLangDom (fun () ->
+    withBrowserQuoteLangDom (fun () ->
         results <- []
         printfn ""
         printfn "Browser DOM YouTube Callback Surface Battery"
@@ -10264,7 +10261,7 @@ let runYoutubeCallbackSurfaceBatteryOnly () =
         results |> List.forall (fun r -> r.Passed))
 
 let runParserPromiseCallbackAppendsDomOnly () =
-    withFullQuoteLangDom (fun () ->
+    withBrowserQuoteLangDom (fun () ->
         results <- []
         printfn ""
         printfn "Browser DOM Parser Promise Callback Test"
@@ -10275,7 +10272,7 @@ let runParserPromiseCallbackAppendsDomOnly () =
         results |> List.forall (fun r -> r.Passed))
 
 let runCallbackSurfaceOnly (name: string) =
-    withFullQuoteLangDom (fun () ->
+    withBrowserQuoteLangDom (fun () ->
         results <- []
         printfn ""
         printfn "Browser DOM Callback Surface Test: %s" name
@@ -10406,7 +10403,7 @@ let runCallbackSurfaceOnly (name: string) =
         results |> List.forall (fun r -> r.Passed))
 
 let runYoutubeAsyncOrderingBatteryOnly () =
-    withFullQuoteLangDom (fun () ->
+    withBrowserQuoteLangDom (fun () ->
         results <- []
         printfn ""
         printfn "Browser DOM YouTube Async Ordering Test"
