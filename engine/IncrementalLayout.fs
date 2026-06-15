@@ -402,7 +402,7 @@ let textBaseline (style: Style.Style) : float =
 let isReplacedTag (tag: string) =
     tag = "img" || tag = "svg" || tag = "input" || tag = "iframe"
     || tag = "canvas" || tag = "video" || tag = "math"
-    || tag = "picture" || tag = "object" || tag = "embed"
+    || tag = "object" || tag = "embed"
 
 /// Resolve a `vertical-align: <length>` offset to pixels. Positive raises the
 /// box above the baseline, negative lowers it. em/rem resolve against font-size;

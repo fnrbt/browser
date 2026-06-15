@@ -622,6 +622,38 @@ let private testUrlAttributeReflectionOnly () =
         waitForTestReport tab 2308 20
     )
 
+let private testUrlConstructorPathnameOnly () =
+    test "DOM bridge URL constructor exposes path components" (fun () ->
+        resetBrowserTestReports()
+        let html = """<html><body><script>
+        try {
+          var parsed = new URL('/watch?v=abc&x=1#frag');
+          var baseUrl = new URL('.', location);
+          var value = [
+            parsed.href,
+            parsed.protocol,
+            parsed.host,
+            parsed.hostname,
+            parsed.pathname,
+            parsed.search,
+            parsed.hash,
+            parsed.origin,
+            parsed.searchParams.get('v'),
+            baseUrl.href,
+            baseUrl.pathname,
+            baseUrl.pathname.slice(0, -1)
+          ].join('|');
+          var expected = 'https://example.test/watch?v=abc&x=1#frag|https:|example.test|example.test|/watch|?v=abc&x=1|#frag|https://example.test|abc|https://example.test/path/|/path/|/path';
+          __browserTestReport(2312, value === expected, 'expected ' + expected + ', got ' + value);
+        } catch (e) {
+          __browserTestReport(2312, false, 'error=' + (e && e.name) + ':' + (e && e.message));
+        }
+        </script></body></html>"""
+        let state = TestHelpers.createTestBrowserWithUrl 400 300 "https://example.test/path/page.html?x=1#hash" html
+        let tab = TestHelpers.getActiveTab state
+        waitForTestReport tab 2312 20
+    )
+
 let private testParserExternalScriptDomOnly () =
     test "Parser external scripts expose loaded script element" (fun () ->
         resetBrowserTestReports()
@@ -10509,6 +10541,14 @@ let runDynamicScriptDomOnly () =
     testDynamicProtocolRelativeScriptDomOnly()
     testDynamicScriptFetchErrorDoesNotAbortOnly()
     testUrlAttributeReflectionOnly()
+    results |> List.forall (fun r -> r.Passed)
+
+let runUrlConstructorOnly () =
+    results <- []
+    printfn ""
+    printfn "Browser DOM URL Constructor Test"
+    printfn "================================"
+    testUrlConstructorPathnameOnly()
     results |> List.forall (fun r -> r.Passed)
 
 let runParserExternalScriptDomOnly () =

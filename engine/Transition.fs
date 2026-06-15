@@ -621,6 +621,8 @@ let isLayoutAffectingProperty (property: string) =
     | "color"
     | "transform"
     | "transform-origin"
+    | "filter"
+    | "backdrop-filter"
     | "border-radius"
     | "border-top-left-radius"
     | "border-top-right-radius"

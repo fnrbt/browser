@@ -29,6 +29,16 @@ let setVideoFramebuffers v = videoFramebuffers <- v
 /// Forward reference for SVG image rendering (set after paintBoxWithContext is defined)
 let mutable private renderSvgImageImpl : (string -> float -> float -> float -> float -> DrawOp list) option = None
 
+let private traceImagePaintEnabled () =
+    System.Environment.GetEnvironmentVariable("BROWSER_TRACE_IMAGE_PAINT") = "1"
+
+let private traceImageContainerPaintEnabled () =
+    System.Environment.GetEnvironmentVariable("BROWSER_TRACE_IMAGE_CONTAINER_PAINT") = "1"
+
+let private trimTraceUrl (url: string) =
+    if System.String.IsNullOrEmpty(url) || url.Length <= 140 then url
+    else url.Substring(0, 137) + "..."
+
 /// Render SVG content at a given position/size (delegates to impl set later)
 let renderSvgImage (svgText: string) (x: float) (y: float) (w: float) (h: float) : DrawOp list =
     match renderSvgImageImpl with
@@ -763,6 +773,23 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
     // - Absolute/Fixed: positions set in second pass (positionAbsoluteElements)
     let (x, y) = (baseX, baseY)
 
+    if traceImageContainerPaintEnabled()
+       && (box.tag = "picture"
+           || box.tag = "source"
+           || box.tag = "img"
+           || (box.attrs.TryFind "class" |> Option.exists (fun cls -> cls.Contains("post-thumb") || cls.Contains("post-card")))) then
+        eprintfn
+            "[image-container] tag=%s node=%d parent=%s class=%s display=%A overflow=(%A,%A) box=(%.1f,%.1f %.1fx%.1f) children=%d"
+            box.tag
+            box.nodeId
+            (defaultArg parentTag "")
+            (box.attrs.TryFind "class" |> Option.defaultValue "")
+            box.style.Display
+            box.style.OverflowX
+            box.style.OverflowY
+            x y box.width box.height
+            box.children.Length
+
     // For inline elements, compute half-leading offset for background/border painting.
     // CSS: backgrounds/borders on inline non-replaced elements cover the content area
     // (approximately font-size), not the full line-height area.
@@ -1368,6 +1395,17 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                             // Stretch to fill content area (default)
                             (contentW, contentH, contentX, contentY)
 
+                    if traceImagePaintEnabled() then
+                        eprintfn
+                            "[image-paint] tag=img node=%d parent=%s box=(%.1f,%.1f %.1fx%.1f) content=(%.1f,%.1f %.1fx%.1f) fit=%A bitmap=%dx%d draw=(%.1f,%.1f %.1fx%.1f) src=%s"
+                            box.nodeId
+                            (defaultArg parentTag "")
+                            x y box.width box.height
+                            contentX contentY contentW contentH
+                            style.ObjectFit
+                            bitmap.W bitmap.H
+                            renderX renderY renderW renderH
+                            (trimTraceUrl url)
                     ops.Add(DrawImage(renderX, renderY, renderW, renderH, bitmap))
                 | Error err ->
                     printfn "Image load failed: %s" err

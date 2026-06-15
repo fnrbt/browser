@@ -93,6 +93,8 @@ let main argv =
         if App.Sim.ChromeTests.runDomInternalSlotsOnly() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--dombridge-dynamic-script-test" then
         if App.Sim.ChromeTests.runDynamicScriptDomOnly() then 0 else 1
+    elif argv.Length > 0 && argv.[0] = "--dombridge-url-test" then
+        if App.Sim.ChromeTests.runUrlConstructorOnly() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--dombridge-parser-script-test" then
         if App.Sim.ChromeTests.runParserExternalScriptDomOnly() then 0 else 1
     elif argv.Length > 0 && argv.[0] = "--dombridge-parser-then-dynamic-test" then

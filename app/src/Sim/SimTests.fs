@@ -1418,6 +1418,32 @@ let private testTransitionCommaSeparated () =
         passed, sprintf "count=%d t0=%s t1=%s" count t0prop t1prop
     )
 
+let private testStyleCacheIncludesUnitContext () =
+    test "Style cache separates percentage unit contexts" (fun () ->
+        let computed =
+            Map.ofList [
+                "width", Browser.CssParser.Length (100.0, "%")
+                "height", Browser.CssParser.Length (100.0, "%")
+            ]
+        let cache = Browser.Cascade.StyleCache()
+        let wideCtx =
+            { Browser.Units.Context.defaults with
+                ContainingWidth = Some 1178.0
+                ContainingHeight = Some 883.5 }
+        let narrowCtx =
+            { Browser.Units.Context.defaults with
+                ContainingWidth = Some 126.0
+                ContainingHeight = Some 94.5 }
+        let wide = cache.GetOrAdd(wideCtx, computed, fun () -> Browser.Cascade.valueToStyle wideCtx computed)
+        let narrow = cache.GetOrAdd(narrowCtx, computed, fun () -> Browser.Cascade.valueToStyle narrowCtx computed)
+        let passed =
+            wide.Width = Some 1178.0
+            && wide.Height = Some 883.5
+            && narrow.Width = Some 126.0
+            && narrow.Height = Some 94.5
+        passed, sprintf "wide=(%A,%A) narrow=(%A,%A)" wide.Width wide.Height narrow.Width narrow.Height
+    )
+
 let private testTransitionInterpolationMargin () =
     test "Transition interpolation: margin-top" (fun () ->
         let s1 = { Browser.Style.Style.defaults with BoxModel = { Browser.Style.Style.defaults.BoxModel with Margin = { Top = 0.0; Right = 0.0; Bottom = 0.0; Left = 0.0 } } }
@@ -1479,6 +1505,18 @@ let private testTransitionInterpolationAllIncludesNewProps () =
         let gap = result.Gap |> Option.defaultValue -1.0
         let passed = abs(ow - 5.0) < 0.1 && abs(gap - 10.0) < 0.1
         passed, sprintf "outline-width=%f (expect 5), gap=%f (expect 10)" ow gap
+    )
+
+let private testPaintOnlyEffectsDoNotRequireLayout () =
+    test "Transition layout classification: filter effects are paint-only" (fun () ->
+        let filterPaintOnly = not (Browser.Transition.isLayoutAffectingProperty "filter")
+        let backdropFilterPaintOnly = not (Browser.Transition.isLayoutAffectingProperty "backdrop-filter")
+        let prefixedBackdropFilterPaintOnly = not (Browser.Transition.isLayoutAffectingProperty "-webkit-backdrop-filter")
+        let widthRequiresLayout = Browser.Transition.isLayoutAffectingProperty "width"
+        let passed = filterPaintOnly && backdropFilterPaintOnly && prefixedBackdropFilterPaintOnly && widthRequiresLayout
+        passed,
+            sprintf "filter=%b backdrop-filter=%b -webkit-backdrop-filter=%b width=%b"
+                filterPaintOnly backdropFilterPaintOnly prefixedBackdropFilterPaintOnly widthRequiresLayout
     )
 
 let private testMediaQueryNotPrint () =
@@ -3335,12 +3373,14 @@ let runAll () =
     testContainerRuleParsing()
     testAnimationShorthand()
     testTransitionCommaSeparated()
+    testStyleCacheIncludesUnitContext()
     testTransitionInterpolationMargin()
     testTransitionInterpolationFontSize()
     testTransitionInterpolationBorderRadius()
     testTransitionInterpolationMaxWidth()
     testTransitionInterpolationLetterSpacing()
     testTransitionInterpolationAllIncludesNewProps()
+    testPaintOnlyEffectsDoNotRequireLayout()
     testMediaQueryNotPrint()
     testMediaQueryCommaOr()
     testMediaQueryEmUnits()
