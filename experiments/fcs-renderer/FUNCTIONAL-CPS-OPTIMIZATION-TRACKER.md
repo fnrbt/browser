@@ -101,6 +101,71 @@ CFG, CPS, Linear CPS, LowIR, and codegen. This is still not a general predicate
 branch representation for compares, but it removes one overloaded boolean
 contract from the shared IR.
 
+The next cleanup made that boundary queryable instead of only encoded in node
+names. HighLang has a semantic-domain classifier for F#, JavaScript, shared ABI,
+runtime, machine, source-neutral, and unknown operations, with validation
+warnings for F#-owned trees that contain JS semantics or legacy bool-value
+branches. CPS, Linear CPS, and LowIR primitive nodes expose the same classifier
+from their builtin names and closed primop cases. This is a bridge, not the final
+metadata representation.
+
+The first layout-engine slices now compile through FCS entry benchmarks with
+managed .NET parity checks. `BoxModel` helper coverage matches checksum
+`6,323,221,539` at 1,000,000 iterations but is slower than .NET
+(`2,352,468/s` vs `4,583,846/s`). `Units` conversion/calc coverage matches
+checksum `56,045,665,350` and is slightly faster than .NET in this microbench
+(`951,843/s` vs `923,287/s`). Getting `Units` through FCS required typed
+generic `option`/`list` element shapes, float-aware `List.min`/`List.max`,
+declared return-shape seeding for recursive typed top-level helpers, and
+narrow explicit W32 integer support. Signed/unsigned integer semantics are
+still not split beyond the existing signed lowering.
+
+`Cascade.valueToStyle` is now the first wider style-conversion slice through the
+same FCS/CPS path. The current 10-iteration probe matches .NET checksum
+`794,263`, with FCS at `2,824.30/s` versus .NET at `14,947.68/s`. This is a
+coverage/correctness checkpoint, not a performance win. The port exposed two
+semantic-shape issues that are good guidance for the F#/JS split: typed F#
+`TrimStart(char)`/`TrimEnd(char)` must not route through JS whitespace trim, and
+curried local helpers returning match lambdas need either better lowering or
+source shapes that become real multi-argument functions before CPS. The slice
+still emits cold-path undefined warnings for regex/list/qualified-union code
+(`Groups`, `Matches`, `Style`, `cast`, `contains`, `empty`, `tryPick`), so the
+next layout chunks should keep generated-code inspection in the loop.
+
+`TextLayout` is now a measured-run layout slice through the same path. The
+combined 10-iteration probe matches .NET checksum `882,432`; FCS runtime is
+`11,674/s` versus .NET `81,766/s`, so this is coverage and benchmark surface,
+not a speed result. The parity work reinforced the same semantic direction:
+string enumeration must be typed as `CharValue`, F# `String.Split(char[],
+StringSplitOptions.RemoveEmptyEntries)` cannot be modeled as JS `split`,
+`String.concat` over F# arrays/lists cannot call JS `Array.join`, and list `@`
+/ `List.take` need real list lowering. These fixes made focused transform,
+segment, break-word, case, and legacy-line probes match managed checksums.
+
+The next combined slice runs hardcoded HTML through `HtmlParser.parse`, DOM text
+segment collection, synthetic text measurement, and `TextLayout.layoutSegmentsWithBreak`.
+`htmlTextLayoutBench` now matches .NET for 1/2/5/10/1000 iterations; the
+1,000-iteration checksum is `420,833,172`, with FCS at `20,105/s` versus .NET
+at `31,321/s` on this checkpoint. The important bug was semantic, not layout:
+`Some name = stopTag` in `HtmlParser.parseChildrenNs` exposed weak option
+equality/shape preservation, so FCS ignored matching close tags and nested later
+siblings under the first heading. Ordered segment/newline probes now catch this;
+option construction preserves `OptionValue` shape and option equality compares
+`Some` payloads.
+
+The first `../text` engine slices can now be consumed in place. FCS input
+expansion understands explicit `.fsproj` `ProjectReference`/`Compile` items, so
+`../text/engine/Text.Engine.fsproj` can feed an entry benchmark without copying
+sources into the browser tree. The current expansion is intentionally simple
+and not full MSBuild evaluation; full project references are also expensive
+for tiny entries, so source-entry DCE is necessary but not sufficient for fast
+iteration. The `advanceAt`/`measureRange` range probe matches .NET at
+1,000,000 iterations. The metrics probe, which crosses `Text.Engine` into a
+synthetic `Shaper.ParsedFont`, exposed a backend representation bug rather than
+a CPS rewrite opportunity: signed F# `int` fields stored in compact 32-bit SMI
+slots must be sign-extended on field get before untagging/widening. That fix
+belongs in codegen and is covered by the F# aggregate tests.
+
 | Finding | Evidence | Direction |
 |---|---|---|
 | Branch predicates are materialized as boolean values too often. | Opt-in linear sinking found 830 CSS and 122 HTML compare predicates. Raw-bool branch forms are now explicit, but compare results still often flow through `cmp; setcc; movzb; store; reload; cmp; je` when a compare result is separated from the branch. | Add an explicit predicate-branch CPS/linear/LowIR form for compare/test expressions, or improve block lowering, instead of relying on expression-shape sinking alone. |
@@ -142,7 +207,7 @@ expensive.
 | Local RA register reuse can expose hidden codegen clobbers. | CSS media query accumulation compiled to `"screen"` only before the `MemCopy` fix: `parseCssFirstMediaQueryLengthBench` returned `6` with register reuse, but `33` with `JS_CODEGEN_LOCAL_RA=0`, `JS_CODEGEN_LOCAL_RA_RELEASE=0`, or `JS_CODEGEN_LOCAL_RA_REG_REUSE=0`. | The confirmed bug was not local RA itself; register reuse kept later operands in `RDI`/`RSI`, making the inline primitive clobber visible. Treat local RA failures as a prompt to audit fixed-register lowerings and lifetime facts. | Local RA register reuse is default-on again after the `MemCopy` fix; keep `JS_CODEGEN_LOCAL_RA_REG_REUSE=0` as a diagnostic opt-out and add focused clobber/liveness tests for future primitives. |
 | Pure builtin metadata missed unchecked F# string helpers. | Linear purity/fact-preservation lists included checked `fsharp_string_length_value`/`fsharp_string_char_code_at` but not FCS-emitted unchecked `fsharp_string_length_unchecked_value`/`fsharp_string_char_code_at_unchecked`. | Optimizers saw no-GC/no-effect string reads as possible fact killers, which makes linear field/aggregate cleanup unnecessarily fragile in parser loops. | Fixed in linear metadata with a regression test. The broader field-forwarding pass remains gated because it currently blocks better LowIR SMI update folds. |
 | FCS list indexed access was raw aggregate indexing. | `lowerDotIndexedGet` sent every non-string `x.[i]` through `arrayGetRaw`; for a cons list, `xs.[1]` read the tail slot instead of the second element. | This was a semantic bug, not an optimization issue. F# list indexing must traverse cons cells. | Fixed for `ListValue`; smoke coverage now includes literal-list indexing and `Array.toList` indexing. |
-| Collection value shapes do not carry element type. | `ArrayValue`, `ArrayBackedListValue`, and `ListValue` are scalar shape tags; non-string `x.[i]` still uses an `IntValue` compatibility fallback in some paths. | The shape says "collection", not "collection of int". Treating indexed elements as ints can mislead method, arithmetic, and record/DU lowering. | Extend collection shapes with element shape from typed FCS, then remove the fallback. |
+| Collection value shapes were too coarse. | `OptionValue`, `ArrayValue`, `ArrayBackedListValue`, and `ListValue` now carry element shape from typed FCS sources; `Units.evalCalc` depends on `float option` and `float list` staying typed through recursive calls and `List.min`/`List.max`. | The previous scalar tags made indexed/list elements look like compatibility ints and misled method, arithmetic, and record/DU lowering. Remaining debt is in fallback paths and less-typed `MapValue`/`ResizeArray` traffic. | Keep propagating typed element shapes, remove compatibility int fallbacks when coverage permits, and type dynamic-vector/map paths behind F# semantics. |
 | `ArrayBackedListValue` is a transient proof, not a list representation. | `Array.toList` may temporarily avoid materialization for length/item-style consumers. | It is only valid when F# list identity, cons/tail structure, and sharing are unobserved. It must not become the general representation of lists. | Keep conversions explicit; materialize nil/cons when a consumer observes list structure. |
 | String value representation is too implicit at builtin boundaries. | `Str.open_` in QuoteLang lowering is effectively offset plus heap base; typed F# string methods rely on callers providing a real string value. A trial `ToLower() = literal` fast path passed isolated primitive tests but changed full CSS parser checksum when inlined; the branchless inline form still produced checksum 922/1000 at 500 full parses. Separately, dynamic string concat after GC exposed the fixed-register `MemCopy` clobber until operand staging was fixed. | String method semantics, forwarding behavior, and builtin ABI facts are not explicit enough in the IR. A pure/no-GC/read-only string helper is not automatically safe as a hot call or codegen special case. | Keep source-shaped string rewrites opt-in only. Add full parser checksum tests before defaulting string fast paths; audit precompiled builtin call ABI/stack behavior and make forwarding/clobber contracts explicit in codegen helpers. |
 

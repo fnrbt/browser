@@ -152,6 +152,61 @@ let private testExplicitConditionFormsFoldOnlyCanonicalRawBoolLiterals () =
          && rawTaggedJsFalse = HL.IfRawBool(intLit 4L, intLit 10L, intLit 20L)
          && jsTruthyTaggedFalse = HL.IfJsTruthy(intLit 4L, intLit 10L, intLit 20L))
 
+let private testSemanticDomainClassifierKeepsLanguageBoundariesVisible () =
+    let obj = src "obj"
+    let value = src "value"
+    let expr =
+        HL.Seq(
+            HL.JsPropGet(HL.Var obj, "slice"),
+            HL.Seq(
+                HL.Builtin("fsharp_private_immutable_field_get_unchecked", [HL.Var value; intLit 0L]),
+                HL.Seq(
+                    HL.Builtin("hidden_slot_get", [HL.Var obj; intLit 1L]),
+                    HL.Op(IAdd W64, [intLit 1L; intLit 2L]))))
+    let domains = HL.collectSemanticDomains expr
+    expect
+        "HighLang semantic classifier distinguishes JS, F#, shared ABI, and machine ops"
+        (HL.exprNodeSemanticDomain (HL.JsArrayGet(HL.Var obj, intLit 0L)) = HL.JavaScriptSemantics
+         && HL.builtinSemanticDomain "method_str_slice" = HL.JavaScriptSemantics
+         && HL.builtinSemanticDomain "fsharp_array_new:gc=1" = HL.FSharpSemantics
+         && HL.builtinSemanticDomain "hidden_slot_get" = HL.SharedAbiSemantics
+         && HL.builtinSemanticDomain "AllocPtr" = HL.RuntimeSemantics
+         && Set.contains HL.JavaScriptSemantics domains
+         && Set.contains HL.FSharpSemantics domains
+         && Set.contains HL.SharedAbiSemantics domains
+         && Set.contains HL.MachineSemantics domains)
+
+let private testFSharpSemanticValidationFlagsJsStructuralAndLegacyBoolIf () =
+    let obj = src "obj"
+    let expr =
+        HL.If(
+            HL.JsPropGet(HL.Var obj, "slice"),
+            HL.Builtin("fsharp_array_len_smi", [HL.Var obj]),
+            intLit 0L)
+    let warnings = HL.validateSemantics HL.fsharpSemanticValidationOptions expr
+    let hasJsWarning =
+        warnings
+        |> List.exists (fun warning ->
+            warning.Kind = HL.DisallowedSemanticDomain
+            && warning.Domain = Some HL.JavaScriptSemantics)
+    let hasLegacyIfWarning =
+        warnings
+        |> List.exists (fun warning ->
+            warning.Kind = HL.LegacyBoolValueConditionWarning)
+    expect
+        "F# semantic validation flags JS structural nodes and legacy bool-value If"
+        (hasJsWarning && hasLegacyIfWarning)
+
+let private testSemanticDomainClassifierCarriesThroughLowerPrimops () =
+    expect
+        "semantic classifier is available on CPS, linear CPS, and LowIR primops"
+        (CpsConvert.cpsPrimSemanticDomain (CpsConvert.CpsBuiltin "method_str_slice") = HL.JavaScriptSemantics
+         && CpsConvert.cpsPrimSemanticDomain (CpsConvert.CpsJsOp JsAdd) = HL.JavaScriptSemantics
+         && Linearity.lprimSemanticDomain (Linearity.LBuiltin "fsharp_array_len_smi") = HL.FSharpSemantics
+         && Linearity.lprimSemanticDomain (Linearity.LOp(IAdd W64)) = HL.MachineSemantics
+         && LowIR.primopSemanticDomain (LowIR.LowBuiltin "hidden_slot_get") = HL.SharedAbiSemantics
+         && LowIR.primopSemanticDomain (LowIR.LowJsOp JsStrictEq) = HL.JavaScriptSemantics)
+
 let runAll () =
     printfn ""
     printfn "=========================================="
@@ -160,5 +215,8 @@ let runAll () =
     [ testShortCircuitAndWhileCondition
       testLowercaseLiteralTestRewrite
       testIntegerIfFoldKeepsSemanticsBounded
-      testExplicitConditionFormsFoldOnlyCanonicalRawBoolLiterals ]
+      testExplicitConditionFormsFoldOnlyCanonicalRawBoolLiterals
+      testSemanticDomainClassifierKeepsLanguageBoundariesVisible
+      testFSharpSemanticValidationFlagsJsStructuralAndLegacyBoolIf
+      testSemanticDomainClassifierCarriesThroughLowerPrimops ]
     |> List.sumBy (fun test -> test ())

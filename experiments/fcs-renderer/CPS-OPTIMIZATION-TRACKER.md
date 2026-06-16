@@ -23,6 +23,22 @@ throughput.
 | HTML `parseHtmlShapeBench` | 53,542 | 288 | 576.23/s | 611.15/s | 94.3% | 427.81/s | 5,209,500 |
 | HTML `tokenizeHtmlBench` | 30,862 | 183 | 941.25/s | 1,139.29/s | 82.6% | 797.50/s | 1,806,000 |
 
+Early layout-slice rows compare managed .NET checksums against FCS entry
+compilation. These are component coverage probes, not the full layout/render
+pipeline yet. The first two rows use 1,000,000 iterations; the wider
+`Cascade.valueToStyle` row uses 10 iterations because native compile/lower time
+dominates while the slice still carries cold `Cascade.fs` code.
+
+| Component | FCS speed | .NET speed | FCS/.NET | checksum |
+|---|---:|---:|---:|---:|
+| `BoxModel` helpers | 2,352,468.47/s | 4,583,846.34/s | 51.3% | 6,323,221,539 |
+| `Units` conversion/calc helpers | 951,843.48/s | 923,287.21/s | 103.1% | 56,045,665,350 |
+| `Cascade.valueToStyle` style conversion | 2,824.30/s | 14,947.68/s | 18.9% | 794,263 |
+| `TextLayout` measured-run layout | 11,674.06/s | 81,766.15/s | 14.3% | 882,432 |
+| HTML parse -> text layout | 20,105.27/s | 31,320.77/s | 64.2% | 420,833,172 |
+| `Text.Engine` range/advance | 11,766,505.47/s | 25,353,169.65/s | 46.4% | 8,501,212,249,955 |
+| `Text.Engine` metrics | 3,752,577.55/s | 14,559,325.61/s | 25.8% | 9,510,002,589,514 |
+
 Status: the current completed parser rows clear the 70% .NET yardstick with
 stable checksums, and CSS parse is semantically correct on the completed
 1/20/100/220 iteration probes (`1,868` per parse). The older CSS parse
@@ -55,7 +71,11 @@ materialization, fresh F# packed-aggregate field forwarding, compact F# packed
 aggregate header/root-mask stores, compact push-built exact GC bitmap frames,
 direct root-frame previous-pointer loads, push-based stack alignment padding,
 allocation slow-path live caller-save pruning, shared GC helper RBX
-preservation, and local RA stack-slot/register reuse. The tested linear
+preservation, local RA stack-slot/register reuse, explicit FCS `int`/`int32`
+W32 shapes with W64 sign-extension at tagged/64-bit boundaries, signed W32
+`idiv`/`irem` codegen, typed generic `option`/`list`/array element-shape
+propagation, and top-level declared return-shape seeding for recursive typed
+helpers. The tested linear
 loop-invariant string-length hoist stays opt-in because parser A/B did not show
 code-size or throughput value. The latest checkpoint also includes typed FCS
 `CharValue` lowering, tupled `Convert.ToByte(string, radix)` method-argument
@@ -64,6 +84,57 @@ F# record update lowering, named-closure lowering instead of raw `HL.Lambda`,
 and targeted `Option`/`Array`/`List`/`ResizeArray`/ordinal `IndexOf` coverage.
 That is correctness/coverage for F# source semantics, not permission to treat
 arbitrary ints or JS values as chars, booleans, arrays, or strings.
+
+The `Cascade.valueToStyle` slice now compiles and executes through FCS/CPS with
+managed checksum parity for the 10-iteration benchmark. The parity work found
+two concrete F#/JS semantic-shape bugs: `string.TrimStart('#')` was previously
+lowered as JavaScript whitespace `trimStart()`, so hex colors kept their `#`
+and failed length dispatch; and a local `let f x = function ...` helper lowered
+as a one-argument function returning a match lambda while call sites passed two
+arguments, making border side colors fall back to `currentColor`. The current
+checkpoint fixes typed char trim overload lowering in FCS and makes
+`parseColorWithCurrent` an explicit two-argument helper. A tuple-parameter
+source-shape cleanup for `Specificity.add` removed the generated `b1/b2/c1/...`
+undefined warnings. Remaining cold warnings in this wide slice are `Groups`,
+`Matches`, `Style`, `cast`, `contains`, `empty`, and `tryPick`, from
+regex/list/qualified-union paths outside the hot benchmark coverage.
+
+The `TextLayout` slice now compiles and executes through FCS/CPS with managed
+checksum parity for the 10-iteration combined probe and focused transform,
+segment, break-word, case, and legacy-line probes. This is a measured-run layout
+slice with a deterministic `FontCache` stub, not the real text shaper boundary.
+It exposed more F#/JS semantic debt: `for c in text` must enumerate string chars
+with a `CharValue` binder, `String.Split(char[], StringSplitOptions)` needs F#
+multi-delimiter/remove-empty semantics, F# `String.concat` over arrays/lists
+must not call JS `Array.join`, and list `@`/`List.take` need F# list lowering.
+The current row is still slow versus .NET, so use it as coverage and future
+benchmark surface, not as a performance claim.
+
+The combined `htmlTextLayoutBench` slice now runs hardcoded HTML through
+`HtmlParser.parse`, DOM text segment collection, synthetic text measurement,
+and `TextLayout.layoutSegmentsWithBreak`. It matches .NET at 1/2/5/10/1000
+iterations; the 1,000-iteration checksum is `420,833,172`. The parity bug was
+above layout: unordered segment checksums hid delayed block newlines. Ordered
+segment/newline probes showed FCS was effectively ignoring matching close tags
+around `Some name = stopTag`. The parser now uses an explicit option match at
+that site, option construction preserves `OptionValue` shape, and option
+equality compares `Some` payloads.
+
+The first `../text` stack slices now stay in place and enter FCS through source
+inputs or `../text/engine/Text.Engine.fsproj`. The project-file path expands
+explicit `ProjectReference` and `Compile` items, then source-level entry DCE
+keeps the current `Text.Engine` probes down to the requested reachable bindings.
+That works for correctness, but full project expansion currently costs about
+22s of lower/parse time even when the reachable slice is tiny, so fast
+iteration should still use a narrow source list when possible. Coverage so far:
+`textEngineRangeBench` exercises public `advanceAt`/`measureRange` over a
+synthetic `ShapedText` and matches .NET at 1,000,000 iterations; the metrics
+probe exercises `TextFont`, nested `Shaper.ParsedFont` records, negative
+metrics, and the public font metric helpers through `Text.Engine.fsproj`. The
+metrics probe found a backend bug: compact F# aggregate SMI field loads were
+zero-extending 32-bit slots before signed untag/widening, so `Descender = -500`
+became a large positive value. SMI field-get codegen now sign-extends the
+loaded 32-bit slot, with regression coverage in the F# aggregate tests.
 
 ## Non-Negotiables
 
@@ -90,7 +161,7 @@ arbitrary ints or JS values as chars, booleans, arrays, or strings.
 | Functional CPS/join-point shape | Linear CPS | Predicate branches and one-shot joins are normalized before LowIR instead of recovered from nested expression shape. Current linear predicate-sinking, continuation-parameter-pruning, and loop-invariant-string-length experiments stay opt-in after mixed/no-op A/B results. |
 | Private F# aggregate/state scalar replacement | Linear CPS | Parser/layout records and DUs lose redundant alloc/store/load traffic with ownership/effect proof. |
 | Private collection producer/consumer fusion | Linear CPS, runtime helpers | Short-lived builders, `ResizeArray`, `Seq.toArray`, and arrays lose unobserved copies without changing F# semantics. |
-| Collection element shapes | FCS lowering | `ArrayValue`/`ListValue` carry element shape so indexed access no longer has to pretend every non-string element is an int. |
+| Collection element shapes | FCS lowering | `OptionValue`, `ArrayValue`, and `ListValue` now carry element shape for typed FCS sources. Remove remaining compatibility fallbacks and type `MapValue`/`ResizeArray` paths more precisely. |
 | CSS parse heap/GC pressure | Runtime, Linear CPS, LowIR | `parseCssShapeBench css 500` completes compilation instead of semantic failure, then exits `139`; 1/20/100 checksums are correct. |
 | Exact GC root publication | LowIR, codegen | May-GC paths use compact stack maps and publish only live GC values. |
 | FCS coverage blockers | FCS lowering | Parser/layout source compiles without benchmark-specific rewrites. |
@@ -512,6 +583,16 @@ helper branches and `HighLang.whileLoop` now emit the raw-bool form. New
 regressions cover HighLang, CPS, LowIR, linear-helper traversals, and the
 LowerToLowIR raw branch crash found by the GC/string tests. Full
 `dotnet run --no-build --project test-cps/Test.fsproj` passed.
+
+Follow-up checkpoint: HighLang now exposes semantic-domain classification for
+source-neutral, F#, JavaScript, shared ABI, runtime, and machine operations.
+The same classifier is queryable from CPS, Linear CPS, and LowIR primitive
+nodes via builtin names and closed JS/machine primops. This is not a full
+pipeline fork and it does not replace direct metadata yet, but it gives FCS
+lowering and future optimizers a tested boundary for spotting accidental JS
+property/array/truthiness semantics in F#-owned code. New regression coverage
+checks HighLang node/builtin classification, F#-owned semantic validation
+warnings, and cross-IR primitive classification.
 
 | Entry | Before | After |
 |---|---:|---:|

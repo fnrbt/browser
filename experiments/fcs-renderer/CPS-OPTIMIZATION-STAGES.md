@@ -18,6 +18,10 @@ Functional CPS and join-point research details live in `FUNCTIONAL-CPS-OPTIMIZAT
   the cons representation.
 - F# maps use map-specific shape and operations, even when a literal private map has a compact backing representation.
 - F# tuples, records, DUs, and options are fixed F# aggregates behind F# constructors/projections.
+- F# option equality is structural F# equality. `None = None` is true,
+  `Some _ = None` is false, and `Some a = Some b` must compare the payload
+  with the payload's typed equality. Do not lower option equality as pointer
+  equality or tag-only union equality.
 - Nullary private F# DU cases may use immediate SMI tags only behind typed F# union operations.
 - DOM/shared data is the JS/F# ABI boundary. Hidden-slot/shared-object layout belongs there, not in normal private F# data by default.
 - Dedicated heap/runtime layouts for normal F# arrays, lists, records, DUs,
@@ -27,12 +31,20 @@ Functional CPS and join-point research details live in `FUNCTIONAL-CPS-OPTIMIZAT
   `LetFSharpPackedAggregate`, not `LetJsNewArray`. The current backend may still
   share a compact physical allocation path internally, but the IR semantics are
   F# aggregate semantics.
+- Signed F# scalar fields stored in compact 32-bit SMI aggregate slots must be
+  sign-extended when loaded through SMI field-get builtins before untagging or
+  widening. Reference field getters still load unsigned heap offsets; do not
+  make a blanket zero/sign-extension rule across both paths.
 - F# record update is a record copy/update over typed record fields. It is not
   hidden-slot mutation and not JS object spread.
 - F# scalar string conversion is typed F# conversion. `string x` and
   `.ToString()` for known strings, chars, and ints must lower through F# string
   helpers or typed char conversion, not through JS array join or generic JS
   stringification.
+- F# string/collection helpers keep F# semantics even when they use temporary
+  builder storage internally. `for c in text` binds `CharValue`, `String.Split`
+  overloads honor typed char separators/options, and `String.concat` over F#
+  arrays/lists must not route through JS `Array.join`.
 - FCS-local closures must reach HighLang as named closure values, currently
   through `HL.LetRec` plus closure creation. Do not emit raw `HL.Lambda` from
   FCS lowering unless the downstream HighLang/CFG path has an explicit lambda
@@ -52,6 +64,12 @@ Functional CPS and join-point research details live in `FUNCTIONAL-CPS-OPTIMIZAT
   truthiness and must lower through explicit JS truthiness helpers. The raw-bool
   path is preserved through Core, CFG, CPS, Linear CPS, LowIR, and codegen as
   `*RawBool`/`CaseRawBool` nodes.
+- HighLang semantic-domain classification is now explicit for source-neutral,
+  F#, JavaScript, shared ABI, runtime, and machine operations. CPS, Linear CPS,
+  and LowIR primitive nodes expose the same classifier from their string builtin
+  names and closed JS/machine primops. This is the current bridge while builtin
+  metadata remains name-based; passes must still treat explicit JS structural
+  nodes and JS-classified builtins as JavaScript semantics.
 
 ## Pinned Contracts
 
@@ -91,6 +109,10 @@ The compiler-side carrier is `Js.IR.Types.ProgramOptimizationContract`. The defa
   or convert it into an explicit block/join graph.
 - Keep static literal data lowering source-proven and semantic: backend helpers may use compact tables, but user-visible results must be normal F# values.
 - Keep FCS numeric/string/char fast paths typed. Generic JS operations remain JS semantics.
+- Keep `.fsproj` input expansion as source-order plumbing, not a semantic
+  lowering pass. It may follow explicit project references and compile items,
+  but it is not full MSBuild evaluation and should not be used as proof that all
+  referenced code is reachable or private.
 - Keep `CharValue` distinct from `IntValue` in FCS lowering. String indexing
   yields a typed char; only typed chars may use `str_fromCharCode` for
   char-to-string conversion. Do not treat arbitrary ints, Smis, or JS values as
@@ -100,6 +122,9 @@ The compiler-side carrier is `Js.IR.Types.ProgramOptimizationContract`. The defa
   must keep string length and indexed-char results typed; otherwise local chars
   fall back to raw ints and `StringBuilder.Append(char)` silently becomes
   non-F# stringification.
+- Parser and layout phase probes must include ordered checksums when order
+  matters. A checksum that adds independent per-item scores can miss reordered
+  text segments or delayed block newlines even when lengths and contents match.
 - Keep F# scalar string conversion out of JS array helper conveniences. A
   one-element `JsNewArray` plus `method_arr_join` may produce a string-looking
   result, but it encodes JS array semantics and loses the F# scalar conversion
