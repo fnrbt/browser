@@ -52,7 +52,7 @@ let rec private countContDef target expr =
     | LCallIndirect(_, _, _, body)
     | LClosureCall(_, _, _, body) ->
         countContDef target body
-    | LIf(_, thn, els)
+    | LIfJsBool(_, thn, els)
     | LIfRawBool(_, thn, els) ->
         countContDef target thn + countContDef target els
     | LTry(body, catches, catchAll) ->
@@ -97,7 +97,7 @@ let rec private countAppCont target expr =
     | LCallIndirect(_, _, _, body)
     | LClosureCall(_, _, _, body) ->
         countAppCont target body
-    | LIf(_, thn, els)
+    | LIfJsBool(_, thn, els)
     | LIfRawBool(_, thn, els) ->
         countAppCont target thn + countAppCont target els
     | LTry(body, catches, catchAll) ->
@@ -140,7 +140,7 @@ let rec private countDrop target expr =
     | LCallIndirect(_, _, _, body)
     | LClosureCall(_, _, _, body) ->
         countDrop target body
-    | LIf(_, thn, els)
+    | LIfJsBool(_, thn, els)
     | LIfRawBool(_, thn, els) ->
         countDrop target thn + countDrop target els
     | LTry(body, catches, catchAll) ->
@@ -184,7 +184,7 @@ let rec private countPrim target expr =
     | LCallIndirect(_, _, _, body)
     | LClosureCall(_, _, _, body) ->
         countPrim target body
-    | LIf(_, thn, els)
+    | LIfJsBool(_, thn, els)
     | LIfRawBool(_, thn, els) ->
         countPrim target thn + countPrim target els
     | LTry(body, catches, catchAll) ->
@@ -231,7 +231,7 @@ let rec private tryFindContParams target expr =
     | LCallIndirect(_, _, _, body)
     | LClosureCall(_, _, _, body) ->
         tryFindContParams target body
-    | LIf(_, thn, els)
+    | LIfJsBool(_, thn, els)
     | LIfRawBool(_, thn, els) ->
         tryFindContParams target thn
         |> Option.orElseWith (fun () -> tryFindContParams target els)
@@ -434,7 +434,7 @@ let private testPredicateCompareSinksAcrossLetContDefinition () =
                         [],
                         OneShot,
                         LHalt(LConst 3L),
-                        LIf(LVar c, LHalt(LConst 1L), LHalt(LConst 0L))))) }
+                        LIfRawBool(LVar c, LHalt(LConst 1L), LHalt(LConst 0L))))) }
 
     let optimized, stats =
         withEnv "JS_LINEAR_PRED_BRANCH" "1" (fun () -> optimizeLinearPredicateBranchesWithStats program)
@@ -448,7 +448,7 @@ let private testPredicateCompareSinksAcrossLetContDefinition () =
                 [],
                 OneShot,
                 LHalt(LConst 3L),
-                LLetPrim(cond, prim, [LVar arg; LConst 9L], LIf(LVar condUse, _, _)))) ->
+                LLetPrim(cond, prim, [LVar arg; LConst 9L], LIfRawBool(LVar condUse, _, _)))) ->
             cont = k && cond = c && condUse = c && prim = cmp && arg = x
         | _ ->
             false
@@ -472,13 +472,13 @@ let private testPredicateCompareDoesNotCrossEffectfulPrim () =
                     effect,
                     LBuiltin "store_exn_value",
                     [LConst 4L],
-                    LIf(LVar c, LHalt(LConst 1L), LHalt(LConst 0L)))) }
+                    LIfRawBool(LVar c, LHalt(LConst 1L), LHalt(LConst 0L)))) }
 
     let optimized, stats =
         withEnv "JS_LINEAR_PRED_BRANCH" "1" (fun () -> optimizeLinearPredicateBranchesWithStats program)
     let keptShape =
         match optimized.Main with
-        | LLetPrim(cond, prim, _, LLetPrim(effectVar, LBuiltin "store_exn_value", _, LIf(LVar condUse, _, _))) ->
+        | LLetPrim(cond, prim, _, LLetPrim(effectVar, LBuiltin "store_exn_value", _, LIfRawBool(LVar condUse, _, _))) ->
             cond = c && condUse = c && prim = cmp && effectVar = effect
         | _ ->
             false
@@ -550,7 +550,7 @@ let private testLoopInvariantStringLengthHoist () =
                         cmp,
                         LOp(ICmp(W64, Lt)),
                         [LVar i; LVar len],
-                        LIf(
+                        LIfRawBool(
                             LVar cmp,
                             LLetPrim(next, LOp(IAdd W64), [LVar i; LConst 1L], LAppCont(k, [LVar next])),
                             LHalt(LVar i)))),

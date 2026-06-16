@@ -58,7 +58,7 @@ let private countPrim prim expr =
         | LetFSharpPackedAggregate(_, _, _, body)
         | LetJsNewObject(_, _, body) ->
             go body
-        | Case(_, thn, els)
+        | CaseJsBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
             go thn + go els
         | MultiLabel blocks ->
@@ -110,7 +110,7 @@ let private countCall func expr =
         | LetFSharpPackedAggregate(_, _, _, body)
         | LetJsNewObject(_, _, body) ->
             go body
-        | Case(_, thn, els)
+        | CaseJsBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
             go thn + go els
         | MultiLabel blocks ->
@@ -162,7 +162,7 @@ let private countGoto target expr =
         | LetFSharpPackedAggregate(_, _, _, body)
         | LetJsNewObject(_, _, body) ->
             go body
-        | Case(_, thn, els)
+        | CaseJsBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
             go thn + go els
         | MultiLabel blocks ->
@@ -214,7 +214,7 @@ let private countMultiLabelBlock target expr =
         | LetFSharpPackedAggregate(_, _, _, body)
         | LetJsNewObject(_, _, body) ->
             go body
-        | Case(_, thn, els)
+        | CaseJsBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
             go thn + go els
         | Loop(_, _, _, body, after) ->
@@ -264,7 +264,7 @@ let private countMultiLabels expr =
         | LetFSharpPackedAggregate(_, _, _, body)
         | LetJsNewObject(_, _, body) ->
             go body
-        | Case(_, thn, els)
+        | CaseJsBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
             go thn + go els
         | Loop(_, _, _, body, after) ->
@@ -313,7 +313,7 @@ let private countLetAtomBinding target expr =
         | LetFSharpPackedAggregate(_, _, _, body)
         | LetJsNewObject(_, _, body) ->
             go body
-        | Case(_, thn, els)
+        | CaseJsBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
             go thn + go els
         | MultiLabel blocks ->
@@ -364,7 +364,7 @@ let private countFSharpPackedAggregates expr =
         | LetJsNewArray(_, _, body)
         | LetJsNewObject(_, _, body) ->
             go body
-        | Case(_, thn, els)
+        | CaseJsBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
             go thn + go els
         | MultiLabel blocks ->
@@ -383,10 +383,10 @@ let private countFSharpPackedAggregates expr =
 let private countCaseOn target expr =
     let rec go e =
         match e with
-        | Case(Vreg v, thn, els)
+        | CaseJsBool(Vreg v, thn, els)
         | CaseRawBool(Vreg v, thn, els) ->
             (if v = target then 1 else 0) + go thn + go els
-        | Case(_, thn, els)
+        | CaseJsBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
             go thn + go els
         | LetAtom(_, _, body)
@@ -473,7 +473,7 @@ let private tryFindMultiLabelBlock target expr =
         | LetFSharpPackedAggregate(_, _, _, body)
         | LetJsNewObject(_, _, body) ->
             go body
-        | Case(_, thn, els)
+        | CaseJsBool(_, thn, els)
         | CaseRawBool(_, thn, els) ->
             match go thn with
             | Some _ as found -> found
@@ -596,7 +596,7 @@ let private testLinearCseUncheckedStringChar () =
                             isWs,
                             L.LBuiltin "fsharp_char_is_whitespace_ascii",
                             [L.LVar first],
-                            L.LIf(
+                            L.LIfRawBool(
                                 L.LVar isWs,
                                 L.LHalt(L.LVar first),
                                 L.LLetPrim(
@@ -643,7 +643,7 @@ let private testEffectBoundary () =
 
 let private testLiteralAtomForwardingFoldsBranch () =
     let body =
-        LetAtom(0, Lit 1L, Case(Vreg 0, Return(Lit 7L), Return(Lit 9L)))
+        LetAtom(0, Lit Tag.True, CaseJsBool(Vreg 0, Return(Lit 7L), Return(Lit 9L)))
 
     let optimized, stats = optimize body
     expect
@@ -654,14 +654,14 @@ let private testLiteralAtomForwardingFoldsBranch () =
 
 let private testLiteralAtomForwardingKeepsTaggedJsFalseTruthiness () =
     let body =
-        LetAtom(0, Lit 4L, Case(Vreg 0, Return(Lit 7L), Return(Lit 9L)))
+        LetAtom(0, Lit Tag.False, CaseJsBool(Vreg 0, Return(Lit 7L), Return(Lit 9L)))
 
     let optimized, stats = optimize body
     expect
-        "LowIR does not fold tagged JS false with raw nonzero truthiness"
+        "LowIR folds tagged JS false as a JS-bool branch"
         (stats.LiteralBindingsForwarded = 1L
-         && stats.BranchesFolded = 0L
-         && optimized = Case(Lit 4L, Return(Lit 7L), Return(Lit 9L)))
+         && stats.BranchesFolded = 1L
+         && optimized = Return(Lit 9L))
 
 let private testLiteralAtomForwardingFoldsRawBoolBranchOnlyForCanonicalLiterals () =
     let rawFalse, rawFalseStats =
@@ -682,7 +682,7 @@ let private testLiteralAtomForwardingFoldsRawBoolBranchOnlyForCanonicalLiterals 
 
 let private testLiteralAtomForwardingOptOut () =
     let body =
-        LetAtom(0, Lit 1L, Case(Vreg 0, Return(Lit 7L), Return(Lit 9L)))
+        LetAtom(0, Lit Tag.True, CaseJsBool(Vreg 0, Return(Lit 7L), Return(Lit 9L)))
 
     let optimized, stats =
         withEnv "JS_LOWIR_OPT_LITERAL_ATOMS" "0" (fun () ->
@@ -861,9 +861,9 @@ let private testJumpOnlyCatchLabelIsPinned () =
 let private testConstantLabelParamSpecialized () =
     let body =
         MultiLabel [
-            ("entry", [], LetAtom(10, Lit 1L, Goto "join"))
-            ("other", [], LetAtom(10, Lit 1L, Goto "join"))
-            ("join", [10], Case(Vreg 10, Return(Lit 7L), Return(Lit 9L)))
+            ("entry", [], LetAtom(10, Lit Tag.True, Goto "join"))
+            ("other", [], LetAtom(10, Lit Tag.True, Goto "join"))
+            ("join", [10], CaseJsBool(Vreg 10, Return(Lit 7L), Return(Lit 9L)))
         ]
 
     let optimized, stats = optimize body
@@ -882,16 +882,16 @@ let private testConstantLabelParamSpecialized () =
 let private testConstantLabelParamKeepsMixedIncomingValues () =
     let body =
         MultiLabel [
-            ("entry", [], LetAtom(10, Lit 1L, Goto "join"))
-            ("other", [], LetAtom(10, Lit 0L, Goto "join"))
-            ("join", [10], Case(Vreg 10, Return(Lit 7L), Return(Lit 9L)))
+            ("entry", [], LetAtom(10, Lit Tag.True, Goto "join"))
+            ("other", [], LetAtom(10, Lit Tag.False, Goto "join"))
+            ("join", [10], CaseJsBool(Vreg 10, Return(Lit 7L), Return(Lit 9L)))
         ]
 
     let optimized, stats =
         withEnv "JS_LOWIR_OPT_BOOL_LABEL_PARAMS" "0" (fun () -> optimize body)
     let joinStillHasParam =
         match tryFindMultiLabelBlock "join" optimized with
-        | Some(_, pars, Case(Vreg 10, _, _)) -> pars = [10]
+        | Some(_, pars, CaseJsBool(Vreg 10, _, _)) -> pars = [10]
         | _ -> false
 
     expect
@@ -907,7 +907,7 @@ let private testBoolLabelParamSplitCompareSelector () =
             ("entry", [],
              LetPrim(1, cmp, [Lit 1L; Lit 2L],
                 LetAtom(10, Vreg 1, Goto "join")))
-            ("join", [10], Case(Vreg 10, Return(Lit 7L), Return(Lit 9L)))
+            ("join", [10], CaseRawBool(Vreg 10, Return(Lit 7L), Return(Lit 9L)))
         ]
 
     let optimized, stats = optimize body
@@ -928,9 +928,9 @@ let private testBoolLabelParamSplitCompareSelector () =
 let private testBoolLabelParamSplitMixedLiterals () =
     let body =
         MultiLabel [
-            ("entry", [], LetAtom(10, Lit 1L, Goto "join"))
-            ("other", [], LetAtom(10, Lit 0L, Goto "join"))
-            ("join", [10], Case(Vreg 10, Return(Lit 7L), Return(Lit 9L)))
+            ("entry", [], LetAtom(10, Lit Tag.True, Goto "join"))
+            ("other", [], LetAtom(10, Lit Tag.False, Goto "join"))
+            ("join", [10], CaseJsBool(Vreg 10, Return(Lit 7L), Return(Lit 9L)))
         ]
 
     let optimized, stats = optimize body
@@ -947,24 +947,24 @@ let private testBoolLabelParamSplitMixedLiterals () =
 let private testBoolLabelParamSplitKeepsTaggedJsFalseTruthiness () =
     let body =
         MultiLabel [
-            ("entry", [], LetAtom(10, Lit 4L, Goto "join"))
-            ("other", [], LetAtom(10, Lit 1L, Goto "join"))
-            ("join", [10], Case(Vreg 10, Return(Lit 7L), Return(Lit 9L)))
+            ("entry", [], LetAtom(10, Lit Tag.False, Goto "join"))
+            ("other", [], LetAtom(10, Lit Tag.True, Goto "join"))
+            ("join", [10], CaseJsBool(Vreg 10, Return(Lit 7L), Return(Lit 9L)))
         ]
 
     let optimized, stats = optimize body
-    let taggedFalseSiteStillBranches =
+    let taggedFalseSiteGoesFalse =
         match tryFindMultiLabelBlock "entry" optimized with
-        | Some(_, [], Case(Lit 4L, Goto "join$bool_true", Goto "join$bool_false")) -> true
+        | Some(_, [], Goto "join$bool_false") -> true
         | _ -> false
     let trueBlockExists = tryFindMultiLabelBlock "join$bool_true" optimized |> Option.isSome
     let falseBlockExists = tryFindMultiLabelBlock "join$bool_false" optimized |> Option.isSome
     expect
-        "LowIR bool label-param splitting keeps tagged JS false on generic truthiness"
+        "LowIR bool label-param splitting treats tagged JS false as false"
         (stats.LabelBoolParamsSpecialized = 1L
          && countLetAtomBinding 10 optimized = 0
          && countGoto "join" optimized = 0
-         && taggedFalseSiteStillBranches
+         && taggedFalseSiteGoesFalse
          && trueBlockExists
          && falseBlockExists)
 
@@ -973,14 +973,14 @@ let private testBoolLabelParamPreservesProtectedCatchLabel () =
         PushCatch(
             "handler",
             MultiLabel [
-                ("entry", [], LetAtom(10, Lit 1L, Goto "handler"))
-                ("handler", [10], Case(Vreg 10, Return(Lit 7L), Return(Lit 9L)))
+                ("entry", [], LetAtom(10, Lit Tag.True, Goto "handler"))
+                ("handler", [10], CaseJsBool(Vreg 10, Return(Lit 7L), Return(Lit 9L)))
             ])
 
     let optimized, stats = optimize body
     let handlerStillHasParam =
         match tryFindMultiLabelBlock "handler" optimized with
-        | Some(_, pars, Case(Vreg 10, _, _)) -> pars = [10]
+        | Some(_, pars, CaseJsBool(Vreg 10, _, _)) -> pars = [10]
         | _ -> false
 
     expect
@@ -1018,7 +1018,7 @@ let private testCompareBranchExposedThroughEntryMultiLabel () =
             cmp,
             [Vreg 0; Lit 7L],
             MultiLabel [
-                ("entry", [], Case(Vreg 2, Return(Lit 1L), Return(Lit 0L)))
+                ("entry", [], CaseRawBool(Vreg 2, Return(Lit 1L), Return(Lit 0L)))
                 ("done", [], Return(Lit 9L))
             ])
 
@@ -1028,7 +1028,7 @@ let private testCompareBranchExposedThroughEntryMultiLabel () =
 
     let exposedShape =
         match optimized with
-        | MultiLabel(("entry", [], LetPrim(2, prim, args, Case(Vreg 2, Return(Lit 1L), Return(Lit 0L)))) :: _) ->
+        | MultiLabel(("entry", [], LetPrim(2, prim, args, CaseRawBool(Vreg 2, Return(Lit 1L), Return(Lit 0L)))) :: _) ->
             prim = cmp && args = [Vreg 0; Lit 7L]
         | _ ->
             false
@@ -1045,7 +1045,7 @@ let private testReferencedEntryCompareBranchNotExposed () =
             cmp,
             [Vreg 0; Lit 7L],
             MultiLabel [
-                ("entry", [], Case(Vreg 2, Return(Lit 1L), Return(Lit 0L)))
+                ("entry", [], CaseRawBool(Vreg 2, Return(Lit 1L), Return(Lit 0L)))
                 ("ref", [], Throw("entry", Lit 0L))
             ])
 
@@ -1071,10 +1071,10 @@ let private testCompareBranchSubstitutesDominatedConditionUses () =
             2,
             cmp,
             [Vreg 0; Lit 7L],
-            Case(
+            CaseRawBool(
                 Vreg 2,
                 Return(Vreg 2),
-                Case(Vreg 2, Return(Lit 2L), Return(Vreg 2))))
+                CaseRawBool(Vreg 2, Return(Lit 2L), Return(Vreg 2))))
 
     let optimized, stats =
         withEnv "JS_LOWIR_OPT_EXPOSE_COMPARE_BRANCH" "1" (fun () ->
@@ -1082,7 +1082,7 @@ let private testCompareBranchSubstitutesDominatedConditionUses () =
 
     let simplifiedShape =
         match optimized with
-        | LetPrim(2, prim, args, Case(Vreg 2, Return(Lit 1L), Return(Lit 0L))) ->
+        | LetPrim(2, prim, args, CaseRawBool(Vreg 2, Return(Lit 1L), Return(Lit 0L))) ->
             prim = cmp && args = [Vreg 0; Lit 7L]
         | _ ->
             false
@@ -1100,7 +1100,7 @@ let private testCompareBranchSubstitutionOptOut () =
             2,
             cmp,
             [Vreg 0; Lit 7L],
-            Case(Vreg 2, Return(Lit 1L), Case(Vreg 2, Return(Lit 2L), Return(Lit 0L))))
+            CaseRawBool(Vreg 2, Return(Lit 1L), CaseRawBool(Vreg 2, Return(Lit 2L), Return(Lit 0L))))
 
     let optimized, stats =
         withEnv "JS_LOWIR_OPT_EXPOSE_COMPARE_BRANCH" "0" (fun () ->

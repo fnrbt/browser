@@ -277,7 +277,7 @@ let private branchProgram takeThen =
                 LetHeapLoad(2, W32, Vreg 0, 8L,
                     Return(Vreg 2))))
     LetJsNewArray(0, [Lit (smi 66L)],
-        Case(Lit (if takeThen then 1L else 0L),
+        CaseJsBool(Lit (if takeThen then Tag.True else Tag.False),
             gcAndRead,
             gcAndRead))
 
@@ -307,7 +307,7 @@ let private branchDistinctRootProgram takeThen =
                     Return(Vreg 6))))
     LetJsNewArray(0, [Lit (smi 66L)],
         LetJsNewArray(10, [Lit (smi 77L)],
-            Case(Lit (if takeThen then 1L else 0L),
+            CaseJsBool(Lit (if takeThen then Tag.True else Tag.False),
                 thenRead,
                 elseRead)))
 
@@ -334,7 +334,7 @@ let private testBranchSafepointRootAnalysisOrder () =
     let main =
         LetJsNewArray(0, [Lit (smi 66L)],
             LetJsNewArray(10, [Lit (smi 77L)],
-                Case(Lit 1L, thenBranch, elseBranch)))
+                CaseJsBool(Lit Tag.True, thenBranch, elseBranch)))
     requireAllocRootSets name [Set.empty; Set.singleton 0; Set.singleton 0; Set.singleton 10] main
 
 let private testMultiLabelSafepointRootAnalysisOrder () =

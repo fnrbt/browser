@@ -72,8 +72,9 @@ branched typed F# string-literal predicates. These are backend/code-shape wins
 plus semantic guards, not permission to mix F# values with JS truthiness or JS
 array/object representation. A follow-up CPS/LowIR audit found constant branch
 folding and bool label-param splitting still using `lit <> 0`; those now fold
-or route only raw `0`/`1`, leaving tagged JS values such as `false = 4` on the
-generic truthiness branch path. The latest generated-code inspection found an
+or route only the canonical literal set for the branch node (`0`/`1` for raw
+bool branches, `false = 4`/`true = 5` for normalized JS-bool branches). The
+latest generated-code inspection found an
 FCS coverage bug in CSS color parsing: typed `char` values from `string.[i]`
 were being routed through numeric string conversion, and
 `Convert.ToByte(str, 16)` was not expanding tupled method arguments. That fix
@@ -94,20 +95,20 @@ CPS/LowIR path; they do not change the recommendation to keep serious local
 optimization in linear CPS/LowIR/codegen until private data and pinned
 boundaries are explicit.
 
-A follow-up semantics cleanup split condition forms explicitly: legacy
-bool-value branches, raw F#/helper scalar-bool branches, and JS truthiness
-branches now have separate HighLang forms, with raw-bool preserved through Core,
-CFG, CPS, Linear CPS, LowIR, and codegen. This is still not a general predicate
-branch representation for compares, but it removes one overloaded boolean
-contract from the shared IR.
+A follow-up semantics cleanup split condition forms explicitly: JS-bool
+branches, raw F#/helper scalar-bool branches, and JS truthiness branches now
+have separate HighLang forms, with the split preserved through Core, CFG, CPS,
+Linear CPS, LowIR, and codegen. This is still not a general predicate branch
+representation for compares, but it removes one overloaded boolean contract
+from the shared IR.
 
 The next cleanup made that boundary queryable instead of only encoded in node
 names. HighLang has a semantic-domain classifier for F#, JavaScript, shared ABI,
 runtime, machine, source-neutral, and unknown operations, with validation
-warnings for F#-owned trees that contain JS semantics or legacy bool-value
-branches. CPS, Linear CPS, and LowIR primitive nodes expose the same classifier
-from their builtin names and closed primop cases. This is a bridge, not the final
-metadata representation.
+warnings for F#-owned trees that contain JS semantics or JS-bool branch nodes.
+CPS, Linear CPS, and LowIR primitive nodes expose the same classifier from their
+builtin names and closed primop cases. This is a bridge, not the final metadata
+representation.
 
 The first layout-engine slices now compile through FCS entry benchmarks with
 managed .NET parity checks. `BoxModel` helper coverage matches checksum
@@ -191,7 +192,7 @@ expensive.
 | `dup/drop` are linear syntax. | `LLetDup`/`LDrop` appear throughout linear CPS; lowering aliases variable-source `dup` and erases `drop`. | This is mostly use-count bookkeeping, but it pollutes optimization and duplicates liveness/RA concerns. | Move ordinary duplication/death to liveness/RA metadata; keep explicit nodes only when a real value split must be materialized. |
 | One-shot continuations are nested expressions, not block graph nodes. | LowIR lowering creates `MultiLabel` `__body`/`join` shapes and later optimizers recover jump-only labels. | Join points are second-class control-flow blocks with parameters; encoding them as scoped nested lets makes simple CFG cleanup late and shape-sensitive. | Normalize one-shot continuations to explicit block/join form before LowIR. |
 | LowIR labels have params but `Goto` has no args. | Continuation calls lower to `LetAtom param = arg; ...; Goto label`; a new LowIR pass had to recover constant label params by scanning immediate assignment chains. | Join/block arguments should be part of the control edge. Encoding edge arguments as ordinary lets makes constant propagation, parameter pruning, and copy coalescing shape-sensitive. | Give LowIR/block-form joins argument-carrying jumps, or move this representation into an explicit linear block graph before LowIR. |
-| Branch conditions still lack predicate payloads. | Predicate sinking found hundreds of compare-to-branch cases; LowIR still recovers 341 CSS and 64 HTML compare branches in default parser rows. Raw-bool versus bool-value branch kind is now explicit, but the condition is still a value. | `LIf`/`LIfRawBool` avoid mixing JS/F# boolean contracts, but typed compares still materialize bool values unless a later pass recognizes the producer. | Add an explicit predicate branch form or direct compare branch lowering for compare/test operations. |
+| Branch conditions still lack predicate payloads. | Predicate sinking found hundreds of compare-to-branch cases; LowIR still recovers 341 CSS and 64 HTML compare branches in default parser rows. Raw-bool versus JS-bool branch kind is now explicit, but the condition is still a value. | `LIfJsBool`/`LIfRawBool` avoid mixing JS/F# boolean contracts, but typed compares still materialize bool values unless a later pass recognizes the producer. | Add an explicit predicate branch form or direct compare branch lowering for compare/test operations. |
 | Continuation kinding is too overloaded. | `OneShot`, `AwaitResume`, and `Escaping` share `CpsLetCont`/`LLetCont`, and optimizers must blacklist escaping/await cases. | Second-class join points and heap/lifted continuations have different invariants. Mixing them invites over-conservative or unsafe rewrites. | Split second-class joins from escaping/lifted continuations before serious join optimization. |
 | Continuation references are discovered by broad tree scans. | `continuationRefs` has to know about `LAppCont`, `LLetFuncAddr`, direct calls, closure calls, await, and catch handler encodings. It already missed address-taken continuations once. | A second-class join point should have only control-flow references; a lifted/escaping continuation should be explicitly converted to a value. | Split join references from value references and make address-taking a distinct conversion. |
 | CPS contification had a stale alpha-renamer. | `Contification.renameBody` renamed nested binders without scoped environments and did not rename `CpsAppFun`, `CpsLetFuncAddr`, or `CpsLetMakeClosure` labels. | Moving functions into continuation scope requires capture-avoiding renaming of both value binders and function/continuation labels. | Fixed with a scoped immutable-map renamer and regression tests before adding the opt-in gate. |

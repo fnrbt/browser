@@ -2,6 +2,7 @@ module TestCps.CpsOptimizeTests
 
 open Js.IR.CpsConvert
 open Js.IR.CpsOptimize
+open Js.IR.Types
 
 let private expect label condition =
     if condition then
@@ -35,22 +36,26 @@ let private optimizeMain main =
 let private intHalt n =
     CpsHalt(CpsConst n)
 
-let private testConstantIfFoldsOnlyRawBoolLiterals () =
+let private testConstantIfFoldsOnlyJsBoolLiterals () =
+    let jsFalse, jsFalseStats =
+        optimizeMain (CpsIfJsBool(CpsConst Tag.False, intHalt 10L, intHalt 20L))
+    let jsTrue, jsTrueStats =
+        optimizeMain (CpsIfJsBool(CpsConst Tag.True, intHalt 10L, intHalt 20L))
     let rawFalse, rawFalseStats =
-        optimizeMain (CpsIf(CpsConst 0L, intHalt 10L, intHalt 20L))
+        optimizeMain (CpsIfJsBool(CpsConst 0L, intHalt 10L, intHalt 20L))
     let rawTrue, rawTrueStats =
-        optimizeMain (CpsIf(CpsConst 1L, intHalt 10L, intHalt 20L))
-    let taggedJsFalse, taggedStats =
-        optimizeMain (CpsIf(CpsConst 4L, intHalt 10L, intHalt 20L))
+        optimizeMain (CpsIfJsBool(CpsConst 1L, intHalt 10L, intHalt 20L))
 
     expect
-        "CPS constant If folding is limited to raw 0/1 booleans"
-        (rawFalse = intHalt 20L
-         && rawTrue = intHalt 10L
-         && taggedJsFalse = CpsIf(CpsConst 4L, intHalt 10L, intHalt 20L)
-         && rawFalseStats.BranchesFolded = 1L
-         && rawTrueStats.BranchesFolded = 1L
-         && taggedStats.BranchesFolded = 0L)
+        "CPS JS-bool If folding is limited to tagged JS booleans"
+        (jsFalse = intHalt 20L
+         && jsTrue = intHalt 10L
+         && rawFalse = CpsIfJsBool(CpsConst 0L, intHalt 10L, intHalt 20L)
+         && rawTrue = CpsIfJsBool(CpsConst 1L, intHalt 10L, intHalt 20L)
+         && jsFalseStats.BranchesFolded = 1L
+         && jsTrueStats.BranchesFolded = 1L
+         && rawFalseStats.BranchesFolded = 0L
+         && rawTrueStats.BranchesFolded = 0L)
 
 let private testConstantRawBoolIfFoldsOnlyCanonicalLiterals () =
     let rawFalse, rawFalseStats =
@@ -74,6 +79,6 @@ let runAll () =
     printfn "=========================================="
     printfn "  CPS Optimize Tests"
     printfn "=========================================="
-    [ testConstantIfFoldsOnlyRawBoolLiterals
+    [ testConstantIfFoldsOnlyJsBoolLiterals
       testConstantRawBoolIfFoldsOnlyCanonicalLiterals ]
     |> List.sumBy (fun test -> test ())

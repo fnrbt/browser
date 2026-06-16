@@ -7891,7 +7891,7 @@ let private countLinearExpr (expr: Linearity.LExpr) =
         | Linearity.LCallIndirect(_, _, _, body)
         | Linearity.LClosureCall(_, _, _, body) ->
             work.Push body
-        | Linearity.LIf(_, thn, els)
+        | Linearity.LIfJsBool(_, thn, els)
         | Linearity.LIfRawBool(_, thn, els) ->
             work.Push thn
             work.Push els
@@ -7948,7 +7948,7 @@ let private countLowExpr (expr: LowIR.Expr) =
         | LowIR.LetFSharpPackedAggregate(_, _, _, body)
         | LowIR.LetJsNewObject(_, _, body) ->
             work.Push body
-        | LowIR.Case(_, thn, els)
+        | LowIR.CaseJsBool(_, thn, els)
         | LowIR.CaseRawBool(_, thn, els) ->
             work.Push thn
             work.Push els
@@ -8019,7 +8019,7 @@ let private countLinearBuiltinsAndCalls (program: Linearity.LProgram) =
         | Linearity.LLetCont(_, _, _, contBody, body) ->
             pushExpr body
             pushExpr contBody
-        | Linearity.LIf(_, thn, els)
+        | Linearity.LIfJsBool(_, thn, els)
         | Linearity.LIfRawBool(_, thn, els) ->
             pushExpr thn
             pushExpr els
@@ -8079,7 +8079,7 @@ let private countLowBuiltinsAndCalls (program: LowIR.Program) =
         | LowIR.JsCall(_, func, _, _, body) ->
             incrementCount calls func
             pushExpr body
-        | LowIR.Case(_, thn, els)
+        | LowIR.CaseJsBool(_, thn, els)
         | LowIR.CaseRawBool(_, thn, els) ->
             pushExpr thn
             pushExpr els

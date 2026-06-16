@@ -40,7 +40,7 @@ let private testDeadLoopLocalPhi () =
             0
             [
                 coreBlock 0 [] (TGoto 1)
-                coreBlock 1 [] (TIf(ABool true, 2, 3))
+                coreBlock 1 [] (TIfJsBool(ABool true, 2, 3))
                 coreBlock 2 [SLet([tmp], EAtom(AInt 1L))] (TGoto 1)
                 coreBlock 3 [] (THalt(AInt 0L))
             ]
@@ -57,7 +57,7 @@ let private testLiveLoopCarriedPhi () =
             0
             [
                 coreBlock 0 [SLet([x], EAtom(AInt 1L))] (TGoto 1)
-                coreBlock 1 [] (TIf(AVar x, 2, 3))
+                coreBlock 1 [] (TIfRawBool(AVar x, 2, 3))
                 coreBlock 2 [SSet(x, AInt 0L)] (TGoto 1)
                 coreBlock 3 [] (THalt(AVar x))
             ]

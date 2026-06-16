@@ -348,9 +348,9 @@ so treat speed as noisy/neutral until we have a code-shape-normal baseline.
 Status: default-on code-shape keeper.
 
 Generated CSS around `fsharp_string_starts_with_lit` still had the caller
-branching on the raw `0/1` result through generic JS truthiness:
-`or rax, 4; cmp rax, 4`. LowCodeGen now marks F# string predicate helpers as
-raw scalar-bool producers and, for fresh primitive results in `RAX`, selects a
+branching on the raw `0/1` result through the JS-bool branch path:
+`or rax, 4; cmp rax, 4`. LowCodeGen now routes F# string predicate helpers
+through `CaseRawBool` and, for fresh primitive results in `RAX`, selects a
 zero-test branch directly. This does not change the helper result convention or
 F# string representation; it only avoids the wrong branch shape after the
 predicate.
@@ -359,8 +359,8 @@ Coverage: full `test-cps` passes. The focused
 `string-predicate-rax-bool` shape test compiles a
 `fsharp_string_starts_with_lit` branch and shrinks from `278` to `274` bytes
 with the direct primitive branch path enabled. Parser disassembly now shows
-`test rax, rax; je` after the string predicate materialization instead of
-generic truthiness.
+`test rax, rax; je` after the string predicate materialization instead of a
+JS-bool branch.
 
 | Entry | Before | After |
 |---|---:|---:|
@@ -555,31 +555,35 @@ speed-noisy.
 Status: default-on correctness guard; no parser code-size change measured.
 
 Generated-code review prompted a truthiness audit. `HighLangOptimize` used to
-constant-fold `HL.If(HL.LInt n, ...)` as `n <> 0`. That is unsafe in this shared
-IR if a tagged JS boolean can be represented as an integer literal: JS `false`
-is `4`, while raw F#/helper predicate booleans are `0/1`. HighLang now folds
-only `LBool`, raw integer `0`, and raw integer `1`; other integer literals stay
-as branches unless a typed lowering proves their representation.
+constant-fold branch conditions such as `HL.IfJsBool(HL.LInt n, ...)` as
+`n <> 0`. That is unsafe in this shared IR if a tagged JS boolean can be
+represented as an integer literal: JS `false` is `4`, while raw F#/helper
+predicate booleans are `0/1`. HighLang now folds integer literals by branch
+kind: `IfJsBool` folds only JS boolean tags, `IfRawBool` folds only raw `0/1`,
+and `IfJsTruthy` does not infer truthiness from arbitrary integers without a
+source-level proof.
 
 CPS cleanup and LowIR had the same bad assumption in constant branch folding.
-Both now fold only literal `0` and `1`; any other literal condition remains a
-branch so later stages apply the generic truthiness path. LowIR bool label-param
-splitting may still expose a literal call-site branch, but non-raw literals
-such as tagged JS `false` (`4`) stay as a generic `Case(Lit 4, ...)`, not a
-true-label jump.
+Both now fold literals by branch kind: JS-bool branches fold only tagged JS
+`false`/`true`, and raw-bool branches fold only raw `0`/`1`. LowIR bool
+label-param splitting may still expose a literal call-site branch, but the
+literal is interpreted through the branch node that produced it; tagged JS
+`false` (`4`) stays on the JS-bool false path, not a `lit <> 0` path.
 
-LowCodeGen keeps scalar-bool zero-test lowering behind local raw-`0/1` proofs.
+LowCodeGen keeps scalar-bool zero-test lowering on the explicit raw-bool path.
 Regressions now check HighLang integer folding, CPS constant branch folding,
 LowIR literal branch folding, LowIR bool label-param splitting, and codegen
-scalar-bool branching with tagged JS `false`.
+JS-bool branching with tagged JS `false`.
 
 Follow-up checkpoint: the branch contract is now explicit in the IR instead of
-implicit in comments and fold guards. `HL.If` remains the legacy bool-value path,
-`HL.IfRawBool` carries typed F#/helper scalar booleans, and `HL.IfJsTruthy`
-marks JavaScript truthiness. The raw-bool path is preserved through Core, CFG,
-CPS, Linear CPS, LowIR, and codegen as raw-bool branch nodes, while JS truthiness
-lowers through explicit `js_not(js_not value)` normalization. QuoteLang/FCS raw
-helper branches and `HighLang.whileLoop` now emit the raw-bool form. New
+implicit in comments and fold guards. `HL.IfJsBool` carries values already
+normalized to the JS boolean representation, `HL.IfRawBool` carries typed
+F#/helper scalar booleans, and `HL.IfJsTruthy` marks JavaScript truthiness. The
+split is preserved through Core, CFG, CPS, Linear CPS, LowIR, and codegen as
+`*JsBool`/`CaseJsBool` and `*RawBool`/`CaseRawBool` branch nodes, while JS
+truthiness lowers through explicit `js_not(js_not value)` normalization.
+QuoteLang/FCS raw helper branches and `HighLang.whileLoop` now emit the
+raw-bool form. New
 regressions cover HighLang, CPS, LowIR, linear-helper traversals, and the
 LowerToLowIR raw branch crash found by the GC/string tests. Full
 `dotnet run --no-build --project test-cps/Test.fsproj` passed.
@@ -719,8 +723,8 @@ Status: default-on code-shape keeper through
 Hot parser LowIR still contained shapes like `let c = x = tag in if c then ...
 else if c then ...`, usually after primitive CSE reused a compare result through
 nested control. Codegen correctly refused to direct-branch the first compare
-when `c` was still live in a branch body, so it emitted a materialized boolean
-(`cmp; sete; movzb`) followed by generic truthiness. LowIR now substitutes
+when `c` was still live in a branch body, so it emitted a materialized raw
+boolean (`cmp; sete; movzb`) followed by a raw-bool branch. LowIR now substitutes
 dominated compare-result uses inside branch arms (`c = 1` on the true edge,
 `c = 0` on the false edge) and folds literal branches locally. This exposes the
 existing direct compare branch path without moving compares across effects or
@@ -742,30 +746,16 @@ materialization; throughput still needs larger structural cleanup.
 
 ### Scalar Bool Branch Lowering
 
-Status: default-on code-shape keeper; opt out with
-`JS_CODEGEN_SCALAR_BOOL_BRANCH=0`.
+Status: superseded. The scalar-bool side table and
+`JS_CODEGEN_SCALAR_BOOL_BRANCH` gate were removed when branch nodes were split
+by value contract.
 
-Parser loops still had raw `0/1` flag values flowing through label parameters
-and then branching through generic JS truthiness:
-`load; or 4; cmp 4; je`. LowCodeGen now computes a local scalar-boolean vreg
-set from `Lit 0`, `Lit 1`, `ICmp`/`ICmpU`, known F# ASCII char predicates, and
-aliases whose every definition stays in that set. Branching on those atoms uses
-a zero test instead of generic truthiness. This is not a JS truthiness rewrite:
-arbitrary values, JS booleans, calls, loads, F# aggregates, arrays, lists, and
-DOM/shared objects do not qualify.
-
-Focused LowIR/codegen coverage checks a loop flag assigned through a
-`MultiLabel` parameter and verifies both behavior and shrink (`109` bytes
-default versus `114` bytes with the gate disabled).
-
-| Variant | CSS code/labels/speed | HTML code/labels/speed | Result |
-|---|---:|---:|---|
-| scalar-bool branch default | 331,684 / 1,312 / 179.36/s | 56,154 / 226 / 926.80/s | Correct; code shrinks, speed sample slightly better. |
-| `JS_CODEGEN_SCALAR_BOOL_BRANCH=0` | 332,739 / 1,312 / 178.54/s | 56,289 / 226 / 921.22/s | Correct but keeps generic truthiness for raw bool flags. |
-
-Checksums stayed stable: CSS `934,000`, HTML `5,209,500`. Refreshed .NET
-yardstick in the same run: CSS `229.11/s`, HTML `1,371.12/s`. CSS remains over
-70%; HTML improves but still misses the 70% target (`959.78/s`) at `67.6%`.
+Parser loops still need raw `0/1` flag branches to compile to zero tests, but
+that now comes from the IR node itself: `CaseRawBool` zero-tests raw scalar
+booleans, while `CaseJsBool` compares exact normalized JS boolean tags
+(`false = 4`, `true = 5`). Direct compare and F# predicate branch selection only
+fires under `CaseRawBool`; the backend no longer reinterprets a JS-bool branch by
+consulting scalar-bool metadata.
 
 ### ASCII Predicate Direct Branches
 

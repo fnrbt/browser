@@ -58,12 +58,12 @@ Functional CPS and join-point research details live in `FUNCTIONAL-CPS-OPTIMIZAT
   builtins such as `arr_len_smi`, `arr_get_index`, and `method_arr_push`. They
   must use the shared `TypedPtr.Offsets` layout constants and do not imply any
   F# data representation choice.
-- HighLang condition nodes carry language/representation intent. `HL.If` is the
-  legacy bool-value path for existing JS-compatible boolean values; `HL.IfRawBool`
-  is for typed F#/helper scalar booleans; `HL.IfJsTruthy` is for JavaScript
-  truthiness and must lower through explicit JS truthiness helpers. The raw-bool
-  path is preserved through Core, CFG, CPS, Linear CPS, LowIR, and codegen as
-  `*RawBool`/`CaseRawBool` nodes.
+- HighLang condition nodes carry language/representation intent. `HL.IfJsBool`
+  branches on values already normalized to the JS boolean representation;
+  `HL.IfRawBool` is for typed F#/helper scalar booleans; `HL.IfJsTruthy` is for
+  JavaScript truthiness and must lower through explicit JS truthiness helpers.
+  The split is preserved through Core, CFG, CPS, Linear CPS, LowIR, and codegen
+  as `*JsBool`/`CaseJsBool` and `*RawBool`/`CaseRawBool` nodes.
 - HighLang semantic-domain classification is now explicit for source-neutral,
   F#, JavaScript, shared ABI, runtime, and machine operations. CPS, Linear CPS,
   and LowIR primitive nodes expose the same classifier from their string builtin
@@ -199,21 +199,22 @@ The compiler-side carrier is `Js.IR.Types.ProgramOptimizationContract`. The defa
   their own null/tag/length/char checks and jumping from the compare result.
   This is a helper-specific raw predicate ABI rule, not generic JS truthiness
   and not a rule for arbitrary F# strings or values.
-- HighLang constant branch folding may fold `LBool` and source-proven canonical
-  raw integer booleans `0`/`1` on all condition forms. Do not fold arbitrary
-  `LInt` conditions as `n <> 0`: tagged JS `false` is `4`, and arbitrary
-  integer/tagged values do not by themselves prove F# boolean or JS truthiness
-  semantics.
-- CPS cleanup constant branch folding follows the same rule. `CpsIf(CpsConst 0,
-  ...)` and `CpsIf(CpsConst 1, ...)` may fold as raw predicate results; other
-  constants must remain branches unless a typed/source proof says they are raw
-  booleans.
-- LowIR branch folding follows the same rule: `Case(Lit 0, ...)`,
-  `Case(Lit 1, ...)`, `CaseRawBool(Lit 0, ...)`, and
-  `CaseRawBool(Lit 1, ...)` may fold as canonical raw predicate results, but
-  other literal conditions must remain branch nodes. Label-param splitting may
-  route `0`/`1` directly; non-raw literals such as tagged JS `false` (`4`) must
-  branch through the original branch kind, not through `lit <> 0`.
+- HighLang constant branch folding may fold `LBool` typed literals, but integer
+  literals are branch-kind specific: `IfJsBool` folds only tagged JS
+  `false`/`true`, while `IfRawBool` folds only raw `0`/`1`. `IfJsTruthy` must
+  not infer truthiness from arbitrary `LInt` values without an explicit
+  source-level proof. Tagged JS `false` is `4`, so `n <> 0` is not a valid
+  source-independent condition rule.
+- CPS cleanup constant branch folding follows the same branch-kind rule:
+  `CpsIfJsBool(CpsConst 4/5, ...)` may fold as tagged JS booleans, and
+  `CpsIfRawBool(CpsConst 0/1, ...)` may fold as raw predicate results. A
+  `CpsIfJsBool(CpsConst 0/1, ...)` must remain a JS-bool branch, not silently
+  become a raw branch.
+- LowIR branch folding follows the same rule: `CaseJsBool(Lit 4/5, ...)` folds
+  tagged JS booleans and `CaseRawBool(Lit 0/1, ...)` folds raw predicate
+  results. Label-param splitting may route literals only through the branch
+  kind that produced them; a non-matching literal must keep the original branch
+  node, not go through `lit <> 0`.
 - After a helper has proven `RAX` is zeroed before `setcc al`, do not add a
   redundant `movzx rax, al`; `xor rax, rax; setcc al` already materializes a
   canonical raw `0/1`. This is the helper ABI rule for those specific raw-bool
@@ -296,11 +297,11 @@ The compiler-side carrier is `Js.IR.Types.ProgramOptimizationContract`. The defa
   branch arms: the true arm may see the compare result as `1`, and the false
   arm may see it as `0`. This is a control-shape cleanup for scalar compare
   results only; it must not generalize to arbitrary truthy JS/F# values.
-- Codegen may replace generic truthiness with a zero test only for atoms proven
-  to be raw scalar booleans by local LowIR definitions: `Lit 0`, `Lit 1`,
-  `ICmp`/`ICmpU`, known F# ASCII char predicates, and aliases whose definitions
-  all remain scalar booleans. This is branch instruction selection, not a
-  representation rule for F# or JS values.
+- Codegen must keep branch contracts explicit: `CaseJsBool` compares exact
+  normalized JS boolean tags (`false = 4`, `true = 5`), while `CaseRawBool`
+  zero-tests raw scalar booleans. Direct compare/predicate branch selection is
+  allowed only on the raw-bool path; it must not be recovered from side metadata
+  on a JS-bool node.
 - Do not promote source-language truthiness into generic IR facts. F# boolean
   branching, JS truthiness, raw 0/1 builtin results, and pointer/tagged-value
   tests are distinct contracts unless a typed lowering or local LowIR proof

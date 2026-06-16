@@ -111,7 +111,7 @@ let private testSiblingBranchKeepsOuterValue () =
                 Return(Vreg 1)))
     let main =
         LetPrim(0, LowOp(IAdd W64), [Lit 40L; Lit 2L],
-            Case(Lit 0L, thenBranch, Return(Vreg 0)))
+            CaseJsBool(Lit Tag.False, thenBranch, Return(Vreg 0)))
     let run = runLow name true main
     requireEq name 42L run.Result
     printfn "  [local-ra] %-34s ok result=%d code=%d" name run.Result run.CodeBytes
@@ -119,13 +119,13 @@ let private testSiblingBranchKeepsOuterValue () =
 let private cmpBranch unsignedCmp cmp left right =
     let op = if unsignedCmp then ICmpU(W64, cmp) else ICmp(W64, cmp)
     LetPrim(0, LowOp op, [Lit left; Lit right],
-        Case(Vreg 0, Return(Lit 111L), Return(Lit 222L)))
+        CaseRawBool(Vreg 0, Return(Lit 111L), Return(Lit 222L)))
 
 let private cmpBranchLeftLit unsignedCmp cmp left right =
     let op = if unsignedCmp then ICmpU(W64, cmp) else ICmp(W64, cmp)
     LetAtom(1, Lit right,
         LetPrim(0, LowOp op, [Lit left; Vreg 1],
-            Case(Vreg 0, Return(Lit 111L), Return(Lit 222L))))
+            CaseRawBool(Vreg 0, Return(Lit 111L), Return(Lit 222L))))
 
 let private testDirectCompareBranchOutcomes () =
     let cases =
@@ -155,7 +155,7 @@ let private testDirectCompareBranchShrinks () =
     let direct = cmpBranch false Eq 42L 42L
     let materialized =
         LetPrim(0, LowOp(ICmp(W64, Eq)), [Lit 42L; Lit 42L],
-            Case(Vreg 0,
+            CaseRawBool(Vreg 0,
                 LetPrim(1, LowOp(IAdd W64), [Vreg 0; Lit 110L], Return(Vreg 1)),
                 Return(Lit 222L)))
     let directRun =
@@ -183,11 +183,11 @@ let private testDirectCompareBranchShrinks () =
 let private testDirectPrimBranchShrinks () =
     let name = "direct-prim-branch-shrinks"
     let direct =
-        LetPrim(0, LowOp(IAdd W64), [Lit 1L; Lit 2L],
-            Case(Vreg 0, Return(Lit 111L), Return(Lit 222L)))
+        LetPrim(0, LowJsOp JsStrictEq, [Lit 1L; Lit 1L],
+            CaseJsBool(Vreg 0, Return(Lit 111L), Return(Lit 222L)))
     let falseCase =
-        LetPrim(0, LowOp(ISub W64), [Lit 2L; Lit 2L],
-            Case(Vreg 0, Return(Lit 111L), Return(Lit 222L)))
+        LetPrim(0, LowJsOp JsStrictEq, [Lit 1L; Lit 9L],
+            CaseJsBool(Vreg 0, Return(Lit 111L), Return(Lit 222L)))
     let directRun =
         withEnv "JS_CODEGEN_DIRECT_PRIM_BRANCH" "1" (fun () ->
             runLow (name + "-direct") true direct)
@@ -481,7 +481,7 @@ let private asciiPredicateBranchProgram ch =
             0,
             LowBuiltin "fsharp_char_is_digit_ascii",
             [Lit(int64 (int ch))],
-            Case(Vreg 0, Return(Lit 11L), Return(Lit 22L))) }
+            CaseRawBool(Vreg 0, Return(Lit 11L), Return(Lit 22L))) }
 
 let private testAsciiPredicateBranchShrinks () =
     let name = "ascii-predicate-branch"
@@ -506,58 +506,22 @@ let private testAsciiPredicateBranchShrinks () =
         disabled.CodeBytes
         (disabled.CodeBytes - enabledTrue.CodeBytes)
 
-let private scalarBoolBranchProgram () =
-    { Functions = []
-      Main =
-        LetAtom(
-            0,
-            Lit 1L,
-            MultiLabel [
-                ("loop",
-                 [0],
-                 Case(
-                     Vreg 0,
-                     LetAtom(0, Lit 0L, Goto "loop"),
-                     Return(Lit 77L)))
-            ]) }
-
 let private taggedJsFalseBranchProgram () =
     { Functions = []
       Main =
         LetAtom(
             0,
             Lit 4L,
-            Case(Vreg 0, Return(Lit 111L), Return(Lit 222L))) }
+            CaseJsBool(Vreg 0, Return(Lit 111L), Return(Lit 222L))) }
 
 let private testTaggedJsFalseKeepsGenericTruthiness () =
-    let name = "tagged-js-false-truthiness"
-    let enabled =
-        withEnv "JS_CODEGEN_SCALAR_BOOL_BRANCH" "1" (fun () ->
-            runLowProgram name (taggedJsFalseBranchProgram ()))
+    let name = "tagged-js-false-branch"
+    let enabled = runLowProgram name (taggedJsFalseBranchProgram ())
     requireEq name 222L enabled.Result
     printfn
         "  [local-ra] %-34s ok code=%d"
         name
         enabled.CodeBytes
-
-let private testScalarBoolBranchShrinks () =
-    let name = "scalar-bool-branch"
-    let enabled =
-        withEnv "JS_CODEGEN_SCALAR_BOOL_BRANCH" "1" (fun () ->
-            runLowProgram (name + "-on") (scalarBoolBranchProgram ()))
-    let disabled =
-        withEnv "JS_CODEGEN_SCALAR_BOOL_BRANCH" "0" (fun () ->
-            runLowProgram (name + "-off") (scalarBoolBranchProgram ()))
-    requireEq (name + "-on") 77L enabled.Result
-    requireEq (name + "-off") 77L disabled.Result
-    require (enabled.CodeBytes < disabled.CodeBytes)
-        (sprintf "%s: expected scalar bool branch to shrink code, on=%d off=%d" name enabled.CodeBytes disabled.CodeBytes)
-    printfn
-        "  [local-ra] %-34s ok on=%d off=%d saved=%d"
-        name
-        enabled.CodeBytes
-        disabled.CodeBytes
-        (disabled.CodeBytes - enabled.CodeBytes)
 
 let private stringPredicateBranchProgram () =
     Js.Program.ensureJitInitialized() |> ignore
@@ -573,7 +537,7 @@ let private stringPredicateBranchProgram () =
             0,
             LowBuiltin "fsharp_string_starts_with_lit",
             literalArgs,
-            Case(Vreg 0, Return(Lit 111L), Return(Lit 222L))) }
+            CaseRawBool(Vreg 0, Return(Lit 111L), Return(Lit 222L))) }
 
 let private testStringPredicateRaxBoolBranchShrinks () =
     let name = "string-predicate-rax-bool"
@@ -617,7 +581,6 @@ let runAll () =
         testExnChainSlotKeptForCatchCode ()
         testAsciiPredicateBranchShrinks ()
         testTaggedJsFalseKeepsGenericTruthiness ()
-        testScalarBoolBranchShrinks ()
         testStringPredicateRaxBoolBranchShrinks ()
         printfn "  LOWIR LOCAL RA: ALL TESTS PASSED!"
         0

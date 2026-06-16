@@ -33,7 +33,7 @@ let rec private containsBuiltin name expr =
         containsBuiltin name body || (bindings |> List.exists (fun (_, _, _, body) -> containsBuiltin name body))
     | HL.Lambda(_, _, body) -> containsBuiltin name body
     | HL.Seq(a, b) -> containsBuiltin name a || containsBuiltin name b
-    | HL.If(c, t, e)
+    | HL.IfJsBool(c, t, e)
     | HL.IfRawBool(c, t, e)
     | HL.IfJsTruthy(c, t, e) -> containsBuiltin name c || containsBuiltin name t || containsBuiltin name e
     | HL.Block body | HL.Loop body -> containsBuiltin name body
@@ -116,23 +116,23 @@ let private testLowercaseLiteralTestRewrite () =
          && not (containsBuiltin "method_str_toLowerCase" optimized))
 
 let private testIntegerIfFoldKeepsSemanticsBounded () =
-    let foldedFalse =
-        HighLangOptimize.optimizeExpr (HL.If(intLit 0L, intLit 10L, intLit 20L))
-    let foldedTrue =
-        HighLangOptimize.optimizeExpr (HL.If(intLit 1L, intLit 10L, intLit 20L))
-    let taggedJsFalse =
-        HighLangOptimize.optimizeExpr (HL.If(intLit 4L, intLit 10L, intLit 20L))
-    let arbitraryTaggedValue =
-        HighLangOptimize.optimizeExpr (HL.If(intLit 5L, intLit 10L, intLit 20L))
+    let taggedFalse =
+        HighLangOptimize.optimizeExpr (HL.IfJsBool(intLit Tag.False, intLit 10L, intLit 20L))
+    let taggedTrue =
+        HighLangOptimize.optimizeExpr (HL.IfJsBool(intLit Tag.True, intLit 10L, intLit 20L))
+    let rawFalse =
+        HighLangOptimize.optimizeExpr (HL.IfJsBool(intLit 0L, intLit 10L, intLit 20L))
+    let rawTrue =
+        HighLangOptimize.optimizeExpr (HL.IfJsBool(intLit 1L, intLit 10L, intLit 20L))
 
     let ok =
-        foldedFalse = intLit 20L
-        && foldedTrue = intLit 10L
-        && taggedJsFalse = HL.If(intLit 4L, intLit 10L, intLit 20L)
-        && arbitraryTaggedValue = HL.If(intLit 5L, intLit 10L, intLit 20L)
+        taggedFalse = intLit 20L
+        && taggedTrue = intLit 10L
+        && rawFalse = HL.IfJsBool(intLit 0L, intLit 10L, intLit 20L)
+        && rawTrue = HL.IfJsBool(intLit 1L, intLit 10L, intLit 20L)
 
     expect
-        "integer If folding is limited to raw 0/1 booleans"
+        "JS-bool If folding is limited to tagged JS booleans"
         ok
 
 let private testExplicitConditionFormsFoldOnlyCanonicalRawBoolLiterals () =
@@ -146,11 +146,11 @@ let private testExplicitConditionFormsFoldOnlyCanonicalRawBoolLiterals () =
         HighLangOptimize.optimizeExpr (HL.IfJsTruthy(intLit 4L, intLit 10L, intLit 20L))
 
     expect
-        "explicit HighLang condition forms only fold canonical raw booleans"
+        "explicit HighLang condition forms fold only their canonical literals"
         (rawFalse = intLit 20L
          && rawTrue = intLit 10L
          && rawTaggedJsFalse = HL.IfRawBool(intLit 4L, intLit 10L, intLit 20L)
-         && jsTruthyTaggedFalse = HL.IfJsTruthy(intLit 4L, intLit 10L, intLit 20L))
+         && jsTruthyTaggedFalse = intLit 20L)
 
 let private testSemanticDomainClassifierKeepsLanguageBoundariesVisible () =
     let obj = src "obj"
@@ -176,10 +176,10 @@ let private testSemanticDomainClassifierKeepsLanguageBoundariesVisible () =
          && Set.contains HL.SharedAbiSemantics domains
          && Set.contains HL.MachineSemantics domains)
 
-let private testFSharpSemanticValidationFlagsJsStructuralAndLegacyBoolIf () =
+let private testFSharpSemanticValidationFlagsJsStructuralAndJsBoolIf () =
     let obj = src "obj"
     let expr =
-        HL.If(
+        HL.IfJsBool(
             HL.JsPropGet(HL.Var obj, "slice"),
             HL.Builtin("fsharp_array_len_smi", [HL.Var obj]),
             intLit 0L)
@@ -189,13 +189,13 @@ let private testFSharpSemanticValidationFlagsJsStructuralAndLegacyBoolIf () =
         |> List.exists (fun warning ->
             warning.Kind = HL.DisallowedSemanticDomain
             && warning.Domain = Some HL.JavaScriptSemantics)
-    let hasLegacyIfWarning =
+    let hasJsBoolIfWarning =
         warnings
         |> List.exists (fun warning ->
-            warning.Kind = HL.LegacyBoolValueConditionWarning)
+            warning.Kind = HL.JsBoolValueConditionWarning)
     expect
-        "F# semantic validation flags JS structural nodes and legacy bool-value If"
-        (hasJsWarning && hasLegacyIfWarning)
+        "F# semantic validation flags JS structural nodes and JS-bool If"
+        (hasJsWarning && hasJsBoolIfWarning)
 
 let private testSemanticDomainClassifierCarriesThroughLowerPrimops () =
     expect
@@ -217,6 +217,6 @@ let runAll () =
       testIntegerIfFoldKeepsSemanticsBounded
       testExplicitConditionFormsFoldOnlyCanonicalRawBoolLiterals
       testSemanticDomainClassifierKeepsLanguageBoundariesVisible
-      testFSharpSemanticValidationFlagsJsStructuralAndLegacyBoolIf
+      testFSharpSemanticValidationFlagsJsStructuralAndJsBoolIf
       testSemanticDomainClassifierCarriesThroughLowerPrimops ]
     |> List.sumBy (fun test -> test ())
