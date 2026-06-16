@@ -12,24 +12,25 @@ representation findings live in `FUNCTIONAL-CPS-OPTIMIZATION-TRACKER.md`.
 
 Parser rows use real parser entries, stable checksums, and default optimizer
 gates. Rows use 500 sequential iterations when stable; the CSS parse row is
-currently the latest stable 100-iteration CPS sample because the 500-iteration
+currently the latest stable 220-iteration CPS sample because the 500-iteration
 CPS run exits `139` after compilation. Target: CPS at least 70% of .NET
 throughput.
 
 | Entry | CPS code | labels | CPS speed | .NET speed | CPS/.NET | 70% target | checksum |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| CSS `parseCssShapeBench` | 436,410 | 2,693 | 100.13/s | 86.20/s | 116.2% | 60.34/s | 186,800 (100x) |
-| CSS `tokenizeCssBench` | 42,758 | 236 | 150.62/s | 180.52/s | 83.4% | 126.36/s | 11,352,500 |
-| HTML `parseHtmlShapeBench` | 54,039 | 343 | 535.06/s | 611.15/s | 87.6% | 427.81/s | 5,209,500 |
-| HTML `tokenizeHtmlBench` | 31,366 | 208 | 881.93/s | 1,139.29/s | 77.4% | 797.50/s | 1,806,000 |
+| CSS `parseCssShapeBench` | 424,076 | 1,807 | 129.37/s | 86.20/s | 150.1% | 60.34/s | 410,960 (220x) |
+| CSS `tokenizeCssBench` | 41,821 | 231 | 215.69/s | 180.52/s | 119.5% | 126.36/s | 11,352,500 |
+| HTML `parseHtmlShapeBench` | 53,542 | 288 | 576.23/s | 611.15/s | 94.3% | 427.81/s | 5,209,500 |
+| HTML `tokenizeHtmlBench` | 30,862 | 183 | 941.25/s | 1,139.29/s | 82.6% | 797.50/s | 1,806,000 |
 
 Status: the current completed parser rows clear the 70% .NET yardstick with
 stable checksums, and CSS parse is semantically correct on the completed
-1/20/100 iteration probes (`1,868` per parse). The older CSS parse checksum-0
-row was invalid: typed F# lexer chars were lost, so `StringBuilder.Append(char)`
-fell through the wrong stringification path and `@media` tokenized as `"medi"`.
-That is fixed by preserving lexer helper char shapes and lowering scalar
-`string`/`.ToString()` through F# string builtins instead of JS array join.
+1/20/100/220 iteration probes (`1,868` per parse). The older CSS parse
+checksum-0 row was invalid: typed F# lexer chars were lost, so
+`StringBuilder.Append(char)` fell through the wrong stringification path and
+`@media` tokenized as `"medi"`. That is fixed by preserving lexer helper char
+shapes and lowering scalar `string`/`.ToString()` through F# string builtins
+instead of JS array join.
 The remaining CSS parse blocker is runtime pressure: `parseCssShapeBench css
 500` compiles and then exits `139`. Code shape is still not "done": CSS is
 large enough to justify continued FCS semantic separation, linear CPS, LowIR,
@@ -42,8 +43,10 @@ branch lowering, per-function exception-chain slot pruning, LowIR literal atom
 forwarding, raw private union-tag codegen, direct-call register arguments,
 compact GC stack-map/root-frame metadata materialization, exact call root frames,
 F# aggregate allocation as a non-JS LowIR node, JS Array ABI `len/get/push`
-fast paths, fresh heap-ref `HeapStore` guard elision, a shared allocation GC
-trampoline helper, literal call-value loads that avoid address-slot patches,
+fast paths, FCS `StringBuilder` shape with tagged-char buffer join, unchecked
+private list projections only after source/loop cons proof, fresh heap-ref
+`HeapStore` guard elision, a shared allocation GC trampoline helper,
+literal call-value loads that avoid address-slot patches,
 direct signed-immediate GC root-frame stack stores,
 HighLang/CPS/LowIR truthiness boundary guards,
 direct F# string-literal predicate branches,

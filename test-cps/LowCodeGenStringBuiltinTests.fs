@@ -706,6 +706,42 @@ let private testFSharpScalarToStringAfterGc () =
     requireGc name run
     printfn "  [string-builtin] %-24s ok result=%d gc=%d" name run.Result run.GcDelta
 
+let private testFSharpStringBuilderToStringCases () =
+    let builderExpr =
+        HL.JsNewArray [
+            smi (int64 (int 'a'))
+            strLit "bc"
+            smi (int64 (int 'd')) ]
+    expectStringValue
+        "fsharp-string-builder-mixed"
+        "abcd"
+        (HL.Builtin("fsharp_string_builder_to_string", [builderExpr]))
+    expectStringValue
+        "fsharp-string-builder-empty"
+        ""
+        (HL.Builtin("fsharp_string_builder_to_string", [HL.JsNewArray []]))
+
+let private testFSharpStringBuilderToStringAfterGc () =
+    let name = "fsharp-string-builder-after-gc"
+    let builder = ident "fsharp_string_builder"
+    let result = ident "fsharp_string_builder_result"
+    let expr =
+        HL.Let(
+            [builder],
+            HL.JsNewArray [
+                smi (int64 (int 'a'))
+                strLit "bc"
+                smi (int64 (int 'd')) ],
+            forceNextGc
+                (HL.Let(
+                    [result],
+                    HL.Builtin("fsharp_string_builder_to_string", [HL.Var builder]),
+                    stringValueEq (HL.Var result) (strLit "abcd"))))
+    let run = runHighLangWithGc name expr
+    requireEq name 1L run.Result
+    requireGc name run
+    printfn "  [string-builtin] %-24s ok result=%d gc=%d" name run.Result run.GcDelta
+
 let runAll () =
     printfn ""
     printfn "=========================================="
@@ -735,5 +771,7 @@ let runAll () =
     testStaticStringPairSetPreservesLiveRegs ()
     testFSharpScalarToStringCases ()
     testFSharpScalarToStringAfterGc ()
+    testFSharpStringBuilderToStringCases ()
+    testFSharpStringBuilderToStringAfterGc ()
     printfn "  STRING BUILTINS: ALL TESTS PASSED!"
     0

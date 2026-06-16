@@ -82,6 +82,18 @@ let private requireAllocRootSets name expected expr =
         failwithf "%s: expected alloc roots %A, got %A" name expected actual
     printfn "  [gc-bitmap] %-34s ok roots=%A" name actual
 
+let private requireCallRootSets name expected expr =
+    Js.Program.ensureJitInitialized() |> ignore
+    let actual =
+        Js.IR.LowCodeGen.computeCallSafepointRootsForTesting
+            (Js.Compile.Compile.getBuiltinRegistry())
+            expr
+        |> Array.map Set.ofArray
+        |> Array.toList
+    if actual <> expected then
+        failwithf "%s: expected call roots %A, got %A" name expected actual
+    printfn "  [gc-bitmap] %-34s ok callRoots=%A" name actual
+
 let private runLowProgram name program =
     let jit = Js.Program.ensureJitInitialized()
     Js.IR.LowCodeGen.resetGcStackMapDiagnostics()
@@ -348,8 +360,18 @@ let private testAllocPtrPrimitiveSafepointRoots () =
         LetJsNewArray(0, [Lit (smi 111L)],
             LetPrim(1, LowBuiltin "AllocPtr", [],
                 LetHeapLoad(2, W32, Vreg 0, 8L,
-                    Return(Vreg 2))))
+                        Return(Vreg 2))))
     requireAllocRootSets name [Set.empty; Set.singleton 0] main
+
+let private testInlineBuiltinDoesNotShiftCallSafepointRoots () =
+    let name = "inline-builtin-call-root-order"
+    let main =
+        LetAtom(0, Lit 0L,
+            LetAtom(1, Lit 8L,
+                LetPrim(2, LowBuiltin "arr_len_smi", [Vreg 0],
+                    LetPrim(3, LowBuiltin "runtime_length", [Vreg 1],
+                        Return(Vreg 3)))))
+    requireCallRootSets name [Set.singleton 1] main
 
 let private testAllocPtrPrimitiveUsesBitmapFrame () =
     let name = "alloc-ptr-primitive-bitmap-frame"
@@ -678,6 +700,7 @@ let runAll () =
         testBranchSafepointRootAnalysisOrder ()
         testMultiLabelSafepointRootAnalysisOrder ()
         testAllocPtrPrimitiveSafepointRoots ()
+        testInlineBuiltinDoesNotShiftCallSafepointRoots ()
         testAllocPtrPrimitiveUsesBitmapFrame ()
         testDirectCallRootFrame ()
         testPureDirectCallSkipsRootFrame ()

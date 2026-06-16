@@ -175,6 +175,64 @@ let private testArrayPushFallbackGrowth () =
     requireEq name expected run.Result
     printOk name run
 
+let private testArrayPushOldToYoungAfterGc () =
+    let name = "push-old-young-gc"
+    Js.Program.ensureJitInitialized() |> ignore
+    let left = Js.IR.LowerToLowIR.allocPermanentString "old"
+    let right = Js.IR.LowerToLowIR.allocPermanentString "young"
+    if left = 3L || right = 3L then
+        failwith "permanent string allocator was not initialized"
+    let main =
+        LetJsNewArray(0, [],
+            setAllocEndToCurrent
+                (LetJsNewArray(2, [Lit (smi 7L)],
+                    LetPrim(10, LowBuiltin "str_concat", [Lit left; Lit right],
+                        LetPrim(1, LowBuiltin "method_arr_push", [Vreg 0; Vreg 10],
+                            LetAtom(10, Lit 3L,
+                                setAllocEndToCurrent
+                                    (LetJsNewArray(3, [Lit (smi 8L)],
+                                        LetPrim(4, LowBuiltin "arr_get_index", [Vreg 0; Lit 0L],
+                                            LetPrim(5, LowBuiltin "fsharp_string_length_value", [Vreg 4],
+                                                Return(Vreg 5)))))))))))
+    let run = runLow name main
+    requireEq name 8L run.Result
+    if run.GcDelta < 2L then
+        failwithf "%s: expected at least two minor GCs, delta=%d" name run.GcDelta
+    printOk name run
+
+let private testArrayPushOldGrowthToYoungAfterGc () =
+    let name = "push-old-growth-young-gc"
+    Js.Program.ensureJitInitialized() |> ignore
+    let left = Js.IR.LowerToLowIR.allocPermanentString "old"
+    let right = Js.IR.LowerToLowIR.allocPermanentString "young"
+    if left = 3L || right = 3L then
+        failwith "permanent string allocator was not initialized"
+    let afterSecondGc =
+        LetJsNewArray(7, [Lit (smi 8L)],
+            LetPrim(8, LowBuiltin "arr_get_index", [Vreg 0; Lit 4L],
+                LetPrim(9, LowBuiltin "fsharp_string_length_value", [Vreg 8],
+                    Return(Vreg 9))))
+    let afterGrowthPush =
+        LetAtom(10, Lit 3L,
+            setAllocEndToCurrent afterSecondGc)
+    let afterFirstGc =
+        LetJsNewArray(5, [Lit (smi 7L)],
+            LetPrim(10, LowBuiltin "str_concat", [Lit left; Lit right],
+                LetPrim(6, LowBuiltin "method_arr_push", [Vreg 0; Vreg 10],
+                    afterGrowthPush)))
+    let main =
+        LetJsNewArray(0, [],
+            LetPrim(1, LowBuiltin "method_arr_push", [Vreg 0; Lit (smi 1L)],
+                LetPrim(2, LowBuiltin "method_arr_push", [Vreg 0; Lit (smi 2L)],
+                    LetPrim(3, LowBuiltin "method_arr_push", [Vreg 0; Lit (smi 3L)],
+                        LetPrim(4, LowBuiltin "method_arr_push", [Vreg 0; Lit (smi 4L)],
+                            setAllocEndToCurrent afterFirstGc)))))
+    let run = runLow name main
+    requireEq name 8L run.Result
+    if run.GcDelta < 2L then
+        failwithf "%s: expected at least two minor GCs, delta=%d" name run.GcDelta
+    printOk name run
+
 let runAll () =
     printfn ""
     printfn "=============================================="
@@ -188,6 +246,8 @@ let runAll () =
         testArrayFastPathsAfterGc ()
         testArrayPushFastPathNoGrow ()
         testArrayPushFallbackGrowth ()
+        testArrayPushOldToYoungAfterGc ()
+        testArrayPushOldGrowthToYoungAfterGc ()
         printfn "  ARRAY BUILTIN FAST PATHS: ALL TESTS PASSED!"
         0
     with ex ->

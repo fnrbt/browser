@@ -59,6 +59,7 @@ type ValueShape =
     | ArrayValue of ValueShape
     | JsArrayValue of ValueShape
     | ResizeArrayValue of ValueShape
+    | StringBuilderValue
     | ArrayBackedListValue of ValueShape
     | ListValue
     | MapValue
@@ -848,7 +849,9 @@ let private optionValue value =
 
 let private typeNameOfSynType value =
     let names = collectIdentTexts value
-    if names |> List.exists (fun name -> name = "list") then
+    if caseName value = "Tuple" then
+        "tuple"
+    elif names |> List.exists (fun name -> name = "list") then
         "list"
     elif names |> List.exists (fun name -> name = "option") then
         "option"
@@ -993,31 +996,49 @@ let private collectTypeShapes parseTree =
                 childrenOf value |> List.fold walk types
     walk emptyTypeShapes parseTree
 
+let private sourceIntegerTypes =
+    set [
+        "sbyte"; "byte"; "int16"; "uint16"
+        "int"; "int32"; "uint"; "uint32"
+        "int64"; "uint64"; "nativeint"; "unativeint"
+    ]
+
+let private sourceFloatTypes =
+    set ["float"; "double"; "single"; "float32"]
+
 let private isIntType typeName =
-    typeName = "int64" || typeName = "int" || typeName = "int32"
+    Set.contains typeName sourceIntegerTypes
 
 let private isFloatType typeName =
-    typeName = "float" || typeName = "double" || typeName = "single" || typeName = "float32"
+    Set.contains typeName sourceFloatTypes
+
+let private isBoolType typeName =
+    typeName = "bool"
+
+let private isCharType typeName =
+    typeName = "char"
+
+let private isUnitType typeName =
+    typeName = "unit"
 
 let private isNonRootScalarType typeName =
     isIntType typeName
     || isFloatType typeName
-    || typeName = "bool"
-    || typeName = "Boolean"
-    || typeName = "char"
-    || typeName = "Char"
-    || typeName = "unit"
-    || typeName = "Unit"
+    || isBoolType typeName
+    || isCharType typeName
+    || isUnitType typeName
 
 let private shapeOfType (types: TypeShapes) typeName =
     let rec resolve depth typeName =
         if isIntType typeName then IntValue
         elif isFloatType typeName then FloatValue
-        elif typeName = "char" || typeName = "Char" then CharValue
-        elif typeName = "bool" || typeName = "Boolean" || typeName = "unit" || typeName = "Unit" then IntValue
+        elif isCharType typeName then CharValue
+        elif isBoolType typeName || isUnitType typeName then IntValue
         elif typeName = "string" then StringValue
+        elif typeName = "tuple" then TupleValue []
         elif typeName = "array" then ArrayValue UnknownValue
-        elif typeName = "ResizeArray" || typeName = "StringBuilder" then ResizeArrayValue UnknownValue
+        elif typeName = "ResizeArray" then ResizeArrayValue UnknownValue
+        elif typeName = "StringBuilder" then StringBuilderValue
         elif typeName = "list" then ListValue
         elif typeName = "Map" then MapValue
         elif Map.containsKey typeName types.Records then RecordValue typeName
@@ -1043,6 +1064,7 @@ let private shapeIsGcRoot =
     | ArrayValue _
     | JsArrayValue _
     | ResizeArrayValue _
+    | StringBuilderValue
     | ArrayBackedListValue _
     | ListValue
     | MapValue -> true
@@ -1056,7 +1078,8 @@ let private isFSharpArrayShape =
 let private isJsArrayShape =
     function
     | JsArrayValue _
-    | ResizeArrayValue _ -> true
+    | ResizeArrayValue _
+    | StringBuilderValue -> true
     | _ -> false
 
 let private isArrayLikeShape shape =
@@ -1068,6 +1091,7 @@ let private arrayElementShape =
     | JsArrayValue shape
     | ResizeArrayValue shape
     | ArrayBackedListValue shape -> shape
+    | StringBuilderValue -> StringValue
     | _ -> UnknownValue
 
 let private typeNameIsGcRoot (types: TypeShapes) typeName =
@@ -1228,6 +1252,8 @@ let rec private mergeValueShape left right =
         JsArrayValue(mergeValueShape leftElem rightElem)
     | ResizeArrayValue leftElem, ResizeArrayValue rightElem ->
         ResizeArrayValue(mergeValueShape leftElem rightElem)
+    | StringBuilderValue, StringBuilderValue ->
+        StringBuilderValue
     | ArrayBackedListValue leftElem, ArrayBackedListValue rightElem ->
         ArrayBackedListValue(mergeValueShape leftElem rightElem)
     | _ when left = right -> left
@@ -3282,6 +3308,12 @@ and private listTailRaw listValue =
     else
         arrayGetRaw listValue (intLit 1L)
 
+and private listHeadUnchecked listValue =
+    fsharpPackedFieldGet listValue 0L
+
+and private listTailUnchecked listValue =
+    fsharpPackedFieldGet listValue 1L
+
 and private lowerListItemValue listValue indexValue =
     let sourceId = freshIdent "list_item_source"
     let curId = freshIdent "list_item_cur"
@@ -3341,7 +3373,7 @@ and private lowerListLengthValue listValue =
                         (listIsConsRaw cur)
                         (HL.Seq(
                             HL.Set(lenId, HL.Op(IAdd W64, [HL.Var lenId; intLit 1L])),
-                            HL.Set(curId, listTailRaw cur))),
+                            HL.Set(curId, listTailUnchecked cur))),
                     HL.Var lenId))))
 
 and private lowerListToArrayValue elemShape listValue =
@@ -3371,9 +3403,9 @@ and private lowerListToArrayValue elemShape listValue =
                                 (listIsConsRaw cur)
                                 (HL.Seq(
                                     emitIgnored
-                                        (fsharpArraySetRaw (HL.Var resultId) (HL.Var iId) (listHeadRaw cur))
+                                        (fsharpArraySetRaw (HL.Var resultId) (HL.Var iId) (listHeadUnchecked cur))
                                         (HL.Set(iId, HL.Op(IAdd W64, [HL.Var iId; intLit 1L]))),
-                                    HL.Set(curId, listTailRaw cur))),
+                                    HL.Set(curId, listTailUnchecked cur))),
                             HL.Var resultId))))))
 
 and private lowerArrayCopyValue (arrayValue: LoweredExpr) =
@@ -3521,8 +3553,8 @@ and private lowerListRevValue listValue =
                     HL.whileLoop
                         (listIsConsRaw cur)
                         (HL.Seq(
-                            HL.Set(resultId, listConsRaw (listHeadRaw cur) (HL.Var resultId)),
-                            HL.Set(curId, listTailRaw cur))),
+                            HL.Set(resultId, listConsRaw (listHeadUnchecked cur) (HL.Var resultId)),
+                            HL.Set(curId, listTailUnchecked cur))),
                     HL.Var resultId))))
 
 and private lowerOptionGetValue optionValue =
@@ -3716,13 +3748,13 @@ and private lowerListMapValue env fnExpr source =
                                 (listIsConsRaw cur)
                                 (HL.Let(
                                     [itemId],
-                                    listHeadRaw cur,
+                                    listHeadUnchecked cur,
                                     HL.Let(
                                         [mappedId],
                                         mapped.Expr,
                                         HL.Seq(
                                             HL.Set(resultId, listConsRaw (HL.Var mappedId) (HL.Var resultId)),
-                                            HL.Set(curId, listTailRaw cur))))),
+                                            HL.Set(curId, listTailUnchecked cur))))),
                             lowerListRevValue (HL.Var resultId)))))
         Shape = ListValue
     }
@@ -3744,7 +3776,7 @@ and private lowerListMapiValue env fnExpr source =
     let loopBody =
         HL.Let(
             [itemId],
-            listHeadRaw cur,
+            listHeadUnchecked cur,
             HL.Let(
                 [mappedId],
                 mapped.Expr,
@@ -3752,7 +3784,7 @@ and private lowerListMapiValue env fnExpr source =
                     HL.Set(resultId, listConsRaw (HL.Var mappedId) (HL.Var resultId)),
                     HL.Seq(
                         HL.Set(indexId, HL.Op(IAdd W64, [HL.Var indexId; intLit 1L])),
-                        HL.Set(curId, listTailRaw cur)))))
+                        HL.Set(curId, listTailUnchecked cur)))))
     {
         Expr =
             HL.Let(
@@ -3791,12 +3823,12 @@ and private lowerListCollectValue env fnExpr source =
         HL.whileLoop
             (listIsConsRaw innerCur)
             (HL.Seq(
-                HL.Set(resultId, listConsRaw (listHeadRaw innerCur) (HL.Var resultId)),
-                HL.Set(innerCurId, listTailRaw innerCur)))
+                HL.Set(resultId, listConsRaw (listHeadUnchecked innerCur) (HL.Var resultId)),
+                HL.Set(innerCurId, listTailUnchecked innerCur)))
     let loopBody =
         HL.Let(
             [itemId],
-            listHeadRaw outerCur,
+            listHeadUnchecked outerCur,
             HL.Let(
                 [mappedId],
                 mapped.Expr,
@@ -3805,7 +3837,7 @@ and private lowerListCollectValue env fnExpr source =
                     HL.Var mappedId,
                     HL.Seq(
                         innerLoop,
-                        HL.Set(outerCurId, listTailRaw outerCur)))))
+                        HL.Set(outerCurId, listTailUnchecked outerCur)))))
     {
         Expr =
             HL.Let(
@@ -4067,10 +4099,10 @@ and private lowerListFilterValue env fnExpr source chooseMode =
                                 (listIsConsRaw cur)
                                 (HL.Let(
                                     [itemId],
-                                    listHeadRaw cur,
+                                    listHeadUnchecked cur,
                                     HL.Seq(
                                         keepExpr,
-                                        HL.Set(curId, listTailRaw cur)))),
+                                        HL.Set(curId, listTailUnchecked cur)))),
                             lowerListRevValue (HL.Var resultId)))))
         Shape = ListValue
     }
@@ -4115,10 +4147,10 @@ and private lowerListPredicateFoldValue env fnExpr source wantExists =
                                 HL.whileLoop
                                     loopCond
                                     (HL.Seq(
-                                        HL.Set(itemId, listHeadRaw cur),
+                                        HL.Set(itemId, listHeadUnchecked cur),
                                         HL.Seq(
                                             updateResult,
-                                            HL.Set(curId, listTailRaw cur)))),
+                                            HL.Set(curId, listTailUnchecked cur)))),
                                 HL.Var resultId)))))
         Shape = IntValue
     }
@@ -4160,13 +4192,13 @@ and private lowerListFindValue env fnExpr source tryFind =
                                     HL.whileLoop
                                         (HL.Op(IAnd W64, [listIsConsRaw cur; HL.Op(ICmp(W64, Eq), [HL.Var foundId; intLit 0L])]))
                                         (HL.Seq(
-                                            HL.Set(itemId, listHeadRaw cur),
+                                            HL.Set(itemId, listHeadUnchecked cur),
                                             HL.Seq(
                                                 HL.IfRawBool(
                                                     applied.Expr,
                                                     HL.Seq(HL.Set(foundId, intLit 1L), HL.Set(resultId, resultValue)),
                                                     intLit 0L),
-                                                HL.Set(curId, listTailRaw cur)))),
+                                                HL.Set(curId, listTailUnchecked cur)))),
                                     HL.Var resultId))))))
         Shape = if tryFind then UnionValue fsharpOptionUnionName else UnknownValue
     }
@@ -4426,13 +4458,13 @@ and private lowerMapTryFindListValue (key: LoweredExpr) sourceExpr =
                     (HL.Op(IAnd W64, [listIsConsRaw cur; HL.Op(ICmp(W64, Eq), [HL.Var foundId; intLit 0L])]))
                     (HL.Let(
                         [itemId],
-                        listHeadRaw cur,
+                        listHeadUnchecked cur,
                         HL.Seq(
                             HL.IfRawBool(
                                 eqExpr itemKey key,
                                 HL.Seq(HL.Set(foundId, intLit 1L), HL.Set(resultId, lowerOptionSome itemValue)),
                                 intLit 0L),
-                            HL.Set(curId, listTailRaw cur))))
+                            HL.Set(curId, listTailUnchecked cur))))
             HL.Let(
                 [sourceId], sourceExpr,
                 HL.Let(
@@ -4474,10 +4506,10 @@ and private lowerListSkipWhileValue env fnExpr source =
                                 HL.whileLoop
                                     (HL.Op(IAnd W64, [listIsConsRaw cur; HL.Var skippingId]))
                                     (HL.Seq(
-                                        HL.Set(itemId, listHeadRaw cur),
+                                        HL.Set(itemId, listHeadUnchecked cur),
                                         HL.IfRawBool(
                                             applied.Expr,
-                                            HL.Set(curId, listTailRaw cur),
+                                            HL.Set(curId, listTailUnchecked cur),
                                             HL.Set(skippingId, intLit 0L)))),
                                 HL.Var curId)))))
         Shape = ListValue
@@ -4517,10 +4549,10 @@ and private lowerListContains env itemExpr listExpr =
                                     HL.whileLoop
                                         (HL.Op(IAnd W64, [listIsConsRaw cur; HL.Op(ICmp(W64, Eq), [HL.Var resultId; intLit 0L])]))
                                         (HL.Seq(
-                                            HL.Set(valueId, listHeadRaw cur),
+                                            HL.Set(valueId, listHeadUnchecked cur),
                                             HL.Seq(
                                                 HL.IfRawBool(eqExpr { Expr = HL.Var valueId; Shape = item.Shape } itemValue, HL.Set(resultId, intLit 1L), intLit 0L),
-                                                HL.Set(curId, listTailRaw cur)))),
+                                                HL.Set(curId, listTailUnchecked cur)))),
                                     HL.Var resultId))))))
         Shape = IntValue
     }
@@ -5065,10 +5097,23 @@ and private tryLowerInstanceMethod env funcExpr methodName argExprs =
             let isOrdinalIgnoreCaseArg expr =
                 let names = collectIdentTexts expr
                 names |> List.rev |> List.truncate 2 = ["OrdinalIgnoreCase"; "StringComparison"]
+            let charLiteralString expr =
+                match expr with
+                | HL.Lit(HL.LInt code) when code >= 0L && code <= 0xFFFFL ->
+                    Some(HL.Lit(HL.LString(string (char (int code)))))
+                | _ ->
+                    None
             let charOrString (value: LoweredExpr) =
                 match value.Shape with
-                | CharValue -> call "str_fromCharCode" [dwTaggedInt value.Expr]
+                | CharValue ->
+                    charLiteralString value.Expr
+                    |> Option.defaultWith (fun () -> call "str_fromCharCode" [dwTaggedInt value.Expr])
                 | _ -> value.Expr
+            let stringBuilderAppendPart (value: LoweredExpr) =
+                match value.Shape with
+                | CharValue -> dwTaggedInt value.Expr
+                | StringValue -> value.Expr
+                | _ -> fsharpStringOfValue value
             let separatorString (value: LoweredExpr) =
                 match value.Expr with
                 | HL.JsNewArray(first :: _)
@@ -5090,10 +5135,16 @@ and private tryLowerInstanceMethod env funcExpr methodName argExprs =
                     Shape = IntValue
                 }
             | "Append", [value] ->
-                Some { Expr = emitIgnored (arrayPush receiver.Expr (charOrString value)) receiver.Expr; Shape = receiver.Shape }
+                let part =
+                    match receiver.Shape with
+                    | StringBuilderValue -> stringBuilderAppendPart value
+                    | _ -> charOrString value
+                Some { Expr = emitIgnored (arrayPush receiver.Expr part) receiver.Expr; Shape = receiver.Shape }
             | "ToString", [] ->
                 match receiver.Shape with
                 | StringValue -> Some receiver
+                | StringBuilderValue ->
+                    Some { Expr = call "fsharp_string_builder_to_string" [receiver.Expr]; Shape = StringValue }
                 | ArrayValue _
                 | JsArrayValue _
                 | ResizeArrayValue _
@@ -5527,7 +5578,8 @@ and private lowerApplication env expr =
             | _ -> failwithf "check expected two arguments, got %d" argExprs.Length
         | _, "op_ColonColon" ->
             lowerListCons env argExprs
-        | _, "StringBuilder"
+        | _, "StringBuilder" ->
+            { Expr = fsharpResizeArrayNew (); Shape = StringBuilderValue }
         | _, "ResizeArray" ->
             { Expr = fsharpResizeArrayNew (); Shape = ResizeArrayValue UnknownValue }
         | _, typeName when args.Length = 0 && Map.containsKey typeName env.Types.Unions ->
@@ -6502,9 +6554,9 @@ and private lowerListPatternAgainst env source pat =
         }
     | PatListCons(headPat, tailPat) ->
         let head =
-            lowerPatternAgainst env (listHeadRaw source) UnknownValue headPat
+            lowerPatternAgainst env (listHeadUnchecked source) UnknownValue headPat
         let tail =
-            lowerListPatternAgainst env (listTailRaw source) tailPat
+            lowerListPatternAgainst env (listTailUnchecked source) tailPat
         {
             Tests = listIsConsRaw source :: head.Tests @ tail.Tests
             Bindings = head.Bindings @ tail.Bindings

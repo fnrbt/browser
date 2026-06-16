@@ -696,8 +696,8 @@ let private testLiteralAtomForwardingOptOut () =
 let private aggregateFieldBody rest =
     LetFSharpPackedAggregate(
         0,
-        "fsharp_tuple_new",
-        [Lit 11L; Vreg 20],
+        "fsharp_tuple_new:gc=0",
+        [Lit 11L; Lit 20L],
         rest)
 
 let private testFSharpAggregateFieldForwarding () =
@@ -715,6 +715,24 @@ let private testFSharpAggregateFieldForwarding () =
          && stats.DeadFSharpAggregatesRemoved = 1L
          && countPrim fieldGet optimized = 0
          && countFSharpPackedAggregates optimized = 0)
+
+let private testRootBearingDeadFSharpAggregateIsKept () =
+    let fieldGet = LowBuiltin "fsharp_private_immutable_field_get_unchecked"
+    let body =
+        LetFSharpPackedAggregate(
+            0,
+            "fsharp_union_new:__FSharpOption:Some:gc=2",
+            [Lit 9L; Vreg 20],
+            LetPrim(1, fieldGet, [Vreg 0; Lit 1L],
+                Return(Vreg 1)))
+
+    let optimized, stats = optimize body
+    expect
+        "LowIR keeps dead root-bearing F# aggregate allocations as GC lifetime boundaries"
+        (stats.FSharpAggregateFieldsForwarded = 1L
+         && stats.DeadFSharpAggregatesRemoved = 0L
+         && countPrim fieldGet optimized = 0
+         && countFSharpPackedAggregates optimized = 1)
 
 let private testFSharpAggregateFieldForwardingClearsAcrossCall () =
     let fieldGet = LowBuiltin "fsharp_private_immutable_field_get_unchecked"
@@ -1181,6 +1199,7 @@ let runAll () =
       testLiteralAtomForwardingFoldsRawBoolBranchOnlyForCanonicalLiterals
       testLiteralAtomForwardingOptOut
       testFSharpAggregateFieldForwarding
+      testRootBearingDeadFSharpAggregateIsKept
       testFSharpAggregateFieldForwardingClearsAcrossCall
       testFSharpAggregateFieldForwardingOptOut
       testSmiFieldUpdateFold
