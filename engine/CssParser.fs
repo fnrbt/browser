@@ -2910,6 +2910,32 @@ let parseFirstItemBenchmarkShape (css: string) =
     | Some _ -> 1
     | None -> 0
 
+let firstAtKeywordPayloadLengthBenchmarkShape (css: string) =
+    let state = createTokenState css
+    skipWS state
+    match ParserCombinators.peek state with
+    | Some (TAtKeyword name) -> name.Length
+    | Some _ -> -1
+    | None -> -2
+
+let firstAtKeywordEqualsMediaBenchmarkShape (css: string) =
+    let state = createTokenState css
+    skipWS state
+    match ParserCombinators.peek state with
+    | Some (TAtKeyword name) ->
+        if name = "media" then 1 else 0
+    | Some _ -> -1
+    | None -> -2
+
+let firstAtKeywordMediaPatternBenchmarkShape (css: string) =
+    let state = createTokenState css
+    skipWS state
+    match ParserCombinators.peek state with
+    | Some (TAtKeyword "media") -> 1
+    | Some (TAtKeyword _) -> 2
+    | Some _ -> 3
+    | None -> 4
+
 let peekFirstTokenBenchmarkShape (css: string) =
     let state = createTokenState css
     skipWS state

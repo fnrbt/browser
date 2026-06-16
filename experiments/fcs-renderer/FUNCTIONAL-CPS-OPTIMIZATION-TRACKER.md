@@ -1,6 +1,6 @@
 # Functional CPS Optimization Tracker
 
-Date: 2026-06-15
+Date: 2026-06-16
 
 This tracker is for continuation/functional optimizations and representation
 questions. It is separate from the general code-shape tracker so we do not lose
@@ -42,9 +42,15 @@ parser traces show zero effect: current FCS local functions have already been
 extracted/lambda-lifted or CFG-lowered before this CPS pass can see them.
 
 Generated-code inspection continues to matter. The current corrected parser
-rows all clear the 70% .NET yardstick with stable checksums: CSS `312,226`
-bytes / `1,954` labels / `370.51/s`, HTML parse `52,478` bytes / `332` labels /
-`1,110.09/s`, and HTML tokenize `29,623` bytes / `197` labels / `2,102.21/s`.
+rows show the FCS semantic split is still the main live issue. CSS parse now
+has the right checksum at 1/20/100 iterations (`1,868` per parse; `100.13/s`
+on the 100-iteration sample), after a typed lexer-char lowering fix stopped
+`@media` from becoming `"medi"`. The 500-iteration CSS parse row currently
+exits `139` after compilation, so treat that as heap/GC pressure to investigate,
+not as a parser semantic failure. CSS tokenize is `42,758` bytes / `236` labels /
+`150.62/s`, HTML parse is `54,039` bytes / `343` labels / `535.06/s`, and HTML
+tokenize is `31,366` bytes / `208` labels / `881.93/s`, all with stable
+checksums on the 500-iteration rows that complete.
 The important recent lesson is not a functional-CPS rewrite; it is that
 generated-code inspection and checksum diagnostics caught a backend
 fixed-register primitive bug. Inline `MemCopy` clobbered `RDI`/`RSI` operands
@@ -75,6 +81,18 @@ introduced `CharValue` and radix lowering, shrinking CSS while keeping checksums
 stable. HTML parse/tokenize also kept stable checksums but sampled slower, so
 the current stop point is a correctness/code-shape checkpoint, not a claimed
 functional-CPS throughput win.
+
+The latest FCS cleanup moved more parser semantics out of JS-shaped
+conveniences: typed scalar string conversion now uses F# int/char string
+builtins, lexer helpers preserve `CharValue` for local `peek`/`advance`
+patterns, F# record update copies known record fields instead of guessing JS
+objects, FCS local functions lower through named closure values instead of raw
+`HL.Lambda`, and targeted library coverage now includes `Option.defaultValue`,
+`Array.tryHead`, `List.mapi`, `List.collect`, `ResizeArray.Clear`, and ordinal
+ignore-case `IndexOf`. These are source semantic fixes that feed the existing
+CPS/LowIR path; they do not change the recommendation to keep serious local
+optimization in linear CPS/LowIR/codegen until private data and pinned
+boundaries are explicit.
 
 A follow-up semantics cleanup split condition forms explicitly: legacy
 bool-value branches, raw F#/helper scalar-bool branches, and JS truthiness
@@ -113,7 +131,8 @@ expensive.
 | Continuation references are discovered by broad tree scans. | `continuationRefs` has to know about `LAppCont`, `LLetFuncAddr`, direct calls, closure calls, await, and catch handler encodings. It already missed address-taken continuations once. | A second-class join point should have only control-flow references; a lifted/escaping continuation should be explicitly converted to a value. | Split join references from value references and make address-taking a distinct conversion. |
 | CPS contification had a stale alpha-renamer. | `Contification.renameBody` renamed nested binders without scoped environments and did not rename `CpsAppFun`, `CpsLetFuncAddr`, or `CpsLetMakeClosure` labels. | Moving functions into continuation scope requires capture-avoiding renaming of both value binders and function/continuation labels. | Fixed with a scoped immutable-map renamer and regression tests before adding the opt-in gate. |
 | Local-function lowering bypasses CPS contification. | `CoreToCFG` currently forces capturable inline functions into lambda lifting (`capturableInline = []`), with comments citing inline-dispatch renaming bugs. | This means local F# helper functions become calls before the functional CPS optimizer can turn them into second-class joins. | Revisit Core/CFG local-function representation; do not expect a late `CpsLetRec` pass to affect parser hot code. |
-| Typed F# lowering sometimes routes through JS helper shapes. | FCS number-to-string lowering uses `HL.JsNewArray [value]` plus `method_arr_join`. Before the `CharValue` fix, `string hex.[i]` also routed typed chars through that numeric/JS-array path. | This is not the F# array/list bug, but it is still a typed F# operation expressed with JS array semantics. It can confuse representation audits and optimizer legality, and it previously hid an incomplete `Convert.ToByte(str, radix)` lowering. | Keep `CharValue` distinct from `IntValue`, expand known tupled .NET method arguments before conversion lowering, and add typed conversion/string helpers instead of using JS array wrappers for F# lowering conveniences. |
+| Typed F# lowering sometimes routes through JS helper shapes. | Fixed cases include F# scalar string conversion, `string hex.[i]`, tupled `Convert.ToByte(str, radix)`, lexer `peek`/`advance` char preservation, and known F# record updates. The old number-to-string lowering used `HL.JsNewArray [value]` plus `method_arr_join`, and that same fallback made `StringBuilder.Append(char)` append the wrong string for CSS `@media`. | This is not the F# array/list bug, but it is still a typed F# operation expressed with JS array/stringification semantics. It confuses representation audits and optimizer legality, and it hid parser checksum bugs. | Keep `CharValue` distinct from `IntValue`, expand known tupled .NET method arguments before conversion lowering, keep scalar string conversion on F# helpers, and add typed source-pattern lowering rather than JS helper conveniences. |
+| CSS full parse now stresses heap/GC at 500 iterations. | `parseCssShapeBench css 1/20/100` produces the correct `1,868` per-parse checksum; `css 500` compiles and then exits `139`. Tokenize and HTML 500 rows complete. | The semantic bug was fixed, but the larger object graph now exposes runtime pressure that the older checksum-0 parser path avoided. This is a runtime/lifetime/GC investigation, not evidence for another source parser shortcut. | Reproduce with allocation/GC tracing, then decide whether the fix belongs in runtime heap pressure, private aggregate lifetime, or benchmark harness iteration strategy. |
 | LowIR `LetJsNewArray` was overloaded. | Fixed for fixed F# arrays, tuples, cons cells, records, and unions: `LowerToLowIR` emits `LetFSharpPackedAggregate`, and LowCodeGen's defensive fallback maps hand-written `LetPrim fsharp_*_new` to the same node. `ResizeArray` is separate remaining debt and currently uses a private JS-array-backed vector path. | One node formerly meant both "JS array object" and "packed F# aggregate allocation", hiding representation intent and making array/list/record audits fragile. `ResizeArray` must not be used as evidence that fixed F# arrays/lists are JS arrays. | Keep the semantic split. Add a dedicated physical layout for `ResizeArray`/dynamic vectors behind F#-named operations. |
 | Large JS array initializer offset was wrong in CPS codegen. | The non-inlined `LetJsNewArray` path called `arr_alloc`, then wrote initialized elements at `+8` unconditionally. Large arrays have map ref before `LargeArrayData`, so `+8` is capacity and `+12` is map ref. | This was a concrete representation bug: generated CPS code could corrupt large-array headers when initialization used the fallback path. | Fixed by using shared `TypedPtr.Offsets.ArrayData` / `LargeArrayData`; test coverage now exercises large `arr_get_index` layout. |
 | Scalar builtin results default to roots unless classified. | `classifyPrimResult` defaults unknown builtins to "maybe root"; array scalar builtins such as `arr_len_smi`, `arr_len`, `arr_shape`, and `arr_has_index` needed explicit scalar classification. | This is safe for unknown JS values but wrong-shaped for backend scalar facts; raw ints that look like heap offsets can poison precise root maps. | Keep root result classification explicit for every new raw/Smi/tag/length builtin. |

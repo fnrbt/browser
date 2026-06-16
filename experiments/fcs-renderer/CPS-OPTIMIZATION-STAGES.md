@@ -1,6 +1,6 @@
 # CPS Optimization Stages
 
-Date: 2026-06-15
+Date: 2026-06-16
 
 This is the stage and representation reference. It should record current rules, not completed experiment history.
 Functional CPS and join-point research details live in `FUNCTIONAL-CPS-OPTIMIZATION-TRACKER.md`.
@@ -27,6 +27,16 @@ Functional CPS and join-point research details live in `FUNCTIONAL-CPS-OPTIMIZAT
   `LetFSharpPackedAggregate`, not `LetJsNewArray`. The current backend may still
   share a compact physical allocation path internally, but the IR semantics are
   F# aggregate semantics.
+- F# record update is a record copy/update over typed record fields. It is not
+  hidden-slot mutation and not JS object spread.
+- F# scalar string conversion is typed F# conversion. `string x` and
+  `.ToString()` for known strings, chars, and ints must lower through F# string
+  helpers or typed char conversion, not through JS array join or generic JS
+  stringification.
+- FCS-local closures must reach HighLang as named closure values, currently
+  through `HL.LetRec` plus closure creation. Do not emit raw `HL.Lambda` from
+  FCS lowering unless the downstream HighLang/CFG path has an explicit lambda
+  contract for it.
 - Current remaining debt: a dedicated `ResizeArray` physical layout. Its private
   builder path currently maps through JS array ABI helpers such as
   `arr_alloc_empty_capacity`, `method_arr_push`, length, and indexed get. Do not
@@ -85,6 +95,18 @@ The compiler-side carrier is `Js.IR.Types.ProgramOptimizationContract`. The defa
   yields a typed char; only typed chars may use `str_fromCharCode` for
   char-to-string conversion. Do not treat arbitrary ints, Smis, or JS values as
   chars.
+- Preserve typed lexer helper shapes when lowering F# parser code. Helpers such
+  as `atEnd`, `peek`, and `advance` over `{ Input: string; Pos: int }` records
+  must keep string length and indexed-char results typed; otherwise local chars
+  fall back to raw ints and `StringBuilder.Append(char)` silently becomes
+  non-F# stringification.
+- Keep F# scalar string conversion out of JS array helper conveniences. A
+  one-element `JsNewArray` plus `method_arr_join` may produce a string-looking
+  result, but it encodes JS array semantics and loses the F# scalar conversion
+  contract needed by parser/color code.
+- Lower F# record updates through source-proven record-field copies and updates.
+  If the record type or field set is not known, leave the case unsupported
+  rather than guessing a JS object shape.
 - Tupled arguments for known .NET methods such as `Convert.ToByte(value, radix)`
   must be expanded before method-specific lowering. This is a typed FCS method
   rule, not a generic tuple rewrite or JS coercion rule.

@@ -1,6 +1,6 @@
 # CPS Optimization Tracker
 
-Date: 2026-06-15
+Date: 2026-06-16
 
 This is the live optimization dashboard. Landed, default-on passes with tests are
 baseline; keep their details in code, tests, and git history. Stage placement,
@@ -10,27 +10,31 @@ representation findings live in `FUNCTIONAL-CPS-OPTIMIZATION-TRACKER.md`.
 
 ## Current Yardstick
 
-Parser rows use 500 sequential iterations, real parser entries, stable checksums,
-and default optimizer gates. Target: CPS at least 70% of .NET throughput.
+Parser rows use real parser entries, stable checksums, and default optimizer
+gates. Rows use 500 sequential iterations when stable; the CSS parse row is
+currently the latest stable 100-iteration CPS sample because the 500-iteration
+CPS run exits `139` after compilation. Target: CPS at least 70% of .NET
+throughput.
 
 | Entry | CPS code | labels | CPS speed | .NET speed | CPS/.NET | 70% target | checksum |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| CSS `parseCssShapeBench` | 312,226 | 1,954 | 370.51/s | 203.59/s | 182.0% | 142.51/s | 934,000 |
-| HTML `parseHtmlShapeBench` | 52,478 | 332 | 1,110.09/s | 1,295.16/s | 85.7% | 906.61/s | 5,209,500 |
-| HTML `tokenizeHtmlBench` | 29,623 | 197 | 2,102.21/s | 2,931.62/s | 71.7% | 2,052.13/s | 1,806,000 |
+| CSS `parseCssShapeBench` | 436,410 | 2,693 | 100.13/s | 86.20/s | 116.2% | 60.34/s | 186,800 (100x) |
+| CSS `tokenizeCssBench` | 42,758 | 236 | 150.62/s | 180.52/s | 83.4% | 126.36/s | 11,352,500 |
+| HTML `parseHtmlShapeBench` | 54,039 | 343 | 535.06/s | 611.15/s | 87.6% | 427.81/s | 5,209,500 |
+| HTML `tokenizeHtmlBench` | 31,366 | 208 | 881.93/s | 1,139.29/s | 77.4% | 797.50/s | 1,806,000 |
 
-Status: all current parser rows clear the 70% .NET yardstick with stable
-checksums. The recent HTML/script regression was a backend fixed-register
-primitive bug, not a parser optimization issue: inline `MemCopy` clobbered
-allocatable `RDI`/`RSI` before all operands were staged, so dynamic
-`"</" + "script"` could become `"</"` after codegen. After staging `MemCopy`
-operands through non-allocatable scratches, default local RA register reuse is
-on again and full parser checksums hold. Focused diagnostics now read:
-`htmlScriptCloseIndexBench=30278`, `htmlStructuralCloseShapeBench html 2000=222000`,
-and `tokenizeHtmlBench html 2000=7224000`. Code shape is still not "done": CSS
-is still large enough to justify continued linear CPS, LowIR, label, stack-map,
-and disassembly inspection before chasing small runtime deltas. The latest
-default row includes
+Status: the current completed parser rows clear the 70% .NET yardstick with
+stable checksums, and CSS parse is semantically correct on the completed
+1/20/100 iteration probes (`1,868` per parse). The older CSS parse checksum-0
+row was invalid: typed F# lexer chars were lost, so `StringBuilder.Append(char)`
+fell through the wrong stringification path and `@media` tokenized as `"medi"`.
+That is fixed by preserving lexer helper char shapes and lowering scalar
+`string`/`.ToString()` through F# string builtins instead of JS array join.
+The remaining CSS parse blocker is runtime pressure: `parseCssShapeBench css
+500` compiles and then exits `139`. Code shape is still not "done": CSS is
+large enough to justify continued FCS semantic separation, linear CPS, LowIR,
+label, stack-map, and disassembly inspection before chasing small runtime
+deltas. The latest default row includes
 conservative direct-call return-root inference, live caller-save pruning,
 literal-shift and literal-ALU immediate instruction selection, LowIR private SMI
 field-update folding, LowIR compare-result branch substitution, scalar raw-bool
@@ -51,9 +55,12 @@ allocation slow-path live caller-save pruning, shared GC helper RBX
 preservation, and local RA stack-slot/register reuse. The tested linear
 loop-invariant string-length hoist stays opt-in because parser A/B did not show
 code-size or throughput value. The latest checkpoint also includes typed FCS
-`CharValue` lowering and tupled `Convert.ToByte(string, radix)` method-argument
-expansion; that is correctness/coverage for F# char and conversion semantics,
-not permission to treat arbitrary ints or JS values as chars or booleans.
+`CharValue` lowering, tupled `Convert.ToByte(string, radix)` method-argument
+expansion, F# scalar string builtins, lexer `peek`/`advance` char preservation,
+F# record update lowering, named-closure lowering instead of raw `HL.Lambda`,
+and targeted `Option`/`Array`/`List`/`ResizeArray`/ordinal `IndexOf` coverage.
+That is correctness/coverage for F# source semantics, not permission to treat
+arbitrary ints or JS values as chars, booleans, arrays, or strings.
 
 ## Non-Negotiables
 
@@ -81,6 +88,7 @@ not permission to treat arbitrary ints or JS values as chars or booleans.
 | Private F# aggregate/state scalar replacement | Linear CPS | Parser/layout records and DUs lose redundant alloc/store/load traffic with ownership/effect proof. |
 | Private collection producer/consumer fusion | Linear CPS, runtime helpers | Short-lived builders, `ResizeArray`, `Seq.toArray`, and arrays lose unobserved copies without changing F# semantics. |
 | Collection element shapes | FCS lowering | `ArrayValue`/`ListValue` carry element shape so indexed access no longer has to pretend every non-string element is an int. |
+| CSS parse heap/GC pressure | Runtime, Linear CPS, LowIR | `parseCssShapeBench css 500` completes compilation instead of semantic failure, then exits `139`; 1/20/100 checksums are correct. |
 | Exact GC root publication | LowIR, codegen | May-GC paths use compact stack maps and publish only live GC values. |
 | FCS coverage blockers | FCS lowering | Parser/layout source compiles without benchmark-specific rewrites. |
 
@@ -1144,7 +1152,8 @@ dotnet run --no-build --project experiments/fcs-renderer/FcsLayoutCompiler/FcsLa
 ```
 
 Refresh parser rows by running `--benchmark-fcs-parser-entry-many` for
-`parseCssShapeBench css 500` over `engine/ParserCombinators.fs`,
+`parseCssShapeBench css 100` while the CSS 500 crash is still open,
+`tokenizeCssBench css 500` over `engine/ParserCombinators.fs`,
 `engine/CssParser.fs`, and `experiments/fcs-renderer/src/FcsCssRealParserBench.fs`;
 `parseHtmlShapeBench html 500` and `tokenizeHtmlBench html 500` over
 `engine/Dom.fs`, `engine/ParserCombinators.fs`, `engine/HtmlParser.fs`, and

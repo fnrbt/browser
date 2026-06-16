@@ -408,6 +408,30 @@ let parseCssFirstItemBench (input: string) (_inputLength: int) (iterations: int)
         i <- i + 1
     checksum
 
+let firstAtKeywordPayloadLengthBench (input: string) (_inputLength: int) (iterations: int) =
+    let mutable checksum = 0
+    let mutable i = 0
+    while i < iterations do
+        checksum <- checksum + firstAtKeywordPayloadLengthBenchmarkShape input
+        i <- i + 1
+    checksum
+
+let firstAtKeywordEqualsMediaBench (input: string) (_inputLength: int) (iterations: int) =
+    let mutable checksum = 0
+    let mutable i = 0
+    while i < iterations do
+        checksum <- checksum + firstAtKeywordEqualsMediaBenchmarkShape input
+        i <- i + 1
+    checksum
+
+let firstAtKeywordMediaPatternBench (input: string) (_inputLength: int) (iterations: int) =
+    let mutable checksum = 0
+    let mutable i = 0
+    while i < iterations do
+        checksum <- checksum + firstAtKeywordMediaPatternBenchmarkShape input
+        i <- i + 1
+    checksum
+
 let parseCssCallOnlyBench (input: string) (_inputLength: int) (iterations: int) =
     let mutable checksum = 0
     let mutable i = 0

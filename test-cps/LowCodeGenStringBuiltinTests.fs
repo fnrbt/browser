@@ -682,6 +682,30 @@ let private testStaticStringPairSetPreservesLiveRegs () =
     requireEq "static-pair-preserve-regs" expected (runHighLang "static-pair-preserve-regs" expr)
     printfn "  [string-builtin] %-24s ok result=%d" "static-pair-preserve-regs" expected
 
+let private expectStringValue name expected expr =
+    requireEq name 1L (runHighLang name (stringValueEq expr (strLit expected)))
+    printfn "  [string-builtin] %-24s ok value=%s" name expected
+
+let private testFSharpScalarToStringCases () =
+    expectStringValue "fsharp-int-string-zero" "0" (HL.Builtin("fsharp_int64_to_string", [intLit 0L]))
+    expectStringValue "fsharp-int-string-pos" "123456789" (HL.Builtin("fsharp_int64_to_string", [intLit 123456789L]))
+    expectStringValue "fsharp-int-string-neg" "-42" (HL.Builtin("fsharp_int64_to_string", [intLit -42L]))
+    expectStringValue "fsharp-int-string-min" "-9223372036854775808" (HL.Builtin("fsharp_int64_to_string", [intLit System.Int64.MinValue]))
+    expectStringValue "fsharp-char-string" "A" (HL.Builtin("fsharp_char_to_string", [intLit 65L]))
+
+let private testFSharpScalarToStringAfterGc () =
+    let name = "fsharp-int-string-after-gc"
+    let s = ident "fsharp_string_result"
+    let expr =
+        HL.Let(
+            [s],
+            forceNextGc (HL.Builtin("fsharp_int64_to_string", [intLit 987654321L])),
+            stringValueEq (HL.Var s) (strLit "987654321"))
+    let run = runHighLangWithGc name expr
+    requireEq name 1L run.Result
+    requireGc name run
+    printfn "  [string-builtin] %-24s ok result=%d gc=%d" name run.Result run.GcDelta
+
 let runAll () =
     printfn ""
     printfn "=========================================="
@@ -709,5 +733,7 @@ let runAll () =
     testStaticStringStringMapPreservesLiveRegs ()
     testStaticStringPairSetCases ()
     testStaticStringPairSetPreservesLiveRegs ()
+    testFSharpScalarToStringCases ()
+    testFSharpScalarToStringAfterGc ()
     printfn "  STRING BUILTINS: ALL TESTS PASSED!"
     0
