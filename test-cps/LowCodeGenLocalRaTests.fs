@@ -150,6 +150,28 @@ let private testDirectCompareBranchOutcomes () =
         "direct-cmp-branch-outcomes"
         (cases.Length + leftLitCases.Length)
 
+let private materializedCmp width unsignedCmp cmp left right =
+    let op = if unsignedCmp then ICmpU(width, cmp) else ICmp(width, cmp)
+    LetAtom(1, Lit right,
+        LetPrim(0, LowOp op, [Lit left; Vreg 1],
+            LetPrim(2, LowOp(IAdd W64), [Vreg 0; Lit 10L], Return(Vreg 2))))
+
+let private testMaterializedUnsignedCompareOutcomes () =
+    let cases =
+        [ "ucmp32-ge-true", W32, true, Ge, 0xFFFFFFFFL, 0x80000000L, 11L
+          "ucmp32-lt-false", W32, true, Lt, 0xFFFFFFFFL, 1L, 10L
+          "ucmp32-le-true", W32, true, Le, 0x80000000L, 0xFFFFFFFFL, 11L
+          "cmp32-ge-false", W32, false, Ge, 0xFFFFFFFFL, 0L, 10L
+          "ucmp64-ge-true", W64, true, Ge, -1L, 0L, 11L
+          "ucmp64-lt-false", W64, true, Lt, -1L, 1L, 10L ]
+    for (name, width, unsignedCmp, cmp, left, right, expected) in cases do
+        let run = runLow name true (materializedCmp width unsignedCmp cmp left right)
+        requireEq name expected run.Result
+    printfn
+        "  [local-ra] %-34s ok cases=%d"
+        "materialized-unsigned-cmp"
+        cases.Length
+
 let private testDirectCompareBranchShrinks () =
     let name = "direct-cmp-branch-shrinks"
     let direct = cmpBranch false Eq 42L 42L
@@ -569,6 +591,7 @@ let runAll () =
         testDependentChainShrinks ()
         testSiblingBranchKeepsOuterValue ()
         testDirectCompareBranchOutcomes ()
+        testMaterializedUnsignedCompareOutcomes ()
         testDirectCompareBranchShrinks ()
         testDirectPrimBranchShrinks ()
         testLiteralShiftsUseImmediateEncoding ()
