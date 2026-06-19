@@ -200,6 +200,37 @@ CSS `934,000`, HTML parse `5,209,500`, HTML tokenize `1,806,000`.
 
 ## Recent A/B Notes
 
+### OpenType Reader Scalarization
+
+Status: default-on FCS-local scalar replacement for fresh private reader state.
+
+The OpenType binary reader lowered as a fresh 3-field F# tuple
+`(data, baseOffset, pos)` and then repeatedly read private fields and wrote the
+position field. FCS lowering now recognizes the non-escaping pattern before
+generic HighLang cleanup and rewrites it to scalar locals. The pass bails out if
+the reader escapes, is captured, or is used by anything other than private field
+gets and position updates. `JS_FCS_OPENTYPE_READER_SCALARS=0` disables it;
+`JS_FCS_OPENTYPE_READER_SCALARS_TRACE=1` prints match counts.
+
+| Probe | Scalarization off | Scalarization on/default |
+|---|---:|---:|
+| `openTypeBinaryReaderBench` 5,000,000 | 1,717.977 ms / 2,910,399.17/s | 1,644.295 ms / 3,040,817.25/s |
+| `openTypeCoreB` 10,000 | 1,041,286 bytes / 7,365 labels / 505.691 ms | 1,034,456 bytes / 7,095 labels / 493.360 ms |
+
+All checksums stayed stable. The focused reader microbench improved about 4.3%,
+while larger OpenType probes are still dominated by remaining tag/string and
+array-read costs. The full OpenType smoke comparison is now
+`openTypeFullSmokeBench` 10,000 at 683.538 ms FCS versus 328.176 ms .NET with
+matching checksum `2442275772995273932`, so the full stack is about 2.1x slower
+on that run.
+
+An unchecked raw F# array byte-read builtin was also added behind
+`JS_FCS_OPENTYPE_READER_UNCHECKED_BYTES=1`, but it is not default-on. In the
+focused binary-reader probe it measured as noise or slightly worse
+(`1661-1670 ms` with unchecked reads versus `1646 ms` for checked raw reads
+after scalarization), so the keeper is the scalar state rewrite rather than the
+unchecked load.
+
 ### `MemCopy` Operand Staging
 
 Status: default-on correctness fix and local-RA unlock.

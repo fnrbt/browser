@@ -884,6 +884,21 @@ let private useFSharpFastPackedFieldBuiltins () =
     | "0" | "false" | "FALSE" -> false
     | _ -> true
 
+let private useFcsOpenTypeReaderScalarization () =
+    match Environment.GetEnvironmentVariable("JS_FCS_OPENTYPE_READER_SCALARS") with
+    | "0" | "false" | "FALSE" -> false
+    | _ -> true
+
+let private useFcsOpenTypeReaderUncheckedByteReads () =
+    match Environment.GetEnvironmentVariable("JS_FCS_OPENTYPE_READER_UNCHECKED_BYTES") with
+    | "1" | "true" | "TRUE" -> true
+    | _ -> false
+
+let private traceFcsOpenTypeReaderScalarization () =
+    match Environment.GetEnvironmentVariable("JS_FCS_OPENTYPE_READER_SCALARS_TRACE") with
+    | "1" | "true" | "TRUE" -> true
+    | _ -> false
+
 let private useFSharpImmediateNullaryUnions () =
     match Environment.GetEnvironmentVariable("JS_FCS_IMMEDIATE_NULLARY_UNIONS") with
     | "0" | "false" | "FALSE" -> false
@@ -2959,6 +2974,398 @@ let private isFsharpTupleCtorName name =
 
 let private isFsharpListConsCtorName name =
     name = "fsharp_list_cons" || name.StartsWith("fsharp_list_cons:", StringComparison.Ordinal)
+
+let private tryHlIntLit =
+    function
+    | HL.Lit(HL.LInt n) -> Some n
+    | _ -> None
+
+let private isFcsPrivateReaderFieldGetBuiltin =
+    function
+    | "arr_get_index"
+    | "fsharp_compact_field_get"
+    | "fsharp_compact_field_get_smi"
+    | "fsharp_private_field_get_smi"
+    | "fsharp_private_field_get_smi_unchecked"
+    | "fsharp_private_immutable_field_get"
+    | "fsharp_private_immutable_field_get_unchecked"
+    | "fsharp_private_immutable_field_get_raw"
+    | "fsharp_private_immutable_field_get_smi" -> true
+    | _ -> false
+
+let private isFcsPrivateReaderPosSetBuiltin =
+    function
+    | "fsharp_compact_field_set_smi"
+    | "fsharp_private_field_set_smi"
+    | "fsharp_private_field_set_smi_unchecked" -> true
+    | _ -> false
+
+let private tryFcsPrivateReaderTuple =
+    function
+    | HL.Builtin(name, [data; baseOffset; pos]) when isFsharpTupleCtorName name ->
+        Some(data, baseOffset, pos)
+    | _ ->
+        None
+
+let private optimizeFcsOpenTypeReaderScalars expr =
+    if not (useFcsOpenTypeReaderScalarization()) then
+        expr
+    else
+        let mutable readersScalarized = 0
+        let mutable fieldGetsForwarded = 0
+        let mutable posSetsForwarded = 0
+
+        let isFieldSlot =
+            function
+            | 0L | 1L | 2L -> true
+            | _ -> false
+
+        let isPosSlot =
+            function
+            | 2L -> true
+            | _ -> false
+
+        let rec canScalarizeUse reader expr =
+            let many exprs = exprs |> List.forall (canScalarizeUse reader)
+            match expr with
+            | HL.Builtin(name, [HL.Var obj; slot])
+                when obj = reader
+                     && isFcsPrivateReaderFieldGetBuiltin name
+                     && (tryHlIntLit slot |> Option.exists isFieldSlot) ->
+                true
+            | HL.Builtin(name, [HL.Var obj; slot; value])
+                when obj = reader
+                     && isFcsPrivateReaderPosSetBuiltin name
+                     && (tryHlIntLit slot |> Option.exists isPosSlot) ->
+                canScalarizeUse reader value
+            | HL.Var v ->
+                v <> reader
+            | HL.Lit _
+            | HL.Continue _
+            | HL.Rethrow _ ->
+                true
+            | HL.Let(names, value, body) ->
+                canScalarizeUse reader value
+                && (List.contains reader names || canScalarizeUse reader body)
+            | HL.Set(name, value) ->
+                name <> reader && canScalarizeUse reader value
+            | HL.LetRec(bindings, body) ->
+                let bindingNames = bindings |> List.map (fun (name, _, _, _) -> name)
+                let bindingsOk =
+                    bindings
+                    |> List.forall (fun (name, ps, rest, bindingBody) ->
+                        let shadows =
+                            name = reader
+                            || List.contains reader ps
+                            || (rest |> Option.exists ((=) reader))
+                        shadows || not (Set.contains reader (HL.freeVars bindingBody)))
+                bindingsOk
+                && (List.contains reader bindingNames || canScalarizeUse reader body)
+            | HL.Lambda(ps, rest, body) ->
+                let shadows =
+                    List.contains reader ps
+                    || (rest |> Option.exists ((=) reader))
+                shadows || not (Set.contains reader (HL.freeVars body))
+            | HL.Seq(a, b) ->
+                canScalarizeUse reader a && canScalarizeUse reader b
+            | HL.IfJsBool(cond, thn, els)
+            | HL.IfRawBool(cond, thn, els)
+            | HL.IfJsTruthy(cond, thn, els) ->
+                canScalarizeUse reader cond
+                && canScalarizeUse reader thn
+                && canScalarizeUse reader els
+            | HL.Block body
+            | HL.Loop body ->
+                canScalarizeUse reader body
+            | HL.Break(_, values)
+            | HL.Return values ->
+                many values
+            | HL.Op(_, args)
+            | HL.JsOp(_, args)
+            | HL.Builtin(_, args)
+            | HL.Intrinsic(_, args) ->
+                many args
+            | HL.Load(_, ptr) ->
+                canScalarizeUse reader ptr
+            | HL.Store(_, ptr, value) ->
+                canScalarizeUse reader ptr && canScalarizeUse reader value
+            | HL.JsPropGet(obj, _) ->
+                canScalarizeUse reader obj
+            | HL.JsPropSet(obj, _, value) ->
+                canScalarizeUse reader obj && canScalarizeUse reader value
+            | HL.JsPropGetDyn(obj, key)
+            | HL.JsArrayGet(obj, key) ->
+                canScalarizeUse reader obj && canScalarizeUse reader key
+            | HL.JsPropSetDyn(obj, key, value)
+            | HL.JsArraySet(obj, key, value) ->
+                canScalarizeUse reader obj
+                && canScalarizeUse reader key
+                && canScalarizeUse reader value
+            | HL.JsNewArray elems ->
+                many elems
+            | HL.JsNewObject props ->
+                props |> List.map snd |> many
+            | HL.Call(func, args) ->
+                canScalarizeUse reader func && many args
+            | HL.Throw(_, payload) ->
+                many payload
+            | HL.Try(body, catches, catchAll) ->
+                let catchesOk =
+                    catches
+                    |> List.forall (fun (_, names, handler) ->
+                        List.contains reader names || canScalarizeUse reader handler)
+                canScalarizeUse reader body
+                && catchesOk
+                && (catchAll |> Option.map (canScalarizeUse reader) |> Option.defaultValue true)
+            | HL.ICGet(obj, _, _) ->
+                canScalarizeUse reader obj
+            | HL.Await(promise, asyncPromise) ->
+                asyncPromise <> reader && canScalarizeUse reader promise
+            | HL.Yield(value, generatorState) ->
+                generatorState <> reader && canScalarizeUse reader value
+
+        let rebuildIf original cond thn els =
+            match original with
+            | HL.IfJsBool _ -> HL.IfJsBool(cond, thn, els)
+            | HL.IfJsTruthy _ -> HL.IfJsTruthy(cond, thn, els)
+            | _ -> HL.IfRawBool(cond, thn, els)
+
+        let rec optimize expr =
+            let go = optimize
+            match expr with
+            | HL.Let([tmp], value, HL.Let([reader], HL.Var tmpUse, body))
+                when tmpUse = tmp
+                     && not (Set.contains tmp (HL.freeVars body)) ->
+                let value' = go value
+                match tryFcsPrivateReaderTuple value' with
+                | Some(data, baseOffset, pos) when canScalarizeUse reader body ->
+                    scalarizeReader reader data baseOffset pos body
+                | _ ->
+                    HL.Let([tmp], value', HL.Let([reader], HL.Var tmpUse, go body))
+            | HL.Let([reader], value, body) ->
+                let value' = go value
+                match tryFcsPrivateReaderTuple value' with
+                | Some(data, baseOffset, pos) when canScalarizeUse reader body ->
+                    scalarizeReader reader data baseOffset pos body
+                | _ ->
+                    HL.Let([reader], value', go body)
+            | HL.Let(names, value, body) ->
+                HL.Let(names, go value, go body)
+            | HL.Set(name, value) ->
+                HL.Set(name, go value)
+            | HL.LetRec(bindings, body) ->
+                HL.LetRec(
+                    bindings |> List.map (fun (name, ps, rest, bindingBody) -> name, ps, rest, go bindingBody),
+                    go body)
+            | HL.Lambda(ps, rest, body) ->
+                HL.Lambda(ps, rest, go body)
+            | HL.Seq(a, b) ->
+                HL.Seq(go a, go b)
+            | HL.IfJsBool(cond, thn, els)
+            | HL.IfRawBool(cond, thn, els)
+            | HL.IfJsTruthy(cond, thn, els) ->
+                rebuildIf expr (go cond) (go thn) (go els)
+            | HL.Block body ->
+                HL.Block(go body)
+            | HL.Loop body ->
+                HL.Loop(go body)
+            | HL.Break(depth, values) ->
+                HL.Break(depth, List.map go values)
+            | HL.Return values ->
+                HL.Return(List.map go values)
+            | HL.Op(op, args) ->
+                HL.Op(op, List.map go args)
+            | HL.Load(width, ptr) ->
+                HL.Load(width, go ptr)
+            | HL.Store(width, ptr, value) ->
+                HL.Store(width, go ptr, go value)
+            | HL.JsOp(op, args) ->
+                HL.JsOp(op, List.map go args)
+            | HL.JsPropGet(obj, prop) ->
+                HL.JsPropGet(go obj, prop)
+            | HL.JsPropSet(obj, prop, value) ->
+                HL.JsPropSet(go obj, prop, go value)
+            | HL.JsPropGetDyn(obj, key) ->
+                HL.JsPropGetDyn(go obj, go key)
+            | HL.JsPropSetDyn(obj, key, value) ->
+                HL.JsPropSetDyn(go obj, go key, go value)
+            | HL.JsArrayGet(obj, key) ->
+                HL.JsArrayGet(go obj, go key)
+            | HL.JsArraySet(obj, key, value) ->
+                HL.JsArraySet(go obj, go key, go value)
+            | HL.JsNewArray elems ->
+                HL.JsNewArray(List.map go elems)
+            | HL.JsNewObject props ->
+                HL.JsNewObject(props |> List.map (fun (name, value) -> name, go value))
+            | HL.Call(func, args) ->
+                HL.Call(go func, List.map go args)
+            | HL.Builtin(name, args) ->
+                HL.Builtin(name, List.map go args)
+            | HL.Intrinsic(intrinsic, args) ->
+                HL.Intrinsic(intrinsic, List.map go args)
+            | HL.Throw(tag, payload) ->
+                HL.Throw(tag, List.map go payload)
+            | HL.Try(body, catches, catchAll) ->
+                HL.Try(
+                    go body,
+                    catches |> List.map (fun (tag, names, handler) -> tag, names, go handler),
+                    Option.map go catchAll)
+            | HL.ICGet(obj, propHash, icDataAddr) ->
+                HL.ICGet(go obj, propHash, icDataAddr)
+            | HL.Await(promise, asyncPromise) ->
+                HL.Await(go promise, asyncPromise)
+            | HL.Yield(value, generatorState) ->
+                HL.Yield(go value, generatorState)
+            | HL.Lit _
+            | HL.Var _
+            | HL.Continue _
+            | HL.Rethrow _ ->
+                expr
+
+        and scalarizeReader reader data baseOffset pos body =
+            let dataId = freshIdent "opentype_reader_data"
+            let baseId = freshIdent "opentype_reader_base"
+            let posId = freshIdent "opentype_reader_pos"
+            readersScalarized <- readersScalarized + 1
+            HL.Let(
+                [dataId],
+                data,
+                HL.Let(
+                    [baseId],
+                    baseOffset,
+                    HL.Let(
+                        [posId],
+                        pos,
+                        rewriteReaderUses reader dataId baseId posId body)))
+
+        and rewriteReaderUses reader dataId baseId posId expr =
+            let go = rewriteReaderUses reader dataId baseId posId
+            let fieldValue slot =
+                fieldGetsForwarded <- fieldGetsForwarded + 1
+                match slot with
+                | 0L -> HL.Var dataId
+                | 1L -> HL.Var baseId
+                | 2L -> HL.Var posId
+                | _ -> expr
+            match expr with
+            | HL.Builtin(name, [HL.Var obj; slot])
+                when obj = reader
+                     && isFcsPrivateReaderFieldGetBuiltin name ->
+                match tryHlIntLit slot with
+                | Some slot when isFieldSlot slot -> fieldValue slot
+                | _ -> HL.Builtin(name, [HL.Var obj; go slot])
+            | HL.Builtin(name, [HL.Var obj; slot; value])
+                when obj = reader
+                     && isFcsPrivateReaderPosSetBuiltin name ->
+                match tryHlIntLit slot with
+                | Some slot when isPosSlot slot ->
+                    posSetsForwarded <- posSetsForwarded + 1
+                    HL.Set(posId, go value)
+                | _ ->
+                    HL.Builtin(name, [HL.Var obj; go slot; go value])
+            | HL.Let(names, value, body) ->
+                let value' = go value
+                if List.contains reader names then
+                    HL.Let(names, value', optimize body)
+                else
+                    HL.Let(names, value', go body)
+            | HL.Set(name, value) ->
+                HL.Set(name, go value)
+            | HL.LetRec(bindings, body) ->
+                let bindingNames = bindings |> List.map (fun (name, _, _, _) -> name)
+                let bindings' =
+                    bindings
+                    |> List.map (fun (name, ps, rest, bindingBody) ->
+                        let shadows =
+                            name = reader
+                            || List.contains reader ps
+                            || (rest |> Option.exists ((=) reader))
+                        name, ps, rest, if shadows then optimize bindingBody else go bindingBody)
+                let body' =
+                    if List.contains reader bindingNames then optimize body else go body
+                HL.LetRec(bindings', body')
+            | HL.Lambda(ps, rest, body) ->
+                let shadows =
+                    List.contains reader ps
+                    || (rest |> Option.exists ((=) reader))
+                HL.Lambda(ps, rest, if shadows then optimize body else go body)
+            | HL.Seq(a, b) ->
+                HL.Seq(go a, go b)
+            | HL.IfJsBool(cond, thn, els)
+            | HL.IfRawBool(cond, thn, els)
+            | HL.IfJsTruthy(cond, thn, els) ->
+                rebuildIf expr (go cond) (go thn) (go els)
+            | HL.Block body ->
+                HL.Block(go body)
+            | HL.Loop body ->
+                HL.Loop(go body)
+            | HL.Break(depth, values) ->
+                HL.Break(depth, List.map go values)
+            | HL.Return values ->
+                HL.Return(List.map go values)
+            | HL.Op(op, args) ->
+                HL.Op(op, List.map go args)
+            | HL.Load(width, ptr) ->
+                HL.Load(width, go ptr)
+            | HL.Store(width, ptr, value) ->
+                HL.Store(width, go ptr, go value)
+            | HL.JsOp(op, args) ->
+                HL.JsOp(op, List.map go args)
+            | HL.JsPropGet(obj, prop) ->
+                HL.JsPropGet(go obj, prop)
+            | HL.JsPropSet(obj, prop, value) ->
+                HL.JsPropSet(go obj, prop, go value)
+            | HL.JsPropGetDyn(obj, key) ->
+                HL.JsPropGetDyn(go obj, go key)
+            | HL.JsPropSetDyn(obj, key, value) ->
+                HL.JsPropSetDyn(go obj, go key, go value)
+            | HL.JsArrayGet(obj, key) ->
+                HL.JsArrayGet(go obj, go key)
+            | HL.JsArraySet(obj, key, value) ->
+                HL.JsArraySet(go obj, go key, go value)
+            | HL.JsNewArray elems ->
+                HL.JsNewArray(List.map go elems)
+            | HL.JsNewObject props ->
+                HL.JsNewObject(props |> List.map (fun (name, value) -> name, go value))
+            | HL.Call(func, args) ->
+                HL.Call(go func, List.map go args)
+            | HL.Builtin(name, args) ->
+                HL.Builtin(name, List.map go args)
+            | HL.Intrinsic(intrinsic, args) ->
+                HL.Intrinsic(intrinsic, List.map go args)
+            | HL.Throw(tag, payload) ->
+                HL.Throw(tag, List.map go payload)
+            | HL.Try(body, catches, catchAll) ->
+                let catches' =
+                    catches
+                    |> List.map (fun (tag, names, handler) ->
+                        tag, names, if List.contains reader names then optimize handler else go handler)
+                HL.Try(go body, catches', Option.map go catchAll)
+            | HL.ICGet(obj, propHash, icDataAddr) ->
+                HL.ICGet(go obj, propHash, icDataAddr)
+            | HL.Await(promise, asyncPromise) ->
+                HL.Await(go promise, asyncPromise)
+            | HL.Yield(value, generatorState) ->
+                HL.Yield(go value, generatorState)
+            | HL.Lit _
+            | HL.Var _
+            | HL.Continue _
+            | HL.Rethrow _ ->
+                expr
+
+        let optimized = optimize expr
+        if traceFcsOpenTypeReaderScalarization() && readersScalarized <> 0 then
+            eprintfn
+                "[fcs-opentype-reader-scalars] readers=%d fieldGets=%d posSets=%d"
+                readersScalarized
+                fieldGetsForwarded
+                posSetsForwarded
+        optimized
+
+let private optimizeFcsLoweredHighLang expr =
+    expr
+    |> optimizeFcsOpenTypeReaderScalars
+    |> HighLangOptimize.optimizeExpr
 
 let private fsharpRecordNew (types: TypeShapes) (record: RecordShape) elems =
     let fieldIsRoot =
@@ -6365,13 +6772,19 @@ and private openTypeReaderNew data baseOffset =
 
 and private openTypeReaderByteShape = IntValue(W8, Unsigned)
 
+and private openTypeReaderByteGet data index =
+    if useFcsOpenTypeReaderUncheckedByteReads() then
+        call "fsharp_array_get_index_raw_unchecked" [data; index]
+    else
+        arrayGetForShape (ArrayValue openTypeReaderByteShape) data index
+
 and private openTypeReaderByteAt reader pos offset =
     let index =
         HL.Op(IAdd W64, [
             openTypeReaderBase reader
             HL.Op(IAdd W64, [pos; intLit offset])
         ])
-    arrayGetForShape (ArrayValue openTypeReaderByteShape) (openTypeReaderData reader) index
+    openTypeReaderByteGet (openTypeReaderData reader) index
 
 and private openTypeReaderRead reader byteCount valueExpr valueShape =
     let posId = freshIdent "opentype_reader_pos"
@@ -6405,10 +6818,10 @@ and private lowerOpenTypeReaderU16 reader =
             let index1 = HL.Op(IAdd W64, [index0; intLit 1L])
             HL.Let(
                 [b0Id],
-                arrayGetForShape (ArrayValue openTypeReaderByteShape) (openTypeReaderData reader) index0,
+                openTypeReaderByteGet (openTypeReaderData reader) index0,
                 HL.Let(
                     [b1Id],
-                    arrayGetForShape (ArrayValue openTypeReaderByteShape) (openTypeReaderData reader) index1,
+                    openTypeReaderByteGet (openTypeReaderData reader) index1,
                     HL.Op(IOr W64, [
                         HL.Op(IShl W64, [HL.Var b0Id; intLit 8L])
                         HL.Var b1Id
@@ -14335,7 +14748,7 @@ let private buildHighLang parseTree =
         let lowered =
             tryLowerParserHelperBody env binding
             |> Option.defaultWith lowerBindingBody
-        let body = lowered.Expr |> HighLangOptimize.optimizeExpr
+        let body = lowered.Expr |> optimizeFcsLoweredHighLang
         let bindingShape = mergeBindingReturnShape typeShapes binding lowered.Shape
         match binding.IsFunction, binding.Params, isConstantExpr body with
         | false, [], Some n ->
@@ -15055,7 +15468,7 @@ let private buildHighLangEntry parseTree entryName args =
                 |> Option.orElseWith (fun () -> tryLowerParserHelperBody env binding)
                 |> Option.defaultWith lowerBindingBody)
         let body, optimizeMs =
-            timed "optimize" (fun () -> lowered.Expr |> HighLangOptimize.optimizeExpr)
+            timed "optimize" (fun () -> lowered.Expr |> optimizeFcsLoweredHighLang)
         let bindingShape, shapeMs =
             timed "shape" (fun () -> mergeBindingReturnShape typeShapes binding lowered.Shape)
         match binding.IsFunction, binding.Params, isConstantExpr body with
@@ -15189,7 +15602,7 @@ let private buildSharedDomApiHighLang parseTree =
             (tryLowerParserHelperBody env binding
              |> Option.map _.Expr
              |> Option.defaultWith (fun () -> lowerExpr env binding.Body))
-            |> HighLangOptimize.optimizeExpr
+            |> optimizeFcsLoweredHighLang
         match binding.IsFunction, binding.Params, isConstantExpr body with
         | false, [], Some n ->
             constants <- Map.add binding.Name n constants
@@ -17287,7 +17700,7 @@ let private lowerDocumentWorld parseTree =
             (tryLowerParserHelperBody env binding
              |> Option.map _.Expr
              |> Option.defaultWith (fun () -> lowerExpr env binding.Body))
-            |> HighLangOptimize.optimizeExpr
+            |> optimizeFcsLoweredHighLang
         match binding.IsFunction, binding.Params, isConstantExpr body with
         | false, [], Some n ->
             constants <- Map.add binding.Name n constants

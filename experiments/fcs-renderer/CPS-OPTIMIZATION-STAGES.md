@@ -104,6 +104,10 @@ The compiler-side carrier is `Js.IR.Types.ProgramOptimizationContract`. The defa
 
 - Keep serious local data optimization in linear CPS unless an earlier stage has unique typed source evidence.
 - Keep pass-specific lowering cleanups narrow and gated until measured on both CSS and HTML.
+- FCS-local scalar replacement may run before generic HighLang only when the
+  source shape is exact and private. For example, a fresh OpenType reader tuple
+  can be replaced by scalar `data/base/pos` locals only if all uses are private
+  field reads or position updates and the value is not captured or escaped.
 - Do not rely on late `CpsLetRec` contification for current FCS parser local
   helpers. Preserve local function/join structure before CoreToCFG extraction
   or convert it into an explicit block/join graph.
@@ -138,6 +142,10 @@ The compiler-side carrier is `Js.IR.Types.ProgramOptimizationContract`. The defa
 - Keep pure/no-GC builtin metadata complete at every optimizer stage that uses
   it. Checked and unchecked F# string length/char helpers have the same
   no-effect fact; missing the unchecked variants silently blocks later cleanup.
+- Keep unchecked F# array reads source-proven and opt-in until measured. Raw
+  unchecked aggregate loads are only valid when the lowering stage has already
+  proved the value is a non-null F# array and the index is in range; the current
+  OpenType byte-read experiment is gated because it did not improve throughput.
 - Keep loop-invariant pure scalar hoisting in linear CPS or explicit block/join
   form. The current string-length hoist is tested but opt-in because parser A/B
   was code-size neutral-to-negative; do not default-enable expression-shaped
