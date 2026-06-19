@@ -153,8 +153,10 @@ The compiler-side carrier is `Js.IR.Types.ProgramOptimizationContract`. The defa
 - Fresh F# array element and length facts are valid only while ownership is
   local and non-escaping. Linear CPS may eliminate a fresh F# array constructor
   when all uses are proven projections or length reads, and LowIR may forward
-  from `LetFSharpPackedAggregate` facts. Do not apply those facts to shared
-  arrays, JS arrays, or data crossing pinned ABI boundaries.
+  from `LetFSharpPackedAggregate` facts. LowIR may also rewrite fresh raw array
+  reads to a known-length checked builtin, or to an unchecked raw load only when
+  width-aware range facts prove the index is in bounds. Do not apply those
+  facts to shared arrays, JS arrays, or data crossing pinned ABI boundaries.
 - Keep loop-invariant pure scalar hoisting in linear CPS or explicit block/join
   form. The current string-length hoist is tested but opt-in because parser A/B
   was code-size neutral-to-negative; do not default-enable expression-shaped

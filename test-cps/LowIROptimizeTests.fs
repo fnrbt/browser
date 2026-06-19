@@ -768,6 +768,64 @@ let private testFSharpArrayElementForwardingFromFreshAggregate () =
          && countPrim fieldGet optimized = 0
          && countFSharpPackedAggregates optimized = 0)
 
+let private testFSharpArrayLengthForwardingFromFreshAggregate () =
+    let lenGet = LowBuiltin "fsharp_array_len_smi"
+    let body =
+        LetFSharpPackedAggregate(
+            0,
+            "fsharp_array_new:gc=0",
+            [Lit 11L; Lit 20L],
+            LetPrim(1, lenGet, [Vreg 0],
+                Return(Vreg 1)))
+
+    let optimized, stats = optimize body
+    expect
+        "LowIR forwards F# array length reads from fresh packed aggregates"
+        (stats.FSharpAggregateLengthsForwarded = 1L
+         && stats.DeadFSharpAggregatesRemoved = 1L
+         && countPrim lenGet optimized = 0
+         && countFSharpPackedAggregates optimized = 0)
+
+let private testFSharpArrayKnownLengthReadFromFreshAggregate () =
+    let fieldGet = LowBuiltin "fsharp_array_get_index_raw"
+    let knownLengthGet = LowBuiltin "fsharp_array_get_index_raw_known_length"
+    let body =
+        LetFSharpPackedAggregate(
+            0,
+            "fsharp_array_new:gc=0",
+            [Lit 11L; Lit 20L],
+            LetPrim(1, fieldGet, [Vreg 0; Vreg 99],
+                Return(Vreg 1)))
+
+    let optimized, stats = optimize body
+    expect
+        "LowIR rewrites fresh F# array reads to known-length checked reads"
+        (stats.FSharpArrayReadsKnownLength = 1L
+         && stats.FSharpArrayReadsUnchecked = 0L
+         && countPrim fieldGet optimized = 0
+         && countPrim knownLengthGet optimized = 1)
+
+let private testFSharpArrayUncheckedReadFromRangeProof () =
+    let fieldGet = LowBuiltin "fsharp_array_get_index_raw"
+    let uncheckedGet = LowBuiltin "fsharp_array_get_index_raw_unchecked"
+    let body =
+        LetFSharpPackedAggregate(
+            0,
+            "fsharp_array_new:gc=0",
+            [Lit 11L; Lit 20L],
+            LetAtom(2, Lit 7L,
+                LetPrim(3, LowOp(IRem W32), [Vreg 2; Lit 2L],
+                    LetPrim(4, fieldGet, [Vreg 0; Vreg 3],
+                        Return(Vreg 4)))))
+
+    let optimized, stats = optimize body
+    expect
+        "LowIR rewrites range-proven fresh F# array reads to unchecked reads"
+        (stats.FSharpArrayReadsUnchecked = 1L
+         && stats.FSharpArrayReadsKnownLength = 0L
+         && countPrim fieldGet optimized = 0
+         && countPrim uncheckedGet optimized = 1)
+
 let private testRootBearingDeadFSharpAggregateIsKept () =
     let fieldGet = LowBuiltin "fsharp_private_immutable_field_get_unchecked"
     let body =
@@ -1271,6 +1329,9 @@ let runAll () =
       testLiteralAtomForwardingOptOut
       testFSharpAggregateFieldForwarding
       testFSharpArrayElementForwardingFromFreshAggregate
+      testFSharpArrayLengthForwardingFromFreshAggregate
+      testFSharpArrayKnownLengthReadFromFreshAggregate
+      testFSharpArrayUncheckedReadFromRangeProof
       testRootBearingDeadFSharpAggregateIsKept
       testRootBearingFSharpArrayElementForwardingKeepsAggregate
       testFSharpAggregateFieldForwardingClearsAcrossCall

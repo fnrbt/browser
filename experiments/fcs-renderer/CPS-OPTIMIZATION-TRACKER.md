@@ -220,10 +220,10 @@ gets and position updates. `JS_FCS_OPENTYPE_READER_SCALARS=0` disables it;
 All checksums stayed stable. The original focused reader microbench improved
 about 4.3%, but a later split showed that the dominant cost was not reader
 state: `R.tag().Length` lowered to four byte reads, four `str_fromCharCode`
-calls, three `str_concat` calls, then immediate string length. The default
-lowering now recognizes `OpenType.Binary.R.tag().Length`, advances the reader,
-and returns the known length without constructing a string. Disable with
-`JS_FCS_OPENTYPE_TAG_LENGTH_FAST=0`.
+calls, three `str_concat` calls, then immediate string length. The narrow
+`OpenType.Binary.R.tag().Length` recognizer is now opt-in only with
+`JS_FCS_OPENTYPE_TAG_LENGTH_FAST=1`; default results no longer depend on that
+code-shape shortcut.
 
 Follow-up: fixed-size OpenType reader methods now expose byte access through a
 local `byteAt offset` closure created by `openTypeReaderRead`. The closure
@@ -232,30 +232,38 @@ is the only default path that emits `fsharp_array_get_index_raw_unchecked` for
 reader bytes. `JS_FCS_OPENTYPE_READER_UNCHECKED_SPANS=0` disables this local
 rewrite for measurement.
 
-Focused OpenType reader probes after that change:
+LowIR now has a generic fresh-F#-array path as well: local aggregate length
+facts fold `fsharp_array_len_smi`, fresh raw reads become
+`fsharp_array_get_index_raw_known_length` when the aggregate length is known,
+and range-proven indices can become `fsharp_array_get_index_raw_unchecked`.
+The range inference is deliberately narrow and width-aware; it does not treat
+wrapped W32 arithmetic as mathematical int64 intervals. Refreshed direct dumps
+show the intended shape: direct index has one `IRem W32` and one known-length
+read, direct u16 has one `IRem W32` and two known-length reads, and neither
+emits the old full checked raw helper or `fsharp_array_len_smi`.
 
-| Probe, 5,000,000 iterations | FCS | .NET | FCS/.NET | checksum |
-|---|---:|---:|---:|---:|
-| direct byte array index/sum | 122.38M/s | 474.24M/s | 25.8% | 37,500,593,125,000 |
-| direct byte array u16 assembly | 172.36M/s | 348.77M/s | 49.4% | 62,657,695,000,000 |
-| `R.u16()`/`R.i16()` only | 57.14M/s | 47.95M/s | 119.2% | 87,521,822,500,000 |
-| `R.tag().Length` only | 268.13M/s | 16.69M/s | 1606.8% | 137,500,112,500,000 |
-| mixed binary reader | 54.85M/s | 13.47M/s | 407.1% | 137,521,952,500,000 |
+Focused OpenType reader probes after generic byte-array lowering and tag
+shortcut demotion:
 
-With `JS_FCS_OPENTYPE_TAG_LENGTH_FAST=0`, the mixed binary-reader probe falls
-back to about `3.14M/s`; the tag-only probe falls back to about `3.26M/s`.
-Avoiding tag string construction was the large win; making `tag().Length`
-advance and return the known length removed the remaining endpoint reads in
-that probe. Local unchecked byte spans are smaller but still measurable:
-`R.u16()`/`R.i16()` improved from `52.13M/s` with
-`JS_FCS_OPENTYPE_READER_UNCHECKED_SPANS=0` to `57.14M/s`, and the mixed reader
-reran at `54.85M/s` default versus `49.76M/s` with local unchecked spans
-disabled. The direct byte array probes still lag .NET, mostly from checked F#
-array access and modulo/code shape, so they remain the next useful range/proof
-surface rather than evidence for global unchecked reads. The full OpenType smoke
-comparison is now `openTypeFullSmokeBench` 10,000 at 642.966 ms FCS versus 314.972 ms .NET with
-matching checksum `2442275772995273932`, so the full stack is about 2.1x slower
-on that run.
+| Probe | Iterations | FCS | .NET | FCS/.NET | checksum |
+|---|---:|---:|---:|---:|---:|
+| direct byte array index/sum | 50,000,000 | 277.06M/s | 496.43M/s | 55.8% | 3,750,005,931,250,000 |
+| direct byte array u16 assembly | 50,000,000 | 181.35M/s | 343.53M/s | 52.8% | 6,251,576,950,000,000 |
+| `R.u16()`/`R.i16()` only | 50,000,000 | 468.90M/s | 44.22M/s | 1060.5% | 8,750,218,225,000,000 |
+| `R.tag().Length` only, default | 5,000,000 | 3.18M/s | 18.82M/s | 16.9% | 137,500,112,500,000 |
+| mixed binary reader, default | 5,000,000 | 3.17M/s | 13.55M/s | 23.4% | 137,521,952,500,000 |
+
+The `R.u16()`/`R.i16()` probe is an end-to-end smoke, not a byte-load
+microbenchmark: the fixed source data and scalar reader path fold it mostly to
+arithmetic. Conversely, the tag-only and mixed probes are dominated by string
+construction now that the `tag().Length` recognizer is opt-in. The generic
+direct byte probes remain the useful indexing cost surface; the next real
+improvements there are loop-param range/induction facts, tighter W32 lowering,
+and eventually a packed `byte[]` representation rather than 32-bit slots.
+
+With `JS_FCS_OPENTYPE_TAG_LENGTH_FAST=1`, the old `tag().Length` shortcut can
+still be measured as a shape-specific experiment, but it should not be used as
+evidence that the generic byte-array or reader path is fast.
 
 The old global `JS_FCS_OPENTYPE_READER_UNCHECKED_BYTES=1` experiment was
 removed from the lowering surface. Its best mixed-reader run was faster, but it
@@ -265,18 +273,22 @@ span proof. Keep unchecked byte loads behind local fixed-span lowering only.
 ### F# Array Facts and W32 Branches
 
 Status: fresh private F# array facts are default-on where the IR already proves
-non-escaping aggregate ownership; W32 direct compare branches are implemented
-but opt-in.
+non-escaping aggregate ownership; known-length raw reads are implemented;
+W32 direct compare branches are implemented but opt-in.
 
 Linear CPS now treats `fsharp_array_get_index*` and `fsharp_array_len_smi` like
 fresh F# aggregate projections/length reads only when the aggregate is locally
 fresh and non-escaping. LowIR also knows that F# array element gets can forward
 from `LetFSharpPackedAggregate` facts, with root-bearing aggregates kept as GC
-lifetime boundaries. This does not apply to shared arrays, JS arrays, or pinned
-ABI data. Focused linear/LowIR tests cover both scalar element forwarding and
-length forwarding. A trace run on `openTypeBinaryReaderBench` did not hit this
-new generic fresh-array fact path, so this checkpoint is infrastructure and
-coverage rather than an OpenType throughput win.
+lifetime boundaries. When a fresh array length is known but the index range is
+not, LowIR rewrites the read to `fsharp_array_get_index_raw_known_length`; when
+the index range is proven in-bounds, it rewrites to the existing unchecked raw
+read. This does not apply to shared arrays, JS arrays, or pinned ABI data.
+Focused linear/LowIR tests cover scalar element forwarding, length forwarding,
+known-length checked reads, and range-proven unchecked reads. The direct
+OpenType byte-array probes now hit this generic path; the higher-level reader
+probes are dominated by scalarization, fixed source data, or tag string
+construction.
 
 Codegen can also direct-branch W32 `ICmp`/`ICmpU` raw-bool compares using
 32-bit `cmp r32, r32` condition encodings. The gate is intentionally off by

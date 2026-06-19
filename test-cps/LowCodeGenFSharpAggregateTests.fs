@@ -300,6 +300,20 @@ let private testFSharpArrayLengthAndGetAfterGc () =
     requireGc name run
     printOk name run
 
+let private testFSharpArrayKnownLengthRawGet () =
+    let name = "array-known-length-get"
+    let main =
+        fsharpAggWithCtor(0, "fsharp_array_new:gc=0", [Lit 11L; Lit 22L],
+            LetPrim(1, LowBuiltin "fsharp_array_get_index_raw_known_length", [Vreg 0; Lit 1L; Lit 2L],
+                LetPrim(2, LowBuiltin "fsharp_array_get_index_raw_known_length", [Vreg 0; Lit -1L; Lit 2L],
+                    LetPrim(3, LowBuiltin "fsharp_array_get_index_raw_known_length", [Vreg 0; Lit 2L; Lit 2L],
+                        LetPrim(4, LowOp(IAdd W64), [Vreg 1; Vreg 2],
+                            LetPrim(5, LowOp(IAdd W64), [Vreg 4; Vreg 3],
+                                Return(Vreg 5)))))))
+    let run = runLow name main
+    requireEq name (22L + 3L + 3L) run.Result
+    printOk name run
+
 let private testFSharpArraySetOldToYoungAfterGc () =
     let name = "array-set-old-young-gc"
     Js.Program.ensureJitInitialized() |> ignore
@@ -483,6 +497,7 @@ let runAll () =
         testPrivateImmutableStringFieldAfterGc ()
         testPrivateUncheckedFieldAfterGc ()
         testFSharpArrayLengthAndGetAfterGc ()
+        testFSharpArrayKnownLengthRawGet ()
         testFSharpArraySetOldToYoungAfterGc ()
         testPrivateMutableSmiSetAfterGc ()
         testPrivateMutableRefSetAfterGc ()

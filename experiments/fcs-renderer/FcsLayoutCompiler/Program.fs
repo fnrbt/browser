@@ -896,8 +896,8 @@ let private useFcsOpenTypeReaderUncheckedSpans () =
 
 let private useFcsOpenTypeTagLengthFastPath () =
     match Environment.GetEnvironmentVariable("JS_FCS_OPENTYPE_TAG_LENGTH_FAST") with
-    | "0" | "false" | "FALSE" -> false
-    | _ -> true
+    | "1" | "true" | "TRUE" -> true
+    | _ -> false
 
 let private traceFcsOpenTypeReaderScalarization () =
     match Environment.GetEnvironmentVariable("JS_FCS_OPENTYPE_READER_SCALARS_TRACE") with
@@ -17057,6 +17057,47 @@ let private dumpLowFcsParserEntrySources inputs entryName fixtureName iterations
         printfn "%A" low.Main
     0
 
+let private dumpLowFcsLayoutEntrySources inputs entryName iterations filter =
+    let parseTree = parseWithFcsMany inputs
+    let hl =
+        buildHighLangEntry
+            parseTree
+            entryName
+            [ intLit (int64 iterations) ]
+    let (cfg, cps, linear, low), wholeProgram =
+        withFcsWholeProgramGate (fun wholeProgram ->
+            let optimizationContract = fcsOptimizationContract wholeProgram
+            let cfg = Pipeline.compileToCfg hl
+            let cps = Pipeline.compileCfg cfg
+            let linear = Linearity.linearizeProgramWithOptimizationContract optimizationContract cps
+            let low = LowerToLowIR.lowerProgramWithOptimizationContract optimizationContract linear true false
+            (cfg, cps, linear, low), wholeProgram)
+    let labelContains (label: string) =
+        String.IsNullOrWhiteSpace filter
+        || label.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0
+    printfn
+        "fcs-layout-entry-low-dump inputs=%s entry=%s wholeProgram=%b iterations=%d filter=%s functions=%d"
+        (String.concat "," inputs)
+        entryName
+        wholeProgram
+        iterations
+        filter
+        low.Functions.Length
+    for f in low.Functions do
+        if labelContains f.Name then
+            printfn
+                "low-function %s params=%d this=%b env=%b direct=%b"
+                f.Name
+                f.Params
+                f.ThisParam
+                f.EnvParam
+                f.DirectCallAbi
+            printfn "%A" f.Body
+    if labelContains "main" then
+        printfn "low-main"
+        printfn "%A" low.Main
+    0
+
 let private benchmarkRender input iterations =
     let sw = System.Diagnostics.Stopwatch.StartNew()
     let parseTree = parseWithFcs input
@@ -19328,6 +19369,7 @@ let private usage () =
     eprintfn "  FcsLayoutCompiler --diagnose-fcs-parser-entry-many <entry> <fixture> <iterations> <input1.fs> [input2.fs ...]"
     eprintfn "  FcsLayoutCompiler --dump-linear-entry-many <entry> <fixture> <iterations> <filter> <input1.fs> [input2.fs ...]"
     eprintfn "  FcsLayoutCompiler --dump-low-entry-many <entry> <fixture> <iterations> <filter> <input1.fs> [input2.fs ...]"
+    eprintfn "  FcsLayoutCompiler --dump-low-layout-entry-many <entry> <iterations> <filter> <input1.fs> [input2.fs ...]"
     eprintfn "  FcsLayoutCompiler --benchmark-document-world <input.fs> [iterations]"
     eprintfn "  FcsLayoutCompiler --benchmark-dotnet-layout <component> [iterations]"
     eprintfn "  FcsLayoutCompiler --benchmark-dotnet-parsers [iterations]"
@@ -19432,6 +19474,12 @@ let main argv =
             let filter = args.[4]
             let inputs = args.[5..] |> Array.toList
             dumpLowFcsParserEntrySources inputs entryName fixtureName iterations filter
+        | args when args.Length >= 5 && args.[0] = "--dump-low-layout-entry-many" ->
+            let entryName = args.[1]
+            let iterations = parseIterations args.[2]
+            let filter = args.[3]
+            let inputs = args.[4..] |> Array.toList
+            dumpLowFcsLayoutEntrySources inputs entryName iterations filter
         | [| "--benchmark-document-world"; input |] ->
             benchmarkDocumentWorld input 1
         | [| "--benchmark-document-world"; input; iterations |] ->
