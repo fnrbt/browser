@@ -26,6 +26,10 @@ let private program main : Program =
     { Functions = []
       Main = main }
 
+let private programWithFunctions functions main : Program =
+    { Functions = functions
+      Main = main }
+
 let private withEnv name value f =
     let old = System.Environment.GetEnvironmentVariable name
     try
@@ -47,6 +51,15 @@ let private requireEq name expected actual =
 let private runLow name main =
     let jit = Js.Program.ensureJitInitialized()
     let func, _codeBytes = Js.Compile.Compile.compileLowProgramForTesting jit (program main)
+    let beforeGc = Js.Runtime.Builtins.gcMinorCount()
+    let result = Js.Compile.Compile.runWithHeapNamed ("cps-fsharp-agg-" + name) func
+    let afterGc = Js.Runtime.Builtins.gcMinorCount()
+    { Result = result
+      GcDelta = afterGc - beforeGc }
+
+let private runLowProgram name prog =
+    let jit = Js.Program.ensureJitInitialized()
+    let func, _codeBytes = Js.Compile.Compile.compileLowProgramForTesting jit prog
     let beforeGc = Js.Runtime.Builtins.gcMinorCount()
     let result = Js.Compile.Compile.runWithHeapNamed ("cps-fsharp-agg-" + name) func
     let afterGc = Js.Runtime.Builtins.gcMinorCount()
@@ -203,6 +216,30 @@ let private testPrivateImmutableSmiFieldAfterGc () =
                         Return(Vreg 2)))))
     let run = runLow name main
     requireEq name (smi 22L) run.Result
+    requireGc name run
+    printOk name run
+
+let private testPrivateSmiFieldGetSignExtends () =
+    let name = "private-smi-field-sign-extends"
+    let bindings =
+        [
+            1, LowBuiltin "fsharp_private_immutable_field_get_smi", [Vreg 0; Lit 0L]
+            2, LowBuiltin "fsharp_private_field_get_smi_unchecked", [Vreg 0; Lit 0L]
+            3, LowBuiltin "fsharp_compact_field_get_smi", [Vreg 0; Lit 0L]
+            4, LowOp (IShr W64), [Vreg 1; Lit 3L]
+            5, LowOp (IShr W64), [Vreg 2; Lit 3L]
+            6, LowOp (IShr W64), [Vreg 3; Lit 3L]
+            7, LowOp (IAdd W64), [Vreg 4; Vreg 5]
+            8, LowOp (IAdd W64), [Vreg 7; Vreg 6]
+        ]
+    let body =
+        List.foldBack (fun (v, prim, args) next -> LetPrim(v, prim, args, next)) bindings (Return(Vreg 8))
+    let main =
+        fsharpAgg(0, [Lit (smi -500L)],
+            setAllocEndToCurrent
+                (fsharpAgg(10, [Lit (smi 7L)], body)))
+    let run = runLow name main
+    requireEq name -1500L run.Result
     requireGc name run
     printOk name run
 
@@ -407,6 +444,27 @@ let private testFSharpArrayScalarElementNotForwardedAfterGc () =
     requireGc name run
     printOk name run
 
+let private testReturnedRecordSurvivesSecondCall () =
+    let name = "returned-record-survives-call"
+    let makeRecord =
+        { Name = "make_record"
+          Params = 1
+          ThisParam = false
+          EnvParam = false
+          DirectCallAbi = true
+          Body =
+            fsharpAggWithCtor(1, "fsharp_array_new:gc=0", [Lit (smi 11L)],
+                fsharpAggWithCtor(2, "fsharp_record_new:ProbeRecord:gc=5", [Vreg 1; Vreg 0; Vreg 1],
+                    Return(Vreg 2))) }
+    let main =
+        Call(0, "make_record", [Lit (smi 0L)],
+            Call(1, "make_record", [Lit (smi 1L)],
+                LetPrim(2, LowBuiltin "fsharp_private_immutable_field_get_smi", [Vreg 0; Lit 1L],
+                    Return(Vreg 2))))
+    let run = runLowProgram name (programWithFunctions [makeRecord] main)
+    requireEq name (smi 0L) run.Result
+    printOk name run
+
 let runAll () =
     printfn ""
     printfn "=============================================="
@@ -421,6 +479,7 @@ let runAll () =
         testPrivateUnionTagHeapAfterGc ()
         testPrivateUnionTagRawCodeShape ()
         testPrivateImmutableSmiFieldAfterGc ()
+        testPrivateSmiFieldGetSignExtends ()
         testPrivateImmutableStringFieldAfterGc ()
         testPrivateUncheckedFieldAfterGc ()
         testFSharpArrayLengthAndGetAfterGc ()
@@ -432,6 +491,7 @@ let runAll () =
         testPrivateMutableSmiUncheckedSetAfterGc ()
         testScalarFieldBitmapNotForwardedAfterGc ()
         testFSharpArrayScalarElementNotForwardedAfterGc ()
+        testReturnedRecordSurvivesSecondCall ()
         printfn "  F# AGGREGATE FAST PATHS: ALL TESTS PASSED!"
         0
     with ex ->

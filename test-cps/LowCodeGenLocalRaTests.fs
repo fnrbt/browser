@@ -293,6 +293,30 @@ let private testLiteralAluUsesImmediateEncoding () =
         run.Result
         run.CodeBytes
 
+let private signExtend32Atom next atom cont =
+    LetPrim(next, LowOp(IShl W64), [atom; Lit 32L],
+        LetPrim(next + 1, LowOp(IShr W64), [Vreg next; Lit 32L],
+            cont (Vreg(next + 1))))
+
+let private testInt32DivRemUsesSigned32BitSequence () =
+    let name = "int32-div-rem-signed"
+    let prog =
+        program (
+            LetPrim(0, LowOp(IDiv W32), [Lit -7L; Lit 2L],
+                LetPrim(1, LowOp(IRem W32), [Lit -7L; Lit 2L],
+                    signExtend32Atom 2 (Vreg 0) (fun divValue ->
+                        signExtend32Atom 4 (Vreg 1) (fun remValue ->
+                            LetPrim(6, LowOp(IMul W64), [divValue; Lit 10L],
+                                LetPrim(7, LowOp(IAdd W64), [Vreg 6; remValue],
+                                    Return(Vreg 7))))))))
+    let run = runLowProgram name prog
+    requireEq name -31L run.Result
+    printfn
+        "  [local-ra] %-34s ok result=%d code=%d"
+        name
+        run.Result
+        run.CodeBytes
+
 let private testUnreferencedMultiLabelEntryInlines () =
     let name = "unreferenced-multilabel-entry-inlines"
     let main =
@@ -596,6 +620,7 @@ let runAll () =
         testDirectPrimBranchShrinks ()
         testLiteralShiftsUseImmediateEncoding ()
         testLiteralAluUsesImmediateEncoding ()
+        testInt32DivRemUsesSigned32BitSequence ()
         testUnreferencedMultiLabelEntryInlines ()
         testExnChainSlotPrunedForNoCatchHelpers ()
         testDirectCallRegisterArgsOptIn ()

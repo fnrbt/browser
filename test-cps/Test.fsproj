@@ -12,6 +12,7 @@
     <Compile Include="LowCodeGenFSharpAggregateTests.fs" />
     <Compile Include="LowCodeGenArrayBuiltinTests.fs" />
     <Compile Include="LowCodeGenLocalRaTests.fs" />
+    <Compile Include="HighLangScopeTests.fs" />
     <Compile Include="HighLangOptimizeTests.fs" />
     <Compile Include="LowIROptimizeTests.fs" />
     <Compile Include="CpsOptimizeTests.fs" />

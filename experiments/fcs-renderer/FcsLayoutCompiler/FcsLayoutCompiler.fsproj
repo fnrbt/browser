@@ -20,6 +20,14 @@
 
   <ItemGroup>
     <Compile Include="DomSchema.fs" />
+    <Compile Include="..\src\FcsCascadeValueStyleBench.fs" />
+    <Compile Include="..\src\FcsTextLayoutBench.fs" />
+    <Compile Include="..\src\FcsTextEngineBench.fs" />
+    <Compile Include="..\src\FcsBidiLooseBench.fs" />
+    <Compile Include="..\src\FcsShaperLooseBench.fs" />
+    <Compile Include="..\src\FcsOpenTypeCoreBench.fs" />
+    <Compile Include="..\src\FcsOpenTypeCharStringBench.fs" />
+    <Compile Include="..\src\FcsHtmlTextLayoutBench.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 
