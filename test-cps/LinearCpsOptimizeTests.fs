@@ -197,6 +197,15 @@ let rec private countPrim target expr =
     | LHalt _ ->
         0
 
+let private bindsConstThenHalts expected expr =
+    match expr with
+    | LLetVal(v, LConst n, LHalt(LVar h)) ->
+        v = h && n = expected
+    | LHalt(LConst n) ->
+        n = expected
+    | _ ->
+        false
+
 let rec private tryFindContParams target expr =
     match expr with
     | LLetCont(name, pars, _, contBody, body) ->
@@ -528,6 +537,56 @@ let private testFieldForwardingPreservesFactsAcrossUncheckedStringRead () =
         "linear CPS field forwarding preserves facts across unchecked string reads"
         (countPrim getPrim optimized.Main = 1)
 
+let private testFreshFSharpArrayProjectionForwards () =
+    let arr = ("arr", 7)
+    let value = ("value", 7)
+    let getPrim = LBuiltin "fsharp_array_get_index"
+    let program: CPS.CpsProgram =
+        { Functions = []
+          Main =
+            CPS.CpsLetPrim(
+                arr,
+                CPS.CpsBuiltin "fsharp_array_new:gc=0",
+                [CPS.CpsConst 11L; CPS.CpsConst 22L],
+                CPS.CpsLetPrim(
+                    value,
+                    CPS.CpsBuiltin "fsharp_array_get_index",
+                    [CPS.CpsVar arr; CPS.CpsConst 1L],
+                    CPS.CpsHalt(CPS.CpsVar value))) }
+    let optimized =
+        withEnv "JS_LINEAR_FSHARP_AGG" "1" (fun () -> linearizeProgram program)
+
+    expect
+        "linear CPS forwards fresh F# array element reads"
+        (countPrim (LBuiltin "fsharp_array_new:gc=0") optimized.Main = 0
+         && countPrim getPrim optimized.Main = 0
+         && bindsConstThenHalts 22L optimized.Main)
+
+let private testFreshFSharpArrayLengthForwards () =
+    let arr = ("arr", 8)
+    let len = ("len", 8)
+    let lenPrim = LBuiltin "fsharp_array_len_smi"
+    let program: CPS.CpsProgram =
+        { Functions = []
+          Main =
+            CPS.CpsLetPrim(
+                arr,
+                CPS.CpsBuiltin "fsharp_array_new:gc=0",
+                [CPS.CpsConst 11L; CPS.CpsConst 22L],
+                CPS.CpsLetPrim(
+                    len,
+                    CPS.CpsBuiltin "fsharp_array_len_smi",
+                    [CPS.CpsVar arr],
+                    CPS.CpsHalt(CPS.CpsVar len))) }
+    let optimized =
+        withEnv "JS_LINEAR_FSHARP_AGG" "1" (fun () -> linearizeProgram program)
+
+    expect
+        "linear CPS forwards fresh F# array length reads"
+        (countPrim (LBuiltin "fsharp_array_new:gc=0") optimized.Main = 0
+         && countPrim lenPrim optimized.Main = 0
+         && bindsConstThenHalts 17L optimized.Main)
+
 let private testLoopInvariantStringLengthHoist () =
     let k = ("K", 5)
     let text = ("text", 5)
@@ -626,5 +685,7 @@ let runAll () =
       testPredicateCompareDoesNotCrossEffectfulPrim
       testLoopInvariantStringLengthHoist
       testLoopVariantStringLengthNotHoisted
+      testFreshFSharpArrayProjectionForwards
+      testFreshFSharpArrayLengthForwards
       testFieldForwardingPreservesFactsAcrossUncheckedStringRead ]
     |> List.sumBy (fun test -> test())

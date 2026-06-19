@@ -231,6 +231,31 @@ focused binary-reader probe it measured as noise or slightly worse
 after scalarization), so the keeper is the scalar state rewrite rather than the
 unchecked load.
 
+### F# Array Facts and W32 Branches
+
+Status: fresh private F# array facts are default-on where the IR already proves
+non-escaping aggregate ownership; W32 direct compare branches are implemented
+but opt-in.
+
+Linear CPS now treats `fsharp_array_get_index*` and `fsharp_array_len_smi` like
+fresh F# aggregate projections/length reads only when the aggregate is locally
+fresh and non-escaping. LowIR also knows that F# array element gets can forward
+from `LetFSharpPackedAggregate` facts, with root-bearing aggregates kept as GC
+lifetime boundaries. This does not apply to shared arrays, JS arrays, or pinned
+ABI data. Focused linear/LowIR tests cover both scalar element forwarding and
+length forwarding. A trace run on `openTypeBinaryReaderBench` did not hit this
+new generic fresh-array fact path, so this checkpoint is infrastructure and
+coverage rather than an OpenType throughput win.
+
+Codegen can also direct-branch W32 `ICmp`/`ICmpU` raw-bool compares using
+32-bit `cmp r32, r32` condition encodings. The gate is intentionally off by
+default: set `JS_CODEGEN_DIRECT_COMPARE_BRANCH_W32=1` to test it. Sequential
+5,000,000-iteration `openTypeBinaryReaderBench` A/B was stable but not a win:
+W32 direct branch on measured `1642.204 ms / 3,044,688.54/s`, while W32 direct
+branch off measured `1635.240 ms / 3,057,655.15/s`, with checksum
+`137521952500000` in both runs. The correctness path is covered by signed and
+unsigned W32 branch tests plus the FCS signedness self-check.
+
 ### `MemCopy` Operand Staging
 
 Status: default-on correctness fix and local-RA unlock.

@@ -146,6 +146,11 @@ The compiler-side carrier is `Js.IR.Types.ProgramOptimizationContract`. The defa
   unchecked aggregate loads are only valid when the lowering stage has already
   proved the value is a non-null F# array and the index is in range; the current
   OpenType byte-read experiment is gated because it did not improve throughput.
+- Fresh F# array element and length facts are valid only while ownership is
+  local and non-escaping. Linear CPS may eliminate a fresh F# array constructor
+  when all uses are proven projections or length reads, and LowIR may forward
+  from `LetFSharpPackedAggregate` facts. Do not apply those facts to shared
+  arrays, JS arrays, or data crossing pinned ABI boundaries.
 - Keep loop-invariant pure scalar hoisting in linear CPS or explicit block/join
   form. The current string-length hoist is tested but opt-in because parser A/B
   was code-size neutral-to-negative; do not default-enable expression-shaped
@@ -323,6 +328,11 @@ The compiler-side carrier is `Js.IR.Types.ProgramOptimizationContract`. The defa
   and, and or operands when the literal fits the signed 32-bit immediate field.
   Keep W32 cases on the existing path until zero-extension/wrap behavior is
   audited.
+- Codegen may opt into direct W32 raw-bool compare branches with
+  `JS_CODEGEN_DIRECT_COMPARE_BRANCH_W32=1`, using 32-bit register compares and
+  signed or unsigned condition codes. Keep it opt-in unless component
+  benchmarks show a real win; the OpenType binary-reader A/B was neutral to
+  slightly negative.
 - Codegen may raw-lower `fsharp_private_union_tag` for private F# DU tag reads.
   This is a compact helper lowering only; it is not a generic F# representation
   rewrite and must not apply to DOM/shared JS objects.

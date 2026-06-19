@@ -121,6 +121,11 @@ let private cmpBranch unsignedCmp cmp left right =
     LetPrim(0, LowOp op, [Lit left; Lit right],
         CaseRawBool(Vreg 0, Return(Lit 111L), Return(Lit 222L)))
 
+let private cmpBranchWidth width unsignedCmp cmp left right =
+    let op = if unsignedCmp then ICmpU(width, cmp) else ICmp(width, cmp)
+    LetPrim(0, LowOp op, [Lit left; Lit right],
+        CaseRawBool(Vreg 0, Return(Lit 111L), Return(Lit 222L)))
+
 let private cmpBranchLeftLit unsignedCmp cmp left right =
     let op = if unsignedCmp then ICmpU(W64, cmp) else ICmp(W64, cmp)
     LetAtom(1, Lit right,
@@ -149,6 +154,23 @@ let private testDirectCompareBranchOutcomes () =
         "  [local-ra] %-34s ok cases=%d"
         "direct-cmp-branch-outcomes"
         (cases.Length + leftLitCases.Length)
+
+let private testDirectCompareBranchW32Outcomes () =
+    let cases =
+        [ "ucmp32-ge-true", true, Ge, 0xFFFFFFFFL, 0x80000000L, 111L
+          "ucmp32-lt-false", true, Lt, 0xFFFFFFFFL, 1L, 222L
+          "cmp32-ge-false", false, Ge, 0xFFFFFFFFL, 0L, 222L
+          "cmp32-lt-true", false, Lt, 0x80000000L, 0L, 111L ]
+    for (name, unsignedCmp, cmp, left, right, expected) in cases do
+        let run =
+            withEnv "JS_CODEGEN_DIRECT_COMPARE_BRANCH" "1" (fun () ->
+                withEnv "JS_CODEGEN_DIRECT_COMPARE_BRANCH_W32" "1" (fun () ->
+                    runLow name true (cmpBranchWidth W32 unsignedCmp cmp left right)))
+        requireEq name expected run.Result
+    printfn
+        "  [local-ra] %-34s ok cases=%d"
+        "direct-cmp-w32-branch-outcomes"
+        cases.Length
 
 let private materializedCmp width unsignedCmp cmp left right =
     let op = if unsignedCmp then ICmpU(width, cmp) else ICmp(width, cmp)
@@ -615,6 +637,7 @@ let runAll () =
         testDependentChainShrinks ()
         testSiblingBranchKeepsOuterValue ()
         testDirectCompareBranchOutcomes ()
+        testDirectCompareBranchW32Outcomes ()
         testMaterializedUnsignedCompareOutcomes ()
         testDirectCompareBranchShrinks ()
         testDirectPrimBranchShrinks ()

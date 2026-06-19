@@ -716,6 +716,24 @@ let private testFSharpAggregateFieldForwarding () =
          && countPrim fieldGet optimized = 0
          && countFSharpPackedAggregates optimized = 0)
 
+let private testFSharpArrayElementForwardingFromFreshAggregate () =
+    let fieldGet = LowBuiltin "fsharp_array_get_index_raw"
+    let body =
+        LetFSharpPackedAggregate(
+            0,
+            "fsharp_array_new:gc=0",
+            [Lit 11L; Lit 20L],
+            LetPrim(1, fieldGet, [Vreg 0; Lit 1L],
+                Return(Vreg 1)))
+
+    let optimized, stats = optimize body
+    expect
+        "LowIR forwards F# array element reads from fresh packed aggregates"
+        (stats.FSharpAggregateFieldsForwarded = 1L
+         && stats.DeadFSharpAggregatesRemoved = 1L
+         && countPrim fieldGet optimized = 0
+         && countFSharpPackedAggregates optimized = 0)
+
 let private testRootBearingDeadFSharpAggregateIsKept () =
     let fieldGet = LowBuiltin "fsharp_private_immutable_field_get_unchecked"
     let body =
@@ -729,6 +747,24 @@ let private testRootBearingDeadFSharpAggregateIsKept () =
     let optimized, stats = optimize body
     expect
         "LowIR keeps dead root-bearing F# aggregate allocations as GC lifetime boundaries"
+        (stats.FSharpAggregateFieldsForwarded = 1L
+         && stats.DeadFSharpAggregatesRemoved = 0L
+         && countPrim fieldGet optimized = 0
+         && countFSharpPackedAggregates optimized = 1)
+
+let private testRootBearingFSharpArrayElementForwardingKeepsAggregate () =
+    let fieldGet = LowBuiltin "fsharp_array_get_index"
+    let body =
+        LetFSharpPackedAggregate(
+            0,
+            "fsharp_array_new:gc=1",
+            [Vreg 20],
+            LetPrim(1, fieldGet, [Vreg 0; Lit 0L],
+                Return(Vreg 1)))
+
+    let optimized, stats = optimize body
+    expect
+        "LowIR forwards root F# array element reads while keeping root-bearing aggregates"
         (stats.FSharpAggregateFieldsForwarded = 1L
          && stats.DeadFSharpAggregatesRemoved = 0L
          && countPrim fieldGet optimized = 0
@@ -1199,7 +1235,9 @@ let runAll () =
       testLiteralAtomForwardingFoldsRawBoolBranchOnlyForCanonicalLiterals
       testLiteralAtomForwardingOptOut
       testFSharpAggregateFieldForwarding
+      testFSharpArrayElementForwardingFromFreshAggregate
       testRootBearingDeadFSharpAggregateIsKept
+      testRootBearingFSharpArrayElementForwardingKeepsAggregate
       testFSharpAggregateFieldForwardingClearsAcrossCall
       testFSharpAggregateFieldForwardingOptOut
       testSmiFieldUpdateFold
