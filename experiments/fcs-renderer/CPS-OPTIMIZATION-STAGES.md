@@ -144,10 +144,12 @@ The compiler-side carrier is `Js.IR.Types.ProgramOptimizationContract`. The defa
   no-effect fact; missing the unchecked variants silently blocks later cleanup.
 - Keep unchecked F# array reads source-proven and local. Raw unchecked aggregate
   loads are only valid when the lowering stage has already proved the value is
-  a non-null F# array and the index is in range. The OpenType `tag().Length`
-  keeper uses a narrower range fact instead: checked endpoint reads prove the
-  fixed four-byte span and avoid string construction. The global
-  `JS_FCS_OPENTYPE_READER_UNCHECKED_BYTES=1` switch remains diagnostic/opt-in.
+  a non-null F# array and the index is in range. The OpenType reader lowering
+  exposes unchecked byte loads only through the fixed-size `openTypeReaderRead`
+  `byteAt offset` closure, whose offsets are checked by the lowering against
+  the source method's byte count. `JS_FCS_OPENTYPE_READER_UNCHECKED_SPANS=0`
+  disables that local rewrite for measurement. Do not add a global unchecked
+  F# array-read switch.
 - Fresh F# array element and length facts are valid only while ownership is
   local and non-escaping. Linear CPS may eliminate a fresh F# array constructor
   when all uses are proven projections or length reads, and LowIR may forward

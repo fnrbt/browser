@@ -889,10 +889,10 @@ let private useFcsOpenTypeReaderScalarization () =
     | "0" | "false" | "FALSE" -> false
     | _ -> true
 
-let private useFcsOpenTypeReaderUncheckedByteReads () =
-    match Environment.GetEnvironmentVariable("JS_FCS_OPENTYPE_READER_UNCHECKED_BYTES") with
-    | "1" | "true" | "TRUE" -> true
-    | _ -> false
+let private useFcsOpenTypeReaderUncheckedSpans () =
+    match Environment.GetEnvironmentVariable("JS_FCS_OPENTYPE_READER_UNCHECKED_SPANS") with
+    | "0" | "false" | "FALSE" -> false
+    | _ -> true
 
 let private useFcsOpenTypeTagLengthFastPath () =
     match Environment.GetEnvironmentVariable("JS_FCS_OPENTYPE_TAG_LENGTH_FAST") with
@@ -6827,21 +6827,19 @@ and private openTypeReaderNew data baseOffset =
 
 and private openTypeReaderByteShape = IntValue(W8, Unsigned)
 
-and private openTypeReaderByteGet data index =
-    if useFcsOpenTypeReaderUncheckedByteReads() then
-        call "fsharp_array_get_index_raw_unchecked" [data; index]
+and private openTypeReaderByteGetChecked data index =
+    arrayGetForShape (ArrayValue openTypeReaderByteShape) data index
+
+and private openTypeReaderByteGetUnchecked data index =
+    call "fsharp_array_get_index_raw_unchecked" [data; index]
+
+and private openTypeReaderByteGetForRead data index =
+    if useFcsOpenTypeReaderUncheckedSpans() then
+        openTypeReaderByteGetUnchecked data index
     else
-        arrayGetForShape (ArrayValue openTypeReaderByteShape) data index
+        openTypeReaderByteGetChecked data index
 
-and private openTypeReaderByteAt reader pos offset =
-    let index =
-        HL.Op(IAdd W64, [
-            openTypeReaderBase reader
-            HL.Op(IAdd W64, [pos; intLit offset])
-        ])
-    openTypeReaderByteGet (openTypeReaderData reader) index
-
-and private openTypeReaderRead reader byteCount valueExpr valueShape =
+and private openTypeReaderAdvance reader byteCount valueExpr valueShape =
     let posId = freshIdent "opentype_reader_pos"
     let valueId = freshIdent "opentype_reader_value"
     let pos = HL.Var posId
@@ -6859,8 +6857,45 @@ and private openTypeReaderRead reader byteCount valueExpr valueShape =
         Shape = valueShape
     }
 
+and private openTypeReaderRead reader byteCount valueExpr valueShape =
+    let posId = freshIdent "opentype_reader_pos"
+    let dataId = freshIdent "opentype_reader_data"
+    let baseId = freshIdent "opentype_reader_base"
+    let valueId = freshIdent "opentype_reader_value"
+    let pos = HL.Var posId
+    let data = HL.Var dataId
+    let baseOffset = HL.Var baseId
+    let byteAt offset =
+        if offset < 0L || offset >= byteCount then
+            failwithf "OpenType reader byte offset %d outside fixed read span %d" offset byteCount
+        let index =
+            HL.Op(IAdd W64, [
+                baseOffset
+                HL.Op(IAdd W64, [pos; intLit offset])
+            ])
+        openTypeReaderByteGetForRead data index
+    {
+        Expr =
+            HL.Let(
+                [posId],
+                openTypeReaderPos reader,
+                HL.Let(
+                    [dataId],
+                    openTypeReaderData reader,
+                    HL.Let(
+                        [baseId],
+                        openTypeReaderBase reader,
+                        HL.Let(
+                            [valueId],
+                            valueExpr pos byteAt,
+                            emitIgnored
+                                (openTypeReaderSetPos reader (HL.Op(IAdd W64, [pos; intLit byteCount])))
+                                (HL.Var valueId)))))
+        Shape = valueShape
+    }
+
 and private lowerOpenTypeReaderU8 reader =
-    openTypeReaderRead reader 1L (fun pos -> openTypeReaderByteAt reader pos 0L) openTypeReaderByteShape
+    openTypeReaderRead reader 1L (fun _ byteAt -> byteAt 0L) openTypeReaderByteShape
 
 and private lowerOpenTypeReaderU16 reader =
     let b0Id = freshIdent "opentype_reader_u16_b0"
@@ -6868,15 +6903,13 @@ and private lowerOpenTypeReaderU16 reader =
     openTypeReaderRead
         reader
         2L
-        (fun pos ->
-            let index0 = HL.Op(IAdd W64, [openTypeReaderBase reader; pos])
-            let index1 = HL.Op(IAdd W64, [index0; intLit 1L])
+        (fun _ byteAt ->
             HL.Let(
                 [b0Id],
-                openTypeReaderByteGet (openTypeReaderData reader) index0,
+                byteAt 0L,
                 HL.Let(
                     [b1Id],
-                    openTypeReaderByteGet (openTypeReaderData reader) index1,
+                    byteAt 1L,
                     HL.Op(IOr W64, [
                         HL.Op(IShl W64, [HL.Var b0Id; intLit 8L])
                         HL.Var b1Id
@@ -6894,13 +6927,13 @@ and private lowerOpenTypeReaderU24 reader =
     openTypeReaderRead
         reader
         3L
-        (fun pos ->
+        (fun _ byteAt ->
             HL.Op(IOr W64, [
                 HL.Op(IOr W64, [
-                    HL.Op(IShl W64, [openTypeReaderByteAt reader pos 0L; intLit 16L])
-                    HL.Op(IShl W64, [openTypeReaderByteAt reader pos 1L; intLit 8L])
+                    HL.Op(IShl W64, [byteAt 0L; intLit 16L])
+                    HL.Op(IShl W64, [byteAt 1L; intLit 8L])
                 ])
-                openTypeReaderByteAt reader pos 2L
+                byteAt 2L
             ]))
         int32Shape
 
@@ -6908,15 +6941,15 @@ and private lowerOpenTypeReaderU32 reader =
     openTypeReaderRead
         reader
         4L
-        (fun pos ->
+        (fun _ byteAt ->
             HL.Op(IOr W64, [
                 HL.Op(IOr W64, [
-                    HL.Op(IShl W64, [openTypeReaderByteAt reader pos 0L; intLit 24L])
-                    HL.Op(IShl W64, [openTypeReaderByteAt reader pos 1L; intLit 16L])
+                    HL.Op(IShl W64, [byteAt 0L; intLit 24L])
+                    HL.Op(IShl W64, [byteAt 1L; intLit 16L])
                 ])
                 HL.Op(IOr W64, [
-                    HL.Op(IShl W64, [openTypeReaderByteAt reader pos 2L; intLit 8L])
-                    openTypeReaderByteAt reader pos 3L
+                    HL.Op(IShl W64, [byteAt 2L; intLit 8L])
+                    byteAt 3L
                 ])
             ]))
         unsignedInt32Shape
@@ -6977,43 +7010,23 @@ and private lowerOpenTypeReaderBytes reader count =
     }
 
 and private lowerOpenTypeReaderTag reader =
-    let charAt pos offset =
-        call "str_fromCharCode" [dwTaggedInt (openTypeReaderByteAt reader pos offset)]
     openTypeReaderRead
         reader
         4L
-        (fun pos ->
+        (fun _ byteAt ->
+            let charAt offset =
+                call "str_fromCharCode" [dwTaggedInt (byteAt offset)]
             call "str_concat" [
-                call "str_concat" [charAt pos 0L; charAt pos 1L]
-                call "str_concat" [charAt pos 2L; charAt pos 3L]
+                call "str_concat" [charAt 0L; charAt 1L]
+                call "str_concat" [charAt 2L; charAt 3L]
             ])
         StringValue
 
 and private lowerOpenTypeReaderTagLength reader =
-    let dataId = freshIdent "opentype_reader_tag_data"
-    let baseId = freshIdent "opentype_reader_tag_base"
-    let b0Id = freshIdent "opentype_reader_tag_b0"
-    let b3Id = freshIdent "opentype_reader_tag_b3"
-    openTypeReaderRead
+    openTypeReaderAdvance
         reader
         4L
-        (fun pos ->
-            let data = HL.Var dataId
-            let index0 = HL.Op(IAdd W64, [HL.Var baseId; pos])
-            let index3 = HL.Op(IAdd W64, [index0; intLit 3L])
-            HL.Let(
-                [dataId],
-                openTypeReaderData reader,
-                HL.Let(
-                    [baseId],
-                    openTypeReaderBase reader,
-                    HL.Let(
-                        [b0Id],
-                        openTypeReaderByteGet data index0,
-                        HL.Let(
-                            [b3Id],
-                            openTypeReaderByteGet data index3,
-                            intLit 4L)))))
+        (fun _ -> intLit 4L)
         int32Shape
 
 and private openTypeWriterByteShape = IntValue(W8, Unsigned)

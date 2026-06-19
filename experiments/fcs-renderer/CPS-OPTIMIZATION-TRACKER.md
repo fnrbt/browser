@@ -221,10 +221,16 @@ All checksums stayed stable. The original focused reader microbench improved
 about 4.3%, but a later split showed that the dominant cost was not reader
 state: `R.tag().Length` lowered to four byte reads, four `str_fromCharCode`
 calls, three `str_concat` calls, then immediate string length. The default
-lowering now recognizes `OpenType.Binary.R.tag().Length`, validates the first
-and last byte read for the fixed four-byte tag, advances the reader, and returns
-the known length without constructing a string. Disable with
+lowering now recognizes `OpenType.Binary.R.tag().Length`, advances the reader,
+and returns the known length without constructing a string. Disable with
 `JS_FCS_OPENTYPE_TAG_LENGTH_FAST=0`.
+
+Follow-up: fixed-size OpenType reader methods now expose byte access through a
+local `byteAt offset` closure created by `openTypeReaderRead`. The closure
+checks the source-known offset against the fixed byte count during lowering and
+is the only default path that emits `fsharp_array_get_index_raw_unchecked` for
+reader bytes. `JS_FCS_OPENTYPE_READER_UNCHECKED_SPANS=0` disables this local
+rewrite for measurement.
 
 Focused OpenType reader probes after that change:
 
@@ -232,27 +238,29 @@ Focused OpenType reader probes after that change:
 |---|---:|---:|---:|---:|
 | direct byte array index/sum | 122.38M/s | 474.24M/s | 25.8% | 37,500,593,125,000 |
 | direct byte array u16 assembly | 172.36M/s | 348.77M/s | 49.4% | 62,657,695,000,000 |
-| `R.u16()`/`R.i16()` only | 54.35M/s | 47.95M/s | 113.3% | 87,521,822,500,000 |
-| `R.tag().Length` only | 231.10M/s | 16.69M/s | 1384.9% | 137,500,112,500,000 |
-| mixed binary reader | 47.84M/s | 13.47M/s | 355.1% | 137,521,952,500,000 |
+| `R.u16()`/`R.i16()` only | 57.14M/s | 47.95M/s | 119.2% | 87,521,822,500,000 |
+| `R.tag().Length` only | 268.13M/s | 16.69M/s | 1606.8% | 137,500,112,500,000 |
+| mixed binary reader | 54.85M/s | 13.47M/s | 407.1% | 137,521,952,500,000 |
 
 With `JS_FCS_OPENTYPE_TAG_LENGTH_FAST=0`, the mixed binary-reader probe falls
 back to about `3.14M/s`; the tag-only probe falls back to about `3.26M/s`.
-Endpoint validation shrank tag-only code from `2205` bytes to `816` bytes, then
-general LowIR literal-op folding trimmed it to `788` bytes. The direct byte
-array probes still lag .NET, mostly from checked F# array access and modulo/code
-shape, so they remain the next useful range/proof surface rather than evidence
-for global unchecked reads. The full OpenType smoke comparison is now
-`openTypeFullSmokeBench` 10,000 at 683.538 ms FCS versus 328.176 ms .NET with
+Avoiding tag string construction was the large win; making `tag().Length`
+advance and return the known length removed the remaining endpoint reads in
+that probe. Local unchecked byte spans are smaller but still measurable:
+`R.u16()`/`R.i16()` improved from `52.13M/s` with
+`JS_FCS_OPENTYPE_READER_UNCHECKED_SPANS=0` to `57.14M/s`, and the mixed reader
+reran at `54.85M/s` default versus `49.76M/s` with local unchecked spans
+disabled. The direct byte array probes still lag .NET, mostly from checked F#
+array access and modulo/code shape, so they remain the next useful range/proof
+surface rather than evidence for global unchecked reads. The full OpenType smoke
+comparison is now `openTypeFullSmokeBench` 10,000 at 642.966 ms FCS versus 314.972 ms .NET with
 matching checksum `2442275772995273932`, so the full stack is about 2.1x slower
 on that run.
 
-An unchecked raw F# array byte-read builtin was also added behind
-`JS_FCS_OPENTYPE_READER_UNCHECKED_BYTES=1`, but it is not default-on. In the
-post-tag-fast mixed probe it measured `66.89M/s`, a real throughput gain but
-only by globally removing checks without a source-local proof. Keep it opt-in
-until a lowering site proves non-null array identity and range once, then emits
-unchecked reads locally.
+The old global `JS_FCS_OPENTYPE_READER_UNCHECKED_BYTES=1` experiment was
+removed from the lowering surface. Its best mixed-reader run was faster, but it
+let arbitrary reader byte gets bypass array checks without carrying the source
+span proof. Keep unchecked byte loads behind local fixed-span lowering only.
 
 ### F# Array Facts and W32 Branches
 
