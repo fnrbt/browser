@@ -217,19 +217,42 @@ gets and position updates. `JS_FCS_OPENTYPE_READER_SCALARS=0` disables it;
 | `openTypeBinaryReaderBench` 5,000,000 | 1,717.977 ms / 2,910,399.17/s | 1,644.295 ms / 3,040,817.25/s |
 | `openTypeCoreB` 10,000 | 1,041,286 bytes / 7,365 labels / 505.691 ms | 1,034,456 bytes / 7,095 labels / 493.360 ms |
 
-All checksums stayed stable. The focused reader microbench improved about 4.3%,
-while larger OpenType probes are still dominated by remaining tag/string and
-array-read costs. The full OpenType smoke comparison is now
+All checksums stayed stable. The original focused reader microbench improved
+about 4.3%, but a later split showed that the dominant cost was not reader
+state: `R.tag().Length` lowered to four byte reads, four `str_fromCharCode`
+calls, three `str_concat` calls, then immediate string length. The default
+lowering now recognizes `OpenType.Binary.R.tag().Length`, validates the first
+and last byte read for the fixed four-byte tag, advances the reader, and returns
+the known length without constructing a string. Disable with
+`JS_FCS_OPENTYPE_TAG_LENGTH_FAST=0`.
+
+Focused OpenType reader probes after that change:
+
+| Probe, 5,000,000 iterations | FCS | .NET | FCS/.NET | checksum |
+|---|---:|---:|---:|---:|
+| direct byte array index/sum | 122.38M/s | 474.24M/s | 25.8% | 37,500,593,125,000 |
+| direct byte array u16 assembly | 172.36M/s | 348.77M/s | 49.4% | 62,657,695,000,000 |
+| `R.u16()`/`R.i16()` only | 54.35M/s | 47.95M/s | 113.3% | 87,521,822,500,000 |
+| `R.tag().Length` only | 231.10M/s | 16.69M/s | 1384.9% | 137,500,112,500,000 |
+| mixed binary reader | 47.84M/s | 13.47M/s | 355.1% | 137,521,952,500,000 |
+
+With `JS_FCS_OPENTYPE_TAG_LENGTH_FAST=0`, the mixed binary-reader probe falls
+back to about `3.14M/s`; the tag-only probe falls back to about `3.26M/s`.
+Endpoint validation shrank tag-only code from `2205` bytes to `816` bytes, then
+general LowIR literal-op folding trimmed it to `788` bytes. The direct byte
+array probes still lag .NET, mostly from checked F# array access and modulo/code
+shape, so they remain the next useful range/proof surface rather than evidence
+for global unchecked reads. The full OpenType smoke comparison is now
 `openTypeFullSmokeBench` 10,000 at 683.538 ms FCS versus 328.176 ms .NET with
 matching checksum `2442275772995273932`, so the full stack is about 2.1x slower
 on that run.
 
 An unchecked raw F# array byte-read builtin was also added behind
 `JS_FCS_OPENTYPE_READER_UNCHECKED_BYTES=1`, but it is not default-on. In the
-focused binary-reader probe it measured as noise or slightly worse
-(`1661-1670 ms` with unchecked reads versus `1646 ms` for checked raw reads
-after scalarization), so the keeper is the scalar state rewrite rather than the
-unchecked load.
+post-tag-fast mixed probe it measured `66.89M/s`, a real throughput gain but
+only by globally removing checks without a source-local proof. Keep it opt-in
+until a lowering site proves non-null array identity and range once, then emits
+unchecked reads locally.
 
 ### F# Array Facts and W32 Branches
 

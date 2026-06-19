@@ -1091,6 +1091,51 @@ let openTypeBinaryReaderBench (iterations: int) =
         i <- i + 1
     checksum
 
+let openTypeByteArrayIndexSumBench (iterations: int) =
+    let data = [| 0x12uy; 0x34uy; 0xFEuy; 0xDCuy; byte 'n'; byte 'a'; byte 'm'; byte 'e' |]
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let index = i % data.Length
+        checksum <- checksum + int64 (int data.[index]) + int64 i * 3L
+        i <- i + 1
+    checksum
+
+let openTypeByteArrayU16Bench (iterations: int) =
+    let data = [| 0x12uy; 0x34uy; 0xFEuy; 0xDCuy; byte 'n'; byte 'a'; byte 'm'; byte 'e' |]
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let p = (i % 4) * 2
+        let value = (uint16 data.[p] <<< 8) ||| uint16 data.[p + 1]
+        checksum <- checksum + int64 (int value) + int64 i * 5L
+        i <- i + 1
+    checksum
+
+let openTypeBinaryReaderU16OnlyBench (iterations: int) =
+    let data = [| 0x12uy; 0x34uy; 0xFEuy; 0xDCuy; byte 'n'; byte 'a'; byte 'm'; byte 'e' |]
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let r = OpenType.Binary.R(data, 0)
+        checksum <-
+            checksum
+            + int64 (int (r.u16()))
+            + int64 (int (r.i16()))
+            + int64 i * 7L
+        i <- i + 1
+    checksum
+
+let openTypeBinaryReaderTagOnlyBench (iterations: int) =
+    let data = [| 0x12uy; 0x34uy; 0xFEuy; 0xDCuy; byte 'n'; byte 'a'; byte 'm'; byte 'e' |]
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let r = OpenType.Binary.R(data, 4)
+        checksum <- checksum + int64 (r.tag().Length * 7) + int64 i * 11L
+        i <- i + 1
+    checksum
+
 let private f2dot14be value =
     i16be (int16 value)
 

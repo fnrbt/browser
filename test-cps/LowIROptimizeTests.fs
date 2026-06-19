@@ -617,8 +617,8 @@ let private testLinearCseUncheckedStringChar () =
 let private testPurePrimitiveCse () =
     let add = LowOp(IAdd W64)
     let body =
-        LetPrim(0, add, [Lit 2L; Lit 3L],
-            LetPrim(1, add, [Lit 2L; Lit 3L],
+        LetPrim(0, add, [Vreg 10; Vreg 11],
+            LetPrim(1, add, [Vreg 10; Vreg 11],
                 LetPrim(2, LowOp(IMul W64), [Vreg 0; Vreg 1],
                     Return(Vreg 2))))
 
@@ -630,9 +630,9 @@ let private testPurePrimitiveCse () =
 let private testEffectBoundary () =
     let add = LowOp(IAdd W64)
     let body =
-        LetPrim(0, add, [Lit 2L; Lit 3L],
+        LetPrim(0, add, [Vreg 10; Vreg 11],
             LetPrim(1, LowBuiltin "fsharp_private_field_set_smi", [Lit 3L; Lit 1L; Lit 9L],
-                LetPrim(2, add, [Lit 2L; Lit 3L],
+                LetPrim(2, add, [Vreg 10; Vreg 11],
                     LetPrim(3, LowOp(IMul W64), [Vreg 0; Vreg 2],
                         Return(Vreg 3)))))
 
@@ -640,6 +640,40 @@ let private testEffectBoundary () =
     expect
         "LowIR CSE clears across effectful primitives"
         (stats.PrimitiveCseReuses = 0L && countPrim add optimized = 2)
+
+let private testLiteralLowOpFolding () =
+    let folded64Body =
+        LetPrim(
+            0,
+            LowOp(IAdd W64),
+            [Lit 2L; Lit 3L],
+            LetPrim(
+                1,
+                LowOp(IShl W64),
+                [Vreg 0; Lit 4L],
+                LetPrim(
+                    2,
+                    LowOp(ICmp(W64, Eq)),
+                    [Vreg 1; Lit 80L],
+                    CaseRawBool(Vreg 2, Return(Lit 7L), Return(Lit 9L)))))
+    let folded64, _ =
+        optimize folded64Body
+    let folded32, _ =
+        optimize (LetPrim(0, LowOp(IMul W32), [Lit 4L; Lit 7L], Return(Vreg 0)))
+    let signedCmp32, _ =
+        optimize (LetPrim(0, LowOp(ICmp(W32, Gt)), [Lit -1L; Lit 1L], Return(Vreg 0)))
+    let unsignedCmp32, _ =
+        optimize (LetPrim(0, LowOp(ICmpU(W32, Gt)), [Lit -1L; Lit 1L], Return(Vreg 0)))
+    let divZero, _ =
+        optimize (LetPrim(0, LowOp(IDiv W64), [Lit 1L; Lit 0L], Return(Vreg 0)))
+
+    expect
+        "LowIR folds safe literal LowOp chains and keeps trapping literal ops"
+        (folded64 = Return(Lit 7L)
+         && folded32 = Return(Lit 28L)
+         && signedCmp32 = Return(Lit 0L)
+         && unsignedCmp32 = Return(Lit 1L)
+         && countPrim (LowOp(IDiv W64)) divZero = 1)
 
 let private testLiteralAtomForwardingFoldsBranch () =
     let body =
@@ -941,7 +975,7 @@ let private testBoolLabelParamSplitCompareSelector () =
     let body =
         MultiLabel [
             ("entry", [],
-             LetPrim(1, cmp, [Lit 1L; Lit 2L],
+             LetPrim(1, cmp, [Vreg 20; Vreg 21],
                 LetAtom(10, Vreg 1, Goto "join")))
             ("join", [10], CaseRawBool(Vreg 10, Return(Lit 7L), Return(Lit 9L)))
         ]
@@ -1230,6 +1264,7 @@ let runAll () =
     printfn "=========================================="
     [ testPurePrimitiveCse
       testEffectBoundary
+      testLiteralLowOpFolding
       testLiteralAtomForwardingFoldsBranch
       testLiteralAtomForwardingKeepsTaggedJsFalseTruthiness
       testLiteralAtomForwardingFoldsRawBoolBranchOnlyForCanonicalLiterals

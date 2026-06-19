@@ -142,10 +142,12 @@ The compiler-side carrier is `Js.IR.Types.ProgramOptimizationContract`. The defa
 - Keep pure/no-GC builtin metadata complete at every optimizer stage that uses
   it. Checked and unchecked F# string length/char helpers have the same
   no-effect fact; missing the unchecked variants silently blocks later cleanup.
-- Keep unchecked F# array reads source-proven and opt-in until measured. Raw
-  unchecked aggregate loads are only valid when the lowering stage has already
-  proved the value is a non-null F# array and the index is in range; the current
-  OpenType byte-read experiment is gated because it did not improve throughput.
+- Keep unchecked F# array reads source-proven and local. Raw unchecked aggregate
+  loads are only valid when the lowering stage has already proved the value is
+  a non-null F# array and the index is in range. The OpenType `tag().Length`
+  keeper uses a narrower range fact instead: checked endpoint reads prove the
+  fixed four-byte span and avoid string construction. The global
+  `JS_FCS_OPENTYPE_READER_UNCHECKED_BYTES=1` switch remains diagnostic/opt-in.
 - Fresh F# array element and length facts are valid only while ownership is
   local and non-escaping. Linear CPS may eliminate a fresh F# array constructor
   when all uses are proven projections or length reads, and LowIR may forward

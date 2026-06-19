@@ -894,6 +894,11 @@ let private useFcsOpenTypeReaderUncheckedByteReads () =
     | "1" | "true" | "TRUE" -> true
     | _ -> false
 
+let private useFcsOpenTypeTagLengthFastPath () =
+    match Environment.GetEnvironmentVariable("JS_FCS_OPENTYPE_TAG_LENGTH_FAST") with
+    | "0" | "false" | "FALSE" -> false
+    | _ -> true
+
 let private traceFcsOpenTypeReaderScalarization () =
     match Environment.GetEnvironmentVariable("JS_FCS_OPENTYPE_READER_SCALARS_TRACE") with
     | "1" | "true" | "TRUE" -> true
@@ -4671,6 +4676,57 @@ and private lowerDotIndexedSet env expr =
             (arraySetForShape targetLowered.Shape targetLowered.Expr indexLowered.Expr valueLowered)
             (intLit 0L)
 
+and private lowerTargetWithInferredShape env target =
+    let lowered = lowerExprWithShape env target
+    match lowered.Shape with
+    | UnknownValue ->
+        match inferExprShape env Map.empty target with
+        | UnknownValue -> lowered
+        | inferred -> { lowered with Shape = inferred }
+    | _ -> lowered
+
+and private tryLowerOpenTypeReaderMethodReceiver env funcExpr methodName =
+    let names = collectIdentTexts funcExpr
+    let receiverFromPath =
+        if names.Length >= 2 && (names |> List.last) = methodName then
+            let receiverNames = names |> List.rev |> List.tail |> List.rev
+            tryLowerPathValue env receiverNames
+        else
+            None
+    let receiverFromDotGet =
+        if caseName funcExpr = "DotGet" then
+            let _, fields = unionCaseAndFields funcExpr
+            let prop = names |> List.tryLast
+            if prop = Some methodName then
+                tryField "expr" fields
+                |> Option.orElseWith (fun () -> exprChildFields funcExpr |> List.tryHead |> Option.map snd)
+                |> Option.map (lowerTargetWithInferredShape env)
+            else
+                None
+        else
+            None
+    receiverFromDotGet
+    |> Option.orElseWith (fun () -> receiverFromPath)
+    |> Option.bind (fun receiver ->
+        match receiver.Shape with
+        | OpenTypeReaderValue -> Some receiver
+        | _ -> None)
+
+and private tryLowerOpenTypeReaderTagLength env target =
+    if not (useFcsOpenTypeTagLengthFastPath()) then
+        None
+    else
+        let funcExpr, argExprs = flattenApplication target
+        let methodArgs =
+            methodArgumentExprs argExprs
+            |> List.filter (unitConst >> not)
+        match collectIdentTexts funcExpr |> List.tryLast, methodArgs with
+        | Some "tag", [] ->
+            tryLowerOpenTypeReaderMethodReceiver env funcExpr "tag"
+            |> Option.map (fun reader -> lowerOpenTypeReaderTagLength reader.Expr)
+        | _ ->
+            None
+
 and private lowerDotGet env expr =
     let _, fields = unionCaseAndFields expr
     let target =
@@ -4682,13 +4738,7 @@ and private lowerDotGet env expr =
         |> List.tryLast
         |> Option.defaultWith (fun () -> failwithf "DotGet had no property name; fields=%s" (describeFields fields))
     let targetLowered =
-        let lowered = lowerExprWithShape env target
-        match lowered.Shape with
-        | UnknownValue ->
-            match inferExprShape env Map.empty target with
-            | UnknownValue -> lowered
-            | inferred -> { lowered with Shape = inferred }
-        | _ -> lowered
+        lazy (lowerTargetWithInferredShape env target)
     let rec hasPrefix prefix values =
         match prefix, values with
         | [], _ -> true
@@ -4719,16 +4769,20 @@ and private lowerDotGet env expr =
             else
                 [prop]
         if suffix.Length > 1 && List.last suffix = prop then
-            (Some targetLowered, suffix |> List.take (suffix.Length - 1))
+            let loweredTarget = targetLowered.Value
+            (Some loweredTarget, suffix |> List.take (suffix.Length - 1))
             ||> List.fold (fun current fieldName -> current |> Option.bind (fun receiver -> applyRecordField receiver fieldName))
-            |> Option.defaultValue targetLowered
+            |> Option.defaultValue loweredTarget
         else
-            targetLowered
+            targetLowered.Value
     if prop = "Length" || prop = "Count" then
-        { Expr = lowerLengthValue (targetWithIntermediateFields ()); Shape = int32Shape }
+        match tryLowerOpenTypeReaderTagLength env target with
+        | Some lowered -> lowered
+        | None -> { Expr = lowerLengthValue (targetWithIntermediateFields ()); Shape = int32Shape }
     elif prop = "IsEmpty" then
         { Expr = lowerIsEmptyValue (targetWithIntermediateFields ()); Shape = int32Shape }
     elif prop = "Value" then
+        let targetLowered = targetLowered.Value
         match targetLowered.Shape with
         | RecordValue recordName ->
             env.Types.Records
@@ -4745,6 +4799,7 @@ and private lowerDotGet env expr =
         | _ ->
             { Expr = HL.JsPropGet(targetLowered.Expr, prop); Shape = UnknownValue }
     else
+        let targetLowered = targetLowered.Value
         match targetLowered.Shape with
         | RecordValue recordName ->
             env.Types.Records
@@ -6933,6 +6988,33 @@ and private lowerOpenTypeReaderTag reader =
                 call "str_concat" [charAt pos 2L; charAt pos 3L]
             ])
         StringValue
+
+and private lowerOpenTypeReaderTagLength reader =
+    let dataId = freshIdent "opentype_reader_tag_data"
+    let baseId = freshIdent "opentype_reader_tag_base"
+    let b0Id = freshIdent "opentype_reader_tag_b0"
+    let b3Id = freshIdent "opentype_reader_tag_b3"
+    openTypeReaderRead
+        reader
+        4L
+        (fun pos ->
+            let data = HL.Var dataId
+            let index0 = HL.Op(IAdd W64, [HL.Var baseId; pos])
+            let index3 = HL.Op(IAdd W64, [index0; intLit 3L])
+            HL.Let(
+                [dataId],
+                openTypeReaderData reader,
+                HL.Let(
+                    [baseId],
+                    openTypeReaderBase reader,
+                    HL.Let(
+                        [b0Id],
+                        openTypeReaderByteGet data index0,
+                        HL.Let(
+                            [b3Id],
+                            openTypeReaderByteGet data index3,
+                            intLit 4L)))))
+        int32Shape
 
 and private openTypeWriterByteShape = IntValue(W8, Unsigned)
 
@@ -16687,6 +16769,10 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "opentype-font-load-sfnt-core-tiny-header-pack" -> Text.FcsOpenTypeCoreBench.openTypeFontLoadSfntCoreTinyHeaderPackBench
         | "opentype-font-load-sfnt-core-tiny-field" -> Text.FcsOpenTypeCoreBench.openTypeFontLoadSfntCoreTinyFieldBench
         | "opentype-binary-reader" -> Text.FcsOpenTypeCoreBench.openTypeBinaryReaderBench
+        | "opentype-byte-array-index-sum" -> Text.FcsOpenTypeCoreBench.openTypeByteArrayIndexSumBench
+        | "opentype-byte-array-u16" -> Text.FcsOpenTypeCoreBench.openTypeByteArrayU16Bench
+        | "opentype-binary-reader-u16-only" -> Text.FcsOpenTypeCoreBench.openTypeBinaryReaderU16OnlyBench
+        | "opentype-binary-reader-tag-only" -> Text.FcsOpenTypeCoreBench.openTypeBinaryReaderTagOnlyBench
         | "html-textlayout" -> Browser.FcsHtmlTextLayoutBench.htmlTextLayoutBench
         | "html-dom-shape" -> Browser.FcsHtmlTextLayoutBench.htmlDomShapeBench
         | "html-textsegments" -> Browser.FcsHtmlTextLayoutBench.htmlTextSegmentsBench
