@@ -235,21 +235,22 @@ Focused direct `byte[]` probes after the generic LowIR cleanup:
 
 | Probe | Iterations | FCS | .NET | FCS/.NET | checksum |
 |---|---:|---:|---:|---:|---:|
-| direct byte array index/sum | 50,000,000 | 381.03M/s | 494.21M/s | 77.1% | 3,750,005,931,250,000 |
-| direct byte array u16 assembly | 50,000,000 | 335.43M/s | 339.18M/s | 98.9% | 6,251,576,950,000,000 |
+| direct byte array index/sum | 50,000,000 | 645.87M/s | 490.04M/s | 131.8% | 3,750,005,931,250,000 |
+| direct byte array u16 assembly | 50,000,000 | 410.71M/s | 343.20M/s | 119.7% | 6,251,576,950,000,000 |
 
 These rows are plain F# `byte[]` indexing and big-endian assembly. They do not
 use `OpenType.Binary.R/W` semantics. LowIR now proves the modulo ranges for
 power-of-two lengths, rewrites the direct index to
 `fsharp_byte_array_get_u8_unchecked`, and turns `% 8`/`% 4` into `and` masks
 when non-negative range facts prove that signed remainder has unsigned-mask
-semantics. The remaining direct-index gap is extension/control overhead around
-the load. The `u16` row now uses a generic LowIR lane fold: adjacent unchecked
-`byte[]` reads with a proved `i + 1` index and dead intermediate byte/shift
-temps become `fsharp_byte_array_get_u16_be_unchecked`. With
-`JS_LOWIR_OPT_BYTE_ARRAY_LANES=0`, the same benchmark drops to `228.22M/s`, so
-the measured gain is from the generic lane rule rather than an OpenType/name
-shortcut.
+semantics. LowIR also records bounded results for typed byte and char reads and
+erases `x << 32 >> 32` sign-clean pairs only when range facts prove `x` is a
+non-negative signed-32 value, or when the source is an in-range literal. With
+`JS_LOWIR_OPT_SIGN_CLEAN=0`, the index row drops to `380.19M/s` and the `u16`
+row drops to `287.97M/s`; with `JS_LOWIR_OPT_BYTE_ARRAY_LANES=0`, the `u16` row
+drops to `263.57M/s`. These are focused `byte[]` microbenches, so the
+above-.NET rows are useful code-shape signals, not evidence that the full text
+or layout stack is already above .NET.
 
 ### F# Array Facts and W32 Branches
 

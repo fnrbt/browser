@@ -921,6 +921,43 @@ let private testFSharpByteArrayU16LaneFoldOptOut () =
          && countPrim u16Get optimized = 0
          && countPrim (LowOp(IOr W16)) optimized = 1)
 
+let private byteArrayU16SignCleanBody rest =
+    LetPrim(1, LowBuiltin "fsharp_byte_array_get_u16_be_unchecked", [Vreg 0; Vreg 2],
+        LetPrim(3, LowOp(IShl W64), [Vreg 1; Lit 32L],
+            LetPrim(4, LowOp(IShr W64), [Vreg 3; Lit 32L],
+                rest)))
+
+let private testSignCleanFoldUsesTypedByteRange () =
+    let optimized, stats = optimize (byteArrayU16SignCleanBody (Return(Vreg 4)))
+    expect
+        "LowIR folds non-negative W32 sign-clean after typed byte-array u16 reads"
+        (stats.SignCleansFolded = 1L
+         && countPrim (LowBuiltin "fsharp_byte_array_get_u16_be_unchecked") optimized = 1
+         && countPrim (LowOp(IShl W64)) optimized = 0
+         && countPrim (LowOp(IShr W64)) optimized = 0)
+
+let private testSignCleanFoldKeepsLiveShift () =
+    let body =
+        byteArrayU16SignCleanBody (
+            LetPrim(5, LowOp(IAdd W64), [Vreg 3; Vreg 4],
+                Return(Vreg 5)))
+    let optimized, stats = optimize body
+    expect
+        "LowIR keeps sign-clean shift when the shifted temp remains live"
+        (stats.SignCleansFolded = 0L
+         && countPrim (LowOp(IShl W64)) optimized = 1
+         && countPrim (LowOp(IShr W64)) optimized = 1)
+
+let private testSignCleanFoldOptOut () =
+    let optimized, stats =
+        withEnv "JS_LOWIR_OPT_SIGN_CLEAN" "0" (fun () ->
+            optimize (byteArrayU16SignCleanBody (Return(Vreg 4))))
+    expect
+        "LowIR sign-clean folding has an opt-out"
+        (stats.SignCleansFolded = 0L
+         && countPrim (LowOp(IShl W64)) optimized = 1
+         && countPrim (LowOp(IShr W64)) optimized = 1)
+
 let private testFSharpArrayKnownLengthReadTightenedFromRangeProof () =
     let knownLengthGet = LowBuiltin "fsharp_array_get_index_raw_known_length"
     let uncheckedGet = LowBuiltin "fsharp_array_get_index_raw_unchecked"
@@ -1053,9 +1090,12 @@ let private testFSharpArrayUncheckedReadFromSignExtendedInductionRangeProof () =
         "LowIR keeps induction ranges through sign-extension noise"
         (stats.FSharpArrayReadsUnchecked = 1L
          && stats.FSharpArrayReadsKnownLength = 0L
+         && stats.SignCleansFolded = 2L
          && countPrim fieldGet optimized = 0
          && countPrim knownLengthGet optimized = 0
-         && countPrim uncheckedGet optimized = 1)
+         && countPrim uncheckedGet optimized = 1
+         && countPrim (LowOp(IShl W64)) optimized = 0
+         && countPrim (LowOp(IShr W64)) optimized = 0)
 
 let private testSignedPowerOfTwoRemainderUsesMaskAfterInductionRangeProof () =
     let init =
@@ -1633,6 +1673,9 @@ let runAll () =
       testFSharpByteArrayU16LaneFold
       testFSharpByteArrayU16LaneFoldKeepsLiveIntermediate
       testFSharpByteArrayU16LaneFoldOptOut
+      testSignCleanFoldUsesTypedByteRange
+      testSignCleanFoldKeepsLiveShift
+      testSignCleanFoldOptOut
       testFSharpArrayKnownLengthReadTightenedFromRangeProof
       testFSharpArrayUncheckedReadFromInductionRangeProof
       testFSharpArrayUncheckedReadFromFunctionInductionRangeProof

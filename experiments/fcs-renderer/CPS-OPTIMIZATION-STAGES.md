@@ -160,6 +160,10 @@ The compiler-side carrier is `Js.IR.Types.ProgramOptimizationContract`. The defa
   adjacent unchecked typed byte-array reads into a lane read only after that
   proof, and only when the intermediate byte, shift, and index temporaries are
   dead.
+- Do not assume arbitrary W32 values are sign-canonical in W64 registers. LowIR
+  may erase `x << 32 >> 32` only when the source is an in-range literal or range
+  facts prove a non-negative signed-32 value, and only when the intermediate
+  shifted temp is dead.
 - Fresh F# array element and length facts are valid only while ownership is
   local and non-escaping. Linear CPS may eliminate a fresh F# array constructor
   when all uses are proven projections or length reads, and LowIR may forward
