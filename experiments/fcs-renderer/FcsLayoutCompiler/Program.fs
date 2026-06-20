@@ -2074,7 +2074,12 @@ let private isFunctionBinding binding =
 
 let private shapeOfParam (types: TypeShapes) typeName =
     match typeName with
-    | Some name -> shapeOfType types name
+    | Some name ->
+        let baseName, _ = splitEncodedTypeName name
+        if useFcsRawFloatIntrinsics() && isFloatType (simpleTypeName baseName) then
+            RawFloat64Value
+        else
+            shapeOfType types name
     | None -> UnknownValue
 
 let private bindingParamValues types binding overrideShapes =
@@ -3075,6 +3080,9 @@ let private lowerValueOptionNone () =
 
 let private lowerValueOptionSome value =
     lowerOptionSome value
+
+let private lowerValueOptionSomeValue (value: LoweredExpr) =
+    lowerOptionSomeValue value
 
 let private lowerDocumentWorldCreateNode (types: TypeShapes) prototypeGlobal nodeType kindCase tagName textValue =
     let record, kindField, widthField, heightField = domRecordAndFields types
@@ -10255,6 +10263,95 @@ and private numericMinMaxOrPartial intCmp floatCmp (values: LoweredExpr list) : 
     | _ ->
         failwithf "min/max expected one or two arguments, got %d" values.Length
 
+and private tryLowerUnicodeUcdCall funcName canonicalFuncName funcIdentTexts lastName loweredArgs =
+    let isMember memberName =
+        let exact = "Unicode.Ucd." + memberName
+        [ funcName; canonicalFuncName; qualifiedName funcIdentTexts ]
+        |> List.exists (fun name ->
+            name = exact || name.EndsWith("." + exact, StringComparison.Ordinal))
+    let codePointArg value =
+        coerceIntExpr W64 (taggedNumberToRawInt value) value.Shape
+    let oneArg builtin shape =
+        match loweredArgs with
+        | [codePoint] -> Some { Expr = call builtin [codePointArg codePoint]; Shape = shape }
+        | _ -> failwithf "Unicode.Ucd.%s expected one argument, got %d" lastName loweredArgs.Length
+    let oneArgScalar builtin =
+        oneArg builtin int32Shape
+    let oneArgInt builtin =
+        oneArg builtin int32Shape
+    let oneArgBool builtin =
+        oneArg builtin int32Shape
+    let oneArgArray builtin =
+        oneArg builtin (ArrayValue int32Shape)
+    let twoArgValueOption builtin =
+        match loweredArgs with
+        | [starter; combining] ->
+            let resultId = freshIdent "ucd_compose"
+            let result = HL.Var resultId
+            Some {
+                Expr =
+                    HL.Let(
+                        [resultId],
+                        call builtin [codePointArg starter; codePointArg combining],
+                        HL.IfRawBool(
+                            HL.Op(ICmp(W64, Lt), [result; intLit 0L]),
+                            lowerValueOptionNone (),
+                            lowerValueOptionSomeValue { Expr = result; Shape = int32Shape }))
+                Shape = ValueOptionValue int32Shape
+            }
+        | _ -> failwithf "Unicode.Ucd.%s expected two arguments, got %d" lastName loweredArgs.Length
+    match lastName with
+    | "generalCategory" when isMember "generalCategory" -> oneArgScalar "fcs_ucd_general_category"
+    | "bidiClass" when isMember "bidiClass" -> oneArgScalar "fcs_ucd_bidi_class"
+    | "canonicalCombiningClass" when isMember "canonicalCombiningClass" -> oneArgInt "fcs_ucd_canonical_combining_class"
+    | "bidiPairedBracketType" when isMember "bidiPairedBracketType" -> oneArgScalar "fcs_ucd_bidi_paired_bracket_type"
+    | "bidiPairedBracket" when isMember "bidiPairedBracket" -> oneArgInt "fcs_ucd_bidi_paired_bracket"
+    | "bidiMirroringGlyph" when isMember "bidiMirroringGlyph" -> oneArgInt "fcs_ucd_bidi_mirroring_glyph"
+    | "script" when isMember "script" -> oneArgScalar "fcs_ucd_script"
+    | "joiningType" when isMember "joiningType" -> oneArgScalar "fcs_ucd_joining_type"
+    | "joiningGroup" when isMember "joiningGroup" -> oneArgScalar "fcs_ucd_joining_group"
+    | "indicSyllabicCategory" when isMember "indicSyllabicCategory" -> oneArgScalar "fcs_ucd_indic_syllabic_category"
+    | "indicPositionalCategory" when isMember "indicPositionalCategory" -> oneArgScalar "fcs_ucd_indic_positional_category"
+    | "graphemeClusterBreak" when isMember "graphemeClusterBreak" -> oneArgScalar "fcs_ucd_grapheme_cluster_break"
+    | "wordBreak" when isMember "wordBreak" -> oneArgScalar "fcs_ucd_word_break"
+    | "sentenceBreak" when isMember "sentenceBreak" -> oneArgScalar "fcs_ucd_sentence_break"
+    | "lineBreak" when isMember "lineBreak" -> oneArgScalar "fcs_ucd_line_break"
+    | "eastAsianWidth" when isMember "eastAsianWidth" -> oneArgScalar "fcs_ucd_east_asian_width"
+    | "verticalOrientation" when isMember "verticalOrientation" -> oneArgScalar "fcs_ucd_vertical_orientation"
+    | "isEmoji" when isMember "isEmoji" -> oneArgBool "fcs_ucd_is_emoji"
+    | "isEmojiPresentation" when isMember "isEmojiPresentation" -> oneArgBool "fcs_ucd_is_emoji_presentation"
+    | "isEmojiModifier" when isMember "isEmojiModifier" -> oneArgBool "fcs_ucd_is_emoji_modifier"
+    | "isEmojiModifierBase" when isMember "isEmojiModifierBase" -> oneArgBool "fcs_ucd_is_emoji_modifier_base"
+    | "isEmojiComponent" when isMember "isEmojiComponent" -> oneArgBool "fcs_ucd_is_emoji_component"
+    | "isExtendedPictographic" when isMember "isExtendedPictographic" -> oneArgBool "fcs_ucd_is_extended_pictographic"
+    | "nfcQuickCheck" when isMember "nfcQuickCheck" -> oneArgScalar "fcs_ucd_nfc_quick_check"
+    | "nfdQuickCheck" when isMember "nfdQuickCheck" -> oneArgScalar "fcs_ucd_nfd_quick_check"
+    | "nfkcQuickCheck" when isMember "nfkcQuickCheck" -> oneArgScalar "fcs_ucd_nfkc_quick_check"
+    | "nfkdQuickCheck" when isMember "nfkdQuickCheck" -> oneArgScalar "fcs_ucd_nfkd_quick_check"
+    | "isAlphabetic" when isMember "isAlphabetic" -> oneArgBool "fcs_ucd_is_alphabetic"
+    | "isWhiteSpace" when isMember "isWhiteSpace" -> oneArgBool "fcs_ucd_is_white_space"
+    | "isDefaultIgnorable" when isMember "isDefaultIgnorable" -> oneArgBool "fcs_ucd_is_default_ignorable"
+    | "isGraphemeBase" when isMember "isGraphemeBase" -> oneArgBool "fcs_ucd_is_grapheme_base"
+    | "isGraphemeExtend" when isMember "isGraphemeExtend" -> oneArgBool "fcs_ucd_is_grapheme_extend"
+    | "isBidiControl" when isMember "isBidiControl" -> oneArgBool "fcs_ucd_is_bidi_control"
+    | "isJoinControl" when isMember "isJoinControl" -> oneArgBool "fcs_ucd_is_join_control"
+    | "isIdStart" when isMember "isIdStart" -> oneArgBool "fcs_ucd_is_id_start"
+    | "isIdContinue" when isMember "isIdContinue" -> oneArgBool "fcs_ucd_is_id_continue"
+    | "isXidStart" when isMember "isXidStart" -> oneArgBool "fcs_ucd_is_xid_start"
+    | "isXidContinue" when isMember "isXidContinue" -> oneArgBool "fcs_ucd_is_xid_continue"
+    | "isMath" when isMember "isMath" -> oneArgBool "fcs_ucd_is_math"
+    | "isUppercase" when isMember "isUppercase" -> oneArgBool "fcs_ucd_is_uppercase"
+    | "isLowercase" when isMember "isLowercase" -> oneArgBool "fcs_ucd_is_lowercase"
+    | "isNoncharacter" when isMember "isNoncharacter" -> oneArgBool "fcs_ucd_is_noncharacter"
+    | "isVariationSelector" when isMember "isVariationSelector" -> oneArgBool "fcs_ucd_is_variation_selector"
+    | "canonicalDecomposition" when isMember "canonicalDecomposition" -> oneArgArray "fcs_ucd_canonical_decomposition"
+    | "compatibilityDecomposition" when isMember "compatibilityDecomposition" -> oneArgArray "fcs_ucd_compatibility_decomposition"
+    | "canonicalCompose" when isMember "canonicalCompose" -> twoArgValueOption "fcs_ucd_canonical_compose"
+    | "simpleUppercase" when isMember "simpleUppercase" -> oneArgInt "fcs_ucd_simple_uppercase"
+    | "simpleLowercase" when isMember "simpleLowercase" -> oneArgInt "fcs_ucd_simple_lowercase"
+    | "simpleTitlecase" when isMember "simpleTitlecase" -> oneArgInt "fcs_ucd_simple_titlecase"
+    | _ -> None
+
 and private tryLowerInstanceMethod env funcExpr methodName argExprs =
     let names = collectIdentTexts funcExpr
     let receiverFromPath =
@@ -11027,7 +11124,7 @@ and private lowerApplication env expr =
             | _ -> failwithf "EnumOfValue expected one argument, got %d" loweredArgs.Length
         | _, "ValueSome" ->
             match loweredArgs with
-            | [value] -> { Expr = lowerValueOptionSome value.Expr; Shape = ValueOptionValue value.Shape }
+            | [value] -> { Expr = lowerValueOptionSomeValue value; Shape = ValueOptionValue value.Shape }
             | _ -> failwithf "ValueSome expected one argument, got %d" loweredArgs.Length
         | _, "ValueNone" ->
             match args with
@@ -11951,14 +12048,17 @@ and private lowerApplication env expr =
         | _, "op_LeftShift" -> integerShift (IShl W64)
         | _, "op_RightShift" -> integerShift (IShr W64)
         | _ ->
-            match tryLowerInstanceMethod env funcExpr lastName argExprs with
+            match tryLowerUnicodeUcdCall funcName canonicalFuncName funcIdentTexts lastName loweredArgs with
             | Some lowered -> lowered
             | None ->
-                let callShape = fallbackCallShape ()
-                {
-                    Expr = HL.Call((lowerExprWithShape env funcExpr).Expr, adaptCallArgumentsForCallee env funcExpr loweredArgs)
-                    Shape = callShape
-                }
+                match tryLowerInstanceMethod env funcExpr lastName argExprs with
+                | Some lowered -> lowered
+                | None ->
+                    let callShape = fallbackCallShape ()
+                    {
+                        Expr = HL.Call((lowerExprWithShape env funcExpr).Expr, adaptCallArgumentsForCallee env funcExpr loweredArgs)
+                        Shape = callShape
+                    }
 
     wrapLambdaBindings result
 
@@ -13929,6 +14029,73 @@ let private splitFunctionsForTopValues functions liveTopValues =
         |> List.filter (fun (name, _, _, _) -> not (Set.contains (Js.IR.Ident.name name) preTopNames))
     preTopFunctions, postTopFunctions
 
+let private topValueName (name: Ident.Ident, _value: HL.Expr) =
+    Js.IR.Ident.name name
+
+let private topValueNameSet bindings =
+    bindings
+    |> List.map topValueName
+    |> Set.ofList
+
+let private topValueDeps topNames ownName value =
+    HL.freeVars value
+    |> Seq.map Js.IR.Ident.name
+    |> Set.ofSeq
+    |> Set.intersect topNames
+    |> Set.remove ownName
+
+let private orderTopValueBindings bindings =
+    let bindings = bindings |> Seq.toList
+    let topNames = topValueNameSet bindings
+    let latestByName =
+        bindings
+        |> List.mapi (fun i binding -> topValueName binding, (i, binding))
+        |> Map.ofList
+    let depsByName =
+        bindings
+        |> List.map (fun ((name, value) as binding) ->
+            let ownName = topValueName binding
+            ownName, topValueDeps topNames ownName value)
+        |> Map.ofList
+    let ordered = ResizeArray<_>()
+    let visiting = System.Collections.Generic.HashSet<string>(StringComparer.Ordinal)
+    let visited = System.Collections.Generic.HashSet<string>(StringComparer.Ordinal)
+    let rec visit name =
+        if visited.Contains name then
+            ()
+        elif visiting.Contains name then
+            ()
+        else
+            visiting.Add name |> ignore
+            match Map.tryFind name depsByName with
+            | Some deps -> deps |> Set.iter visit
+            | None -> ()
+            visiting.Remove name |> ignore
+            visited.Add name |> ignore
+            match Map.tryFind name latestByName with
+            | Some(_, binding) -> ordered.Add binding
+            | None -> ()
+    bindings |> List.iter (topValueName >> visit)
+    ordered |> Seq.toList
+
+let private closeTopValueNames bindings seedNames =
+    let bindings = bindings |> Seq.toList
+    let topNames = topValueNameSet bindings
+    let depsByName =
+        bindings
+        |> List.map (fun ((name, value) as binding) ->
+            let ownName = topValueName binding
+            ownName, topValueDeps topNames ownName value)
+        |> Map.ofList
+    let visited = System.Collections.Generic.HashSet<string>(StringComparer.Ordinal)
+    let rec visit name =
+        if Set.contains name topNames && visited.Add name then
+            match Map.tryFind name depsByName with
+            | Some deps -> deps |> Set.iter visit
+            | None -> ()
+    seedNames |> Set.iter visit
+    visited |> Seq.toList |> Set.ofSeq
+
 let private lowerEnvConstants typeShapes constants =
     Map.fold (fun acc key value -> Map.add key value acc) constants typeShapes.EnumCases
 
@@ -14046,7 +14213,10 @@ let private buildHighLang parseTree =
     if not (functions |> Seq.exists (fun (name, _, _, _) -> Js.IR.Ident.name name = renderName)) then
         failwith "No top-level render function was lowered"
 
-    let liveTopValues = topValueBindings |> Seq.toList
+    let liveTopValues =
+        topValueBindings
+        |> Seq.toList
+        |> orderTopValueBindings
     let preTopFunctions, postTopFunctions =
         splitFunctionsForTopValues (functions |> Seq.toList) liveTopValues
     let mainBody =
@@ -14670,18 +14840,19 @@ let private buildHighLangEntry parseTree entryName args =
                 closeEntryBindings (Set.singleton entryName) Set.empty)
     let preTopFunctions, postTopFunctions =
         splitFunctionsForTopValues reachableFunctions liveTopValues
-    let preTopFunctionNames =
+    let topValueNames = topValueNameSet liveTopValues
+    let preTopValueSeeds =
         preTopFunctions
-        |> List.map (fun (name, _, _, _) -> Js.IR.Ident.name name)
+        |> List.collect (fun (_, _, _, body) -> HL.freeVars body |> Set.toList)
+        |> List.map Js.IR.Ident.name
         |> Set.ofList
+        |> Set.intersect topValueNames
+    let earlyTopNames = closeTopValueNames liveTopValues preTopValueSeeds
     let earlyTopValues, lateTopValues =
         liveTopValues
-        |> List.partition (fun (_, value) ->
-            HL.freeVars value
-            |> Seq.map Js.IR.Ident.name
-            |> Set.ofSeq
-            |> Set.intersect preTopFunctionNames
-            |> Set.isEmpty)
+        |> List.partition (fun binding -> Set.contains (topValueName binding) earlyTopNames)
+    let earlyTopValues = orderTopValueBindings earlyTopValues
+    let lateTopValues = orderTopValueBindings lateTopValues
     let mainBody =
         HL.Return [HL.Call(HL.Var(sourceIdent entryName), args)]
         |> wrapFunctionBindings postTopFunctions
@@ -18351,37 +18522,45 @@ let private requireFcsFloat condition message =
         failwithf "fcs float check failed: %s" message
 
 let private checkFcsFloatOps () =
-    let rawValue =
-        {
-            Expr = HL.Var(sourceIdent "__fcs_float_value")
-            Shape = RawFloat64Value
-        }
-    let negated = numericUnaryNeg rawValue
-    requireFcsFloat (negated.Shape = RawFloat64Value) "raw float unary negation must preserve RawFloat64Value shape"
-    requireFcsFloat
-        (match negated.Expr with
-         | HL.Op(IXor W64, [_; HL.Lit(HL.LInt mask)]) when mask = Int64.MinValue -> true
-         | _ -> false)
-        "raw float unary negation must flip the sign bit"
-    requireFcsFloat
-        (not (exprContains (function | HL.Op(ISub _, _) -> true | _ -> false) negated.Expr))
-        "float unary negation must not lower through integer subtraction"
-
-    let sum = numericBinary (IAdd W64) 0L [rawValue; rawValue]
-    requireFcsFloat (sum.Shape = RawFloat64Value) "raw float addition must produce RawFloat64Value shape"
-    requireFcsFloat
-        (exprContains (function | HL.Intrinsic(FloatAdd, _) -> true | _ -> false) sum.Expr)
-        "raw float addition must use the raw FloatAdd intrinsic"
-
-    let cmp = numericCompare (ICmp(W64, Eq)) 4L [rawValue; rawValue]
-    requireFcsFloat (cmp.Shape = int32Shape) "raw float comparison must produce raw boolean int32 shape"
-    requireFcsFloat
-        (exprContains (function | HL.Intrinsic(FloatCmp, _) -> true | _ -> false) cmp.Expr)
-        "raw float comparison must use the raw FloatCmp intrinsic"
-
     let oldRawEnv = Environment.GetEnvironmentVariable("JS_FCS_RAW_FLOAT_INTRINSICS")
-    try
+    let rawChecks () =
+        Environment.SetEnvironmentVariable("JS_FCS_RAW_FLOAT_INTRINSICS", "1")
+        let rawValue =
+            {
+                Expr = HL.Var(sourceIdent "__fcs_float_value")
+                Shape = RawFloat64Value
+            }
+        requireFcsFloat
+            (shapeOfParam emptyTypeShapes (Some "float") = RawFloat64Value)
+            "typed float parameters must use RawFloat64Value shape when raw-float intrinsics are enabled"
+        let negated = numericUnaryNeg rawValue
+        requireFcsFloat (negated.Shape = RawFloat64Value) "raw float unary negation must preserve RawFloat64Value shape"
+        requireFcsFloat
+            (match negated.Expr with
+             | HL.Op(IXor W64, [_; HL.Lit(HL.LInt mask)]) when mask = Int64.MinValue -> true
+             | _ -> false)
+            "raw float unary negation must flip the sign bit"
+        requireFcsFloat
+            (not (exprContains (function | HL.Op(ISub _, _) -> true | _ -> false) negated.Expr))
+            "float unary negation must not lower through integer subtraction"
+
+        let sum = numericBinary (IAdd W64) 0L [rawValue; rawValue]
+        requireFcsFloat (sum.Shape = RawFloat64Value) "raw float addition must produce RawFloat64Value shape"
+        requireFcsFloat
+            (exprContains (function | HL.Intrinsic(FloatAdd, _) -> true | _ -> false) sum.Expr)
+            "raw float addition must use the raw FloatAdd intrinsic"
+
+        let cmp = numericCompare (ICmp(W64, Eq)) 4L [rawValue; rawValue]
+        requireFcsFloat (cmp.Shape = int32Shape) "raw float comparison must produce raw boolean int32 shape"
+        requireFcsFloat
+            (exprContains (function | HL.Intrinsic(FloatCmp, _) -> true | _ -> false) cmp.Expr)
+            "raw float comparison must use the raw FloatCmp intrinsic"
+
+    let optOutChecks () =
         Environment.SetEnvironmentVariable("JS_FCS_RAW_FLOAT_INTRINSICS", "0")
+        requireFcsFloat
+            (shapeOfParam emptyTypeShapes (Some "float") = FloatValue)
+            "raw-float opt-out must preserve tagged FloatValue parameter shape"
         let taggedValue =
             {
                 Expr = HL.Var(sourceIdent "__fcs_tagged_float_value")
@@ -18394,6 +18573,10 @@ let private checkFcsFloatOps () =
              | HL.Builtin("fsharp_float_arith", [HL.Lit(HL.LInt 1L); HL.Lit(HL.LFloat 0.0); _]) -> true
              | _ -> false)
             "raw-float opt-out must use tagged float subtraction"
+
+    try
+        rawChecks ()
+        optOutChecks ()
     finally
         Environment.SetEnvironmentVariable("JS_FCS_RAW_FLOAT_INTRINSICS", oldRawEnv)
 
