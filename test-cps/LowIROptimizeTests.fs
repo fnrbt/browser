@@ -1488,6 +1488,26 @@ let private testGotoArgsLoweringPreservesParallelCopy () =
         "LowIR GotoArgs lowering stages parallel copies before assigning join params"
         preservesSwap
 
+let private testGotoArgsLoweringRejectsOutOfScopeNestedLabel () =
+    let body =
+        MultiLabel [
+            ("outer", [], MultiLabel [
+                ("inner", [1], Return(Vreg 1))
+            ])
+            ("bad", [], GotoArgs("inner", [Lit 7L]))
+        ]
+
+    let rejectsOutOfScopeJump =
+        try
+            lowerGotoArgsToAssignments body |> ignore
+            false
+        with ex ->
+            ex.Message.Contains("inner")
+
+    expect
+        "LowIR GotoArgs lowering rejects jumps to nested labels outside lexical scope"
+        rejectsOutOfScopeJump
+
 let private testPrunedMultiLabelParamsDropGotoArgs () =
     let body =
         MultiLabel [
@@ -1911,6 +1931,7 @@ let runAll () =
       testJumpOnlyCatchLabelIsPinned
       testConstantLabelParamSpecialized
       testGotoArgsLoweringPreservesParallelCopy
+      testGotoArgsLoweringRejectsOutOfScopeNestedLabel
       testPrunedMultiLabelParamsDropGotoArgs
       testConstantLabelParamKeepsMixedIncomingValues
       testConstantLabelParamPreservesProtectedCatchLabel
