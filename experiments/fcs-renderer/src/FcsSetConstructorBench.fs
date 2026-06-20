@@ -227,3 +227,380 @@ let regexReplaceBench (iterations: int) =
             checksum <- checksum + int64 (int normalized.[normalized.Length - 1]) * 5L
         i <- i + 1
     checksum
+
+type private GenericSides<'T> =
+    { Top: 'T
+      Bottom: 'T }
+
+type private GenericBorder =
+    { Width: float
+      Code: int }
+
+type private Cursor =
+    { Input: string
+      mutable Pos: int }
+
+let private cursorAtEnd p =
+    p.Pos >= p.Input.Length
+
+let private cursorPeek p =
+    if cursorAtEnd p then '\000' else p.Input.[p.Pos]
+
+let private cursorAdvance p =
+    p.Pos <- p.Pos + 1
+
+let private nestedGenericRecordScore (padding: GenericSides<float>) (border: GenericSides<GenericBorder>) =
+    if padding.Top = 0.0 && border.Top.Width > 0.0 then
+        int64 border.Top.Code + int64 (int border.Top.Width) * 17L
+    elif padding.Bottom = 0.0 && border.Bottom.Width > 0.0 then
+        int64 border.Bottom.Code + int64 (int border.Bottom.Width) * 19L
+    else
+        3L
+
+let nestedGenericRecordFieldChainBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let padding =
+            { Top = if i % 2 = 0 then 0.0 else 1.0
+              Bottom = if i % 3 = 0 then 0.0 else 2.0 }
+        let border =
+            { Top = { Width = float ((i % 5) + 1); Code = i % 11 }
+              Bottom = { Width = float ((i % 7) + 1); Code = i % 13 } }
+        checksum <- checksum + nestedGenericRecordScore padding border
+        i <- i + 1
+    checksum
+
+let listAppendOptionToListBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let left = if i % 2 = 0 then Some (i + 3) else None
+        let right = if i % 3 = 0 then Some (i + 7) else None
+        let values = List.append (left |> Option.toList) (right |> Option.toList)
+        for value in values do
+            checksum <- checksum + int64 (value % 23) * 31L + int64 values.Length
+        i <- i + 1
+    checksum
+
+let optionBindMapTryFindBench (iterations: int) =
+    let values =
+        Map.ofList [
+            "a", "17"
+            "b", "not-a-number"
+            "c", "41"
+        ]
+    let parseIntOption (text: string) =
+        match System.Int32.TryParse(text) with
+        | true, value -> Some value
+        | _ -> None
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let key =
+            if i % 3 = 0 then "a"
+            elif i % 3 = 1 then "b"
+            else "missing"
+        match values.TryFind key |> Option.bind parseIntOption with
+        | Some value -> checksum <- checksum + int64 value * 37L + int64 (i % 11)
+        | None -> checksum <- checksum + 19L + int64 (i % 7)
+        i <- i + 1
+    checksum
+
+let boxOptionCastBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let payload = [ i; i + 1; i + 2 ]
+        let boxed = if i % 2 = 0 then Some (box payload) else None
+        match boxed with
+        | Some value ->
+            checksum <- checksum + if isNull value then 5L else int64 payload.Length * 17L + int64 (i % 29)
+        | None ->
+            checksum <- checksum + 7L
+        i <- i + 1
+    checksum
+
+let mapChangeUpdateRemoveBench (iterations: int) =
+    let mutable values = Map.empty<string, int>
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let key =
+            if i % 3 = 0 then "a"
+            elif i % 3 = 1 then "b"
+            else "c"
+        values <-
+            values
+            |> Map.change key (function
+                | Some old when i % 5 = 0 -> None
+                | Some old -> Some(old + (i % 7) + 1)
+                | None -> Some((i % 11) + 3))
+        match Map.tryFind key values with
+        | Some value -> checksum <- checksum + int64 value * 13L + int64 (i % 17)
+        | None -> checksum <- checksum + 23L + int64 (i % 19)
+        i <- i + 1
+    checksum
+
+let listConcatBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let groups =
+            [
+                [ i; i + 1 ]
+                []
+                [ i + 2; i + 3; i % 7 ]
+            ]
+        let values = groups |> List.concat
+        for value in values do
+            checksum <- checksum + int64 (value % 31) * 11L + int64 values.Length
+        i <- i + 1
+    checksum
+
+let mapContainsKeyBench (iterations: int) =
+    let mutable values =
+        Map.empty<string, int>
+        |> Map.add "a" 1
+        |> Map.add "b" 2
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        if i % 4 = 0 then
+            values <- values |> Map.change "c" (function Some old -> Some(old + 1) | None -> Some i)
+        let key =
+            if i % 3 = 0 then "a"
+            elif i % 3 = 1 then "c"
+            else "missing"
+        if values |> Map.containsKey key then
+            checksum <- checksum + 31L + int64 (i % 17)
+        else
+            checksum <- checksum + 7L + int64 (i % 11)
+        i <- i + 1
+    checksum
+
+let defaultOfBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let text = Unchecked.defaultof<string>
+        let border = Unchecked.defaultof<GenericBorder>
+        if isNull text then
+            checksum <- checksum + 17L + int64 (i % 13)
+        else
+            checksum <- checksum + 3L
+        if isNull (box border) then
+            checksum <- checksum + 23L + int64 (i % 7)
+        else
+            checksum <- checksum + 5L
+        i <- i + 1
+    checksum
+
+let floorFloatBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let value =
+            if i % 2 = 0 then float i / 3.0 + 0.75
+            else -((float i / 5.0) + 0.25)
+        checksum <- checksum + int64 (int (floor value)) * 17L + int64 (i % 23)
+        i <- i + 1
+    checksum
+
+let listFoldBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let values = [ i % 7; i % 11; i % 13 ]
+        let sum = values |> List.fold (fun acc value -> acc + value * 3) 5
+        let maxValue = List.fold max 0 values
+        checksum <- checksum + int64 sum * 17L + int64 maxValue
+        i <- i + 1
+    checksum
+
+let mapFoldBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let baseMap =
+            Map.empty<string, int>
+            |> Map.add "base" (i % 5)
+        let sourceMap =
+            Map.empty<string, int>
+            |> Map.add "a" (i % 7)
+            |> Map.add "b" (i % 11)
+            |> Map.add "c" (i % 13)
+        let merged =
+            Map.fold
+                (fun (acc: Map<string, int>) (key: string) (value: int) -> Map.add key (value + i % 3 + key.Length) acc)
+                baseMap
+                sourceMap
+        let sum = Map.fold (fun (acc: int) (key: string) (value: int) -> acc + value * 3 + key.Length) 0 merged
+        checksum <- checksum + int64 sum * 19L + int64 (i % 17)
+        i <- i + 1
+    checksum
+
+let optionPredicateUnqualifiedBench (iterations: int) =
+    let attr (key: string) (attrs: (string * string) list) : string option =
+        attrs |> List.tryPick (fun (k, v) -> if k = key then Some v else None)
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let attrs =
+            if i % 2 = 0 then [ "disabled", "true"; "href", string i ]
+            else [ "href", string i ]
+        if Option.isSome (attr "href" attrs) then
+            checksum <- checksum + 17L + int64 (i % 11)
+        if Option.isNone (attr "disabled" attrs) then
+            checksum <- checksum + 31L + int64 (i % 13)
+        i <- i + 1
+    checksum
+
+let listIteriBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let values = [ i % 5; i % 7; i % 11 ]
+        values |> List.iteri (fun index value ->
+            checksum <- checksum + int64 ((index + 1) * (value + 3)) + int64 (i % 13))
+        i <- i + 1
+    checksum
+
+let listMap2Bench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let left = [ i % 5; i % 7; i % 11 ]
+        let right = [ i % 13; i % 17; i % 19 ]
+        let values = (left, right) ||> List.map2 (fun a b -> a * 3 + b * 5)
+        checksum <- checksum + int64 (values |> List.fold (fun acc value -> acc + value) 0) * 23L + int64 (i % 29)
+        i <- i + 1
+    checksum
+
+let collectionMinMaxByBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let listValues =
+            [
+                { Width = float ((i % 9) + 7); Code = i % 17 }
+                { Width = float ((i % 5) + 3); Code = i % 19 }
+                { Width = float ((i % 7) + 5); Code = i % 23 }
+            ]
+        let arrayValues =
+            [|
+                { Width = float ((i % 11) + 1); Code = i % 13 }
+                { Width = float ((i % 13) + 2); Code = i % 29 }
+                { Width = float ((i % 3) + 4); Code = i % 31 }
+            |]
+        let narrowest = listValues |> List.minBy (fun value -> value.Width)
+        let highestCode = arrayValues |> Array.maxBy (fun value -> value.Code)
+        checksum <-
+            checksum
+            + int64 (int narrowest.Width) * 37L
+            + int64 narrowest.Code * 11L
+            + int64 highestCode.Code * 17L
+            + int64 (int highestCode.Width) * 5L
+        i <- i + 1
+    checksum
+
+let optionOrElseWithLazyBench (iterations: int) =
+    let mutable fallbackCalls = 0
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let source =
+            if i % 3 = 0 then Some (i + 5)
+            else None
+        let fallback () =
+            fallbackCalls <- fallbackCalls + 1
+            if i % 2 = 0 then Some (i + 11) else None
+        match source |> Option.orElseWith fallback with
+        | Some value -> checksum <- checksum + int64 value * 13L + int64 fallbackCalls
+        | None -> checksum <- checksum + 17L + int64 fallbackCalls
+        i <- i + 1
+    checksum + int64 fallbackCalls * 101L
+
+let inputPosRecordInferenceBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let text =
+            if i % 3 = 0 then "abc"
+            elif i % 3 = 1 then "a9"
+            else ""
+        let p = { Input = text; Pos = 0 }
+        while not (cursorAtEnd p) do
+            let c = cursorPeek p
+            checksum <- checksum + int64 (int c) * 7L + int64 p.Pos
+            cursorAdvance p
+        checksum <- checksum + int64 p.Input.Length * 11L + int64 p.Pos * 13L
+        i <- i + 1
+    checksum
+
+let collectionSortWithBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let values =
+            [
+                i % 7
+                (i + 5) % 11
+                (i + 3) % 13
+                i % 5
+            ]
+        let sorted =
+            values
+            |> List.sortWith (fun a b ->
+                let parity = compare (a % 2) (b % 2)
+                if parity <> 0 then parity else compare b a)
+        let arraySorted =
+            [| i % 17; (i + 2) % 19; (i + 4) % 23 |]
+            |> Array.sortWith (fun a b -> compare b a)
+        checksum <-
+            checksum
+            + int64 (sorted |> List.fold (fun acc value -> acc * 31 + value) 7)
+            + int64 (arraySorted |> Array.fold (fun acc value -> acc * 17 + value) 3)
+        i <- i + 1
+    checksum
+
+let collectionSumByBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let listValues =
+            [
+                { Width = float ((i % 7) + 1); Code = i % 11 }
+                { Width = float ((i % 5) + 2); Code = i % 13 }
+                { Width = float ((i % 3) + 3); Code = i % 17 }
+            ]
+        let arrayValues =
+            [|
+                { Width = float ((i % 9) + 4); Code = i % 19 }
+                { Width = float ((i % 4) + 5); Code = i % 23 }
+            |]
+        let codeTotal = listValues |> List.sumBy (fun value -> value.Code + int value.Width)
+        let widthTotal = arrayValues |> Array.sumBy (fun value -> value.Width + float (value.Code % 3))
+        checksum <- checksum + int64 codeTotal * 17L + int64 (int widthTotal) * 23L + int64 (i % 29)
+        i <- i + 1
+    checksum
+
+let localRecFunctionValueSumByBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let values = [ i % 7; (i + 3) % 11; (i + 5) % 13 ]
+        let rec recursiveScore =
+            function
+            | value when value <= 0 -> 0.0
+            | value when value % 2 = 0 -> float value
+            | value -> recursiveScore (value - 1)
+        let rec fixedScore available =
+            function
+            | value when recursiveScore value > 0.0 -> 0.0
+            | value -> available + float value
+        let scoreTotal = values |> List.sumBy recursiveScore
+        let fixedTotal = values |> List.sumBy (fixedScore (float (i % 5)))
+        checksum <- checksum + int64 (int scoreTotal) * 31L + int64 (int fixedTotal) * 37L + int64 (i % 17)
+        i <- i + 1
+    checksum

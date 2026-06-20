@@ -1200,7 +1200,7 @@ let rec layoutIncremental
                     let shadowIndexed = Cascade.indexStylesheet shadowSheet
                     if stats.traceProfile then
                         stats.shadowIndexTicks <- stats.shadowIndexTicks + elapsedTicks shadowIndexStart
-                    (shadowSheet, Some shadowIndexed, Some (Cascade.StyleCache()))
+                    (shadowSheet, Some shadowIndexed, Some (Cascade.createStyleCache ()))
                 | None -> (stylesheet, indexed, styleCache)
 
             // Precompute tag names and type counts for nth-of-type selectors
@@ -3485,7 +3485,7 @@ let layoutRootOptimized
     // Index the stylesheet for faster matching (can be reused across frames)
     let indexed = Cascade.indexStylesheet stylesheet
     let indexMs = phase()
-    let styleCache = Cascade.StyleCache()
+    let styleCache = Cascade.createStyleCache ()
     let cacheCreateMs = phase()
 
     // First pass: normal flow layout with indexed matching and style caching
@@ -3505,7 +3505,7 @@ let layoutRootOptimized
     animStyleOverrides <- Map.empty
 
     if traceProfile then
-        let hits, misses, count = styleCache.Stats
+        let hits, misses, count = Cascade.styleCacheStats styleCache
         eprintfn
             "[layout-profile] rootOptimized total=%dms index=%dms cacheCreate=%dms flow=%dms absolute=%dms nodes=%d cacheHits=%d styleMs=%d pseudoMs=%d shadowIndexMs=%d styleHits=%d styleMisses=%d styleCount=%d stylesheetRules=%d layoutCacheIn=%d layoutCacheOut=%d"
             sw.ElapsedMilliseconds

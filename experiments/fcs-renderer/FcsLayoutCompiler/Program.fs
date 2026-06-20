@@ -114,6 +114,7 @@ type Binding = {
     Body: obj
     IsMutable: bool
     IsFunction: bool
+    IsMatchLambdaFunction: bool
 }
 
 module Artifact =
@@ -1245,10 +1246,21 @@ let rec private typeNameAndArgsOfSynType value =
         | None ->
             "array", []
     | "App" ->
+        let synTypeChildren =
+            unionCaseAndFields value
+            |> snd
+            |> List.collect (snd >> immediateSynTypeChildren)
         let childArgs =
-            match immediateSynTypeChildren value with
+            match synTypeChildren with
             | _ :: args -> args |> List.map encodeSynType
             | [] -> []
+        let childBase =
+            match synTypeChildren with
+            | baseType :: _ ->
+                let baseName, baseArgs = typeNameAndArgsOfSynType baseType
+                Some(baseName, baseArgs)
+            | [] ->
+                None
         let argsFor name =
             if not childArgs.IsEmpty then childArgs else appArgsAfter name
         if names |> List.exists ((=) "option") then
@@ -1264,9 +1276,13 @@ let rec private typeNameAndArgsOfSynType value =
         elif names |> List.exists ((=) "Map") then
             "Map", argsFor "Map"
         else
-            match names with
-            | outer :: args -> outer, if not childArgs.IsEmpty then childArgs else args
-            | [] -> "obj", []
+            match childBase with
+            | Some(baseName, baseArgs) ->
+                baseName, if not childArgs.IsEmpty then childArgs else baseArgs
+            | None ->
+                match names with
+                | outer :: args -> outer, if not childArgs.IsEmpty then childArgs else args
+                | [] -> "obj", []
     | _ ->
         if names |> List.exists ((=) "list") then
             "list", argsAfter "list"
@@ -2591,6 +2607,24 @@ let private tryRecordWithFields (types: TypeShapes) fieldNames =
        | [record] -> Some record
        | _ -> None
 
+let private tryInputPosRecordField (types: TypeShapes) fieldName =
+    if fieldName <> "Input" && fieldName <> "Pos" then
+        None
+    else
+        allRecordShapes types
+        |> List.choose (fun record ->
+            let fields = record.Fields |> List.map _.Name |> Set.ofList
+            let inputField = record.Fields |> List.tryFind (fun field -> field.Name = "Input" && field.TypeName = "string")
+            let posField = record.Fields |> List.tryFind (fun field -> field.Name = "Pos" && isIntType field.TypeName)
+            if fields = Set.ofList ["Input"; "Pos"] && inputField.IsSome && posField.IsSome then
+                record.Fields
+                |> List.tryFind (fun field -> field.Name = fieldName)
+                |> Option.map (fun field -> record, field)
+            else
+                None)
+        |> List.sortBy (fun (record, _) -> record.Name)
+        |> List.tryHead
+
 let private isCommonPropertyName =
     function
     | "Length"
@@ -2614,6 +2648,9 @@ let private tryRecordFieldForBaseWithTypeArgs (env: LowerEnv) baseName fieldName
             tryUniqueRecordField env.Types fieldName
             |> Option.map (fun (record, field) -> record, [], field)
             |> Option.orElseWith (fun () ->
+                tryInputPosRecordField env.Types fieldName
+                |> Option.map (fun (record, field) -> record, [], field))
+            |> Option.orElseWith (fun () ->
                 if baseName = "state" && fieldName = "Pos" then
                     tryRecordWithFields env.Types ["Tokens"; "Pos"]
                     |> Option.bind (fun record ->
@@ -2625,6 +2662,9 @@ let private tryRecordFieldForBaseWithTypeArgs (env: LowerEnv) baseName fieldName
         | None when not (isCommonPropertyName fieldName) ->
             tryUniqueRecordField env.Types fieldName
             |> Option.map (fun (record, field) -> record, [], field)
+            |> Option.orElseWith (fun () ->
+                tryInputPosRecordField env.Types fieldName
+                |> Option.map (fun (record, field) -> record, [], field))
             |> Option.orElseWith (fun () ->
                 if baseName = "state" && fieldName = "Pos" then
                     tryRecordWithFields env.Types ["Tokens"; "Pos"]
@@ -2768,6 +2808,9 @@ let private tryRecordFieldForCurrentShapeWithTypeArgs (env: LowerEnv) shape fiel
         | UnknownValue when not (isCommonPropertyName fieldName) ->
             tryUniqueRecordField env.Types fieldName
             |> Option.map (fun (record, field) -> record, [], field)
+            |> Option.orElseWith (fun () ->
+                tryInputPosRecordField env.Types fieldName
+                |> Option.map (fun (record, field) -> record, [], field))
         | _ ->
             None
 
@@ -3167,6 +3210,15 @@ let private closureValueWithBindings prefix bindings paramIds body =
 let private dwJsNullLit =
     intLit (int64 Js.Value.Tagged.jsNull)
 
+let private fsharpDefaultValueForShape shape =
+    match shape with
+    | IntValue _
+    | CharValue
+    | EnumValue _ -> intLit 0L
+    | RawFloat64Value -> rawFloat64BitsLit 0.0
+    | FloatValue -> HL.Lit(HL.LFloat 0.0)
+    | _ -> dwJsNullLit
+
 let private dwSmiLit value =
     intLit (smi value)
 
@@ -3556,7 +3608,8 @@ let private optionLikeElementShape shape =
 let private isMapShape shape =
     match shape with
     | MapValue
-    | TypedMapValue _ -> true
+    | TypedMapValue _
+    | ListValue(TupleValue [_; _]) -> true
     | _ -> false
 
 let private mapKeyValueShapes shape =
@@ -3859,6 +3912,8 @@ and private lowerExprWithShape (env: LowerEnv) (expr: obj) : LoweredExpr =
             { Expr = listNilValue; Shape = ListValue typeArgShape }
         | Some name when name = "Seq.empty" || name.EndsWith(".Seq.empty", StringComparison.Ordinal) ->
             { Expr = fsharpResizeArrayNew (); Shape = ResizeArrayValue typeArgShape }
+        | Some name when name = "defaultof" || name = "Unchecked.defaultof" || name.EndsWith(".Unchecked.defaultof", StringComparison.Ordinal) ->
+            { Expr = fsharpDefaultValueForShape typeArgShape; Shape = typeArgShape }
         | Some name when name = "Map.empty" || name.EndsWith(".Map.empty", StringComparison.Ordinal) ->
             let mapShape =
                 match typeAppArgShapes env expr with
@@ -4325,9 +4380,12 @@ and private lowerComputationLetOrUse (env: LowerEnv) (resultExpr: HL.Expr) expr 
                             Values = Map.fold (fun acc k v -> Map.add k v acc) envWithFunctions.Values paramValues
                     }
                     let loweredBody =
-                        tryLowerParserHelperBody fnEnv fn
-                        |> Option.map _.Expr
-                        |> Option.defaultWith (fun () -> lowerExpr fnEnv fn.Body)
+                        if fn.IsMatchLambdaFunction then
+                            (lowerMatchLambdaBindingBody fnEnv fn).Expr
+                        else
+                            tryLowerParserHelperBody fnEnv fn
+                            |> Option.map _.Expr
+                            |> Option.defaultWith (fun () -> lowerExpr fnEnv fn.Body)
                     sourceIdent fn.Name,
                     fn.Params |> List.map sourceIdent,
                     None,
@@ -5233,17 +5291,32 @@ and private lowerMatchLambda env expr =
         Shape = UnknownValue
     }
 
-and private lowerMatchLambdaFunction env prefix expr =
+and private matchLambdaClauses expr =
     let _, fields = unionCaseAndFields expr
-    let clauses =
-        tryField "matchClauses" fields
-        |> Option.bind tryAsList
-        |> Option.defaultWith (fun () -> failwithf "MatchLambda had no clauses; fields=%s" (describeFields fields))
+    tryField "matchClauses" fields
+    |> Option.bind tryAsList
+    |> Option.defaultWith (fun () -> failwithf "MatchLambda had no clauses; fields=%s" (describeFields fields))
+
+and private lowerMatchLambdaBody env argId argShape expr =
+    lowerUnionMatchValue env (HL.Var argId) argShape (matchLambdaClauses expr)
+
+and private lowerMatchLambdaBindingBody env (binding: Binding) =
+    let paramName =
+        binding.Params
+        |> List.tryLast
+        |> Option.defaultWith (fun () -> failwithf "MatchLambda function '%s' missing synthetic parameter" binding.Name)
+    let paramShape = Map.tryFind paramName env.Values |> Option.defaultValue UnknownValue
+    {
+        Expr = lowerMatchLambdaBody env (sourceIdent paramName) paramShape binding.Body
+        Shape = UnknownValue
+    }
+
+and private lowerMatchLambdaFunction env prefix expr =
     let fnId = freshIdent prefix
     let argId = freshIdent (prefix + "_arg")
     fnId,
     [argId],
-    lowerUnionMatchValue env (HL.Var argId) UnknownValue clauses
+    lowerMatchLambdaBody env argId UnknownValue expr
 
 and private lowerTryWith env expr =
     let _, fields = unionCaseAndFields expr
@@ -5422,9 +5495,12 @@ and private lowerLetOrUse env expr =
                             Values = Map.fold (fun acc k v -> Map.add k v acc) envWithFunctions.Values paramValues
                     }
                     let loweredBody =
-                        tryLowerParserHelperBody fnEnv fn
-                        |> Option.map _.Expr
-                        |> Option.defaultWith (fun () -> lowerExpr fnEnv fn.Body)
+                        if fn.IsMatchLambdaFunction then
+                            (lowerMatchLambdaBindingBody fnEnv fn).Expr
+                        else
+                            tryLowerParserHelperBody fnEnv fn
+                            |> Option.map _.Expr
+                            |> Option.defaultWith (fun () -> lowerExpr fnEnv fn.Body)
                     sourceIdent fn.Name,
                     fn.Params |> List.map sourceIdent,
                     None,
@@ -5954,6 +6030,10 @@ and private inferExprShape env functionReturnShapes expr =
                 inferAppliedFunctionShape (argExprs |> List.filter (unitConst >> not) |> List.head) [optionElementShape sourceShape]
             | "defaultValue", [defaultShape; optionShape] when isOptionDefaultValue funcName lastName ->
                 mergeValueShape defaultShape (optionElementShape optionShape)
+            | "orElse", [fallbackShape; sourceShape] when isNamedOptionOp "orElse" funcName lastName || isFSharpOptionShape sourceShape ->
+                mergeValueShape fallbackShape sourceShape
+            | "orElseWith", [_; sourceShape] when isNamedOptionOp "orElseWith" funcName lastName || isFSharpOptionShape sourceShape ->
+                sourceShape
             | "op_Addition", [a; b] when a = StringValue || b = StringValue -> StringValue
             | "op_Addition", shapes
             | "op_Subtraction", shapes
@@ -5961,6 +6041,7 @@ and private inferExprShape env functionReturnShapes expr =
             | "op_Division", shapes
             | "op_Modulus", shapes -> numericResult shapes
             | "op_UnaryNegation", [shape] -> shape
+            | "compare", [_; _] -> int32Shape
             | "op_Equality", _
             | "op_Inequality", _
             | "op_LessThan", _
@@ -5976,6 +6057,12 @@ and private inferExprShape env functionReturnShapes expr =
             | "op_RightShift", _ -> int32Shape
             | "min", [shape]
             | "max", [shape] when isFSharpArrayShape shape || isListShape shape -> arrayElementShape shape
+            | "minBy", [_; shape]
+            | "maxBy", [_; shape] when isFSharpArrayShape shape || isListShape shape -> arrayElementShape shape
+            | "sumBy", [_; shape] when isArrayLikeShape shape || isListShape shape ->
+                match argExprs |> List.filter (unitConst >> not) with
+                | fnExpr :: _ -> numericAccumulatorShape (inferAppliedFunctionShape fnExpr [arrayElementShape shape])
+                | _ -> UnknownValue
             | "sum", [shape] when isArrayLikeShape shape || isListShape shape -> arrayElementShape shape
             | "min", shapes
             | "max", shapes -> numericResult shapes
@@ -7583,11 +7670,13 @@ and private lowerArraySortValue (arrayValue: LoweredExpr) =
     let lenId = freshIdent "array_sort_len"
     let iId = freshIdent "array_sort_i"
     let jId = freshIdent "array_sort_j"
+    let scanningId = freshIdent "array_sort_scanning"
     let keyId = freshIdent "array_sort_key"
     let jValueId = freshIdent "array_sort_j_value"
     let result = HL.Var resultId
     let i = HL.Var iId
     let j = HL.Var jId
+    let scanning = HL.Var scanningId
     let key = HL.Var keyId
     let jValue = HL.Var jValueId
     let elemShape = arrayElementShape arrayValue.Shape
@@ -7603,19 +7692,21 @@ and private lowerArraySortValue (arrayValue: LoweredExpr) =
                 HL.Seq(
                     set (HL.Op(IAdd W64, [j; intLit 1L])) jValue,
                     HL.Set(jId, HL.Op(ISub W64, [j; intLit 1L]))),
-                HL.Set(jId, intLit -1L)))
+                HL.Set(scanningId, intLit 0L)))
     let outerBody =
         HL.Seq(
             HL.Set(keyId, get i),
             HL.Seq(
                 HL.Set(jId, HL.Op(ISub W64, [i; intLit 1L])),
                 HL.Seq(
-                    HL.whileLoop
-                        (HL.Op(ICmp(W64, Ge), [j; intLit 0L]))
-                        innerBody,
+                    HL.Set(scanningId, intLit 1L),
                     HL.Seq(
-                        set (HL.Op(IAdd W64, [j; intLit 1L])) key,
-                        HL.Set(iId, HL.Op(IAdd W64, [i; intLit 1L]))))))
+                        HL.whileLoop
+                            (HL.Op(IAnd W64, [HL.Op(ICmp(W64, Ge), [j; intLit 0L]); scanning]))
+                            innerBody,
+                        HL.Seq(
+                            set (HL.Op(IAdd W64, [j; intLit 1L])) key,
+                            HL.Set(iId, HL.Op(IAdd W64, [i; intLit 1L])))))))
     {
         Expr =
             HL.Let(
@@ -7631,13 +7722,16 @@ and private lowerArraySortValue (arrayValue: LoweredExpr) =
                             [jId],
                             intLit 0L,
                             HL.Let(
-                                [keyId],
+                                [scanningId],
                                 intLit 0L,
-                                HL.Seq(
-                                    HL.whileLoop
-                                        (HL.Op(ICmp(W64, Lt), [i; HL.Var lenId]))
-                                        outerBody,
-                                    result))))))
+                                HL.Let(
+                                    [keyId],
+                                    intLit 0L,
+                                    HL.Seq(
+                                        HL.whileLoop
+                                            (HL.Op(ICmp(W64, Lt), [i; HL.Var lenId]))
+                                            outerBody,
+                                        result)))))))
         Shape = ArrayValue elemShape
     }
 
@@ -7646,6 +7740,7 @@ and private lowerListSortByValue env fnExpr (source: LoweredExpr) : LoweredExpr 
     let lenId = freshIdent "list_sortby_len"
     let iId = freshIdent "list_sortby_i"
     let jId = freshIdent "list_sortby_j"
+    let scanningId = freshIdent "list_sortby_scanning"
     let keyValueId = freshIdent "list_sortby_key_value"
     let keyId = freshIdent "list_sortby_key"
     let jValueId = freshIdent "list_sortby_j_value"
@@ -7653,6 +7748,7 @@ and private lowerListSortByValue env fnExpr (source: LoweredExpr) : LoweredExpr 
     let arrayValue = HL.Var arrayId
     let i = HL.Var iId
     let j = HL.Var jId
+    let scanning = HL.Var scanningId
     let keyValue = HL.Var keyValueId
     let key = HL.Var keyId
     let jValue = HL.Var jValueId
@@ -7678,7 +7774,7 @@ and private lowerListSortByValue env fnExpr (source: LoweredExpr) : LoweredExpr 
                     HL.Seq(
                         set (HL.Op(IAdd W64, [j; intLit 1L])) jValue,
                         HL.Set(jId, HL.Op(ISub W64, [j; intLit 1L]))),
-                    HL.Set(jId, intLit -1L))))
+                    HL.Set(scanningId, intLit 0L))))
     let outerBody =
         HL.Seq(
             HL.Set(keyValueId, get i),
@@ -7687,8 +7783,101 @@ and private lowerListSortByValue env fnExpr (source: LoweredExpr) : LoweredExpr 
                 HL.Seq(
                     HL.Set(jId, HL.Op(ISub W64, [i; intLit 1L])),
                     HL.Seq(
+                        HL.Set(scanningId, intLit 1L),
+                        HL.Seq(
+                            HL.whileLoop
+                                (HL.Op(IAnd W64, [HL.Op(ICmp(W64, Ge), [j; intLit 0L]); scanning]))
+                                innerBody,
+                            HL.Seq(
+                                set (HL.Op(IAdd W64, [j; intLit 1L])) keyValue,
+                                HL.Set(iId, HL.Op(IAdd W64, [i; intLit 1L]))))))))
+    {
+        Expr =
+            HL.Let(
+                [arrayId],
+                lowerToArrayValue source,
+                HL.Let(
+                    [lenId],
+                    arrayLengthForShape arrayShape arrayValue,
+                    HL.Let(
+                        [iId],
+                        intLit 1L,
+                            HL.Let(
+                                [jId],
+                                intLit 0L,
+                                HL.Let(
+                                    [scanningId],
+                                    intLit 0L,
+                                    HL.Let(
+                                        [keyValueId],
+                                        intLit 0L,
+                                        HL.Let(
+                                            [keyId],
+                                            intLit 0L,
+                                            HL.Let(
+                                                [jValueId],
+                                                intLit 0L,
+                                                HL.Let(
+                                                    [jKeyId],
+                                                    intLit 0L,
+                                                    HL.Seq(
+                                                        HL.whileLoop
+                                                            (HL.Op(ICmp(W64, Lt), [i; HL.Var lenId]))
+                                                            outerBody,
+                                                        lowerArrayToListValue { Expr = arrayValue; Shape = arrayShape }))))))))))
+        Shape = ListValue elemShape
+    }
+
+and private lowerCollectionSortWithArrayValue env compareExpr (source: LoweredExpr) returnArray =
+    let arrayId = freshIdent "collection_sortwith_array"
+    let lenId = freshIdent "collection_sortwith_len"
+    let iId = freshIdent "collection_sortwith_i"
+    let jId = freshIdent "collection_sortwith_j"
+    let scanningId = freshIdent "collection_sortwith_scanning"
+    let keyValueId = freshIdent "collection_sortwith_key_value"
+    let jValueId = freshIdent "collection_sortwith_j_value"
+    let compareId = freshIdent "collection_sortwith_compare"
+    let arrayValue = HL.Var arrayId
+    let i = HL.Var iId
+    let j = HL.Var jId
+    let scanning = HL.Var scanningId
+    let keyValue = HL.Var keyValueId
+    let jValue = HL.Var jValueId
+    let elemShape = arrayElementShape source.Shape
+    let arrayShape = ArrayValue elemShape
+    let get index = arrayGetForShape arrayShape arrayValue index
+    let set index value = fsharpArraySetRawForShape elemShape arrayValue index value
+    let comparison =
+        lowerApplyFunctionExpr
+            env
+            compareExpr
+            [
+                { Expr = jValue; Shape = elemShape }
+                { Expr = keyValue; Shape = elemShape }
+            ]
+    let comparisonRaw = coerceIntExpr W64 (HL.Var compareId) comparison.Shape
+    let innerBody =
+        HL.Seq(
+            HL.Set(jValueId, get j),
+            HL.Let(
+                [compareId],
+                comparison.Expr,
+                HL.IfRawBool(
+                    HL.Op(ICmp(W64, Gt), [comparisonRaw; intLit 0L]),
+                    HL.Seq(
+                        set (HL.Op(IAdd W64, [j; intLit 1L])) jValue,
+                        HL.Set(jId, HL.Op(ISub W64, [j; intLit 1L]))),
+                    HL.Set(scanningId, intLit 0L))))
+    let outerBody =
+        HL.Seq(
+            HL.Set(keyValueId, get i),
+            HL.Seq(
+                HL.Set(jId, HL.Op(ISub W64, [i; intLit 1L])),
+                HL.Seq(
+                    HL.Set(scanningId, intLit 1L),
+                    HL.Seq(
                         HL.whileLoop
-                            (HL.Op(ICmp(W64, Ge), [j; intLit 0L]))
+                            (HL.Op(IAnd W64, [HL.Op(ICmp(W64, Ge), [j; intLit 0L]); scanning]))
                             innerBody,
                         HL.Seq(
                             set (HL.Op(IAdd W64, [j; intLit 1L])) keyValue,
@@ -7708,24 +7897,30 @@ and private lowerListSortByValue env fnExpr (source: LoweredExpr) : LoweredExpr 
                             [jId],
                             intLit 0L,
                             HL.Let(
-                                [keyValueId],
+                                [scanningId],
                                 intLit 0L,
                                 HL.Let(
-                                    [keyId],
+                                    [keyValueId],
                                     intLit 0L,
                                     HL.Let(
                                         [jValueId],
                                         intLit 0L,
-                                        HL.Let(
-                                            [jKeyId],
-                                            intLit 0L,
-                                            HL.Seq(
-                                                HL.whileLoop
-                                                    (HL.Op(ICmp(W64, Lt), [i; HL.Var lenId]))
-                                                    outerBody,
-                                                lowerArrayToListValue { Expr = arrayValue; Shape = arrayShape })))))))))
-        Shape = ListValue elemShape
+                                        HL.Seq(
+                                            HL.whileLoop
+                                                (HL.Op(ICmp(W64, Lt), [i; HL.Var lenId]))
+                                                outerBody,
+                                            if returnArray then
+                                                arrayValue
+                                            else
+                                                lowerArrayToListValue { Expr = arrayValue; Shape = arrayShape }))))))))
+        Shape = if returnArray then arrayShape else ListValue elemShape
     }
+
+and private lowerCollectionSortWithValue env compareExpr (source: LoweredExpr) : LoweredExpr =
+    lowerCollectionSortWithArrayValue env compareExpr source (isFSharpArrayShape source.Shape)
+
+and private lowerCollectionSortWith env compareExpr sourceExpr =
+    lowerCollectionSortWithValue env compareExpr (lowerExprWithShape env sourceExpr)
 
 and private lowerArrayToListValue (arrayValue: LoweredExpr) =
     let sourceId = freshIdent "array_to_list_source"
@@ -7884,7 +8079,9 @@ and private lowerToArrayValue (value: LoweredExpr) =
 
 and private lowerToListValue (value: LoweredExpr) =
     match value.Shape with
-    | ListValue _ -> value.Expr
+    | ListValue _
+    | MapValue
+    | TypedMapValue _ -> value.Expr
     | StringValue -> lowerStringToListValue value
     | ArrayBackedListValue _ -> lowerArrayToListValue value
     | ArrayValue _
@@ -8326,6 +8523,21 @@ and private lowerOptionOrElseValue (fallback: LoweredExpr) (source: LoweredExpr)
         Shape = mergeBranchValueShape source.Shape fallback.Shape
     }
 
+and private lowerOptionOrElseWithValue env fallbackExpr (source: LoweredExpr) =
+    let sourceId = freshIdent "option_or_else_with_source"
+    let fallback = lowerUnitThunkBody env fallbackExpr
+    {
+        Expr =
+            HL.Let(
+                [sourceId],
+                source.Expr,
+                HL.IfRawBool(
+                    privateOptionSomeTest (HL.Var sourceId),
+                    HL.Var sourceId,
+                    fallback.Expr))
+        Shape = mergeBranchValueShape source.Shape fallback.Shape
+    }
+
 and private lowerOptionToListValue (source: LoweredExpr) =
     let sourceId = freshIdent "option_to_list_source"
     let elemShape = optionElementShape source.Shape
@@ -8685,6 +8897,8 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
             { Expr = aggregateSlotLoadExprForShape valueShape (lowerOptionGetValue arg.Expr); Shape = valueShape }
         | "cast", [], [arg] ->
             arg
+        | "box", [], [arg] ->
+            { arg with Shape = UnknownValue }
         | choiceCase, [], [arg] when Option.isSome (tryChoiceCaseInfo choiceCase) ->
             let _, caseIndex, arity = tryChoiceCaseInfo choiceCase |> Option.get
             lowerChoiceCaseValue caseIndex arity arg
@@ -8702,6 +8916,9 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
         | "max", [leftExpr], [right] ->
             let left = lowerExprWithShape env leftExpr
             numericMinMax (ICmp(W64, Gt)) 2L [left; right]
+        | "compare", [leftExpr], [right] ->
+            let left = lowerExprWithShape env leftExpr
+            numericCompare3Way [left; right]
         | "op_Equality", [leftExpr], [right] ->
             let left = lowerExprWithShape env leftExpr
             { Expr = eqExpr left right; Shape = int32Shape }
@@ -8712,15 +8929,17 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
             lowerOptionDefaultValue (lowerExprWithShape env defaultExpr) optionValue
         | name, [fallbackExpr], [optionValue] when name = "Option.defaultWith" || name.EndsWith(".Option.defaultWith", StringComparison.Ordinal) || (lastName = "defaultWith" && isFSharpOptionShape optionValue.Shape) ->
             lowerOptionDefaultWithValue env fallbackExpr optionValue
-        | name, [fnExpr], [source] when isNamedOptionOp "bind" name lastName || (lastName = "bind" && isFSharpOptionShape source.Shape) ->
+        | name, [fnExpr], [source] when isNamedOptionOp "bind" name lastName || (lastName = "bind" && not (Set.contains "bind" env.Locals)) ->
             lowerOptionBindValue env fnExpr source
         | name, [fnExpr], [source] when isNamedOptionOp "map" name lastName || (lastName = "map" && isFSharpOptionShape source.Shape) ->
             lowerOptionMapValue env fnExpr source
         | name, [fallbackExpr], [source] when isNamedOptionOp "orElse" name lastName || (lastName = "orElse" && isFSharpOptionShape source.Shape) ->
             lowerOptionOrElseValue (lowerExprWithShape env fallbackExpr) source
-        | name, [], [source] when isNamedOptionOp "isSome" name lastName || (lastName = "isSome" && isFSharpOptionShape source.Shape) ->
+        | name, [fallbackExpr], [source] when isNamedOptionOp "orElseWith" name lastName || (lastName = "orElseWith" && isFSharpOptionShape source.Shape) ->
+            lowerOptionOrElseWithValue env fallbackExpr source
+        | name, [], [source] when isNamedOptionOp "isSome" name lastName || (lastName = "isSome" && (isFSharpOptionShape source.Shape || not (Set.contains "isSome" env.Locals))) ->
             { Expr = privateOptionSomeTest source.Expr; Shape = int32Shape }
-        | name, [], [source] when isNamedOptionOp "isNone" name lastName || (lastName = "isNone" && isFSharpOptionShape source.Shape) ->
+        | name, [], [source] when isNamedOptionOp "isNone" name lastName || (lastName = "isNone" && (isFSharpOptionShape source.Shape || not (Set.contains "isNone" env.Locals))) ->
             { Expr = privateOptionNoneTest source.Expr; Shape = int32Shape }
         | name, [], [source] when isNamedOptionOp "toList" name lastName || (lastName = "toList" && isFSharpOptionShape source.Shape) ->
             lowerOptionToListValue source
@@ -8734,6 +8953,8 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
             { Expr = lowerSeqToArrayValue source; Shape = ArrayValue(arrayElementShape source.Shape) }
         | name, [], [source] when isArrayConcat name lastName || (lastName = "concat" && isFSharpArrayShape (arrayElementShape source.Shape)) ->
             lowerArrayConcatValue source
+        | name, [], [source] when isCollectionOp "concat" name lastName ->
+            lowerListConcatValue source
         | name, [], [source] when isArrayToListConversion name lastName ->
             lowerArrayToListConversionValue source
         | _, [], [source] when isMapOfListConversion canonicalFuncName lastName || isMapOfListConversion funcName lastName ->
@@ -8750,6 +8971,14 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
             lowerArraySortValue source
         | name, [fnExpr], [source] when isCollectionOp "sortBy" name lastName ->
             lowerListSortByValue env fnExpr source
+        | name, [fnExpr], [source] when isCollectionOp "sortWith" name lastName ->
+            lowerCollectionSortWithValue env fnExpr source
+        | name, [fnExpr], [source] when isCollectionOp "minBy" name lastName ->
+            lowerCollectionMinMaxByValue env fnExpr source (ICmp(W64, Lt)) 0L
+        | name, [fnExpr], [source] when isCollectionOp "maxBy" name lastName ->
+            lowerCollectionMinMaxByValue env fnExpr source (ICmp(W64, Gt)) 2L
+        | name, [fnExpr], [source] when isCollectionOp "sumBy" name lastName ->
+            lowerCollectionSumByValue env fnExpr source
         | name, [], [source] when isCollectionOp "head" name lastName ->
             if isListShape source.Shape then
                 { Expr = listHeadRaw source.Expr; Shape = arrayElementShape source.Shape }
@@ -8785,8 +9014,23 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
             lowerArrayMapiValue env fnExpr source
         | name, [fnExpr], [source] when isCollectionOp "mapi" name lastName ->
             lowerListMapiValue env fnExpr source
+        | name, [fnExpr], [pair] when isCollectionOp "map2" name lastName ->
+            let pairExpr = pair.Expr
+            let left = { Expr = fsharpPackedFieldGet pairExpr 0L; Shape = ListValue UnknownValue }
+            let right = { Expr = fsharpPackedFieldGet pairExpr 1L; Shape = ListValue UnknownValue }
+            lowerListMap2Value env fnExpr left right
+        | name, [fnExpr; leftExpr], [right] when isCollectionOp "map2" name lastName ->
+            lowerListMap2Value env fnExpr (lowerExprWithShape env leftExpr) right
+        | name, [fnExpr], [source] when isCollectionOp "iter" name lastName ->
+            lowerCollectionIterValue env fnExpr source
+        | name, [fnExpr], [source] when isCollectionOp "iteri" name lastName ->
+            lowerCollectionIteriValue env fnExpr source
         | name, [fnExpr], [source] when isCollectionOp "collect" name lastName ->
             lowerListCollectValue env fnExpr source
+        | name, [fnExpr; stateExpr], [source] when isMapOp "fold" name lastName || (lastName = "fold" && isMapShape source.Shape) ->
+            lowerMapFoldValue env fnExpr (lowerExprWithShape env stateExpr) source
+        | name, [fnExpr; stateExpr], [source] when isCollectionOp "fold" name lastName ->
+            lowerCollectionFoldValue env fnExpr (lowerExprWithShape env stateExpr) source
         | name, [fnExpr], [source] when isArrayCollectionOp "filter" name lastName || (isCollectionOp "filter" name lastName && isArrayLikeShape source.Shape) ->
             lowerArrayFilterValue env fnExpr source
         | name, [fnExpr], [source] when isCollectionOp "filter" name lastName ->
@@ -8805,8 +9049,12 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
             lowerMapTryFindValue env (lowerExprWithShape env keyExpr) source
         | name, [keyExpr], [source] when name = "Map.find" || name.EndsWith(".Map.find", StringComparison.Ordinal) || (lastName = "find" && isMapShape source.Shape) ->
             lowerMapFindValue env (lowerExprWithShape env keyExpr) source
-        | name, [keyExpr; valueExpr], [source] when name = "Map.add" || name.EndsWith(".Map.add", StringComparison.Ordinal) ->
+        | name, [keyExpr], [source] when name = "Map.containsKey" || name.EndsWith(".Map.containsKey", StringComparison.Ordinal) || (lastName = "containsKey" && isMapShape source.Shape) ->
+            lowerMapContainsKeyValue env (lowerExprWithShape env keyExpr) source
+        | name, [keyExpr; valueExpr], [source] when name = "Map.add" || name.EndsWith(".Map.add", StringComparison.Ordinal) || (lastName = "add" && isMapShape source.Shape) ->
             lowerMapAddValue (lowerExprWithShape env keyExpr) (lowerExprWithShape env valueExpr) source
+        | name, [keyExpr; changeExpr], [source] when name = "Map.change" || name.EndsWith(".Map.change", StringComparison.Ordinal) || (lastName = "change" && isMapShape source.Shape) ->
+            lowerMapChangeValue env (lowerExprWithShape env keyExpr) changeExpr source
         | name, [fnExpr], [source] when isCollectionOp "tryFind" name lastName ->
             lowerListFindValue env fnExpr source true
         | name, [fnExpr], [source] when isCollectionOp "tryPick" name lastName ->
@@ -8843,6 +9091,7 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
             | "op_LessThanOrEqual", args -> numericCompare (ICmp(W64, Le)) 1L args
             | "op_GreaterThan", args -> numericCompare (ICmp(W64, Gt)) 2L args
             | "op_GreaterThanOrEqual", args -> numericCompare (ICmp(W64, Ge)) 3L args
+            | "compare", args -> numericCompare3Way args
             | _, [defaultValue; optionValue] when isOptionDefaultValue funcName lastName ->
                 lowerOptionDefaultValue defaultValue optionValue
             | _, [fallback; optionValue] when (funcName = "Option.defaultWith" || funcName.EndsWith(".Option.defaultWith", StringComparison.Ordinal) || (lastName = "defaultWith" && isFSharpOptionShape optionValue.Shape)) ->
@@ -8854,6 +9103,13 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
                 lowerOptionDefaultWithValue env fallbackExpr optionValue
             | _, [fallback; source] when isNamedOptionOp "orElse" funcName lastName || (lastName = "orElse" && isFSharpOptionShape source.Shape) ->
                 lowerOptionOrElseValue fallback source
+            | _, [_fallback; source] when isNamedOptionOp "orElseWith" funcName lastName || (lastName = "orElseWith" && isFSharpOptionShape source.Shape) ->
+                let fallbackExpr =
+                    argExprs
+                    |> List.filter (unitConst >> not)
+                    |> List.tryHead
+                    |> Option.defaultWith (fun () -> failwith "Option.orElseWith fallback expression missing")
+                lowerOptionOrElseWithValue env fallbackExpr source
             | _, [source] when isNamedOptionOp "toList" funcName lastName || (lastName = "toList" && isFSharpOptionShape source.Shape) ->
                 lowerOptionToListValue source
             | caseName, args when Map.containsKey caseName env.Types.UnionCases ->
@@ -8872,12 +9128,20 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
                 lowerArrayMinMaxValue (ICmp(W64, Gt)) 2L source
             | _, [source] when isCollectionOp "max" funcName lastName && isListShape source.Shape ->
                 lowerListMinMaxValue (ICmp(W64, Gt)) 2L source
+            | _, [fn; source] when isCollectionOp "minBy" funcName lastName ->
+                lowerCollectionMinMaxByValue env fn source (ICmp(W64, Lt)) 0L
+            | _, [fn; source] when isCollectionOp "maxBy" funcName lastName ->
+                lowerCollectionMinMaxByValue env fn source (ICmp(W64, Gt)) 2L
+            | _, [fn; source] when isCollectionOp "sumBy" funcName lastName ->
+                lowerCollectionSumByValue env fn source
             | _, [source] when isCollectionOp "sum" funcName lastName && (isArrayLikeShape source.Shape || isListShape source.Shape) ->
                 lowerCollectionSumValue source
             | _, [left; right] when funcName = "Set.union" || funcName.EndsWith(".Set.union", StringComparison.Ordinal) || lastName = "union" ->
                 lowerListAppendValues left right
             | _, [sep; source] when isStringConcat funcName lastName ->
                 lowerStringConcatValue sep source
+            | _, [source] when isCollectionOp "concat" funcName lastName ->
+                lowerListConcatValue source
             | "string", [value] when value.Shape = StringValue -> value
             | "string", [value] -> { Expr = fsharpStringOfValue value; Shape = StringValue }
             | "int64", [value] ->
@@ -8928,6 +9192,8 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
                 { Expr = HL.Intrinsic(FloatSqrt, [toRawFloat64Value value]); Shape = RawFloat64Value }
             | "sqrt", [value] ->
                 { Expr = call "math_sqrt" [toFloatValue value]; Shape = FloatValue }
+            | "floor", [value] ->
+                { Expr = call "math_floor" [toFloatValue value]; Shape = FloatValue }
             | "min", [source] when isFSharpArrayShape source.Shape -> lowerArrayMinMaxValue (ICmp(W64, Lt)) 0L source
             | "min", [source] when isListShape source.Shape -> lowerListMinMaxValue (ICmp(W64, Lt)) 0L source
             | "min", values -> numericMinMaxOrPartial (ICmp(W64, Lt)) 0L values
@@ -8936,6 +9202,8 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
             | "max", values -> numericMinMaxOrPartial (ICmp(W64, Gt)) 2L values
             | "sum", [source] when isArrayLikeShape source.Shape || isListShape source.Shape ->
                 lowerCollectionSumValue source
+            | "sumBy", [fn; source] when isArrayLikeShape source.Shape || isListShape source.Shape ->
+                lowerCollectionSumByValue env fn source
             | _ ->
                 let func = (lowerExprWithShape env funcExpr).Expr
                 let callShape = fallbackCallShape ()
@@ -9029,6 +9297,132 @@ and private lowerListMapiValue env fnExpr source =
 and private lowerListMapi env fnExpr listExpr =
     lowerListMapiValue env fnExpr (lowerExprWithShape env listExpr)
 
+and private lowerListMap2Value env fnExpr (left: LoweredExpr) (right: LoweredExpr) =
+    let leftId = freshIdent "list_map2_left"
+    let rightId = freshIdent "list_map2_right"
+    let leftCurId = freshIdent "list_map2_left_cur"
+    let rightCurId = freshIdent "list_map2_right_cur"
+    let resultId = freshIdent "list_map2_result"
+    let leftItemId = freshIdent "list_map2_left_item"
+    let rightItemId = freshIdent "list_map2_right_item"
+    let mappedId = freshIdent "list_map2_mapped"
+    let leftCur = HL.Var leftCurId
+    let rightCur = HL.Var rightCurId
+    let leftItem = { Expr = HL.Var leftItemId; Shape = arrayElementShape left.Shape }
+    let rightItem = { Expr = HL.Var rightItemId; Shape = arrayElementShape right.Shape }
+    let mapped = lowerApplyFunctionExpr env fnExpr [leftItem; rightItem]
+    let loopCond =
+        HL.Op(IAnd W64, [listIsConsRaw leftCur; listIsConsRaw rightCur])
+    let loopBody =
+        HL.Let(
+            [leftItemId],
+            listHeadUnchecked leftCur,
+            HL.Let(
+                [rightItemId],
+                listHeadUnchecked rightCur,
+                HL.Let(
+                    [mappedId],
+                    mapped.Expr,
+                    HL.Seq(
+                        HL.Set(resultId, listConsRaw (HL.Var mappedId) (HL.Var resultId)),
+                        HL.Seq(
+                            HL.Set(leftCurId, listTailUnchecked leftCur),
+                            HL.Set(rightCurId, listTailUnchecked rightCur))))))
+    {
+        Expr =
+            HL.Let(
+                [leftId],
+                lowerToListValue left,
+                HL.Let(
+                    [rightId],
+                    lowerToListValue right,
+                    HL.Let(
+                        [leftCurId],
+                        HL.Var leftId,
+                        HL.Let(
+                            [rightCurId],
+                            HL.Var rightId,
+                            HL.Let(
+                                [resultId],
+                                listNilValue,
+                                HL.Seq(
+                                    HL.whileLoop loopCond loopBody,
+                                    lowerListRevValue (HL.Var resultId)))))))
+        Shape = ListValue mapped.Shape
+    }
+
+and private lowerListMap2 env fnExpr leftExpr rightExpr =
+    lowerListMap2Value env fnExpr (lowerExprWithShape env leftExpr) (lowerExprWithShape env rightExpr)
+
+and private lowerCollectionIterValue env fnExpr source =
+    let sourceId = freshIdent "list_iter_source"
+    let curId = freshIdent "list_iter_cur"
+    let itemId = freshIdent "list_iter_item"
+    let cur = HL.Var curId
+    let item = { Expr = HL.Var itemId; Shape = arrayElementShape source.Shape }
+    let applied = lowerApplyFunctionExpr env fnExpr [item]
+    let loopBody =
+        HL.Let(
+            [itemId],
+            listHeadUnchecked cur,
+            emitIgnored
+                applied.Expr
+                (HL.Set(curId, listTailUnchecked cur)))
+    {
+        Expr =
+            HL.Let(
+                [sourceId],
+                lowerToListValue source,
+                HL.Let(
+                    [curId],
+                    HL.Var sourceId,
+                    HL.Seq(
+                        HL.whileLoop (listIsConsRaw cur) loopBody,
+                        intLit 0L)))
+        Shape = int32Shape
+    }
+
+and private lowerCollectionIter env fnExpr sourceExpr =
+    lowerCollectionIterValue env fnExpr (lowerExprWithShape env sourceExpr)
+
+and private lowerCollectionIteriValue env fnExpr source =
+    let sourceId = freshIdent "list_iteri_source"
+    let curId = freshIdent "list_iteri_cur"
+    let indexId = freshIdent "list_iteri_index"
+    let itemId = freshIdent "list_iteri_item"
+    let cur = HL.Var curId
+    let index = { Expr = HL.Var indexId; Shape = int32Shape }
+    let item = { Expr = HL.Var itemId; Shape = arrayElementShape source.Shape }
+    let applied = lowerApplyFunctionExpr env fnExpr [index; item]
+    let loopBody =
+        HL.Let(
+            [itemId],
+            listHeadUnchecked cur,
+            emitIgnored
+                applied.Expr
+                (HL.Seq(
+                    HL.Set(indexId, HL.Op(IAdd W64, [HL.Var indexId; intLit 1L])),
+                    HL.Set(curId, listTailUnchecked cur))))
+    {
+        Expr =
+            HL.Let(
+                [sourceId],
+                lowerToListValue source,
+                HL.Let(
+                    [curId],
+                    HL.Var sourceId,
+                    HL.Let(
+                        [indexId],
+                        intLit 0L,
+                        HL.Seq(
+                            HL.whileLoop (listIsConsRaw cur) loopBody,
+                            intLit 0L))))
+        Shape = int32Shape
+    }
+
+and private lowerCollectionIteri env fnExpr sourceExpr =
+    lowerCollectionIteriValue env fnExpr (lowerExprWithShape env sourceExpr)
+
 and private lowerListCollectValue env fnExpr source =
     let sourceId = freshIdent "list_collect_source"
     let outerCurId = freshIdent "list_collect_outer"
@@ -9078,6 +9472,45 @@ and private lowerListCollectValue env fnExpr source =
 
 and private lowerListCollect env fnExpr listExpr =
     lowerListCollectValue env fnExpr (lowerExprWithShape env listExpr)
+
+and private lowerListConcatValue source =
+    let sourceId = freshIdent "list_concat_source"
+    let outerCurId = freshIdent "list_concat_outer"
+    let innerCurId = freshIdent "list_concat_inner"
+    let resultId = freshIdent "list_concat_result"
+    let outerCur = HL.Var outerCurId
+    let innerCur = HL.Var innerCurId
+    let innerShape = arrayElementShape source.Shape
+    let elemShape = arrayElementShape innerShape
+    let innerLoop =
+        HL.whileLoop
+            (listIsConsRaw innerCur)
+            (HL.Seq(
+                HL.Set(resultId, listConsWithHeadShape (listHeadUnchecked innerCur) (HL.Var resultId) elemShape),
+                HL.Set(innerCurId, listTailUnchecked innerCur)))
+    let loopBody =
+        HL.Seq(
+            HL.Let(
+                [innerCurId],
+                listHeadUnchecked outerCur,
+                innerLoop),
+            HL.Set(outerCurId, listTailUnchecked outerCur))
+    {
+        Expr =
+            HL.Let(
+                [sourceId],
+                lowerToListValue source,
+                HL.Let(
+                    [outerCurId],
+                    HL.Var sourceId,
+                    HL.Let(
+                        [resultId],
+                        listNilValue,
+                        HL.Seq(
+                            HL.whileLoop (listIsConsRaw outerCur) loopBody,
+                            lowerListRevValue (HL.Var resultId)))))
+        Shape = ListValue elemShape
+    }
 
 and private stripSynExprWrapper expr =
     match caseName expr with
@@ -9402,6 +9835,95 @@ and private lowerListPredicateFoldValue env fnExpr source wantExists =
 
 and private lowerListPredicateFold env fnExpr listExpr wantExists =
     lowerListPredicateFoldValue env fnExpr (lowerExprWithShape env listExpr) wantExists
+
+and private lowerCollectionFoldValue env fnExpr (state: LoweredExpr) (source: LoweredExpr) =
+    let sourceId = freshIdent "list_fold_source"
+    let curId = freshIdent "list_fold_cur"
+    let accId = freshIdent "list_fold_acc"
+    let itemId = freshIdent "list_fold_item"
+    let cur = HL.Var curId
+    let acc = { Expr = HL.Var accId; Shape = state.Shape }
+    let item = { Expr = HL.Var itemId; Shape = arrayElementShape source.Shape }
+    let applied = lowerApplyFunctionExpr env fnExpr [acc; item]
+    let resultShape = mergeValueShape state.Shape applied.Shape
+    {
+        Expr =
+            HL.Let(
+                [sourceId],
+                lowerToListValue source,
+                HL.Let(
+                    [curId],
+                    HL.Var sourceId,
+                    HL.Let(
+                        [accId],
+                        state.Expr,
+                        HL.Let(
+                            [itemId],
+                            intLit 0L,
+                            HL.Seq(
+                                HL.whileLoop
+                                    (listIsConsRaw cur)
+                                    (HL.Seq(
+                                        HL.Set(itemId, listHeadUnchecked cur),
+                                        HL.Seq(
+                                            HL.Set(accId, applied.Expr),
+                                            HL.Set(curId, listTailUnchecked cur)))),
+                                HL.Var accId)))))
+        Shape = resultShape
+    }
+
+and private lowerCollectionFold env fnExpr stateExpr sourceExpr =
+    lowerCollectionFoldValue env fnExpr (lowerExprWithShape env stateExpr) (lowerExprWithShape env sourceExpr)
+
+and private lowerMapFoldValue env fnExpr (state: LoweredExpr) (source: LoweredExpr) =
+    let sourceId = freshIdent "map_fold_source"
+    let curId = freshIdent "map_fold_cur"
+    let accId = freshIdent "map_fold_acc"
+    let itemId = freshIdent "map_fold_item"
+    let cur = HL.Var curId
+    let item = HL.Var itemId
+    let keyShape, valueShape = mapKeyValueShapes source.Shape
+    let acc = { Expr = HL.Var accId; Shape = state.Shape }
+    let key =
+        {
+            Expr = aggregateSlotLoadExprForShape keyShape (fsharpPackedFieldGet item 0L)
+            Shape = keyShape
+        }
+    let value =
+        {
+            Expr = aggregateSlotLoadExprForShape valueShape (fsharpPackedFieldGet item 1L)
+            Shape = valueShape
+        }
+    let applied = lowerApplyFunctionExpr env fnExpr [acc; key; value]
+    let resultShape = mergeValueShape state.Shape applied.Shape
+    {
+        Expr =
+            HL.Let(
+                [sourceId],
+                lowerToListValue source,
+                HL.Let(
+                    [curId],
+                    HL.Var sourceId,
+                    HL.Let(
+                        [accId],
+                        state.Expr,
+                        HL.Let(
+                            [itemId],
+                            intLit 0L,
+                            HL.Seq(
+                                HL.whileLoop
+                                    (listIsConsRaw cur)
+                                    (HL.Seq(
+                                        HL.Set(itemId, listHeadUnchecked cur),
+                                        HL.Seq(
+                                            HL.Set(accId, applied.Expr),
+                                            HL.Set(curId, listTailUnchecked cur)))),
+                                HL.Var accId)))))
+        Shape = resultShape
+    }
+
+and private lowerMapFold env fnExpr stateExpr sourceExpr =
+    lowerMapFoldValue env fnExpr (lowerExprWithShape env stateExpr) (lowerExprWithShape env sourceExpr)
 
 and private lowerListFindValue env fnExpr source tryFind =
     let sourceId = freshIdent "list_find_source"
@@ -9816,6 +10338,115 @@ and private lowerMapFindValue env (key: LoweredExpr) (source: LoweredExpr) : Low
 
 and private lowerMapFind env keyExpr mapExpr =
     lowerMapFindValue env (lowerExprWithShape env keyExpr) (lowerExprWithShape env mapExpr)
+
+and private lowerMapContainsKeyValue env (key: LoweredExpr) (source: LoweredExpr) =
+    let found = lowerMapTryFindValue env key source
+    let foundId = freshIdent "map_contains_key_found"
+    {
+        Expr =
+            HL.Let(
+                [foundId],
+                found.Expr,
+                privateOptionSomeTest (HL.Var foundId))
+        Shape = int32Shape
+    }
+
+and private lowerMapContainsKey env keyExpr mapExpr =
+    lowerMapContainsKeyValue env (lowerExprWithShape env keyExpr) (lowerExprWithShape env mapExpr)
+
+and private lowerMapRemoveKeyValue (key: LoweredExpr) (source: LoweredExpr) =
+    let sourceId = freshIdent "map_remove_source"
+    let keyId = freshIdent "map_remove_key"
+    let curId = freshIdent "map_remove_cur"
+    let resultId = freshIdent "map_remove_result"
+    let itemId = freshIdent "map_remove_item"
+    let cur = HL.Var curId
+    let item = HL.Var itemId
+    let keyShape, valueShape = mapKeyValueShapes source.Shape
+    let entryShape = TupleValue [keyShape; valueShape]
+    let itemKey =
+        {
+            Expr = aggregateSlotLoadExprForShape keyShape (fsharpPackedFieldGet item 0L)
+            Shape = keyShape
+        }
+    let keyValue = { key with Expr = HL.Var keyId }
+    let loopBody =
+        HL.Seq(
+            HL.Let(
+                [itemId],
+                listHeadUnchecked cur,
+                HL.IfRawBool(
+                    eqExpr itemKey keyValue,
+                    intLit 0L,
+                    HL.Set(resultId, listConsWithHeadShape item (HL.Var resultId) entryShape))),
+            HL.Set(curId, listTailUnchecked cur))
+    let body =
+        HL.Seq(
+            HL.whileLoop (listIsConsRaw cur) loopBody,
+            lowerListRevValue (HL.Var resultId))
+    {
+        Expr =
+            HL.Let(
+                [sourceId],
+                lowerToListValue source,
+                HL.Let(
+                    [keyId],
+                    key.Expr,
+                    HL.Let(
+                        [curId],
+                        HL.Var sourceId,
+                        HL.Let(
+                            [resultId],
+                            listNilValue,
+                            body))))
+        Shape = ListValue entryShape
+    }
+
+and private lowerMapChangeValue env (key: LoweredExpr) fnExpr (source: LoweredExpr) =
+    let sourceId = freshIdent "map_change_source"
+    let keyId = freshIdent "map_change_key"
+    let currentId = freshIdent "map_change_current"
+    let changedId = freshIdent "map_change_changed"
+    let baseId = freshIdent "map_change_base"
+    let keyShape, valueShape = mapKeyValueShapes source.Shape
+    let entryShape = TupleValue [keyShape; valueShape]
+    let keyValue = { key with Expr = HL.Var keyId }
+    let sourceValue = { source with Expr = HL.Var sourceId }
+    let current = lowerMapTryFindValue env keyValue sourceValue
+    let changed = lowerApplyFunctionExpr env fnExpr [{ Expr = HL.Var currentId; Shape = OptionValue valueShape }]
+    let withoutKey = lowerMapRemoveKeyValue keyValue sourceValue
+    let newValue =
+        {
+            Expr = aggregateSlotLoadExprForShape valueShape (lowerOptionGetValue (HL.Var changedId))
+            Shape = valueShape
+        }
+    let baseMap = { Expr = HL.Var baseId; Shape = ListValue entryShape }
+    let added = lowerMapAddValue keyValue newValue baseMap
+    let body =
+        HL.IfRawBool(
+            privateOptionSomeTest (HL.Var changedId),
+            added.Expr,
+            HL.Var baseId)
+    {
+        Expr =
+            HL.Let(
+                [sourceId],
+                source.Expr,
+                HL.Let(
+                    [keyId],
+                    key.Expr,
+                    HL.Let(
+                        [currentId],
+                        current.Expr,
+                        HL.Let(
+                            [changedId],
+                            changed.Expr,
+                            HL.Let(
+                                [baseId],
+                                withoutKey.Expr,
+                                body)))))
+        Shape = ListValue entryShape
+    }
 
 and private lowerMapAddValue (key: LoweredExpr) (value: LoweredExpr) (source: LoweredExpr) =
     let entryShape = TupleValue [key.Shape; value.Shape]
@@ -10882,6 +11513,21 @@ and private numericCompare intCmp floatCmp (values: LoweredExpr list) : LoweredE
         { Expr = HL.Op(opWithIntShape shape intCmp, integerOperands width values); Shape = int32Shape }
     | _ -> failwithf "numeric comparison expected two arguments, got %d" values.Length
 
+and private numericCompare3Way (values: LoweredExpr list) : LoweredExpr =
+    match values with
+    | [a; b] ->
+        let lt = numericCompare (ICmp(W64, Lt)) 0L [a; b]
+        let gt = numericCompare (ICmp(W64, Gt)) 2L [a; b]
+        {
+            Expr =
+                HL.IfRawBool(
+                    lt.Expr,
+                    intLit -1L,
+                    HL.IfRawBool(gt.Expr, intLit 1L, intLit 0L))
+            Shape = int32Shape
+        }
+    | _ -> failwithf "compare expected two arguments, got %d" values.Length
+
 and private numericMinMax intCmp floatCmp (values: LoweredExpr list) : LoweredExpr =
     match values with
     | [a; b] when useFcsRawFloatIntrinsics() && anyFloatShape values ->
@@ -11024,6 +11670,110 @@ and private lowerCollectionSumValue source =
     else
         lowerIndexedCollectionSumValue source
 
+and private lowerIndexedCollectionSumByValue env fnExpr (source: LoweredExpr) =
+    let sourceId = freshIdent "collection_sumby_source"
+    let lenId = freshIdent "collection_sumby_len"
+    let indexId = freshIdent "collection_sumby_index"
+    let resultId = freshIdent "collection_sumby_result"
+    let itemId = freshIdent "collection_sumby_item"
+    let valueId = freshIdent "collection_sumby_value"
+    let sourceValue = HL.Var sourceId
+    let index = HL.Var indexId
+    let elemShape = arrayElementShape source.Shape
+    let item = { Expr = HL.Var itemId; Shape = elemShape }
+    let selected = lowerApplyFunctionExpr env fnExpr [item]
+    let resultShape = numericAccumulatorShape selected.Shape
+    let current = { Expr = HL.Var resultId; Shape = resultShape }
+    let selectedValue = { Expr = HL.Var valueId; Shape = selected.Shape }
+    let sum = numericBinary (IAdd W64) 0L [current; selectedValue]
+    {
+        Expr =
+            HL.Let(
+                [sourceId],
+                source.Expr,
+                HL.Let(
+                    [lenId],
+                    arrayLengthForShape source.Shape sourceValue,
+                    HL.Let(
+                        [indexId],
+                        intLit 0L,
+                        HL.Let(
+                            [resultId],
+                            numericZeroExprForShape resultShape,
+                            HL.Let(
+                                [itemId],
+                                intLit 0L,
+                                HL.Let(
+                                    [valueId],
+                                    numericZeroExprForShape selected.Shape,
+                                    HL.Seq(
+                                        HL.whileLoop
+                                            (HL.Op(ICmp(W64, Lt), [index; HL.Var lenId]))
+                                            (HL.Seq(
+                                                HL.Set(itemId, arrayGetForShape source.Shape sourceValue index),
+                                                HL.Seq(
+                                                    HL.Set(valueId, selected.Expr),
+                                                    HL.Seq(
+                                                        HL.Set(resultId, sum.Expr),
+                                                        HL.Set(indexId, HL.Op(IAdd W64, [index; intLit 1L])))))),
+                                        HL.Var resultId)))))))
+        Shape = sum.Shape
+    }
+
+and private lowerListSumByValue env fnExpr (source: LoweredExpr) =
+    let sourceId = freshIdent "list_sumby_source"
+    let curId = freshIdent "list_sumby_cur"
+    let resultId = freshIdent "list_sumby_result"
+    let itemId = freshIdent "list_sumby_item"
+    let valueId = freshIdent "list_sumby_value"
+    let elemShape = arrayElementShape source.Shape
+    let cur = HL.Var curId
+    let item = { Expr = HL.Var itemId; Shape = elemShape }
+    let selected = lowerApplyFunctionExpr env fnExpr [item]
+    let resultShape = numericAccumulatorShape selected.Shape
+    let current = { Expr = HL.Var resultId; Shape = resultShape }
+    let selectedValue = { Expr = HL.Var valueId; Shape = selected.Shape }
+    let sum = numericBinary (IAdd W64) 0L [current; selectedValue]
+    let loopBody =
+        HL.Seq(
+            HL.Set(itemId, listHeadUnchecked cur),
+            HL.Seq(
+                HL.Set(valueId, selected.Expr),
+                HL.Seq(
+                    HL.Set(resultId, sum.Expr),
+                    HL.Set(curId, listTailUnchecked cur))))
+    {
+        Expr =
+            HL.Let(
+                [sourceId],
+                lowerToListValue source,
+                HL.Let(
+                    [curId],
+                    HL.Var sourceId,
+                    HL.Let(
+                        [resultId],
+                        numericZeroExprForShape resultShape,
+                        HL.Let(
+                            [itemId],
+                            intLit 0L,
+                            HL.Let(
+                                [valueId],
+                                numericZeroExprForShape selected.Shape,
+                                HL.Seq(
+                                    HL.whileLoop (listIsConsRaw cur) loopBody,
+                                    HL.Var resultId))))))
+        Shape = sum.Shape
+    }
+
+and private lowerCollectionSumByValue env fnExpr source =
+    if isListShape source.Shape then
+        lowerListSumByValue env fnExpr source
+    else
+        lowerIndexedCollectionSumByValue env fnExpr source
+
+and private lowerCollectionSumBy env fnExpr sourceExpr =
+    lowerCollectionSumByValue env fnExpr (lowerExprWithShape env sourceExpr)
+
 and private lowerArrayMinMaxValue intCmp floatCmp (source: LoweredExpr) =
     let sourceId = freshIdent "array_minmax_source"
     let lenId = freshIdent "array_minmax_len"
@@ -11114,6 +11864,138 @@ and private lowerListMinMaxValue intCmp floatCmp (source: LoweredExpr) =
                                     HL.Var resultId))))))
         Shape = elemShape
     }
+
+and private lowerIndexedCollectionMinMaxByValue env fnExpr intCmp floatCmp (source: LoweredExpr) =
+    let sourceId = freshIdent "array_minmaxby_source"
+    let lenId = freshIdent "array_minmaxby_len"
+    let indexId = freshIdent "array_minmaxby_index"
+    let initializedId = freshIdent "array_minmaxby_initialized"
+    let resultId = freshIdent "array_minmaxby_result"
+    let resultKeyId = freshIdent "array_minmaxby_result_key"
+    let itemId = freshIdent "array_minmaxby_item"
+    let keyId = freshIdent "array_minmaxby_key"
+    let sourceValue = HL.Var sourceId
+    let index = HL.Var indexId
+    let elemShape = arrayElementShape source.Shape
+    let item = { Expr = HL.Var itemId; Shape = elemShape }
+    let key = lowerApplyFunctionExpr env fnExpr [item]
+    let candidateKey = { key with Expr = HL.Var keyId }
+    let currentKey = { key with Expr = HL.Var resultKeyId }
+    let shouldReplace = numericCompare intCmp floatCmp [candidateKey; currentKey]
+    let replaceCandidate =
+        HL.Seq(
+            HL.Set(resultId, HL.Var itemId),
+            HL.Set(resultKeyId, HL.Var keyId))
+    let updateResult =
+        HL.IfRawBool(
+            HL.Var initializedId,
+            HL.IfRawBool(shouldReplace.Expr, replaceCandidate, intLit 0L),
+            HL.Seq(replaceCandidate, HL.Set(initializedId, intLit 1L)))
+    {
+        Expr =
+            HL.Let(
+                [sourceId],
+                source.Expr,
+                HL.Let(
+                    [lenId],
+                    arrayLengthForShape source.Shape sourceValue,
+                    HL.Let(
+                        [indexId],
+                        intLit 0L,
+                        HL.Let(
+                            [initializedId],
+                            intLit 0L,
+                            HL.Let(
+                                [resultId],
+                                intLit 0L,
+                                HL.Let(
+                                    [resultKeyId],
+                                    numericZeroExprForShape key.Shape,
+                                    HL.Let(
+                                        [itemId],
+                                        intLit 0L,
+                                        HL.Let(
+                                            [keyId],
+                                            numericZeroExprForShape key.Shape,
+                                            HL.Seq(
+                                                HL.whileLoop
+                                                    (HL.Op(ICmp(W64, Lt), [index; HL.Var lenId]))
+                                                    (HL.Seq(
+                                                        HL.Set(itemId, arrayGetForShape source.Shape sourceValue index),
+                                                        HL.Seq(
+                                                            HL.Set(keyId, key.Expr),
+                                                            HL.Seq(updateResult, HL.Set(indexId, HL.Op(IAdd W64, [index; intLit 1L])))))),
+                                                HL.Var resultId)))))))))
+        Shape = elemShape
+    }
+
+and private lowerListMinMaxByValue env fnExpr intCmp floatCmp (source: LoweredExpr) =
+    let sourceId = freshIdent "list_minmaxby_source"
+    let curId = freshIdent "list_minmaxby_cur"
+    let initializedId = freshIdent "list_minmaxby_initialized"
+    let resultId = freshIdent "list_minmaxby_result"
+    let resultKeyId = freshIdent "list_minmaxby_result_key"
+    let itemId = freshIdent "list_minmaxby_item"
+    let keyId = freshIdent "list_minmaxby_key"
+    let elemShape = arrayElementShape source.Shape
+    let cur = HL.Var curId
+    let item = { Expr = HL.Var itemId; Shape = elemShape }
+    let key = lowerApplyFunctionExpr env fnExpr [item]
+    let candidateKey = { key with Expr = HL.Var keyId }
+    let currentKey = { key with Expr = HL.Var resultKeyId }
+    let shouldReplace = numericCompare intCmp floatCmp [candidateKey; currentKey]
+    let replaceCandidate =
+        HL.Seq(
+            HL.Set(resultId, HL.Var itemId),
+            HL.Set(resultKeyId, HL.Var keyId))
+    let updateResult =
+        HL.IfRawBool(
+            HL.Var initializedId,
+            HL.IfRawBool(shouldReplace.Expr, replaceCandidate, intLit 0L),
+            HL.Seq(replaceCandidate, HL.Set(initializedId, intLit 1L)))
+    let loopBody =
+        HL.Seq(
+            HL.Set(itemId, listHeadUnchecked cur),
+            HL.Seq(
+                HL.Set(keyId, key.Expr),
+                HL.Seq(updateResult, HL.Set(curId, listTailUnchecked cur))))
+    {
+        Expr =
+            HL.Let(
+                [sourceId],
+                lowerToListValue source,
+                HL.Let(
+                    [curId],
+                    HL.Var sourceId,
+                    HL.Let(
+                        [initializedId],
+                        intLit 0L,
+                        HL.Let(
+                            [resultId],
+                            intLit 0L,
+                            HL.Let(
+                                [resultKeyId],
+                                numericZeroExprForShape key.Shape,
+                                HL.Let(
+                                    [itemId],
+                                    intLit 0L,
+                                    HL.Let(
+                                        [keyId],
+                                        numericZeroExprForShape key.Shape,
+                                        HL.Seq(
+                                            HL.whileLoop (listIsConsRaw cur) loopBody,
+                                            HL.Var resultId))))))))
+        Shape = elemShape
+    }
+
+and private lowerCollectionMinMaxByValue env fnExpr source intCmp floatCmp =
+    if isFSharpArrayShape source.Shape then
+        lowerIndexedCollectionMinMaxByValue env fnExpr intCmp floatCmp source
+    else
+        lowerListMinMaxByValue env fnExpr intCmp floatCmp source
+
+and private lowerCollectionMinMaxBy env fnExpr sourceExpr intCmp floatCmp =
+    lowerCollectionMinMaxByValue env fnExpr (lowerExprWithShape env sourceExpr) intCmp floatCmp
 
 and private numericMinMaxOrPartial intCmp floatCmp (values: LoweredExpr list) : LoweredExpr =
     match values with
@@ -11373,8 +12255,20 @@ and private tryLowerInstanceMethod env funcExpr methodName argExprs =
                 | DictionaryValue(keyShape, valueShape) ->
                     Some(lowerDictionaryTryGetValue keyShape valueShape receiver.Expr key)
                 | _ -> None
+            | "TryFind", [key] ->
+                if isMapShape receiver.Shape then
+                    Some(lowerMapTryFindValue env key receiver)
+                else
+                    None
+            | "Find", [key] ->
+                if isMapShape receiver.Shape then
+                    Some(lowerMapFindValue env key receiver)
+                else
+                    None
             | "ContainsKey", [key] ->
                 match receiver.Shape with
+                | shape when isMapShape shape ->
+                    Some(lowerMapContainsKeyValue env key receiver)
                 | DictionaryValue(keyShape, valueShape) ->
                     let found = lowerDictionaryTryGetValue keyShape valueShape receiver.Expr key
                     Some { Expr = fsharpPackedFieldGet found.Expr 0L; Shape = int32Shape }
@@ -11879,6 +12773,19 @@ and private lowerApplication env expr =
             match loweredArgs with
             | [value] -> value
             | _ -> failwithf "Seq.cast expected one argument, got %d" loweredArgs.Length
+        | _, "defaultof" ->
+            match loweredArgs with
+            | [] ->
+                let shape =
+                    funcTypeArgShapes ()
+                    |> List.tryHead
+                    |> Option.defaultValue UnknownValue
+                { Expr = fsharpDefaultValueForShape shape; Shape = shape }
+            | _ -> failwithf "defaultof expected no arguments, got %d" loweredArgs.Length
+        | _, "box" ->
+            match loweredArgs with
+            | [value] -> { value with Shape = UnknownValue }
+            | _ -> failwithf "box expected one argument, got %d" loweredArgs.Length
         | _, "Matches" when isRegexMatchesCall ->
             match methodArgumentExprs argExprs |> List.filter (unitConst >> not) |> List.map (lowerExprWithShape env) with
             | [input; pattern] -> lowerRegexMatchesValue input pattern
@@ -11980,6 +12887,10 @@ and private lowerApplication env expr =
             match loweredArgs with
             | [left; right] -> lowerArrayAppendValue left right
             | _ -> failwithf "Array.append expected two arguments, got %d" loweredArgs.Length
+        | name, "append" when not (Set.contains "append" env.Locals) && isCollectionOp "append" name lastName ->
+            match loweredArgs with
+            | [left; right] -> lowerListAppendValues left right
+            | _ -> failwithf "List.append expected two arguments, got %d" loweredArgs.Length
         | name, "sub" when name = "Array.sub" || name.EndsWith(".Array.sub", StringComparison.Ordinal) ->
             match loweredArgs with
             | [source; startIndex; count] ->
@@ -12157,10 +13068,18 @@ and private lowerApplication env expr =
             match argExprs with
             | [valueExpr; fnExpr] -> lowerPipeRight env valueExpr fnExpr
             | _ -> failwithf "op_PipeRight expected a value and function, got %d arguments" argExprs.Length
+        | _, "op_PipeRight2" ->
+            match argExprs with
+            | [valueExpr; fnExpr] -> lowerPipeRight env valueExpr fnExpr
+            | _ -> failwithf "op_PipeRight2 expected a tuple value and function, got %d arguments" argExprs.Length
         | _, "op_PipeLeft" ->
             match argExprs with
             | [fnExpr; valueExpr] -> lowerPipeRight env valueExpr fnExpr
             | _ -> failwithf "op_PipeLeft expected a function and value, got %d arguments" argExprs.Length
+        | _, "op_PipeLeft2" ->
+            match argExprs with
+            | [fnExpr; valueExpr] -> lowerPipeRight env valueExpr fnExpr
+            | _ -> failwithf "op_PipeLeft2 expected a function and tuple value, got %d arguments" argExprs.Length
         | _, ("cssPeekToken" | "htmlPeekToken") when useFcsInlineParserTokenHelpers() ->
             match argExprs with
             | [stateExpr] ->
@@ -12525,6 +13444,10 @@ and private lowerApplication env expr =
                 { Expr = HL.Intrinsic(FloatSqrt, [toRawFloat64Value value]); Shape = RawFloat64Value }
             | [value] -> { Expr = call "math_sqrt" [toFloatValue value]; Shape = FloatValue }
             | _ -> failwithf "sqrt expected one argument, got %d" loweredArgs.Length
+        | _, "floor" ->
+            match loweredArgs with
+            | [value] -> { Expr = call "math_floor" [toFloatValue value]; Shape = FloatValue }
+            | _ -> failwithf "floor expected one argument, got %d" loweredArgs.Length
         | _, "string" ->
             match loweredArgs with
             | [value] when value.Shape = StringValue -> value
@@ -12583,7 +13506,7 @@ and private lowerApplication env expr =
                 let result = lowerOptionDefaultWithValue env fallbackExpr source
                 { Expr = closureValue "partial_option_default_with_fn" [sourceId] result.Expr; Shape = UnknownValue }
             | _ -> failwithf "Option.defaultWith expected one or two arguments, got %d" argExprs.Length
-        | name, _ when isNamedOptionOp "bind" name lastName || (lastName = "bind" && loweredArgs.Length = 2 && isFSharpOptionShape loweredArgs.[1].Shape) ->
+        | name, _ when isNamedOptionOp "bind" name lastName || (lastName = "bind" && not (Set.contains "bind" env.Locals) && (loweredArgs.Length = 1 || loweredArgs.Length = 2)) ->
             match argExprs with
             | [fnExpr; sourceExpr] -> lowerOptionBindValue env fnExpr (lowerExprWithShape env sourceExpr)
             | [fnExpr] ->
@@ -12613,11 +13536,20 @@ and private lowerApplication env expr =
                 let result = lowerOptionOrElseValue fallbackValue source
                 { Expr = closureValueWithBindings "partial_option_or_else_fn" [fallbackId, fallback.Expr] [sourceId] result.Expr; Shape = UnknownValue }
             | _ -> failwithf "Option.orElse expected one or two arguments, got %d" loweredArgs.Length
-        | name, _ when isNamedOptionOp "isSome" name lastName || (lastName = "isSome" && loweredArgs.Length = 1 && isFSharpOptionShape loweredArgs.[0].Shape) ->
+        | name, _ when isNamedOptionOp "orElseWith" name lastName || (lastName = "orElseWith" && loweredArgs.Length = 2 && isFSharpOptionShape loweredArgs.[1].Shape) ->
+            match argExprs with
+            | [fallbackExpr; sourceExpr] -> lowerOptionOrElseWithValue env fallbackExpr (lowerExprWithShape env sourceExpr)
+            | [fallbackExpr] ->
+                let sourceId = freshIdent "partial_option_or_else_with_source"
+                let source = { Expr = HL.Var sourceId; Shape = OptionValue UnknownValue }
+                let result = lowerOptionOrElseWithValue env fallbackExpr source
+                { Expr = closureValue "partial_option_or_else_with_fn" [sourceId] result.Expr; Shape = UnknownValue }
+            | _ -> failwithf "Option.orElseWith expected one or two arguments, got %d" argExprs.Length
+        | name, _ when isNamedOptionOp "isSome" name lastName || (lastName = "isSome" && loweredArgs.Length = 1 && (isFSharpOptionShape loweredArgs.[0].Shape || not (Set.contains "isSome" env.Locals))) ->
             match loweredArgs with
             | [source] -> { Expr = privateOptionSomeTest source.Expr; Shape = int32Shape }
             | _ -> failwithf "Option.isSome expected one argument, got %d" loweredArgs.Length
-        | name, _ when isNamedOptionOp "isNone" name lastName || (lastName = "isNone" && loweredArgs.Length = 1 && isFSharpOptionShape loweredArgs.[0].Shape) ->
+        | name, _ when isNamedOptionOp "isNone" name lastName || (lastName = "isNone" && loweredArgs.Length = 1 && (isFSharpOptionShape loweredArgs.[0].Shape || not (Set.contains "isNone" env.Locals))) ->
             match loweredArgs with
             | [source] -> { Expr = privateOptionNoneTest source.Expr; Shape = int32Shape }
             | _ -> failwithf "Option.isNone expected one argument, got %d" loweredArgs.Length
@@ -12684,6 +13616,38 @@ and private lowerApplication env expr =
             match argExprs with
             | [fnExpr; sourceExpr] -> lowerListSortByValue env fnExpr (lowerExprWithShape env sourceExpr)
             | _ -> failwithf "List.sortBy expected two arguments, got %d" argExprs.Length
+        | name, _ when isCollectionOp "sortWith" name lastName ->
+            match argExprs with
+            | [fnExpr; sourceExpr] -> lowerCollectionSortWith env fnExpr sourceExpr
+            | [fnExpr] ->
+                let sourceId = freshIdent "partial_collection_sortwith"
+                let source = { Expr = HL.Var sourceId; Shape = UnknownValue }
+                { Expr = closureValue "partial_collection_sortwith_fn" [sourceId] (lowerCollectionSortWithValue env fnExpr source).Expr; Shape = UnknownValue }
+            | _ -> failwithf "List.sortWith expected one or two arguments, got %d" argExprs.Length
+        | name, _ when isCollectionOp "minBy" name lastName ->
+            match argExprs with
+            | [fnExpr; sourceExpr] -> lowerCollectionMinMaxBy env fnExpr sourceExpr (ICmp(W64, Lt)) 0L
+            | [fnExpr] ->
+                let sourceId = freshIdent "partial_collection_minby"
+                let source = { Expr = HL.Var sourceId; Shape = UnknownValue }
+                { Expr = closureValue "partial_collection_minby_fn" [sourceId] (lowerCollectionMinMaxByValue env fnExpr source (ICmp(W64, Lt)) 0L).Expr; Shape = UnknownValue }
+            | _ -> failwithf "List.minBy expected one or two arguments, got %d" argExprs.Length
+        | name, _ when isCollectionOp "maxBy" name lastName ->
+            match argExprs with
+            | [fnExpr; sourceExpr] -> lowerCollectionMinMaxBy env fnExpr sourceExpr (ICmp(W64, Gt)) 2L
+            | [fnExpr] ->
+                let sourceId = freshIdent "partial_collection_maxby"
+                let source = { Expr = HL.Var sourceId; Shape = UnknownValue }
+                { Expr = closureValue "partial_collection_maxby_fn" [sourceId] (lowerCollectionMinMaxByValue env fnExpr source (ICmp(W64, Gt)) 2L).Expr; Shape = UnknownValue }
+            | _ -> failwithf "List.maxBy expected one or two arguments, got %d" argExprs.Length
+        | name, _ when isCollectionOp "sumBy" name lastName ->
+            match argExprs with
+            | [fnExpr; sourceExpr] -> lowerCollectionSumBy env fnExpr sourceExpr
+            | [fnExpr] ->
+                let sourceId = freshIdent "partial_collection_sumby"
+                let source = { Expr = HL.Var sourceId; Shape = UnknownValue }
+                { Expr = closureValue "partial_collection_sumby_fn" [sourceId] (lowerCollectionSumByValue env fnExpr source).Expr; Shape = UnknownValue }
+            | _ -> failwithf "List.sumBy expected one or two arguments, got %d" argExprs.Length
         | name, _ when isCollectionOp "head" name lastName ->
             match loweredArgs with
             | [value] when isListShape value.Shape -> { Expr = listHeadRaw value.Expr; Shape = arrayElementShape value.Shape }
@@ -12735,6 +13699,32 @@ and private lowerApplication env expr =
                 let source = { Expr = HL.Var listId; Shape = UnknownValue }
                 { Expr = closureValue "partial_list_mapi_fn" [listId] (lowerListMapiValue env fnExpr source).Expr; Shape = UnknownValue }
             | _ -> failwithf "List.mapi expected two arguments, got %d" argExprs.Length
+        | name, _ when isCollectionOp "map2" name lastName ->
+            match argExprs with
+            | [fnExpr; leftExpr; rightExpr] -> lowerListMap2 env fnExpr leftExpr rightExpr
+            | [fnExpr] ->
+                let pairId = freshIdent "partial_list_map2_pair"
+                let pair = HL.Var pairId
+                let left = { Expr = fsharpPackedFieldGet pair 0L; Shape = ListValue UnknownValue }
+                let right = { Expr = fsharpPackedFieldGet pair 1L; Shape = ListValue UnknownValue }
+                { Expr = closureValue "partial_list_map2_fn" [pairId] (lowerListMap2Value env fnExpr left right).Expr; Shape = UnknownValue }
+            | _ -> failwithf "List.map2 expected three arguments, got %d" argExprs.Length
+        | name, _ when isCollectionOp "iter" name lastName ->
+            match argExprs with
+            | [fnExpr; listExpr] -> lowerCollectionIter env fnExpr listExpr
+            | [fnExpr] ->
+                let listId = freshIdent "partial_list_iter"
+                let source = { Expr = HL.Var listId; Shape = UnknownValue }
+                { Expr = closureValue "partial_list_iter_fn" [listId] (lowerCollectionIterValue env fnExpr source).Expr; Shape = UnknownValue }
+            | _ -> failwithf "List.iter expected one or two arguments, got %d" argExprs.Length
+        | name, _ when isCollectionOp "iteri" name lastName ->
+            match argExprs with
+            | [fnExpr; listExpr] -> lowerCollectionIteri env fnExpr listExpr
+            | [fnExpr] ->
+                let listId = freshIdent "partial_list_iteri"
+                let source = { Expr = HL.Var listId; Shape = UnknownValue }
+                { Expr = closureValue "partial_list_iteri_fn" [listId] (lowerCollectionIteriValue env fnExpr source).Expr; Shape = UnknownValue }
+            | _ -> failwithf "List.iteri expected one or two arguments, got %d" argExprs.Length
         | name, _ when isCollectionOp "collect" name lastName ->
             match argExprs with
             | [fnExpr; listExpr] -> lowerListCollect env fnExpr listExpr
@@ -12743,6 +13733,21 @@ and private lowerApplication env expr =
                 let source = { Expr = HL.Var listId; Shape = UnknownValue }
                 { Expr = closureValue "partial_list_collect_fn" [listId] (lowerListCollectValue env fnExpr source).Expr; Shape = UnknownValue }
             | _ -> failwithf "List.collect expected two arguments, got %d" argExprs.Length
+        | name, _ when isMapOp "fold" name lastName || (lastName = "fold" && loweredArgs.Length = 3 && isMapShape loweredArgs.[2].Shape) ->
+            match argExprs with
+            | [fnExpr; stateExpr; sourceExpr] -> lowerMapFold env fnExpr stateExpr sourceExpr
+            | _ -> failwithf "Map.fold expected three arguments, got %d" argExprs.Length
+        | name, _ when isCollectionOp "fold" name lastName ->
+            match argExprs with
+            | [fnExpr; stateExpr; sourceExpr] -> lowerCollectionFold env fnExpr stateExpr sourceExpr
+            | [fnExpr; stateExpr] ->
+                let sourceId = freshIdent "partial_list_fold"
+                let stateId = freshIdent "partial_list_fold_state"
+                let source = { Expr = HL.Var sourceId; Shape = UnknownValue }
+                let state = lowerExprWithShape env stateExpr
+                let capturedState = { state with Expr = HL.Var stateId }
+                { Expr = closureValueWithBindings "partial_list_fold_fn" [stateId, state.Expr] [sourceId] (lowerCollectionFoldValue env fnExpr capturedState source).Expr; Shape = UnknownValue }
+            | _ -> failwithf "List.fold expected two or three arguments, got %d" argExprs.Length
         | name, _ when isArrayCollectionOp "filter" name lastName ->
             match argExprs with
             | [fnExpr; arrayExpr] -> lowerArrayFilterValue env fnExpr (lowerExprWithShape env arrayExpr)
@@ -12800,10 +13805,19 @@ and private lowerApplication env expr =
             match argExprs with
             | [keyExpr; mapExpr] -> lowerMapFind env keyExpr mapExpr
             | _ -> failwithf "Map.find expected two arguments, got %d" argExprs.Length
-        | name, "add" when name = "Map.add" || name.EndsWith(".Map.add", StringComparison.Ordinal) ->
+        | name, "containsKey" when name = "Map.containsKey" || name.EndsWith(".Map.containsKey", StringComparison.Ordinal) || (name = "containsKey" && loweredArgs.Length = 2 && isMapShape loweredArgs.[1].Shape) ->
+            match argExprs with
+            | [keyExpr; mapExpr] -> lowerMapContainsKey env keyExpr mapExpr
+            | _ -> failwithf "Map.containsKey expected two arguments, got %d" argExprs.Length
+        | name, "add" when name = "Map.add" || name.EndsWith(".Map.add", StringComparison.Ordinal) || (lastName = "add" && loweredArgs.Length = 3 && isMapShape loweredArgs.[2].Shape) ->
             match argExprs with
             | [keyExpr; valueExpr; mapExpr] -> lowerMapAdd env keyExpr valueExpr mapExpr
             | _ -> failwithf "Map.add expected three arguments, got %d" argExprs.Length
+        | name, "change" when name = "Map.change" || name.EndsWith(".Map.change", StringComparison.Ordinal) || (name = "change" && loweredArgs.Length = 3 && isMapShape loweredArgs.[2].Shape) ->
+            match argExprs with
+            | [keyExpr; changeExpr; mapExpr] ->
+                lowerMapChangeValue env (lowerExprWithShape env keyExpr) changeExpr (lowerExprWithShape env mapExpr)
+            | _ -> failwithf "Map.change expected three arguments, got %d" argExprs.Length
         | name, _ when isCollectionOp "tryFind" name lastName ->
             match argExprs with
             | [fnExpr; listExpr] -> lowerListFind env fnExpr listExpr true
@@ -12844,6 +13858,10 @@ and private lowerApplication env expr =
             match loweredArgs with
             | [sep; values] -> lowerStringConcatValue sep values
             | _ -> failwithf "String.concat expected two arguments, got %d" loweredArgs.Length
+        | name, _ when isCollectionOp "concat" name lastName ->
+            match loweredArgs with
+            | [source] -> lowerListConcatValue source
+            | _ -> failwithf "List.concat expected one argument, got %d" loweredArgs.Length
         | name, "union" when name = "Set.union" || name.EndsWith(".Set.union", StringComparison.Ordinal) || (lastName = "union" && loweredArgs.Length = 2) ->
             match loweredArgs with
             | [left; right] -> lowerListAppendValues left right
@@ -13013,6 +14031,7 @@ and private lowerApplication env expr =
         | _, "op_LessThanOrEqual" -> numericCompare (ICmp(W64, Le)) 1L loweredArgs
         | _, "op_GreaterThan" -> numericCompare (ICmp(W64, Gt)) 2L loweredArgs
         | _, "op_GreaterThanOrEqual" -> numericCompare (ICmp(W64, Ge)) 3L loweredArgs
+        | _, "compare" -> numericCompare3Way loweredArgs
         | _, "op_BooleanAnd" -> { Expr = booleanAnd (); Shape = int32Shape }
         | _, "op_BooleanOr" -> { Expr = booleanOr (); Shape = int32Shape }
         | _, "op_BitwiseAnd" -> integerBinary (IAnd W64)
@@ -14566,17 +15585,26 @@ and private parseBinding (value: obj) : Binding =
                 if not (isNull v) && v.GetType().FullName.Contains("SynPat", StringComparison.Ordinal) then Some v else None)
             |> Option.defaultWith (fun () -> failwith "SynBinding had no head pattern"))
     let expr = tryField "expr" fields |> Option.defaultValue (lastExprField value)
-    let isFunction = bindingHeadIsFunction headPat
+    let headIsFunction = bindingHeadIsFunction headPat
+    let isMatchLambdaFunction = caseName expr = "MatchLambda"
+    let isFunction = headIsFunction || isMatchLambdaFunction
     let isMutable =
         tryField "isMutable" fields
         |> Option.bind (function :? bool as b -> Some b | _ -> None)
         |> Option.defaultValue false
-    let name, paramInfos, headReturnTypeName =
-        if isFunction then
+    let rawName, rawParamInfos, headReturnTypeName =
+        if headIsFunction then
             parseBindingHead headPat
         else
-            tryParseValueBindingHead headPat
-            |> Option.defaultValue ("_", [], None)
+            let valueName, valueParams, valueReturnType =
+                tryParseValueBindingHead headPat
+                |> Option.defaultValue ("_", [], None)
+            valueName, valueParams, valueReturnType
+    let paramInfos =
+        if isMatchLambdaFunction then
+            rawParamInfos @ [rawName + "_arg", None]
+        else
+            rawParamInfos
     let returnInfoTypeName =
         tryField "returnInfo" fields
         |> Option.bind optionOrDirectValue
@@ -14605,6 +15633,7 @@ and private parseBinding (value: obj) : Binding =
         returnInfoTypeName
         |> Option.orElse typedBodyReturnTypeName
         |> Option.orElse headReturnTypeName
+    let name = rawName
     let args = paramInfos |> List.map fst
     {
         Name = name
@@ -14618,6 +15647,7 @@ and private parseBinding (value: obj) : Binding =
         Body = expr
         IsMutable = isMutable
         IsFunction = isFunction
+        IsMatchLambdaFunction = isMatchLambdaFunction
     }
 
 let private isConstantExpr (expr: HL.Expr) =
@@ -15291,12 +16321,15 @@ let private buildHighLang parseTree =
             OpenedModules = binding.OpenedModules
         }
         let lowerBindingBody () =
-            match bindingReturnShape typeShapes binding, caseName binding.Body with
-            | shape, "Record" when Option.isSome (recordShapeNameAndArgs shape) ->
-                let recordName, _ = recordShapeNameAndArgs shape |> Option.get
-                lowerRecordConstructionWithExpected env (Some recordName) binding.Body
-            | _ ->
-                lowerExprWithShape env binding.Body
+            if binding.IsMatchLambdaFunction then
+                lowerMatchLambdaBindingBody env binding
+            else
+                match bindingReturnShape typeShapes binding, caseName binding.Body with
+                | shape, "Record" when Option.isSome (recordShapeNameAndArgs shape) ->
+                    let recordName, _ = recordShapeNameAndArgs shape |> Option.get
+                    lowerRecordConstructionWithExpected env (Some recordName) binding.Body
+                | _ ->
+                    lowerExprWithShape env binding.Body
         let lowered =
             tryLowerParserHelperBody env binding
             |> Option.defaultWith lowerBindingBody
@@ -15889,12 +16922,15 @@ let private buildHighLangEntry parseTree entryName args =
             OpenedModules = binding.OpenedModules
         }
         let lowerBindingBody () =
-            match bindingReturnShape typeShapes binding, caseName binding.Body with
-            | shape, "Record" when Option.isSome (recordShapeNameAndArgs shape) ->
-                let recordName, _ = recordShapeNameAndArgs shape |> Option.get
-                lowerRecordConstructionWithExpected env (Some recordName) binding.Body
-            | _ ->
-                lowerExprWithShape env binding.Body
+            if binding.IsMatchLambdaFunction then
+                lowerMatchLambdaBindingBody env binding
+            else
+                match bindingReturnShape typeShapes binding, caseName binding.Body with
+                | shape, "Record" when Option.isSome (recordShapeNameAndArgs shape) ->
+                    let recordName, _ = recordShapeNameAndArgs shape |> Option.get
+                    lowerRecordConstructionWithExpected env (Some recordName) binding.Body
+                | _ ->
+                    lowerExprWithShape env binding.Body
         let lowered, lowerMs =
             timed "lower" (fun () ->
                 tryLowerParserHelperBody env binding
@@ -16049,9 +17085,12 @@ let private buildSharedDomApiHighLang parseTree =
             OpenedModules = binding.OpenedModules
         }
         let body =
-            (tryLowerParserHelperBody env binding
-             |> Option.map _.Expr
-             |> Option.defaultWith (fun () -> lowerExpr env binding.Body))
+            (if binding.IsMatchLambdaFunction then
+                 Some((lowerMatchLambdaBindingBody env binding).Expr)
+             else
+                 tryLowerParserHelperBody env binding
+                 |> Option.map _.Expr)
+            |> Option.defaultWith (fun () -> lowerExpr env binding.Body)
             |> optimizeFcsLoweredHighLang
         match binding.IsFunction, binding.IsMutable, binding.Params, isConstantExpr body with
         | false, false, [], Some n ->
@@ -17179,6 +18218,26 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "option-value-length" -> Browser.FcsSetConstructorBench.optionValueLengthBench
         | "float-array-option-slice" -> Browser.FcsSetConstructorBench.floatArrayOptionSliceBench
         | "regex-replace" -> Browser.FcsSetConstructorBench.regexReplaceBench
+        | "nested-generic-record-field-chain" -> Browser.FcsSetConstructorBench.nestedGenericRecordFieldChainBench
+        | "list-append-option-to-list" -> Browser.FcsSetConstructorBench.listAppendOptionToListBench
+        | "option-bind-map-tryfind" -> Browser.FcsSetConstructorBench.optionBindMapTryFindBench
+        | "box-option-cast" -> Browser.FcsSetConstructorBench.boxOptionCastBench
+        | "map-change-update-remove" -> Browser.FcsSetConstructorBench.mapChangeUpdateRemoveBench
+        | "list-concat" -> Browser.FcsSetConstructorBench.listConcatBench
+        | "map-contains-key" -> Browser.FcsSetConstructorBench.mapContainsKeyBench
+        | "defaultof" -> Browser.FcsSetConstructorBench.defaultOfBench
+        | "floor-float" -> Browser.FcsSetConstructorBench.floorFloatBench
+        | "list-fold" -> Browser.FcsSetConstructorBench.listFoldBench
+        | "map-fold" -> Browser.FcsSetConstructorBench.mapFoldBench
+        | "option-predicate-unqualified" -> Browser.FcsSetConstructorBench.optionPredicateUnqualifiedBench
+        | "list-iteri" -> Browser.FcsSetConstructorBench.listIteriBench
+        | "list-map2" -> Browser.FcsSetConstructorBench.listMap2Bench
+        | "collection-minmaxby" -> Browser.FcsSetConstructorBench.collectionMinMaxByBench
+        | "option-orelsewith-lazy" -> Browser.FcsSetConstructorBench.optionOrElseWithLazyBench
+        | "input-pos-record-inference" -> Browser.FcsSetConstructorBench.inputPosRecordInferenceBench
+        | "collection-sortwith" -> Browser.FcsSetConstructorBench.collectionSortWithBench
+        | "collection-sumby" -> Browser.FcsSetConstructorBench.collectionSumByBench
+        | "local-rec-function-value-sumby" -> Browser.FcsSetConstructorBench.localRecFunctionValueSumByBench
         | _ -> failwithf "Unknown layout component '%s'; expected boxmodel, units, cascade-value-style, cascade-value-style-group, textlayout, textengine, or diagnostics" componentName
     run iterations |> ignore
     GC.Collect()
