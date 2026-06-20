@@ -16,7 +16,10 @@ Functional CPS and join-point research details live in `FUNCTIONAL-CPS-OPTIMIZAT
 - F# lists are nil/cons values, not arrays.
 - F# list indexed access walks cons cells. It is not raw slot/index access on
   the cons representation.
-- F# maps use map-specific shape and operations, even when a literal private map has a compact backing representation.
+- F# maps use map-specific shape and operations, even when a literal private map
+  has a compact backing representation. In the current private list-backed map
+  representation, `Map.Count` lowers through F# list length; it must not fall
+  through to generic JS/runtime length or JS array length.
 - F# tuples, records, DUs, and options are fixed F# aggregates behind F# constructors/projections.
 - F# option equality is structural F# equality. `None = None` is true,
   `Some _ = None` is false, and `Some a = Some b` must compare the payload

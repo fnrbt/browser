@@ -5603,7 +5603,7 @@ and private inferPatternEnv env shape pat =
             let _, caseIndex, arity = tryChoiceCaseInfo caseText |> Option.get
             args |> List.collect (collect (choiceCasePayloadShape shape caseIndex arity))
         | PatUnion(caseText, args) ->
-            match tryKnownUnionCaseForPattern env shape (caseSimpleName caseText) args with
+            match tryKnownUnionCaseForPattern env shape caseText args with
             | Some(_, caseShape) ->
                 let args = expandPatternTupleArgs caseShape.Fields.Length args
                 if args.Length = caseShape.Fields.Length then
@@ -7168,26 +7168,66 @@ and private inferLocalNumericParamShapes (env: LowerEnv) (fn: Binding) (seedShap
             eprintfn "[fcs-local-numeric-shapes] fn=%s seed=%A result=%A" fn.Name (normalizeShapes seedShapes) result
         result
 
-and private prioritizedUnionCaseCandidates env (funcName: string) caseName =
+and private prioritizedUnionCaseCandidates (env: LowerEnv) (funcName: string) caseName =
     let candidates = knownUnionCaseCandidates env caseName
     let pieces =
         funcName.Split('.', StringSplitOptions.RemoveEmptyEntries)
         |> Array.toList
+    let unionInModulePath modulePath (unionShape: UnionShape) =
+        match modulePath with
+        | [] -> false
+        | path ->
+            let moduleName = qualifiedName path
+            unionShape.Name = moduleName
+            || unionShape.Name.StartsWith(moduleName + ".", StringComparison.Ordinal)
     let qualified =
         match pieces |> List.rev with
         | actualCase :: revQualifier when actualCase = caseName && not (List.isEmpty revQualifier) ->
             let qualifier = revQualifier |> List.rev |> qualifiedName
             let simpleQualifier = simpleTypeName qualifier
+            let qualifierParts =
+                qualifier.Split('.', StringSplitOptions.RemoveEmptyEntries)
+                |> Array.toList
+            let endsWith suffix values =
+                let suffixLength = List.length suffix
+                let valueLength = List.length values
+                suffixLength <= valueLength
+                && (values |> List.skip (valueLength - suffixLength)) = suffix
+            let unionModuleMatchesQualifier (unionShape: UnionShape) =
+                let unionParts =
+                    unionShape.Name.Split('.', StringSplitOptions.RemoveEmptyEntries)
+                    |> Array.toList
+                match List.rev unionParts with
+                | _typeName :: revModuleParts ->
+                    let moduleParts = List.rev revModuleParts
+                    endsWith qualifierParts moduleParts
+                | [] ->
+                    false
             candidates
             |> List.filter (fun (unionShape, _) ->
                 unionShape.Name = qualifier
                 || unionShape.Name.EndsWith("." + qualifier, StringComparison.Ordinal)
-                || simpleTypeName unionShape.Name = simpleQualifier)
+                || simpleTypeName unionShape.Name = simpleQualifier
+                || unionModuleMatchesQualifier unionShape)
         | _ ->
             []
-    if List.isEmpty qualified then candidates else qualified
+    if not (List.isEmpty qualified) then
+        qualified
+    else
+        let currentModule =
+            candidates
+            |> List.filter (fun (unionShape, _) -> unionInModulePath env.ModulePath unionShape)
+        if not (List.isEmpty currentModule) then
+            currentModule
+        else
+            let openedModules =
+                candidates
+                |> List.filter (fun (unionShape, _) ->
+                    env.OpenedModules
+                    |> List.exists (fun openedModule -> unionInModulePath openedModule unionShape))
+            if List.isEmpty openedModules then candidates else openedModules
 
-and private resolveUnionCaseForArgExprs env funcName caseName argExprs =
+and private resolveUnionCaseForArgExprs (env: LowerEnv) funcName caseName argExprs =
     let candidates = prioritizedUnionCaseCandidates env funcName caseName
     let expandedCandidates =
         candidates
@@ -7199,7 +7239,7 @@ and private resolveUnionCaseForArgExprs env funcName caseName argExprs =
     |> List.tryFind (fun (_, caseShape, _, valueCount) -> valueCount = caseShape.Fields.Length)
     |> Option.orElseWith (fun () -> expandedCandidates |> List.tryHead)
 
-and private resolveUnionCaseForArgValues env funcName caseName (argValues: LoweredExpr list) =
+and private resolveUnionCaseForArgValues (env: LowerEnv) funcName caseName (argValues: LoweredExpr list) =
     prioritizedUnionCaseCandidates env funcName caseName
     |> List.tryFind (fun (_, caseShape) -> argValues.Length = caseShape.Fields.Length)
     |> Option.orElseWith (fun () -> prioritizedUnionCaseCandidates env funcName caseName |> List.tryHead)
@@ -8441,7 +8481,9 @@ and private lowerSeqToArrayValue (value: LoweredExpr) =
 
 and private lowerLengthValue (value: LoweredExpr) =
     match value.Shape with
-    | ListValue _ -> lowerListLengthValue value.Expr
+    | ListValue _
+    | MapValue
+    | TypedMapValue _ -> lowerListLengthValue value.Expr
     | StringValue ->
         let builtin =
             if useFSharpUncheckedStringBuiltins() then
@@ -11222,8 +11264,18 @@ and private lowerLockExpression env argExprs =
         failwithf "lock expected a lock object and thunk, got %d arguments" argExprs.Length
 
 and private tryTokenUnionShape (env: LowerEnv) =
+    let inCurrentModule (unionShape: UnionShape) =
+        match env.ModulePath with
+        | [] -> false
+        | modulePath ->
+            let moduleName = qualifiedName modulePath
+            unionShape.Name = moduleName + ".Token"
+            || unionShape.Name = moduleName
     env.Types.Unions
-    |> Map.tryFind "Token"
+    |> Map.toSeq
+    |> Seq.map snd
+    |> Seq.tryFind inCurrentModule
+    |> Option.orElseWith (fun () -> env.Types.Unions |> Map.tryFind "Token")
     |> Option.orElseWith (fun () ->
         env.Types.UnionCases
         |> Map.tryPick (fun caseName unionName ->
@@ -11233,34 +11285,21 @@ and private tryTokenUnionShape (env: LowerEnv) =
                 None))
 
 and private tryTokenEofValue (env: LowerEnv) =
-    env.Types.UnionCases
-    |> Map.tryFind "TEof"
-    |> Option.bind (fun unionName ->
-        env.Types.Unions
-        |> Map.tryFind unionName
-        |> Option.bind (fun unionShape ->
-            unionShape.Cases
-            |> List.tryFind (fun caseShape -> caseShape.Name = "TEof" && List.isEmpty caseShape.Fields)
-            |> Option.map (fun caseShape ->
-                {
-                    Expr =
-                        if isCompactPrivateUnion unionName && useFSharpImmediateNullaryUnions() then
-                            intLit (smi caseShape.Tag)
-                        else
-                            fsharpUnionNew env.Types unionName caseShape [intLit (smi caseShape.Tag)]
-                    Shape = UnionValue unionName
-                })))
+    prioritizedUnionCaseCandidates env "TEof" "TEof"
+    |> List.tryFind (fun (_, caseShape) -> caseShape.Name = "TEof" && List.isEmpty caseShape.Fields)
+    |> Option.map (fun (unionShape, caseShape) ->
+        {
+            Expr =
+                if isCompactPrivateUnion unionShape.Name && useFSharpImmediateNullaryUnions() then
+                    intLit (smi caseShape.Tag)
+                else
+                    fsharpUnionNew env.Types unionShape.Name caseShape [intLit (smi caseShape.Tag)]
+            Shape = UnionValue unionShape.Name
+        })
 
 and private tryTokenCaseTag (env: LowerEnv) caseName =
-    env.Types.UnionCases
-    |> Map.tryFind caseName
-    |> Option.bind (fun unionName ->
-        env.Types.Unions
-        |> Map.tryFind unionName
-        |> Option.bind (fun unionShape ->
-            unionShape.Cases
-            |> List.tryFind (fun caseShape -> caseShape.Name = caseName)
-            |> Option.map (fun caseShape -> unionShape, caseShape)))
+    prioritizedUnionCaseCandidates env caseName caseName
+    |> List.tryFind (fun (_, caseShape) -> caseShape.Name = caseName)
 
 and private parserStateFields stateRecord =
     let tokensField = stateRecord.Fields |> List.tryFind (fun field -> field.Name = "Tokens")
@@ -14485,23 +14524,11 @@ and private tryLowerZeroFieldUnionCase env caseName =
                             (HL.Var objId))
                 Shape = UnionValue unionName
             }
-    let fromUnionCaseMap =
-        env.Types.UnionCases
-        |> Map.tryFind caseName
-        |> Option.bind (fun unionName ->
-            env.Types.Unions
-            |> Map.tryFind unionName
-            |> Option.bind (fun unionShape ->
-                unionShape.Cases
-                |> List.tryFind (fun caseShape -> caseShape.Name = caseName && List.isEmpty caseShape.Fields)
-                |> Option.map (fun caseShape -> lowerCase unionShape caseShape)))
-    fromUnionCaseMap
-    |> Option.orElseWith (fun () ->
-        knownUnionCaseCandidates env caseName
-        |> List.filter (fun (_, caseShape) -> List.isEmpty caseShape.Fields)
-        |> function
-           | [unionShape, caseShape] -> Some(lowerCase unionShape caseShape)
-           | _ -> None)
+    prioritizedUnionCaseCandidates env caseName caseName
+    |> List.filter (fun (_, caseShape) -> caseShape.Name = caseName && List.isEmpty caseShape.Fields)
+    |> function
+       | (unionShape, caseShape) :: _ -> Some(lowerCase unionShape caseShape)
+       | [] -> None
 
 and private lowerAnonRecordConstruction env expr =
     let _, fields = unionCaseAndFields expr
@@ -14812,7 +14839,7 @@ and private lowerIdentSet env expr =
         if Set.contains name env.Locals then name else resolveAlias env name
     HL.Set(sourceIdent targetName, value.Expr)
 
-and private tryKnownUnionCase env caseText : (UnionShape * UnionCaseShape) option =
+and private tryKnownUnionCase (env: LowerEnv) caseText : (UnionShape * UnionCaseShape) option =
     let caseText = caseSimpleName caseText
     env.Types.UnionCases
     |> Map.tryFind caseText
@@ -14824,7 +14851,7 @@ and private tryKnownUnionCase env caseText : (UnionShape * UnionCaseShape) optio
             |> List.tryFind (fun (caseShape: UnionCaseShape) -> caseShape.Name = caseText)
             |> Option.map (fun caseShape -> unionShape, caseShape)))
 
-and private knownUnionCaseCandidates env caseText : (UnionShape * UnionCaseShape) list =
+and private knownUnionCaseCandidates (env: LowerEnv) caseText : (UnionShape * UnionCaseShape) list =
     let caseText = caseSimpleName caseText
     env.Types.Unions
     |> Map.toList
@@ -14833,7 +14860,8 @@ and private knownUnionCaseCandidates env caseText : (UnionShape * UnionCaseShape
         |> List.tryFind (fun (caseShape: UnionCaseShape) -> caseShape.Name = caseText)
         |> Option.map (fun caseShape -> unionShape, caseShape))
 
-and private tryKnownUnionCaseForPattern env shape caseText (args: ParsedPattern list) : (UnionShape * UnionCaseShape) option =
+and private tryKnownUnionCaseForPattern (env: LowerEnv) shape caseText (args: ParsedPattern list) : (UnionShape * UnionCaseShape) option =
+    let originalCaseText = caseText
     let caseText = caseSimpleName caseText
     let fromShape =
         match shape with
@@ -14848,7 +14876,7 @@ and private tryKnownUnionCaseForPattern env shape caseText (args: ParsedPattern 
             None
     fromShape
     |> Option.orElseWith (fun () ->
-        knownUnionCaseCandidates env caseText
+        prioritizedUnionCaseCandidates env originalCaseText caseText
         |> List.tryFind (fun (_, (caseShape: UnionCaseShape)) ->
             (expandPatternTupleArgs caseShape.Fields.Length args).Length = caseShape.Fields.Length))
     |> Option.orElseWith (fun () -> tryKnownUnionCase env caseText)
@@ -15097,7 +15125,7 @@ and private lowerPatternAgainst env value shape pat =
             Bindings = []
         }
     | PatUnion(caseText, args) ->
-        let caseText = caseSimpleName caseText
+        let caseName = caseSimpleName caseText
         match tryKnownUnionCaseForPattern env shape caseText args with
         | Some(unionShape, caseShape) ->
             let args = expandPatternTupleArgs caseShape.Fields.Length args
@@ -15125,7 +15153,7 @@ and private lowerPatternAgainst env value shape pat =
                 Bindings = lowered.Bindings
             }
         | None ->
-            failwithf "Unknown union case pattern '%s'" caseText
+            failwithf "Unknown union case pattern '%s'" caseName
     | PatOr alternatives ->
         let loweredAlternatives = alternatives |> List.map (lowerPatternAgainst env value shape)
         let bindingNames =
@@ -18549,6 +18577,24 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "html-line-word-positions-weighted2" -> Browser.FcsHtmlTextLayoutBench.htmlLineWordPositionsWeighted2Bench
         | "html-line-word-counts" -> Browser.FcsHtmlTextLayoutBench.htmlLineWordCountsBench
         | "html-line-word-texts" -> Browser.FcsHtmlTextLayoutBench.htmlLineWordTextsBench
+        | "html-layout-dom" -> Browser.FcsHtmlLayoutBench.htmlLayoutDomBench
+        | "html-layout-dom-root" -> Browser.FcsHtmlLayoutBench.htmlLayoutDomRootBench
+        | "html-layout-dom-root-direct" -> Browser.FcsHtmlLayoutBench.htmlLayoutDomRootDirectBench
+        | "html-layout-dom-root-length-only" -> Browser.FcsHtmlLayoutBench.htmlLayoutDomRootLengthOnlyBench
+        | "html-layout-dom-parse-discard" -> Browser.FcsHtmlLayoutBench.htmlLayoutDomParseDiscardBench
+        | "html-layout-dom-root-case-only" -> Browser.FcsHtmlLayoutBench.htmlLayoutDomRootCaseOnlyBench
+        | "html-layout-dom-root-tag-length-only" -> Browser.FcsHtmlLayoutBench.htmlLayoutDomRootTagLengthOnlyBench
+        | "html-layout-dom-constructed-root-length-only" -> Browser.FcsHtmlLayoutBench.htmlLayoutDomConstructedRootLengthOnlyBench
+        | "html-layout-dom-root-list-presence" -> Browser.FcsHtmlLayoutBench.htmlLayoutDomRootListPresenceBench
+        | "html-layout-dom-attr-length" -> Browser.FcsHtmlLayoutBench.htmlLayoutDomAttrLengthBench
+        | "html-layout-dom-attr-count" -> Browser.FcsHtmlLayoutBench.htmlLayoutDomAttrCountBench
+        | "html-layout-mutable-dom" -> Browser.FcsHtmlLayoutBench.htmlLayoutMutableDomBench
+        | "html-layout-mutable-dom-root-only" -> Browser.FcsHtmlLayoutBench.htmlLayoutMutableDomRootOnlyBench
+        | "html-layout-mutable-dom-shape" -> Browser.FcsHtmlLayoutBench.htmlLayoutMutableDomShapeBench
+        | "html-layout-mutable-dom-attrs" -> Browser.FcsHtmlLayoutBench.htmlLayoutMutableDomAttrsBench
+        | "html-layout-mutable-dom-styles" -> Browser.FcsHtmlLayoutBench.htmlLayoutMutableDomStylesBench
+        | "html-layout-css" -> Browser.FcsHtmlLayoutBench.htmlLayoutCssBench
+        | "html-layout-shallow" -> Browser.FcsHtmlLayoutBench.htmlLayoutShallowBench
         | "html-layout" -> Browser.FcsHtmlLayoutBench.htmlLayoutBench
         | "set-constructor" -> Browser.FcsSetConstructorBench.setConstructorBench
         | "environment-default" -> Browser.FcsSetConstructorBench.environmentDefaultBench
@@ -21070,6 +21116,30 @@ let private checkFcsEquality () =
     printfn "fcs-equality=ok"
     0
 
+let private requireFcsMap condition message =
+    if not condition then
+        failwithf "fcs map check failed: %s" message
+
+let private checkFcsMapOps () =
+    let mapValue =
+        {
+            Expr = HL.Var(sourceIdent "__fcs_map_value")
+            Shape = TypedMapValue(StringValue, StringValue)
+        }
+    let countExpr = lowerLengthValue mapValue
+    requireFcsMap
+        (not (exprContains (function | HL.Builtin("runtime_length", _) -> true | _ -> false) countExpr))
+        "Map.Count must not fall through to generic runtime_length"
+    requireFcsMap
+        (not (exprContains (function | HL.Builtin("arr_len_smi", _) -> true | _ -> false) countExpr))
+        "Map.Count must not use JS array length"
+    requireFcsMap
+        (exprContains (function | HL.Set(_, HL.Op(IAdd W64, [_; HL.Lit(HL.LInt 1L)])) -> true | _ -> false) countExpr)
+        "Map.Count must count private list-backed map entries"
+
+    printfn "fcs-map-ops=ok"
+    0
+
 let private requireFcsFloat condition message =
     if not condition then
         failwithf "fcs float check failed: %s" message
@@ -21233,6 +21303,7 @@ let private usage () =
     eprintfn "  FcsLayoutCompiler --check-pinned-contracts"
     eprintfn "  FcsLayoutCompiler --check-fcs-signedness"
     eprintfn "  FcsLayoutCompiler --check-fcs-equality"
+    eprintfn "  FcsLayoutCompiler --check-fcs-map-ops"
     eprintfn "  FcsLayoutCompiler --check-fcs-float-ops"
     eprintfn "  FcsLayoutCompiler --check-fcs-lanes"
     eprintfn "  FcsLayoutCompiler --dump-hl <input.fs>"
@@ -21276,6 +21347,8 @@ let main argv =
             checkFcsSignedness ()
         | [| "--check-fcs-equality" |] ->
             checkFcsEquality ()
+        | [| "--check-fcs-map-ops" |] ->
+            checkFcsMapOps ()
         | [| "--check-fcs-float-ops" |] ->
             checkFcsFloatOps ()
         | [| "--check-fcs-lanes" |] ->

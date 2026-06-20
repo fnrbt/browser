@@ -39,6 +39,25 @@ dominates while the slice still carries cold `Cascade.fs` code.
 | `Text.Engine` range/advance | 11,808,355.12/s | 29,977,636.68/s | 39.4% | 8,501,212,249,955 |
 | `Text.Engine` metrics | 3,884,323.30/s | 14,970,328.81/s | 25.9% | 9,510,002,589,514 |
 
+Latest HTML layout coverage adds parser/CSS/mutable-DOM component probes over
+the wider layout source set. FCS now matches managed .NET checksums for
+HTML parse discard (`1`), root-case (`307`), full immutable DOM score
+(`31,230`), CSS parse (`909`), and mutable DOM conversion (`33,474`). The
+mutable DOM mismatch was a compiler lowering bug: `Map.tryFind` over
+`Map.ofList` worked, but `Map.Count` fell through to generic runtime length and
+returned zero for the private list-backed map representation. `Map.Count` now
+lowers through F# list length, with `--check-fcs-map-ops` guarding the contract.
+Focused probes split root-only, recursive shape, attrs, and styles; the original
+full mutable DOM row now matches .NET.
+
+`htmlLayoutShallowBench` still does not complete as a runtime row. With a
+480-second timeout it reaches codegen after CPS/lowering, compiles more than 300
+of 382 LowIR functions, then times out in the codegen tail. The current largest
+observed hotspot is `Browser.Cascade.valueToStyle` codegen: about 52.7s,
+29,824-byte frame, 12,640 blocks, and 190,831 structured-flatten calls. Treat
+this as the next compiler code-shape/codegen-scale blocker, not a proven layout
+runtime checksum failure.
+
 Status: the current completed parser rows clear the 70% .NET yardstick with
 stable checksums, and CSS parse is semantically correct on the completed
 1/20/100/220 iteration probes (`1,868` per parse). The older CSS parse
