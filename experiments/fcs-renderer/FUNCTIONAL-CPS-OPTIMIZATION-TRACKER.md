@@ -214,7 +214,7 @@ cross-branch sharing remain a separate block-form/code-motion question.
 | Text-stack hot paths expose scalar representation crossings. | `Text.Engine.lineHeight` still turns SMI fields into raw ints, retags an intermediate, calls `fsharp_float_arith` for `*` and `/`, then callers often use `number_to_int_raw` for checksum scaling. Direct byte-index optimized code now uses unchecked byte reads, generic `u16`/`u32` byte-lane reads, and range-proven non-negative W32 sign-clean removal. | Add typed F# raw-float/raw-int lowering contracts and field/string-length CSE. Keep this separate from source project names; the same rules must apply to any F# source with the same typed shapes. |
 | Linear CPS encodes `dup/drop` as syntax. | The linearizer inserts administrative nodes purely for value-use accounting; lowering mostly aliases variable-source `dup`, and RA/codegen should own copy pressure. | Treat linear use/liveness as analysis metadata where possible. Keep explicit duplication only when a real value split must be staged; do this as a representation project, not as part of the condition-semantics split. |
 | One-shot continuations lower through nested expression shape, not a block graph. | `LLetCont` can become `MultiLabel [__body; join]`, then later LowIR/codegen tries to recover jump shape. | Normalize one-shot continuations to a join-point/block graph with block parameters before LowIR. |
-| Exception handlers are named through string builtins. | `push_catch:K` must be scanned to preserve handler continuations. | Represent catch edges with continuation identifiers directly; avoid string label coupling in functional IR. |
+| Catch edges now carry continuation identifiers directly. | `CpsPushCatch`/`CpsPopCatch` and `LPushCatch`/`LPopCatch` replace the old `push_catch:K`/`pop_catch` builtin encoding before LowIR lowering. | Keep exception handlers as typed control-flow edges; do not reintroduce builtin-name label coupling when normalizing joins/blocks. |
 | Continuation/value namespaces are not fully separated. | Optimizers must mark continuations unsafe when names are taken as closures/function addresses. | Make continuation kinding explicit: second-class one-shot continuations cannot flow as values; escaping/await continuations enter closure conversion deliberately. |
 | Continuation reference accounting was incomplete. | `continuationRefs` did not count `LLetFuncAddr(_, K, _)`, so dead-cont cleanup could delete an address-taken continuation. Fixed and covered by regression. | Do not infer continuation liveness from direct `AppCont` shape alone; make escaping/lifted continuation references explicit in the IR. |
 | Pre-linear CPS and linear/LowIR both do continuation cleanup. | Existing `CpsOptimize` has admin, forward, inline, multi-inline, param prune, cleanup; LowIR also inlines single-use one-shot continuations. | Keep pre-linear cleanup for source administrative noise, but move serious join-point normalization to linear CPS/block form. |
@@ -230,7 +230,7 @@ expensive.
 
 | Red flag | Evidence | Why it is wrong-shaped | Direction |
 |---|---|---|---|
-| Catch edges are string-encoded builtins. | Optimizers and lowering scan `push_catch:*` strings to find handler continuations. | Control-flow edges should not be hidden inside builtin names; every continuation rewrite has to remember string label coupling. | Add typed catch/push nodes carrying continuation ids directly. |
+| Catch edges used to be string-encoded builtins. | Fixed in this checkpoint: optimizers and lowering now see structured catch push/pop nodes carrying handler continuation ids, and tests construct those nodes directly. | Control-flow edges should not be hidden inside builtin names; every continuation rewrite should see the real edge. | Keep the typed catch nodes while building the next tree-shaped block/join representation. |
 | `dup/drop` are linear syntax. | `LLetDup`/`LDrop` appear throughout linear CPS; lowering aliases variable-source `dup` and erases `drop`. | This is mostly use-count bookkeeping, but it pollutes optimization and duplicates liveness/RA concerns. | Move ordinary duplication/death to liveness/RA metadata; keep explicit nodes only when a real value split must be materialized. |
 | One-shot continuations are nested expressions, not block graph nodes. | LowIR lowering creates `MultiLabel` `__body`/`join` shapes and later optimizers recover jump-only labels. | Join points are second-class control-flow blocks with parameters; encoding them as scoped nested lets makes simple CFG cleanup late and shape-sensitive. | Normalize one-shot continuations to explicit block/join form before LowIR. |
 | LowIR labels have params but `Goto` has no args. | Continuation calls lower to `LetAtom param = arg; ...; Goto label`; a new LowIR pass had to recover constant label params by scanning immediate assignment chains. | Join/block arguments should be part of the control edge. Encoding edge arguments as ordinary lets makes constant propagation, parameter pruning, and copy coalescing shape-sensitive. | Give LowIR/block-form joins argument-carrying jumps, or move this representation into an explicit linear block graph before LowIR. |
@@ -289,14 +289,14 @@ letcont K(p...) = J(args(p...)) in body[K(...)]
 ```
 
 The pass also removes dead one-shot continuations after retargeting. It refuses
-to touch continuations referenced by `push_catch:*`, `AwaitResume`, or
+to touch continuations referenced by structured catch pushes, `AwaitResume`, or
 `Escaping` continuations.
 
 Tests:
 
 - Eta forwarding.
 - Eta forwarding through trivial `let` aliases.
-- `push_catch` handler preservation.
+- Structured catch handler preservation.
 - Environment opt-out.
 - Full `test-cps` suite.
 
@@ -618,11 +618,9 @@ aggregate field reads, and string length/char builtins in loops.
    current `CpsLetRec` pass is too late for parser local helpers.
 3. Normalize one-shot continuations into explicit block/join form before LowIR.
    Then run beta/eta, parameter pruning, and dead block removal on that graph.
-4. Replace `push_catch:*` string labels with typed catch edges to continuation
-   identifiers.
-5. Audit `dup/drop` as IR syntax. Move copy pressure to liveness/RA where
+4. Audit `dup/drop` as IR syntax. Move copy pressure to liveness/RA where
    possible, especially across mutually exclusive branches. Keep this separate
    from semantics work until linear ownership/liveness metadata is explicit.
-6. Inspect repeated F# aggregate and string builtins in the hot parser loops.
+5. Inspect repeated F# aggregate and string builtins in the hot parser loops.
    Keep proven forwarding/CSE in linear CPS or LowIR; avoid source-shaped parser
    rewrites unless FCS has exact typed/source evidence.

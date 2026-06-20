@@ -47,6 +47,8 @@ let rec private countContDef target expr =
     | LLetJsNewObject(_, _, body)
     | LLetFuncAddr(_, _, body)
     | LLetICGet(_, _, _, _, body)
+    | LPushCatch(_, body)
+    | LPopCatch body
     | LLetAwait(_, _, _, _, body)
     | LCall(_, _, _, body)
     | LCallIndirect(_, _, _, body)
@@ -92,6 +94,8 @@ let rec private countAppCont target expr =
     | LLetJsNewObject(_, _, body)
     | LLetFuncAddr(_, _, body)
     | LLetICGet(_, _, _, _, body)
+    | LPushCatch(_, body)
+    | LPopCatch body
     | LLetAwait(_, _, _, _, body)
     | LCall(_, _, _, body)
     | LCallIndirect(_, _, _, body)
@@ -135,6 +139,8 @@ let rec private countDrop target expr =
     | LLetJsNewObject(_, _, body)
     | LLetFuncAddr(_, _, body)
     | LLetICGet(_, _, _, _, body)
+    | LPushCatch(_, body)
+    | LPopCatch body
     | LLetAwait(_, _, _, _, body)
     | LCall(_, _, _, body)
     | LCallIndirect(_, _, _, body)
@@ -179,6 +185,8 @@ let rec private countPrim target expr =
     | LLetJsNewObject(_, _, body)
     | LLetFuncAddr(_, _, body)
     | LLetICGet(_, _, _, _, body)
+    | LPushCatch(_, body)
+    | LPopCatch body
     | LLetAwait(_, _, _, _, body)
     | LCall(_, _, _, body)
     | LCallIndirect(_, _, _, body)
@@ -235,6 +243,8 @@ let rec private tryFindContParams target expr =
     | LLetJsNewObject(_, _, body)
     | LLetFuncAddr(_, _, body)
     | LLetICGet(_, _, _, _, body)
+    | LPushCatch(_, body)
+    | LPopCatch body
     | LLetAwait(_, _, _, _, body)
     | LCall(_, _, _, body)
     | LCallIndirect(_, _, _, body)
@@ -302,7 +312,6 @@ let private testCatchHandlerContinuationsArePreserved () =
     let k = ("K", 2)
     let p = ("p", 2)
     let q = ("q", 2)
-    let push = ("push", 2)
     let program =
         { Functions = []
           Main =
@@ -311,10 +320,8 @@ let private testCatchHandlerContinuationsArePreserved () =
                 [q],
                 OneShot,
                 LHalt(LVar q),
-                LLetPrim(
-                    push,
-                    LBuiltin("push_catch:" + toLabel k),
-                    [],
+                LPushCatch(
+                    k,
                     LLetCont(k, [p], OneShot, LAppCont(j, [LVar p]), LAppCont(k, [LConst 7L])))) }
     let optimized, stats = optimizeLinearContinuationsWithStats program
     expect
@@ -407,14 +414,11 @@ let private testContinuationParamPruningOptOut () =
 let private testCatchHandlerParamsArePreservedByPruning () =
     let k = ("K", 22)
     let dead = ("dead", 22)
-    let push = ("push", 22)
     let program =
         { Functions = []
           Main =
-            LLetPrim(
-                push,
-                LBuiltin("push_catch:" + toLabel k),
-                [],
+            LPushCatch(
+                k,
                 LLetCont(k, [dead], OneShot, LDrop(dead, LHalt(LConst 0L)), LHalt(LConst 1L))) }
     let optimized, stats =
         withEnv "JS_LINEAR_CONT_PRUNE_PARAMS" "1" (fun () -> optimizeLinearContinuationsWithStats program)

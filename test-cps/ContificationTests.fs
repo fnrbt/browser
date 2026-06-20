@@ -35,7 +35,9 @@ let rec private countContDef target expr =
     | CpsLetJsNewArray(_, _, body)
     | CpsLetJsNewObject(_, _, body)
     | CpsLetFuncAddr(_, _, body)
-    | CpsLetICGet(_, _, _, _, body) ->
+    | CpsLetICGet(_, _, _, _, body)
+    | CpsPushCatch(_, body)
+    | CpsPopCatch body ->
         countContDef target body
     | CpsIfJsBool(_, thn, els)
     | CpsIfRawBool(_, thn, els) ->
@@ -79,7 +81,9 @@ let rec private countAppCont target expr =
     | CpsLetJsNewArray(_, _, body)
     | CpsLetJsNewObject(_, _, body)
     | CpsLetFuncAddr(_, _, body)
-    | CpsLetICGet(_, _, _, _, body) ->
+    | CpsLetICGet(_, _, _, _, body)
+    | CpsPushCatch(_, body)
+    | CpsPopCatch body ->
         countAppCont target body
     | CpsIfJsBool(_, thn, els)
     | CpsIfRawBool(_, thn, els) ->
@@ -122,7 +126,9 @@ let rec private countAppFun target expr =
     | CpsLetJsNewArray(_, _, body)
     | CpsLetJsNewObject(_, _, body)
     | CpsLetFuncAddr(_, _, body)
-    | CpsLetICGet(_, _, _, _, body) ->
+    | CpsLetICGet(_, _, _, _, body)
+    | CpsPushCatch(_, body)
+    | CpsPopCatch body ->
         countAppFun target body
     | CpsIfJsBool(_, thn, els)
     | CpsIfRawBool(_, thn, els) ->
@@ -167,7 +173,9 @@ let rec private countLetRecFun target expr =
     | CpsLetJsNewArray(_, _, body)
     | CpsLetJsNewObject(_, _, body)
     | CpsLetFuncAddr(_, _, body)
-    | CpsLetICGet(_, _, _, _, body) ->
+    | CpsLetICGet(_, _, _, _, body)
+    | CpsPushCatch(_, body)
+    | CpsPopCatch body ->
         countLetRecFun target body
     | CpsIfJsBool(_, thn, els)
     | CpsIfRawBool(_, thn, els) ->
