@@ -36,8 +36,8 @@ dominates while the slice still carries cold `Cascade.fs` code.
 | `Cascade.valueToStyle` style conversion | 2,824.30/s | 14,947.68/s | 18.9% | 794,263 |
 | `TextLayout` measured-run layout | 11,674.06/s | 81,766.15/s | 14.3% | 882,432 |
 | HTML parse -> text layout | 20,105.27/s | 31,320.77/s | 64.2% | 420,833,172 |
-| `Text.Engine` range/advance | 11,766,505.47/s | 25,353,169.65/s | 46.4% | 8,501,212,249,955 |
-| `Text.Engine` metrics | 3,752,577.55/s | 14,559,325.61/s | 25.8% | 9,510,002,589,514 |
+| `Text.Engine` range/advance | 11,808,355.12/s | 29,977,636.68/s | 39.4% | 8,501,212,249,955 |
+| `Text.Engine` metrics | 3,884,323.30/s | 14,970,328.81/s | 25.9% | 9,510,002,589,514 |
 
 Status: the current completed parser rows clear the 70% .NET yardstick with
 stable checksums, and CSS parse is semantically correct on the completed
@@ -135,6 +135,13 @@ metrics probe found a backend bug: compact F# aggregate SMI field loads were
 zero-extending 32-bit slots before signed untag/widening, so `Descender = -500`
 became a large positive value. SMI field-get codegen now sign-extends the
 loaded 32-bit slot, with regression coverage in the F# aggregate tests.
+The latest focused rerun keeps checksums stable. `Text.Engine` range/advance is
+about 39% of .NET and is dominated by repeated field/string-length/control
+traffic in the range helpers. `Text.Engine` metrics is about 26% of .NET; a
+paired run with `JS_LOWIR_OPT_SMI_REPACK=0` dropped from `3.88M/s` to
+`3.51M/s`, so the generic SMI repack fold is a real code-shape win. The
+remaining low dump still spends most of its time crossing tagged SMI fields,
+raw ints, tagged F# float helper calls, and `number_to_int_raw`.
 
 ## Non-Negotiables
 
@@ -200,75 +207,46 @@ CSS `934,000`, HTML parse `5,209,500`, HTML tokenize `1,806,000`.
 
 ## Recent A/B Notes
 
-### OpenType Reader Scalarization
+### OpenType/Text Source Shortcuts Removed
 
-Status: default-on FCS-local scalar replacement for fresh private reader state.
+Status: named OpenType/Unicode/Shaper lowering has been removed from
+`FcsLayoutCompiler`.
 
-The OpenType binary reader lowered as a fresh 3-field F# tuple
-`(data, baseOffset, pos)` and then repeatedly read private fields and wrote the
-position field. FCS lowering now recognizes the non-escaping pattern before
-generic HighLang cleanup and rewrites it to scalar locals. The pass bails out if
-the reader escapes, is captured, or is used by anything other than private field
-gets and position updates. `JS_FCS_OPENTYPE_READER_SCALARS=0` disables it;
-`JS_FCS_OPENTYPE_READER_SCALARS_TRACE=1` prints match counts.
+The previous reader/writer bridge made `OpenType.Binary.R` and
+`OpenType.Binary.W` special compiler values, with bespoke lowering for methods
+such as `u16`, `tag`, `bytes`, `reserve16`, and `patch32`. That let benchmarks
+run before FCS class/member bodies were compiled, but it hid real frontend work
+and made OpenType source semantics mean something different from ordinary F#.
+The same cleanup removed named `Unicode.Ucd.*`, `Unicode.TrieReader.*`, and
+`Shaper.Unicode.Scripts.*` source-body/return-shape substitutions. Runtime
+`fcs_ucd_*` builtins may still be useful behind an explicit ABI boundary, but
+FCS source names are no longer silently remapped to them.
 
-| Probe | Scalarization off | Scalarization on/default |
-|---|---:|---:|
-| `openTypeBinaryReaderBench` 5,000,000 | 1,717.977 ms / 2,910,399.17/s | 1,644.295 ms / 3,040,817.25/s |
-| `openTypeCoreB` 10,000 | 1,041,286 bytes / 7,365 labels / 505.691 ms | 1,034,456 bytes / 7,095 labels / 493.360 ms |
+The remaining valid optimization surface is generic: typed `byte[]` storage,
+width-aware integer lowering, source-proven range facts, string construction,
+and ordinary F# class/member lowering. OpenType reader benchmarks that still
+call `OpenType.Binary.R/W` now require the compiler to understand the source
+implementation instead of recognizing those names.
+Current UCD/shaper probes that touch embedded data now fail at the real .NET
+reflection/resource boundary (`GetExecutingAssembly`) instead of passing
+through hidden compiler substitutions.
 
-All checksums stayed stable. The original focused reader microbench improved
-about 4.3%, but a later split showed that the dominant cost was not reader
-state: `R.tag().Length` lowered to four byte reads, four `str_fromCharCode`
-calls, three `str_concat` calls, then immediate string length. The narrow
-`OpenType.Binary.R.tag().Length` recognizer is now opt-in only with
-`JS_FCS_OPENTYPE_TAG_LENGTH_FAST=1`; default results no longer depend on that
-code-shape shortcut.
-
-Follow-up: fixed-size OpenType reader methods now expose byte access through a
-local `byteAt offset` closure created by `openTypeReaderRead`. The closure
-checks the source-known offset against the fixed byte count during lowering and
-is the only default path that emits `fsharp_array_get_index_raw_unchecked` for
-reader bytes. `JS_FCS_OPENTYPE_READER_UNCHECKED_SPANS=0` disables this local
-rewrite for measurement.
-
-LowIR now has a generic fresh-F#-array path as well: local aggregate length
-facts fold `fsharp_array_len_smi`, fresh raw reads become
-`fsharp_array_get_index_raw_known_length` when the aggregate length is known,
-and range-proven indices can become `fsharp_array_get_index_raw_unchecked`.
-The range inference is deliberately narrow and width-aware; it does not treat
-wrapped W32 arithmetic as mathematical int64 intervals. Refreshed direct dumps
-show the intended shape: direct index has one `IRem W32` and one known-length
-read, direct u16 has one `IRem W32` and two known-length reads, and neither
-emits the old full checked raw helper or `fsharp_array_len_smi`.
-
-Focused OpenType reader probes after generic byte-array lowering and tag
-shortcut demotion:
+Focused direct `byte[]` probes after the generic LowIR cleanup:
 
 | Probe | Iterations | FCS | .NET | FCS/.NET | checksum |
 |---|---:|---:|---:|---:|---:|
-| direct byte array index/sum | 50,000,000 | 277.06M/s | 496.43M/s | 55.8% | 3,750,005,931,250,000 |
-| direct byte array u16 assembly | 50,000,000 | 181.35M/s | 343.53M/s | 52.8% | 6,251,576,950,000,000 |
-| `R.u16()`/`R.i16()` only | 50,000,000 | 468.90M/s | 44.22M/s | 1060.5% | 8,750,218,225,000,000 |
-| `R.tag().Length` only, default | 5,000,000 | 3.18M/s | 18.82M/s | 16.9% | 137,500,112,500,000 |
-| mixed binary reader, default | 5,000,000 | 3.17M/s | 13.55M/s | 23.4% | 137,521,952,500,000 |
+| direct byte array index/sum | 50,000,000 | 381.03M/s | 494.21M/s | 77.1% | 3,750,005,931,250,000 |
+| direct byte array u16 assembly | 50,000,000 | 217.18M/s | 343.45M/s | 63.2% | 6,251,576,950,000,000 |
 
-The `R.u16()`/`R.i16()` probe is an end-to-end smoke, not a byte-load
-microbenchmark: the fixed source data and scalar reader path fold it mostly to
-arithmetic. Conversely, the tag-only and mixed probes are dominated by string
-construction now that the `tag().Length` recognizer is opt-in. The generic
-direct byte probes remain the useful indexing cost surface; the next real
-improvements there are loop-param range/induction facts, tighter W32 lowering,
-and eventually a packed `byte[]` representation rather than 32-bit slots.
-
-With `JS_FCS_OPENTYPE_TAG_LENGTH_FAST=1`, the old `tag().Length` shortcut can
-still be measured as a shape-specific experiment, but it should not be used as
-evidence that the generic byte-array or reader path is fast.
-
-The old global `JS_FCS_OPENTYPE_READER_UNCHECKED_BYTES=1` experiment was
-removed from the lowering surface. Its best mixed-reader run was faster, but it
-let arbitrary reader byte gets bypass array checks without carrying the source
-span proof. Keep unchecked byte loads behind local fixed-span lowering only.
+These rows are plain F# `byte[]` indexing and big-endian assembly. They do not
+use `OpenType.Binary.R/W` semantics. LowIR now proves the modulo ranges for
+power-of-two lengths, rewrites the direct index to
+`fsharp_byte_array_get_u8_unchecked`, and turns `% 8`/`% 4` into `and` masks
+when non-negative range facts prove that signed remainder has unsigned-mask
+semantics. The remaining direct-index gap is extension/control overhead around
+the load. The `u16` row still lowers to two unchecked byte loads plus shift/or
+and W16/W64 extension noise; a future lane-read optimization must be a generic
+typed-byte-array peephole or codegen rule, not an OpenType/name shortcut.
 
 ### F# Array Facts and W32 Branches
 

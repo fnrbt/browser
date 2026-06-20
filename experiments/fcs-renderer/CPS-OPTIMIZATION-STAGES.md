@@ -117,6 +117,16 @@ The compiler-side carrier is `Js.IR.Types.ProgramOptimizationContract`. The defa
   lowering pass. It may follow explicit project references and compile items,
   but it is not full MSBuild evaluation and should not be used as proof that all
   referenced code is reachable or private.
+- Do not use source-library or project-name substitutions to make FCS text stack
+  benchmarks pass. OpenType, Unicode, Shaper, Text.Engine, and layout source
+  names must not mean different compiler semantics than ordinary F# source. If a
+  source-specific probe is temporarily needed, name it
+  `BENCHMARK_EXPERIMENT_*`, make it default-off, document the exact question and
+  removal condition, and exclude it from yardstick rows until it has either been
+  removed or converted into a generic typed/source-proof rule.
+- Runtime Unicode/UCD helpers such as `fcs_ucd_*` are allowed only behind an
+  explicit ABI boundary. FCS source names such as `Unicode.Ucd.*` must not be
+  silently rewritten to those helpers.
 - Keep `CharValue` distinct from `IntValue` in FCS lowering. String indexing
   yields a typed char; only typed chars may use `str_fromCharCode` for
   char-to-string conversion. Do not treat arbitrary ints, Smis, or JS values as
@@ -144,12 +154,9 @@ The compiler-side carrier is `Js.IR.Types.ProgramOptimizationContract`. The defa
   no-effect fact; missing the unchecked variants silently blocks later cleanup.
 - Keep unchecked F# array reads source-proven and local. Raw unchecked aggregate
   loads are only valid when the lowering stage has already proved the value is
-  a non-null F# array and the index is in range. The OpenType reader lowering
-  exposes unchecked byte loads only through the fixed-size `openTypeReaderRead`
-  `byteAt offset` closure, whose offsets are checked by the lowering against
-  the source method's byte count. `JS_FCS_OPENTYPE_READER_UNCHECKED_SPANS=0`
-  disables that local rewrite for measurement. Do not add a global unchecked
-  F# array-read switch.
+  a non-null F# array and the index is in range. Do not add named-library
+  shortcuts or a global unchecked F# array-read switch; byte-array lane reads
+  must come from generic typed-array lowering and range facts.
 - Fresh F# array element and length facts are valid only while ownership is
   local and non-escaping. Linear CPS may eliminate a fresh F# array constructor
   when all uses are proven projections or length reads, and LowIR may forward
@@ -157,6 +164,11 @@ The compiler-side carrier is `Js.IR.Types.ProgramOptimizationContract`. The defa
   reads to a known-length checked builtin, or to an unchecked raw load only when
   width-aware range facts prove the index is in bounds. Do not apply those
   facts to shared arrays, JS arrays, or data crossing pinned ABI boundaries.
+- LowIR may fold representation-local SMI untag/sign-clean/retag chains back to
+  the original tagged value only when the producer is a known SMI-returning
+  builtin and all raw/sign-clean temporaries are dead. This is a backend
+  representation cleanup, not a source semantic rule and not a license to treat
+  arbitrary integers or JS values as Smis.
 - Keep loop-invariant pure scalar hoisting in linear CPS or explicit block/join
   form. The current string-length hoist is tested but opt-in because parser A/B
   was code-size neutral-to-negative; do not default-enable expression-shaped

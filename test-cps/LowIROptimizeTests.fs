@@ -824,7 +824,217 @@ let private testFSharpArrayUncheckedReadFromRangeProof () =
         (stats.FSharpArrayReadsUnchecked = 1L
          && stats.FSharpArrayReadsKnownLength = 0L
          && countPrim fieldGet optimized = 0
+         && countPrim uncheckedGet optimized <= 1)
+
+let private testFSharpByteArrayUncheckedReadFromRangeProof () =
+    let fieldGet = LowBuiltin "fsharp_byte_array_get_u8_raw"
+    let knownLengthGet = LowBuiltin "fsharp_byte_array_get_u8_known_length"
+    let uncheckedGet = LowBuiltin "fsharp_byte_array_get_u8_unchecked"
+    let body =
+        LetFSharpPackedAggregate(
+            0,
+            "fsharp_byte_array_new",
+            [Lit 18L; Lit 52L],
+            LetAtom(2, Lit 7L,
+                LetPrim(3, LowOp(IRem W32), [Vreg 2; Lit 2L],
+                    LetPrim(4, fieldGet, [Vreg 0; Vreg 3],
+                        Return(Vreg 4)))))
+
+    let optimized, stats = optimize body
+    expect
+        "LowIR rewrites range-proven F# byte-array reads to unchecked byte reads"
+        (stats.FSharpArrayReadsUnchecked = 1L
+         && stats.FSharpArrayReadsKnownLength = 0L
+         && countPrim fieldGet optimized = 0
+         && countPrim knownLengthGet optimized = 0
+         && countPrim uncheckedGet optimized <= 1)
+
+let private testFSharpByteArrayBigEndianLaneForwardingFromFreshAggregate () =
+    let u16Get = LowBuiltin "fsharp_byte_array_get_u16_be_unchecked"
+    let u32Get = LowBuiltin "fsharp_byte_array_get_u32_be_unchecked"
+    let body =
+        LetFSharpPackedAggregate(
+            0,
+            "fsharp_byte_array_new",
+            [Lit 0x12L; Lit 0x34L; Lit 0xFEL; Lit 0xDCL; Lit 0x6EL; Lit 0x61L; Lit 0x6DL; Lit 0x65L],
+            LetPrim(1, u16Get, [Vreg 0; Lit 0L],
+                LetPrim(2, u32Get, [Vreg 0; Lit 4L],
+                    LetPrim(3, LowOp(IAdd W64), [Vreg 1; Vreg 2],
+                        Return(Vreg 3)))))
+
+    let optimized, stats = optimize body
+    expect
+        "LowIR forwards F# byte-array big-endian lane reads from fresh aggregates"
+        (stats.FSharpAggregateFieldsForwarded = 2L
+         && stats.DeadFSharpAggregatesRemoved = 1L
+         && countPrim u16Get optimized = 0
+         && countPrim u32Get optimized = 0
+         && countFSharpPackedAggregates optimized = 0)
+
+let private testFSharpArrayKnownLengthReadTightenedFromRangeProof () =
+    let knownLengthGet = LowBuiltin "fsharp_array_get_index_raw_known_length"
+    let uncheckedGet = LowBuiltin "fsharp_array_get_index_raw_unchecked"
+    let body =
+        LetFSharpPackedAggregate(
+            0,
+            "fsharp_array_new:gc=0",
+            [Lit 11L; Lit 20L],
+            LetAtom(2, Lit 7L,
+                LetPrim(3, LowOp(IRem W32), [Vreg 2; Lit 2L],
+                    LetPrim(4, knownLengthGet, [Vreg 0; Vreg 3; Lit 2L],
+                        Return(Vreg 4)))))
+
+    let optimized, stats = optimize body
+    expect
+        "LowIR tightens range-proven known-length F# array reads to unchecked reads"
+        (stats.FSharpArrayReadsUnchecked = 1L
+         && countPrim knownLengthGet optimized = 0
+         && countPrim uncheckedGet optimized <= 1)
+
+let private fsharpByteArrayIndexLoopBody fieldGet =
+    let init =
+        LetAtom(4, Lit 0L,
+            LetAtom(5, Lit 0L,
+                Goto "join"))
+    let backedge =
+        LetAtom(4, Vreg 11,
+            LetAtom(5, Vreg 12,
+                Goto "join"))
+    let thenBody =
+        LetPrim(7, LowBuiltin "fsharp_array_len_smi", [Vreg 1],
+            LetPrim(8, LowOp(IShr W64), [Vreg 7; Lit 3L],
+                LetPrim(9, LowOp(IRem W32), [Vreg 5; Vreg 8],
+                    LetPrim(10, fieldGet, [Vreg 1; Vreg 9],
+                        LetPrim(11, LowOp(IAdd W64), [Vreg 4; Vreg 10],
+                            LetPrim(12, LowOp(IAdd W32), [Vreg 5; Lit 1L],
+                                backedge))))))
+    let joinBody =
+        LetPrim(6, LowOp(ICmp(W32, Lt)), [Vreg 5; Vreg 0],
+            CaseRawBool(Vreg 6, thenBody, Return(Vreg 4)))
+    LetFSharpPackedAggregate(
+        1,
+        "fsharp_array_new:gc=0",
+        [Lit 18L; Lit 52L; Lit 254L; Lit 220L; Lit 110L; Lit 97L; Lit 109L; Lit 101L],
+        MultiLabel [
+            "__body", [], init
+            "join", [4; 5], joinBody
+        ])
+
+let private testFSharpArrayUncheckedReadFromInductionRangeProof () =
+    let fieldGet = LowBuiltin "fsharp_array_get_index_raw"
+    let knownLengthGet = LowBuiltin "fsharp_array_get_index_raw_known_length"
+    let uncheckedGet = LowBuiltin "fsharp_array_get_index_raw_unchecked"
+    let body = fsharpByteArrayIndexLoopBody fieldGet
+
+    let optimized, stats = optimize body
+    expect
+        "LowIR rewrites induction-range fresh F# array reads to unchecked reads"
+        (stats.FSharpArrayReadsUnchecked = 1L
+         && stats.FSharpArrayReadsKnownLength = 0L
+         && countPrim fieldGet optimized = 0
+         && countPrim knownLengthGet optimized = 0
          && countPrim uncheckedGet optimized = 1)
+
+let private testFSharpArrayUncheckedReadFromFunctionInductionRangeProof () =
+    let fieldGet = LowBuiltin "fsharp_array_get_index_raw"
+    let knownLengthGet = LowBuiltin "fsharp_array_get_index_raw_known_length"
+    let uncheckedGet = LowBuiltin "fsharp_array_get_index_raw_unchecked"
+    let program =
+        { Functions =
+            [ { Name = "byteLoop"
+                Params = 1
+                ThisParam = false
+                EnvParam = false
+                DirectCallAbi = true
+                Body = fsharpByteArrayIndexLoopBody fieldGet } ]
+          Main = Call(10, "byteLoop", [Lit 100L], Return(Vreg 10)) }
+
+    let optimized, stats =
+        withEnv "JS_LOWIR_OPT_CSE" "1" (fun () ->
+            optimizeProgramWithStats program)
+    let optimizedBody =
+        (optimized.Functions |> List.find (fun f -> f.Name = "byteLoop")).Body
+    expect
+        "LowIR tightens function-loop F# array reads after induction range proof"
+        (stats.FSharpArrayReadsUnchecked >= 1L
+         && countPrim fieldGet optimizedBody = 0
+         && countPrim knownLengthGet optimizedBody = 0
+         && countPrim uncheckedGet optimizedBody = 1)
+
+let private testFSharpArrayUncheckedReadFromSignExtendedInductionRangeProof () =
+    let fieldGet = LowBuiltin "fsharp_array_get_index_raw"
+    let knownLengthGet = LowBuiltin "fsharp_array_get_index_raw_known_length"
+    let uncheckedGet = LowBuiltin "fsharp_array_get_index_raw_unchecked"
+    let init =
+        LetAtom(4, Lit 0L,
+            LetAtom(5, Lit 0L,
+                Goto "join"))
+    let backedge =
+        LetAtom(4, Vreg 15,
+            LetAtom(5, Vreg 16,
+                Goto "join"))
+    let thenBody =
+        LetPrim(7, LowOp(IRem W32), [Vreg 5; Lit 8L],
+            LetPrim(8, fieldGet, [Vreg 1; Vreg 7],
+                LetPrim(9, LowOp(IAdd W64), [Vreg 4; Vreg 8],
+                    LetPrim(10, LowOp(IShl W64), [Vreg 5; Lit 32L],
+                        LetPrim(11, LowOp(IShr W64), [Vreg 10; Lit 32L],
+                            LetPrim(12, LowOp(IShl W64), [Vreg 11; Lit 32L],
+                                LetPrim(13, LowOp(IShr W64), [Vreg 12; Lit 32L],
+                                    LetPrim(14, LowOp(IMul W64), [Vreg 13; Lit 3L],
+                                        LetPrim(15, LowOp(IAdd W64), [Vreg 9; Vreg 14],
+                                            LetPrim(16, LowOp(IAdd W32), [Vreg 5; Lit 1L],
+                                                backedge))))))))))
+    let joinBody =
+        LetPrim(6, LowOp(ICmp(W32, Lt)), [Vreg 5; Vreg 0],
+            CaseRawBool(Vreg 6, thenBody, Return(Vreg 4)))
+    let body =
+        LetFSharpPackedAggregate(
+            1,
+            "fsharp_array_new:gc=0",
+            [Lit 18L; Lit 52L; Lit 254L; Lit 220L; Lit 110L; Lit 97L; Lit 109L; Lit 101L],
+            MultiLabel [
+                "__body", [], init
+                "join", [4; 5], joinBody
+            ])
+
+    let optimized, stats = optimize body
+    expect
+        "LowIR keeps induction ranges through sign-extension noise"
+        (stats.FSharpArrayReadsUnchecked = 1L
+         && stats.FSharpArrayReadsKnownLength = 0L
+         && countPrim fieldGet optimized = 0
+         && countPrim knownLengthGet optimized = 0
+         && countPrim uncheckedGet optimized = 1)
+
+let private testSignedPowerOfTwoRemainderUsesMaskAfterInductionRangeProof () =
+    let init =
+        LetAtom(4, Lit 0L,
+            LetAtom(5, Lit 0L,
+                Goto "join"))
+    let backedge =
+        LetAtom(4, Vreg 8,
+            LetAtom(5, Vreg 9,
+                Goto "join"))
+    let thenBody =
+        LetPrim(7, LowOp(IRem W32), [Vreg 5; Lit 8L],
+            LetPrim(8, LowOp(IAdd W64), [Vreg 4; Vreg 7],
+                LetPrim(9, LowOp(IAdd W32), [Vreg 5; Lit 1L],
+                    backedge)))
+    let joinBody =
+        LetPrim(6, LowOp(ICmp(W32, Lt)), [Vreg 5; Vreg 0],
+            CaseRawBool(Vreg 6, thenBody, Return(Vreg 4)))
+    let body =
+        MultiLabel [
+            "__body", [], init
+            "join", [4; 5], joinBody
+        ]
+
+    let optimized, _ = optimize body
+    expect
+        "LowIR rewrites non-negative power-of-two signed remainder to mask"
+        (countPrim (LowOp(IRem W32)) optimized = 0
+         && countPrim (LowOp(IAnd W32)) optimized = 1)
 
 let private testRootBearingDeadFSharpAggregateIsKept () =
     let fieldGet = LowBuiltin "fsharp_private_immutable_field_get_unchecked"
@@ -932,6 +1142,42 @@ let private testSmiFieldUpdateFoldOptOut () =
         (stats.SmiFieldUpdatesFolded = 0L
          && countPrim (LowBuiltin "fsharp_private_field_add_smi_unchecked") optimized = 0
          && countPrim (LowBuiltin "fsharp_private_field_set_smi_unchecked") optimized = 1)
+
+let private smiRepackBody rest =
+    LetPrim(0, LowBuiltin "fsharp_private_immutable_field_get_smi", [Vreg 10; Lit 3L],
+        LetPrim(1, LowOp(IShr W64), [Vreg 0; Lit 3L],
+            LetPrim(2, LowOp(IShl W64), [Vreg 1; Lit 32L],
+                LetPrim(3, LowOp(IShr W64), [Vreg 2; Lit 32L],
+                    LetPrim(4, LowOp(IShl W64), [Vreg 3; Lit 3L],
+                        LetPrim(5, LowOp(IOr W64), [Vreg 4; Lit 1L],
+                            rest))))))
+
+let private testSmiRepackFold () =
+    let optimized, stats = optimize (smiRepackBody (Return(Vreg 5)))
+    expect
+        "LowIR folds SMI untag/sign-clean/retag back to the tagged source"
+        (stats.SmiRepacksFolded = 1L
+         && countPrim (LowBuiltin "fsharp_private_immutable_field_get_smi") optimized = 1
+         && countPrim (LowOp(IShr W64)) optimized = 0
+         && countPrim (LowOp(IShl W64)) optimized = 0
+         && countPrim (LowOp(IOr W64)) optimized = 0)
+
+let private testSmiRepackFoldKeepsLiveIntermediate () =
+    let optimized, stats = optimize (smiRepackBody (Return(Vreg 1)))
+    expect
+        "LowIR does not fold SMI repack when the raw intermediate is live"
+        (stats.SmiRepacksFolded = 0L
+         && countPrim (LowOp(IShr W64)) optimized >= 1)
+
+let private testSmiRepackFoldOptOut () =
+    let optimized, stats =
+        withEnv "JS_LOWIR_OPT_SMI_REPACK" "0" (fun () ->
+            optimize (smiRepackBody (Return(Vreg 5))))
+    expect
+        "LowIR SMI repack folding has an opt-out"
+        (stats.SmiRepacksFolded = 0L
+         && countPrim (LowOp(IShr W64)) optimized >= 1
+         && countPrim (LowOp(IShl W64)) optimized >= 1)
 
 let private testSingleUseOneShotLoweringDefaultsOn () =
     let lowered = lowerSingleUseOneShotWith null
@@ -1332,6 +1578,13 @@ let runAll () =
       testFSharpArrayLengthForwardingFromFreshAggregate
       testFSharpArrayKnownLengthReadFromFreshAggregate
       testFSharpArrayUncheckedReadFromRangeProof
+      testFSharpByteArrayUncheckedReadFromRangeProof
+      testFSharpByteArrayBigEndianLaneForwardingFromFreshAggregate
+      testFSharpArrayKnownLengthReadTightenedFromRangeProof
+      testFSharpArrayUncheckedReadFromInductionRangeProof
+      testFSharpArrayUncheckedReadFromFunctionInductionRangeProof
+      testFSharpArrayUncheckedReadFromSignExtendedInductionRangeProof
+      testSignedPowerOfTwoRemainderUsesMaskAfterInductionRangeProof
       testRootBearingDeadFSharpAggregateIsKept
       testRootBearingFSharpArrayElementForwardingKeepsAggregate
       testFSharpAggregateFieldForwardingClearsAcrossCall
@@ -1339,6 +1592,9 @@ let runAll () =
       testSmiFieldUpdateFold
       testSmiFieldUpdateFoldKeepsLiveIntermediate
       testSmiFieldUpdateFoldOptOut
+      testSmiRepackFold
+      testSmiRepackFoldKeepsLiveIntermediate
+      testSmiRepackFoldOptOut
       testSingleUseOneShotLoweringDefaultsOn
       testSingleUseOneShotLoweringCanBeDisabled
       testLinearCseUncheckedStringChar

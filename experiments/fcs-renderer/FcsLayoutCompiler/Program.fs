@@ -79,8 +79,6 @@ type ValueShape =
     | StringBuilderValue
     | MemoryStreamValue
     | CompressionStreamValue
-    | OpenTypeReaderValue
-    | OpenTypeWriterValue
     | ArrayBackedListValue of ValueShape
     | ListValue of ValueShape
     | MapValue
@@ -884,26 +882,6 @@ let private useFSharpFastPackedFieldBuiltins () =
     | "0" | "false" | "FALSE" -> false
     | _ -> true
 
-let private useFcsOpenTypeReaderScalarization () =
-    match Environment.GetEnvironmentVariable("JS_FCS_OPENTYPE_READER_SCALARS") with
-    | "0" | "false" | "FALSE" -> false
-    | _ -> true
-
-let private useFcsOpenTypeReaderUncheckedSpans () =
-    match Environment.GetEnvironmentVariable("JS_FCS_OPENTYPE_READER_UNCHECKED_SPANS") with
-    | "0" | "false" | "FALSE" -> false
-    | _ -> true
-
-let private useFcsOpenTypeTagLengthFastPath () =
-    match Environment.GetEnvironmentVariable("JS_FCS_OPENTYPE_TAG_LENGTH_FAST") with
-    | "1" | "true" | "TRUE" -> true
-    | _ -> false
-
-let private traceFcsOpenTypeReaderScalarization () =
-    match Environment.GetEnvironmentVariable("JS_FCS_OPENTYPE_READER_SCALARS_TRACE") with
-    | "1" | "true" | "TRUE" -> true
-    | _ -> false
-
 let private useFSharpImmediateNullaryUnions () =
     match Environment.GetEnvironmentVariable("JS_FCS_IMMEDIATE_NULLARY_UNIONS") with
     | "0" | "false" | "FALSE" -> false
@@ -1586,7 +1564,17 @@ let private int32Shape = signedInt32Shape
 let private int64Shape = signedInt64Shape
 
 let private widenIntWidth left right =
-    if left = W64 || right = W64 then W64 else W32
+    let rank =
+        function
+        | W8 -> 0
+        | W16 -> 1
+        | W32 -> 2
+        | W64 -> 3
+    match max (rank left) (rank right) with
+    | 0 -> W8
+    | 1 -> W16
+    | 2 -> W32
+    | _ -> W64
 
 let private mergeIntSign left right =
     if left = Unsigned && right = Unsigned then Unsigned else Signed
@@ -1788,13 +1776,6 @@ let private shapeOfType (types: TypeShapes) typeName =
         elif simpleBaseTypeName = "StringBuilder" then StringBuilderValue
         elif simpleBaseTypeName = "MemoryStream" then MemoryStreamValue
         elif simpleBaseTypeName = "DeflateStream" || simpleBaseTypeName = "BrotliStream" then CompressionStreamValue
-        elif simpleBaseTypeName = "Tag"
-             && (baseTypeName = "Tag"
-                 || baseTypeName = "Shaper.OpenType.Types.Tag"
-                 || baseTypeName.EndsWith(".OpenType.Types.Tag", StringComparison.Ordinal)) then
-            unsignedInt32Shape
-        elif simpleBaseTypeName = "R" || baseTypeName = "OpenType.Binary.R" then OpenTypeReaderValue
-        elif simpleBaseTypeName = "W" || baseTypeName = "OpenType.Binary.W" then OpenTypeWriterValue
         elif simpleBaseTypeName = "list" then ListValue(collectionArgShape ())
         elif simpleBaseTypeName = "Map" then
             match typeArgs with
@@ -1847,8 +1828,6 @@ let private shapeIsGcRoot =
     | StringBuilderValue
     | MemoryStreamValue
     | CompressionStreamValue
-    | OpenTypeReaderValue
-    | OpenTypeWriterValue
     | ArrayBackedListValue _
     | ListValue _
     | MapValue
@@ -1869,8 +1848,7 @@ let private isJsArrayShape =
     | StackValue _
     | StringBuilderValue
     | MemoryStreamValue
-    | CompressionStreamValue
-    | OpenTypeWriterValue -> true
+    | CompressionStreamValue -> true
     | _ -> false
 
 let private isArrayLikeShape shape =
@@ -1894,7 +1872,6 @@ let private arrayElementShape =
     | DictionaryValue(keyShape, valueShape) -> TupleValue [keyShape; valueShape]
     | StringBuilderValue -> StringValue
     | MemoryStreamValue -> IntValue(W8, Unsigned)
-    | OpenTypeWriterValue -> IntValue(W8, Unsigned)
     | _ -> UnknownValue
 
 let private typeNameIsGcRoot (types: TypeShapes) typeName =
@@ -1993,36 +1970,6 @@ let private lowerTopValueReference name expr shape =
     | _ ->
         { Expr = HL.Var(sourceIdent name); Shape = shape }
 
-let private openTypeTagLiteralValue (text: string) =
-    if text.Length <> 4 then
-        None
-    else
-        let byteAt i = int64 (int text.[i] &&& 0xFF)
-        Some(
-            (byteAt 0 <<< 24)
-            ||| (byteAt 1 <<< 16)
-            ||| (byteAt 2 <<< 8)
-            ||| byteAt 3)
-
-let private knownOpenTypeTagLiterals =
-    [ "GSUB", "GSUB"; "GPOS", "GPOS"; "GDEF", "GDEF"; "cmap", "cmap"; "head", "head"
-      "hhea", "hhea"; "hmtx", "hmtx"; "maxp", "maxp"; "name", "name"; "OS2", "OS/2"
-      "post", "post"; "DFLT", "DFLT"; "latn", "latn"; "arab", "arab"; "hebr", "hebr"
-      "deva", "deva"; "beng", "beng"; "taml", "taml"; "thai", "thai"; "hang", "hang"
-      "hani", "hani"; "kana", "kana"; "cyrl", "cyrl"; "grek", "grek"; "dflt", "dflt"
-      "aalt", "aalt"; "calt", "calt"; "ccmp", "ccmp"; "clig", "clig"; "dlig", "dlig"
-      "fina", "fina"; "init", "init"; "isol", "isol"; "kern", "kern"; "liga", "liga"
-      "locl", "locl"; "mark", "mark"; "medi", "medi"; "mkmk", "mkmk"; "rlig", "rlig"
-      "salt", "salt"; "smcp", "smcp"; "ss01", "ss01"; "ss02", "ss02"; "subs", "subs"
-      "sups", "sups" ]
-    |> List.choose (fun (name, text) -> openTypeTagLiteralValue text |> Option.map (fun value -> name, value))
-    |> Map.ofList
-
-let private tryKnownOpenTypeTagLiteral name =
-    knownOpenTypeTagLiterals
-    |> Map.tryFind name
-    |> Option.map (fun value -> { Expr = intLit value; Shape = unsignedInt32Shape })
-
 let private arrayOrListIsArray (fields: (string * obj) list) =
     tryField "isArray" fields
     |> Option.bind (function :? bool as isArray -> Some isArray | _ -> None)
@@ -2091,12 +2038,13 @@ let private shapeOfConstValue value =
     match caseName value with
     | "Int64" -> int64Shape
     | "UInt64" -> unsignedInt64Shape
-    | "Int32"
-    | "SByte"
-    | "Int16" -> int32Shape
+    | "Int32" -> int32Shape
+    | "SByte" -> IntValue(W8, Signed)
+    | "Int16" -> IntValue(W16, Signed)
     | "UInt32"
-    | "Byte"
-    | "UInt16" -> unsignedInt32Shape
+    | "UInt" -> unsignedInt32Shape
+    | "Byte" -> IntValue(W8, Unsigned)
+    | "UInt16" -> IntValue(W16, Unsigned)
     | "Bool"
     | "Unit" -> int32Shape
     | "Char" -> CharValue
@@ -2167,32 +2115,8 @@ let private numericIntConstraintShape argShapes =
        | IntValue _ as shape -> shape
        | _ -> int32Shape
 
-let private knownReturnShapeForName (name: string) =
-    match name with
-    | name when name.EndsWith(".Unicode.TrieReader.u32", StringComparison.Ordinal)
-             || name.EndsWith(".TrieReader.u32", StringComparison.Ordinal) ->
-        Some unsignedInt32Shape
-    | name when name.EndsWith(".Unicode.TrieReader.u16", StringComparison.Ordinal)
-             || name.EndsWith(".TrieReader.u16", StringComparison.Ordinal) ->
-        Some unsignedInt32Shape
-    | name when name.EndsWith(".Unicode.TrieReader.i32", StringComparison.Ordinal)
-             || name.EndsWith(".TrieReader.i32", StringComparison.Ordinal) ->
-        Some int32Shape
-    | name when name.EndsWith(".Shaper.Unicode.Scripts.detectScript", StringComparison.Ordinal)
-             || name.EndsWith(".Unicode.Scripts.detectScript", StringComparison.Ordinal) ->
-        Some(EnumValue "Script")
-    | name when name.EndsWith(".Shaper.Unicode.Scripts.getScriptTag", StringComparison.Ordinal)
-             || name.EndsWith(".Unicode.Scripts.getScriptTag", StringComparison.Ordinal)
-             || name.EndsWith(".Shapers.Arabic.getPositionalFeature", StringComparison.Ordinal) ->
-        Some unsignedInt32Shape
-    | name when name.EndsWith(".Shaper.Unicode.Scripts.getDirection", StringComparison.Ordinal)
-             || name.EndsWith(".Unicode.Scripts.getDirection", StringComparison.Ordinal) ->
-        Some(EnumValue "Direction")
-    | name when name.EndsWith(".Shaper.Unicode.Scripts.isComplexScript", StringComparison.Ordinal)
-             || name.EndsWith(".Unicode.Scripts.isComplexScript", StringComparison.Ordinal) ->
-        Some int32Shape
-    | _ ->
-        None
+let private knownReturnShapeForName (_name: string) : ValueShape option =
+    None
 
 let private knownBindingReturnShape (binding: Binding) =
     knownReturnShapeForName binding.Name
@@ -2643,7 +2567,6 @@ let private tryLowerPathValue (env: LowerEnv) names : LoweredExpr option =
                     Some { Expr = HL.Var(sourceIdent name); Shape = Map.tryFind name env.Values |> Option.defaultValue UnknownValue }
                 else
                     None)
-            |> Option.orElseWith (fun () -> tryKnownOpenTypeTagLiteral name)
             |> Option.orElseWith (fun () ->
                 Some { Expr = HL.Var(sourceIdent name); Shape = Map.tryFind name env.Values |> Option.defaultValue UnknownValue })
     | baseName :: fieldName :: _ ->
@@ -2947,17 +2870,43 @@ let private dwSeqEffects effects result =
 let private dwEq left right =
     HL.Op(ICmp(W64, Eq), [left; right])
 
+let private isFSharpByteArrayElementShape = function
+    | IntValue(W8, Unsigned) -> true
+    | _ -> false
+
+let private byteArrayElementExpr (value: LoweredExpr) =
+    HL.Op(IAnd W64, [coerceIntExpr W64 value.Expr value.Shape; intLit 0xFFL])
+
+let private byteArrayValueExpr valueExpr =
+    HL.Op(IAnd W64, [valueExpr; intLit 0xFFL])
+
+let private fsharpByteArrayNew (elems: LoweredExpr list) =
+    HL.Builtin("fsharp_byte_array_new", elems |> List.map byteArrayElementExpr)
+
+let private fsharpFixedArrayNewForShape elemShape (elems: LoweredExpr list) =
+    if isFSharpByteArrayElementShape elemShape then
+        fsharpByteArrayNew elems
+    else
+        let fieldIsRoot = elems |> List.map (_.Shape >> shapeIsGcRoot)
+        HL.Builtin(fsharpAggregateCtorWithMask "fsharp_array_new" fieldIsRoot, elems |> List.map _.Expr)
+
 let private fsharpFixedArrayNew (elems: LoweredExpr list) =
-    let fieldIsRoot = elems |> List.map (_.Shape >> shapeIsGcRoot)
-    HL.Builtin(fsharpAggregateCtorWithMask "fsharp_array_new" fieldIsRoot, elems |> List.map _.Expr)
+    let elemShape =
+        elems
+        |> List.map _.Shape
+        |> List.fold mergeValueShape UnknownValue
+    fsharpFixedArrayNewForShape elemShape elems
 
 let private fsharpFixedArrayAlloc elemShape lengthExpr =
-    let builtin =
-        if shapeIsGcRoot elemShape then
-            "fsharp_array_alloc_root"
-        else
-            "fsharp_array_alloc_raw"
-    call builtin [tagForHiddenSlot "int64" lengthExpr]
+    if isFSharpByteArrayElementShape elemShape then
+        call "fsharp_byte_array_alloc" [tagForHiddenSlot "int64" lengthExpr]
+    else
+        let builtin =
+            if shapeIsGcRoot elemShape then
+                "fsharp_array_alloc_root"
+            else
+                "fsharp_array_alloc_raw"
+        call builtin [tagForHiddenSlot "int64" lengthExpr]
 
 let private fsharpResizeArrayNew () =
     HL.Builtin("fsharp_resize_array_new", [])
@@ -2985,392 +2934,8 @@ let private tryHlIntLit =
     | HL.Lit(HL.LInt n) -> Some n
     | _ -> None
 
-let private isFcsPrivateReaderFieldGetBuiltin =
-    function
-    | "arr_get_index"
-    | "fsharp_compact_field_get"
-    | "fsharp_compact_field_get_smi"
-    | "fsharp_private_field_get_smi"
-    | "fsharp_private_field_get_smi_unchecked"
-    | "fsharp_private_immutable_field_get"
-    | "fsharp_private_immutable_field_get_unchecked"
-    | "fsharp_private_immutable_field_get_raw"
-    | "fsharp_private_immutable_field_get_smi" -> true
-    | _ -> false
-
-let private isFcsPrivateReaderPosSetBuiltin =
-    function
-    | "fsharp_compact_field_set_smi"
-    | "fsharp_private_field_set_smi"
-    | "fsharp_private_field_set_smi_unchecked" -> true
-    | _ -> false
-
-let private tryFcsPrivateReaderTuple =
-    function
-    | HL.Builtin(name, [data; baseOffset; pos]) when isFsharpTupleCtorName name ->
-        Some(data, baseOffset, pos)
-    | _ ->
-        None
-
-let private optimizeFcsOpenTypeReaderScalars expr =
-    if not (useFcsOpenTypeReaderScalarization()) then
-        expr
-    else
-        let mutable readersScalarized = 0
-        let mutable fieldGetsForwarded = 0
-        let mutable posSetsForwarded = 0
-
-        let isFieldSlot =
-            function
-            | 0L | 1L | 2L -> true
-            | _ -> false
-
-        let isPosSlot =
-            function
-            | 2L -> true
-            | _ -> false
-
-        let rec canScalarizeUse reader expr =
-            let many exprs = exprs |> List.forall (canScalarizeUse reader)
-            match expr with
-            | HL.Builtin(name, [HL.Var obj; slot])
-                when obj = reader
-                     && isFcsPrivateReaderFieldGetBuiltin name
-                     && (tryHlIntLit slot |> Option.exists isFieldSlot) ->
-                true
-            | HL.Builtin(name, [HL.Var obj; slot; value])
-                when obj = reader
-                     && isFcsPrivateReaderPosSetBuiltin name
-                     && (tryHlIntLit slot |> Option.exists isPosSlot) ->
-                canScalarizeUse reader value
-            | HL.Var v ->
-                v <> reader
-            | HL.Lit _
-            | HL.Continue _
-            | HL.Rethrow _ ->
-                true
-            | HL.Let(names, value, body) ->
-                canScalarizeUse reader value
-                && (List.contains reader names || canScalarizeUse reader body)
-            | HL.Set(name, value) ->
-                name <> reader && canScalarizeUse reader value
-            | HL.LetRec(bindings, body) ->
-                let bindingNames = bindings |> List.map (fun (name, _, _, _) -> name)
-                let bindingsOk =
-                    bindings
-                    |> List.forall (fun (name, ps, rest, bindingBody) ->
-                        let shadows =
-                            name = reader
-                            || List.contains reader ps
-                            || (rest |> Option.exists ((=) reader))
-                        shadows || not (Set.contains reader (HL.freeVars bindingBody)))
-                bindingsOk
-                && (List.contains reader bindingNames || canScalarizeUse reader body)
-            | HL.Lambda(ps, rest, body) ->
-                let shadows =
-                    List.contains reader ps
-                    || (rest |> Option.exists ((=) reader))
-                shadows || not (Set.contains reader (HL.freeVars body))
-            | HL.Seq(a, b) ->
-                canScalarizeUse reader a && canScalarizeUse reader b
-            | HL.IfJsBool(cond, thn, els)
-            | HL.IfRawBool(cond, thn, els)
-            | HL.IfJsTruthy(cond, thn, els) ->
-                canScalarizeUse reader cond
-                && canScalarizeUse reader thn
-                && canScalarizeUse reader els
-            | HL.Block body
-            | HL.Loop body ->
-                canScalarizeUse reader body
-            | HL.Break(_, values)
-            | HL.Return values ->
-                many values
-            | HL.Op(_, args)
-            | HL.JsOp(_, args)
-            | HL.Builtin(_, args)
-            | HL.Intrinsic(_, args) ->
-                many args
-            | HL.Load(_, ptr) ->
-                canScalarizeUse reader ptr
-            | HL.Store(_, ptr, value) ->
-                canScalarizeUse reader ptr && canScalarizeUse reader value
-            | HL.JsPropGet(obj, _) ->
-                canScalarizeUse reader obj
-            | HL.JsPropSet(obj, _, value) ->
-                canScalarizeUse reader obj && canScalarizeUse reader value
-            | HL.JsPropGetDyn(obj, key)
-            | HL.JsArrayGet(obj, key) ->
-                canScalarizeUse reader obj && canScalarizeUse reader key
-            | HL.JsPropSetDyn(obj, key, value)
-            | HL.JsArraySet(obj, key, value) ->
-                canScalarizeUse reader obj
-                && canScalarizeUse reader key
-                && canScalarizeUse reader value
-            | HL.JsNewArray elems ->
-                many elems
-            | HL.JsNewObject props ->
-                props |> List.map snd |> many
-            | HL.Call(func, args) ->
-                canScalarizeUse reader func && many args
-            | HL.Throw(_, payload) ->
-                many payload
-            | HL.Try(body, catches, catchAll) ->
-                let catchesOk =
-                    catches
-                    |> List.forall (fun (_, names, handler) ->
-                        List.contains reader names || canScalarizeUse reader handler)
-                canScalarizeUse reader body
-                && catchesOk
-                && (catchAll |> Option.map (canScalarizeUse reader) |> Option.defaultValue true)
-            | HL.ICGet(obj, _, _) ->
-                canScalarizeUse reader obj
-            | HL.Await(promise, asyncPromise) ->
-                asyncPromise <> reader && canScalarizeUse reader promise
-            | HL.Yield(value, generatorState) ->
-                generatorState <> reader && canScalarizeUse reader value
-
-        let rebuildIf original cond thn els =
-            match original with
-            | HL.IfJsBool _ -> HL.IfJsBool(cond, thn, els)
-            | HL.IfJsTruthy _ -> HL.IfJsTruthy(cond, thn, els)
-            | _ -> HL.IfRawBool(cond, thn, els)
-
-        let rec optimize expr =
-            let go = optimize
-            match expr with
-            | HL.Let([tmp], value, HL.Let([reader], HL.Var tmpUse, body))
-                when tmpUse = tmp
-                     && not (Set.contains tmp (HL.freeVars body)) ->
-                let value' = go value
-                match tryFcsPrivateReaderTuple value' with
-                | Some(data, baseOffset, pos) when canScalarizeUse reader body ->
-                    scalarizeReader reader data baseOffset pos body
-                | _ ->
-                    HL.Let([tmp], value', HL.Let([reader], HL.Var tmpUse, go body))
-            | HL.Let([reader], value, body) ->
-                let value' = go value
-                match tryFcsPrivateReaderTuple value' with
-                | Some(data, baseOffset, pos) when canScalarizeUse reader body ->
-                    scalarizeReader reader data baseOffset pos body
-                | _ ->
-                    HL.Let([reader], value', go body)
-            | HL.Let(names, value, body) ->
-                HL.Let(names, go value, go body)
-            | HL.Set(name, value) ->
-                HL.Set(name, go value)
-            | HL.LetRec(bindings, body) ->
-                HL.LetRec(
-                    bindings |> List.map (fun (name, ps, rest, bindingBody) -> name, ps, rest, go bindingBody),
-                    go body)
-            | HL.Lambda(ps, rest, body) ->
-                HL.Lambda(ps, rest, go body)
-            | HL.Seq(a, b) ->
-                HL.Seq(go a, go b)
-            | HL.IfJsBool(cond, thn, els)
-            | HL.IfRawBool(cond, thn, els)
-            | HL.IfJsTruthy(cond, thn, els) ->
-                rebuildIf expr (go cond) (go thn) (go els)
-            | HL.Block body ->
-                HL.Block(go body)
-            | HL.Loop body ->
-                HL.Loop(go body)
-            | HL.Break(depth, values) ->
-                HL.Break(depth, List.map go values)
-            | HL.Return values ->
-                HL.Return(List.map go values)
-            | HL.Op(op, args) ->
-                HL.Op(op, List.map go args)
-            | HL.Load(width, ptr) ->
-                HL.Load(width, go ptr)
-            | HL.Store(width, ptr, value) ->
-                HL.Store(width, go ptr, go value)
-            | HL.JsOp(op, args) ->
-                HL.JsOp(op, List.map go args)
-            | HL.JsPropGet(obj, prop) ->
-                HL.JsPropGet(go obj, prop)
-            | HL.JsPropSet(obj, prop, value) ->
-                HL.JsPropSet(go obj, prop, go value)
-            | HL.JsPropGetDyn(obj, key) ->
-                HL.JsPropGetDyn(go obj, go key)
-            | HL.JsPropSetDyn(obj, key, value) ->
-                HL.JsPropSetDyn(go obj, go key, go value)
-            | HL.JsArrayGet(obj, key) ->
-                HL.JsArrayGet(go obj, go key)
-            | HL.JsArraySet(obj, key, value) ->
-                HL.JsArraySet(go obj, go key, go value)
-            | HL.JsNewArray elems ->
-                HL.JsNewArray(List.map go elems)
-            | HL.JsNewObject props ->
-                HL.JsNewObject(props |> List.map (fun (name, value) -> name, go value))
-            | HL.Call(func, args) ->
-                HL.Call(go func, List.map go args)
-            | HL.Builtin(name, args) ->
-                HL.Builtin(name, List.map go args)
-            | HL.Intrinsic(intrinsic, args) ->
-                HL.Intrinsic(intrinsic, List.map go args)
-            | HL.Throw(tag, payload) ->
-                HL.Throw(tag, List.map go payload)
-            | HL.Try(body, catches, catchAll) ->
-                HL.Try(
-                    go body,
-                    catches |> List.map (fun (tag, names, handler) -> tag, names, go handler),
-                    Option.map go catchAll)
-            | HL.ICGet(obj, propHash, icDataAddr) ->
-                HL.ICGet(go obj, propHash, icDataAddr)
-            | HL.Await(promise, asyncPromise) ->
-                HL.Await(go promise, asyncPromise)
-            | HL.Yield(value, generatorState) ->
-                HL.Yield(go value, generatorState)
-            | HL.Lit _
-            | HL.Var _
-            | HL.Continue _
-            | HL.Rethrow _ ->
-                expr
-
-        and scalarizeReader reader data baseOffset pos body =
-            let dataId = freshIdent "opentype_reader_data"
-            let baseId = freshIdent "opentype_reader_base"
-            let posId = freshIdent "opentype_reader_pos"
-            readersScalarized <- readersScalarized + 1
-            HL.Let(
-                [dataId],
-                data,
-                HL.Let(
-                    [baseId],
-                    baseOffset,
-                    HL.Let(
-                        [posId],
-                        pos,
-                        rewriteReaderUses reader dataId baseId posId body)))
-
-        and rewriteReaderUses reader dataId baseId posId expr =
-            let go = rewriteReaderUses reader dataId baseId posId
-            let fieldValue slot =
-                fieldGetsForwarded <- fieldGetsForwarded + 1
-                match slot with
-                | 0L -> HL.Var dataId
-                | 1L -> HL.Var baseId
-                | 2L -> HL.Var posId
-                | _ -> expr
-            match expr with
-            | HL.Builtin(name, [HL.Var obj; slot])
-                when obj = reader
-                     && isFcsPrivateReaderFieldGetBuiltin name ->
-                match tryHlIntLit slot with
-                | Some slot when isFieldSlot slot -> fieldValue slot
-                | _ -> HL.Builtin(name, [HL.Var obj; go slot])
-            | HL.Builtin(name, [HL.Var obj; slot; value])
-                when obj = reader
-                     && isFcsPrivateReaderPosSetBuiltin name ->
-                match tryHlIntLit slot with
-                | Some slot when isPosSlot slot ->
-                    posSetsForwarded <- posSetsForwarded + 1
-                    HL.Set(posId, go value)
-                | _ ->
-                    HL.Builtin(name, [HL.Var obj; go slot; go value])
-            | HL.Let(names, value, body) ->
-                let value' = go value
-                if List.contains reader names then
-                    HL.Let(names, value', optimize body)
-                else
-                    HL.Let(names, value', go body)
-            | HL.Set(name, value) ->
-                HL.Set(name, go value)
-            | HL.LetRec(bindings, body) ->
-                let bindingNames = bindings |> List.map (fun (name, _, _, _) -> name)
-                let bindings' =
-                    bindings
-                    |> List.map (fun (name, ps, rest, bindingBody) ->
-                        let shadows =
-                            name = reader
-                            || List.contains reader ps
-                            || (rest |> Option.exists ((=) reader))
-                        name, ps, rest, if shadows then optimize bindingBody else go bindingBody)
-                let body' =
-                    if List.contains reader bindingNames then optimize body else go body
-                HL.LetRec(bindings', body')
-            | HL.Lambda(ps, rest, body) ->
-                let shadows =
-                    List.contains reader ps
-                    || (rest |> Option.exists ((=) reader))
-                HL.Lambda(ps, rest, if shadows then optimize body else go body)
-            | HL.Seq(a, b) ->
-                HL.Seq(go a, go b)
-            | HL.IfJsBool(cond, thn, els)
-            | HL.IfRawBool(cond, thn, els)
-            | HL.IfJsTruthy(cond, thn, els) ->
-                rebuildIf expr (go cond) (go thn) (go els)
-            | HL.Block body ->
-                HL.Block(go body)
-            | HL.Loop body ->
-                HL.Loop(go body)
-            | HL.Break(depth, values) ->
-                HL.Break(depth, List.map go values)
-            | HL.Return values ->
-                HL.Return(List.map go values)
-            | HL.Op(op, args) ->
-                HL.Op(op, List.map go args)
-            | HL.Load(width, ptr) ->
-                HL.Load(width, go ptr)
-            | HL.Store(width, ptr, value) ->
-                HL.Store(width, go ptr, go value)
-            | HL.JsOp(op, args) ->
-                HL.JsOp(op, List.map go args)
-            | HL.JsPropGet(obj, prop) ->
-                HL.JsPropGet(go obj, prop)
-            | HL.JsPropSet(obj, prop, value) ->
-                HL.JsPropSet(go obj, prop, go value)
-            | HL.JsPropGetDyn(obj, key) ->
-                HL.JsPropGetDyn(go obj, go key)
-            | HL.JsPropSetDyn(obj, key, value) ->
-                HL.JsPropSetDyn(go obj, go key, go value)
-            | HL.JsArrayGet(obj, key) ->
-                HL.JsArrayGet(go obj, go key)
-            | HL.JsArraySet(obj, key, value) ->
-                HL.JsArraySet(go obj, go key, go value)
-            | HL.JsNewArray elems ->
-                HL.JsNewArray(List.map go elems)
-            | HL.JsNewObject props ->
-                HL.JsNewObject(props |> List.map (fun (name, value) -> name, go value))
-            | HL.Call(func, args) ->
-                HL.Call(go func, List.map go args)
-            | HL.Builtin(name, args) ->
-                HL.Builtin(name, List.map go args)
-            | HL.Intrinsic(intrinsic, args) ->
-                HL.Intrinsic(intrinsic, List.map go args)
-            | HL.Throw(tag, payload) ->
-                HL.Throw(tag, List.map go payload)
-            | HL.Try(body, catches, catchAll) ->
-                let catches' =
-                    catches
-                    |> List.map (fun (tag, names, handler) ->
-                        tag, names, if List.contains reader names then optimize handler else go handler)
-                HL.Try(go body, catches', Option.map go catchAll)
-            | HL.ICGet(obj, propHash, icDataAddr) ->
-                HL.ICGet(go obj, propHash, icDataAddr)
-            | HL.Await(promise, asyncPromise) ->
-                HL.Await(go promise, asyncPromise)
-            | HL.Yield(value, generatorState) ->
-                HL.Yield(go value, generatorState)
-            | HL.Lit _
-            | HL.Var _
-            | HL.Continue _
-            | HL.Rethrow _ ->
-                expr
-
-        let optimized = optimize expr
-        if traceFcsOpenTypeReaderScalarization() && readersScalarized <> 0 then
-            eprintfn
-                "[fcs-opentype-reader-scalars] readers=%d fieldGets=%d posSets=%d"
-                readersScalarized
-                fieldGetsForwarded
-                posSetsForwarded
-        optimized
-
 let private optimizeFcsLoweredHighLang expr =
-    expr
-    |> optimizeFcsOpenTypeReaderScalars
-    |> HighLangOptimize.optimizeExpr
+    HighLangOptimize.optimizeExpr expr
 
 let private fsharpRecordNew (types: TypeShapes) (record: RecordShape) elems =
     let fieldIsRoot =
@@ -3633,8 +3198,6 @@ and private lowerExprWithShape (env: LowerEnv) (expr: obj) : LoweredExpr =
                 | None ->
                     if Map.containsKey name env.Constants then
                         { Expr = HL.Lit(HL.LInt env.Constants.[name]); Shape = int32Shape }
-                    elif tryKnownOpenTypeTagLiteral name |> Option.isSome then
-                        tryKnownOpenTypeTagLiteral name |> Option.get
                     elif Map.containsKey name env.TopValues then
                         let expr, shape = env.TopValues.[name]
                         lowerTopValueReference name expr shape
@@ -3667,8 +3230,6 @@ and private lowerExprWithShape (env: LowerEnv) (expr: obj) : LoweredExpr =
                     | None ->
                         if Map.containsKey name env.Constants then
                             { Expr = HL.Lit(HL.LInt env.Constants.[name]); Shape = int32Shape }
-                        elif tryKnownOpenTypeTagLiteral name |> Option.isSome then
-                            tryKnownOpenTypeTagLiteral name |> Option.get
                         elif Map.containsKey name env.TopValues then
                             let expr, shape = env.TopValues.[name]
                             lowerTopValueReference name expr shape
@@ -3683,16 +3244,13 @@ and private lowerExprWithShape (env: LowerEnv) (expr: obj) : LoweredExpr =
                 match names with
                 | [_] -> lowerFinalNameFallback ()
                 | _ ->
-                    match if not (Set.contains name env.Locals) then tryKnownOpenTypeTagLiteral name else None with
+                    match tryLowerPathValue env names with
                     | Some lowered -> lowered
                     | None ->
-                        match tryLowerPathValue env names with
-                        | Some lowered -> lowered
-                        | None ->
-                            match names with
-                            | _ when names |> List.rev |> List.truncate 2 = ["OrdinalIgnoreCase"; "StringComparison"] ->
-                                { Expr = intLit 1L; Shape = int32Shape }
-                            | prefixAndProp when prefixAndProp.Length >= 2 ->
+                        match names with
+                        | _ when names |> List.rev |> List.truncate 2 = ["OrdinalIgnoreCase"; "StringComparison"] ->
+                            { Expr = intLit 1L; Shape = int32Shape }
+                        | prefixAndProp when prefixAndProp.Length >= 2 ->
                                 let prop = prefixAndProp |> List.last
                                 let receiverNames = prefixAndProp |> List.rev |> List.tail |> List.rev
                                 match tryLowerPathValue env receiverNames, prop with
@@ -3733,15 +3291,6 @@ and private lowerExprWithShape (env: LowerEnv) (expr: obj) : LoweredExpr =
                                             |> List.tryFind (fun (_, fieldName, _) -> fieldName = prop)
                                             |> Option.map (fun (index, _, fieldShape) ->
                                                 { Expr = fsharpPackedFieldGet receiver.Expr (int64 index); Shape = fieldShape })
-                                        | OpenTypeReaderValue ->
-                                            match prop with
-                                            | "pos" -> Some { Expr = openTypeReaderPos receiver.Expr; Shape = int32Shape }
-                                            | "len" -> Some(lowerOpenTypeReaderLen receiver.Expr)
-                                            | _ -> None
-                                        | OpenTypeWriterValue ->
-                                            match prop with
-                                            | "pos" -> Some { Expr = arrayLengthRaw receiver.Expr; Shape = int32Shape }
-                                            | _ -> None
                                         | _ ->
                                             match receiverNames with
                                             | [baseName] ->
@@ -3924,8 +3473,6 @@ and private lowerNewObject env expr =
     | "DeflateStream"
     | "BrotliStream" ->
         { Expr = fsharpResizeArrayNew (); Shape = CompressionStreamValue }
-    | "W" ->
-        { Expr = fsharpResizeArrayNew (); Shape = OpenTypeWriterValue }
     | _ ->
         let argExprs =
             tryField "expr" fields
@@ -4559,7 +4106,7 @@ and private lowerArrayOrList env expr =
             | None ->
                 let lowered = [lowerExprWithShape env single]
                 if isArray then
-                    { Expr = fsharpFixedArrayNew lowered; Shape = ArrayValue lowered.Head.Shape }
+                    { Expr = fsharpFixedArrayNewForShape lowered.Head.Shape lowered; Shape = ArrayValue lowered.Head.Shape }
                 else
                     { Expr = lowerListFromValues lowered; Shape = ListValue lowered.Head.Shape }
         | elems ->
@@ -4571,7 +4118,7 @@ and private lowerArrayOrList env expr =
                     lowered
                     |> List.map _.Shape
                     |> List.fold mergeValueShape UnknownValue
-                { Expr = fsharpFixedArrayNew lowered; Shape = ArrayValue elemShape }
+                { Expr = fsharpFixedArrayNewForShape elemShape lowered; Shape = ArrayValue elemShape }
             else
                 let elemShape =
                     lowered
@@ -4635,6 +4182,9 @@ and private lowerDotIndexedGet env expr =
 
 and private arraySetForShape shape arrayExpr indexExpr (value: LoweredExpr) =
     match shape with
+    | ArrayValue elemShape
+    | ArrayBackedListValue elemShape when isFSharpByteArrayElementShape elemShape ->
+        call "fsharp_byte_array_set_u8" [arrayExpr; indexExpr; byteArrayElementExpr value]
     | ArrayValue _
     | ArrayBackedListValue _ ->
         fsharpArraySetRaw arrayExpr indexExpr value.Expr
@@ -4685,48 +4235,6 @@ and private lowerTargetWithInferredShape env target =
         | inferred -> { lowered with Shape = inferred }
     | _ -> lowered
 
-and private tryLowerOpenTypeReaderMethodReceiver env funcExpr methodName =
-    let names = collectIdentTexts funcExpr
-    let receiverFromPath =
-        if names.Length >= 2 && (names |> List.last) = methodName then
-            let receiverNames = names |> List.rev |> List.tail |> List.rev
-            tryLowerPathValue env receiverNames
-        else
-            None
-    let receiverFromDotGet =
-        if caseName funcExpr = "DotGet" then
-            let _, fields = unionCaseAndFields funcExpr
-            let prop = names |> List.tryLast
-            if prop = Some methodName then
-                tryField "expr" fields
-                |> Option.orElseWith (fun () -> exprChildFields funcExpr |> List.tryHead |> Option.map snd)
-                |> Option.map (lowerTargetWithInferredShape env)
-            else
-                None
-        else
-            None
-    receiverFromDotGet
-    |> Option.orElseWith (fun () -> receiverFromPath)
-    |> Option.bind (fun receiver ->
-        match receiver.Shape with
-        | OpenTypeReaderValue -> Some receiver
-        | _ -> None)
-
-and private tryLowerOpenTypeReaderTagLength env target =
-    if not (useFcsOpenTypeTagLengthFastPath()) then
-        None
-    else
-        let funcExpr, argExprs = flattenApplication target
-        let methodArgs =
-            methodArgumentExprs argExprs
-            |> List.filter (unitConst >> not)
-        match collectIdentTexts funcExpr |> List.tryLast, methodArgs with
-        | Some "tag", [] ->
-            tryLowerOpenTypeReaderMethodReceiver env funcExpr "tag"
-            |> Option.map (fun reader -> lowerOpenTypeReaderTagLength reader.Expr)
-        | _ ->
-            None
-
 and private lowerDotGet env expr =
     let _, fields = unionCaseAndFields expr
     let target =
@@ -4776,9 +4284,7 @@ and private lowerDotGet env expr =
         else
             targetLowered.Value
     if prop = "Length" || prop = "Count" then
-        match tryLowerOpenTypeReaderTagLength env target with
-        | Some lowered -> lowered
-        | None -> { Expr = lowerLengthValue (targetWithIntermediateFields ()); Shape = int32Shape }
+        { Expr = lowerLengthValue (targetWithIntermediateFields ()); Shape = int32Shape }
     elif prop = "IsEmpty" then
         { Expr = lowerIsEmptyValue (targetWithIntermediateFields ()); Shape = int32Shape }
     elif prop = "Value" then
@@ -4816,15 +4322,6 @@ and private lowerDotGet env expr =
             |> Option.map (fun (index, _, fieldShape) ->
                 { Expr = fsharpPackedFieldGet targetLowered.Expr (int64 index); Shape = fieldShape })
             |> Option.defaultValue { Expr = HL.JsPropGet(targetLowered.Expr, prop); Shape = UnknownValue }
-        | OpenTypeReaderValue ->
-            match prop with
-            | "pos" -> { Expr = openTypeReaderPos targetLowered.Expr; Shape = int32Shape }
-            | "len" -> lowerOpenTypeReaderLen targetLowered.Expr
-            | _ -> { Expr = HL.JsPropGet(targetLowered.Expr, prop); Shape = UnknownValue }
-        | OpenTypeWriterValue ->
-            match prop with
-            | "pos" -> { Expr = arrayLengthRaw targetLowered.Expr; Shape = int32Shape }
-            | _ -> { Expr = HL.JsPropGet(targetLowered.Expr, prop); Shape = UnknownValue }
         | _ ->
             let inferredField =
                 match collectIdentTexts target with
@@ -4905,13 +4402,7 @@ and private lowerDotSet env expr =
             lowerRecordFieldSetValue env (HL.Var targetId) record field rhs)
     | None ->
         let value = lowerExprWithShape env rhs
-        match targetLowered.Shape, prop with
-        | OpenTypeReaderValue, "pos" ->
-            emitIgnored
-                (openTypeReaderSetPos targetLowered.Expr (coerceIntExpr W64 value.Expr value.Shape))
-                (intLit 0L)
-        | _ ->
-            HL.JsPropSet(targetLowered.Expr, prop, value.Expr)
+        HL.JsPropSet(targetLowered.Expr, prop, value.Expr)
 
 and private lowerIndexRange env expr =
     let _, fields = unionCaseAndFields expr
@@ -5475,21 +4966,6 @@ and private expressionName expr =
                | names -> Some(String.concat "." names)
     go expr
 
-and private isUnicodeTrieReaderName memberName (name: string) =
-    name = "Unicode.TrieReader." + memberName
-    || name = "TrieReader." + memberName
-    || name.EndsWith(".Unicode.TrieReader." + memberName, StringComparison.Ordinal)
-    || name.EndsWith(".TrieReader." + memberName, StringComparison.Ordinal)
-
-and private singleArgCallsUnicodeTrieReader memberName argExprs =
-    match argExprs with
-    | [expr] ->
-        let target, _ = flattenApplication expr
-        expressionName target
-        |> Option.exists (isUnicodeTrieReaderName memberName)
-    | _ ->
-        false
-
 and private inferPatternEnv env shape pat =
     let rec collect shape pat =
         match pat with
@@ -5697,7 +5173,6 @@ and private inferExprShape env functionReturnShapes expr =
                     else
                         Map.tryFind canonical functionReturnShapes
                         |> Option.orElseWith (fun () -> env.TopValues |> Map.tryFind canonical |> Option.map snd)
-                        |> Option.orElseWith (fun () -> tryKnownOpenTypeTagLiteral name |> Option.map (fun value -> value.Shape))
                         |> Option.defaultValue UnknownValue
         | [] -> UnknownValue
     | "LongIdent" ->
@@ -5724,9 +5199,7 @@ and private inferExprShape env functionReturnShapes expr =
                         |> Option.map snd
                         |> Option.defaultValue UnknownValue
                     | _ ->
-                        tryKnownOpenTypeTagLiteral prop
-                        |> Option.map (fun value -> value.Shape)
-                        |> Option.orElseWith (fun () -> Map.tryFind prop env.Values)
+                        Map.tryFind prop env.Values
                         |> Option.orElseWith (fun () -> Map.tryFind prop functionReturnShapes)
                         |> Option.defaultValue UnknownValue
             | name :: _ ->
@@ -5968,15 +5441,15 @@ and private inferExprShape env functionReturnShapes expr =
             | "ToDouble", _
             | "ToSingle", _ -> FloatValue
             | "byte", _
-            | "ToByte", _ -> unsignedInt32Shape
-            | "fromString", _ when funcName = "Tag.fromString" || funcName.EndsWith(".Tag.fromString", StringComparison.Ordinal) -> unsignedInt32Shape
-            | "fromRaw", _ when funcName = "Tag.fromRaw" || funcName.EndsWith(".Tag.fromRaw", StringComparison.Ordinal) -> unsignedInt32Shape
-            | "toRaw", _ when funcName = "Tag.toRaw" || funcName.EndsWith(".Tag.toRaw", StringComparison.Ordinal) -> unsignedInt32Shape
+            | "uint8", _
+            | "ToByte", _ -> IntValue(W8, Unsigned)
             | "int8", _
             | "sbyte", _
-            | "ToSByte", _ -> int32Shape
+            | "ToSByte", _ -> IntValue(W8, Signed)
             | "int16", _
-            | "ToInt16", _ -> int32Shape
+            | "ToInt16", _ -> IntValue(W16, Signed)
+            | "uint16", _
+            | "ToUInt16", _ -> IntValue(W16, Unsigned)
             | "uint", _
             | "uint32", _
             | "ToUInt32", _ -> unsignedInt32Shape
@@ -6738,22 +6211,32 @@ and private arrayLengthRaw arrayExpr =
 and private fsharpArrayLengthRaw arrayExpr =
     untagFromHiddenSlot "int64" (call "fsharp_array_len_smi" [arrayExpr])
 
+and private fsharpByteArrayLengthRaw arrayExpr =
+    untagFromHiddenSlot "int64" (call "fsharp_byte_array_len_smi" [arrayExpr])
+
 and private arrayGetRaw arrayExpr indexExpr =
     call "arr_get_index" [arrayExpr; indexExpr]
 
 and private fsharpArrayGetRaw elemShape arrayExpr indexExpr =
     let builtin =
-        if shapeIsGcRoot elemShape then
+        if isFSharpByteArrayElementShape elemShape then
+            "fsharp_byte_array_get_u8_raw"
+        elif shapeIsGcRoot elemShape then
             "fsharp_array_get_index"
         else
             "fsharp_array_get_index_raw"
     call builtin [arrayExpr; indexExpr]
 
 and private arrayLengthForShape shape arrayExpr =
-    if isFSharpArrayShape shape then
-        fsharpArrayLengthRaw arrayExpr
-    else
-        arrayLengthRaw arrayExpr
+    match shape with
+    | ArrayValue elemShape
+    | ArrayBackedListValue elemShape when isFSharpByteArrayElementShape elemShape ->
+        fsharpByteArrayLengthRaw arrayExpr
+    | _ ->
+        if isFSharpArrayShape shape then
+            fsharpArrayLengthRaw arrayExpr
+        else
+            arrayLengthRaw arrayExpr
 
 and private arrayGetForShape shape arrayExpr indexExpr =
     match shape with
@@ -6810,333 +6293,17 @@ and private fsharpPackedFieldGetSmi value index =
     else
         arrayGetRaw value (intLit index)
 
-and private openTypeReaderData reader =
-    fsharpPackedFieldGet reader 0L
-
-and private openTypeReaderBase reader =
-    fsharpPackedFieldGetSmi reader 1L
-
-and private openTypeReaderPos reader =
-    fsharpPackedFieldGetSmi reader 2L
-
-and private openTypeReaderSetPos reader pos =
-    call "fsharp_private_field_set_smi_unchecked" [reader; intLit 2L; pos]
-
-and private openTypeReaderNew data baseOffset =
-    fsharpTupleNewWithMask [data; baseOffset; intLit 0L] [true; false; false]
-
-and private openTypeReaderByteShape = IntValue(W8, Unsigned)
-
-and private openTypeReaderByteGetChecked data index =
-    arrayGetForShape (ArrayValue openTypeReaderByteShape) data index
-
-and private openTypeReaderByteGetUnchecked data index =
-    call "fsharp_array_get_index_raw_unchecked" [data; index]
-
-and private openTypeReaderByteGetForRead data index =
-    if useFcsOpenTypeReaderUncheckedSpans() then
-        openTypeReaderByteGetUnchecked data index
-    else
-        openTypeReaderByteGetChecked data index
-
-and private openTypeReaderAdvance reader byteCount valueExpr valueShape =
-    let posId = freshIdent "opentype_reader_pos"
-    let valueId = freshIdent "opentype_reader_value"
-    let pos = HL.Var posId
-    {
-        Expr =
-            HL.Let(
-                [posId],
-                openTypeReaderPos reader,
-                HL.Let(
-                    [valueId],
-                    valueExpr pos,
-                    emitIgnored
-                        (openTypeReaderSetPos reader (HL.Op(IAdd W64, [pos; intLit byteCount])))
-                        (HL.Var valueId)))
-        Shape = valueShape
-    }
-
-and private openTypeReaderRead reader byteCount valueExpr valueShape =
-    let posId = freshIdent "opentype_reader_pos"
-    let dataId = freshIdent "opentype_reader_data"
-    let baseId = freshIdent "opentype_reader_base"
-    let valueId = freshIdent "opentype_reader_value"
-    let pos = HL.Var posId
-    let data = HL.Var dataId
-    let baseOffset = HL.Var baseId
-    let byteAt offset =
-        if offset < 0L || offset >= byteCount then
-            failwithf "OpenType reader byte offset %d outside fixed read span %d" offset byteCount
-        let index =
-            HL.Op(IAdd W64, [
-                baseOffset
-                HL.Op(IAdd W64, [pos; intLit offset])
-            ])
-        openTypeReaderByteGetForRead data index
-    {
-        Expr =
-            HL.Let(
-                [posId],
-                openTypeReaderPos reader,
-                HL.Let(
-                    [dataId],
-                    openTypeReaderData reader,
-                    HL.Let(
-                        [baseId],
-                        openTypeReaderBase reader,
-                        HL.Let(
-                            [valueId],
-                            valueExpr pos byteAt,
-                            emitIgnored
-                                (openTypeReaderSetPos reader (HL.Op(IAdd W64, [pos; intLit byteCount])))
-                                (HL.Var valueId)))))
-        Shape = valueShape
-    }
-
-and private lowerOpenTypeReaderU8 reader =
-    openTypeReaderRead reader 1L (fun _ byteAt -> byteAt 0L) openTypeReaderByteShape
-
-and private lowerOpenTypeReaderU16 reader =
-    let b0Id = freshIdent "opentype_reader_u16_b0"
-    let b1Id = freshIdent "opentype_reader_u16_b1"
-    openTypeReaderRead
-        reader
-        2L
-        (fun _ byteAt ->
-            HL.Let(
-                [b0Id],
-                byteAt 0L,
-                HL.Let(
-                    [b1Id],
-                    byteAt 1L,
-                    HL.Op(IOr W64, [
-                        HL.Op(IShl W64, [HL.Var b0Id; intLit 8L])
-                        HL.Var b1Id
-                    ]))))
-        unsignedInt32Shape
-
-and private lowerOpenTypeReaderI16 reader =
-    let u16 = lowerOpenTypeReaderU16 reader
-    {
-        Expr = HL.Op(IShr W64, [HL.Op(IShl W64, [u16.Expr; intLit 48L]); intLit 48L])
-        Shape = int32Shape
-    }
-
-and private lowerOpenTypeReaderU24 reader =
-    openTypeReaderRead
-        reader
-        3L
-        (fun _ byteAt ->
-            HL.Op(IOr W64, [
-                HL.Op(IOr W64, [
-                    HL.Op(IShl W64, [byteAt 0L; intLit 16L])
-                    HL.Op(IShl W64, [byteAt 1L; intLit 8L])
-                ])
-                byteAt 2L
-            ]))
-        int32Shape
-
-and private lowerOpenTypeReaderU32 reader =
-    openTypeReaderRead
-        reader
-        4L
-        (fun _ byteAt ->
-            HL.Op(IOr W64, [
-                HL.Op(IOr W64, [
-                    HL.Op(IShl W64, [byteAt 0L; intLit 24L])
-                    HL.Op(IShl W64, [byteAt 1L; intLit 16L])
-                ])
-                HL.Op(IOr W64, [
-                    HL.Op(IShl W64, [byteAt 2L; intLit 8L])
-                    byteAt 3L
-                ])
-            ]))
-        unsignedInt32Shape
-
-and private lowerOpenTypeReaderI32 reader =
-    let u32 = lowerOpenTypeReaderU32 reader
-    {
-        Expr = HL.Op(IShr W64, [HL.Op(IShl W64, [u32.Expr; intLit 32L]); intLit 32L])
-        Shape = int32Shape
-    }
-
-and private lowerOpenTypeReaderSkip reader count =
-    {
-        Expr = emitIgnored (openTypeReaderSetPos reader (HL.Op(IAdd W64, [openTypeReaderPos reader; count.Expr]))) (intLit 0L)
-        Shape = int32Shape
-    }
-
-and private lowerOpenTypeReaderAt reader offset =
-    {
-        Expr = openTypeReaderNew (openTypeReaderData reader) (HL.Op(IAdd W64, [openTypeReaderBase reader; offset.Expr]))
-        Shape = OpenTypeReaderValue
-    }
-
-and private lowerOpenTypeReaderLen reader =
-    {
-        Expr = HL.Op(ISub W64, [arrayLengthForShape (ArrayValue unsignedInt32Shape) (openTypeReaderData reader); openTypeReaderBase reader])
-        Shape = int32Shape
-    }
-
-and private lowerOpenTypeReaderBytes reader count =
-    let posId = freshIdent "opentype_reader_bytes_pos"
-    let startId = freshIdent "opentype_reader_bytes_start"
-    let resultId = freshIdent "opentype_reader_bytes_result"
-    let pos = HL.Var posId
-    let start = HL.Var startId
-    let result = HL.Var resultId
-    let endIndex = HL.Op(ISub W64, [HL.Op(IAdd W64, [start; count.Expr]); intLit 1L])
-    let slice =
-        lowerArraySliceValue
-            { Expr = openTypeReaderData reader; Shape = ArrayValue unsignedInt32Shape }
-            start
-            endIndex
-    {
-        Expr =
-            HL.Let(
-                [posId],
-                openTypeReaderPos reader,
-                HL.Let(
-                    [startId],
-                    HL.Op(IAdd W64, [openTypeReaderBase reader; pos]),
-                    HL.Let(
-                        [resultId],
-                        slice.Expr,
-                        emitIgnored
-                            (openTypeReaderSetPos reader (HL.Op(IAdd W64, [pos; count.Expr])))
-                            result)))
-        Shape = ArrayValue unsignedInt32Shape
-    }
-
-and private lowerOpenTypeReaderTag reader =
-    openTypeReaderRead
-        reader
-        4L
-        (fun _ byteAt ->
-            let charAt offset =
-                call "str_fromCharCode" [dwTaggedInt (byteAt offset)]
-            call "str_concat" [
-                call "str_concat" [charAt 0L; charAt 1L]
-                call "str_concat" [charAt 2L; charAt 3L]
-            ])
-        StringValue
-
-and private lowerOpenTypeReaderTagLength reader =
-    openTypeReaderAdvance
-        reader
-        4L
-        (fun _ -> intLit 4L)
-        int32Shape
-
-and private openTypeWriterByteShape = IntValue(W8, Unsigned)
-
-and private openTypeWriterByteFromShift (value: LoweredExpr) shift =
-    let raw = coerceIntExpr W64 value.Expr value.Shape
-    let shifted =
-        if shift = 0L then raw else HL.Op(IShrU W64, [raw; intLit shift])
-    HL.Op(IAnd W64, [shifted; intLit 0xFFL])
-
-and private lowerOpenTypeWriterPushBytes writer bytes =
-    let pushes =
-        bytes
-        |> List.map (fun byteExpr -> arrayPushValue openTypeWriterByteShape writer byteExpr)
-    {
-        Expr = dwSeqEffects pushes (intLit 0L)
-        Shape = int32Shape
-    }
-
-and private lowerOpenTypeWriterU8 writer value =
-    lowerOpenTypeWriterPushBytes writer [openTypeWriterByteFromShift value 0L]
-
-and private lowerOpenTypeWriterU16 writer value =
-    lowerOpenTypeWriterPushBytes
-        writer
-        [openTypeWriterByteFromShift value 8L; openTypeWriterByteFromShift value 0L]
-
-and private lowerOpenTypeWriterU32 writer value =
-    lowerOpenTypeWriterPushBytes
-        writer
-        [
-            openTypeWriterByteFromShift value 24L
-            openTypeWriterByteFromShift value 16L
-            openTypeWriterByteFromShift value 8L
-            openTypeWriterByteFromShift value 0L
-        ]
-
-and private lowerOpenTypeWriterTag writer (text: LoweredExpr) =
-    let textId = freshIdent "opentype_writer_tag"
-    let lenId = freshIdent "opentype_writer_tag_len"
-    let iId = freshIdent "opentype_writer_tag_i"
-    let textValue = HL.Var textId
-    let i = HL.Var iId
-    let charCode = call "fsharp_string_char_code_at_unchecked" [textValue; i]
-    {
-        Expr =
-            HL.Let(
-                [textId],
-                text.Expr,
-                HL.Let(
-                    [lenId],
-                    call "fsharp_string_length_unchecked_value" [textValue],
-                    HL.Let(
-                        [iId],
-                        intLit 0L,
-                        HL.Seq(
-                            HL.whileLoop
-                                (HL.Op(ICmp(W64, Lt), [i; HL.Var lenId]))
-                                (HL.Seq(
-                                    arrayPushValue openTypeWriterByteShape writer charCode,
-                                    HL.Set(iId, HL.Op(IAdd W64, [i; intLit 1L])))),
-                            intLit 0L))))
-        Shape = int32Shape
-    }
-
-and private lowerOpenTypeWriterReserve writer byteCount =
-    let posId = freshIdent "opentype_writer_reserve_pos"
-    let zeroPushes =
-        [ for _ in 1 .. byteCount -> arrayPushValue openTypeWriterByteShape writer (intLit 0L) ]
-    {
-        Expr =
-            HL.Let(
-                [posId],
-                arrayLengthRaw writer,
-                dwSeqEffects zeroPushes (HL.Var posId))
-        Shape = int32Shape
-    }
-
-and private lowerOpenTypeWriterPatchBytes writer (pos: LoweredExpr) (value: LoweredExpr) shifts =
-    let posValue = coerceIntExpr W64 pos.Expr pos.Shape
-    let stores =
-        shifts
-        |> List.mapi (fun offset shift ->
-            let index = HL.Op(IAdd W64, [posValue; intLit (int64 offset)])
-            arraySetRaw
-                writer
-                index
-                (jsArrayStoreValue openTypeWriterByteShape (openTypeWriterByteFromShift value shift)))
-    {
-        Expr = dwSeqEffects stores (intLit 0L)
-        Shape = int32Shape
-    }
-
-and private lowerOpenTypeWriterPatch16 writer pos value =
-    lowerOpenTypeWriterPatchBytes writer pos value [8L; 0L]
-
-and private lowerOpenTypeWriterPatch32 writer pos value =
-    lowerOpenTypeWriterPatchBytes writer pos value [24L; 16L; 8L; 0L]
-
-and private lowerOpenTypeWriterToArray writer =
-    {
-        Expr = lowerArrayCopyValue { Expr = writer; Shape = ResizeArrayValue openTypeWriterByteShape }
-        Shape = ArrayValue openTypeWriterByteShape
-    }
-
 and private arraySetRaw arrayExpr indexExpr valueExpr =
     call "arr_set" [arrayExpr; tagForHiddenSlot "int64" indexExpr; valueExpr]
 
 and private fsharpArraySetRaw arrayExpr indexExpr valueExpr =
     call "fsharp_array_set" [arrayExpr; tagForHiddenSlot "int64" indexExpr; valueExpr]
+
+and private fsharpArraySetRawForShape elemShape arrayExpr indexExpr valueExpr =
+    if isFSharpByteArrayElementShape elemShape then
+        call "fsharp_byte_array_set_u8" [arrayExpr; indexExpr; byteArrayValueExpr valueExpr]
+    else
+        fsharpArraySetRaw arrayExpr indexExpr valueExpr
 
 and private arrayPush (arrayExpr: HL.Expr) (valueExpr: HL.Expr) =
     emitIgnored (call "method_arr_push" [arrayExpr; valueExpr]) (intLit 0L)
@@ -7423,7 +6590,7 @@ and private lowerListToArrayValue elemShape listValue =
                                 (listIsConsRaw cur)
                                 (HL.Seq(
                                     emitIgnored
-                                        (fsharpArraySetRaw (HL.Var resultId) (HL.Var iId) (listHeadUnchecked cur))
+                                        (fsharpArraySetRawForShape elemShape (HL.Var resultId) (HL.Var iId) (listHeadUnchecked cur))
                                         (HL.Set(iId, HL.Op(IAdd W64, [HL.Var iId; intLit 1L]))),
                                     HL.Set(curId, listTailUnchecked cur))),
                             HL.Var resultId))))))
@@ -7434,6 +6601,7 @@ and private lowerArrayCopyValue (arrayValue: LoweredExpr) =
     let iId = freshIdent "array_copy_i"
     let resultId = freshIdent "array_copy_result"
     let i = HL.Var iId
+    let elemShape = arrayElementShape arrayValue.Shape
     HL.Let(
         [sourceId],
         arrayValue.Expr,
@@ -7442,7 +6610,7 @@ and private lowerArrayCopyValue (arrayValue: LoweredExpr) =
             arrayLengthForShape arrayValue.Shape (HL.Var sourceId),
             HL.Let(
                 [resultId],
-                fsharpFixedArrayAlloc (arrayElementShape arrayValue.Shape) (HL.Var lenId),
+                fsharpFixedArrayAlloc elemShape (HL.Var lenId),
                 HL.Let(
                     [iId],
                     intLit 0L,
@@ -7450,7 +6618,7 @@ and private lowerArrayCopyValue (arrayValue: LoweredExpr) =
                         HL.whileLoop
                             (HL.Op(ICmp(W64, Lt), [i; HL.Var lenId]))
                             (HL.Seq(
-                                fsharpArraySetRaw (HL.Var resultId) i (arrayGetForShape arrayValue.Shape (HL.Var sourceId) i),
+                                fsharpArraySetRawForShape elemShape (HL.Var resultId) i (arrayGetForShape arrayValue.Shape (HL.Var sourceId) i),
                                 HL.Set(iId, HL.Op(IAdd W64, [i; intLit 1L])))),
                         HL.Var resultId)))))
 
@@ -7470,7 +6638,7 @@ and private lowerArrayBlitValue (source: LoweredExpr) sourceIndex (target: Lower
     let copyAt offset =
         let sourceOffset = HL.Op(IAdd W64, [sourceStart; offset])
         let targetOffset = HL.Op(IAdd W64, [targetStart; offset])
-        fsharpArraySetRaw targetValue targetOffset (arrayGetForShape source.Shape sourceValue sourceOffset)
+        fsharpArraySetRawForShape (arrayElementShape target.Shape) targetValue targetOffset (arrayGetForShape source.Shape sourceValue sourceOffset)
     let forwardCopy =
         HL.Let(
             [iId],
@@ -7568,12 +6736,12 @@ and private lowerArrayAppendValue (left: LoweredExpr) (right: LoweredExpr) =
     let resultShape = ArrayValue elemShape
     let copyLeft =
         HL.Seq(
-            fsharpArraySetRaw result i (arrayGetForShape left.Shape leftValue i),
+            fsharpArraySetRawForShape elemShape result i (arrayGetForShape left.Shape leftValue i),
             HL.Set(iId, HL.Op(IAdd W64, [i; intLit 1L])))
     let copyRight =
         let rightIndex = HL.Op(ISub W64, [i; leftLen])
         HL.Seq(
-            fsharpArraySetRaw result i (arrayGetForShape right.Shape rightValue rightIndex),
+            fsharpArraySetRawForShape elemShape result i (arrayGetForShape right.Shape rightValue rightIndex),
             HL.Set(iId, HL.Op(IAdd W64, [i; intLit 1L])))
     {
         Expr =
@@ -7684,7 +6852,7 @@ and private lowerArrayConcatValue (source: LoweredExpr) =
                         HL.whileLoop
                             (HL.Op(ICmp(W64, Lt), [copyI; innerLen]))
                             (HL.Seq(
-                                fsharpArraySetRaw result resultI (arrayGetForShape innerShape innerValue copyI),
+                                fsharpArraySetRawForShape elemShape result resultI (arrayGetForShape innerShape innerValue copyI),
                                 HL.Seq(
                                     HL.Set(resultIId, HL.Op(IAdd W64, [resultI; intLit 1L])),
                                     HL.Set(copyIId, HL.Op(IAdd W64, [copyI; intLit 1L]))))),
@@ -7781,7 +6949,8 @@ and private lowerArraySliceValue (arrayValue: LoweredExpr) startIndex endIndex =
                                                 HL.whileLoop
                                                     (HL.Op(ICmp(W64, Lt), [i; count]))
                                                     (HL.Seq(
-                                                        fsharpArraySetRaw
+                                                        fsharpArraySetRawForShape
+                                                            elemShape
                                                             result
                                                             i
                                                             (arrayGetForShape arrayValue.Shape source (HL.Op(IAdd W64, [startValue; i]))),
@@ -7805,7 +6974,7 @@ and private lowerArraySortValue (arrayValue: LoweredExpr) =
     let elemShape = arrayElementShape arrayValue.Shape
     let get index = arrayGetForShape (ArrayValue elemShape) result index
     let set index value =
-        fsharpArraySetRaw result index value
+        fsharpArraySetRawForShape elemShape result index value
     let innerBody =
         HL.Let(
             [jValueId],
@@ -7872,7 +7041,7 @@ and private lowerListSortByValue env fnExpr (source: LoweredExpr) : LoweredExpr 
     let elemShape = arrayElementShape source.Shape
     let arrayShape = ArrayValue elemShape
     let get index = arrayGetForShape arrayShape arrayValue index
-    let set index value = fsharpArraySetRaw arrayValue index value
+    let set index value = fsharpArraySetRawForShape elemShape arrayValue index value
     let keyOf expr : LoweredExpr =
         lowerApplyFunctionExpr env fnExpr [({ Expr = expr; Shape = elemShape } : LoweredExpr)]
     let keyExpr: LoweredExpr = keyOf keyValue
@@ -8128,8 +7297,7 @@ and private lowerLengthValue (value: LoweredExpr) =
     | ResizeArrayValue _ -> arrayLengthForShape value.Shape value.Expr
     | DictionaryValue _
     | HashSetValue _
-    | StackValue _
-    | OpenTypeWriterValue -> arrayLengthRaw value.Expr
+    | StackValue _ -> arrayLengthRaw value.Expr
     | _ -> untagFromHiddenSlot "int64" (call "runtime_length" [value.Expr])
 
 and private lowerIsEmptyValue (value: LoweredExpr) =
@@ -8142,8 +7310,7 @@ and private lowerIsEmptyValue (value: LoweredExpr) =
     | ResizeArrayValue _ -> HL.Op(ICmp(W64, Eq), [arrayLengthForShape value.Shape value.Expr; intLit 0L])
     | DictionaryValue _
     | HashSetValue _
-    | StackValue _
-    | OpenTypeWriterValue -> HL.Op(ICmp(W64, Eq), [arrayLengthRaw value.Expr; intLit 0L])
+    | StackValue _ -> HL.Op(ICmp(W64, Eq), [arrayLengthRaw value.Expr; intLit 0L])
     | _ -> HL.Op(ICmp(W64, Eq), [arrayLengthRaw value.Expr; intLit 0L])
 
 and private lowerStringIsNullOrEmptyValue (value: LoweredExpr) =
@@ -8606,33 +7773,6 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
                 | shape -> Some shape)
             |> Option.defaultValue UnknownValue
         | shape -> shape
-    let isUnicodeUcdName memberName (name: string) =
-        name = "Unicode.Ucd." + memberName
-        || name = "Ucd." + memberName
-        || name.EndsWith(".Unicode.Ucd." + memberName, StringComparison.Ordinal)
-        || name.EndsWith(".Ucd." + memberName, StringComparison.Ordinal)
-    let lowerUnicodeComposeValues values =
-        match values with
-        | [left; right] ->
-            let resultId = freshIdent "ucd_compose"
-            let rawResult =
-                call "fcs_ucd_canonical_compose" [
-                    coerceIntExpr W64 (taggedNumberToRawInt left) left.Shape
-                    coerceIntExpr W64 (taggedNumberToRawInt right) right.Shape
-                ]
-            {
-                Expr =
-                    HL.Let(
-                        [resultId],
-                        rawResult,
-                        HL.IfRawBool(
-                            HL.Op(ICmp(W64, Eq), [HL.Var resultId; intLit -1L]),
-                            lowerValueOptionNone (),
-                            lowerValueOptionSome (HL.Var resultId)))
-                Shape = ValueOptionValue int32Shape
-            }
-        | _ ->
-            failwithf "%s expected two composition arguments, got %d" canonicalFuncName values.Length
     let bindLambdaArgs (paramIds: Js.IR.Ident.Ident list) (body: HL.Expr) =
         if paramIds.Length = extraArgs.Length then
             let bindings = List.zip paramIds extraArgs
@@ -8659,18 +7799,6 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
         { Expr = bindLambdaArgs paramIds body; Shape = UnknownValue }
     | _ ->
         match lastName, argExprs, extraArgs with
-        | _, [starterExpr; combiningExpr], [] when lastName = "canonicalCompose" || isUnicodeUcdName "canonicalCompose" canonicalFuncName ->
-            lowerUnicodeComposeValues [lowerExprWithShape env starterExpr; lowerExprWithShape env combiningExpr]
-        | _, [starterExpr], [combining] when lastName = "canonicalCompose" || isUnicodeUcdName "canonicalCompose" canonicalFuncName ->
-            lowerUnicodeComposeValues [lowerExprWithShape env starterExpr; combining]
-        | _, [], [starter; combining] when lastName = "canonicalCompose" || isUnicodeUcdName "canonicalCompose" canonicalFuncName ->
-            lowerUnicodeComposeValues [starter; combining]
-        | "lookupComposition", [_tableOffsetExpr; starterExpr; combiningExpr], [] ->
-            lowerUnicodeComposeValues [lowerExprWithShape env starterExpr; lowerExprWithShape env combiningExpr]
-        | "lookupComposition", [_tableOffsetExpr; starterExpr], [combining] ->
-            lowerUnicodeComposeValues [lowerExprWithShape env starterExpr; combining]
-        | "lookupComposition", [_tableOffsetExpr], [starter; combining] ->
-            lowerUnicodeComposeValues [starter; combining]
         | "op_ComposeRight", [firstFn; secondFn], [arg] ->
             let first = lowerApplyFunctionExpr env firstFn [arg]
             lowerApplyFunctionExpr env secondFn [first]
@@ -8865,22 +7993,20 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
                 { Expr = coerceIntExpr W64 (taggedNumberToRawInt value) value.Shape; Shape = int64Shape }
             | "uint64", [value] ->
                 { Expr = coerceIntExpr W64 (taggedNumberToRawInt value) value.Shape; Shape = unsignedInt64Shape }
-            | "int", [value] when singleArgCallsUnicodeTrieReader "u32" argExprs || singleArgCallsUnicodeTrieReader "u16" argExprs ->
-                { Expr = coerceIntExpr W64 value.Expr unsignedInt32Shape; Shape = int32Shape }
-            | "int", [value] when singleArgCallsUnicodeTrieReader "i32" argExprs ->
-                { Expr = coerceIntExpr W64 value.Expr int32Shape; Shape = int32Shape }
+            | "int", [value] when isIntShape value.Shape || value.Shape = CharValue ->
+                { Expr = coerceIntExpr W64 value.Expr value.Shape; Shape = int32Shape }
             | "int", [value] -> { Expr = taggedNumberToRawInt value; Shape = int32Shape }
             | "byte", [value]
             | "uint8", [value] ->
-                { Expr = HL.Op(IAnd W64, [taggedNumberToRawInt value; intLit 0xFFL]); Shape = unsignedInt32Shape }
+                { Expr = HL.Op(IAnd W64, [taggedNumberToRawInt value; intLit 0xFFL]); Shape = IntValue(W8, Unsigned) }
             | "int8", [value]
             | "sbyte", [value] ->
-                { Expr = signExtend8 (taggedNumberToRawInt value); Shape = int32Shape }
+                { Expr = signExtend8 (taggedNumberToRawInt value); Shape = IntValue(W8, Signed) }
             | "int16", [value]
             | "ToInt16", [value] ->
-                { Expr = signExtend16 (taggedNumberToRawInt value); Shape = int32Shape }
+                { Expr = signExtend16 (taggedNumberToRawInt value); Shape = IntValue(W16, Signed) }
             | "uint16", [value] ->
-                { Expr = HL.Op(IAnd W64, [taggedNumberToRawInt value; intLit 0xFFFFL]); Shape = unsignedInt32Shape }
+                { Expr = HL.Op(IAnd W64, [taggedNumberToRawInt value; intLit 0xFFFFL]); Shape = IntValue(W16, Unsigned) }
             | "char", [value] ->
                 { Expr = HL.Op(IAnd W64, [taggedNumberToRawInt value; intLit 0xFFFFL]); Shape = CharValue }
             | "uint", [value]
@@ -10017,7 +9143,7 @@ and private lowerArrayInitValue env elemShape length fnExpr =
                                     (HL.Seq(
                                         HL.Set(valueId, value.Expr),
                                         HL.Seq(
-                                            fsharpArraySetRaw (HL.Var resultId) (HL.Var indexId) (HL.Var valueId),
+                                            fsharpArraySetRawForShape resultElemShape (HL.Var resultId) (HL.Var indexId) (HL.Var valueId),
                                             HL.Set(indexId, HL.Op(IAdd W64, [HL.Var indexId; intLit 1L]))))),
                                 HL.Var resultId)))))
         Shape = ArrayValue resultElemShape
@@ -10047,7 +9173,7 @@ and private lowerArrayCreateValue elemShape (length: LoweredExpr) (value: Lowere
                                 HL.whileLoop
                                     (HL.Op(ICmp(W64, Lt), [HL.Var indexId; HL.Var lenId]))
                                     (HL.Seq(
-                                        fsharpArraySetRaw (HL.Var resultId) (HL.Var indexId) (HL.Var valueId),
+                                        fsharpArraySetRawForShape resultElemShape (HL.Var resultId) (HL.Var indexId) (HL.Var valueId),
                                         HL.Set(indexId, HL.Op(IAdd W64, [HL.Var indexId; intLit 1L])))),
                                 HL.Var resultId)))))
         Shape = ArrayValue resultElemShape
@@ -10085,7 +9211,7 @@ and private lowerArrayMapValue env fnExpr (source: LoweredExpr) =
                                         (HL.Seq(
                                             HL.Set(valueId, mapped.Expr),
                                             HL.Seq(
-                                                fsharpArraySetRaw (HL.Var resultId) i (HL.Var valueId),
+                                                fsharpArraySetRawForShape mapped.Shape (HL.Var resultId) i (HL.Var valueId),
                                                 HL.Set(indexId, HL.Op(IAdd W64, [i; intLit 1L]))))),
                                     HL.Var resultId))))))
         Shape = ArrayValue mapped.Shape
@@ -10124,7 +9250,7 @@ and private lowerArrayMapiValue env fnExpr (source: LoweredExpr) =
                                         (HL.Seq(
                                             HL.Set(valueId, mapped.Expr),
                                             HL.Seq(
-                                                fsharpArraySetRaw (HL.Var resultId) i (HL.Var valueId),
+                                                fsharpArraySetRawForShape mapped.Shape (HL.Var resultId) i (HL.Var valueId),
                                                 HL.Set(indexId, HL.Op(IAdd W64, [i; intLit 1L]))))),
                                     HL.Var resultId))))))
         Shape = ArrayValue mapped.Shape
@@ -10973,86 +10099,6 @@ and private tryLowerInstanceMethod env funcExpr methodName argExprs =
                 | expr, CharValue -> tryCharCode expr |> Option.map List.singleton
                 | _ -> None
             match methodName, loweredArgs with
-            | "u8", [] ->
-                match receiver.Shape with
-                | OpenTypeReaderValue -> Some(lowerOpenTypeReaderU8 receiver.Expr)
-                | _ -> None
-            | "u16", [] ->
-                match receiver.Shape with
-                | OpenTypeReaderValue -> Some(lowerOpenTypeReaderU16 receiver.Expr)
-                | _ -> None
-            | "i16", [] ->
-                match receiver.Shape with
-                | OpenTypeReaderValue -> Some(lowerOpenTypeReaderI16 receiver.Expr)
-                | _ -> None
-            | "u24", [] ->
-                match receiver.Shape with
-                | OpenTypeReaderValue -> Some(lowerOpenTypeReaderU24 receiver.Expr)
-                | _ -> None
-            | "u32", [] ->
-                match receiver.Shape with
-                | OpenTypeReaderValue -> Some(lowerOpenTypeReaderU32 receiver.Expr)
-                | _ -> None
-            | "i32", [] ->
-                match receiver.Shape with
-                | OpenTypeReaderValue -> Some(lowerOpenTypeReaderI32 receiver.Expr)
-                | _ -> None
-            | "skip", [count] ->
-                match receiver.Shape with
-                | OpenTypeReaderValue -> Some(lowerOpenTypeReaderSkip receiver.Expr count)
-                | _ -> None
-            | "at", [offset] ->
-                match receiver.Shape with
-                | OpenTypeReaderValue -> Some(lowerOpenTypeReaderAt receiver.Expr offset)
-                | _ -> None
-            | "bytes", [count] ->
-                match receiver.Shape with
-                | OpenTypeReaderValue -> Some(lowerOpenTypeReaderBytes receiver.Expr count)
-                | _ -> None
-            | "tag", [] ->
-                match receiver.Shape with
-                | OpenTypeReaderValue -> Some(lowerOpenTypeReaderTag receiver.Expr)
-                | _ -> None
-            | "u8", [value] ->
-                match receiver.Shape with
-                | OpenTypeWriterValue -> Some(lowerOpenTypeWriterU8 receiver.Expr value)
-                | _ -> None
-            | "u16", [value] ->
-                match receiver.Shape with
-                | OpenTypeWriterValue -> Some(lowerOpenTypeWriterU16 receiver.Expr value)
-                | _ -> None
-            | "i16", [value] ->
-                match receiver.Shape with
-                | OpenTypeWriterValue -> Some(lowerOpenTypeWriterU16 receiver.Expr value)
-                | _ -> None
-            | "u32", [value] ->
-                match receiver.Shape with
-                | OpenTypeWriterValue -> Some(lowerOpenTypeWriterU32 receiver.Expr value)
-                | _ -> None
-            | "tag", [text] ->
-                match receiver.Shape with
-                | OpenTypeWriterValue -> Some(lowerOpenTypeWriterTag receiver.Expr text)
-                | _ -> None
-            | "reserve16", [] ->
-                match receiver.Shape with
-                | OpenTypeWriterValue -> Some(lowerOpenTypeWriterReserve receiver.Expr 2)
-                | _ -> None
-            | "reserve32", [] ->
-                match receiver.Shape with
-                | OpenTypeWriterValue -> Some(lowerOpenTypeWriterReserve receiver.Expr 4)
-                | _ -> None
-            | "patch16", [pos; value] ->
-                match receiver.Shape with
-                | OpenTypeWriterValue -> Some(lowerOpenTypeWriterPatch16 receiver.Expr pos value)
-                | _ -> None
-            | "patch32", [pos; value] ->
-                match receiver.Shape with
-                | OpenTypeWriterValue -> Some(lowerOpenTypeWriterPatch32 receiver.Expr pos value)
-                | _ -> None
-            | "toArray", [] ->
-                match receiver.Shape with
-                | OpenTypeWriterValue -> Some(lowerOpenTypeWriterToArray receiver.Expr)
-                | _ -> None
             | "TryGetValue", [key] ->
                 match receiver.Shape with
                 | DictionaryValue(keyShape, valueShape) ->
@@ -11528,77 +10574,6 @@ and private lowerApplication env expr =
     let charPredicateBuiltin name value =
         { Expr = call name [value]; Shape = int32Shape }
 
-    let isUnicodeUcdCall memberName =
-        funcName = "Unicode.Ucd." + memberName
-        || funcName = "Ucd." + memberName
-        || funcName.EndsWith(".Unicode.Ucd." + memberName, StringComparison.Ordinal)
-        || funcName.EndsWith(".Ucd." + memberName, StringComparison.Ordinal)
-
-    let isUnicodeTrieReaderName memberName (name: string) =
-        name = "Unicode.TrieReader." + memberName
-        || name = "TrieReader." + memberName
-        || name.EndsWith(".Unicode.TrieReader." + memberName, StringComparison.Ordinal)
-        || name.EndsWith(".TrieReader." + memberName, StringComparison.Ordinal)
-
-    let isUnicodeTrieReaderCall memberName =
-        isUnicodeTrieReaderName memberName funcName
-
-    let singleArgCallsUnicodeTrieReader memberName =
-        match argExprs with
-        | [expr] ->
-            let target, _ = flattenApplication expr
-            expressionName target
-            |> Option.exists (isUnicodeTrieReaderName memberName)
-        | _ ->
-            false
-
-    let unicodeUcdLookup builtinName resultShape =
-        match loweredArgs with
-        | [codePoint] ->
-            {
-                Expr = call builtinName [coerceIntExpr W64 (taggedNumberToRawInt codePoint) codePoint.Shape]
-                Shape = resultShape
-            }
-        | _ -> failwithf "%s expected one argument, got %d" funcName loweredArgs.Length
-
-    let unicodeUcdBinaryLookup builtinName resultShape =
-        match loweredArgs with
-        | [left; right] ->
-            {
-                Expr =
-                    call builtinName [
-                        coerceIntExpr W64 (taggedNumberToRawInt left) left.Shape
-                        coerceIntExpr W64 (taggedNumberToRawInt right) right.Shape
-                    ]
-                Shape = resultShape
-            }
-        | _ -> failwithf "%s expected two arguments, got %d" funcName loweredArgs.Length
-
-    let unicodeUcdComposeLookupFromArgs builtinName composeArgs =
-        match composeArgs with
-        | [left; right] ->
-            let resultId = freshIdent "ucd_compose"
-            let rawResult =
-                call builtinName [
-                    coerceIntExpr W64 (taggedNumberToRawInt left) left.Shape
-                    coerceIntExpr W64 (taggedNumberToRawInt right) right.Shape
-                ]
-            {
-                Expr =
-                    HL.Let(
-                        [resultId],
-                        rawResult,
-                        HL.IfRawBool(
-                            HL.Op(ICmp(W64, Eq), [HL.Var resultId; intLit -1L]),
-                            lowerValueOptionNone (),
-                            lowerValueOptionSome (HL.Var resultId)))
-                Shape = ValueOptionValue int32Shape
-            }
-        | _ -> failwithf "%s expected two composition arguments, got %d" funcName composeArgs.Length
-
-    let unicodeUcdComposeLookup builtinName =
-        unicodeUcdComposeLookupFromArgs builtinName loweredArgs
-
     let wrapLambdaBindings result =
         if List.isEmpty lambdaBindings then
             result
@@ -11617,20 +10592,6 @@ and private lowerApplication env expr =
             match args with
             | [] -> { Expr = HL.JsNewObject []; Shape = UnknownValue }
             | _ -> failwithf "obj expected no arguments, got %d" args.Length
-        | name, "R" when name = "R" || name = "OpenType.Binary.R" || name.EndsWith(".OpenType.Binary.R", StringComparison.Ordinal) ->
-            let ctorArgs =
-                expandTupledArgs 2 argExprs
-                |> List.filter (unitConst >> not)
-                |> List.map (lowerExprWithShape env)
-            match ctorArgs with
-            | [data; baseOffset] ->
-                {
-                    Expr = openTypeReaderNew data.Expr (coerceIntExpr W64 baseOffset.Expr baseOffset.Shape)
-                    Shape = OpenTypeReaderValue
-                }
-            | _ -> failwithf "OpenType.Binary.R expected two arguments, got %d" ctorArgs.Length
-        | name, "W" when name = "W" || name = "OpenType.Binary.W" || name.EndsWith(".OpenType.Binary.W", StringComparison.Ordinal) ->
-            { Expr = fsharpResizeArrayNew (); Shape = OpenTypeWriterValue }
         | _, "Dictionary" ->
             let keyShape, valueShape =
                 match funcTypeArgShapes () with
@@ -11733,27 +10694,6 @@ and private lowerApplication env expr =
             | [value] ->
                 { Expr = fsharpStringOfValue value; Shape = StringValue }
             | _ -> failwithf "String constructor expected one argument, got %d" loweredArgs.Length
-        | name, "fromString"
-            when name = "Tag.fromString"
-                 || name.EndsWith(".Tag.fromString", StringComparison.Ordinal)
-                 || (name = "fromString"
-                     && match loweredArgs with
-                        | [value] -> tryStringLiteral value.Expr |> Option.bind openTypeTagLiteralValue |> Option.isSome
-                        | _ -> false) ->
-            match loweredArgs with
-            | [value] ->
-                match tryStringLiteral value.Expr |> Option.bind openTypeTagLiteralValue with
-                | Some tag -> { Expr = intLit tag; Shape = unsignedInt32Shape }
-                | None -> { Expr = intLit 0L; Shape = unsignedInt32Shape }
-            | _ -> failwithf "Tag.fromString expected one argument, got %d" loweredArgs.Length
-        | name, "fromRaw" when name = "Tag.fromRaw" || name.EndsWith(".Tag.fromRaw", StringComparison.Ordinal) ->
-            match loweredArgs with
-            | [value] -> { Expr = zeroExtend32 (taggedNumberToRawInt value); Shape = unsignedInt32Shape }
-            | _ -> failwithf "Tag.fromRaw expected one argument, got %d" loweredArgs.Length
-        | name, "toRaw" when name = "Tag.toRaw" || name.EndsWith(".Tag.toRaw", StringComparison.Ordinal) ->
-            match loweredArgs with
-            | [value] -> { Expr = zeroExtend32 (taggedNumberToRawInt value); Shape = unsignedInt32Shape }
-            | _ -> failwithf "Tag.toRaw expected one argument, got %d" loweredArgs.Length
         | _, "PhysicalHash" ->
             match loweredArgs with
             | [value] -> { Expr = HL.Op(IAnd W64, [value.Expr; intLit 0x7FFFFFFFL]); Shape = int32Shape }
@@ -11777,109 +10717,6 @@ and private lowerApplication env expr =
             match loweredArgs with
             | [value] -> { Expr = taggedNumberToRawInt value; Shape = int32Shape }
             | _ -> failwithf "EnumOfValue expected one argument, got %d" loweredArgs.Length
-        | _ when isUnicodeTrieReaderCall "lookupComposition" ->
-            match loweredArgs with
-            | [_tableOffset; starter; combining] ->
-                unicodeUcdComposeLookupFromArgs "fcs_ucd_canonical_compose" [starter; combining]
-            | _ -> failwithf "%s expected three arguments, got %d" funcName loweredArgs.Length
-        | _ when isUnicodeUcdCall "generalCategory" ->
-            unicodeUcdLookup "fcs_ucd_general_category" (EnumValue "GeneralCategory")
-        | _ when isUnicodeUcdCall "bidiClass" ->
-            unicodeUcdLookup "fcs_ucd_bidi_class" (EnumValue "BidiClass")
-        | _ when isUnicodeUcdCall "canonicalCombiningClass" ->
-            unicodeUcdLookup "fcs_ucd_canonical_combining_class" int32Shape
-        | _ when isUnicodeUcdCall "bidiPairedBracketType" ->
-            unicodeUcdLookup "fcs_ucd_bidi_paired_bracket_type" (EnumValue "BidiPairedBracketType")
-        | _ when isUnicodeUcdCall "bidiPairedBracket" ->
-            unicodeUcdLookup "fcs_ucd_bidi_paired_bracket" int32Shape
-        | _ when isUnicodeUcdCall "bidiMirroringGlyph" ->
-            unicodeUcdLookup "fcs_ucd_bidi_mirroring_glyph" int32Shape
-        | _ when isUnicodeUcdCall "script" ->
-            unicodeUcdLookup "fcs_ucd_script" (EnumValue "Script")
-        | _ when isUnicodeUcdCall "joiningType" ->
-            unicodeUcdLookup "fcs_ucd_joining_type" (EnumValue "JoiningType")
-        | _ when isUnicodeUcdCall "joiningGroup" ->
-            unicodeUcdLookup "fcs_ucd_joining_group" (EnumValue "JoiningGroup")
-        | _ when isUnicodeUcdCall "indicSyllabicCategory" ->
-            unicodeUcdLookup "fcs_ucd_indic_syllabic_category" (EnumValue "IndicSyllabicCategory")
-        | _ when isUnicodeUcdCall "indicPositionalCategory" ->
-            unicodeUcdLookup "fcs_ucd_indic_positional_category" (EnumValue "IndicPositionalCategory")
-        | _ when isUnicodeUcdCall "graphemeClusterBreak" ->
-            unicodeUcdLookup "fcs_ucd_grapheme_cluster_break" (EnumValue "GraphemeClusterBreak")
-        | _ when isUnicodeUcdCall "wordBreak" ->
-            unicodeUcdLookup "fcs_ucd_word_break" (EnumValue "WordBreak")
-        | _ when isUnicodeUcdCall "sentenceBreak" ->
-            unicodeUcdLookup "fcs_ucd_sentence_break" (EnumValue "SentenceBreak")
-        | _ when isUnicodeUcdCall "lineBreak" ->
-            unicodeUcdLookup "fcs_ucd_line_break" (EnumValue "LineBreak")
-        | _ when isUnicodeUcdCall "eastAsianWidth" ->
-            unicodeUcdLookup "fcs_ucd_east_asian_width" (EnumValue "EastAsianWidth")
-        | _ when isUnicodeUcdCall "verticalOrientation" ->
-            unicodeUcdLookup "fcs_ucd_vertical_orientation" (EnumValue "VerticalOrientation")
-        | _ when isUnicodeUcdCall "isEmoji" ->
-            unicodeUcdLookup "fcs_ucd_is_emoji" int32Shape
-        | _ when isUnicodeUcdCall "isEmojiPresentation" ->
-            unicodeUcdLookup "fcs_ucd_is_emoji_presentation" int32Shape
-        | _ when isUnicodeUcdCall "isEmojiModifier" ->
-            unicodeUcdLookup "fcs_ucd_is_emoji_modifier" int32Shape
-        | _ when isUnicodeUcdCall "isEmojiModifierBase" ->
-            unicodeUcdLookup "fcs_ucd_is_emoji_modifier_base" int32Shape
-        | _ when isUnicodeUcdCall "isEmojiComponent" ->
-            unicodeUcdLookup "fcs_ucd_is_emoji_component" int32Shape
-        | _ when isUnicodeUcdCall "isExtendedPictographic" ->
-            unicodeUcdLookup "fcs_ucd_is_extended_pictographic" int32Shape
-        | _ when isUnicodeUcdCall "nfcQuickCheck" ->
-            unicodeUcdLookup "fcs_ucd_nfc_quick_check" (EnumValue "QuickCheckResult")
-        | _ when isUnicodeUcdCall "nfdQuickCheck" ->
-            unicodeUcdLookup "fcs_ucd_nfd_quick_check" (EnumValue "QuickCheckResult")
-        | _ when isUnicodeUcdCall "nfkcQuickCheck" ->
-            unicodeUcdLookup "fcs_ucd_nfkc_quick_check" (EnumValue "QuickCheckResult")
-        | _ when isUnicodeUcdCall "nfkdQuickCheck" ->
-            unicodeUcdLookup "fcs_ucd_nfkd_quick_check" (EnumValue "QuickCheckResult")
-        | _ when isUnicodeUcdCall "isAlphabetic" ->
-            unicodeUcdLookup "fcs_ucd_is_alphabetic" int32Shape
-        | _ when isUnicodeUcdCall "isWhiteSpace" ->
-            unicodeUcdLookup "fcs_ucd_is_white_space" int32Shape
-        | _ when isUnicodeUcdCall "isDefaultIgnorable" ->
-            unicodeUcdLookup "fcs_ucd_is_default_ignorable" int32Shape
-        | _ when isUnicodeUcdCall "isGraphemeBase" ->
-            unicodeUcdLookup "fcs_ucd_is_grapheme_base" int32Shape
-        | _ when isUnicodeUcdCall "isGraphemeExtend" ->
-            unicodeUcdLookup "fcs_ucd_is_grapheme_extend" int32Shape
-        | _ when isUnicodeUcdCall "isBidiControl" ->
-            unicodeUcdLookup "fcs_ucd_is_bidi_control" int32Shape
-        | _ when isUnicodeUcdCall "isJoinControl" ->
-            unicodeUcdLookup "fcs_ucd_is_join_control" int32Shape
-        | _ when isUnicodeUcdCall "isIdStart" ->
-            unicodeUcdLookup "fcs_ucd_is_id_start" int32Shape
-        | _ when isUnicodeUcdCall "isIdContinue" ->
-            unicodeUcdLookup "fcs_ucd_is_id_continue" int32Shape
-        | _ when isUnicodeUcdCall "isXidStart" ->
-            unicodeUcdLookup "fcs_ucd_is_xid_start" int32Shape
-        | _ when isUnicodeUcdCall "isXidContinue" ->
-            unicodeUcdLookup "fcs_ucd_is_xid_continue" int32Shape
-        | _ when isUnicodeUcdCall "isMath" ->
-            unicodeUcdLookup "fcs_ucd_is_math" int32Shape
-        | _ when isUnicodeUcdCall "isUppercase" ->
-            unicodeUcdLookup "fcs_ucd_is_uppercase" int32Shape
-        | _ when isUnicodeUcdCall "isLowercase" ->
-            unicodeUcdLookup "fcs_ucd_is_lowercase" int32Shape
-        | _ when isUnicodeUcdCall "isNoncharacter" ->
-            unicodeUcdLookup "fcs_ucd_is_noncharacter" int32Shape
-        | _ when isUnicodeUcdCall "isVariationSelector" ->
-            unicodeUcdLookup "fcs_ucd_is_variation_selector" int32Shape
-        | _ when isUnicodeUcdCall "canonicalDecomposition" ->
-            unicodeUcdLookup "fcs_ucd_canonical_decomposition" (ArrayValue int32Shape)
-        | _ when isUnicodeUcdCall "compatibilityDecomposition" ->
-            unicodeUcdLookup "fcs_ucd_compatibility_decomposition" (ArrayValue int32Shape)
-        | _ when isUnicodeUcdCall "canonicalCompose" ->
-            unicodeUcdComposeLookup "fcs_ucd_canonical_compose"
-        | _ when isUnicodeUcdCall "simpleUppercase" ->
-            unicodeUcdLookup "fcs_ucd_simple_uppercase" int32Shape
-        | _ when isUnicodeUcdCall "simpleLowercase" ->
-            unicodeUcdLookup "fcs_ucd_simple_lowercase" int32Shape
-        | _ when isUnicodeUcdCall "simpleTitlecase" ->
-            unicodeUcdLookup "fcs_ucd_simple_titlecase" int32Shape
         | _, "ValueSome" ->
             match loweredArgs with
             | [value] -> { Expr = lowerValueOptionSome value.Expr; Shape = ValueOptionValue value.Shape }
@@ -12247,9 +11084,9 @@ and private lowerApplication env expr =
             | args -> failwithf "Convert.%s expected one argument, got %d" lastName args.Length
         | _, "ToByte" ->
             match loweredMethodArgs () with
-            | [value] -> { Expr = HL.Op(IAnd W64, [taggedNumberToRawInt value; intLit 0xFFL]); Shape = unsignedInt32Shape }
+            | [value] -> { Expr = HL.Op(IAnd W64, [taggedNumberToRawInt value; intLit 0xFFL]); Shape = IntValue(W8, Unsigned) }
             | [value; radix] ->
-                { Expr = HL.Op(IAnd W64, [untagFromHiddenSlot "int64" (call "parseInt_radix" [value.Expr; dwTaggedInt radix.Expr]); intLit 0xFFL]); Shape = unsignedInt32Shape }
+                { Expr = HL.Op(IAnd W64, [untagFromHiddenSlot "int64" (call "parseInt_radix" [value.Expr; dwTaggedInt radix.Expr]); intLit 0xFFL]); Shape = IntValue(W8, Unsigned) }
             | args -> failwithf "Convert.ToByte expected one or two arguments, got %d" args.Length
         | _, "ConvertFromUtf32" ->
             match args with
@@ -12268,26 +11105,26 @@ and private lowerApplication env expr =
         | _, "byte"
         | _, "uint8" ->
             match loweredArgs with
-            | [value] -> { Expr = HL.Op(IAnd W64, [taggedNumberToRawInt value; intLit 0xFFL]); Shape = unsignedInt32Shape }
-            | [] -> { Expr = intLit 0L; Shape = unsignedInt32Shape }
+            | [value] -> { Expr = HL.Op(IAnd W64, [taggedNumberToRawInt value; intLit 0xFFL]); Shape = IntValue(W8, Unsigned) }
+            | [] -> { Expr = intLit 0L; Shape = IntValue(W8, Unsigned) }
             | _ -> failwithf "%s expected one argument, got %d" lastName loweredArgs.Length
         | _, "int8"
         | _, "sbyte"
         | _, "ToSByte" ->
             match loweredArgs with
-            | [value] -> { Expr = signExtend8 (taggedNumberToRawInt value); Shape = int32Shape }
-            | [] -> { Expr = intLit 0L; Shape = int32Shape }
+            | [value] -> { Expr = signExtend8 (taggedNumberToRawInt value); Shape = IntValue(W8, Signed) }
+            | [] -> { Expr = intLit 0L; Shape = IntValue(W8, Signed) }
             | _ -> failwithf "%s expected one argument, got %d" lastName loweredArgs.Length
         | _, "int16"
         | _, "ToInt16" ->
             match loweredArgs with
-            | [value] -> { Expr = signExtend16 (taggedNumberToRawInt value); Shape = int32Shape }
-            | [] -> { Expr = intLit 0L; Shape = int32Shape }
+            | [value] -> { Expr = signExtend16 (taggedNumberToRawInt value); Shape = IntValue(W16, Signed) }
+            | [] -> { Expr = intLit 0L; Shape = IntValue(W16, Signed) }
             | _ -> failwithf "%s expected one argument, got %d" lastName loweredArgs.Length
         | _, "uint16" ->
             match loweredArgs with
-            | [value] -> { Expr = HL.Op(IAnd W64, [taggedNumberToRawInt value; intLit 0xFFFFL]); Shape = unsignedInt32Shape }
-            | [] -> { Expr = intLit 0L; Shape = unsignedInt32Shape }
+            | [value] -> { Expr = HL.Op(IAnd W64, [taggedNumberToRawInt value; intLit 0xFFFFL]); Shape = IntValue(W16, Unsigned) }
+            | [] -> { Expr = intLit 0L; Shape = IntValue(W16, Unsigned) }
             | _ -> failwithf "%s expected one argument, got %d" lastName loweredArgs.Length
         | _, "char" ->
             match loweredArgs with
@@ -12302,10 +11139,8 @@ and private lowerApplication env expr =
             | _ -> failwithf "%s expected one argument, got %d" lastName loweredArgs.Length
         | _, "int" ->
             match loweredArgs with
-            | [value] when singleArgCallsUnicodeTrieReader "u32" || singleArgCallsUnicodeTrieReader "u16" ->
-                { Expr = coerceIntExpr W64 value.Expr unsignedInt32Shape; Shape = int32Shape }
-            | [value] when singleArgCallsUnicodeTrieReader "i32" ->
-                { Expr = coerceIntExpr W64 value.Expr int32Shape; Shape = int32Shape }
+            | [value] when isIntShape value.Shape || value.Shape = CharValue ->
+                { Expr = coerceIntExpr W64 value.Expr value.Shape; Shape = int32Shape }
             | [value] -> { Expr = taggedNumberToRawInt value; Shape = int32Shape }
             | [] -> { Expr = intLit 0L; Shape = int32Shape }
             | _ -> failwithf "%s expected one argument, got %d" lastName loweredArgs.Length
@@ -13099,11 +11934,6 @@ and private lowerLongIdentSet env expr =
     | [localName] ->
         let value = lowerExprWithShape env rhs
         HL.Set(sourceIdent localName, value.Expr)
-    | [baseName; "pos"] when Map.tryFind baseName env.Values = Some OpenTypeReaderValue ->
-        let value = lowerExprWithShape env rhs
-        emitIgnored
-            (openTypeReaderSetPos (HL.Var(sourceIdent baseName)) (coerceIntExpr W64 value.Expr value.Shape))
-            (intLit 0L)
     | [baseName; fieldName] ->
         let recordAndField =
             match Map.tryFind baseName env.Values with
@@ -14396,8 +13226,6 @@ let private parseWithFcs path =
     let text = SourceText.ofString source
     let opts, _ = checker.GetProjectOptionsFromScript(fullPath, text) |> Async.RunSynchronously
     let parseOpts, _ = checker.GetParsingOptionsFromProjectOptions opts
-    let parseOpts =
-        { parseOpts with ConditionalDefines = "OPENTYPE_NO_WOFF" :: parseOpts.ConditionalDefines }
     let parseResults = checker.ParseFile(fullPath, text, parseOpts) |> Async.RunSynchronously
     if parseResults.Diagnostics.Length > 0 then
         for d in parseResults.Diagnostics do
@@ -15360,140 +14188,6 @@ let private buildHighLangEntry parseTree entryName args =
                     inferTopLevelFunctionParamShapes typeShapes rawBindings entryName argShapes
                 else
                     Map.empty, declaredFunctionShapes)
-    let tryLowerUnicodeTrieReaderBody (binding: Binding) =
-        match binding.Params with
-        | [_tableOffset; starter; combining] when binding.Name.EndsWith("lookupComposition", StringComparison.Ordinal) ->
-            let resultId = freshIdent "ucd_compose"
-            let starterExpr = HL.Var(sourceIdent starter)
-            let combiningExpr = HL.Var(sourceIdent combining)
-            let rawResult =
-                call "fcs_ucd_canonical_compose" [
-                    coerceIntExpr W64 starterExpr int32Shape
-                    coerceIntExpr W64 combiningExpr int32Shape
-                ]
-            Some {
-                Expr =
-                    HL.Let(
-                        [resultId],
-                        rawResult,
-                        HL.IfRawBool(
-                            HL.Op(ICmp(W64, Eq), [HL.Var resultId; intLit -1L]),
-                            lowerValueOptionNone (),
-                            lowerValueOptionSome (HL.Var resultId)))
-                Shape = ValueOptionValue int32Shape
-            }
-        | _ ->
-            None
-    let tryLowerShaperScriptBody (binding: Binding) =
-        match binding.Params with
-        | [text] when binding.Name.EndsWith(".Shaper.Unicode.Scripts.detectScript", StringComparison.Ordinal)
-                      || binding.Name.EndsWith(".Unicode.Scripts.detectScript", StringComparison.Ordinal)
-                      || binding.Name = "Shaper.Unicode.Scripts.detectScript" ->
-            let textValue = HL.Var(sourceIdent text)
-            let countsId = freshIdent "script_counts"
-            let lenId = freshIdent "script_len"
-            let iId = freshIdent "script_i"
-            let scriptId = freshIdent "script_value"
-            let bestScriptId = freshIdent "script_best"
-            let bestCountId = freshIdent "script_best_count"
-            let currentCountId = freshIdent "script_count"
-            let counts = HL.Var countsId
-            let i = HL.Var iId
-            let script = HL.Var scriptId
-            let bestCount = HL.Var bestCountId
-            let currentCount = HL.Var currentCountId
-            let stringLength =
-                let builtin =
-                    if useFSharpUncheckedStringBuiltins() then
-                        "fsharp_string_length_unchecked_value"
-                    elif useFSharpFastStringBuiltins() then
-                        "fsharp_string_length_value"
-                    else
-                        "js_string_length_value"
-                call builtin [textValue]
-            let stringCharAt =
-                let builtin =
-                    if useFSharpUncheckedStringBuiltins() then
-                        "fsharp_string_char_code_at_unchecked"
-                    elif useFSharpFastStringBuiltins() then
-                        "fsharp_string_char_code_at"
-                    else
-                        "js_string_char_code_at"
-                call builtin [textValue; i]
-            let ignoredScript =
-                HL.Op(
-                    IOr W64,
-                    [
-                        HL.Op(IOr W64, [
-                            HL.Op(ICmp(W64, Eq), [script; intLit 0L])
-                            HL.Op(ICmp(W64, Eq), [script; intLit 1L])
-                        ])
-                        HL.Op(ICmp(W64, Eq), [script; intLit 2L])
-                    ])
-            let incrementScriptCount =
-                let current = fsharpArrayGetRaw int32Shape counts script
-                fsharpArraySetRaw counts script (HL.Op(IAdd W64, [current; intLit 1L]))
-            let countScript =
-                HL.Seq(
-                    HL.Set(scriptId, call "fcs_ucd_script" [stringCharAt]),
-                    HL.Seq(
-                        HL.IfRawBool(
-                            ignoredScript,
-                            intLit 0L,
-                            incrementScriptCount),
-                        HL.Set(iId, HL.Op(IAdd W64, [i; intLit 1L]))))
-            let chooseBest =
-                HL.Let(
-                    [currentCountId],
-                    fsharpArrayGetRaw int32Shape counts i,
-                    HL.Seq(
-                        HL.IfRawBool(
-                            HL.Op(ICmp(W64, Gt), [currentCount; bestCount]),
-                            HL.Seq(
-                                HL.Set(bestCountId, currentCount),
-                                HL.Set(bestScriptId, i)),
-                            intLit 0L),
-                        HL.Set(iId, HL.Op(IAdd W64, [i; intLit 1L]))))
-            let shape =
-                match bindingReturnShape typeShapes binding with
-                | UnknownValue -> int32Shape
-                | shape -> shape
-            Some {
-                Expr =
-                    HL.Let(
-                        [countsId],
-                        fsharpFixedArrayAlloc int32Shape (intLit 256L),
-                        HL.Let(
-                            [lenId],
-                            stringLength,
-                            HL.Let(
-                                [iId],
-                                intLit 0L,
-                                HL.Let(
-                                    [scriptId],
-                                    intLit 0L,
-                                    HL.Seq(
-                                        HL.whileLoop
-                                            (HL.Op(ICmp(W64, Lt), [i; HL.Var lenId]))
-                                            countScript,
-                                        HL.Let(
-                                            [bestScriptId],
-                                            intLit 3L,
-                                            HL.Let(
-                                                [bestCountId],
-                                                intLit 0L,
-                                                HL.Seq(
-                                                    HL.Set(iId, intLit 3L),
-                                                    HL.Seq(
-                                                        HL.whileLoop
-                                                            (HL.Op(ICmp(W64, Lt), [i; intLit 256L]))
-                                                            chooseBest,
-                                                        HL.Var bestScriptId)))))))))
-                Shape = shape
-            }
-        | _ ->
-            None
-
     timeFcsEntryPhase
         (sprintf "lower-bindings entry=%s bindings=%d" entryName rawBindings.Length)
         (fun () ->
@@ -15558,9 +14252,7 @@ let private buildHighLangEntry parseTree entryName args =
                 lowerExprWithShape env binding.Body
         let lowered, lowerMs =
             timed "lower" (fun () ->
-                tryLowerUnicodeTrieReaderBody binding
-                |> Option.orElseWith (fun () -> tryLowerShaperScriptBody binding)
-                |> Option.orElseWith (fun () -> tryLowerParserHelperBody env binding)
+                tryLowerParserHelperBody env binding
                 |> Option.defaultWith lowerBindingBody)
         let body, optimizeMs =
             timed "optimize" (fun () -> lowered.Expr |> optimizeFcsLoweredHighLang)
@@ -15628,13 +14320,26 @@ let private buildHighLangEntry parseTree entryName args =
                 closeEntryBindings (Set.singleton entryName) Set.empty)
     let preTopFunctions, postTopFunctions =
         splitFunctionsForTopValues reachableFunctions liveTopValues
+    let preTopFunctionNames =
+        preTopFunctions
+        |> List.map (fun (name, _, _, _) -> Js.IR.Ident.name name)
+        |> Set.ofList
+    let earlyTopValues, lateTopValues =
+        liveTopValues
+        |> List.partition (fun (_, value) ->
+            HL.freeVars value
+            |> Seq.map Js.IR.Ident.name
+            |> Set.ofSeq
+            |> Set.intersect preTopFunctionNames
+            |> Set.isEmpty)
     let mainBody =
         HL.Return [HL.Call(HL.Var(sourceIdent entryName), args)]
         |> wrapFunctionBindings postTopFunctions
     let main =
         mainBody
-        |> fun body -> List.foldBack (fun (name, value) acc -> HL.Let([name], value, acc)) liveTopValues body
+        |> fun body -> List.foldBack (fun (name, value) acc -> HL.Let([name], value, acc)) lateTopValues body
         |> wrapFunctionBindings preTopFunctions
+        |> fun body -> List.foldBack (fun (name, value) acc -> HL.Let([name], value, acc)) earlyTopValues body
     let module' : HL.Module = { Main = main }
     timeFcsEntryPhase
         (sprintf "optimize-module entry=%s reachableFunctions=%d liveTopValues=%d" entryName reachableFunctions.Length liveTopValues.Length)
@@ -16785,6 +15490,7 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "opentype-byte-array-index-sum" -> Text.FcsOpenTypeCoreBench.openTypeByteArrayIndexSumBench
         | "opentype-byte-array-u16" -> Text.FcsOpenTypeCoreBench.openTypeByteArrayU16Bench
         | "opentype-binary-reader-u16-only" -> Text.FcsOpenTypeCoreBench.openTypeBinaryReaderU16OnlyBench
+        | "opentype-binary-reader-dynamic-u16-only" -> Text.FcsOpenTypeCoreBench.openTypeBinaryReaderDynamicU16OnlyBench
         | "opentype-binary-reader-tag-only" -> Text.FcsOpenTypeCoreBench.openTypeBinaryReaderTagOnlyBench
         | "html-textlayout" -> Browser.FcsHtmlTextLayoutBench.htmlTextLayoutBench
         | "html-dom-shape" -> Browser.FcsHtmlTextLayoutBench.htmlDomShapeBench
