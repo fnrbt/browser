@@ -64,7 +64,49 @@ let private testNestedJoinWithEdgeArguments () =
     + expect "BlockCps counts the nested join" (B.countJoins k block = 1)
     + expect "BlockCps counts the argument-carrying jump" (B.countJumps k block = 1)
 
+let private testRawPredicateBranchPayload () =
+    let x = gen "x"
+    let cond = gen "cond"
+    let linear =
+        LLetPrim(
+            cond,
+            LOp(ICmp(W64, Lt)),
+            [LVar x; LConst 10L],
+            LIfRawBool(LVar cond, LHalt(LConst 1L), LHalt(LConst 0L)))
+
+    let block = B.ofLinearExpr linear
+    let uses = B.valueUseCounts block
+    expect
+        "BlockCps carries raw predicate branch payloads"
+        (match block with
+         | B.IfRawPrim(LOp(ICmp(W64, Lt)), [LVar arg; LConst 10L], B.Halt(LConst 1L), B.Halt(LConst 0L)) ->
+             arg = x
+         | _ -> false)
+    + expect
+        "BlockCps predicate payload use metadata counts predicate args"
+        (Map.tryFind x uses = Some 1 && not (Map.containsKey cond uses))
+
+let private testRawPredicateTempPreservedWhenReadByArm () =
+    let x = gen "x"
+    let cond = gen "cond"
+    let linear =
+        LLetPrim(
+            cond,
+            LOp(ICmp(W64, Lt)),
+            [LVar x; LConst 10L],
+            LIfRawBool(LVar cond, LHalt(LVar cond), LHalt(LConst 0L)))
+
+    let block = B.ofLinearExpr linear
+    expect
+        "BlockCps preserves materialized predicate temps when branch arms read them"
+        (match block with
+         | B.LetPrim(var, LOp(ICmp(W64, Lt)), [LVar arg; LConst 10L], B.IfRawBool(LVar condUse, B.Halt(LVar armUse), B.Halt(LConst 0L))) ->
+             var = cond && arg = x && condUse = cond && armUse = cond
+         | _ -> false)
+
 let runAll () =
     printfn "  BlockCps Tests"
     testDupDropBecomeRepeatedReads ()
     + testNestedJoinWithEdgeArguments ()
+    + testRawPredicateBranchPayload ()
+    + testRawPredicateTempPreservedWhenReadByArm ()
