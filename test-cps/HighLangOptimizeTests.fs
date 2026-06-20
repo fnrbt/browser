@@ -171,6 +171,12 @@ let private testSemanticDomainClassifierKeepsLanguageBoundariesVisible () =
          && Js.IR.BuiltinMetadata.semanticDomain "fsharp_array_new:gc=1" = Js.IR.BuiltinMetadata.FSharpBuiltinSemantics
          && Js.IR.BuiltinMetadata.isFSharpStaticStringLookupName "fsharp_static_string_string_map_tryfind:entities"
          && Js.IR.BuiltinMetadata.isFSharpCharPredicateName "fsharp_char_is_html_attr_name_ascii"
+         && Js.IR.BuiltinMetadata.resultRootKind "heap_ref_from_abs_ptr" = Js.IR.BuiltinMetadata.ResultIsRoot
+         && Js.IR.BuiltinMetadata.resultRootKind "arr_len_smi" = Js.IR.BuiltinMetadata.ResultIsNonRoot
+         && Js.IR.BuiltinMetadata.resultRootKind "dom_node_id" = Js.IR.BuiltinMetadata.ResultIsNonRoot
+         && Js.IR.BuiltinMetadata.resultRootKind "dom_weak_get" = Js.IR.BuiltinMetadata.ResultIsRoot
+         && Js.IR.BuiltinMetadata.resultRootKind "fsharp_static_string_rgba_map_tryfind:colors" = Js.IR.BuiltinMetadata.ResultIsNonRoot
+         && Js.IR.BuiltinMetadata.resultRootKind "fsharp_static_string_string_map_tryfind:entities" = Js.IR.BuiltinMetadata.ResultRootUnknown
          && HL.builtinSemanticDomain "method_str_slice" = HL.JavaScriptSemantics
          && HL.builtinSemanticDomain "fsharp_array_new:gc=1" = HL.FSharpSemantics
          && HL.builtinSemanticDomain "hidden_slot_get" = HL.SharedAbiSemantics
