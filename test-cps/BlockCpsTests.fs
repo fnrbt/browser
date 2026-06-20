@@ -5,6 +5,8 @@ open Js.IR.Linearity
 open Js.IR.Types
 
 module B = Js.IR.BlockCps
+module BL = Js.IR.BlockCpsToLowIR
+module L = Js.IR.LowIR
 
 let private expect label condition =
     if condition then
@@ -64,6 +66,29 @@ let private testNestedJoinWithEdgeArguments () =
     + expect "BlockCps counts the nested join" (B.countJoins k block = 1)
     + expect "BlockCps counts the argument-carrying jump" (B.countJumps k block = 1)
 
+let private testNestedJoinLowersToParameterizedLowIr () =
+    let k = gen "k_join"
+    let p = gen "p"
+    let r = gen "r"
+    let linear =
+        LLetCont(
+            k,
+            [p],
+            OneShot,
+            LLetPrim(r, LOp(IAdd W64), [LVar p; LConst 1L], LHalt(LVar r)),
+            LAppCont(k, [LConst 41L]))
+
+    let low = linear |> B.ofLinearExpr |> BL.toLowCoreExpr
+    expect
+        "BlockCps core lowering keeps joins as parameterized LowIR labels"
+        (match low with
+         | L.MultiLabel [
+             "__body_k_join$1", [], L.GotoArgs("join_k_join$1", [L.Lit 41L]);
+             "join_k_join$1", [paramReg], L.LetPrim(resultReg, L.LowOp(IAdd W64), [L.Vreg argReg; L.Lit 1L], L.Return(L.Vreg returnReg))
+           ] ->
+             paramReg = argReg && resultReg = returnReg
+         | _ -> false)
+
 let private testRawPredicateBranchPayload () =
     let x = gen "x"
     let cond = gen "cond"
@@ -85,6 +110,29 @@ let private testRawPredicateBranchPayload () =
     + expect
         "BlockCps predicate payload use metadata counts predicate args"
         (Map.tryFind x uses = Some 1 && not (Map.containsKey cond uses))
+
+let private testRawPredicateBranchLowersToLowIrBranch () =
+    let x = gen "x"
+    let cond = gen "cond"
+    let linear =
+        LLetVal(
+            x,
+            LConst 5L,
+            LLetPrim(
+                cond,
+                LOp(ICmp(W64, Lt)),
+                [LVar x; LConst 10L],
+                LIfRawBool(LVar cond, LHalt(LConst 1L), LHalt(LConst 0L))))
+
+    let low = linear |> B.ofLinearExpr |> BL.toLowCoreExpr
+    expect
+        "BlockCps raw predicate payload lowers through one LowIR branch temp"
+        (match low with
+         | L.LetAtom(xReg, L.Lit 5L,
+             L.LetPrim(condReg, L.LowOp(ICmp(W64, Lt)), [L.Vreg argReg; L.Lit 10L],
+                 L.CaseRawBool(L.Vreg branchReg, L.Return(L.Lit 1L), L.Return(L.Lit 0L)))) ->
+             xReg = argReg && condReg = branchReg
+         | _ -> false)
 
 let private testRawPredicateTempPreservedWhenReadByArm () =
     let x = gen "x"
@@ -108,5 +156,7 @@ let runAll () =
     printfn "  BlockCps Tests"
     testDupDropBecomeRepeatedReads ()
     + testNestedJoinWithEdgeArguments ()
+    + testNestedJoinLowersToParameterizedLowIr ()
     + testRawPredicateBranchPayload ()
+    + testRawPredicateBranchLowersToLowIrBranch ()
     + testRawPredicateTempPreservedWhenReadByArm ()
