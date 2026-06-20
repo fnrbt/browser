@@ -133,3 +133,97 @@ let optionIsNoneQualifiedTupleBench (iterations: int) =
             checksum <- checksum + int64 (i % 13) + widthScore + int64 (seed % 5)
         i <- i + 1
     checksum
+
+let charUpperLowerBench (iterations: int) =
+    let sample = "aB-cZ9_yQ"
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let c = sample.[i % sample.Length]
+        if Char.IsUpper c then
+            checksum <- checksum + int64 (int c) * 3L + 11L
+        elif Char.IsLower c then
+            checksum <- checksum + int64 (int c) * 5L + 17L
+        else
+            checksum <- checksum + int64 (int c) * 7L + 23L
+        i <- i + 1
+    checksum
+
+let stringJoinBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let text =
+            if i % 3 = 0 then "alpha  beta\tgamma"
+            elif i % 3 = 1 then " one\n two \r three "
+            else "solo"
+        let words = text.Split([|' '; '\t'; '\n'; '\r'|], StringSplitOptions.RemoveEmptyEntries)
+        let joined = String.Join(" ", words)
+        checksum <- checksum + int64 joined.Length * 17L
+        if joined.Length > 0 then
+            checksum <- checksum + int64 (int joined.[0]) * 3L
+            checksum <- checksum + int64 (int joined.[joined.Length - 1]) * 5L
+        i <- i + 1
+    checksum
+
+let optionValueLengthBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let values =
+            if i % 4 = 0 then Some [i; i + 1; i + 2]
+            elif i % 4 = 1 then Some []
+            elif i % 4 = 2 then Some [i]
+            else None
+        if values.IsSome then
+            checksum <- checksum + int64 values.Value.Length * 29L + int64 (i % 17)
+        else
+            checksum <- checksum + 7L
+        i <- i + 1
+    checksum
+
+let mutable private floatArrayOptionState: float[] option = None
+
+let floatArrayOptionSliceBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let values =
+            if i % 2 = 0 then
+                [| float i; float (i + 1); float (i + 2); float (i + 3) |]
+            else
+                [| float (i + 5); float (i + 6); float (i + 7) |]
+        let startIndex = i % 2
+        let endIndex = min (startIndex + 2) values.Length
+        let sliced = values.[startIndex .. endIndex - 1]
+        floatArrayOptionState <- Some sliced
+        if floatArrayOptionState.IsSome then
+            checksum <- checksum + int64 floatArrayOptionState.Value.Length * 31L
+            checksum <- checksum + int64 (int (floatArrayOptionState.Value |> Array.sum)) * 7L
+            let stored = floatArrayOptionState.Value
+            if stored.Length > 0 then
+                checksum <- checksum + int64 (int stored.[0]) * 3L
+        else
+            checksum <- checksum + 11L
+        i <- i + 1
+    checksum
+
+let regexReplaceBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let text =
+            if i % 3 = 0 then "500 px and 1.5 em"
+            elif i % 3 = 1 then "no change"
+            else "16 rem 20 vw 33%"
+        let normalized =
+            System.Text.RegularExpressions.Regex.Replace(
+                text,
+                @"(\d+\.?\d*)\s+(px|em|rem|%|vw|vh)",
+                "$1$2")
+        checksum <- checksum + int64 normalized.Length * 37L
+        if normalized.Length > 0 then
+            checksum <- checksum + int64 (int normalized.[0]) * 3L
+            checksum <- checksum + int64 (int normalized.[normalized.Length - 1]) * 5L
+        i <- i + 1
+    checksum
