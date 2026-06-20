@@ -85,6 +85,72 @@ and targeted `Option`/`Array`/`List`/`ResizeArray`/ordinal `IndexOf` coverage.
 That is correctness/coverage for F# source semantics, not permission to treat
 arbitrary ints or JS values as chars, booleans, arrays, or strings.
 
+### Typed Raw Float Checkpoint
+
+The current FCS float experiment adds an explicit `RawFloat64Value` shape for
+typed F# float64 bits while keeping `FloatValue` as the tagged JS/F# number
+value. Raw float lowering is default-on and can be disabled with
+`JS_FCS_RAW_FLOAT_INTRINSICS=0`. The important invariant is that raw floats are
+local typed F# values: they must be boxed when stored in F# aggregate slots or
+JS arrays, unboxed on shaped reads, and adapted at direct F# call boundaries
+when the caller and callee disagree on `RawFloat64Value` versus `FloatValue`.
+
+The bug found during the experiment was exactly a boundary bug, not a source
+benchmark shortcut: `scaledGuarded` inferred a raw parameter but called `scaled`
+with a tagged value, and `float[]` assignment stored raw bits directly into a
+root F# array slot. The fix carries inferred top-level function parameter
+shapes in `LowerEnv`, adapts known direct-call arguments, and makes F# array
+stores value-shape-aware.
+
+Focused checks now pass:
+`--check-fcs-float-ops`, `--check-fcs-equality`, `--check-fcs-signedness`, and
+`--check-fcs-lanes`. Text-stack float microprobes have stable checksums with
+raw floats and with `JS_FCS_RAW_FLOAT_INTRINSICS=0`; examples from 100,000-run
+microprobe commands:
+
+| Probe | Raw elapsed | Tagged opt-out elapsed | checksum |
+|---|---:|---:|---:|
+| `textEngineFloatArrayMaxProbeBench` | 0.421ms | 0.436-0.791ms | 56,056,056 |
+| `textEngineFloatRecordProbeBench` | 0.417-0.460ms | 0.355ms | 56,000,000,000 |
+| `textEnginePositionedGlyphFloatProbeBench` | 0.363ms | 0.256ms | 22,000,056,000 |
+| `textEngineFloatAccumLoopProbeBench` | 0.591ms | 0.365ms | 233 |
+
+These are tiny code-shape probes, not representative text-layout throughput.
+Use them to guard representation boundaries while moving larger text/layout
+components into FCS-CPS.
+
+### Immutable Field/Length Value Numbering Checkpoint
+
+Status: covered by the existing default-on LowIR pure primitive CSE; no new
+source-shaped rewrite was added.
+
+LowIR value-numbering already canonicalizes atom aliases before building pure
+primitive keys, so repeated private immutable F# field reads and repeated
+F#/JS string length reads in the same effect segment reuse the earlier result.
+It clears that table across calls, stores, allocation pointer changes, JS
+property/array effects, and control joins unless a separate pass carries an
+explicit fact. That is the intended contract: immutable/private reads can be
+shared locally, but broad cross-effect CSE still needs ownership/effect proof.
+
+`test-cps/LowIROptimizeTests.fs` now has focused coverage for both sides of the
+contract: repeated `fsharp_private_immutable_field_get_unchecked` and
+`fsharp_string_length_unchecked_value` are value-numbered through aliases
+inside one effect segment, and they are not value-numbered across an effectful
+private field store.
+
+Small FCS text-stack measurements with the explicit source list from the text
+matrix:
+
+| Probe | Default CSE | `JS_LOWIR_OPT_CSE=0` | checksum |
+|---|---:|---:|---:|
+| `textEngineFSharpConstructsProbeBench`, 100k | 0.520ms / 192.20M/s | 0.647ms / 154.51M/s | 101,304,331 |
+| `textEngineListLengthProbeBench`, 100k | 0.322ms / 310.56M/s | 0.331ms / 301.84M/s | 3 |
+
+The larger project-expanded `textEngineShapeAsciiBench` path is currently
+blocked by an unrelated lowering bug where `GetExecutingAssembly` is captured
+into `<main>` without a binding. Do not read the microprobe wins as whole-stack
+throughput until that path is fixed and remeasured.
+
 The `Cascade.valueToStyle` slice now compiles and executes through FCS/CPS with
 managed checksum parity for the 10-iteration benchmark. The parity work found
 two concrete F#/JS semantic-shape bugs: `string.TrimStart('#')` was previously
@@ -251,6 +317,32 @@ row drops to `287.97M/s`; with `JS_LOWIR_OPT_BYTE_ARRAY_LANES=0`, the `u16` row
 drops to `263.57M/s`. These are focused `byte[]` microbenches, so the
 above-.NET rows are useful code-shape signals, not evidence that the full text
 or layout stack is already above .NET.
+
+Current byte-lane broadening checkpoint: LowIR now folds adjacent unchecked
+F# `byte[]` reads into generic big-endian `u16` and `u32` lane reads when the
+array is the same, the indices are consecutive, and the byte/shift/or/index
+temporaries are dead. This is a typed lane rule over unchecked byte reads, not
+an OpenType source-name shortcut. The `u32` recognizer also accepts the
+typed-FCS `uint32 data.[i]` clean mask shape (`&&& 0xffffffff`) that appears
+between byte widening and the shifts.
+
+Focused FCS A/B, 20,000,000 iterations, explicit sources
+`../text/opentype/Binary.fs` and
+`experiments/fcs-renderer/src/FcsOpenTypeCoreBench.fs`:
+
+| Probe | Default | `JS_LOWIR_OPT_BYTE_ARRAY_LANES=0` | checksum |
+|---|---:|---:|---:|
+| `openTypeByteArrayU16Bench` | 47.995 ms / 416.71M/s | 67.558 ms / 296.04M/s | 1,000,630,780,000,000 |
+| `openTypeByteArrayU32Bench` | 84.178 ms / 237.59M/s | 191.034 ms / 104.69M/s | 4,296,336,960,000,000 |
+
+`--dump-low-layout-entry-many openTypeByteArrayU32Bench ...` confirms the real
+FCS-lowered source now contains one `fsharp_byte_array_get_u32_be_unchecked`
+instead of four `u8_unchecked` reads and three shifts/ors. Focused LowIR tests
+cover `u16`, `u32`, the FCS full uint32 clean-mask shape, live-intermediate
+rejection, and opt-out behavior. `--check-fcs-lanes` passes. The higher-level
+`OpenType.Binary.R` class reader entry is not a valid current measurement path
+because both project-reference and explicit-source runs fail during lowering
+with `Variable 'R' used but not defined in func '<main>'`.
 
 ### F# Array Facts and W32 Branches
 
@@ -1252,6 +1344,46 @@ Interpretation: keep the tests and the pass as a scaffold for future block-form
 code motion, but keep it off by default. The right next version should run over
 an explicit block/join graph and be able to share one hoisted binding across
 all loop entries without creating extra movement or register pressure.
+
+Current recheck while working through the optimization batch: the focused
+`test-cps` loop-hoist tests still pass. On `parseHtmlShapeBench html 500`,
+`JS_LINEAR_LOOP_INVARIANT_HOIST=1` hoisted two string lengths and produced the
+same checksum (`5,209,500`), with one sample improving `457.49/s -> 505.13/s`
+while growing code `55,087 -> 55,127` bytes. Shorter 200-iteration repeats were
+noisy in both directions. `parseCssShapeBench css 100` is not currently a valid
+A/B because both default and hoist-on compiled and then exited `139`; code
+still grew `464,223 -> 464,249` bytes before the crash. Keep the pass gated.
+
+### Block/Join Normalization Checkpoint
+
+Status: one scoped LowIR cleanup landed; full block/join normalization remains
+the next representation project.
+
+LowIR already had late `MultiLabel` shape cleanup: jump-only block removal,
+constant label-param specialization, boolean label-param splitting, and compare
+branch exposure. The current batch adds a narrow normalization inside the
+jump-label cleanup: when the first `MultiLabel` block is an unprotected
+zero-param jump to another unprotected zero-param block, the target block is
+promoted to entry and the wrapper jump block is removed. Catch handler labels
+remain protected, so the pass does not turn a handler into normal entry code.
+
+Focused coverage now checks that jump-only entries are promoted, catch handler
+labels are preserved, and boolean label-param splitting still routes tagged JS
+false to the false arm after entry promotion. The full `test-cps` suite passes.
+
+HTML parser A/B with `JS_COMPILE_IR_TIMING=1`, 500 iterations:
+
+| Variant | code | labels | speed | checksum |
+|---|---:|---:|---:|---:|
+| default jump cleanup | 55,087 | 281 | 443.54/s | 5,209,500 |
+| `JS_LOWIR_OPT_JUMP_LABELS=0` | 55,087 | 281 | 497.70/s | 5,209,500 |
+
+Interpretation: this cleanup is correct and useful for focused `MultiLabel`
+artifacts, but it is not a parser throughput claim. The HTML parser shape did
+not hit a code-size/label-count delta in this sample, and speed moved in the
+wrong direction from noise. The broader win still requires an explicit
+argument-carrying block/join graph before LowIR; continuing to recover join
+arguments from `LetAtom ... Goto` chains is already at diminishing returns.
 
 ### Linear Field Forwarding Across Unchecked String Reads
 

@@ -95,6 +95,19 @@ CPS/LowIR path; they do not change the recommendation to keep serious local
 optimization in linear CPS/LowIR/codegen until private data and pinned
 boundaries are explicit.
 
+The typed raw-float experiment reinforces that recommendation. FCS now has a
+separate `RawFloat64Value` for local typed F# float bits, while `FloatValue`
+continues to mean a tagged JS/F# number value. The optimizer win is not from
+special-casing text-stack helpers; it is from carrying representation evidence
+far enough to lower `+`, `*`, `/`, comparisons, `sqrt`, and unary negation to
+raw float intrinsics, then converting at explicit boundaries. The concrete bugs
+found were boundary bugs: direct F# helper calls needed argument adaptation when
+callee parameter inference chose raw float but the caller held a tagged value,
+and F# array stores needed to box raw float values before writing root aggregate
+slots. Keep this as evidence for richer typed/source metadata before whole
+program rewrites; do not let one HighLang node mean different things depending
+on whether it came from JS or F#.
+
 A follow-up semantics cleanup split condition forms explicitly: JS-bool
 branches, raw F#/helper scalar-bool branches, and JS truthiness branches now
 have separate HighLang forms, with the split preserved through Core, CFG, CPS,
@@ -184,10 +197,21 @@ float/raw-int representation cleanup and repeated field/string-length CSE or
 hoisting across branchy helpers, not another functional-CPS eta or source-name
 rewrite.
 
+The repeated field/string-length CSE part now has explicit LowIR coverage:
+within one effect segment, pure private immutable field reads and F#/JS string
+length reads are value-numbered after alias canonicalization; across calls,
+stores, allocation-pointer changes, JS effects, and unproven joins the facts are
+cleared. The focused text-stack probes show this is a useful local cleanup
+(`textEngineFSharpConstructsProbeBench` 0.520ms default versus 0.647ms with
+`JS_LOWIR_OPT_CSE=0`; `textEngineListLengthProbeBench` 0.322ms versus 0.331ms),
+but the larger shape entry needs the unrelated `GetExecutingAssembly` lowering
+blocker fixed before claiming whole-stack impact. Loop-invariant hoisting and
+cross-branch sharing remain a separate block-form/code-motion question.
+
 | Finding | Evidence | Direction |
 |---|---|---|
 | Branch predicates are materialized as boolean values too often. | Opt-in linear sinking found 830 CSS and 122 HTML compare predicates. Raw-bool branch forms are now explicit, but compare results still often flow through `cmp; setcc; movzb; store; reload; cmp; je` when a compare result is separated from the branch. | Add an explicit predicate-branch CPS/linear/LowIR form for compare/test expressions, or improve block lowering, instead of relying on expression-shape sinking alone. |
-| Text-stack hot paths expose scalar representation crossings. | `Text.Engine.lineHeight` still turns SMI fields into raw ints, retags an intermediate, calls `fsharp_float_arith` for `*` and `/`, then callers often use `number_to_int_raw` for checksum scaling. Direct byte-index optimized code now uses unchecked byte reads, `u16` lane reads, and range-proven non-negative W32 sign-clean removal. | Add typed F# raw-float/raw-int lowering contracts and field/string-length CSE. Keep this separate from source project names; the same rules must apply to any F# source with the same typed shapes. |
+| Text-stack hot paths expose scalar representation crossings. | `Text.Engine.lineHeight` still turns SMI fields into raw ints, retags an intermediate, calls `fsharp_float_arith` for `*` and `/`, then callers often use `number_to_int_raw` for checksum scaling. Direct byte-index optimized code now uses unchecked byte reads, generic `u16`/`u32` byte-lane reads, and range-proven non-negative W32 sign-clean removal. | Add typed F# raw-float/raw-int lowering contracts and field/string-length CSE. Keep this separate from source project names; the same rules must apply to any F# source with the same typed shapes. |
 | Linear CPS encodes `dup/drop` as syntax. | The linearizer inserts administrative nodes purely for value-use accounting; lowering mostly aliases variable-source `dup`, and RA/codegen should own copy pressure. | Treat linear use/liveness as analysis metadata where possible. Keep explicit duplication only when a real value split must be staged; do this as a representation project, not as part of the condition-semantics split. |
 | One-shot continuations lower through nested expression shape, not a block graph. | `LLetCont` can become `MultiLabel [__body; join]`, then later LowIR/codegen tries to recover jump shape. | Normalize one-shot continuations to a join-point/block graph with block parameters before LowIR. |
 | Exception handlers are named through string builtins. | `push_catch:K` must be scanned to preserve handler continuations. | Represent catch edges with continuation identifiers directly; avoid string label coupling in functional IR. |
@@ -562,6 +586,21 @@ Result: keep the implementation and focused tests, but keep it opt-in. The
 current expression-shaped transform is too narrow to be a default keeper. Revisit
 on an explicit block/join graph where loop headers, entries, and live ranges are
 visible before lowering.
+
+Current recheck: the focused tests still cover hoisting and loop-variant
+rejection. `parseHtmlShapeBench html 500` can show a checksum-stable win in one
+sample (`457.49/s -> 505.13/s`) while growing code `55,087 -> 55,127` bytes,
+but shorter repeats were noisy and CSS `parseCssShapeBench css 100` currently
+exits `139` for both default and hoist-on after codegen. Keep the pass gated and
+defer a broader LICM attempt until block/join normalization gives the hoist one
+shared preheader and clearer register-pressure behavior.
+
+LowIR jump-label cleanup now also promotes unprotected jump-only `MultiLabel`
+entry blocks to their target block. This removes a concrete late artifact and
+has focused coverage, including interaction with boolean label-param splitting
+and tagged JS false. It did not move `parseHtmlShapeBench` code size or labels
+in a 500-iteration A/B (`55,087` bytes / `281` labels either way), so treat it
+as cleanup, not proof that block/join normalization is solved.
 
 Hot parser dumps still show administrative `LLetDup` chains, repeated F#
 aggregate field reads, and string length/char builtins in loops.

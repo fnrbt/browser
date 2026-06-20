@@ -32,7 +32,9 @@ module Specificity =
     let inline_ = (1, 0, 0, 0)
     let zero = (0, 0, 0, 0)
 
-    let add (a1, b1, c1, d1) (a2, b2, c2, d2) =
+    let add left right =
+        let (a1, b1, c1, d1) = left
+        let (a2, b2, c2, d2) = right
         (a1 + a2, b1 + b2, c1 + c2, d1 + d2)
 
     /// Compare two specificities, returning the higher one
@@ -142,8 +144,12 @@ let indexStylesheet (stylesheet: StyleSheet) : IndexedStylesheet =
         | CssParser.ContainerRule _ as cr ->
             containerRules <- { Item = cr; ItemIndex = ruleIndex } :: containerRules
             ruleIndex <- ruleIndex + 1
-        | (CssParser.SupportsRule _ as item)
-        | (CssParser.LayerRule _ as item) ->
+        | CssParser.SupportsRule _ as item ->
+            // These can expand to normal rules, but may require runtime feature/query
+            // evaluation. Keep them as a source-ordered fallback bucket.
+            otherRules <- { Item = item; ItemIndex = ruleIndex } :: otherRules
+            ruleIndex <- ruleIndex + 1
+        | CssParser.LayerRule _ as item ->
             // These can expand to normal rules, but may require runtime feature/query
             // evaluation. Keep them as a source-ordered fallback bucket.
             otherRules <- { Item = item; ItemIndex = ruleIndex } :: otherRules
@@ -1339,7 +1345,7 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
                     match System.Int32.TryParse(part) with
                     | true, _ -> countDecl <- Some { decl with Property = "column-count"; Value = Keyword part }
                     | _ -> widthDecl <- Some { decl with Property = "column-width"; Value = CssParser.parseValue part }
-            [ yield! countDecl |> Option.toList; yield! widthDecl |> Option.toList ]
+            List.append (countDecl |> Option.toList) (widthDecl |> Option.toList)
         | _ -> [decl]
     | "column-rule" ->
         // column-rule: <width> <style> <color>
@@ -2397,7 +2403,7 @@ let private parseAnimationRange (raw: string) : Style.RangeBound * Style.RangeBo
 
 /// Convert CSS Value to Style properties with unit resolution
 let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Style =
-    let get key =
+    let get (key: string) : Value option =
         match Map.tryFind key computed with
         | Some v -> Some (resolveVar computed v)
         | None -> None
@@ -2505,7 +2511,8 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         | _ -> None
 
     // Parse color with currentColor support (resolves to the text color)
-    let parseColorWithCurrent (textColor: DrawOp.Color) = function
+    let parseColorWithCurrent (textColor: DrawOp.Color) (value: Value) =
+        match value with
         | CurrentColor -> Some textColor
         | other -> parseColor other
 
@@ -2661,9 +2668,13 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                     Style.RadialGradient (shape, sizeOfKeyword sizeKw, Some (atX, atY), radiusPx, stops |> List.map convertStop, repeating)
                 | ConicGradientValue (fromAngle, atX, atY, stops, repeating) ->
                     Style.ConicGradient (fromAngle, atX, atY, stops |> List.map convertStop, repeating)
-            match get "background-image", get "background" with
-            | Some (Gradients gs), _ | _, Some (Gradients gs) -> gs |> List.map convertLayer
-            | Some (Gradient g), _ | _, Some (Gradient g) -> [convertLayer g]
+            let backgroundValue =
+                match get "background-image" with
+                | Some value -> Some value
+                | None -> get "background"
+            match backgroundValue with
+            | Some (Gradients gs) -> gs |> List.map convertLayer
+            | Some (Gradient g) -> [convertLayer g]
             | _ -> []
         BackgroundSize =
             match get "background-size" with
@@ -3058,19 +3069,18 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                            |> Seq.toList
                 if rows.IsEmpty then None
                 else
-                    let areas = System.Collections.Generic.Dictionary<string, int * int * int * int>()
+                    let mutable areas : Map<string, int * int * int * int> = Map.empty
                     for rowIdx in 0 .. rows.Length - 1 do
                         let cells = rows.[rowIdx].Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
                         for colIdx in 0 .. cells.Length - 1 do
                             let name = cells.[colIdx]
                             if name <> "." then
-                                match areas.TryGetValue(name) with
-                                | true, (rs, cs, _, _) ->
-                                    areas.[name] <- (rs, cs, rowIdx + 2, colIdx + 2)
-                                | false, _ ->
-                                    areas.[name] <- (rowIdx + 1, colIdx + 1, rowIdx + 2, colIdx + 2)
-                    if areas.Count = 0 then None
-                    else Some (areas |> Seq.map (fun kv -> kv.Key, kv.Value) |> Map.ofSeq)
+                                match Map.tryFind name areas with
+                                | Some (rs, cs, _, _) ->
+                                    areas <- Map.add name (rs, cs, rowIdx + 2, colIdx + 2) areas
+                                | None ->
+                                    areas <- Map.add name (rowIdx + 1, colIdx + 1, rowIdx + 2, colIdx + 2) areas
+                    if Map.isEmpty areas then None else Some areas
             | _ -> None
         GridArea =
             match get "grid-area" with

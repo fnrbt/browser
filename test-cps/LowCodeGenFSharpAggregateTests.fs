@@ -314,6 +314,67 @@ let private testFSharpArrayKnownLengthRawGet () =
     requireEq name (22L + 3L + 3L) run.Result
     printOk name run
 
+let private testFSharpByteArrayLengthAndGetAfterGc () =
+    let name = "byte-array-length-get-gc"
+    let main =
+        fsharpAggWithCtor(0, "fsharp_byte_array_new", [Lit 18L; Lit 300L; Lit -1L],
+            setAllocEndToCurrent
+                (fsharpAgg(1, [Lit (smi 7L)],
+                    LetPrim(2, LowBuiltin "fsharp_byte_array_len_smi", [Vreg 0],
+                        LetPrim(3, LowBuiltin "fsharp_byte_array_get_u8_raw", [Vreg 0; Lit 1L],
+                            LetPrim(4, LowBuiltin "fsharp_byte_array_get_u8_raw", [Vreg 0; Lit 2L],
+                                LetPrim(5, LowOp (ICmp(W64, Eq)), [Vreg 2; Lit (smi 3L)],
+                                    LetPrim(6, LowOp (ICmp(W64, Eq)), [Vreg 3; Lit 44L],
+                                        LetPrim(7, LowOp (ICmp(W64, Eq)), [Vreg 4; Lit 255L],
+                                            LetPrim(8, LowOp (IAnd W64), [Vreg 5; Vreg 6],
+                                                LetPrim(9, LowOp (IAnd W64), [Vreg 8; Vreg 7],
+                                                    Return(Vreg 9))))))))))))
+    let run = runLow name main
+    requireEq name 1L run.Result
+    requireGc name run
+    printOk name run
+
+let private testFSharpByteArrayKnownLengthAndUncheckedGet () =
+    let name = "byte-array-known-unchecked-get"
+    let main =
+        fsharpAggWithCtor(0, "fsharp_byte_array_new", [Lit 18L; Lit 52L],
+            LetPrim(1, LowBuiltin "fsharp_byte_array_get_u8_unchecked", [Vreg 0; Lit 1L],
+                LetPrim(2, LowBuiltin "fsharp_byte_array_get_u8_known_length", [Vreg 0; Lit 1L; Lit 2L],
+                    LetPrim(3, LowBuiltin "fsharp_byte_array_get_u8_known_length", [Vreg 0; Lit -1L; Lit 2L],
+                        LetPrim(4, LowBuiltin "fsharp_byte_array_get_u8_known_length", [Vreg 0; Lit 2L; Lit 2L],
+                            LetPrim(5, LowOp(IAdd W64), [Vreg 1; Vreg 2],
+                                LetPrim(6, LowOp(IAdd W64), [Vreg 5; Vreg 3],
+                                    LetPrim(7, LowOp(IAdd W64), [Vreg 6; Vreg 4],
+                                        Return(Vreg 7)))))))))
+    let run = runLow name main
+    requireEq name (52L + 52L + 3L + 3L) run.Result
+    printOk name run
+
+let private testFSharpByteArrayAllocAndSet () =
+    let name = "byte-array-alloc-set"
+    let main =
+        LetPrim(0, LowBuiltin "fsharp_byte_array_alloc", [Lit (smi 2L)],
+            LetPrim(1, LowBuiltin "fsharp_byte_array_set_u8", [Vreg 0; Lit 1L; Lit 300L],
+                LetPrim(2, LowBuiltin "fsharp_byte_array_get_u8_raw", [Vreg 0; Lit 1L],
+                    Return(Vreg 2))))
+    let run = runLow name main
+    requireEq name 44L run.Result
+    printOk name run
+
+let private testFSharpByteArrayBigEndianUncheckedGets () =
+    let name = "byte-array-be-unchecked-get"
+    let main =
+        fsharpAggWithCtor(0, "fsharp_byte_array_new", [Lit 0x12L; Lit 0x34L; Lit 0xFEL; Lit 0xDCL; Lit 0x6EL; Lit 0x61L; Lit 0x6DL; Lit 0x65L],
+            LetPrim(1, LowBuiltin "fsharp_byte_array_get_u16_be_unchecked", [Vreg 0; Lit 0L],
+                LetPrim(2, LowBuiltin "fsharp_byte_array_get_u16_be_unchecked", [Vreg 0; Lit 2L],
+                    LetPrim(3, LowBuiltin "fsharp_byte_array_get_u32_be_unchecked", [Vreg 0; Lit 4L],
+                        LetPrim(4, LowOp(IAdd W64), [Vreg 1; Vreg 2],
+                            LetPrim(5, LowOp(IAdd W64), [Vreg 4; Vreg 3],
+                                Return(Vreg 5)))))))
+    let run = runLow name main
+    requireEq name (0x1234L + 0xFEDCL + 0x6E616D65L) run.Result
+    printOk name run
+
 let private testFSharpArraySetOldToYoungAfterGc () =
     let name = "array-set-old-young-gc"
     Js.Program.ensureJitInitialized() |> ignore
@@ -498,6 +559,10 @@ let runAll () =
         testPrivateUncheckedFieldAfterGc ()
         testFSharpArrayLengthAndGetAfterGc ()
         testFSharpArrayKnownLengthRawGet ()
+        testFSharpByteArrayLengthAndGetAfterGc ()
+        testFSharpByteArrayKnownLengthAndUncheckedGet ()
+        testFSharpByteArrayAllocAndSet ()
+        testFSharpByteArrayBigEndianUncheckedGets ()
         testFSharpArraySetOldToYoungAfterGc ()
         testPrivateMutableSmiSetAfterGc ()
         testPrivateMutableRefSetAfterGc ()

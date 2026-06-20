@@ -25,6 +25,84 @@ let private traceDirtySource (message: string) =
         dirtySourceTraceCount <- dirtySourceTraceCount + 1
         eprintfn "[dirty-source] %s" message
 
+let private traceCmdStats (label: string) (cmds: Cmd list) =
+    if Environment.GetEnvironmentVariable("BROWSER_TRACE_CMD_STATS") = "1" then
+        let mutable total = 0
+        let mutable groups = 0
+        let mutable clips = 0
+        let mutable filtered = 0
+        let mutable masks = 0
+        let mutable saveRestores = 0
+        let mutable blends = 0
+        let mutable antiAliases = 0
+        let mutable backdropFilters = 0
+        let mutable images = 0
+        let mutable imageDstArea = 0.0
+        let mutable imageSrcArea = 0.0
+        let mutable glyphRuns = 0
+        let mutable glyphs = 0
+        let mutable fills = 0
+        let mutable paths = 0
+        let mutable shadows = 0
+        let rec walk (items: Cmd list) =
+            for cmd in items do
+                total <- total + 1
+                match cmd with
+                | Cmd.Group(_, _, children) ->
+                    groups <- groups + 1
+                    walk children
+                | Cmd.Clip(_, _, children) ->
+                    clips <- clips + 1
+                    walk children
+                | Cmd.Filtered(_, children) ->
+                    filtered <- filtered + 1
+                    walk children
+                | Cmd.Mask(maskCmds, children) ->
+                    masks <- masks + 1
+                    walk maskCmds
+                    walk children
+                | Cmd.SaveRestore children ->
+                    saveRestores <- saveRestores + 1
+                    walk children
+                | Cmd.Blend(_, children) ->
+                    blends <- blends + 1
+                    walk children
+                | Cmd.AntiAlias(_, children) ->
+                    antiAliases <- antiAliases + 1
+                    walk children
+                | Cmd.BackdropFilter(_, _, _, children) ->
+                    backdropFilters <- backdropFilters + 1
+                    walk children
+                | Cmd.Group3D(_, _, children) ->
+                    groups <- groups + 1
+                    walk children
+                | Cmd.DrawImage(src, srcRect, dstRect, _) ->
+                    images <- images + 1
+                    imageSrcArea <- imageSrcArea + abs (float srcRect.Size.X * float srcRect.Size.Y)
+                    imageDstArea <- imageDstArea + abs (float dstRect.Size.X * float dstRect.Size.Y)
+                | Cmd.Blit(src, _, _) ->
+                    images <- images + 1
+                    imageSrcArea <- imageSrcArea + float (src.W * src.H)
+                    imageDstArea <- imageDstArea + float (src.W * src.H)
+                | Cmd.DrawGlyphs(_, runs, _) ->
+                    glyphRuns <- glyphRuns + runs.Length
+                    glyphs <- glyphs + (runs |> List.sumBy (fun r -> r.Glyphs.Length))
+                | Cmd.FillRect _
+                | Cmd.FillRoundedRect _
+                | Cmd.FillRoundedRect4 _
+                | Cmd.DrawBorder _ -> fills <- fills + 1
+                | Cmd.FillPath _
+                | Cmd.StrokePath _
+                | Cmd.StrokeToFill _
+                | Cmd.PathBool _ -> paths <- paths + 1
+                | Cmd.BoxShadow _ -> shadows <- shadows + 1
+                | _ -> ()
+        walk cmds
+        eprintfn
+            "[cmd-stats] %s total=%d top=%d groups=%d clips=%d filtered=%d masks=%d saveRestore=%d blend=%d aa=%d backdrop=%d images=%d imageDstMP=%.2f imageSrcMP=%.2f glyphRuns=%d glyphs=%d fills=%d paths=%d shadows=%d"
+            label total cmds.Length groups clips filtered masks saveRestores blends antiAliases backdropFilters
+            images (imageDstArea / 1000000.0) (imageSrcArea / 1000000.0) glyphRuns glyphs fills paths shadows
+
 // =============================================================================
 // Display server detection
 // =============================================================================
@@ -2485,6 +2563,7 @@ let private render (state: BrowserState) (width: int) (height: int) : Cmd list =
     let uiLayout = layout ui bounds
     state.UILayout <- Some uiLayout
     let result = [ Clear Color.white ] @ paint uiLayout @ (getOverlays() |> List.collect paint)
+    traceCmdStats "browser-frame" result
     let totalMs = sw.Elapsed.TotalMilliseconds
 
     // Log timing every ~1 second
@@ -3127,7 +3206,9 @@ let run (argv: string array) =
             let canvasBgImg = canvasBackgroundImageOps tab.LayoutRoot (float width) (float height)
             let fb = window.RenderSingle(fun w h ->
                 let m = Matrix3x2.multiply (Matrix3x2.scale zoom zoom) (Matrix3x2.translate 0.0 (-scrollY))
-                [ Clear canvasBg ] @ canvasBgImg @ [ Group(m, 1.0, tab.ContentCmds) ])
+                let cmds = [ Clear canvasBg ] @ canvasBgImg @ [ Group(m, 1.0, tab.ContentCmds) ]
+                traceCmdStats (sprintf "headless-%s" label) cmds
+                cmds)
             match renderSw with
             | Some sw -> eprintfn "[browse-timing] renderFrame.renderSingleOnly=%dms" sw.ElapsedMilliseconds
             | None -> ()

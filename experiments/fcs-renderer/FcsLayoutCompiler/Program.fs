@@ -64,7 +64,9 @@ type ValueShape =
     | EnumValue of string
     | IntValue of Width * IntSign
     | CharValue
+    // Tagged JS/F# number value. Raw F# float64 bits use RawFloat64Value.
     | FloatValue
+    | RawFloat64Value
     | StringValue
     | OptionValue of ValueShape
     | ValueOptionValue of ValueShape
@@ -89,6 +91,7 @@ type LowerEnv = {
     TopValues: Map<string, HL.Expr * ValueShape>
     Locals: Set<string>
     Values: Map<string, ValueShape>
+    FunctionParamShapes: Map<string * int, ValueShape list>
     NameAliases: Map<string, string>
     Types: TypeShapes
 }
@@ -737,6 +740,12 @@ let private stringLit value =
 let private call name args =
     HL.Builtin(name, args)
 
+let private rawFloat64BitsLit value =
+    intLit (BitConverter.DoubleToInt64Bits value)
+
+let private boxRawFloat64Bits expr =
+    call "num_from_f64_bits" [expr]
+
 let private tryStringLiteral (expr: HL.Expr) =
     match expr with
     | HL.Lit(HL.LString text) -> Some text
@@ -944,6 +953,11 @@ let private useFcsLocalFunctionReturnShapeInference () =
 
 let private useFcsLocalNumericParamShapes () =
     match Environment.GetEnvironmentVariable("JS_FCS_LOCAL_NUMERIC_PARAM_SHAPES") with
+    | "0" | "false" | "FALSE" -> false
+    | _ -> true
+
+let private useFcsRawFloatIntrinsics () =
+    match Environment.GetEnvironmentVariable("JS_FCS_RAW_FLOAT_INTRINSICS") with
     | "0" | "false" | "FALSE" -> false
     | _ -> true
 
@@ -1702,7 +1716,6 @@ let private isUnitType typeName =
 
 let private isNonRootScalarType typeName =
     isIntType typeName
-    || isFloatType typeName
     || isBoolType typeName
     || isCharType typeName
     || isUnitType typeName
@@ -1809,8 +1822,9 @@ let private shapeIsGcRoot =
     | IntValue _
     | EnumValue _
     | CharValue
-    | FloatValue -> false
+    | RawFloat64Value -> false
     | UnknownValue
+    | FloatValue
     | StringValue
     | RecordValue _
     | AnonRecordValue _
@@ -1880,7 +1894,7 @@ let private typeNameIsGcRoot (types: TypeShapes) typeName =
         | IntValue _
         | EnumValue _
         | CharValue
-        | FloatValue -> false
+        | RawFloat64Value -> false
         | _ ->
             if isNonRootScalarType (simpleTypeName typeName) then false
             elif depth < 8 then
@@ -1956,15 +1970,70 @@ let private freshIdent prefix =
     freshCounter <- freshCounter + 1
     sourceIdent (sprintf "__fcs_%s_%d" prefix freshCounter)
 
+let private taggedNumberToRawFloat64BitsExpr value =
+    let numberId = freshIdent "raw_float_value"
+    let absId = freshIdent "raw_float_abs"
+    let numberRef = HL.Var numberId
+    let absRef = HL.Var absId
+    let tagExpr = HL.Op(IAnd W64, [numberRef; intLit Js.IR.Types.Tag.Mask])
+    let isSmi = HL.Op(ICmp(W64, Eq), [tagExpr; intLit Js.IR.Types.Tag.Smi])
+    let isHeapTag = HL.Op(ICmp(W64, Eq), [tagExpr; intLit Js.IR.Types.Tag.Heap])
+    let isNonZero = HL.Op(ICmp(W64, Ne), [numberRef; intLit 0L])
+    let isHeap = HL.IfRawBool(isHeapTag, isNonZero, intLit 0L)
+    let nanBits = intLit 0x7FF8000000000000L
+    let heapBits =
+        HL.Let(
+            [absId],
+            call "heap_abs_from_ref" [numberRef],
+            HL.IfRawBool(
+                HL.Op(ICmp(W64, Eq), [HL.Load(W8, absRef); intLit Js.IR.Types.HeapTag.Number]),
+                HL.Load(W64, HL.Op(IAdd W64, [absRef; intLit 4L])),
+                nanBits))
+    HL.Let(
+        [numberId],
+        call "to_number" [value],
+        HL.IfRawBool(
+            isSmi,
+            HL.Intrinsic(FloatFromInt, [HL.Op(IShr W64, [numberRef; intLit 3L])]),
+            HL.IfRawBool(isHeap, heapBits, nanBits)))
+
 let private unitConst expr =
     caseName expr = "Const"
     && (unionCaseAndFields expr |> snd |> List.head |> snd |> caseName) = "Unit"
+
+let private rawFloat64BitsExprForShape shape expr =
+    match shape with
+    | RawFloat64Value -> expr
+    | FloatValue -> taggedNumberToRawFloat64BitsExpr expr
+    | IntValue _ -> HL.Intrinsic(FloatFromInt, [coerceIntExpr W64 expr shape])
+    | CharValue
+    | EnumValue _ -> HL.Intrinsic(FloatFromInt, [expr])
+    | _ -> taggedNumberToRawFloat64BitsExpr expr
+
+let private aggregateSlotIsGcRoot shape =
+    match shape with
+    | RawFloat64Value -> true
+    | _ -> shapeIsGcRoot shape
+
+let private aggregateSlotExprForShape shape expr =
+    match shape with
+    | RawFloat64Value -> boxRawFloat64Bits expr
+    | _ -> expr
+
+let private aggregateSlotExpr (value: LoweredExpr) =
+    aggregateSlotExprForShape value.Shape value.Expr
+
+let private aggregateSlotLoadExprForShape shape expr =
+    match shape with
+    | RawFloat64Value -> taggedNumberToRawFloat64BitsExpr expr
+    | _ -> expr
 
 let private lowerTopValueReference name expr shape =
     match shape with
     | IntValue _
     | CharValue
     | FloatValue
+    | RawFloat64Value
     | StringValue ->
         { Expr = expr; Shape = shape }
     | _ ->
@@ -2034,6 +2103,9 @@ let private shapeOfLiteralExpr expr =
     | HL.Lit(HL.LString _) -> StringValue
     | _ -> UnknownValue
 
+let private fsharpFloatConstShape () =
+    if useFcsRawFloatIntrinsics() then RawFloat64Value else FloatValue
+
 let private shapeOfConstValue value =
     match caseName value with
     | "Int64" -> int64Shape
@@ -2050,9 +2122,14 @@ let private shapeOfConstValue value =
     | "Char" -> CharValue
     | "Double"
     | "Single"
-    | "Decimal" -> FloatValue
+    | "Decimal" -> fsharpFloatConstShape()
     | "String" -> StringValue
     | _ -> UnknownValue
+
+let private literalForShape shape lit =
+    match shape, lit with
+    | RawFloat64Value, HL.Lit(HL.LFloat value) -> rawFloat64BitsLit value
+    | _ -> lit
 
 let rec private mergeValueShape left right =
     match left, right with
@@ -2127,7 +2204,9 @@ let private bindingReturnShape types (binding: Binding) =
     |> Option.defaultValue UnknownValue
 
 let private mergeBindingReturnShape types binding bodyShape =
-    mergeValueShape (bindingReturnShape types binding) bodyShape
+    match bindingReturnShape types binding, bodyShape with
+    | FloatValue, RawFloat64Value when useFcsRawFloatIntrinsics() -> RawFloat64Value
+    | declaredShape, _ -> mergeValueShape declaredShape bodyShape
 
 let rec private mergeBranchValueShape left right =
     match left, right with
@@ -2231,13 +2310,17 @@ let rec private parsePattern pat =
             |> Option.defaultValue "_"
         PatNamed name
     | "Const" ->
-        let lit =
+        let constValue =
             fields
             |> List.tryHead
             |> Option.map snd
-            |> Option.map literalOfConst
             |> Option.defaultWith (fun () -> failwith "Const pattern had no literal")
-        PatConst(lit, shapeOfLiteralExpr lit)
+        let lit = literalOfConst constValue
+        let shape =
+            match shapeOfConstValue constValue, lit with
+            | UnknownValue, _ -> shapeOfLiteralExpr lit
+            | known, _ -> known
+        PatConst(literalForShape shape lit, shape)
     | "LongIdent" ->
         let caseText =
             longIdentPathFromFields fields
@@ -2408,11 +2491,23 @@ let private compactRecordFieldIndex (record: RecordShape) (field: FieldShape) =
 let private compactRecordFieldStoresRaw (record: RecordShape) (field: FieldShape) =
     isCompactPrivateRecord record.Name && isUnsignedIntType field.TypeName
 
-let private recordFieldStoredValue (record: RecordShape) (field: FieldShape) value =
-    if compactRecordFieldStoresRaw record field then
-        coerceIntExpr W64 value (IntValue(sourceIntWidth field.TypeName, sourceIntSign field.TypeName))
+let private recordFieldStoredValue (record: RecordShape) (field: FieldShape) (value: LoweredExpr) =
+    if isFloatType field.TypeName then
+        match value.Shape with
+        | FloatValue -> value.Expr
+        | _ -> boxRawFloat64Bits (rawFloat64BitsExprForShape value.Shape value.Expr)
+    elif compactRecordFieldStoresRaw record field then
+        coerceIntExpr W64 value.Expr (IntValue(sourceIntWidth field.TypeName, sourceIntSign field.TypeName))
     else
-        tagForHiddenSlot field.TypeName value
+        tagForHiddenSlot field.TypeName value.Expr
+
+let private fieldSlotStoredValue typeName (value: LoweredExpr) =
+    if isFloatType typeName then
+        match value.Shape with
+        | FloatValue -> value.Expr
+        | _ -> boxRawFloat64Bits (rawFloat64BitsExprForShape value.Shape value.Expr)
+    else
+        tagForHiddenSlot typeName value.Expr
 
 let private recordFieldRawGet (record: RecordShape) (field: FieldShape) value =
     if isCompactPrivateRecord record.Name then
@@ -2547,10 +2642,16 @@ let private tryLowerPathValue (env: LowerEnv) names : LoweredExpr option =
     match names with
     | [ "Double"; "MaxValue" ]
     | [ "System"; "Double"; "MaxValue" ] ->
-        Some { Expr = HL.Lit(HL.LFloat Double.MaxValue); Shape = FloatValue }
+        if useFcsRawFloatIntrinsics() then
+            Some { Expr = rawFloat64BitsLit Double.MaxValue; Shape = RawFloat64Value }
+        else
+            Some { Expr = HL.Lit(HL.LFloat Double.MaxValue); Shape = FloatValue }
     | [ "Double"; "MinValue" ]
     | [ "System"; "Double"; "MinValue" ] ->
-        Some { Expr = HL.Lit(HL.LFloat Double.MinValue); Shape = FloatValue }
+        if useFcsRawFloatIntrinsics() then
+            Some { Expr = rawFloat64BitsLit Double.MinValue; Shape = RawFloat64Value }
+        else
+            Some { Expr = HL.Lit(HL.LFloat Double.MinValue); Shape = FloatValue }
     | [ "Seq"; "empty" ]
     | [ "Microsoft"; "FSharp"; "Collections"; "Seq"; "empty" ] ->
         Some { Expr = HL.Builtin("fsharp_resize_array_new", []); Shape = ResizeArrayValue UnknownValue }
@@ -2856,6 +2957,7 @@ let private fsharpStringOfValue (value: LoweredExpr) =
     | StringValue -> value.Expr
     | CharValue -> call "fsharp_char_to_string" [value.Expr]
     | IntValue(width, sign) -> call "fsharp_int64_to_string" [coerceIntExpr W64 value.Expr (IntValue(width, sign))]
+    | RawFloat64Value -> call "to_string" [boxRawFloat64Bits value.Expr]
     | _ -> call "to_string" [value.Expr]
 
 let private dwHiddenSet obj slot value =
@@ -2887,8 +2989,8 @@ let private fsharpFixedArrayNewForShape elemShape (elems: LoweredExpr list) =
     if isFSharpByteArrayElementShape elemShape then
         fsharpByteArrayNew elems
     else
-        let fieldIsRoot = elems |> List.map (_.Shape >> shapeIsGcRoot)
-        HL.Builtin(fsharpAggregateCtorWithMask "fsharp_array_new" fieldIsRoot, elems |> List.map _.Expr)
+        let fieldIsRoot = elems |> List.map (_.Shape >> aggregateSlotIsGcRoot)
+        HL.Builtin(fsharpAggregateCtorWithMask "fsharp_array_new" fieldIsRoot, elems |> List.map aggregateSlotExpr)
 
 let private fsharpFixedArrayNew (elems: LoweredExpr list) =
     let elemShape =
@@ -2902,7 +3004,7 @@ let private fsharpFixedArrayAlloc elemShape lengthExpr =
         call "fsharp_byte_array_alloc" [tagForHiddenSlot "int64" lengthExpr]
     else
         let builtin =
-            if shapeIsGcRoot elemShape then
+            if aggregateSlotIsGcRoot elemShape then
                 "fsharp_array_alloc_root"
             else
                 "fsharp_array_alloc_raw"
@@ -2960,6 +3062,13 @@ let private lowerOptionNone () =
 
 let private lowerOptionSome value =
     HL.Builtin(fsharpAggregateCtorWithMask (sprintf "fsharp_union_new:%s:Some" fsharpOptionUnionName) [false; true], [intLit (smi 1L); value])
+
+let private lowerOptionSomeValue (value: LoweredExpr) =
+    HL.Builtin(
+        fsharpAggregateCtorWithMask
+            (sprintf "fsharp_union_new:%s:Some" fsharpOptionUnionName)
+            [false; aggregateSlotIsGcRoot value.Shape],
+        [intLit (smi 1L); aggregateSlotExpr value])
 
 let private lowerValueOptionNone () =
     lowerOptionNone ()
@@ -3179,7 +3288,7 @@ and private lowerExprWithShape (env: LowerEnv) (expr: obj) : LoweredExpr =
             | UnknownValue, HL.Lit(HL.LFloat _) -> FloatValue
             | UnknownValue, HL.Lit(HL.LString _) -> StringValue
             | known, _ -> known
-        { Expr = lit; Shape = shape }
+        { Expr = literalForShape shape lit; Shape = shape }
     | "Null" ->
         { Expr = intLit (int64 Js.Value.Tagged.jsNull); Shape = UnknownValue }
     | "Ident" ->
@@ -3339,7 +3448,10 @@ and private lowerExprWithShape (env: LowerEnv) (expr: obj) : LoweredExpr =
                         dwUntagInt lowered.Expr
                 { Expr = raw; Shape = annotated }
             | FloatValue ->
-                { Expr = toFloatValue lowered; Shape = FloatValue }
+                if useFcsRawFloatIntrinsics() then
+                    { Expr = toRawFloat64Value lowered; Shape = RawFloat64Value }
+                else
+                    { Expr = toFloatValue lowered; Shape = FloatValue }
             | _ ->
                 { lowered with Shape = mergeValueShape annotated lowered.Shape }
         else
@@ -3550,8 +3662,8 @@ and private lowerTuple env expr =
     {
         Expr =
             fsharpTupleNewWithMask
-                (loweredElems |> List.map _.Expr)
-                (loweredElems |> List.map (_.Shape >> shapeIsGcRoot))
+                (loweredElems |> List.map aggregateSlotExpr)
+                (loweredElems |> List.map (_.Shape >> aggregateSlotIsGcRoot))
         Shape = TupleValue (loweredElems |> List.map _.Shape)
     }
 
@@ -4183,11 +4295,8 @@ and private lowerDotIndexedGet env expr =
 and private arraySetForShape shape arrayExpr indexExpr (value: LoweredExpr) =
     match shape with
     | ArrayValue elemShape
-    | ArrayBackedListValue elemShape when isFSharpByteArrayElementShape elemShape ->
-        call "fsharp_byte_array_set_u8" [arrayExpr; indexExpr; byteArrayElementExpr value]
-    | ArrayValue _
-    | ArrayBackedListValue _ ->
-        fsharpArraySetRaw arrayExpr indexExpr value.Expr
+    | ArrayBackedListValue elemShape ->
+        fsharpArraySetValueForShape elemShape arrayExpr indexExpr value
     | _ ->
         arraySetRaw arrayExpr indexExpr value.Expr
 
@@ -4320,7 +4429,7 @@ and private lowerDotGet env expr =
             |> List.mapi (fun index (fieldName, fieldShape) -> index, fieldName, fieldShape)
             |> List.tryFind (fun (_, fieldName, _) -> fieldName = prop)
             |> Option.map (fun (index, _, fieldShape) ->
-                { Expr = fsharpPackedFieldGet targetLowered.Expr (int64 index); Shape = fieldShape })
+                { Expr = aggregateSlotLoadExprForShape fieldShape (fsharpPackedFieldGet targetLowered.Expr (int64 index)); Shape = fieldShape })
             |> Option.defaultValue { Expr = HL.JsPropGet(targetLowered.Expr, prop); Shape = UnknownValue }
         | _ ->
             let inferredField =
@@ -4348,7 +4457,7 @@ and private lowerRecordFieldSetValue env targetExpr (record: RecordShape) (field
                   yield (call "hidden_slot_set" [
                       targetExpr
                       intLit (DomSchema.unionProjectionFieldSlot record.Name field.Name caseShape.Name i)
-                      tagForHiddenSlot caseField.TypeName value.Expr
+                      fieldSlotStoredValue caseField.TypeName value
                   ]) ]
         List.foldBack emitIgnored sets (intLit 0L)
     | Some unionShape, _ when not (isCompactPrivateRecord record.Name) ->
@@ -4359,7 +4468,7 @@ and private lowerRecordFieldSetValue env targetExpr (record: RecordShape) (field
         let taggedId = freshIdent "field_value"
         HL.Let(
             [taggedId],
-            recordFieldStoredValue record field value.Expr,
+            recordFieldStoredValue record field value,
             emitIgnored
                 (recordFieldSet record field targetExpr (HL.Var taggedId))
                 (intLit 0L))
@@ -5032,7 +5141,8 @@ and private inferBindingEnv env (binding: Binding) shape =
 
 and private inferExprShape env functionReturnShapes expr =
     let numericResult shapes =
-        if shapes |> List.exists ((=) FloatValue) then FloatValue
+        if shapes |> List.exists (fun shape -> shape = RawFloat64Value || shape = FloatValue) then
+            if useFcsRawFloatIntrinsics() then RawFloat64Value else FloatValue
         elif shapes |> List.exists ((=) UnknownValue) then UnknownValue
         else
             let intShapes =
@@ -5434,12 +5544,12 @@ and private inferExprShape env functionReturnShapes expr =
             | "min", shapes
             | "max", shapes -> numericResult shapes
             | "abs", shapes -> numericResult shapes
-            | "sqrt", _ -> FloatValue
+            | "sqrt", _ -> if useFcsRawFloatIntrinsics() then RawFloat64Value else FloatValue
             | "float", _
             | "double", _
             | "single", _
             | "ToDouble", _
-            | "ToSingle", _ -> FloatValue
+            | "ToSingle", _ -> if useFcsRawFloatIntrinsics() then RawFloat64Value else FloatValue
             | "byte", _
             | "uint8", _
             | "ToByte", _ -> IntValue(W8, Unsigned)
@@ -5465,7 +5575,7 @@ and private inferExprShape env functionReturnShapes expr =
                 if funcName.Contains("Double", StringComparison.Ordinal)
                    || funcName.Contains("Single", StringComparison.Ordinal)
                    || funcName.Contains("float", StringComparison.OrdinalIgnoreCase) then
-                    FloatValue
+                    if useFcsRawFloatIntrinsics() then RawFloat64Value else FloatValue
                 else
                     int32Shape
             | "string", _
@@ -5484,7 +5594,7 @@ and private inferExprShape env functionReturnShapes expr =
                     funcName.Contains("Double", StringComparison.Ordinal)
                     || funcName.Contains("Single", StringComparison.Ordinal)
                     || funcName.Contains("float", StringComparison.OrdinalIgnoreCase)
-                TupleValue [int32Shape; if isFloatTryParse then FloatValue else int32Shape]
+                TupleValue [int32Shape; if isFloatTryParse then (if useFcsRawFloatIntrinsics() then RawFloat64Value else FloatValue) else int32Shape]
             | "fst", [TupleValue(first :: _)] -> first
             | "snd", [TupleValue(_ :: second :: _)] -> second
             | _ ->
@@ -5843,6 +5953,7 @@ and private inferTopLevelFunctionParamShapes (types: TypeShapes) (bindings: Bind
         TopValues = Map.empty
         Locals = functionNames
         Values = declaredReturnShapes
+        FunctionParamShapes = Map.empty
         NameAliases = Map.empty
         Types = types
     }
@@ -5972,25 +6083,48 @@ and private inferTopLevelFunctionParamShapes (types: TypeShapes) (bindings: Bind
             match mergeValueShape existing inferred with
             | UnknownValue -> acc
             | merged -> Map.add fn.Name merged acc)
+    let inferNumericParamShapes returnShapes paramShapes =
+        (paramShapes, functions)
+        ||> List.fold (fun acc fn ->
+            let key = functionKey fn
+            let seed =
+                Map.tryFind key acc
+                |> Option.defaultValue
+                    (fn.ParamTypeNames
+                     |> List.map (fun typeName -> shapeOfParam types typeName)
+                     |> normalizeShapes fn)
+            let envWithReturns = {
+                baseEnv with
+                    Locals = functionNames
+                    Values = overlayValueShapes baseEnv.Values returnShapes
+                    NameAliases = topLevelAliasesForBinding functions fn
+            }
+            let numericShapes = inferLocalNumericParamShapes envWithReturns fn seed
+            if numericShapes = seed then
+                acc
+            else
+                Map.add key numericShapes acc)
     let rec iterate count paramShapes returnShapes =
         if count = 0 then
             paramShapes, returnShapes
         else
-            let returnShapes' = inferReturns paramShapes returnShapes
+            let paramShapesWithNumeric = inferNumericParamShapes returnShapes paramShapes
+            let returnShapes' = inferReturns paramShapesWithNumeric returnShapes
             let observations =
                 functions
                 |> List.collect (fun fn ->
-                    let fnEnv = bindFunctionParams returnShapes' paramShapes fn
+                    let fnEnv = bindFunctionParams returnShapes' paramShapesWithNumeric fn
                     collectCallObservations fnEnv returnShapes' fn.Body)
                 |> List.fold (fun acc (key, shapes) -> mergeParamShape key shapes acc) Map.empty
-            let paramShapes' =
-                (paramShapes, observations)
+            let observedParamShapes =
+                (paramShapesWithNumeric, observations)
                 ||> Map.fold (fun acc key observed ->
                     match Map.tryFind key acc with
                     | Some existing when existing.Length = observed.Length ->
                         Map.add key (mergeShapeLists existing observed) acc
                     | _ ->
                         acc)
+            let paramShapes' = inferNumericParamShapes returnShapes' observedParamShapes
             if paramShapes' = paramShapes && returnShapes' = returnShapes then
                 paramShapes', returnShapes'
             else
@@ -6035,8 +6169,9 @@ and private inferLocalNumericParamShapes (env: LowerEnv) (fn: Binding) (seedShap
             match fn.Params |> List.tryFindIndex ((=) name) with
             | Some index ->
                 match shapes |> List.tryItem index |> Option.defaultValue UnknownValue with
-                | UnknownValue -> mergeAt index FloatValue shapes
-                | FloatValue -> shapes
+                | UnknownValue -> mergeAt index (if useFcsRawFloatIntrinsics() then RawFloat64Value else FloatValue) shapes
+                | FloatValue
+                | RawFloat64Value -> shapes
                 | _ -> shapes
             | None -> shapes
         let lastName funcExpr =
@@ -6088,7 +6223,7 @@ and private inferLocalNumericParamShapes (env: LowerEnv) (fn: Binding) (seedShap
                 let argShapes = args |> List.map (inferExprShape env Map.empty)
                 let shapes' =
                     if isNumericFloatConstrainedCall (lastName funcExpr)
-                       && (argShapes |> List.exists ((=) FloatValue)) then
+                       && (argShapes |> List.exists isFloatShape) then
                         (shapes, List.zip args argShapes)
                         ||> List.fold (fun acc (arg, shape) ->
                             match shape with
@@ -6221,7 +6356,7 @@ and private fsharpArrayGetRaw elemShape arrayExpr indexExpr =
     let builtin =
         if isFSharpByteArrayElementShape elemShape then
             "fsharp_byte_array_get_u8_raw"
-        elif shapeIsGcRoot elemShape then
+        elif aggregateSlotIsGcRoot elemShape then
             "fsharp_array_get_index"
         else
             "fsharp_array_get_index_raw"
@@ -6243,6 +6378,7 @@ and private arrayGetForShape shape arrayExpr indexExpr =
     | ArrayValue elemShape
     | ArrayBackedListValue elemShape ->
         fsharpArrayGetRaw elemShape arrayExpr indexExpr
+        |> aggregateSlotLoadExprForShape elemShape
     | ResizeArrayValue elemShape
     | StackValue elemShape ->
         jsArrayLoadValue elemShape (arrayGetRaw arrayExpr indexExpr)
@@ -6260,7 +6396,7 @@ and private lowerArrayTryHeadValue (source: LoweredExpr) =
                 source.Expr,
                 HL.IfRawBool(
                     HL.Op(ICmp(W64, Gt), [arrayLengthForShape source.Shape sourceValue; intLit 0L]),
-                    lowerOptionSome (arrayGetForShape source.Shape sourceValue (intLit 0L)),
+                    lowerOptionSomeValue { Expr = arrayGetForShape source.Shape sourceValue (intLit 0L); Shape = elemShape },
                     lowerOptionNone ()))
         Shape = OptionValue elemShape
     }
@@ -6276,7 +6412,10 @@ and private lowerListTryHeadValue (source: LoweredExpr) =
                 source.Expr,
                 HL.IfRawBool(
                     listIsConsRaw sourceValue,
-                    lowerOptionSome (listHeadUnchecked sourceValue),
+                    lowerOptionSomeValue {
+                        Expr = aggregateSlotLoadExprForShape elemShape (listHeadUnchecked sourceValue)
+                        Shape = elemShape
+                    },
                     lowerOptionNone ()))
         Shape = OptionValue elemShape
     }
@@ -6299,9 +6438,23 @@ and private arraySetRaw arrayExpr indexExpr valueExpr =
 and private fsharpArraySetRaw arrayExpr indexExpr valueExpr =
     call "fsharp_array_set" [arrayExpr; tagForHiddenSlot "int64" indexExpr; valueExpr]
 
+and private fsharpArraySetValueForShape elemShape arrayExpr indexExpr (value: LoweredExpr) =
+    if isFSharpByteArrayElementShape elemShape then
+        call "fsharp_byte_array_set_u8" [arrayExpr; indexExpr; byteArrayElementExpr value]
+    else
+        let stored =
+            match elemShape, value.Shape with
+            | _, RawFloat64Value -> boxRawFloat64Bits value.Expr
+            | RawFloat64Value, FloatValue -> value.Expr
+            | RawFloat64Value, _ -> boxRawFloat64Bits (rawFloat64BitsExprForShape value.Shape value.Expr)
+            | _ -> value.Expr
+        fsharpArraySetRaw arrayExpr indexExpr stored
+
 and private fsharpArraySetRawForShape elemShape arrayExpr indexExpr valueExpr =
     if isFSharpByteArrayElementShape elemShape then
         call "fsharp_byte_array_set_u8" [arrayExpr; indexExpr; byteArrayValueExpr valueExpr]
+    elif elemShape = RawFloat64Value then
+        fsharpArraySetRaw arrayExpr indexExpr (boxRawFloat64Bits valueExpr)
     else
         fsharpArraySetRaw arrayExpr indexExpr valueExpr
 
@@ -6310,6 +6463,8 @@ and private arrayPush (arrayExpr: HL.Expr) (valueExpr: HL.Expr) =
 
 and private jsArrayStoreValue elemShape valueExpr =
     match elemShape with
+    | RawFloat64Value ->
+        boxRawFloat64Bits valueExpr
     | IntValue(width, sign) ->
         let raw = coerceIntExpr W64 valueExpr (IntValue(width, sign))
         HL.Op(IOr W64, [HL.Op(IShl W64, [raw; intLit 3L]); intLit Js.IR.Types.Tag.Smi])
@@ -6320,6 +6475,8 @@ and private jsArrayStoreValue elemShape valueExpr =
 
 and private jsArrayLoadValue elemShape valueExpr =
     match elemShape with
+    | RawFloat64Value ->
+        taggedNumberToRawFloat64BitsExpr valueExpr
     | IntValue(width, sign) ->
         let shifted =
             match sign with
@@ -6380,8 +6537,8 @@ and private privateOptionNoneTest value =
 and private eqExpr (left: LoweredExpr) (right: LoweredExpr) =
     match left.Shape, right.Shape with
     | OptionValue leftElem, OptionValue rightElem ->
-        let leftValue = { Expr = lowerOptionGetValue left.Expr; Shape = leftElem }
-        let rightValue = { Expr = lowerOptionGetValue right.Expr; Shape = rightElem }
+        let leftValue = { Expr = aggregateSlotLoadExprForShape leftElem (lowerOptionGetValue left.Expr); Shape = leftElem }
+        let rightValue = { Expr = aggregateSlotLoadExprForShape rightElem (lowerOptionGetValue right.Expr); Shape = rightElem }
         HL.IfRawBool(
             privateOptionSomeTest left.Expr,
             HL.IfRawBool(privateOptionSomeTest right.Expr, eqExpr leftValue rightValue, intLit 0L),
@@ -6417,15 +6574,26 @@ and private eqExpr (left: LoweredExpr) (right: LoweredExpr) =
                 intLit 1L
             else
                 let leftField =
-                    { Expr = fsharpPackedFieldGet left.Expr (int64 index)
+                    { Expr = aggregateSlotLoadExprForShape leftElems.[index] (fsharpPackedFieldGet left.Expr (int64 index))
                       Shape = leftElems.[index] }
                 let rightField =
-                    { Expr = fsharpPackedFieldGet right.Expr (int64 index)
+                    { Expr = aggregateSlotLoadExprForShape rightElems.[index] (fsharpPackedFieldGet right.Expr (int64 index))
                       Shape = rightElems.[index] }
                 HL.IfRawBool(eqExpr leftField rightField, compareFields (index + 1), intLit 0L)
         compareFields 0
-    | _ when anyFloatShape [left; right] ->
-        call "fsharp_float_compare_raw" [intLit 4L; toFloatValue left; toFloatValue right]
+        | _ when anyFloatShape [left; right] ->
+            if useFcsRawFloatIntrinsics() then
+                let leftId = freshIdent "raw_float_eq_left"
+                let rightId = freshIdent "raw_float_eq_right"
+                HL.Let(
+                    [leftId],
+                    toRawFloat64Value left,
+                    HL.Let(
+                        [rightId],
+                        toRawFloat64Value right,
+                        rawFloatCompareBool 4L (HL.Var leftId) (HL.Var rightId)))
+            else
+                call "fsharp_float_compare_raw" [intLit 4L; toFloatValue left; toFloatValue right]
     | UnionValue unionName, _
     | _, UnionValue unionName ->
         if isCompactPrivateUnion unionName then
@@ -6481,7 +6649,10 @@ and private listConsRaw head tail =
     fsharpListCons head tail
 
 and private listConsWithHeadShape head tail headShape =
-    fsharpListConsWithMask head tail (shapeIsGcRoot headShape)
+    fsharpListConsWithMask
+        (aggregateSlotExprForShape headShape head)
+        tail
+        (aggregateSlotIsGcRoot headShape)
 
 and private listHeadRaw listValue =
     if useFSharpFastListFields() then
@@ -7708,7 +7879,10 @@ and private lowerOptionToListValue (source: LoweredExpr) =
                 source.Expr,
                 HL.IfRawBool(
                     privateOptionSomeTest (HL.Var sourceId),
-                    fsharpListConsWithMask (lowerOptionGetValue (HL.Var sourceId)) listNilValue (shapeIsGcRoot elemShape),
+                    listConsWithHeadShape
+                        (aggregateSlotLoadExprForShape elemShape (lowerOptionGetValue (HL.Var sourceId)))
+                        listNilValue
+                        elemShape,
                     listNilValue))
         Shape = ListValue elemShape
     }
@@ -7735,14 +7909,17 @@ and private lowerUnionConstructionValues env funcName caseName (argValues: Lower
                 if List.isEmpty caseShape.Fields && useFSharpImmediateNullaryUnions() then
                     intLit (smi caseShape.Tag)
                 else
-                    fsharpUnionNew env.Types unionName caseShape (intLit (smi caseShape.Tag) :: (argValues |> List.map _.Expr))
+                    let storedArgs =
+                        (caseShape.Fields, argValues)
+                        ||> List.map2 (fun field value -> fieldSlotStoredValue field.TypeName value)
+                    fsharpUnionNew env.Types unionName caseShape (intLit (smi caseShape.Tag) :: storedArgs)
             Shape = resultShape
         }
     else
         let sets =
             [ yield (call "hidden_slot_set" [HL.Var objId; intLit unionShape.TagSlot; intLit (smi caseShape.Tag)])
               for field, value in List.zip caseShape.Fields argValues do
-                  yield (call "hidden_slot_set" [HL.Var objId; intLit field.Slot; tagForHiddenSlot field.TypeName value.Expr]) ]
+                  yield (call "hidden_slot_set" [HL.Var objId; intLit field.Slot; fieldSlotStoredValue field.TypeName value]) ]
         let body =
             List.foldBack emitIgnored sets (HL.Var objId)
         {
@@ -8016,7 +8193,13 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
                 { Expr = taggedNumberToRawInt value; Shape = int32Shape }
             | "float", [value]
             | "double", [value]
-            | "single", [value] -> { Expr = toFloatValue value; Shape = FloatValue }
+            | "single", [value] ->
+                if useFcsRawFloatIntrinsics() then
+                    { Expr = toRawFloat64Value value; Shape = RawFloat64Value }
+                else
+                    { Expr = toFloatValue value; Shape = FloatValue }
+            | "abs", [value] when useFcsRawFloatIntrinsics() && isFloatShape value.Shape ->
+                { Expr = HL.Op(IAnd W64, [toRawFloat64Value value; intLit Int64.MaxValue]); Shape = RawFloat64Value }
             | "abs", [value] when value.Shape = FloatValue ->
                 { Expr = call "math_abs" [value.Expr]; Shape = FloatValue }
             | "abs", [value] ->
@@ -8027,6 +8210,8 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
                 let width = intShapeWidth shape |> Option.defaultValue W64
                 let coerced = coerceIntExpr width value.Expr value.Shape
                 { Expr = HL.IfRawBool(HL.Op(ICmp(width, Lt), [coerced; intLit 0L]), HL.Op(ISub width, [intLit 0L; coerced]), coerced); Shape = shape }
+            | "sqrt", [value] when useFcsRawFloatIntrinsics() ->
+                { Expr = HL.Intrinsic(FloatSqrt, [toRawFloat64Value value]); Shape = RawFloat64Value }
             | "sqrt", [value] ->
                 { Expr = call "math_sqrt" [toFloatValue value]; Shape = FloatValue }
             | "min", [source] when isFSharpArrayShape source.Shape -> lowerArrayMinMaxValue (ICmp(W64, Lt)) 0L source
@@ -8039,7 +8224,7 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
                 let func = (lowerExprWithShape env funcExpr).Expr
                 let callShape = fallbackCallShape ()
                 {
-                    Expr = HL.Call(func, allArgs |> List.map _.Expr)
+                    Expr = HL.Call(func, adaptCallArgumentsForCallee env funcExpr allArgs)
                     Shape = callShape
                 }
 
@@ -8870,7 +9055,7 @@ and private lowerMapTryFind env keyExpr mapExpr =
 and private lowerMapFindValue env (key: LoweredExpr) (source: LoweredExpr) : LoweredExpr =
     let found = lowerMapTryFindValue env key source
     let _, valueShape = mapKeyValueShapes source.Shape
-    { Expr = lowerOptionGetValue found.Expr; Shape = valueShape }
+    { Expr = aggregateSlotLoadExprForShape valueShape (lowerOptionGetValue found.Expr); Shape = valueShape }
 
 and private lowerMapFind env keyExpr mapExpr =
     lowerMapFindValue env (lowerExprWithShape env keyExpr) (lowerExprWithShape env mapExpr)
@@ -8879,8 +9064,8 @@ and private lowerMapAddValue (key: LoweredExpr) (value: LoweredExpr) (source: Lo
     let entryShape = TupleValue [key.Shape; value.Shape]
     let entry =
         fsharpTupleNewWithMask
-            [key.Expr; value.Expr]
-            [shapeIsGcRoot key.Shape; shapeIsGcRoot value.Shape]
+            [aggregateSlotExpr key; aggregateSlotExpr value]
+            [aggregateSlotIsGcRoot key.Shape; aggregateSlotIsGcRoot value.Shape]
     {
         Expr = fsharpListConsWithMask entry source.Expr true
         Shape = ListValue entryShape
@@ -9053,22 +9238,22 @@ and private lowerDictionaryTryGetValue keyShape valueShape dictExpr (key: Lowere
                                             arrayGetRaw (HL.Var dictId) i,
                                             HL.Seq(
                                                 HL.IfRawBool(
-                                                    eqExpr entryKey keyValue,
-                                                    HL.Seq(
-                                                        HL.Set(foundId, intLit 1L),
-                                                        HL.Set(resultId, fsharpPackedFieldGet entry 1L)),
-                                                    intLit 0L),
+                                                        eqExpr entryKey keyValue,
+                                                        HL.Seq(
+                                                            HL.Set(foundId, intLit 1L),
+                                                            HL.Set(resultId, aggregateSlotLoadExprForShape valueShape (fsharpPackedFieldGet entry 1L))),
+                                                        intLit 0L),
                                                 HL.Set(indexId, HL.Op(ISub W64, [i; intLit 1L]))))),
-                                    fsharpTupleNewWithMask
-                                        [HL.Var foundId; HL.Var resultId]
-                                        [false; shapeIsGcRoot valueShape]))))))
+                                        fsharpTupleNewWithMask
+                                            [HL.Var foundId; aggregateSlotExprForShape valueShape (HL.Var resultId)]
+                                            [false; aggregateSlotIsGcRoot valueShape]))))))
         Shape = TupleValue [int32Shape; valueShape]
     }
 
 and private lowerDictionaryGetValue keyShape valueShape dictExpr key =
     let found = lowerDictionaryTryGetValue keyShape valueShape dictExpr key
     {
-        Expr = fsharpPackedFieldGet found.Expr 1L
+        Expr = aggregateSlotLoadExprForShape valueShape (fsharpPackedFieldGet found.Expr 1L)
         Shape = valueShape
     }
 
@@ -9078,8 +9263,8 @@ and private lowerDictionarySetValue keyShape valueShape dictExpr (key: LoweredEx
     let valueId = freshIdent "dict_set_value"
     let entry =
         fsharpTupleNewWithMask
-            [HL.Var keyId; HL.Var valueId]
-            [shapeIsGcRoot keyShape; shapeIsGcRoot valueShape]
+            [aggregateSlotExprForShape keyShape (HL.Var keyId); aggregateSlotExprForShape valueShape (HL.Var valueId)]
+            [aggregateSlotIsGcRoot keyShape; aggregateSlotIsGcRoot valueShape]
     HL.Let(
         [dictId],
         dictExpr,
@@ -9746,33 +9931,104 @@ and private tryLowerTryParseParts (env: LowerEnv) (funcName: string) (argExprs: 
                     match radix with
                     | Some r -> call "parseInt_radix" [value.Expr; dwTaggedInt (intLit r)]
                     | None -> call "parseInt" [value.Expr]
-            let valueShape = if isFloatTryParse then FloatValue else int32Shape
+            let valueShape = if isFloatTryParse && useFcsRawFloatIntrinsics() then RawFloat64Value elif isFloatTryParse then FloatValue else int32Shape
             Some(parsedTagged, isFloatTryParse, valueShape)
         | [] ->
             None
 
 and private isFloatShape =
     function
-    | FloatValue -> true
+    | FloatValue
+    | RawFloat64Value -> true
     | _ -> false
 
 and private anyFloatShape (values: LoweredExpr list) =
     values |> List.exists (fun value -> isFloatShape value.Shape)
+
+and private anyRawFloatShape (values: LoweredExpr list) =
+    values |> List.exists (fun value -> value.Shape = RawFloat64Value)
 
 and private taggedNumberToRawInt (value: LoweredExpr) =
     match value.Shape with
     | IntValue _ -> coerceIntExpr W64 value.Expr value.Shape
     | CharValue
     | EnumValue _ -> value.Expr
+    | RawFloat64Value -> HL.Intrinsic(FloatToInt, [value.Expr])
     | FloatValue -> call "number_to_int_raw" [value.Expr]
     | _ -> dwUntagInt value.Expr
 
 and private toFloatValue (value: LoweredExpr) =
     match value.Shape with
+    | RawFloat64Value -> boxRawFloat64Bits value.Expr
     | FloatValue -> value.Expr
     | IntValue _ -> tagForHiddenSlot "int64" (coerceIntExpr W64 value.Expr value.Shape)
     | StringValue -> call "to_number" [value.Expr]
     | _ -> call "to_number" [value.Expr]
+
+and private toRawFloat64Value (value: LoweredExpr) =
+    rawFloat64BitsExprForShape value.Shape value.Expr
+
+and private adaptCallArgumentForParamShape expectedShape (value: LoweredExpr) =
+    match expectedShape with
+    | RawFloat64Value -> toRawFloat64Value value
+    | FloatValue when value.Shape = RawFloat64Value -> toFloatValue value
+    | FloatValue when isFloatShape value.Shape -> toFloatValue value
+    | _ -> value.Expr
+
+and private functionParamShapesForCall env funcExpr argCount =
+    let funcName = expressionName funcExpr |> Option.defaultValue ""
+    let lastName =
+        let pieces = funcName.Split('.', StringSplitOptions.RemoveEmptyEntries)
+        if pieces.Length = 0 then funcName else pieces.[pieces.Length - 1]
+    [funcName; lastName; resolveAlias env funcName; resolveAlias env lastName]
+    |> List.filter (String.IsNullOrWhiteSpace >> not)
+    |> List.distinct
+    |> List.tryPick (fun name -> Map.tryFind (name, argCount) env.FunctionParamShapes)
+
+and private adaptCallArgumentsForCallee env funcExpr (values: LoweredExpr list) =
+    match functionParamShapesForCall env funcExpr values.Length with
+    | Some expectedShapes when expectedShapes.Length = values.Length ->
+        (expectedShapes, values)
+        ||> List.map2 adaptCallArgumentForParamShape
+    | _ ->
+        values |> List.map _.Expr
+
+and private floatIntrinsicForOp floatOp =
+    match floatOp with
+    | 0L -> FloatAdd
+    | 1L -> FloatSub
+    | 2L -> FloatMul
+    | 3L -> FloatDiv
+    | _ -> FloatSub
+
+and private rawFloatIsNaN bits =
+    let exponent = HL.Op(IAnd W64, [HL.Op(IShrU W64, [bits; intLit 52L]); intLit 0x7FFL])
+    let mantissa = HL.Op(IAnd W64, [bits; intLit 0x000FFFFFFFFFFFFFL])
+    HL.Op(
+        IAnd W64,
+        [
+            HL.Op(ICmp(W64, Eq), [exponent; intLit 0x7FFL])
+            HL.Op(ICmp(W64, Ne), [mantissa; intLit 0L])
+        ])
+
+and private rawFloatCompareBool floatCmp aBits bBits =
+    let cmpId = freshIdent "raw_float_cmp"
+    let nan =
+        HL.Op(IOr W64, [rawFloatIsNaN aBits; rawFloatIsNaN bBits])
+    let cmp = HL.Var cmpId
+    let cmpTest =
+        match floatCmp with
+        | 0L -> HL.Op(ICmp(W64, Lt), [cmp; intLit 0L])
+        | 1L -> HL.Op(ICmp(W64, Le), [cmp; intLit 0L])
+        | 2L -> HL.Op(ICmp(W64, Gt), [cmp; intLit 0L])
+        | 3L -> HL.Op(ICmp(W64, Ge), [cmp; intLit 0L])
+        | 4L -> HL.Op(ICmp(W64, Eq), [cmp; intLit 0L])
+        | 5L -> HL.Op(ICmp(W64, Ne), [cmp; intLit 0L])
+        | _ -> intLit 0L
+    HL.IfRawBool(
+        nan,
+        (if floatCmp = 5L then intLit 1L else intLit 0L),
+        HL.Let([cmpId], HL.Intrinsic(FloatCmp, [aBits; bBits]), cmpTest))
 
 and private integerOperationWidth (values: LoweredExpr list) =
     values
@@ -9802,6 +10058,20 @@ and private integerOperands targetWidth (values: LoweredExpr list) =
 
 and private numericBinary intOp floatOp (values: LoweredExpr list) : LoweredExpr =
     match values with
+    | [a; b] when useFcsRawFloatIntrinsics() && anyFloatShape values ->
+        let aId = freshIdent "raw_float_a"
+        let bId = freshIdent "raw_float_b"
+        {
+            Expr =
+                HL.Let(
+                    [aId],
+                    toRawFloat64Value a,
+                    HL.Let(
+                        [bId],
+                        toRawFloat64Value b,
+                        HL.Intrinsic(floatIntrinsicForOp floatOp, [HL.Var aId; HL.Var bId])))
+            Shape = RawFloat64Value
+        }
     | [a; b] when anyFloatShape values ->
         { Expr = call "fsharp_float_arith" [intLit floatOp; toFloatValue a; toFloatValue b]; Shape = FloatValue }
     | [a; b] ->
@@ -9812,6 +10082,20 @@ and private numericBinary intOp floatOp (values: LoweredExpr list) : LoweredExpr
 
 and private numericCompare intCmp floatCmp (values: LoweredExpr list) : LoweredExpr =
     match values with
+    | [a; b] when useFcsRawFloatIntrinsics() && anyFloatShape values ->
+        let aId = freshIdent "raw_float_cmp_a"
+        let bId = freshIdent "raw_float_cmp_b"
+        {
+            Expr =
+                HL.Let(
+                    [aId],
+                    toRawFloat64Value a,
+                    HL.Let(
+                        [bId],
+                        toRawFloat64Value b,
+                        rawFloatCompareBool floatCmp (HL.Var aId) (HL.Var bId)))
+            Shape = int32Shape
+        }
     | [a; b] when anyFloatShape values ->
         { Expr = call "fsharp_float_compare_raw" [intLit floatCmp; toFloatValue a; toFloatValue b]; Shape = int32Shape }
     | [a; b] ->
@@ -9822,6 +10106,22 @@ and private numericCompare intCmp floatCmp (values: LoweredExpr list) : LoweredE
 
 and private numericMinMax intCmp floatCmp (values: LoweredExpr list) : LoweredExpr =
     match values with
+    | [a; b] when useFcsRawFloatIntrinsics() && anyFloatShape values ->
+        let aId = freshIdent "raw_float_minmax_a"
+        let bId = freshIdent "raw_float_minmax_b"
+        let aRaw = HL.Var aId
+        let bRaw = HL.Var bId
+        {
+            Expr =
+                HL.Let(
+                    [aId],
+                    toRawFloat64Value a,
+                    HL.Let(
+                        [bId],
+                        toRawFloat64Value b,
+                        HL.IfRawBool(rawFloatCompareBool floatCmp aRaw bRaw, aRaw, bRaw)))
+            Shape = RawFloat64Value
+        }
     | [a; b] when anyFloatShape values ->
         let aFloat = toFloatValue a
         let bFloat = toFloatValue b
@@ -9835,8 +10135,14 @@ and private numericMinMax intCmp floatCmp (values: LoweredExpr list) : LoweredEx
 
 and private numericUnaryNeg (value: LoweredExpr) : LoweredExpr =
     match value.Shape with
+    | RawFloat64Value ->
+        { Expr = HL.Op(IXor W64, [value.Expr; intLit Int64.MinValue]); Shape = RawFloat64Value }
     | FloatValue ->
-        { Expr = call "fsharp_float_arith" [intLit 1L; HL.Lit(HL.LFloat 0.0); toFloatValue value]; Shape = FloatValue }
+        if useFcsRawFloatIntrinsics() then
+            let raw = toRawFloat64Value value
+            { Expr = HL.Op(IXor W64, [raw; intLit Int64.MinValue]); Shape = RawFloat64Value }
+        else
+            { Expr = call "fsharp_float_arith" [intLit 1L; HL.Lit(HL.LFloat 0.0); toFloatValue value]; Shape = FloatValue }
     | IntValue(width, _) ->
         let shape = IntValue(width, Signed)
         { Expr = HL.Op(ISub width, [intLit 0L; coerceIntExpr width value.Expr value.Shape]); Shape = shape }
@@ -10122,8 +10428,8 @@ and private tryLowerInstanceMethod env funcExpr methodName argExprs =
                         | [value] -> value.Expr
                         | _ ->
                             fsharpTupleNewWithMask
-                                (values |> List.map _.Expr)
-                                (values |> List.map (_.Shape >> shapeIsGcRoot))
+                                (values |> List.map aggregateSlotExpr)
+                                (values |> List.map (_.Shape >> aggregateSlotIsGcRoot))
                     Some { Expr = arrayPushValue elemShape receiver.Expr value; Shape = int32Shape }
                 | _, [value] ->
                     Some { Expr = arrayPush receiver.Expr value.Expr; Shape = int32Shape }
@@ -10158,8 +10464,8 @@ and private tryLowerInstanceMethod env funcExpr methodName argExprs =
                         | [value] -> value.Expr
                         | _ ->
                             fsharpTupleNewWithMask
-                                (values |> List.map _.Expr)
-                                (values |> List.map (_.Shape >> shapeIsGcRoot))
+                                (values |> List.map aggregateSlotExpr)
+                                (values |> List.map (_.Shape >> aggregateSlotIsGcRoot))
                     Some { Expr = arrayPushValue elemShape receiver.Expr value; Shape = int32Shape }
                 | _ -> None
             | "Pop", [] ->
@@ -10480,10 +10786,12 @@ and private lowerApplication env expr =
             let ok = HL.Var okId
             let isNanRaw = jsBoolToRaw (call "number_isNaN" [parsed])
             let valueOnSuccess =
-                if isFloatTryParse then parsed
+                if isFloatTryParse && valueShape = RawFloat64Value then taggedNumberToRawFloat64BitsExpr parsed
+                elif isFloatTryParse then parsed
                 else untagFromHiddenSlot "int64" parsed
             let valueOnFailure =
-                if isFloatTryParse then HL.Lit(HL.LFloat 0.0)
+                if isFloatTryParse && valueShape = RawFloat64Value then rawFloat64BitsLit 0.0
+                elif isFloatTryParse then HL.Lit(HL.LFloat 0.0)
                 else intLit 0L
             {
                 Expr =
@@ -10494,8 +10802,8 @@ and private lowerApplication env expr =
                             [okId],
                             HL.Op(ICmp(W64, Eq), [isNanRaw; intLit 0L]),
                             fsharpTupleNewWithMask
-                                [ok; HL.IfRawBool(ok, valueOnSuccess, valueOnFailure)]
-                                [false; shapeIsGcRoot valueShape]))
+                                [ok; aggregateSlotExprForShape valueShape (HL.IfRawBool(ok, valueOnSuccess, valueOnFailure))]
+                                [false; aggregateSlotIsGcRoot valueShape]))
                 Shape = TupleValue [int32Shape; valueShape]
             }
         | None ->
@@ -11045,7 +11353,10 @@ and private lowerApplication env expr =
                 || funcName.Contains("float", StringComparison.OrdinalIgnoreCase)
             match loweredMethodArgs () with
             | value :: _ when isFloatParse ->
-                { Expr = toFloatValue value; Shape = FloatValue }
+                if useFcsRawFloatIntrinsics() then
+                    { Expr = toRawFloat64Value value; Shape = RawFloat64Value }
+                else
+                    { Expr = toFloatValue value; Shape = FloatValue }
             | [value] ->
                 { Expr = untagFromHiddenSlot "int64" (call "parseInt" [value.Expr]); Shape = int32Shape }
             | args -> failwithf "Parse expected one argument, got %d" args.Length
@@ -11080,7 +11391,11 @@ and private lowerApplication env expr =
         | _, "ToDouble"
         | _, "ToSingle" ->
             match loweredMethodArgs () with
-            | [value] -> { Expr = toFloatValue value; Shape = FloatValue }
+            | [value] ->
+                if useFcsRawFloatIntrinsics() then
+                    { Expr = toRawFloat64Value value; Shape = RawFloat64Value }
+                else
+                    { Expr = toFloatValue value; Shape = FloatValue }
             | args -> failwithf "Convert.%s expected one argument, got %d" lastName args.Length
         | _, "ToByte" ->
             match loweredMethodArgs () with
@@ -11148,11 +11463,21 @@ and private lowerApplication env expr =
         | _, "double"
         | _, "single" ->
             match loweredArgs with
-            | [value] -> { Expr = toFloatValue value; Shape = FloatValue }
-            | [] -> { Expr = HL.Lit(HL.LFloat 0.0); Shape = FloatValue }
+            | [value] ->
+                if useFcsRawFloatIntrinsics() then
+                    { Expr = toRawFloat64Value value; Shape = RawFloat64Value }
+                else
+                    { Expr = toFloatValue value; Shape = FloatValue }
+            | [] ->
+                if useFcsRawFloatIntrinsics() then
+                    { Expr = rawFloat64BitsLit 0.0; Shape = RawFloat64Value }
+                else
+                    { Expr = HL.Lit(HL.LFloat 0.0); Shape = FloatValue }
             | _ -> failwithf "%s expected one argument, got %d" lastName loweredArgs.Length
         | _, "abs" ->
             match loweredArgs with
+            | [value] when useFcsRawFloatIntrinsics() && isFloatShape value.Shape ->
+                { Expr = HL.Op(IAnd W64, [toRawFloat64Value value; intLit Int64.MaxValue]); Shape = RawFloat64Value }
             | [value] when value.Shape = FloatValue ->
                 { Expr = call "math_abs" [value.Expr]; Shape = FloatValue }
             | [value] ->
@@ -11166,6 +11491,8 @@ and private lowerApplication env expr =
             | _ -> failwithf "abs expected one argument, got %d" loweredArgs.Length
         | _, "sqrt" ->
             match loweredArgs with
+            | [value] when useFcsRawFloatIntrinsics() ->
+                { Expr = HL.Intrinsic(FloatSqrt, [toRawFloat64Value value]); Shape = RawFloat64Value }
             | [value] -> { Expr = call "math_sqrt" [toFloatValue value]; Shape = FloatValue }
             | _ -> failwithf "sqrt expected one argument, got %d" loweredArgs.Length
         | _, "string" ->
@@ -11623,14 +11950,14 @@ and private lowerApplication env expr =
         | _, "op_ExclusiveOr" -> integerBinary (IXor W64)
         | _, "op_LeftShift" -> integerShift (IShl W64)
         | _, "op_RightShift" -> integerShift (IShr W64)
-            | _ ->
-                match tryLowerInstanceMethod env funcExpr lastName argExprs with
-                | Some lowered -> lowered
-                | None ->
-                    let callShape = fallbackCallShape ()
-                    {
-                        Expr = HL.Call((lowerExprWithShape env funcExpr).Expr, args)
-                        Shape = callShape
+        | _ ->
+            match tryLowerInstanceMethod env funcExpr lastName argExprs with
+            | Some lowered -> lowered
+            | None ->
+                let callShape = fallbackCallShape ()
+                {
+                    Expr = HL.Call((lowerExprWithShape env funcExpr).Expr, adaptCallArgumentsForCallee env funcExpr loweredArgs)
+                    Shape = callShape
                 }
 
     wrapLambdaBindings result
@@ -11650,14 +11977,17 @@ and private lowerStandaloneUnionConstruction env funcName caseName argExprs =
                 if List.isEmpty caseShape.Fields && useFSharpImmediateNullaryUnions() then
                     intLit (smi caseShape.Tag)
                 else
-                    fsharpUnionNew env.Types unionName caseShape (intLit (smi caseShape.Tag) :: (argValues |> List.map _.Expr))
+                    let storedArgs =
+                        (caseShape.Fields, argValues)
+                        ||> List.map2 (fun field value -> fieldSlotStoredValue field.TypeName value)
+                    fsharpUnionNew env.Types unionName caseShape (intLit (smi caseShape.Tag) :: storedArgs)
             Shape = UnionValue unionName
         }
     else
         let sets =
             [ yield (call "hidden_slot_set" [HL.Var objId; intLit unionShape.TagSlot; intLit (smi caseShape.Tag)])
               for field, value in List.zip caseShape.Fields argValues do
-                  yield (call "hidden_slot_set" [HL.Var objId; intLit field.Slot; tagForHiddenSlot field.TypeName value.Expr]) ]
+                  yield (call "hidden_slot_set" [HL.Var objId; intLit field.Slot; fieldSlotStoredValue field.TypeName value]) ]
         let body =
             List.foldBack emitIgnored sets (HL.Var objId)
         {
@@ -11733,8 +12063,8 @@ and private lowerAnonRecordConstruction env expr =
     {
         Expr =
             fsharpTupleNewWithMask
-                (lowered |> List.map (fun (_, value) -> value.Expr))
-                (lowered |> List.map (fun (_, value) -> shapeIsGcRoot value.Shape))
+                (lowered |> List.map (fun (_, value) -> aggregateSlotExpr value))
+                (lowered |> List.map (fun (_, value) -> aggregateSlotIsGcRoot value.Shape))
         Shape = AnonRecordValue (lowered |> List.map (fun (fieldName, value) -> fieldName, value.Shape))
     }
 
@@ -11828,7 +12158,7 @@ and private lowerRecordConstructionWithExpected env expectedRecordName expr =
     if isCompactPrivateRecord record.Name then
         let lowerUpdatedField (field: FieldShape) fieldExpr =
             let value = lowerExprWithShape fieldEnv fieldExpr
-            recordFieldStoredValue record field value.Expr
+            recordFieldStoredValue record field value
         let compactNew (baseValue: HL.Expr option) =
             record.Fields
             |> List.map (fun field ->
@@ -11866,14 +12196,14 @@ and private lowerRecordConstructionWithExpected env expectedRecordName expr =
                       yield (call "hidden_slot_set" [
                           HL.Var objId
                           intLit (DomSchema.unionProjectionFieldSlot record.Name field.Name caseShape.Name i)
-                          tagForHiddenSlot caseField.TypeName value.Expr
+                          fieldSlotStoredValue caseField.TypeName value
                       ]) ]
             | Some unionShape, _ ->
                 let value = lowerExprWithShape fieldEnv fieldExpr
                 [ yield lowerUnionProjectionCopy (HL.Var objId) record field unionShape value.Expr (intLit 0L) ]
             | None, _ ->
                 let value = lowerExprWithShape fieldEnv fieldExpr
-                let tagged = tagForHiddenSlot field.TypeName value.Expr
+                let tagged = fieldSlotStoredValue field.TypeName value
                 [ yield call "hidden_slot_set" [HL.Var objId; intLit field.Slot; tagged] ]
         let lowerFieldCopy baseExpr (field: FieldShape) =
             match Map.tryFind field.TypeName env.Types.Unions with
@@ -11955,7 +12285,7 @@ and private lowerLongIdentSet env expr =
             let taggedId = freshIdent "field_value"
             HL.Let(
                 [taggedId],
-                recordFieldStoredValue record field value.Expr,
+                recordFieldStoredValue record field value,
                 emitIgnored
                     (recordFieldSet record field (HL.Var(sourceIdent baseName)) (HL.Var taggedId))
                     (intLit 0L))
@@ -11974,7 +12304,7 @@ and private lowerLongIdentSet env expr =
                           yield (call "hidden_slot_set" [
                               HL.Var(sourceIdent baseName)
                               intLit (DomSchema.unionProjectionFieldSlot record.Name field.Name caseShape.Name i)
-                              tagForHiddenSlot caseField.TypeName value.Expr
+                              fieldSlotStoredValue caseField.TypeName value
                           ]) ]
                 List.foldBack emitIgnored sets (intLit 0L)
             | Some unionShape, _ ->
@@ -11987,7 +12317,7 @@ and private lowerLongIdentSet env expr =
                     [ yield recordFieldSet record field (HL.Var(sourceIdent baseName)) (HL.Var taggedId) ]
                 HL.Let(
                     [taggedId],
-                    recordFieldStoredValue record field value.Expr,
+                    recordFieldStoredValue record field value,
                     List.foldBack emitIgnored stores (intLit 0L))
         | None ->
             let availableFields =
@@ -12074,7 +12404,17 @@ and private tryKnownEnumCaseForPath (types: TypeShapes) (caseText: string) =
         let hasExactEnumType =
             tryEnumType types enumTypeText |> Option.isSome
         let hasUnionCase =
-            knownUnionCaseCandidates { Constants = Map.empty; TopValues = Map.empty; Locals = Set.empty; Values = Map.empty; NameAliases = Map.empty; Types = types } caseName
+            knownUnionCaseCandidates
+                {
+                    Constants = Map.empty
+                    TopValues = Map.empty
+                    Locals = Set.empty
+                    Values = Map.empty
+                    FunctionParamShapes = Map.empty
+                    NameAliases = Map.empty
+                    Types = types
+                }
+                caseName
             |> List.isEmpty
             |> not
         if hasEnumQualifier || hasExactEnumType || not hasUnionCase then
@@ -12193,7 +12533,9 @@ and private lowerPatternAgainst env value shape pat =
             | TupleValue shapes when shapes.Length = elems.Length -> shapes
             | _ -> List.replicate elems.Length UnknownValue
         elems
-        |> List.mapi (fun i elem -> lowerPatternAgainst env (fsharpPackedFieldGet value (int64 i)) elemShapes.[i] elem)
+        |> List.mapi (fun i elem ->
+            let elemValue = aggregateSlotLoadExprForShape elemShapes.[i] (fsharpPackedFieldGet value (int64 i))
+            lowerPatternAgainst env elemValue elemShapes.[i] elem)
         |> combineLoweredPatterns
     | PatArray elems ->
         let lowered =
@@ -13104,6 +13446,7 @@ let rec private trySourceIntConstantExpr expr =
                 TopValues = Map.empty
                 Locals = Set.empty
                 Values = Map.empty
+                FunctionParamShapes = Map.empty
                 NameAliases = Map.empty
                 Types = emptyTypeShapes
             }
@@ -13659,6 +14002,7 @@ let private buildHighLang parseTree =
             Values =
                 let values = overlayValueShapes topLevelFunctionShapes topValues
                 overlayValueShapes values paramValues
+            FunctionParamShapes = topLevelParamShapes
             NameAliases = nameAliases
             Types = typeShapes
         }
@@ -14201,7 +14545,7 @@ let private buildHighLangEntry parseTree entryName args =
             result, sw.ElapsedMilliseconds
         let nameAliases, aliasMs =
             timed "aliases" (fun () -> topLevelAliasesForBinding rawBindings binding)
-        let (_, _, paramValues), paramMs =
+        let (_, overrideArgShapes, paramValues), paramMs =
             timed "params" (fun () ->
                 let inferredArgShapes =
                     Map.tryFind (binding.Name, binding.Params.Length) topLevelParamShapes
@@ -14234,6 +14578,11 @@ let private buildHighLangEntry parseTree entryName args =
                         (Map.tryFind paramName paramValues |> Option.defaultValue UnknownValue))
                 |> String.concat ", "
             eprintfn "[fcs-top-shapes] fn=%s params=[%s]" binding.Name paramSummary
+        let functionParamShapes =
+            if binding.Name = entryName then
+                Map.add (binding.Name, binding.Params.Length) overrideArgShapes topLevelParamShapes
+            else
+                topLevelParamShapes
         let env = {
             Constants = lowerEnvConstants typeShapes constants
             TopValues = topValueExprs
@@ -14241,6 +14590,7 @@ let private buildHighLangEntry parseTree entryName args =
             Values =
                 let values = overlayValueShapes topLevelFunctionShapes topValues
                 overlayValueShapes values paramValues
+            FunctionParamShapes = functionParamShapes
             NameAliases = nameAliases
             Types = typeShapes
         }
@@ -14395,6 +14745,7 @@ let private buildSharedDomApiHighLang parseTree =
             TopValues = Map.empty
             Locals = Set.ofList binding.Params
             Values = values
+            FunctionParamShapes = Map.empty
             NameAliases = nameAliases
             Types = typeShapes
         }
@@ -16539,6 +16890,7 @@ let private lowerDocumentWorld parseTree =
             TopValues = Map.empty
             Locals = Set.ofList binding.Params
             Values = values
+            FunctionParamShapes = Map.empty
             NameAliases = nameAliases
             Types = typeShapes
         }
@@ -17897,7 +18249,7 @@ let private checkFcsSignedness () =
     }
     requireFcsSignedness (compactRecordFieldStoresRaw rawRecord uintField) "compact uint32 fields must use raw storage"
     requireFcsSignedness (not (compactRecordFieldStoresRaw rawRecord intField)) "compact int32 fields must keep signed Smi storage"
-    match recordFieldStoredValue rawRecord uintField unsignedA.Expr with
+    match recordFieldStoredValue rawRecord uintField unsignedA with
     | HL.Op(IAnd W64, [_; HL.Lit(HL.LInt 0xFFFFFFFFL)]) -> ()
     | other -> failwithf "fcs signedness check failed: compact uint32 stored as %A" other
 
@@ -17971,12 +18323,12 @@ let private checkFcsEquality () =
     let left =
         {
             Expr = HL.Var(sourceIdent "__fcs_eq_left")
-            Shape = TupleValue [StringValue; FloatValue]
+            Shape = TupleValue [StringValue; RawFloat64Value]
         }
     let right =
         {
             Expr = HL.Var(sourceIdent "__fcs_eq_right")
-            Shape = TupleValue [StringValue; FloatValue]
+            Shape = TupleValue [StringValue; RawFloat64Value]
         }
     let tupleEq = eqExpr left right
     requireFcsEquality
@@ -17986,8 +18338,8 @@ let private checkFcsEquality () =
         (exprContains (function | HL.Builtin("str_eq", _) -> true | _ -> false) tupleEq)
         "tuple string fields must use string equality"
     requireFcsEquality
-        (exprContains (function | HL.Builtin("fsharp_float_compare_raw", HL.Lit(HL.LInt 4L) :: _) -> true | _ -> false) tupleEq)
-        "tuple float fields must use float equality"
+        (exprContains (function | HL.Intrinsic(FloatCmp, _) -> true | _ -> false) tupleEq)
+        "tuple raw float fields must use raw float comparison"
 
     printfn "fcs-equality=ok"
     0
@@ -17997,21 +18349,51 @@ let private requireFcsFloat condition message =
         failwithf "fcs float check failed: %s" message
 
 let private checkFcsFloatOps () =
-    let value =
+    let rawValue =
         {
             Expr = HL.Var(sourceIdent "__fcs_float_value")
-            Shape = FloatValue
+            Shape = RawFloat64Value
         }
-    let negated = numericUnaryNeg value
-    requireFcsFloat (negated.Shape = FloatValue) "float unary negation must preserve FloatValue shape"
+    let negated = numericUnaryNeg rawValue
+    requireFcsFloat (negated.Shape = RawFloat64Value) "raw float unary negation must preserve RawFloat64Value shape"
     requireFcsFloat
         (match negated.Expr with
-         | HL.Builtin("fsharp_float_arith", [HL.Lit(HL.LInt 1L); HL.Lit(HL.LFloat 0.0); _]) -> true
+         | HL.Op(IXor W64, [_; HL.Lit(HL.LInt mask)]) when mask = Int64.MinValue -> true
          | _ -> false)
-        "float unary negation must use tagged float subtraction"
+        "raw float unary negation must flip the sign bit"
     requireFcsFloat
         (not (exprContains (function | HL.Op(ISub _, _) -> true | _ -> false) negated.Expr))
         "float unary negation must not lower through integer subtraction"
+
+    let sum = numericBinary (IAdd W64) 0L [rawValue; rawValue]
+    requireFcsFloat (sum.Shape = RawFloat64Value) "raw float addition must produce RawFloat64Value shape"
+    requireFcsFloat
+        (exprContains (function | HL.Intrinsic(FloatAdd, _) -> true | _ -> false) sum.Expr)
+        "raw float addition must use the raw FloatAdd intrinsic"
+
+    let cmp = numericCompare (ICmp(W64, Eq)) 4L [rawValue; rawValue]
+    requireFcsFloat (cmp.Shape = int32Shape) "raw float comparison must produce raw boolean int32 shape"
+    requireFcsFloat
+        (exprContains (function | HL.Intrinsic(FloatCmp, _) -> true | _ -> false) cmp.Expr)
+        "raw float comparison must use the raw FloatCmp intrinsic"
+
+    let oldRawEnv = Environment.GetEnvironmentVariable("JS_FCS_RAW_FLOAT_INTRINSICS")
+    try
+        Environment.SetEnvironmentVariable("JS_FCS_RAW_FLOAT_INTRINSICS", "0")
+        let taggedValue =
+            {
+                Expr = HL.Var(sourceIdent "__fcs_tagged_float_value")
+                Shape = FloatValue
+            }
+        let taggedNegated = numericUnaryNeg taggedValue
+        requireFcsFloat (taggedNegated.Shape = FloatValue) "raw-float opt-out must preserve tagged FloatValue shape"
+        requireFcsFloat
+            (match taggedNegated.Expr with
+             | HL.Builtin("fsharp_float_arith", [HL.Lit(HL.LInt 1L); HL.Lit(HL.LFloat 0.0); _]) -> true
+             | _ -> false)
+            "raw-float opt-out must use tagged float subtraction"
+    finally
+        Environment.SetEnvironmentVariable("JS_FCS_RAW_FLOAT_INTRINSICS", oldRawEnv)
 
     printfn "fcs-float-ops=ok"
     0

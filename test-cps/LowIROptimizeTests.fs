@@ -641,6 +641,44 @@ let private testEffectBoundary () =
         "LowIR CSE clears across effectful primitives"
         (stats.PrimitiveCseReuses = 0L && countPrim add optimized = 2)
 
+let private testImmutableFieldAndLengthValueNumbering () =
+    let fieldGet = LowBuiltin "fsharp_private_immutable_field_get_unchecked"
+    let stringLength = LowBuiltin "fsharp_string_length_unchecked_value"
+    let body =
+        LetAtom(30, Vreg 10,
+            LetPrim(0, fieldGet, [Vreg 10; Lit 2L],
+                LetPrim(1, fieldGet, [Vreg 30; Lit 2L],
+                    LetPrim(2, stringLength, [Vreg 20],
+                        LetAtom(31, Vreg 20,
+                            LetPrim(3, stringLength, [Vreg 31],
+                                LetPrim(4, LowOp(IAdd W64), [Vreg 1; Vreg 3],
+                                    Return(Vreg 4))))))))
+
+    let optimized, stats = optimize body
+    expect
+        "LowIR value-numbers immutable field and string length reads inside an effect segment"
+        (stats.PrimitiveCseReuses >= 2L
+         && countPrim fieldGet optimized = 1
+         && countPrim stringLength optimized = 1)
+
+let private testImmutableReadValueNumberingStopsAtEffectBoundary () =
+    let fieldGet = LowBuiltin "fsharp_private_immutable_field_get_unchecked"
+    let stringLength = LowBuiltin "fsharp_string_length_unchecked_value"
+    let body =
+        LetPrim(0, fieldGet, [Vreg 10; Lit 2L],
+            LetPrim(1, stringLength, [Vreg 20],
+                LetPrim(2, LowBuiltin "fsharp_private_field_set_smi", [Vreg 11; Lit 1L; Lit 9L],
+                    LetPrim(3, fieldGet, [Vreg 10; Lit 2L],
+                        LetPrim(4, stringLength, [Vreg 20],
+                            Return(Vreg 4))))))
+
+    let optimized, stats = optimize body
+    expect
+        "LowIR does not value-number immutable reads across effect boundaries"
+        (stats.PrimitiveCseReuses = 0L
+         && countPrim fieldGet optimized = 2
+         && countPrim stringLength optimized = 2)
+
 let private testLiteralLowOpFolding () =
     let folded64Body =
         LetPrim(
@@ -920,6 +958,81 @@ let private testFSharpByteArrayU16LaneFoldOptOut () =
          && countPrim u8Get optimized = 2
          && countPrim u16Get optimized = 0
          && countPrim (LowOp(IOr W16)) optimized = 1)
+
+let private byteArrayU32LaneBodyWithMask mask rest =
+    LetPrim(1, LowBuiltin "fsharp_byte_array_get_u8_unchecked", [Vreg 0; Vreg 2],
+        LetPrim(3, LowOp(IAnd W64), [Vreg 1; Lit mask],
+            LetPrim(4, LowOp(IShl W32), [Vreg 3; Lit 24L],
+                LetPrim(5, LowOp(IAdd W32), [Vreg 2; Lit 1L],
+                    LetPrim(6, LowBuiltin "fsharp_byte_array_get_u8_unchecked", [Vreg 0; Vreg 5],
+                        LetPrim(7, LowOp(IAnd W64), [Vreg 6; Lit mask],
+                            LetPrim(8, LowOp(IShl W32), [Vreg 7; Lit 16L],
+                                LetPrim(9, LowOp(IOr W32), [Vreg 4; Vreg 8],
+                                    LetPrim(10, LowOp(IAdd W32), [Vreg 2; Lit 2L],
+                                        LetPrim(11, LowBuiltin "fsharp_byte_array_get_u8_unchecked", [Vreg 0; Vreg 10],
+                                            LetPrim(12, LowOp(IAnd W64), [Vreg 11; Lit mask],
+                                                LetPrim(13, LowOp(IShl W32), [Vreg 12; Lit 8L],
+                                                    LetPrim(14, LowOp(IOr W32), [Vreg 9; Vreg 13],
+                                                        LetPrim(15, LowOp(IAdd W32), [Vreg 2; Lit 3L],
+                                                            LetPrim(16, LowBuiltin "fsharp_byte_array_get_u8_unchecked", [Vreg 0; Vreg 15],
+                                                                LetPrim(17, LowOp(IAnd W64), [Vreg 16; Lit mask],
+                                                                    LetPrim(18, LowOp(IOr W32), [Vreg 14; Vreg 17],
+                                                                        rest)))))))))))))))))
+
+let private byteArrayU32LaneBody rest =
+    byteArrayU32LaneBodyWithMask 0xFFL rest
+
+let private testFSharpByteArrayU32LaneFold () =
+    let u8Get = LowBuiltin "fsharp_byte_array_get_u8_unchecked"
+    let u32Get = LowBuiltin "fsharp_byte_array_get_u32_be_unchecked"
+    let optimized, stats = optimize (byteArrayU32LaneBody (Return(Vreg 18)))
+    expect
+        "LowIR folds adjacent unchecked F# byte-array reads into a u32 BE lane read"
+        (stats.ByteArrayLaneReadsFolded = 1L
+         && countPrim u8Get optimized = 0
+         && countPrim u32Get optimized = 1
+         && countPrim (LowOp(IOr W32)) optimized = 0
+         && countPrim (LowOp(IShl W32)) optimized = 0)
+
+let private testFSharpByteArrayU32LaneFoldFullUintMask () =
+    let u8Get = LowBuiltin "fsharp_byte_array_get_u8_unchecked"
+    let u32Get = LowBuiltin "fsharp_byte_array_get_u32_be_unchecked"
+    let optimized, stats = optimize (byteArrayU32LaneBodyWithMask 0xFFFFFFFFL (Return(Vreg 18)))
+    expect
+        "LowIR folds FCS uint32 byte-array lane assembly with full unsigned-clean masks"
+        (stats.ByteArrayLaneReadsFolded = 1L
+         && countPrim u8Get optimized = 0
+         && countPrim u32Get optimized = 1
+         && countPrim (LowOp(IOr W32)) optimized = 0
+         && countPrim (LowOp(IShl W32)) optimized = 0)
+
+let private testFSharpByteArrayU32LaneFoldKeepsLiveIntermediate () =
+    let u8Get = LowBuiltin "fsharp_byte_array_get_u8_unchecked"
+    let u32Get = LowBuiltin "fsharp_byte_array_get_u32_be_unchecked"
+    let body =
+        byteArrayU32LaneBody (
+            LetPrim(19, LowOp(IAdd W64), [Vreg 18; Vreg 6],
+                Return(Vreg 19)))
+    let optimized, stats = optimize body
+    expect
+        "LowIR does not fold byte-array u32 lanes when a byte temp remains live"
+        (stats.ByteArrayLaneReadsFolded = 0L
+         && countPrim u8Get optimized = 4
+         && countPrim u32Get optimized = 0
+         && countPrim (LowOp(IOr W32)) optimized = 3)
+
+let private testFSharpByteArrayU32LaneFoldOptOut () =
+    let u8Get = LowBuiltin "fsharp_byte_array_get_u8_unchecked"
+    let u32Get = LowBuiltin "fsharp_byte_array_get_u32_be_unchecked"
+    let optimized, stats =
+        withEnv "JS_LOWIR_OPT_BYTE_ARRAY_LANES" "0" (fun () ->
+            optimize (byteArrayU32LaneBody (Return(Vreg 18))))
+    expect
+        "LowIR byte-array u32 lane folding respects the lane-fold opt-out"
+        (stats.ByteArrayLaneReadsFolded = 0L
+         && countPrim u8Get optimized = 4
+         && countPrim u32Get optimized = 0
+         && countPrim (LowOp(IOr W32)) optimized = 3)
 
 let private byteArrayU16SignCleanBody rest =
     LetPrim(1, LowBuiltin "fsharp_byte_array_get_u16_be_unchecked", [Vreg 0; Vreg 2],
@@ -1294,13 +1407,14 @@ let private testJumpOnlyMultiLabelCleanup () =
             optimize body)
 
     expect
-        "LowIR removes jump-only MultiLabel blocks and retargets gotos"
-        (stats.JumpLabelsRemoved = 1L
+        "LowIR removes jump-only MultiLabel blocks and promotes jump-only entries"
+        (stats.JumpLabelsRemoved = 2L
          && stats.GotosRetargeted = 1L
-         && countMultiLabelBlock "entry" optimized = 1
+         && countMultiLabelBlock "entry" optimized = 0
          && countMultiLabelBlock "skip" optimized = 0
+         && countMultiLabelBlock "done" optimized = 1
          && countGoto "skip" optimized = 0
-         && countGoto "done" optimized = 1)
+         && countGoto "done" optimized = 0)
 
 let private testJumpOnlyCatchLabelIsPinned () =
     let body =
@@ -1420,7 +1534,10 @@ let private testBoolLabelParamSplitKeepsTaggedJsFalseTruthiness () =
     let taggedFalseSiteGoesFalse =
         match tryFindMultiLabelBlock "entry" optimized with
         | Some(_, [], Goto "join$bool_false") -> true
-        | _ -> false
+        | _ ->
+            match optimized with
+            | MultiLabel(("join$bool_false", [], _) :: _) -> true
+            | _ -> false
     let trueBlockExists = tryFindMultiLabelBlock "join$bool_true" optimized |> Option.isSome
     let falseBlockExists = tryFindMultiLabelBlock "join$bool_false" optimized |> Option.isSome
     expect
@@ -1658,6 +1775,8 @@ let runAll () =
     printfn "=========================================="
     [ testPurePrimitiveCse
       testEffectBoundary
+      testImmutableFieldAndLengthValueNumbering
+      testImmutableReadValueNumberingStopsAtEffectBoundary
       testLiteralLowOpFolding
       testLiteralAtomForwardingFoldsBranch
       testLiteralAtomForwardingKeepsTaggedJsFalseTruthiness
@@ -1673,6 +1792,10 @@ let runAll () =
       testFSharpByteArrayU16LaneFold
       testFSharpByteArrayU16LaneFoldKeepsLiveIntermediate
       testFSharpByteArrayU16LaneFoldOptOut
+      testFSharpByteArrayU32LaneFold
+      testFSharpByteArrayU32LaneFoldFullUintMask
+      testFSharpByteArrayU32LaneFoldKeepsLiveIntermediate
+      testFSharpByteArrayU32LaneFoldOptOut
       testSignCleanFoldUsesTypedByteRange
       testSignCleanFoldKeepsLiveShift
       testSignCleanFoldOptOut

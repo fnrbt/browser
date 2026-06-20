@@ -172,6 +172,19 @@ let measureSegment (style: Style) (segment: TextSegment) : MeasuredSegment =
     let height = style.FontSize * (match style.LineHeight with Some lh -> lh | None -> 1.15)
     { Text = segment.Text; Width = width; Height = height; IsNewline = segment.IsNewline }
 
+let private lineHeightOrDefault (defaultHeight: float) (segments: MeasuredSegment list) =
+    match segments with
+    | [] -> defaultHeight
+    | first :: rest ->
+        let rec loop (maxHeight: float) (remaining: MeasuredSegment list) =
+            match remaining with
+            | [] -> maxHeight
+            | segment :: tail ->
+                let nextHeight =
+                    if segment.Height > maxHeight then segment.Height else maxHeight
+                loop nextHeight tail
+        loop first.Height rest
+
 /// Line of text with positioned words
 type TextLine = {
     Words: (Word * float) list  // (word, x-offset)
@@ -250,7 +263,7 @@ let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (
             | "auto" -> None  // Auto means use text-align
             | _ -> None)
 
-    let finalizeLine (words: MeasuredSegment list) (width: float) (height: float) (y: float) (align: TextAlign) (isLastLine: bool) =
+    let finalizeLine (words: MeasuredSegment list) (width: float) (height: float) (y: float) (align: TextAlign) (isLastLine: bool) : TextLine =
         let words = List.rev words
         let filteredWords = words |> List.filter (fun w -> w.Text.Length > 0)
         let wordCount = filteredWords.Length
@@ -303,11 +316,11 @@ let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (
     match whiteSpace with
     | Nowrap | Pre ->
         // Handle newlines but no soft wrapping
-        let rec buildLines remaining currentLine currentWidth yOffset lines =
+        let rec buildLines (remaining: MeasuredSegment list) (currentLine: MeasuredSegment list) (currentWidth: float) (yOffset: float) (lines: TextLine list) : TextLine list =
             match remaining with
             | [] ->
                 if currentLine |> List.exists (fun s -> s.Text.Length > 0) then
-                    let height = currentLine |> List.map (fun s -> s.Height) |> (fun hs -> if hs.IsEmpty then defaultHeight else List.max hs)
+                    let height = lineHeightOrDefault defaultHeight currentLine
                     let line = finalizeLine currentLine currentWidth height yOffset align true  // Last line
                     List.rev (line :: lines)
                 elif not lines.IsEmpty then
@@ -318,7 +331,7 @@ let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (
                 if seg.IsNewline then
                     // Force line break - check if there's more content after
                     let hasMoreContent = rest |> List.exists (fun s -> s.Text.Length > 0 || s.IsNewline)
-                    let height = currentLine |> List.map (fun s -> s.Height) |> (fun hs -> if hs.IsEmpty then defaultHeight else List.max hs)
+                    let height = lineHeightOrDefault defaultHeight currentLine
                     let line = finalizeLine currentLine currentWidth height yOffset align (not hasMoreContent)
                     buildLines rest [] 0.0 (yOffset + height) (line :: lines)
                 else
@@ -330,11 +343,11 @@ let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (
 
     | Normal | PreWrap | PreLine ->
         // Multi-line with wrapping (and newline handling for PreWrap/PreLine)
-        let rec buildLines remaining currentLine currentWidth yOffset lines =
+        let rec buildLines (remaining: MeasuredSegment list) (currentLine: MeasuredSegment list) (currentWidth: float) (yOffset: float) (lines: TextLine list) : TextLine list =
             match remaining with
             | [] ->
                 if currentLine |> List.exists (fun s -> s.Text.Length > 0) then
-                    let height = currentLine |> List.map (fun s -> s.Height) |> (fun hs -> if hs.IsEmpty then defaultHeight else List.max hs)
+                    let height = lineHeightOrDefault defaultHeight currentLine
                     let line = finalizeLine currentLine currentWidth height yOffset align true  // Last line
                     List.rev (line :: lines)
                 elif not lines.IsEmpty then
@@ -345,7 +358,7 @@ let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (
                 if seg.IsNewline then
                     // Force line break - check if there's more content after
                     let hasMoreContent = rest |> List.exists (fun s -> s.Text.Length > 0 || s.IsNewline)
-                    let height = currentLine |> List.map (fun s -> s.Height) |> (fun hs -> if hs.IsEmpty then defaultHeight else List.max hs)
+                    let height = lineHeightOrDefault defaultHeight currentLine
                     let line = finalizeLine currentLine currentWidth height yOffset align (not hasMoreContent)
                     buildLines rest [] 0.0 (yOffset + height) (line :: lines)
                 elif seg.Text.Length = 0 then
@@ -379,7 +392,7 @@ let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (
                         buildLines rest (seg :: currentLine) (currentWidth + effectiveSpace + seg.Width) yOffset lines
                     elif shouldBreakWords && seg.Width > maxWidth then
                         // Word doesn't fit and is too long - flush current line first, then break the word
-                        let height = currentLine |> List.map (fun s -> s.Height) |> (fun hs -> if hs.IsEmpty then defaultHeight else List.max hs)
+                        let height = lineHeightOrDefault defaultHeight currentLine
                         let line = finalizeLine currentLine currentWidth height yOffset align false  // Not last line
                         match style with
                         | Some s ->
@@ -390,12 +403,12 @@ let layoutSegmentsWithBreak (segments: MeasuredSegment list) (maxWidth: float) (
                             else
                                 buildLines (brokenParts @ rest) [] 0.0 (yOffset + height) (line :: lines)
                         | None ->
-                            buildLines (seg :: rest) [] 0.0 (yOffset + height) (line :: lines)
+                            buildLines rest [seg] seg.Width (yOffset + height) (line :: lines)
                     else
                         // Normal word doesn't fit - flush current line and start new one with this word
-                        let height = currentLine |> List.map (fun s -> s.Height) |> (fun hs -> if hs.IsEmpty then defaultHeight else List.max hs)
+                        let height = lineHeightOrDefault defaultHeight currentLine
                         let line = finalizeLine currentLine currentWidth height yOffset align false  // Not last line
-                        buildLines (seg :: rest) [] 0.0 (yOffset + height) (line :: lines)
+                        buildLines rest [seg] seg.Width (yOffset + height) (line :: lines)
 
         buildLines segments [] 0.0 0.0 []
 

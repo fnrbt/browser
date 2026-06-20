@@ -1112,8 +1112,46 @@ let openTypeByteArrayU16Bench (iterations: int) =
         i <- i + 1
     checksum
 
+let openTypeByteArrayU32Bench (iterations: int) =
+    let data = [| 0x01uy; 0x23uy; 0x45uy; 0x67uy; 0x10uy; 0x20uy; 0x30uy; 0x40uy |]
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let p = (i % 2) * 4
+        let value =
+            (uint32 data.[p] <<< 24)
+            ||| (uint32 data.[p + 1] <<< 16)
+            ||| (uint32 data.[p + 2] <<< 8)
+            ||| uint32 data.[p + 3]
+        checksum <- checksum + int64 (int value) + int64 i * 7L
+        i <- i + 1
+    checksum
+
 let openTypeBinaryReaderU16OnlyBench (iterations: int) =
     let data = [| 0x12uy; 0x34uy; 0xFEuy; 0xDCuy; byte 'n'; byte 'a'; byte 'm'; byte 'e' |]
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let r = OpenType.Binary.R(data, 0)
+        checksum <-
+            checksum
+            + int64 (int (r.u16()))
+            + int64 (int (r.i16()))
+            + int64 i * 7L
+        i <- i + 1
+    checksum
+
+let openTypeBinaryReaderDynamicU16OnlyBench (iterations: int) =
+    let seed = iterations &&& 0xFF
+    let data =
+        [| byte seed
+           byte ((seed + 0x34) &&& 0xFF)
+           byte ((seed + 0xFE) &&& 0xFF)
+           byte ((seed + 0xDC) &&& 0xFF)
+           byte ((seed + int 'n') &&& 0xFF)
+           byte ((seed + int 'a') &&& 0xFF)
+           byte ((seed + int 'm') &&& 0xFF)
+           byte ((seed + int 'e') &&& 0xFF) |]
     let mutable checksum = 0L
     let mutable i = 0
     while i < iterations do

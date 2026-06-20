@@ -41,6 +41,14 @@ Functional CPS and join-point research details live in `FUNCTIONAL-CPS-OPTIMIZAT
   `.ToString()` for known strings, chars, and ints must lower through F# string
   helpers or typed char conversion, not through JS array join or generic JS
   stringification.
+- F# typed float lowering distinguishes raw local float64 bits from tagged
+  number values. `RawFloat64Value` is a local F# scalar representation;
+  `FloatValue` remains the tagged JS/F# number value. Raw floats may use raw
+  float intrinsics for arithmetic and comparisons, but they must be boxed before
+  storage in F# aggregate slots or JS arrays, unboxed on shaped aggregate reads,
+  and adapted at known direct F# call boundaries when caller and callee
+  parameter shapes differ. `JS_FCS_RAW_FLOAT_INTRINSICS=0` must keep constants
+  and numeric lowering on the tagged path.
 - F# string/collection helpers keep F# semantics even when they use temporary
   builder storage internally. `for c in text` binds `CharValue`, `String.Split`
   overloads honor typed char separators/options, and `String.concat` over F#
@@ -157,9 +165,11 @@ The compiler-side carrier is `Js.IR.Types.ProgramOptimizationContract`. The defa
   a non-null F# array and the index is in range. Do not add named-library
   shortcuts or a global unchecked F# array-read switch; byte-array lane reads
   must come from generic typed-array lowering and range facts. LowIR may combine
-  adjacent unchecked typed byte-array reads into a lane read only after that
-  proof, and only when the intermediate byte, shift, and index temporaries are
-  dead.
+  adjacent unchecked typed byte-array reads into `u16`/`u32` big-endian lane
+  reads only after that proof, for the same array with consecutive indices, and
+  only when the intermediate byte, mask, shift, or/index temporaries are dead.
+  A full `0xffffffff` unsigned-clean mask is valid in the `u32` lane pattern
+  only because the operand is already an unchecked byte read.
 - Do not assume arbitrary W32 values are sign-canonical in W64 registers. LowIR
   may erase `x << 32 >> 32` only when the source is an in-range literal or range
   facts prove a non-negative signed-32 value, and only when the intermediate
@@ -327,6 +337,12 @@ The compiler-side carrier is `Js.IR.Types.ProgramOptimizationContract`. The defa
   fact across calls, stores, control joins, and any mutable/generic access. This
   is a F# aggregate fact, not a JS array/object fact, and it does not authorize
   mutable field forwarding.
+- LowIR may value-number pure immutable/private F# field reads and F#/JS string
+  length reads only within the current effect segment after atom-alias
+  canonicalization. Clear the table across calls, stores, allocation pointer
+  updates, JS property/array effects, and unproven joins. This is local CSE, not
+  a source-pattern rewrite and not permission to CSE arbitrary JS property
+  access.
 - LowIR literal atom forwarding may rewrite only non-protected `LetAtom(v, Lit)`
   bindings. Label parameters, loop variables, and catch-protected labels remain
   protected unless a local `MultiLabel` pass proves every incoming assignment is
@@ -375,7 +391,11 @@ The compiler-side carrier is `Js.IR.Types.ProgramOptimizationContract`. The defa
   dominated compare-result branch uses by substitution, and codegen can
   zero-test proven raw-bool label parameters, but label parameter propagation
   and general predicate block form are still open.
-- Normalize one-shot continuations into explicit join/block form before LowIR, then run eta/beta, parameter pruning, and dead-join removal there.
+- Normalize one-shot continuations into explicit join/block form before LowIR,
+  then run eta/beta, parameter pruning, and dead-join removal there. LowIR
+  jump-label cleanup may promote unprotected jump-only `MultiLabel` entry
+  blocks, but that is only a late code-shape cleanup; it is not a substitute
+  for argument-carrying join edges.
 - Move local-function contification before CoreToCFG extraction, or restore a
   correct Core/CFG inline-dispatch/block-join representation. The existing
   `JS_CPS_CONTIFY=1` gate is a tested harness, but current parser A/B shows it

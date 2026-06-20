@@ -37,9 +37,9 @@ module Context =
         ExRatio = 0.5   // X-height is typically ~0.5em
     }
 
-    let withFontSize size ctx = { ctx with FontSize = size }
-    let withContainingWidth w ctx = { ctx with ContainingWidth = Some w }
-    let withContainingHeight h ctx = { ctx with ContainingHeight = Some h }
+    let withFontSize size (ctx: Context) = { ctx with FontSize = size }
+    let withContainingWidth w (ctx: Context) = { ctx with ContainingWidth = Some w }
+    let withContainingHeight h (ctx: Context) = { ctx with ContainingHeight = Some h }
 
 /// Convert length with unit to pixels
 let lengthToPixels (ctx: Context) (v: float) (unit: string) : float option =

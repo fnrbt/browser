@@ -585,11 +585,11 @@ module Style =
     }
 
     /// Parse style from element attributes (legacy inline style support)
-    let fromAttrs (attrs: (string * string) list) parent =
+    let fromAttrs (attrs: (string * string) list) (parent: Style) =
         let get key = attrs |> List.tryPick (fun (k, v) -> if k = key then Some v else None)
         let parseFloat (s: string) = match System.Double.TryParse(s) with | (true, v) -> Some v | _ -> None
 
-        let style = parent
+        let style : Style = parent
         let style = match get "display" with
                     | Some "block" -> { style with Display = Block }
                     | Some "inline" -> { style with Display = Inline }

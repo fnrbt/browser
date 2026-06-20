@@ -604,7 +604,10 @@ and private parseChildrenNs (ns: Namespace) (state: ParserState<Token>) stopTag 
     while cont do
         match htmlPeekToken state with
         | TEof -> cont <- false
-        | TCloseTag name when Some name = stopTag ->
+        | TCloseTag name when
+            (match stopTag with
+             | Some expected -> name = expected
+             | None -> false) ->
             htmlAdvanceToken state |> ignore
             cont <- false
         | TCloseTag _ ->
