@@ -1041,8 +1041,10 @@ let private typeShapeName modulePath simple =
     qualifiedBindingName modulePath simple
 
 let private sharedRecordStorageName typeName =
-    let localName = simpleTypeName typeName
-    if DomSchema.SharedContract.isSharedRecordType localName then localName else typeName
+    if DomSchema.SharedContract.isSharedRecordSourceType typeName then
+        simpleTypeName typeName
+    else
+        typeName
 
 let private listStartsWith prefix values =
     let rec loop prefix values =
@@ -1263,17 +1265,27 @@ let rec private typeNameAndArgsOfSynType value =
                 None
         let argsFor name =
             if not childArgs.IsEmpty then childArgs else appArgsAfter name
-        if names |> List.exists ((=) "option") then
+        let appBaseName =
+            childBase
+            |> Option.map fst
+            |> Option.orElseWith (fun () -> names |> List.tryHead)
+        let appBaseIs name =
+            match appBaseName with
+            | Some baseName ->
+                baseName = name || simpleTypeName baseName = name
+            | None ->
+                false
+        if appBaseIs "option" then
             "option", argsFor "option"
-        elif names |> List.exists ((=) "Choice") then
+        elif appBaseIs "Choice" then
             "Choice", argsFor "Choice"
-        elif names |> List.exists ((=) "list") then
+        elif appBaseIs "list" then
             "list", argsFor "list"
-        elif names |> List.exists ((=) "array") then
+        elif appBaseIs "array" then
             "array", argsFor "array"
-        elif names |> List.exists ((=) "seq") then
+        elif appBaseIs "seq" then
             "seq", argsFor "seq"
-        elif names |> List.exists ((=) "Map") then
+        elif appBaseIs "Map" then
             "Map", argsFor "Map"
         else
             match childBase with
@@ -1893,21 +1905,21 @@ let private shapeOfType (types: TypeShapes) typeName =
         elif isUnicodeQualifiedType then
             match tryEnumType types baseTypeName, tryRecordType types baseTypeName, tryUnionType types baseTypeName with
             | Some(enumName, _), _, _ -> EnumValue enumName
-            | None, Some(recordName, _), _ -> recordShape recordName
-            | None, None, Some(unionName, _) -> UnionValue unionName
+            | None, Some(_, record), _ -> recordShape record.Name
+            | None, None, Some(_, unionShape) -> UnionValue unionShape.Name
             | None, None, None -> UnknownValue
-        elif tryRecordType types baseTypeName |> Option.isSome then
-            tryRecordType types baseTypeName |> Option.map fst |> Option.map recordShape |> Option.get
-        elif tryUnionType types baseTypeName |> Option.isSome then
-            tryUnionType types baseTypeName |> Option.map fst |> Option.map UnionValue |> Option.get
-        elif tryEnumType types baseTypeName |> Option.isSome then
-            tryEnumType types baseTypeName |> Option.map fst |> Option.map EnumValue |> Option.get
-        elif depth < 8 then
-            match Map.tryFind baseTypeName types.TypeAliases |> Option.orElseWith (fun () -> Map.tryFind simpleBaseTypeName types.TypeAliases) with
-            | Some aliasedType -> resolve (depth + 1) aliasedType
-            | None -> UnknownValue
         else
-            UnknownValue
+            match tryRecordType types baseTypeName, tryUnionType types baseTypeName, tryEnumType types baseTypeName with
+            | Some(_, record), _, _ -> recordShape record.Name
+            | None, Some(_, unionShape), _ -> UnionValue unionShape.Name
+            | None, None, Some(enumName, _) -> EnumValue enumName
+            | None, None, None ->
+                if depth < 8 then
+                    match Map.tryFind baseTypeName types.TypeAliases |> Option.orElseWith (fun () -> Map.tryFind simpleBaseTypeName types.TypeAliases) with
+                    | Some aliasedType -> resolve (depth + 1) aliasedType
+                    | None -> UnknownValue
+                else
+                    UnknownValue
     resolve 0 typeName
 
 let private shapeOfDeclaredFieldType (types: TypeShapes) (field: FieldShape) =
@@ -2544,6 +2556,11 @@ let rec private parsedPatternSummary pat =
     | PatListCons(head, tail) -> sprintf "%s::%s" (parsedPatternSummary head) (parsedPatternSummary tail)
     | PatOr args -> sprintf "or(%s)" (args |> List.map parsedPatternSummary |> String.concat "|")
     | PatAnd args -> sprintf "and(%s)" (args |> List.map parsedPatternSummary |> String.concat "&")
+
+let private isParsedUnitPattern =
+    function
+    | PatConst(HL.Lit(HL.LInt 0L), shape) when shape = int32Shape -> true
+    | _ -> false
 
 let private caseSimpleName = simpleTypeName
 
@@ -5214,10 +5231,13 @@ and private lowerLambdaFunctionWithParamShapesAndBodyShape env prefix paramShape
             paramPatterns @ nestedParams, nestedBody
         else
             paramPatterns, body
-    let paramPatterns, body = collectLambdaParts expr
-    if List.isEmpty paramPatterns then
+    let rawParamPatterns, body = collectLambdaParts expr
+    if List.isEmpty rawParamPatterns then
         let _, fields = unionCaseAndFields expr
         failwithf "Lambda had no parameter patterns; case=%s fields=%s range=%s" (caseName expr) (describeFields fields) (rangeSummary fields)
+    let paramPatterns =
+        rawParamPatterns
+        |> List.filter (isParsedUnitPattern >> not)
     let directParamNames =
         paramPatterns
         |> List.choose (function | PatNamed name when name <> "_" -> Some name | _ -> None)
@@ -6005,7 +6025,10 @@ and private inferExprShape env functionReturnShapes expr =
             let fnExpr = strip fnExpr
             match caseName fnExpr with
             | "Lambda" ->
-                let paramPatterns, body = collectLambdaParts fnExpr
+                let rawParamPatterns, body = collectLambdaParts fnExpr
+                let paramPatterns =
+                    rawParamPatterns
+                    |> List.filter (isParsedUnitPattern >> not)
                 if paramPatterns.Length = argShapes.Length then
                     let envWithArgs =
                         (env, List.zip paramPatterns argShapes)
@@ -20979,8 +21002,60 @@ let private checkPinnedContracts () =
         (optimizationContract.IsSharedRecordType DomSchema.DomNode.typeName)
         "DomNode must stay a shared DOM/F# record"
     requirePinnedContract
+        (DomSchema.SharedContract.isSharedRecordSourceType "SharedDomApiLayout.DomNode")
+        "shared DOM probe source type must map to the shared DOM storage record"
+    requirePinnedContract
+        (not (DomSchema.SharedContract.isSharedRecordSourceType "Browser.MutableDom.DomNode"))
+        "layout-engine MutableDom.DomNode must not be classified as the shared JS DOM ABI record"
+    requirePinnedContract
+        (sharedRecordStorageName "SharedDomApiLayout.DomNode" = DomSchema.DomNode.typeName)
+        "shared DOM probe source type must collapse to the shared storage name"
+    requirePinnedContract
+        (sharedRecordStorageName "Browser.MutableDom.DomNode" = "Browser.MutableDom.DomNode")
+        "layout-engine MutableDom.DomNode must keep its private F# record identity"
+    requirePinnedContract
         (not (optimizationContract.IsSharedRecordType "ParserState"))
         "ordinary parser records must not be pinned as shared DOM records"
+
+    let mutableChildrenField = {
+        Name = "children"
+        TypeName = "list"
+        TypeArgs = ["Browser.MutableDom.DomNode"]
+        Slot = DomSchema.recordFieldSlot "Browser.MutableDom.DomNode" "children"
+        IsMutable = true
+    }
+    let mutableDomRecord = {
+        Name = "Browser.MutableDom.DomNode"
+        Fields = [mutableChildrenField]
+    }
+    let sharedWidthField = {
+        Name = DomSchema.DomNode.widthField
+        TypeName = "int64"
+        TypeArgs = []
+        Slot = DomSchema.DomNode.widthSlot
+        IsMutable = true
+    }
+    let sharedDomRecord = {
+        Name = DomSchema.DomNode.typeName
+        Fields = [sharedWidthField]
+    }
+    let mixedDomTypes = {
+        emptyTypeShapes with
+            Records =
+                Map.ofList [
+                    "Browser.MutableDom.DomNode", mutableDomRecord
+                    DomSchema.DomNode.typeName, sharedDomRecord
+                ]
+    }
+    requirePinnedContract
+        (shapeOfType mixedDomTypes "Browser.MutableDom.DomNode" = RecordValue "Browser.MutableDom.DomNode")
+        "qualified MutableDom.DomNode shape must not collapse to the shared DOM ABI record"
+    match recordFieldRawGet mutableDomRecord mutableChildrenField (HL.Var(sourceIdent "__fcs_mutable_dom_node")) with
+    | HL.Builtin(name, _) when name.StartsWith("fsharp_private_", StringComparison.Ordinal) -> ()
+    | other ->
+        requirePinnedContract
+            false
+            (sprintf "private MutableDom.DomNode.children must use F# record field lowering, got %A" other)
 
     DomSchema.SharedContract.sharedGlobalNames
     |> Set.iter (fun name ->

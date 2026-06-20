@@ -142,6 +142,13 @@ module DomNode =
     let setPendingScriptSource = "__setPendingScriptSource"
 
 module SharedContract =
+    let sharedRecordSourceTypes =
+        Set.ofList [
+            DomNode.typeName
+            "SharedDomLowering.DomNode"
+            "SharedDomApiLayout.DomNode"
+        ]
+
     let sharedRecordTypes =
         Set.ofList [
             DomNode.typeName
@@ -161,6 +168,9 @@ module SharedContract =
 
     let isSharedRecordType recordName =
         Set.contains recordName sharedRecordTypes
+
+    let isSharedRecordSourceType typeName =
+        Set.contains typeName sharedRecordSourceTypes
 
     let isSharedGlobalName name =
         Set.contains name sharedGlobalNames
