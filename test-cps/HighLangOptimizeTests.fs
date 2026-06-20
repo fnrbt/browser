@@ -171,6 +171,10 @@ let private testSemanticDomainClassifierKeepsLanguageBoundariesVisible () =
          && Js.IR.BuiltinMetadata.semanticDomain "fsharp_array_new:gc=1" = Js.IR.BuiltinMetadata.FSharpBuiltinSemantics
          && Js.IR.BuiltinMetadata.isFSharpStaticStringLookupName "fsharp_static_string_string_map_tryfind:entities"
          && Js.IR.BuiltinMetadata.isFSharpCharPredicateName "fsharp_char_is_html_attr_name_ascii"
+         && Js.IR.BuiltinMetadata.isLinearCseBuiltinName "fsharp_string_length_unchecked_value"
+         && not (Js.IR.BuiltinMetadata.isLinearCseBuiltinName "arr_get_index")
+         && Js.IR.BuiltinMetadata.isLowIrCseBuiltinName "arr_get_index"
+         && Js.IR.BuiltinMetadata.hasOnlyDummyResult "fsharp_array_set"
          && Js.IR.BuiltinMetadata.resultRootKind "heap_ref_from_abs_ptr" = Js.IR.BuiltinMetadata.ResultIsRoot
          && Js.IR.BuiltinMetadata.resultRootKind "arr_len_smi" = Js.IR.BuiltinMetadata.ResultIsNonRoot
          && Js.IR.BuiltinMetadata.resultRootKind "dom_node_id" = Js.IR.BuiltinMetadata.ResultIsNonRoot
