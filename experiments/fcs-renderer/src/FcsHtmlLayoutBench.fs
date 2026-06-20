@@ -295,6 +295,118 @@ let private scoreFloatOption value =
     | Some v -> 100000L + scaled v
     | None -> 0L
 
+let rec private scoreCssValue value =
+    match value with
+    | CssParser.Keyword text ->
+        11L + scoreString text * 3L
+    | CssParser.Length (amount, unit) ->
+        23L + scaled amount * 5L + scoreString unit * 7L
+    | CssParser.Color (r, g, b, a) ->
+        31L
+        + int64 r * 37L
+        + int64 g * 41L
+        + int64 b * 43L
+        + int64 a * 47L
+    | CssParser.CurrentColor ->
+        53L
+    | CssParser.Gradient _ ->
+        59L
+    | CssParser.Gradients values ->
+        61L + int64 values.Length * 67L
+    | CssParser.Calc _ ->
+        71L
+    | CssParser.Var (name, fallback) ->
+        73L
+        + scoreString name * 79L
+        + match fallback with
+          | Some value -> scoreCssValue value * 83L
+          | None -> 0L
+
+let private scoreSpecificity (a, b, c, d) =
+    int64 a * 3L + int64 b * 5L + int64 c * 7L + int64 d * 11L
+
+let private scoreMatchedDecl (decl: Cascade.MatchedDecl) =
+    scoreString decl.Property * 13L
+    + scoreCssValue decl.Value * 17L
+    + scoreSpecificity decl.Specificity * 19L
+    + int64 decl.Order * 23L
+    + (if decl.Important then 29L else 0L)
+
+let rec private scoreMatchedDecls index decls =
+    match decls with
+    | [] -> 0L
+    | decl :: rest ->
+        int64 index * 1009L + scoreMatchedDecl decl + scoreMatchedDecls (index + 1) rest
+
+let private scoreComputedKey weight key (computed: Map<string, CssParser.Value>) =
+    match Map.tryFind key computed with
+    | Some value -> weight + scoreCssValue value
+    | None -> 0L
+
+let private scoreComputedStyleMap (computed: Map<string, CssParser.Value>) =
+    int64 computed.Count * 101L
+    + scoreComputedKey 1000003L "display" computed
+    + scoreComputedKey 1000033L "width" computed
+    + scoreComputedKey 1000037L "height" computed
+    + scoreComputedKey 1000039L "padding-top" computed
+    + scoreComputedKey 1000081L "padding-right" computed
+    + scoreComputedKey 1000099L "padding-bottom" computed
+    + scoreComputedKey 1000117L "padding-left" computed
+    + scoreComputedKey 1000121L "border-top-width" computed
+    + scoreComputedKey 1000133L "border-right-width" computed
+    + scoreComputedKey 1000151L "border-bottom-width" computed
+    + scoreComputedKey 1000159L "border-left-width" computed
+    + scoreComputedKey 1000171L "margin-top" computed
+    + scoreComputedKey 1000183L "margin-right" computed
+    + scoreComputedKey 1000187L "margin-bottom" computed
+    + scoreComputedKey 1000193L "margin-left" computed
+
+let rec private scoreIndexedRules (index: int) (rules: Cascade.IndexedRule list) =
+    match rules with
+    | [] -> 0L
+    | rule :: rest ->
+        int64 index * 257L
+        + int64 rule.RuleIndex * 263L
+        + int64 rule.Rule.Selectors.Length * 269L
+        + int64 rule.Rule.Declarations.Length * 271L
+        + scoreIndexedRules (index + 1) rest
+
+let private scoreIndexedBucket key (bucket: Map<string, Cascade.IndexedRule list>) =
+    match Map.tryFind key bucket with
+    | Some rules -> 100000L + scoreIndexedRules 1 rules
+    | None -> 0L
+
+let private scoreIndexedStylesheet iteration =
+    let stylesheet = CssParser.parse cssFixture
+    let indexed = Cascade.indexStylesheet stylesheet
+    int64 stylesheet.Length * 101L
+    + int64 indexed.ByTag.Count * 103L
+    + int64 indexed.ByClass.Count * 107L
+    + int64 indexed.ById.Count * 109L
+    + int64 indexed.Universal.Length * 113L
+    + int64 indexed.MediaRules.Length * 127L
+    + int64 indexed.ContainerRules.Length * 131L
+    + int64 indexed.OtherRules.Length * 137L
+    + scoreIndexedBucket "main" indexed.ByTag * 139L
+    + scoreIndexedBucket "compact" indexed.ByClass * 149L
+    + scoreIndexedBucket "card" indexed.ByClass * 151L
+    + int64 (iteration % 7) * 157L
+
+let private scoreIndexedMapKeys (bucket: Map<string, Cascade.IndexedRule list>) =
+    let mutable score = 0L
+    for KeyValue(key, rules) in bucket do
+        score <- score + scoreString key * 163L + int64 rules.Length * 167L
+    score
+
+let private scoreIndexedStylesheetKeys iteration =
+    let stylesheet = CssParser.parse cssFixture
+    let indexed = Cascade.indexStylesheet stylesheet
+    scoreIndexedMapKeys indexed.ByTag * 173L
+    + scoreIndexedMapKeys indexed.ByClass * 179L
+    + scoreIndexedMapKeys indexed.ById * 181L
+    + int64 indexed.Universal.Length * 191L
+    + int64 (iteration % 7) * 193L
+
 let private shallowElementFromMutable (node: MutableDom.DomNode) =
     match node.kind with
     | MutableDom.TextNode text -> Dom.Text text
@@ -302,20 +414,101 @@ let private shallowElementFromMutable (node: MutableDom.DomNode) =
     | MutableDom.ElementNode (tag, attrs, _, _) ->
         Dom.Element(tag, Dom.HTML, Map.toList attrs, [])
 
+let private scoreRootShallowElement (root: MutableDom.DomNode) =
+    match shallowElementFromMutable root with
+    | Dom.Element (tag, _, attrs, children) ->
+        int64 tag.Length * 101L
+        + int64 attrs.Length * 103L
+        + int64 children.Length * 107L
+        + match Map.tryFind "id" (Map.ofList attrs) with
+          | Some id -> scoreString id * 109L
+          | None -> 0L
+        + match Map.tryFind "class" (Map.ofList attrs) with
+          | Some cls -> scoreString cls * 113L
+          | None -> 0L
+    | Dom.Text text ->
+        211L + scoreString text
+    | Dom.Comment text ->
+        307L + scoreString text
+
+let private rootMatchContext (root: MutableDom.DomNode) =
+    Some {
+        Cascade.Ancestors = []
+        Cascade.PrecedingSiblings = []
+        Cascade.SiblingCtx = None
+        Cascade.ChildCount = root.children.Length
+        Cascade.IsRoot = true
+        Cascade.HasFocusedDescendant = false
+    }
+
+let private rootUnitsContext viewportWidth viewportHeight : Units.Context =
+    {
+        RootFontSize = 16.0
+        FontSize = 16.0
+        ViewportWidth = viewportWidth
+        ViewportHeight = viewportHeight
+        ContainingWidth = Some viewportWidth
+        ContainingHeight = Some viewportHeight
+        ChRatio = 0.5
+        ExRatio = 0.5
+    }
+
+let private rootStyleInputs html viewportWidth viewportHeight =
+    let parsed = HtmlParser.parse html
+    let factory = MutableDom.createFactory ()
+    let root = MutableDom.fromDomNode factory parsed
+    let stylesheet = CssParser.parse cssFixture
+    let ctx = rootUnitsContext viewportWidth viewportHeight
+    root, stylesheet, ctx
+
+let private rootMatchedDecls
+    (root: MutableDom.DomNode)
+    (stylesheet: CssParser.StyleSheet)
+    (ctx: Units.Context) =
+    let indexed = Cascade.indexStylesheet stylesheet
+    Cascade.matchRulesIndexed
+        indexed
+        (shallowElementFromMutable root)
+        (Some root.interactiveState)
+        None
+        (rootMatchContext root)
+        ctx.ViewportWidth
+        ctx.ViewportHeight
+        []
+
+let private rootComputedStyleMap
+    (root: MutableDom.DomNode)
+    (stylesheet: CssParser.StyleSheet)
+    (ctx: Units.Context) =
+    let indexed = Cascade.indexStylesheet stylesheet
+    Cascade.computeElementStyleIndexed
+        ctx
+        indexed
+        (shallowElementFromMutable root)
+        Map.empty
+        (Some root.interactiveState)
+        None
+        (rootMatchContext root)
+        []
+
+let private scoreRootMatchedDecls
+    (root: MutableDom.DomNode)
+    (stylesheet: CssParser.StyleSheet)
+    (ctx: Units.Context) =
+    let decls = rootMatchedDecls root stylesheet ctx
+    int64 decls.Length * 100003L + scoreMatchedDecls 1 decls
+
+let private scoreRootComputedStyleMap
+    (root: MutableDom.DomNode)
+    (stylesheet: CssParser.StyleSheet)
+    (ctx: Units.Context) =
+    rootComputedStyleMap root stylesheet ctx |> scoreComputedStyleMap
+
 let private scoreRootCascadeStyleParts
     (root: MutableDom.DomNode)
     (stylesheet: CssParser.StyleSheet)
     (ctx: Units.Context) =
     let childCount = root.children.Length
-    let matchCtx =
-        Some {
-            Cascade.Ancestors = []
-            Cascade.PrecedingSiblings = []
-            Cascade.SiblingCtx = None
-            Cascade.ChildCount = childCount
-            Cascade.IsRoot = true
-            Cascade.HasFocusedDescendant = false
-        }
     let indexed = Cascade.indexStylesheet stylesheet
     let style, _computed =
         Cascade.computeElementStyleIndexedCached
@@ -325,7 +518,7 @@ let private scoreRootCascadeStyleParts
             Map.empty
             (Some root.interactiveState)
             None
-            matchCtx
+            (rootMatchContext root)
             (Cascade.createStyleCache ())
             []
     let box = style.BoxModel
@@ -348,23 +541,63 @@ let private scoreRootCascadeStyleParts
         + scaled box.Margin.Left * 41L
     displayAndChildren * 1000000000000L + widthAndHeight * 1000000L + spacing
 
+let private scoreRootCascadeStylePartsDirect
+    (root: MutableDom.DomNode)
+    (stylesheet: CssParser.StyleSheet)
+    (ctx: Units.Context) =
+    let childCount = root.children.Length
+    let indexed = Cascade.indexStylesheet stylesheet
+    let style, _computed =
+        Cascade.computeElementStyleIndexedResolved
+            ctx
+            indexed
+            (shallowElementFromMutable root)
+            Map.empty
+            (Some root.interactiveState)
+            None
+            (rootMatchContext root)
+            []
+    let box = style.BoxModel
+    let displayAndChildren =
+        displayCode style.Display * 1000L + int64 childCount
+    let widthAndHeight =
+        scoreFloatOption style.Width * 1000L + scoreFloatOption style.Height
+    let spacing =
+        scaled box.Padding.Top * 3L
+        + scaled box.Padding.Right * 5L
+        + scaled box.Padding.Bottom * 7L
+        + scaled box.Padding.Left * 11L
+        + scaled box.Border.Top.Width * 13L
+        + scaled box.Border.Right.Width * 17L
+        + scaled box.Border.Bottom.Width * 19L
+        + scaled box.Border.Left.Width * 23L
+        + scaled box.Margin.Top * 29L
+        + scaled box.Margin.Right * 31L
+        + scaled box.Margin.Bottom * 37L
+        + scaled box.Margin.Left * 41L
+    displayAndChildren * 1000000000000L + widthAndHeight * 1000000L + spacing
+
 let private runHtmlLayoutRootStyleParts html viewportWidth viewportHeight =
+    let root, stylesheet, ctx = rootStyleInputs html viewportWidth viewportHeight
+    scoreRootCascadeStyleParts root stylesheet ctx
+
+let private runHtmlLayoutRootStylePartsDirect html viewportWidth viewportHeight =
+    let root, stylesheet, ctx = rootStyleInputs html viewportWidth viewportHeight
+    scoreRootCascadeStylePartsDirect root stylesheet ctx
+
+let private runHtmlLayoutRootMatchedDecls html viewportWidth viewportHeight =
+    let root, stylesheet, ctx = rootStyleInputs html viewportWidth viewportHeight
+    scoreRootMatchedDecls root stylesheet ctx
+
+let private runHtmlLayoutRootComputedStyleMap html viewportWidth viewportHeight =
+    let root, stylesheet, ctx = rootStyleInputs html viewportWidth viewportHeight
+    scoreRootComputedStyleMap root stylesheet ctx
+
+let private runHtmlLayoutRootElement html =
     let parsed = HtmlParser.parse html
     let factory = MutableDom.createFactory ()
     let root = MutableDom.fromDomNode factory parsed
-    let stylesheet = CssParser.parse cssFixture
-    let ctx : Units.Context =
-        {
-            RootFontSize = 16.0
-            FontSize = 16.0
-            ViewportWidth = viewportWidth
-            ViewportHeight = viewportHeight
-            ContainingWidth = Some viewportWidth
-            ContainingHeight = Some viewportHeight
-            ChRatio = 0.5
-            ExRatio = 0.5
-        }
-    scoreRootCascadeStyleParts root stylesheet ctx
+    scoreRootShallowElement root
 
 let private parsedDomForIteration iteration =
     let html = if iteration % 2 = 0 then htmlA else htmlB
@@ -378,6 +611,112 @@ let private mutableDomForIteration iteration =
 let private scoreStylesheet iteration =
     let stylesheet = CssParser.parse cssFixture
     int64 stylesheet.Length * 101L + int64 (iteration % 7) * 17L
+
+let rec private scoreSelector selector =
+    match selector with
+    | CssParser.Element tag ->
+        101L + scoreString tag * 3L
+    | CssParser.Class cls ->
+        103L + scoreString cls * 5L
+    | CssParser.Id id ->
+        107L + scoreString id * 7L
+    | CssParser.Universal ->
+        109L
+    | CssParser.Attribute (name, _, value) ->
+        113L + scoreString name * 11L + scoreStringOption value * 13L
+    | CssParser.WithPseudoClass (baseSelector, _) ->
+        127L + scoreSelector baseSelector * 17L
+    | CssParser.WithPseudoElement (baseSelector, _) ->
+        131L + scoreSelector baseSelector * 19L
+    | CssParser.WithAttribute (baseSelector, name, _, value) ->
+        137L + scoreSelector baseSelector * 23L + scoreString name * 29L + scoreStringOption value * 31L
+    | CssParser.Compound (left, right) ->
+        139L + scoreSelector left * 37L + scoreSelector right * 41L
+    | CssParser.Combined (left, _, right) ->
+        149L + scoreSelector left * 43L + scoreSelector right * 47L
+
+and private scoreStringOption value =
+    match value with
+    | Some text -> 151L + scoreString text
+    | None -> 0L
+
+let rec private scoreSelectorList index selectors =
+    match selectors with
+    | [] -> 0L
+    | selector :: rest ->
+        int64 index * 157L + scoreSelector selector + scoreSelectorList (index + 1) rest
+
+let private scoreDeclaration (decl: CssParser.Declaration) =
+    scoreString decl.Property * 163L
+    + scoreCssValue decl.Value * 167L
+    + (if decl.Important then 173L else 0L)
+
+let rec private scoreDeclarationList index declarations =
+    match declarations with
+    | [] -> 0L
+    | decl :: rest ->
+        int64 index * 179L + scoreDeclaration decl + scoreDeclarationList (index + 1) rest
+
+let private scoreCssRule (rule: CssParser.Rule) =
+    int64 rule.Selectors.Length * 181L
+    + int64 rule.Declarations.Length * 191L
+    + scoreSelectorList 1 rule.Selectors * 193L
+    + scoreDeclarationList 1 rule.Declarations * 197L
+
+let rec private scoreStylesheetDetailsList index items =
+    match items with
+    | [] -> 0L
+    | item :: rest ->
+        let itemScore =
+            match item with
+            | CssParser.NormalRule rule -> 211L + scoreCssRule rule
+            | CssParser.MediaRule rule -> 223L + int64 rule.Items.Length
+            | CssParser.ContainerRule rule -> 227L + int64 rule.Items.Length
+            | CssParser.SupportsRule rule -> 229L + int64 rule.Items.Length
+            | CssParser.LayerRule rule -> 233L + int64 rule.Items.Length
+            | CssParser.KeyframesRule rule -> 239L + scoreString rule.Name
+            | CssParser.FontFaceRule rule -> 241L + int64 rule.Declarations.Length
+            | CssParser.ImportRule rule -> 251L + scoreString rule.Url
+            | CssParser.PageRule rule -> 257L + scoreStringOption rule.Selector
+            | CssParser.PropertyRule rule -> 263L + scoreString rule.Name
+            | CssParser.ScopeRule rule ->
+                269L + scoreStringOption rule.Root + scoreStringOption rule.Limit + int64 rule.Items.Length
+            | CssParser.NestedSelectorRule (selectorText, declarations) ->
+                271L + scoreString selectorText + int64 declarations.Length
+        int64 index * 277L + itemScore + scoreStylesheetDetailsList (index + 1) rest
+
+let private scoreStylesheetDetails iteration =
+    let stylesheet = CssParser.parse cssFixture
+    scoreStylesheetDetailsList 1 stylesheet + int64 (iteration % 7) * 281L
+
+let private scoreCssFirstSelector iteration =
+    let baseScore =
+        match CssParser.parse cssFixture with
+        | CssParser.NormalRule rule :: _ ->
+            match rule.Selectors with
+            | CssParser.Element tag :: _ -> 1009L + scoreString tag * 101L
+            | CssParser.Class cls :: _ -> 1013L + scoreString cls * 103L
+            | CssParser.Id id :: _ -> 1019L + scoreString id * 107L
+            | _ -> 1021L
+        | _ ->
+            0L
+    baseScore + int64 (iteration % 7) * 109L
+
+let rec private scoreCssDeclarationNames (index: int) (declarations: CssParser.Declaration list) =
+    match declarations with
+    | [] -> 0L
+    | decl :: rest ->
+        int64 index * 1103L + scoreString decl.Property * 1109L + scoreCssDeclarationNames (index + 1) rest
+
+let private scoreCssFirstDeclarationNames iteration =
+    let baseScore =
+        match CssParser.parse cssFixture with
+        | CssParser.NormalRule rule :: _ ->
+            int64 rule.Declarations.Length * 1117L
+            + scoreCssDeclarationNames 1 rule.Declarations
+        | _ ->
+            0L
+    baseScore + int64 (iteration % 7) * 1123L
 
 let private runHtmlLayout html viewportWidth viewportHeight =
     let parsed = HtmlParser.parse html
@@ -551,6 +890,38 @@ let htmlLayoutMutableDomStylesBench (iterations: int) =
 let htmlLayoutCssBench (iterations: int) =
     runBench iterations scoreStylesheet
 
+let htmlLayoutCssDetailsBench (iterations: int) =
+    runBench iterations scoreStylesheetDetails
+
+let htmlLayoutCssFirstSelectorBench (iterations: int) =
+    runBench iterations scoreCssFirstSelector
+
+let htmlLayoutCssFirstDeclarationNamesBench (iterations: int) =
+    runBench iterations scoreCssFirstDeclarationNames
+
+let htmlLayoutIndexedStylesheetBench (iterations: int) =
+    runBench iterations scoreIndexedStylesheet
+
+let htmlLayoutIndexedStylesheetKeysBench (iterations: int) =
+    runBench iterations scoreIndexedStylesheetKeys
+
+let htmlLayoutRootElementBench (iterations: int) =
+    runBench iterations (fun i ->
+        let html = if i % 2 = 0 then htmlA else htmlB
+        runHtmlLayoutRootElement html)
+
+let htmlLayoutRootMatchedDeclsBench (iterations: int) =
+    runBench iterations (fun i ->
+        let html = if i % 2 = 0 then htmlA else htmlB
+        let width = if i % 3 = 0 then 420.0 else 360.0
+        runHtmlLayoutRootMatchedDecls html width 640.0)
+
+let htmlLayoutRootComputedMapBench (iterations: int) =
+    runBench iterations (fun i ->
+        let html = if i % 2 = 0 then htmlA else htmlB
+        let width = if i % 3 = 0 then 420.0 else 360.0
+        runHtmlLayoutRootComputedStyleMap html width 640.0)
+
 let htmlLayoutShallowBench (iterations: int) =
     runBench iterations (fun i ->
         let html = if i % 2 = 0 then htmlA else htmlB
@@ -568,6 +939,12 @@ let htmlLayoutRootStylePartsBench (iterations: int) =
         let html = if i % 2 = 0 then htmlA else htmlB
         let width = if i % 3 = 0 then 420.0 else 360.0
         runHtmlLayoutRootStyleParts html width 640.0)
+
+let htmlLayoutRootStylePartsDirectBench (iterations: int) =
+    runBench iterations (fun i ->
+        let html = if i % 2 = 0 then htmlA else htmlB
+        let width = if i % 3 = 0 then 420.0 else 360.0
+        runHtmlLayoutRootStylePartsDirect html width 640.0)
 
 let htmlLayoutBench (iterations: int) =
     runBench iterations (fun i ->

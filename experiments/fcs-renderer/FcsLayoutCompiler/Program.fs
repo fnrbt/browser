@@ -3067,6 +3067,14 @@ let private findRecordForFields (types: TypeShapes) fieldNames =
     |> Seq.tryPick (fun record ->
         if recordFieldSetMatchesExactly fieldNames record then Some record else None)
 
+let private findUniqueRecordForFields (types: TypeShapes) fieldNames =
+    allRecordShapes types
+    |> List.choose (fun record ->
+        if recordFieldSetMatchesExactly fieldNames record then Some record else None)
+    |> function
+       | [record] -> Some record
+       | _ -> None
+
 let private findRecordContainingFields (types: TypeShapes) fieldNames =
     allRecordShapes types
     |> List.choose (fun record ->
@@ -5093,6 +5101,24 @@ and private lowerForEach env expr =
                         (HL.Seq(
                             HL.Let([itemId], listHeadUnchecked cur, bindAndLower (HL.Var itemId) elemShape),
                             HL.Set(curId, listTailUnchecked cur)))))
+        | MapValue
+        | TypedMapValue _ ->
+            let curId = freshIdent "foreach_map_cur"
+            let itemId = freshIdent "foreach_item"
+            let cur = HL.Var curId
+            let keyShape, valueShape = mapKeyValueShapes enumLowered.Shape
+            let elemShape = TupleValue [keyShape; valueShape]
+            HL.Let(
+                [arrayId],
+                enumLowered.Expr,
+                HL.Let(
+                    [curId],
+                    HL.Var arrayId,
+                    HL.whileLoop
+                        (listIsConsRaw cur)
+                        (HL.Seq(
+                            HL.Let([itemId], listHeadUnchecked cur, bindAndLower (HL.Var itemId) elemShape),
+                            HL.Set(curId, listTailUnchecked cur)))))
         | StringValue ->
             let charAt =
                 let builtin =
@@ -5686,6 +5712,65 @@ and private inferExprShape env functionReturnShapes expr =
         argExprs
         |> List.filter (unitConst >> not)
         |> List.map (inferExprShape env functionReturnShapes)
+    let inferRecordExprShape expr =
+        let _, fields = unionCaseAndFields expr
+        let copyShape =
+            tryRecordCopyExpr fields
+            |> Option.map (inferExprShape env functionReturnShapes)
+        let copyRecord =
+            copyShape
+            |> Option.bind (fun shape ->
+                recordShapeNameAndArgs shape
+                |> Option.bind (fun (recordName, typeArgs) ->
+                    tryFindRecordShapeByName env.Types recordName
+                    |> Option.map (fun record -> record, typeArgs)))
+        let recordFields =
+            tryField "recordFields" fields
+            |> Option.bind tryAsList
+            |> Option.defaultValue []
+            |> List.map parseRecordExprField
+        let fieldNames =
+            recordFields |> List.map (fun (_, fieldName, _) -> fieldName)
+        let hasCopy = Option.isSome copyShape
+        let acceptsFields record =
+            if hasCopy then recordFieldSetContains fieldNames record
+            else recordFieldSetMatchesExactly fieldNames record
+        let shapeForRecord (record: RecordShape) typeArgs =
+            match typeArgs with
+            | [] -> RecordValue record.Name
+            | args -> GenericRecordValue(record.Name, args)
+        let fallbackRecord () =
+            if hasCopy then findRecordContainingFields env.Types fieldNames
+            else findUniqueRecordForFields env.Types fieldNames
+        let hints =
+            recordFields
+            |> List.choose (fun (recordHint, _, _) -> recordHint)
+            |> List.distinct
+        if List.isEmpty fieldNames then
+            UnknownValue
+        else
+            match copyRecord, hints with
+            | Some(baseRecord, typeArgs), [] ->
+                if acceptsFields baseRecord then shapeForRecord baseRecord typeArgs else UnknownValue
+            | Some(baseRecord, typeArgs), [recordHint] ->
+                match tryFindRecordShapeByName env.Types recordHint with
+                | Some hinted when hinted.Name = baseRecord.Name && acceptsFields baseRecord ->
+                    shapeForRecord baseRecord typeArgs
+                | _ -> UnknownValue
+            | Some _, _ ->
+                UnknownValue
+            | None, [recordHint] ->
+                tryFindRecordShapeByName env.Types recordHint
+                |> Option.filter acceptsFields
+                |> Option.orElseWith fallbackRecord
+                |> Option.map (fun record -> RecordValue record.Name)
+                |> Option.defaultValue UnknownValue
+            | None, [] ->
+                fallbackRecord ()
+                |> Option.map (fun record -> RecordValue record.Name)
+                |> Option.defaultValue UnknownValue
+            | None, _ ->
+                UnknownValue
     let inferLetBindings env parsed body =
         let rec loop env parsed =
             match parsed with
@@ -5938,6 +6023,8 @@ and private inferExprShape env functionReturnShapes expr =
         |> List.map parseAnonRecordExprField
         |> List.map (fun (fieldName, fieldExpr) -> fieldName, inferExprShape env functionReturnShapes fieldExpr)
         |> AnonRecordValue
+    | "Record" ->
+        inferRecordExprShape expr
     | "LetOrUse" ->
         let _, rawFields = unionCaseAndFields expr
         let expr, fields =
@@ -6066,6 +6153,9 @@ and private inferExprShape env functionReturnShapes expr =
                     if pieces.Length = 0 then pipeFuncName else pieces.[pieces.Length - 1]
                 let pipeArgs = pipeArgExprs |> List.filter (unitConst >> not)
                 match pipeArgs with
+                | [fnArg] when isMapOp "map" pipeFuncName pipeLastName || (pipeLastName = "map" && isMapShape sourceShape) ->
+                    let keyShape, valueShape = mapKeyValueShapes sourceShape
+                    TypedMapValue(keyShape, inferAppliedFunctionShape fnArg [keyShape; valueShape])
                 | [fnArg] when isCollectionOp "sumBy" pipeFuncName pipeLastName ->
                     numericAccumulatorShape (inferAppliedFunctionShape fnArg [arrayElementShape sourceShape])
                 | [fnArg] when isCollectionOp "minBy" pipeFuncName pipeLastName || isCollectionOp "maxBy" pipeFuncName pipeLastName ->
@@ -6127,6 +6217,11 @@ and private inferExprShape env functionReturnShapes expr =
             | "find", [_; mapShape] when funcName = "Map.find" || funcName.EndsWith(".Map.find", StringComparison.Ordinal) || isMapShape mapShape ->
                 let _, valueShape = mapKeyValueShapes mapShape
                 valueShape
+            | "map", [_; sourceShape] when isMapOp "map" funcName lastName || isMapShape sourceShape ->
+                let keyShape, valueShape = mapKeyValueShapes sourceShape
+                match argExprs |> List.filter (unitConst >> not) with
+                | fnExpr :: _ -> TypedMapValue(keyShape, inferAppliedFunctionShape fnExpr [keyShape; valueShape])
+                | _ -> TypedMapValue(keyShape, UnknownValue)
             | "map", [_; sourceShape] when isNamedOptionOp "map" funcName lastName || isFSharpOptionShape sourceShape ->
                 OptionValue(inferAppliedFunctionShape (argExprs |> List.filter (unitConst >> not) |> List.head) [optionElementShape sourceShape])
             | "bind", [_; sourceShape] when isNamedOptionOp "bind" funcName lastName || isFSharpOptionShape sourceShape ->
@@ -6382,6 +6477,9 @@ and private collectLocalFunctionCallObservations env targetNames arities functio
                         if pieces.Length = 0 then pipeFuncName else pieces.[pieces.Length - 1]
                     let pipeArgs = pipeArgExprs |> List.filter (unitConst >> not)
                     match pipeArgs with
+                    | [fnArg] when isMapOp "map" pipeFuncName pipeLastName || (pipeLastName = "map" && isMapShape sourceShape) ->
+                        let keyShape, valueShape = mapKeyValueShapes sourceShape
+                        addFunctionValueObservation fnArg [keyShape; valueShape] observations
                     | [fnArg] when isCollectionOp "sumBy" pipeFuncName pipeLastName || isCollectionOp "minBy" pipeFuncName pipeLastName || isCollectionOp "maxBy" pipeFuncName pipeLastName || isCollectionOp "sortBy" pipeFuncName pipeLastName ->
                         addFunctionValueObservation fnArg [arrayElementShape sourceShape] observations
                     | [fnArg] when isCollectionOp "sortWith" pipeFuncName pipeLastName ->
@@ -6405,6 +6503,10 @@ and private collectLocalFunctionCallObservations env targetNames arities functio
             | [fnArg; sourceArg] when (lastName = "map" || lastName = "bind") && isFSharpOptionShape (inferExprShape env functionReturnShapes sourceArg) ->
                 let sourceShape = inferExprShape env functionReturnShapes sourceArg
                 addFunctionValueObservation fnArg [optionElementShape sourceShape] directObservations
+            | [fnArg; sourceArg] when isMapOp "map" funcName lastName || (lastName = "map" && isMapShape (inferExprShape env functionReturnShapes sourceArg)) ->
+                let sourceShape = inferExprShape env functionReturnShapes sourceArg
+                let keyShape, valueShape = mapKeyValueShapes sourceShape
+                addFunctionValueObservation fnArg [keyShape; valueShape] directObservations
             | [fnArg; sourceArg] when isCollectionOp "sumBy" funcName lastName || isCollectionOp "minBy" funcName lastName || isCollectionOp "maxBy" funcName lastName || isCollectionOp "sortBy" funcName lastName ->
                 let sourceShape = inferExprShape env functionReturnShapes sourceArg
                 addFunctionValueObservation fnArg [arrayElementShape sourceShape] directObservations
@@ -6766,6 +6868,9 @@ and private inferTopLevelFunctionParamShapes (types: TypeShapes) (bindings: Bind
                             if pieces.Length = 0 then pipeFuncName else pieces.[pieces.Length - 1]
                         let pipeArgs = pipeArgExprs |> List.filter (unitConst >> not)
                         match pipeArgs with
+                        | [fnArg] when isMapOp "map" pipeFuncName pipeLastName || (pipeLastName = "map" && isMapShape sourceShape) ->
+                            let keyShape, valueShape = mapKeyValueShapes sourceShape
+                            observeFunctionValue fnArg [keyShape; valueShape] observations
                         | [fnArg] when isCollectionOp "sumBy" pipeFuncName pipeLastName || isCollectionOp "minBy" pipeFuncName pipeLastName || isCollectionOp "maxBy" pipeFuncName pipeLastName || isCollectionOp "sortBy" pipeFuncName pipeLastName ->
                             observeFunctionValue fnArg [arrayElementShape sourceShape] observations
                         | [fnArg] when isCollectionOp "sortWith" pipeFuncName pipeLastName ->
@@ -6795,6 +6900,10 @@ and private inferTopLevelFunctionParamShapes (types: TypeShapes) (bindings: Bind
                     observePipedCollection sourceArg fnExpr directObservations
                 | [fnExpr; sourceArg] when lastName = "op_PipeLeft" || lastName = "op_PipeLeft2" ->
                     observePipedCollection sourceArg fnExpr directObservations
+                | [fnArg; sourceArg] when isMapOp "map" funcName lastName || (lastName = "map" && isMapShape (inferExprShape env returnShapes sourceArg)) ->
+                    let sourceShape = inferExprShape env returnShapes sourceArg
+                    let keyShape, valueShape = mapKeyValueShapes sourceShape
+                    observeFunctionValue fnArg [keyShape; valueShape] directObservations
                 | [fnArg; sourceArg] when isCollectionOp "sumBy" funcName lastName || isCollectionOp "minBy" funcName lastName || isCollectionOp "maxBy" funcName lastName || isCollectionOp "sortBy" funcName lastName ->
                     let sourceShape = inferExprShape env returnShapes sourceArg
                     observeFunctionValue fnArg [arrayElementShape sourceShape] directObservations
@@ -9423,6 +9532,8 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
             lowerCollectionContainsValue name lastName (lowerExprWithShape env itemExpr) source
         | name, [countExpr], [source] when isCollectionOp "take" name lastName ->
             lowerListTakeValue (lowerExprWithShape env countExpr) source
+        | name, [fnExpr], [source] when isMapOp "map" canonicalFuncName lastName || isMapOp "map" funcName lastName || (lastName = "map" && isMapShape source.Shape) ->
+            lowerMapMapValue env fnExpr source
         | name, [fnExpr], [source] when isArrayCollectionOp "map" name lastName || (isCollectionOp "map" name lastName && isFSharpArrayShape source.Shape) ->
             lowerArrayMapValue env fnExpr source
         | name, [fnExpr], [source] when isCollectionOp "map" name lastName ->
@@ -9667,6 +9778,59 @@ and private lowerListMapValue env fnExpr source =
 
 and private lowerListMap env fnExpr listExpr =
     lowerListMapValue env fnExpr (lowerExprWithShape env listExpr)
+
+and private lowerMapMapValue env fnExpr source =
+    let sourceId = freshIdent "map_map_source"
+    let curId = freshIdent "map_map_cur"
+    let resultId = freshIdent "map_map_result"
+    let itemId = freshIdent "map_map_item"
+    let mappedId = freshIdent "map_map_mapped"
+    let cur = HL.Var curId
+    let item = HL.Var itemId
+    let keyShape, valueShape = mapKeyValueShapes source.Shape
+    let key =
+        {
+            Expr = aggregateSlotLoadExprForShape keyShape (fsharpPackedFieldGet item 0L)
+            Shape = keyShape
+        }
+    let value =
+        {
+            Expr = aggregateSlotLoadExprForShape valueShape (fsharpPackedFieldGet item 1L)
+            Shape = valueShape
+        }
+    let mapped = lowerApplyFunctionExpr env fnExpr [key; value]
+    let mappedValue = { Expr = HL.Var mappedId; Shape = mapped.Shape }
+    let entryShape = TupleValue [keyShape; mapped.Shape]
+    let entry =
+        fsharpTupleNewWithMask
+            [aggregateSlotExpr key; aggregateSlotExpr mappedValue]
+            [aggregateSlotIsGcRoot keyShape; aggregateSlotIsGcRoot mapped.Shape]
+    {
+        Expr =
+            HL.Let(
+                [sourceId],
+                lowerToListValue source,
+                HL.Let(
+                    [curId],
+                    HL.Var sourceId,
+                    HL.Let(
+                        [resultId],
+                        listNilValue,
+                        HL.Seq(
+                            HL.whileLoop
+                                (listIsConsRaw cur)
+                                (HL.Let(
+                                    [itemId],
+                                    listHeadUnchecked cur,
+                                    HL.Let(
+                                        [mappedId],
+                                        mapped.Expr,
+                                        HL.Seq(
+                                            HL.Set(resultId, listConsWithHeadShape entry (HL.Var resultId) entryShape),
+                                            HL.Set(curId, listTailUnchecked cur))))),
+                            lowerListRevValue (HL.Var resultId)))))
+        Shape = TypedMapValue(keyShape, mapped.Shape)
+    }
 
 and private lowerListMapiValue env fnExpr source =
     let sourceId = freshIdent "list_mapi_source"
@@ -14142,6 +14306,10 @@ and private lowerApplication env expr =
             | [value] when value.Shape = StringValue -> lowerStringTryHeadValue value
             | [value] -> lowerArrayTryHeadValue value
             | _ -> failwithf "%s expected one argument, got %d" funcName loweredArgs.Length
+        | name, _ when isMapOp "map" canonicalFuncName lastName || isMapOp "map" funcName lastName || (lastName = "map" && loweredArgs.Length = 2 && isMapShape loweredArgs.[1].Shape) ->
+            match argExprs with
+            | [fnExpr; mapExpr] -> lowerMapMapValue env fnExpr (lowerExprWithShape env mapExpr)
+            | _ -> failwithf "Map.map expected two arguments, got %d" argExprs.Length
         | name, _ when isArrayCollectionOp "map" name lastName ->
             match argExprs with
             | [fnExpr; arrayExpr] -> lowerArrayMapValue env fnExpr (lowerExprWithShape env arrayExpr)
@@ -14521,13 +14689,30 @@ and private lowerApplication env expr =
 
     wrapLambdaBindings result
 
+and private lowerExprWithExpectedShape env expectedShape expr =
+    match expectedShape, caseName expr with
+    | RecordValue recordName, "Record"
+    | GenericRecordValue(recordName, _), "Record" ->
+        lowerRecordConstructionWithExpected env (Some recordName) expr
+    | _ ->
+        lowerExprWithShape env expr
+
+and private lowerExprForExpectedField env (field: FieldShape) expr =
+    lowerExprWithExpectedShape env (shapeOfDeclaredFieldType env.Types field) expr
+
 and private lowerStandaloneUnionConstruction env funcName caseName argExprs =
     let unionShape, caseShape, argExprs, _ =
         resolveUnionCaseForArgExprs env funcName caseName argExprs
         |> Option.defaultWith (fun () -> failwithf "Unknown union case '%s'" caseName)
     let unionName = unionShape.Name
     let objId = freshIdent "union"
-    let argValues = argExprs |> List.filter (unitConst >> not) |> List.map (lowerExprWithShape env)
+    let argExprs = argExprs |> List.filter (unitConst >> not)
+    let argValues =
+        if argExprs.Length = caseShape.Fields.Length then
+            (caseShape.Fields, argExprs)
+            ||> List.map2 (lowerExprForExpectedField env)
+        else
+            argExprs |> List.map (lowerExprWithShape env)
     if argValues.Length <> caseShape.Fields.Length then
         failwithf "Union case '%s' expected %d fields, got %d" caseName caseShape.Fields.Length argValues.Length
     if unionName = fsharpOptionUnionName then
@@ -14757,7 +14942,13 @@ and private lowerRecordConstructionWithExpected env expectedRecordName expr =
             match Map.tryFind field.TypeName env.Types.Unions, tryUnionConstruction env fieldExpr with
             | Some unionShape, Some(_, caseShape, argExprs) ->
                 let argExprs = expandTupledArgs caseShape.Fields.Length argExprs
-                let argValues = argExprs |> List.filter (unitConst >> not) |> List.map (lowerExprWithShape fieldEnv)
+                let argExprs = argExprs |> List.filter (unitConst >> not)
+                let argValues =
+                    if argExprs.Length = caseShape.Fields.Length then
+                        (caseShape.Fields, argExprs)
+                        ||> List.map2 (lowerExprForExpectedField fieldEnv)
+                    else
+                        argExprs |> List.map (lowerExprWithShape fieldEnv)
                 if argValues.Length <> caseShape.Fields.Length then
                     failwithf "Union case '%s' expected %d fields, got %d" caseShape.Name caseShape.Fields.Length argValues.Length
                 [ yield (call "hidden_slot_set" [
@@ -14869,7 +15060,13 @@ and private lowerLongIdentSet env expr =
             match Map.tryFind field.TypeName env.Types.Unions, tryUnionConstruction env rhs with
             | Some _unionShape, Some(_, caseShape, argExprs) ->
                 let argExprs = expandTupledArgs caseShape.Fields.Length argExprs
-                let argValues = argExprs |> List.filter (unitConst >> not) |> List.map (lowerExprWithShape env)
+                let argExprs = argExprs |> List.filter (unitConst >> not)
+                let argValues =
+                    if argExprs.Length = caseShape.Fields.Length then
+                        (caseShape.Fields, argExprs)
+                        ||> List.map2 (lowerExprForExpectedField env)
+                    else
+                        argExprs |> List.map (lowerExprWithShape env)
                 let sets =
                     [ yield (call "hidden_slot_set" [
                             HL.Var(sourceIdent targetName)
@@ -18153,6 +18350,8 @@ let rec private countManagedCssItem item =
         1 + rule.Query.Length + (rule.Items |> List.sumBy countManagedCssItem)
     | Browser.CssParser.PropertyRule rule ->
         1 + rule.Name.Length + rule.Declarations.Length
+    | Browser.CssParser.NestedSelectorRule (selectorText, declarations) ->
+        1 + selectorText.Length + declarations.Length
     | Browser.CssParser.ScopeRule rule ->
         1
         + (rule.Root |> Option.map _.Length |> Option.defaultValue 0)
@@ -18680,9 +18879,18 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "html-layout-mutable-dom-attrs" -> Browser.FcsHtmlLayoutBench.htmlLayoutMutableDomAttrsBench
         | "html-layout-mutable-dom-styles" -> Browser.FcsHtmlLayoutBench.htmlLayoutMutableDomStylesBench
         | "html-layout-css" -> Browser.FcsHtmlLayoutBench.htmlLayoutCssBench
+        | "html-layout-css-details" -> Browser.FcsHtmlLayoutBench.htmlLayoutCssDetailsBench
+        | "html-layout-css-first-selector" -> Browser.FcsHtmlLayoutBench.htmlLayoutCssFirstSelectorBench
+        | "html-layout-css-first-declaration-names" -> Browser.FcsHtmlLayoutBench.htmlLayoutCssFirstDeclarationNamesBench
+        | "html-layout-indexed-stylesheet" -> Browser.FcsHtmlLayoutBench.htmlLayoutIndexedStylesheetBench
+        | "html-layout-indexed-stylesheet-keys" -> Browser.FcsHtmlLayoutBench.htmlLayoutIndexedStylesheetKeysBench
+        | "html-layout-root-element" -> Browser.FcsHtmlLayoutBench.htmlLayoutRootElementBench
+        | "html-layout-root-matched-decls" -> Browser.FcsHtmlLayoutBench.htmlLayoutRootMatchedDeclsBench
+        | "html-layout-root-computed-map" -> Browser.FcsHtmlLayoutBench.htmlLayoutRootComputedMapBench
         | "html-layout-shallow" -> Browser.FcsHtmlLayoutBench.htmlLayoutShallowBench
         | "html-layout-shallow-parts" -> Browser.FcsHtmlLayoutBench.htmlLayoutShallowPartsBench
         | "html-layout-root-style-parts" -> Browser.FcsHtmlLayoutBench.htmlLayoutRootStylePartsBench
+        | "html-layout-root-style-parts-direct" -> Browser.FcsHtmlLayoutBench.htmlLayoutRootStylePartsDirectBench
         | "html-layout" -> Browser.FcsHtmlLayoutBench.htmlLayoutBench
         | "set-constructor" -> Browser.FcsSetConstructorBench.setConstructorBench
         | "environment-default" -> Browser.FcsSetConstructorBench.environmentDefaultBench
