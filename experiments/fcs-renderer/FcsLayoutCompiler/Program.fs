@@ -1577,6 +1577,12 @@ let private unsignedInt64Shape = IntValue(W64, Unsigned)
 let private int32Shape = signedInt32Shape
 let private int64Shape = signedInt64Shape
 
+let private shapeOfIntLiteral value =
+    if value >= int64 Int32.MinValue && value <= int64 Int32.MaxValue then
+        int32Shape
+    else
+        int64Shape
+
 let private widenIntWidth left right =
     let rank =
         function
@@ -2103,7 +2109,7 @@ let private overlayValueShapes baseValues overlay =
 
 let private shapeOfLiteralExpr expr =
     match expr with
-    | HL.Lit(HL.LInt _) -> int32Shape
+    | HL.Lit(HL.LInt n) -> shapeOfIntLiteral n
     | HL.Lit(HL.LFloat _) -> FloatValue
     | HL.Lit(HL.LString _) -> StringValue
     | _ -> UnknownValue
@@ -2630,7 +2636,8 @@ let private tryLowerRecordPathValue (env: LowerEnv) names : LoweredExpr option =
 
 let private lowerAliasedReference (env: LowerEnv) canonical =
     if Map.containsKey canonical env.Constants then
-        { Expr = HL.Lit(HL.LInt env.Constants.[canonical]); Shape = int32Shape }
+        let value = env.Constants.[canonical]
+        { Expr = HL.Lit(HL.LInt value); Shape = shapeOfIntLiteral value }
     elif Map.containsKey canonical env.TopValues then
         let expr, shape = env.TopValues.[canonical]
         lowerTopValueReference canonical expr shape
@@ -3292,7 +3299,7 @@ and private lowerExprWithShape (env: LowerEnv) (expr: obj) : LoweredExpr =
         let lit = literalOfConst constValue
         let shape =
             match shapeOfConstValue constValue, lit with
-            | UnknownValue, HL.Lit(HL.LInt _) -> int32Shape
+            | UnknownValue, HL.Lit(HL.LInt n) -> shapeOfIntLiteral n
             | UnknownValue, HL.Lit(HL.LFloat _) -> FloatValue
             | UnknownValue, HL.Lit(HL.LString _) -> StringValue
             | known, _ -> known
@@ -3314,7 +3321,8 @@ and private lowerExprWithShape (env: LowerEnv) (expr: obj) : LoweredExpr =
                 | Some lowered -> lowered
                 | None ->
                     if Map.containsKey name env.Constants then
-                        { Expr = HL.Lit(HL.LInt env.Constants.[name]); Shape = int32Shape }
+                        let value = env.Constants.[name]
+                        { Expr = HL.Lit(HL.LInt value); Shape = shapeOfIntLiteral value }
                     elif Map.containsKey name env.TopValues then
                         let expr, shape = env.TopValues.[name]
                         lowerTopValueReference name expr shape
@@ -3346,7 +3354,8 @@ and private lowerExprWithShape (env: LowerEnv) (expr: obj) : LoweredExpr =
                     | Some lowered -> lowered
                     | None ->
                         if Map.containsKey name env.Constants then
-                            { Expr = HL.Lit(HL.LInt env.Constants.[name]); Shape = int32Shape }
+                            let value = env.Constants.[name]
+                            { Expr = HL.Lit(HL.LInt value); Shape = shapeOfIntLiteral value }
                         elif Map.containsKey name env.TopValues then
                             let expr, shape = env.TopValues.[name]
                             lowerTopValueReference name expr shape
@@ -14692,7 +14701,7 @@ let private buildHighLangEntry parseTree entryName args =
         args
         |> List.map (function
             | HL.Lit(HL.LString _) -> StringValue
-            | HL.Lit(HL.LInt _) -> int32Shape
+            | HL.Lit(HL.LInt n) -> shapeOfIntLiteral n
             | _ -> UnknownValue)
     let topLevelParamShapes, topLevelFunctionShapes =
         timeFcsEntryPhase
@@ -18425,6 +18434,16 @@ let private checkFcsSignedness () =
     match recordFieldStoredValue rawRecord uintField unsignedA with
     | HL.Op(IAnd W64, [_; HL.Lit(HL.LInt 0xFFFFFFFFL)]) -> ()
     | other -> failwithf "fcs signedness check failed: compact uint32 stored as %A" other
+
+    let displayBaseLiteral = 0x560000000000L
+    let displayBaseValue = { Expr = intLit displayBaseLiteral; Shape = shapeOfIntLiteral displayBaseLiteral }
+    requireFcsSignedness
+        (shapeOfIntLiteral 42L = int32Shape)
+        "small integer literals should keep compact int32 shape"
+    requireFcsSignedness
+        (shapeOfIntLiteral displayBaseLiteral = int64Shape)
+        "large integer literals must keep int64 shape"
+    requireFcsOp (IAdd W64) (numericBinary (IAdd W64) 0L [displayBaseValue; signedValue 64L]).Expr "large literal address arithmetic"
 
     printfn "fcs-signedness=ok"
     0
