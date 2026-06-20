@@ -3508,6 +3508,12 @@ let private isCollectionOp opName fullName lastName =
     || fullName.EndsWith(".Array." + opName, StringComparison.Ordinal)
     || fullName.EndsWith(".Seq." + opName, StringComparison.Ordinal)
 
+let private isListCollectionOp opName fullName lastName =
+    lastName = opName
+    && (fullName = opName
+        || fullName = "List." + opName
+        || fullName.EndsWith(".List." + opName, StringComparison.Ordinal))
+
 let private isMapOp opName fullName lastName =
     fullName = "Map." + opName
     || fullName.EndsWith(".Map." + opName, StringComparison.Ordinal)
@@ -6133,6 +6139,8 @@ and private inferExprShape env functionReturnShapes expr =
             | "max", [shape] when isFSharpArrayShape shape || isListShape shape -> arrayElementShape shape
             | "minBy", [_; shape]
             | "maxBy", [_; shape] when isFSharpArrayShape shape || isListShape shape -> arrayElementShape shape
+            | "indexed", [shape] when isListShape shape || isListCollectionOp "indexed" funcName lastName ->
+                ListValue(TupleValue [int32Shape; arrayElementShape shape])
             | "sumBy", [_; shape] when isArrayLikeShape shape || isListShape shape ->
                 match argExprs |> List.filter (unitConst >> not) with
                 | fnExpr :: _ -> numericAccumulatorShape (inferAppliedFunctionShape fnExpr [arrayElementShape shape])
@@ -9351,6 +9359,8 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
             lowerDistinctValue source
         | name, [], [source] when isCollectionOp "rev" name lastName ->
             { Expr = lowerListRevValue (lowerToListValue source); Shape = ListValue(arrayElementShape source.Shape) }
+        | name, [], [source] when isListCollectionOp "indexed" name lastName || (lastName = "indexed" && isListShape source.Shape) ->
+            lowerListIndexedValue source
         | name, [], [source] when isCollectionOp "sort" name lastName && isFSharpArrayShape source.Shape ->
             lowerArraySortValue source
         | name, [fnExpr], [source] when isCollectionOp "sortBy" name lastName ->
@@ -9680,6 +9690,55 @@ and private lowerListMapiValue env fnExpr source =
 
 and private lowerListMapi env fnExpr listExpr =
     lowerListMapiValue env fnExpr (lowerExprWithShape env listExpr)
+
+and private lowerListIndexedValue source =
+    let sourceId = freshIdent "list_indexed_source"
+    let curId = freshIdent "list_indexed_cur"
+    let indexId = freshIdent "list_indexed_index"
+    let resultId = freshIdent "list_indexed_result"
+    let itemId = freshIdent "list_indexed_item"
+    let pairId = freshIdent "list_indexed_pair"
+    let cur = HL.Var curId
+    let elemShape = arrayElementShape source.Shape
+    let pairShape = TupleValue [int32Shape; elemShape]
+    let pairExpr =
+        fsharpTupleNewWithMask
+            [
+                aggregateSlotExprForShape int32Shape (HL.Var indexId)
+                aggregateSlotExprForShape elemShape (HL.Var itemId)
+            ]
+            [aggregateSlotIsGcRoot int32Shape; aggregateSlotIsGcRoot elemShape]
+    let loopBody =
+        HL.Let(
+            [itemId],
+            listHeadUnchecked cur,
+            HL.Let(
+                [pairId],
+                pairExpr,
+                HL.Seq(
+                    HL.Set(resultId, listConsWithHeadShape (HL.Var pairId) (HL.Var resultId) pairShape),
+                    HL.Seq(
+                        HL.Set(indexId, HL.Op(IAdd W64, [HL.Var indexId; intLit 1L])),
+                        HL.Set(curId, listTailUnchecked cur)))))
+    {
+        Expr =
+            HL.Let(
+                [sourceId],
+                lowerToListValue source,
+                HL.Let(
+                    [curId],
+                    HL.Var sourceId,
+                    HL.Let(
+                        [indexId],
+                        intLit 0L,
+                        HL.Let(
+                            [resultId],
+                            listNilValue,
+                            HL.Seq(
+                                HL.whileLoop (listIsConsRaw cur) loopBody,
+                                lowerListRevValue (HL.Var resultId))))))
+        Shape = ListValue pairShape
+    }
 
 and private lowerListMap2Value env fnExpr (left: LoweredExpr) (right: LoweredExpr) =
     let leftId = freshIdent "list_map2_left"
@@ -13988,6 +14047,10 @@ and private lowerApplication env expr =
             match loweredArgs with
             | [value] -> { Expr = lowerListRevValue (lowerToListValue value); Shape = ListValue(arrayElementShape value.Shape) }
             | _ -> failwithf "List.rev expected one argument, got %d" loweredArgs.Length
+        | name, _ when isListCollectionOp "indexed" name lastName ->
+            match loweredArgs with
+            | [value] -> lowerListIndexedValue value
+            | _ -> failwithf "List.indexed expected one argument, got %d" loweredArgs.Length
         | name, _ when isCollectionOp "sort" name lastName ->
             match loweredArgs with
             | [value] when isFSharpArrayShape value.Shape -> lowerArraySortValue value
@@ -18595,6 +18658,8 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "html-layout-mutable-dom-styles" -> Browser.FcsHtmlLayoutBench.htmlLayoutMutableDomStylesBench
         | "html-layout-css" -> Browser.FcsHtmlLayoutBench.htmlLayoutCssBench
         | "html-layout-shallow" -> Browser.FcsHtmlLayoutBench.htmlLayoutShallowBench
+        | "html-layout-shallow-parts" -> Browser.FcsHtmlLayoutBench.htmlLayoutShallowPartsBench
+        | "html-layout-root-style-parts" -> Browser.FcsHtmlLayoutBench.htmlLayoutRootStylePartsBench
         | "html-layout" -> Browser.FcsHtmlLayoutBench.htmlLayoutBench
         | "set-constructor" -> Browser.FcsSetConstructorBench.setConstructorBench
         | "environment-default" -> Browser.FcsSetConstructorBench.environmentDefaultBench
@@ -18619,6 +18684,7 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "map-fold" -> Browser.FcsSetConstructorBench.mapFoldBench
         | "option-predicate-unqualified" -> Browser.FcsSetConstructorBench.optionPredicateUnqualifiedBench
         | "list-iteri" -> Browser.FcsSetConstructorBench.listIteriBench
+        | "list-indexed" -> Browser.FcsSetConstructorBench.listIndexedBench
         | "list-map2" -> Browser.FcsSetConstructorBench.listMap2Bench
         | "collection-minmaxby" -> Browser.FcsSetConstructorBench.collectionMinMaxByBench
         | "option-orelsewith-lazy" -> Browser.FcsSetConstructorBench.optionOrElseWithLazyBench

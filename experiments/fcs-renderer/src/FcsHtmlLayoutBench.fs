@@ -261,6 +261,111 @@ let private scoreRootBoxShallow (box: IncrementalLayout.MLayoutBox) =
     + int64 box.children.Length * 41L
     + (if box.recomputed then 13L else 0L)
 
+let private scoreRootBoxIdentity (box: IncrementalLayout.MLayoutBox) =
+    int64 box.nodeId * 17L
+    + int64 box.tag.Length * 31L
+    + (if box.recomputed then 13L else 0L)
+
+let private scoreRootBoxGeometry (box: IncrementalLayout.MLayoutBox) =
+    scaled box.x * 3L
+    + scaled box.y * 5L
+    + scaled box.width * 7L
+    + scaled box.height * 11L
+
+let private scoreRootBoxChildrenAndStats (box: IncrementalLayout.MLayoutBox) (stats: IncrementalLayout.LayoutStats) =
+    int64 box.children.Length * 41L
+    + int64 stats.layoutsComputed * 101L
+    + int64 stats.cacheHits * 103L
+
+let private displayCode display =
+    match display with
+    | Style.Block -> 1L
+    | Style.Inline -> 2L
+    | Style.InlineBlock -> 3L
+    | Style.Flex -> 4L
+    | Style.InlineFlex -> 5L
+    | Style.Grid -> 6L
+    | Style.Table -> 7L
+    | Style.TableRow -> 8L
+    | Style.TableCell -> 9L
+    | Style.DisplayNone -> 10L
+
+let private scoreFloatOption value =
+    match value with
+    | Some v -> 100000L + scaled v
+    | None -> 0L
+
+let private shallowElementFromMutable (node: MutableDom.DomNode) =
+    match node.kind with
+    | MutableDom.TextNode text -> Dom.Text text
+    | MutableDom.CommentNode text -> Dom.Comment text
+    | MutableDom.ElementNode (tag, attrs, _, _) ->
+        Dom.Element(tag, Dom.HTML, Map.toList attrs, [])
+
+let private scoreRootCascadeStyleParts
+    (root: MutableDom.DomNode)
+    (stylesheet: CssParser.StyleSheet)
+    (ctx: Units.Context) =
+    let childCount = root.children.Length
+    let matchCtx =
+        Some {
+            Cascade.Ancestors = []
+            Cascade.PrecedingSiblings = []
+            Cascade.SiblingCtx = None
+            Cascade.ChildCount = childCount
+            Cascade.IsRoot = true
+            Cascade.HasFocusedDescendant = false
+        }
+    let indexed = Cascade.indexStylesheet stylesheet
+    let style, _computed =
+        Cascade.computeElementStyleIndexedCached
+            ctx
+            indexed
+            (shallowElementFromMutable root)
+            Map.empty
+            (Some root.interactiveState)
+            None
+            matchCtx
+            (Cascade.createStyleCache ())
+            []
+    let box = style.BoxModel
+    let displayAndChildren =
+        displayCode style.Display * 1000L + int64 childCount
+    let widthAndHeight =
+        scoreFloatOption style.Width * 1000L + scoreFloatOption style.Height
+    let spacing =
+        scaled box.Padding.Top * 3L
+        + scaled box.Padding.Right * 5L
+        + scaled box.Padding.Bottom * 7L
+        + scaled box.Padding.Left * 11L
+        + scaled box.Border.Top.Width * 13L
+        + scaled box.Border.Right.Width * 17L
+        + scaled box.Border.Bottom.Width * 19L
+        + scaled box.Border.Left.Width * 23L
+        + scaled box.Margin.Top * 29L
+        + scaled box.Margin.Right * 31L
+        + scaled box.Margin.Bottom * 37L
+        + scaled box.Margin.Left * 41L
+    displayAndChildren * 1000000000000L + widthAndHeight * 1000000L + spacing
+
+let private runHtmlLayoutRootStyleParts html viewportWidth viewportHeight =
+    let parsed = HtmlParser.parse html
+    let factory = MutableDom.createFactory ()
+    let root = MutableDom.fromDomNode factory parsed
+    let stylesheet = CssParser.parse cssFixture
+    let ctx : Units.Context =
+        {
+            RootFontSize = 16.0
+            FontSize = 16.0
+            ViewportWidth = viewportWidth
+            ViewportHeight = viewportHeight
+            ContainingWidth = Some viewportWidth
+            ContainingHeight = Some viewportHeight
+            ChRatio = 0.5
+            ExRatio = 0.5
+        }
+    scoreRootCascadeStyleParts root stylesheet ctx
+
 let private parsedDomForIteration iteration =
     let html = if iteration % 2 = 0 then htmlA else htmlB
     HtmlParser.parse html
@@ -327,6 +432,34 @@ let private runHtmlLayoutShallow html viewportWidth viewportHeight =
     scoreRootBoxShallow layoutBox
     + int64 stats.layoutsComputed * 101L
     + int64 stats.cacheHits * 103L
+
+let private runHtmlLayoutShallowParts html viewportWidth viewportHeight =
+    let parsed = HtmlParser.parse html
+    let factory = MutableDom.createFactory ()
+    let root = MutableDom.fromDomNode factory parsed
+    let stylesheet = CssParser.parse cssFixture
+    let ctx =
+        {
+            Units.Context.defaults with
+                ViewportWidth = viewportWidth
+                ViewportHeight = viewportHeight
+                ContainingWidth = Some viewportWidth
+                ContainingHeight = Some viewportHeight
+        }
+    let stats = IncrementalLayout.createStats ()
+    let (layoutBox, _layoutCache, _indexed, _styleCache) =
+        IncrementalLayout.layoutRootOptimized
+            root
+            viewportWidth
+            viewportHeight
+            stylesheet
+            ctx
+            Map.empty
+            stats
+    let identity = scoreRootBoxIdentity layoutBox
+    let geometry = scoreRootBoxGeometry layoutBox
+    let childrenAndStats = scoreRootBoxChildrenAndStats layoutBox stats
+    identity * 1000000000000L + geometry * 1000000L + childrenAndStats
 
 let private runBench iterations runOne =
     let mutable checksum = 0L
@@ -423,6 +556,18 @@ let htmlLayoutShallowBench (iterations: int) =
         let html = if i % 2 = 0 then htmlA else htmlB
         let width = if i % 3 = 0 then 420.0 else 360.0
         runHtmlLayoutShallow html width 640.0)
+
+let htmlLayoutShallowPartsBench (iterations: int) =
+    runBench iterations (fun i ->
+        let html = if i % 2 = 0 then htmlA else htmlB
+        let width = if i % 3 = 0 then 420.0 else 360.0
+        runHtmlLayoutShallowParts html width 640.0)
+
+let htmlLayoutRootStylePartsBench (iterations: int) =
+    runBench iterations (fun i ->
+        let html = if i % 2 = 0 then htmlA else htmlB
+        let width = if i % 3 = 0 then 420.0 else 360.0
+        runHtmlLayoutRootStyleParts html width 640.0)
 
 let htmlLayoutBench (iterations: int) =
     runBench iterations (fun i ->

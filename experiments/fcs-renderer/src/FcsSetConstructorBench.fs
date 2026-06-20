@@ -466,6 +466,16 @@ let listIteriBench (iterations: int) =
         i <- i + 1
     checksum
 
+let listIndexedBench (iterations: int) =
+    let mutable checksum = 0L
+    let mutable i = 0
+    while i < iterations do
+        let values = [ i % 5; i % 7; i % 11 ]
+        for index, value in values |> List.indexed do
+            checksum <- checksum + int64 ((index + 1) * (value + 3)) + int64 (i % 13)
+        i <- i + 1
+    checksum
+
 let listMap2Bench (iterations: int) =
     let mutable checksum = 0L
     let mutable i = 0
