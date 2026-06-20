@@ -167,6 +167,10 @@ let private testSemanticDomainClassifierKeepsLanguageBoundariesVisible () =
     expect
         "HighLang semantic classifier distinguishes JS, F#, shared ABI, and machine ops"
         (HL.exprNodeSemanticDomain (HL.JsArrayGet(HL.Var obj, intLit 0L)) = HL.JavaScriptSemantics
+         && Js.IR.BuiltinMetadata.semanticDomain "method_str_slice" = Js.IR.BuiltinMetadata.JavaScriptBuiltinSemantics
+         && Js.IR.BuiltinMetadata.semanticDomain "fsharp_array_new:gc=1" = Js.IR.BuiltinMetadata.FSharpBuiltinSemantics
+         && Js.IR.BuiltinMetadata.isFSharpStaticStringLookupName "fsharp_static_string_string_map_tryfind:entities"
+         && Js.IR.BuiltinMetadata.isFSharpCharPredicateName "fsharp_char_is_html_attr_name_ascii"
          && HL.builtinSemanticDomain "method_str_slice" = HL.JavaScriptSemantics
          && HL.builtinSemanticDomain "fsharp_array_new:gc=1" = HL.FSharpSemantics
          && HL.builtinSemanticDomain "hidden_slot_get" = HL.SharedAbiSemantics
