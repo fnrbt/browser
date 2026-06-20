@@ -156,7 +156,10 @@ The compiler-side carrier is `Js.IR.Types.ProgramOptimizationContract`. The defa
   loads are only valid when the lowering stage has already proved the value is
   a non-null F# array and the index is in range. Do not add named-library
   shortcuts or a global unchecked F# array-read switch; byte-array lane reads
-  must come from generic typed-array lowering and range facts.
+  must come from generic typed-array lowering and range facts. LowIR may combine
+  adjacent unchecked typed byte-array reads into a lane read only after that
+  proof, and only when the intermediate byte, shift, and index temporaries are
+  dead.
 - Fresh F# array element and length facts are valid only while ownership is
   local and non-escaping. Linear CPS may eliminate a fresh F# array constructor
   when all uses are proven projections or length reads, and LowIR may forward

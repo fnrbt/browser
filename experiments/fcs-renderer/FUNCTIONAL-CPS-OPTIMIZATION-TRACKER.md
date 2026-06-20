@@ -173,19 +173,20 @@ bridge and Unicode/Shaper body substitutions have been removed; probes that
 need UCD embedded data now stop at the real `GetExecutingAssembly` resource
 boundary. Direct `byte[]` microbenches show the generic path is improving:
 range-proven byte indexing reaches about 77% of .NET after unchecked-byte reads
-and power-of-two remainder masking, while big-endian `u16` assembly is about
-63% of .NET because it still lowers as two byte loads plus shift/or and
-extension noise. `Text.Engine.metrics` improves with the generic SMI repack
-fold, but remains dominated by tagged SMI/raw-int/tagged-float crossings and
-`fsharp_float_arith` helper calls. The next useful work is therefore typed F#
-float/raw-int representation cleanup, repeated field/string-length CSE or
-hoisting across branchy helpers, and generic byte-lane lowering, not another
-functional-CPS eta or source-name rewrite.
+and power-of-two remainder masking, while big-endian `u16` assembly now reaches
+about 99% of .NET after a generic LowIR fold combines adjacent unchecked byte
+reads into a `u16` lane read. `Text.Engine.metrics` improves with the generic
+SMI repack fold, but remains dominated by tagged SMI/raw-int/tagged-float
+crossings and `fsharp_float_arith` helper calls. The next useful work is
+therefore typed F# float/raw-int representation cleanup, repeated
+field/string-length CSE or hoisting across branchy helpers, and residual
+sign-clean extension cleanup, not another functional-CPS eta or source-name
+rewrite.
 
 | Finding | Evidence | Direction |
 |---|---|---|
 | Branch predicates are materialized as boolean values too often. | Opt-in linear sinking found 830 CSS and 122 HTML compare predicates. Raw-bool branch forms are now explicit, but compare results still often flow through `cmp; setcc; movzb; store; reload; cmp; je` when a compare result is separated from the branch. | Add an explicit predicate-branch CPS/linear/LowIR form for compare/test expressions, or improve block lowering, instead of relying on expression-shape sinking alone. |
-| Text-stack hot paths expose scalar representation crossings. | `Text.Engine.lineHeight` still turns SMI fields into raw ints, retags an intermediate, calls `fsharp_float_arith` for `*` and `/`, then callers often use `number_to_int_raw` for checksum scaling. Direct byte-index low dumps now use unchecked byte reads but still carry W32/W64 extension noise. | Add typed F# raw-float/raw-int lowering contracts and generic byte-lane/codegen rules. Keep this separate from source project names; the same rules must apply to any F# source with the same typed shapes. |
+| Text-stack hot paths expose scalar representation crossings. | `Text.Engine.lineHeight` still turns SMI fields into raw ints, retags an intermediate, calls `fsharp_float_arith` for `*` and `/`, then callers often use `number_to_int_raw` for checksum scaling. Direct byte-index low dumps now use unchecked byte reads, and the big-endian `u16` shape folds to a lane read, but W32/W64 extension noise remains. | Add typed F# raw-float/raw-int lowering contracts and residual sign-clean/codegen cleanup. Keep this separate from source project names; the same rules must apply to any F# source with the same typed shapes. |
 | Linear CPS encodes `dup/drop` as syntax. | The linearizer inserts administrative nodes purely for value-use accounting; lowering mostly aliases variable-source `dup`, and RA/codegen should own copy pressure. | Treat linear use/liveness as analysis metadata where possible. Keep explicit duplication only when a real value split must be staged; do this as a representation project, not as part of the condition-semantics split. |
 | One-shot continuations lower through nested expression shape, not a block graph. | `LLetCont` can become `MultiLabel [__body; join]`, then later LowIR/codegen tries to recover jump shape. | Normalize one-shot continuations to a join-point/block graph with block parameters before LowIR. |
 | Exception handlers are named through string builtins. | `push_catch:K` must be scanned to preserve handler continuations. | Represent catch edges with continuation identifiers directly; avoid string label coupling in functional IR. |

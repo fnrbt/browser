@@ -236,7 +236,7 @@ Focused direct `byte[]` probes after the generic LowIR cleanup:
 | Probe | Iterations | FCS | .NET | FCS/.NET | checksum |
 |---|---:|---:|---:|---:|---:|
 | direct byte array index/sum | 50,000,000 | 381.03M/s | 494.21M/s | 77.1% | 3,750,005,931,250,000 |
-| direct byte array u16 assembly | 50,000,000 | 217.18M/s | 343.45M/s | 63.2% | 6,251,576,950,000,000 |
+| direct byte array u16 assembly | 50,000,000 | 335.43M/s | 339.18M/s | 98.9% | 6,251,576,950,000,000 |
 
 These rows are plain F# `byte[]` indexing and big-endian assembly. They do not
 use `OpenType.Binary.R/W` semantics. LowIR now proves the modulo ranges for
@@ -244,9 +244,12 @@ power-of-two lengths, rewrites the direct index to
 `fsharp_byte_array_get_u8_unchecked`, and turns `% 8`/`% 4` into `and` masks
 when non-negative range facts prove that signed remainder has unsigned-mask
 semantics. The remaining direct-index gap is extension/control overhead around
-the load. The `u16` row still lowers to two unchecked byte loads plus shift/or
-and W16/W64 extension noise; a future lane-read optimization must be a generic
-typed-byte-array peephole or codegen rule, not an OpenType/name shortcut.
+the load. The `u16` row now uses a generic LowIR lane fold: adjacent unchecked
+`byte[]` reads with a proved `i + 1` index and dead intermediate byte/shift
+temps become `fsharp_byte_array_get_u16_be_unchecked`. With
+`JS_LOWIR_OPT_BYTE_ARRAY_LANES=0`, the same benchmark drops to `228.22M/s`, so
+the measured gain is from the generic lane rule rather than an OpenType/name
+shortcut.
 
 ### F# Array Facts and W32 Branches
 

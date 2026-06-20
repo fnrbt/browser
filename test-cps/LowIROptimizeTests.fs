@@ -871,6 +871,56 @@ let private testFSharpByteArrayBigEndianLaneForwardingFromFreshAggregate () =
          && countPrim u32Get optimized = 0
          && countFSharpPackedAggregates optimized = 0)
 
+let private byteArrayU16LaneBody rest =
+    LetPrim(1, LowBuiltin "fsharp_byte_array_get_u8_unchecked", [Vreg 0; Vreg 2],
+        LetPrim(3, LowOp(IAnd W64), [Vreg 1; Lit 0xFFFFL],
+            LetPrim(4, LowOp(IShl W16), [Vreg 3; Lit 8L],
+                LetPrim(5, LowOp(IAdd W32), [Vreg 2; Lit 1L],
+                    LetPrim(6, LowBuiltin "fsharp_byte_array_get_u8_unchecked", [Vreg 0; Vreg 5],
+                        LetPrim(7, LowOp(IAnd W64), [Vreg 6; Lit 0xFFFFL],
+                            LetPrim(8, LowOp(IOr W16), [Vreg 4; Vreg 7],
+                                rest)))))))
+
+let private testFSharpByteArrayU16LaneFold () =
+    let u8Get = LowBuiltin "fsharp_byte_array_get_u8_unchecked"
+    let u16Get = LowBuiltin "fsharp_byte_array_get_u16_be_unchecked"
+    let optimized, stats = optimize (byteArrayU16LaneBody (Return(Vreg 8)))
+    expect
+        "LowIR folds adjacent unchecked F# byte-array reads into a u16 BE lane read"
+        (stats.ByteArrayLaneReadsFolded = 1L
+         && countPrim u8Get optimized = 0
+         && countPrim u16Get optimized = 1
+         && countPrim (LowOp(IOr W16)) optimized = 0
+         && countPrim (LowOp(IShl W16)) optimized = 0)
+
+let private testFSharpByteArrayU16LaneFoldKeepsLiveIntermediate () =
+    let u8Get = LowBuiltin "fsharp_byte_array_get_u8_unchecked"
+    let u16Get = LowBuiltin "fsharp_byte_array_get_u16_be_unchecked"
+    let body =
+        byteArrayU16LaneBody (
+            LetPrim(9, LowOp(IAdd W64), [Vreg 8; Vreg 6],
+                Return(Vreg 9)))
+    let optimized, stats = optimize body
+    expect
+        "LowIR does not fold byte-array u16 lanes when a byte temp remains live"
+        (stats.ByteArrayLaneReadsFolded = 0L
+         && countPrim u8Get optimized = 2
+         && countPrim u16Get optimized = 0
+         && countPrim (LowOp(IOr W16)) optimized = 1)
+
+let private testFSharpByteArrayU16LaneFoldOptOut () =
+    let u8Get = LowBuiltin "fsharp_byte_array_get_u8_unchecked"
+    let u16Get = LowBuiltin "fsharp_byte_array_get_u16_be_unchecked"
+    let optimized, stats =
+        withEnv "JS_LOWIR_OPT_BYTE_ARRAY_LANES" "0" (fun () ->
+            optimize (byteArrayU16LaneBody (Return(Vreg 8))))
+    expect
+        "LowIR byte-array lane folding has an opt-out"
+        (stats.ByteArrayLaneReadsFolded = 0L
+         && countPrim u8Get optimized = 2
+         && countPrim u16Get optimized = 0
+         && countPrim (LowOp(IOr W16)) optimized = 1)
+
 let private testFSharpArrayKnownLengthReadTightenedFromRangeProof () =
     let knownLengthGet = LowBuiltin "fsharp_array_get_index_raw_known_length"
     let uncheckedGet = LowBuiltin "fsharp_array_get_index_raw_unchecked"
@@ -1580,6 +1630,9 @@ let runAll () =
       testFSharpArrayUncheckedReadFromRangeProof
       testFSharpByteArrayUncheckedReadFromRangeProof
       testFSharpByteArrayBigEndianLaneForwardingFromFreshAggregate
+      testFSharpByteArrayU16LaneFold
+      testFSharpByteArrayU16LaneFoldKeepsLiveIntermediate
+      testFSharpByteArrayU16LaneFoldOptOut
       testFSharpArrayKnownLengthReadTightenedFromRangeProof
       testFSharpArrayUncheckedReadFromInductionRangeProof
       testFSharpArrayUncheckedReadFromFunctionInductionRangeProof
