@@ -14903,6 +14903,7 @@ let private countLowExpr (expr: LowIR.Expr) =
             work.Push afterBody
         | LowIR.Return _
         | LowIR.Goto _
+        | LowIR.GotoArgs _
         | LowIR.Throw _
         | LowIR.ThrowWithUnwind _ ->
             ()
@@ -15034,6 +15035,7 @@ let private countLowBuiltinsAndCalls (program: LowIR.Program) =
             pushExpr afterBody
         | LowIR.Return _
         | LowIR.Goto _
+        | LowIR.GotoArgs _
         | LowIR.Throw _
         | LowIR.ThrowWithUnwind _ ->
             ()

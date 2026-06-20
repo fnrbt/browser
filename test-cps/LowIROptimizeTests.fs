@@ -69,6 +69,7 @@ let private countPrim prim expr =
             go body + go afterBody
         | Return _
         | Goto _
+        | GotoArgs _
         | Throw _
         | ThrowWithUnwind _ ->
             0
@@ -121,6 +122,7 @@ let private countCall func expr =
             go body + go afterBody
         | Return _
         | Goto _
+        | GotoArgs _
         | Throw _
         | ThrowWithUnwind _ ->
             0
@@ -130,6 +132,8 @@ let private countGoto target expr =
     let rec go e =
         match e with
         | Goto name ->
+            if name = target then 1 else 0
+        | GotoArgs(name, _) ->
             if name = target then 1 else 0
         | LetAtom(_, _, body)
         | LetPrim(_, _, _, body)
@@ -172,6 +176,8 @@ let private countGoto target expr =
         | PushCatchFrame(_, _, body, afterBody) ->
             go body + go afterBody
         | Return _
+        | Goto _
+        | GotoArgs _
         | Throw _
         | ThrowWithUnwind _ ->
             0
@@ -223,6 +229,7 @@ let private countMultiLabelBlock target expr =
             go body + go afterBody
         | Return _
         | Goto _
+        | GotoArgs _
         | Throw _
         | ThrowWithUnwind _ ->
             0
@@ -273,6 +280,7 @@ let private countMultiLabels expr =
             go body + go afterBody
         | Return _
         | Goto _
+        | GotoArgs _
         | Throw _
         | ThrowWithUnwind _ ->
             0
@@ -324,6 +332,7 @@ let private countLetAtomBinding target expr =
             go body + go afterBody
         | Return _
         | Goto _
+        | GotoArgs _
         | Throw _
         | ThrowWithUnwind _ ->
             0
@@ -375,6 +384,7 @@ let private countFSharpPackedAggregates expr =
             go body + go afterBody
         | Return _
         | Goto _
+        | GotoArgs _
         | Throw _
         | ThrowWithUnwind _ ->
             0
@@ -428,6 +438,7 @@ let private countCaseOn target expr =
             go body + go afterBody
         | Return _
         | Goto _
+        | GotoArgs _
         | Throw _
         | ThrowWithUnwind _ ->
             0
@@ -488,6 +499,7 @@ let private tryFindMultiLabelBlock target expr =
             | None -> go afterBody
         | Return _
         | Goto _
+        | GotoArgs _
         | Throw _
         | ThrowWithUnwind _ ->
             None
@@ -1457,6 +1469,55 @@ let private testConstantLabelParamSpecialized () =
          && countLetAtomBinding 10 optimized = 0
          && joinHasNoParamsAndFolded)
 
+let private testGotoArgsLoweringPreservesParallelCopy () =
+    let body =
+        MultiLabel [
+            ("entry", [], GotoArgs("join", [Vreg 2; Vreg 1]))
+            ("join", [1; 2], Return(Vreg 1))
+        ]
+
+    let lowered = lowerGotoArgsToAssignments body
+    let preservesSwap =
+        match tryFindMultiLabelBlock "entry" lowered with
+        | Some(_, [], LetAtom(3, Vreg 2, LetAtom(4, Vreg 1, LetAtom(1, Vreg 3, LetAtom(2, Vreg 4, Goto "join"))))) ->
+            true
+        | _ ->
+            false
+
+    expect
+        "LowIR GotoArgs lowering stages parallel copies before assigning join params"
+        preservesSwap
+
+let private testPrunedMultiLabelParamsDropGotoArgs () =
+    let body =
+        MultiLabel [
+            ("entry", [], GotoArgs("join", [Vreg 20; Vreg 21]))
+            ("join", [10; 11], Return(Vreg 10))
+        ]
+
+    let optimized, stats = optimize body
+    let entryDropsDeadArg =
+        match tryFindMultiLabelBlock "entry" optimized with
+        | Some(_, [], GotoArgs("join", [Vreg 20])) -> true
+        | _ -> false
+    let joinDropsDeadParam =
+        match tryFindMultiLabelBlock "join" optimized with
+        | Some(_, [10], Return(Vreg 10)) -> true
+        | _ -> false
+    let desugarsAfterPrune =
+        try
+            lowerGotoArgsToAssignments optimized |> ignore
+            true
+        with _ ->
+            false
+
+    expect
+        "LowIR MultiLabel param pruning drops matching GotoArgs edge arguments"
+        (stats.MultiLabelParamsRemoved >= 1L
+         && entryDropsDeadArg
+         && joinDropsDeadParam
+         && desugarsAfterPrune)
+
 let private testConstantLabelParamKeepsMixedIncomingValues () =
     let body =
         MultiLabel [
@@ -1502,6 +1563,35 @@ let private testBoolLabelParamSplitCompareSelector () =
          && joinRemoved
          && trueBlockExists
          && falseBlockExists)
+
+let private testBoolLabelParamSplitRewritesGotoArgsAfterPrim () =
+    let cmp = LowOp(ICmp(W64, Ne))
+    let body =
+        MultiLabel [
+            ("entry", [],
+             LetPrim(1, cmp, [Vreg 20; Lit 0L], GotoArgs("join", [Vreg 1])))
+            ("join", [10], CaseRawBool(Vreg 10, Return(Lit 7L), Return(Lit 9L)))
+        ]
+
+    let optimized, stats = optimize body
+    let joinRemoved = tryFindMultiLabelBlock "join" optimized |> Option.isNone
+    let trueBlockExists = tryFindMultiLabelBlock "join$bool_true" optimized |> Option.isSome
+    let falseBlockExists = tryFindMultiLabelBlock "join$bool_false" optimized |> Option.isSome
+    let desugars =
+        try
+            lowerGotoArgsToAssignments optimized |> ignore
+            true
+        with _ ->
+            false
+
+    expect
+        "LowIR bool label-param splitting rewrites terminal GotoArgs after primitive selectors"
+        (stats.LabelBoolParamsSpecialized = 1L
+         && countGoto "join" optimized = 0
+         && joinRemoved
+         && trueBlockExists
+         && falseBlockExists
+         && desugars)
 
 let private testBoolLabelParamSplitMixedLiterals () =
     let body =
@@ -1820,9 +1910,12 @@ let runAll () =
       testJumpOnlyMultiLabelCleanup
       testJumpOnlyCatchLabelIsPinned
       testConstantLabelParamSpecialized
+      testGotoArgsLoweringPreservesParallelCopy
+      testPrunedMultiLabelParamsDropGotoArgs
       testConstantLabelParamKeepsMixedIncomingValues
       testConstantLabelParamPreservesProtectedCatchLabel
       testBoolLabelParamSplitCompareSelector
+      testBoolLabelParamSplitRewritesGotoArgsAfterPrim
       testBoolLabelParamSplitMixedLiterals
       testBoolLabelParamSplitKeepsTaggedJsFalseTruthiness
       testBoolLabelParamPreservesProtectedCatchLabel
