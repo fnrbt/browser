@@ -5300,15 +5300,38 @@ and private matchLambdaClauses expr =
 and private lowerMatchLambdaBody env argId argShape expr =
     lowerUnionMatchValue env (HL.Var argId) argShape (matchLambdaClauses expr)
 
+and private inferMatchLambdaResultShape env functionReturnShapes argShape expr =
+    matchLambdaClauses expr
+    |> List.choose (fun clause ->
+        let _, clauseFields = unionCaseAndFields clause
+        let clauseEnv =
+            tryField "pat" clauseFields
+            |> Option.map (parsePattern >> inferPatternEnv env argShape)
+            |> Option.defaultValue env
+        tryField "resultExpr" clauseFields
+        |> Option.map (inferExprShape clauseEnv functionReturnShapes))
+    |> List.fold mergeValueShape UnknownValue
+
+and private inferMatchLambdaBindingResultShape env functionReturnShapes (binding: Binding) =
+    let paramName =
+        binding.Params
+        |> List.tryLast
+        |> Option.defaultWith (fun () -> failwithf "MatchLambda function '%s' missing synthetic parameter" binding.Name)
+    let paramShape = Map.tryFind paramName env.Values |> Option.defaultValue UnknownValue
+    inferMatchLambdaResultShape env functionReturnShapes paramShape binding.Body
+
 and private lowerMatchLambdaBindingBody env (binding: Binding) =
     let paramName =
         binding.Params
         |> List.tryLast
         |> Option.defaultWith (fun () -> failwithf "MatchLambda function '%s' missing synthetic parameter" binding.Name)
     let paramShape = Map.tryFind paramName env.Values |> Option.defaultValue UnknownValue
+    let resultShape =
+        inferMatchLambdaResultShape env env.Values paramShape binding.Body
+        |> mergeBindingReturnShape env.Types binding
     {
         Expr = lowerMatchLambdaBody env (sourceIdent paramName) paramShape binding.Body
-        Shape = UnknownValue
+        Shape = resultShape
     }
 
 and private lowerMatchLambdaFunction env prefix expr =
@@ -5447,9 +5470,14 @@ and private lowerLetOrUse env expr =
                                         |> overlayValueShapes functionReturnShapes
                                         |> fun values -> overlayValueShapes values paramValues
                             }
-                            let inferred = inferExprShape fnEnv functionReturnShapes fn.Body
+                            let inferred =
+                                if fn.IsMatchLambdaFunction then
+                                    inferMatchLambdaBindingResultShape fnEnv functionReturnShapes fn
+                                else
+                                    inferExprShape fnEnv functionReturnShapes fn.Body
                             let shape =
                                 match inferred with
+                                | UnknownValue when fn.IsMatchLambdaFunction -> UnknownValue
                                 | UnknownValue -> (lowerExprWithShape fnEnv fn.Body).Shape
                                 | shape -> shape
                             match shape with
@@ -5992,6 +6020,36 @@ and private inferExprShape env functionReturnShapes expr =
                     |> Option.orElseWith (fun () -> Map.tryFind name env.Values)
                     |> Option.orElseWith (fun () -> knownReturnShapeForName name))
                 |> Option.defaultValue UnknownValue
+        let inferPipeShape sourceExpr fnExpr =
+            let sourceShape = inferExprShape env functionReturnShapes sourceExpr
+            let rec strip expr =
+                match caseName expr with
+                | "Paren"
+                | "Typed" -> strip (firstExprField expr)
+                | _ -> expr
+            let fnExpr = strip fnExpr
+            match caseName fnExpr with
+            | "App" ->
+                let pipeFuncExpr, pipeArgExprs = flattenApplication fnExpr
+                let pipeFuncName = expressionName pipeFuncExpr |> Option.defaultValue "<unknown>"
+                let pipeLastName =
+                    let pieces = pipeFuncName.Split('.', StringSplitOptions.RemoveEmptyEntries)
+                    if pieces.Length = 0 then pipeFuncName else pieces.[pieces.Length - 1]
+                let pipeArgs = pipeArgExprs |> List.filter (unitConst >> not)
+                match pipeArgs with
+                | [fnArg] when isCollectionOp "sumBy" pipeFuncName pipeLastName ->
+                    numericAccumulatorShape (inferAppliedFunctionShape fnArg [arrayElementShape sourceShape])
+                | [fnArg] when isCollectionOp "minBy" pipeFuncName pipeLastName || isCollectionOp "maxBy" pipeFuncName pipeLastName ->
+                    arrayElementShape sourceShape
+                | [fnArg] when isCollectionOp "sortBy" pipeFuncName pipeLastName || isCollectionOp "sortWith" pipeFuncName pipeLastName ->
+                    sourceShape
+                | [fnArg; stateArg] when isCollectionOp "fold" pipeFuncName pipeLastName ->
+                    let stateShape = inferExprShape env functionReturnShapes stateArg
+                    inferAppliedFunctionShape fnArg [stateShape; arrayElementShape sourceShape]
+                | _ ->
+                    inferAppliedFunctionShape fnExpr [sourceShape]
+            | _ ->
+                inferAppliedFunctionShape fnExpr [sourceShape]
         let argShapes = inferArgs argExprs
         let directReturnShape =
             [ funcName; lastName ]
@@ -6010,6 +6068,22 @@ and private inferExprShape env functionReturnShapes expr =
             | "None", _ -> OptionValue UnknownValue
             | "ValueSome", [shape] -> ValueOptionValue shape
             | "ValueNone", _ -> ValueOptionValue UnknownValue
+            | "op_PipeRight", [_; _] ->
+                match argExprs |> List.filter (unitConst >> not) with
+                | [sourceExpr; fnExpr] -> inferPipeShape sourceExpr fnExpr
+                | _ -> UnknownValue
+            | "op_PipeRight2", [_; _] ->
+                match argExprs |> List.filter (unitConst >> not) with
+                | [sourceExpr; fnExpr] -> inferPipeShape sourceExpr fnExpr
+                | _ -> UnknownValue
+            | "op_PipeLeft", [_; _] ->
+                match argExprs |> List.filter (unitConst >> not) with
+                | [fnExpr; sourceExpr] -> inferPipeShape sourceExpr fnExpr
+                | _ -> UnknownValue
+            | "op_PipeLeft2", [_; _] ->
+                match argExprs |> List.filter (unitConst >> not) with
+                | [fnExpr; sourceExpr] -> inferPipeShape sourceExpr fnExpr
+                | _ -> UnknownValue
             | choiceCase, [shape] when Option.isSome (tryChoiceCaseInfo choiceCase) ->
                 let _, caseIndex, arity = tryChoiceCaseInfo choiceCase |> Option.get
                 ChoiceValue(
@@ -6212,18 +6286,39 @@ and private collectLocalFunctionCallObservations env targetNames arities functio
             let lastName =
                 let pieces = funcName.Split('.', StringSplitOptions.RemoveEmptyEntries)
                 if pieces.Length = 0 then funcName else pieces.[pieces.Length - 1]
-            let addFunctionValueObservation (fnExpr: obj) (shapes: ValueShape list) (observations: (string * ValueShape list) list) =
-                let fnName = expressionName fnExpr |> Option.defaultValue ""
-                let fnLastName =
-                    let pieces = fnName.Split('.', StringSplitOptions.RemoveEmptyEntries)
-                    if pieces.Length = 0 then fnName else pieces.[pieces.Length - 1]
-                match Map.tryFind fnLastName arities with
-                | Some arity when Set.contains fnLastName targetNames && shapes.Length = arity ->
-                    if traceFcsLocalFunctionShapeInference() then
-                        eprintfn "[fcs-local-shapes] call %s via %s args=%A" fnLastName lastName shapes
-                    (fnLastName, shapes) :: observations
+            let addFunctionValueObservation (fnExpr: obj) (extraShapes: ValueShape list) (observations: (string * ValueShape list) list) =
+                let rec strip expr =
+                    match caseName expr with
+                    | "Paren"
+                    | "Typed" -> strip (firstExprField expr)
+                    | _ -> expr
+                let observeTarget targetExpr partialShapes observations =
+                    let fnName = expressionName targetExpr |> Option.defaultValue ""
+                    let fnLastName =
+                        let pieces = fnName.Split('.', StringSplitOptions.RemoveEmptyEntries)
+                        if pieces.Length = 0 then fnName else pieces.[pieces.Length - 1]
+                    match Map.tryFind fnLastName arities with
+                    | Some arity when Set.contains fnLastName targetNames ->
+                        let shapes = partialShapes @ extraShapes
+                        if shapes.Length = arity then
+                            if traceFcsLocalFunctionShapeInference() then
+                                eprintfn "[fcs-local-shapes] call %s via %s args=%A" fnLastName lastName shapes
+                            (fnLastName, shapes) :: observations
+                        else
+                            observations
+                    | _ ->
+                        observations
+                let fnExpr = strip fnExpr
+                match caseName fnExpr with
+                | "App" ->
+                    let partialFuncExpr, partialArgExprs = flattenApplication fnExpr
+                    let partialShapes =
+                        partialArgExprs
+                        |> List.filter (unitConst >> not)
+                        |> List.map (inferExprShape env functionReturnShapes)
+                    observeTarget partialFuncExpr partialShapes observations
                 | _ ->
-                    observations
+                    observeTarget fnExpr [] observations
             let args = argExprs |> List.filter (unitConst >> not)
             let directObservations =
                 match Map.tryFind lastName arities with
@@ -6239,19 +6334,83 @@ and private collectLocalFunctionCallObservations env targetNames arities functio
                     else
                         observations
                 | _ -> observations
+            let addPipedCollectionObservation sourceArg fnExpr observations =
+                let sourceShape = inferExprShape env functionReturnShapes sourceArg
+                let rec strip expr =
+                    match caseName expr with
+                    | "Paren"
+                    | "Typed" -> strip (firstExprField expr)
+                    | _ -> expr
+                let fnExpr = strip fnExpr
+                match caseName fnExpr with
+                | "App" ->
+                    let pipeFuncExpr, pipeArgExprs = flattenApplication fnExpr
+                    let pipeFuncName = expressionName pipeFuncExpr |> Option.defaultValue "<unknown>"
+                    let pipeLastName =
+                        let pieces = pipeFuncName.Split('.', StringSplitOptions.RemoveEmptyEntries)
+                        if pieces.Length = 0 then pipeFuncName else pieces.[pieces.Length - 1]
+                    let pipeArgs = pipeArgExprs |> List.filter (unitConst >> not)
+                    match pipeArgs with
+                    | [fnArg] when isCollectionOp "sumBy" pipeFuncName pipeLastName || isCollectionOp "minBy" pipeFuncName pipeLastName || isCollectionOp "maxBy" pipeFuncName pipeLastName || isCollectionOp "sortBy" pipeFuncName pipeLastName ->
+                        addFunctionValueObservation fnArg [arrayElementShape sourceShape] observations
+                    | [fnArg] when isCollectionOp "sortWith" pipeFuncName pipeLastName ->
+                        let elemShape = arrayElementShape sourceShape
+                        addFunctionValueObservation fnArg [elemShape; elemShape] observations
+                    | [fnArg; stateArg] when isCollectionOp "fold" pipeFuncName pipeLastName ->
+                        let stateShape = inferExprShape env functionReturnShapes stateArg
+                        addFunctionValueObservation fnArg [stateShape; arrayElementShape sourceShape] observations
+                    | _ ->
+                        observations
+                | _ ->
+                    observations
             match args with
+            | [sourceArg; fnExpr] when lastName = "op_PipeRight" || lastName = "op_PipeRight2" ->
+                addPipedCollectionObservation sourceArg fnExpr directObservations
+            | [fnExpr; sourceArg] when lastName = "op_PipeLeft" || lastName = "op_PipeLeft2" ->
+                addPipedCollectionObservation sourceArg fnExpr directObservations
             | [fnArg; sourceArg] when isNamedOptionOp "map" funcName lastName || isNamedOptionOp "bind" funcName lastName ->
                 let sourceShape = inferExprShape env functionReturnShapes sourceArg
                 addFunctionValueObservation fnArg [optionElementShape sourceShape] directObservations
             | [fnArg; sourceArg] when (lastName = "map" || lastName = "bind") && isFSharpOptionShape (inferExprShape env functionReturnShapes sourceArg) ->
                 let sourceShape = inferExprShape env functionReturnShapes sourceArg
                 addFunctionValueObservation fnArg [optionElementShape sourceShape] directObservations
+            | [fnArg; sourceArg] when isCollectionOp "sumBy" funcName lastName || isCollectionOp "minBy" funcName lastName || isCollectionOp "maxBy" funcName lastName || isCollectionOp "sortBy" funcName lastName ->
+                let sourceShape = inferExprShape env functionReturnShapes sourceArg
+                addFunctionValueObservation fnArg [arrayElementShape sourceShape] directObservations
+            | [fnArg; sourceArg] when isCollectionOp "sortWith" funcName lastName ->
+                let sourceShape = inferExprShape env functionReturnShapes sourceArg
+                let elemShape = arrayElementShape sourceShape
+                addFunctionValueObservation fnArg [elemShape; elemShape] directObservations
+            | [fnArg; stateArg; sourceArg] when isCollectionOp "fold" funcName lastName ->
+                let stateShape = inferExprShape env functionReturnShapes stateArg
+                let sourceShape = inferExprShape env functionReturnShapes sourceArg
+                addFunctionValueObservation fnArg [stateShape; arrayElementShape sourceShape] directObservations
             | _ ->
                 directObservations
         | _ -> observations
     let rec collect env expr =
         let direct = addDirectCallObservation expr []
         match caseName expr with
+        | "MatchLambda" ->
+            let clauseObs =
+                matchLambdaClauses expr
+                |> List.collect (fun clause ->
+                    let _, clauseFields = unionCaseAndFields clause
+                    let clauseEnv =
+                        tryField "pat" clauseFields
+                        |> Option.map (parsePattern >> inferPatternEnv env UnknownValue)
+                        |> Option.defaultValue env
+                    let guardObs =
+                        tryField "whenExpr" clauseFields
+                        |> Option.bind optionValue
+                        |> Option.map (collect clauseEnv)
+                        |> Option.defaultValue []
+                    let resultObs =
+                        tryField "resultExpr" clauseFields
+                        |> Option.map (collect clauseEnv)
+                        |> Option.defaultValue []
+                    guardObs @ resultObs)
+            direct @ clauseObs
         | "Match" ->
             let _, fields = unionCaseAndFields expr
             let matchExpr = tryField "expr" fields
@@ -6407,7 +6566,11 @@ and private inferLocalFunctionGroupShapes (env: LowerEnv) (fnGroup: Binding list
                     envWithReturns
                     fn
                     (Map.tryFind fn.Name paramShapes |> Option.defaultValue [])
-            let inferred = inferExprShape fnEnv returnShapes fn.Body
+            let inferred =
+                if fn.IsMatchLambdaFunction then
+                    inferMatchLambdaBindingResultShape fnEnv returnShapes fn
+                else
+                    inferExprShape fnEnv returnShapes fn.Body
             if traceFcsLocalFunctionShapeInference() && inferred = UnknownValue then
                 let _, bodyFields = unionCaseAndFields fn.Body
                 eprintfn "[fcs-local-return-shape] fn=%s bodyCase=%s fields=%s range=%s" fn.Name (caseName fn.Body) (describeFields bodyFields) (rangeSummary bodyFields)
@@ -6515,27 +6678,128 @@ and private inferTopLevelFunctionParamShapes (types: TypeShapes) (bindings: Bind
                     let pieces = funcName.Split('.', StringSplitOptions.RemoveEmptyEntries)
                     if pieces.Length = 0 then funcName else pieces.[pieces.Length - 1]
                 let args = argExprs |> List.filter (unitConst >> not)
-                let target =
+                let targetFor funcName lastName =
                     [ funcName; lastName ]
                     |> List.map (resolveAlias env)
                     |> List.distinct
                     |> List.tryPick (fun name ->
                         Map.tryFind name targetArities
                         |> Option.map (fun arities -> name, arities))
-                match target with
-                | Some(targetName, arities) when Set.contains args.Length arities ->
-                    let shapes = args |> List.map (inferExprShape env returnShapes)
-                    if traceFcsLocalFunctionShapeInference() then
-                        let argNames =
-                            args
-                            |> List.map (fun arg -> expressionName arg |> Option.defaultValue (caseName arg))
-                        eprintfn "[fcs-top-call-shapes] call %s/%d argNames=%A args=%A" targetName args.Length argNames shapes
-                    [((targetName, args.Length), shapes)]
+                let observeFunctionValue fnExpr extraShapes observations =
+                    let rec strip expr =
+                        match caseName expr with
+                        | "Paren"
+                        | "Typed" -> strip (firstExprField expr)
+                        | _ -> expr
+                    let observeTarget targetExpr partialShapes observations =
+                        let fnName = expressionName targetExpr |> Option.defaultValue ""
+                        let fnLastName =
+                            let pieces = fnName.Split('.', StringSplitOptions.RemoveEmptyEntries)
+                            if pieces.Length = 0 then fnName else pieces.[pieces.Length - 1]
+                        match targetFor fnName fnLastName with
+                        | Some(targetName, arities) ->
+                            let shapes = partialShapes @ extraShapes
+                            if Set.contains shapes.Length arities then
+                                if traceFcsLocalFunctionShapeInference() then
+                                    eprintfn "[fcs-top-call-shapes] call %s/%d via %s args=%A" targetName shapes.Length lastName shapes
+                                ((targetName, shapes.Length), shapes) :: observations
+                            else
+                                observations
+                        | None ->
+                            observations
+                    let fnExpr = strip fnExpr
+                    match caseName fnExpr with
+                    | "App" ->
+                        let partialFuncExpr, partialArgExprs = flattenApplication fnExpr
+                        let partialShapes =
+                            partialArgExprs
+                            |> List.filter (unitConst >> not)
+                            |> List.map (inferExprShape env returnShapes)
+                        observeTarget partialFuncExpr partialShapes observations
+                    | _ ->
+                        observeTarget fnExpr [] observations
+                let observePipedCollection sourceArg fnExpr observations =
+                    let sourceShape = inferExprShape env returnShapes sourceArg
+                    let rec strip expr =
+                        match caseName expr with
+                        | "Paren"
+                        | "Typed" -> strip (firstExprField expr)
+                        | _ -> expr
+                    let fnExpr = strip fnExpr
+                    match caseName fnExpr with
+                    | "App" ->
+                        let pipeFuncExpr, pipeArgExprs = flattenApplication fnExpr
+                        let pipeFuncName = expressionName pipeFuncExpr |> Option.defaultValue "<unknown>"
+                        let pipeLastName =
+                            let pieces = pipeFuncName.Split('.', StringSplitOptions.RemoveEmptyEntries)
+                            if pieces.Length = 0 then pipeFuncName else pieces.[pieces.Length - 1]
+                        let pipeArgs = pipeArgExprs |> List.filter (unitConst >> not)
+                        match pipeArgs with
+                        | [fnArg] when isCollectionOp "sumBy" pipeFuncName pipeLastName || isCollectionOp "minBy" pipeFuncName pipeLastName || isCollectionOp "maxBy" pipeFuncName pipeLastName || isCollectionOp "sortBy" pipeFuncName pipeLastName ->
+                            observeFunctionValue fnArg [arrayElementShape sourceShape] observations
+                        | [fnArg] when isCollectionOp "sortWith" pipeFuncName pipeLastName ->
+                            let elemShape = arrayElementShape sourceShape
+                            observeFunctionValue fnArg [elemShape; elemShape] observations
+                        | [fnArg; stateArg] when isCollectionOp "fold" pipeFuncName pipeLastName ->
+                            let stateShape = inferExprShape env returnShapes stateArg
+                            observeFunctionValue fnArg [stateShape; arrayElementShape sourceShape] observations
+                        | _ ->
+                            observations
+                    | _ ->
+                        observations
+                let directObservations =
+                    match targetFor funcName lastName with
+                    | Some(targetName, arities) when Set.contains args.Length arities ->
+                        let shapes = args |> List.map (inferExprShape env returnShapes)
+                        if traceFcsLocalFunctionShapeInference() then
+                            let argNames =
+                                args
+                                |> List.map (fun arg -> expressionName arg |> Option.defaultValue (caseName arg))
+                            eprintfn "[fcs-top-call-shapes] call %s/%d argNames=%A args=%A" targetName args.Length argNames shapes
+                        [((targetName, args.Length), shapes)]
+                    | _ ->
+                        []
+                match args with
+                | [sourceArg; fnExpr] when lastName = "op_PipeRight" || lastName = "op_PipeRight2" ->
+                    observePipedCollection sourceArg fnExpr directObservations
+                | [fnExpr; sourceArg] when lastName = "op_PipeLeft" || lastName = "op_PipeLeft2" ->
+                    observePipedCollection sourceArg fnExpr directObservations
+                | [fnArg; sourceArg] when isCollectionOp "sumBy" funcName lastName || isCollectionOp "minBy" funcName lastName || isCollectionOp "maxBy" funcName lastName || isCollectionOp "sortBy" funcName lastName ->
+                    let sourceShape = inferExprShape env returnShapes sourceArg
+                    observeFunctionValue fnArg [arrayElementShape sourceShape] directObservations
+                | [fnArg; sourceArg] when isCollectionOp "sortWith" funcName lastName ->
+                    let sourceShape = inferExprShape env returnShapes sourceArg
+                    let elemShape = arrayElementShape sourceShape
+                    observeFunctionValue fnArg [elemShape; elemShape] directObservations
+                | [fnArg; stateArg; sourceArg] when isCollectionOp "fold" funcName lastName ->
+                    let stateShape = inferExprShape env returnShapes stateArg
+                    let sourceShape = inferExprShape env returnShapes sourceArg
+                    observeFunctionValue fnArg [stateShape; arrayElementShape sourceShape] directObservations
                 | _ ->
-                    []
+                    directObservations
             | _ ->
                 []
         match caseName expr with
+        | "MatchLambda" ->
+            let clauseObs =
+                matchLambdaClauses expr
+                |> List.collect (fun clause ->
+                    let _, clauseFields = unionCaseAndFields clause
+                    let clauseEnv =
+                        tryField "pat" clauseFields
+                        |> Option.map (parsePattern >> inferPatternEnv env UnknownValue)
+                        |> Option.defaultValue env
+                    let guardObs =
+                        tryField "whenExpr" clauseFields
+                        |> Option.bind optionValue
+                        |> Option.map (collectCallObservations clauseEnv returnShapes)
+                        |> Option.defaultValue []
+                    let resultObs =
+                        tryField "resultExpr" clauseFields
+                        |> Option.map (collectCallObservations clauseEnv returnShapes)
+                        |> Option.defaultValue []
+                    guardObs @ resultObs)
+            direct @ clauseObs
         | "Match" ->
             let _, fields = unionCaseAndFields expr
             let matchExpr = tryField "expr" fields
@@ -6612,7 +6876,11 @@ and private inferTopLevelFunctionParamShapes (types: TypeShapes) (bindings: Bind
         (returnShapes, functions)
         ||> List.fold (fun acc fn ->
             let fnEnv = bindFunctionParams acc paramShapes fn
-            let inferred = inferExprShape fnEnv acc fn.Body
+            let inferred =
+                if fn.IsMatchLambdaFunction then
+                    inferMatchLambdaBindingResultShape fnEnv acc fn
+                else
+                    inferExprShape fnEnv acc fn.Body
             let existing = Map.tryFind fn.Name acc |> Option.defaultValue UnknownValue
             match mergeValueShape existing inferred with
             | UnknownValue -> acc
@@ -6726,30 +6994,60 @@ and private inferLocalNumericParamShapes (env: LowerEnv) (fn: Binding) (seedShap
             | "min"
             | "max" -> true
             | _ -> false
-        let rec numericParamNamesInExpr expr =
+        let isFloatConversionCall name =
+            match name with
+            | "float"
+            | "double"
+            | "single"
+            | "float32"
+            | "ToDouble"
+            | "ToSingle" -> true
+            | _ -> false
+        let boundNamesOfParsedPattern pat =
+            let rec collect pat =
+                match pat with
+                | PatWild
+                | PatConst _
+                | PatListEmpty ->
+                    Set.empty
+                | PatNamed name ->
+                    if name = "_" then Set.empty else Set.singleton name
+                | PatUnion(_, args)
+                | PatTuple args
+                | PatArray args
+                | PatOr args
+                | PatAnd args ->
+                    args |> List.fold (fun acc arg -> Set.union acc (collect arg)) Set.empty
+                | PatListCons(head, tail) ->
+                    Set.union (collect head) (collect tail)
+            collect pat
+        let rec numericParamNamesInExpr aliases expr =
             match caseName expr with
             | "Ident"
             | "LongIdent" ->
                 collectIdentTexts expr
                 |> function
                    | [name] when Set.contains name paramSet -> [name]
+                   | [name] ->
+                       Map.tryFind name aliases
+                       |> Option.toList
                    | _ -> []
             | "Paren"
             | "Typed" ->
-                numericParamNamesInExpr (firstExprField expr)
+                numericParamNamesInExpr aliases (firstExprField expr)
             | "App" ->
                 let funcExpr, argExprs = flattenApplication expr
                 if isNumericFloatConstrainedCall (lastName funcExpr) then
                     argExprs
                     |> List.filter (unitConst >> not)
-                    |> List.collect numericParamNamesInExpr
+                    |> List.collect (numericParamNamesInExpr aliases)
                 else
                     []
             | _ -> []
-        let rec collect env shapes expr =
+        let rec collect env aliases shapes expr =
             let collectChildren env shapes =
                 exprChildFields expr
-                |> List.fold (fun acc (_, child) -> collect env acc child) shapes
+                |> List.fold (fun acc (_, child) -> collect env aliases acc child) shapes
             match caseName expr with
             | "App" ->
                 let funcExpr, argExprs = flattenApplication expr
@@ -6762,7 +7060,7 @@ and private inferLocalNumericParamShapes (env: LowerEnv) (fn: Binding) (seedShap
                         ||> List.fold (fun acc (arg, shape) ->
                             match shape with
                             | UnknownValue ->
-                                (acc, numericParamNamesInExpr arg)
+                                (acc, numericParamNamesInExpr aliases arg)
                                 ||> List.fold (fun acc name -> markFloatParam name acc)
                             | _ -> acc)
                     elif isNumericFloatConstrainedCall (lastName funcExpr)
@@ -6772,12 +7070,56 @@ and private inferLocalNumericParamShapes (env: LowerEnv) (fn: Binding) (seedShap
                         ||> List.fold (fun acc (arg, shape) ->
                             match shape with
                             | UnknownValue ->
-                                (acc, numericParamNamesInExpr arg)
+                                (acc, numericParamNamesInExpr aliases arg)
                                 ||> List.fold (fun acc name -> markIntParam name inferredIntShape acc)
+                            | _ -> acc)
+                    elif isFloatConversionCall (lastName funcExpr) then
+                        (shapes, List.zip args argShapes)
+                        ||> List.fold (fun acc (arg, shape) ->
+                            match shape with
+                            | UnknownValue ->
+                                (acc, numericParamNamesInExpr aliases arg)
+                                ||> List.fold (fun acc name -> markIntParam name int32Shape acc)
                             | _ -> acc)
                     else
                         shapes
-                args |> List.fold (collect env) shapes'
+                args |> List.fold (collect env aliases) shapes'
+            | "MatchLambda" ->
+                let argShapeForCurrent shapes =
+                    fn.Params
+                    |> List.tryLast
+                    |> Option.bind (fun paramName -> Map.tryFind paramName (shapeMap shapes))
+                    |> Option.defaultValue UnknownValue
+                match fn.Params |> List.tryLast with
+                | Some matchParam ->
+                    matchLambdaClauses expr
+                    |> List.fold (fun acc clause ->
+                        let _, clauseFields = unionCaseAndFields clause
+                        let pat =
+                            tryField "pat" clauseFields
+                            |> Option.map parsePattern
+                        let clauseAliases =
+                            match pat with
+                            | Some pat ->
+                                boundNamesOfParsedPattern pat
+                                |> Set.fold (fun acc name -> Map.add name matchParam acc) aliases
+                            | None ->
+                                aliases
+                        let clauseEnv =
+                            pat
+                            |> Option.map (inferPatternEnv env (argShapeForCurrent acc))
+                            |> Option.defaultValue env
+                        let afterGuard =
+                            tryField "whenExpr" clauseFields
+                            |> Option.bind optionValue
+                            |> Option.map (collect clauseEnv clauseAliases acc)
+                            |> Option.defaultValue acc
+                        tryField "resultExpr" clauseFields
+                        |> Option.map (collect clauseEnv clauseAliases afterGuard)
+                        |> Option.defaultValue afterGuard)
+                        shapes
+                | None ->
+                    collectChildren env shapes
             | "LetOrUse" ->
                 let _, fields = unionCaseAndFields expr
                 let bindings =
@@ -6795,10 +7137,10 @@ and private inferLocalNumericParamShapes (env: LowerEnv) (fn: Binding) (seedShap
                     match parsed with
                     | [] ->
                         match body with
-                        | Some bodyExpr -> collect env shapes bodyExpr
+                        | Some bodyExpr -> collect env aliases shapes bodyExpr
                         | None -> shapes
                     | binding :: rest when not (isFunctionBinding binding) ->
-                        let shapesAfterRhs = collect env shapes binding.Body
+                        let shapesAfterRhs = collect env aliases shapes binding.Body
                         let envWithLatestParams = envForShapes shapesAfterRhs
                         let valueShape = inferExprShape envWithLatestParams Map.empty binding.Body
                         let env' = inferBindingEnv envWithLatestParams binding valueShape
@@ -6818,7 +7160,7 @@ and private inferLocalNumericParamShapes (env: LowerEnv) (fn: Binding) (seedShap
             else
                 let normalized = normalizeShapes shapes
                 let envWithParams = envForShapes normalized
-                let shapes' = collect envWithParams normalized fn.Body
+                let shapes' = collect envWithParams Map.empty normalized fn.Body
                 if shapes' = normalized then shapes'
                 else iterate (count - 1) shapes'
         let result = iterate 4 seedShapes
