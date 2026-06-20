@@ -410,6 +410,21 @@ let cascadeValueStyleGroupBench (group: int) =
                     (scoreBorder style.BoxModel.Border.Top)
                     (scoreBorder style.BoxModel.Border.Right)
                     (scoreBorder style.BoxModel.Border.Bottom)
+            | 21 -> scoreDisplay style.Display + scoreFloatOption style.Width + scoreFloatOption style.Height
+            | 22 -> scoreBoxModel style.BoxModel
+            | 23 -> scoreColor style.Color + scoreColorOption style.BackgroundColor + scoreStringOption style.BackgroundImage
+            | 24 -> scoreColor style.Color
+            | 25 -> scoreColorOption style.BackgroundColor
+            | 26 -> scoreStringOption style.BackgroundImage
+            | 31 -> scoreFloatSides style.BoxModel.Padding
+            | 32 -> scoreBorderSides style.BoxModel.Border
+            | 33 -> scoreFloatSides style.BoxModel.Margin
+            | 34 ->
+                (if style.BoxModel.MarginLeftAuto then 101L else 0L)
+                + (if style.BoxModel.MarginRightAuto then 103L else 0L)
+                + (match style.BoxModel.BoxSizing with BoxModel.ContentBox -> 0L | BoxModel.BorderBox -> 107L)
+            | 35 -> scoreFloatOption style.BoxModel.MinWidth + scoreFloatOption style.BoxModel.MaxWidth
+            | 36 -> scoreFloatOption style.BoxModel.MinHeight + scoreFloatOption style.BoxModel.MaxHeight
             | _ -> scoreStyle style
         i <- i + 1
     checksum
