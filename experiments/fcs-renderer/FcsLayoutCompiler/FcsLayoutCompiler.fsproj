@@ -28,6 +28,8 @@
     <Compile Include="..\src\FcsOpenTypeCoreBench.fs" />
     <Compile Include="..\src\FcsOpenTypeCharStringBench.fs" />
     <Compile Include="..\src\FcsHtmlTextLayoutBench.fs" />
+    <Compile Include="..\src\FcsHtmlLayoutBench.fs" />
+    <Compile Include="..\src\FcsSetConstructorBench.fs" />
     <Compile Include="Program.fs" />
   </ItemGroup>
 

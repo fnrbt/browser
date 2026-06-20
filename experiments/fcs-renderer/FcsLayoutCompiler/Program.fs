@@ -557,6 +557,12 @@ let private tryIdentText (value: obj) =
             Some(prop.GetValue(value) :?> string)
 
 let private collectIdentTexts (value: obj) =
+    let splitIdentText (text: string) =
+        if text.IndexOf('.') < 0 then
+            [text]
+        else
+            text.Split('.', StringSplitOptions.RemoveEmptyEntries)
+            |> Array.toList
     let rec loop value =
         if isNull value || isPrimitiveLike value then
             []
@@ -567,7 +573,7 @@ let private collectIdentTexts (value: obj) =
                     ConditionalWeakTable<obj, StringListCache>.CreateValueCallback(fun value ->
                         let texts =
                             match tryIdentText value with
-                            | Some text -> [text]
+                            | Some text -> splitIdentText text
                             | None -> childrenOf value |> List.collect loop
                         { CachedTexts = texts }))
             cached.CachedTexts
@@ -2219,6 +2225,16 @@ let private literalForShape shape lit =
     | RawFloat64Value, HL.Lit(HL.LFloat value) -> rawFloat64BitsLit value
     | _ -> lit
 
+let private tryMergeRecordShapeName (leftName: string) (rightName: string) =
+    if leftName = rightName then
+        Some leftName
+    elif leftName.EndsWith("." + rightName, StringComparison.Ordinal) then
+        Some leftName
+    elif rightName.EndsWith("." + leftName, StringComparison.Ordinal) then
+        Some rightName
+    else
+        None
+
 let rec private mergeValueShape left right =
     match left, right with
     | CharValue, CharValue -> CharValue
@@ -2227,17 +2243,24 @@ let rec private mergeValueShape left right =
         widenIntShape leftWidth leftSign rightWidth rightSign
     | CharValue, IntValue(width, _)
     | IntValue(width, _), CharValue -> IntValue(width, Unsigned)
-    | GenericRecordValue(leftName, leftArgs), GenericRecordValue(rightName, rightArgs) when leftName = rightName && leftArgs = rightArgs ->
-        left
-    | RecordValue leftName, (GenericRecordValue(rightName, _) as generic) when leftName = rightName ->
-        generic
-    | (GenericRecordValue(leftName, _) as generic), RecordValue rightName when leftName = rightName ->
-        generic
+    | RecordValue leftName, RecordValue rightName ->
+        tryMergeRecordShapeName leftName rightName
+        |> Option.map RecordValue
+        |> Option.defaultValue UnknownValue
+    | GenericRecordValue(leftName, leftArgs), GenericRecordValue(rightName, rightArgs) when leftArgs = rightArgs ->
+        tryMergeRecordShapeName leftName rightName
+        |> Option.map (fun name -> GenericRecordValue(name, leftArgs))
+        |> Option.defaultValue UnknownValue
+    | RecordValue leftName, GenericRecordValue(rightName, rightArgs)
+    | GenericRecordValue(rightName, rightArgs), RecordValue leftName ->
+        tryMergeRecordShapeName leftName rightName
+        |> Option.map (fun name -> GenericRecordValue(name, rightArgs))
+        |> Option.defaultValue UnknownValue
     | UnknownValue, shape
     | shape, UnknownValue -> shape
     | TupleValue leftElems, TupleValue rightElems when leftElems.Length = rightElems.Length ->
         let merged = List.map2 mergeValueShape leftElems rightElems
-        if List.exists ((=) UnknownValue) merged then UnknownValue else TupleValue merged
+        TupleValue merged
     | AnonRecordValue leftFields, AnonRecordValue rightFields when (leftFields |> List.map fst) = (rightFields |> List.map fst) ->
         let merged =
             (leftFields, rightFields)
@@ -2311,15 +2334,22 @@ let rec private mergeBranchValueShape left right =
     | EnumValue leftName, EnumValue rightName when leftName = rightName -> EnumValue leftName
     | IntValue(leftWidth, leftSign), IntValue(rightWidth, rightSign) ->
         widenIntShape leftWidth leftSign rightWidth rightSign
-    | GenericRecordValue(leftName, leftArgs), GenericRecordValue(rightName, rightArgs) when leftName = rightName && leftArgs = rightArgs ->
-        left
-    | RecordValue leftName, (GenericRecordValue(rightName, _) as generic) when leftName = rightName ->
-        generic
-    | (GenericRecordValue(leftName, _) as generic), RecordValue rightName when leftName = rightName ->
-        generic
+    | RecordValue leftName, RecordValue rightName ->
+        tryMergeRecordShapeName leftName rightName
+        |> Option.map RecordValue
+        |> Option.defaultValue UnknownValue
+    | GenericRecordValue(leftName, leftArgs), GenericRecordValue(rightName, rightArgs) when leftArgs = rightArgs ->
+        tryMergeRecordShapeName leftName rightName
+        |> Option.map (fun name -> GenericRecordValue(name, leftArgs))
+        |> Option.defaultValue UnknownValue
+    | RecordValue leftName, GenericRecordValue(rightName, rightArgs)
+    | GenericRecordValue(rightName, rightArgs), RecordValue leftName ->
+        tryMergeRecordShapeName leftName rightName
+        |> Option.map (fun name -> GenericRecordValue(name, rightArgs))
+        |> Option.defaultValue UnknownValue
     | TupleValue leftElems, TupleValue rightElems when leftElems.Length = rightElems.Length ->
         let merged = List.map2 mergeBranchValueShape leftElems rightElems
-        if List.exists ((=) UnknownValue) merged then UnknownValue else TupleValue merged
+        TupleValue merged
     | AnonRecordValue leftFields, AnonRecordValue rightFields when (leftFields |> List.map fst) = (rightFields |> List.map fst) ->
         let merged =
             (leftFields, rightFields)
@@ -2513,6 +2543,26 @@ let private tryLongIdentParts expr =
         |> Option.map collectIdentTexts
     | _ -> None
 
+let private tryFindRecordShapeByName (types: TypeShapes) recordName =
+    match Map.tryFind recordName types.Records with
+    | Some record -> Some record
+    | None ->
+        let simpleRecordName = simpleTypeName recordName
+        types.Records
+        |> Map.toList
+        |> List.choose (fun (candidateName, record) ->
+            let simpleCandidateName = simpleTypeName candidateName
+            if candidateName = recordName
+               || candidateName.EndsWith("." + recordName, StringComparison.Ordinal)
+               || simpleCandidateName = simpleRecordName then
+                Some record
+            else
+                None)
+        |> List.distinctBy _.Name
+        |> function
+           | [record] -> Some record
+           | _ -> None
+
 let private allRecordShapes (types: TypeShapes) =
     types.Records
     |> Map.toList
@@ -2552,8 +2602,7 @@ let private isCommonPropertyName =
 let private tryRecordFieldForBaseWithTypeArgs (env: LowerEnv) baseName fieldName =
     match Map.tryFind baseName env.Values |> Option.bind recordShapeNameAndArgs with
     | Some(recordName, typeArgs) ->
-        env.Types.Records
-        |> Map.tryFind recordName
+        tryFindRecordShapeByName env.Types recordName
         |> Option.bind (fun record ->
                     record.Fields
                     |> List.tryFind (fun field -> field.Name = fieldName)
@@ -2708,8 +2757,7 @@ let private recordFieldSet (record: RecordShape) (field: FieldShape) value tagge
 let private tryRecordFieldForCurrentShapeWithTypeArgs (env: LowerEnv) shape fieldName =
     match recordShapeNameAndArgs shape with
     | Some(recordName, typeArgs) ->
-        env.Types.Records
-        |> Map.tryFind recordName
+        tryFindRecordShapeByName env.Types recordName
         |> Option.bind (fun record ->
             record.Fields
             |> List.tryFind (fun field -> field.Name = fieldName)
@@ -3396,7 +3444,26 @@ let private isArrayToListConversion fullName lastName =
     || lastName = "ofSeq"
 
 let private isSetOfListConversion fullName lastName =
-    fullName = "Set.ofList" || lastName = "ofList"
+    fullName = "Set.ofList"
+    || fullName.EndsWith(".Set.ofList", StringComparison.Ordinal)
+    || fullName = "set"
+    || lastName = "set"
+    || lastName = "ofList"
+
+let private isEnvironmentGetEnvironmentVariable (fullName: string) lastName =
+    lastName = "GetEnvironmentVariable"
+    && (fullName = "Environment.GetEnvironmentVariable"
+        || fullName = "System.Environment.GetEnvironmentVariable"
+        || fullName.EndsWith(".Environment.GetEnvironmentVariable", StringComparison.Ordinal)
+        || fullName = "GetEnvironmentVariable")
+
+let private isStopwatchCall methodName (fullName: string) lastName =
+    lastName = methodName
+    && (fullName = "Stopwatch." + methodName
+        || fullName = "Diagnostics.Stopwatch." + methodName
+        || fullName = "System.Diagnostics.Stopwatch." + methodName
+        || fullName.EndsWith(".Stopwatch." + methodName, StringComparison.Ordinal)
+        || fullName = methodName)
 
 let private isMapOfListConversion (fullName: string) _lastName =
     fullName = "Map.ofList"
@@ -3581,6 +3648,8 @@ and private lowerExprWithShape (env: LowerEnv) (expr: obj) : LoweredExpr =
                                         { Expr = lowerIsEmptyValue receiver; Shape = int32Shape }
                                     | Some receiver, "IsSome" ->
                                         { Expr = privateOptionSomeTest receiver.Expr; Shape = int32Shape }
+                                    | Some receiver, "IsNone" ->
+                                        { Expr = privateOptionNoneTest receiver.Expr; Shape = int32Shape }
                                     | Some receiver, "Head" when isListShape receiver.Shape ->
                                         { Expr = listHeadRaw receiver.Expr; Shape = arrayElementShape receiver.Shape }
                                     | Some receiver, "Tail" when isListShape receiver.Shape ->
@@ -3610,8 +3679,7 @@ and private lowerExprWithShape (env: LowerEnv) (expr: obj) : LoweredExpr =
                                                 Some { Expr = receiver.Expr; Shape = StringValue }
                                             | _ when Option.isSome (recordShapeNameAndArgs receiver.Shape) ->
                                                 let recordName, typeArgs = recordShapeNameAndArgs receiver.Shape |> Option.get
-                                                env.Types.Records
-                                                |> Map.tryFind recordName
+                                                tryFindRecordShapeByName env.Types recordName
                                                 |> Option.bind (fun record ->
                                                     record.Fields
                                                     |> List.tryFind (fun field -> field.Name = prop)
@@ -4197,7 +4265,7 @@ and private lowerComputationLetOrUse (env: LowerEnv) (resultExpr: HL.Expr) expr 
                 |> List.map (fun fn ->
                     let paramSet = Set.ofList fn.Params
                     let paramValues =
-                        bindingParamValues
+                        bindingParamValuesWithBody
                             env.Types
                             fn
                             (Map.tryFind fn.Name inferredParamShapes |> Option.defaultValue [])
@@ -4623,8 +4691,7 @@ and private lowerDotGet env expr =
     let applyRecordField (receiver: LoweredExpr) fieldName =
         match recordShapeNameAndArgs receiver.Shape with
         | Some(recordName, typeArgs) ->
-            env.Types.Records
-            |> Map.tryFind recordName
+            tryFindRecordShapeByName env.Types recordName
             |> Option.bind (fun record ->
                 record.Fields
                 |> List.tryFind (fun field -> field.Name = fieldName)
@@ -4658,6 +4725,10 @@ and private lowerDotGet env expr =
             { Expr = lowerLengthValue (targetWithIntermediateFields ()); Shape = int32Shape }
         elif prop = "IsEmpty" then
             { Expr = lowerIsEmptyValue (targetWithIntermediateFields ()); Shape = int32Shape }
+        elif prop = "IsSome" then
+            { Expr = privateOptionSomeTest (targetWithIntermediateFields ()).Expr; Shape = int32Shape }
+        elif prop = "IsNone" then
+            { Expr = privateOptionNoneTest (targetWithIntermediateFields ()).Expr; Shape = int32Shape }
         elif prop = "Value" then
             let targetLowered = targetLowered.Value
             match targetLowered.Shape with
@@ -4667,8 +4738,7 @@ and private lowerDotGet env expr =
                 { Expr = targetLowered.Expr; Shape = StringValue }
             | _ when Option.isSome (recordShapeNameAndArgs targetLowered.Shape) ->
                 let recordName, typeArgs = recordShapeNameAndArgs targetLowered.Shape |> Option.get
-                env.Types.Records
-                |> Map.tryFind recordName
+                tryFindRecordShapeByName env.Types recordName
                 |> Option.bind (fun record ->
                     record.Fields
                     |> List.tryFind (fun field -> field.Name = prop)
@@ -4689,8 +4759,7 @@ and private lowerDotGet env expr =
                 { Expr = targetLowered.Expr; Shape = JsArrayValue RegexGroupValue }
             | _ when Option.isSome (recordShapeNameAndArgs targetLowered.Shape) ->
                 let recordName, typeArgs = recordShapeNameAndArgs targetLowered.Shape |> Option.get
-                env.Types.Records
-                |> Map.tryFind recordName
+                tryFindRecordShapeByName env.Types recordName
                 |> Option.bind (fun record ->
                     record.Fields
                     |> List.tryFind (fun field -> field.Name = prop)
@@ -5293,7 +5362,7 @@ and private lowerLetOrUse env expr =
                 |> List.map (fun fn ->
                     let paramSet = Set.ofList fn.Params
                     let paramValues =
-                        bindingParamValues
+                        bindingParamValuesWithBody
                             env.Types
                             fn
                             (Map.tryFind fn.Name inferredParamShapes |> Option.defaultValue [])
@@ -5585,7 +5654,8 @@ and private inferExprShape env functionReturnShapes expr =
                 | "Length"
                 | "Count"
                 | "IsEmpty"
-                | "IsSome" -> int32Shape
+                | "IsSome"
+                | "IsNone" -> int32Shape
                 | "Value" -> UnknownValue
                 | prop ->
                     let receiverNames = prefixAndProp |> List.rev |> List.tail |> List.rev
@@ -5912,7 +5982,7 @@ and private inferExprShape env functionReturnShapes expr =
     | "DotGet" ->
         let names = collectIdentTexts expr
         match names |> List.tryLast with
-        | Some("Length" | "Count" | "IsEmpty" | "IsSome") -> int32Shape
+        | Some("Length" | "Count" | "IsEmpty" | "IsSome" | "IsNone") -> int32Shape
         | Some "Value" -> UnknownValue
         | _ ->
             let _, fields = unionCaseAndFields expr
@@ -5926,8 +5996,7 @@ and private inferExprShape env functionReturnShapes expr =
                 match inferExprShape env functionReturnShapes target with
                 | shape when Option.isSome (recordShapeNameAndArgs shape) ->
                     let recordName, typeArgs = recordShapeNameAndArgs shape |> Option.get
-                    env.Types.Records
-                    |> Map.tryFind recordName
+                    tryFindRecordShapeByName env.Types recordName
                     |> Option.bind (fun record ->
                         record.Fields
                         |> List.tryFind (fun field -> field.Name = prop)
@@ -8368,6 +8437,8 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
             lowerOptionOrElseValue (lowerExprWithShape env fallbackExpr) source
         | name, [], [source] when isNamedOptionOp "isSome" name lastName || (lastName = "isSome" && isFSharpOptionShape source.Shape) ->
             { Expr = privateOptionSomeTest source.Expr; Shape = int32Shape }
+        | name, [], [source] when isNamedOptionOp "isNone" name lastName || (lastName = "isNone" && isFSharpOptionShape source.Shape) ->
+            { Expr = privateOptionNoneTest source.Expr; Shape = int32Shape }
         | name, [], [source] when isNamedOptionOp "toList" name lastName || (lastName = "toList" && isFSharpOptionShape source.Shape) ->
             lowerOptionToListValue source
         | name, [], [source] when isCollectionOp "tryHead" name lastName ->
@@ -9939,8 +10010,7 @@ and private parserStateFields stateRecord =
 and private tryParserStateFieldsFor env stateShape =
     match recordShapeNameAndArgs stateShape with
     | Some(recordName, _) ->
-        env.Types.Records
-        |> Map.tryFind recordName
+        tryFindRecordShapeByName env.Types recordName
         |> Option.bind parserStateFields
     | None ->
         tryRecordWithFields env.Types ["Tokens"; "Pos"]
@@ -9963,8 +10033,7 @@ and private lexerStateFields stateRecord =
 and private tryLexerStateFieldsFor env stateShape =
     match recordShapeNameAndArgs stateShape with
     | Some(recordName, _) ->
-        env.Types.Records
-        |> Map.tryFind recordName
+        tryFindRecordShapeByName env.Types recordName
         |> Option.bind lexerStateFields
     | None ->
         None
@@ -11533,6 +11602,18 @@ and private lowerApplication env expr =
             | [value] ->
                 { Expr = HL.Op(IAnd W64, [value.Expr; intLit 0x7FFFFFFFL]); Shape = int32Shape }
             | _ -> failwithf "hash expected one argument, got %d" loweredArgs.Length
+        | name, _ when isEnvironmentGetEnvironmentVariable name lastName ->
+            match loweredArgs with
+            | [_] -> { Expr = dwJsNullLit; Shape = StringValue }
+            | _ -> failwithf "Environment.GetEnvironmentVariable expected one argument, got %d" loweredArgs.Length
+        | name, _ when isStopwatchCall "GetTimestamp" name lastName ->
+            match loweredArgs with
+            | [] -> { Expr = intLit 0L; Shape = int64Shape }
+            | _ -> failwithf "Stopwatch.GetTimestamp expected no arguments, got %d" loweredArgs.Length
+        | name, _ when isStopwatchCall "StartNew" name lastName ->
+            match loweredArgs with
+            | [] -> { Expr = dwJsNullLit; Shape = UnknownValue }
+            | _ -> failwithf "Stopwatch.StartNew expected no arguments, got %d" loweredArgs.Length
         | _, "isNull" ->
             match loweredArgs with
             | [value] -> { Expr = HL.Op(ICmp(W64, Eq), [value.Expr; dwJsNullLit]); Shape = int32Shape }
@@ -12109,6 +12190,10 @@ and private lowerApplication env expr =
             match loweredArgs with
             | [source] -> { Expr = privateOptionSomeTest source.Expr; Shape = int32Shape }
             | _ -> failwithf "Option.isSome expected one argument, got %d" loweredArgs.Length
+        | name, _ when isNamedOptionOp "isNone" name lastName || (lastName = "isNone" && loweredArgs.Length = 1 && isFSharpOptionShape loweredArgs.[0].Shape) ->
+            match loweredArgs with
+            | [source] -> { Expr = privateOptionNoneTest source.Expr; Shape = int32Shape }
+            | _ -> failwithf "Option.isNone expected one argument, got %d" loweredArgs.Length
         | name, _ when isNamedOptionOp "toList" name lastName || (lastName = "toList" && loweredArgs.Length = 1 && isFSharpOptionShape loweredArgs.[0].Shape) ->
             match loweredArgs with
             | [source] -> lowerOptionToListValue source
@@ -12659,7 +12744,7 @@ and private lowerRecordConstructionWithExpected env expectedRecordName expr =
         copyValue
         |> Option.bind (fun value ->
             recordShapeNameAndArgs value.Shape
-            |> Option.bind (fun (recordName, _) -> Map.tryFind recordName env.Types.Records))
+            |> Option.bind (fun (recordName, _) -> tryFindRecordShapeByName env.Types recordName))
     let recordFields =
         tryField "recordFields" fields
         |> Option.bind tryAsList
@@ -12673,7 +12758,7 @@ and private lowerRecordConstructionWithExpected env expectedRecordName expr =
         | None -> recordFieldSetMatchesExactly fieldNames record
     let expectedRecord =
         expectedRecordName
-        |> Option.bind (fun recordName -> env.Types.Records |> Map.tryFind recordName)
+        |> Option.bind (tryFindRecordShapeByName env.Types)
         |> Option.filter acceptsFields
     let record =
         let hints = recordFields |> List.choose (fun (recordHint, _, _) -> recordHint) |> List.distinct
@@ -15347,7 +15432,7 @@ let private buildHighLangEntry parseTree entryName args =
                         paramName
                         (Map.tryFind paramName paramValues |> Option.defaultValue UnknownValue))
                 |> String.concat ", "
-            eprintfn "[fcs-top-shapes] fn=%s params=[%s]" binding.Name paramSummary
+            eprintfn "[fcs-top-shapes] fn=%s params=[%s] return=%A" binding.Name paramSummary (bindingReturnShape typeShapes binding)
         let functionParamShapes =
             if binding.Name = entryName then
                 Map.add (binding.Name, binding.Params.Length) overrideArgShapes topLevelParamShapes
@@ -16646,6 +16731,12 @@ let private benchmarkDotnetLayoutComponent componentName iterations =
         | "html-line-word-positions-weighted2" -> Browser.FcsHtmlTextLayoutBench.htmlLineWordPositionsWeighted2Bench
         | "html-line-word-counts" -> Browser.FcsHtmlTextLayoutBench.htmlLineWordCountsBench
         | "html-line-word-texts" -> Browser.FcsHtmlTextLayoutBench.htmlLineWordTextsBench
+        | "html-layout" -> Browser.FcsHtmlLayoutBench.htmlLayoutBench
+        | "set-constructor" -> Browser.FcsSetConstructorBench.setConstructorBench
+        | "environment-default" -> Browser.FcsSetConstructorBench.environmentDefaultBench
+        | "option-isnone" -> Browser.FcsSetConstructorBench.optionIsNoneBench
+        | "option-isnone-chain" -> Browser.FcsSetConstructorBench.optionIsNoneBooleanChainBench
+        | "option-isnone-qualified-tuple" -> Browser.FcsSetConstructorBench.optionIsNoneQualifiedTupleBench
         | _ -> failwithf "Unknown layout component '%s'; expected boxmodel, units, cascade-value-style, cascade-value-style-group, textlayout, textengine, or diagnostics" componentName
     run iterations |> ignore
     GC.Collect()
