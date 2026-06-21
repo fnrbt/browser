@@ -152,6 +152,78 @@ let private testRawPredicateTempPreservedWhenReadByArm () =
              var = cond && arg = x && condUse = cond && armUse = cond
          | _ -> false)
 
+let private testLoweringRejectsBranchValueLeak () =
+    let cond = gen "cond"
+    let leaked = gen "leaked"
+    let block =
+        B.LetVal(
+            cond,
+            LConst 1L,
+            B.IfRawBool(
+                LVar cond,
+                B.LetVal(leaked, LConst 7L, B.Halt(LVar leaked)),
+                B.Halt(LVar leaked)))
+
+    let rejected =
+        try
+            BL.toLowCoreExpr block |> ignore
+            false
+        with ex ->
+            ex.Message.Contains("unbound value")
+
+    expect
+        "BlockCps lowering does not leak value bindings between branch arms"
+        rejected
+
+let private testLoweringRejectsJoinBodyValueLeak () =
+    let join = gen "join"
+    let leaked = gen "leaked"
+    let block =
+        B.LetJoin(
+            join,
+            [],
+            OneShot,
+            B.Halt(LVar leaked),
+            B.LetVal(leaked, LConst 7L, B.Jump(join, [])))
+
+    let rejected =
+        try
+            BL.toLowCoreExpr block |> ignore
+            false
+        with ex ->
+            ex.Message.Contains("unbound value")
+
+    expect
+        "BlockCps lowering does not leak body value bindings into join bodies"
+        rejected
+
+let private testLoweringRejectsNestedJoinLeak () =
+    let outerJoin = gen "outer_join"
+    let innerJoin = gen "inner_join"
+    let block =
+        B.LetJoin(
+            outerJoin,
+            [],
+            OneShot,
+            B.Jump(innerJoin, []),
+            B.LetJoin(
+                innerJoin,
+                [],
+                OneShot,
+                B.Halt(LConst 1L),
+                B.Jump(outerJoin, [])))
+
+    let rejected =
+        try
+            BL.toLowCoreExpr block |> ignore
+            false
+        with ex ->
+            ex.Message.Contains("unknown join")
+
+    expect
+        "BlockCps lowering does not leak nested joins into sibling join bodies"
+        rejected
+
 let runAll () =
     printfn "  BlockCps Tests"
     testDupDropBecomeRepeatedReads ()
@@ -160,3 +232,6 @@ let runAll () =
     + testRawPredicateBranchPayload ()
     + testRawPredicateBranchLowersToLowIrBranch ()
     + testRawPredicateTempPreservedWhenReadByArm ()
+    + testLoweringRejectsBranchValueLeak ()
+    + testLoweringRejectsJoinBodyValueLeak ()
+    + testLoweringRejectsNestedJoinLeak ()
