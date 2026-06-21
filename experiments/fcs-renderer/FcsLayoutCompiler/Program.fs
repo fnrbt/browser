@@ -90,6 +90,18 @@ type ValueShape =
     | RegexMatchValue
     | RegexGroupValue
 
+type ParsedPattern =
+    | PatWild
+    | PatNamed of string
+    | PatConst of HL.Expr * ValueShape
+    | PatUnion of string * ParsedPattern list
+    | PatTuple of ParsedPattern list
+    | PatArray of ParsedPattern list
+    | PatListEmpty
+    | PatListCons of ParsedPattern * ParsedPattern
+    | PatOr of ParsedPattern list
+    | PatAnd of ParsedPattern list
+
 type LowerEnv = {
     Constants: Map<string, int64>
     TopValues: Map<string, HL.Expr * ValueShape>
@@ -109,6 +121,7 @@ type Binding = {
     OpenedModules: string list list
     Params: string list
     ParamTypeNames: string option list
+    ParamPatterns: ParsedPattern list
     ReturnTypeName: string option
     HeadPat: obj
     Body: obj
@@ -2059,18 +2072,6 @@ type LoweredExpr = {
     Shape: ValueShape
 }
 
-type ParsedPattern =
-    | PatWild
-    | PatNamed of string
-    | PatConst of HL.Expr * ValueShape
-    | PatUnion of string * ParsedPattern list
-    | PatTuple of ParsedPattern list
-    | PatArray of ParsedPattern list
-    | PatListEmpty
-    | PatListCons of ParsedPattern * ParsedPattern
-    | PatOr of ParsedPattern list
-    | PatAnd of ParsedPattern list
-
 type PatternBinding = {
     Name: string
     Value: HL.Expr
@@ -2556,6 +2557,25 @@ let rec private parsedPatternSummary pat =
     | PatListCons(head, tail) -> sprintf "%s::%s" (parsedPatternSummary head) (parsedPatternSummary tail)
     | PatOr args -> sprintf "or(%s)" (args |> List.map parsedPatternSummary |> String.concat "|")
     | PatAnd args -> sprintf "and(%s)" (args |> List.map parsedPatternSummary |> String.concat "&")
+
+let private boundNamesOfParsedPattern pat =
+    let rec collect pat =
+        match pat with
+        | PatWild
+        | PatConst _
+        | PatListEmpty ->
+            Set.empty
+        | PatNamed name ->
+            if name = "_" then Set.empty else Set.singleton name
+        | PatUnion(_, args)
+        | PatTuple args
+        | PatArray args
+        | PatOr args
+        | PatAnd args ->
+            args |> List.fold (fun acc arg -> Set.union acc (collect arg)) Set.empty
+        | PatListCons(head, tail) ->
+            Set.union (collect head) (collect tail)
+    collect pat
 
 let private isParsedUnitPattern =
     function
@@ -4411,16 +4431,19 @@ and private lowerComputationLetOrUse (env: LowerEnv) (resultExpr: HL.Expr) expr 
                             Values = Map.fold (fun acc k v -> Map.add k v acc) envWithFunctions.Values paramValues
                     }
                     let loweredBody =
-                        if fn.IsMatchLambdaFunction then
-                            (lowerMatchLambdaBindingBody fnEnv fn).Expr
-                        else
-                            tryLowerParserHelperBody fnEnv fn
-                            |> Option.map _.Expr
-                            |> Option.defaultWith (fun () -> lowerExpr fnEnv fn.Body)
+                        lowerFunctionBindingBodyWithPatterns
+                            fnEnv
+                            fn
+                            (fun bodyEnv ->
+                                if fn.IsMatchLambdaFunction then
+                                    lowerMatchLambdaBindingBody bodyEnv fn
+                                else
+                                    tryLowerParserHelperBody bodyEnv fn
+                                    |> Option.defaultWith (fun () -> lowerExprWithShape bodyEnv fn.Body))
                     sourceIdent fn.Name,
                     fn.Params |> List.map sourceIdent,
                     None,
-                    loweredBody)
+                    loweredBody.Expr)
             let loweredRest = lowerBindings envWithFunctions rest
             { loweredRest with Expr = HL.LetRec(loweredFunctions, loweredRest.Expr) }
     lowerBindings env parsedBindings
@@ -5514,14 +5537,16 @@ and private lowerLetOrUse env expr =
                                     env.Types
                                     fn
                                     (Map.tryFind fn.Name inferredParamShapes |> Option.defaultValue [])
-                            let fnEnv = {
-                                envWithFunctionNames with
-                                    Locals = Set.union envWithFunctionNames.Locals paramSet
-                                    Values =
-                                        env.Values
-                                        |> overlayValueShapes functionReturnShapes
-                                        |> fun values -> overlayValueShapes values paramValues
-                            }
+                            let fnEnv =
+                                {
+                                    envWithFunctionNames with
+                                        Locals = Set.union envWithFunctionNames.Locals paramSet
+                                        Values =
+                                            env.Values
+                                            |> overlayValueShapes functionReturnShapes
+                                            |> fun values -> overlayValueShapes values paramValues
+                                }
+                                |> fun fnEnv -> envWithBindingParamPatterns fnEnv fn
                             let inferred =
                                 if fn.IsMatchLambdaFunction then
                                     inferMatchLambdaBindingResultShape fnEnv functionReturnShapes fn
@@ -5575,16 +5600,19 @@ and private lowerLetOrUse env expr =
                             Values = Map.fold (fun acc k v -> Map.add k v acc) envWithFunctions.Values paramValues
                     }
                     let loweredBody =
-                        if fn.IsMatchLambdaFunction then
-                            (lowerMatchLambdaBindingBody fnEnv fn).Expr
-                        else
-                            tryLowerParserHelperBody fnEnv fn
-                            |> Option.map _.Expr
-                            |> Option.defaultWith (fun () -> lowerExpr fnEnv fn.Body)
+                        lowerFunctionBindingBodyWithPatterns
+                            fnEnv
+                            fn
+                            (fun bodyEnv ->
+                                if fn.IsMatchLambdaFunction then
+                                    lowerMatchLambdaBindingBody bodyEnv fn
+                                else
+                                    tryLowerParserHelperBody bodyEnv fn
+                                    |> Option.defaultWith (fun () -> lowerExprWithShape bodyEnv fn.Body))
                     sourceIdent fn.Name,
                     fn.Params |> List.map sourceIdent,
                     None,
-                    loweredBody)
+                    loweredBody.Expr)
             let loweredRest = lowerBindings envWithFunctions rest
             { loweredRest with Expr = HL.LetRec(loweredFunctions, loweredRest.Expr) }
     lowerBindings env parsedBindings
@@ -5680,6 +5708,55 @@ and private inferPatternEnv env shape pat =
                 Locals = Set.add name acc.Locals
                 Values = Map.add name shape acc.Values
         })
+
+and private paramPatternsForBinding (binding: Binding) =
+    if binding.ParamPatterns.Length = binding.Params.Length then
+        binding.ParamPatterns
+    else
+        binding.Params |> List.map PatNamed
+
+and private envWithBindingParamPatterns env (binding: Binding) =
+    (env, List.zip binding.Params (paramPatternsForBinding binding))
+    ||> List.fold (fun acc (paramName, pat) ->
+        match pat with
+        | PatNamed name when name = paramName -> acc
+        | PatWild -> acc
+        | _ ->
+            let shape = Map.tryFind paramName acc.Values |> Option.defaultValue UnknownValue
+            inferPatternEnv acc shape pat)
+
+and private lowerFunctionBindingBodyWithPatterns env (binding: Binding) (lowerBody: LowerEnv -> LoweredExpr) =
+    let patternPairs = List.zip binding.Params (paramPatternsForBinding binding)
+    let patternLowerings =
+        patternPairs
+        |> List.choose (fun (paramName, pat) ->
+            match pat with
+            | PatNamed name when name = paramName -> None
+            | PatWild -> None
+            | _ ->
+                let shape = Map.tryFind paramName env.Values |> Option.defaultValue UnknownValue
+                Some(lowerPatternAgainst env (HL.Var(sourceIdent paramName)) shape pat))
+    let patternBindings =
+        patternLowerings
+        |> List.collect (fun lowered -> lowered.Bindings)
+        |> List.filter (fun binding -> binding.Name <> "_")
+    let envWithPatternBindings =
+        (env, patternBindings)
+        ||> List.fold (fun acc binding ->
+            {
+                acc with
+                    Locals = Set.add binding.Name acc.Locals
+                    Values = Map.add binding.Name binding.Shape acc.Values
+            })
+    let lowered = lowerBody envWithPatternBindings
+    let bindPatternValues body =
+        List.foldBack (fun binding acc -> HL.Let([sourceIdent binding.Name], binding.Value, acc)) patternBindings body
+    let bodyWithBindings = bindPatternValues lowered.Expr
+    let bodyWithTests =
+        match patternLowerings |> List.collect (fun lowered -> lowered.Tests) with
+        | [] -> bodyWithBindings
+        | tests -> HL.IfRawBool(lowerPatternTest tests, bodyWithBindings, intLit 0L)
+    { lowered with Expr = bodyWithTests }
 
 and private inferBindingEnv env (binding: Binding) shape =
     let env' = inferPatternEnv env shape (parsePattern binding.HeadPat)
@@ -6609,6 +6686,7 @@ and private collectLocalFunctionCallObservations env targetNames arities functio
                                         Locals = Set.union env'.Locals (Set.ofList fn.Params)
                                         Values = Map.fold (fun acc k v -> Map.add k v acc) env'.Values values
                                 }
+                                |> fun env -> envWithBindingParamPatterns env fn
                             collect paramEnv fn.Body)
                     collectBindings env' rest' (acc @ fnObs)
             direct @ collectBindings env bindings []
@@ -6660,6 +6738,7 @@ and private inferLocalFunctionGroupShapes (env: LowerEnv) (fnGroup: Binding list
                 Locals = Set.union env.Locals (Set.ofList fn.Params)
                 Values = Map.fold (fun acc k v -> Map.add k v acc) env.Values values
         }
+        |> fun env -> envWithBindingParamPatterns env fn
     let collectWithShapes (paramShapes: Map<string, ValueShape list>) (returnShapes: Map<string, ValueShape>) =
         let envWithReturns = addFunctionReturns env returnShapes
         let bodyObservations =
@@ -6801,6 +6880,7 @@ and private inferTopLevelFunctionParamShapes (types: TypeShapes) (bindings: Bind
                 ModulePath = fn.ModulePath
                 OpenedModules = fn.OpenedModules
         }
+        |> fun env -> envWithBindingParamPatterns env fn
     let rec collectCallObservations (env: LowerEnv) returnShapes expr =
         let direct =
             match caseName expr with
@@ -7007,6 +7087,7 @@ and private inferTopLevelFunctionParamShapes (types: TypeShapes) (bindings: Bind
                                     Locals = Set.union envWithNestedNames.Locals (Set.ofList fn.Params)
                                     Values = overlayValueShapes envWithNestedNames.Values values
                             }
+                            let fnEnv = envWithBindingParamPatterns fnEnv fn
                             collectCallObservations fnEnv returnShapes fn.Body)
                     collectBindings envWithNestedNames rest' (acc @ fnObs)
             direct @ collectBindings env bindings []
@@ -7143,24 +7224,6 @@ and private inferLocalNumericParamShapes (env: LowerEnv) (fn: Binding) (seedShap
             | "ToDouble"
             | "ToSingle" -> true
             | _ -> false
-        let boundNamesOfParsedPattern pat =
-            let rec collect pat =
-                match pat with
-                | PatWild
-                | PatConst _
-                | PatListEmpty ->
-                    Set.empty
-                | PatNamed name ->
-                    if name = "_" then Set.empty else Set.singleton name
-                | PatUnion(_, args)
-                | PatTuple args
-                | PatArray args
-                | PatOr args
-                | PatAnd args ->
-                    args |> List.fold (fun acc arg -> Set.union acc (collect arg)) Set.empty
-                | PatListCons(head, tail) ->
-                    Set.union (collect head) (collect tail)
-            collect pat
         let rec numericParamNamesInExpr aliases expr =
             match caseName expr with
             | "Ident"
@@ -11075,18 +11138,35 @@ and private lowerMapChangeValue env (key: LoweredExpr) fnExpr (source: LoweredEx
                                 [baseId],
                                 withoutKey.Expr,
                                 body)))))
-        Shape = ListValue entryShape
+        Shape = TypedMapValue(keyShape, valueShape)
     }
 
 and private lowerMapAddValue (key: LoweredExpr) (value: LoweredExpr) (source: LoweredExpr) =
+    let sourceId = freshIdent "map_add_source"
+    let keyId = freshIdent "map_add_key"
+    let valueId = freshIdent "map_add_value"
+    let keyValue = { key with Expr = HL.Var keyId }
+    let valueValue = { value with Expr = HL.Var valueId }
+    let sourceValue = { source with Expr = HL.Var sourceId }
+    let withoutKey = lowerMapRemoveKeyValue keyValue sourceValue
     let entryShape = TupleValue [key.Shape; value.Shape]
     let entry =
         fsharpTupleNewWithMask
-            [aggregateSlotExpr key; aggregateSlotExpr value]
-            [aggregateSlotIsGcRoot key.Shape; aggregateSlotIsGcRoot value.Shape]
+            [aggregateSlotExpr keyValue; aggregateSlotExpr valueValue]
+            [aggregateSlotIsGcRoot keyValue.Shape; aggregateSlotIsGcRoot valueValue.Shape]
     {
-        Expr = fsharpListConsWithMask entry source.Expr true
-        Shape = ListValue entryShape
+        Expr =
+            HL.Let(
+                [sourceId],
+                source.Expr,
+                HL.Let(
+                    [keyId],
+                    key.Expr,
+                    HL.Let(
+                        [valueId],
+                        value.Expr,
+                        fsharpListConsWithMask entry withoutKey.Expr true)))
+        Shape = TypedMapValue(key.Shape, value.Shape)
     }
 
 and private lowerMapAdd env keyExpr valueExpr mapExpr =
@@ -15971,6 +16051,20 @@ and private tryLowerTupleMatchValue env matchExpr clauses =
                 ||> List.foldBack2 (fun id lowered acc -> HL.Let([id], lowered.Expr, acc))
                 <| body)
 
+and private generatedParamName bindingName index =
+    let clean =
+        bindingName
+        |> Seq.map (fun ch -> if Char.IsLetterOrDigit ch then ch else '_')
+        |> Seq.toArray
+        |> String
+    let clean = if String.IsNullOrWhiteSpace clean then "arg" else clean
+    sprintf "__fcs_%s_arg%d" clean index
+
+and private paramNameForPattern bindingName index pat =
+    match pat with
+    | PatNamed name when name <> "_" -> name
+    | _ -> generatedParamName bindingName index
+
 and private parseParamPattern pat =
     let cname = caseName pat
     let _, fields = unionCaseAndFields pat
@@ -15982,7 +16076,7 @@ and private parseParamPattern pat =
         tryField "ident" fields
         |> Option.map collectIdentTexts
         |> Option.bind List.tryLast
-        |> Option.map (fun name -> name, None)
+        |> Option.map (fun name -> PatNamed name, None)
     | "Paren" ->
         immediatePatternFields fields |> List.tryHead |> Option.bind parseParamPattern
     | "Typed" ->
@@ -15992,11 +16086,12 @@ and private parseParamPattern pat =
             |> Option.orElseWith (fun () -> immediatePatternFields fields |> List.tryHead)
         child
         |> Option.bind parseParamPattern
-        |> Option.map (fun (name, _) -> name, typeName)
+        |> Option.map (fun (pat, _) -> pat, typeName)
     | _ ->
-        match collectIdentTexts pat with
-        | name :: _ -> Some(name, None)
-        | [] -> None
+        let parsed = parsePattern pat
+        match parsed with
+        | PatWild -> None
+        | _ -> Some(parsed, None)
 
 and private parseBindingHead headPat =
     let cname = caseName headPat
@@ -16012,7 +16107,11 @@ and private parseBindingHead headPat =
             |> Option.map immediatePatternChildren
             |> Option.defaultValue []
             |> List.choose parseParamPattern
-        name, args, None
+        let paramPatterns = args |> List.map fst
+        let paramInfos =
+            args
+            |> List.mapi (fun i (pat, typeName) -> paramNameForPattern name i pat, typeName)
+        name, paramInfos, paramPatterns, None
     | "Paren" ->
         immediatePatternFields fields
         |> List.tryHead
@@ -16024,8 +16123,8 @@ and private parseBindingHead headPat =
             tryField "pat" fields
             |> Option.orElseWith (fun () -> immediatePatternFields fields |> List.tryHead)
             |> Option.defaultWith (fun () -> failwith "Binding typed head had no child pattern")
-        let name, args, childReturnType = parseBindingHead child
-        name, args, typeName |> Option.orElse childReturnType
+        let name, args, paramPatterns, childReturnType = parseBindingHead child
+        name, args, paramPatterns, typeName |> Option.orElse childReturnType
     | "Named" ->
         let name =
             tryField "ident" fields
@@ -16033,11 +16132,13 @@ and private parseBindingHead headPat =
             |> Option.bind List.tryLast
             |> Option.orElseWith (fun () -> collectIdentTexts headPat |> List.tryHead)
             |> Option.defaultWith (fun () -> failwith "Binding named head had no name")
-        name, [], None
+        name, [], [], None
     | _ ->
         match collectIdentTexts headPat with
         | [] -> failwith "Binding had no identifier name"
-        | name :: args -> name, args |> List.map (fun arg -> arg, None), None
+        | name :: args ->
+            let paramPatterns = args |> List.map PatNamed
+            name, args |> List.map (fun arg -> arg, None), paramPatterns, None
 
 and private tryParseValueBindingHead headPat =
     let cname = caseName headPat
@@ -16245,19 +16346,20 @@ and private parseBinding (value: obj) : Binding =
         tryField "isMutable" fields
         |> Option.bind (function :? bool as b -> Some b | _ -> None)
         |> Option.defaultValue false
-    let rawName, rawParamInfos, headReturnTypeName =
+    let rawName, rawParamInfos, rawParamPatterns, headReturnTypeName =
         if headIsFunction then
             parseBindingHead headPat
         else
             let valueName, valueParams, valueReturnType =
                 tryParseValueBindingHead headPat
                 |> Option.defaultValue ("_", [], None)
-            valueName, valueParams, valueReturnType
-    let paramInfos =
+            valueName, valueParams, valueParams |> List.map (fst >> PatNamed), valueReturnType
+    let paramInfos, paramPatterns =
         if isMatchLambdaFunction then
-            rawParamInfos @ [rawName + "_arg", None]
+            let argName = rawName + "_arg"
+            rawParamInfos @ [argName, None], rawParamPatterns @ [PatNamed argName]
         else
-            rawParamInfos
+            rawParamInfos, rawParamPatterns
     let returnInfoTypeName =
         tryField "returnInfo" fields
         |> Option.bind optionOrDirectValue
@@ -16295,6 +16397,7 @@ and private parseBinding (value: obj) : Binding =
         OpenedModules = []
         Params = args
         ParamTypeNames = paramInfos |> List.map snd
+        ParamPatterns = paramPatterns
         ReturnTypeName = returnTypeName
         HeadPat = headPat
         Body = expr
@@ -16973,19 +17076,24 @@ let private buildHighLang parseTree =
             ModulePath = binding.ModulePath
             OpenedModules = binding.OpenedModules
         }
-        let lowerBindingBody () =
+        let lowerBindingBody bodyEnv =
             if binding.IsMatchLambdaFunction then
-                lowerMatchLambdaBindingBody env binding
+                lowerMatchLambdaBindingBody bodyEnv binding
             else
                 match bindingReturnShape typeShapes binding, caseName binding.Body with
                 | shape, "Record" when Option.isSome (recordShapeNameAndArgs shape) ->
                     let recordName, _ = recordShapeNameAndArgs shape |> Option.get
-                    lowerRecordConstructionWithExpected env (Some recordName) binding.Body
+                    lowerRecordConstructionWithExpected bodyEnv (Some recordName) binding.Body
                 | _ ->
-                    lowerExprWithShape env binding.Body
+                    lowerExprWithShape bodyEnv binding.Body
         let lowered =
-            tryLowerParserHelperBody env binding
-            |> Option.defaultWith lowerBindingBody
+            let lowerRaw bodyEnv =
+                tryLowerParserHelperBody bodyEnv binding
+                |> Option.defaultWith (fun () -> lowerBindingBody bodyEnv)
+            if binding.IsFunction then
+                lowerFunctionBindingBodyWithPatterns env binding lowerRaw
+            else
+                lowerRaw env
         let body = lowered.Expr |> optimizeFcsLoweredHighLang
         let bindingShape = mergeBindingReturnShape typeShapes binding lowered.Shape
         match binding.IsFunction, binding.IsMutable, binding.Params, isConstantExpr body with
@@ -17231,6 +17339,9 @@ let private sourceMatchClauseRefs collect locals clause =
         Set.union guardRefs resultRefs
 
 let private sourceValueReferences (binding: Binding) =
+    let bindingParamLocalNames (binding: Binding) =
+        (Set.ofList binding.Params, paramPatternsForBinding binding)
+        ||> List.fold (fun acc pat -> Set.union acc (boundNamesOfParsedPattern pat))
     let rec collect locals expr =
         if isNull expr || isPrimitiveLike expr || not (isUnion expr) then
             Set.empty
@@ -17289,7 +17400,7 @@ let private sourceValueReferences (binding: Binding) =
                     |> List.fold (fun acc b ->
                         let rhsLocals =
                             if b.IsFunction then
-                                Set.union localsWithBindings (Set.ofList b.Params)
+                                Set.union localsWithBindings (bindingParamLocalNames b)
                             else
                                 localsWithBindings
                         Set.union acc (collect rhsLocals b.Body)) Set.empty
@@ -17377,7 +17488,7 @@ let private sourceValueReferences (binding: Binding) =
                     children
                     |> List.fold (fun acc child -> Set.union acc (collect locals child)) Set.empty
 
-    collect (Set.ofList binding.Params) binding.Body
+    collect (bindingParamLocalNames binding) binding.Body
 
 let private pruneSourceBindingsForEntry entryName (bindings: Binding list) =
     match Environment.GetEnvironmentVariable("JS_FCS_ENTRY_SOURCE_DCE") with
@@ -17574,20 +17685,25 @@ let private buildHighLangEntry parseTree entryName args =
             ModulePath = binding.ModulePath
             OpenedModules = binding.OpenedModules
         }
-        let lowerBindingBody () =
+        let lowerBindingBody bodyEnv =
             if binding.IsMatchLambdaFunction then
-                lowerMatchLambdaBindingBody env binding
+                lowerMatchLambdaBindingBody bodyEnv binding
             else
                 match bindingReturnShape typeShapes binding, caseName binding.Body with
                 | shape, "Record" when Option.isSome (recordShapeNameAndArgs shape) ->
                     let recordName, _ = recordShapeNameAndArgs shape |> Option.get
-                    lowerRecordConstructionWithExpected env (Some recordName) binding.Body
+                    lowerRecordConstructionWithExpected bodyEnv (Some recordName) binding.Body
                 | _ ->
-                    lowerExprWithShape env binding.Body
+                    lowerExprWithShape bodyEnv binding.Body
         let lowered, lowerMs =
             timed "lower" (fun () ->
-                tryLowerParserHelperBody env binding
-                |> Option.defaultWith lowerBindingBody)
+                let lowerRaw bodyEnv =
+                    tryLowerParserHelperBody bodyEnv binding
+                    |> Option.defaultWith (fun () -> lowerBindingBody bodyEnv)
+                if binding.IsFunction then
+                    lowerFunctionBindingBodyWithPatterns env binding lowerRaw
+                else
+                    lowerRaw env)
         let body, optimizeMs =
             timed "optimize" (fun () -> lowered.Expr |> optimizeFcsLoweredHighLang)
         let bindingShape, shapeMs =
@@ -17738,12 +17854,18 @@ let private buildSharedDomApiHighLang parseTree =
             OpenedModules = binding.OpenedModules
         }
         let body =
-            (if binding.IsMatchLambdaFunction then
-                 Some((lowerMatchLambdaBindingBody env binding).Expr)
-             else
-                 tryLowerParserHelperBody env binding
-                 |> Option.map _.Expr)
-            |> Option.defaultWith (fun () -> lowerExpr env binding.Body)
+            let lowerRaw bodyEnv =
+                if binding.IsMatchLambdaFunction then
+                    lowerMatchLambdaBindingBody bodyEnv binding
+                else
+                    tryLowerParserHelperBody bodyEnv binding
+                    |> Option.defaultWith (fun () -> lowerExprWithShape bodyEnv binding.Body)
+            let lowered =
+                if binding.IsFunction then
+                    lowerFunctionBindingBodyWithPatterns env binding lowerRaw
+                else
+                    lowerRaw env
+            lowered.Expr
             |> optimizeFcsLoweredHighLang
         match binding.IsFunction, binding.IsMutable, binding.Params, isConstantExpr body with
         | false, false, [], Some n ->
@@ -19954,9 +20076,18 @@ let private lowerDocumentWorld parseTree =
             OpenedModules = binding.OpenedModules
         }
         let body =
-            (tryLowerParserHelperBody env binding
-             |> Option.map _.Expr
-             |> Option.defaultWith (fun () -> lowerExpr env binding.Body))
+            let lowerRaw bodyEnv =
+                if binding.IsMatchLambdaFunction then
+                    lowerMatchLambdaBindingBody bodyEnv binding
+                else
+                    tryLowerParserHelperBody bodyEnv binding
+                    |> Option.defaultWith (fun () -> lowerExprWithShape bodyEnv binding.Body)
+            let lowered =
+                if binding.IsFunction then
+                    lowerFunctionBindingBodyWithPatterns env binding lowerRaw
+                else
+                    lowerRaw env
+            lowered.Expr
             |> optimizeFcsLoweredHighLang
         match binding.IsFunction, binding.IsMutable, binding.Params, isConstantExpr body with
         | false, false, [], Some n ->
@@ -21485,6 +21616,15 @@ let private checkFcsMapOps () =
     requireFcsMap
         (exprContains (function | HL.Set(_, HL.Op(IAdd W64, [_; HL.Lit(HL.LInt 1L)])) -> true | _ -> false) countExpr)
         "Map.Count must count private list-backed map entries"
+    let keyValue = { Expr = HL.Var(sourceIdent "__fcs_map_key"); Shape = StringValue }
+    let addedValue = { Expr = HL.Var(sourceIdent "__fcs_map_added_value"); Shape = StringValue }
+    let addedExpr = lowerMapAddValue keyValue addedValue mapValue
+    requireFcsMap
+        (addedExpr.Shape = TypedMapValue(StringValue, StringValue))
+        "Map.add must preserve typed map shape"
+    requireFcsMap
+        (exprContains (function | HL.Builtin("str_eq", _) -> true | _ -> false) addedExpr.Expr)
+        "Map.add must remove any existing key before adding the replacement"
 
     printfn "fcs-map-ops=ok"
     0
