@@ -5243,7 +5243,57 @@ and private lowerLambda env expr =
         Shape = UnknownValue
     }
 
-and private lowerLambdaFunctionWithParamShapesAndBodyShape env prefix paramShapes expr =
+and private isSynSimplePatsValue value =
+    not (isNull value)
+    && value.GetType().FullName.StartsWith("FSharp.Compiler.Syntax.SynSimplePats", StringComparison.Ordinal)
+
+and private simplePatListFromFields fields =
+    [ "pats"; "simplePats" ]
+    |> List.tryPick (fun name -> tryField name fields |> Option.bind tryAsList)
+
+and private parseLambdaParamPatterns value =
+    let parseOne value =
+        match caseName value with
+        | "Wild"
+        | "Unit" ->
+            Some PatWild
+        | _ ->
+            parseParamPattern value |> Option.map fst
+    if isSynSimplePatsValue value then
+        let _, fields = unionCaseAndFields value
+        match simplePatListFromFields fields with
+        | Some pats ->
+            pats |> List.choose parseOne
+        | None ->
+            match immediatePatternChildren value with
+            | [] ->
+                parseOne value |> Option.map List.singleton |> Option.defaultValue []
+            | pats ->
+                pats |> List.choose parseOne
+    else
+        parseOne value |> Option.map List.singleton |> Option.defaultValue []
+
+and private parsedPatternsEndWith (suffix: ParsedPattern list) (patterns: ParsedPattern list) =
+    let suffixLength = suffix.Length
+    let patternLength = patterns.Length
+    if suffixLength = 0 || suffixLength > patternLength then
+        false
+    else
+        let normalized values = values |> List.map parsedPatternSummary
+        (patterns |> List.skip (patternLength - suffixLength) |> normalized) = normalized suffix
+
+and private parsedPatternsAlreadyInclude (nested: ParsedPattern list) (patterns: ParsedPattern list) =
+    parsedPatternsEndWith nested patterns
+    ||
+    let nestedNames =
+        nested
+        |> List.fold (fun acc pat -> Set.union acc (boundNamesOfParsedPattern pat)) Set.empty
+    let currentNames =
+        patterns
+        |> List.fold (fun acc pat -> Set.union acc (boundNamesOfParsedPattern pat)) Set.empty
+    not (Set.isEmpty nestedNames) && Set.isSubset nestedNames currentNames
+
+and private lowerLambdaFunctionWithParamShapesAndBodyShape env prefix (paramShapes: ValueShape list) expr =
     let rec collectLambdaParts expr =
         let _, fields = unionCaseAndFields expr
         let body =
@@ -5255,13 +5305,12 @@ and private lowerLambdaFunctionWithParamShapesAndBodyShape env prefix paramShape
             |> Option.bind optionValue
             |> Option.bind (tupleItem 0)
             |> Option.bind tryAsList
-            |> Option.map (List.map parsePattern)
+            |> Option.map (List.collect parseLambdaParamPatterns)
             |> Option.orElseWith (fun () ->
                 [ "args"; "pats" ]
                 |> List.tryPick (fun name ->
                     tryField name fields
-                    |> Option.map immediatePatternChildren)
-                |> Option.map (List.map parsePattern))
+                    |> Option.map parseLambdaParamPatterns))
             |> Option.orElseWith (fun () ->
                 let names =
                     fields
@@ -5277,7 +5326,10 @@ and private lowerLambdaFunctionWithParamShapesAndBodyShape env prefix paramShape
         let body = stripSynExprWrapper body
         if caseName body = "Lambda" then
             let nestedParams, nestedBody = collectLambdaParts body
-            paramPatterns @ nestedParams, nestedBody
+            if parsedPatternsAlreadyInclude nestedParams paramPatterns then
+                paramPatterns, nestedBody
+            else
+                paramPatterns @ nestedParams, nestedBody
         else
             paramPatterns, body
     let rawParamPatterns, body = collectLambdaParts expr
@@ -5287,6 +5339,12 @@ and private lowerLambdaFunctionWithParamShapesAndBodyShape env prefix paramShape
     let paramPatterns =
         rawParamPatterns
         |> List.filter (isParsedUnitPattern >> not)
+    let effectiveParamShapes =
+        match paramPatterns, paramShapes with
+        | [PatTuple _], shapes when shapes.Length > 1 ->
+            [TupleValue shapes]
+        | _ ->
+            paramShapes
     let directParamNames =
         paramPatterns
         |> List.choose (function | PatNamed name when name <> "_" -> Some name | _ -> None)
@@ -5295,7 +5353,7 @@ and private lowerLambdaFunctionWithParamShapesAndBodyShape env prefix paramShape
         paramPatterns
         |> List.mapi (fun i pat ->
             let annotatedShape =
-                paramShapes
+                effectiveParamShapes
                 |> List.tryItem i
                 |> Option.defaultValue UnknownValue
             match pat with
@@ -5348,12 +5406,13 @@ and private lowerLambdaFunctionWithParamShapesAndBodyShape env prefix paramShape
         | [] -> bodyExpr
         | tests -> HL.IfRawBool(lowerPatternTest tests, bodyExpr, intLit 0L)
     freshIdent prefix,
-    paramInfos |> List.map (fun (_, argId, _, _) -> argId),
+    paramInfos,
     bodyExpr,
     loweredBody.Shape
 
-and private lowerLambdaFunctionWithParamShapes env prefix paramShapes expr =
-    let fnId, paramIds, body, _ = lowerLambdaFunctionWithParamShapesAndBodyShape env prefix paramShapes expr
+and private lowerLambdaFunctionWithParamShapes env prefix (paramShapes: ValueShape list) expr =
+    let fnId, paramInfos, body, _ = lowerLambdaFunctionWithParamShapesAndBodyShape env prefix paramShapes expr
+    let paramIds = paramInfos |> List.map (fun (_, argId, _, _) -> argId)
     fnId, paramIds, body
 
 and private lowerLambdaFunction env prefix expr =
@@ -6230,7 +6289,7 @@ and private inferExprShape env functionReturnShapes expr =
                     if pieces.Length = 0 then pipeFuncName else pieces.[pieces.Length - 1]
                 let pipeArgs = pipeArgExprs |> List.filter (unitConst >> not)
                 match pipeArgs with
-                | [fnArg] when isMapOp "map" pipeFuncName pipeLastName || (pipeLastName = "map" && isMapShape sourceShape) ->
+                | [fnArg] when isMapOp "map" pipeFuncName pipeLastName ->
                     let keyShape, valueShape = mapKeyValueShapes sourceShape
                     TypedMapValue(keyShape, inferAppliedFunctionShape fnArg [keyShape; valueShape])
                 | [fnArg] when isCollectionOp "sumBy" pipeFuncName pipeLastName ->
@@ -6294,7 +6353,7 @@ and private inferExprShape env functionReturnShapes expr =
             | "find", [_; mapShape] when funcName = "Map.find" || funcName.EndsWith(".Map.find", StringComparison.Ordinal) || isMapShape mapShape ->
                 let _, valueShape = mapKeyValueShapes mapShape
                 valueShape
-            | "map", [_; sourceShape] when isMapOp "map" funcName lastName || isMapShape sourceShape ->
+            | "map", [_; sourceShape] when isMapOp "map" funcName lastName ->
                 let keyShape, valueShape = mapKeyValueShapes sourceShape
                 match argExprs |> List.filter (unitConst >> not) with
                 | fnExpr :: _ -> TypedMapValue(keyShape, inferAppliedFunctionShape fnExpr [keyShape; valueShape])
@@ -6554,7 +6613,7 @@ and private collectLocalFunctionCallObservations env targetNames arities functio
                         if pieces.Length = 0 then pipeFuncName else pieces.[pieces.Length - 1]
                     let pipeArgs = pipeArgExprs |> List.filter (unitConst >> not)
                     match pipeArgs with
-                    | [fnArg] when isMapOp "map" pipeFuncName pipeLastName || (pipeLastName = "map" && isMapShape sourceShape) ->
+                    | [fnArg] when isMapOp "map" pipeFuncName pipeLastName ->
                         let keyShape, valueShape = mapKeyValueShapes sourceShape
                         addFunctionValueObservation fnArg [keyShape; valueShape] observations
                     | [fnArg] when isCollectionOp "sumBy" pipeFuncName pipeLastName || isCollectionOp "minBy" pipeFuncName pipeLastName || isCollectionOp "maxBy" pipeFuncName pipeLastName || isCollectionOp "sortBy" pipeFuncName pipeLastName ->
@@ -6580,7 +6639,7 @@ and private collectLocalFunctionCallObservations env targetNames arities functio
             | [fnArg; sourceArg] when (lastName = "map" || lastName = "bind") && isFSharpOptionShape (inferExprShape env functionReturnShapes sourceArg) ->
                 let sourceShape = inferExprShape env functionReturnShapes sourceArg
                 addFunctionValueObservation fnArg [optionElementShape sourceShape] directObservations
-            | [fnArg; sourceArg] when isMapOp "map" funcName lastName || (lastName = "map" && isMapShape (inferExprShape env functionReturnShapes sourceArg)) ->
+            | [fnArg; sourceArg] when isMapOp "map" funcName lastName ->
                 let sourceShape = inferExprShape env functionReturnShapes sourceArg
                 let keyShape, valueShape = mapKeyValueShapes sourceShape
                 addFunctionValueObservation fnArg [keyShape; valueShape] directObservations
@@ -6948,7 +7007,7 @@ and private inferTopLevelFunctionParamShapes (types: TypeShapes) (bindings: Bind
                             if pieces.Length = 0 then pipeFuncName else pieces.[pieces.Length - 1]
                         let pipeArgs = pipeArgExprs |> List.filter (unitConst >> not)
                         match pipeArgs with
-                        | [fnArg] when isMapOp "map" pipeFuncName pipeLastName || (pipeLastName = "map" && isMapShape sourceShape) ->
+                        | [fnArg] when isMapOp "map" pipeFuncName pipeLastName ->
                             let keyShape, valueShape = mapKeyValueShapes sourceShape
                             observeFunctionValue fnArg [keyShape; valueShape] observations
                         | [fnArg] when isCollectionOp "sumBy" pipeFuncName pipeLastName || isCollectionOp "minBy" pipeFuncName pipeLastName || isCollectionOp "maxBy" pipeFuncName pipeLastName || isCollectionOp "sortBy" pipeFuncName pipeLastName ->
@@ -6980,7 +7039,7 @@ and private inferTopLevelFunctionParamShapes (types: TypeShapes) (bindings: Bind
                     observePipedCollection sourceArg fnExpr directObservations
                 | [fnExpr; sourceArg] when lastName = "op_PipeLeft" || lastName = "op_PipeLeft2" ->
                     observePipedCollection sourceArg fnExpr directObservations
-                | [fnArg; sourceArg] when isMapOp "map" funcName lastName || (lastName = "map" && isMapShape (inferExprShape env returnShapes sourceArg)) ->
+                | [fnArg; sourceArg] when isMapOp "map" funcName lastName ->
                     let sourceShape = inferExprShape env returnShapes sourceArg
                     let keyShape, valueShape = mapKeyValueShapes sourceShape
                     observeFunctionValue fnArg [keyShape; valueShape] directObservations
@@ -9443,7 +9502,8 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
                 | shape -> Some shape)
             |> Option.defaultValue UnknownValue
         | shape -> shape
-    let bindLambdaArgs (paramIds: Js.IR.Ident.Ident list) (body: HL.Expr) =
+    let bindLambdaArgs (paramInfos: (ParsedPattern * Js.IR.Ident.Ident * bool * ValueShape) list) (body: HL.Expr) =
+        let paramIds = paramInfos |> List.map (fun (_, paramId, _, _) -> paramId)
         if paramIds.Length = extraArgs.Length then
             let bindings = List.zip paramIds extraArgs
             List.foldBack (fun (paramId, arg: LoweredExpr) acc -> HL.Let([paramId], arg.Expr, acc)) bindings body
@@ -9452,21 +9512,64 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
             paramIds
             |> List.mapi (fun index paramId -> paramId, fsharpPackedFieldGet tupleValue (int64 index))
             |> fun bindings -> List.foldBack (fun (paramId, value) acc -> HL.Let([paramId], value, acc)) bindings body
+        elif paramIds.Length = 1 && extraArgs.Length > 1 then
+            match paramInfos with
+            | [PatTuple _, paramId, _, _] ->
+                let tupleValue =
+                    fsharpTupleNewWithMask
+                        (extraArgs |> List.map aggregateSlotExpr)
+                        (extraArgs |> List.map (fun arg -> aggregateSlotIsGcRoot arg.Shape))
+                HL.Let([paramId], tupleValue, body)
+            | _ ->
+                let paramSummary =
+                    paramInfos
+                    |> List.map (fun (pat, paramId, _, shape) ->
+                        sprintf "%s:%s:%A" (Js.IR.Ident.name paramId) (parsedPatternSummary pat) shape)
+                    |> String.concat ","
+                let argSummary =
+                    extraArgs
+                    |> List.map (fun arg -> sprintf "%A" arg.Shape)
+                    |> String.concat ","
+                failwithf
+                    "Lambda expected %d arguments, got %d; params=[%s]; args=[%s]; callee=%s"
+                    paramIds.Length
+                    extraArgs.Length
+                    paramSummary
+                    argSummary
+                    funcName
         else
-            failwithf "Lambda expected %d arguments, got %d" paramIds.Length extraArgs.Length
+            let paramSummary =
+                paramInfos
+                |> List.map (fun (pat, paramId, _, shape) ->
+                    sprintf "%s:%s:%A" (Js.IR.Ident.name paramId) (parsedPatternSummary pat) shape)
+                |> String.concat ","
+            let argSummary =
+                extraArgs
+                |> List.map (fun arg -> sprintf "%A" arg.Shape)
+                |> String.concat ","
+            failwithf
+                "Lambda expected %d arguments, got %d; params=[%s]; args=[%s]; callee=%s"
+                paramIds.Length
+                extraArgs.Length
+                paramSummary
+                argSummary
+                funcName
 
     match stripFunctionWrapper funcExpr |> caseName, argExprs, extraArgs with
     | "Lambda", [], _ when not (List.isEmpty extraArgs) ->
-        let _, paramIds, body, bodyShape =
+        let _, paramInfos, body, bodyShape =
             lowerLambdaFunctionWithParamShapesAndBodyShape
                 env
                 "inline_lambda"
                 (extraArgs |> List.map _.Shape)
                 (stripFunctionWrapper funcExpr)
-        { Expr = bindLambdaArgs paramIds body; Shape = bodyShape }
+        { Expr = bindLambdaArgs paramInfos body; Shape = bodyShape }
     | "MatchLambda", [], _ when not (List.isEmpty extraArgs) ->
         let _, paramIds, body = lowerMatchLambdaFunction env "inline_match_lambda" (stripFunctionWrapper funcExpr)
-        { Expr = bindLambdaArgs paramIds body; Shape = UnknownValue }
+        let paramInfos =
+            paramIds
+            |> List.map (fun paramId -> PatNamed(Js.IR.Ident.name paramId), paramId, true, UnknownValue)
+        { Expr = bindLambdaArgs paramInfos body; Shape = UnknownValue }
     | _ ->
         match lastName, argExprs, extraArgs with
         | "op_ComposeRight", [firstFn; secondFn], [arg] ->
@@ -9595,7 +9698,7 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
             lowerCollectionContainsValue name lastName (lowerExprWithShape env itemExpr) source
         | name, [countExpr], [source] when isCollectionOp "take" name lastName ->
             lowerListTakeValue (lowerExprWithShape env countExpr) source
-        | name, [fnExpr], [source] when isMapOp "map" canonicalFuncName lastName || isMapOp "map" funcName lastName || (lastName = "map" && isMapShape source.Shape) ->
+        | name, [fnExpr], [source] when isMapOp "map" canonicalFuncName lastName || isMapOp "map" funcName lastName ->
             lowerMapMapValue env fnExpr source
         | name, [fnExpr], [source] when isArrayCollectionOp "map" name lastName || (isCollectionOp "map" name lastName && isFSharpArrayShape source.Shape) ->
             lowerArrayMapValue env fnExpr source
@@ -9618,7 +9721,7 @@ and private lowerApplyFunctionExpr env fnExpr (extraArgs: LoweredExpr list) =
             lowerCollectionIteriValue env fnExpr source
         | name, [fnExpr], [source] when isCollectionOp "collect" name lastName ->
             lowerListCollectValue env fnExpr source
-        | name, [fnExpr; stateExpr], [source] when isMapOp "fold" name lastName || (lastName = "fold" && isMapShape source.Shape) ->
+        | name, [fnExpr; stateExpr], [source] when isMapOp "fold" name lastName ->
             lowerMapFoldValue env fnExpr (lowerExprWithShape env stateExpr) source
         | name, [fnExpr; stateExpr], [source] when isCollectionOp "fold" name lastName ->
             lowerCollectionFoldValue env fnExpr (lowerExprWithShape env stateExpr) source
@@ -14386,7 +14489,7 @@ and private lowerApplication env expr =
             | [value] when value.Shape = StringValue -> lowerStringTryHeadValue value
             | [value] -> lowerArrayTryHeadValue value
             | _ -> failwithf "%s expected one argument, got %d" funcName loweredArgs.Length
-        | name, _ when isMapOp "map" canonicalFuncName lastName || isMapOp "map" funcName lastName || (lastName = "map" && loweredArgs.Length = 2 && isMapShape loweredArgs.[1].Shape) ->
+        | name, _ when isMapOp "map" canonicalFuncName lastName || isMapOp "map" funcName lastName ->
             match argExprs with
             | [fnExpr; mapExpr] -> lowerMapMapValue env fnExpr (lowerExprWithShape env mapExpr)
             | _ -> failwithf "Map.map expected two arguments, got %d" argExprs.Length
@@ -14448,7 +14551,7 @@ and private lowerApplication env expr =
                 let source = { Expr = HL.Var listId; Shape = UnknownValue }
                 { Expr = closureValue "partial_list_collect_fn" [listId] (lowerListCollectValue env fnExpr source).Expr; Shape = UnknownValue }
             | _ -> failwithf "List.collect expected two arguments, got %d" argExprs.Length
-        | name, _ when isMapOp "fold" name lastName || (lastName = "fold" && loweredArgs.Length = 3 && isMapShape loweredArgs.[2].Shape) ->
+        | name, _ when isMapOp "fold" name lastName ->
             match argExprs with
             | [fnExpr; stateExpr; sourceExpr] -> lowerMapFold env fnExpr stateExpr sourceExpr
             | _ -> failwithf "Map.fold expected three arguments, got %d" argExprs.Length
