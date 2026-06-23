@@ -380,7 +380,11 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 
 ### High
 - [ ] `<caption>` never renders — dropped from `rowsWithElements` (`:2117-2129`); `CaptionSide`
-  parsed but never read.
+  parsed but never read. **Attempted (experimental, reverted):** positioning the caption box
+  above/below the grid and offsetting the rows works, but the caption is laid out as a generic
+  block at the wrong width, so its centered text (UA `caption{text-align:center}`) lands at the
+  old width. Correct fix needs the caption re-laid-out at the resolved table width before
+  positioning — left for a focused follow-up.
 
 ### Med-High
 - [ ] Default `border-spacing`=2px should be 0 (`:2097,2101`).
