@@ -1450,41 +1450,70 @@ let rec layoutIncremental
                         let totalShrinkWeighted =
                             itemsWithFactors |> List.sumBy (fun (_, _, s, basis) -> s * basis)
 
-                        let itemsWithSize =
-                            if freeSpace > 0.0 && totalGrow > 0.0 && containerMainSize < 50000.0 then
-                                // Positive free space: distribute via flex-grow (only when container has definite size)
-                                itemsWithFactors |> List.map (fun (c, grow, _, mainSize) ->
-                                    let newSize = mainSize + (freeSpace * grow / totalGrow)
-                                    (c, newSize)
-                                )
-                            elif freeSpace < 0.0 && totalShrinkWeighted > 0.0 then
-                                // Negative free space (overflow): shrink via flex-shrink
-                                let overflow = -freeSpace
-                                itemsWithFactors |> List.map (fun (c, _, shrink, mainSize) ->
-                                    // Each item shrinks proportionally: shrink * basis / totalShrinkWeighted
-                                    let shrinkRatio = (shrink * mainSize) / totalShrinkWeighted
-                                    let reduction = overflow * shrinkRatio
-                                    let newSize = max 0.0 (mainSize - reduction)  // Don't shrink below 0
-                                    (c, newSize)
-                                )
-                            else
-                                // No adjustment needed
-                                itemsWithFactors |> List.map (fun (c, _, _, mainSize) ->
-                                    (c, mainSize)
-                                )
-
-                        // Clamp items by min/max constraints on main axis
+                        ignore (freeSpace, totalGrow, totalShrinkWeighted)
+                        // Resolve flexible lengths via the CSS Flexbox §9.7 iterative freeze loop:
+                        // distribute free space by grow/shrink, clamp each item to its min/max, freeze
+                        // the violating items, and repeat with the freed/absorbed space redistributed.
+                        let arr =
+                            itemsWithFactors
+                            |> List.map (fun (c, g, s, basis) ->
+                                let mn = (if isRow then c.style.BoxModel.MinWidth else c.style.BoxModel.MinHeight) |> Option.defaultValue 0.0
+                                let mx = (if isRow then c.style.BoxModel.MaxWidth else c.style.BoxModel.MaxHeight) |> Option.defaultValue System.Double.MaxValue
+                                (c, g, s, basis, mn, mx))
+                            |> List.toArray
+                        let n = arr.Length
                         let clampedItems =
-                            if isRow then
-                                itemsWithSize |> List.map (fun (c, sz) ->
-                                    let sz = match c.style.BoxModel.MinWidth with Some minW -> max minW sz | None -> sz
-                                    let sz = match c.style.BoxModel.MaxWidth with Some maxW -> min maxW sz | None -> sz
-                                    (c, sz))
+                            if n = 0 then []
+                            elif containerMainSize >= 50000.0 then
+                                // Shrink-to-fit / intrinsic measurement: items take their hypothetical
+                                // main size (basis clamped by min/max); no growing into the sentinel.
+                                arr |> Array.map (fun (c,_,_,b,mn,mx) -> (c, max mn (min mx b))) |> Array.toList
                             else
-                                itemsWithSize |> List.map (fun (c, sz) ->
-                                    let sz = match c.style.BoxModel.MinHeight with Some minH -> max minH sz | None -> sz
-                                    let sz = match c.style.BoxModel.MaxHeight with Some maxH -> min maxH sz | None -> sz
-                                    (c, sz))
+                                let hyp b mn mx = max mn (min mx b)
+                                let sumHyp = arr |> Array.sumBy (fun (_,_,_,b,mn,mx) -> hyp b mn mx)
+                                let useGrow = (containerMainSize - sumHyp) > 0.0
+                                let target = Array.zeroCreate n
+                                let frozen = Array.zeroCreate n
+                                // Freeze inflexible items up-front (zero factor, or hypothetical already
+                                // past the basis in the direction we'd flex).
+                                for i in 0 .. n - 1 do
+                                    let (_,g,s,b,mn,mx) = arr.[i]
+                                    let factor = if useGrow then g else s
+                                    let h = hyp b mn mx
+                                    if factor = 0.0 || (useGrow && h > b) || (not useGrow && h < b) then
+                                        frozen.[i] <- true
+                                        target.[i] <- h
+                                let mutable cont = true
+                                while cont do
+                                    let unfrozen = [ for i in 0 .. n - 1 do if not frozen.[i] then yield i ]
+                                    if List.isEmpty unfrozen then cont <- false
+                                    else
+                                        let usedFrozen = Array.fold (fun acc i -> if frozen.[i] then acc + target.[i] else acc) 0.0 [| 0 .. n-1 |]
+                                        let usedBasis = unfrozen |> List.sumBy (fun i -> let (_,_,_,b,_,_) = arr.[i] in b)
+                                        let free = containerMainSize - usedFrozen - usedBasis
+                                        if useGrow then
+                                            let sg = unfrozen |> List.sumBy (fun i -> let (_,g,_,_,_,_) = arr.[i] in g)
+                                            for i in unfrozen do
+                                                let (_,g,_,b,_,_) = arr.[i]
+                                                target.[i] <- b + (if sg > 0.0 then free * g / sg else 0.0)
+                                        else
+                                            let ss = unfrozen |> List.sumBy (fun i -> let (_,_,s,b,_,_) = arr.[i] in s * b)
+                                            for i in unfrozen do
+                                                let (_,_,s,b,_,_) = arr.[i]
+                                                target.[i] <- b + (if ss > 0.0 then free * (s * b) / ss else 0.0)
+                                        let mutable totalViolation = 0.0
+                                        let flags = Array.zeroCreate n
+                                        for i in unfrozen do
+                                            let (_,_,_,_,mn,mx) = arr.[i]
+                                            let unclamped = max 0.0 target.[i]
+                                            let clamped = max mn (min mx unclamped)
+                                            flags.[i] <- (if clamped > unclamped then -1 elif clamped < unclamped then 1 else 0)
+                                            totalViolation <- totalViolation + (clamped - unclamped)
+                                            target.[i] <- clamped
+                                        if abs totalViolation < 0.01 then cont <- false
+                                        elif totalViolation > 0.0 then for i in unfrozen do (if flags.[i] = -1 then frozen.[i] <- true)
+                                        else for i in unfrozen do (if flags.[i] = 1 then frozen.[i] <- true)
+                                arr |> Array.mapi (fun i (c,_,_,_,_,_) -> (c, target.[i])) |> Array.toList
 
                         // Calculate line cross size (max outer cross size in line).
                         // The cross size must include each item's cross-axis margins

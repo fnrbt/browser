@@ -22,6 +22,11 @@ Risky refactors are developed on `spec-compliance-experimental` (branched off
   functionally complete (raster layers; gradient layers already worked).
 - **`position: sticky` (basic top inset)** — scroll-context stack; sticky box pins to the
   scrollport top as its scrolling ancestor scrolls. Bottom-clamp / other insets are TODO.
+- **Flexbox §9.7 flexible-length resolution** — replaced the single-pass grow/shrink+clamp with
+  the iterative freeze loop: items clamped to min/max are frozen and their freed/absorbed space
+  is redistributed to the remaining flexible items. Verified: 137/137 sim regression gate +
+  in-browser (a `max-width`-clamped flex item's freed space redistributes to its siblings,
+  filling the container instead of leaving a gap).
 - **Intrinsic-size keywords** — `width: max-content/min-content/fit-content` now shrink-to-fit
   the content (`WidthKeyword`), instead of being treated as auto/full-width. Verified: 137/137
   sim regression gate + in-browser (max/fit-content hug their text; auto fills). Exact for
@@ -32,8 +37,8 @@ Risky refactors are developed on `spec-compliance-experimental` (branched off
   (`150px/60px` ellipse, `90px/25px` wide corners, `40px` circular control). Borders still
   use the horizontal radius (elliptical border strokes TODO).
 
-Still on the risky list (not yet started): flexbox §9.7 resolution, table layout, WHATWG HTML
-tree construction, RTL/bidi, `@layer` ordering.
+Still on the risky list (not yet started): table layout, WHATWG HTML tree construction,
+RTL/bidi, `@layer` ordering.
 
 **Regression gate found.** `--test` runs the **sim/layout tests first** (137/137 passing on this
 branch — my changes cause no layout regressions) and storage (all passing) before the JS-runtime
@@ -353,8 +358,10 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 
 ### High
 - [ ] `row-reverse`/`column-reverse` are no-ops — `isReverse` unused (`:1308`).
-- [ ] §9.7 resolve-flexible-lengths not implemented — single non-iterative pass, no freeze
-  loop, clamp once with no redistribution (`:1436-1470`); grow skipped when ≥50000px.
+- [x] §9.7 resolve-flexible-lengths not implemented. **(experimental) Replaced the single pass
+  with the iterative freeze loop: min/max-clamped items freeze and their freed/absorbed space
+  redistributes to the remaining flexible items. Verified: 137/137 sim + in-browser
+  (max-width-clamped item's space redistributes, filling the container).**
 - [ ] `flex-basis` only px — `%`/`content`/`auto`→`None`; `flex:1` keeps content size not
   basis 0 (`Cascade.fs:1416`).
 - [ ] Auto margins don't absorb free space — `margin-left:auto` push idiom inert.
