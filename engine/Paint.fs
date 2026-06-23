@@ -1005,7 +1005,27 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             | BoxModel.Dashed -> DrawOp.Dashed
             | BoxModel.Dotted -> DrawOp.Dotted
             | BoxModel.Double -> DrawOp.Double
-            | BoxModel.NoBorder -> DrawOp.Solid
+            | BoxModel.Groove | BoxModel.Ridge | BoxModel.Inset | BoxModel.Outset -> DrawOp.Solid
+            | BoxModel.NoBorder | BoxModel.Hidden -> DrawOp.Solid
+
+        // 3D border styles shade each side toward light/dark to fake a bevel. The
+        // "lead" sides (top, left) face the light source for outset/ridge.
+        let darkenC (c: DrawOp.Color) =
+            DrawOp.Color.rgba (byte (float c.R * 0.5)) (byte (float c.G * 0.5)) (byte (float c.B * 0.5)) c.A
+        let lightenC (c: DrawOp.Color) =
+            DrawOp.Color.rgba (byte (int c.R + (255 - int c.R) / 2)) (byte (int c.G + (255 - int c.G) / 2)) (byte (int c.B + (255 - int c.B) / 2)) c.A
+        let bevelColor (s: BoxModel.BorderStyle) (baseC: DrawOp.Color) (isLead: bool) =
+            match s with
+            | BoxModel.Outset | BoxModel.Ridge -> if isLead then lightenC baseC else darkenC baseC
+            | BoxModel.Inset | BoxModel.Groove -> if isLead then darkenC baseC else lightenC baseC
+            | _ -> baseC
+        // Styles that paint as a solid fill (vs a stroked dash/dot line).
+        let isFillStyle = function
+            | BoxModel.Solid | BoxModel.Groove | BoxModel.Ridge | BoxModel.Inset | BoxModel.Outset -> true
+            | _ -> false
+        let isDrawn = function
+            | BoxModel.NoBorder | BoxModel.Hidden -> false
+            | _ -> true
 
         // Draw borders. When border-radius is set and all 4 borders match,
         // use StrokeRoundRect for proper rounded corners.
@@ -1083,34 +1103,35 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 ops.Add(StrokeRoundRect(sx, sy, sw, sh, strokeR))
                 ops.Add(RestoreClip)
         else
-            // Per-side border drawing (no radius support for mixed borders)
-            if borders.Top.Style <> BoxModel.NoBorder && bT > 0.0 then
-                if borders.Top.Style = BoxModel.Solid then
-                    ops.Add(SetFillColor borders.Top.Color)
+            // Per-side border drawing (no radius support for mixed borders).
+            // Top/Left are the "lead" (light-facing) sides for outset/ridge bevels.
+            if isDrawn borders.Top.Style && bT > 0.0 then
+                if isFillStyle borders.Top.Style then
+                    ops.Add(SetFillColor (bevelColor borders.Top.Style borders.Top.Color true))
                     ops.Add(FillRect(x, bgY, box.width, bT))
                 else
                     ops.Add(SetStrokeColor borders.Top.Color)
                     ops.Add(SetLineWidth bT)
                     ops.Add(DrawLine(x, bgY + bT / 2.0, x + box.width, bgY + bT / 2.0, borderStyleToLineStyle borders.Top.Style))
-            if borders.Right.Style <> BoxModel.NoBorder && bR > 0.0 then
-                if borders.Right.Style = BoxModel.Solid then
-                    ops.Add(SetFillColor borders.Right.Color)
+            if isDrawn borders.Right.Style && bR > 0.0 then
+                if isFillStyle borders.Right.Style then
+                    ops.Add(SetFillColor (bevelColor borders.Right.Style borders.Right.Color false))
                     ops.Add(FillRect(x + box.width - bR, bgY, bR, bgH))
                 else
                     ops.Add(SetStrokeColor borders.Right.Color)
                     ops.Add(SetLineWidth bR)
                     ops.Add(DrawLine(x + box.width - bR / 2.0, bgY, x + box.width - bR / 2.0, bgY + bgH, borderStyleToLineStyle borders.Right.Style))
-            if borders.Bottom.Style <> BoxModel.NoBorder && bB > 0.0 then
-                if borders.Bottom.Style = BoxModel.Solid then
-                    ops.Add(SetFillColor borders.Bottom.Color)
+            if isDrawn borders.Bottom.Style && bB > 0.0 then
+                if isFillStyle borders.Bottom.Style then
+                    ops.Add(SetFillColor (bevelColor borders.Bottom.Style borders.Bottom.Color false))
                     ops.Add(FillRect(x, bgY + bgH - bB, box.width, bB))
                 else
                     ops.Add(SetStrokeColor borders.Bottom.Color)
                     ops.Add(SetLineWidth bB)
                     ops.Add(DrawLine(x, bgY + bgH - bB / 2.0, x + box.width, bgY + bgH - bB / 2.0, borderStyleToLineStyle borders.Bottom.Style))
-            if borders.Left.Style <> BoxModel.NoBorder && bL > 0.0 then
-                if borders.Left.Style = BoxModel.Solid then
-                    ops.Add(SetFillColor borders.Left.Color)
+            if isDrawn borders.Left.Style && bL > 0.0 then
+                if isFillStyle borders.Left.Style then
+                    ops.Add(SetFillColor (bevelColor borders.Left.Style borders.Left.Color true))
                     ops.Add(FillRect(x, bgY, bL, bgH))
                 else
                     ops.Add(SetStrokeColor borders.Left.Color)

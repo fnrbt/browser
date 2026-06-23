@@ -25,8 +25,11 @@ module Sides =
     let uniform value = { Top = value; Right = value; Bottom = value; Left = value }
     let zero = uniform 0.0
 
-/// Border style
-type BorderStyle = NoBorder | Solid | Dashed | Dotted | Double
+/// Border style. Hidden is like NoBorder visually but wins border-conflict
+/// resolution in collapsed tables. Groove/Ridge/Inset/Outset are 3D bevels.
+type BorderStyle =
+    | NoBorder | Hidden | Solid | Dashed | Dotted | Double
+    | Groove | Ridge | Inset | Outset
 
 /// Border (per side)
 type Border = {

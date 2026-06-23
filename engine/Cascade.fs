@@ -1485,12 +1485,15 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
                     match parseLengthFromString part with
                     | Some len -> width <- Some len
                     | None ->
-                        match parseColorFromString part with
-                        | Some col -> color <- Some col
-                        | None ->
-                            match part with
-                            | "solid" | "dashed" | "dotted" | "double" | "none" | "hidden" | "groove" | "ridge" | "inset" | "outset" -> style <- Some (Keyword part)
-                            | _ -> ()
+                        match part with
+                        | "thin" | "medium" | "thick" -> width <- Some (Keyword part)
+                        | _ ->
+                            match parseColorFromString part with
+                            | Some col -> color <- Some col
+                            | None ->
+                                match part with
+                                | "solid" | "dashed" | "dotted" | "double" | "none" | "hidden" | "groove" | "ridge" | "inset" | "outset" -> style <- Some (Keyword part)
+                                | _ -> ()
             // Fill empty slots, preferring color (the most common var in a border).
             for v in varParts do
                 if color.IsNone then color <- Some (Keyword v)
@@ -2583,33 +2586,43 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
         | Some (Keyword "dashed") -> BoxModel.Dashed
         | Some (Keyword "dotted") -> BoxModel.Dotted
         | Some (Keyword "double") -> BoxModel.Double
+        | Some (Keyword "groove") -> BoxModel.Groove
+        | Some (Keyword "ridge") -> BoxModel.Ridge
+        | Some (Keyword "inset") -> BoxModel.Inset
+        | Some (Keyword "outset") -> BoxModel.Outset
+        | Some (Keyword "hidden") -> BoxModel.Hidden
         | _ -> BoxModel.NoBorder
+
+    // Border-width keyword (thin/medium/thick) or length.
+    let parseBorderWidth value =
+        match value with
+        | Some (Keyword "thin") -> Some 1.0
+        | Some (Keyword "medium") -> Some 3.0
+        | Some (Keyword "thick") -> Some 5.0
+        | Some v -> parseLength v
+        | None -> None
 
     // Compute text color first (needed for currentColor support in border/outline)
     let resolvedColor = get "color"
     let textColor = resolvedColor |> Option.bind parseColor |> Option.defaultValue DrawOp.Color.black
 
+    // Used border-width is 0 when border-style is none/hidden (CSS Backgrounds 3 §4.2);
+    // otherwise it defaults to the initial value 'medium' (3px) when unspecified.
+    let mkBorder widthKey styleKey colorKey : BoxModel.Border =
+        let style = get styleKey |> parseBorderStyle
+        let width =
+            match style with
+            | BoxModel.NoBorder | BoxModel.Hidden -> 0.0
+            | _ -> get widthKey |> parseBorderWidth |> Option.defaultValue 3.0
+        { Width = width
+          Style = style
+          Color = get colorKey |> Option.bind (parseColorWithCurrent textColor) |> Option.defaultValue textColor }
+
     let border : BoxModel.Sides<BoxModel.Border> = {
-        Top = {
-            Width = get "border-top-width" |> Option.bind parseLength |> Option.defaultValue 0.0
-            Style = get "border-top-style" |> parseBorderStyle
-            Color = get "border-top-color" |> Option.bind (parseColorWithCurrent textColor) |> Option.defaultValue textColor
-        }
-        Right = {
-            Width = get "border-right-width" |> Option.bind parseLength |> Option.defaultValue 0.0
-            Style = get "border-right-style" |> parseBorderStyle
-            Color = get "border-right-color" |> Option.bind (parseColorWithCurrent textColor) |> Option.defaultValue textColor
-        }
-        Bottom = {
-            Width = get "border-bottom-width" |> Option.bind parseLength |> Option.defaultValue 0.0
-            Style = get "border-bottom-style" |> parseBorderStyle
-            Color = get "border-bottom-color" |> Option.bind (parseColorWithCurrent textColor) |> Option.defaultValue textColor
-        }
-        Left = {
-            Width = get "border-left-width" |> Option.bind parseLength |> Option.defaultValue 0.0
-            Style = get "border-left-style" |> parseBorderStyle
-            Color = get "border-left-color" |> Option.bind (parseColorWithCurrent textColor) |> Option.defaultValue textColor
-        }
+        Top = mkBorder "border-top-width" "border-top-style" "border-top-color"
+        Right = mkBorder "border-right-width" "border-right-style" "border-right-color"
+        Bottom = mkBorder "border-bottom-width" "border-bottom-style" "border-bottom-color"
+        Left = mkBorder "border-left-width" "border-left-style" "border-left-color"
     }
 
     // Box sizing

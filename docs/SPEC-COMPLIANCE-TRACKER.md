@@ -324,14 +324,16 @@ Status key: `[ ]` open · `[~]` partial · `[x]` done.
 - [ ] No multiple background layers — single-valued fields; only first `url()`; `background`
   shorthand collapses to image *or* color (`Style.fs:268-276`; `Cascade.fs:1257-1280`).
 - [ ] `border-image` entirely absent.
-- [ ] `groove/ridge/inset/outset` render as nothing — `BorderStyle` has only 5 values
-  (`BoxModel.fs:29`; `Cascade.fs:2572-2578`).
+- [x] `groove/ridge/inset/outset` render as nothing. **Added `Groove/Ridge/Inset/Outset/
+  Hidden` to `BorderStyle`; parse them in `parseBorderStyle`; Paint renders 3D bevels via
+  per-side light/dark shading (`bevelColor`).** (groove≈inset / ridge≈outset single-tone.)
 - [ ] Multi-value/elliptical/% `border-radius` dropped — shorthand assigns whole string to all
   4 corners → square corners (`Cascade.fs:1550-1555`); raster bg not clipped to radius.
 
 ### Med-High
-- [ ] `thin/medium/thick`→0px (unimplemented); initial `border-width` is 0 not `medium`
-  (`Cascade.fs:1803`).
+- [x] `thin/medium/thick`→0px; initial `border-width` 0 not `medium`. **`parseBorderWidth`
+  maps thin/medium/thick→1/3/5px; border-width now defaults to medium (3px) when a style is
+  set; used width forced to 0 for `none`/`hidden`. Shorthand recognizes the keywords.**
 - [ ] `background-origin` missing, default origin wrong (border-box vs padding-box);
   `background-clip` ignored for images/gradients (`Paint.fs:921`).
 
