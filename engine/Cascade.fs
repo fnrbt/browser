@@ -3417,11 +3417,9 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                         else None
                     elif s.StartsWith("rotate(") && s.EndsWith(")") then
                         let arg = s.Substring(7, s.Length - 8).Trim()
-                        if arg.EndsWith("deg") then
-                            match System.Double.TryParse(arg.Substring(0, arg.Length - 3)) with
-                            | (true, deg) -> Some (Style.Rotate deg)
-                            | _ -> None
-                        else None
+                        match CssParser.parseAngleDegrees arg with
+                        | Some deg -> Some (Style.Rotate deg)
+                        | None -> None
                     elif s.StartsWith("scale(") && s.EndsWith(")") then
                         let args = s.Substring(6, s.Length - 7).Split(',')
                         if args.Length >= 2 then
@@ -3436,13 +3434,8 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                     elif s.StartsWith("skew(") && s.EndsWith(")") then
                         let args = s.Substring(5, s.Length - 6).Split(',')
                         if args.Length >= 2 then
-                            let parseAngle (a: string) =
-                                let a = a.Trim()
-                                if a.EndsWith("deg") then
-                                    System.Double.TryParse(a.Substring(0, a.Length - 3))
-                                else (false, 0.0)
-                            match parseAngle args.[0], parseAngle args.[1] with
-                            | (true, x), (true, y) -> Some (Style.Skew(x, y))
+                            match CssParser.parseAngleDegrees args.[0], CssParser.parseAngleDegrees args.[1] with
+                            | Some x, Some y -> Some (Style.Skew(x, y))
                             | _ -> None
                         else None
                     elif s.StartsWith("translate3d(") && s.EndsWith(")") then
@@ -3487,11 +3480,9 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                         Some (Style.Rotate 0.0)  // No-op in 2D
                     elif s.StartsWith("rotateZ(") && s.EndsWith(")") then
                         let arg = s.Substring(8, s.Length - 9).Trim()
-                        if arg.EndsWith("deg") then
-                            match System.Double.TryParse(arg.Substring(0, arg.Length - 3)) with
-                            | (true, deg) -> Some (Style.Rotate deg)
-                            | _ -> None
-                        else None
+                        match CssParser.parseAngleDegrees arg with
+                        | Some deg -> Some (Style.Rotate deg)
+                        | None -> None
                     elif s.StartsWith("matrix(") && s.EndsWith(")") then
                         let args = s.Substring(7, s.Length - 8).Split(',')
                         if args.Length >= 6 then
@@ -3564,11 +3555,9 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                         parsePx (s.Substring(5, s.Length - 6)) |> Option.map Style.Blur
                     elif s.StartsWith("hue-rotate(") && s.EndsWith(")") then
                         let arg = s.Substring(11, s.Length - 12).Trim()
-                        if arg.EndsWith("deg") then
-                            match System.Double.TryParse(arg.Substring(0, arg.Length - 3)) with
-                            | (true, deg) -> Some (Style.HueRotate deg)
-                            | _ -> None
-                        else None
+                        match CssParser.parseAngleDegrees arg with
+                        | Some deg -> Some (Style.HueRotate deg)
+                        | None -> None
                     else
                         None
                 let funcs = System.Text.RegularExpressions.Regex.Matches(filterStr, @"[a-z-]+\([^)]+\)")
