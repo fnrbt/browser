@@ -327,6 +327,10 @@ type Style = {
     FlexGrow: float option
     FlexShrink: float option
     FlexBasis: float option
+    /// flex-basis given as a percentage (unresolved). Resolved in the flex layout
+    /// against the real container main size, not at cascade time (where the available
+    /// width is the intrinsic-measure placeholder). None unless flex-basis was a %.
+    FlexBasisPercent: float option
     AlignSelf: AlignItems option
     JustifySelf: AlignItems option
     Order: int option
@@ -525,6 +529,7 @@ module Style =
         FlexGrow = None
         FlexShrink = None
         FlexBasis = None
+        FlexBasisPercent = None
         JustifySelf = None
         AlignSelf = None
         Order = None

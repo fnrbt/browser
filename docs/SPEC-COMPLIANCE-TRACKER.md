@@ -383,8 +383,16 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   with the iterative freeze loop: min/max-clamped items freeze and their freed/absorbed space
   redistributes to the remaining flexible items. Verified: 137/137 sim + in-browser
   (max-width-clamped item's space redistributes, filling the container).**
-- [ ] `flex-basis` only px — `%`/`content`/`auto`→`None`; `flex:1` keeps content size not
-  basis 0 (`Cascade.fs:1416`).
+- [x] `flex-basis: %`. **(experimental branch)** **Fixed: previously `%` resolved via `Units.resolve`
+  at cascade time against the intrinsic-measure placeholder width (`25% → 25000px`), so items
+  overflowed and `flex-shrink` collapsed them to roughly equal fractions (`50%+50%` looked right by
+  coincidence, but `25%+25%+grow` starved the grow item). Now a `%` flex-basis is kept unresolved
+  in a new `Style.FlexBasisPercent` field and resolved in the flex layout (`resolveFlexBasis`)
+  against the real container main size — falling back to content size in shrink-to-fit/indefinite
+  containers. Verified visually (`50%+50%` → 200px each; `25%+25%+grow:1` → 100/100/200) and sim
+  137/137 / storage 44/44 (`Style.fs`, `Cascade.fs:3237`, `IncrementalLayout.fs` resolveFlexBasis +
+  3 read sites, `Transition.fs:572`).** `content`/`auto` flex-basis still → `None`; `flex:1` keeps
+  content size not basis 0.
 - [x] Auto margins absorb free space (flex main axis). **(experimental branch)** **CSS Flexbox
   §8.1: positive line free space is now distributed equally to row main-axis auto margins
   (`MarginLeftAuto`/`MarginRightAuto`) before justify-content, and justify-content is ignored when

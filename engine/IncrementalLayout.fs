@@ -1372,14 +1372,23 @@ let rec layoutIncremental
                             | Some h -> h
                             | None -> 100000.0  // shrink-to-fit
 
+                    // Resolve flex-basis. Explicit px wins; a percentage resolves against
+                    // the real container main size (resolved here, where it is known — not at
+                    // cascade time). In shrink-to-fit (indefinite) containers a % basis has no
+                    // definite size to resolve against, so it falls back to the content size.
+                    let resolveFlexBasis (item: MLayoutBox) (naturalSize: float) =
+                        match item.style.FlexBasis with
+                        | Some b -> b
+                        | None ->
+                            match item.style.FlexBasisPercent with
+                            | Some p when containerMainSize < 50000.0 -> p / 100.0 * containerMainSize
+                            | _ -> naturalSize
+
                     // Calculate hypothetical main size for wrapping decisions
                     // Per CSS spec: use flex-basis (clamped by min/max-width), not content size
                     let hypotheticalMainSize (item: MLayoutBox) =
                         let naturalSize = if isRow then item.width else item.height
-                        let basis =
-                            match item.style.FlexBasis with
-                            | Some b -> b  // Explicit flex-basis (including 0 from flex:1)
-                            | None -> naturalSize  // Auto: use content size
+                        let basis = resolveFlexBasis item naturalSize
                         let minW = if isRow then item.style.BoxModel.MinWidth |> Option.defaultValue 0.0
                                    else 0.0
                         max minW basis
@@ -1422,9 +1431,7 @@ let rec layoutIncremental
                             let margin = c.style.BoxModel.Margin
                             let marginMain = if isRow then margin.Left + margin.Right else margin.Top + margin.Bottom
                             let naturalSize = if isRow then c.width else c.height
-                            let basis = match c.style.FlexBasis with
-                                         | Some b -> b  // Use explicit flex-basis (including 0)
-                                         | None -> naturalSize
+                            let basis = resolveFlexBasis c naturalSize
                             basis + marginMain)
                         let totalGaps = gap * float (max 0 (lineItems.Length - 1))
                         let totalWithGaps = totalBasis + totalGaps
@@ -1437,10 +1444,7 @@ let rec layoutIncremental
                                 let flexShrink = c.style.FlexShrink |> Option.defaultValue 1.0  // Default is 1
                                 // Use flex-basis if set, otherwise use natural size
                                 let naturalSize = if isRow then c.width else c.height
-                                let mainSize =
-                                    match c.style.FlexBasis with
-                                    | Some basis -> basis  // Use explicit flex-basis (including 0)
-                                    | None -> naturalSize
+                                let mainSize = resolveFlexBasis c naturalSize
                                 (c, flexGrow, flexShrink, mainSize)
                             )
                         let totalGrow = itemsWithFactors |> List.sumBy (fun (_, g, _, _) -> g)

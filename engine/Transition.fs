@@ -570,6 +570,7 @@ let private styleLayoutEquivalent (a: Style) (b: Style) =
     && a.FlexGrow = b.FlexGrow
     && a.FlexShrink = b.FlexShrink
     && a.FlexBasis = b.FlexBasis
+    && a.FlexBasisPercent = b.FlexBasisPercent
     && a.AlignSelf = b.AlignSelf
     && a.Order = b.Order
     && a.GridTemplateColumns = b.GridTemplateColumns

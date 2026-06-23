@@ -3234,7 +3234,17 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                 | (true, v) -> Some v
                 | _ -> None
             | _ -> None
-        FlexBasis = get "flex-basis" |> Option.bind parseLength
+        FlexBasis =
+            // A percentage flex-basis must NOT be resolved here: at cascade time the
+            // child's ContainingWidth is the intrinsic-measure placeholder, so %
+            // would resolve against ~100000px. Keep it for FlexBasisPercent instead.
+            match get "flex-basis" with
+            | Some (Length (_, "%")) -> None
+            | other -> other |> Option.bind parseLength
+        FlexBasisPercent =
+            match get "flex-basis" with
+            | Some (Length (v, "%")) -> Some v
+            | _ -> None
         AlignSelf =
             match get "align-self" with
             | Some (Keyword "auto") -> None
