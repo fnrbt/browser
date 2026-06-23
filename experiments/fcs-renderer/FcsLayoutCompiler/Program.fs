@@ -5558,6 +5558,72 @@ and private parsedPatternsAlreadyInclude (nested: ParsedPattern list) (patterns:
         |> List.fold (fun acc pat -> Set.union acc (boundNamesOfParsedPattern pat)) Set.empty
     not (Set.isEmpty nestedNames) && Set.isSubset nestedNames currentNames
 
+and private removeRedundantExpandedTupleParamPatterns patterns =
+    let isGeneratedWildcardName name =
+        name = "_"
+        || (name.StartsWith("_arg", StringComparison.Ordinal)
+            && name.Length > 4
+            && name.Substring(4) |> Seq.forall Char.IsDigit)
+    let rec samePattern (left: ParsedPattern) (right: ParsedPattern) =
+        match left, right with
+        | PatWild, PatWild
+        | PatWild, PatNamed "_"
+        | PatNamed "_", PatWild
+        | PatNamed "_", PatNamed "_" ->
+            true
+        | PatNamed a, PatNamed b ->
+            a = b
+        | PatTuple leftElems, PatTuple rightElems ->
+            leftElems.Length = rightElems.Length
+            && List.forall2 samePattern leftElems rightElems
+        | PatArray leftElems, PatArray rightElems ->
+            leftElems.Length = rightElems.Length
+            && List.forall2 samePattern leftElems rightElems
+        | _ ->
+            parsedPatternSummary left = parsedPatternSummary right
+    let rec expandedTupleChildMatches (tupleElem: ParsedPattern) (expanded: ParsedPattern) =
+        match tupleElem, expanded with
+        | PatWild, PatWild ->
+            true
+        | PatWild, PatNamed name ->
+            isGeneratedWildcardName name
+        | PatNamed name, PatNamed expandedName ->
+            name = expandedName
+        | PatTuple leftElems, PatTuple rightElems ->
+            leftElems.Length = rightElems.Length
+            && List.forall2 expandedTupleChildMatches leftElems rightElems
+        | PatArray leftElems, PatArray rightElems ->
+            leftElems.Length = rightElems.Length
+            && List.forall2 expandedTupleChildMatches leftElems rightElems
+        | _ ->
+            samePattern tupleElem expanded
+    let samePatterns (left: ParsedPattern list) (right: ParsedPattern list) =
+        left.Length = right.Length
+        && List.forall2 samePattern left right
+    let nonWildcardBoundNames (patterns: ParsedPattern list) =
+        patterns
+        |> List.fold (fun acc pat -> Set.union acc (boundNamesOfParsedPattern pat)) Set.empty
+        |> Set.remove "_"
+    let sameExpandedTupleNames (tupleElems: ParsedPattern list) (expanded: ParsedPattern list) =
+        tupleElems.Length = expanded.Length
+        && nonWildcardBoundNames tupleElems = nonWildcardBoundNames expanded
+    let sameExpandedTupleChildren (tupleElems: ParsedPattern list) (expanded: ParsedPattern list) =
+        tupleElems.Length = expanded.Length
+        && List.forall2 expandedTupleChildMatches tupleElems expanded
+    let rec loop (patterns: ParsedPattern list) =
+        match patterns with
+        | PatTuple elems :: rest when rest.Length >= elems.Length ->
+            let prefix = rest |> List.take elems.Length
+            if samePatterns elems prefix || sameExpandedTupleNames elems prefix || sameExpandedTupleChildren elems prefix then
+                PatTuple elems :: loop (rest |> List.skip elems.Length)
+            else
+                PatTuple elems :: loop rest
+        | pat :: rest ->
+            pat :: loop rest
+        | [] ->
+            []
+    loop patterns
+
 and private lowerLambdaFunctionWithParamShapesAndBodyShape env prefix (paramShapes: ValueShape list) expr =
     let rec collectLambdaParts expr =
         let _, fields = unionCaseAndFields expr
@@ -5603,6 +5669,7 @@ and private lowerLambdaFunctionWithParamShapesAndBodyShape env prefix (paramShap
         failwithf "Lambda had no parameter patterns; case=%s fields=%s range=%s" (caseName expr) (describeFields fields) (rangeSummary fields)
     let paramPatterns =
         rawParamPatterns
+        |> removeRedundantExpandedTupleParamPatterns
         |> List.filter (isParsedUnitPattern >> not)
     let effectiveParamShapes =
         match paramPatterns, paramShapes with
