@@ -1616,17 +1616,30 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
             { decl with Property = "border-left-color" }
         ]
     | "border-radius" ->
-        // border-radius shorthand: can be 1-4 values
-        // 1 value: all corners
-        // 2 values: top-left/bottom-right, top-right/bottom-left
-        // 3 values: top-left, top-right/bottom-left, bottom-right
-        // 4 values: top-left, top-right, bottom-right, bottom-left
-        [
-            { decl with Property = "border-top-left-radius" }
-            { decl with Property = "border-top-right-radius" }
-            { decl with Property = "border-bottom-right-radius" }
-            { decl with Property = "border-bottom-left-radius" }
-        ]
+        // border-radius shorthand: 1-4 values map to corners as below. The elliptical
+        // "<h-radii> / <v-radii>" form is reduced to its horizontal radii (storage is a
+        // single radius per corner).
+        //   1 value: all corners
+        //   2 values: TL/BR = v1, TR/BL = v2
+        //   3 values: TL = v1, TR/BL = v2, BR = v3
+        //   4 values: TL, TR, BR, BL
+        let mkCorners (tl, tr, br, bl) =
+            [ { decl with Property = "border-top-left-radius"; Value = tl }
+              { decl with Property = "border-top-right-radius"; Value = tr }
+              { decl with Property = "border-bottom-right-radius"; Value = br }
+              { decl with Property = "border-bottom-left-radius"; Value = bl } ]
+        match decl.Value with
+        | Keyword s when s.Contains(" ") || s.Contains("/") ->
+            let horiz = (if s.Contains("/") then s.Substring(0, s.IndexOf('/')) else s).Trim()
+            let parts = horiz.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
+            let v i = CssParser.parseValue parts.[i]
+            match parts.Length with
+            | 0 -> mkCorners (decl.Value, decl.Value, decl.Value, decl.Value)
+            | 1 -> mkCorners (v 0, v 0, v 0, v 0)
+            | 2 -> mkCorners (v 0, v 1, v 0, v 1)
+            | 3 -> mkCorners (v 0, v 1, v 2, v 1)
+            | _ -> mkCorners (v 0, v 1, v 2, v 3)
+        | _ -> mkCorners (decl.Value, decl.Value, decl.Value, decl.Value)
     | "outline" ->
         // outline: width style color (order can vary)
         // e.g., outline: 2px solid red
@@ -3349,6 +3362,8 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
             | Some (Keyword shadowStr) ->
                 // Simple parser: "2px 4px 8px 2px rgba(0,0,0,0.2)" or "2px 4px 8px #333"
                 // For now, parse single shadow (TODO: support multiple shadows with comma)
+                let isLengthToken (t: string) =
+                    t.Length > 0 && (System.Char.IsDigit t.[0] || t.[0] = '.' || t.[0] = '-' || t.[0] = '+')
                 let parseBoxShadow (s: string) : Style.BoxShadow option =
                     let parts = s.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
                     if parts.Length >= 3 then
@@ -3361,49 +3376,33 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                                 inset <- true
                                 idx <- idx + 1
 
-                            // Parse offsets and blur/spread
+                            // Parse offsets and blur/spread (lengths start with a digit/sign/dot;
+                            // anything else begins the color).
                             let offsetX = parseLengthFromString parts.[idx] |> Option.bind parseLength |> Option.defaultValue 0.0
                             let offsetY = parseLengthFromString parts.[idx + 1] |> Option.bind parseLength |> Option.defaultValue 0.0
                             idx <- idx + 2
 
-                            let blur = if idx < parts.Length && not (parts.[idx].StartsWith("#") || parts.[idx].StartsWith("rgb")) then
+                            let blur = if idx < parts.Length && isLengthToken parts.[idx] then
                                         let b = parseLengthFromString parts.[idx] |> Option.bind parseLength |> Option.defaultValue 0.0
                                         idx <- idx + 1
                                         b
                                        else 0.0
 
-                            let spread = if idx < parts.Length && not (parts.[idx].StartsWith("#") || parts.[idx].StartsWith("rgb")) then
+                            let spread = if idx < parts.Length && isLengthToken parts.[idx] then
                                           let sp = parseLengthFromString parts.[idx] |> Option.bind parseLength |> Option.defaultValue 0.0
                                           idx <- idx + 1
                                           sp
                                          else 0.0
 
-                            // Parse color - remaining parts
-                            let colorStr = parts.[idx..] |> String.concat " "
+                            // Remaining parts are the color (default: currentColor). Use the full
+                            // color parser (named / hsl / hwb / oklab / oklch / lab / lch / etc.).
+                            let colorStr = (parts.[idx..] |> String.concat " ").Trim()
                             let color =
-                                if colorStr.StartsWith("rgba(") then
-                                    // Parse rgba(r, g, b, a)
-                                    let inner = colorStr.Substring(5, colorStr.Length - 6)
-                                    let rgba = inner.Split(',') |> Array.map (fun s -> s.Trim())
-                                    if rgba.Length = 4 then
-                                        let r = System.Byte.Parse(rgba.[0])
-                                        let g = System.Byte.Parse(rgba.[1])
-                                        let b = System.Byte.Parse(rgba.[2])
-                                        let a = byte (System.Double.Parse(rgba.[3]) * 255.0)
-                                        DrawOp.Color.rgba r g b a
-                                    else DrawOp.Color.black
-                                elif colorStr.StartsWith("rgb(") then
-                                    let inner = colorStr.Substring(4, colorStr.Length - 5)
-                                    let rgb = inner.Split(',') |> Array.map (fun s -> s.Trim())
-                                    if rgb.Length = 3 then
-                                        let r = System.Byte.Parse(rgb.[0])
-                                        let g = System.Byte.Parse(rgb.[1])
-                                        let b = System.Byte.Parse(rgb.[2])
-                                        DrawOp.Color.rgb r g b
-                                    else DrawOp.Color.black
-                                elif colorStr.StartsWith("#") then
-                                    parseHexColor colorStr |> Option.defaultValue DrawOp.Color.black
-                                else DrawOp.Color.black
+                                if colorStr = "" || colorStr.ToLower() = "currentcolor" then textColor
+                                else
+                                    match CssParser.parseColorValue colorStr with
+                                    | Some (r, g, b, a) -> DrawOp.Color.rgba r g b a
+                                    | None -> textColor
 
                             Some {
                                 OffsetX = offsetX

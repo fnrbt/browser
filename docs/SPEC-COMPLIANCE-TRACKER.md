@@ -389,8 +389,10 @@ left open pending a buildable app for visual verification.
 - [x] `groove/ridge/inset/outset` render as nothing. **Added `Groove/Ridge/Inset/Outset/
   Hidden` to `BorderStyle`; parse them in `parseBorderStyle`; Paint renders 3D bevels via
   per-side light/dark shading (`bevelColor`).** (groove≈inset / ridge≈outset single-tone.)
-- [ ] Multi-value/elliptical/% `border-radius` dropped — shorthand assigns whole string to all
-  4 corners → square corners (`Cascade.fs:1550-1555`); raster bg not clipped to radius.
+- [~] Multi-value `border-radius` dropped — shorthand assigned the whole string to all 4
+  corners. **Fixed: now splits 1-4 values to the correct corners (verified in-browser:
+  `30px 30px 0 0` rounds top only, `0 30px 0 30px` the diagonal, `50%` a circle).** Elliptical
+  `/` reduces to horizontal radii (single-radius storage); raster bg still not clipped to radius.
 
 ### Med-High
 - [x] `thin/medium/thick`→0px; initial `border-width` 0 not `medium`. **`parseBorderWidth`
@@ -400,9 +402,13 @@ left open pending a buildable app for visual verification.
   `background-clip` ignored for images/gradients (`Paint.fs:921`).
 
 ### Med
+- [x] box-shadow named/`currentColor`/`hsl()`/etc. colors rendered black. **Shadow color now
+  goes through the full `parseColorValue` (named/hsl/hwb/oklab/…); default + `currentcolor`
+  resolve to the element color; length-vs-color token detection fixed. Verified in-browser
+  (gray, rebeccapurple, currentColor ring, hsl green all render correctly).**
 - [ ] `background-position` lengths/edge-offsets/1-value/negative unsupported (`Cascade.fs:2717-2735`);
   `background-size:%` ignored; `background-repeat:space/round` + offset-tile gap;
-  `background-attachment:fixed` inert; box-shadow named/`currentColor`→black; dashed/dotted
+  `background-attachment:fixed` inert; dashed/dotted
   rounded borders render straight (`Paint.fs:1085`).
 
 ### Low
