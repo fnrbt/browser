@@ -285,8 +285,10 @@ Status key: `[ ]` open · `[~]` partial · `[x]` done.
 
 ### Med
 - [ ] font-weight binary — only `<700` vs `≥700` (`FontCache.fs:81`); `bolder`/`lighter` ignored.
-- [ ] Justify doesn't work for mixed inline content — no `Justify` case in real line builder
-  (`IncrementalLayout.fs:473`); `word-spacing` ineffective on screen; `text-align:start/end`→left.
+- [~] Justify doesn't work for mixed inline content — no `Justify` case in real line builder
+  (`IncrementalLayout.fs:473`); `word-spacing` ineffective on screen. **`text-align:start/end`
+  now normalized to left/right (LTR) at cascade storage; initial is `start`.** (justify/
+  word-spacing still TODO.)
 - [ ] No UAX #14 break opportunities (only ASCII spaces); `hyphens` unsupported; tabs/`tab-size`
   never tab-stopped; `break-spaces` unsupported.
 - [ ] `@font-face` ignores `unicode-range` and weight/style ranges (`Cascade.fs:251-264`);

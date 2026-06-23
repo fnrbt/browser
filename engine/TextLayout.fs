@@ -432,12 +432,14 @@ let parseWhiteSpace (value: string option) : WhiteSpace =
     | Some "pre-line" -> PreLine
     | _ -> Normal
 
-/// Parse text-align property
+/// Parse text-align property. start/end resolve against the inline base direction;
+/// the engine only supports left-to-right, so start=left and end=right.
 let parseTextAlign (value: string option) : TextAlign =
     match value with
     | Some "center" -> Center
-    | Some "right" -> Right
+    | Some "right" | Some "end" -> Right
     | Some "justify" -> Justify
+    | Some "left" | Some "start" -> Left
     | _ -> Left
 
 /// Parse vertical-align property

@@ -1847,7 +1847,7 @@ let initialValues = Map.ofList [
     "font-weight", Keyword "normal"
     "font-style", Keyword "normal"
     "line-height", Keyword "normal"
-    "text-align", Keyword "left"
+    "text-align", Keyword "start"  // initial is 'start' (normalized to left for LTR)
     "text-indent", Length (0.0, "px")
     "text-overflow", Keyword "clip"
     "white-space", Keyword "normal"
@@ -2817,7 +2817,11 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                 | Some px when fontSize > 0.0 -> Some (px / fontSize)
                 | _ -> None
         TextAlign =
+            // Resolve logical start/end against the inline base direction. The engine is
+            // LTR-only, so start=left and end=right; normalizing here covers every consumer.
             match get "text-align" with
+            | Some (Keyword "start") -> Some "left"
+            | Some (Keyword "end") -> Some "right"
             | Some (Keyword a) -> Some a
             | _ -> None
         TextAlignLast =
