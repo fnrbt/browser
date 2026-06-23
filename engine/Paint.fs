@@ -10,6 +10,10 @@ open Browser.IncrementalLayout
 let mutable scrollState: Map<Browser.MutableDom.NodeId, float * float> = Map.empty
 let setScrollState s = scrollState <- s
 
+/// Stack of (scrollY, scrollportTopY) for the nearest scrolling ancestor, used by
+/// position:sticky to offset a sticky box back toward the scrollport edge.
+let private stickyScrollCtx = System.Collections.Generic.Stack<float * float>()
+
 /// Form values per node (set by InteractiveWindow before painting)
 let mutable formValues: Map<Browser.MutableDom.NodeId, string> = Map.empty
 let setFormValues v = formValues <- v
@@ -769,9 +773,26 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
 
 
     // Positioning offsets are already applied during layout:
-    // - Relative/Sticky: offsets applied in first pass (block + flex layout)
+    // - Relative: offsets applied in first pass (block + flex layout)
     // - Absolute/Fixed: positions set in second pass (positionAbsoluteElements)
     let (x, y) = (baseX, baseY)
+
+    // position:sticky — shift the box back toward the scrollport's top edge as the nearest
+    // scrolling ancestor scrolls, so it "sticks" at its `top` inset. (Basic top-only version;
+    // the bottom-of-containing-block clamp is not yet applied.)
+    let appliedSticky =
+        if style.Position = Style.Sticky && stickyScrollCtx.Count > 0 then
+            let (sy, portTopY) = stickyScrollCtx.Peek()
+            match style.Top with
+            | Some t ->
+                let dy = max 0.0 (portTopY + t - baseY + sy)
+                if dy > 0.5 then
+                    ops.Add(Save)
+                    ops.Add(Translate(0.0, dy))
+                    true
+                else false
+            | None -> false
+        else false
 
     if traceImageContainerPaintEnabled()
        && (box.tag = "picture"
@@ -2277,15 +2298,20 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
         clipWidthStack.Push(box.width)
 
     // Apply scroll offset for this box
+    let mutable scrollSy = 0.0
     let hasScrollOffset =
         if box.nodeId > 0 then
             match Map.tryFind box.nodeId scrollState with
             | Some (sx, sy) when sx <> 0.0 || sy <> 0.0 ->
                 ops.Add(Save)
                 ops.Add(Translate(-sx, -sy))
+                scrollSy <- sy
                 true
             | _ -> false
         else false
+    // A scrolling box is the sticky-positioning context for its descendants: push its
+    // scroll offset + scrollport top so sticky children can offset themselves.
+    if hasScrollOffset then stickyScrollCtx.Push((scrollSy, y))
 
     // Paint children (pass accumulated position and SVG context)
     // Merge current element's style into context for SVG elements
@@ -2392,6 +2418,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
     // Restore scroll offset
     if hasScrollOffset then
         ops.Add(Restore)
+        stickyScrollCtx.Pop() |> ignore
 
     // Restore clipping
     if shouldClip then
@@ -2490,6 +2517,10 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
     // the page draws into an unreachable layer (ethan.link rendered blank).
     if appliedFilters then
         ops.Add(RestoreLayer)
+
+    // Restore the position:sticky translate (outermost, so restored last).
+    if appliedSticky then
+        ops.Add(Restore)
 
     ops |> List.ofSeq
 

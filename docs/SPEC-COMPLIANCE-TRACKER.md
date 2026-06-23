@@ -279,7 +279,11 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 ## 7. Block/inline box model, positioning, overflow (`IncrementalLayout.fs`, `BoxModel.fs`)
 
 ### High
-- [ ] `position:sticky` does nothing — never offset by scroll (`:823`; comments `:749,1609,3014`).
+- [~] `position:sticky` does nothing. **(experimental branch)** **Basic top-inset sticky now
+  works: scroll containers push a (scrollY, scrollportTop) context; a sticky box translates by
+  `max(0, scrollportTop + top − naturalTop + scrollY)` so it pins to the top edge as its
+  scrolling ancestor scrolls. Verified in-browser (header pinned at top while content scrolls;
+  no offset at scroll 0).** TODO: bottom-of-containing-block clamp, `bottom`/`left`/`right` insets.
 - [ ] Abspos auto-margin centering unimplemented — `left:0;right:0;width:200px;margin:auto`
   doesn't center (`:795-809`).
 - [~] Negative-margin collapse unsupported — plain `max`. **Fixed adjacent-sibling collapse via
