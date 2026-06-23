@@ -1482,7 +1482,51 @@ let private parseLchFunction (inner: string) : (byte * byte * byte * byte) optio
         | _ -> None
     | None -> None
 
-/// Parse a color from string (hex, named, rgb/rgba, hsl/hsla, hwb, oklab, oklch, lab, lch)
+/// Gamma-encoded sRGB channel (0-1) to linear-light (inverse of linearToSrgb).
+let private srgbToLinear (c: float) : float =
+    if c <= 0.04045 then c / 12.92 else ((c + 0.055) / 1.055) ** 2.4
+
+/// XYZ (D65) to sRGB bytes.
+let private xyzToRgb (x: float) (y: float) (z: float) : byte * byte * byte =
+    let rl =  3.2409699419045226 * x - 1.537383177570094 * y  - 0.4986107602930034 * z
+    let gl = -0.9692436362808796 * x + 1.8759675015077202 * y + 0.04155505740717559 * z
+    let bl =  0.05563007969699366 * x - 0.20397695888897652 * y + 1.0569715142428786 * z
+    (roundByte (linearToSrgb rl * 255.0), roundByte (linearToSrgb gl * 255.0), roundByte (linearToSrgb bl * 255.0))
+
+/// color(<space> c1 c2 c3 [/ A]) for the common predefined spaces (CSS Color 4 §12).
+let private parseColorFunction (inner: string) : (byte * byte * byte * byte) option =
+    let inner = inner.Trim()
+    let (colorPart, alphaPart) =
+        if inner.Contains("/") then
+            let parts = inner.Split([|'/'|], 2)
+            (parts.[0].Trim(), Some (parts.[1].Trim()))
+        else (inner, None)
+    let toks = colorPart.Split([|' '; ','|], System.StringSplitOptions.RemoveEmptyEntries)
+    if toks.Length >= 4 then
+        match parseLabComp toks.[1] 1.0, parseLabComp toks.[2] 1.0, parseLabComp toks.[3] 1.0 with
+        | Some c1, Some c2, Some c3 ->
+            let rgb =
+                match toks.[0] with
+                | "srgb" -> Some (roundByte (c1 * 255.0), roundByte (c2 * 255.0), roundByte (c3 * 255.0))
+                | "srgb-linear" -> Some (roundByte (linearToSrgb c1 * 255.0), roundByte (linearToSrgb c2 * 255.0), roundByte (linearToSrgb c3 * 255.0))
+                | "xyz" | "xyz-d65" -> Some (xyzToRgb c1 c2 c3)
+                | "display-p3" ->
+                    // P3 uses the sRGB transfer function; decode then P3->XYZ(D65)->sRGB.
+                    let r = srgbToLinear c1
+                    let g = srgbToLinear c2
+                    let b = srgbToLinear c3
+                    let x = 0.4865709486482162 * r + 0.26566769316909306 * g + 0.19821728523436247 * b
+                    let y = 0.2289745640697488 * r + 0.6917385218365064 * g + 0.079286914093745 * b
+                    let z = 0.04511338185890264 * g + 1.043944368900976 * b
+                    Some (xyzToRgb x y z)
+                | _ -> None
+            match rgb with
+            | Some (r, g, b) -> Some (r, g, b, alphaByte alphaPart)
+            | None -> None
+        | _ -> None
+    else None
+
+/// Parse a color from string (hex, named, rgb/rgba, hsl/hsla, hwb, oklab, oklch, lab, lch, color())
 let parseColorValue (s: string) : (byte * byte * byte * byte) option =
     let s = s.Trim().ToLower()
     if s.StartsWith("#") then
@@ -1528,6 +1572,8 @@ let parseColorValue (s: string) : (byte * byte * byte * byte) option =
         parseLabFunction (s.Substring(4, s.Length - 5))
     elif s.StartsWith("lch(") && s.EndsWith(")") then
         parseLchFunction (s.Substring(4, s.Length - 5))
+    elif s.StartsWith("color(") && s.EndsWith(")") then
+        parseColorFunction (s.Substring(6, s.Length - 7))
     else
         Map.tryFind s namedColors
 
@@ -2092,7 +2138,7 @@ let rec parseValue (s: string) : Value =
          sLower.StartsWith("hsl(") || sLower.StartsWith("hsla(") ||
          sLower.StartsWith("hwb(") || sLower.StartsWith("oklab(") ||
          sLower.StartsWith("oklch(") || sLower.StartsWith("lab(") ||
-         sLower.StartsWith("lch(") then
+         sLower.StartsWith("lch(") || sLower.StartsWith("color(") then
         match parseColorValue sLower with
         | Some (r, g, b, a) -> Color (r, g, b, a)
         | None -> Keyword s
