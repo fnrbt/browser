@@ -440,7 +440,16 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 
 ### High
 - [ ] RTL / bidi entirely absent — `direction`/`unicode-bidi` parsed but never read; no UAX #9.
-- [ ] `pre-wrap`/`pre-line` don't soft-wrap — split only on `\n` (`IncrementalLayout.fs:235-254`).
+- [x] `pre-wrap`/`pre-line` soft-wrap. **(experimental branch)** **The combined Pre|PreWrap|PreLine
+  flattening branch was split into three: `pre` stays one non-breaking box per inter-newline run
+  (overflows, no wrap); `pre-wrap` is tokenized into maximal space/non-space runs as separate boxes
+  so the inline line-builder breaks between them on overflow while spaces stay rendered (indentation
+  and multi-space runs preserved); `pre-line` emits word boxes separated by a single real space box,
+  collapsing runs but preserving newlines (as synthetic `<br>`) and soft-wrapping. Space width is
+  derived as width("x x")−width("xx") since `measureText` strips whitespace-only tokens under
+  pre-wrap. Verified visually (pre overflows; pre-wrap wraps + keeps 4-space indent + multi-space
+  runs; pre-line collapses spaces, keeps newlines, wraps) and sim 137/137 (`IncrementalLayout.fs`
+  white-space branches).**
 - [ ] `overflow-wrap`/`word-break:break-all` inert on screen — only affect measurement path
   (`TextLayout.fs:247-251`).
 

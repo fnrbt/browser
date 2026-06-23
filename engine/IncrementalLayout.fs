@@ -232,14 +232,11 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
                         result.Add({ child with text = Some words.[i]; width = mw; height = mh })
                     if hasTrailingSpace then result.Add(spaceSignal child)
                     result |> List.ofSeq
-            | TextLayout.Pre | TextLayout.PreWrap | TextLayout.PreLine ->
-                // Split text at newlines so the inline formatter can insert line breaks.
-                // Each "\n" becomes a synthetic <br> node; text between newlines becomes
-                // a measured word box (preserving spaces for pre/pre-wrap).
+            | TextLayout.Pre ->
+                // pre: preserve all whitespace, NO soft-wrapping. Newlines become <br>;
+                // each inter-newline run stays a single (non-breaking) word box.
                 let parts = text.Split('\n')
-                if parts.Length <= 1 then
-                    // No newlines — keep as a single word box
-                    [child]
+                if parts.Length <= 1 then [child]
                 else
                     let result = ResizeArray<MLayoutBox>()
                     for i in 0 .. parts.Length - 1 do
@@ -248,10 +245,52 @@ let rec flattenInlineContent (children: MLayoutBox list) : MLayoutBox list =
                             let (mw, mh) = measureText child.style part 100000.0
                             result.Add({ child with text = Some part; width = mw; height = mh })
                         if i < parts.Length - 1 then
-                            // Insert a synthetic <br> to force a line break
-                            // Ensure display=Inline so hasOnlyInlineChildren sees these as inline
                             result.Add({ child with tag = "br"; text = None; width = 0.0; height = 0.0; children = []; style = { child.style with Display = Inline } })
                     result |> List.ofSeq
+            | TextLayout.PreWrap ->
+                // pre-wrap: preserve whitespace AND soft-wrap. Newlines become <br>; each
+                // inter-newline run is tokenized into maximal space / non-space runs, each a
+                // separate box. Spaces stay rendered (own boxes), and the line builder breaks
+                // between boxes on overflow — so indentation is kept and long lines wrap.
+                // The space advance is derived as width("x x")-width("xx") because measureText
+                // strips whitespace-only tokens to zero under pre-wrap.
+                let parts = text.Split('\n')
+                let result = ResizeArray<MLayoutBox>()
+                let lh = child.style.FontSize * (child.style.LineHeight |> Option.defaultValue 1.15)
+                let spaceAdvance = max 0.0 (Browser.FontCache.measureTextForStyle child.style "x x" - Browser.FontCache.measureTextForStyle child.style "xx")
+                for i in 0 .. parts.Length - 1 do
+                    let line = parts.[i]
+                    let mutable k = 0
+                    while k < line.Length do
+                        let isSp = line.[k] = ' ' || line.[k] = '\t'
+                        let start = k
+                        while k < line.Length && ((line.[k] = ' ' || line.[k] = '\t') = isSp) do k <- k + 1
+                        let tok = line.Substring(start, k - start)
+                        let w = if isSp then float tok.Length * spaceAdvance
+                                else fst (measureText child.style tok 100000.0)
+                        result.Add({ child with text = Some tok; width = w; height = lh })
+                    if i < parts.Length - 1 then
+                        result.Add({ child with tag = "br"; text = None; width = 0.0; height = 0.0; children = []; style = { child.style with Display = Inline } })
+                result |> List.ofSeq
+            | TextLayout.PreLine ->
+                // pre-line: collapse whitespace runs to a single space, preserve newlines,
+                // soft-wrap. Newlines become <br>; within each line emit word boxes separated
+                // by a real single-space box (a zero-width signal would not render here because
+                // the builder's pending-space path only fires for white-space:normal). The
+                // builder breaks between boxes on overflow.
+                let parts = text.Split('\n')
+                let result = ResizeArray<MLayoutBox>()
+                let lh = child.style.FontSize * (child.style.LineHeight |> Option.defaultValue 1.15)
+                let spaceAdvance = max 0.0 (Browser.FontCache.measureTextForStyle child.style "x x" - Browser.FontCache.measureTextForStyle child.style "xx")
+                for i in 0 .. parts.Length - 1 do
+                    let words = parts.[i].Split([|' '; '\t'; '\r'|], System.StringSplitOptions.RemoveEmptyEntries)
+                    for j in 0 .. words.Length - 1 do
+                        if j > 0 then result.Add({ child with text = Some " "; width = spaceAdvance; height = lh })
+                        let (mw, mh) = measureText child.style words.[j] 100000.0
+                        result.Add({ child with text = Some words.[j]; width = mw; height = mh })
+                    if i < parts.Length - 1 then
+                        result.Add({ child with tag = "br"; text = None; width = 0.0; height = 0.0; children = []; style = { child.style with Display = Inline } })
+                result |> List.ofSeq
         elif child.style.Display = Style.Inline && not child.children.IsEmpty && child.tag <> "br" then
             // If the inline element has box decoration (background, border-radius, non-zero border),
             // keep it as a unit so Paint can render its background/border correctly.
