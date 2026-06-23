@@ -166,11 +166,11 @@ left open pending a buildable app for visual verification.
 ## 4. CSS Color / Values / Units (`CssParser.fs`, `Units.fs`)
 
 ### High
-- [~] Modern color functions. **`hwb()`, `oklab()`, `oklch()`, `lab()`, `lch()`, and `color()`
-  (srgb / srgb-linear / xyz / display-p3) implemented and verified against CSS Color 4
-  reference values (white/black + pure r/g/b primaries; P3 red clamps to sRGB gamut), plus
-  `%`/`none`/alpha.** Still missing: `color-mix()`, plus the rarer `color()` spaces
-  (rec2020/a98-rgb/prophoto/xyz-d50).
+- [x] Modern color functions. **`hwb()`, `oklab()`, `oklch()`, `lab()`, `lch()`, `color()`
+  (srgb/srgb-linear/xyz/display-p3), and `color-mix()` all implemented and verified against
+  CSS Color 4 reference values (primaries, mixing, alpha, nested functional colors).**
+  Caveats: `color-mix()` interpolates in sRGB regardless of the requested `in <space>` (exact
+  for `in srgb`); rarer `color()` spaces (rec2020/a98/prophoto/xyz-d50) still fall through.
 - [ ] `rem` ignores root font-size — `Units.RootFontSize` defaults 16, never assigned
   (`Units.fs:30,49`).
 - [ ] `em` mis-compounds in live render path — `ctx.FontSize` never propagated to children

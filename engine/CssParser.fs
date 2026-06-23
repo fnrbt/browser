@@ -1526,8 +1526,65 @@ let private parseColorFunction (inner: string) : (byte * byte * byte * byte) opt
         | _ -> None
     else None
 
-/// Parse a color from string (hex, named, rgb/rgba, hsl/hsla, hwb, oklab, oklch, lab, lch, color())
-let parseColorValue (s: string) : (byte * byte * byte * byte) option =
+/// Split a string on commas at paren depth 0.
+let private splitColorMixCommas (s: string) : string list =
+    let parts = ResizeArray<string>()
+    let sb = System.Text.StringBuilder()
+    let mutable depth = 0
+    for ch in s do
+        match ch with
+        | '(' -> depth <- depth + 1; sb.Append(ch) |> ignore
+        | ')' -> depth <- depth - 1; sb.Append(ch) |> ignore
+        | ',' when depth = 0 -> parts.Add(sb.ToString().Trim()); sb.Clear() |> ignore
+        | _ -> sb.Append(ch) |> ignore
+    if sb.Length > 0 then parts.Add(sb.ToString().Trim())
+    List.ofSeq parts
+
+/// Split "<color> [<percentage>]" into the color string and an optional 0-1 weight.
+let private splitColorWeight (part: string) : string * float option =
+    let part = part.Trim()
+    let mutable depth = 0
+    let mutable splitAt = -1
+    for i in 0 .. part.Length - 1 do
+        match part.[i] with
+        | '(' -> depth <- depth + 1
+        | ')' -> depth <- depth - 1
+        | ' ' when depth = 0 -> splitAt <- i
+        | _ -> ()
+    if splitAt > 0 && part.EndsWith("%") then
+        let pctStr = part.Substring(splitAt + 1).Trim().TrimEnd('%')
+        match System.Double.TryParse(pctStr, System.Globalization.CultureInfo.InvariantCulture) with
+        | (true, v) -> (part.Substring(0, splitAt).Trim(), Some (v / 100.0))
+        | _ -> (part, None)
+    else (part, None)
+
+/// color-mix(in <space>, color1 [p1%], color2 [p2%]). NOTE: mixing is done in sRGB with
+/// premultiplied alpha regardless of the requested interpolation space (an approximation;
+/// exact for `in srgb`). `parseColor` is passed in to avoid a definition-order cycle.
+let private parseColorMixWith (parseColor: string -> (byte * byte * byte * byte) option) (inner: string) : (byte * byte * byte * byte) option =
+    let parts = splitColorMixCommas inner
+    // parts.[0] is the "in <space>" method (ignored beyond requiring it); then two colors.
+    if parts.Length >= 3 then
+        let (c1s, p1) = splitColorWeight parts.[1]
+        let (c2s, p2) = splitColorWeight parts.[2]
+        match parseColor c1s, parseColor c2s with
+        | Some (r1, g1, b1, a1), Some (r2, g2, b2, a2) ->
+            let (w1, w2) =
+                match p1, p2 with
+                | Some x, Some y -> if x + y = 0.0 then (0.5, 0.5) else (x / (x + y), y / (x + y))
+                | Some x, None -> (x, 1.0 - x)
+                | None, Some y -> (1.0 - y, y)
+                | None, None -> (0.5, 0.5)
+            let af1 = float a1 / 255.0 * w1
+            let af2 = float a2 / 255.0 * w2
+            let ao = af1 + af2
+            let mix c1 c2 = if ao > 0.0 then roundByte ((float c1 * af1 + float c2 * af2) / ao) else 0uy
+            Some (mix r1 r2, mix g1 g2, mix b1 b2, roundByte (ao * 255.0))
+        | _ -> None
+    else None
+
+/// Parse a color from string (hex, named, rgb/rgba, hsl/hsla, hwb, oklab/oklch, lab/lch, color(), color-mix())
+let rec parseColorValue (s: string) : (byte * byte * byte * byte) option =
     let s = s.Trim().ToLower()
     if s.StartsWith("#") then
         let hex = s.Substring(1)
@@ -1574,6 +1631,8 @@ let parseColorValue (s: string) : (byte * byte * byte * byte) option =
         parseLchFunction (s.Substring(4, s.Length - 5))
     elif s.StartsWith("color(") && s.EndsWith(")") then
         parseColorFunction (s.Substring(6, s.Length - 7))
+    elif s.StartsWith("color-mix(") && s.EndsWith(")") then
+        parseColorMixWith parseColorValue (s.Substring(10, s.Length - 11))
     else
         Map.tryFind s namedColors
 
@@ -2138,7 +2197,8 @@ let rec parseValue (s: string) : Value =
          sLower.StartsWith("hsl(") || sLower.StartsWith("hsla(") ||
          sLower.StartsWith("hwb(") || sLower.StartsWith("oklab(") ||
          sLower.StartsWith("oklch(") || sLower.StartsWith("lab(") ||
-         sLower.StartsWith("lch(") || sLower.StartsWith("color(") then
+         sLower.StartsWith("lch(") || sLower.StartsWith("color(") ||
+         sLower.StartsWith("color-mix(") then
         match parseColorValue sLower with
         | Some (r, g, b, a) -> Color (r, g, b, a)
         | None -> Keyword s
