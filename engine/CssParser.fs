@@ -1366,7 +1366,76 @@ let private parseHwbFunction (inner: string) : (byte * byte * byte * byte) optio
         | _ -> None
     else None
 
-/// Parse a color from string (hex, named, rgb/rgba, hsl/hsla, hwb)
+/// Linear-light sRGB channel (0-1) to gamma-encoded sRGB (0-1).
+let private linearToSrgb (c: float) : float =
+    let c = max 0.0 (min 1.0 (if c < 0.0 then 0.0 else c))
+    if c <= 0.0031308 then 12.92 * c
+    else 1.055 * (c ** (1.0 / 2.4)) - 0.055
+
+/// OKLab (L 0-1, a, b) to sRGB bytes (CSS Color 4 §10).
+let private oklabToRgb (l: float) (a: float) (b: float) : byte * byte * byte =
+    let l_ = l + 0.3963377774 * a + 0.2158037573 * b
+    let m_ = l - 0.1055613458 * a - 0.0638541728 * b
+    let s_ = l - 0.0894841775 * a - 1.2914855480 * b
+    let l3 = l_ * l_ * l_
+    let m3 = m_ * m_ * m_
+    let s3 = s_ * s_ * s_
+    let rl =  4.0767416621 * l3 - 3.3077115913 * m3 + 0.2309699292 * s3
+    let gl = -1.2684380046 * l3 + 2.6097574011 * m3 - 0.3413193965 * s3
+    let bl = -0.0041960863 * l3 - 0.7034186147 * m3 + 1.7076147010 * s3
+    (roundByte (linearToSrgb rl * 255.0), roundByte (linearToSrgb gl * 255.0), roundByte (linearToSrgb bl * 255.0))
+
+/// Parse one Lab/LCH/OKLab/OKLCH component: <number> | <percentage>*pctScale | none(=0).
+let private parseLabComp (s: string) (pctScale: float) : float option =
+    let s = s.Trim()
+    if s = "none" then Some 0.0
+    elif s.EndsWith("%") then
+        match System.Double.TryParse(s.Substring(0, s.Length - 1), System.Globalization.CultureInfo.InvariantCulture) with
+        | (true, v) -> Some (v / 100.0 * pctScale)
+        | _ -> None
+    else
+        match System.Double.TryParse(s, System.Globalization.CultureInfo.InvariantCulture) with
+        | (true, v) -> Some v
+        | _ -> None
+
+/// Split "c1 c2 c3" or "c1 c2 c3 / a" (space- or comma-separated) into the 3 comps + optional alpha string.
+let private splitColorComps (inner: string) : (string * string * string * string option) option =
+    let inner = inner.Trim()
+    let (colorPart, alphaPart) =
+        if inner.Contains("/") then
+            let parts = inner.Split([|'/'|], 2)
+            (parts.[0].Trim(), Some (parts.[1].Trim()))
+        else (inner, None)
+    let comps = colorPart.Split([|' '; ','|], System.StringSplitOptions.RemoveEmptyEntries)
+    if comps.Length >= 3 then Some (comps.[0], comps.[1], comps.[2], alphaPart) else None
+
+let private alphaByte (alphaPart: string option) : byte =
+    match alphaPart with Some ap -> parseAlphaComponent ap |> Option.defaultValue 255uy | None -> 255uy
+
+/// oklab(L a b [/ A]) — L is 0-1 (or %), a/b ±0.4 at 100%.
+let private parseOklabFunction (inner: string) : (byte * byte * byte * byte) option =
+    match splitColorComps inner with
+    | Some (ls, as_, bs, alphaPart) ->
+        match parseLabComp ls 1.0, parseLabComp as_ 0.4, parseLabComp bs 0.4 with
+        | Some l, Some a, Some b ->
+            let (r, g, bl) = oklabToRgb l a b
+            Some (r, g, bl, alphaByte alphaPart)
+        | _ -> None
+    | None -> None
+
+/// oklch(L C H [/ A]) — polar form of oklab; C is 0-0.4 (100%=0.4), H is an angle.
+let private parseOklchFunction (inner: string) : (byte * byte * byte * byte) option =
+    match splitColorComps inner with
+    | Some (ls, cs, hs, alphaPart) ->
+        match parseLabComp ls 1.0, parseLabComp cs 0.4, parseAngleDegrees hs with
+        | Some l, Some c, Some h ->
+            let hr = h * System.Math.PI / 180.0
+            let (r, g, bl) = oklabToRgb l (c * cos hr) (c * sin hr)
+            Some (r, g, bl, alphaByte alphaPart)
+        | _ -> None
+    | None -> None
+
+/// Parse a color from string (hex, named, rgb/rgba, hsl/hsla, hwb, oklab, oklch)
 let parseColorValue (s: string) : (byte * byte * byte * byte) option =
     let s = s.Trim().ToLower()
     if s.StartsWith("#") then
@@ -1404,6 +1473,10 @@ let parseColorValue (s: string) : (byte * byte * byte * byte) option =
         parseHslFunction (s.Substring(5, s.Length - 6))
     elif s.StartsWith("hwb(") && s.EndsWith(")") then
         parseHwbFunction (s.Substring(4, s.Length - 5))
+    elif s.StartsWith("oklab(") && s.EndsWith(")") then
+        parseOklabFunction (s.Substring(6, s.Length - 7))
+    elif s.StartsWith("oklch(") && s.EndsWith(")") then
+        parseOklchFunction (s.Substring(6, s.Length - 7))
     else
         Map.tryFind s namedColors
 
@@ -1966,7 +2039,8 @@ let rec parseValue (s: string) : Value =
         | many -> Gradients many
     elif sLower.StartsWith("rgb(") || sLower.StartsWith("rgba(") ||
          sLower.StartsWith("hsl(") || sLower.StartsWith("hsla(") ||
-         sLower.StartsWith("hwb(") then
+         sLower.StartsWith("hwb(") || sLower.StartsWith("oklab(") ||
+         sLower.StartsWith("oklch(") then
         match parseColorValue sLower with
         | Some (r, g, b, a) -> Color (r, g, b, a)
         | None -> Keyword s
