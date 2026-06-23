@@ -139,8 +139,9 @@ Status key: `[ ]` open · `[~]` partial · `[x]` done.
 
 ### Med
 - [ ] System colors missing (`Canvas`, `CanvasText`, `ButtonFace`…).
-- [ ] Missing length units: `pc`, `Q`, `cap`, `ic`, `lh`, `rlh`, `vi`, `vb`, dynamic-viewport
-  (`svh/dvh`), container (`cq*`) (`Units.fs:45-66`).
+- [~] Missing length units. **Added `pc`, `Q`, logical `vi`/`vb`, and small/large/dynamic
+  viewport units (`svw/lvw/dvw/svh/…/dvmax`).** Still TODO: `cap`, `ic`, `lh`, `rlh` (need
+  font/line-height in `Units.Context`) and container units `cq*` (need container context).
 - [ ] `calc()` has no type system — `calc(10px+5)`→15, `calc(2px*3px)` accepted,
   `calc(100px/2px)`→50 (`Units.fs:73-88`); `%` in calc only resolves against width (`:56-61`).
 - [ ] `grad`/`rad` angles unsupported; `turn` only in conic (`:1313-1327`,`:1404`;

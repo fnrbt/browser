@@ -50,8 +50,10 @@ let lengthToPixels (ctx: Context) (v: float) (unit: string) : float option =
     | "ch" -> Some (v * ctx.FontSize * ctx.ChRatio)  // Width of "0" character
     | "ex" -> Some (v * ctx.FontSize * ctx.ExRatio)  // X-height of font
     | "pt" -> Some (v * 1.333333)  // 1pt = 1.333px
+    | "pc" -> Some (v * 16.0)  // 1pc = 12pt = 16px
     | "cm" -> Some (v * 37.795276)  // 1cm ≈ 37.8px
     | "mm" -> Some (v * 3.7795276)
+    | "q" | "Q" -> Some (v * 0.9448819)  // 1Q = 1/40 cm
     | "in" -> Some (v * 96.0)  // 1in = 96px
     | "%" ->
         // Percentage depends on property context
@@ -59,10 +61,17 @@ let lengthToPixels (ctx: Context) (v: float) (unit: string) : float option =
         match ctx.ContainingWidth with
         | Some w -> Some (v / 100.0 * w)
         | None -> None
-    | "vw" -> Some (v / 100.0 * ctx.ViewportWidth)
-    | "vh" -> Some (v / 100.0 * ctx.ViewportHeight)
-    | "vmin" -> Some (v / 100.0 * min ctx.ViewportWidth ctx.ViewportHeight)
-    | "vmax" -> Some (v / 100.0 * max ctx.ViewportWidth ctx.ViewportHeight)
+    // Viewport-relative units. We have no dynamic UA chrome, so the small/large/dynamic
+    // variants (svw/lvw/dvw …) all resolve to the same viewport size. Logical vi/vb assume
+    // a horizontal-tb writing mode (the only one the engine supports), so vi=vw and vb=vh.
+    | "vw" | "svw" | "lvw" | "dvw" | "vi" | "svi" | "lvi" | "dvi" ->
+        Some (v / 100.0 * ctx.ViewportWidth)
+    | "vh" | "svh" | "lvh" | "dvh" | "vb" | "svb" | "lvb" | "dvb" ->
+        Some (v / 100.0 * ctx.ViewportHeight)
+    | "vmin" | "svmin" | "lvmin" | "dvmin" ->
+        Some (v / 100.0 * min ctx.ViewportWidth ctx.ViewportHeight)
+    | "vmax" | "svmax" | "lvmax" | "dvmax" ->
+        Some (v / 100.0 * max ctx.ViewportWidth ctx.ViewportHeight)
     | _ -> None  // Unknown unit
 
 /// Evaluate a calc() expression AST to pixels
