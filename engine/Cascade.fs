@@ -626,8 +626,9 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
                 let hasRequired = Dom.Node.attr "required" elem |> Option.isSome
                 isFormElement && not hasRequired
             | CssParser.Scope ->
-                // :scope matches the scoping root (for now, same as :root)
-                match matchCtx with Some ctx -> ctx.IsRoot | None -> true
+                // :scope matches the scoping root; in a stylesheet that's the document root.
+                // Without context, don't over-match every element (was defaulting to true).
+                match matchCtx with Some ctx -> ctx.IsRoot | None -> false
             | CssParser.AnyLink ->
                 // :any-link matches any anchor with href
                 let tag = Dom.Node.tagName elem
