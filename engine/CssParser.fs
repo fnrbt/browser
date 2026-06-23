@@ -1328,7 +1328,45 @@ let private parseHslFunction (inner: string) : (byte * byte * byte * byte) optio
             | _ -> None
         | _ -> None
 
-/// Parse a color from string (hex, named, rgb/rgba, hsl/hsla)
+/// Convert HWB (hue 0-360, whiteness/blackness 0-100) to RGB (CSS Color 4 §6.3).
+let private hwbToRgb (h: float) (w: float) (b: float) : byte * byte * byte =
+    let w = w / 100.0
+    let b = b / 100.0
+    if w + b >= 1.0 then
+        let gray = w / (w + b)
+        let v = roundByte (gray * 255.0)
+        (v, v, v)
+    else
+        let h = ((h % 360.0) + 360.0) % 360.0
+        let (br, bg, bb) = hslToRgb h 100.0 50.0  // pure hue at full saturation
+        let f c = roundByte (((float c / 255.0) * (1.0 - w - b) + w) * 255.0)
+        (f br, f bg, f bb)
+
+/// Parse hwb() color: hwb(H W B) or hwb(H W B / A), space- or comma-separated.
+let private parseHwbFunction (inner: string) : (byte * byte * byte * byte) option =
+    let inner = inner.Trim()
+    let parsePct (s: string) =
+        let s = s.Trim()
+        let s = if s.EndsWith("%") then s.Substring(0, s.Length - 1) else s
+        match System.Double.TryParse(s, System.Globalization.CultureInfo.InvariantCulture) with
+        | (true, v) -> Some v
+        | _ -> None
+    let (colorPart, alphaPart) =
+        if inner.Contains("/") then
+            let parts = inner.Split([|'/'|], 2)
+            (parts.[0].Trim(), Some (parts.[1].Trim()))
+        else (inner, None)
+    let comps = colorPart.Split([|' '; ','|], System.StringSplitOptions.RemoveEmptyEntries)
+    if comps.Length >= 3 then
+        match parseAngleDegrees comps.[0], parsePct comps.[1], parsePct comps.[2] with
+        | Some h, Some w, Some b ->
+            let (r, g, bl) = hwbToRgb h w b
+            let a = match alphaPart with Some ap -> parseAlphaComponent ap |> Option.defaultValue 255uy | None -> 255uy
+            Some (r, g, bl, a)
+        | _ -> None
+    else None
+
+/// Parse a color from string (hex, named, rgb/rgba, hsl/hsla, hwb)
 let parseColorValue (s: string) : (byte * byte * byte * byte) option =
     let s = s.Trim().ToLower()
     if s.StartsWith("#") then
@@ -1364,6 +1402,8 @@ let parseColorValue (s: string) : (byte * byte * byte * byte) option =
         parseHslFunction (s.Substring(4, s.Length - 5))
     elif s.StartsWith("hsla(") && s.EndsWith(")") then
         parseHslFunction (s.Substring(5, s.Length - 6))
+    elif s.StartsWith("hwb(") && s.EndsWith(")") then
+        parseHwbFunction (s.Substring(4, s.Length - 5))
     else
         Map.tryFind s namedColors
 
@@ -1925,7 +1965,8 @@ let rec parseValue (s: string) : Value =
         | [single] -> Gradient single
         | many -> Gradients many
     elif sLower.StartsWith("rgb(") || sLower.StartsWith("rgba(") ||
-         sLower.StartsWith("hsl(") || sLower.StartsWith("hsla(") then
+         sLower.StartsWith("hsl(") || sLower.StartsWith("hsla(") ||
+         sLower.StartsWith("hwb(") then
         match parseColorValue sLower with
         | Some (r, g, b, a) -> Color (r, g, b, a)
         | None -> Keyword s

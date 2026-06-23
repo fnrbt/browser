@@ -166,8 +166,9 @@ left open pending a buildable app for visual verification.
 ## 4. CSS Color / Values / Units (`CssParser.fs`, `Units.fs`)
 
 ### High
-- [ ] All modern color functions missing: `hwb/lab/lch/oklab/oklch/color()/color-mix()`
-  (`:1274-1310`).
+- [~] Modern color functions. **`hwb()` implemented (HWB→RGB, space/comma syntax + slash
+  alpha; verified red/white/black/green/mix/alpha).** Still missing: `lab/lch/oklab/oklch/
+  color()/color-mix()` (need CIE/OKLab color-space conversions).
 - [ ] `rem` ignores root font-size — `Units.RootFontSize` defaults 16, never assigned
   (`Units.fs:30,49`).
 - [ ] `em` mis-compounds in live render path — `ctx.FontSize` never propagated to children
