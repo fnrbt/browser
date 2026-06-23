@@ -16,15 +16,16 @@ Status key: `[ ]` open · `[~]` partial · `[x]` done.
 Risky refactors are developed on `spec-compliance-experimental` (branched off
 `spec-compliance-fixes`) so master/the clean branch stay safe. Landed & screenshot-verified:
 - **Multiple background image layers** — `BackgroundImages` list; Paint draws layers bottom-up
-  (first-listed on top). **Per-layer `background-position` now supported** (`BackgroundPositions`
-  list; each layer positioned independently — verified blue top-left + red top-right).
-  background-size/repeat are still shared across layers.
+  (first-listed on top). **Per-layer `background-position`/`-size`/`-repeat`** (parallel lists,
+  indexed/cycled per layer) — position verified in-browser (blue top-left + red top-right);
+  size/repeat fsi-verified through the same indexing path. Multi-background feature is now
+  functionally complete (raster layers; gradient layers already worked).
 - **`position: sticky` (basic top inset)** — scroll-context stack; sticky box pins to the
   scrollport top as its scrolling ancestor scrolls. Bottom-clamp / other insets are TODO.
 
-Still on the risky list (not yet started): per-layer background size/repeat, intrinsic-size
-keywords (`min/max/fit-content`), elliptical `border-radius`, flexbox §9.7 resolution, table
-layout, WHATWG HTML tree construction, RTL/bidi, `@layer` ordering.
+Still on the risky list (not yet started): intrinsic-size keywords (`min/max/fit-content`),
+elliptical `border-radius`, flexbox §9.7 resolution, table layout, WHATWG HTML tree
+construction, RTL/bidi, `@layer` ordering.
 
 ## Progress (2026-06-23, branch `spec-compliance-fixes`)
 

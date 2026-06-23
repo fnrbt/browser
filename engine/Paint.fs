@@ -929,13 +929,23 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
             match style.BackgroundImages with
             | [] -> (match style.BackgroundImage with Some u -> [u] | None -> [])
             | xs -> xs
-        // Per-layer background-position (cycles if fewer position values than layers).
+        // Per-layer position/size/repeat (each cycles if fewer values than layers).
         let layerPositionFor i =
             match style.BackgroundPositions with
             | [] -> style.BackgroundPosition
             | ps -> List.tryItem (i % List.length ps) ps
+        let layerSizeFor i =
+            match style.BackgroundSizes with
+            | [] -> style.BackgroundSize
+            | ss -> List.tryItem (i % List.length ss) ss
+        let layerRepeatFor i =
+            match style.BackgroundRepeats with
+            | [] -> style.BackgroundRepeat
+            | rs -> List.tryItem (i % List.length rs) rs
         for (layerIdx, url) in List.rev (List.mapi (fun i u -> (i, u)) bgImageLayers) do
             let layerPosition = layerPositionFor layerIdx
+            let layerSize = layerSizeFor layerIdx
+            let layerRepeat = layerRepeatFor layerIdx
             match Some url with
             | Some url when Browser.ImageLoader.isSvgUrl url ->
                 // SVG background image: render through our SVG pipeline
@@ -949,9 +959,9 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                 | Ok bitmap ->
                     let imgW = float bitmap.W
                     let imgH = float bitmap.H
-                    let (finalW, finalH) = calculateBackgroundSize style.BackgroundSize box.width bgH imgW imgH
+                    let (finalW, finalH) = calculateBackgroundSize layerSize box.width bgH imgW imgH
                     let (posX, posY) = calculateBackgroundPosition layerPosition x bgY box.width bgH finalW finalH
-                    match style.BackgroundRepeat with
+                    match layerRepeat with
                     | Some Style.RepeatX ->
                         let mutable tileX = posX
                         while tileX < x + box.width do

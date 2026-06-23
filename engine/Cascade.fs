@@ -2910,6 +2910,32 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                 | Some _ -> Some (Style.ExplicitSize(w, None))
                 | None -> None
             | _ -> None
+        BackgroundSizes =
+            // Per-layer sizes (comma-separated). Size values contain no commas, so a plain split is safe.
+            let parseOneSize (p: string) : Style.BackgroundSize option =
+                match p.Trim().ToLower() with
+                | "cover" -> Some Style.Cover
+                | "contain" -> Some Style.Contain
+                | "auto" -> Some Style.AutoSize
+                | s ->
+                    let toks = s.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
+                    if toks.Length >= 2 then Some (Style.ExplicitSize(parseLength (Keyword toks.[0]), parseLength (Keyword toks.[1])))
+                    elif toks.Length = 1 then (match parseLength (Keyword toks.[0]) with Some _ as w -> Some (Style.ExplicitSize(w, None)) | None -> None)
+                    else None
+            match get "background-size" with
+            | Some (Keyword s) -> s.Split(',') |> Array.choose parseOneSize |> Array.toList
+            | _ -> []
+        BackgroundRepeats =
+            let parseOneRepeat (p: string) : Style.BackgroundRepeat option =
+                match p.Trim().ToLower() with
+                | "repeat" -> Some Style.Repeat
+                | "repeat-x" -> Some Style.RepeatX
+                | "repeat-y" -> Some Style.RepeatY
+                | "no-repeat" -> Some Style.NoRepeat
+                | _ -> None
+            match get "background-repeat" with
+            | Some (Keyword s) -> s.Split(',') |> Array.choose parseOneRepeat |> Array.toList
+            | _ -> []
         BackgroundPositions =
             match get "background-position" with
             | Some (Keyword posStr) -> parseBackgroundPositions posStr
