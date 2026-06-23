@@ -1,0 +1,340 @@
+# HTML/CSS Spec-Compliance Tracker
+
+Audit date: 2026-06-23. Read-only comparison of the engine against downloaded W3C/WHATWG
+specs (HTML parsing/rendering/semantics; CSS Syntax-3, Selectors-4, Cascade-5, CSS2.1,
+Display-3, Flexbox-1, Box-3, Sizing-3, Backgrounds-3, Text-3, Color-4, Values-4,
+Position-3, Fonts-4, Tables-3, Overflow-3, Writing-Modes-4, Inline-3).
+
+No code was changed by the audit. All `file:line` refs are under `engine/` unless noted.
+Severity: **High** = breaks common real pages · **Med** = breaks some pages / wrong but
+bounded · **Low** = edge cases / cosmetic.
+
+Status key: `[ ]` open · `[~]` partial · `[x]` done.
+
+---
+
+## Cross-cutting root causes (fixing these resolves many items below)
+
+- [ ] **R1 — `Style.Display` enum is missing most values** (`Style.fs:7`). `list-item`,
+  `flow-root`, `contents`, `inline-grid`, `run-in`, and all internal table values
+  (`table-row-group/-header-group/-footer-group/-column/-column-group/-caption`) collapse
+  to `Block` (`Cascade.fs:2544`). To compensate, **layout branches on HTML tag name, not
+  computed `display`** (`IncrementalLayout.fs:2107-2112`; `Paint.fs:2156`). Box generation
+  must follow computed display. Unblocks tables (captions, row groups), list markers,
+  flow-root, contents, inline-grid.
+- [ ] **R2 — CSS value parsing is a lossy string round-trip**, not a component-value tree
+  (`CssParser.fs:1084+`). Breaks custom-property preservation, real `<dimension>`/
+  `<percentage>`/`<function>` tokens, two-value `display`, units/angles outside a small
+  whitelist, and `@media`/`@supports` preludes.
+- [ ] **R3 — Cascade has no origin / layer / explicit-defaulting model** (`MatchedDecl` =
+  property/value/specificity/order/important only). No `inherit/initial/unset/revert`,
+  `@layer` ordering ignored, shorthands don't reset omitted longhands.
+- [ ] **R4 — HTML parser is two-phase recursive descent, not the WHATWG state machine**
+  (`HtmlParser.fs`). No insertion modes, stack of open elements, adoption agency, foster
+  parenting, implied `html/head/body`; DOCTYPE/comments dropped.
+- [ ] **R5 — Duplicated subsystems that diverge.** Two UA-default systems
+  (`UserAgentCss.fs` px vs `Cascade.fs:1888 applyUADefaults` em — sheet wins, so headings/
+  lists/`small` don't scale). Two text systems (`TextLayout.layoutSegmentsWithBreak` does
+  wrapping/justify/break-all but is measurement-only; on-screen `buildLineBoxesWithFloats`
+  re-implements a naive subset).
+
+## Top fixes by impact
+
+1. [ ] Expand `Display` enum + drive layout/markers off computed display (R1).
+2. [ ] Add CSS-wide keywords + shorthand longhand reset (R3).
+3. [ ] Fix `rem`/`em` font-size threading (`Units.RootFontSize` never set; `ctx.FontSize`
+   never propagated).
+4. [ ] Make `overflow-wrap`/`word-break`/`pre-wrap` wrap on screen; implement RTL/bidi.
+5. [ ] HTML tree construction: implied `html/head/body`, RCDATA `title`/`textarea`,
+   case-insensitive tag matching, real named-entity table (R4).
+6. [ ] Flexbox: `*-reverse`, §9.7 iterative resolution, auto margins, auto min-size.
+
+---
+
+## 1. HTML parser (`HtmlParser.fs`) vs WHATWG parsing
+
+### High
+- [ ] No adoption agency / active formatting elements — `<b><i>x</b>y</i>` loses italics;
+  unclosed `<b>/<i>/<a>` never reconstructed; stray close tags discarded (`:601-628`,`:613-621`).
+- [ ] No implied `html/head/body` — returns synthetic `<span>`/bare child/bogus `<div>`
+  wrapper (`:648-651`); `document.body`/`head` wrong/absent.
+- [ ] Named-entity table ~40 entries, case-insensitive (`:110-149`) vs spec's ~2,231
+  case-sensitive; `&COPY;` wrongly decoded.
+
+### Med
+- [ ] No foster parenting for misnested table content (`:601-628`).
+- [ ] Case-sensitive open/close matching — `<DIV>…</div>` drops `</div>` (`:607-610`).
+- [ ] `<textarea>`/`<title>` not RCDATA; `<xmp>/<iframe>/<noembed>/<noframes>` not RAWTEXT
+  (`rawTextElements`=script/style/noscript, `:319`).
+- [ ] Numeric refs: no C1 (0x80-0x9F)→Win-1252 remap (`:166-175`); no 0/surrogate/>0x10FFFF→U+FFFD.
+- [ ] In-attribute legacy-entity rule missing — `?a=1&copy=2` → `©` (`:184-201`).
+- [ ] DOCTYPE dropped → no quirks flag (`:273-276`); comments dropped, no Comment nodes (`:289-292`).
+- [ ] Self-closing `/` honored on HTML elements — `<div/>…</div>` drops children (`:582-586`).
+- [ ] No CDATA in foreign content — SVG `<![CDATA[…]]>` truncates at first `>` (`:273-276`);
+  SVG attribute case not fixed (`viewBox`).
+- [ ] Throw past per-tag try/catch collapses whole document to `<span>` (`:652-663`).
+
+### Low
+- [ ] NULL not → U+FFFD; duplicate attributes kept (spec keeps first); `implicitlyCloses`
+  whitelist incomplete (no `<p>` close in button scope); `<pre>` leading-newline not
+  stripped; `<?…?>` ends at `?>` not first `>`.
+
+## 2. UA default stylesheet (`UserAgentCss.fs`) vs HTML Rendering
+
+### High
+- [ ] `[hidden]` attribute → `display:none` entirely absent.
+- [ ] `<template>` (and closed `<dialog>`, `[popover]`) not hidden (`:81`) → raw template
+  markup can render.
+
+### Med
+- [ ] `<noscript>` set to `display:inline` (`:85`) despite scripting on → fallback leaks.
+- [ ] Headings/`p`/lists fixed px, don't scale; nested-list `margin-block:0` missing (`:23-34`).
+- [ ] Nested-list marker progression disc→circle→square absent; `ol[type]`/`start`/`reversed`/
+  `li[value]` ignored (`:36-37`).
+- [ ] `fieldset`/`legend` rendering absent; table `border-spacing:2px` default missing;
+  `caption` absent from sheet (see §9).
+- [ ] `:visited` color, link `cursor:pointer`, `:active` red absent (`:59`); `a` styles
+  hrefless anchors.
+- [ ] Form controls lack `box-sizing:border-box`, button `text-align:center`,
+  `textarea{white-space:pre-wrap}` (`:77-78`).
+
+### Low
+- [ ] `big{larger}`, `address{italic}`, `q` quotes, `abbr[title]` underline, details/summary
+  marker, `mark{color:black}`, `pre[wrap]`/`nobr` missing; non-spec `dt{bold}`; `hr` is a top
+  border not `inset`.
+
+## 3. CSS Syntax (`CssParser.fs`) vs Syntax-3
+
+### High
+- [ ] Custom-property (`--*`) values not preserved verbatim — typed/normalized and lowercased
+  via `parseValue` (`:2375`), breaking `var()` and case-sensitive `--Name`.
+
+### Med
+- [ ] No scientific notation (`1e3`) and no leading `+` on numbers (`:544-559`,`:689`).
+- [ ] No `<dimension>`/`<percentage>`/`<function>` tokens — value reconstruction heuristic
+  (unit re-attach by `len≤4`, `:1093`).
+- [ ] `url()` no bad-url detection, no unquoted-escape, no unterminated recovery (`:761-787`).
+- [ ] Unknown-but-valid pseudo-classes/elements `failwith` and drop whole rules (`:2023`,`:2096`).
+- [ ] At-rule dispatch matches on name; `skipUntil` ignores `()`/`[]`/nested depth
+  (`:2888`,`:2621-2636`); `@import` conditions and `@media`/`@supports` preludes lossy
+  (`:2638-2659`); `@namespace` skipped; `@layer a,b,c;` keeps first name only.
+- [ ] `Double.TryParse`/`ToLower` use ambient culture (`:557`,`:2375`) not invariant/ASCII.
+
+### Low
+- [ ] No `<CDO>`/`<CDC>` (`<!-- -->` guards); no `<bad-string>` (newline-in-string appended);
+  unknown delimiters dropped (`:790`); `#` always hash-token, no id-type flag.
+
+## 4. CSS Color / Values / Units (`CssParser.fs`, `Units.fs`)
+
+### High
+- [ ] All modern color functions missing: `hwb/lab/lch/oklab/oklch/color()/color-mix()`
+  (`:1274-1310`).
+- [ ] `rem` ignores root font-size — `Units.RootFontSize` defaults 16, never assigned
+  (`Units.fs:30,49`).
+- [ ] `em` mis-compounds in live render path — `ctx.FontSize` never propagated to children
+  (`IncrementalLayout.fs:1254,1507,…`).
+
+### Med
+- [ ] System colors missing (`Canvas`, `CanvasText`, `ButtonFace`…).
+- [ ] Missing length units: `pc`, `Q`, `cap`, `ic`, `lh`, `rlh`, `vi`, `vb`, dynamic-viewport
+  (`svh/dvh`), container (`cq*`) (`Units.fs:45-66`).
+- [ ] `calc()` has no type system — `calc(10px+5)`→15, `calc(2px*3px)` accepted,
+  `calc(100px/2px)`→50 (`Units.fs:73-88`); `%` in calc only resolves against width (`:56-61`).
+- [ ] `grad`/`rad` angles unsupported; `turn` only in conic (`:1313-1327`,`:1404`;
+  `Cascade.fs:3420+`).
+- [ ] Gradient length-positioned stops dropped in linear/conic (`:1371-1390`); double-position
+  stops + interpolation hints unsupported; conic angular stops (`90deg`) lost (`:1590`).
+
+### Low
+- [ ] 8-bit channels truncate not round (`byte 127.5`→127); `none` keyword unsupported;
+  `ch`/`ex` fixed 0.5·em; calc constants `pi/e/infinity` + math funcs absent; corner
+  gradients fixed 45°.
+- [x] **Compliant**: 148 named colors + `transparent`, hex 3/4/6/8, `currentColor`,
+  HSL→RGB math, absolute-unit constants.
+
+## 5. Selectors & specificity (`Cascade.fs`, `CssParser.fs`) vs Selectors-4
+
+### High
+- [ ] `:has()` is a no-op — always false (`Cascade.fs:549-552`).
+- [ ] Unknown pseudo-elements `failwith` during parse (`CssParser.fs:2096`) — `::first-line/
+  -letter/marker/placeholder/selection` unsupported and can drop the rule.
+- [ ] Structural pseudos fail on left of combinators — `tr:nth-child(even) td`,
+  `div:first-child > p` don't match (`:702,709,719,726`).
+- [ ] `:not/:is/:where/:has` accept only single *simple* selector (`CssParser.fs:2026-2055`);
+  `:not(a,b)` list mis-parsed (`:2125-2158`); structural pseudos inside them fail (`Cascade.fs:479`).
+
+### Med
+- [ ] `~=` mis-implemented as substring `*=` (`CssParser.fs:690-694`).
+- [ ] HTML case-insensitivity not applied to type/attribute/pseudo names — `DIV`, `[DATA-X]`,
+  `:HOVER` fail/throw (`Cascade.fs:407,412`; `CssParser.fs:1972,1993`).
+- [ ] `[attr=v i]`/`[s]` case-flags unsupported (`:411-438`); namespaces + `||` combinator absent.
+- [ ] `An+B` sign tokens dropped — `2n + 1`, `2n - 1` corrupted (`:2111-2114`).
+- [ ] `:lang()` doesn't inherit from ancestors; no list/wildcard.
+
+### Low
+- [ ] `:empty` counts whitespace/comment children; `:target`/`:visited` always false,
+  `:focus-visible`=`:focus`; `:link` matches hrefless `<a>`; specificity 4-tuple folds inline.
+- [x] **Correct**: descendant/child/+/~, `^=/$=/*=/|=`, nth math, `:where()`=0 /
+  `:not/:is` specificity shape, pseudo-element=type / attr=class / universal=0.
+
+## 6. Cascade / inheritance (`Cascade.fs`, `Style.fs`) vs Cascade-5
+
+### High
+- [ ] No CSS-wide keywords — `inherit/initial/unset/revert/revert-layer/all` unimplemented.
+- [ ] Shorthands don't reset omitted longhands — `background:red` keeps prior image;
+  `border:1px solid` doesn't reset color; `font:` doesn't reset weight/style (`:1255-1719`).
+- [ ] `@layer` ordering ignored — flattened, statement-form dropped, `OtherRules` appended
+  last corrupting source order (`:1128`,`:1252`).
+
+### Med
+- [ ] `@supports` whitelists known properties, never tests value/parse support; `selector()`
+  always fails (`:972-1013`).
+- [ ] `@media` gaps — `prefers-color-scheme` hardcoded light, `print`/`speech` never match,
+  em/rem assume 16px, no range syntax (`:828-970`).
+- [ ] Inherited-property set wrong — missing `border-collapse/-spacing`, `empty-cells`,
+  `caption-side`, `cursor`, `quotes`, `list-style-image`, `font-variant`…; `text-overflow`
+  force-inherited (`:1738-1767`); `text-align` initial `left` not `start` (`:1839`).
+- [ ] `var()` defects — fallback split on first comma (`:2143`); no IACVT; no cycle detection;
+  no `@property` registration.
+- [ ] `@import` prepends all imports before sheet, discards media condition
+  (`BrowserApp.fs:808,823`).
+
+### Low
+- [ ] No origin tier in sort; important doesn't invert origin/layer order; shorthand parsing
+  heuristic/lossy; double-expand pass can tie longhand vs shorthand.
+
+## 7. Block/inline box model, positioning, overflow (`IncrementalLayout.fs`, `BoxModel.fs`)
+
+### High
+- [ ] `position:sticky` does nothing — never offset by scroll (`:823`; comments `:749,1609,3014`).
+- [ ] Abspos auto-margin centering unimplemented — `left:0;right:0;width:200px;margin:auto`
+  doesn't center (`:795-809`).
+- [ ] Negative-margin collapse unsupported — plain `max` (`:3002`).
+- [ ] Percentage height leaks viewport height through auto-height ancestors (`:1152,3452`).
+
+### Med
+- [ ] min/max clamp order inverted — `min` loses when `min>max` (`:3256,3421`).
+- [ ] Parent/child margin collapse discards parent's own margin, doesn't transfer out
+  (`:302-314,3092`); empty-block self/through-collapse absent.
+- [ ] `overflow-x`/`overflow-y` not independent (`Paint.fs:2240-2252`); `overflow:clip`/
+  `scrollbar-gutter`/`overflow-clip-margin` absent; clips border box not padding box.
+- [ ] Intrinsic-size keywords `min-content/max-content/fit-content` unimplemented; shrink-to-fit
+  faked via 100000px sentinel.
+- [ ] `vertical-align: sub/super/text-top/text-bottom` missing; `middle` uses 0.5em x-height
+  (`:536-547`); inline-block baseline = bottom edge (`:530`); `line-height:normal`=1.15 fixed.
+- [ ] Floats don't shorten adjacent block BFCs (`:3039-3078`); `clear` only sees same-loop
+  floats; float width via sentinel; `aspect-ratio` only height-from-width, before clamp.
+- [ ] Block-in-inline doesn't split the inline box (`:255-274`); no anonymous table-object gen.
+
+### Low
+- [ ] z-index ignores opacity/transform stacking contexts; border-box content width can go
+  negative pre-floor; abspos static-position fallback approximate.
+
+## 8. Flexbox (`IncrementalLayout.fs:1302-1669`) vs Flexbox-1
+
+### High
+- [ ] `row-reverse`/`column-reverse` are no-ops — `isReverse` unused (`:1308`).
+- [ ] §9.7 resolve-flexible-lengths not implemented — single non-iterative pass, no freeze
+  loop, clamp once with no redistribution (`:1436-1470`); grow skipped when ≥50000px.
+- [ ] `flex-basis` only px — `%`/`content`/`auto`→`None`; `flex:1` keeps content size not
+  basis 0 (`Cascade.fs:1416`).
+- [ ] Auto margins don't absorb free space — `margin-left:auto` push idiom inert.
+- [ ] Automatic minimum size (`min-*:auto`=min-content) unimplemented — items shrink to 0
+  and clip (`:1450`).
+
+### Med
+- [ ] `align-items:baseline` stubbed to 0 (`:1603`); justify-content disabled in shrink-to-fit
+  (`:1566`); `align-content:space-evenly` unsupported; `flex:1 200px` loses basis;
+  `flex-flow` shorthand unhandled; wrap uses raw basis.
+- [x] **Correct**: row/column axis swap, wrap line-breaking, justify-content values, align
+  stretch/start/end/center, `order`.
+
+## 9. Tables (`IncrementalLayout.fs:2091-2599`) vs Tables-3 / CSS2.1 §17
+
+### High
+- [ ] `<caption>` never renders — dropped from `rowsWithElements` (`:2117-2129`); `CaptionSide`
+  parsed but never read.
+
+### Med-High
+- [ ] Default `border-spacing`=2px should be 0 (`:2097,2101`).
+- [ ] CSS internal-table display values + `inline-table` collapse to Block (R1); row groups
+  recognized by tag name only (`:2111-2112`).
+
+### Med
+- [ ] No anonymous table fixup (`:2117-2129`); no border-conflict resolution in collapsed mode
+  (`:2576-2581`).
+- [ ] Cell `vertical-align:baseline` (default) unimplemented (`:2552-2556`); `empty-cells` ignored.
+- [ ] `<col>`/`<colgroup>` widths contribute nothing; percentage cell/column widths consumed
+  as px (`:2386,2405`); `table-layout:fixed` entered without definite width; spanning cells
+  excluded from column width calc; rowspan height distributed evenly.
+
+## 10. Text / fonts (`TextLayout.fs`, `FontCache.fs`, `IncrementalLayout.fs`) vs Text-3 / Fonts-4
+
+### High
+- [ ] RTL / bidi entirely absent — `direction`/`unicode-bidi` parsed but never read; no UAX #9.
+- [ ] `pre-wrap`/`pre-line` don't soft-wrap — split only on `\n` (`IncrementalLayout.fs:235-254`).
+- [ ] `overflow-wrap`/`word-break:break-all` inert on screen — only affect measurement path
+  (`TextLayout.fs:247-251`).
+
+### Med
+- [ ] font-weight binary — only `<700` vs `≥700` (`FontCache.fs:81`); `bolder`/`lighter` ignored.
+- [ ] Justify doesn't work for mixed inline content — no `Justify` case in real line builder
+  (`IncrementalLayout.fs:473`); `word-spacing` ineffective on screen; `text-align:start/end`→left.
+- [ ] No UAX #14 break opportunities (only ASCII spaces); `hyphens` unsupported; tabs/`tab-size`
+  never tab-stopped; `break-spaces` unsupported.
+- [ ] `@font-face` ignores `unicode-range` and weight/style ranges (`Cascade.fs:251-264`);
+  `font-stretch`/`font-width` unsupported.
+- [ ] `line-height:<length>`/`%` inherited as ratio not computed absolute (`Cascade.fs:2784-2797`);
+  `normal`=1.15 fixed; `vertical-align:sub/super/text-top/text-bottom` missing.
+- [ ] `text-overflow:ellipsis` not gated on `overflow:hidden`/`nowrap`, uses ASCII `...`
+  (`Paint.fs:1294-1315`).
+
+### Low
+- [ ] `capitalize` ASCII-space boundaries, locale-insensitive; CJK breaking codepoint-range;
+  `oblique <angle>` ignored; letter-spacing n-1 model.
+- [x] **OK**: family fallback iteration, generic→fontconfig, half-leading model.
+
+## 11. `display` & formatting contexts (Display-3)
+
+### High
+- [ ] `display:contents` renders a full block instead of eliding.
+- [ ] `display:flow-root` no BFC guarantee — modern clearfix broken.
+- [ ] `inline-grid` becomes block. (All → `Block` at `Cascade.fs:2544`.)
+
+### Med
+- [ ] Two-value syntax (`inline flex`, `block flow-root`) → Block; no blockification/
+  inlinification (floated/abspos inline not blockified; flex/grid items keep inline display);
+  layout branches on tag name not computed display (R1).
+
+### Low
+- [ ] `visibility:collapse` treated as `hidden` (table-track collapse wrong).
+- [x] **Correct**: `none` suppresses subtree; `visibility:hidden` paints children; block-level
+  `grid` works.
+
+## 12. Backgrounds / borders (`Paint.fs`, `Cascade.fs`, `Style.fs`) vs Backgrounds-3
+
+### High
+- [ ] No multiple background layers — single-valued fields; only first `url()`; `background`
+  shorthand collapses to image *or* color (`Style.fs:268-276`; `Cascade.fs:1257-1280`).
+- [ ] `border-image` entirely absent.
+- [ ] `groove/ridge/inset/outset` render as nothing — `BorderStyle` has only 5 values
+  (`BoxModel.fs:29`; `Cascade.fs:2572-2578`).
+- [ ] Multi-value/elliptical/% `border-radius` dropped — shorthand assigns whole string to all
+  4 corners → square corners (`Cascade.fs:1550-1555`); raster bg not clipped to radius.
+
+### Med-High
+- [ ] `thin/medium/thick`→0px (unimplemented); initial `border-width` is 0 not `medium`
+  (`Cascade.fs:1803`).
+- [ ] `background-origin` missing, default origin wrong (border-box vs padding-box);
+  `background-clip` ignored for images/gradients (`Paint.fs:921`).
+
+### Med
+- [ ] `background-position` lengths/edge-offsets/1-value/negative unsupported (`Cascade.fs:2717-2735`);
+  `background-size:%` ignored; `background-repeat:space/round` + offset-tile gap;
+  `background-attachment:fixed` inert; box-shadow named/`currentColor`→black; dashed/dotted
+  rounded borders render straight (`Paint.fs:1085`).
+
+### Low
+- [ ] Outline doesn't follow border-radius; non-mitered border corner seams.
+- [x] **Correct**: multiple box-shadows, paint order, gradient layer stacking, per-side border
+  colors + `currentColor`, overflow clip to rounded corners for color/gradient.
