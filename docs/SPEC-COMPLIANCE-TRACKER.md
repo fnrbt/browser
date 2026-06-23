@@ -274,9 +274,10 @@ Status key: `[ ]` open · `[~]` partial · `[x]` done.
   and clip (`:1450`).
 
 ### Med
-- [ ] `align-items:baseline` stubbed to 0 (`:1603`); justify-content disabled in shrink-to-fit
-  (`:1566`); `align-content:space-evenly` unsupported; `flex:1 200px` loses basis;
-  `flex-flow` shorthand unhandled; wrap uses raw basis.
+- [~] `align-items:baseline` stubbed to 0 (`:1603`); justify-content disabled in shrink-to-fit
+  (`:1566`); `align-content:space-evenly` unsupported; wrap uses raw basis. **Fixed: `flex: 1
+  200px` now puts the length in flex-basis (not shrink); `flex-flow: <dir> || <wrap>` is
+  expanded (order-independent).**
 - [x] **Correct**: row/column axis swap, wrap line-breaking, justify-content values, align
   stretch/start/end/center, `order`.
 

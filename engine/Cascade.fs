@@ -1467,8 +1467,11 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
                     let basis = CssParser.parseValue parts.[2]
                     (grow, shrink, basis)
                 elif parts.Length = 2 then
-                    let shrink = CssParser.parseValue parts.[1]
-                    (grow, shrink, CssParser.Length (0.0, "%"))
+                    // 2nd value is <shrink> if it is a unitless number, else it is the <basis>.
+                    let p1 = parts.[1]
+                    match System.Double.TryParse(p1, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture) with
+                    | (true, _) -> (grow, CssParser.parseValue p1, CssParser.Length (0.0, "%"))
+                    | _ -> (grow, CssParser.Length (1.0, ""), CssParser.parseValue p1)
                 else
                     (grow, CssParser.Length (1.0, ""), CssParser.Length (0.0, "%"))
             | _ ->
@@ -1479,6 +1482,19 @@ let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
             { decl with Property = "flex-shrink"; Value = shrink }
             { decl with Property = "flex-basis"; Value = basis }
         ]
+    | "flex-flow" ->
+        // flex-flow: <flex-direction> || <flex-wrap>, in any order.
+        match decl.Value with
+        | Keyword s ->
+            let parts = s.Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
+            [ for p in parts do
+                match p with
+                | "row" | "row-reverse" | "column" | "column-reverse" ->
+                    yield { decl with Property = "flex-direction"; Value = Keyword p }
+                | "nowrap" | "wrap" | "wrap-reverse" ->
+                    yield { decl with Property = "flex-wrap"; Value = Keyword p }
+                | _ -> () ]
+        | _ -> [decl]
     | "place-items" ->
         // place-items: center expands to align-items and justify-items
         [
