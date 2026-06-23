@@ -106,47 +106,33 @@ let private readUntil ch (state: LexerState) =
     state.Pos <- pos
     input.Substring(start, pos - start)
 
-/// Look up a named HTML entity, returning the decoded string
+/// C1 control-byte (0x80-0x9F) substitutions for numeric character references,
+/// per the HTML standard's "numeric character reference end state" (Windows-1252).
+let private c1Replacements =
+    dict [
+        0x80, 0x20AC; 0x82, 0x201A; 0x83, 0x0192; 0x84, 0x201E; 0x85, 0x2026
+        0x86, 0x2020; 0x87, 0x2021; 0x88, 0x02C6; 0x89, 0x2030; 0x8A, 0x0160
+        0x8B, 0x2039; 0x8C, 0x0152; 0x8E, 0x017D; 0x91, 0x2018; 0x92, 0x2019
+        0x93, 0x201C; 0x94, 0x201D; 0x95, 0x2022; 0x96, 0x2013; 0x97, 0x2014
+        0x98, 0x02DC; 0x99, 0x2122; 0x9A, 0x0161; 0x9B, 0x203A; 0x9C, 0x0153
+        0x9E, 0x017E; 0x9F, 0x0178
+    ]
+
+/// Resolve a numeric character reference code point to a string, applying the
+/// HTML standard's fixups: 0 / surrogate / > 0x10FFFF -> U+FFFD; C1 remap.
+let private numericRefToString (codePoint: int) : string =
+    if codePoint = 0 || codePoint > 0x10FFFF || (codePoint >= 0xD800 && codePoint <= 0xDFFF) then
+        "\uFFFD"
+    elif codePoint >= 0x80 && codePoint <= 0x9F && c1Replacements.ContainsKey codePoint then
+        System.Char.ConvertFromUtf32(c1Replacements.[codePoint])
+    else
+        System.Char.ConvertFromUtf32(codePoint)
+
+/// Look up a named HTML entity (case-sensitive, full HTML5 set via the BCL).
 let private lookupEntity (entity: string) : string option =
-    match entity.ToLowerInvariant() with
-    | "amp" -> Some "&"
-    | "lt" -> Some "<"
-    | "gt" -> Some ">"
-    | "quot" -> Some "\""
-    | "apos" -> Some "'"
-    | "nbsp" -> Some "\u00A0"
-    | "ndash" -> Some "\u2013"
-    | "mdash" -> Some "\u2014"
-    | "lsquo" -> Some "\u2018"
-    | "rsquo" -> Some "\u2019"
-    | "ldquo" -> Some "\u201C"
-    | "rdquo" -> Some "\u201D"
-    | "bull" -> Some "\u2022"
-    | "hellip" -> Some "\u2026"
-    | "copy" -> Some "\u00A9"
-    | "reg" -> Some "\u00AE"
-    | "trade" -> Some "\u2122"
-    | "laquo" -> Some "\u00AB"
-    | "raquo" -> Some "\u00BB"
-    | "times" -> Some "\u00D7"
-    | "divide" -> Some "\u00F7"
-    | "deg" -> Some "\u00B0"
-    | "plusmn" -> Some "\u00B1"
-    | "micro" -> Some "\u00B5"
-    | "para" -> Some "\u00B6"
-    | "middot" -> Some "\u00B7"
-    | "frac12" -> Some "\u00BD"
-    | "frac14" -> Some "\u00BC"
-    | "frac34" -> Some "\u00BE"
-    | "euro" -> Some "\u20AC"
-    | "pound" -> Some "\u00A3"
-    | "yen" -> Some "\u00A5"
-    | "cent" -> Some "\u00A2"
-    | "rarr" -> Some "\u2192"
-    | "larr" -> Some "\u2190"
-    | "uarr" -> Some "\u2191"
-    | "darr" -> Some "\u2193"
-    | _ -> None
+    let probe = "&" + entity + ";"
+    let decoded = System.Net.WebUtility.HtmlDecode(probe)
+    if decoded = probe then None else Some decoded
 
 /// Decode HTML character entities in a string
 let private decodeEntities (text: string) : string =
@@ -171,7 +157,7 @@ let private decodeEntities (text: string) : string =
                                         System.Convert.ToInt32(entity.Substring(2), 16)
                                     else
                                         System.Int32.Parse(entity.Substring(1))
-                                Some (System.Char.ConvertFromUtf32(codePoint))
+                                Some (numericRefToString codePoint)
                             with _ -> None
                         else lookupEntity entity
                     match decoded with
@@ -187,7 +173,10 @@ let private decodeEntities (text: string) : string =
                     let mutable j = i + 1
                     while j < text.Length && j - i < 10 && System.Char.IsLetter(text.[j]) do
                         j <- j + 1
-                    if j > i + 1 then
+                    // A bare (semicolon-less) reference followed by '=' is treated as
+                    // literal text — this keeps query strings like "?a=1&copy=2" intact
+                    // (the HTML attribute ambiguous-ampersand rule).
+                    if j > i + 1 && not (j < text.Length && text.[j] = '=') then
                         let name = text.Substring(i + 1, j - i - 1)
                         match lookupEntity name with
                         | Some s ->

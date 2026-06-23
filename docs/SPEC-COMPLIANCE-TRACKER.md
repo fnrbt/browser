@@ -58,16 +58,20 @@ Status key: `[ ]` open · `[~]` partial · `[x]` done.
   unclosed `<b>/<i>/<a>` never reconstructed; stray close tags discarded (`:601-628`,`:613-621`).
 - [ ] No implied `html/head/body` — returns synthetic `<span>`/bare child/bogus `<div>`
   wrapper (`:648-651`); `document.body`/`head` wrong/absent.
-- [ ] Named-entity table ~40 entries, case-insensitive (`:110-149`) vs spec's ~2,231
-  case-sensitive; `&COPY;` wrongly decoded.
+- [x] Named-entity table ~40 entries, case-insensitive. **Replaced `lookupEntity` with
+  `WebUtility.HtmlDecode` — full case-sensitive HTML5 named set (`&aacute;`≠`&Aacute;`,
+  `&hearts;`, etc.).**
 
 ### Med
 - [ ] No foster parenting for misnested table content (`:601-628`).
 - [ ] Case-sensitive open/close matching — `<DIV>…</div>` drops `</div>` (`:607-610`).
 - [ ] `<textarea>`/`<title>` not RCDATA; `<xmp>/<iframe>/<noembed>/<noframes>` not RAWTEXT
   (`rawTextElements`=script/style/noscript, `:319`).
-- [ ] Numeric refs: no C1 (0x80-0x9F)→Win-1252 remap (`:166-175`); no 0/surrogate/>0x10FFFF→U+FFFD.
-- [ ] In-attribute legacy-entity rule missing — `?a=1&copy=2` → `©` (`:184-201`).
+- [x] Numeric refs: no C1 (0x80-0x9F)→Win-1252 remap; no 0/surrogate/>0x10FFFF→U+FFFD.
+  **`numericRefToString` applies the C1 table (`&#151;`→— , `&#146;`→’) and maps
+  0/surrogate/out-of-range to U+FFFD.**
+- [x] In-attribute legacy-entity rule — `?a=1&copy=2` → `©`. **Semicolon-less reference
+  followed by `=` is now kept literal, so query strings survive.**
 - [ ] DOCTYPE dropped → no quirks flag (`:273-276`); comments dropped, no Comment nodes (`:289-292`).
 - [ ] Self-closing `/` honored on HTML elements — `<div/>…</div>` drops children (`:582-586`).
 - [ ] No CDATA in foreign content — SVG `<![CDATA[…]]>` truncates at first `>` (`:273-276`);
