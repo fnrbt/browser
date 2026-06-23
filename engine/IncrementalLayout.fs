@@ -1615,8 +1615,19 @@ let rec layoutIncremental
                         let lineFreeSpace = if shrinkToFitMode then 0.0 else containerMainSize - lineMainSize
 
                         let basePadding = if isRow then inset.Left else inset.Top
+                        // For row-reverse/column-reverse the main-start and main-end are
+                        // swapped: lay items out in reverse order and flip flex-start <-> flex-end
+                        // (space-* are symmetric under reversal). This yields correct packing in
+                        // both resolved and shrink-to-fit modes (where lineFreeSpace is 0).
+                        let effectiveJustify =
+                            if isReverse then
+                                match justifyContent with
+                                | JustifyFlexStart -> JustifyFlexEnd
+                                | JustifyFlexEnd -> JustifyFlexStart
+                                | other -> other
+                            else justifyContent
                         let (mainStartOffset, mainItemSpacing) =
-                            match justifyContent with
+                            match effectiveJustify with
                             | JustifyFlexStart -> (basePadding, gap)
                             | JustifyFlexEnd -> (basePadding + lineFreeSpace, gap)
                             | JustifyCenter -> (basePadding + lineFreeSpace / 2.0, gap)
@@ -1634,7 +1645,8 @@ let rec layoutIncremental
 
                         let mutable mainPos = mainStartOffset
 
-                        for (childBox, mainSize) in lineItemsWithSize do
+                        let orderedLineItems = if isReverse then List.rev lineItemsWithSize else lineItemsWithSize
+                        for (childBox, mainSize) in orderedLineItems do
                             let childMargin = childBox.style.BoxModel.Margin
 
                             // Apply align-items for cross axis positioning. crossOffset is

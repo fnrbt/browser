@@ -373,7 +373,12 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 ## 8. Flexbox (`IncrementalLayout.fs:1302-1669`) vs Flexbox-1
 
 ### High
-- [ ] `row-reverse`/`column-reverse` are no-ops — `isReverse` unused (`:1308`).
+- [x] `row-reverse`/`column-reverse`. **(experimental branch)** **`isReverse` is now wired in:
+  each flex line is laid out in reversed item order and justify-content's flex-start/flex-end are
+  swapped (space-* are symmetric), so packing is correct in both resolved and shrink-to-fit modes.
+  Verified visually (row-reverse → C B A with A at the right edge; +flex-end → group packed left;
+  +space-between → C…B…A across full width; column-reverse → C top, A bottom) and sim 137/137 /
+  storage 44/44 (no flex regression) (`:1635-1690`).**
 - [x] §9.7 resolve-flexible-lengths not implemented. **(experimental) Replaced the single pass
   with the iterative freeze loop: min/max-clamped items freeze and their freed/absorbed space
   redistributes to the remaining flexible items. Verified: 137/137 sim + in-browser
