@@ -1796,9 +1796,13 @@ let private parseMathExpr (inner: string) : CalcExpr option =
                         pos <- savedPos
                         None
                 else
-                    // Not a function call, rollback
-                    pos <- savedPos
-                    None
+                    // Not a function call — maybe a numeric constant (CSS Values 4 §10.4).
+                    match funcName with
+                    | "pi" -> Some (CalcNum System.Math.PI)
+                    | "e" -> Some (CalcNum System.Math.E)
+                    | "infinity" -> Some (CalcNum System.Double.PositiveInfinity)
+                    | "nan" -> Some (CalcNum System.Double.NaN)
+                    | _ -> pos <- savedPos; None
             | None ->
                 pos <- savedPos
                 None

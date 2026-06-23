@@ -163,8 +163,9 @@ Status key: `[ ]` open · `[~]` partial · `[x]` done.
 
 ### Low
 - [~] 8-bit channels truncate not round (`byte 127.5`→127) **fixed (round-half-away +
-  invariant-culture parse)**; `none` keyword **now resolves to 0**. Still TODO: `ch`/`ex`
-  fixed 0.5·em; calc constants `pi/e/infinity` + math funcs; corner gradients fixed 45°.
+  invariant-culture parse)**; `none` keyword **now resolves to 0**; **calc constants
+  `pi`/`e`/`infinity`/`nan` added**. Still TODO: `ch`/`ex` fixed 0.5·em; calc math functions
+  (sin/cos/round/…); corner gradients fixed 45°.
 - [x] **Compliant**: 148 named colors + `transparent`, hex 3/4/6/8, `currentColor`,
   HSL→RGB math, absolute-unit constants.
 
