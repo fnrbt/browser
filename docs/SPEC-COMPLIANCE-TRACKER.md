@@ -278,7 +278,12 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   now match via exact-or-`OrdinalIgnoreCase` (`DIV`↔`<div>`, allocation-free fast path);
   pseudo-class/element names lowercased at parse (`:HOVER`, `::Before`).** Attribute *names*
   still case-sensitive (TODO).
-- [ ] `[attr=v i]`/`[s]` case-flags unsupported (`:411-438`); namespaces + `||` combinator absent.
+- [~] `[attr=v i]`/`[s]` case-flags. **(experimental branch)** **The attribute-selector value now
+  carries a case-insensitivity flag (`value: (string*bool) option`); the parser reads the trailing
+  `i`/`s` modifier and `matchesAttribute` folds both operands to lower-case (invariant) when `i`.
+  Works for all operators (`=`, `^=`, `$=`, `*=`, `|=`, `~=`); default and `s` stay case-sensitive.
+  Verified fsi (10 cases) and sim 137/137, storage 44/44 (`CssParser.fs` parseAttributeSelector,
+  `Cascade.fs:420`).** Namespaces + `||` column combinator still absent.
 - [x] `An+B` sign tokens dropped — `2n + 1`, `2n - 1` corrupted. **Token rejoin now keeps
   `TPlus`/`TMinus`; verified `2n+1`→(2,1), `2n - 1`→(2,-1), `-n+3`→(-1,3), odd/even/n/3.**
 - [~] `:lang()` **now inherits the language from the nearest ancestor with a `lang` attribute

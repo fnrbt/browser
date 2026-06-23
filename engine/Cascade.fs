@@ -417,38 +417,43 @@ let matchesSimple (elem: Node) (tag: string) : bool =
     t = tag || System.String.Equals(t, tag, System.StringComparison.OrdinalIgnoreCase)
 
 /// Check if attribute selector matches
-let private matchesAttribute (elem: Element) (attrName: string) (op: CssParser.AttributeOp) (value: string option) : bool =
+let private matchesAttribute (elem: Element) (attrName: string) (op: CssParser.AttributeOp) (value: (string * bool) option) : bool =
     match Dom.Node.attr attrName elem with
-    | Some attrVal ->
+    | Some rawAttrVal ->
+        // value carries the match string and a case-insensitivity flag (the `i`/`s`
+        // modifier). When case-insensitive, fold both operands to lower case (invariant).
+        let fold (s: string) ci = if ci then s.ToLowerInvariant() else s
+        let prep v ci = (fold rawAttrVal ci, fold v ci)
         match op with
         | CssParser.AttrExists -> true  // Attribute exists
         | CssParser.AttrEquals ->
             match value with
-            | Some v -> attrVal = v
+            | Some (v, ci) -> let (a, b) = prep v ci in a = b
             | None -> false
         | CssParser.AttrStartsWith ->
             match value with
-            | Some v -> attrVal.StartsWith(v)
+            | Some (v, ci) -> let (a, b) = prep v ci in a.StartsWith(b)
             | None -> false
         | CssParser.AttrEndsWith ->
             match value with
-            | Some v -> attrVal.EndsWith(v)
+            | Some (v, ci) -> let (a, b) = prep v ci in a.EndsWith(b)
             | None -> false
         | CssParser.AttrContains ->
             match value with
-            | Some v -> attrVal.Contains(v)
+            | Some (v, ci) -> let (a, b) = prep v ci in a.Contains(b)
             | None -> false
         | CssParser.AttrDashMatch ->
             match value with
-            | Some v -> attrVal = v || attrVal.StartsWith(v + "-")
+            | Some (v, ci) -> let (a, b) = prep v ci in a = b || a.StartsWith(b + "-")
             | None -> false
         | CssParser.AttrIncludes ->
             // [attr~=v]: v is one whole item in a whitespace-separated list.
             // An empty v, or a v containing whitespace, never matches (per spec).
             match value with
-            | Some v when v <> "" && not (v |> Seq.exists System.Char.IsWhiteSpace) ->
-                attrVal.Split([|' '; '\t'; '\n'; '\r'; '\012'|], System.StringSplitOptions.RemoveEmptyEntries)
-                |> Array.exists (fun item -> item = v)
+            | Some (v, ci) when v <> "" && not (v |> Seq.exists System.Char.IsWhiteSpace) ->
+                let (a, b) = prep v ci
+                a.Split([|' '; '\t'; '\n'; '\r'; '\012'|], System.StringSplitOptions.RemoveEmptyEntries)
+                |> Array.exists (fun item -> item = b)
             | _ -> false
     | None ->
         // Attribute doesn't exist - all selector types fail

@@ -109,7 +109,7 @@ and SimpleSelector =
     | SClass of string
     | SId of string
     | SUniversal
-    | SAttribute of attrName: string * op: AttributeOp * value: string option
+    | SAttribute of attrName: string * op: AttributeOp * value: (string * bool) option
     | SPseudoClass of PseudoClass  // For :not(:hover) etc.
 
 type Selector =
@@ -117,10 +117,10 @@ type Selector =
     | Class of string
     | Id of string
     | Universal
-    | Attribute of attrName: string * op: AttributeOp * value: string option
+    | Attribute of attrName: string * op: AttributeOp * value: (string * bool) option
     | WithPseudoClass of Selector * PseudoClass
     | WithPseudoElement of Selector * PseudoElement
-    | WithAttribute of Selector * attrName: string * op: AttributeOp * value: string option
+    | WithAttribute of Selector * attrName: string * op: AttributeOp * value: (string * bool) option
     | Compound of Selector * Selector                 // e.g., ".btn.primary" = Compound(Class "btn", Class "primary")
     | Combined of Selector * Combinator * Selector    // e.g., "div > p" = Combined(Element "div", Child, Element "p")
 
@@ -2236,7 +2236,20 @@ let rec parseValue (s: string) : Value =
             | None -> Keyword s
 
 /// Parse an attribute selector: [attr], [attr=value], [attr^=value], etc.
-let rec private parseAttributeSelector state : (string * AttributeOp * string option) =
+let rec private parseAttributeSelector state : (string * AttributeOp * (string * bool) option) =
+    // Parse the value, then an optional case-sensitivity flag (`i` = case-insensitive,
+    // `s` = case-sensitive, the default), then the closing bracket. Returns Some (value,
+    // caseInsensitive).
+    let parseValueWithFlag () =
+        let value = parseAttributeValue state
+        skipWS state
+        let ci =
+            match cssPeekToken state with
+            | TIdent f when f = "i" || f = "I" -> cssAdvanceToken state |> ignore; true
+            | TIdent f when f = "s" || f = "S" -> cssAdvanceToken state |> ignore; false
+            | _ -> false
+        cssMatchRBracket state |> ignore
+        Some (value, ci)
     // Expect attribute name first
     skipWS state
     match cssPeekToken state with
@@ -2251,34 +2264,22 @@ let rec private parseAttributeSelector state : (string * AttributeOp * string op
             (attrName, AttrExists, None)
         | TEquals ->
             cssAdvanceToken state |> ignore
-            let value = parseAttributeValue state
-            cssMatchRBracket state |> ignore
-            (attrName, AttrEquals, Some value)
+            (attrName, AttrEquals, parseValueWithFlag ())
         | TCaretEquals ->
             cssAdvanceToken state |> ignore
-            let value = parseAttributeValue state
-            cssMatchRBracket state |> ignore
-            (attrName, AttrStartsWith, Some value)
+            (attrName, AttrStartsWith, parseValueWithFlag ())
         | TDollarEquals ->
             cssAdvanceToken state |> ignore
-            let value = parseAttributeValue state
-            cssMatchRBracket state |> ignore
-            (attrName, AttrEndsWith, Some value)
+            (attrName, AttrEndsWith, parseValueWithFlag ())
         | TStarEquals ->
             cssAdvanceToken state |> ignore
-            let value = parseAttributeValue state
-            cssMatchRBracket state |> ignore
-            (attrName, AttrContains, Some value)
+            (attrName, AttrContains, parseValueWithFlag ())
         | TPipeEquals ->
             cssAdvanceToken state |> ignore
-            let value = parseAttributeValue state
-            cssMatchRBracket state |> ignore
-            (attrName, AttrDashMatch, Some value)
+            (attrName, AttrDashMatch, parseValueWithFlag ())
         | TTildeEquals ->
             cssAdvanceToken state |> ignore
-            let value = parseAttributeValue state
-            cssMatchRBracket state |> ignore
-            (attrName, AttrIncludes, Some value)
+            (attrName, AttrIncludes, parseValueWithFlag ())
         | _ ->
             // Skip to closing bracket
             while not (cssAtRBracket state) && not (cssAtEof state) do
@@ -2386,7 +2387,7 @@ and private parseSimpleSelectorArg (arg: string) : SimpleSelector =
                 elif inner.[idx - 1] = '~' then AttrIncludes
                 else AttrEquals
             let value = inner.Substring(idx + 1).Trim([|'"'; '\''|])
-            SAttribute (attrName, op, Some value)
+            SAttribute (attrName, op, Some (value, false))
         else
             SAttribute (inner, AttrExists, None)
     elif arg.StartsWith(":") then
