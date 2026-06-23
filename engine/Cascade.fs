@@ -1261,6 +1261,46 @@ let matchRulesIndexed (indexed: IndexedStylesheet) (elem: Element) (interactiveS
 
 /// Expand CSS shorthand properties
 let expandShorthand (decl: MatchedDecl) : MatchedDecl list =
+    // A CSS-wide keyword (inherit/initial/unset/revert) on a shorthand applies to every
+    // one of its longhands (CSS Cascade §7.3). Expand it directly so computeStyle resolves
+    // each longhand; non-shorthands keep the keyword and are resolved as-is.
+    let isCssWide =
+        match decl.Value with
+        | Keyword ("inherit" | "initial" | "unset" | "revert" | "revert-layer") -> true
+        | _ -> false
+    let shorthandLonghands =
+        match decl.Property with
+        | "margin" -> Some ["margin-top"; "margin-right"; "margin-bottom"; "margin-left"]
+        | "padding" -> Some ["padding-top"; "padding-right"; "padding-bottom"; "padding-left"]
+        | "border-width" -> Some ["border-top-width"; "border-right-width"; "border-bottom-width"; "border-left-width"]
+        | "border-style" -> Some ["border-top-style"; "border-right-style"; "border-bottom-style"; "border-left-style"]
+        | "border-color" -> Some ["border-top-color"; "border-right-color"; "border-bottom-color"; "border-left-color"]
+        | "border" -> Some ["border-top-width"; "border-top-style"; "border-top-color";
+                            "border-right-width"; "border-right-style"; "border-right-color";
+                            "border-bottom-width"; "border-bottom-style"; "border-bottom-color";
+                            "border-left-width"; "border-left-style"; "border-left-color"]
+        | "border-top" -> Some ["border-top-width"; "border-top-style"; "border-top-color"]
+        | "border-right" -> Some ["border-right-width"; "border-right-style"; "border-right-color"]
+        | "border-bottom" -> Some ["border-bottom-width"; "border-bottom-style"; "border-bottom-color"]
+        | "border-left" -> Some ["border-left-width"; "border-left-style"; "border-left-color"]
+        | "font" -> Some ["font-style"; "font-variant"; "font-weight"; "font-size"; "line-height"; "font-family"]
+        | "background" -> Some ["background-color"; "background-image"; "background-position"; "background-size";
+                               "background-repeat"; "background-origin"; "background-clip"; "background-attachment"]
+        | "flex" -> Some ["flex-grow"; "flex-shrink"; "flex-basis"]
+        | "flex-flow" -> Some ["flex-direction"; "flex-wrap"]
+        | "list-style" -> Some ["list-style-type"; "list-style-position"; "list-style-image"]
+        | "overflow" -> Some ["overflow-x"; "overflow-y"]
+        | "gap" -> Some ["row-gap"; "column-gap"]
+        | "place-items" -> Some ["align-items"; "justify-items"]
+        | "place-content" -> Some ["align-content"; "justify-content"]
+        | "outline" -> Some ["outline-width"; "outline-style"; "outline-color"]
+        | "text-decoration" -> Some ["text-decoration-line"; "text-decoration-style"; "text-decoration-color"]
+        | _ -> None
+    if isCssWide then
+        match shorthandLonghands with
+        | Some longhands -> longhands |> List.map (fun p -> { decl with Property = p })
+        | None -> [decl]
+    else
     match decl.Property with
     | "background" ->
         // background shorthand: detect url(), gradient, or color
@@ -2120,9 +2160,33 @@ let computeStyle (cascaded: Map<string, Value>) (parentStyle: Map<string, Value>
     | Some e -> style <- applyPresentationalAttributes e style
     | None -> ()
 
-    // Apply cascaded values (highest priority)
+    // Resolve a property to the inherited (parent) value, falling back to its initial.
+    let inheritValue prop s =
+        match Map.tryFind prop parentStyle with
+        | Some pv -> Map.add prop pv s
+        | None ->
+            match Map.tryFind prop initialValues with
+            | Some iv -> Map.add prop iv s
+            | None -> Map.remove prop s
+    // Reset a property to its initial value (or drop it if we have no initial recorded).
+    let initialValue prop s =
+        match Map.tryFind prop initialValues with
+        | Some iv -> Map.add prop iv s
+        | None -> Map.remove prop s
+
+    // Apply cascaded values (highest priority), resolving CSS-wide keywords (CSS Cascade §7.3).
+    // 'revert'/'revert-layer' are approximated by keeping the pre-author value (UA defaults +
+    // inheritance) already in `style`, since author rules are the only origin we cascade here.
     for KeyValue(prop, value) in cascaded do
-        style <- Map.add prop value style
+        style <-
+            match value with
+            | Keyword "inherit" -> inheritValue prop style
+            | Keyword "initial" -> initialValue prop style
+            | Keyword "unset" ->
+                if Set.contains prop inheritedProperties then inheritValue prop style
+                else initialValue prop style
+            | Keyword "revert" | Keyword "revert-layer" -> style
+            | _ -> Map.add prop value style
 
     style
 

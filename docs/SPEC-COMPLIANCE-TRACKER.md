@@ -191,7 +191,10 @@ Status key: `[ ]` open · `[~]` partial · `[x]` done.
 ## 6. Cascade / inheritance (`Cascade.fs`, `Style.fs`) vs Cascade-5
 
 ### High
-- [ ] No CSS-wide keywords — `inherit/initial/unset/revert/revert-layer/all` unimplemented.
+- [~] No CSS-wide keywords. **`inherit/initial/unset/revert/revert-layer` now resolved in
+  `computeStyle` (inherit→parent, initial→initial value, unset→inherit-or-initial by property,
+  revert→keep pre-author value); `expandShorthand` propagates the keyword to each longhand
+  (font/margin/border/flex/background/…).** Still TODO: the `all` shorthand property.
 - [ ] Shorthands don't reset omitted longhands — `background:red` keeps prior image;
   `border:1px solid` doesn't reset color; `font:` doesn't reset weight/style (`:1255-1719`).
 - [ ] `@layer` ordering ignored — flattened, statement-form dropped, `OtherRules` appended
