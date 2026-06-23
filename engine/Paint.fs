@@ -1315,7 +1315,7 @@ let rec paintBoxWithContext (absX: float) (absY: float) (box: MLayoutBox) (paren
                     let (displayText, displayWidth) =
                         match style.TextOverflow with
                         | Some Style.TextOverflowEllipsis when lineWidth > effectiveWidth ->
-                            let ellipsis = "..."
+                            let ellipsis = "…"  // … (CSS text-overflow uses U+2026, not "...")
                             let ellipsisWidth = Browser.FontCache.measureTextForStyle style ellipsis
                             let availWidth = effectiveWidth - ellipsisWidth
                             if availWidth > 0.0 then

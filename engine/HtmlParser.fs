@@ -366,7 +366,14 @@ let private tokenizeResizeArray input =
             // RAWTEXT: <style> kept verbatim; <script>/<noscript> discarded (scripting is on,
             // so noscript fallback markup must not become renderable/script-visible content).
             if Set.contains lname rcdataElements then
-                if rawContent.Length > 0 then tokens.Add (TText (decodeEntities rawContent))
+                // A single newline immediately after <textarea> is ignored (spec).
+                let content =
+                    if lname = "textarea" then
+                        if rawContent.StartsWith("\r\n") then rawContent.Substring(2)
+                        elif rawContent.StartsWith("\n") then rawContent.Substring(1)
+                        else rawContent
+                    else rawContent
+                if content.Length > 0 then tokens.Add (TText (decodeEntities content))
             elif lname = "style" && rawContent.Trim().Length > 0 then
                 tokens.Add (TText rawContent)
             tokens.Add (TCloseTag name)

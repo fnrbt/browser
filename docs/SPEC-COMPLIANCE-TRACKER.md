@@ -81,9 +81,9 @@ Status key: `[ ]` open · `[~]` partial · `[x]` done.
 - [ ] Throw past per-tag try/catch collapses whole document to `<span>` (`:652-663`).
 
 ### Low
-- [ ] NULL not → U+FFFD; duplicate attributes kept (spec keeps first); `implicitlyCloses`
-  whitelist incomplete (no `<p>` close in button scope); `<pre>` leading-newline not
-  stripped; `<?…?>` ends at `?>` not first `>`.
+- [~] NULL not → U+FFFD; duplicate attributes kept (spec keeps first); `implicitlyCloses`
+  whitelist incomplete (no `<p>` close in button scope); `<?…?>` ends at `?>` not first `>`.
+  **`<textarea>` leading-newline now stripped** (`<pre>` still TODO).
 
 ## 2. UA default stylesheet (`UserAgentCss.fs`) vs HTML Rendering
 
@@ -318,8 +318,8 @@ Status key: `[ ]` open · `[~]` partial · `[x]` done.
   `font-stretch`/`font-width` unsupported.
 - [ ] `line-height:<length>`/`%` inherited as ratio not computed absolute (`Cascade.fs:2784-2797`);
   `normal`=1.15 fixed; `vertical-align:sub/super/text-top/text-bottom` missing.
-- [ ] `text-overflow:ellipsis` not gated on `overflow:hidden`/`nowrap`, uses ASCII `...`
-  (`Paint.fs:1294-1315`).
+- [~] `text-overflow:ellipsis` not gated on `overflow:hidden`/`nowrap`. **Now uses the proper
+  `…` (U+2026) glyph instead of ASCII `...`.** (gating on overflow/nowrap still TODO.)
 
 ### Low
 - [ ] `capitalize` ASCII-space boundaries, locale-insensitive; CJK breaking codepoint-range;
