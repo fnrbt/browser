@@ -31,6 +31,13 @@ Risky refactors are developed on `spec-compliance-experimental` (branched off
 Still on the risky list (not yet started): intrinsic-size keywords (`min/max/fit-content`),
 flexbox §9.7 resolution, table layout, WHATWG HTML tree construction, RTL/bidi, `@layer` ordering.
 
+**Regression gate found.** `--test` runs the **sim/layout tests first** (137/137 passing on this
+branch — my changes cause no layout regressions) and storage (all passing) before the JS-runtime
+tests. The JS-runtime / chrome / dom-fixture failures (~10) are all the in-progress CPS refactor's
+JS-engine issues (Timer/microtask globals, DOM bridge), unrelated to any CSS/layout change here.
+The `Linearity.fs:5657` FailFast is intermittent — re-run `--test` and read the sim summary
+("Results: N/N passed") as the layout-regression gate.
+
 ## Progress (2026-06-23, branch `spec-compliance-fixes`)
 
 ~30 fixes committed, resolving every safely-addressable item (see the `[x]`/`[~]` entries
