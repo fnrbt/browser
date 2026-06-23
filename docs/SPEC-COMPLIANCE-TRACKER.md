@@ -207,11 +207,13 @@ Status key: `[ ]` open · `[~]` partial · `[x]` done.
   always fails (`:972-1013`).
 - [ ] `@media` gaps — `prefers-color-scheme` hardcoded light, `print`/`speech` never match,
   em/rem assume 16px, no range syntax (`:828-970`).
-- [ ] Inherited-property set wrong — missing `border-collapse/-spacing`, `empty-cells`,
-  `caption-side`, `cursor`, `quotes`, `list-style-image`, `font-variant`…; `text-overflow`
-  force-inherited (`:1738-1767`); `text-align` initial `left` not `start` (`:1839`).
-- [ ] `var()` defects — fallback split on first comma (`:2143`); no IACVT; no cycle detection;
-  no `@property` registration.
+- [~] Inherited-property set wrong. **Added `border-collapse`, `border-spacing`, `empty-cells`,
+  `caption-side`, `cursor`, `quotes`, `list-style-image`, `font-variant`, `font-stretch`,
+  `tab-size`, `hyphens`, `text-shadow`, `caret-color` to the inherited set; `text-align`
+  initial is now `start`.** `text-overflow` kept force-inherited (deliberate — text nodes in
+  anonymous boxes need it for ellipsis).
+- [~] `var()` defects — fallback **already preserves commas** (`Substring(commaIdx+1)`;
+  verified `var(--missing, rgb(1,2,3))`→rgb). Still TODO: IACVT, cycle detection, `@property`.
 - [ ] `@import` prepends all imports before sheet, discards media condition
   (`BrowserApp.fs:808,823`).
 
