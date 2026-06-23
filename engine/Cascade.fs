@@ -2863,23 +2863,36 @@ let valueToStyle (ctx: Units.Context) (computed: Map<string, Value>) : Style.Sty
                 | None -> None
             | _ -> None
         BackgroundPosition =
+            // Percentage/keyword positions (1 or 2 values, keywords in either order). Lengths
+            // are not representable in this percentage-only model and fall through to None.
             match get "background-position" with
             | Some (Keyword posStr) ->
-                // Parse "50% 50%" or "center center"
-                let posStr = posStr.Replace("center", "50%").Replace("top", "0%").Replace("bottom", "100%").Replace("left", "0%").Replace("right", "100%")
-                let parts = posStr.Split(' ')
-                if parts.Length >= 2 then
-                    let parsePercent (s: string) =
-                        let s = s.Trim()
-                        if s.EndsWith("%") then
-                            match System.Double.TryParse(s.Substring(0, s.Length - 1)) with
-                            | (true, v) -> Some v
-                            | _ -> None
-                        else None
-                    match parsePercent parts.[0], parsePercent parts.[1] with
+                let parsePct (s: string) =
+                    let s = s.Trim()
+                    if s.EndsWith("%") then
+                        match System.Double.TryParse(s.Substring(0, s.Length - 1), System.Globalization.CultureInfo.InvariantCulture) with
+                        | (true, v) -> Some v | _ -> None
+                    else None
+                let xVal t = match t with "left" -> Some 0.0 | "right" -> Some 100.0 | "center" -> Some 50.0 | _ -> parsePct t
+                let yVal t = match t with "top" -> Some 0.0 | "bottom" -> Some 100.0 | "center" -> Some 50.0 | _ -> parsePct t
+                let toks = posStr.Trim().ToLower().Split([|' '|], System.StringSplitOptions.RemoveEmptyEntries)
+                match toks.Length with
+                | 1 ->
+                    match toks.[0] with
+                    | "left" -> Some (0.0, 50.0) | "right" -> Some (100.0, 50.0)
+                    | "top" -> Some (50.0, 0.0) | "bottom" -> Some (50.0, 100.0)
+                    | "center" -> Some (50.0, 50.0)
+                    | t -> parsePct t |> Option.map (fun v -> (v, 50.0))
+                | 2 ->
+                    // If the first token names the vertical axis or the second names the
+                    // horizontal axis, the values are written in [y, x] order (e.g. "top right").
+                    let isY t = t = "top" || t = "bottom"
+                    let isX t = t = "left" || t = "right"
+                    let (xs, ys) = if isY toks.[0] || isX toks.[1] then (toks.[1], toks.[0]) else (toks.[0], toks.[1])
+                    match xVal xs, yVal ys with
                     | Some x, Some y -> Some (x, y)
                     | _ -> None
-                else None
+                | _ -> None
             | _ -> None
         BackgroundRepeat =
             match get "background-repeat" with

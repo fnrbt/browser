@@ -409,7 +409,9 @@ left open pending a buildable app for visual verification.
   goes through the full `parseColorValue` (named/hsl/hwb/oklab/…); default + `currentcolor`
   resolve to the element color; length-vs-color token detection fixed. Verified in-browser
   (gray, rebeccapurple, currentColor ring, hsl green all render correctly).**
-- [ ] `background-position` lengths/edge-offsets/1-value/negative unsupported (`Cascade.fs:2717-2735`);
+- [~] `background-position`: **1-value and keyword forms now work (center / right / top / `25%`
+  / `left top` / `top right` reordered / `center bottom`), verified via fsi across 9 cases.**
+  Lengths/edge-offsets still need a non-percentage storage model (TODO).
   `background-size:%` ignored; `background-repeat:space/round` + offset-tile gap;
   `background-attachment:fixed` inert; dashed/dotted
   rounded borders render straight (`Paint.fs:1085`).
