@@ -255,7 +255,11 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 ## 5. Selectors & specificity (`Cascade.fs`, `CssParser.fs`) vs Selectors-4
 
 ### High
-- [ ] `:has()` is a no-op — always false (`Cascade.fs:549-552`).
+- [~] `:has()`. **(experimental branch)** **Now matches the descendant form: `:has(s1, s2, …)`
+  is true iff any argument simple-selector matches a descendant of the element (O(subtree) per
+  rule). Verified fsi (`.x` child → match; absent/other-class → no-match; nested descendant →
+  match).** Limitation: relative combinators `:has(> x)` / `:has(+ y)` / `:has(~ y)` not modeled
+  (only the descendant form) (`Cascade.fs:566`).
 - [x] Unknown pseudo-elements `failwith` during parse — could drop the rule/stylesheet.
   **Added `UnknownPseudo`/`UnknownPseudoElement`; parsers return them instead of throwing, so
   `::first-line`/`:somefuture` keep the rest of the rules intact (they never match).**
@@ -441,7 +445,12 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   (`TextLayout.fs:247-251`).
 
 ### Med
-- [ ] font-weight binary — only `<700` vs `≥700` (`FontCache.fs:81`); `bolder`/`lighter` ignored.
+- [~] font-weight `bolder`/`lighter`. **(experimental branch)** **`bolder`/`lighter` now resolve in
+  `computeStyle` against the parent's computed weight via the CSS Fonts §2.2.1 bucketed mapping
+  (bolder: <400→400, <600→700, else→900; lighter: <600→100, <800→400, else→700) and store the
+  absolute number so it propagates down the inheritance chain. Verified fsi (8 cases incl. chain).**
+  Rendering is still binary `<700` vs `≥700` at the font layer (`FontCache.fs:81`), so the computed
+  value is now correct (e.g. getComputedStyle) but synthetic-bold still only crosses the 700 line.
 - [~] Justify doesn't work for mixed inline content — no `Justify` case in real line builder
   (`IncrementalLayout.fs:473`); `word-spacing` ineffective on screen. **`text-align:start/end`
   now normalized to left/right (LTR) at cascade storage; initial is `start`.** (justify/

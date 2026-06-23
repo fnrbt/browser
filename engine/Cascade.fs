@@ -563,10 +563,19 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
             | CssParser.Where selectors ->
                 // :where() is like :is() but doesn't contribute to specificity (handled elsewhere)
                 selectors |> List.exists (fun s -> matchesSimpleSelector elem interactiveState s)
-            | CssParser.Has _selectors ->
-                // :has() requires checking descendants/siblings — approximated as always false for now
-                // Full implementation needs tree traversal which is expensive during cascade
-                false
+            | CssParser.Has selectors ->
+                // :has(s1, s2, …) matches if any argument selector matches a DESCENDANT of
+                // this element. Relative combinators (:has(> x), :has(+ y)) are not modeled;
+                // the common descendant form is. Traversal is O(subtree) per :has rule.
+                let rec anyDescendantMatches (node: Node) =
+                    Dom.Node.children node
+                    |> List.exists (fun child ->
+                        match child with
+                        | Dom.Element _ ->
+                            (selectors |> List.exists (matchesSimpleSelector child interactiveState))
+                            || anyDescendantMatches child
+                        | _ -> false)
+                anyDescendantMatches elem
             | CssParser.Lang langCode ->
                 // :lang(en) matches by the element's *language*, which is inherited from the
                 // nearest ancestor with a lang attribute (not just the element's own lang).
@@ -2309,6 +2318,27 @@ let computeStyle (cascaded: Map<string, Value>) (parentStyle: Map<string, Value>
                 else initialValue prop style
             | Keyword "revert" | Keyword "revert-layer" -> style
             | _ -> Map.add prop value style
+
+    // Resolve relative font-weight keywords (bolder/lighter) against the parent's
+    // computed weight (CSS Fonts §2.2.1 bucketed mapping). Store the resolved absolute
+    // number so it propagates correctly to descendants down the inheritance chain.
+    let weightNumber (v: Value option) =
+        match v with
+        | Some (Keyword "bold") -> 700
+        | Some (Keyword "normal") -> 400
+        | Some (Length (w, _)) -> int w
+        | Some (Keyword s) -> (match System.Int32.TryParse s with | true, n -> n | _ -> 400)
+        | _ -> 400
+    match Map.tryFind "font-weight" style with
+    | Some (Keyword "bolder") ->
+        let pw = weightNumber (Map.tryFind "font-weight" parentStyle)
+        let r = if pw < 400 then 400 elif pw < 600 then 700 else 900
+        style <- Map.add "font-weight" (Length (float r, "")) style
+    | Some (Keyword "lighter") ->
+        let pw = weightNumber (Map.tryFind "font-weight" parentStyle)
+        let r = if pw < 600 then 100 elif pw < 800 then 400 else 700
+        style <- Map.add "font-weight" (Length (float r, "")) style
+    | _ -> ()
 
     style
 
