@@ -680,9 +680,9 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
                 match siblingCtx with Some ctx -> ctx.TotalSiblings = 1 | None -> false
             | CssParser.OnlyOfType ->
                 match siblingCtx with Some ctx -> ctx.TypeCount = 1 | None -> false
-            | CssParser.Not simpleSelector ->
-                // :not(selector) matches if the simple selector does NOT match
-                not (matchesSimpleSelector elem interactiveState simpleSelector)
+            | CssParser.Not simpleSelectors ->
+                // :not(s1, s2, …) matches if NONE of the argument selectors match.
+                not (simpleSelectors |> List.exists (matchesSimpleSelector elem interactiveState))
             | CssParser.Empty ->
                 // :empty matches elements with no children (text or element nodes)
                 match matchCtx with
@@ -763,9 +763,9 @@ and pseudoClassSpecificity (pc: CssParser.PseudoClass) : Specificity =
     | CssParser.Has selectors ->
         // :has() takes the specificity of its most specific argument
         selectors |> List.map simpleSpecificity |> List.fold Specificity.max Specificity.zero
-    | CssParser.Not simpleSelector ->
-        // :not() takes the specificity of its argument
-        simpleSpecificity simpleSelector
+    | CssParser.Not simpleSelectors ->
+        // :not() takes the specificity of its most specific argument
+        simpleSelectors |> List.map simpleSpecificity |> List.fold Specificity.max Specificity.zero
     | _ ->
         // All other pseudo-classes have class-level specificity
         (0, 0, 1, 0)
@@ -4281,9 +4281,9 @@ let rec baseMatches (elem: Element) (selector: Selector) : bool =
         | CssParser.Hover | CssParser.Focus | CssParser.Active | CssParser.FocusWithin | CssParser.FocusVisible ->
             // Interactive pseudo-classes: no interactive state available, so don't match
             false
-        | CssParser.Not inner ->
-            // :not() needs to check the inner selector
-            baseMatches elem baseSelector && not (matchesSimpleSelector elem None inner)
+        | CssParser.Not inners ->
+            // :not(list) matches when the base matches and none of the inner selectors match
+            baseMatches elem baseSelector && not (inners |> List.exists (matchesSimpleSelector elem None))
         | _ ->
             // Structural pseudo-classes: match the base and let the pseudo-class be lenient
             baseMatches elem baseSelector

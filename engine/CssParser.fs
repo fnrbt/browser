@@ -81,7 +81,7 @@ type PseudoClass =
     | LastOfType                       // :last-of-type
     | OnlyChild                        // :only-child - only child of parent
     | OnlyOfType                       // :only-of-type - only sibling of its type
-    | Not of SimpleSelector            // :not(selector)
+    | Not of SimpleSelector list       // :not(sel1, sel2) - matches if none of the selectors match
     | Is of SimpleSelector list        // :is(sel1, sel2) - matches any of the selectors
     | Where of SimpleSelector list     // :where(sel1, sel2) - like :is() but zero specificity
     | Has of SimpleSelector list       // :has(sel1, sel2) - matches if any selector matches a descendant
@@ -2493,10 +2493,18 @@ and private parseNotPseudoClass state =
                 | TLBracket -> Some "["
                 | TRBracket -> Some "]"
                 | TEquals -> Some "="
+                | TComma -> Some ","   // keep commas so :not(a, b) splits into a list
                 | TNumber n -> Some (string n)
                 | _ -> None)
             |> String.concat ""
-        Not (parseSimpleSelectorArg argStr)
+        // :not() takes a selector list (CSS Selectors 4).
+        let args =
+            argStr.Split(',')
+            |> Array.map (fun s -> s.Trim())
+            |> Array.filter (fun s -> s <> "")
+            |> Array.map parseSimpleSelectorArg
+            |> Array.toList
+        Not args
     | _ -> failwith "Expected '(' after :not"
 
 and private parseSelectorListPseudoClass state name =

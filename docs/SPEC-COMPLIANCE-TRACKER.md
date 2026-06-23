@@ -221,8 +221,9 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
   (Rendering of those pseudo-elements still TODO.)
 - [ ] Structural pseudos fail on left of combinators — `tr:nth-child(even) td`,
   `div:first-child > p` don't match (`:702,709,719,726`).
-- [ ] `:not/:is/:where/:has` accept only single *simple* selector (`CssParser.fs:2026-2055`);
-  `:not(a,b)` list mis-parsed (`:2125-2158`); structural pseudos inside them fail (`Cascade.fs:479`).
+- [~] `:not/:is/:where/:has` accept only a single *simple* selector per item; structural pseudos
+  inside them fail (`Cascade.fs:479`). **`:not()` now accepts a selector list — `:not(.a, .b)`
+  parses to `[.a; .b]`, matches when none match, specificity = most-specific arg (fsi-verified).**
 
 ### Med
 - [x] `~=` mis-implemented as substring `*=`. **Added `TTildeEquals` token + `AttrIncludes`
