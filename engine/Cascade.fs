@@ -433,6 +433,14 @@ let private matchesAttribute (elem: Element) (attrName: string) (op: CssParser.A
             match value with
             | Some v -> attrVal = v || attrVal.StartsWith(v + "-")
             | None -> false
+        | CssParser.AttrIncludes ->
+            // [attr~=v]: v is one whole item in a whitespace-separated list.
+            // An empty v, or a v containing whitespace, never matches (per spec).
+            match value with
+            | Some v when v <> "" && not (v |> Seq.exists System.Char.IsWhiteSpace) ->
+                attrVal.Split([|' '; '\t'; '\n'; '\r'; '\012'|], System.StringSplitOptions.RemoveEmptyEntries)
+                |> Array.exists (fun item -> item = v)
+            | _ -> false
     | None ->
         // Attribute doesn't exist - all selector types fail
         false

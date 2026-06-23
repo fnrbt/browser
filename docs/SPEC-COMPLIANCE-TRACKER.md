@@ -169,7 +169,9 @@ Status key: `[ ]` open · `[~]` partial · `[x]` done.
   `:not(a,b)` list mis-parsed (`:2125-2158`); structural pseudos inside them fail (`Cascade.fs:479`).
 
 ### Med
-- [ ] `~=` mis-implemented as substring `*=` (`CssParser.fs:690-694`).
+- [x] `~=` mis-implemented as substring `*=`. **Added `TTildeEquals` token + `AttrIncludes`
+  op; `matchesAttribute` now does whitespace-list membership ([rel~=no] no longer matches
+  "nofollow").**
 - [ ] HTML case-insensitivity not applied to type/attribute/pseudo names — `DIV`, `[DATA-X]`,
   `:HOVER` fail/throw (`Cascade.fs:407,412`; `CssParser.fs:1972,1993`).
 - [ ] `[attr=v i]`/`[s]` case-flags unsupported (`:411-438`); namespaces + `||` combinator absent.

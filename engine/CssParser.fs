@@ -50,6 +50,7 @@ type AttributeOp =
     | AttrEndsWith      // [attr$=value] - ends with
     | AttrContains      // [attr*=value] - contains substring
     | AttrDashMatch     // [attr|=value] - exact or prefix with hyphen (lang attribute)
+    | AttrIncludes      // [attr~=value] - one item in a whitespace-separated list
 
 type PseudoElement =
     | Before
@@ -430,6 +431,7 @@ type Token =
     | TDollarEquals    // $= - attribute ends with
     | TStarEquals      // *= - attribute contains
     | TPipeEquals      // |= - attribute dash match
+    | TTildeEquals     // ~= - attribute whitespace-list includes
     | TColon
     | TDoubleColon
     | TSemi
@@ -690,8 +692,7 @@ let rec private nextToken (state: LexerState) =
         | '~' ->
             if pos + 1 < length && input.[pos + 1] = '=' then
                 state.Pos <- pos + 2
-                // ~= is an alternative for contains - treat as TStarEquals for now
-                TStarEquals
+                TTildeEquals  // ~= whitespace-list includes
             else
                 state.Pos <- pos + 1
                 TTilde
@@ -841,6 +842,7 @@ let private tokenKindBenchmarkCode tok =
     | TWhitespace -> 27
     | TExclamation -> 30
     | TEof -> 31
+    | TTildeEquals -> 32
 
 let private nextTokenWindowFromBenchmarkShape (css: string) startIndex =
     let state = { Input = css; Pos = 0 }
@@ -946,6 +948,7 @@ let private cssTokenEquals left right =
     | TDollarEquals, TDollarEquals
     | TStarEquals, TStarEquals
     | TPipeEquals, TPipeEquals
+    | TTildeEquals, TTildeEquals
     | TColon, TColon
     | TDoubleColon, TDoubleColon
     | TSemi, TSemi
@@ -1954,6 +1957,11 @@ let rec private parseAttributeSelector state : (string * AttributeOp * string op
             let value = parseAttributeValue state
             cssMatchRBracket state |> ignore
             (attrName, AttrDashMatch, Some value)
+        | TTildeEquals ->
+            cssAdvanceToken state |> ignore
+            let value = parseAttributeValue state
+            cssMatchRBracket state |> ignore
+            (attrName, AttrIncludes, Some value)
         | _ ->
             // Skip to closing bracket
             while not (cssAtRBracket state) && not (cssAtEof state) do
@@ -2052,12 +2060,13 @@ and private parseSimpleSelectorArg (arg: string) : SimpleSelector =
         let inner = arg.Substring(1, arg.Length - 2)
         if inner.Contains("=") then
             let idx = inner.IndexOf('=')
-            let attrName = inner.Substring(0, idx).TrimEnd([|'^'; '$'; '*'; '|'|])
+            let attrName = inner.Substring(0, idx).TrimEnd([|'^'; '$'; '*'; '|'; '~'|])
             let op =
                 if inner.[idx - 1] = '^' then AttrStartsWith
                 elif inner.[idx - 1] = '$' then AttrEndsWith
                 elif inner.[idx - 1] = '*' then AttrContains
                 elif inner.[idx - 1] = '|' then AttrDashMatch
+                elif inner.[idx - 1] = '~' then AttrIncludes
                 else AttrEquals
             let value = inner.Substring(idx + 1).Trim([|'"'; '\''|])
             SAttribute (attrName, op, Some value)
