@@ -270,7 +270,10 @@ left open pending a buildable app for visual verification.
 - [ ] `position:sticky` does nothing — never offset by scroll (`:823`; comments `:749,1609,3014`).
 - [ ] Abspos auto-margin centering unimplemented — `left:0;right:0;width:200px;margin:auto`
   doesn't center (`:795-809`).
-- [ ] Negative-margin collapse unsupported — plain `max` (`:3002`).
+- [~] Negative-margin collapse unsupported — plain `max`. **Fixed adjacent-sibling collapse via
+  `collapseMargins` = max(positives) + min(negatives); verified in-browser (a −25 top margin
+  after a +20 bottom now pulls the box up to overlap instead of leaving a gap).** Parent/child
+  bottom collapse with negatives and through-collapse of empty blocks still TODO.
 - [ ] Percentage height leaks viewport height through auto-height ancestors (`:1152,3452`).
 
 ### Med

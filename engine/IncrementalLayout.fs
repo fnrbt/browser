@@ -282,6 +282,11 @@ let hasOnlyInlineChildren (children: MLayoutBox list) : bool =
 
 /// Check if a style establishes a new Block Formatting Context (BFC)
 /// Elements that create BFC prevent margin collapse with children
+/// Collapse two adjacent margins per CSS 2.1 §8.3.1: the result is the larger of the
+/// positive margins plus the smaller (most negative) of the negative margins.
+let collapseMargins (a: float) (b: float) : float =
+    (max (max a 0.0) (max b 0.0)) + (min (min a 0.0) (min b 0.0))
+
 let createsBFC (style: Style.Style) : bool =
     // Root element always creates BFC (handled at top level)
     // Float creates BFC
@@ -2997,14 +3002,14 @@ let rec layoutIncremental
                                 let parentCollapsesTop = canCollapseTopMargin padding border style
                                 let parentCollapsesBottom = canCollapseBottomMargin padding border style
 
-                                // Margin collapse: take max of adjacent margins, not sum
+                                // Margin collapse (handles negative margins, not just max).
                                 let collapsedMargin =
                                     if isFirstChild && parentCollapsesTop then
                                         0.0  // First child's top margin collapses with parent's top margin
                                     elif isFirstChild then
                                         childMargin.Top  // First child but parent has padding/border
                                     else
-                                        max prevMarginBottom childMargin.Top  // Collapse with previous sibling
+                                        collapseMargins prevMarginBottom childMargin.Top  // Collapse with previous sibling
 
                                 // Subtract the previous margin (already added) and add collapsed margin
                                 let effectiveTopMargin =
