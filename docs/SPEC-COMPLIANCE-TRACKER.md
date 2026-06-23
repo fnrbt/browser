@@ -11,6 +11,33 @@ bounded · **Low** = edge cases / cosmetic.
 
 Status key: `[ ]` open · `[~]` partial · `[x]` done.
 
+## Progress (2026-06-23, branch `spec-compliance-fixes`)
+
+21 fixes committed, resolving a large fraction of the safely-addressable items (see the
+`[x]`/`[~]` entries below). Landed: UA stylesheet defaults; length units (pc/Q/vi/vb/dynamic
+viewport); color channel rounding + `none` + grad/rad/turn angles (colors, gradients,
+transforms); system colors; `[attr~=]`; border styles (groove/ridge/inset/outset/hidden) +
+thin/medium/thick widths; `text-align:start/end`; full case-sensitive HTML entity table +
+C1/U+FFFD numeric fixups + attribute `&copy=` guard; CSS-wide keywords
+inherit/initial/unset/revert (longhand + shorthand); `display:flow-root` + two-value syntax +
+inline-grid; tolerant unknown pseudo parsing; corrected inherited-property set; min/max clamp
+order; scientific-notation + leading-sign numbers; `An+B` signs; type/pseudo/close-tag
+case-insensitivity; title/textarea RCDATA + textarea leading-newline; duplicate-attribute
+drop; calc `pi/e/infinity`; `flex` 2-value basis + `flex-flow` + `align-content:space-evenly`.
+
+**Verification.** Each change was built (`engine/Engine.fsproj`, 0 errors) and verified with
+targeted `dotnet fsi` probes against `Engine.dll`. The app/browser (`app/App.fsproj`) does
+**not** build — pre-existing, unrelated breakage in the test files `app/src/Sim/SimTests.fs`
+(now-private `Cascade.StyleCache` ctor) and `JsRuntimeTests.fs` (`Linearity.LIf`/`Case` from
+the in-progress BlockCps/CPS refactor) — so `--test` and the headed browser are unavailable,
+and **visual verification is currently impossible**. The remaining open items are
+predominantly layout/paint geometry (margin collapsing, sticky, floats, overflow, %-height,
+intrinsic sizing, flexbox §9.7, tables, anonymous boxes), render changes needing storage/type
++ Paint work (multiple backgrounds, elliptical/multi-value border-radius, background-position
+lengths, gradient length-stops), or large structural rewrites (WHATWG HTML tree construction,
+RTL/bidi, `@layer` ordering, modern color spaces lab/lch/oklab/oklch/color-mix). Those are
+left open pending a buildable app for visual verification.
+
 ---
 
 ## Cross-cutting root causes (fixing these resolves many items below)
