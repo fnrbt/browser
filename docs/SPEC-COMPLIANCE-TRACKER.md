@@ -236,7 +236,8 @@ HTML tree construction — adoption agency / foster parenting / implied html-hea
 - [ ] `[attr=v i]`/`[s]` case-flags unsupported (`:411-438`); namespaces + `||` combinator absent.
 - [x] `An+B` sign tokens dropped — `2n + 1`, `2n - 1` corrupted. **Token rejoin now keeps
   `TPlus`/`TMinus`; verified `2n+1`→(2,1), `2n - 1`→(2,-1), `-n+3`→(-1,3), odd/even/n/3.**
-- [ ] `:lang()` doesn't inherit from ancestors; no list/wildcard.
+- [~] `:lang()` **now inherits the language from the nearest ancestor with a `lang` attribute
+  (via `MatchContext.Ancestors`), not just the element's own `lang`.** List/wildcard args still TODO.
 
 ### Low
 - [ ] `:empty` counts whitespace/comment children; `:target`/`:visited` always false,

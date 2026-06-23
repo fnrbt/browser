@@ -563,8 +563,18 @@ let rec matches (elem: Element) (interactiveState: MutableDom.InteractiveState o
                 // Full implementation needs tree traversal which is expensive during cascade
                 false
             | CssParser.Lang langCode ->
-                // :lang(en) matches elements with lang attribute starting with langCode
-                match Dom.Node.attr "lang" elem with
+                // :lang(en) matches by the element's *language*, which is inherited from the
+                // nearest ancestor with a lang attribute (not just the element's own lang).
+                let effectiveLang =
+                    match Dom.Node.attr "lang" elem with
+                    | Some l when l <> "" -> Some l
+                    | _ ->
+                        match matchCtx with
+                        | Some ctx ->
+                            ctx.Ancestors
+                            |> List.tryPick (fun a -> match Dom.Node.attr "lang" a with Some l when l <> "" -> Some l | _ -> None)
+                        | None -> None
+                match effectiveLang with
                 | Some lang ->
                     let lang = lang.ToLowerInvariant()
                     let code = langCode.ToLowerInvariant()
